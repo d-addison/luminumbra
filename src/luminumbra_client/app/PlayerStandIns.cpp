@@ -14,6 +14,7 @@
 #include <numbers>
 
 #include <glm/geometric.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/trigonometric.hpp>
 
 namespace Luminumbra::Client::App {
@@ -213,6 +214,20 @@ void PlayerStandIns::Dress(entt::registry& scene,
         figure ? &figure->skeleton() : &m_skeleton;
     player.figure = figure;
     player.play = {};
+}
+
+FigureTorso PlayerStandIns::TorsoOf(const entt::registry& scene, const Player& player) {
+    const auto& transform = scene.get<Components::TransformComponent>(player.entity);
+    const auto& animation = scene.get<anim::AnimationPlayerComponent>(player.entity);
+    const auto model = glm::translate(glm::mat4(1.0f), transform.position) *
+                       glm::mat4_cast(transform.rotation) *
+                       glm::scale(glm::mat4(1.0f), transform.scale);
+    if (player.figure)
+        return player.figure->Torso(model, animation.palette);
+    // The box has one rigid trunk from the belt up.
+    FigureTorso box{model, animation.palette};
+    box.pelvis.joint = box.spine.joint = kChest;
+    return box;
 }
 
 void PlayerStandIns::Draw(entt::registry& scene,

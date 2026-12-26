@@ -7,6 +7,8 @@
 #include "luminumbra_common/body/BodyState.h"
 
 #include <cstdint>
+#include <glm/glm.hpp>
+#include <span>
 #include <string>
 
 namespace Luminumbra::Client::App {
@@ -33,6 +35,20 @@ struct FigurePlay {
         0; // the walk, jog or run last shown (a Move), 0 when none: for the hysteresis
 };
 
+// The skinning palette moves points from the bind mesh into the current pose. Keep the
+// mounting points in that same space, independent of the axes the artist gave each bone.
+struct FigureMount {
+    int joint = -1;
+    glm::vec3 bind{};
+};
+
+struct FigureTorso {
+    glm::mat4 model{1.0f};
+    std::span<const float> palette;
+    FigureMount pelvis{-1, {0.0f, 0.92f, 0.0f}};
+    FigureMount spine{-1, {0.0f, 1.12f, 0.0f}};
+};
+
 class PlayerFigure {
 public:
     virtual ~PlayerFigure() = default;
@@ -47,6 +63,14 @@ public:
                       float seconds,
                       FigurePlay& play,
                       luminumbra::animation::Pose& out) const = 0;
+
+    [[nodiscard]] FigureTorso Torso(const glm::mat4& model, std::span<const float> palette) const {
+        return {model, palette, m_pelvis, m_spine};
+    }
+
+protected:
+    FigureMount m_pelvis = FigureTorso{}.pelvis;
+    FigureMount m_spine = FigureTorso{}.spine;
 };
 
 class PlayerFigureSource {

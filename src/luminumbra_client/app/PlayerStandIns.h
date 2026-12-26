@@ -1,7 +1,6 @@
 #pragma once
 
-// Draws the other players of a visited world as plain figures. There is no player model yet, so
-// the figure is made of boxes, like the one of the body view stage. It only reads the bodies.
+// Draws the other players of a visited world with their installed models or box figures.
 
 #include "PlayerFigure.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
@@ -57,6 +56,13 @@ public:
                 float seconds,
                 float tick_seconds,
                 const luminumbra::body::BodyProfile* arms = nullptr);
+    // Read the same interpolated model and palette the scene will draw, until the next Update.
+    template<typename Visit>
+    void ForEachTorso(const entt::registry& scene, Visit visit) const {
+        for (const auto& player : m_players)
+            visit(player.key, TorsoOf(scene, player));
+    }
+
     // Moves an arm of the player's figure once: `overhead` for a throw or a blow, otherwise
     // for work in front of it.
     void Gesture(const luminumbra::body::BodyKey& key, bool overhead);
@@ -93,6 +99,7 @@ private:
         FigurePlay play;
     };
     [[nodiscard]] static float GestureOf(const Player& player);
+    [[nodiscard]] static FigureTorso TorsoOf(const entt::registry& scene, const Player& player);
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;

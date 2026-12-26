@@ -248,13 +248,26 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             for (const auto& listed : kit.clips)
                 add(listed);
             const auto& geometry = *kit.companion->geometry;
-            for (std::size_t r = 0; r < geometry.roles.size(); ++r) {
-                if (geometry.roles[r].id != "head")
-                    continue;
+            const auto jointOf = [&](std::string_view role_id) {
                 for (const auto& binding : kit.companion->visual->bindings)
-                    if (binding.role == r && binding.joint < figure->m_skeleton.joints.size())
-                        figure->m_head = static_cast<int>(binding.joint);
-            }
+                    if (binding.role < geometry.roles.size() &&
+                        geometry.roles[binding.role].id == role_id &&
+                        binding.joint < figure->m_skeleton.joints.size())
+                        return static_cast<int>(binding.joint);
+                return -1;
+            };
+            figure->m_head = jointOf("head");
+            const auto mount = [&](App::FigureMount& at, std::string_view role_id) {
+                const int joint = jointOf(role_id);
+                if (joint < 0 || joint == figure->m_head || at.joint >= 0)
+                    return;
+                const auto& bone = figure->m_skeleton.joints[static_cast<std::size_t>(joint)];
+                at = {joint, glm::vec3(glm::inverse(glm::make_mat4(bone.inverseBind))[3])};
+            };
+            mount(figure->m_pelvis, "hips");
+            mount(figure->m_pelvis, "pelvis");
+            mount(figure->m_spine, "spine");
+            mount(figure->m_spine, "chest");
             figure->m_head_hidden = files.head_hidden;
             for (const auto& socket : geometry.sockets) {
                 if (socket.id != files.hand)

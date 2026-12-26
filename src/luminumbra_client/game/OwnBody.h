@@ -3,7 +3,7 @@
 // The player's own body in the first person view, drawn from an installed character model: arms,
 // torso and legs of the same model other players see, with the triangles of the head left out of
 // the view the player looks from. The model carries what the hand holds at its hand socket.
-// Without an installed model nothing here does anything and the view stays as it was.
+// Without an installed model the host still provides a frame for worn equipment.
 
 #include "app/PlayerFigure.h"
 #include "game/CharacterModels.h"
@@ -13,6 +13,7 @@
 
 #include <entt/entt.hpp>
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <memory>
 #include <optional>
@@ -53,6 +54,23 @@ public:
     // Where the hand socket is in the world, after the last Dress that made a frame.
     [[nodiscard]] const std::optional<glm::dvec3>& Hand() const {
         return m_hand;
+    }
+
+    // As in Dress, the installed figure supplies the scale and the final skinning palette.
+    // The host alone has only a root and an eye, so use the stance of the box figure.
+    [[nodiscard]] App::FigureTorso Torso(const glm::mat4& root,
+                                         const luminumbra::body::BodyState& state) const {
+        if (m_figure)
+            return m_figure->Torso(glm::scale(root, glm::vec3(m_figure->scale())), m_palette);
+        App::FigureTorso torso;
+        torso.model = root;
+        if (state.posture == 2 || state.medium != 0)
+            torso.model = glm::rotate(glm::translate(root, glm::vec3(0.0f, 0.15f, -0.91f)),
+                                      glm::radians(90.0f),
+                                      glm::vec3(1, 0, 0));
+        else if (state.posture == 1)
+            torso.model = glm::scale(root, glm::vec3(1.0f, 0.72f, 1.0f));
+        return torso;
     }
 
     // Draws it: makes the entity the renderer draws the body on and selects the dressed view.

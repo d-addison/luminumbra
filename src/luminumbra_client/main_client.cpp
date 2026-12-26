@@ -90,6 +90,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
+#include "game/GearDraws.h"
 #include "game/WildlifePresentation.h"
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
@@ -9115,6 +9116,13 @@ int main(int argc, char* argv[]) {
                         // The ticks and the camera moved since the frame began.
                         if (g_localPlayer)
                             showHeld();
+                        GearDraws::Frame(heldDraws,
+                                         gameSession->Packs(),
+                                         *g_camera,
+                                         g_localPlayer.get(),
+                                         g_app.hud.game->ownBody,
+                                         gameSession.visiting() ? &together->others : nullptr,
+                                         gameSession.scene());
                         if (shown_props) {
                             g_app.propDraws.Frame(*shown_props,
                                                   g_app.kits.Content().props,

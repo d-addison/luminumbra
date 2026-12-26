@@ -1,8 +1,6 @@
 #pragma once
 
-// Draws what is in the hands, or flies after a throw. The draw list changes only when a hand takes
-// or gives something or the world around it changes; a moving hand only moves the draws that are in
-// the list.
+// Draws what is held, thrown or worn. Moving a part updates its transform in the existing list.
 
 #include "app/KitGroundDraws.h"
 
@@ -30,7 +28,16 @@ public:
     // The parts that are in a hand now. One that `ground` does not know, as after loading a
     // save, gets the model of its type there. Without a model it shows as a plain box. Call it
     // before `ground` takes its snapshot.
-    void Update(const std::vector<HeldPart>& held, KitGroundDraws& ground);
+    void Update(std::vector<HeldPart> held, KitGroundDraws& ground);
+
+    // Start a fresh set of worn parts before AddTo. Each model has a distinct node name on
+    // its wearer. A wearer is never a ground object, even when their numbers coincide.
+    void BeginWear() {
+        m_wornCount = 0;
+    }
+    void Wear(std::uint64_t body,
+              const std::shared_ptr<const Rendering::StaticDraw>& model,
+              const glm::dmat4& placement);
 
     // Every item that lies near `eye` and that `ground` does not know yet, as after a load or in
     // somebody else's world: with the model of its type, or as a plain box. Call it before
@@ -41,8 +48,8 @@ public:
     // not stop the game. `types` may throw with the reason.
     void Preload(const std::function<std::vector<std::uint32_t>()>& types);
 
-    // `world`, which may be null, with the held parts at their places. The result stays the same
-    // object while `world` and the held items do. Only the transforms of its held draws change.
+    // Add held and worn parts to `world`, which may be null. Reuse the list while the
+    // world and the set of parts stay the same.
     Draws AddTo(Draws world);
 
     // The world is gone. Models are looked up again, so reloaded kits count.
@@ -56,6 +63,11 @@ private:
         glm::dvec3 position{};
         float yaw = 0.0f;
     };
+    struct Worn {
+        std::uint64_t body;
+        std::shared_ptr<const Rendering::StaticDraw> model;
+        glm::dmat4 placement;
+    };
     const std::optional<KitPlacement>& Model(std::uint32_t type);
     void Move();
 
@@ -63,6 +75,8 @@ private:
     std::map<std::uint32_t, std::optional<KitPlacement>> m_models; // by item type
     bool m_preloaded = false;
     std::vector<Item> m_items;
+    std::vector<Worn> m_worn;
+    std::size_t m_wornCount = 0;
     Draws m_world;
     // No one else writes to it, and the renderer reads it between two calls of AddTo.
     std::shared_ptr<Rendering::StaticDrawSnapshot> m_list;

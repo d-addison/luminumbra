@@ -70,7 +70,7 @@ const HeldDraws::Draws& Box() {
     return box;
 }
 
-// Turned about the pivot by a rigid turn, so the winding and the scale stay those of `source`.
+// Recompute normals and bounds from the original mesh, including any scale from the figure.
 void Place(StaticDraw& draw, const StaticDraw& source, const glm::dmat4& placement, double lift) {
     const glm::dmat4 model = placement * glm::make_mat4(source.model.data());
     std::copy_n(glm::value_ptr(model), draw.model.size(), draw.model.begin());
@@ -124,19 +124,20 @@ void HeldDraws::Lay(const world::GroundObjectStore& lying,
                     const glm::dvec3& eye,
                     KitGroundDraws& ground) {
     ground.ForgetFar(eye, 1.25 * kRange);
-    std::vector<world::RegionKey> regions;
+    std::array<world::RegionKey, 4> regions{};
+    auto end = regions.begin();
     for (const double x : {-kRange, kRange}) {
         for (const double z : {-kRange, kRange}) {
             world::GroundObject probe;
             probe.x_mm = std::llround((eye.x + x) * 1000.0);
             probe.z_mm = std::llround((eye.z + z) * 1000.0);
             const auto key = world::GroundObjectStore::region_of(probe);
-            if (std::ranges::find(regions, key) == regions.end())
-                regions.push_back(key);
+            if (std::find(regions.begin(), end, key) == end)
+                *end++ = key;
         }
     }
-    for (const auto& key : regions) {
-        lying.for_each_in_region(key, [&](const world::GroundObject& item) {
+    for (auto region = regions.begin(); region != end; ++region) {
+        lying.for_each_in_region(*region, [&](const world::GroundObject& item) {
             const auto at = glm::dvec3(item.x_mm, item.y_mm, item.z_mm) / 1000.0;
             if (glm::distance(at, eye) > kRange || ground.size() >= kMaxLying ||
                 ground.Tracked(item.id))
@@ -152,35 +153,54 @@ void HeldDraws::Lay(const world::GroundObjectStore& lying,
     }
 }
 
-void HeldDraws::Update(const std::vector<HeldPart>& held, KitGroundDraws& ground) {
+void HeldDraws::Update(std::vector<HeldPart> held, KitGroundDraws& ground) {
     for (const auto& part : held) {
         if (ground.Tracked(part.id))
             continue;
         if (const auto& model = Model(part.type); model && model->draws)
             ground.Track(part.id, *model);
     }
-    ground.SetHeld(held);
-
-    std::vector<Item> items;
-    items.reserve(held.size());
-    for (const auto& part : held) {
-        const auto* known = ground.Tracked(part.id);
-        items.push_back({part.id,
-                         known && known->draws ? known->draws : Box(),
-                         known && known->draws != Box() ? known->pivot : glm::dvec3(0.0),
-                         part.position,
-                         part.yaw});
-    }
-    const bool same = std::ranges::equal(items, m_items, [](const Item& a, const Item& b) {
-        return a.id == b.id && a.model == b.model && a.pivot == b.pivot;
-    });
-    if (!same)
+    if (m_items.size() != held.size()) {
         m_list.reset();
-    m_items = std::move(items);
+        m_items.resize(held.size());
+    }
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        const auto& part = held[i];
+        const auto* known = ground.Tracked(part.id);
+        auto& item = m_items[i];
+        const auto& model = known && known->draws ? known->draws : Box();
+        const auto pivot = known && model != Box() ? known->pivot : glm::dvec3(0.0);
+        if (item.id != part.id || item.model != model || item.pivot != pivot)
+            m_list.reset();
+        item = {part.id, model, pivot, part.position, part.yaw};
+    }
+    ground.SetHeld(std::move(held));
+}
+
+void HeldDraws::Wear(std::uint64_t body,
+                     const std::shared_ptr<const StaticDraw>& model,
+                     const glm::dmat4& placement) {
+    if (m_wornCount == m_worn.size()) {
+        m_worn.push_back({body, model, placement});
+        m_list.reset();
+    } else {
+        auto& part = m_worn[m_wornCount];
+        if (part.body != body || part.model != model) {
+            m_list.reset();
+            part.body = body;
+            part.model = model;
+        }
+        part.placement = placement;
+    }
+    ++m_wornCount;
 }
 
 HeldDraws::Draws HeldDraws::AddTo(Draws world) {
-    if (m_items.empty()) {
+    if (m_worn.size() != m_wornCount) {
+        m_worn.resize(m_wornCount);
+        m_list.reset();
+    }
+    if (m_items.empty() && m_worn.empty()) {
         m_world.reset();
         m_list.reset();
         return world;
@@ -195,6 +215,18 @@ HeldDraws::Draws HeldDraws::AddTo(Draws world) {
                 auto& draw = list->draws.emplace_back(source);
                 draw.key.instance_id = "held_" + std::to_string(item.id);
             }
+        }
+        // Leave the world and hands first claim on the static pass. Admit a whole outfit.
+        constexpr std::size_t kDrawLimit = 65536;
+        for (std::size_t first = 0; first < m_worn.size();) {
+            std::size_t end = first + 1;
+            while (end < m_worn.size() && m_worn[end].body == m_worn[first].body)
+                ++end;
+            if (list->draws.size() + (end - first) > kDrawLimit)
+                break;
+            const auto id = "worn_" + std::to_string(m_worn[first].body);
+            for (; first < end; ++first)
+                list->draws.emplace_back(*m_worn[first].model).key.instance_id = id;
         }
         m_world = std::move(world);
         m_list = std::move(list);
@@ -215,12 +247,19 @@ void HeldDraws::Move() {
         for (const auto& source : item.model->draws)
             Place(m_list->draws[next++], source, placement, lift);
     }
+    for (const auto& part : m_worn) {
+        if (next == m_list->draws.size())
+            break;
+        Place(m_list->draws[next++], *part.model, part.placement, part.placement[3].y);
+    }
 }
 
 void HeldDraws::Clear() {
     m_preloaded = false;
     m_models.clear();
     m_items.clear();
+    m_worn.clear();
+    m_wornCount = 0;
     m_world.reset();
     m_list.reset();
 }
