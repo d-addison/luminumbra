@@ -134,6 +134,30 @@ protected:
             host_trace[tick] = hash;
         };
     }
+    void CarryGroundItem() {
+        using Kind = Luminumbra::world::SessionActionKind;
+        ASSERT_NO_FATAL_FAILURE(Connect());
+        ASSERT_NO_FATAL_FAILURE(UntilActive());
+        ASSERT_NO_FATAL_FAILURE(Steps(60));
+        ASSERT_EQ(host->Avatars().size(), 2u);
+        auto item = host->Avatars()[1].position + Luminumbra::Vec3(1.0f, 0.0f, 0.5f);
+        item.y = host->Session()->GetWorldSystem()->GetTerrainHeightAt(item.x, item.z);
+        const auto from = item - host->Session()->GetMetadata().spawnPoint;
+        ASSERT_EQ(host->SubmitCommand("test.drop " + std::to_string(from.x) + " " +
+                                          std::to_string(from.z),
+                                      Commands::Permission::Modify)
+                      .status,
+                  Commands::Status::Queued);
+        ASSERT_NO_FATAL_FAILURE(Steps(4));
+        ASSERT_TRUE(guest->Do(Kind::PickUp, item));
+        const auto player = guest->player();
+        ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
+            const auto* hands = host->SessionActionState(player);
+            return hands && hands->items.front().has_value();
+        }));
+        ASSERT_NE(host->SessionActionState(player), nullptr);
+        ASSERT_TRUE(host->SessionActionState(player)->items.front());
+    }
     void Connect() {
         if (!guest) {
             guest = std::make_unique<SessionGuest>(Config(), root.path());
@@ -703,6 +727,81 @@ TEST_F(SessionWorldRunnerTest, AnUnattendedSmokeKeepsItsWaterSeamBesideFounders)
     if (seam) {
         EXPECT_GT(host->Session()->SimulationSmokeWetRegionSeamPairs(*seam), 0);
     }
+}
+
+TEST_F(SessionWorldRunnerTest, CustodyRehostDisposesOfAnActiveVisitorsSlotOnce) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(CarryGroundItem());
+    const auto player = guest->player();
+    const auto carried = Support::Value(host->SessionActionState(player)->items.front());
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    guest.reset();
+
+    // Without returning membership, the old visitor must give up its slot.
+    auto metadata = SavedMetadata();
+    ASSERT_EQ(metadata.erase("session_players"), 1u);
+    ASSERT_NO_FATAL_FAILURE(WriteMetadata(metadata));
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_EQ(host->Avatars().size(), 1u);
+    EXPECT_EQ(host->SessionActionState(player), nullptr);
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    const auto recovered = host->Session()->TakeGroundObject(carried.id);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->state, carried.state);
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    EXPECT_EQ(host->Session()->GetGroundObjects().find(carried.id), nullptr);
+}
+
+TEST_F(SessionWorldRunnerTest, CustodyWaitingItemSurvivesSaveAndRehostWithoutMembership) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config, 4, 0));
+    ASSERT_NO_FATAL_FAILURE(CarryGroundItem());
+    const auto player = guest->player();
+    const auto carried = Support::Value(host->SessionActionState(player)->items.front());
+    guest.reset();
+    link->open[1] = false;
+    auto& ground =
+        const_cast<Luminumbra::world::GroundObjectStore&>(host->Session()->GetGroundObjects());
+    const auto before = ground;
+    auto& ledger = const_cast<Luminumbra::world::ActiveRegionLedger&>(
+        host->Session()->GetActiveRegionLedger());
+    auto filler = carried;
+    do {
+        ASSERT_TRUE(ledger.allocate_persistent_id(filler.id));
+    } while (ground.insert(filler));
+    ASSERT_GT(ground.size(), before.size());
+    ASSERT_NO_FATAL_FAILURE(Steps(40, [&] { return host->Avatars().size() == 1; }));
+    ASSERT_EQ(host->Avatars().size(), 1u);
+    ASSERT_EQ(host->SessionActionState(player), nullptr);
+    ASSERT_EQ(ground.find(carried.id), nullptr);
+    ground = before;
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+
+    // Changing the host count invalidates membership. Save again before any retry.
+    config.avatar_count = 0;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_EQ(host->Session()->GetGroundObjects().find(carried.id), nullptr);
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    auto metadata = SavedMetadata();
+    ASSERT_EQ(metadata.erase("session_players"), 1u);
+    ASSERT_NO_FATAL_FAILURE(WriteMetadata(metadata));
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    const auto* returned = host->Session()->GetGroundObjects().find(carried.id);
+    ASSERT_NE(returned, nullptr);
+    EXPECT_EQ(returned->state, carried.state);
+    EXPECT_EQ(returned->type, carried.type);
+    ASSERT_TRUE(host->Session()->TakeGroundObject(carried.id));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    EXPECT_EQ(host->Session()->GetGroundObjects().find(carried.id), nullptr);
 }
 
 // The host process ends and another one opens the save. Its players come back as themselves.

@@ -1182,6 +1182,12 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                                             static_cast<std::uint32_t>(result->m_avatars.size()),
                                             restored->moving_anchor,
                                             restored->water_smoke);
+        if (staged) {
+            std::string reason;
+            if (!staged->BindRestored(receiver, reason)) {
+                throw std::runtime_error("Checkpoint players refused: " + reason);
+            }
+        }
         std::string exact;
         RequireCheckpoint(receiver.CaptureOwnerContinuation(exact) && exact == owners,
                           "Checkpoint physics verification failed");

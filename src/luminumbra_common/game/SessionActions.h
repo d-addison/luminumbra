@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -20,6 +21,10 @@
 
 namespace luminumbra::foliage {
 struct SpeciesTemplate;
+}
+
+namespace luminumbra::game {
+struct CombatReport;
 }
 
 namespace Luminumbra::world {
@@ -40,8 +45,12 @@ public:
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
     static constexpr std::size_t kMaxWaiting = Net::kMaxSessionPlayers * (kSessionCarriedItems + 1);
+    // Older worlds can have a full queue AND a full roster. Keep one roster's worth
+    // of space in reserve so every accepted acquisition has a guaranteed disposition.
+    static constexpr std::size_t kMaxOutstanding = kMaxWaiting * 2;
     static constexpr std::size_t kMaxStateBytes =
-        12 + Net::kMaxSessionPlayers * kPlayerBytes + kMaxWaiting * kItemBytes;
+        12 + Net::kMaxSessionPlayers * kPlayerBytes + kMaxOutstanding * kItemBytes;
+    static constexpr std::size_t kRetriesPerTick = 8;
 
     using Player = SessionHands;
 
@@ -72,7 +81,11 @@ public:
     void AppendItems(std::string& bytes) const;
     // Keep custody until there is room on the ground, even across a save.
     void RetryDrops(GameSession& session);
-    void Depart(GameSession& session, std::uint64_t player, const Vec3& position);
+    [[nodiscard]] bool CanAcquire() const {
+        return m_waiting.size() <= kMaxOutstanding - kMaxWaiting;
+    }
+    [[nodiscard]] bool HasItems() const;
+    [[nodiscard]] bool OwnersFit(const World::SessionRoster& roster) const;
 
     // Null until the player's first action.
     [[nodiscard]] const Player* Find(std::uint64_t player) const;
@@ -90,7 +103,21 @@ public:
 
 private:
     friend class SessionPlayers;
-    std::vector<GroundObject> m_waiting;
+    friend class GameSession;
+    struct PendingDeed {
+        SessionDeed deed;
+        std::uint32_t sequence;
+        std::size_t before;
+        luminumbra::body::BodyKey owner;
+    };
+    void Settle(const luminumbra::game::CombatReport& committed);
+    void QueueDrop(GroundObject item, const Vec3& position);
+    void Depart(GameSession& session,
+                const World::SessionRoster::Entry& entry,
+                const Vec3& position,
+                const GroundObject* grip);
+    std::vector<PendingDeed> m_pending;
+    std::deque<GroundObject> m_waiting;
     std::shared_ptr<const SessionSeeds> m_seeds;
     std::shared_ptr<const luminumbra::game::RaceBodies> m_races;
     std::map<std::uint64_t, Player> m_players;

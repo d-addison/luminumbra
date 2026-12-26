@@ -245,20 +245,30 @@ LiveCombat::~LiveCombat() = default;
 
 void LiveCombat::Begin(const CombatWorld& world) {
     m_world = world;
+    m_byKey.clear();
     m_fighters.clear();
     m_report = {};
 }
 
 void LiveCombat::End() {
+    m_byKey.clear();
     m_fighters.clear();
     m_world = {};
 }
 
 LiveCombat::Fighter* LiveCombat::Find(const BodyKey& key) {
-    for (auto& fighter : m_fighters)
-        if (fighter->key == key)
-            return fighter.get();
-    return nullptr;
+    const auto less = [](const auto& a, const auto& b) {
+        return CompareKeys(a, b) < 0;
+    };
+    if (m_byKey.size() != m_fighters.size()) {
+        m_byKey.clear();
+        for (const auto& fighter : m_fighters) {
+            m_byKey.push_back(fighter.get());
+        }
+        std::ranges::sort(m_byKey, less, &Fighter::key);
+    }
+    const auto found = std::ranges::lower_bound(m_byKey, key, less, &Fighter::key);
+    return found != m_byKey.end() && (*found)->key == key ? *found : nullptr;
 }
 
 LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
@@ -290,6 +300,7 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
 }
 
 void LiveCombat::Leave(const Fighter& fighter) {
+    m_byKey.clear();
     std::erase_if(m_fighters, [&](const auto& one) { return one.get() == &fighter; });
 }
 

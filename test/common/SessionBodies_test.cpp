@@ -333,6 +333,26 @@ TEST(SessionInputTest, TheRaceRidesInTheSpawnAndStaysInTheRoster) {
     EXPECT_TRUE(old.Find(1)->character.empty());
 }
 
+TEST_F(SessionBodiesTest, CustodyCheckpointRejectsMismatchedEpochBeforePublication) {
+    ASSERT_TRUE(Advance(Next({Support::Arrival(66, Place(0))})));
+    auto& roster = const_cast<SessionRoster&>(players.roster());
+    std::string bytes;
+    roster.Capture(bytes);
+    // Count, player and avatar precede the little-endian epoch.
+    bytes.at(16) = 2;
+    ASSERT_TRUE(roster.Restore(bytes));
+    ASSERT_EQ(roster.Find(66)->epoch, 2u);
+    RuntimeCheckpointReport report;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string checkpoint;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto receiver = Support::SessionBodyWorld(root.root_string(), jobs, joined);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report));
+    EXPECT_TRUE(joined.roster().entries().empty());
+}
+
 TEST_F(SessionBodiesTest, ACheckpointWithMovingAndWaitingBodiesContinuesAlike) {
     ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0)),
                               Support::Arrival(66, Place(2)),

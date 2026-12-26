@@ -33,6 +33,8 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
                                    const GroundObjectStore& ground,
                                    const luminumbra::game::ItemCatalogue* items,
                                    std::uint64_t tick,
+                                   std::uint64_t next_id,
+                                   std::set<std::uint64_t>& identities,
                                    std::string& error,
                                    const SessionPlayers* players) {
     for (const auto& [id, object] : ground.objects()) {
@@ -41,10 +43,9 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
             return false;
         }
     }
-    std::set<std::uint64_t> owned;
     const auto admit = [&](const GroundObject& item) {
-        return ValidItemAt(item, items, tick) && !ground.find(item.id) &&
-               owned.insert(item.id).second;
+        return item.id < next_id && ValidItemAt(item, items, tick) &&
+               identities.insert(item.id).second;
     };
     if (players && !players->actions().CheckItems(admit)) {
         error = "Invalid or duplicate visitor item.";

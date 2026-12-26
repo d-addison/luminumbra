@@ -133,6 +133,14 @@ public:
     std::uint32_t LeavePack(const Containers::ItemStore& pack,
                             const std::array<std::int64_t, 3>& feet_mm);
 
+    [[nodiscard]] bool HasReservations() const {
+        return !m_reserved.empty();
+    }
+    void CancelReservation(const luminumbra::body::BodyKey& owner);
+    void ClearReservations() {
+        m_reserved.clear();
+    }
+
     // What happened since the last call, for ears and eyes.
     [[nodiscard]] std::vector<Containers::ContainerEvent> DrainEvents() {
         return m_events.Drain();
@@ -159,7 +167,9 @@ private:
     void Step(std::uint64_t tick);
     void PlaceNearPlayers();
     void RemoveEmptyPacks();
-    void PublishSolids();
+    void
+    PublishSolids(const std::unordered_map<std::uint64_t, Containers::ContainerComponent*>& states);
+    [[nodiscard]] bool Reserve(std::uint64_t identity, Containers::ItemStore& store) const;
     void SupplyFrame(const PlacedContainer& placed, Containers::ContainerComponent& state) const;
     ComponentCodec Codec();
     SessionModule Module();
@@ -173,7 +183,11 @@ private:
     int m_unfitSeed = 0;
     std::vector<luminumbra::body::SolidKey> m_solids;
     Containers::ContainerEventStream m_events;
-    std::unordered_map<std::uint64_t, Containers::ContainerComponent> m_reserved;
+    struct Reservation {
+        luminumbra::body::BodyKey owner;
+        Containers::ItemStack item;
+    };
+    std::unordered_map<std::uint64_t, std::vector<Reservation>> m_reserved;
     std::uint64_t m_tick = 0;
 };
 

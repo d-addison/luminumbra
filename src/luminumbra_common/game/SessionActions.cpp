@@ -2,6 +2,7 @@
 #include "../world/Hearths.h"
 
 #include "../components/PlantComponents.h"
+#include "../components/SimulationIdentityComponent.h"
 #include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
 #include "../foliage/SpeciesRegistry.h"
@@ -14,12 +15,14 @@
 #include "../world/LooseProps.h"
 #include "../world/WorldContainers.h"
 #include "HarvestItems.h"
+#include "LiveCombat.h"
 #include "SettledEye.h"
 #include "ThrownItems.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <set>
 #include <utility>
 
 namespace Luminumbra::world {
@@ -85,6 +88,7 @@ struct Actor {
     SessionActions::Player& player;
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
+    bool can_acquire;
     const luminumbra::game::RaceBody* race = nullptr;
     LooseProps* const props = session.Props();
 
@@ -213,8 +217,9 @@ struct Actor {
                 return Answer(props->PickUp(Hand(), glm::dvec3(aim)).refusal);
         }
         const auto place = FreePlace(player);
-        if (!place)
+        if (!place || !can_acquire) {
             return Result::HandsFull;
+        }
         if (chosen == 0)
             return Result::NothingThere;
         player.items[*place] = session.TakeGroundObject(chosen);
@@ -482,6 +487,7 @@ void SessionActions::Apply(GameSession& session,
                      .kind = action.kind,
                      .at_mm = action.aim_mm,
                      .subject = action.subject};
+    const auto spends = session.m_handSpends.size();
     state.last_result =
         Actor{session,
               avatars,
@@ -493,25 +499,94 @@ void SessionActions::Apply(GameSession& session,
               state,
               m_seeds->species,
               deed,
+              CanAcquire(),
               m_races && m_races->Has(self->character) ? &m_races->Find(self->character) : nullptr}
             .Run();
-    if (state.last_result == Result::Done)
+    if (state.last_result != Result::Done) {
+        return;
+    }
+    if (session.m_handSpends.size() != spends) {
+        // A reservation is invisible until the filtered body report confirms it.
+        state.last_result = Result::Unavailable;
+        m_pending.push_back({deed, action.sequence, m_deeds.size(), self->body});
+    } else {
         m_deeds.push_back(deed);
+    }
+}
+
+void SessionActions::Settle(const luminumbra::game::CombatReport& committed) {
+    std::size_t added = 0;
+    for (const auto& pending : m_pending) {
+        const auto spent = std::ranges::find(
+            committed.spent, pending.owner, &luminumbra::game::CombatSpent::owner);
+        if (spent == committed.spent.end()) {
+            continue;
+        }
+        const auto player = m_players.find(pending.deed.player);
+        if (player == m_players.end()) {
+            continue;
+        }
+        if (player->second.last_sequence == pending.sequence) {
+            player->second.last_result = Result::Done;
+        }
+        const auto at = static_cast<std::ptrdiff_t>(pending.before + added);
+        m_deeds.insert(m_deeds.begin() + at, pending.deed);
+        ++added;
+    }
+    m_pending.clear();
 }
 
 void SessionActions::Begin() {
+    m_pending.clear();
     m_deeds.clear();
 }
 
+bool SessionActions::HasItems() const {
+    return !CheckItems([](const GroundObject&) { return false; });
+}
+
+bool SessionActions::OwnersFit(const World::SessionRoster& roster) const {
+    return std::ranges::all_of(
+        m_players, [&](const auto& entry) { return roster.Find(entry.first) != nullptr; });
+}
+
 bool SessionActions::ItemsFit(const GameSession& session) const {
-    const auto* thrown = session.Thrown();
-    return CheckItems([&](const GroundObject& item) {
-        return GameSession::ValidItemAt(item, session.Items(), session.GetSimulationTickCount()) &&
-               !session.GetGroundObjects().find(item.id) && (!thrown || !thrown->Flies(item.id)) &&
-               std::ranges::none_of(session.BodyCustody(), [&](const auto& held) {
-                   return held.retained && held.retained->id == item.id;
-               });
-    });
+    const auto cursor = session.GetActiveRegionLedger().next_persistent_id();
+    std::set<std::uint64_t> retained;
+    const auto fits = [&](const GroundObject& item) {
+        return item.id < cursor && retained.insert(item.id).second &&
+               GameSession::ValidItemAt(item, session.Items(), session.GetSimulationTickCount()) &&
+               !session.GetGroundObjects().find(item.id);
+    };
+    if (!CheckItems(fits)) {
+        return false;
+    }
+    for (const auto& held : session.BodyCustody()) {
+        if (held.retained && !fits(*held.retained)) {
+            return false;
+        }
+    }
+    if (retained.size() > kMaxOutstanding) {
+        return false;
+    }
+    if (const auto* thrown = session.Thrown()) {
+        for (const auto& flight : thrown->items()) {
+            if (!fits(flight.item)) {
+                return false;
+            }
+        }
+    }
+    if (retained.empty()) {
+        return true;
+    }
+    using Identity = Components::SimulationIdentityComponent;
+    const auto identities = session.GetRegistry().view<const Identity>();
+    for (const auto entity : identities) {
+        if (retained.contains(identities.get<const Identity>(entity).id)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool SessionActions::CheckItems(const std::function<bool(const GroundObject&)>& fits) const {
@@ -543,27 +618,56 @@ void SessionActions::AppendItems(std::string& bytes) const {
 }
 
 void SessionActions::RetryDrops(GameSession& session) {
-    std::erase_if(m_waiting, [&](const auto& item) { return session.ReturnGroundObject(item); });
+    // The queue itself records the next turn across checkpoints and restarts.
+    const auto attempts = (std::min)(m_waiting.size(), kRetriesPerTick);
+    for (std::size_t i = 0; i < attempts; ++i) {
+        if (!session.ReturnGroundObject(m_waiting.front())) {
+            m_waiting.push_back(m_waiting.front());
+        }
+        m_waiting.pop_front();
+    }
 }
 
-void SessionActions::Depart(GameSession& session, std::uint64_t player, const Vec3& position) {
-    const auto found = m_players.find(player);
-    if (found == m_players.end())
-        return;
-    const auto aim = SessionActionAim(position);
-    for (auto& item : found->second.items) {
-        if (!item)
-            continue;
-        if (aim) {
-            item->x_mm = (*aim)[0];
-            item->y_mm = (*aim)[1];
-            item->z_mm = (*aim)[2];
-        }
-        if (!session.ReturnGroundObject(*item)) {
-            m_waiting.push_back(*item);
-        }
+void SessionActions::QueueDrop(GroundObject item, const Vec3& position) {
+    if (const auto aim = SessionActionAim(position)) {
+        item.x_mm = aim->at(0);
+        item.y_mm = aim->at(1);
+        item.z_mm = aim->at(2);
     }
-    m_players.erase(found);
+    m_waiting.push_back(item);
+}
+
+void SessionActions::Depart(GameSession& session,
+                            const World::SessionRoster::Entry& entry,
+                            const Vec3& position,
+                            const GroundObject* grip) {
+    auto* packs = session.Packs();
+    const auto dispose = [&](const GroundObject& item) {
+        if ((entry.suspended || entry.epoch == 0) && packs && packs->Collect(entry.body.id, item)) {
+            return;
+        }
+        QueueDrop(item, position);
+        if (session.ReturnGroundObject(m_waiting.back())) {
+            m_waiting.pop_back();
+        }
+    };
+    if (grip) {
+        dispose(*grip);
+    }
+    if (const auto found = m_players.find(entry.player); found != m_players.end()) {
+        for (const auto& item : found->second.items) {
+            if (item) {
+                dispose(*item);
+            }
+        }
+        m_players.erase(found);
+    }
+    if (auto* props = session.Props()) {
+        props->Drop(entry.body.id);
+    }
+    if (packs) {
+        packs->PutDown(entry.body.id, position);
+    }
 }
 
 const SessionActions::Player* SessionActions::Find(std::uint64_t player) const {
@@ -610,7 +714,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
     const auto base = 12 + count * kPlayerBytes;
     if (count > Net::kMaxSessionPlayers || bytes.size() < base ||
         (bytes.size() - base) % kItemBytes != 0 ||
-        (bytes.size() - base) / kItemBytes > kMaxWaiting) {
+        (bytes.size() - base) / kItemBytes > kMaxOutstanding) {
         return false;
     }
     std::map<std::uint64_t, Player> players;
@@ -647,7 +751,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         }
         players.emplace(id, player);
     }
-    std::vector<GroundObject> waiting;
+    std::deque<GroundObject> waiting;
     while (at < bytes.size()) {
         const auto item = GetItem(bytes, at);
         if (!GroundObjectStore::valid(item)) {
@@ -657,8 +761,10 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         waiting.push_back(item);
     }
     std::ranges::sort(items);
-    if (std::ranges::adjacent_find(items) != items.end())
+    if (items.size() > kMaxOutstanding || std::ranges::adjacent_find(items) != items.end()) {
         return false;
+    }
+    m_pending.clear();
     m_waiting = std::move(waiting);
     m_players = std::move(players);
     m_deeds.clear();

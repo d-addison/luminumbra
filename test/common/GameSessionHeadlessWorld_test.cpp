@@ -9376,10 +9376,34 @@ namespace Luminumbra::world {
 
 class GameSessionGroundMetadataTest : public testing::Test {
 protected:
+    static std::string RuntimeEcology(GameSession& session) {
+        return session.CaptureRuntimeHashes(true, false, P::AuthoritySubHashMask::All, nullptr)
+            .ecology;
+    }
+
     static bool ReconcileMetadata(GameSession& session, const fs::path& save_dir) {
         return session.ReconcileWorldStateMetadataTo(save_dir);
     }
 };
+
+TEST_F(GameSessionGroundMetadataTest, CustodyEmptyHandsKeepTheLegacyEcologyHash) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    ASSERT_TRUE(session.CreateWorld("Empty hands", "1337", "default"));
+    const auto save = session.GetWorldSaveDir();
+    auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
+    WorldClock(12345, WorldCalendar::Legacy()).write_metadata(metadata);
+    ASSERT_TRUE(P::WorldSaveService::save_metadata(metadata.dump(), save));
+    ASSERT_TRUE(session.LoadWorldStateFrom(save));
+    ASSERT_TRUE(session.BodyCustody().empty());
+    // Pin the actual composite input, including any extra fold after the clock.
+    EXPECT_EQ(RuntimeEcology(session), "9b7d0612513877a2");
+}
 
 TEST_F(GameSessionGroundMetadataTest, GroundMetadataSaveCommitsOneGeneration) {
     const HeadlessRoot root;

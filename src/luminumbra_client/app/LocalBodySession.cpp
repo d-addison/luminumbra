@@ -264,8 +264,10 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
         (void)m_session.RestoreHeldItem(*m_policy, state);
     entry.ledger = body::IntentLedger(state, m_policy->profile->verbs);
     if (m_live) {
-        if (m_joined)
-            (void)m_session.RemoveBodyParticipant(kLocalPlayer);
+        if (m_joined && !m_session.RemoveBodyParticipant(kLocalPlayer)) {
+            error = "The player cannot leave the held item here.";
+            return false;
+        }
         m_joined = m_session.AddBodyParticipant(std::move(entry)) &&
                    m_session.ComposeBiped(kLocalPlayer, m_policy);
         if (!m_joined) {

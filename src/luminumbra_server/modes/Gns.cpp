@@ -241,13 +241,15 @@ int RunGnsJoin(const ServerCliOptions& options) {
     local_identity.client_id = player_id;
     Luminumbra::Net::AdmittedReplicationTransport admitted(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, std::move(local_identity), 0);
-    if (!AwaitBodyAdmission(
-            admitted, RuntimeBodyIdentityFrom(options), &Luminumbra::Net::GnsLink::RunCallbacks)) {
+    std::optional<Luminumbra::Containers::ItemTraitsTable> traits;
+    if (!AwaitBodyAdmission(admitted,
+                            RuntimeBodyIdentityFrom(options, traits),
+                            &Luminumbra::Net::GnsLink::RunCallbacks)) {
         transport.Close();
         Luminumbra::Net::GnsLink::Shutdown();
         return 1;
     }
-    Luminumbra::Net::ReplicationClient client(player_id, &admitted);
+    Luminumbra::Net::ReplicationClient client(player_id, &admitted, traits ? &*traits : nullptr);
     client.EnableBody();
     Luminumbra::Server::ServerMovementSender movement;
     std::uint32_t last_seq = 0;

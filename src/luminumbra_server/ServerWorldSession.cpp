@@ -122,7 +122,8 @@ bool ServerWorldRunner::OpenHostSession() {
     if (returning && !m_parts->players.AdoptSaved(*m_session, m_avatars, record, m_bootError))
         return false;
     m_parts->players.SetHostCharacter(m_config.host_character);
-    if (!returning && !m_parts->players.AdoptHost(*m_session, m_avatars, own)) {
+    const auto* abandoned = record.actions.empty() ? nullptr : &record;
+    if (!returning && !m_parts->players.AdoptHost(*m_session, m_avatars, own, abandoned)) {
         m_bootError = "The world does not hold the avatars of the session host";
         return false;
     }
@@ -164,6 +165,10 @@ bool ServerWorldRunner::OpenHostSession() {
             now.own = static_cast<std::uint32_t>(own);
             now.members = m_parts->host->SaveMembers();
             m_parts->players.Save(now);
+            if (m_parts->players.actions().HasItems()) {
+                // The world writes these actions once, separately from membership.
+                now.actions.clear();
+            }
             return world::EncodeSessionRecord(now, *kept);
         });
     }
@@ -194,15 +199,41 @@ bool ServerWorldRunner::OpenSessionRecord(std::optional<Net::SessionCredential>&
     }
     if (missing)
         return true;
+    world::SessionRecord inventory;
+    const auto items = metadata.find(world::kSessionInventoryKey);
+    if (items != metadata.end() &&
+        (!items->is_string() ||
+         !world::DecodeSessionInventory(items->get_ref<const std::string&>(), inventory))) {
+        m_bootError = "The saved session inventory is damaged";
+        return false;
+    }
     const auto text = metadata.find(Persistence::kSessionPlayersKey);
-    if (text == metadata.end())
+    if (text == metadata.end()) {
+        record = std::move(inventory);
         return true;
-    const auto status =
-        text->is_string()
-            ? world::DecodeSessionRecord(text->get_ref<const std::string&>(), own, record)
-            : world::SessionRecordStatus::Damaged;
+    }
+    world::SessionRecord abandoned;
+    auto status = world::SessionRecordStatus::Damaged;
+    if (text->is_string()) {
+        const auto& bytes = text->get_ref<const std::string&>();
+        status = world::DecodeSessionRecord(bytes, own, record, &abandoned);
+    }
+    if (status == world::SessionRecordStatus::OtherHost) {
+        record = std::move(abandoned);
+    }
     if (status == world::SessionRecordStatus::Damaged) {
         m_bootError = "The saved record of the session players is damaged";
+        return false;
+    }
+    if (items != metadata.end()) {
+        if (record.roster != inventory.roster || !record.actions.empty()) {
+            m_bootError = "The saved session inventory conflicts with its roster";
+            return false;
+        }
+        record.actions = std::move(inventory.actions);
+    }
+    if (record.actions.empty()) {
+        m_bootError = "The saved session inventory is missing";
         return false;
     }
     usable = status == world::SessionRecordStatus::Ok &&
@@ -362,18 +393,16 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
     SyncSessionOwners();
     m_streamingAnchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
     const auto* continuation = m_session->RestoredOwnerContinuation();
-    m_booted = true;
     if (!continuation) {
         m_bootError = "The checkpoint has no owner state";
         return false;
     }
-    if (!m_parts->players.BindRestored(*m_session, m_bootError))
-        return false;
     m_ownerOrigin = continuation->origin;
     m_ownerAnchor = continuation->anchor;
     m_ownerStreamTick = continuation->stream_tick;
     m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
     m_session->GetWorldSystem()->debug_set_streaming_radius_cap(m_config.test_streaming_radius_cap);
+    m_booted = true;
     return true;
 }
 

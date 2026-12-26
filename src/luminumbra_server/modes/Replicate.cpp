@@ -3,6 +3,7 @@
 #include "ModeHelpers.h"
 #include "Modes.h"
 
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/net/NetworkSim.h"
 
@@ -103,7 +104,9 @@ int RunReplicate(const ServerCliOptions& options) {
     }
     if (!runner.AttachClient(/*client_id=*/1, &host_gate))
         return 1;
-    Luminumbra::Net::ReplicationClient client(/*player_id=*/1, &join_gate);
+    const auto* items = runner.Session()->Items();
+    Luminumbra::Net::ReplicationClient client(
+        /*player_id=*/1, &join_gate, items ? &items->ContainerTraits() : nullptr);
     client.EnableBody();
     client.PumpInbound(); // the reliable control setup
     Luminumbra::Server::ServerMovementSender movement;

@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <span>
 #include <string>
@@ -84,12 +85,12 @@ public:
     SessionActionResult Use(const luminumbra::body::BodyKey& body,
                             const PackRequest& request,
                             std::optional<std::uint64_t> tick = std::nullopt);
-    // For a body that is gone: what it held joins its pack, so that it does not decay. An item
-    // that does not fit, or keeps something of its own, stays on the ground.
-    void Collect(std::uint64_t body, const GroundObject& held);
-    // For a body that leaves for good: moves everything into one container on the ground (see
-    // WorldContainers::LeavePack). When the world cannot hold that, the record keeps it all.
+    // A departing owner can transfer an item directly to its pack. On refusal
+    // the caller still owns the item and must place or queue it.
+    [[nodiscard]] bool Collect(std::uint64_t body, const GroundObject& held);
+    // Move the pack to a placed container or retain it at its destination for retry.
     void PutDown(std::uint64_t body, const Vec3& position);
+    void RetryPlacement();
 
 private:
     SessionActionResult Stow(const luminumbra::body::BodyKey& body);
@@ -100,6 +101,11 @@ private:
 
     // Fixed at registration. Save validation can run on a worker while the world changes.
     std::optional<Containers::ItemTraitsTable> m_traits;
+    struct PendingPack {
+        Containers::ItemStore store;
+        std::array<std::int64_t, 3> feet;
+    };
+    std::deque<PendingPack> m_pending;
     std::vector<BodyPack> m_packs;
     GameSession* m_session = nullptr; // while its world is open
 };

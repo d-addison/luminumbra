@@ -2,6 +2,7 @@
 #include "../BalancedBodies.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/SceneSolids.h"
 
@@ -83,7 +84,18 @@ bool ConfigureRuntimeSession(const ServerCliOptions& options,
 } // namespace
 
 std::optional<Luminumbra::Net::BodyWireIdentity>
-RuntimeBodyIdentityFrom(const ServerCliOptions& options) {
+RuntimeBodyIdentityFrom(const ServerCliOptions& options,
+                        std::optional<Luminumbra::Containers::ItemTraitsTable>& traits) {
+    traits.reset();
+    std::string error;
+    const auto root =
+        options.root.empty() ? std::filesystem::path(".") : std::filesystem::path(options.root);
+    if (const auto items = luminumbra::game::ItemCatalogue::Installed(root, error)) {
+        traits = items->ContainerTraits();
+    } else if (!error.empty()) {
+        LUMINUMBRA_CORE_ERROR("Item catalogue refused: {}", error);
+        return std::nullopt;
+    }
     Luminumbra::world::GameSession session;
     if (!ConfigureRuntimeSession(options, session))
         return std::nullopt;

@@ -134,7 +134,7 @@ bool GameSession::ReadSavedBodyPlan(const std::filesystem::path& save_directory,
 bool GameSession::ChangeBodyOwners(
     const body::BodyOwnerChange& change,
     const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
-    std::vector<GroundObject>& waiting,
+    std::map<std::uint64_t, GroundObject>& released,
     std::string& error) {
     const auto current = m_continuationOptions.body_plan;
     const auto refuse = [&error](const char* reason) {
@@ -150,13 +150,18 @@ bool GameSession::ChangeBodyOwners(
     auto roster = m_bodyRoster;
     auto custody = m_bodyCustody;
     auto participants = m_bodyParticipants;
-    std::vector<GroundObject> dropped;
+    std::map<std::uint64_t, GroundObject> departing;
     for (const auto& key : change.removed) {
+        std::vector<GroundObject> dropped;
         const auto found = std::ranges::find(participants, key, &BodyParticipant::key);
         if (found == participants.end() || found->entity != entt::null ||
             found->slot != body::kNoHostSlot ||
             !body::RemoveBodyOwner(*current->profile, key, roster, custody, dropped))
             return refuse("A departing body cannot be removed.");
+        if (dropped.size() > 1 ||
+            (!dropped.empty() && !departing.emplace(key.id, dropped.front()).second)) {
+            return refuse("A departing body has conflicting grips.");
+        }
         participants.erase(found);
     }
     for (const auto& reset : change.resets) {
@@ -192,7 +197,12 @@ bool GameSession::ChangeBodyOwners(
     auto bipeds = m_bipeds || change.added.empty()
                       ? nullptr
                       : std::make_unique<luminumbra::game::BipedRoster>();
-    // The caller reserved retry space for anything that cannot be put down.
+    // Publish each grip to the same disposition as its owner's other inventory.
+    // Discard proposals only after the roster transaction can no longer refuse.
+    for (const auto& key : change.removed) {
+        CancelHandRequests(key);
+    }
+    released = std::move(departing);
     m_continuationOptions.body_plan = std::move(next);
     m_bodyRoster = std::move(roster);
     m_bodyCustody = std::move(custody);
@@ -200,15 +210,6 @@ bool GameSession::ChangeBodyOwners(
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();
-    for (const auto& item : dropped) {
-        if (m_groundObjects.insert(item)) {
-            if (ActivateGroundRegion(item)) {
-                continue;
-            }
-            m_groundObjects.erase(item.id);
-        }
-        waiting.push_back(item);
-    }
     error.clear();
     return true;
 }

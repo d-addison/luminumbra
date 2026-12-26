@@ -20,6 +20,11 @@ struct SessionRecord {
     Net::SessionSavedMembers members;
 };
 
+// Saved independently of the right to return. Only roster and actions travel here.
+inline constexpr const char* kSessionInventoryKey = "session_inventory";
+[[nodiscard]] std::string EncodeSessionInventory(const SessionRecord& record);
+[[nodiscard]] bool DecodeSessionInventory(std::string_view text, SessionRecord& record);
+
 enum class SessionRecordStatus : std::uint8_t {
     Ok,
     // Written with another host secret, so none of its players could prove itself here.
@@ -32,6 +37,7 @@ enum class SessionRecordStatus : std::uint8_t {
                                               const Net::SessionCredential& secret);
 [[nodiscard]] SessionRecordStatus DecodeSessionRecord(std::string_view text,
                                                       const Net::SessionCredential& secret,
-                                                      SessionRecord& record);
+                                                      SessionRecord& record,
+                                                      SessionRecord* abandoned = nullptr);
 
 } // namespace Luminumbra::world

@@ -193,6 +193,8 @@ private:
     CombatWorld m_world;
     LiveEffects m_effects;
     std::vector<std::unique_ptr<Fighter>> m_fighters;
+    // Keep contact traversal in join order and index lookups independently.
+    std::vector<Fighter*> m_byKey;
     CombatReport m_report;
 };
 

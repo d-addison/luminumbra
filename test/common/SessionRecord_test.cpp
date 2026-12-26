@@ -126,6 +126,20 @@ std::string OldRecord(std::size_t members, bool identity) {
     return hex;
 }
 
+TEST(SessionRecordTest, CustodyOtherHostCanRecoverLegacyInventoryWithoutMembership) {
+    const auto original = Example();
+    const auto bytes = EncodeSessionRecord(original, Secret(5));
+    SessionRecord returning;
+    SessionRecord inventory;
+    EXPECT_EQ(DecodeSessionRecord(bytes, Secret(6), returning, &inventory),
+              SessionRecordStatus::OtherHost);
+    EXPECT_TRUE(returning.roster.empty());
+    EXPECT_TRUE(returning.members.members.empty());
+    EXPECT_TRUE(inventory.members.members.empty());
+    EXPECT_EQ(inventory.roster, original.roster);
+    EXPECT_EQ(inventory.actions, original.actions);
+}
+
 TEST(SessionRecordTest, AnOlderFormatIsRefusedAsAWhole) {
     for (const bool identity : {false, true}) {
         for (const std::size_t members : {1u, 2u, 7u}) {

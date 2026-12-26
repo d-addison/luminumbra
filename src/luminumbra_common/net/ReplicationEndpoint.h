@@ -395,9 +395,15 @@ private:
 
 class ReplicationClient {
 public:
-    ReplicationClient(std::uint32_t player_id, ILockstepTransport* transport)
+    ReplicationClient(std::uint32_t player_id,
+                      ILockstepTransport* transport,
+                      const Containers::ItemTraitsTable* items = nullptr)
         : m_player_id(player_id)
-        , m_transport(transport) {}
+        , m_transport(transport) {
+        if (items) {
+            SetContainerItems(*items);
+        }
+    }
 
     // Sends one tick of input upstream (records the latest tick for the ack).
     // A terminal send failure applies snapshots in bounded batches before closing.

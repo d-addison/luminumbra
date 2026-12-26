@@ -1059,6 +1059,34 @@ entt::registry MakeJars(Harness& t, std::uint64_t count) {
     return world;
 }
 
+TEST_F(ContainerTest, CustodyEndpointChecksCatalogueBeforeUpdatingMirror) {
+    std::string error;
+    ASSERT_TRUE(items.Add("test_axe", {10, 20, 1, {}, C::ItemStateKind::Condition}, error));
+    auto pair = N::MakeLoopbackPair();
+    N::ReplicationClient client(7, pair.second.get(), &items);
+    auto world = MakeJars(*this, 1);
+    auto delta = C::BuildContainerDelta(world, 10, {});
+    ASSERT_EQ(delta.changed.size(), 1u);
+    ASSERT_FALSE(delta.changed.front().slots.empty());
+    const auto receive = [&](const C::ItemStack& stack) {
+        delta.changed.front().slots.front() = stack;
+        const auto bytes = C::EncodeContainerDelta(delta);
+        C::ContainerDeltaMsg generic;
+        ASSERT_TRUE(C::DecodeContainerDelta(bytes, generic));
+        const auto frame = N::EncodeContainerFrame(N::ReplMessageType::ContainerDelta, bytes);
+        ASSERT_FALSE(frame.empty());
+        ASSERT_TRUE(pair.first->SendFrame(frame));
+        client.PumpInbound();
+    };
+    receive({"test_axe", 2});
+    EXPECT_TRUE(client.container_mirror().empty());
+    receive({"test_apple", 1, {.condition = 42}});
+    EXPECT_TRUE(client.container_mirror().empty());
+    receive({"test_axe", 1, {.condition = 42}});
+    ASSERT_EQ(client.container_mirror().size(), 1u);
+    EXPECT_EQ(client.container_mirror().at(1).slots.front().state.condition, 42);
+}
+
 TEST_F(ContainerTest, EndpointDeliversBudgetedDeltasAndFoldsClientAcks) {
     entt::registry world = MakeJars(*this, 10);
     auto pair = N::MakeLoopbackPair();
