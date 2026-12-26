@@ -97,6 +97,7 @@ bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,
                 const std::string& registry,
+                bool withLibrary,
                 const MeshCompiler& compile);
 
 } // namespace Luminumbra::Kit

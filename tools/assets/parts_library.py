@@ -224,7 +224,13 @@ def load_library(library_args):
     return None
 
 
-def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, library=None):
+def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, library=None,
+          library_args=None):
+    # Only staged deliveries need the library during fetch. Defer opening a
+    # command-line pack until the pinned manifest has established that need.
+    def plant_library():
+        return library if library is not None else load_library(library_args)
+
     key = kit.archive["sha256"]
     destination = acquire.checked_path(root, f"{kit.name}/{key}")
     cached = acquire.checked_path(cache, key + ".zip")
@@ -244,7 +250,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, libr
             raise ValueError(f"corrupt cached bundle {source}")
         if source is not None and destination.exists():
             acquire.verify_install(destination, kit.members)
-            validate_parts(kit, destination, processor, library)
+            validate_parts(kit, destination, processor, plant_library=plant_library)
             return destination
 
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -252,7 +258,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, libr
         stage = Path(work) / "kit"
         if source is not None:
             extract(source, stage, kit.members)
-            validate_parts(kit, stage, processor, library)
+            validate_parts(kit, stage, processor, plant_library=plant_library)
         else:
             if archive is None and kit.name == FIXTURE:
                 archive = fixture_archive(Path(work))
@@ -262,7 +268,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, libr
                 candidate = Path(pending) / cached.name
                 download(url, candidate, kit.archive)
                 extract(candidate, stage, kit.members)
-                validate_parts(kit, stage, processor, library)
+                validate_parts(kit, stage, processor, plant_library=plant_library)
                 os.replace(candidate, cached)
         if destination.exists():
             acquire.verify_install(destination, kit.members)
@@ -322,11 +328,13 @@ def texture_counts(output, direct=()):
     return totals
 
 
-def validate_parts(kit, directory, processor, library=None):
+def validate_parts(kit, directory, processor, library=None, *, plant_library=None):
     profiles = {}
     wind_glbs = set()
     parts = parse_json((directory / MANIFEST).read_bytes()).get("parts", [])
     plants = asset_kit.plant_members(parts)
+    if plants and plant_library is not None:
+        library = plant_library()
     for name in kit.members:
         if name == MANIFEST or name.endswith(".fracture.json"):
             continue
@@ -378,7 +386,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
     if "fracture_sidecars" in manifest or plants:
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, directory),
                                 asset_kit.material_ids(ROOT / "data/common/physical_materials.json"),
-                                library=library)
+                                library=library, processor=processor)
     profiles = validate_parts(kit, directory, processor, library)
 
     compiled = None
@@ -393,7 +401,9 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         raise ValueError("prop audio comes from physical materials")
     if not standalone or kit.part_sound is not None:
         if checker is None:
-            raise ValueError("Atlas and part sounds require --checker world_content_kit_test")
+            if not standalone:
+                raise ValueError("Atlas admission requires --checker world_content_kit_test")
+            raise ValueError("Part sounds require --checker world_content_kit_test")
         command = [checker, "--admit", directory, kit.world_content_sha256]
         if kit.part_sound is not None:
             command.extend(kit.part_sound)
@@ -404,12 +414,18 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         # level and go through individual compilation and readback below.
         if static_parts(manifest):
             with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-                compiled = compile_static_lods(kit, directory, manifest, processor, work, options)
+                # Keep the original prop-only compiler invocation. Staged bundles
+                # have already joined every prop slot to the supplied library.
+                compiled = compile_static_lods(kit, directory, manifest, processor, work,
+                                               options if plants else ())
                 if renderer is not None:
                     from kit_turntable import compare_lods
-                    reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
+                    reports = lod_reports if lod_reports is not None else (
+                        directory.parent / "lod-reports")
                     compare_lods(directory, Path(work), processor, renderer, compiled,
-                                 reports / f"{kit.name}.json", plants=plants)
+                                 reports / f"{kit.name}.json", plants=plants,
+                                 pack=library if plants else None,
+                                 library_args=library_args if plants else None)
                 for levels in compiled["parts"].values():
                     for level in levels:
                         if not level["generated"]:
@@ -517,11 +533,10 @@ def main():
         parser.error("--archive requires one bundle name")
     if args.bundle and args.bundle not in kits:
         parser.error(f"unknown bundle {args.bundle}")
-    library = load_library(args.matlib)
     for name in ([args.bundle] if args.bundle else kits):
         kit = kits[name]
         directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive,
-                          processor=args.processor, library=library)
+                          processor=args.processor, library_args=args.matlib)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
             compiled = admit(kit, directory, args.checker, args.processor, args.matlib,

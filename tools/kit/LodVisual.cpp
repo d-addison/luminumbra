@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "rendering/MeshLod.h"
+#include "rendering/static_scene/MaterialLibrary.h"
 #include <luminumbra/rendering/StaticRenderer.h>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -324,15 +326,33 @@ void CompareLods(const std::string& root, const std::filesystem::path& work) {
                                                first.at("detail_tier") == "hero");
     const Camera camera{glm::make_vec3(sphere.data()), sphere[3], limit};
     Rendering::StaticRenderer renderer(root, true);
-    const auto base = Authored(first);
+    std::optional<MaterialLibrary> library;
+    const auto load = [&](const Json& row) -> Snapshot {
+        if (!row.contains("bindings")) {
+            return Authored(row);
+        }
+        if (!library) {
+            const auto& pack = job.at("matlib");
+            library = MaterialLibrary::Load(pack.at("directory").get<std::string>(),
+                                            pack.at("pin").get<std::string>(),
+                                            pack.at("registry").get<std::string>());
+        }
+        auto scene = std::make_shared<StaticDrawSnapshot>();
+        scene->draws = library->LoadPart(work / row.at("mesh").get<std::string>(),
+                                         "part",
+                                         row.at("bindings").get<std::string>());
+        return scene;
+    };
+    const auto base = load(first);
     Json report{{"height", kSize},
                 {"fov_y_deg", 60},
                 {"pixel_limit", limit},
                 {"rgb_mae_limit", limit * kRgbPerPixel}};
     for (std::size_t i = 1; i < rows.size(); ++i) {
         const auto& row = rows.at(i);
-        const auto lod =
-            row.at("generated").get<bool>() ? Generated(work, row, *base) : Authored(row);
+        const auto lod = row.at("generated").get<bool>() && !row.contains("bindings")
+                             ? Generated(work, row, *base)
+                             : load(row);
         report["levels"].push_back(camera.Compare(renderer, base, lod, row));
     }
     std::ofstream output;

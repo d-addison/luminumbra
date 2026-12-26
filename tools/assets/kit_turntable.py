@@ -22,6 +22,7 @@ import parts_library as library
 import kit_basis
 import kit_finish
 import kit_geometry
+import matlib
 import validate_glb
 from luminumbra_author import contracts, prefab, service
 from luminumbra_author.formats import mesh_info
@@ -78,11 +79,11 @@ def prefab_images(validator):
     return bytes(data)
 
 
-def read_source(path, processor=None, *, morph=False, grows=None):
+def read_source(path, processor=None, *, morph=False, grows=None, pack=None):
     doc, binary = validate_glb.parse_glb_bytes(
         path.read_bytes(), kit=True, processor=processor, json_loader=contracts.parse_json,
         grows=grows)
-    validator = validate_glb.Validator(path, doc, binary, "morph" if morph else "kit")
+    validator = validate_glb.Validator(path, doc, binary, "morph" if morph else "kit", pack)
     validator.processor = processor
     report, status = validate_glb.report_for_validator(validator, grows=grows)
     if any(f["rule_id"] in ("material.texture", "material.emissive_texture")
@@ -209,20 +210,32 @@ def run_renderer(label, command):
         raise ValueError(f"{label}: capture exited {run.returncode}: {run.stdout.strip()}")
 
 
-def compare_part(source, work, previews, processor, renderer, part, levels, plants):
+def compare_part(source, work, previews, processor, renderer, part, levels, plants, pack,
+                 library_args):
     """Use the verified LOD0 sphere for every camera, including displaced candidates."""
     rows = []
     bindings = {}
     with (work / levels[0]["mesh"]).open("rb") as mesh:
         sphere = struct.unpack_from("<4f", mesh.read(28), 12)
+    job = dict(sphere=sphere, rows=rows)
     for level in levels:
         row = level.copy()
         rows.append(row)
         if row["generated"]:
-            row["draws"] = [{**draw, **bindings[draw["material"]]} for draw in row["draws"]]
+            if "bindings" in rows[0]:
+                row["bindings"] = contracts.file_digest(work / (row["mesh"] + ".matlib.json"))
+            else:
+                row["draws"] = [{**draw, **bindings[draw["material"]]} for draw in row["draws"]]
             continue
         name = row["material_glb"]
-        doc, binary = read_source(source / name, processor, grows=plants.get(name))
+        doc, binary = read_source(source / name, processor, grows=plants.get(name), pack=pack)
+        if matlib.references(doc.get("materials")):
+            # Use the client loader for shared tiles and trim strips. Each authored
+            # and generated mesh has its own compiled draw ranges.
+            directory, pin, registry = library_args
+            job["matlib"] = dict(directory=str(directory), pin=pin, registry=str(registry))
+            row["bindings"] = contracts.file_digest(work / (row["mesh"] + ".matlib.json"))
+            continue
         original_count = len(doc.get("materials", ()))
         materials = prepare(doc)
         if row["level"] == 0:
@@ -237,7 +250,7 @@ def compare_part(source, work, previews, processor, renderer, part, levels, plan
         project.mkdir()
         generation, digest = compile_prefab(project, processor, doc, binary)
         row["prefab"] = dict(project=str(project.resolve()), generation=generation, digest=digest)
-    contracts.atomic_json(work / "visual-input.json", dict(sphere=sphere, rows=rows))
+    contracts.atomic_json(work / "visual-input.json", job)
     run_renderer(part, [renderer, "--lod", library.ROOT, work])
     result = contracts.parse_json((work / "visual-output.json").read_bytes())
     if ([r["level"] for r in result["levels"]] != [r["level"] for r in levels[1:]]
@@ -251,13 +264,14 @@ def lod_measurements(chain):
     return [{key: row[key] for key in fields if key in row} for row in chain]
 
 
-def compare_lods(source, work, processor, renderer, compiled, output, *, plants=None):
+def compare_lods(source, work, processor, renderer, compiled, output, *, plants=None, pack=None,
+                 library_args=None):
     parts = {}
     failures = []
     for part, levels in sorted(compiled["parts"].items()):
         with tempfile.TemporaryDirectory(dir=work) as previews:
             result = compare_part(source, work, Path(previews), processor, renderer, part,
-                                  levels, plants or {})
+                                  levels, plants or {}, pack, library_args)
         parts[part] = {**result, "compiled_lods": lod_measurements(levels)}
         for row in result["levels"]:
             if row["passed"] is not True:
@@ -488,7 +502,7 @@ def render_kit(kit, directory, output, processor, renderer, *, reports=None):
     materials = asset_kit.material_ids(library.ROOT / "data/common/physical_materials.json")
     has_plants = any("plant_growth" in part for part in manifest["parts"])
     glbs = asset_kit.read_glbs(manifest, directory) if has_plants else None
-    asset_kit.load_manifest(manifest, glbs, materials=materials)
+    asset_kit.load_manifest(manifest, glbs, materials=materials, processor=processor)
     plants = asset_kit.plant_members(manifest["parts"])
     levels = measure_lods(kit, directory, manifest, processor, reports)
     captures, rows = {}, []

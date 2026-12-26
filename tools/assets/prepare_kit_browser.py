@@ -18,7 +18,7 @@ from luminumbra_author.contracts import GENERATION, MAX_OUTPUT, Refusal, canonic
 from luminumbra_author.formats import FINISH_EXTENSIONS, has_kit_finishes, mesh_info, texture_info
 from luminumbra_author import kit_finish_glass as glass
 from luminumbra_author.prefab import PrefabPlan, encode_glb
-from validate_glb import parse_glb, report_for_path
+from validate_glb import parse_glb, parse_glb_bytes, report_for_path
 
 
 REGISTRY = parts.ROOT / "data/common/physical_materials.json"
@@ -110,11 +110,16 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
     static layout cannot hold. The developer browser shows the core PBR channels only.
     """
     context = ["--plant-manifest", manifest] if grows is not None else []
+    decoder = processor if manifest is not None else None
     report, status = report_for_path(source, profile="morph" if morph else "kit", matlib=pack,
-                                     processor=processor, grows=grows)
+                                     processor=decoder, grows=grows)
     if status:
         raise ValueError(f"{source.name}: {report['findings']}")
-    document, binary = parse_glb(source)
+    if manifest is not None and grows is None:
+        # An ordinary LOD alongside plant stages can use compressed geometry.
+        document, binary = parse_glb_bytes(source.read_bytes(), kit=True, processor=processor)
+    else:
+        document, binary = parse_glb(source)
     if matlib.references(document.get("materials")):
         return compile_library_lod(source, expected, processor, cache, pack[0],
                                    document["materials"], context)
@@ -257,8 +262,9 @@ def prepare(library, installed, cache, processor, material_library=None, *, worl
         parts.acquire.verify_install(source, pin["members"])
         manifest = parse_json((source / parts.MANIFEST).read_bytes())
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, source),
-                                asset_kit.material_ids(REGISTRY), pack)
+                                asset_kit.material_ids(REGISTRY), pack, processor=processor)
         plants = asset_kit.plant_members(manifest["parts"])
+        plant_manifest = source / parts.MANIFEST if plants else None
         for part in manifest["parts"]:
             for lod in part["lods"]:
                 name = lod["glb"]
@@ -267,7 +273,7 @@ def prepare(library, installed, cache, processor, material_library=None, *, worl
                     morph = part.get("prop", {}).get("morph", False)
                     compiled[expected] = compile_lod(
                         source / name, expected, processor, processor_digest, cache, morph,
-                        pack, world, grows=plants.get(name), manifest=source / parts.MANIFEST)
+                        pack, world, grows=plants.get(name), manifest=plant_manifest)
             name = part.get("prop", {}).get("fracture")
             if name:
                 expected = manifest["glbs"][name]

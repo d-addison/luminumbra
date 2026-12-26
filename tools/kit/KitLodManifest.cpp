@@ -239,9 +239,15 @@ bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,
                 const std::string& registry,
+                bool withLibrary,
                 const MeshCompiler& compile) try {
     Payloads payloads;
     const auto kit = Load(source, pin, registry, payloads);
+    if (withLibrary && std::ranges::none_of(kit.parts, [](const auto& entry) {
+            return entry.second.plantGrowth.has_value();
+        })) {
+        throw std::invalid_argument("--kit-manifest with --matlib requires plant_growth");
+    }
     fs::create_directories(destination);
     if (!fs::is_empty(destination))
         throw std::invalid_argument("kit.lod.output: use a fresh directory");

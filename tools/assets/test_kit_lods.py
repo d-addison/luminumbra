@@ -12,11 +12,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
 import make_matlib_seed
+import meshopt_bundle
 from test_matlib import surface as library_surface
 from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
 from test_part_admission import surface, texture
@@ -518,19 +520,22 @@ class KitLods(unittest.TestCase):
             admit()
         self.assertEqual(failure.exception.cmd[0], CHECKER)
 
+    def add_prop(self):
+        path = self.source / "prop.glb"
+        panel(path)
+        fixture = parts.ROOT / "test/fixtures/world_content/prop_kit.json"
+        prop = json.loads(fixture.read_bytes())["parts"][0]
+        del prop["prop"]["fracture"]
+        prop["lods"] = [dict(level=0, glb=path.name)]
+        prop["prop"]["material_slots"] = {"part": "steel", "glass_panel": "glass"}
+        self.plant_doc["parts"].append(prop)
+        self.pin_plant()
+
     def test_growth_order_standalone_and_mixed_admission(self):
         self.plant()
         for mixed in (False, True):
             if mixed:
-                path = self.source / "prop.glb"
-                panel(path)
-                fixture = parts.ROOT / "test/fixtures/world_content/prop_kit.json"
-                prop = json.loads(fixture.read_bytes())["parts"][0]
-                del prop["prop"]["fracture"]
-                prop["lods"] = [dict(level=0, glb=path.name)]
-                prop["prop"]["material_slots"] = {"part": "steel", "glass_panel": "glass"}
-                self.plant_doc["parts"].append(prop)
-                self.pin_plant()
+                self.add_prop()
             members = {p.name: identity(p) for p in self.source.iterdir()}
             kit = parts.Kit("garden", {}, members, parts.file_digest(self.manifest))
             with mock.patch.object(subprocess, "run", wraps=subprocess.run) as calls:
@@ -540,6 +545,56 @@ class KitLods(unittest.TestCase):
             stages = [args[1].name for args in commands if "--plant-manifest" in args
                       and args[2].suffix == ".lmesh" and self.manifest in args]
             self.assertCountEqual(stages, ["sprout.glb", "young.glb", "old.glb", "dead.glb"])
+
+    def test_growth_order_mixed_zip_admission(self):
+        import prepare_kit_browser as browser
+
+        self.plant()
+        self.add_prop()
+        members = {p.name: identity(p) for p in self.source.iterdir()}
+        kit = parts.Kit("garden-v1", {"size": 0}, members, parts.file_digest(self.manifest))
+        output = self.root / "candidate.zip"
+        report = meshopt_bundle.encode(kit, self.source, output, PROCESSOR)
+        with zipfile.ZipFile(output) as archive:
+            encoded = json.loads(archive.read(parts.MANIFEST))
+            stages = parts.asset_kit.plant_members(encoded["parts"])
+            self.assertEqual(len(stages), 5)
+            for name in stages:
+                self.assertEqual(archive.read(name), (self.source / name).read_bytes())
+            prop = archive.read("prop.glb")
+            self.assertIn(b"EXT_meshopt_compression", prop)
+            self.assertEqual(encoded["glbs"]["prop.glb"], hashlib.sha256(prop).hexdigest())
+        # Without stages, full inventory validation still uses the original GLB reader.
+        ordinary = dict(encoded, parts=encoded["parts"][1:],
+                        glbs={"prop.glb": encoded["glbs"]["prop.glb"]})
+        del ordinary["species_variants"]
+        with self.assertRaisesRegex(ValueError, "GLB must declare exactly one buffer"):
+            parts.asset_kit.load_manifest(ordinary, {"prop.glb": prop},
+                                          parts.asset_kit.material_ids(REGISTRY),
+                                          processor=PROCESSOR)
+        pin = hashlib.sha256(meshopt_bundle.canonical(encoded)).hexdigest()
+        candidate = parts.Kit(kit.name, identity(output), report["members"], pin)
+        installed = self.root / "tree"
+        tree = parts.fetch(candidate, installed, self.root / "cache",
+                           offline=True, archive=output, processor=PROCESSOR)
+        compiled = parts.admit(candidate, tree, None, PROCESSOR)
+        self.assertEqual(set(compiled["parts"]), {"panel", "tin_cup"})
+        catalog = self.root / "catalog"
+        catalog.mkdir()
+        pins = {kit.name: {"members": candidate.members}}
+        (catalog / "pins.json").write_bytes(meshopt_bundle.canonical(pins))
+        bundles = {kit.name: candidate.archive}
+        (catalog / "bundles.json").write_bytes(meshopt_bundle.canonical(bundles))
+        cache = self.root / "browser"
+        browser.prepare(catalog, installed, cache, PROCESSOR)
+        receipts = json.loads((cache / "index.json").read_bytes())
+        receipt = receipts[encoded["glbs"]["prop.glb"]]
+        self.assertIn("glass", receipt["finishes"].values())
+        self.assertEqual((tree / "prop.glb").read_bytes(), prop)
+        # Even the equivalent original geometry must fail the encoded inventory pin.
+        (tree / "prop.glb").write_bytes((self.source / "prop.glb").read_bytes())
+        with self.assertRaisesRegex(ValueError, "GLB digest mismatch prop.glb"):
+            parts.admit(candidate, tree, None, PROCESSOR)
 
     def test_growth_order_follows_vertices_through_welding_fetch_and_lods(self):
         self.plant()

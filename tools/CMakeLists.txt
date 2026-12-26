@@ -230,9 +230,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTI
     if(TARGET luminumbra_render_static)
         target_sources(kit_turntable PRIVATE
             ../src/luminumbra_common/animation/MorphMesh.cpp
+            ../src/luminumbra_common/materials/PhysicalMaterial.cpp
             ../src/luminumbra_common/core/FilesystemPath.cpp)
         target_compile_definitions(kit_turntable PRIVATE LUMINUMBRA_TURNTABLE_STANDALONE)
-        target_link_libraries(kit_turntable PRIVATE luminumbra_render_static glad glm spdlog entt nlohmann_json)
+        target_link_libraries(kit_turntable PRIVATE luminumbra_matlib luminumbra_render_static
+            luminumbra_prefab_runtime glad glm spdlog entt nlohmann_json)
     else()
         target_sources(kit_turntable PRIVATE
             ../src/luminumbra_common/authoring/PrefabScene.cpp

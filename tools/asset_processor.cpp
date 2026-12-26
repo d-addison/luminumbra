@@ -3166,7 +3166,8 @@ int main(int argc, char* argv[]) {
     WindOnly() = false;
     if (argc >= 4 && std::string_view(argv[3]) == "--kit-manifest") {
         Luminumbra::Kit::LibraryOptions materials;
-        if (argc == 10 && std::string_view(argv[6]) == "--matlib") {
+        const bool withLibrary = argc == 10 && std::string_view(argv[6]) == "--matlib";
+        if (withLibrary) {
             materials = {argv[7], argv[8], argv[9]};
         } else if (argc != 6) {
             std::cerr << "Expected --kit-manifest SHA256 REGISTRY [--matlib DIR SHA256 REGISTRY]\n";
@@ -3178,7 +3179,9 @@ int main(int argc, char* argv[]) {
                                           Luminumbra::Kit::LodBuild* lods) {
             return ProcessMesh(input, output, kit, lods, materials);
         };
-        return Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], compile) ? 0 : 1;
+        const bool compiled = Luminumbra::Kit::CompileKit(
+            argv[1], argv[2], argv[4], argv[5], withLibrary, compile);
+        return compiled ? 0 : 1;
     }
     if (argc < 3) {
         std::cerr << "Usage: AssetProcessor.exe <input.glb|input.png> "
@@ -3188,7 +3191,8 @@ int main(int argc, char* argv[]) {
         std::cerr << "  --matlib DIR SHA256 REGISTRY: resolve static kit materials and write "
                      "a .matlib.json companion for each library mesh, including emitted LODs\n";
         std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
-                     "<physical_materials.json> [--matlib DIR SHA256 REGISTRY]\n";
+                     "<physical_materials.json> [--matlib DIR SHA256 REGISTRY]\n"
+                     "  --matlib in manifest mode requires a part with plant_growth.\n";
         std::cerr
             << "  --skinned-morph [--emit-lods]: compile named skinned GLB targets to .lmesh\n";
         std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";

@@ -12,7 +12,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / "blender")]
-from fixtures.make_fixtures import make_document, write_glb
+from fixtures.make_fixtures import make_document, write_garden, write_glb
 import make_matlib_seed
 import acquire
 
@@ -257,6 +257,59 @@ class LibraryAdmission(unittest.TestCase):
             asset_kit.load_manifest(doc, glbs, ids, library)
         part["prop"]["material_slots"]["wood_raw"] = "wood_dry"
         asset_kit.load_manifest(doc, glbs, ids, library)
+
+    def test_prop_only_manifest_does_not_resolve_library_slots(self):
+        if PROCESSOR is None:
+            self.skipTest("requires --processor")
+        import parts_library as parts
+        from luminumbra_author.contracts import canonical
+        from test_asset_kit import prop_manifest
+        from test_parts_library import identity
+
+        source = self.root / "source"
+        source.mkdir()
+        doc = prop_manifest()
+        part = doc["parts"][0]
+        del doc["glbs"][part["prop"].pop("fracture")]
+        del doc["fracture_sidecars"]
+        for name in doc["glbs"]:
+            write_part(source / name, [self.material])
+            doc["glbs"][name] = digest(source / name)
+        manifest = source / parts.MANIFEST
+        manifest.write_bytes(canonical(doc))
+        archive = self.root / "props.zip"
+        parts.pack(source, archive)
+        members = {p.name: identity(p) for p in source.iterdir()}
+        kit = parts.Kit("props-v1", identity(archive), members, digest(manifest))
+        options = [self.library, self.pin, REGISTRY]
+        pack = parts.load_library(options)
+        # The slot falls back to steel. Per-file library validation alone accepts it.
+        profiles = parts.validate_parts(kit, source, PROCESSOR, pack)
+        self.assertEqual(set(profiles), set(doc["glbs"]))
+        # Fetch must neither use a loaded pack nor open the CLI pack for prop-only data.
+        missing = [self.root / "missing", self.pin, REGISTRY]
+        for supplied in (dict(library=pack), dict(library_args=missing)):
+            with self.assertRaisesRegex(ValueError, "matlib.required"):
+                parts.fetch(kit, self.root / "tree", self.root / "cache", archive=archive,
+                            offline=True, processor=PROCESSOR, **supplied)
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            parts.admit(kit, source, None, PROCESSOR, options)
+        command = failure.exception.cmd
+        self.assertEqual(command[3:], ["--kit-manifest", kit.world_content_sha256, REGISTRY])
+        result = subprocess.run([*command, "--matlib", *options], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires plant_growth", result.stderr)
+
+        # The same prop in a staged bundle must pass the physical slot join.
+        garden = write_garden(source, *make_document(skinned=False))
+        mixed = json.loads(garden.read_bytes())
+        mixed["parts"].append(part)
+        mixed["glbs"].update(doc["glbs"])
+        garden.write_bytes(canonical(mixed))
+        members = {p.name: identity(p) for p in source.iterdir()}
+        staged = parts.Kit("garden-v1", {}, members, digest(garden))
+        with self.assertRaisesRegex(ValueError, "matlib.physical near.glb wood_raw"):
+            parts.admit(staged, source, None, PROCESSOR, options)
 
     def test_glass_name_is_reserved(self):
         self.material["name"] = "glass_pane"
