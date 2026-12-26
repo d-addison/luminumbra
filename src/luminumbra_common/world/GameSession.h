@@ -1065,6 +1065,8 @@ public:
         std::uint64_t dispatches = 0;
         std::uint64_t published_steps = 0;
         std::uint64_t refused_steps = 0;
+        std::uint64_t isolated_bodies =
+            0; // bodies a published step ended alone after their own fault
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
         std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads

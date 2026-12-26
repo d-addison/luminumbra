@@ -85,6 +85,11 @@ struct Work {
     std::vector<BodyImpulse> pending;
     std::uint64_t pose_begin = 0;
     std::uint64_t pose_end = 0;
+    // Per-body isolation: the fault that ended this body's sweep, how the body
+    // ends its tick, and whether its path is fixed for the pair phase.
+    SweepFault fault = SweepFault::None;
+    Isolation isolation = Isolation::None;
+    bool pinned = false;
 };
 
 } // namespace
@@ -281,27 +286,81 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
     std::vector<SweepBody> bodies;
     if (work.size() > 1)
         bodies.reserve(work.size());
-    for (Work& item : work) {
+    // frozen[i] != 0: body i's path is fixed. Pairs of two fixed bodies are not
+    // resolved, and a fixed body is never re-integrated.
+    std::vector<std::uint8_t> frozen(work.size() > 1 ? work.size() : 0, 0);
+    bool any_isolated = false;
+
+    // A fault that belongs to one body ends only that body's tick. The body
+    // keeps the pose it stopped at (Stopped), or goes back to its start pose
+    // with no velocity (Held). The caller proves the pose before anything is
+    // published; see `verify`.
+    const auto isolate = [&](Work& item, SweepFault fault, Isolation how) {
+        if (item.fault == SweepFault::None)
+            item.fault = fault;
+        item.pinned = true;
+        any_isolated = true;
+        if (how == Isolation::Stopped) {
+            item.isolation = Isolation::Stopped;
+            return;
+        }
+        item.isolation = how;
+        item.trial = item.proposed;
+        item.trial.position_mm = item.begin.position_mm;
+        item.trial.yaw = item.begin.yaw;
+        item.trial.velocity_mm_s = {};
+        item.trial.position_residual = item.begin.position_residual;
+        item.trial.support = item.begin.support;
+        item.contacts.clear();
+    };
+    // After a fault in the integration. A body that did not move, or whose
+    // fault says nothing was swept, is held.
+    const auto stop = [&](Work& item, SweepFault fault) {
+        const bool swept =
+            item.trial.position_mm != item.begin.position_mm || item.trial.yaw != item.begin.yaw;
+        const bool arithmetic =
+            fault == SweepFault::ArithmeticOverflow || fault == SweepFault::OutOfRange;
+        isolate(item, fault, swept && !arithmetic ? Isolation::Stopped : Isolation::Held);
+    };
+    // Publishes the body's (possibly shortened) path to its neighbours.
+    const auto refresh = [&](std::size_t i) {
+        if (!frozen.empty())
+            frozen[i] = work[i].pinned ? 1 : 0;
+        if (bodies.empty())
+            return;
+        if (!path(work[i], bodies[i])) {
+            isolate(work[i], SweepFault::ArithmeticOverflow, Isolation::Held);
+            frozen[i] = 1;
+            (void)path(work[i], bodies[i]); // the start pose: a zero path
+        }
+    };
+    for (std::size_t i = 0; i < work.size(); ++i) {
+        Work& item = work[i];
         visit(StepStage::Sweep, item.key);
         item.candidates = std::make_unique<CandidateSet>();
+        item.trial = item.proposed;
+        bool usable = true;
         if (hooks.candidates) {
             const auto fault =
                 hooks.candidates(item.key, item.proposed, *item.candidates, item.budget);
-            if (fault != SweepFault::None)
-                return refuse(RefusalReason::Sweep, fault, item.key);
+            if (fault != SweepFault::None) {
+                // No proof is possible without the candidates: hold, mark.
+                isolate(item, fault, Isolation::Unproven);
+                usable = false;
+            }
         }
-        FinalizeCandidates(*item.candidates);
-        item.trial = item.proposed;
-        if (const auto fault = integrate(item, item.trial); fault != SweepFault::None)
-            return refuse(RefusalReason::Sweep, fault, item.key);
+        if (usable) {
+            FinalizeCandidates(*item.candidates);
+            if (const auto fault = integrate(item, item.trial); fault != SweepFault::None)
+                stop(item, fault);
+        }
         if (work.size() == 1)
             continue;
         auto& body = bodies.emplace_back();
         body.key = item.key;
         body.shapes = item.travel(entries[item.index]);
         body.start = {item.begin.position_mm, item.begin.yaw};
-        if (!path(item, body))
-            return refuse(RefusalReason::Pairs, SweepFault::ArithmeticOverflow, item.key);
+        refresh(i);
     }
     // Freeze both directions before advancing either body. A constrained
     // path can create a new impact behind a stopped neighbour. Update just
@@ -328,61 +387,173 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
                               set,
                               item.budget);
     };
+    // The end pose of an isolated body is free against the world and against
+    // every neighbour at the end of ITS path. A pose certified at the last
+    // window inside the tick says nothing about the end of the tick, so this
+    // asks the narrow phase for the distance at the end.
+    const auto proven = [&](std::size_t i) {
+        const Work& item = work[i];
+        if (item.candidates->fault != SweepFault::None)
+            return false;
+        auto proof = std::make_unique<CandidateSet>();
+        for (const SweepCandidate& c : item.candidates->view()) {
+            const bool peer = c.kind == CandidateKind::BodyShape &&
+                              std::ranges::any_of(bodies, [&](const SweepBody& b) {
+                                  return b.key == c.target.body;
+                              });
+            if (!peer)
+                proof->items[proof->count++] = c;
+        }
+        WorkBudget scratch;
+        for (std::size_t j = 0; j < bodies.size(); ++j) {
+            if (j == i)
+                continue;
+            const SweepBody& peer = bodies[j];
+            if (BodyCandidates(peer.key,
+                               peer.shapes,
+                               peer.start.position_mm,
+                               peer.start.yaw,
+                               peer.delta_mm,
+                               peer.delta_yaw,
+                               *proof,
+                               scratch) != SweepFault::None)
+                return false;
+        }
+        FinalizeCandidates(*proof);
+        SweepFault fault = SweepFault::None;
+        const std::int64_t gap = Separation(item.travel(entries[item.index]),
+                                            {item.trial.position_mm, item.trial.yaw},
+                                            proof->view(),
+                                            kToiOne,
+                                            fault);
+        return fault == SweepFault::None && gap >= -kDistanceSlackMm;
+    };
+    // Proves every isolated body's end pose. A body whose swept pose cannot be
+    // proven falls back to its start pose, and then to a marked, unproven start
+    // pose. Falling back shortens a path, so it repeats until nothing changes:
+    // each body changes at most twice. Returns true when a path changed.
+    const auto verify = [&] {
+        bool any_changed = false;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (std::size_t i = 0; i < work.size(); ++i) {
+                Work& item = work[i];
+                if (!item.pinned || item.isolation == Isolation::Unproven ||
+                    item.isolation == Isolation::Rolled)
+                    continue;
+                if (proven(i))
+                    continue;
+                if (item.isolation == Isolation::Stopped) {
+                    isolate(item, item.fault, Isolation::Held);
+                    refresh(i);
+                    changed = any_changed = true;
+                    if (proven(i))
+                        continue;
+                }
+                item.isolation = Isolation::Unproven;
+            }
+        }
+        return any_changed;
+    };
     WorkBudget pair_budget;
     std::vector<PairContact> contacts;
     bool recheck = false;
-    while (bodies.size() > 1) {
-        PairResolution pairs;
-        if (const auto f = ResolveBodyPairs(bodies, pair_budget, pairs, recheck);
-            f != SweepFault::None)
-            return refuse(RefusalReason::Pairs, f, BodyKey{});
-        if (pairs.neighbours.empty())
-            break;
-        for (const auto& [a, b] : pairs.neighbours) {
-            // A new relative cast supersedes the earlier impact for this
-            // pair. A retry must never queue a second copy of its impulse.
-            if (recheck) {
-                std::erase_if(contacts, [&](const PairContact& previous) {
-                    return previous.first == bodies[a].key && previous.second == bodies[b].key;
-                });
-            }
-            if (const auto f = add(work[a], bodies[b]); f != SweepFault::None)
-                return refuse(RefusalReason::Pairs, f, bodies[a].key);
-            if (const auto f = add(work[b], bodies[a]); f != SweepFault::None)
-                return refuse(RefusalReason::Pairs, f, bodies[b].key);
-        }
-        contacts.insert(contacts.end(), pairs.contacts.begin(), pairs.contacts.end());
-        bool changed = false;
-        for (std::size_t i = 0; i < work.size(); ++i) {
-            auto& item = work[i];
-            if (!item.has_peer)
+    for (;;) {
+        while (bodies.size() > 1) {
+            PairResolution pairs;
+            if (const auto f = ResolveBodyPairs(bodies, pair_budget, pairs, recheck, frozen);
+                f != SweepFault::None) {
+                // The fault names the bodies it belongs to. Holding them fixes
+                // their paths, so the next resolution cannot fault on them.
+                bool pinned_now = false;
+                for (const std::size_t i : pairs.faulted) {
+                    if (work[i].pinned)
+                        continue;
+                    isolate(work[i], f, Isolation::Held);
+                    refresh(i);
+                    pinned_now = true;
+                }
+                if (!pinned_now)
+                    return refuse(RefusalReason::Pairs, f, BodyKey{});
                 continue;
-            item.has_peer = false;
-            FinalizeCandidates(*item.candidates);
-            item.trial = item.proposed;
-            if (const auto f = integrate(item, item.trial); f != SweepFault::None)
-                return refuse(RefusalReason::Sweep, f, item.key);
-            const auto delta = bodies[i].delta_mm;
-            const auto yaw = bodies[i].delta_yaw;
-            if (!path(item, bodies[i]))
-                return refuse(RefusalReason::Pairs, SweepFault::ArithmeticOverflow, item.key);
-            changed |= bodies[i].delta_mm != delta || bodies[i].delta_yaw != yaw;
+            }
+            if (pairs.neighbours.empty())
+                break;
+            for (const auto& [a, b] : pairs.neighbours) {
+                // A new relative cast supersedes the earlier impact for this
+                // pair. A retry must never queue a second copy of its impulse.
+                if (recheck) {
+                    std::erase_if(contacts, [&](const PairContact& previous) {
+                        return previous.first == bodies[a].key && previous.second == bodies[b].key;
+                    });
+                }
+                for (const auto& [self, other] : {std::pair{a, b}, std::pair{b, a}}) {
+                    if (work[self].pinned)
+                        continue; // a fixed path does not move again
+                    if (const auto f = add(work[self], bodies[other]); f != SweepFault::None) {
+                        isolate(work[self], f, Isolation::Held);
+                        refresh(self);
+                    }
+                }
+            }
+            contacts.insert(contacts.end(), pairs.contacts.begin(), pairs.contacts.end());
+            bool changed = false;
+            bool integrated = false;
+            for (std::size_t i = 0; i < work.size(); ++i) {
+                auto& item = work[i];
+                if (!item.has_peer)
+                    continue;
+                item.has_peer = false;
+                if (item.pinned)
+                    continue;
+                integrated = true;
+                FinalizeCandidates(*item.candidates);
+                item.trial = item.proposed;
+                if (const auto f = integrate(item, item.trial); f != SweepFault::None)
+                    stop(item, f);
+                const auto delta = bodies[i].delta_mm;
+                const auto yaw = bodies[i].delta_yaw;
+                refresh(i);
+                changed |= bodies[i].delta_mm != delta || bodies[i].delta_yaw != yaw;
+            }
+            // An isolated pair has no third path to interrupt. All rechecks
+            // spend the original tick's pair, cast and motion pass budgets.
+            if (!integrated || (!recheck && (bodies.size() == 2 || !changed)))
+                break;
+            recheck = true;
         }
-        // An isolated pair has no third path to interrupt. All rechecks
-        // spend the original tick's pair, cast and motion pass budgets.
-        if (!recheck && (bodies.size() == 2 || !changed))
+        if (!any_isolated || !verify())
             break;
-        recheck = true;
+        recheck = true; // a path shortened after the pair phase: neighbours look again
     }
     for (Work& item : work) {
         item.proposed = std::move(item.trial);
+        const bool kept =
+            item.isolation == Isolation::Held || item.isolation == Isolation::Unproven;
+        if (kept) {
+            // Nothing changed shape: the posture and gait stay as they were.
+            item.proposed.posture = item.begin.posture;
+            item.proposed.gait = item.begin.gait;
+            if (hooks.posture)
+                item.end_shapes = entries[item.index].shapes;
+            continue;
+        }
         if (hooks.posture) {
             item.end_shapes = item.travel(entries[item.index]);
             const DecideInput input{item.key, item.begin, item.resolved};
+            const BodyState before = item.proposed;
             const auto pose_fault =
                 hooks.posture(input, item.proposed, item.end_shapes, *item.candidates, item.budget);
-            if (pose_fault != SweepFault::None)
-                return refuse(RefusalReason::Sweep, pose_fault, item.key);
+            if (pose_fault != SweepFault::None) {
+                // The change is dropped; the swept pose and the earlier shapes stay.
+                item.proposed = before;
+                item.end_shapes = entries[item.index].shapes;
+                if (item.fault == SweepFault::None)
+                    item.fault = pose_fault;
+                if (item.isolation == Isolation::None)
+                    item.isolation = Isolation::Rolled;
+                any_isolated = true;
+            }
         }
     }
 
@@ -459,6 +630,23 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         item.state_hash = HashBytes(bytes);
         if (hooks.settle && !hooks.settle(item.key, state)) {
             return refuse(RefusalReason::Settle, SweepFault::None, item.key);
+        }
+    }
+
+    // A refusal above leaves no marks. Every isolated body is named in the
+    // outcomes and counted, so the fault is visible to hosts and diagnostics.
+    if (any_isolated) {
+        std::size_t next = 0;
+        for (const Work& item : work) {
+            if (item.isolation == Isolation::None)
+                continue;
+            while (next < result.outcomes.size() && result.outcomes[next].key != item.key)
+                ++next;
+            if (next == result.outcomes.size())
+                break;
+            result.outcomes[next].fault = item.fault;
+            result.outcomes[next].isolation = item.isolation;
+            ++result.isolated;
         }
     }
 

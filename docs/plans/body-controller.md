@@ -159,7 +159,13 @@ Never turn a held button into repeated presses unless a repeat rate is profiled.
    paths. Sort by typed persistent ID, never ECS iteration, pointer, Jolt
    allocation or packet order. Carry support displacement once. Sweep all
    structural shapes, solve coupled contacts in stable pairs, recheck world
-   clearance after each correction and keep the last safe pose on failure.
+   clearance after each correction. A fault that belongs to one body (a sweep,
+   cast, probe, pair or candidate budget, a refused gather, an arithmetic
+   overflow, a posture change that cannot be certified) ends only that body's
+   tick: it keeps the pose it stopped at, or its start pose with no velocity,
+   whichever is proven free at the end of the tick against the world and every
+   neighbour's final path, else its start pose marked unproven. The fault and
+   the outcome are counted and named in the step's outcomes.
    Derive new grounded, medium, speed, gait and energy values from actual
    displacement. Attached bodies follow their resolved parent once.
 5. **Pose and interact.** Build deterministic role transforms at both tick
@@ -168,7 +174,14 @@ Never turn a held button into repeated presses unless a repeat rate is profiled.
    legal actions and queue motion impulses for the next step. Commit state
    once, update transforms, ownership and anchors, then feed subsequent
    consumers, hash, save, record and replicate the same settled boundary.
-   A terminal fault blocks publication. Renderers interpolate published data.
+   A fault of shared state blocks publication: an unencodable settled state, a
+   refused settlement, a failed module or attachment hook. A fault of one body
+   never does. Its ledger advances once like everyone's, it keeps its velocity
+   only if it stopped (a held body has none), its support and remainders stay as
+   at the start of the tick, its decision still costs stamina once, and queued
+   impulses from earlier ticks are consumed. The next tick decides afresh from
+   the new pose, so the body walks out of a trap. Renderers interpolate
+   published data.
 
 Express positions in signed 64-bit millimetres, velocities in signed 32-bit
 mm/s, angles in signed 1/256 degrees and normalized weights in 0…65535.

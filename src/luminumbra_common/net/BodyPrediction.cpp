@@ -290,6 +290,14 @@ PredictionStatus BodyPrediction::Advance(body::BodyRegistry& world,
         ledger.resync_requested())
         return result.fault == body::SweepFault::UnknownGeometry ? PredictionStatus::MissingProxy
                                                                  : PredictionStatus::StepRefused;
+    // A body held back because the proxy lacks its geometry did not move: the
+    // host, which has the geometry, moved it. That is missing data here, not a
+    // prediction. Every other isolation (a budget, an overflow) is decided by
+    // the same inputs on the host, so it is predicted exactly as the host ends it.
+    if (std::ranges::any_of(result.outcomes, [](const body::BodyOutcome& outcome) {
+            return outcome.fault == body::SweepFault::UnknownGeometry;
+        }))
+        return PredictionStatus::MissingProxy;
     entry.events.clear();
     for (const auto& receipt : ledger.history()) {
         if (receipt.status == body::EdgeStatus::Started)
