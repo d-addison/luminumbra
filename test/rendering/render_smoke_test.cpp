@@ -5334,6 +5334,39 @@ glm::vec3 MeanOfRows(const std::array<glm::vec3, FullscreenFloatProbe::width>& r
     return total;
 }
 
+TEST(RenderSmokeTest, DaylightDomeContinuesHorizonAirBelowEyeLevel) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyHorizonProbe(program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    SkyDomeProbe probe;
+    // A ground observer's lookup has open air over a dark planet. Linear filtering
+    // also pulls the dark hemisphere into the sample at exactly zero elevation.
+    constexpr int height = Luminumbra::Rendering::SkyAtmosphereLut::kSkyViewHeight;
+    std::vector<glm::vec4> lookup(height, glm::vec4(0));
+    std::fill_n(lookup.begin(), height / 2, glm::vec4(.04f, .06f, .07f, 1));
+    probe.texture(0, lookup, height);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1i(glGetUniformLocation(program, "u_useSkyLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0);
+    SetSkyHorizonSun(program, 59.f);
+    const auto rows = SkyHorizonRowMeans(program, probe, -.04f, .002f, 0, glm::two_pi<float>(), 8);
+    const auto air = rows.back();
+    ASSERT_GT(SkyProbeLuma(air), .5f);
+    for (const auto& row : rows) {
+        EXPECT_NEAR(SkyProbeLuma(row), SkyProbeLuma(air), 1.f / 255.f);
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 // The previous isolated-step rule misses a smooth but very steep dark band.
 // One sample spans about one row in the 180-high, 45 degree grove capture.
 TEST(RenderSmokeTest, FullMoonHorizonLimitsAbsoluteRowSlope) {
