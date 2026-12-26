@@ -46,10 +46,13 @@ def run_measures(document: dict[str, Any], process: str | None = None) -> dict[s
     usage = chosen.get("rusage") or {}
     cpu_s = (usage.get("user_s") or 0.0) + (usage.get("system_s") or 0.0)
     work = document.get("work") or {}
-    steps = (chosen.get("profile") or chosen).get("steps") or {}
+    profile = chosen.get("profile") or chosen
+    steps = profile.get("steps") or {}
     cpu_ms = steps.get("cpu_ms") or {}
     out: dict[str, Any] = {"cpu_s": round(cpu_s, 4), "work": work, "returncode": chosen.get("returncode"),
                            "step_cpu_mean_ms": None, "primary": None, "primary_name": None, "reasons": []}
+    out["marker_lines_refused"] = profile.get("marker_lines_refused",
+                                             steps.get("marker_lines_refused", 0))
     if cpu_ms.get("count"):
         out["step_cpu_mean_ms"] = cpu_ms["mean"]
         out["step_count"] = cpu_ms["count"]
@@ -175,6 +178,12 @@ def build_document(*, scenario: str, builds: dict[str, dict[str, Any]], measures
         secondary = summarise([v or 0 for v in cpu[0]], [v or 0 for v in cpu[1]], min_effect=min_effect)
     status = "evaluated"
     reasons: list[str] = []
+    warnings = []
+    for label in ("A", "B"):
+        refused = sum(m.get("marker_lines_refused", 0) for m in measures[label])
+        if refused:
+            warnings.append(f"Build {label} had damaged step-marker data ({refused} refused). "
+                            "Missing steps can bias the comparison.")
     if summary["pairs"] == 0:
         status = "unevaluated"
         reasons.append("no run produced a measure")
@@ -184,10 +193,12 @@ def build_document(*, scenario: str, builds: dict[str, dict[str, Any]], measures
         reasons.append("machine not quiet: CPU time only, wall time was not compared")
     return {
         "schema": DOCUMENT_SCHEMA, "tool_version": TOOL_VERSION, "kind": COMPARE_KIND, "status": status,
-        "reasons": reasons, "stamp": stamp, "scenario": scenario, "builds": builds, "load": load,
+        "reasons": reasons, "warnings": warnings, "stamp": stamp, "scenario": scenario,
+        "builds": builds, "load": load,
         "run_order": list(order), "measure": sorted(names)[0] if len(names) == 1 else sorted(names),
         "result": summary, "process_cpu_result": secondary,
         "runs": {label: [{"primary": m.get("primary"), "cpu_s": m.get("cpu_s"),
+                          "marker_lines_refused": m.get("marker_lines_refused", 0),
                           "work": m.get("work")} for m in measures[label]] for label in ("A", "B")},
     }
 
@@ -212,6 +223,8 @@ def render_text(document: dict[str, Any]) -> str:
                  + ("quiet." if load.get("quiet") else "not quiet, so CPU time was used, not wall time."))
     for reason in document.get("reasons", []):
         lines.append(f"Note: {reason}")
+    for warning in document.get("warnings", []):
+        lines.append(f"WARNING: {warning}")
     return "\n".join(line for line in lines if line) + "\n"
 
 

@@ -37,7 +37,7 @@ class Step:
 # anything a real step can reach and are deliberately generous, so a real line is never refused.
 _LABEL = re.compile(r"[A-Za-z0-9_.:+\-]{1,64}\Z")
 MAX_ID = 2 ** 22                     # a pid or tid: Linux's hard ceiling for kernel.pid_max (the header writes 0 elsewhere)
-MAX_INDEX = 2 ** 48                  # a step counter
+MAX_INDEX = (1 << 62) - 1            # WorldClock::kTickLimit is exclusive
 MAX_STEP_WALL_NS = 24 * 3600 * 10 ** 9   # a step longer than a day is a damaged number
 CPU_SLACK_NS = 1_000_000             # the thread clock is read just outside the steady clock's window; a real line has been seen 12 % over under load
 
@@ -55,13 +55,19 @@ def _plausible(pid: int, tid: int, label: str, index: int, start: int, end: int,
     return 0 <= cpu <= (end - start) * 2 + CPU_SLACK_NS
 
 
-def read_markers_checked(lines: Iterable[str]) -> tuple[list[Step], int]:
-    """(steps, number of non-empty lines refused). A refused line is torn, merged or implausible."""
+def read_markers_checked(
+    lines: Iterable[str], *, require_newline: bool = False
+) -> tuple[list[Step], int]:
+    """Return steps and a refusal count. Only file records need a terminator."""
     found: list[Step] = []
     refused = 0
     for raw in lines:
         text = raw.rstrip("\r\n")
         if not text.strip():
+            continue
+        # A truncated CPU value can still be a plausible number.
+        if require_newline and not raw.endswith("\n"):
+            refused += 1
             continue
         parts = text.split("\t")
         if len(parts) != 8 or parts[0] != "step":
@@ -84,8 +90,8 @@ def read_markers(lines: Iterable[str]) -> list[Step]:
 
 
 def read_marker_file_checked(path) -> tuple[list[Step], int]:
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        return read_markers_checked(handle)
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
+        return read_markers_checked(handle, require_newline=True)
 
 
 def read_marker_file(path) -> list[Step]:
