@@ -227,10 +227,12 @@ TEST(GamepadBindingsTest, DefaultsRebindUnbindAndShare) {
     EXPECT_EQ(defaults.Get(InputAction::Pack), GamepadButton::Back);
 
     Rig rig;
-    rig.pad.Bindings().Unbind(InputAction::Reload);
-    rig.pad.Bindings().Bind(InputAction::Jump, GamepadButton::X);
-    rig.pad.Bindings().Bind(InputAction::FarmPlant, GamepadButton::X);
-    rig.pad.Bindings().Unbind(InputAction::Crouch);
+    auto layout = rig.pad.Bindings();
+    layout.Unbind(InputAction::Reload);
+    layout.Bind(InputAction::Jump, GamepadButton::X);
+    layout.Bind(InputAction::FarmPlant, GamepadButton::X);
+    layout.Unbind(InputAction::Crouch);
+    rig.pad.SetBindings(layout);
     rig.backend.Press(GamepadButton::A);
     rig.backend.Press(GamepadButton::B);
     GamepadFrame frame = rig.Poll();
@@ -941,6 +943,123 @@ TEST(GamepadTools, TendingChordsWorkWithoutChangingPaceOrCycling) {
     }
 }
 
+TEST(GamepadTools, LastBumperOwnsTheWholeTriggerSqueeze) {
+    using Button = GamepadButton;
+    for (const bool dig : {true, false}) {
+        Rig rig;
+        auto layout = rig.pad.Bindings();
+        layout.Bind(InputAction::TerrainDig, Button::RightTrigger, Button::RightBumper);
+        rig.pad.SetBindings(layout);
+        const auto first = dig ? Button::LeftBumper : Button::RightBumper;
+        const auto last = dig ? Button::RightBumper : Button::LeftBumper;
+        Set(rig, first, true);
+        rig.Poll();
+        Set(rig, last, true);
+        const auto bumpers = rig.Poll();
+        EXPECT_EQ(Pressed(bumpers, InputAction::Guard), dig);
+
+        // The analog lean and digital dig compete even before the digital edge.
+        rig.backend.Axis(GamepadAxis::RightTrigger, 0.3f);
+        const auto partial = rig.Poll();
+        EXPECT_EQ(partial.lean, dig ? 0.0f : partial.right_trigger);
+        EXPECT_TRUE(partial.pressed.none());
+        Set(rig, Button::RightTrigger, true);
+        const auto squeeze = rig.Poll();
+        EXPECT_EQ(Pressed(squeeze, InputAction::TerrainDig), dig);
+        EXPECT_EQ(Pressed(squeeze, InputAction::LeanRight), !dig);
+        EXPECT_EQ(squeeze.pressed.count(), 1u);
+        EXPECT_EQ(squeeze.lean, dig ? 0.0f : squeeze.right_trigger);
+        EXPECT_EQ(Held(squeeze, InputAction::Guard), dig);
+
+        Set(rig, first, false);
+        rig.Poll();
+        Set(rig, first, true);
+        const auto later = rig.Poll();
+        EXPECT_EQ(Held(later, InputAction::TerrainDig), dig);
+        EXPECT_EQ(Held(later, InputAction::LeanRight), !dig);
+        EXPECT_EQ(later.lean, dig ? 0.0f : later.right_trigger);
+        Set(rig, last, false);
+        const auto cancelled = rig.Poll();
+        EXPECT_FALSE(Held(cancelled, InputAction::Use));
+        EXPECT_FALSE(Held(cancelled, InputAction::TerrainDig));
+        EXPECT_FALSE(Held(cancelled, InputAction::LeanRight));
+        EXPECT_EQ(cancelled.lean, 0.0f);
+        Set(rig, Button::RightTrigger, false);
+        rig.Poll();
+        Set(rig, Button::RightTrigger, true);
+        const auto fresh = rig.Poll();
+        EXPECT_EQ(Pressed(fresh, InputAction::TerrainDig), !dig);
+        EXPECT_EQ(Pressed(fresh, InputAction::LeanRight), dig);
+    }
+}
+
+TEST(GamepadTools, BothBumpersChooseBetweenBankingAndTending) {
+    using Button = GamepadButton;
+    for (const bool tend : {true, false}) {
+        Rig rig;
+        Set(rig, tend ? Button::LeftBumper : Button::RightBumper, true);
+        rig.Poll();
+        Set(rig, tend ? Button::RightBumper : Button::LeftBumper, true);
+        rig.Poll();
+        for (const auto button : {Button::DpadLeft, Button::DpadRight}) {
+            const bool left = button == Button::DpadLeft;
+            const auto bank = left ? InputAction::BankLeft : InputAction::BankRight;
+            const auto farm = left ? InputAction::FarmWater : InputAction::FarmFertilize;
+            Set(rig, button, true);
+            const auto press = rig.Poll();
+            EXPECT_TRUE(Pressed(press, tend ? farm : bank));
+            EXPECT_EQ(press.pressed.count(), 1u);
+            EXPECT_FALSE(Held(press, tend ? bank : farm));
+            Set(rig, button, false);
+            rig.Poll();
+        }
+        Set(rig, Button::RightBumper, false);
+        Set(rig, Button::LeftBumper, false);
+        EXPECT_TRUE(Quiet(rig.Poll()));
+        EXPECT_EQ(rig.pad.Tool(), PadTool::Hands);
+    }
+}
+
+TEST(GamepadTools, PauseRespectsTheSamePrimaryClaimAsPlay) {
+    using Button = GamepadButton;
+    Rig rig;
+    auto layout = rig.pad.Bindings();
+    layout.Bind(InputAction::Pause, Button::X, Button::RightBumper);
+    rig.pad.SetBindings(layout);
+    Set(rig, Button::RightBumper, true);
+    rig.Poll();
+    Set(rig, Button::LeftBumper, true);
+    rig.Poll();
+    Set(rig, Button::X, true);
+    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Throw));
+    EXPECT_FALSE(rig.pad.MenuPressed());
+    Set(rig, Button::LeftBumper, false);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    EXPECT_FALSE(rig.pad.MenuPressed());
+    Set(rig, Button::X, false);
+    rig.Poll();
+    Set(rig, Button::X, true);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    EXPECT_TRUE(rig.pad.MenuPressed());
+}
+
+TEST(GamepadTools, ChangingToolsCancelsAPartialTriggerClaim) {
+    Rig rig;
+    Set(rig, GamepadButton::LeftBumper, true);
+    rig.backend.Axis(GamepadAxis::RightTrigger, 0.3f);
+    ASSERT_GT(rig.Poll().lean, 0.0f);
+    rig.pad.CycleTool();
+    Set(rig, GamepadButton::RightTrigger, true);
+    const auto held = rig.Poll();
+    EXPECT_TRUE(held.held.none());
+    EXPECT_EQ(held.lean, 0.0f);
+    Set(rig, GamepadButton::LeftBumper, false);
+    Set(rig, GamepadButton::RightTrigger, false);
+    rig.Poll();
+    Set(rig, GamepadButton::RightTrigger, true);
+    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::FarmPlant));
+}
+
 TEST(GamepadTools, ViewTappedOpensThePackAndHeldPutsAway) {
     Rig rig;
     PadModeContext context;
@@ -999,8 +1118,9 @@ TEST(GamepadTools, ModifierReleaseCannotBecomeDigOrFireUse) {
 TEST(GamepadTools, AChordNeedsAFreshPrimaryEvenWhenReadingHeldActions) {
     Rig rig;
     // Exercise the sampler independently of the settings conflict check.
-    rig.pad.Bindings().Bind(
-        InputAction::TerrainDig, GamepadButton::LeftBumper, GamepadButton::RightBumper);
+    auto layout = rig.pad.Bindings();
+    layout.Bind(InputAction::TerrainDig, GamepadButton::LeftBumper, GamepadButton::RightBumper);
+    rig.pad.SetBindings(layout);
     Set(rig, GamepadButton::LeftBumper, true);
     rig.Poll();
     Set(rig, GamepadButton::RightBumper, true);
@@ -1036,8 +1156,9 @@ TEST(GamepadTools, LateBumperDoesNotConvertASqueezeIntoLean) {
 TEST(GamepadTools, AConsumedBumperNeverCyclesOnEitherReleaseOrder) {
     for (const bool bumper_first : {false, true}) {
         Rig rig;
-        rig.pad.Bindings().Bind(
-            InputAction::Interact, GamepadButton::X, GamepadButton::RightBumper);
+        auto layout = rig.pad.Bindings();
+        layout.Bind(InputAction::Interact, GamepadButton::X, GamepadButton::RightBumper);
+        rig.pad.SetBindings(layout);
         Set(rig, GamepadButton::RightBumper, true);
         EXPECT_TRUE(Quiet(rig.Poll()));
         Set(rig, GamepadButton::X, true);
@@ -1057,14 +1178,17 @@ TEST(GamepadTools, AConsumedBumperNeverCyclesOnEitherReleaseOrder) {
 TEST(GamepadTools, ConflictingDigCannotTakeOverCyclingOrInteraction) {
     Rig rig;
     SelectTool(rig, PadTool::Spade);
-    rig.pad.Bindings().Bind(InputAction::TerrainDig, GamepadButton::DpadDown);
+    auto layout = rig.pad.Bindings();
+    layout.Bind(InputAction::TerrainDig, GamepadButton::DpadDown);
+    rig.pad.SetBindings(layout);
     Set(rig, GamepadButton::DpadDown, true);
     const auto open = rig.Poll();
     EXPECT_TRUE(Pressed(open, InputAction::Interact));
     EXPECT_FALSE(Held(open, InputAction::TerrainDig));
     Set(rig, GamepadButton::DpadDown, false);
     EXPECT_TRUE(Quiet(rig.Poll()));
-    rig.pad.Bindings().Bind(InputAction::TerrainDig, GamepadButton::RightBumper);
+    layout.Bind(InputAction::TerrainDig, GamepadButton::RightBumper);
+    rig.pad.SetBindings(layout);
     TapTool(rig);
     EXPECT_EQ(rig.pad.Tool(), PadTool::Hands);
 }
@@ -1072,7 +1196,9 @@ TEST(GamepadTools, ConflictingDigCannotTakeOverCyclingOrInteraction) {
 TEST(GamepadTools, ViewCannotChangeOwnersDuringAPress) {
     for (const auto tool : {PadTool::Spade, PadTool::Seeds}) {
         Rig rig;
-        rig.pad.Bindings().Bind(InputAction::TerrainDig, GamepadButton::Back);
+        auto layout = rig.pad.Bindings();
+        layout.Bind(InputAction::TerrainDig, GamepadButton::Back);
+        rig.pad.SetBindings(layout);
         SelectTool(rig, tool);
         rig.pad.SetModeContext({.put_away_possible = true});
         Set(rig, GamepadButton::Back, true);
@@ -1182,7 +1308,9 @@ TEST(GamepadTools, SharedAscentReturnsToHandsWithoutReplayingTheSpadeTrigger) {
 TEST(GamepadTools, ASeparateToolChordStillCyclesWhileSwimming) {
     Rig rig;
     SelectTool(rig, PadTool::Spade);
-    rig.pad.Bindings().Bind(InputAction::NextTool, GamepadButton::X, GamepadButton::RightBumper);
+    auto layout = rig.pad.Bindings();
+    layout.Bind(InputAction::NextTool, GamepadButton::X, GamepadButton::RightBumper);
+    rig.pad.SetBindings(layout);
     rig.pad.SetModeContext({.swimming = true});
     Set(rig, GamepadButton::RightBumper, true);
     EXPECT_TRUE(Pressed(rig.Poll(), InputAction::NoclipUp));

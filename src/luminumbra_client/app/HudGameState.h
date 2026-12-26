@@ -18,6 +18,7 @@
 #include "luminumbra_client/game/OwnBody.h"
 #include "luminumbra_client/game/PlayerRace.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
+#include "luminumbra_client/input/GamepadInput.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/game/HarvestItems.h"
 #include "luminumbra_common/systems/FarmingSystem.h"

@@ -233,7 +233,9 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     App::UiInputOwnership world;
     world.in_world = true;
     router.SetOwnership(world);
-    pad.Bindings().Bind(InputAction::FarmPlant, GamepadButton::A);
+    auto layout = pad.Bindings();
+    layout.Bind(InputAction::FarmPlant, GamepadButton::A);
+    pad.SetBindings(layout);
     std::size_t planted = 0;
     const auto step = [&](float dt) {
         const auto gate = Input::MakeGamepadGate(router);

@@ -47,9 +47,12 @@ using Input::PadBinding;
 
 [[nodiscard]] std::optional<PadBinding> PadBindingOf(const Input::GamepadBindings& bindings,
                                                      InputAction action);
-// The compiled defaults with the saved changes on top.
+// Preview the saved layout without changing the settings.
 [[nodiscard]] Input::GamepadBindings
 ResolvePadBindings(const luminumbra::core::SystemConfig& config);
+// Apply migration to the loaded settings before edits or a controls checkpoint.
+[[nodiscard]] Input::GamepadBindings
+LoadPadBindings(luminumbra::core::SystemConfig& config, std::string* report = nullptr);
 
 // Changes one binding and saves it in `config`. Returns why it was refused, or nothing.
 // kNoMouseButton and nullopt clear the binding.

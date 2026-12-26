@@ -12,11 +12,13 @@
 #include "core/RuntimeScenarioConfig.h"
 #include "core/StrictNumeric.h"
 #include "debug/GpuInspector.h"
+#include "input/GamepadInput.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/core/FramePacing.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -41,6 +43,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 

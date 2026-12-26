@@ -172,13 +172,13 @@ struct PadBinding {
 // Rebindable action to button map. Several actions may share a button.
 //
 // An action may also be bound as a chord: a modifier button held while the action button
-// goes down. Only a fresh action press starts a chord, which ends when either button
-// comes up. A chord (including an analog lean) suppresses both plain buttons until
-// each is physically released.
+// goes down. The most recently pressed matching modifier wins. Releasing it ends the
+// chord, but the primary cannot start another action until it too is released.
 class GamepadBindings {
 public:
     GamepadBindings();
     static GamepadBindings Defaults();
+    bool operator==(const GamepadBindings&) const = default;
     // Binds a plain button, clearing any chord modifier.
     void Bind(InputAction action, GamepadButton button);
     // Binds a chord. A modifier equal to the button binds a plain button.
@@ -255,9 +255,7 @@ public:
         return m_navigationHeld;
     }
     bool NavigationPressed(InputAction action) const;
-    GamepadBindings& Bindings() {
-        return m_bindings;
-    }
+    void SetBindings(const GamepadBindings& bindings);
     void SetModeContext(const PadModeContext& context);
     [[nodiscard]] PadTool Tool() const {
         return m_tool;
@@ -298,23 +296,39 @@ private:
     std::uint64_t m_seenRevision = 0;
     bool m_haveRevision = false;
     GamepadButtonSet m_triggerDown;
-    GamepadButtonSet m_previousPressure; // includes analog lean below the digital threshold
-    GamepadActionSet m_activeChords;
+    GamepadButtonSet m_pressure; // includes partial squeezes that can already lean
+
+    struct ButtonClaim {
+        std::uint64_t since = 0; // poll when the press began, zero while up
+        std::optional<GamepadButton> modifier;
+        bool consumed = false; // the plain action is suppressed until release
+
+        [[nodiscard]] bool Owns(std::optional<GamepadButton> required) const {
+            return since != 0 && (required ? modifier == required : !consumed);
+        }
+    };
+    std::array<ButtonClaim, kGamepadButtonCount> m_claims{};
+    std::uint64_t m_poll = 0;
     // Physical buttons (including digital triggers) down at the previous poll, kept across
     // blocked polls so UI navigation reacts to a fresh press only.
     GamepadButtonSet m_navigationHeld;
     GamepadButtonSet m_navigationPressed;
     GamepadButtonSet m_quarantined;
-    GamepadButtonSet m_consumed;
     GamepadButtonSet m_navigationBlocked;
     CameraSticks m_camera;
     std::optional<GamepadButton> m_nextTap;
     void ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted);
+    [[nodiscard]] bool InScope(InputAction action, const GamepadGate& gate) const;
+    void ClaimButtons(const GamepadGate& gate,
+                      const GamepadButtonSet& down,
+                      const GamepadButtonSet& pressure);
     void ResolveButtons(GamepadFrame& frame,
                         const GamepadButtonSet& down,
                         const GamepadButtonSet& pressed,
-                        bool camera);
+                        const GamepadGate& gate) const;
     void ChangeTool(PadTool tool, const GamepadButtonSet& already_down);
+    [[nodiscard]] bool CanCycleTool() const;
+    void RestoreHandsIfStranded();
     void ApplyTool(GamepadFrame& frame);
 
     PadModeContext m_context;

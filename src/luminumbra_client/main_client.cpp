@@ -3444,7 +3444,8 @@ int main(int argc, char* argv[]) {
         inputCallbackBindings.uiManager = &g_uiManager;
         glfwSetWindowUserPointer(window, &inputCallbackBindings);
         RefreshInputSettings(window);
-        gamepadInput.Bindings() = Luminumbra::Client::App::ResolvePadBindings(g_systemConfig);
+        gamepadInput.SetBindings(
+            Luminumbra::Client::App::LoadPadBindings(g_systemConfig, &g_app.hud.rebindStatus));
         glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 
         // Apply the requested interactive window mode now that the GL context and

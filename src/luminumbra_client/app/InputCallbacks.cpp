@@ -11,6 +11,7 @@
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h" // window-mode helpers
 #include "input/GamepadGate.h"
+#include "input/GamepadInput.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/BodyCapture.h"
 #include "player/LocalBodyHost.h"
@@ -319,26 +320,28 @@ Input::GamepadFrame PollGamepad(GLFWwindow* window,
         pad.CycleTool();
     }
 
+    const auto previous = pad.NavigationHeld();
     const auto frame = pad.Poll(gate);
     hud.pad = frame.connected ? &pad : nullptr;
-    // A late modifier takes a plain use button away before its physical release.
-    // For a bound chord either release is a legitimate end to the interaction.
-    if (player && player->PadHeld(InputAction::Interact)) {
+    // Only a physical release can finish a tap. Losing a held binding to a tool
+    // change, another chord or a disconnected device cancels the world interaction.
+    if (player && player->PadHeld(InputAction::Interact) &&
+        !frame.held.test(static_cast<std::size_t>(InputAction::Interact))) {
         const auto use = PadBindingOf(pad.Bindings(), InputAction::Interact);
-        const bool taken = use && !use->modifier &&
-                           pad.NavigationHeld().test(static_cast<std::size_t>(use->button)) &&
-                           !frame.held.test(static_cast<std::size_t>(InputAction::Interact));
-        if (frame.disconnected_event || taken) {
+        const auto releases = previous & ~pad.NavigationHeld();
+        const auto lifted = [&](Input::GamepadButton button) {
+            return releases.test(static_cast<std::size_t>(button));
+        };
+        const bool released =
+            use && (lifted(use->button) || (use->modifier && lifted(*use->modifier)));
+        if (frame.disconnected_event || !released) {
             CancelWorldUse(hud);
         }
     }
     if (frame.disconnected_event) {
         hud.padLast = false;
         hud.rebindPadModifier = -1;
-        if (hud.game) {
-            hud.game->padToolShown = Input::PadTool::Hands;
-            hud.game->padToolShownUntil = 0.0;
-        }
+        ResetPadToolDisplay(hud);
     }
     if (frame.connected && b.window_focused &&
         (frame.pressed.any() || pad.MenuPressed() || pad.NavigationPresses().any() ||
@@ -367,8 +370,9 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
     auto& b = CallbackBindings(window);
     if (!b.router)
         return;
-    if (b.systemConfig && std::exchange(b.app->hud.padBindingsChanged, false))
-        pad.Bindings() = ResolvePadBindings(*b.systemConfig);
+    if (b.systemConfig && std::exchange(b.app->hud.padBindingsChanged, false)) {
+        pad.SetBindings(LoadPadBindings(*b.systemConfig));
+    }
     if (b.app->hud.rebindCaptureAction >= 0) {
         if (b.window_focused && b.systemConfig && CapturePadBinding(*b.app, *b.systemConfig, pad)) {
             if (b.uiManager && *b.uiManager) {

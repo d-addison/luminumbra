@@ -59,8 +59,9 @@ struct InputCallbackBindings {
 };
 
 void InstallInputCallbacks(GLFWwindow* window);
-// Lets go of a plant or hearth in use when a menu or another owner takes the input.
+// Game-side hooks for a change of input owner or controller.
 void CancelWorldUse(HudState& hud);
+void ResetPadToolDisplay(HudState& hud);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
 // Poll the controller once and dispatch the screen-owned input from that same sample.

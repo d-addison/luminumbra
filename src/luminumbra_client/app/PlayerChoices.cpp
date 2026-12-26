@@ -14,6 +14,7 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <utility>
 
@@ -301,15 +302,18 @@ void Assign(Input::GamepadBindings& pad, InputAction action, const PadBinding& b
     }
 }
 
-Input::GamepadBindings ResolveButtons(const Config& config, std::string* report) {
+Input::GamepadBindings ResolveButtons(std::map<std::string, std::string>& saved,
+                                      std::string* report) {
     const auto defaults = Input::GamepadBindings::Defaults();
-    const auto& saved = config.user().pad_binds;
     auto fixed = defaults;
     if (!saved.contains("PutAway")) {
         fixed.Unbind(InputAction::PutAway);
     }
     std::array<std::optional<PadBinding>, kInputActionCount> changes{};
-    const auto restore = [&](InputAction action) {
+    const auto restore = [&](const InputActionDef& def) {
+        // A later edit may free this gesture. It must not revive a rejected override.
+        saved.erase(def.name);
+        const auto action = def.action;
         const auto original = PadBindingOf(defaults, action);
         // Put away defaults to holding the resolved pack button, even after a swap.
         if (action == InputAction::PutAway) {
@@ -346,7 +350,7 @@ Input::GamepadBindings ResolveButtons(const Config& config, std::string* report)
         const auto binding = ParsePadBinding(found->second);
         if (!binding || binding->button == Button::Guide || binding->modifier == Button::Guide ||
             TakesMenuConfirm(action, *binding)) {
-            restore(action);
+            restore(def);
         } else if (binding != PadBindingOf(defaults, action)) {
             fixed.Unbind(action);
             changes[Index(action)] = binding;
@@ -364,7 +368,7 @@ Input::GamepadBindings ResolveButtons(const Config& config, std::string* report)
                 continue;
             }
             if (PadConflict(pad, def.action, *binding)) {
-                restore(def.action);
+                restore(def);
                 binding.reset();
                 retry = true;
                 break;
@@ -385,7 +389,12 @@ Input::GamepadBindings ResolveButtons(const Config& config, std::string* report)
 } // namespace
 
 Input::GamepadBindings ResolvePadBindings(const Config& config) {
-    return ResolveButtons(config, nullptr);
+    auto saved = config.user().pad_binds;
+    return ResolveButtons(saved, nullptr);
+}
+
+Input::GamepadBindings LoadPadBindings(Config& config, std::string* report) {
+    return ResolveButtons(config.user().pad_binds, report);
 }
 
 std::string BindMouseButton(Config& config, InputAction action, int button) {
@@ -410,6 +419,7 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
     if (!binding && RequiredButton(action)) {
         return "Choose another controller button for " + ActionLabel(action) + ".";
     }
+    const auto pad = LoadPadBindings(config);
     if (binding) {
         if (binding->button == Button::Guide || binding->modifier == Button::Guide ||
             binding->button == binding->modifier) {
@@ -418,7 +428,7 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
         if (TakesMenuConfirm(action, *binding)) {
             return "Not changed: A confirms a selection in the pause menu.";
         }
-        if (const auto* other = PadConflict(ResolvePadBindings(config), action, *binding)) {
+        if (const auto* other = PadConflict(pad, action, *binding)) {
             return "Not changed: " + PadBindingLabel(binding) + " conflicts with " +
                    ActionLabel(other->action) + ".";
         }
@@ -430,7 +440,8 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
 std::string DescribeButtonConflicts(const Config& config) {
     const auto mouse = ResolveMouseButtons(config);
     std::string text;
-    ResolveButtons(config, &text);
+    auto saved = config.user().pad_binds;
+    ResolveButtons(saved, &text);
     const auto note = [&](const char* what, InputAction a, InputAction b) {
         text += text.empty() ? "" : "; ";
         text += std::string(what) + ActionLabel(a) + " and " + ActionLabel(b);
@@ -472,7 +483,7 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
     }
     const auto finish = [&](const PadBinding& binding) {
         EndCapture(app, BindPadButton(config, *action, binding));
-        pad.Bindings() = ResolvePadBindings(config);
+        pad.SetBindings(LoadPadBindings(config));
         return true;
     };
     const auto pressed = pad.NavigationPresses();
@@ -523,11 +534,11 @@ void WirePlayerChoices(SettingsBridge& bridge, PlayerChoicesHost host) {
     auto& app = host.app;
     auto& pad = host.pad;
     const auto apply = [&config, &pad, live = std::move(host.apply)] {
-        pad.Bindings() = ResolvePadBindings(config);
+        pad.SetBindings(LoadPadBindings(config));
         if (live)
             live();
     };
-    pad.Bindings() = ResolvePadBindings(config);
+    pad.SetBindings(LoadPadBindings(config, &app.hud.rebindStatus));
 
     bridge.GetKeybind = [&config, key = std::move(bridge.GetKeybind)](const std::string& name) {
         std::string label = key ? key(name) : std::string();

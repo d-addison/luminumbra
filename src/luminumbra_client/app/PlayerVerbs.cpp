@@ -12,6 +12,7 @@
 #include "audio/IAudioManager.h"
 #include "audio/WorldSounds.h"
 #include "core/Log.h"
+#include "input/GamepadInput.h"
 #include "luminumbra_common/game/HarvestItems.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -252,6 +253,13 @@ void CancelWorldUse(HudState& hud) {
         hud.game->plantUse.Leave(false);
         hud.game->hearthUse.Leave(false, false);
         hud.game->usePrompt.clear();
+    }
+}
+
+void ResetPadToolDisplay(HudState& hud) {
+    if (hud.game) {
+        hud.game->padToolShown = Input::PadTool::Hands;
+        hud.game->padToolShownUntil = 0.0;
     }
 }
 

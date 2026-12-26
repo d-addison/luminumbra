@@ -6,13 +6,16 @@
 #include <GLFW/glfw3.h>
 
 #include "app/ClientAppContext.h"
+#include "app/HearthUse.h"
 #include "app/HudGameState.h"
 #include "app/InputCallbacks.h"
+#include "app/PlantUse.h"
 #include "app/PlayerChoices.h"
 #include "app/PlayerVerbs.h"
 #include "app/UiInputRouter.h"
 #include "debug/DeveloperConsole.h"
 #include "input/GamepadGate.h"
+#include "input/GamepadInput.h"
 #include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -97,6 +100,11 @@ protected:
 
         raw_.state.connected = true;
         raw_.state.device_id = 1;
+        WireChoices();
+    }
+
+    void WireChoices() {
+        bridge_ = {};
         bridge_.BeginRebind = [this](const std::string& name) {
             for (const auto& def : Client::kInputActionDefs)
                 if (name == def.name)
@@ -124,6 +132,15 @@ protected:
 
     void Mouse(int button, int action) {
         mouse_button_callback(window_, button, action, 0);
+    }
+    void EnterWater() {
+        body::BodyState swimmer;
+        swimmer.key = {body::BodyKind::Avatar, 7, 1};
+        swimmer.session_epoch = 1;
+        swimmer.control_epoch = 1;
+        swimmer.medium = static_cast<std::uint8_t>(body::SurfaceMode::Swim);
+        player_->Resync(swimmer);
+        PadFrame({});
     }
     void Key(int key) {
         key_callback(window_, key, 0, GLFW_PRESS, 0);
@@ -336,6 +353,30 @@ TEST_F(PlayerChoicesTest, ResetAndCancelRestoreButtons) {
     EXPECT_TRUE(PadBindingOf(pad_.Bindings(), InputAction::Jump));
 }
 
+TEST_F(PlayerChoicesTest, RebindingWaterCannotReviveRejectedDig) {
+    auto& saved = config_.user().pad_binds;
+    saved["Pack"] = "Y";
+    saved["Grab"] = "Back";
+    saved["Jump"] = "";
+    const auto unrelated = saved;
+    saved["TerrainDig"] = "RightBumper+DpadLeft";
+    WireChoices();
+    EXPECT_EQ(bridge_.GetPadBinding("TerrainDig"), "RT");
+    EXPECT_EQ(saved, unrelated);
+    EXPECT_NE(app_.hud.rebindStatus.find("dig terrain"), std::string::npos);
+
+    PadFrame({});
+    bridge_.BeginPadRebind("FarmWater");
+    PadFrame({GamepadButton::RightBumper});
+    PadFrame({GamepadButton::RightBumper, GamepadButton::X});
+    ASSERT_EQ(bridge_.GetPadBinding("FarmWater"), "RB + X");
+    EXPECT_EQ(bridge_.GetPadBinding("TerrainDig"), "RT");
+    EXPECT_FALSE(pad_.Bindings().Modifier(InputAction::TerrainDig));
+    EXPECT_FALSE(saved.contains("TerrainDig"));
+    bridge_.ControlsCheckpoint(true);
+    EXPECT_EQ(saved, unrelated);
+}
+
 TEST_F(PlayerChoicesTest, FieldsSaveAndApplyAtOnce) {
     bridge_.fields.at("setting_invert_look").write("setting_invert_look", true);
     EXPECT_TRUE(config_.user().invert_look);
@@ -360,7 +401,7 @@ TEST_F(PlayerChoicesTest, FieldsSaveAndApplyAtOnce) {
 
 TEST_F(PlayerChoicesTest, SavedToolChordWorksInEitherReleaseOrder) {
     config_.user().pad_binds["NextTool"] = "RightBumper+X";
-    pad_.Bindings() = ResolvePadBindings(config_);
+    pad_.SetBindings(ResolvePadBindings(config_));
     const auto chord = PadBindingOf(pad_.Bindings(), InputAction::NextTool);
     ASSERT_TRUE(chord);
     ASSERT_TRUE(chord->modifier);
@@ -416,7 +457,7 @@ TEST(PlayerChoicesRules, ToolsCannotTakeCyclingOrWorldInteractions) {
 
 TEST_F(PlayerChoicesTest, OldCameraButtonOnlyExitsAndLeavesFireAvailable) {
     config_.user().pad_binds["ToggleFreeCamera"] = "DpadUp";
-    pad_.Bindings() = ResolvePadBindings(config_);
+    pad_.SetBindings(ResolvePadBindings(config_));
     PadFrame({});
     const auto fire = PadFrame({GamepadButton::DpadUp});
     EXPECT_TRUE(fire.pressed.test(At(InputAction::InteractOther)));
@@ -510,13 +551,7 @@ TEST_F(PlayerChoicesTest, MouseToolClickBetweenPollsCyclesOnce) {
 }
 
 TEST_F(PlayerChoicesTest, SwimmingBodyGetsVerticalIntentWithoutCycling) {
-    body::BodyState swimmer;
-    swimmer.key = {body::BodyKind::Avatar, 7, 1};
-    swimmer.session_epoch = 1;
-    swimmer.control_epoch = 1;
-    swimmer.medium = static_cast<std::uint8_t>(body::SurfaceMode::Swim);
-    player_->Resync(swimmer);
-    PadFrame({});
+    EnterWater();
     PadFrame({GamepadButton::RightBumper});
     ASSERT_TRUE(player_->Dispatch(1, [](const auto& intent) {
         return intent.axes[static_cast<std::size_t>(body::BodyAxis::Vertical)] == body::kAxisMax &&
@@ -524,6 +559,39 @@ TEST_F(PlayerChoicesTest, SwimmingBodyGetsVerticalIntentWithoutCycling) {
     }));
     PadFrame({});
     EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+}
+
+TEST_F(PlayerChoicesTest, ResetWhileSwimmingFreesTheSpadeTrigger) {
+    using Button = GamepadButton;
+    using Client::Input::GamepadAxis;
+    using Client::Input::PadTool;
+    PadFrame({});
+    PadFrame({Button::RightBumper});
+    PadFrame({});
+    PadFrame({Button::RightBumper});
+    PadFrame({});
+    ASSERT_EQ(pad_.Tool(), PadTool::Spade);
+    bridge_.BeginPadRebind("NextTool");
+    PadFrame({Button::RightBumper});
+    PadFrame({Button::RightBumper, Button::X});
+    PadFrame({});
+    ASSERT_EQ(bridge_.GetPadBinding("NextTool"), "RB + X");
+
+    EnterWater();
+    ASSERT_TRUE(player_->Swimming());
+    ASSERT_EQ(pad_.Tool(), PadTool::Spade);
+    auto& trigger = raw_.state.axes[static_cast<std::size_t>(GamepadAxis::RightTrigger)];
+    trigger = 1.0f;
+    ASSERT_TRUE(PadFrame({}).pressed.test(At(InputAction::TerrainDig)));
+    bridge_.ResetControls();
+    EXPECT_EQ(pad_.Tool(), PadTool::Hands);
+    EXPECT_TRUE(PadFrame({}).held.none());
+    trigger = 0.0f;
+    PadFrame({});
+    EXPECT_TRUE(PadFrame({Button::RightBumper}).held.test(At(InputAction::NoclipUp)));
+    PadFrame({});
+    trigger = 1.0f;
+    EXPECT_TRUE(PadFrame({}).pressed.test(At(InputAction::Use)));
 }
 
 TEST_F(PlayerChoicesTest, PauseCancelsPlantAndHearthTaps) {
@@ -612,7 +680,7 @@ TEST_F(PlayerChoicesTest, EitherReleaseCanFinishAnInteractChord) {
     auto game = std::make_unique<HudGameState>();
     app_.hud.game = game.get();
     config_.user().pad_binds["Interact"] = "RightBumper+X";
-    pad_.Bindings() = ResolvePadBindings(config_);
+    pad_.SetBindings(ResolvePadBindings(config_));
     double now = 0.0;
     const auto use = [&] {
         const bool down = player_->DeviceHeld(InputAction::Interact);
@@ -630,6 +698,59 @@ TEST_F(PlayerChoicesTest, EitherReleaseCanFinishAnInteractChord) {
         PadFrame({});
         EXPECT_FALSE(use());
     }
+    app_.hud.game = nullptr;
+}
+
+TEST_F(PlayerChoicesTest, MouseToolChangeCancelsHeldInteractChord) {
+    using Button = GamepadButton;
+    using Client::Input::GamepadAxis;
+    using Luminumbra::world::HearthAction;
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    const PadBinding chord{Button::RightTrigger, Button::RightBumper};
+    ASSERT_EQ(BindPadButton(config_, InputAction::Interact, chord), "");
+    ASSERT_EQ(BindMouseButton(config_, InputAction::NextTool, GLFW_MOUSE_BUTTON_4), "");
+    pad_.SetBindings(ResolvePadBindings(config_));
+    player_->ApplyKeyBindings(config_);
+    const PlantOffer ripe{.ripe = true};
+    HearthOffer hearth;
+    hearth.id = 1;
+    hearth.tap = HearthAction::Add;
+    hearth.hold = HearthAction::Light;
+    const auto no_tap = [&](double seconds) {
+        const bool use = player_->DeviceHeld(InputAction::Interact);
+        EXPECT_FALSE(game->plantUse.Update(ripe, use, seconds));
+        EXPECT_FALSE(game->hearthUse.Update(hearth, use, false, seconds));
+    };
+
+    auto& trigger = raw_.state.axes[static_cast<std::size_t>(GamepadAxis::RightTrigger)];
+    PadFrame({});
+    PadFrame({Button::RightBumper});
+    trigger = 1.0f;
+    PadFrame({Button::RightBumper});
+    ASSERT_TRUE(player_->PadHeld(InputAction::Interact));
+    no_tap(0.0);
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_RELEASE);
+    PadFrame({Button::RightBumper});
+    ASSERT_EQ(pad_.Tool(), Client::Input::PadTool::Seeds);
+    ASSERT_TRUE(pad_.NavigationHeld().test(static_cast<std::size_t>(Button::RightTrigger)));
+    ASSERT_TRUE(pad_.NavigationHeld().test(static_cast<std::size_t>(Button::RightBumper)));
+    ASSERT_FALSE(player_->PadHeld(InputAction::Interact));
+    no_tap(0.05);
+    trigger = 0.0f;
+    PadFrame({Button::RightBumper});
+    no_tap(0.1);
+    trigger = 1.0f;
+    PadFrame({Button::RightBumper});
+    ASSERT_TRUE(player_->PadHeld(InputAction::Interact));
+    no_tap(0.15);
+    trigger = 0.0f;
+    PadFrame({Button::RightBumper});
+    const bool use = player_->DeviceHeld(InputAction::Interact);
+    ASSERT_FALSE(use);
+    EXPECT_EQ(game->plantUse.Update(ripe, use, 0.2), PlantVerb::Harvest);
+    EXPECT_EQ(game->hearthUse.Update(hearth, use, false, 0.2), HearthAction::Add);
     app_.hud.game = nullptr;
 }
 
@@ -661,7 +782,7 @@ TEST_F(PlayerChoicesTest, HintsFollowBindingsLastDeviceAndDisconnect) {
     config_.user().keybinds["FarmPlant"] = GLFW_KEY_LEFT_SHIFT;
     config_.user().pad_binds["Interact"] = "RightBumper+X";
     player_->ApplyKeyBindings(config_);
-    pad_.Bindings() = ResolvePadBindings(config_);
+    pad_.SetBindings(ResolvePadBindings(config_));
     PadFrame({});
     PadFrame({GamepadButton::RightBumper});
     PadFrame({});
@@ -680,12 +801,19 @@ TEST_F(PlayerChoicesTest, HintsFollowBindingsLastDeviceAndDisconnect) {
     EXPECT_EQ(keyboard.find("RT</strong>"), std::string::npos);
     PadFrame({GamepadButton::A});
     EXPECT_TRUE(PadPrompts(app_.hud));
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    game->padToolShown = pad_.Tool();
+    game->padToolShownUntil = 10.0;
     raw_.state.connected = false;
     PadFrame({});
     EXPECT_FALSE(app_.hud.padLast);
     EXPECT_FALSE(PadPrompts(app_.hud));
     EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+    EXPECT_EQ(game->padToolShown, Client::Input::PadTool::Hands);
+    EXPECT_EQ(game->padToolShownUntil, 0.0);
     EXPECT_EQ(FarmHint(app_.hud, *player_), keyboard);
+    app_.hud.game = nullptr;
 }
 
 TEST(PlayerChoicesRules, DefaultsHaveNoConflictAndEveryActionHasARow) {

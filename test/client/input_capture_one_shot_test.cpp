@@ -328,7 +328,9 @@ TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer
     backend.state.connected = true;
     backend.state.device_id = 1;
     GamepadInput pad(backend);
-    pad.Bindings().Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
+    auto layout = pad.Bindings();
+    layout.Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
+    pad.SetBindings(layout);
     const auto poll = [&] {
         const auto frame = pad.Poll(MakeGamepadGate(router_));
         EXPECT_TRUE(frame.pressed.none());

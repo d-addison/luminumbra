@@ -522,7 +522,7 @@ TEST_F(HudPadTest, CameraUsesItsOwnVerticalAndSpeedBindings) {
     EXPECT_FLOAT_EQ(camera->Position.y, fast);
 
     config.user().pad_binds["NoclipUp"] = "RightBumper+X";
-    pad.Bindings() = App::ResolvePadBindings(config);
+    pad.SetBindings(App::ResolvePadBindings(config));
     Set(Button::RightBumper, true);
     EXPECT_FLOAT_EQ(camera->Position.y, fast);
     Tap(Button::X);
@@ -580,7 +580,7 @@ TEST_F(HudPadTest, SeedsPlantAndTendARipeCropAndTheHudFollowsTheLastDevice) {
 
     auto& registry = session->GetRegistry();
     const auto crop = Farm::FarmingController::NearestPlant(registry, {100.0f, 0.0f, 97.0f}, 0.1f);
-    ASSERT_NE(crop, entt::null);
+    ASSERT_TRUE(crop != entt::null);
     busy = false;
     auto& growth = registry.get<Components::PlantGrowthComponent>(crop);
     growth.stage = static_cast<std::uint8_t>(Components::PlantStage::Mature);

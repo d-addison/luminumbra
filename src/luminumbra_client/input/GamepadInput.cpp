@@ -142,22 +142,45 @@ GamepadInput::GamepadInput(IGamepadBackend& backend, GamepadConfig config, Gamep
     , m_config(config)
     , m_bindings(bindings) {}
 
-void GamepadInput::SetModeContext(const PadModeContext& context) {
-    // Free the triggers on entering water if ascent will take the cycle button.
-    // A separate binding (including a keyboard or mouse press) can still change tools.
-    if (context.swimming && !m_context.swimming && m_tool != PadTool::Hands &&
-        m_bindings.Same(InputAction::NextTool, InputAction::NoclipUp)) {
-        ChangeTool(PadTool::Hands, m_navigationHeld);
+void GamepadInput::SetBindings(const GamepadBindings& bindings) {
+    if (m_bindings == bindings) {
+        return;
     }
+    m_bindings = bindings;
+    // The new layout cannot inherit a press or a pending tap from the old one.
+    m_quarantined |= m_pressure;
+    m_navigationBlocked |= m_navigationHeld;
+    m_claims = {};
+    m_nextTap.reset();
+    m_holdSince.reset();
+    RestoreHandsIfStranded();
+}
+
+bool GamepadInput::CanCycleTool() const {
+    const bool ascent = (m_context.noclip || m_context.swimming) &&
+                        m_bindings.Same(InputAction::NextTool, InputAction::NoclipUp);
+    return m_bindings.Get(InputAction::NextTool).has_value() && !ascent;
+}
+
+void GamepadInput::RestoreHandsIfStranded() {
+    if (m_context.swimming && m_tool != PadTool::Hands && !CanCycleTool()) {
+        ChangeTool(PadTool::Hands, m_pressure);
+    }
+}
+
+void GamepadInput::SetModeContext(const PadModeContext& context) {
+    const bool entering_water = context.swimming && !m_context.swimming;
     m_context = context;
+    // A separate keyboard or mouse press may still cycle tools once in the water.
+    if (entering_water) {
+        RestoreHandsIfStranded();
+    }
 }
 
 bool GamepadInput::NavigationPressed(InputAction action) const {
     const auto button = m_bindings.Get(action);
-    const auto modifier = m_bindings.Modifier(action);
-    return button.has_value() && m_navigationPressed.test(Index(*button)) &&
-           (!modifier || (m_navigationHeld.test(Index(*modifier)) &&
-                          !m_navigationBlocked.test(Index(*modifier))));
+    return button && m_navigationPressed.test(Index(*button)) &&
+           m_claims[Index(*button)].Owns(m_bindings.Modifier(action));
 }
 
 GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
@@ -177,9 +200,10 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
         m_navigationHeld.reset();
         m_quarantined.reset();
         m_triggerDown.reset();
+        m_pressure.reset();
         ResetTool();
         m_navigationBlocked.reset();
-        m_consumed.reset();
+        m_claims = {};
         m_leftStickQuarantined = false;
         m_rightStickQuarantined = false;
     }
@@ -207,22 +231,32 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
         down.reset(i);
     const std::array<GamepadButton, 2> trigger_buttons = {GamepadButton::LeftTrigger,
                                                           GamepadButton::RightTrigger};
+    // A partial squeeze can already lean. Claim it before the digital edge so
+    // crossing the threshold cannot hand it to a competing chord.
+    const auto previous_pressure = m_pressure;
+    m_pressure = down;
     for (std::size_t i = 0; i < trigger_buttons.size(); ++i) {
         const std::size_t bit = Index(trigger_buttons[i]);
         const bool now = m_triggerDown.test(bit) ? triggers[i] > m_config.trigger_release
                                                  : triggers[i] >= m_config.trigger_press;
         m_triggerDown.set(bit, now);
         down.set(bit, now);
+        m_pressure.set(bit, now || (gate.gameplay_allowed && triggers[i] > 0.0f));
     }
 
     // A held button cannot become a new owner's modifier, even on a device swap.
     if (fresh || revision_changed) {
         m_navigationBlocked |= (fresh ? down : m_navigationHeld);
+        m_claims = {};
+        m_quarantined = m_pressure;
     }
     m_navigationBlocked &= down;
+    m_quarantined &= m_pressure;
     const auto previous = m_navigationHeld;
     m_navigationPressed = down & ~previous & ~m_navigationBlocked;
     m_navigationHeld = down;
+    const auto blocked = gate.gameplay_allowed ? m_quarantined : m_navigationBlocked;
+    ClaimButtons(gate, down & ~blocked, m_pressure & ~blocked);
     m_menuPressed = NavigationPressed(InputAction::Pause);
     if (gate.gameplay_allowed) {
         m_navigationPressed.reset();
@@ -230,23 +264,18 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
 
     const bool interrupted = fresh || revision_changed || !gate.gameplay_allowed || m_menuPressed;
     if (interrupted) {
-        m_quarantined = down;
+        m_quarantined = m_pressure;
         m_nextTap.reset();
         m_holdSince.reset();
     }
     const bool block_sticks =
         fresh || revision_changed || (!gate.gameplay_allowed && !gate.free_camera);
-    if (block_sticks) {
-        m_consumed.reset();
-        m_activeChords.reset();
-        m_previousPressure.reset();
-    }
     m_leftStickQuarantined = !Centered(left) && (block_sticks || m_leftStickQuarantined);
     m_rightStickQuarantined = !Centered(right) && (block_sticks || m_rightStickQuarantined);
     if (!gate.gameplay_allowed || m_menuPressed) {
         if (gate.free_camera) {
             GamepadFrame motion;
-            ResolveButtons(motion, down & ~m_navigationBlocked, m_navigationPressed, true);
+            ResolveButtons(motion, down & ~m_navigationBlocked, m_navigationPressed, gate);
             m_camera.up = motion.held.test(Index(InputAction::NoclipUp));
             m_camera.down = motion.held.test(Index(InputAction::NoclipDown));
             m_camera.fast = motion.held.test(Index(InputAction::Sprint));
@@ -262,16 +291,15 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
 
     // A bumper may start a chord on a later poll. Commit only an unused release,
     // before resolving buttons that might already be down in the new tool.
-    const bool ascent = (m_context.noclip || m_context.swimming) &&
-                        m_bindings.Same(InputAction::NextTool, InputAction::NoclipUp);
-    if (ascent || m_nextTap != m_bindings.Get(InputAction::NextTool)) {
+    const bool can_cycle = CanCycleTool();
+    if (!can_cycle) {
         m_nextTap.reset();
     }
     const bool cycle = m_nextTap && !down.test(Index(*m_nextTap));
     if (cycle) {
-        ChangeTool(NextTool(m_tool), previous);
+        ChangeTool(NextTool(m_tool), previous_pressure);
+        m_quarantined &= m_pressure;
     }
-    m_quarantined &= down;
     const GamepadButtonSet effective = down & ~m_quarantined;
 
     if (!m_leftStickQuarantined) {
@@ -287,12 +315,12 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     if (!m_quarantined.test(Index(GamepadButton::RightTrigger)))
         frame.right_trigger = triggers[1];
 
-    ResolveButtons(frame, effective, effective & ~previous, false);
+    ResolveButtons(frame, effective, effective & ~previous, gate);
     constexpr auto kNext = Index(InputAction::NextTool);
-    if (!ascent && frame.pressed.test(kNext)) {
+    if (can_cycle && frame.pressed.test(kNext)) {
         m_nextTap = m_bindings.Get(InputAction::NextTool);
     } else if (m_nextTap && !m_bindings.Modifier(InputAction::NextTool) &&
-               m_consumed.test(Index(*m_nextTap))) {
+               m_claims[Index(*m_nextTap)].consumed) {
         // Releasing a chord's modifier first still completes a rebound tool tap.
         // Using the tap button for another chord consumes it.
         m_nextTap.reset();
@@ -304,56 +332,66 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     return frame;
 }
 
-void GamepadInput::ResolveButtons(GamepadFrame& frame,
-                                  const GamepadButtonSet& down,
-                                  const GamepadButtonSet& pressed,
-                                  bool camera) {
-    const auto in_scope = [&](InputAction action) {
-        if (camera) {
-            return CameraOnly(action) || CameraMotion(action);
-        }
-        return !CameraOnly(action) && action != InputAction::Pause &&
-               (action != InputAction::NoclipUp || m_context.noclip || m_context.swimming);
-    };
+bool GamepadInput::InScope(InputAction action, const GamepadGate& gate) const {
+    if (action == InputAction::Pause) {
+        return true;
+    }
+    if (gate.free_camera) {
+        return CameraOnly(action) || CameraMotion(action);
+    }
+    return gate.gameplay_allowed && !CameraOnly(action) &&
+           (action != InputAction::NoclipUp || m_context.noclip || m_context.swimming);
+}
 
-    // A partial trigger squeeze can already lean before it counts as a digital press.
-    auto pressure = down;
-    pressure.set(Index(GamepadButton::LeftTrigger), frame.left_trigger > 0.0f);
-    pressure.set(Index(GamepadButton::RightTrigger), frame.right_trigger > 0.0f);
-    GamepadActionSet active;
-    m_consumed &= down;
+void GamepadInput::ClaimButtons(const GamepadGate& gate,
+                                const GamepadButtonSet& down,
+                                const GamepadButtonSet& pressure) {
+    ++m_poll;
+    for (std::size_t bit = 0; bit < m_claims.size(); ++bit) {
+        auto& claim = m_claims[bit];
+        if (!pressure.test(bit)) {
+            claim = {};
+        } else if (claim.since == 0) {
+            claim.since = m_poll;
+        } else if (claim.modifier && !down.test(Index(*claim.modifier))) {
+            claim.modifier.reset(); // the primary stays consumed
+        }
+    }
+
     for (const auto& def : kInputActionDefs) {
         const auto action = def.action;
         const auto button = m_bindings.Get(action);
         const auto modifier = m_bindings.Modifier(action);
-        if (!in_scope(action) || !button || !modifier || !down.test(Index(*modifier))) {
+        if (!InScope(action, gate) || !button || !modifier || !down.test(Index(*modifier)) ||
+            !pressure.test(Index(*button))) {
             continue;
         }
-        const auto bit = Index(*button);
-        const bool lean = action == InputAction::LeanLeft || action == InputAction::LeanRight;
-        if (!(lean ? pressure : down).test(bit)) {
-            continue;
+        auto& primary = m_claims[Index(*button)];
+        auto& held = m_claims[Index(*modifier)];
+        // A late modifier can cancel a plain action, but cannot start or steal a chord.
+        primary.consumed = true;
+        held.consumed = true;
+        // Same-poll ties follow the fixed action registry order.
+        if (primary.since == m_poll &&
+            (!primary.modifier || held.since > m_claims[Index(*primary.modifier)].since)) {
+            primary.modifier = modifier;
         }
-        // A late modifier cancels the plain action but cannot start a chord. Neither
-        // plain action can resume just because the other half of the chord came up.
-        m_consumed.set(bit);
-        m_consumed.set(Index(*modifier));
-        const bool fresh = lean ? !m_previousPressure.test(bit) : pressed.test(bit);
-        active.set(Index(action), fresh || m_activeChords.test(Index(action)));
     }
-    m_previousPressure = pressure;
-    m_activeChords = active;
+}
 
+void GamepadInput::ResolveButtons(GamepadFrame& frame,
+                                  const GamepadButtonSet& down,
+                                  const GamepadButtonSet& pressed,
+                                  const GamepadGate& gate) const {
     for (const auto& def : kInputActionDefs) {
         const auto action = def.action;
         const auto button = m_bindings.Get(action);
-        if (!in_scope(action) || !button) {
+        if (!button || action == InputAction::Pause || !InScope(action, gate)) {
             continue;
         }
         const auto bit = Index(*button);
         const auto index = Index(action);
-        const bool owns = m_bindings.Modifier(action) ? active.test(index) : !m_consumed.test(bit);
-        if (!owns) {
+        if (!m_claims[bit].Owns(m_bindings.Modifier(action))) {
             continue;
         }
         frame.held.set(index, down.test(bit));
@@ -369,7 +407,7 @@ void GamepadInput::ResolveButtons(GamepadFrame& frame,
 }
 
 void GamepadInput::CycleTool() {
-    ChangeTool(NextTool(m_tool), m_navigationHeld);
+    ChangeTool(NextTool(m_tool), m_pressure);
 }
 
 void GamepadInput::ChangeTool(PadTool tool, const GamepadButtonSet& already_down) {
