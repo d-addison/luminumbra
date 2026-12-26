@@ -636,6 +636,9 @@ public:
     const entt::registry& GetRegistry() const {
         return m_registry;
     }
+    // Use patch or replace for changes to position, plant owner coordinates
+    // or plant species. Direct writes through get/view bypass EnTT's index
+    // notifications. The full-rebuild test mode checks this contract at selection.
     entt::registry& GetRegistry() {
         return m_registry;
     }

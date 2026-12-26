@@ -278,7 +278,8 @@ int RunReplicate(const ServerCliOptions& options) {
         if (arrow_active && physics && registry.valid(arrow_entity)) {
             // Jolt stepped the body in RunFixedTicks above; mirror its position.
             const Luminumbra::Vec3 apos = physics->get_body_position(arrow_body);
-            registry.get<Luminumbra::Components::TransformComponent>(arrow_entity).position = apos;
+            registry.patch<Luminumbra::Components::TransformComponent>(
+                arrow_entity, [&](auto& transform) { transform.position = apos; });
             // Despawn when the body comes to REST on the terrain (Jolt slept it), or it
             // fell below the world (no collision under it), or it times out -- whichever
             // first. Reliable removed_id that snapshot either way.

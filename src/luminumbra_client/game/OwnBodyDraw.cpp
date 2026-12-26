@@ -102,7 +102,8 @@ void OwnBody::Show(entt::registry& scene,
     m_skeleton = player.skeleton;
     player.pose = m_pose;
     player.palette = m_palette;
-    scene.get<Components::TransformComponent>(m_entity).position = glm::vec3(frame->model[3]);
+    scene.patch<Components::TransformComponent>(
+        m_entity, [&](auto& transform) { transform.position = glm::vec3(frame->model[3]); });
     pipeline.select_body_view(m_entity, frame, Rendering::BodyPass::Local);
 }
 

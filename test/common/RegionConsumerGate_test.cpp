@@ -1310,7 +1310,8 @@ TEST(RegionConsumerGate, IdentifiedAnnualAndPerennialReseedPassPersistentSnapsho
         ASSERT_TRUE(OpenLedger(session, jobs, directory / "input", ledger));
         auto& registry = session.GetRegistry();
         const auto parent = Plant(registry, 100.0f, parent_id);
-        registry.get<C::TransformComponent>(parent).position.z = 100.0f;
+        registry.patch<C::TransformComponent>(
+            parent, [](auto& transform) { transform.position.z = 100.0f; });
         Identify(registry, parent, parent_id);
         Ripen(registry, parent, perennial);
         ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
@@ -1507,7 +1508,8 @@ TEST(RegionConsumerGate, SessionLatchesExhaustedSharedAllocatorWithoutReseeding)
         ASSERT_TRUE(OpenLedger(session, jobs, temporary.Path().parent_path(), ledger));
         auto& registry = session.GetRegistry();
         const auto parent = Plant(registry, 100.0f, id);
-        registry.get<C::TransformComponent>(parent).position.z = 100.0f;
+        registry.patch<C::TransformComponent>(
+            parent, [](auto& transform) { transform.position.z = 100.0f; });
         Identify(registry, parent, id);
         Ripen(registry, parent, perennial);
         ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
@@ -2726,14 +2728,16 @@ TEST(RegionConsumerGate, SessionPhysicsFreezeResumesWithPlantsAndKeepsInactivePa
         auto* physics = session.GetPhysicsSystem();
         ASSERT_NE(physics, nullptr);
         const auto creature = Creature(registry, 513.0f);
-        auto& transform = registry.get<C::TransformComponent>(creature);
-        transform.position.y = 10000.0f;
+        const auto& transform = registry.get<C::TransformComponent>(creature);
+        registry.patch<C::TransformComponent>(creature,
+                                              [](auto& pose) { pose.position.y = 10000.0f; });
         const auto avatar = physics->create_avatar_character(transform.position);
         registry.emplace<C::CreaturePhysicsComponent>(creature, avatar);
         const float dt = static_cast<float>(session.GetSimulationClock().fixed_dt());
         // Enter the freeze already falling: the stored downward velocity must be discarded.
         physics->update_avatars(dt);
-        transform.position = physics->get_avatar_position(avatar);
+        registry.patch<C::TransformComponent>(
+            creature, [&](auto& pose) { pose.position = physics->get_avatar_position(avatar); });
         const auto frozen_position = transform.position;
         const auto plant = Plant(registry, 513.0f);
         registry.emplace<C::MortalComponent>(plant).lifespan_ticks = 10000u;
@@ -2798,8 +2802,9 @@ TEST(RegionConsumerGate, SessionMovingCreatureHitsFrozenCapsuleInEitherCreationO
             const bool frozen = (index == 0) != reversed;
             const auto creature = Creature(registry, frozen ? 512.5f : 511.0f);
             creatures[frozen ? 0u : 1u] = creature;
-            auto& tf = registry.get<C::TransformComponent>(creature);
-            tf.position.y = 10000.0f;
+            const auto& tf = registry.get<C::TransformComponent>(creature);
+            registry.patch<C::TransformComponent>(creature,
+                                                  [](auto& pose) { pose.position.y = 10000.0f; });
             registry.get<C::CreatureComponent>(creature).move_speed = 0.0f;
             registry.get<C::CreatureGenomeComponent>(creature).move_speed = 0.0f;
             registry.emplace<C::CreaturePhysicsComponent>(creature).avatar_index =
@@ -2847,12 +2852,14 @@ TEST(RegionConsumerGate, FrozenAvatarTeleportsAndRemovalLeaveNoStaleCollision) {
     ASSERT_NE(physics, nullptr);
     for (const bool destroy_entity : {false, true}) {
         const auto creature = Creature(registry, 513.0f);
-        auto& tf = registry.get<C::TransformComponent>(creature);
-        tf.position.y = 10000.0f;
+        const auto& tf = registry.get<C::TransformComponent>(creature);
+        registry.patch<C::TransformComponent>(creature,
+                                              [](auto& pose) { pose.position.y = 10000.0f; });
         const auto avatar = physics->create_avatar_character(tf.position);
         registry.emplace<C::CreaturePhysicsComponent>(creature, avatar);
         for (const float x : {513.0f, 517.0f}) {
-            tf.position.x = x;
+            registry.patch<C::TransformComponent>(creature,
+                                                  [x](auto& pose) { pose.position.x = x; });
             const auto before = PositionBits(tf.position);
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault().has_value());
@@ -3462,9 +3469,11 @@ TEST(RegionConsumerGate, SessionFreezesDeniedMotorWishesAndSuppressesAvatarInput
             for (std::size_t index = 0; index < creatures.size(); ++index) {
                 const auto entity = Creature(registry, 513.0f);
                 creatures[index] = entity;
-                auto& tf = registry.get<C::TransformComponent>(entity);
-                tf.position.y = 200.0f;
-                tf.position.z = 10.0f + static_cast<float>(index) * 50.0f;
+                const auto& tf = registry.get<C::TransformComponent>(entity);
+                registry.patch<C::TransformComponent>(entity, [index](auto& pose) {
+                    pose.position.y = 200.0f;
+                    pose.position.z = 10.0f + static_cast<float>(index) * 50.0f;
+                });
                 auto& cr = registry.get<C::CreatureComponent>(entity);
                 cr.is_predator = true;
                 cr.hunger = 0.8f;
@@ -4362,7 +4371,8 @@ TEST(RegionConsumerGate, SessionRetiresNewbornAfterCallbacksAndReleasesFrozenPhy
         registry.get<C::CreatureComponent>(child).eaten = true;
         registry.get<C::DecayComponent>(child).decay_duration = 1;
         const Luminumbra::Vec3 position(10.0f, 10000.0f, 10.0f);
-        registry.get<C::TransformComponent>(child).position = position;
+        registry.patch<C::TransformComponent>(
+            child, [&](auto& transform) { transform.position = position; });
         auto* physics = session.GetPhysicsSystem();
         ASSERT_NE(physics, nullptr);
         const auto avatar = physics->create_avatar_character(position);
@@ -4425,7 +4435,8 @@ TEST(RegionConsumerGate, SessionContinuousBreedingAndDeathReuseRetiredAvatarSlot
             registry.get<C::CreatureGenomeComponent>(father) = father_genome;
             for (const auto parent : {mother, father}) {
                 registry.get<C::CreatureComponent>(parent) = healthy;
-                registry.get<C::TransformComponent>(parent).position = {10, 10000, 10};
+                registry.patch<C::TransformComponent>(
+                    parent, [](auto& transform) { transform.position = {10, 10000, 10}; });
             }
             ASSERT_EQ(AI::RunMatingResolveOnTick(registry, cycle, 985).born, 1);
             const auto born = registry.view<AI::ReproductionBorn>();
@@ -4594,7 +4605,8 @@ TEST(RegionConsumerGate, SessionLegacyResourceFieldsAndDecayRemainFullRate) {
     session.SetActiveRegionsEnabled(false);
     auto& registry = session.GetRegistry();
     const auto plant = Plant(registry, 0.0f);
-    registry.get<C::TransformComponent>(plant).position.z = 0.0f;
+    registry.patch<C::TransformComponent>(plant,
+                                          [](auto& transform) { transform.position.z = 0.0f; });
     registry.emplace<C::WaterSourceComponent>(plant).output = 80;
     registry.emplace<C::SoilFeederComponent>(plant).uptake = 0;
     registry.emplace<C::MortalComponent>(plant).dead = 1;

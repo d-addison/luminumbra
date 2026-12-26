@@ -381,7 +381,8 @@ TEST_P(SimBudgetWorldParity, PollinationIndexMatchesBruteForceWorldHash) {
             registry.emplace_or_replace<C::PollinationTag>(plant);
             registry.emplace_or_replace<C::PollinationComponent>(plant);
             // Coincident donors exercise identity ties.
-            registry.get<C::TransformComponent>(plant).position = {0.0f, 0.0f, 0.0f};
+            registry.patch<C::TransformComponent>(
+                plant, [](auto& transform) { transform.position = {0.0f, 0.0f, 0.0f}; });
             ++count;
         }
         ASSERT_GE(count, 2u);

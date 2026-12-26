@@ -412,7 +412,7 @@ CoarseTravel AdvanceCoarseCreature(CreatureBodyComponent& body,
 void PublishCreatureBody(entt::registry& registry, entt::entity entity) {
     const auto& body = registry.get<CreatureBodyComponent>(entity);
     const auto& s = body.state;
-    auto& position = registry.get<C::TransformComponent>(entity).position;
+    auto position = registry.get<C::TransformComponent>(entity).position;
     const auto place = [](float& metres, std::int64_t mm, float shown) {
         if (metres != shown && CreatureMillimetres(metres) != mm)
             metres = shown;
@@ -422,6 +422,10 @@ void PublishCreatureBody(entt::registry& registry, entt::entity entity) {
           s.position_mm[1],
           static_cast<float>(static_cast<double>(s.position_mm[1]) / 1000));
     place(position.z, s.position_mm[2], CreatureHorizontalMetres(s.position_mm[2]));
+    if (position != registry.get<C::TransformComponent>(entity).position) {
+        registry.patch<C::TransformComponent>(
+            entity, [&](auto& transform) { transform.position = position; });
+    }
     auto& motion = registry.get<C::CreatureLocomotionStateComponent>(entity);
     const auto speed = [](float& metres, std::int32_t mm) {
         if (std::lround(static_cast<double>(metres) * 1000) != mm)

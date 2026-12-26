@@ -310,10 +310,11 @@ void RestoreFull(entt::registry& registry,
                  entt::entity entity,
                  const C::CreatureCoarseComponent& state) {
     const auto& owner = registry.get<C::CreatureRegionComponent>(entity);
-    auto& position = registry.get<C::TransformComponent>(entity).position;
-    position = {coarse::Metres(state.x_mm, owner.owner_x),
-                static_cast<float>(static_cast<double>(state.y_mm) / 1000),
-                coarse::Metres(state.z_mm, owner.owner_z)};
+    registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
+        transform.position = {coarse::Metres(state.x_mm, owner.owner_x),
+                              static_cast<float>(static_cast<double>(state.y_mm) / 1000),
+                              coarse::Metres(state.z_mm, owner.owner_z)};
+    });
     const auto pressure = [](std::uint32_t value) {
         return static_cast<float>(value) / coarse::kPpm;
     };
@@ -485,8 +486,10 @@ void GameSession::AdvanceCreatureRegions() {
             RestoreFull(m_registry, entity, state);
             RestoreFlightAltitude(entity);
             // Distant animals walk without collision, so one can arrive inside a trunk.
-            auto& place = m_registry.get<C::TransformComponent>(entity).position;
-            place = World::AnimalGroundClearOfSolids(*m_worldSystem, place).value_or(place);
+            m_registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
+                auto& place = transform.position;
+                place = World::AnimalGroundClearOfSolids(*m_worldSystem, place).value_or(place);
+            });
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
             EnterCoarseSimulation(entity);
@@ -769,9 +772,11 @@ void GameSession::RestoreFlightAltitude(entt::entity entity) {
     terrain.water = [this](float x, float z) {
         return m_worldSystem->WaterLevelAt(x, z);
     };
-    auto& position = m_registry.get<C::TransformComponent>(entity).position;
-    position.y = luminumbra::ai::FlightHeightAt(
-        *species->flight, terrain, flight->agl, position.x, position.z);
+    m_registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
+        auto& position = transform.position;
+        position.y = luminumbra::ai::FlightHeightAt(
+            *species->flight, terrain, flight->agl, position.x, position.z);
+    });
 }
 
 } // namespace Luminumbra::world

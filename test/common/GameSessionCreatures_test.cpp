@@ -745,7 +745,8 @@ void Plant(CreatureWorld& world, unsigned cap, entt::entity& e) {
     ASSERT_TRUE(ledger.allocate_persistent_id(id));
     e = TestSupport::ClockTestPlant(r, plantPosition, id);
     r.emplace<C::PlantRegionComponent>(e, id, 0, 0, 0u);
-    r.get<C::PlantGrowthComponent>(e).species_id = F::SpeciesId16("wheat");
+    r.patch<C::PlantGrowthComponent>(
+        e, [](auto& growth) { growth.species_id = F::SpeciesId16("wheat"); });
     r.emplace<C::MortalComponent>(e).age_ticks = 10;
 }
 TEST(GameSessionCreatures, PlantCadenceUsesSpeciesPhaseWithoutAdvancingPages) {

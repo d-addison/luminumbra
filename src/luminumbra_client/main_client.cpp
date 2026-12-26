@@ -7309,7 +7309,7 @@ int main(int argc, char* argv[]) {
                     g_app.foragers.cellHeight.clear();
                 for (auto e : fgview) {
                     const auto& fg = fgview.get<Luminumbra::Components::ForagerComponent>(e);
-                    auto& tf = fgview.get<Luminumbra::Components::TransformComponent>(e);
+                    const auto& tf = fgview.get<Luminumbra::Components::TransformComponent>(e);
                     totalDeliveries += fg.deliveries;
                     ++antCount;
                     // Belt-and-suspenders with the ForagingSystem clamp: never map an off-grid cell
@@ -7320,8 +7320,7 @@ int main(int argc, char* argv[]) {
                         continue;
                     const float wx = gameSession->ScentCellToWorldX(fg.cell_x);
                     const float wz = gameSession->ScentCellToWorldZ(fg.cell_z);
-                    tf.position.x = wx;
-                    tf.position.z = wz;
+                    Luminumbra::Vec3 ant_position{wx, tf.position.y, wz};
                     if (fws) {
                         const std::uint32_t cellKey =
                             (static_cast<std::uint32_t>(fg.cell_x) << 16) |
@@ -7331,7 +7330,11 @@ int main(int argc, char* argv[]) {
                             it = g_app.foragers.cellHeight
                                      .emplace(cellKey, fws->GetTerrainHeightAt(wx, wz))
                                      .first;
-                        tf.position.y = it->second + 0.15f;
+                        ant_position.y = it->second + 0.15f;
+                    }
+                    if (tf.position != ant_position) {
+                        freg.patch<Luminumbra::Components::TransformComponent>(
+                            e, [&](auto& transform) { transform.position = ant_position; });
                     }
                 }
                 if (antCount > 0) {

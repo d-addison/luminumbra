@@ -75,8 +75,9 @@ bool ScenarioRunnerImpl::driveBodyViews() {
         body_view_solids = SpawnMesh(registry, 1);
         registry.get<Luminumbra::Components::SkinnedMeshComponent>(body_view_owner).meshPath =
             body_view_stage->body_mesh;
-        registry.get<Luminumbra::Components::TransformComponent>(body_view_solids).position =
-            body_view_stage->origin;
+        registry.patch<Luminumbra::Components::TransformComponent>(
+            body_view_solids,
+            [&](auto& transform) { transform.position = body_view_stage->origin; });
         registry.get<luminumbra::animation::AnimationPlayerComponent>(body_view_solids).palette = {
             1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     }
@@ -86,8 +87,9 @@ bool ScenarioRunnerImpl::driveBodyViews() {
     const bool eye = image % 2 == 0;
     registry.get<Luminumbra::Components::SkinnedMeshComponent>(body_view_solids).meshPath =
         shot.stage_mesh;
-    registry.get<Luminumbra::Components::TransformComponent>(body_view_owner).position =
-        glm::vec3(shot.frame->model[3]);
+    registry.patch<Luminumbra::Components::TransformComponent>(
+        body_view_owner,
+        [&](auto& transform) { transform.position = glm::vec3(shot.frame->model[3]); });
     registry.get<luminumbra::animation::AnimationPlayerComponent>(body_view_owner).palette =
         shot.frame->palette;
     renderPipeline.select_body_view(body_view_owner,

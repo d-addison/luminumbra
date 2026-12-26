@@ -159,6 +159,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -831,24 +832,10 @@ public:
     FoliageParticipants(FoliageParticipants&&) = delete;
     FoliageParticipants& operator=(FoliageParticipants&&) = delete;
 
-    void Rebuild() {
-        m_owners.clear();
-        m_members.clear();
-        m_plantPhases.clear();
-        m_candidates.clear();
-        m_selectedOwners.clear();
-        luminumbra::foliage::stage_detail::Participants(
-            [&]<typename T> {
-                for (const auto entity : m_original.view<const T>()) {
-                    Changed(m_original, entity);
-                }
-            },
-            m_secondary);
-    }
     bool Matches(const FoliageParticipants& other) const {
         return m_members == other.m_members && m_owners == other.m_owners &&
-               m_plantPhases == other.m_plantPhases && m_candidates == other.m_candidates &&
-               m_selectedOwners == other.m_selectedOwners;
+               m_plantCounts == other.m_plantCounts && m_plantPhases == other.m_plantPhases &&
+               m_candidates == other.m_candidates && m_selectedOwners == other.m_selectedOwners;
     }
     std::uint64_t member_changes() const {
         return m_memberChanges;
@@ -877,22 +864,15 @@ public:
         }
         m_changes.reserve(std::min(kSlotCount, m_changes.size() + count + m_selected));
     }
-    entt::registry Select(const luminumbra::foliage::RegionalFoliageWindows& windows,
-                          const luminumbra::ai::CreatureTickAdmission* admission,
-                          const GameSession& session,
-                          const WorldClock& clock,
-                          RegionConsumerGate::PlantWindows& plants,
-                          bool same_owners) {
-        auto plant_window = plants.begin();
-        const auto* policy = session.GetDistantPolicy();
-        namespace Comp = Luminumbra::Components;
-        std::vector<entt::entity> extras;
-        const auto add_extra = [&](entt::entity entity) {
-            if (m_candidates.insert(entity).second) {
-                extras.push_back(entity);
-            }
-        };
+    // Only changed slots can transfer the last plant out of an idle owner.
+    // Count them before selection, even when no region is due this tick.
+    template<typename Notify>
+    void ApplyChanges(const GameSession& session, bool idle, const Notify& notify) {
+        std::vector<RegionKey> changed_plants;
         for (const auto entity : m_changes) {
+            if (idle) {
+                ChangeSlot(entity) = kAbsent;
+            }
             ++m_visits;
             const auto index = static_cast<std::size_t>(entt::to_entity(entity));
             const auto old = m_members.find(index);
@@ -902,6 +882,13 @@ public:
             }
             if (old != m_members.end()) {
                 const auto& prior = old->second;
+                if (prior.plant && prior.owner) {
+                    auto& count = m_plantCounts.at(*prior.owner);
+                    if (--count == 0) {
+                        m_plantCounts.erase(*prior.owner);
+                        changed_plants.push_back(*prior.owner);
+                    }
+                }
                 m_candidates.erase(prior.entity);
                 auto& bucket = m_owners.at(prior.owner);
                 bucket.erase(prior.entity);
@@ -921,6 +908,12 @@ public:
             if (member) {
                 m_members.emplace(index, *member);
                 m_owners[member->owner].insert(entity);
+                if (member->plant && member->owner) {
+                    auto& count = m_plantCounts[*member->owner];
+                    if (++count == 1) {
+                        changed_plants.push_back(*member->owner);
+                    }
+                }
                 if (member->phase) {
                     m_plantPhases[*member->phase].insert(entity);
                 }
@@ -930,6 +923,31 @@ public:
                 ++m_memberChanges;
             }
         }
+        if (idle) {
+            m_changes.clear();
+            m_selectedOwners.clear();
+            m_candidates.clear();
+        }
+        for (const auto key : changed_plants) {
+            notify(key, m_plantCounts.contains(key));
+        }
+    }
+    entt::registry Select(const luminumbra::foliage::RegionalFoliageWindows& windows,
+                          const luminumbra::ai::CreatureTickAdmission* admission,
+                          const GameSession& session,
+                          const WorldClock& clock,
+                          RegionConsumerGate::PlantWindows& plants,
+                          bool same_owners,
+                          bool reference) {
+        auto plant_window = plants.begin();
+        const auto* policy = session.GetDistantPolicy();
+        namespace Comp = Luminumbra::Components;
+        std::vector<entt::entity> extras;
+        const auto add_extra = [&](entt::entity entity) {
+            if (m_candidates.insert(entity).second) {
+                extras.push_back(entity);
+            }
+        };
         if (!same_owners) {
             SelectOwners(windows);
         }
@@ -955,6 +973,9 @@ public:
                     }
                 }
             }
+        }
+        if (reference) {
+            RebuildAndCheck(session, windows, clock, admission, extras);
         }
         std::vector<entt::entity> ordered;
         ordered.reserve(m_candidates.size());
@@ -1021,6 +1042,71 @@ public:
     }
 
 private:
+    // Reconstruct from the live component pools, without using the signal queue
+    // or the retained owner buckets. Check before replacing the selection so
+    // a missed notification cannot be silently repaired by the reference pass.
+    void RebuildAndCheck(const GameSession& session,
+                         const luminumbra::foliage::RegionalFoliageWindows& windows,
+                         const WorldClock& clock,
+                         const luminumbra::ai::CreatureTickAdmission* admission,
+                         std::vector<entt::entity>& extras) {
+        const auto retained = std::exchange(m_candidates, {});
+        const auto members = std::exchange(m_members, {});
+        const auto counts = std::exchange(m_plantCounts, {});
+        m_owners.clear();
+        m_plantPhases.clear();
+        m_selectedOwners.clear();
+        extras.clear();
+        if (!windows.elapsed.empty()) {
+            m_selectedOwners.insert(std::nullopt);
+        }
+        for (const auto& [key, elapsed] : windows.elapsed) {
+            m_selectedOwners.insert(key);
+        }
+        luminumbra::foliage::stage_detail::Participants(
+            [&]<typename T> {
+                for (const auto entity : m_original.view<const T>()) {
+                    const auto index = static_cast<std::size_t>(entt::to_entity(entity));
+                    if (m_members.contains(index)) {
+                        continue;
+                    }
+                    const auto member = Resolve(entity, session);
+                    if (!member) {
+                        // An admitted mover can lack a valid post-move anchor.
+                        if constexpr (std::is_same_v<T, Components::CreatureComponent>) {
+                            if (admission && admission->Allows(entity)) {
+                                m_candidates.insert(entity);
+                                extras.push_back(entity);
+                            }
+                        }
+                        continue;
+                    }
+                    m_members.emplace(index, *member);
+                    m_owners[member->owner].insert(entity);
+                    if (member->plant && member->owner) {
+                        ++m_plantCounts[*member->owner];
+                    }
+                    const bool creature = m_original.all_of<Components::CreatureComponent>(entity);
+                    bool extra = creature && admission && admission->Allows(entity);
+                    if (member->phase) {
+                        m_plantPhases[*member->phase].insert(entity);
+                        const auto [shift, phase] = *member->phase;
+                        const auto mask = (std::uint64_t{1} << shift) - 1;
+                        extra = extra || (clock.tick() & mask) == phase;
+                    }
+                    if (m_selectedOwners.contains(member->owner)) {
+                        m_candidates.insert(entity);
+                    } else if (extra) {
+                        m_candidates.insert(entity);
+                        extras.push_back(entity);
+                    }
+                }
+            },
+            m_secondary);
+        if (retained != m_candidates || members != m_members || counts != m_plantCounts) {
+            throw std::logic_error("Foliage ownership changed without a registry notification");
+        }
+    }
     void SelectOwners(const luminumbra::foliage::RegionalFoliageWindows& windows) {
         // Keep the union in handle order. Only owners entering or leaving this
         // schedule need their buckets visited. Unowned opt-ins follow any due key.
@@ -1069,10 +1155,12 @@ private:
     }
     using Phase = std::pair<std::uint8_t, std::uint32_t>;
     std::map<Phase, std::set<entt::entity>> m_plantPhases;
+    std::map<RegionKey, std::size_t> m_plantCounts;
     struct Member {
         entt::entity entity;
         std::optional<RegionKey> owner;
         std::optional<Phase> phase;
+        bool plant = false;
         bool operator==(const Member&) const = default;
     };
     std::optional<Member> Resolve(entt::entity entity, const GameSession& session) const {
@@ -1087,7 +1175,7 @@ private:
         if (!participant) {
             return {};
         }
-        Member result{entity, {}, {}};
+        Member result{entity, {}, {}, m_original.all_of<Comp::PlantTag>(entity)};
         const auto* owner = m_original.try_get<const Comp::PlantRegionComponent>(entity);
         const auto* transform = m_original.try_get<const Comp::TransformComponent>(entity);
         if (owner) {
@@ -1368,6 +1456,61 @@ struct GameSession::FoliageStep {
             }
         }
     }
+    // The differential session derives both directions from current authority.
+    // In particular, an eviction need not appear in a transition list.
+    void RebuildReferenceSchedule(const ActiveRegionLedger& ledger) {
+        cadences.clear();
+        cadence_owners.clear();
+        pending.clear();
+        for (const auto& [key, record] : ledger.records()) {
+            if (record.state == RegionState::Frozen) {
+                continue;
+            }
+            cadences.emplace(key, std::pair{record.cadence_shift, record.cadence_phase});
+            cadence_owners[record.cadence_shift][record.cadence_phase].insert(key);
+            if (record.frozen_at != 0) {
+                pending.insert(key);
+            }
+        }
+    }
+    void RebuildReferenceDeadlines(const GameSession& session) {
+        // Read the published pages and surviving plants directly. Private
+        // admissions, candidate handles and the incremental deadline queues
+        // cannot establish that an owner still has inputs to protect.
+        const auto& ledger = session.m_activeRegionLedger;
+        owner_deadlines.clear();
+        input_deadlines.clear();
+        stale_inputs.clear();
+        const auto include = [&](RegionKey key) {
+            const auto found = ledger.records().find(key);
+            if (found == ledger.records().end() || found->second.state == RegionState::Frozen) {
+                return;
+            }
+            const auto prior = FoliageInputPriorTick(found->second, ledger.foliage_completion(key));
+            const auto deadline = prior + luminumbra::foliage::FoliageWindowReplay::kStepBudget;
+            if (deadline <= session.m_worldClock.tick()) {
+                stale_inputs.insert(key);
+            } else if (owner_deadlines.emplace(key, deadline).second) {
+                input_deadlines[deadline].insert(key);
+            }
+        };
+        for (const auto* channel :
+             {&session.m_fieldPages.soil(), &session.m_fieldPages.irrigation()}) {
+            for (const auto& [page, data] : channel->pages()) {
+                include(FieldPageState::region_of_scent_cell({page.x * 16, page.z * 16}));
+            }
+        }
+        const auto& published = session.m_registry;
+        for (const auto entity : published.view<const Components::PlantTag>()) {
+            const auto* owner = published.try_get<Components::PlantRegionComponent>(entity);
+            const auto* transform = published.try_get<Components::TransformComponent>(entity);
+            if (owner) {
+                include({owner->owner_x, owner->owner_z});
+            } else if (transform && ActiveRegionLedger::valid_anchor(transform->position)) {
+                include(ActiveRegionLedger::region_at(transform->position));
+            }
+        }
+    }
     static void Initialize(GameSession& session) {
         if (!session.m_activeRegionsEnabled || session.m_foliageStep) {
             return;
@@ -1381,12 +1524,22 @@ struct GameSession::FoliageStep {
                 luminumbra::foliage::FoliagePriorTick(
                     record, session.m_activeRegionLedger.foliage_completion(key)));
             step.committed_ticks.emplace(key, record.last_ticked);
-            step.IndexOwner(key, record);
-            if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
-                step.pending.insert(key);
+            if (!session.m_rebuildFoliageEachTick) {
+                step.IndexOwner(key, record);
+                if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
+                    step.pending.insert(key);
+                }
             }
         }
         step.RebuildFieldOwners(session);
+        if (session.m_rebuildFoliageEachTick) {
+            step.RebuildReferenceSchedule(session.m_activeRegionLedger);
+            step.RebuildReferenceDeadlines(session);
+            session.m_registry.ctx().emplace<luminumbra::foliage::FarmingReplayGate>();
+            step.UpdateFarmingGate(session);
+            session.m_foliageStep = std::move(candidate);
+            return;
+        }
         auto history_owners = step.field_owners;
         // Bootstrap only: participants without field pages still own history.
         // Match selection's explicit-owner precedence and incomplete opt-ins.
@@ -1506,6 +1659,27 @@ struct GameSession::FoliageStep {
             }
         }
     }
+    void UpdateParticipants(const GameSession& session, bool idle) {
+        participants.ApplyChanges(session, idle, [&](RegionKey key, bool populated) {
+            // Publication replaces due deadlines. Off phase, only a change
+            // to the first or last plant can affect an owner without fields.
+            if (session.m_rebuildFoliageEachTick || windows.elapsed.contains(key) ||
+                field_owners.contains(key)) {
+                return;
+            }
+            if (!populated) {
+                RemoveDeadline(key);
+                return;
+            }
+            const auto& ledger = session.m_activeRegionLedger;
+            const auto found = ledger.records().find(key);
+            if (found != ledger.records().end() && found->second.state != RegionState::Frozen &&
+                !owner_deadlines.contains(key) && !stale_inputs.contains(key)) {
+                TrackInputs(key,
+                            FoliageInputPriorTick(found->second, ledger.foliage_completion(key)));
+            }
+        });
+    }
     void Begin(GameSession& session,
                bool preflight,
                const WorldClock& clock,
@@ -1523,10 +1697,8 @@ struct GameSession::FoliageStep {
         const bool changed_outside_step =
             committed && (soil_revision != session.m_fieldPages.soil().revision() ||
                           irrigation_revision != session.m_fieldPages.irrigation().revision());
-        if (changed_outside_step || session.m_rebuildFoliageEachTick) {
-            RebuildFieldOwners(session);
-        }
         if (!committed || changed_outside_step || session.m_rebuildFoliageEachTick) {
+            RebuildFieldOwners(session);
             ResetCandidate();
         }
         committed = false;
@@ -1541,11 +1713,17 @@ struct GameSession::FoliageStep {
             field_windows.erase(key);
             return true;
         });
-        if (step.windows.elapsed.empty() &&
-            (!session.m_distantPolicy || !session.m_distantPolicy->HasPlantRules())) {
-            // Pending resumes were included above. With no participating owners,
-            // avoid traversing even the opted-in foliage component pools.
+        const bool idle = step.windows.elapsed.empty() &&
+                          (!session.m_distantPolicy || !session.m_distantPolicy->HasPlantRules());
+        UpdateParticipants(session, idle);
+        if (idle) {
             plant_windows.clear();
+            if (session.m_rebuildFoliageEachTick) {
+                // Also check ownership while all regions are between phases.
+                // Only the reference session visits live pools on an idle tick.
+                (void)participants.Select(
+                    windows, nullptr, session, clock, plant_windows, false, true);
+            }
             border_revision.reset();
             step.borders.clear();
             step.border_fluxes.clear();
@@ -1586,12 +1764,16 @@ struct GameSession::FoliageStep {
             }
         }
         if (session.m_rebuildFoliageEachTick) {
-            participants.Rebuild();
             plant_windows.clear();
         }
         const bool reuse_selection = !preflight && same_schedule;
-        auto selected = participants.Select(
-            step.windows, admission, session, clock, plant_windows, reuse_selection);
+        auto selected = participants.Select(step.windows,
+                                            admission,
+                                            session,
+                                            clock,
+                                            plant_windows,
+                                            reuse_selection,
+                                            session.m_rebuildFoliageEachTick);
         // Admission is shared by every creation/load path through the sealed
         // registry selection. No live page is inserted before publication.
         const auto admit = [&](entt::entity entity, bool soil) {
@@ -1663,7 +1845,22 @@ struct GameSession::FoliageStep {
                                  schedule.evicted.empty() && schedule.transitions.empty() &&
                                  !session.m_rebuildFoliageEachTick;
         same_schedule = consecutive && ordinary && prior_schedule == schedule.due;
-        UpdateIndexes(session, same_schedule);
+        if (session.m_rebuildFoliageEachTick) {
+            RebuildReferenceSchedule(ledger);
+            // Retain only actual history. A first encounter must still look
+            // absent to window construction, even after scheduling stamped it.
+            const auto absent = [&](const auto& entry) {
+                return !ledger.records().contains(entry.first);
+            };
+            std::erase_if(last_ticks, absent);
+            std::erase_if(committed_ticks, absent);
+            std::erase_if(deferred, [&](RegionKey key) { return !cadences.contains(key); });
+            for (std::size_t index = 0; index < schedule.due.size(); ++index) {
+                committed_ticks.try_emplace(schedule.due[index], schedule.prior_ticks[index]);
+            }
+        } else {
+            UpdateIndexes(session, same_schedule);
+        }
         if (same_schedule) {
             return;
         }
@@ -1803,6 +2000,9 @@ struct GameSession::FoliageStep {
             }
             auto clock = session.m_worldClock;
             clock.set_tick(clock.tick() + 1);
+            if (session.m_rebuildFoliageEachTick) {
+                step.RebuildReferenceSchedule(session.m_activeRegionLedger);
+            }
             std::set<RegionKey> selected(step.deferred);
             for (const auto& [shift, phases] : step.cadence_owners) {
                 const auto phase =
@@ -1888,13 +2088,15 @@ struct GameSession::FoliageStep {
             // Early tick consumers move creatures and may allocate identities.
             // Refresh their live payloads; only feeder absorption changed during
             // historical replay, whose sources stayed sealed between updates.
+            step.UpdateParticipants(session, false);
             auto selected = step.participants.Select(
                 step.windows,
                 session.m_registry.ctx().find<luminumbra::ai::CreatureTickAdmission>(),
                 session,
                 session.m_worldClock,
                 step.plant_windows,
-                true);
+                true,
+                session.m_rebuildFoliageEachTick);
             for (auto entity :
                  step.registry.registry().view<const Components::SoilFeederComponent>()) {
                 if (auto* feeder = selected.try_get<Components::SoilFeederComponent>(entity)) {
@@ -1927,6 +2129,10 @@ struct GameSession::FoliageStep {
             if (!step.RestoreUnpublishedTicks(session)) {
                 throw std::runtime_error("Foliage stamp rollback refused");
             }
+            // Only the deferred keys survive. The cursor and its private pages
+            // will be captured again for the next tick's actual windows.
+            step.replay.reset();
+            step.ResetCandidate();
             return nullptr;
         }
         if (!step.RestoreUnpublishedTicks(session)) {
@@ -1959,7 +2165,9 @@ struct GameSession::FoliageStep {
         if (!step.has_registry_work && step.pages.empty() && step.windows.resumes.empty()) {
             step.prepared = false;
             step.registry.Abort();
-            step.RefreshInputGate(session);
+            if (!session.m_rebuildFoliageEachTick) {
+                step.RefreshInputGate(session);
+            }
             return nullptr;
         }
         step.active = true;
@@ -2180,6 +2388,9 @@ struct GameSession::FoliageStep {
         }
         registry.PreparePublication(session.m_registry);
         participants.ReservePublication(registry.birth_handles());
+        if (session.m_rebuildFoliageEachTick) {
+            return;
+        }
         RefreshInputGate(session);
         publication_deadlines.clear();
         publication_owner_deadlines.clear();
@@ -2235,7 +2446,9 @@ struct GameSession::FoliageStep {
         session.m_activeRegionLedger.commit_foliage_completions();
         for (const auto& [key, token] : windows.resumes) {
             session.m_activeRegionLedger.acknowledge_resume(key, token);
-            pending.erase(key);
+            if (!session.m_rebuildFoliageEachTick) {
+                pending.erase(key);
+            }
         }
         CommitTicks(session);
         published_tick = session.m_worldClock.tick();
@@ -2245,7 +2458,9 @@ struct GameSession::FoliageStep {
         UpdateFarmingGate(session);
     }
     void CommitTicks(GameSession& session) noexcept {
-        PublishInputDeadlines();
+        if (!session.m_rebuildFoliageEachTick) {
+            PublishInputDeadlines();
+        }
         for (const auto& [key, elapsed] : windows.elapsed) {
             last_ticks.find(key)->second = session.m_worldClock.tick();
             committed_ticks.find(key)->second = session.m_worldClock.tick();
@@ -2298,16 +2513,34 @@ bool GameSession::SameFoliageIndexes(const GameSession& other) const {
     }
     const auto& a = *m_foliageStep;
     const auto& b = *other.m_foliageStep;
+    if (a.target_tick != b.target_tick || a.blocked != b.blocked || a.prepared != b.prepared ||
+        a.committed != b.committed || a.incomplete != b.incomplete || a.deferred != b.deferred ||
+        a.replay_work != b.replay_work) {
+        return false;
+    }
+    if (a.prepared) {
+        if (!a.replay || !b.replay || !a.replay->SameProgress(*b.replay) ||
+            a.advanced != b.advanced || a.advanced_steps != b.advanced_steps ||
+            a.states != b.states ||
+            m_fieldPages.soil().pages() != other.m_fieldPages.soil().pages() ||
+            m_fieldPages.irrigation().pages() != other.m_fieldPages.irrigation().pages()) {
+            return false;
+        }
+    }
     const auto matches = [](const FoliageStep& step, const FieldPageState& live) {
         namespace fol = luminumbra::foliage;
+        const auto& owners = step.prepared ? step.replay->owners() : step.interiors;
         for (const auto& [key, elapsed] : step.field_windows) {
-            if (elapsed != 0 && !step.interiors.contains(key)) {
+            if (elapsed != 0 && !owners.contains(key)) {
                 return false;
             }
         }
-        for (const auto& [key, owner] : step.interiors) {
-            const fol::FlatFoliageCells soil(live.soil(), key);
-            fol::FlatFoliageCells moisture(live.irrigation(), key);
+        for (const auto& [key, owner] : owners) {
+            // Dormant interiors can accompany a cursor but have no candidate pages.
+            const auto& source =
+                step.prepared && step.staged_owners.contains(key) ? step.pages : live;
+            const fol::FlatFoliageCells soil(source.soil(), key);
+            fol::FlatFoliageCells moisture(source.irrigation(), key);
             moisture.PrepareIrrigation();
             if (!owner.soil_ready || !owner.moisture_ready || !owner.soil.SameWindow(soil) ||
                 !owner.moisture.SameWindow(moisture)) {
@@ -2322,7 +2555,7 @@ bool GameSession::SameFoliageIndexes(const GameSession& other) const {
            a.staged_owners == b.staged_owners && a.borders == b.borders &&
            a.field_owners == b.field_owners && a.border_owners == b.border_owners &&
            a.cadences == b.cadences && a.cadence_owners == b.cadence_owners &&
-           a.pending == b.pending && a.deferred == b.deferred && a.last_ticks == b.last_ticks &&
+           a.pending == b.pending && a.last_ticks == b.last_ticks &&
            a.committed_ticks == b.committed_ticks && a.owner_deadlines == b.owner_deadlines &&
            a.input_deadlines == b.input_deadlines && a.stale_inputs == b.stale_inputs &&
            a.pages.soil().pages() == b.pages.soil().pages() &&
@@ -4522,6 +4755,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                         foliage_step->Commit(*this);
                     } else if (m_activeRegionsEnabled) {
                         m_foliageStep->CompleteIdleTicks(*this);
+                    }
+                    if (m_activeRegionsEnabled && m_rebuildFoliageEachTick &&
+                        m_foliageStep->committed) {
+                        // Full scans may allocate. Keep them outside the no-throw commit.
+                        m_foliageStep->RebuildReferenceSchedule(m_activeRegionLedger);
+                        m_foliageStep->RebuildReferenceDeadlines(*this);
+                        m_foliageStep->UpdateFarmingGate(*this);
                     }
                 } else {
                     throw std::logic_error("Unknown publication task");

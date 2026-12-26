@@ -66,6 +66,12 @@ protected:
     std::unique_ptr<GameSession> Fresh(SessionPlayers& players) {
         return Support::SessionBodyWorld(root.root_string(), jobs, players);
     }
+
+    std::unique_ptr<GameSession> FoliageSource(const Support::HeadlessRoot& directory,
+                                               SessionPlayers& players) {
+        return Support::SessionBodyWorld(
+            directory.root_string(), jobs, players, {}, {}, /*persistent=*/true);
+    }
 };
 
 struct Host {
@@ -257,12 +263,40 @@ void CompareFoliage(Host& kept, Host& rebuilt) {
     EXPECT_EQ(WorldHash(*kept.session, kept.players), WorldHash(*rebuilt.session, rebuilt.players));
 }
 
+TEST_F(SessionJoinWorldTest, FoliageSourceSavesItsCanonicalGeneration) {
+    Host source;
+    source.session = FoliageSource(root, source.players);
+    for (std::uint64_t tick = 1; tick <= 2; ++tick) {
+        ASSERT_NO_FATAL_FAILURE(ChangePlants(*source.session, tick));
+        SessionTickRecord record;
+        record.tick = tick;
+        ASSERT_TRUE(
+            Support::AdvanceSession(*source.session, source.avatars, source.players, record));
+    }
+    ASSERT_GT(source.session->GetFoliageMoisture({511, 20, 8}), 0);
+    ASSERT_TRUE(source.session->SaveWorldState()) << source.session->GetWorldOpenError();
+    SessionPlayers players;
+    auto restored = Fresh(players);
+    ASSERT_TRUE(restored->LoadWorldStateFrom(source.session->GetWorldSaveDir()))
+        << restored->GetWorldOpenError();
+    EXPECT_EQ(restored->GetSimulationTickCount(), 2u);
+    EXPECT_EQ(restored->GetFieldPages().serialize(), source.session->GetFieldPages().serialize());
+    EXPECT_EQ(restored->ComputePlantSubHash(), source.session->ComputePlantSubHash());
+}
+
 TEST_F(SessionJoinWorldTest, FoliageMatchesFullRebuildThroughUnloadReloadAndJoin) {
     const auto save = root.path() / "planted";
     {
+        const Support::HeadlessRoot reference_root;
         Host kept, rebuilt;
-        kept.session = Fresh(kept.players);
-        rebuilt.session = Fresh(rebuilt.players);
+        kept.session = FoliageSource(root, kept.players);
+        rebuilt.session = FoliageSource(reference_root, rebuilt.players);
+        ASSERT_FALSE(kept.session->GetMetadata().worldId.empty());
+        ASSERT_FALSE(rebuilt.session->GetMetadata().worldId.empty());
+        ASSERT_FALSE(kept.session->GetWorldSaveDir().empty());
+        ASSERT_FALSE(rebuilt.session->GetWorldSaveDir().empty());
+        ASSERT_NE(kept.session->GetWorldSaveDir().string(),
+                  rebuilt.session->GetWorldSaveDir().string());
         rebuilt.session->RebuildFoliageEachTickForTesting();
         for (std::uint64_t tick = 1; tick <= 144; ++tick) {
             SCOPED_TRACE(tick);
@@ -286,8 +320,9 @@ TEST_F(SessionJoinWorldTest, FoliageMatchesFullRebuildThroughUnloadReloadAndJoin
         EXPECT_LT(kept.session->GetFoliageIndexWork().flattened_pages,
                   rebuilt.session->GetFoliageIndexWork().flattened_pages);
         const auto reference = root.path() / "reference";
-        ASSERT_TRUE(kept.session->SaveWorldStateTo(save));
-        ASSERT_TRUE(rebuilt.session->SaveWorldStateTo(reference));
+        ASSERT_TRUE(kept.session->SaveWorldStateTo(save)) << kept.session->GetWorldOpenError();
+        ASSERT_TRUE(rebuilt.session->SaveWorldStateTo(reference))
+            << rebuilt.session->GetWorldOpenError();
         using Save = Luminumbra::Persistence::WorldSaveService;
         const auto members = std::to_array(
             {&Save::plant_entities_path, &Save::field_pages_path, &Save::active_regions_path});

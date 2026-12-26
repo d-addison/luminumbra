@@ -13812,8 +13812,9 @@ void CheckSpawnScentConsumers(GameSession& session) {
     EXPECT_EQ(session.ScentCellToWorldX(0), std::floor(spawn.x) - 64.0f);
     EXPECT_EQ(session.ScentCellToWorldZ(0), std::floor(spawn.z) - 64.0f);
     const auto creature = ClockTestCreature(session.GetRegistry());
-    auto& position = session.GetRegistry().get<C::TransformComponent>(creature).position;
-    position = spawn + Luminumbra::Vec3(3, 0, -3);
+    const auto position = spawn + Luminumbra::Vec3(3, 0, -3);
+    session.GetRegistry().patch<C::TransformComponent>(
+        creature, [&](auto& transform) { transform.position = position; });
     EXPECT_TRUE(session.GetScentField()->in_bounds(session.ScentWorldToCellX(position.x),
                                                    session.ScentWorldToCellZ(position.z)));
     session.GetRegistry().destroy(creature);
@@ -14033,7 +14034,8 @@ void CheckActiveScentContinuation(bool moved_spawn) {
     }
     const auto spawn = session.GetMetadata().spawnPoint;
     const auto emitter = AddSessionScentParticipant(session, 0, spawn.x + 1);
-    session.GetRegistry().get<C::TransformComponent>(emitter).position.z = spawn.z;
+    session.GetRegistry().patch<C::TransformComponent>(
+        emitter, [&](auto& transform) { transform.position.z = spawn.z; });
     TickOnce(session);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     (void)StepExpectedQuietAmbient(
@@ -14047,7 +14049,8 @@ void CheckActiveScentContinuation(bool moved_spawn) {
     ASSERT_NO_FATAL_FAILURE(CheckSessionScentProjection(reopened));
     EXPECT_EQ(SessionScentBits(reopened), SessionScentBits(session));
     const auto restored_emitter = AddSessionScentParticipant(reopened, 0, spawn.x + 1);
-    reopened.GetRegistry().get<C::TransformComponent>(restored_emitter).position.z = spawn.z;
+    reopened.GetRegistry().patch<C::TransformComponent>(
+        restored_emitter, [&](auto& transform) { transform.position.z = spawn.z; });
     for (int tick = 0; tick < 5; ++tick) {
         const auto previous = SessionScentBits(session);
         TickOnce(session);
@@ -14422,8 +14425,8 @@ void CheckDisjointSessionScentWindows() {
         session.SetSpawnPoint({static_cast<float>(window * 2048 + 128), 0, 128});
         const auto emitter =
             AddSessionScentParticipant(session, 0, session.GetMetadata().spawnPoint.x + 1);
-        session.GetRegistry().get<Luminumbra::Components::TransformComponent>(emitter).position.z =
-            129;
+        session.GetRegistry().patch<Luminumbra::Components::TransformComponent>(
+            emitter, [](auto& transform) { transform.position.z = 129; });
         for (int tick = 0; tick < 2; ++tick) {
             TickOnce(session);
             ASSERT_FALSE(session.GetRegionSchedulerFault()) << "window=" << window;
@@ -14555,7 +14558,8 @@ void CheckSessionScentCapacityRetention(bool floors, RegionState historical_stat
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
     session.SetSpawnPoint({128, 0, 128});
     const auto emitter = AddSessionScentParticipant(session, 0, 129);
-    session.GetRegistry().get<Luminumbra::Components::TransformComponent>(emitter).position.z = 129;
+    session.GetRegistry().patch<Luminumbra::Components::TransformComponent>(
+        emitter, [](auto& transform) { transform.position.z = 129; });
     auto expected = fields;
     const auto frozen_digest = ledger.records().at(frozen_owner).frozen_digest;
     for (int tick = 0; tick < 3; ++tick) {
@@ -16868,7 +16872,8 @@ void CheckUnscheduledFoliage(RegionState state, bool owner) {
     auto& hungry = session.GetRegistry().emplace<C::CreatureComponent>(starved);
     hungry.hunger = 1.0f;
     hungry.is_predator = true;
-    session.GetRegistry().get<C::TransformComponent>(starved).position = {200.0f, 0.0f, 200.0f};
+    session.GetRegistry().patch<C::TransformComponent>(
+        starved, [](auto& transform) { transform.position = {200.0f, 0.0f, 200.0f}; });
     session.GetRegistry().emplace<C::DecayComponent>(starved);
     const auto noncreature = StagedMortal(session.GetRegistry());
     TickOnce(session);
@@ -17889,10 +17894,11 @@ void CompleteFoliageTick(GameSession& session) {
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageHistoryDropsEveryEvictedOwnerIncludingTransitions) {
-    const HeadlessRoot root;
+    const HeadlessRoot root, reference_root;
     JobSystem jobs;
     jobs.startup(1);
     GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    GameSession rebuilt{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
     const auto tick = ActiveRegionLedger::kIdleEvictionTicks;
     std::map<RegionKey, RegionState> owners;
     for (int index = 0; index < 32; ++index) {
@@ -17910,10 +17916,17 @@ TEST(GameSessionHeadlessWorldTest, FoliageHistoryDropsEveryEvictedOwnerIncluding
         record.under_hold = index == 0 ? ledger.config().hold_ticks - 1 : 0;
     }
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
+    rebuilt.RebuildFoliageEachTickForTesting();
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(rebuilt, reference_root, jobs, ledger, {}));
     session.SetReplicatedSimulationAnchors({});
     for (int index = 0; index < 32; ++index) {
         TickOnce(session);
         ASSERT_FALSE(session.GetRegionSchedulerFault());
+        ASSERT_NO_FATAL_FAILURE(TickOnce(rebuilt));
+        ASSERT_FALSE(rebuilt.GetRegionSchedulerFault());
+        ASSERT_TRUE(session.SameFoliageIndexes(rebuilt)) << index;
+        ASSERT_EQ(session.GetActiveRegionLedger().encode(),
+                  rebuilt.GetActiveRegionLedger().encode());
         const RegionKey removed{index, 0};
         EXPECT_FALSE(session.GetActiveRegionLedger().records().contains(removed));
         EXPECT_EQ(session.GetRegionSchedule().evicted, std::vector<RegionKey>{removed});
@@ -18660,6 +18673,49 @@ TEST_F(FoliageIndexTest, ActivatingAnOwnerAddsItsWindowAndSource) {
     EXPECT_EQ(game.GetFoliageIndexWork().windows, before.windows + 1);
 }
 
+TEST_F(FoliageIndexTest, PublishingAMovedSpringNotifiesItsNewOwner) {
+    auto& registry = game.GetRegistry();
+    const auto spring = registry.create();
+    registry.emplace<C::TransformComponent>(spring, C::TransformComponent{.position = {520, 0, 8}});
+    registry.emplace<C::WaterSourceComponent>(spring).output = 800;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_EQ(game.GetFoliageMoisture({8, 0, 8}), 0);
+    const auto before = game.GetFoliageIndexWork().members;
+
+    Foliage::FoliageRegistryStage stage;
+    stage.Begin(registry, game.GetActiveRegionLedger());
+    stage.registry().patch<C::TransformComponent>(
+        spring, [](auto& transform) { transform.position = {8, 0, 8}; });
+    stage.PreparePublication(registry);
+    stage.Commit(registry);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageIndexWork().members, before + 2);
+    EXPECT_GT(game.GetFoliageMoisture({8, 0, 8}), 0);
+    EXPECT_FALSE(game.GetFieldPages().irrigation().initialized({520, 8}));
+}
+
+TEST_F(FoliageIndexTest, ReferenceDetectsAnUnsignalledSpringMove) {
+    game.RebuildFoliageEachTickForTesting();
+    auto& registry = game.GetRegistry();
+    const auto spring = registry.create();
+    registry.emplace<C::TransformComponent>(spring, C::TransformComponent{.position = {520, 0, 8}});
+    registry.emplace<C::WaterSourceComponent>(spring);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    registry.patch<C::TransformComponent>(spring,
+                                          [](auto& transform) { transform.position = {8, 0, 8}; });
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_GT(game.GetFoliageMoisture({8, 0, 8}), 0);
+    registry.patch<C::TransformComponent>(
+        spring, [](auto& transform) { transform.position = {520, 0, 8}; });
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    // Deliberately bypass the update signal after the dormant handle is indexed.
+    game.GetRegistry().get<C::TransformComponent>(spring).position = {8, 0, 8};
+    ASSERT_NO_FATAL_FAILURE(TickOnce(game));
+    const auto& fault = game.GetRegionSchedulerFault();
+    ASSERT_TRUE(fault.has_value());
+    EXPECT_EQ(fault.value().message, "Foliage ownership changed without a registry notification");
+}
+
 TEST_F(FoliageIndexTest, WetBorderAdmitsAndUpdatesTheNeighborAfterPublication) {
     game.PinActiveRegion({1, 0}, true);
     auto& registry = game.GetRegistry();
@@ -18722,6 +18778,119 @@ TEST(GameSessionHeadlessWorldTest, MixedFoliageCadencesOnlyCaptureEnteringWindow
     // One constant owner and five entries by the owner scheduled every fourth tick.
     EXPECT_EQ(kept.GetFoliageIndexWork().windows, 6u);
     EXPECT_EQ(rebuilt.GetFoliageIndexWork().windows, 25u);
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageReferenceDetectsAMissingCadenceTransition) {
+    const HeadlessRoot first_root, second_root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession kept, rebuilt;
+    const RegionKey changed{1, 0};
+    const auto phase = ActiveRegionLedger::phase(changed, 2);
+    const auto ledger = ScheduledFieldLedger(
+        32u + phase, {{kFieldOwner, RegionState::Active}, {changed, RegionState::Active}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(kept, first_root, jobs, ledger, {}));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(rebuilt, second_root, jobs, ledger, {}));
+    rebuilt.RebuildFoliageEachTickForTesting();
+    ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    for (auto* session : {&kept, &rebuilt}) {
+        // Simulate loss of a transition notification on both sides. The
+        // scheduler sees the new cadence and emits no delta on this idle phase.
+        auto& record =
+            const_cast<ActiveRegionRecord&>(session->GetActiveRegionLedger().records().at(changed));
+        record.state = RegionState::Reduced;
+        record.cadence_shift = 2;
+        record.cadence_phase = phase;
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_TRUE(session->GetRegionSchedule().transitions.empty());
+        ASSERT_EQ(session->GetRegionSchedule().due, std::vector<RegionKey>{kFieldOwner});
+    }
+    ASSERT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
+    ASSERT_EQ(kept.GetFoliageHistorySize(), rebuilt.GetFoliageHistorySize());
+    EXPECT_FALSE(kept.SameFoliageIndexes(rebuilt));
+    for (auto* session : {&kept, &rebuilt}) {
+        session->PinActiveRegion(changed, true);
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+    }
+    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageReferenceFindsAnOffPhaseResumeWithoutADelta) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const auto tick = 32u + ActiveRegionLedger::phase(kFieldOwner, 2);
+    const auto ledger = ScheduledFieldLedger(tick, {{kFieldOwner, RegionState::Frozen}});
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, 0));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    session.RebuildFoliageEachTickForTesting();
+    auto& record =
+        const_cast<ActiveRegionRecord&>(session.GetActiveRegionLedger().records().at(kFieldOwner));
+    record.state = RegionState::Reduced;
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    ASSERT_TRUE(session.GetRegionSchedule().transitions.empty());
+    ASSERT_TRUE(session.GetRegionSchedule().due.empty());
+    const auto& resumed = session.GetActiveRegionLedger().records().at(kFieldOwner);
+    EXPECT_EQ(resumed.frozen_at, 0u);
+    EXPECT_EQ(resumed.last_ticked, tick + 1);
+    EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilRegenPerTick);
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageReferenceDerivesDeadlinesFromPublishedPlants) {
+    const HeadlessRoot root, reference_root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession kept, rebuilt;
+    const auto tick = 32u + ActiveRegionLedger::phase(kFieldOwner, 2);
+    const auto ledger = ScheduledFieldLedger(tick - 1, {{kFieldOwner, RegionState::Reduced}});
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(kept, root, jobs, ledger, {}));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(rebuilt, reference_root, jobs, ledger, {}));
+    rebuilt.RebuildFoliageEachTickForTesting();
+    for (auto* session : {&kept, &rebuilt}) {
+        auto& registry = session->GetRegistry();
+        const auto first = ClockTestPlant(registry, {8, 0, 8});
+        const auto last = ClockTestPlant(registry, {9, 0, 8});
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        // Simulate a missed stamp change on both sides. The reference must
+        // derive the deadline from the ledger even without a due window.
+        auto& authority = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+        ASSERT_EQ(authority.records().at(kFieldOwner).last_ticked, tick);
+        ASSERT_TRUE(authority.set_foliage_tick(kFieldOwner, tick - 1));
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_TRUE(session->GetRegionSchedule().due.empty());
+        const auto* deadlines = registry.ctx().get<Foliage::FarmingReplayGate>().owner_deadlines;
+        ASSERT_NE(deadlines, nullptr);
+        ASSERT_TRUE(deadlines->contains(kFieldOwner));
+        const auto prior = session == &rebuilt ? tick - 1 : tick;
+        EXPECT_EQ(deadlines->at(kFieldOwner), prior + Foliage::FoliageWindowReplay::kStepBudget);
+        ASSERT_TRUE(authority.set_foliage_tick(kFieldOwner, tick));
+        registry.destroy(first);
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_TRUE(session->GetRegionSchedule().due.empty());
+        const auto& gate = registry.ctx().get<Foliage::FarmingReplayGate>();
+        ASSERT_NE(gate.owner_deadlines, nullptr);
+        ASSERT_TRUE(gate.owner_deadlines->contains(kFieldOwner));
+        EXPECT_EQ(gate.owner_deadlines->at(kFieldOwner),
+                  tick + Foliage::FoliageWindowReplay::kStepBudget);
+        EXPECT_FALSE(Foliage::FarmingActionsAllowed(registry, kFieldOwner));
+        registry.destroy(last);
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_TRUE(session->GetRegionSchedule().due.empty());
+        const auto& after = registry.ctx().get<Foliage::FarmingReplayGate>();
+        ASSERT_NE(after.owner_deadlines, nullptr);
+        EXPECT_TRUE(after.owner_deadlines->empty());
+        EXPECT_TRUE(Foliage::FarmingActionsAllowed(registry, kFieldOwner));
+    }
+    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageSelectionVisitsOnlyDueOwnerParticipantsAfterWarmup) {
@@ -19080,6 +19249,105 @@ RegionKey LongCadenceOwner() {
     return {};
 }
 
+TEST(GameSessionHeadlessWorldTest, AbortedSpringAdmissionLeavesNoFoliageDeadline) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const auto spring_owner = LongCadenceOwner();
+    auto ledger = ScheduledFieldLedger(
+        33,
+        {{kFieldOwner, RegionState::Frozen}, {spring_owner, RegionState::Reduced}},
+        {std::numeric_limits<std::uint64_t>::max(), 10000, 6});
+    auto& frozen =
+        const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(kFieldOwner);
+    frozen.first_active = 0;
+    frozen.frozen_at = 1;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, 0));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    session.PinActiveRegion(kFieldOwner, true);
+    auto& registry = session.GetRegistry();
+    const auto spring = registry.create();
+    const Luminumbra::Vec3 position{static_cast<float>(spring_owner.x * 512 + 8),
+                                    0,
+                                    static_cast<float>(spring_owner.z * 512 + 8)};
+    registry.emplace<C::TransformComponent>(spring, C::TransformComponent{.position = position});
+    registry.emplace<C::WaterSourceComponent>(spring);
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    ASSERT_EQ(session.GetFoliageRegistryPublications(), 0u);
+    ASSERT_FALSE(Foliage::FarmingActionsAllowed(registry));
+    ASSERT_TRUE(session.GetFieldPages().irrigation().empty());
+    registry.destroy(spring);
+    ASSERT_NO_FATAL_FAILURE(CompleteFoliageTick(session));
+
+    // The reduced owner next runs at 98. A phantom window would seal it at
+    // 99 and expire at 130, even though the spring never published a page.
+    for (std::uint64_t tick = 36; tick <= 130; ++tick) {
+        ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+        ASSERT_FALSE(session.GetRegionSchedulerFault());
+        ASSERT_EQ(session.GetWorldClock().tick(), tick);
+        ASSERT_TRUE(session.GetFieldPages().irrigation().empty());
+        if (tick == 98) {
+            EXPECT_EQ(session.GetActiveRegionLedger().records().at(spring_owner).last_ticked, tick);
+        }
+        if (tick == 98 || tick == 99 || tick == 130) {
+            const auto& gate = registry.ctx().get<Foliage::FarmingReplayGate>();
+            ASSERT_NE(gate.owner_deadlines, nullptr);
+            EXPECT_FALSE(gate.owner_deadlines->contains(spring_owner)) << tick;
+            EXPECT_TRUE(Foliage::FarmingActionsAllowed(registry, spring_owner)) << tick;
+        }
+    }
+    EXPECT_TRUE(session.SaveWorldStateTo(root.path() / "after-thaw"));
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliageIndexesMatchAtEachPausedReplayStep) {
+    const HeadlessRoot first_root, second_root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession kept, rebuilt;
+    auto ledger = ScheduledFieldLedger(98, {{kFieldOwner, RegionState::Frozen}});
+    auto& frozen =
+        const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(kFieldOwner);
+    frozen.first_active = 0;
+    frozen.frozen_at = 1;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, Foliage::kSoilBaseline - 1));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(kept, first_root, jobs, ledger, fields));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(rebuilt, second_root, jobs, ledger, fields));
+    rebuilt.RebuildFoliageEachTickForTesting();
+    for (auto* session : {&kept, &rebuilt}) {
+        session->PinActiveRegion(kFieldOwner, true);
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+    }
+    ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    const auto published = kept.GetFieldPages().serialize();
+    // Soil saturates on the first step. Subsequent pauses have identical cells
+    // even when one cursor has evolved another full batch.
+    for (const auto remaining : {67u, 35u, 3u}) {
+        ASSERT_EQ(kept.TickSimulation(kept.GetSimulationClock().fixed_dt()), 0u);
+        ASSERT_FALSE(kept.GetRegionSchedulerFault());
+        EXPECT_FALSE(kept.SameFoliageIndexes(rebuilt));
+        ASSERT_EQ(rebuilt.TickSimulation(rebuilt.GetSimulationClock().fixed_dt()), 0u);
+        ASSERT_FALSE(rebuilt.GetRegionSchedulerFault());
+        EXPECT_EQ(kept.GetFoliageReplayRemainingSteps(), remaining);
+        EXPECT_EQ(rebuilt.GetFoliageReplayRemainingSteps(), remaining);
+        EXPECT_EQ(kept.GetFieldPages().serialize(), published);
+        EXPECT_EQ(rebuilt.GetFieldPages().serialize(), published);
+        ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    }
+    ASSERT_NO_FATAL_FAILURE(TickOnce(kept));
+    ASSERT_NO_FATAL_FAILURE(TickOnce(rebuilt));
+    ASSERT_FALSE(kept.GetRegionSchedulerFault());
+    ASSERT_FALSE(rebuilt.GetRegionSchedulerFault());
+    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    EXPECT_EQ(kept.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilBaseline);
+    EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
+    EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
+}
+
 void ExpectFoliageHistorySaveRefusal(GameSession& session, const fs::path& target) {
     const auto disk = SavedPresetTestDiskBytes(session.GetWorldSaveDir());
     const auto fields = session.GetFieldPages().serialize();
@@ -19206,7 +19474,8 @@ void CheckPlantOnlyPublicationDeadline(bool persistent, bool remove_plant) {
     }
     const auto parent_owner = ActiveRegionLedger::region_at(position);
     ASSERT_NE(parent_owner, owner);
-    registry.get<C::TransformComponent>(parent).position = position;
+    registry.patch<C::TransformComponent>(parent,
+                                          [&](auto& transform) { transform.position = position; });
     auto& growth = registry.get<C::PlantGrowthComponent>(parent);
     growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
     growth.planted_tick = 33;
@@ -19765,10 +20034,13 @@ TEST(GameSessionHeadlessWorldTest, FarmingHistoryGateKeepsCurrentAndUntrackedOwn
     EXPECT_EQ(farming.harvests, 0);
     registry.emplace<C::PlantRegionComponent>(
         plant, std::uint64_t{1}, pending.x, pending.z, std::uint64_t{0});
-    registry.get<C::TransformComponent>(plant).position = current_position;
+    registry.patch<C::TransformComponent>(
+        plant, [&](auto& transform) { transform.position = current_position; });
     EXPECT_FALSE(Foliage::FarmingActionsAllowed(registry, plant));
-    registry.get<C::PlantRegionComponent>(plant).owner_x = current.x;
-    registry.get<C::PlantRegionComponent>(plant).owner_z = current.z;
+    registry.patch<C::PlantRegionComponent>(plant, [&](auto& region) {
+        region.owner_x = current.x;
+        region.owner_z = current.z;
+    });
     EXPECT_TRUE(Foliage::FarmingActionsAllowed(registry, plant));
     EXPECT_TRUE(farming.Water(registry, plant));
     EXPECT_TRUE(farming.Fertilize(registry, plant));

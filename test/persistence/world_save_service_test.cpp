@@ -5395,7 +5395,8 @@ TEST_F(PersistentPlantSessionTest,
     namespace C = Luminumbra::Components;
     const auto plants = session.GetRegistry().view<C::PlantRegionComponent>();
     ASSERT_NE(plants.begin(), plants.end());
-    auto& owner = plants.get<C::PlantRegionComponent>(*plants.begin());
+    const auto plant = *plants.begin();
+    auto& owner = plants.get<C::PlantRegionComponent>(plant);
     const auto original = owner;
     owner.persistent_id = session.GetActiveRegionLedger().next_persistent_id();
     const auto unallocated = root.path() / "unallocated";
@@ -5407,8 +5408,8 @@ TEST_F(PersistentPlantSessionTest,
     const auto duplicate = root.path() / "collision";
     EXPECT_FALSE(session.SaveWorldStateTo(duplicate));
     EXPECT_FALSE(std::filesystem::exists(duplicate));
-    owner = original;
-    auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(*plants.begin());
+    session.GetRegistry().replace<C::PlantRegionComponent>(plant, original);
+    auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(plant);
     growth.last_tick = 32;
     for (const std::uint64_t stamp : {31u, 32u}) {
         owner.region_stamp = stamp;
@@ -5417,15 +5418,17 @@ TEST_F(PersistentPlantSessionTest,
         EXPECT_FALSE(std::filesystem::exists(future));
     }
     growth.last_tick = 31;
-    owner = original;
-    auto& position = session.GetRegistry().get<C::TransformComponent>(*plants.begin()).position;
-    position.x = 1025;
-    owner.owner_x = 2;
+    session.GetRegistry().replace<C::PlantRegionComponent>(plant, original);
+    session.GetRegistry().patch<C::TransformComponent>(
+        plant, [](auto& transform) { transform.position.x = 1025; });
+    session.GetRegistry().patch<C::PlantRegionComponent>(plant,
+                                                         [](auto& region) { region.owner_x = 2; });
     const auto orphan = root.path() / "orphan";
     EXPECT_FALSE(session.SaveWorldStateTo(orphan));
     EXPECT_FALSE(std::filesystem::exists(orphan));
-    position.x = 1;
-    owner = original;
+    session.GetRegistry().patch<C::TransformComponent>(
+        plant, [](auto& transform) { transform.position.x = 1; });
+    session.GetRegistry().replace<C::PlantRegionComponent>(plant, original);
     const auto before = session.ComputePlantSubHash();
     const auto valid = root.path() / "roundtrip";
     ASSERT_TRUE(session.SaveWorldStateTo(valid));

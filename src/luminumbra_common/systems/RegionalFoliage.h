@@ -329,6 +329,9 @@ public:
     FoliageInteriorReplay() = default;
     explicit FoliageInteriorReplay(Owners&& retained)
         : m_owners(std::move(retained)) {}
+    [[nodiscard]] const Owners& owners() const {
+        return m_owners;
+    }
     // Only the interior follows the private pages. Source handles, birth windows
     // and ordering belong to a particular sealed registry and cannot follow it.
     Owners ReleaseOwners() {
@@ -688,6 +691,14 @@ public:
     }
     [[nodiscard]] const FoliageInteriorReplay::Work& work() const {
         return m_replay.work();
+    }
+    [[nodiscard]] const FoliageInteriorReplay::Owners& owners() const {
+        return m_replay.owners();
+    }
+    [[nodiscard]] bool SameProgress(const FoliageWindowReplay& other) const {
+        return m_tick == other.m_tick && m_maximum == other.m_maximum && m_step == other.m_step &&
+               m_liveTick == other.m_liveTick && m_liveFinished == other.m_liveFinished &&
+               m_starts == other.m_starts && m_due == other.m_due;
     }
     FoliageInteriorReplay::Owners ReleaseOwners() {
         return m_replay.ReleaseOwners();

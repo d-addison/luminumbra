@@ -2520,10 +2520,13 @@ void ScenarioRunnerImpl::captureShowcaseVideo(std::chrono::steady_clock::time_po
                                      Luminumbra::Components::SkinnedMeshComponent>();
                 const float step_m = 0.05f; // ~1 m/s at 20 dumps/s
                 for (auto e : view) {
-                    auto& pos = view.get<Luminumbra::Components::TransformComponent>(e).position;
-                    pos.z += step_m;
-                    if (world_sys)
-                        pos.y = world_sys->GetTerrainHeightAt(pos.x, pos.z);
+                    reg.patch<Luminumbra::Components::TransformComponent>(e, [&](auto& transform) {
+                        auto& pos = transform.position;
+                        pos.z += step_m;
+                        if (world_sys) {
+                            pos.y = world_sys->GetTerrainHeightAt(pos.x, pos.z);
+                        }
+                    });
                 }
             }
             int vw = 0, vh = 0;
