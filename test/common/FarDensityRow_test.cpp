@@ -150,4 +150,49 @@ TEST(FarDensityRow, SurfaceMaterialIsLookedUpOncePerColumn) {
     world.set_params(Preset("mountains"));
     EXPECT_EQ(sample({64, 40, 4}, 8, std::vector<float>(8, 11.0f)), 56u);
 }
+
+// Heights are inputs, so a batch can sit exactly on the depth where caves start.
+TEST(FarDensityRow, NoiseIsSkippedOnlyWhereNoSampleCanReadIt) {
+    auto params = Preset("caverns");
+    params.surface_breaks_enabled = false;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    FarDensityRow row(world);
+    constexpr float cap = 18.0f; // kCaveSurfaceCapDepth
+    const float below = std::nextafter(cap, 0.0f), above = std::nextafter(cap, 100.0f);
+    struct Case {
+        const char* name;
+        std::vector<float> heights;
+        bool skipped;
+    };
+    // Sampled at Y zero, so the height is the depth and -0 and +0 both occur.
+    const std::vector<Case> cases{
+        {"signed zero", {0.0f, -0.0f, 1.0f, -1.0f}, true},
+        {"exact cap", {cap, cap, cap, cap}, true},
+        {"below cap", {below, cap, below, 0.0f}, true},
+        // The blend of one ulp is far below a density ulp, but it is not zero.
+        {"one past cap", {below, cap, 0.0f, above}, false},
+        {"one deep", {0.0f, 40.0f, 0.0f, -0.0f}, false},
+        {"all deep", {40.0f, 60.0f, 80.0f, 24.0f}, false},
+    };
+    TileWalk walk;
+    std::int64_t z = 0;
+    for (const auto& c : cases) {
+        for (const std::uint32_t spacing : {4u, 8u}) {
+            const auto skipped = row.SkippedNoiseBatches();
+            const auto batches = row.NoiseBatches();
+            std::vector<FarVolumeSample> output(c.heights.size());
+            row.Sample({0, 0, ++z}, spacing, FarCaveMode::BandLimited, 0, c.heights, output);
+            EXPECT_EQ(row.NoiseBatches() - batches, 1u) << c.name;
+            EXPECT_EQ(row.SkippedNoiseBatches() - skipped, c.skipped ? 1u : 0u) << c.name;
+            for (std::size_t i = 0; i < output.size(); ++i)
+                walk.CompareSample(world,
+                                   {static_cast<float>(i * spacing), 0.0f, static_cast<float>(z)},
+                                   c.heights[i],
+                                   spacing,
+                                   FarCaveMode::BandLimited,
+                                   output[i]);
+            EXPECT_EQ(walk.mismatches, 0u) << c.name << " spacing=" << spacing;
+        }
+    }
+}
 } // namespace

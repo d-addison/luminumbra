@@ -26,6 +26,14 @@ public:
     std::uint64_t MaterialLookups() const {
         return material_lookups_;
     }
+    // Batches in a tier that samples cave noise, and those of them in which no
+    // position was deep enough for the noise to reach its density.
+    std::uint64_t NoiseBatches() const {
+        return noise_batches_;
+    }
+    std::uint64_t SkippedNoiseBatches() const {
+        return skipped_noise_batches_;
+    }
 
 private:
     // What every cached column depends on besides its own position. Any change
@@ -42,6 +50,7 @@ private:
     const SHIELD_WorldSystem& world_;
     std::optional<Key> key_;
     std::uint64_t material_lookups_ = 0;
+    std::uint64_t noise_batches_ = 0, skipped_noise_batches_ = 0;
     struct Tap {
         float height, cap;
     };

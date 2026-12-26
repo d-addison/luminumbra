@@ -2810,15 +2810,30 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
                                  0.0f,
                                  seed);
     };
-    generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
-    generate(
-        world_.m_spaghetti_generator, params.spaghetti_frequency, world_.m_seed + 20, spaghetti);
-    generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    // The same comparison picks the noise-free branch below, so a batch without
+    // one deep position never reads these buffers.
+    const auto above_caves = [&](std::size_t j) {
+        return cave_surface_blend(base[j], cap[j]) == 0.0f;
+    };
+    bool deep = false;
+    for (std::size_t j = 0; j < count && !deep; ++j)
+        deep = !above_caves(j);
+    ++noise_batches_;
+    if (deep) {
+        generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
+        generate(world_.m_spaghetti_generator,
+                 params.spaghetti_frequency,
+                 world_.m_seed + 20,
+                 spaghetti);
+        generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    } else {
+        ++skipped_noise_batches_;
+    }
     for (std::size_t i = 0; i < output.size(); ++i) {
         double sum = 0;
         for (std::size_t j = i * width; j < (i + 1) * width; ++j) {
             const auto density =
-                cave_surface_blend(base[j], cap[j]) == 0.0f
+                above_caves(j)
                     ? world_.EvaluateCaveDensity(positions[j], base[j], cap[j], carve[j])
                     : CombineCaveDensity(
                           params, base[j], cap[j], carve[j], cheese[j], spaghetti[j], worley[j]);
