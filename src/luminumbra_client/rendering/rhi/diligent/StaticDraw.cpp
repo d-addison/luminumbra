@@ -383,6 +383,9 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
                          set.view(map->image, sampler->sampler));
                 }
             }
+            if (auto* probe = PerfLeverProbe::current) {
+                ++probe->vulkan_material_view_builds;
+            }
             if (reuse) {
                 previous = draw.material.get();
             }

@@ -23,9 +23,14 @@
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <luminumbra/rendering/RenderView.h>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace VulkanTest {
 namespace {
@@ -159,6 +164,11 @@ protected:
                                    [](float value) { return value < .99f; });
     }
 
+    using HeldRuns = std::vector<std::vector<float>>;
+    void compare_held_runs(const std::array<std::uint32_t, 5>& materials,
+                           const HeldRuns& grouped,
+                           const std::array<unsigned, 5>& shadow_widths);
+
     ShadowPass pass;
     ShadowPassInput input;
     RenderContext context;
@@ -183,18 +193,23 @@ TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
     EXPECT_GT(shadow_casters(), 0u);
 }
 
-TEST_F(RhiVulkanShadow, HeldRunsKeepCutoutDepthAndSubmissionOrder) {
+void RhiVulkanShadow::compare_held_runs(const std::array<std::uint32_t, 5>& materials,
+                                        const HeldRuns& grouped,
+                                        const std::array<unsigned, 5>& shadow_widths) {
     Luminumbra::TestSupport::ScopedTempFile asset{"held-shadow-", ".lmesh"};
     const auto root = asset.Path().parent_path();
     luminumbra::test::WriteHeldCard(root);
     entt::registry entities;
-    for (float x : {-6.f, -3.f, 0.f, 3.f, 6.f}) {
+    constexpr auto positions = std::to_array<float>({-6.f, -3.f, 0.f, 3.f, 6.f});
+    HeldRuns singles;
+    for (std::size_t index = 0; index < positions.size(); ++index) {
+        const auto x = positions[index];
+        singles.push_back({x});
         const auto entity = entities.create();
         entities.emplace<Luminumbra::Components::TransformComponent>(entity).position = {x, 0, -4};
         auto& prop = entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity);
         prop.meshPath = "held.lmesh";
-        // Two matching pairs separated by a different material must stay three runs.
-        prop.materialId = x == 0.f ? 4u : 3u;
+        prop.materialId = materials[index];
     }
     GBufferPass scene;
     scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
@@ -211,40 +226,100 @@ TEST_F(RhiVulkanShadow, HeldRunsKeepCutoutDepthAndSubmissionOrder) {
     planes.fill(glm::vec4(0, 0, 0, 1));
     context.camera = &camera;
     context.frustum_planes = planes.data();
-    StaticModelTex cutout;
-    cutout.alphaTest = true;
-    cutout.doubleSided = true;
-    cutout.albedoLayer = 0;
     input.static_model_texture_array = albedo;
-    input.static_model_tex = [&](const std::string&) {
-        return &cutout;
-    };
     input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
                                       glm::orthoRH_NO(-8.f, 8.f, -4.f, 4.f, 0.f, 8.f));
     input.held_items = &scene;
     const auto capture = [&](bool reuse) {
         const auto switches = PerfLeverSwitches::Parse(reuse ? "" : "draw_submission_reuse");
         const PerfLeverProbe::Queries ids{};
+        std::array<HeldRuns, ShadowMap::CASCADE_COUNT> gl_runs, vk_runs;
         PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        arm.held_caster_submitted = [&](int cascade, const Rhi::CasterDraw& command) {
+            auto& runs = &Rhi::current_device() == draws.get() ? vk_runs : gl_runs;
+            auto& run = runs.at(static_cast<std::size_t>(cascade)).emplace_back();
+            for (const auto& model : command.batch.matrices) {
+                run.push_back(model[3].x);
+            }
+        };
         EXPECT_TRUE(scene.prepare_held_items(context, entities));
         const auto before = shadow_casters();
         const auto records = draws->draws();
         frame();
-        const auto batches = (reuse ? 3u : 5u) * ShadowMap::CASCADE_COUNT;
+        const auto& expected = reuse ? grouped : singles;
+        const auto batches = expected.size() * ShadowMap::CASCADE_COUNT;
         EXPECT_EQ(shadow_casters() - before, batches);
         // Vulkan records one depth clear per layer in addition to the caster draws.
         EXPECT_EQ(draws->draws() - records, batches + ShadowMap::CASCADE_COUNT);
-        for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
-            EXPECT_EQ(covered(i), 5u * 2u * 8u);
+        for (std::size_t layer = 0; layer < gl_runs.size(); ++layer) {
+            SCOPED_TRACE(layer);
+            EXPECT_EQ(gl_runs[layer], expected);
+            EXPECT_EQ(vk_runs[layer], expected);
         }
         const auto depth = pass.shadow_map().targets.depth;
         return std::pair{gl_values(depth), vulkan_values(depth)};
     };
     const auto original = capture(false);
-    ASSERT_FALSE(original.second.empty());
     EXPECT_EQ(capture(true), original);
+    const auto check_depth = [&](std::span<const float> pixels) {
+        ASSERT_EQ(pixels.size(), layer_texels * ShadowMap::CASCADE_COUNT);
+        for (std::size_t layer = 0; layer < ShadowMap::CASCADE_COUNT; ++layer) {
+            SCOPED_TRACE(layer);
+            const auto plane = pixels.subspan(layer * layer_texels, layer_texels);
+            // Each card spans four columns and eight rows, with two columns between cards.
+            std::size_t total = 0;
+            for (std::size_t index = 0; index < positions.size(); ++index) {
+                const auto start = side / 2 * side + 2 + index * 6;
+                for (unsigned column = 0; column < 4; ++column) {
+                    EXPECT_EQ(plane[start + column] < 1.f, column < shadow_widths[index]);
+                }
+                total += shadow_widths[index] * 8;
+            }
+            const auto hits = std::ranges::count_if(plane, [](float z) { return z < 1.f; });
+            EXPECT_EQ(static_cast<std::size_t>(hits), total);
+        }
+    };
+    check_depth(original.first);
+    check_depth(original.second);
     scene.destroy_instanced_static_mesh();
     scene.destroy_gbuffer(registry);
+}
+
+TEST_F(RhiVulkanShadow, HeldRunsKeepCutoutDepthAndSubmissionOrder) {
+    StaticModelTex cutout;
+    cutout.alphaTest = true;
+    cutout.doubleSided = true;
+    cutout.albedoLayer = 0;
+    input.static_model_tex = [&](const std::string&) {
+        return &cutout;
+    };
+    // Two matching pairs separated by a different material must stay three runs.
+    compare_held_runs(std::to_array<std::uint32_t>({3, 3, 4, 3, 3}),
+                      {{-6.f, -3.f}, {0.f}, {3.f, 6.f}},
+                      std::to_array<unsigned>({2, 2, 2, 2, 2}));
+}
+
+TEST_F(RhiVulkanShadow, HeldRunsSnapshotEachMaterialLookup) {
+    const auto page = RenderProbe::Array(registry, "held_page", gl_name(albedo));
+    ASSERT_TRUE(page);
+    ASSERT_NE(page, albedo);
+    // Reuse one object, changing just one draw parameter at each boundary.
+    StaticModelTex material;
+    std::size_t lookups = 0;
+    input.static_model_tex = [&](const std::string&) {
+        const auto index = lookups++ % 5;
+        material.alphaTest = index >= 1;
+        material.albedoLayer = index >= 2 ? 1 : 0;
+        material.maps.front() = index >= 3 ? page : Rhi::TextureHandle{};
+        material.doubleSided = index < 4;
+        return &material;
+    };
+    // The first card is solid, the next three have holes and the last faces the light.
+    compare_held_runs(std::to_array<std::uint32_t>({3, 3, 3, 3, 3}),
+                      {{-6.f}, {-3.f}, {0.f}, {3.f}, {6.f}},
+                      std::to_array<unsigned>({4, 2, 2, 2, 0}));
+    // Each device resolves every card once per cascade in each switch position.
+    EXPECT_EQ(lookups, 2u * 2u * ShadowMap::CASCADE_COUNT * 5u);
 }
 
 TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {

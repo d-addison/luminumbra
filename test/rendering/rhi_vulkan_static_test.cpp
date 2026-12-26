@@ -221,6 +221,7 @@ TEST_F(RhiVulkanStatic, RepeatedMaterialsKeepAllAttachments) {
         PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
         clear();
         EXPECT_EQ(render(given).draws, 4u);
+        EXPECT_EQ(arm.vulkan_material_view_builds, reuse ? 2u : 4u);
         EXPECT_GT(covered(), .3f);
         EXPECT_LT(covered(), .5f);
         std::vector<std::vector<float>> images;
