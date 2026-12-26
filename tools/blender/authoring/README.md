@@ -67,8 +67,10 @@ The qualified profile uses Blender build `5f2fd03c4701` and bundled glTF
 exporter 5.2.42, with 126 Python source files and exporter source digest
 `22833456a1fdd4dab13a33d1a5c686b674b96d784f6058afa17da771283e3500`.
 This digest was measured from the official Linux x64 5.2.5 tarball, not on the
-Windows install. Blender 5.2.4 is not qualified. The native probes passed on
-5.2.4 and still need a native rerun on 5.2.5.
+Windows install. Blender 5.2.4 is not qualified. On Linux 5.2.5 the native
+basis, evaluated-asset, viewport presentation (software GL only), recipe and
+object-slot probes passed (issue #2661); Windows install identity, Windows
+probes and the installed-viewport engine probe remain pending.
 The digest is SHA-256 of UTF-8 canonical JSON (`sort_keys=True`,
 `separators=(",", ":")`, `ensure_ascii=False`) over the array of `{path, sha256}`
 records for every exporter `*.py` file, sorted by relative POSIX path, with no

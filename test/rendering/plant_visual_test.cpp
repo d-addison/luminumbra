@@ -745,4 +745,45 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
     EXPECT_EQ(on, toggled);
     EXPECT_EQ(on, absent);
 }
+
+TEST_F(PlantVisualTest, SavedPlantWithMissingProfileRendersWithFallbackProfile) {
+    // The bundled scatter_set.json carries only annual and perennial; pack species stay absent.
+    const auto wheat_id = F::SpeciesId16("wheat");
+    const auto oak_id = F::SpeciesId16("oak");
+    ASSERT_FALSE(state.live.profiles.contains(wheat_id));
+    ASSERT_FALSE(state.live.profiles.contains(oak_id));
+
+    const auto plant = Plant(registry);
+    registry.emplace<C::SimulationIdentityComponent>(plant, std::uint64_t{17});
+    registry.emplace<C::PlantRegionComponent>(plant, C::PlantRegionComponent{17, 0, 0, 0});
+    registry.get<C::PlantGrowthComponent>(plant).species_id = wheat_id;
+
+    const auto roster = F::BuildPlantEntitySnapshot(registry, std::uint64_t{18});
+    std::string bytes, error;
+    ASSERT_TRUE(F::EncodePlantSnapshot(roster, bytes, error)) << error;
+    E::EntityRegistrySnapshot saved;
+    ASSERT_TRUE(F::DecodePlantSnapshot(bytes, saved, error)) << error;
+    entt::registry restored;
+    ASSERT_TRUE(F::ApplyPlantEntitySnapshot(restored, saved));
+    const auto entity = restored.view<C::PlantTag>().front();
+    ASSERT_EQ(restored.get<C::PlantGrowthComponent>(entity).species_id, wheat_id);
+
+    const Luminumbra::Client::App::PlantProfile fallback;
+    auto& mass = restored.get<C::GrazeableComponent>(entity).biomass;
+    mass = 1.0f;
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, restored, state.sunDir, state.season), 1u);
+    const float healthy = Height();
+    ASSERT_GT(healthy, 0.0f);
+
+    mass = 0.5f;
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, restored, state.sunDir, state.season), 1u);
+    EXPECT_NEAR(Height(), healthy * fallback.scale[1], 1e-5f);
+
+    mass = 0.0f;
+    pass.begin_plant_frame();
+    ASSERT_EQ(RebakeAllPlants(state, &pass, restored, state.sunDir, state.season), 1u);
+    EXPECT_NEAR(Height(), healthy * fallback.scale[0], 1e-5f);
+}
 } // namespace

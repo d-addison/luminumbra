@@ -4,6 +4,7 @@
 #include "luminumbra_common/components/GrazeableComponent.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/persistence/PlantPersistence.h"
 #include "luminumbra_common/persistence/SaveTransaction.h"
 #include "luminumbra_common/persistence/SavedWorldCatalog.h"
@@ -523,6 +524,102 @@ TEST(PlantV2, SavedIdCannotDisplaceAnUnrelatedResident) {
     EXPECT_TRUE(registry.valid(resident));
     EXPECT_EQ(session.ComputePlantSubHash(), before);
     EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), 3u);
+    jobs.shutdown();
+}
+
+TEST(PlantV2, SavedPlantWithMissingProfileLoadsGrowsAndResavesIntact) {
+    namespace F = luminumbra::foliage;
+    F::SpeciesRegistry bundled;
+    std::vector<std::string> errors;
+    ASSERT_EQ(bundled.LoadFromDirectory(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) /
+                                            "data/common/foliage/species",
+                                        errors),
+              2u);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(bundled.Find("wheat"), nullptr);
+    EXPECT_EQ(bundled.Find("oak"), nullptr);
+    const auto wheat_id = F::SpeciesId16("wheat");
+    const auto oak_id = F::SpeciesId16("oak");
+    ASSERT_NE(wheat_id, oak_id);
+
+    T::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Session session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(false);
+    session.SetAetherStateEnabled(false);
+    ASSERT_TRUE(session.CreateWorld("Missing plant profiles", "1337", "default"));
+    auto& registry = session.GetRegistry();
+
+    const auto wheat = T::ClockTestPlant(registry, {2, 0, 2});
+    registry.patch<C::PlantGrowthComponent>(wheat, [&](auto& growth) {
+        growth.species_id = wheat_id;
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    });
+    auto& wheat_life = registry.emplace<C::CropLifecycleComponent>(wheat);
+    wheat_life.perennial = false;
+    wheat_life.lifespan_ticks = 1u;
+    wheat_life.species_id = wheat_id;
+    registry.emplace<C::GrazeableComponent>(wheat, 0.75f, 3u);
+
+    const auto oak = T::ClockTestPlant(registry, {6, 0, 6});
+    registry.patch<C::PlantGrowthComponent>(oak, [&](auto& growth) {
+        growth.species_id = oak_id;
+        growth.tended = 200u;
+    });
+    auto& oak_life = registry.emplace<C::CropLifecycleComponent>(oak);
+    oak_life.perennial = true;
+    oak_life.lifespan_ticks = 4800u;
+    oak_life.species_id = oak_id;
+
+    const auto before = session.ComputePlantSubHash();
+    const auto save = session.GetWorldSaveDir();
+    ASSERT_TRUE(session.SaveWorldStateTo(save));
+    registry.destroy(wheat);
+    registry.destroy(oak);
+
+    ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
+    EXPECT_EQ(session.ComputePlantSubHash(), before);
+    ASSERT_EQ(registry.view<C::PlantTag>().size(), 2u);
+
+    for (int i = 0; i < 2; ++i)
+        ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+    const auto after_tick = session.ComputePlantSubHash();
+    EXPECT_NE(after_tick, before);
+
+    bool saw_wheat_child = false;
+    bool saw_oak = false;
+    for (const auto entity : registry.view<C::PlantTag>()) {
+        const auto& growth = registry.get<C::PlantGrowthComponent>(entity);
+        const auto& life = registry.get<C::CropLifecycleComponent>(entity);
+        const auto id = registry.get<C::SimulationIdentityComponent>(entity).id;
+        if (growth.species_id == wheat_id) {
+            saw_wheat_child = true;
+            EXPECT_GT(id, 2u);
+            EXPECT_EQ(life.species_id, wheat_id);
+            EXPECT_FALSE(life.perennial);
+            EXPECT_EQ(life.lifespan_ticks, 1u);
+            EXPECT_TRUE(registry.all_of<C::GrazeableComponent>(entity));
+        } else if (growth.species_id == oak_id) {
+            saw_oak = true;
+            EXPECT_EQ(id, 2u);
+            EXPECT_EQ(life.species_id, oak_id);
+            EXPECT_TRUE(life.perennial);
+            EXPECT_EQ(life.lifespan_ticks, 4800u);
+            EXPECT_GT(growth.growth_points, 0u);
+            EXPECT_GE(growth.last_tick, 2u);
+        } else {
+            ADD_FAILURE() << "unexpected species_id " << growth.species_id;
+        }
+    }
+    EXPECT_TRUE(saw_wheat_child);
+    EXPECT_TRUE(saw_oak);
+
+    ASSERT_TRUE(session.SaveWorldStateTo(save));
+    ASSERT_TRUE(session.LoadWorldStateFrom(save)) << session.GetWorldOpenError();
+    EXPECT_EQ(session.ComputePlantSubHash(), after_tick);
     jobs.shutdown();
 }
 

@@ -385,8 +385,9 @@ class PackageTests(unittest.TestCase):
         self.assertIsNotNone(install)
         with tempfile.TemporaryDirectory() as temp:
             source, build, stage = (Path(temp) / name for name in ("source", "build", "stage"))
-            kept = self.SENTINELS + ("data/audio/sfx_main.bank.json", "data/audioX/keep.json",
-                                     "res/audioX/keep.json", "res/captures.json")
+            kept = (self.SENTINELS + validator.wildlife_model_paths() +
+                    ("data/audio/sfx_main.bank.json", "data/audioX/keep.json",
+                     "res/audioX/keep.json", "res/captures.json"))
             omitted = ("res/audio/private.bank", "captures/frame.json", "data/captures/frame.json")
             for name in kept + omitted:
                 destination = source / name
@@ -698,6 +699,64 @@ class PackageTests(unittest.TestCase):
         self.assertRegex(cmake, r"add_test\(NAME ReleasePackageRuntimeLayout\s+"
                          r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
                          r"\$\{CMAKE_SOURCE_DIR\}/tools/release/test_validate_package.py\)")
+
+    def test_packaged_file_list_carries_six_plants_and_animal_meshes(self):
+        root = Path(__file__).resolve().parents[2]
+        cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+        install = re.search(r"  install\(DIRECTORY data res worlds\b.*?\)\n", cmake, re.DOTALL)
+        self.assertIsNotNone(install)
+        excludes = [re.compile(pattern)
+                    for pattern in re.findall(r'REGEX "([^"]+)" EXCLUDE', install[0])]
+        self.assertTrue(excludes)
+
+        manifest_bytes = (root / "config/game-asset-packs.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
+        foliage = manifest["packs"]["foliage-profiles"]
+        self.assertIs(foliage["required"], True)
+        plant_files = {foliage["install_dir"] + "/" + item["path"] for item in foliage["files"]}
+        expected_plants = {
+            foliage["install_dir"] + "/data/common/foliage/scatter_set.json",
+            *(f"{foliage['install_dir']}/data/common/foliage/species/{name}.json"
+              for name in ("frostberry", "maize", "moonpetal", "oak", "sungourd", "wheat")),
+        }
+        self.assertEqual(plant_files, expected_plants)
+
+        data_manifest = (root / "cmake/runtime_data_manifest.cmake").read_text(encoding="utf-8")
+        wildlife_files = set(validator.wildlife_model_paths())
+        self.assertIn("data/models/creatures/grovestrider/grovestrider.lmesh", wildlife_files)
+        for relative in sorted(wildlife_files):
+            self.assertTrue((root / relative).is_file(), relative)
+            self.assertIn(f'"{relative.removeprefix("data/")}"', data_manifest)
+            # CMake's DIRECTORY REGEX matches against the full source path.
+            full = "/" + relative
+            self.assertFalse(any(rule.search(full) for rule in excludes),
+                             f"{relative} excluded by CMake install rule")
+
+        packaged = {
+            "pkg/config/game-asset-packs.json": manifest_bytes,
+            "pkg/tools/assets/acquire.py": b"fixture",
+            **{"pkg/" + name: b"fixture" for name in self.SENTINELS},
+            **{"pkg/" + name: b"fixture" for name in plant_files},
+            **{"pkg/" + name: b"fixture" for name in wildlife_files},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            for suffix, extension in ((".tar.gz", ""), (".zip", ".exe")):
+                path = Path(temp) / ("package" + suffix)
+                members = packaged | {"pkg/bin/luminumbra_client_app" + extension: b"fixture",
+                                      "pkg/bin/luminumbra_server_app" + extension: b"fixture"}
+                self.make_archive(path, members)
+                rc, output = self.run_main(path)
+                self.assertEqual(rc, 0, output)
+                for critical in (
+                    "pkg/data/models/creatures/grovestrider/grovestrider.lmesh",
+                    "pkg/" + foliage["install_dir"] + "/data/common/foliage/species/oak.json",
+                    "pkg/" + foliage["install_dir"] + "/data/common/foliage/species/wheat.json",
+                ):
+                    with self.subTest(suffix=suffix, missing=critical):
+                        self.make_archive(path, {k: v for k, v in members.items() if k != critical})
+                        rc, output = self.run_main(path)
+                        self.assertEqual(rc, 1, output)
+                        self.assertIn(critical + ": missing", output)
 
     def test_empty_source_and_truncated_archives(self):
         with tempfile.TemporaryDirectory() as temp:
