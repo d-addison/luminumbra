@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -67,7 +68,8 @@ class Wildlife {
 public:
     // Distant animals take steps `stretch` times as long, for a run in compressed time.
     Wildlife(const std::string& preset, std::uint32_t seed, unsigned stretch)
-        : m_seed(seed) {
+        : m_seed(seed)
+        , m_compressed(stretch > 1) {
         const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
         std::ifstream file(root / "worlds/atlas/presets" / (preset + ".json"));
         const auto loaded =
@@ -87,8 +89,15 @@ public:
                 document.dump(), *m_params.worldgen_dependencies, *policy, error))
             throw std::runtime_error(error);
         m_policy = policy;
+        if (!ledger.bind_creature_content(m_policy->Identity()))
+            throw std::runtime_error("content");
+        ledger.collect_activations(true);
         m_terrain = std::make_unique<Systems::SHIELD_WorldSystem>(
             nullptr, nullptr, m_params, static_cast<int>(seed));
+    }
+
+    [[nodiscard]] const A::DistantPolicy& Policy() const {
+        return *m_policy;
     }
 
     [[nodiscard]] const A::CreatureSpeciesRegistry& Species() const {
@@ -96,16 +105,13 @@ public:
     }
 
     // Opens regions around the player and settles each one once, as a session does.
-    void Schedule(const A::ReproductionTuning& lives, C::CreatureTier tier) {
+    void Schedule(const A::ReproductionTuning& lives) {
         const std::array<Vec3, 1> player{Vec3(256, 0, 256)};
         ++tick;
         const auto& plan = ledger.schedule(W::WorldClock(tick), player);
         const W::WildlifeGround ground(*m_terrain, Species(), *m_policy);
         for (const auto key : plan.activations) {
-            if (tier == C::CreatureTier::Full && key != W::RegionKey{0, 0})
-                continue;
-            if (!m_settled.insert(key).second)
-                continue;
+            ledger.commit_activation(key, ledger.next_persistent_id(), [] {});
             const auto founders =
                 W::RegionPopulator::Plan(m_seed,
                                          key,
@@ -119,7 +125,7 @@ public:
                                          *m_terrain,
                                          m_counts);
             for (const auto& founder : founders)
-                Settle(key, founder, lives, tier);
+                Settle(key, founder, lives);
         }
     }
 
@@ -149,7 +155,7 @@ public:
     }
 
     void StepDistant(const A::ReproductionTuning& lives) {
-        Schedule(lives, C::CreatureTier::Coarse);
+        Schedule(lives);
         const W::WildlifeGround ground(*m_terrain, Species(), *m_policy);
         A::CreatureTickAdmission admission;
         admission.Capture(registry, {}, &ledger);
@@ -177,27 +183,52 @@ public:
                                           (ground.Dry(tx, tz) || !ground.Dry(fx, fz));
                                });
         // A carcass lasts half a minute, which is no time at all in compressed time.
-        for (const auto e : registry.view<C::DecayComponent>())
-            registry.get<C::DecayComponent>(e).decay_duration = 1;
+        if (m_compressed)
+            for (const auto e : registry.view<C::DecayComponent>())
+                registry.get<C::DecayComponent>(e).decay_duration = 1;
         A::CleanupNewbornCarcasses(registry);
     }
 
-    // Every animal of the player's own region, awake and on flat open ground.
-    void StepNear(const A::ReproductionTuning& lives, const A::EcologyTuning& ecology) {
+    // One real tick around the player: animals within reach are awake on flat open ground, the
+    // others take distant steps, and they change over as they come and go.
+    void StepBoth(const A::ReproductionTuning& lives, const A::EcologyTuning& ecology) {
         constexpr float dt = 1.0f / 30.0f;
-        Schedule(lives, C::CreatureTier::Full);
+        StepDistant(lives); // the regions of this tick, and the animals out of reach
+        for (const auto e : registry.view<C::CreatureCoarseComponent>()) {
+            auto& state = registry.get<C::CreatureCoarseComponent>(e);
+            auto& at = registry.get<C::TransformComponent>(e).position;
+            const bool was_near = state.tier == C::CreatureTier::Full;
+            const float dx = at.x - 256.0f, dz = at.z - 256.0f;
+            const float reach = was_near ? 256.0f + 64.0f : 256.0f;
+            const bool near = dx * dx + dz * dz < reach * reach;
+            if (near == was_near)
+                continue;
+            if (!near) {
+                state.x_mm = static_cast<std::int64_t>(at.x * 1000.0f);
+                state.z_mm = static_cast<std::int64_t>(at.z * 1000.0f);
+                registry.remove<C::CreaturePhysicsComponent>(e);
+            } else {
+                registry.emplace_or_replace<C::CreaturePhysicsComponent>(e);
+            }
+            state.tier = near ? C::CreatureTier::Full : C::CreatureTier::Coarse;
+        }
         A::CreatureTickAdmission admission;
         admission.Capture(registry, {}, &ledger);
         A::RunCreatureBrainSystemOnTick(
             registry, dt, ecology, nullptr, 0.0f, 0.0f, 0.0f, true, &Species(), &admission, true);
         A::RunMateSeekingOnTick(registry, lives, &admission, true);
-        for (const auto e : registry.view<C::CreatureComponent>()) {
+        for (const auto e : registry.view<C::CreaturePhysicsComponent>()) {
             const auto& creature = registry.get<C::CreatureComponent>(e);
             if (A::DecompIsDead(registry, e))
                 continue;
+            const auto& owner = registry.get<C::CreatureRegionComponent>(e);
+            const auto stay = [dt](float from, float wish, std::int32_t region) {
+                const float low = static_cast<float>(region) * 512.0f;
+                return std::clamp(from + wish * dt, low + 1.0f, low + 511.0f);
+            };
             auto& at = registry.get<C::TransformComponent>(e).position;
-            at.x = std::clamp(at.x + creature.wish_x * dt, 1.0f, 511.0f);
-            at.z = std::clamp(at.z + creature.wish_z * dt, 1.0f, 511.0f);
+            at.x = stay(at.x, creature.wish_x, owner.owner_x);
+            at.z = stay(at.z, creature.wish_z, owner.owner_z);
         }
         A::RunMatingResolveOnTick(
             registry, tick, m_seed, lives, &Species(), &admission, &ledger, m_policy.get());
@@ -205,11 +236,13 @@ public:
         A::RunHerdAlarmOnTick(registry, dt, &admission);
         A::RunDecompositionOnTick(registry, tick, &admission);
         A::CleanupNewbornCarcasses(registry);
-        for (const auto e : registry.view<C::CreatureRegionComponent>())
+        for (const auto e : registry.view<C::CreatureCoarseComponent>(
+                 entt::exclude<C::CreaturePhysicsComponent>)) {
+            if (registry.get<C::CreatureCoarseComponent>(e).tier == C::CreatureTier::Full)
+                registry.emplace<C::CreaturePhysicsComponent>(e); // born this tick
+        }
+        for (const auto e : registry.view<C::CreaturePhysicsComponent>())
             registry.get<C::CreatureRegionComponent>(e).region_stamp = tick;
-        for (const auto e :
-             registry.view<C::CreatureComponent>(entt::exclude<C::CreaturePhysicsComponent>))
-            registry.emplace<C::CreaturePhysicsComponent>(e);
     }
 
     entt::registry registry;
@@ -219,8 +252,7 @@ public:
 private:
     void Settle(W::RegionKey key,
                 const W::RegionPopulator::Founder& founder,
-                const A::ReproductionTuning& lives,
-                C::CreatureTier tier) {
+                const A::ReproductionTuning& lives) {
         std::uint64_t id = 0;
         if (!ledger.allocate_creature_id(key, m_policy->Identity(), id))
             throw std::runtime_error("no identity");
@@ -242,17 +274,17 @@ private:
                                    .female = founder.female,
                                    .life = life});
         auto& coarse = registry.get<C::CreatureCoarseComponent>(e);
-        coarse.tier = tier;
+        coarse.tier = C::CreatureTier::Coarse;
         coarse.x_mm = static_cast<std::int64_t>(founder.position.x * 1000.0f);
         coarse.y_mm = static_cast<std::int64_t>(founder.position.y * 1000.0f);
         coarse.z_mm = static_cast<std::int64_t>(founder.position.z * 1000.0f);
     }
 
     std::uint32_t m_seed;
+    bool m_compressed;
     std::shared_ptr<const A::DistantPolicy> m_policy;
     Systems::TerrainGenParams m_params;
     std::unique_ptr<Systems::SHIELD_WorldSystem> m_terrain;
-    std::set<W::RegionKey> m_settled;
     A::DistantPopulation m_counts;
     std::vector<W::RegionWork> m_work;
 };
@@ -278,16 +310,16 @@ Curve RunDistant(Wildlife& wildlife, A::ReproductionTuning lives) {
     return curve;
 }
 
-Curve RunNear(Wildlife& wildlife,
+Curve RunBoth(Wildlife& wildlife,
               const A::ReproductionTuning& lives,
               const A::EcologyTuning& ecology,
               int hours) {
     Curve curve;
-    wildlife.StepNear(lives, ecology);
+    wildlife.StepBoth(lives, ecology);
     curve.push_back(wildlife.Count(lives));
     for (int hour = 1; hour <= hours; ++hour) {
         while (wildlife.tick < static_cast<std::uint64_t>(hour) * kHour)
-            wildlife.StepNear(lives, ecology);
+            wildlife.StepBoth(lives, ecology);
         curve.push_back(wildlife.Count(lives));
     }
     return curve;
@@ -326,25 +358,80 @@ TEST(AnimalPopulation, DistantAnimalsNeitherDieOutNorExplode) {
     }
 }
 
-TEST(AnimalPopulation, AnimalsBesideAPlayerOutliveTheirHunters) {
+TEST(AnimalPopulation, AnimalsAroundAPlayerOutliveTheirHunters) {
     const auto lives = ShippedLives();
     const auto ecology = ShippedEcology();
-    constexpr int kNearHours = 6;
-    for (const std::uint32_t seed : {1u, 1337u, 90210u}) {
+    // Real ticks are slow. LUMINUMBRA_LONG_POPULATION=1 runs every seed for six hours.
+    const bool everything = std::getenv("LUMINUMBRA_LONG_POPULATION") != nullptr;
+    const int hours = everything ? 6 : 2;
+    const auto seeds = everything ? std::vector<std::uint32_t>{1u, 1337u, 90210u}
+                                  : std::vector<std::uint32_t>{1337u};
+    for (const auto seed : seeds) {
         SCOPED_TRACE(seed);
-        {
+        if (everything) {
             Wildlife before("default", seed, 1);
-            Print("before, near", "default", seed, RunNear(before, {}, {}, 1));
+            Print("before, both", "default", seed, RunBoth(before, {}, {}, 1));
         }
         Wildlife wildlife("default", seed, 1);
-        const auto curve = RunNear(wildlife, lives, ecology, kNearHours);
-        Print("after,  near", "default", seed, curve);
+        const auto curve = RunBoth(wildlife, lives, ecology, hours);
+        Print("after,  both", "default", seed, curve);
         ASSERT_GT(curve.front().prey, 0u);
         for (const auto& hour : curve) {
             EXPECT_GE(hour.prey * 2, curve.front().prey);
             EXPECT_LE(hour.prey, curve.front().prey * 2);
         }
     }
+}
+
+TEST(AnimalPopulation, ALastAnimalStillLeavesYoung) {
+    const auto lives = ShippedLives();
+    for (const bool female : {false, true}) {
+        SCOPED_TRACE(female);
+        Wildlife wildlife("default", 1337, kStretch);
+        wildlife.StepDistant(lives);
+        entt::entity last = entt::null;
+        std::vector<entt::entity> others;
+        for (const auto e : wildlife.registry.view<C::CreatureRegionComponent>()) {
+            const auto& genome = wildlife.registry.get<C::CreatureGenomeComponent>(e);
+            if (last == entt::null && genome.female == female &&
+                A::LifeStageOf(wildlife.registry, e, lives) == A::LifeStage::Adult)
+                last = e;
+            else
+                others.push_back(e);
+        }
+        ASSERT_TRUE(last != entt::null);
+        for (const auto e : others)
+            wildlife.registry.destroy(e);
+        wildlife.registry.get<C::CreatureGenomeComponent>(last).reproduce_cooldown = 0;
+        const auto kind = wildlife.registry.get<C::CreatureComponent>(last).species_id;
+        for (int step = 0; step < 32; ++step)
+            wildlife.StepDistant(lives);
+        std::size_t born = 0;
+        for (const auto e : wildlife.registry.view<C::CreatureComponent>()) {
+            EXPECT_EQ(wildlife.registry.get<C::CreatureComponent>(e).species_id, kind);
+            born += e != last;
+        }
+        EXPECT_EQ(born, 1u) << "one, and then the parent rests";
+    }
+}
+
+TEST(AnimalPopulation, BirthsStopWhenARegionIsFull) {
+    Wildlife wildlife("default", 1, 1);
+    const auto& policy = wildlife.Policy();
+    const auto finch = C::CreatureSpeciesId16("glimmer_finch"); // three of the 21 founder places
+    const auto room = [&](std::size_t herd, std::size_t region, std::size_t world) {
+        A::DistantPopulation counts;
+        counts.species[finch] = world;
+        counts.regions[{0, 0}] = region;
+        const A::RegionHerds herds{{{0, 0, finch}, herd}};
+        return policy.RoomToBreed(counts, herds, finch, 0, 0);
+    };
+    EXPECT_TRUE(room(2, 6, 20));
+    EXPECT_FALSE(room(2, 7, 20)) << "a third of the places is full";
+    EXPECT_TRUE(room(2, 20, 5)) << "rare in the whole world";
+    EXPECT_FALSE(room(2, 20, 6));
+    EXPECT_TRUE(room(3, 6, 20));
+    EXPECT_FALSE(room(4, 4, 4)) << "one herd takes no more than its share and one";
 }
 
 TEST(AnimalPopulation, TheSameSeedGivesTheSameLives) {

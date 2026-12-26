@@ -72,6 +72,7 @@ struct Step {
     std::uint32_t age = 0;
     std::uint32_t lifespan = kEndlessLifespan;
     bool bred = false;
+    bool grown = false;
 };
 
 inline Step Project(const entt::registry& registry,
@@ -140,6 +141,7 @@ inline Step Project(const entt::registry& registry,
         if (const auto* mortal = registry.try_get<C::MortalComponent>(entity)) {
             step.age = mortal->age_ticks;
             step.lifespan = mortal->lifespan_ticks;
+            step.grown = LifeStageOf(step.age, tuning.maturity_ticks) != LifeStage::Young;
         }
     }
     return step;
@@ -350,11 +352,20 @@ inline std::vector<Pair> ReserveBirths(std::vector<Step>& steps,
         if (step.ready && !step.female)
             males[CellOf(step)].push_back(&step);
 
+    // Under natural lifetimes the last grown animal of its sex in a region does not wait in vain:
+    // its partner passed through from outside the region. The child then takes after it alone.
+    std::set<std::tuple<RegionKey, std::uint16_t, bool>> grown;
+    for (const auto& step : steps)
+        if (step.grown && !step.dies)
+            grown.insert({step.owner, step.species, step.female});
+
     for (auto& mother : steps) {
-        if (!mother.ready || !mother.female)
+        const bool alone = mother.grown && policy.Founds(mother.species) &&
+                           !grown.contains({mother.owner, mother.species, !mother.female});
+        if (!mother.ready || (!mother.female && !alone))
             continue;
         auto& c = mother.next;
-        auto* father = Mate(mother, males);
+        auto* father = alone ? &mother : Mate(mother, males);
         if (!father) {
             c.courting_cadences = 0;
             continue;
@@ -363,16 +374,15 @@ inline std::vector<Pair> ReserveBirths(std::vector<Step>& steps,
         c.courting_cadences = Increment(c.courting_cadences);
         const auto key = mother.owner;
         const auto square = DistantPolicy::SquareAt(c.x_mm, c.z_mm);
-        auto& herd = herds[{key.x, key.z, mother.species}];
         // A cub stays with its mother, in a square that has room for only one grown hunter.
         const bool hunter = mother.predator && !mother.elapsed;
-        if (c.courting_cadences < 3 ||
-            (mother.elapsed && !policy.RoomToBreed(mother.species, herd)) ||
+        if ((c.courting_cadences < 3 && !alone) ||
+            (mother.elapsed && !policy.RoomToBreed(counts, herds, mother.species, key.x, key.z)) ||
             !policy.SquareOpen(counts, square, hunter) ||
             !policy.TryAdd(counts, mother.species, key.x, key.z))
             continue;
         policy.Arrive(counts, square, mother.predator);
-        ++herd;
+        ++herds[{key.x, key.z, mother.species}];
 
         pairs.push_back({&mother, father});
         for (auto* parent : {&mother, father}) {

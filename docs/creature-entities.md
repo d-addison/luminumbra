@@ -502,8 +502,12 @@ While natural lifetimes are on:
   near animals. A species rule with its own `lifespan_cadences` or `reproduce_cadences`
   keeps the cadence rules.
 - A distant pair may meet anywhere in its region. Distant predators breed as well.
-- A species breeds in a region only while at most one more animal lives there than the
-  region was founded with. Losses are replaced, and the number stays bounded.
+- Births in a region stop once a third of its founder places are filled, which is about what
+  a new region holds. No herd passes its founder share by more than one. A species with fewer
+  living animals in the whole world than twice its founder share may breed in a full region.
+- When a region holds no grown partner for a distant animal, that animal still has young. Its
+  partner counts as one that passed through from outside, so small herds do not die out by
+  chance. The young one takes after its only parent. This never happens beside a player.
 - A dead founder leaves a carcass and then frees its place, as a dead newborn does.
 
 Animals from a save without natural lifetimes load unchanged. Its founders have no end of

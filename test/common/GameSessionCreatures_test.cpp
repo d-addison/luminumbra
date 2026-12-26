@@ -696,6 +696,9 @@ TEST(GameSessionCreatures, ANewWorldHasAnimalsOfEveryAgeThatAgeWithRealTime) {
     world.Configure(restored);
     ASSERT_TRUE(game.SaveWorldState());
     ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    // Pins and watchers are not saved.
+    restored.PinActiveRegion(origin, true);
+    restored.SetReplicatedSimulationAnchors({});
     EXPECT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(restored.GetRegistry()));
 
     // Distant animals are stepped in windows, and still age by about one tick per tick.

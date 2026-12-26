@@ -624,15 +624,15 @@ RunMatingResolveOnTick(entt::registry& reg,
             const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
             // A calf is never a predator. It waits until its square has room.
             const auto square = SquareOfPosition(b.x, b.z);
-            auto& herd = herds[{key.x, key.z, b.species_id}];
-            if ((tuning.NaturalLifetimes() && !policy->RoomToBreed(b.species_id, herd)) ||
+            if ((tuning.NaturalLifetimes() &&
+                 !policy->RoomToBreed(durable_counts, herds, b.species_id, key.x, key.z)) ||
                 !policy->SquareOpen(durable_counts, square, false) ||
                 !policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
                 --gn.courting_ticks;
                 continue;
             }
             policy->Arrive(durable_counts, square, false);
-            ++herd;
+            ++herds[{key.x, key.z, b.species_id}];
         }
         male_used[best] = true;
 

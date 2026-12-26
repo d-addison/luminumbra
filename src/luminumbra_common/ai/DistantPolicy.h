@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -122,10 +123,20 @@ public:
         return m_founders;
     }
 
-    // Whether a species may have more young in a region that holds this many of it. Herds stay
-    // near the size with which their region was founded, so births replace the dead. A policy
-    // that founds none of the species leaves only the population limits.
-    [[nodiscard]] bool RoomToBreed(std::uint16_t species, std::size_t living_in_region) const;
+    [[nodiscard]] bool Founds(std::uint16_t species) const {
+        return m_founders &&
+               std::find(m_founders->begin(), m_founders->end(), species) != m_founders->end();
+    }
+    // Whether a species may have more young in a region. Most founder places do not suit the
+    // land, so births stop at a third of them, which is about what a new region holds. No herd
+    // passes its founder share by more than one. A species that has become rare in the whole
+    // world may breed in a full region too, so it does not die out by chance. A policy that
+    // founds none of the species leaves only the population limits.
+    [[nodiscard]] bool RoomToBreed(const DistantPopulation& counts,
+                                   const RegionHerds& herds,
+                                   std::uint16_t species,
+                                   std::int32_t x,
+                                   std::int32_t z) const;
 
     // Three fixed-width hex digests in policy, species manifest, population order.
     [[nodiscard]] const std::string& Identity() const {
