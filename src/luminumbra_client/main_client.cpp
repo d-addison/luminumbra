@@ -4090,6 +4090,9 @@ int main(int argc, char* argv[]) {
 
     Luminumbra::Client::WorldPresentationGate entry_presentation_gate;
     Luminumbra::Client::WorldPresentationGate timelapse_presentation_gate;
+    Luminumbra::Client::LateWorldNotice late_world_notice;
+    std::chrono::steady_clock::time_point late_world_checked_at{};
+    std::optional<bool> late_world_diagnostics; // The setting to put back.
     Luminumbra::Client::TimelapseWater timelapse_water;
     std::chrono::steady_clock::time_point entry_presentation_started_at{};
     std::chrono::steady_clock::time_point timelapse_presentation_started_at{};
@@ -4104,6 +4107,13 @@ int main(int argc, char* argv[]) {
     auto finish_world_entry = [&](bool staged_entry = false) {
         entry_presentation_gate = {};
         timelapse_presentation_gate = {};
+        late_world_notice = {};
+        if (auto* legacy = renderPipeline.legacy_far_compatibility();
+            legacy && late_world_diagnostics)
+            legacy->set_coverage_diagnostics_enabled(*late_world_diagnostics);
+        late_world_diagnostics.reset();
+        if (g_uiManager)
+            g_uiManager->SetStandingMessage("");
         timelapse_water = {};
         entry_presentation_started = false;
         entry_horizon_prepared = false;
@@ -5857,6 +5867,11 @@ int main(int argc, char* argv[]) {
             readiness, std::chrono::steady_clock::now() - entry_presentation_started_at);
         if (was_waiting && entry_presentation_gate.timed_out()) {
             log_presentation_timeout(entry_presentation_gate);
+            late_world_notice.begin(
+                entry_presentation_gate,
+                !scenario_config.no_ui && !scenario_config.active() && !benchmark_v4 &&
+                    g_app.capture.render_benchmark_path.empty() &&
+                    g_app.capture.timelapse_frames == 0 && !runtime_boot_recorder.enabled());
             if (world) {
                 const auto& streaming = world->get_streaming_telemetry_stats();
                 LUMINUMBRA_CORE_WARN(
@@ -7142,6 +7157,31 @@ int main(int argc, char* argv[]) {
             DispatchUiNavigation(window, gamepadInput);
         }
         if (g_uiManager) {
+            const bool playing = gameStateManager.GetCurrentState() == GameState::IN_GAME;
+            const auto now = std::chrono::steady_clock::now();
+            auto* const world = playing && gameSession ? gameSession->GetWorldSystem() : nullptr;
+            if (late_world_notice.pending() && world && g_camera &&
+                now - late_world_checked_at >= std::chrono::milliseconds(500)) {
+                late_world_checked_at = now;
+                auto* legacy = renderPipeline.legacy_far_compatibility();
+                if (legacy && !late_world_diagnostics) {
+                    // The horizon reports through these; the first check only turns them on.
+                    late_world_diagnostics = legacy->coverage_diagnostics().enabled;
+                    legacy->set_coverage_diagnostics_enabled(true);
+                }
+                if (!entry_water_prepared) {
+                    entry_water_prepared = world->PrepareInitialWaterPresentationNear(
+                        gameSession->GetMetadata().spawnPoint, presentation_radius());
+                }
+                late_world_notice.observe(ObserveWorldPresentation(*world,
+                                                                   renderPipeline,
+                                                                   g_camera->Position,
+                                                                   presentation_radius(),
+                                                                   entry_water_prepared));
+                if (!late_world_notice.pending() && legacy && late_world_diagnostics)
+                    legacy->set_coverage_diagnostics_enabled(*late_world_diagnostics);
+            }
+            g_uiManager->SetStandingMessage(playing ? late_world_notice.text() : "");
             g_uiManager->Update();
             RefreshInputOwnership(window);
             if (runtime_state_recorder.audio_controls_changed()) {
