@@ -5,6 +5,7 @@
 
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/ai/CreatureWounds.h"
+#include "luminumbra_common/components/MortalComponents.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
@@ -19,6 +20,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -71,7 +74,7 @@ protected:
     std::unique_ptr<GameSession> session;
     std::uint32_t sequence = 0;
 
-    // One player, and no animal but those of the test.
+    // One player, and only the animals of the test.
     void SetUp() override {
         jobs.startup(1);
         session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
@@ -79,9 +82,10 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Join(1, kX, kZ));
         ASSERT_NE(session->Hunters(), nullptr);
         ASSERT_NE(session->GetSpeciesTable(), nullptr);
+        // The wild animals of the region would disturb the scenes.
         auto& registry = session->GetRegistry();
         const auto animals = registry.view<Comp::CreatureComponent>();
-        ASSERT_TRUE(animals.begin() == animals.end());
+        registry.destroy(animals.begin(), animals.end());
     }
 
     void Join(std::uint64_t player, float x, float z) {
@@ -653,6 +657,113 @@ TEST_F(HunterAttacksTest, TheRecordOfTheWorldIsChecked) {
     for (std::uint64_t i = 1; i <= HunterAttacks::kMaxWatching + 1; ++i)
         many.push_back({i, "\1"});
     EXPECT_FALSE(valid(many));
+}
+
+// --- A long time beside a player ---
+
+struct Living {
+    std::size_t hunters = 0;
+    std::size_t others = 0;
+};
+
+// The shipped world with its own animals, and a player who stays beside a hunter's ground.
+struct LongRun {
+    std::vector<Living> curve; // the start, then every tenth of the time
+    std::size_t strikes = 0;
+    std::size_t deaths = 0;
+};
+
+LongRun
+RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attack, int ticks) {
+    SessionPlayers players;
+    std::vector<PlayerAvatar> avatars;
+    auto session = Support::SessionBodyWorld(root, jobs, players, {}, WithItems);
+    session->ConfigureOwnerContinuation(avatars, 0, false, false);
+    const auto step = [&](std::vector<SessionEvent> events = {}) {
+        SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        if (!Support::AdvanceSession(*session, avatars, players, record))
+            throw std::runtime_error("Tick failed");
+    };
+    step({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f))});
+    session->Hunters()->SetAttackPlayers(attack);
+    auto& registry = session->GetRegistry();
+    const auto alive = [&](entt::entity e) {
+        const auto* mortal = registry.try_get<Comp::MortalComponent>(e);
+        return !registry.get<Comp::CreatureComponent>(e).eaten && !(mortal && mortal->dead);
+    };
+    const auto count = [&] {
+        Living now;
+        for (const auto e : registry.view<Comp::CreatureComponent>()) {
+            const auto* kind = session->GetSpeciesTable()->Find(
+                registry.get<Comp::CreatureComponent>(e).species_id);
+            if (alive(e))
+                ++(kind && kind->attack ? now.hunters : now.others);
+        }
+        return now;
+    };
+    LongRun run;
+    for (int i = 0; i < 30; ++i)
+        step();
+    // Bring the hunters that live here to the player, so that they meet it often.
+    const auto& at = avatars[0].position;
+    int moved = 0;
+    for (const auto e : registry.view<Comp::CreatureComponent>()) {
+        const auto* kind =
+            session->GetSpeciesTable()->Find(registry.get<Comp::CreatureComponent>(e).species_id);
+        if (!kind || !kind->attack || moved == 3)
+            continue;
+        const float x = at.x + 9.0f + 4.0f * static_cast<float>(moved++);
+        registry.get<Comp::TransformComponent>(e).position =
+            Vec3{x, session->GetWorldSystem()->GetTerrainHeightAt(x, at.z), at.z};
+    }
+    run.curve.push_back(count());
+    std::uint32_t health = kFullHealth;
+    const auto id = SessionBodyKey(1).id;
+    for (int i = 1; i <= ticks; ++i) {
+        step();
+        const auto& own = session->Health()->Find(id)->health;
+        if (own.health < health && own.last == HurtBy::Creature) {
+            ++run.strikes;
+            run.deaths += own.down() ? 1 : 0;
+        }
+        health = own.health;
+        if (i % (ticks / 10) == 0)
+            run.curve.push_back(count());
+    }
+    return run;
+}
+
+TEST(HunterPopulation, AttackingPlayersNeitherWipesHuntersOutNorMultipliesThem) {
+    Support::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    // LUMINUMBRA_LONG_POPULATION=1 runs six hours instead of ten minutes.
+    const int ticks = std::getenv("LUMINUMBRA_LONG_POPULATION") != nullptr ? 648'000 : 18'000;
+    std::array<LongRun, 2> runs;
+    for (const bool attack : {false, true}) {
+        auto& run = runs[attack ? 1 : 0];
+        run = RunBesidePlayer(jobs, root.root_string(), attack, ticks);
+        std::printf("attack %d: %zu strikes, %zu deaths; hunters/others",
+                    attack ? 1 : 0,
+                    run.strikes,
+                    run.deaths);
+        for (const auto& now : run.curve)
+            std::printf(" %zu/%zu", now.hunters, now.others);
+        std::printf("\n");
+        const auto first = run.curve.front();
+        ASSERT_GT(first.hunters, 0u);
+        ASSERT_GT(first.others, 0u);
+        for (const auto& now : run.curve) {
+            EXPECT_GE(now.hunters * 2, first.hunters);
+            EXPECT_LE(now.hunters, first.hunters * 2);
+            EXPECT_GE(now.others * 2, first.others);
+            EXPECT_LE(now.others, first.others * 2);
+        }
+    }
+    EXPECT_EQ(runs[0].strikes, 0u);
+    EXPECT_GT(runs[1].strikes, 0u) << "the run shows nothing if they never meet";
 }
 
 } // namespace
