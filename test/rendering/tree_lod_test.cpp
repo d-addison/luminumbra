@@ -347,6 +347,38 @@ TEST(HeldItemBudget, AimPreservesDetailAndOnlyOmitsDrawsWhenNecessary) {
     EXPECT_EQ(crowded.back().level, 0);
 }
 
+// Bushes followed the bands of single props: a near mesh to 140 m, and no fourth one.
+TEST(MeshLod, BushesSwitchAtFixedDistancesPerSize) {
+    const auto level = [](const LodView& view, float distance, float scale, int previous) {
+        return SelectMeshLod(view,
+                             distance,
+                             scale,
+                             BushLodChain(view).deviation,
+                             SelectStaticPropLod(distance),
+                             previous)
+            .level;
+    };
+    for (const auto& view : {LodView::FromProjection(400, 1),
+                             LodView::FromProjection(1080, 2.4f),
+                             LodView::FromProjection(2160, 9)})
+        for (const float scale : {.5f, 1.f, 1.7f}) {
+            for (int next = 1; next <= 3; ++next) {
+                const float at = kBushLodDistance[static_cast<std::size_t>(next - 1)] * scale;
+                EXPECT_EQ(level(view, at * .999f, scale, -1), next - 1);
+                EXPECT_EQ(level(view, at * 1.001f, scale, -1), next);
+                // Walking to and fro on the spot does not flicker.
+                EXPECT_EQ(level(view, at * 1.05f, scale, next - 1), next - 1);
+                EXPECT_EQ(level(view, at * .95f, scale, next), next);
+            }
+            EXPECT_GE(level(view, 5000, scale, -1), 3);
+        }
+    // The quality setting moves the switches as it does for every other mesh.
+    const auto low = LodView::FromProjection(1080, 2, LodPolicy::ForPreset(GraphicsPreset::Low));
+    EXPECT_EQ(level(low, 16, 1, -1), 1);
+    // Without a projection only the old bands are known.
+    EXPECT_EQ(level({}, 100, 1, -1), 0);
+}
+
 TEST(MeshLod, MissingDeviationRetainsInclusiveLegacyBands) {
     const auto view = LodView::FromProjection(1080, 2, LodPolicy::ForPreset(GraphicsPreset::Low));
     const std::array unknown{0.f, -1.f, 0.f, 0.f, 0.f};

@@ -405,11 +405,11 @@ void BuildProcgenBushPalette(ProcgenPlantState& state, Luminumbra::Rendering::Re
         const auto mesh = [&](std::size_t level) {
             return MeshLoader::CreateFromArrays(levels[level].vertices, levels[level].indices);
         };
-        // GBufferPass picks the mesh by camera distance.
+        // GBufferPass picks the mesh by kBushLodDistance.
         rp.register_procgen_mesh(base, mesh(0));
         rp.register_procgen_mesh(base + ".lod1", mesh(1));
-        rp.register_procgen_mesh(base + ".lod2", mesh(1));
-        rp.register_procgen_mesh(base + ".lod3", mesh(2));
+        rp.register_procgen_mesh(base + ".lod2", mesh(2));
+        rp.register_procgen_mesh(base + ".lod3", mesh(3));
         rp.share_leaf_texture(base);
         ++built;
     }

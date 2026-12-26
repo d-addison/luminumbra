@@ -805,6 +805,9 @@ LodChoice GBufferPass::prop_level(const CachedStaticProp& prop,
     if (prop.authoredTree)
         return {SelectTreeLod(distance, AuthoredTreeLodConfig(atlas)), -1};
     const auto legacy = SelectStaticPropLod(distance);
+    if (prop.bush)
+        return SelectMeshLod(
+            view, distance, prop.maxScale, BushLodChain(view).deviation, legacy, prop.previousLod);
     if (!prop.lodChain || !prop.lodChain->has_value()) {
         return {legacy, -1};
     }
@@ -1687,7 +1690,7 @@ StaticPropSpatialIndex BuildStaticPropSpatialIndex(const Props& cache,
                                           impostorRadius * cp.maxScale);
             }
         }
-        if (allLodBounds || cp.authoredTree || (cp.lodChain && *cp.lodChain)) {
+        if (allLodBounds || cp.authoredTree || cp.bush || (cp.lodChain && *cp.lodChain)) {
             // Zoom, hysteresis and outgoing levels can cross legacy band bounds.
             StaticPropBounds all;
             for (const auto& bounds : item.lodBounds)
@@ -1992,6 +1995,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
             }
         }
         cp.terrainAnchored = bp.starts_with("procgen://rock_") || bp.starts_with("procgen://bush_");
+        cp.bush = bp.starts_with("procgen://bush_");
         IVec3 anchor_coords{};
         if (cp.terrainAnchored && AnchorChunkCoords(cp.position, anchor_coords)) {
             const auto [slot, inserted] =
@@ -2700,6 +2704,9 @@ bool GBufferPass::prepare_instance_bins(const RenderContext& ctx,
                 const auto& chain = cp.lodChain->value();
                 group.hero = chain.hero;
                 level.deviation = chain.deviation[i];
+                gpu.measured = true;
+            } else if (cp.bush) {
+                level.deviation = BushLodChain(ctx.lod_view).deviation[i];
                 gpu.measured = true;
             }
             // Unweighted foliage can sway by up to a tenth of its local

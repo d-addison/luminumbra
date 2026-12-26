@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -249,7 +250,29 @@ struct Look {
     double light = 0; // mean brightness of the covered pixels, linear
     double flat = 0;  // share of the area in the largest patch of one shade
     std::vector<glm::vec3> image;
+    std::vector<int> card; // the only card that covers a pixel, or one of the marks below
 };
+constexpr int kNoCard = -1, kManyCards = -2;
+
+// The card of each triangle: triangles that share a corner are one card.
+std::vector<int> CardsOf(const MeshPayload& mesh) {
+    std::vector<int> first(mesh.vertices.size());
+    for (std::size_t i = 0; i < first.size(); ++i)
+        first[i] = static_cast<int>(i);
+    const auto root = [&](std::uint32_t at) {
+        auto i = static_cast<std::size_t>(at);
+        while (first[i] != static_cast<int>(i))
+            i = static_cast<std::size_t>(first[i]);
+        return static_cast<int>(i);
+    };
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3)
+        for (std::size_t k = 1; k < 3; ++k)
+            first[static_cast<std::size_t>(root(mesh.indices[i + k]))] = root(mesh.indices[i]);
+    std::vector<int> cards;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3)
+        cards.push_back(root(mesh.indices[i]));
+    return cards;
+}
 
 constexpr int kLookSide = 200;
 
@@ -265,6 +288,8 @@ Look View(const MeshPayload& mesh,
     const glm::vec3 up = glm::cross(toward, right);
     Look look;
     look.image.assign(kLookSide * kLookSide, glm::vec3(-1));
+    look.card.assign(look.image.size(), kNoCard);
+    const auto cards = CardsOf(mesh);
     std::vector<float> depth(look.image.size(), -1e9f);
     const auto screen = [&](const glm::vec3& p) {
         return glm::vec2(glm::dot(p, right), glm::dot(p, up)) * scale +
@@ -291,8 +316,6 @@ Look View(const MeshPayload& mesh,
                 const auto at = static_cast<std::size_t>(y * kLookSide + x);
                 const auto world = v[0]->pos * wa + v[1]->pos * wb + v[2]->pos * wc;
                 const float near = glm::dot(world, toward);
-                if (near <= depth[at])
-                    continue;
                 const auto uv = v[0]->uv * wa + v[1]->uv * wb + v[2]->uv * wc;
                 const auto texel = [](float t) {
                     return std::clamp(static_cast<int>(t * GeneratedTreeTexture::side),
@@ -304,6 +327,10 @@ Look View(const MeshPayload& mesh,
                                        texel(uv.y) * GeneratedTreeTexture::side + texel(uv.x)) *
                                    4];
                 if (rgba[3] < 128)
+                    continue;
+                auto& card = look.card[at];
+                card = card == kNoCard || card == cards[i / 3] ? cards[i / 3] : kManyCards;
+                if (near <= depth[at])
                     continue;
                 depth[at] = near;
                 // Both sides show the same normal: share_leaf_texture() keeps it unturned.
@@ -380,6 +407,9 @@ const std::vector<Bush>& Bushes() {
 const std::array kSuns{glm::normalize(glm::vec3(.2f, 1, .15f)),     // noon
                        glm::normalize(glm::vec3(-.95f, .3f, .1f))}; // dusk
 
+// Triangles for a bush within 20 m, 50 m, 150 m and beyond.
+constexpr std::array<std::size_t, 4> kBushTriangles{1600, 400, 120, 36};
+
 TEST(GeneratedBushes, KeepTheScatteredBoxAndASmallMesh) {
     // Tops of the bushes as scattered since v0.3.3. WorldScatter keeps landmarks clear by them.
     constexpr std::array tops{
@@ -388,10 +418,10 @@ TEST(GeneratedBushes, KeepTheScatteredBoxAndASmallMesh) {
     for (std::size_t p = 0; p < Bushes().size(); ++p) {
         const auto shape = Luminumbra::Client::App::BuildBushShape(static_cast<int>(p));
         EXPECT_FLOAT_EQ(shape.hi.y, tops[p]) << p;
-        std::size_t finer = 145 * 3;
-        for (const auto& mesh : Bushes()[p]) {
-            EXPECT_LT(mesh.indices.size(), finer);
-            finer = mesh.indices.size();
+        ASSERT_EQ(kBushMeshLevels, kBushTriangles.size());
+        for (std::size_t level = 0; level < kBushMeshLevels; ++level) {
+            const auto& mesh = Bushes()[p][level];
+            EXPECT_LE(mesh.indices.size() / 3, kBushTriangles[level]) << p << " level " << level;
             float top = -1e9f, bottom = 1e9f;
             for (const auto& v : mesh.vertices) {
                 EXPECT_TRUE(std::isfinite(v.pos.x + v.pos.y + v.pos.z));
@@ -631,6 +661,182 @@ Gaps FindGaps(const std::vector<glm::vec3>& image) {
         off += leaf[at] && !parts[at];
     gaps.detached = static_cast<double>(off) / covered;
     return gaps;
+}
+
+// The outline of a bush from one side, for what a few big panels do to it.
+struct Outline {
+    double loose = 0;    // share of the pixels that hang free in the air
+    double spike = 0;    // the longest card seen on edge with nothing around it, by the height
+    double boxed = 0;    // share of the bounding box inside the outline
+    double straight = 0; // the longest straight piece of the outline, by the height
+};
+
+Outline FindOutline(const MeshPayload& mesh, const Look& look, float turn, float above) {
+    constexpr int side = kLookSide;
+    const auto index = [](int x, int y) {
+        return static_cast<std::size_t>(y * side + x);
+    };
+    Outline outline;
+    glm::ivec2 lo(side), hi(0);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x)
+            if (look.image[index(x, y)].x >= 0) {
+                lo = glm::min(lo, glm::ivec2(x, y));
+                hi = glm::max(hi, glm::ivec2(x, y));
+            }
+    const double height = hi.y - lo.y + 1;
+
+    // Pixels joined to the largest piece, also across a corner.
+    std::vector<char> open(look.image.size());
+    for (std::size_t i = 0; i < open.size(); ++i)
+        open[i] = look.image[i].x >= 0;
+    std::size_t largest = 0, all = 0;
+    for (std::size_t at = 0; at < open.size(); ++at) {
+        if (!open[at])
+            continue;
+        std::vector<std::size_t> piece{at};
+        open[at] = 0;
+        for (std::size_t next = 0; next < piece.size(); ++next)
+            for (int v = -1; v <= 1; ++v)
+                for (int u = -1; u <= 1; ++u) {
+                    const int x = static_cast<int>(piece[next] % side) + u;
+                    const int y = static_cast<int>(piece[next] / side) + v;
+                    if (x < 0 || y < 0 || x >= side || y >= side || !open[index(x, y)])
+                        continue;
+                    open[index(x, y)] = 0;
+                    piece.push_back(index(x, y));
+                }
+        largest = std::max(largest, piece.size());
+        all += piece.size();
+    }
+    outline.loose = 1 - static_cast<double>(largest) / static_cast<double>(all);
+
+    // Cards that show the eye less than a sixth of their area.
+    const glm::vec3 toward =
+        glm::normalize(glm::vec3(std::sin(turn) * .97f, above, std::cos(turn) * .97f));
+    const auto cards = CardsOf(mesh);
+    std::map<int, glm::vec2> areas;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto a = mesh.vertices[mesh.indices[i]].pos;
+        const auto normal = glm::cross(mesh.vertices[mesh.indices[i + 1]].pos - a,
+                                       mesh.vertices[mesh.indices[i + 2]].pos - a);
+        areas[cards[i / 3]] += glm::vec2(std::abs(glm::dot(normal, toward)), glm::length(normal));
+    }
+    std::map<int, std::array<glm::ivec2, 2>> alone;
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const int card = look.card[index(x, y)];
+            if (card < 0 || areas[card].x > areas[card].y / 6)
+                continue;
+            const glm::ivec2 at(x, y);
+            auto [box, first] = alone.try_emplace(card, std::array{at, at});
+            box->second = {glm::min(box->second[0], at), glm::max(box->second[1], at)};
+        }
+    for (const auto& [card, box] : alone)
+        outline.spike = std::max(outline.spike, glm::length(glm::dvec2(box[1] - box[0])) / height);
+
+    // The outermost pixel of each row and column. Along a plate they lie on one line.
+    std::array<std::vector<glm::dvec2>, 3> edges;
+    double inside = 0;
+    for (int y = lo.y; y <= hi.y; ++y) {
+        int left = side, right = -1;
+        for (int x = lo.x; x <= hi.x; ++x)
+            if (look.image[index(x, y)].x >= 0) {
+                left = std::min(left, x);
+                right = std::max(right, x);
+            }
+        if (right < 0)
+            continue;
+        edges[0].push_back({left, y});
+        edges[1].push_back({right, y});
+        inside += right - left + 1;
+    }
+    for (int x = lo.x; x <= hi.x; ++x)
+        for (int y = hi.y; y >= lo.y; --y)
+            if (look.image[index(x, y)].x >= 0) {
+                edges[2].push_back({x, y});
+                break;
+            }
+    outline.boxed = inside / (height * (hi.x - lo.x + 1));
+    for (const auto& edge : edges)
+        for (std::size_t from = 0; from < edge.size(); ++from)
+            for (std::size_t to = edge.size() - 1; to > from; --to) {
+                const auto way = edge[to] - edge[from];
+                const double length = glm::length(way);
+                if (length / height <= outline.straight)
+                    break;
+                bool straight = true;
+                for (std::size_t k = from; k <= to && straight; ++k) {
+                    const auto off = edge[k] - edge[from];
+                    straight = std::abs(off.x * way.y - off.y * way.x) <= 1.5 * length &&
+                               (k == from || glm::length(edge[k] - edge[k - 1]) < 4);
+                }
+                if (straight)
+                    outline.straight = length / height;
+            }
+    return outline;
+}
+
+// Metres of bush per unit of the leaf texture: the least and the most over a mesh.
+glm::dvec2 LeafScale(const MeshPayload& mesh) {
+    glm::dvec2 range(1e9, 0);
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto& a = mesh.vertices[mesh.indices[i]];
+        const auto& b = mesh.vertices[mesh.indices[i + 1]];
+        const auto& c = mesh.vertices[mesh.indices[i + 2]];
+        const glm::dvec2 s = b.uv - a.uv, t = c.uv - a.uv;
+        const double twice = s.x * t.y - s.y * t.x;
+        if (std::abs(twice) < 1e-7)
+            continue; // one colour: wood and the inside
+        const glm::dvec3 p = b.pos - a.pos, q = c.pos - a.pos;
+        const auto du = (p * t.y - q * s.y) / twice, dv = (q * s.x - p * t.x) / twice;
+        const double sum = glm::dot(du, du) + glm::dot(dv, dv);
+        const double cross = glm::length(glm::cross(du, dv));
+        const double root = std::sqrt(std::max(0., sum * sum - 4 * cross * cross));
+        range.x = std::min(range.x, std::sqrt(std::max(0., (sum - root) / 2)));
+        range.y = std::max(range.y, std::sqrt((sum + root) / 2));
+    }
+    return range;
+}
+
+// One bush carried leaves of a hand's length beside others drawn out over half its height.
+TEST(GeneratedBushes, NeverStretchALeaf) {
+    for (std::size_t p = 0; p < Bushes().size(); ++p) {
+        glm::dvec2 whole(1e9, 0);
+        for (const auto& mesh : Bushes()[p]) {
+            const auto scale = LeafScale(mesh);
+            whole = {std::min(whole.x, scale.x), std::max(whole.y, scale.y)};
+        }
+        EXPECT_GT(whole.y, 0) << p;
+        EXPECT_LE(whole.y / whole.x, 1.25) << p;
+    }
+}
+
+// Up close a card seen on edge was a green needle, a stray one floated beside the bush, and the
+// large panels gave it straight sides. The coarser meshes are too small on screen for that.
+TEST(GeneratedBushes, HaveNoNeedlesStrayLeavesOrStraightSidesUpClose) {
+    const auto leaves = GenerateTreeTexture("leaf_spray");
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (int step = 0; step < 12; ++step) {
+            const float turn = static_cast<float>(step) * .5236f;
+            const auto look = View(Bushes()[p][0], leaves, kSuns[0], turn, 0);
+            const auto outline = FindOutline(Bushes()[p][0], look, turn, 0);
+            EXPECT_LT(outline.spike, .13) << p << " step " << step;
+            EXPECT_LT(outline.loose, .002) << p << " step " << step;
+            EXPECT_LT(outline.straight, .36) << p << " step " << step;
+            EXPECT_LT(outline.boxed, .8) << p << " step " << step;
+        }
+}
+
+// Seen from the height of a player on a bank, sky or soil showed between the panels of the crown.
+TEST(GeneratedBushes, CloseTheCrownAgainstViewsFromAbove) {
+    const auto leaves = GenerateTreeTexture("leaf_spray");
+    for (std::size_t p = 0; p < Bushes().size(); ++p)
+        for (int step = 0; step < 12; ++step) {
+            const auto look =
+                View(Bushes()[p][0], leaves, kSuns[0], static_cast<float>(step) * .5236f, .7f);
+            EXPECT_LT(FindGaps(look.image).through, .08) << p << " step " << step;
+        }
 }
 
 // Leaf panels that stood off the body with sky behind them, and a skirt that stood on legs.
