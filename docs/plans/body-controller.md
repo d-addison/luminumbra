@@ -440,6 +440,33 @@ The body caster needs explicit startup selection and a prepared body frame
 for the shadow pass. Existing clients select none of these adapters.
 These fixture choices remain subject to review before live selection.
 
+### Sliding along walls {#body-wall-slide}
+
+The biped controller turns the previous (wall-clipped) velocity toward the
+wish by at most its turn cap and rescales it to the full desired speed. A
+body pressed into a wall at an angle steeper than the cap therefore slid at
+about cos(cap) of its walking speed whatever the angle, and on a lumpy voxel
+wall each facet re-inflated the speed so a head-on walk carried the body
+10 to 20 m along the wall (#2982).
+
+The controller now reports its horizontal wish. The sweep clips the wish by the
+same contacts as the velocity and, on a wall it cannot walk on, caps the
+horizontal speed at the clipped wish's share of the travel direction; the
+remaining displacement is scaled the same way. The result is integer math on
+the same inputs on every host, guest and prediction. It applies only while
+the velocity is still the controller's own: a later module that rewrites it
+(an action, a traversal, a fall recovery, buoyancy) turns the limit off, and
+a knock adds to the wish. Shallow approaches (velocity equal to the wish),
+open ground, walkable ground, solids that push, other bodies, coasting and
+bodies without a wish (creatures, AI) are unchanged. Two almost parallel facets
+of a lumpy wall differ by less than `kSlideToleranceMm`; the crease fold
+skips such a normal so the slide is not zeroed. A facet that leans against the
+travel by at least 90 degrees minus the approach angle stops the body, as it
+stops a straight-line walker.
+
+Known and not changed here: a turn is dropped at the first contact of the
+tick, so a body pressed into a wall does not turn until it leaves it.
+
 ### Isolated traversal fixture
 
 The [A5.1 fixture](@ref body-a-51) registers the authority feature

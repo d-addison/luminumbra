@@ -114,6 +114,31 @@ MulDiv(std::int64_t value, std::int64_t num, std::int64_t den, bool away) {
     return ClipInto(Vec3i{0, v.y, 0}, n) + ClipInto(Vec3i{v.x, 0, v.z}, h == Vec3i{} ? n : h);
 }
 
+// A body that slides along a wall may not go faster than its wish gives
+// along its travel: the wish has been clipped by the same contacts, so this is
+// what walking in a straight line into that wall would give. The horizontal
+// velocity keeps its direction and loses speed above that; a wish that points
+// against the travel stops it. `remaining` shrinks by the same ratio so the
+// tick's own displacement agrees with the velocity it stores.
+void LimitSlide(Vec3i& velocity, Vec3i& remaining, const Vec3i& wish, bool scale_remaining) {
+    const Vec3i flat{velocity.x, 0, velocity.z};
+    const std::int64_t speed_sq = Dot(flat, flat);
+    if (speed_sq == 0) {
+        return;
+    }
+    const std::int64_t along = Dot(Vec3i{wish.x, 0, wish.z}, flat);
+    if (along >= speed_sq) {
+        return;
+    }
+    const std::int64_t keep = along > 0 ? along : 0;
+    velocity.x = MulDiv(velocity.x, keep, speed_sq, false);
+    velocity.z = MulDiv(velocity.z, keep, speed_sq, false);
+    if (scale_remaining) {
+        remaining.x = MulDiv(remaining.x, keep, speed_sq, false);
+        remaining.z = MulDiv(remaining.z, keep, speed_sq, false);
+    }
+}
+
 [[nodiscard]] std::int64_t WrapYaw(std::int64_t yaw) {
     const std::int64_t turn = kYawUnitsPerTurn;
     const std::int64_t r = yaw % turn;
@@ -462,6 +487,7 @@ SweepFault IntegrateAndConstrain(BodyState& state,
     std::array<SweepTarget, kSweepPassBudget> touched{};
     std::size_t clips = 0;
     const Vec3i wanted = velocity;
+    Vec3i wish{request.wish_mm_s[0], 0, request.wish_mm_s[1]};
     SweepFault fault = SweepFault::None;
 
     while (pass_due || remaining != Vec3i{} || yaw_left != 0) {
@@ -574,9 +600,11 @@ SweepFault IntegrateAndConstrain(BodyState& state,
         if (!walkable && n.y > 0) {
             remaining = ClipSteep(remaining, n);
             velocity = ClipSteep(velocity, n);
+            wish = ClipSteep(wish, n);
         } else {
             remaining = ClipInto(remaining, n);
             velocity = ClipInto(velocity, n);
+            wish = ClipInto(wish, n);
         }
         // An advancing solid takes the body along its normal for the rest of
         // the tick. A surface met earlier wins, so a body is never pushed
@@ -592,10 +620,29 @@ SweepFault IntegrateAndConstrain(BodyState& state,
             }
         }
         for (std::size_t i = 0; i < clips; ++i) {
-            if (Dot(remaining, normals[i]) < 0 || Dot(velocity, normals[i]) < 0) {
+            // A controller-driven body that slides along a wall treats a
+            // facet that the clipped motion leaves by no more than the slide
+            // tolerance as the surface it already follows. Two facets of one
+            // lumpy wall differ by a fraction of a degree, and the crease of
+            // such a pair is a vertical line: it would stop the slide for good.
+            const bool within_tolerance =
+                request.limit_slide && -Dot(remaining, normals[i]) <= (kSlideToleranceMm << 15) &&
+                -Dot(velocity, normals[i]) <= ((kSlideToleranceMm * kTickDivisor) << 15);
+            if (!within_tolerance &&
+                (Dot(remaining, normals[i]) < 0 || Dot(velocity, normals[i]) < 0)) {
                 remaining = AlongCrease(remaining, normals[i], n);
                 velocity = AlongCrease(velocity, normals[i], n);
+                // The wish follows the velocity into the crease, never ahead
+                // of it: near parallel facets must not zero a wish the
+                // velocity kept.
+                wish = AlongCrease(wish, normals[i], n);
             }
+        }
+        // Only a wall the controller walks into limits the slide; ground,
+        // neighbours and solids that carry the body along do not.
+        if (request.limit_slide && !walkable && !advancing &&
+            hit->target.kind != CandidateKind::BodyShape) {
+            LimitSlide(velocity, remaining, wish, carry == Vec3i{});
         }
         if (clips < normals.size()) {
             normals[clips] = n;
