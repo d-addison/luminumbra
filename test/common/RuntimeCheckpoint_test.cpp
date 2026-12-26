@@ -4,6 +4,7 @@
 #include "luminumbra_common/ai/CreatureBodyCodec.h"
 #include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/net/ServerDiscovery.h"
@@ -11,16 +12,20 @@
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/RegionalFieldSource.h"
+#include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -34,6 +39,7 @@
 namespace {
 namespace P = Luminumbra::Persistence;
 namespace Support = Luminumbra::TestSupport;
+namespace Systems = Luminumbra::Systems;
 namespace World = Luminumbra::World;
 using Luminumbra::Vec3;
 using Luminumbra::world::GameSession;
@@ -252,6 +258,69 @@ TEST_F(RuntimeCheckpointTest, ARestoredWorldShowsItsFarTerrainWithoutChangingIt)
         << static_cast<int>(producer->capture_status().error);
 }
 
+// Forward one tick to the session's actual field pages and wind binding. Weather
+// also samples before water, so arm only at the interior parallelism check.
+class WaterWorkerGate final : public Systems::RegionalFieldSource {
+public:
+    explicit WaterWorkerGate(GameSession& session)
+        : m_session(session) {
+        m_session.GetWeatherSystem()->BindRegionalSession(*this);
+    }
+    ~WaterWorkerGate() override {
+        m_session.GetWeatherSystem()->BindRegionalSession(m_session);
+    }
+
+    bool CanSampleRegionalWeatherInParallel() const noexcept override {
+        const bool allowed = m_session.CanSampleRegionalWeatherInParallel();
+        m_armed.store(allowed);
+        return allowed;
+    }
+    Systems::WeatherSample SampleRegionalWeather(const Vec3& position) const override {
+        // Only a claimed grid reaches precipitation sampling. Hold the owner's
+        // first grid until a worker has claimed another, whichever starts first.
+        if (m_armed.load()) {
+            if (Luminumbra::JobSystem::is_worker_thread()) {
+                if (m_armed.exchange(false)) {
+                    m_claimed.set_value();
+                }
+            } else {
+                EXPECT_EQ(m_ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+                m_armed.store(false);
+            }
+        }
+        return m_session.SampleRegionalWeather(position);
+    }
+    bool Claimed() const {
+        return m_ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    }
+
+    const Luminumbra::world::WorldClock& GetWorldClock() const override {
+        return m_session.GetWorldClock();
+    }
+    Luminumbra::Vec2 SampleRegionalWind(const Vec3& position,
+                                        Systems::WindLayer layer) const override {
+        return m_session.SampleRegionalWind(position, layer);
+    }
+    float SampleRegionalAether(const Vec3& position) const override {
+        return m_session.SampleRegionalAether(position);
+    }
+    std::string ComputeRegionalWindSubHash() const override {
+        return m_session.ComputeRegionalWindSubHash();
+    }
+    std::string ComputeRegionalWeatherSubHash() const override {
+        return m_session.ComputeRegionalWeatherSubHash();
+    }
+    std::string ComputeRegionalAetherSubHash() const override {
+        return m_session.ComputeRegionalAetherSubHash();
+    }
+
+private:
+    GameSession& m_session;
+    mutable std::atomic<bool> m_armed{false};
+    mutable std::promise<void> m_claimed;
+    const std::future<void> m_ready = m_claimed.get_future();
+};
+
 TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     Luminumbra::JobSystem guest_jobs;
     guest_jobs.startup(4);
@@ -275,10 +344,21 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
         ASSERT_FALSE(serial->GetRegionSchedulerFault());
         ASSERT_EQ(serial->GetWaterSystem()->regional_worker_cells(), 0u);
     };
+    const auto advance_peer = [](GameSession& peer, bool require_worker) {
+        if (!require_worker) {
+            Advance(peer);
+            return;
+        }
+        ASSERT_TRUE(peer.GetFieldPages().has_ambient());
+        const WaterWorkerGate gate(peer);
+        ASSERT_NO_FATAL_FAILURE(Advance(peer));
+        EXPECT_TRUE(gate.Claimed());
+    };
     std::size_t host_cells = 0;
     for (int step = 0; step < 4; ++step) {
         ASSERT_NO_FATAL_FAILURE(advance_serial());
-        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        // The first tick installs the regional weather binding.
+        ASSERT_NO_FATAL_FAILURE(advance_peer(*host, step == 1));
         ASSERT_TRUE(host->GetFieldPages().has_ambient());
         host_cells += host->GetWaterSystem()->regional_worker_cells();
         EXPECT_EQ(host->GetWaterSystem()->regional_work(),
@@ -347,7 +427,7 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
         const auto chunks = serial->ComputeChunkStateHash();
         const auto authority = Hash(*serial);
         for (auto* peer : {host.get(), loaded.get(), &guest}) {
-            ASSERT_NO_FATAL_FAILURE(Advance(*peer));
+            ASSERT_NO_FATAL_FAILURE(advance_peer(*peer, step == 0 && peer != host.get()));
             EXPECT_EQ(peer->GetWaterSystem()->regional_work(), work);
             EXPECT_EQ(peer->GetActiveRegionLedger().encode(), ledger);
             EXPECT_EQ(peer->ComputeChunkStateHash(), chunks);

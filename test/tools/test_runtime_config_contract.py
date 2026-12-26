@@ -1693,10 +1693,13 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                             .read_text(encoding="utf-8"))
         read = cpp_block(world, "SHIELD_WorldSystem::read_committed_chunk(")
         self.assertEqual(read.count("RunWorkerBoundary("), 1)
-        worker = cpp_block(read, "RunWorkerBoundary(m_job_system,\"committed-chunk-read\",[&]")
+        self.assertIn("if(purpose==CommittedRead::RegionalColumn&&JobSystem::is_worker_thread())"
+                      '{load();}else{RunWorkerBoundary(m_job_system,"committed-chunk-read",load);}',
+                      read)
+        worker = cpp_block(read, "constautoload=[&]")
         self.assertIn("chunk=m_durable_chunk_loader(coords);", worker)
         self.assertLess(worker.index("chunk->get_coords()!=coords"),
-                        worker.index("if(prepare_water)"))
+                        worker.index("if(purpose==CommittedRead::Restore)"))
         self.assertIn("ComputeHighWaterSeedColumn(*inputs,coords,WaterSeedSite::DurableLoad);", worker)
         self.assertLess(read.index("RunWorkerBoundary("),
                         read.index("m_durable_chunk_fault(error.what())"))

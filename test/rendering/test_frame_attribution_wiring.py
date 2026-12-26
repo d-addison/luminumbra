@@ -3911,24 +3911,25 @@ class FrameAttributionWiring(unittest.TestCase):
         reader_source = block(world, "SHIELD_WorldSystem::read_committed_chunk(")
         reader = compact(reader_source)
         self.assertEqual(reader.count("RunWorkerBoundary("), 1)
-        worker_source = block(reader_source, "RunWorkerBoundary(")
+        self.assertIn('RunWorkerBoundary(m_job_system, "committed-chunk-read", load);', reader)
+        worker_source = block(reader_source, "const auto load = [&]")
         worker = compact(worker_source)
-        self.assertLess(worker.index("chunk->get_coords() != coords"),
-                        worker.index("if (prepare_water)"))
-        preparation = compact(block(worker_source, "if (prepare_water)"))
+        prepare = "if (purpose == CommittedRead::Restore)"
+        self.assertLess(worker.index("chunk->get_coords() != coords"), worker.index(prepare))
+        preparation = compact(block(worker_source, prepare))
         self.assertLess(preparation.index("stage_water_seed_inputs({})"),
                         preparation.index("request_water_seed_inputs(*chunk)"))
         self.assertIn("ComputeHighWaterSeedColumn(*inputs, coords, WaterSeedSite::DurableLoad);", preparation)
         restore = compact(block(world, "bool SHIELD_WorldSystem::restore_authoritative_chunk("))
-        self.assertIn("read_committed_chunk(coords, true)", restore)
+        self.assertIn("read_committed_chunk(coords, CommittedRead::Restore)", restore)
         self.assertLess(restore.index("take_water_seed_inputs()"),
                         restore.index("adopt_streamed_chunk(chunk)"))
         self.assertLess(restore.index("adopt_streamed_chunk(chunk)"),
                         restore.index("stage_water_seed_inputs(std::move(seed_inputs))"))
         adoption = compact(block(world, "bool SHIELD_WorldSystem::adopt_streamed_chunk("))
         self.assertIn("chunk->stage_water_seed_inputs({});", adoption)
-        # Hash/collision/admission inspection keeps the non-preparing default.
-        self.assertEqual(world.count("read_committed_chunk(coords, true)"), 1)
+        # Only restoration prepares derived seeds.
+        self.assertEqual(world.count("read_committed_chunk(coords, CommittedRead::Restore)"), 1)
         native = read(ROOT / "test/common/WaterSeedInputs_test.cpp")
         for name in ("ExistingMeshWorkersPrepareEditRestoreCrossingAndGenerationKeys",
                      "ExistingCommittedReadWorkerPreparesColdRestoreAndHydroCrossing",

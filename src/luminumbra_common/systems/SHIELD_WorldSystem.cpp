@@ -9055,7 +9055,7 @@ bool SHIELD_WorldSystem::saved_ground(const IVec3& coords,
         out = held->terrain;
         return true;
     }
-    const auto chunk = read_committed_chunk(coords, false);
+    const auto chunk = read_committed_chunk(coords);
     if (!chunk || !chunk->has_simulation_authority())
         return false;
     out.reset();
@@ -10489,7 +10489,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::inspect_water_column(const IVec3& coo
     } else if (chunk && (m_admitted_water_columns.contains(id) || chunk->needs_authority())) {
         return chunk;
     }
-    auto committed = read_committed_chunk(coords);
+    auto committed = read_committed_chunk(coords, CommittedRead::RegionalColumn);
     // The loader has completed and its populated storage belongs to the owner.
     // Match streamed adoption: saved generation output must not remain Loading.
     if (committed && committed->get_state() == ChunkState::Loading) {
@@ -10798,7 +10798,7 @@ void SHIELD_WorldSystem::discard_unclaimed_water_columns(
 }
 
 std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coords,
-                                                                bool prepare_water) const {
+                                                                CommittedRead purpose) const {
     if (!m_durable_residency || !m_durable_chunks.contains(Chunk::calculate_id(coords)) ||
         m_durable_read_failed)
         return nullptr;
@@ -10806,9 +10806,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coo
         if (!m_durable_chunk_loader)
             throw std::runtime_error("durable chunk loader unavailable");
         std::shared_ptr<Chunk> chunk;
-        // Admission and fault publication stay on the owner. Loading and derived
-        // preparation share one worker; waiting keeps restoration ahead of simulation edits.
-        RunWorkerBoundary(m_job_system, "committed-chunk-read", [&] {
+        const auto load = [&] {
             chunk = m_durable_chunk_loader(coords);
             if (!chunk || chunk->get_id() != Chunk::calculate_id(coords) ||
                 chunk->get_coords() != coords ||
@@ -10817,7 +10815,7 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coo
                    Persistence::HasValidWaterColumnState(*chunk))))
                 throw std::runtime_error(
                     "expected durable chunk is missing, empty or has wrong identity");
-            if (prepare_water) {
+            if (purpose == CommittedRead::Restore) {
                 // The loader's result is private until this boundary returns. Never
                 // trust an external payload, even if world-local generation keys match.
                 chunk->stage_water_seed_inputs({});
@@ -10826,7 +10824,14 @@ std::shared_ptr<Chunk> SHIELD_WorldSystem::read_committed_chunk(const IVec3& coo
                     ComputeHighWaterSeedColumn(*inputs, coords, WaterSeedSite::DurableLoad);
                 }
             }
-        });
+        };
+        // Regional admission holds live save ownership. Even a different pool's
+        // I/O workers can all be waiting for that lock.
+        if (purpose == CommittedRead::RegionalColumn && JobSystem::is_worker_thread()) {
+            load();
+        } else {
+            RunWorkerBoundary(m_job_system, "committed-chunk-read", load);
+        }
         return chunk;
     } catch (const std::exception& error) {
         m_durable_read_failed = true;
@@ -11217,7 +11222,7 @@ bool SHIELD_WorldSystem::restore_authoritative_chunk(const IVec3& coords) {
     if (!m_durable_chunks.contains(id))
         return false;
     try {
-        const auto chunk = read_committed_chunk(coords, true);
+        const auto chunk = read_committed_chunk(coords, CommittedRead::Restore);
         if (!chunk)
             return true; // the shared loader has already recorded the fail-stop refusal
         chunk->normalize_for_park();

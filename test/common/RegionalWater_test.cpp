@@ -6,6 +6,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CropLifecycleComponents.h"
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/IoExecutor.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/PhaseScheduler.h"
 #include "luminumbra_common/core/WaterSeedInputs.h"
@@ -35,6 +36,7 @@
 #include <latch>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -4997,6 +4999,97 @@ TEST(RegionalWaterWorkers, NestedStepNeverDispatchesToAnotherPool) {
     EXPECT_EQ(scene.water.regional_work().visits.size(), 64u);
     EXPECT_EQ(WorkerCells(scene.water), 0u);
     EXPECT_EQ(target.get_runtime_stats().queue_depth, 0u);
+}
+
+TEST(RegionalWaterWorkers, EvictedColumnLoadsOnCallingWorkerWhileTargetIoIsBusy) {
+    LegacyWaterSave saved;
+    const auto pond = saved.add({0, 0, 0});
+    pond->set_water_authority();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(saved.write(errors, true));
+
+    JobSystem caller, target;
+    caller.startup(1);
+    target.startup(1);
+    for (const bool from_io : {false, true}) {
+        SCOPED_TRACE(from_io);
+        SHIELD_WorldSystem shield(&target, nullptr, TerrainGenParams{}, 1337);
+        WaterSystem water(&target, &shield);
+        shield.SetWaterSystem(&water);
+        water.SetRegionalScheduling(true);
+        water.SetSimResolution(4);
+        water.SetHydrology(true, 1, 0);
+        shield.set_durable_residency(true);
+        shield.remember_durable_chunks({pond->get_coords()});
+        // Fund just the saved column, independent of procedural waterfall sites.
+        shield.debug_set_waterfall_crest_columns({pond->get_id()});
+        std::thread::id reader;
+        bool on_target_io = false;
+        shield.set_durable_chunk_loader(
+            [&](const IVec3& coords) {
+                reader = std::this_thread::get_id();
+                on_target_io = target.io_executor().is_current_worker();
+                return Persistence::WorldSaveService::read_chunk(saved.path(), coords).chunk;
+            },
+            [](const std::string& error) { ADD_FAILURE() << error; });
+        // A main-thread admission still uses the world's I/O executor.
+        const auto original = shield.resolve_water_column(pond->get_coords());
+        ASSERT_TRUE(original);
+        ASSERT_TRUE(on_target_io);
+        shield.release_clean_parked_chunks();
+        ASSERT_TRUE(shield.snapshot_authoritative_chunks().empty());
+
+        // Stand in for saves waiting on live ownership. Release both lanes even
+        // on timeout so a queued read can finish and report the wrong thread.
+        struct Blocker {
+            std::promise<void> started;
+            std::shared_future<void> release;
+        };
+        std::promise<void> release;
+        const auto resume = release.get_future().share();
+        for (std::size_t i = 0; i < IoExecutor::kWorkerCount; ++i) {
+            const auto blocker = std::make_shared<Blocker>();
+            blocker->release = resume;
+            const auto started = blocker->started.get_future();
+            ASSERT_TRUE(target.io_executor().try_dispatch(
+                [](void* payload) {
+                    auto& state = *static_cast<Blocker*>(payload);
+                    state.started.set_value();
+                    state.release.wait();
+                },
+                blocker,
+                "busy-save"));
+            ASSERT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+
+        std::thread::id owner;
+        using Step = std::packaged_task<void()>;
+        const auto step = std::make_shared<Step>([&] {
+            owner = std::this_thread::get_id();
+            auto ledger = PlanningLedger({{0, 0}});
+            entt::registry registry;
+            std::vector<world::RegionWork> completed;
+            water.UpdateRegionalFromSimulation(
+                registry, {}, ledger, ExecutionSchedule(0, {{0, 0}}), completed);
+        });
+        auto done = step->get_future();
+        const auto run = +[](void* payload) {
+            (*static_cast<Step*>(payload))();
+        };
+        ASSERT_TRUE(from_io ? caller.io_executor().try_dispatch(run, step, "nested-water")
+                            : caller.try_dispatch(run, step, 1));
+        const auto status = done.wait_for(std::chrono::seconds(5));
+        release.set_value();
+        ASSERT_NO_THROW(done.get());
+        EXPECT_EQ(status, std::future_status::ready);
+        EXPECT_EQ(reader, owner);
+        EXPECT_FALSE(on_target_io);
+        EXPECT_EQ(water.regional_work().visits, std::vector<ChunkID>{pond->get_id()});
+        const auto restored = shield.snapshot_parked_chunks();
+        ASSERT_EQ(restored.size(), 1u);
+        EXPECT_NE(restored.front(), original);
+        EXPECT_EQ(restored.front()->water_depth_mm, std::vector<std::int32_t>(16, 1001));
+    }
 }
 
 TEST(RegionalWaterWorkers, RefusedInteriorPreservesPublicationAndAllowsRetry) {
