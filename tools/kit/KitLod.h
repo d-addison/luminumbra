@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -86,7 +87,7 @@ bool GenerateLods(const std::string& basePath,
                   std::span<const LodPrimitive> primitives,
                   LodBuild& build);
 
-using MeshCompiler = bool (*)(const std::string&, const std::string&, bool, LodBuild*);
+using MeshCompiler = std::function<bool(const std::string&, const std::string&, bool, LodBuild*)>;
 bool LoadPlantMember(const std::string& input,
                      const std::string& manifest,
                      std::vector<std::uint8_t>& storage,
@@ -96,6 +97,6 @@ bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,
                 const std::string& registry,
-                MeshCompiler compile);
+                const MeshCompiler& compile);
 
 } // namespace Luminumbra::Kit

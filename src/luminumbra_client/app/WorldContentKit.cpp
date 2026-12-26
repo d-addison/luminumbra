@@ -959,15 +959,11 @@ PlantModel ReadPlant(Bytes bytes, const std::string& name, const KitPlantGrowth&
     try {
         const std::string_view text(reinterpret_cast<const char*>(bytes.data() + 20),
                                     Word(bytes, 12));
-        Require(!Authoring::KitJson::HasEscapedKey(text), "glb.escaped_key");
+        if (const auto* rule = Authoring::KitJson::PlantEscapeError(text)) {
+            throw std::invalid_argument(rule);
+        }
         if (growth.grows) {
-            // A compressed view can override valid fallback bytes, even on a draw
-            // omitted by --primitive. Refuse before interpreting either buffer.
-            for (const auto& view : doc.at("bufferViews")) {
-                Require(!view.contains("extensions") ||
-                            !view.at("extensions").contains("EXT_meshopt_compression"),
-                        "plant.order_compressed");
-            }
+            Require(Authoring::KitJson::UncompressedPlant(doc), "plant.order_compressed");
         }
         Require(bytes.size() % 4 == 0 && Word(bytes, 12) % 4 == 0 &&
                     doc.at("asset").at("version") == "2.0" && doc.at("buffers").is_array() &&
@@ -1301,17 +1297,10 @@ std::vector<KitLibrarySlot> InspectGlb(Bytes bytes, KitGlbUsage& usage, bool& ha
     while (text.ends_with('\0'))
         text.remove_suffix(1);
     const auto document = Parse(text);
-    Require(!Authoring::KitJson::HasEscapedKey(text), "glb.escaped_key");
-    if (document.contains("meshes")) {
-        for (const auto& mesh : document.at("meshes")) {
-            if (!mesh.contains("primitives")) {
-                continue;
-            }
-            for (const auto& row : mesh.at("primitives")) {
-                if (row.contains("attributes") && row.at("attributes").contains("_GROWTH_ORDER")) {
-                    hasGrowth = true;
-                }
-            }
+    hasGrowth = Authoring::KitJson::HasGrowthOrder(document);
+    if (hasGrowth) {
+        if (const auto* rule = Authoring::KitJson::PlantEscapeError(text)) {
+            throw std::invalid_argument(rule);
         }
     }
     if (document.contains("images")) {

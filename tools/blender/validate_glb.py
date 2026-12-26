@@ -77,33 +77,52 @@ class GlbProfileError(GlbError):
         self.rule = rule
 
 
-def check_property_names(text):
+def check_plant_strings(text):
     if "\\" not in text:
         return
     colon = re.compile(r"\s*:")
     start = text.find('"')
+    key = None
     while start >= 0:
-        _, end = json.decoder.scanstring(text, start + 1)
-        if "\\" in text[start:end] and colon.match(text, end):
-            raise GlbProfileError("glb.escaped_key", "Write glTF property names without JSON escapes.")
+        value, end = json.decoder.scanstring(text, start + 1)
+        escaped = "\\" in text[start:end]
+        if colon.match(text, end):
+            if escaped:
+                raise GlbProfileError("glb.escaped_key", "Write plant property names literally.")
+            key = value
+        elif escaped and key not in ("generator", "copyright"):
+            raise GlbProfileError("glb.escaped_value", "Write semantic plant values literally.")
         start = text.find('"', end)
 
 
-def check_growth_compression(document):
-    # Check the original views before decoding can replace an embedded fallback.
+def check_plant_profile(document, text, grows):
     def rows(parent, key):
         children = parent.get(key)
         if isinstance(children, list):
             yield from (row for row in children if isinstance(row, dict))
 
-    compressed = any(isinstance(view.get("extensions"), dict)
-                     and "EXT_meshopt_compression" in view["extensions"]
-                     for view in rows(document, "bufferViews"))
-    if compressed and any(isinstance(draw.get("attributes"), dict)
-                          and "_GROWTH_ORDER" in draw["attributes"]
-                          for mesh in rows(document, "meshes") for draw in rows(mesh, "primitives")):
+    ordered = any(isinstance(draw.get("attributes"), dict)
+                  and "_GROWTH_ORDER" in draw["attributes"]
+                  for mesh in rows(document, "meshes") for draw in rows(mesh, "primitives"))
+    if grows is not None or ordered:
+        check_plant_strings(text)
+    if not (grows or ordered):
+        return
+    # Check every original view before decoding can replace an embedded fallback.
+    extension = "EXT_meshopt_compression"
+
+    def compressed(row):
+        return isinstance(row.get("extensions"), dict) and extension in row["extensions"]
+
+    buffers = document.get("buffers")
+    if (not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict)
+            or "uri" in buffers[0] or compressed(buffers[0])
+            or any(isinstance(document.get(key), list) and extension in document[key]
+                   for key in ("extensionsUsed", "extensionsRequired"))
+            or any(map(compressed, rows(document, "bufferViews")))):
         raise GlbProfileError("plant.order_compressed",
-                              "Export growing stages without EXT_meshopt_compression.")
+                              "Keep growing stages uncompressed in one embedded GLB buffer "
+                              "without EXT_meshopt_compression.")
 
 
 def empty_location() -> dict[str, Any]:
@@ -1600,7 +1619,7 @@ def parse_glb(path: Path) -> tuple[dict[str, Any], bytes]:
 
 def parse_glb_bytes(
     data: bytes, *, json_loader: Callable[[str], Any] = json.loads,
-    kit: bool = False, processor: Path | None = None,
+    kit: bool = False, processor: Path | None = None, grows: bool | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     """Parse the same immutable bytes used for a file digest."""
     if len(data) < 12:
@@ -1632,7 +1651,6 @@ def parse_glb_bytes(
     try:
         text = chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0")
         document = json_loader(text)
-        check_property_names(text)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise GlbError(f"invalid GLB JSON chunk: {error}") from error
     if not isinstance(document, dict):
@@ -1643,7 +1661,7 @@ def parse_glb_bytes(
     binary_chunks = [payload for chunk_type, payload in chunks if chunk_type == BIN_CHUNK]
     if len(binary_chunks) != 1:
         raise GlbError("GLB must contain exactly one binary chunk")
-    check_growth_compression(document)
+    check_plant_profile(document, text, grows)
     used = document.get("extensionsUsed", [])
     if kit and isinstance(used, list) and any(
         name in used for name in ("EXT_meshopt_compression", "KHR_mesh_quantization")
@@ -1688,7 +1706,7 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
                     grows: bool | None = None) -> tuple[dict[str, Any], int]:
     try:
         document, binary = parse_glb_bytes(path.read_bytes(), kit=profile in ("kit", "morph"),
-                                           processor=processor)
+                                           processor=processor, grows=grows)
     except (OSError, GlbError) as error:
         finding = {
             "rule_id": error.rule if isinstance(error, GlbProfileError) else "glb.invalid",

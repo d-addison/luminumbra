@@ -1422,10 +1422,18 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("part sound digest mismatch");
                 audioBindings =
                     LoadPartSounds(kit, sidecar, Read(root / "data/audio/sfx_main.bank.json"));
+                if (audioBindings.empty()) {
+                    throw std::invalid_argument("prop audio comes from physical materials");
+                }
                 std::cout << "Resolved " << audioBindings.size() << " sound bindings\n";
-                testing::GTEST_FLAG(filter) = "PartAudio.*";
-                if (RUN_ALL_TESTS() != 0)
-                    return 1;
+                // The Atlas mixer fixture requires both contact and foliage bindings.
+                // Standalone plants have only scatter sounds, checked by LoadPartSounds.
+                if (!kit.biomes.empty()) {
+                    testing::GTEST_FLAG(filter) = "PartAudio.*";
+                    if (RUN_ALL_TESTS() != 0) {
+                        return 1;
+                    }
+                }
             }
             std::cout << "Admitted " << kit.kitId << " (" << kit.parts.size() << " parts, "
                       << kit.biomes.size() << " biomes)\n";

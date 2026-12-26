@@ -2713,9 +2713,16 @@ static bool ProcessMesh(const std::string& input_path,
         std::cerr << "Error: Could not parse glTF file: " << input_path << std::endl;
         return false;
     }
-    if (Luminumbra::Authoring::KitJson::HasEscapedKey({data->json, data->json_size})) {
-        cgltf_free(data);
-        return ImportError("glb.escaped_key", "Write glTF property names without JSON escapes.");
+    // Pinned inputs have already passed native admission. For direct imports,
+    // look for hidden growth in decoded JSON without changing cgltf's input.
+    if (!lods || lods->source.empty()) {
+        namespace KitJson = Luminumbra::Authoring::KitJson;
+        const std::string_view text(data->json, data->json_size);
+        if (const auto* rule = KitJson::PlantEscapeError(text);
+            rule && KitJson::HasGrowthOrder(KitJson::Json::parse(text, nullptr, false))) {
+            cgltf_free(data);
+            return ImportError(rule, "Write plant property names and semantic values literally.");
+        }
     }
 
     if (skinnedMorph && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
@@ -3157,12 +3164,19 @@ int main(int argc, char* argv[]) {
     g_max_tris = 0;
     g_bake_wear = false;
     WindOnly() = false;
-    if (argc == 6 && std::string_view(argv[3]) == "--kit-manifest") {
-        const Luminumbra::Kit::MeshCompiler compile = [](const std::string& input,
-                                                         const std::string& output,
-                                                         bool kit,
-                                                         Luminumbra::Kit::LodBuild* lods) {
-            return ProcessMesh(input, output, kit, lods);
+    if (argc >= 4 && std::string_view(argv[3]) == "--kit-manifest") {
+        Luminumbra::Kit::LibraryOptions materials;
+        if (argc == 10 && std::string_view(argv[6]) == "--matlib") {
+            materials = {argv[7], argv[8], argv[9]};
+        } else if (argc != 6) {
+            std::cerr << "Expected --kit-manifest SHA256 REGISTRY [--matlib DIR SHA256 REGISTRY]\n";
+            return 1;
+        }
+        const auto compile = [&materials](const std::string& input,
+                                          const std::string& output,
+                                          bool kit,
+                                          Luminumbra::Kit::LodBuild* lods) {
+            return ProcessMesh(input, output, kit, lods, materials);
         };
         return Luminumbra::Kit::CompileKit(argv[1], argv[2], argv[4], argv[5], compile) ? 0 : 1;
     }
@@ -3174,7 +3188,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "  --matlib DIR SHA256 REGISTRY: resolve static kit materials and write "
                      "a .matlib.json companion for each library mesh, including emitted LODs\n";
         std::cerr << "       asset_processor <kit-dir> <output-dir> --kit-manifest <sha256> "
-                     "<physical_materials.json>\n";
+                     "<physical_materials.json> [--matlib DIR SHA256 REGISTRY]\n";
         std::cerr
             << "  --skinned-morph [--emit-lods]: compile named skinned GLB targets to .lmesh\n";
         std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";
@@ -3182,7 +3196,8 @@ int main(int argc, char* argv[]) {
         std::cerr << "  --primitive N --prefab-uv SET: local draw of a pinned growing stage\n";
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
-        std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
+        std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB. "
+                     "Keep growing stages uncompressed in one embedded GLB buffer.\n";
         std::cerr << "  --texture-mode bc|basis: with --kit, write direct BC (default) or Basis "
                      "Universal KTX2 maps\n";
         std::cerr << "  --decode-ktx2|--encode-ktx2 KIND INPUT OUTPUT: transcode one kit map\n";

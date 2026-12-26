@@ -19,7 +19,7 @@ import parts_library as parts
 import meshopt_bundle
 from validate_glb import Validator, parse_glb_bytes, report_for_path
 from test_part_admission import part, surface, texture, with_targets
-from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
+from fixtures.make_fixtures import GlbBuilder, make_document, write_garden, write_glb
 
 EXT = "EXT_meshopt_compression"
 KHR = "KHR_mesh_quantization"
@@ -300,6 +300,45 @@ class MeshoptBundle(unittest.TestCase):
             parts.admit(candidate, tree, CHECKER, PROCESSOR)
             refused = subprocess.run([CHECKER, "--admit", tree, kit.world_content_sha256], capture_output=True)
             self.assertIn(b"asset kit digest mismatch", refused.stderr)
+
+    def test_growth_order_stages_keep_their_reviewed_bytes(self):
+        source = self.base / "garden"
+        source.mkdir()
+        manifest = write_garden(source, *make_document(skinned=False))
+        members = {p.name: meshopt_bundle.identity(p) for p in source.iterdir()}
+        kit = parts.Kit("garden-v1", {"size": 0}, members, parts.file_digest(manifest))
+        output = self.base / "garden.zip"
+        report = meshopt_bundle.encode(kit, source, output, PROCESSOR)
+        with zipfile.ZipFile(output) as archive:
+            glbs = json.loads(manifest.read_bytes())["glbs"]
+            self.assertEqual(json.loads(archive.read(parts.MANIFEST))["glbs"], glbs)
+            self.assertEqual(len(glbs), 5)
+            for name in glbs:
+                self.assertEqual(archive.read(name), (source / name).read_bytes())
+                self.assertEqual(report["members"][name], members[name])
+
+    def test_growth_order_rejects_compressed_indices(self):
+        manifest = write_garden(self.base, *make_document(skinned=False))
+        path = self.base / "adult.glb"
+        doc, binary = parse_glb_bytes(path.read_bytes())
+        # Valid sequence for 0, 1, 2 with the same triangle in the embedded fallback.
+        stream = bytes.fromhex("d1 00 04 04 00 00 00 00")
+        doc["extensionsUsed"] = [EXT]
+        doc["bufferViews"][3]["extensions"] = {EXT: dict(
+            buffer=0, byteOffset=len(binary), byteLength=len(stream),
+            mode="INDICES", count=3, byteStride=2)}
+        write_glb(path, doc, binary + stream)
+        kit = json.loads(manifest.read_bytes())
+        kit["glbs"][path.name] = parts.file_digest(path)
+        manifest.write_bytes(meshopt_bundle.canonical(kit))
+        report, status = report_for_path(path, "kit", processor=PROCESSOR, grows=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["findings"][0]["rule_id"], "plant.order_compressed")
+        result = subprocess.run([PROCESSOR, path, self.output, "--kit", "--plant-manifest",
+                                 manifest], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("plant.order_compressed", result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_fracture_members_retain_their_exact_reviewed_bytes(self):
         fixtures = parts.ROOT / "test/fixtures"

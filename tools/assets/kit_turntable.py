@@ -80,7 +80,8 @@ def prefab_images(validator):
 
 def read_source(path, processor=None, *, morph=False, grows=None):
     doc, binary = validate_glb.parse_glb_bytes(
-        path.read_bytes(), kit=True, processor=processor, json_loader=contracts.parse_json)
+        path.read_bytes(), kit=True, processor=processor, json_loader=contracts.parse_json,
+        grows=grows)
     validator = validate_glb.Validator(path, doc, binary, "morph" if morph else "kit")
     validator.processor = processor
     report, status = validate_glb.report_for_validator(validator, grows=grows)
@@ -96,12 +97,7 @@ def read_source(path, processor=None, *, morph=False, grows=None):
 
 def prepare(doc, *, morph=False):
     """Assign deterministic prefab correlation IDs without modifying the pin."""
-    # Mirror the importer's mesh-only and implicit-root scene selection.
-    if not doc.get("scenes"):
-        if not doc.get("nodes"):
-            doc["nodes"] = [{"mesh": i} for i in range(len(doc["meshes"]))]
-        children = {i for node in doc["nodes"] for i in node.get("children", [])}
-        doc["scenes"] = [{"nodes": [i for i in range(len(doc["nodes"])) if i not in children]}]
+    kit_geometry.ensure_prefab_scene(doc)
     for mesh in doc["meshes"]:
         for primitive in mesh["primitives"]:
             # Still frames have no wind or response stream. The static shader

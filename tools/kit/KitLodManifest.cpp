@@ -35,8 +35,10 @@ using Payloads = std::map<std::string, std::vector<std::uint8_t>>;
 void ReportError(std::string_view error) {
     std::cerr << error << '\n';
     if (error.find("plant.order_compressed") != std::string_view::npos) {
-        std::cerr << "Export growing stages without EXT_meshopt_compression in one embedded "
-                     "GLB buffer.\n";
+        std::cerr << "Keep growing stages uncompressed in one embedded GLB buffer without "
+                     "EXT_meshopt_compression.\n";
+    } else if (error.find("glb.escaped_") != std::string_view::npos) {
+        std::cerr << "Write plant property names and semantic values literally.\n";
     } else if (error.find("plant.order_") != std::string_view::npos) {
         std::cerr << "Only plant_growth with grows: true requires _GROWTH_ORDER on every "
                      "primitive. Supply one unnormalized FLOAT SCALAR per POSITION, "
@@ -146,7 +148,7 @@ Json CompilePart(const Payloads& payloads,
                  const fs::path& destination,
                  const std::string& id,
                  const KitPart& part,
-                 MeshCompiler compile) {
+                 const MeshCompiler& compile) {
     if (!part.plantGrowth && (!part.prop || part.prop->morph)) {
         throw std::invalid_argument("kit.lod.static: expected a static prop or plant " + id);
     }
@@ -237,7 +239,7 @@ bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,
                 const std::string& registry,
-                MeshCompiler compile) try {
+                const MeshCompiler& compile) try {
     Payloads payloads;
     const auto kit = Load(source, pin, registry, payloads);
     fs::create_directories(destination);

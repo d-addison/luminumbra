@@ -22,6 +22,7 @@ from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
 from test_part_admission import surface, texture
 
 PROCESSOR = None
+CHECKER = None
 REGISTRY = parts.ROOT / "data/common/physical_materials.json"
 CAPS = (100, 60, 35, 20, 20)
 SWITCH_PIXELS = (0, 200, 100, 50, 25)
@@ -198,12 +199,12 @@ class KitLods(unittest.TestCase):
         return subprocess.run([PROCESSOR, self.base, self.root / "panel.lmesh", "--kit",
                                "--emit-lods", *options], capture_output=True, text=True)
 
-    def plant(self):
+    def plant(self, *, pin=None):
         stages = []
         self.edges = Counter()
         for stage in ("sprout", "young", "adult", "old", "dead"):
             path = self.base if stage == "adult" else self.source / f"{stage}.glb"
-            vertices = panel(path, 16 if stage == "adult" else 8, wind=True, growth=True,
+            vertices = panel(path, 16 if stage == "adult" else 8, pin=pin, wind=True, growth=True,
                              edges=self.edges if stage == "adult" else None)
             if stage == "adult":
                 self.expected = vertices
@@ -246,6 +247,25 @@ class KitLods(unittest.TestCase):
             parts.asset_kit.load_manifest(self.plant_doc,
                                          parts.asset_kit.read_glbs(self.plant_doc, self.source))
 
+    def test_growth_order_absent_escaped_key_keeps_mesh_bytes(self):
+        doc, binary = make_document(skinned=False)
+        doc["asset"]["extras"] = {"author": "x"}
+        write_glb(self.base, doc, binary)
+        escaped = self.source / "escaped.glb"
+        doc["asset"]["extras"] = {"otherauthor": "x"}
+        write_glb(escaped, doc, binary)
+        escaped.write_bytes(escaped.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.assertIn(br'"\u0061uthor"', escaped.read_bytes())
+        for profile, flags in (("ordinary", []), ("kit", ["--kit"])):
+            report, status = parts.report_for_path(escaped, profile)
+            self.assertEqual(status, 0, report)
+            meshes = []
+            for path in (self.base, escaped):
+                output = self.root / f"{path.stem}-{profile}.lmesh"
+                subprocess.run([PROCESSOR, path, output, *flags], check=True)
+                meshes.append(output.read_bytes())
+            self.assertEqual(meshes[0], meshes[1])
+
     def test_growth_order_escaped_keys(self):
         self.plant()
         doc, binary = parts.parse_glb_bytes(self.base.read_bytes())
@@ -274,6 +294,15 @@ class KitLods(unittest.TestCase):
             self.assertIn("glb.escaped_key", run.stderr)
         self.assertFalse((self.root / "hidden.lmesh").exists())
 
+    def test_growth_order_escaped_accessor_type(self):
+        self.plant()
+        doc, binary = parts.parse_glb_bytes(self.base.read_bytes())
+        attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+        doc["accessors"][attrs["_GROWTH_ORDER"]]["type"] = "otherSCALAR"
+        write_glb(self.base, doc, binary)
+        self.base.write_bytes(self.base.read_bytes().replace(b"otherSCALAR", br"\u0053CALAR"))
+        self.refuse_plant("glb.escaped_value")
+
     def test_growth_order_allows_escaped_values(self):
         self.plant()
         doc, binary = parts.parse_glb_bytes(self.base.read_bytes())
@@ -288,7 +317,11 @@ class KitLods(unittest.TestCase):
         self.plant()
         panel(self.base, 4, wind=True, growth=True)
         encoded = self.root / "packed.glb"
-        subprocess.run([PROCESSOR, self.base, encoded, "--encode-kit"], check=True)
+        result = subprocess.run([PROCESSOR, self.base, encoded, "--encode-kit"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("plant.order_compressed", result.stderr)
+        self.assertFalse(encoded.exists())
         doc, binary = parts.parse_glb_bytes(self.base.read_bytes())
         attrs = doc["meshes"][0]["primitives"][1]["attributes"]
         order = doc["accessors"][attrs["_GROWTH_ORDER"]]
@@ -310,8 +343,27 @@ class KitLods(unittest.TestCase):
         self.assertTrue(math.isnan(struct.unpack_from("<f", data, start + 4)[0]))
         self.assertIn("GLB digest mismatch", self.plant_member(self.base).stderr)
         self.refuse_plant("plant.order_compressed")
-        self.base.write_bytes(encoded.read_bytes())
+        doc["extensionsRequired"] = [ext]
+        doc["buffers"].append(dict(byteLength=view["byteLength"],
+                                   extensions={ext: {"fallback": True}}))
+        view.update(buffer=1, byteOffset=0)
+        write_glb(self.base, doc, binary + stream)
         self.refuse_plant("plant.order_compressed")
+
+    def test_growth_order_requires_one_uncompressed_buffer(self):
+        import prepare_kit_browser as browser
+
+        self.plant()
+        doc, binary = parts.parse_glb_bytes(self.base.read_bytes())
+        for change in ({"extensionsUsed": ["EXT_meshopt_compression"]},
+                       {"buffers": [*doc["buffers"], {"byteLength": 4}]}):
+            with self.subTest(change=change):
+                write_glb(self.base, {**doc, **change}, binary)
+                self.refuse_plant("plant.order_compressed")
+                with self.assertRaisesRegex(ValueError, "one embedded GLB buffer"):
+                    browser.compile_lod(self.base, parts.file_digest(self.base), PROCESSOR,
+                                        parts.file_digest(PROCESSOR), self.root, False,
+                                        grows=True, manifest=self.manifest)
 
     def test_growth_order_rejects_redirected_member_and_directory(self):
         self.plant()
@@ -373,6 +425,8 @@ class KitLods(unittest.TestCase):
             doc["materials"][1] = dict(surface("matte_dielectric"), name="leaf")
             doc["nodes"] = [dict(mesh=0, scale=[2, 2, 2]), dict(mesh=0)]
             doc["scenes"] = [dict(nodes=[0, 1])]
+            if path == self.base:
+                del doc["scene"], doc["scenes"]
             # The prefab's first material uses UV1. UV0 would collapse the entire map.
             attrs = doc["meshes"][0]["primitives"][0]["attributes"]
             doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"] = 1
@@ -415,6 +469,54 @@ class KitLods(unittest.TestCase):
         self.assertEqual(actual, self.expected)
         self.assertEqual(edges, self.edges)
         self.assertEqual(parts.file_digest(tree / "panel.glb"), digest)
+
+    def test_growth_order_standalone_material_library(self):
+        library = self.root / "seed"
+        pin = make_matlib_seed.generate(library)
+        self.plant(pin=pin)
+        archive = self.root / "garden.zip"
+        parts.pack(self.source, archive)
+        members = {p.name: identity(p) for p in self.source.iterdir()}
+        kit = parts.Kit("garden-v1", identity(archive), members, parts.file_digest(self.manifest))
+        cache = self.root / "cache"
+        with mock.patch.object(parts, "catalog", return_value={kit.name: kit}):
+            # Validate the local candidate, cached extraction and installed tree.
+            for action, root, extra in (("fetch", "first", ["--archive", archive]),
+                                        ("fetch", "second", []), ("admit", "second", [])):
+                args = ["parts_library", action, kit.name, "--offline", "--root", self.root / root,
+                        "--cache", cache, "--processor", PROCESSOR, "--matlib", library, pin,
+                        REGISTRY, *extra]
+                with mock.patch.object(sys, "argv", list(map(str, args))), \
+                        mock.patch("builtins.print") as output:
+                    parts.main()
+                if action == "admit":
+                    compiled = json.loads(output.call_args.args[0])
+                    self.assertEqual(len(compiled["parts"]["panel"]), 5)
+
+    def test_growth_order_standalone_sound(self):
+        if CHECKER is None:
+            self.skipTest("needs --checker")
+        self.plant()
+        sidecar = self.root / "garden.sound.json"
+        binding = dict(sound_id="rustle", acoustic_class="rustle", event="ambient_forest")
+        sounds = dict(schema="luminumbra.part_sound.v1", kit_id="garden", material_version=1,
+                      acoustic_version=1, bindings=[binding])
+        members = {p.name: identity(p) for p in self.source.iterdir()}
+
+        def admit(pin=None):
+            sidecar.write_bytes(json.dumps(sounds).encode())
+            kit = parts.Kit("garden", {}, members, parts.file_digest(self.manifest),
+                            (sidecar, pin or parts.file_digest(sidecar)))
+            return parts.admit(kit, self.source, CHECKER, PROCESSOR)
+
+        self.assertEqual(len(admit()["parts"]["panel"]), 5)
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            admit("0" * 64)
+        self.assertEqual(failure.exception.cmd[0], CHECKER)
+        binding["acoustic_class"] = "contact"
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            admit()
+        self.assertEqual(failure.exception.cmd[0], CHECKER)
 
     def test_growth_order_standalone_and_mixed_admission(self):
         self.plant()
@@ -1170,6 +1272,8 @@ class KitLods(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--processor", type=Path, required=True)
+    parser.add_argument("--checker", type=Path)
     args, rest = parser.parse_known_args()
     PROCESSOR = args.processor
+    CHECKER = args.checker
     unittest.main(argv=[sys.argv[0], *rest])

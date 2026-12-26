@@ -207,7 +207,7 @@ def native_load(executable, kind, data):
 
 
 def piece(data, profile, native, *, detail=False, library=None, slots=None, grows=None):
-    doc, binary = preflight(data)
+    doc, binary = preflight(data, grows)
     if grows is None:
         require(not asset_kit.has_growth_order(doc), "plant.order_forbidden")
     morph = profile == "static_morph"

@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE))
 from fixtures.make_fixtures import generate, make_document, write_garden, write_glb
 from kit_check import native_load, run
 from kit_contract import Refusal, canonical, digest
+from kit_geometry import preflight, sdk_piece
 from test_part_admission import surface, texture
 
 
@@ -456,6 +457,29 @@ class OfflineKitParity(unittest.TestCase):
         self.assertNotEqual(*hashes)
         write_garden(self.root, doc, binary, float("nan"))
         self.check("accessor.non_finite", profile="asset_kit.v2")
+
+    def test_growth_order_direct_piece_range(self):
+        doc, binary = make_document(skinned=False)
+        for order in (-0.25, 1.25):
+            with self.subTest(order=order):
+                write_garden(self.root, doc, binary, order)
+                data = (self.root / "adult.glb").read_bytes()
+                model, payload = preflight(data)
+                with self.assertRaisesRegex(Refusal, "^plant.order_range$") as error:
+                    sdk_piece(model, payload, False, grows=True)
+                self.assertEqual(error.exception.where["vertex"], 1)
+                if self.native:
+                    with self.assertRaisesRegex(Refusal, "^plant.order_range$") as error:
+                        native_load(self.native, "ordinary", data)
+                    self.assertEqual(error.exception.where["vertex"], 1)
+
+    def test_growth_order_absent_escaped_metadata(self):
+        path = self.root / "plain.glb"
+        doc, binary = make_document(skinned=False)
+        doc["asset"]["extras"] = {"otherauthor": "x"}
+        write_glb(path, doc, binary)
+        path.write_bytes(path.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.check(source=path)
 
     def test_PieceReadback(self):
         path = self.root / "morph.glb"

@@ -3,6 +3,7 @@
 #include "luminumbra_common/animation/MorphMesh.h"
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <string_view>
 
 namespace Luminumbra::Kit {
 namespace {
@@ -52,9 +54,13 @@ Bytes ParseGlb(Bytes bytes, Json& doc) {
                 Word(bytes, 20 + length) == bytes.size() - 28 - length && bytes.size() % 4 == 0,
             "glb.invalid");
     doc = Parse(bytes.subspan(20, length), "glb.invalid");
-    Require(!Authoring::KitJson::HasEscapedKey(
-                {reinterpret_cast<const char*>(bytes.data() + 20), length}),
-            "glb.escaped_key");
+    if (Authoring::KitJson::HasGrowthOrder(doc)) {
+        const std::string_view text(reinterpret_cast<const char*>(bytes.data() + 20), length);
+        if (const auto* rule = Authoring::KitJson::PlantEscapeError(text)) {
+            throw Refusal{rule, Json::object()};
+        }
+        Require(Authoring::KitJson::UncompressedPlant(doc), "plant.order_compressed");
+    }
     Require(doc.at("asset").at("version") == "2.0", "glb.invalid");
     const auto& buffers = doc.at("buffers");
     Require(buffers.is_array() && buffers.size() == 1 && !buffers.at(0).contains("uri"),
@@ -246,6 +252,11 @@ public:
         }
         if (attrs.contains("_GROWTH_ORDER")) {
             Floats(Get(attrs.at("_GROWTH_ORDER"), 1, {5126}), draw.growthOrder, n);
+            for (std::size_t vertex = 0; vertex < n; ++vertex) {
+                if (!Authoring::ValidGrowthOrder(draw.growthOrder[vertex])) {
+                    throw Refusal{"plant.order_range", {{"vertex", vertex}}};
+                }
+            }
         }
         if (morph)
             for (const auto& target : row.at("targets")) {

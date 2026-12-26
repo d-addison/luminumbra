@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
 import asset_kit
 import kit_finish
+import kit_geometry
 import matlib
 from luminumbra_author.contracts import GENERATION, MAX_OUTPUT, Refusal, canonical, digest, file_digest, parse_json
 from luminumbra_author.formats import FINISH_EXTENSIONS, has_kit_finishes, mesh_info, texture_info
@@ -117,6 +118,8 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
     if matlib.references(document.get("materials")):
         return compile_library_lod(source, expected, processor, cache, pack[0],
                                    document["materials"], context)
+    if grows:
+        kit_geometry.ensure_prefab_scene(document)
     # Correlation IDs are local to one immutable GLB. The producer need not
     # export Blender authoring-service metadata. Keep separate material slots.
     finishes = {"default": kit_finish.TABLE["default"]}

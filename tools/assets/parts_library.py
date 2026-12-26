@@ -216,7 +216,15 @@ def download(url, target, identity):
         raise ValueError(f"bundle {target.name}: {error}") from error
 
 
-def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
+def load_library(library_args):
+    if library_args:
+        import matlib
+        root, pin, registry = library_args
+        return pin, matlib.load(root, pin, registry)[1]
+    return None
+
+
+def fetch(kit, root, cache, *, offline=False, archive=None, processor=None, library=None):
     key = kit.archive["sha256"]
     destination = acquire.checked_path(root, f"{kit.name}/{key}")
     cached = acquire.checked_path(cache, key + ".zip")
@@ -236,7 +244,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
             raise ValueError(f"corrupt cached bundle {source}")
         if source is not None and destination.exists():
             acquire.verify_install(destination, kit.members)
-            validate_parts(kit, destination, processor)
+            validate_parts(kit, destination, processor, library)
             return destination
 
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -244,7 +252,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
         stage = Path(work) / "kit"
         if source is not None:
             extract(source, stage, kit.members)
-            validate_parts(kit, stage, processor)
+            validate_parts(kit, stage, processor, library)
         else:
             if archive is None and kit.name == FIXTURE:
                 archive = fixture_archive(Path(work))
@@ -254,7 +262,7 @@ def fetch(kit, root, cache, *, offline=False, archive=None, processor=None):
                 candidate = Path(pending) / cached.name
                 download(url, candidate, kit.archive)
                 extract(candidate, stage, kit.members)
-                validate_parts(kit, stage, processor)
+                validate_parts(kit, stage, processor, library)
                 os.replace(candidate, cached)
         if destination.exists():
             acquire.verify_install(destination, kit.members)
@@ -337,10 +345,10 @@ def validate_parts(kit, directory, processor, library=None):
     return profiles
 
 
-def compile_static_lods(kit, directory, manifest, processor, work):
+def compile_static_lods(kit, directory, manifest, processor, work, options=()):
     """Read back every authored and generated mesh against the reviewed canonical pin."""
     subprocess.run([processor, directory, work, "--kit-manifest", kit.world_content_sha256,
-                    ROOT / "data/common/physical_materials.json"], check=True)
+                    ROOT / "data/common/physical_materials.json", *options], check=True)
     return kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
 
 
@@ -364,13 +372,8 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         if manifest["schema"] == asset_kit.SCHEMA_V2:
             materials = asset_kit.material_ids(ROOT / "data/common/physical_materials.json")
         asset_kit.load_manifest(manifest, strict=True, materials=materials)
-    library = None
-    options = []
-    if library_args:
-        import matlib
-        root, pin, registry = library_args
-        library = pin, matlib.load(root, pin, registry)[1]
-        options = ["--matlib", *library_args]
+    library = load_library(library_args)
+    options = ["--matlib", *library_args] if library_args else []
     plants = asset_kit.plant_members(manifest.get("parts", []))
     if "fracture_sidecars" in manifest or plants:
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, directory),
@@ -385,15 +388,23 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         for key, count in texture_counts(output, direct).items():
             totals[key] += count
 
-    if standalone_kit(manifest):
-        # Compile the prop and adult chains together against the canonical pin.
+    standalone = standalone_kit(manifest)
+    if standalone and not plants and kit.part_sound is not None:
+        raise ValueError("prop audio comes from physical materials")
+    if not standalone or kit.part_sound is not None:
+        if checker is None:
+            raise ValueError("Atlas and part sounds require --checker world_content_kit_test")
+        command = [checker, "--admit", directory, kit.world_content_sha256]
         if kit.part_sound is not None:
-            raise ValueError("prop audio comes from physical materials")
+            command.extend(kit.part_sound)
+        subprocess.run(command, check=True)
+    if standalone:
+        # Compile the prop and adult chains together against the canonical pin.
         # LOD generation needs static geometry. Morph props keep their single
         # level and go through individual compilation and readback below.
         if static_parts(manifest):
             with tempfile.TemporaryDirectory(dir=directory.parent) as work:
-                compiled = compile_static_lods(kit, directory, manifest, processor, work)
+                compiled = compile_static_lods(kit, directory, manifest, processor, work, options)
                 if renderer is not None:
                     from kit_turntable import compare_lods
                     reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
@@ -421,13 +432,6 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                                                     processor=processor)
                         measurements[name] = indexed_triangles(doc), texture_edge(doc, data)
                     asset_kit.check_detail(part, lod["level"], *measurements[name])
-    else:
-        if checker is None:
-            raise ValueError("Atlas admission requires --checker world_content_kit_test")
-        command = [checker, "--admit", directory, kit.world_content_sha256]
-        if kit.part_sound is not None:
-            command.extend(kit.part_sound)
-        subprocess.run(command, check=True)
     # Mixed morph bundles compile static members individually.
     tails = {lod["glb"] for part in manifest.get("parts", ()) for lod in part["lods"] if lod["level"] == 4}
     for name, (profile, finishes, direct, body) in profiles.items():
@@ -493,10 +497,11 @@ def main():
         command.add_argument("--cache", type=Path, default=ROOT / ".asset-cache")
         command.add_argument("--archive", type=Path, help="verify a local ZIP even on cache hits")
         command.add_argument("--offline", action="store_true")
+        command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
         if action == "admit":
             command.add_argument("--strict", action="store_true", help="reject small species groups")
-            command.add_argument("--matlib", nargs=3, metavar=("DIR", "SHA256", "REGISTRY"))
-            command.add_argument("--checker", type=Path, help="world_content_kit_test binary, required for Atlas")
+            command.add_argument("--checker", type=Path,
+                                 help="world_content_kit_test, required for Atlas or part sounds")
             command.add_argument("--renderer", type=Path, help="gate static LOD chains with kit_turntable")
             command.add_argument("--lod-reports", type=Path, help="directory for LOD visual reports")
         command.add_argument("--processor", type=Path, required=action == "admit", help="asset_processor binary")
@@ -512,10 +517,11 @@ def main():
         parser.error("--archive requires one bundle name")
     if args.bundle and args.bundle not in kits:
         parser.error(f"unknown bundle {args.bundle}")
+    library = load_library(args.matlib)
     for name in ([args.bundle] if args.bundle else kits):
         kit = kits[name]
         directory = fetch(kit, args.root, args.cache, offline=args.offline, archive=args.archive,
-                          processor=args.processor)
+                          processor=args.processor, library=library)
         print(f"Verified {name} at {directory}", flush=True)
         if args.action == "admit":
             compiled = admit(kit, directory, args.checker, args.processor, args.matlib,

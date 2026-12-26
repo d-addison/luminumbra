@@ -540,6 +540,24 @@ class PlantGrowthTests(unittest.TestCase):
         self.model(grows=True)
         self.compare("young_1.glb: plant.order_forbidden")
 
+    def test_growth_order_escapes_scoped_to_stage_members(self):
+        self.growth["grows"] = False
+        self.write_stages()
+        plain = self.root / "plain.glb"
+        doc, binary = make_document(skinned=False)
+        doc["asset"]["extras"] = {"otherauthor": "x"}
+        write_glb(plain, doc, binary)
+        plain.write_bytes(plain.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.compare()
+
+        stage = self.root / "young_1.glb"
+        self.model(edit=lambda model, _: model["asset"]["extras"].update(otherauthor="x"))
+        stage.write_bytes(stage.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.compare("young_1.glb: glb.escaped_key")
+        self.model(edit=lambda model, _: model["accessors"][0].update(type="otherVEC3"))
+        stage.write_bytes(stage.read_bytes().replace(b"otherVEC3", br"\u0056EC3"))
+        self.compare("young_1.glb: glb.escaped_value")
+
     def test_growth_order_forbidden_on_plain_and_shared_members(self):
         plain = self.root / "plain.glb"
         original = plain.read_bytes()

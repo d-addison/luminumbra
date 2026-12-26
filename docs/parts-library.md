@@ -162,6 +162,11 @@ staged plants, `--kit-manifest` checks the full inventory and compiles the
 part's usual LOD rows, which describe the adult for a plant. The client
 still draws the adult without a growth reveal.
 
+For library materials pass `--matlib DIR SHA256 REGISTRY` to both `fetch`
+and `admit`. For a standalone plant bundle with a pinned sound sidecar,
+give `admit` the `world_content_kit_test` executable via `--checker` to
+validate the scatter bindings against the sound bank.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
@@ -713,8 +718,9 @@ python3 -I -B tools/assets/meshopt_bundle.py atlas-fixture-v1 build/candidate.zi
 ```
 
 The tool verifies the source ZIP, every member and the committed manifest.
-It encodes each distinct part once, updates the manifest's GLB digests,
-validates and compiles the candidate parts and checks the resulting ZIP
+It copies growing stages and fracture meshes byte for byte and encodes
+each other distinct part once. It updates the manifest's GLB digests,
+validates and compiles the encoded parts and checks the resulting ZIP
 against the reported member sizes and SHA-256 values. The JSON report also
 gives the before and after byte counts and SHA-256 of the new ZIP. Keep
 the original delivery. The tool creates a new file and never writes to the
