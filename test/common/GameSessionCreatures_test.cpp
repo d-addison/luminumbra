@@ -25,6 +25,8 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <set>
 
 namespace {
 using namespace Luminumbra;
@@ -647,6 +649,67 @@ TEST(GameSessionCreatures, FoundersGetTheBehavioursOfTheirSpecies) {
     EXPECT_EQ(home.established, 1u);
     EXPECT_EQ(home.home_x, position.x);
     EXPECT_EQ(home.home_z, position.z);
+}
+
+TEST(GameSessionCreatures, ANewWorldHasAnimalsOfEveryAgeThatAgeWithRealTime) {
+    A::ReproductionTuning lives;
+    lives.maturity_ticks = 1000;
+    lives.lifespan_min_ticks = 3000;
+    lives.lifespan_max_ticks = 4000;
+    const auto start = [&](CreatureWorld& world) {
+        world.founders = Json::array();
+        for (int i = 0; i < 24; ++i)
+            world.founders.push_back("deer");
+        world.limit = 32;
+        world.game.SetReproductionTuning(lives);
+        ASSERT_NO_FATAL_FAILURE(world.Start(32));
+        world.game.PinActiveRegion(origin, true);
+        ASSERT_NO_FATAL_FAILURE(Tick(world.game));
+    };
+    CreatureWorld world, twin;
+    ASSERT_NO_FATAL_FAILURE(start(world));
+    ASSERT_NO_FATAL_FAILURE(start(twin));
+    auto& game = world.game;
+    auto& registry = game.GetRegistry();
+    EXPECT_EQ(A::ComputeEcologySubHash(registry),
+              A::ComputeEcologySubHash(twin.game.GetRegistry()));
+
+    std::map<entt::entity, std::uint32_t> ages;
+    std::set<std::uint32_t> lengths;
+    std::map<A::LifeStage, unsigned> stages;
+    for (const auto e : registry.view<C::CreatureRegionComponent>()) {
+        const auto& mortal = registry.get<C::MortalComponent>(e);
+        EXPECT_GE(mortal.lifespan_ticks, 3000u);
+        EXPECT_LE(mortal.lifespan_ticks, 4000u);
+        EXPECT_LT(mortal.age_ticks, mortal.lifespan_ticks);
+        EXPECT_EQ(registry.get<C::CreatureGenomeComponent>(e).age_ticks, mortal.age_ticks);
+        ages[e] = mortal.age_ticks;
+        lengths.insert(mortal.lifespan_ticks);
+        ++stages[A::LifeStageOf(registry, e, lives)];
+    }
+    ASSERT_EQ(ages.size(), 24u);
+    EXPECT_EQ(stages.size(), 3u) << "young, adult and old";
+    EXPECT_GT(lengths.size(), 12u);
+
+    GameSession restored;
+    restored.SetReproductionTuning(lives);
+    world.Configure(restored);
+    ASSERT_TRUE(game.SaveWorldState());
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    EXPECT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(restored.GetRegistry()));
+
+    // Distant animals are stepped in windows, and still age by about one tick per tick.
+    for (int i = 0; i < 160; ++i) {
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+        ASSERT_NO_FATAL_FAILURE(Tick(restored));
+    }
+    EXPECT_EQ(A::ComputeEcologySubHash(registry), A::ComputeEcologySubHash(restored.GetRegistry()));
+    for (const auto& [e, age] : ages) {
+        if (!registry.valid(e) || A::DecompIsDead(registry, e))
+            continue;
+        EXPECT_GE(registry.get<C::MortalComponent>(e).age_ticks, age + 160 - 16);
+        EXPECT_LE(registry.get<C::MortalComponent>(e).age_ticks, age + 160);
+    }
 }
 
 TEST(GameSessionCreatures, RefusedActivationDoesNotConsumeIdsOrLeaveFounders) {
