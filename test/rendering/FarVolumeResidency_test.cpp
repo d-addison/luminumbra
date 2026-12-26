@@ -6231,3 +6231,213 @@ TEST_F(FarSessionPublicationTest, DeadlineExpiresBeforeManifestCommitAfterSampli
     EXPECT_EQ(owner.State().target_serial, 0u);
     EXPECT_FALSE(owner.Observe({5, 0, 0}).has_value());
 }
+
+TEST_F(FarSessionPublicationTest,
+       ForcedHashCollisionWithDifferentFactsDoesNotReuseHeldObservation) {
+    auto params = world->get_params();
+    params.height_offset = -1.0f;
+    world->set_params(params);
+    policy.pristine_identity =
+        WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, policy.water_resolution);
+
+    const FarVolumeRequest fresh_request{{5, 0, 0}, {-512, 768}, policy.pristine_identity};
+    std::shared_ptr<const FarFrozenObservation> expected;
+    {
+        auto probe_pool = std::make_shared<FarVolumeMemoryPool>(64u * 1024u * 1024u);
+        ASSERT_TRUE(
+            producer
+                .compose_frozen(*world, fresh_request, policy, capture_limits, probe_pool, expected)
+                .ok());
+        ASSERT_TRUE(expected);
+        ASSERT_TRUE(expected->WaterBound(0).has_value());
+        ASSERT_FALSE(expected->WaterBound(0)->known_dry);
+    }
+    const auto expected_hash = expected->content_identity();
+    const auto expected_bytes = expected->payload_bytes();
+
+    const std::array<Save::AuthorityWindow, 1> windows{{{-6, 518, -6, 518}}};
+    ASSERT_TRUE(producer.request_capture(windows));
+    producer.pump_capture();
+    producer.pump_capture();
+    ASSERT_EQ(producer.capture()->serial, 2u);
+
+    const auto producer_handle = std::shared_ptr<Producer>(&producer, [](Producer*) {});
+    const auto world_handle =
+        std::shared_ptr<const Systems::SHIELD_WorldSystem>(world.get(), [](const auto*) {});
+    const auto stage = [&](FarVolumeHandoff& owner,
+                           const FarSessionHandoffTile& tile,
+                           const std::shared_ptr<FarVolumeTierMemory>& memory,
+                           bool synchronous) {
+        const std::array<FarSessionHandoffTile, 1> batch{tile};
+        if (synchronous) {
+            return owner.StageSessionTarget(
+                producer, *world, 7, batch, policy, capture_limits, transaction_samples, memory);
+        }
+        if (owner.StartSessionTarget(producer_handle,
+                                     world_handle,
+                                     7,
+                                     batch,
+                                     policy,
+                                     capture_limits,
+                                     transaction_samples,
+                                     memory) != FarHandoffAdmissionStatus::Pending) {
+            return false;
+        }
+        while (owner.PumpAdmission(std::numeric_limits<std::uint64_t>::max()).status ==
+               FarHandoffAdmissionStatus::Pending) {}
+        return owner.AdmissionStatus() == FarHandoffAdmissionStatus::Complete;
+    };
+    const auto make_held = [&](const std::shared_ptr<FarVolumeTierMemory>& memory,
+                               std::span<const FarFrozenRegion> regions,
+                               bool wet,
+                               FarFrozenUse use) {
+        FarFrozenCaptureSource source;
+        source.pristine.field_identity = policy.pristine_identity;
+        source.pristine.caves = policy.caves;
+        source.pristine.numeric = policy.numeric;
+        source.pristine.height = [](std::int64_t, std::int64_t) {
+            return -1.0f;
+        };
+        source.pristine.density =
+            [](const FarVolumePosition& p, float h, std::uint32_t, FarCaveMode) {
+                return FarVolumeSample{float(p.y) - h, 1};
+            };
+        source.content_identity = policy.pristine_identity;
+        source.durable = {0, FarEditedImageState::Committed};
+        source.use = use;
+        source.committed = [](std::uint8_t, const FarVolumePosition&) {
+            return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
+        };
+        source.water = [wet](std::int64_t, std::int64_t) {
+            return FarFrozenWaterSample{wet, 0.0f};
+        };
+        source.force_content_identity_for_testing = expected_hash;
+        const auto pool = std::shared_ptr<FarVolumeMemoryPool>(memory, memory->Pool(5));
+        std::shared_ptr<const FarFrozenObservation> held;
+        const auto err = CaptureFarFrozenObservation(
+            regions, source, {2, 200'000, 20'000'000, 200'000, 64u * 1024u * 1024u}, pool, held);
+        EXPECT_EQ(err, FarFrozenCaptureError::None);
+        EXPECT_TRUE(held);
+        if (held)
+            EXPECT_EQ(held->content_identity(), expected_hash);
+        return held;
+    };
+    const auto stage_initial = [&](FarVolumeHandoff& owner,
+                                   const std::shared_ptr<const FarFrozenObservation>& held,
+                                   FarVolumeCoverageSpan extra_span) {
+        auto wanted = Wanted({5, 0, 0});
+        wanted.identity.world_epoch = 7;
+        wanted.identity.content_hash = expected_hash;
+        wanted.identity.bake_generation = 0;
+        wanted.identity.span_generation = 1;
+        wanted.intent.extra_span = extra_span;
+        auto input = MakeFarHandoffTileInput(wanted, held);
+        ASSERT_TRUE(input.has_value());
+        const std::array<FarHandoffTileInput, 1> inputs{std::move(*input)};
+        const FarHandoffManifest manifest{7, 1, 0, policy.caves, policy.numeric, inputs};
+        ASSERT_TRUE(owner.StageTarget(manifest));
+    };
+    const auto fresh_tile = [&](std::uint64_t span_generation) {
+        auto wanted = Wanted({5, 0, 0});
+        wanted.identity.world_epoch = 7;
+        wanted.identity.bake_generation = 0;
+        wanted.identity.span_generation = span_generation;
+        wanted.intent.extra_span = FarVolumeCoverageSpan{-512, 512};
+        return FarSessionHandoffTile{wanted, fresh_request};
+    };
+
+    const FarFrozenRegion short_region{5, {{0, -512, 0}, {8192, 256, 8192}}};
+    const FarFrozenRegion full_region{5, {{0, -512, 0}, {8192, 768, 8192}}};
+    const std::array<FarFrozenRegion, 2> two_regions{
+        full_region, FarFrozenRegion{5, {{8192, -512, 0}, {16384, 768, 8192}}}};
+
+    for (const bool synchronous : {false, true}) {
+        SCOPED_TRACE(synchronous ? "StageSessionTarget" : "PumpAdmission");
+        JobSystem jobs;
+
+        // 1. Positive control: exact matching held image is reused across serials.
+        {
+            auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+            FarVolumeHandoff owner(jobs, *memory, Limits());
+            auto held = make_held(memory, {&full_region, 1}, true, FarFrozenUse::SessionRender);
+            ASSERT_TRUE(held);
+            ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
+            const std::weak_ptr<const FarFrozenObservation> held_weak = held;
+            held.reset();
+            ASSERT_FALSE(held_weak.expired());
+            EXPECT_TRUE(stage(owner, fresh_tile(1), memory, synchronous));
+            EXPECT_FALSE(held_weak.expired());
+        }
+
+        // 2. Vertical span grew (and record counts grew) with hash forced equal: must not reuse
+        // shorter held image (which would abort with SpanRejected).
+        {
+            auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+            FarVolumeHandoff owner(jobs, *memory, Limits());
+            auto held = make_held(memory, {&short_region, 1}, true, FarFrozenUse::SessionRender);
+            ASSERT_TRUE(held);
+            ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 0}));
+            const std::weak_ptr<const FarFrozenObservation> held_weak = held;
+            held.reset();
+            ASSERT_TRUE(stage(owner, fresh_tile(2), memory, synchronous));
+            EXPECT_EQ(owner.AdmissionRefusal(), FarWorldRefusal::None);
+            EXPECT_TRUE(held_weak.expired());
+            const auto request = owner.TargetCoverageRequest({5, 0, 0});
+            ASSERT_TRUE(request.has_value());
+            EXPECT_EQ(request->span, (FarVolumeSpan{-512, 768}));
+            EXPECT_EQ(HandoffObserve(owner, {5, 0, 0}).target_source_payload_bytes, expected_bytes);
+        }
+
+        // 3. Water bound changed on same vertical span & record counts with hash forced equal:
+        // must not overwrite fresh wet image with stale dry held image.
+        {
+            auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+            FarVolumeHandoff owner(jobs, *memory, Limits());
+            auto held = make_held(memory, {&full_region, 1}, false, FarFrozenUse::SessionRender);
+            ASSERT_TRUE(held);
+            ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
+            const std::weak_ptr<const FarFrozenObservation> held_weak = held;
+            held.reset();
+            // Same identity with different water bound fails closed instead of silently aliasing.
+            EXPECT_FALSE(stage(owner, fresh_tile(1), memory, synchronous));
+            EXPECT_EQ(owner.AdmissionRefusal(), FarWorldRefusal::InvalidRequests);
+            // New span generation adopts fresh wet water bound and drops stale dry held image.
+            ASSERT_TRUE(stage(owner, fresh_tile(2), memory, synchronous));
+            EXPECT_TRUE(held_weak.expired());
+            const auto observed = HandoffObserve(owner, {5, 0, 0});
+            ASSERT_TRUE(observed.target.has_value());
+            EXPECT_EQ(observed.target->water_bound,
+                      (std::optional<FarWorldWaterBound>{{false, 0.0f, 0.0f}}));
+        }
+
+        // 4. Region count & record counts differ (Region 0 identical) with hash forced equal:
+        // must drop 2-region held image and retain fresh 1-region image.
+        {
+            auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+            FarVolumeHandoff owner(jobs, *memory, Limits());
+            auto held = make_held(memory, two_regions, true, FarFrozenUse::SessionRender);
+            ASSERT_TRUE(held);
+            ASSERT_GT(held->payload_bytes(), expected_bytes);
+            ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
+            const std::weak_ptr<const FarFrozenObservation> held_weak = held;
+            held.reset();
+            ASSERT_TRUE(stage(owner, fresh_tile(1), memory, synchronous));
+            EXPECT_TRUE(held_weak.expired());
+            EXPECT_EQ(HandoffObserve(owner, {5, 0, 0}).target_source_payload_bytes, expected_bytes);
+        }
+
+        // 5. Use differs (Committed vs SessionRender) with identical region/bounds/counts/hash:
+        // must not reuse held image.
+        {
+            auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+            FarVolumeHandoff owner(jobs, *memory, Limits());
+            auto held = make_held(memory, {&full_region, 1}, true, FarFrozenUse::Committed);
+            ASSERT_TRUE(held);
+            ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
+            const std::weak_ptr<const FarFrozenObservation> held_weak = held;
+            held.reset();
+            ASSERT_TRUE(stage(owner, fresh_tile(1), memory, synchronous));
+            EXPECT_TRUE(held_weak.expired());
+        }
+    }
+}

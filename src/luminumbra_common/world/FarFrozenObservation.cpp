@@ -349,15 +349,16 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
             }
             const bool publish = phase_ == Phase::Publish;
             std::uint64_t units = 1, records = 0;
-            auto remaining = budget - result.work;
+            const auto remaining = budget - result.work;
+            auto full_limit = remaining, record_limit = remaining;
             if (limits_.frame_work) {
                 const auto& left = *limits_.frame_work;
-                remaining =
-                    std::max<std::uint64_t>(1, std::min({remaining, left.full, left.records}));
+                full_limit = std::max<std::uint64_t>(1, std::min(remaining, left.full));
+                record_limit = std::max<std::uint64_t>(1, std::min(remaining, left.records));
             }
             ++result.work;
             look = {};
-            result.error = Step(remaining, units, records);
+            result.error = Step(full_limit, record_limit, units, records);
             result.work += units - 1;
             result.records += records;
             if (limits_.frame_work)
@@ -395,7 +396,8 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
     }
     return result;
 }
-FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remaining,
+FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t full_limit,
+                                                          std::uint64_t record_limit,
                                                           std::uint64_t& units,
                                                           std::uint64_t& records) {
     if (!work_) {
@@ -546,7 +548,8 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remainin
                 grid.water_bound = {
                     true, std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest()};
             }
-            const auto error = density_phase_ ? Density(remaining, units, records) : Column();
+            const auto error =
+                density_phase_ ? Density(full_limit, record_limit, units, records) : Column();
             if (error != Error::None) {
                 return error;
             }
@@ -566,16 +569,18 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remainin
             }
             break;
         }
-        case Phase::Hash:
+        case Phase::Hash: {
+            const auto limit = std::min<std::uint64_t>(record_limit, 64);
             HashStep();
             // These records are already private immutable scalars. Keep the
             // original order and debit each record, including partial pumps.
-            while (pristine_row_ && units < remaining && units < 64 && phase_ == Phase::Hash) {
+            while (pristine_row_ && units < limit && phase_ == Phase::Hash) {
                 HashStep();
                 ++units;
             }
             records = units;
             break;
+        }
         case Phase::Publish:
             break;
     }
@@ -646,7 +651,8 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Column() {
 
     return Error::None;
 }
-FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remaining,
+FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t full_limit,
+                                                             std::uint64_t record_limit,
                                                              std::uint64_t& units,
                                                              std::uint64_t& records) {
     if (!work_) {
@@ -667,25 +673,32 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remai
     if (pristine_row_) {
         // The validated producer has no terrain contributors for this tile.
         // Pristine and composed are identical, including the normal halo.
-        const auto count = std::min<std::uint64_t>(
-            {remaining, grid.side[0] - x, Systems::FarDensityRow::kBatch, work.RemainingDensity()});
+        const auto available = std::min<std::uint64_t>(
+            {grid.side[0] - x, Systems::FarDensityRow::kBatch, work.RemainingDensity()});
+        if (!available)
+            return work.ChargeDensity(0) ? Error::WorkLimit : WorkError(work);
+        const auto max_take = std::min(record_limit, available);
+        const auto max_sample = std::min(full_limit, available);
         std::array<FarVolumeSample, Systems::FarDensityRow::kBatch> row;
-        auto batch = std::span(row).first(count);
-        // Charged alike, whoever sampled the row.
-        if (!work.ChargeDensity(count))
-            return WorkError(work);
-        units = count;
-        const auto heights =
-            std::span(image_->heights_).subspan(grid.column_offset + z * grid.side[0] + x, count);
+        auto batch = std::span(row).first(max_take);
         const bool taken =
             ahead_ &&
             ahead_->grid() ==
                 Systems::FarDensityGrid{grid.origin, step, source_->pristine.caves, grid.side} &&
             ahead_jobs_->Take(*ahead_, x, y, z, batch);
-        if (taken)
+        const auto count = taken ? max_take : max_sample;
+        batch = std::span(row).first(count);
+        // Charged alike, whoever sampled the row.
+        if (!work.ChargeDensity(count))
+            return WorkError(work);
+        units = count;
+        if (taken) {
             records = count;
-        else
+        } else {
+            const auto heights = std::span(image_->heights_)
+                                     .subspan(grid.column_offset + z * grid.side[0] + x, count);
             pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
+        }
         if (!work.CheckDeadline())
             return WorkError(work);
         for (const auto& value : batch) {
@@ -775,12 +788,34 @@ void FarFrozenObservation::Capture::HashStep() {
             Fingerprint(fingerprint_, water.wet);
             Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(water.surface_height));
             if (++cursor_ == image_->water_.size()) {
-                image_->identity_ = fingerprint_;
+                image_->identity_ =
+                    source_->force_content_identity_for_testing.value_or(fingerprint_);
                 phase_ = Phase::Publish;
             }
             break;
         }
     }
+}
+
+bool FarFrozenObservation::SameReuseFacts(const FarFrozenObservation& other) const noexcept {
+    if (identity_ != other.identity_ || pristine_identity_ != other.pristine_identity_ ||
+        durable_.generation != other.durable_.generation ||
+        durable_.state != other.durable_.state || use_ != other.use_ || caves_ != other.caves_ ||
+        numeric_ != other.numeric_ || pool_.get() != other.pool_.get() ||
+        lease_.bytes() != other.lease_.bytes() || grids_.size() != other.grids_.size() ||
+        heights_.size() != other.heights_.size() || pristine_.size() != other.pristine_.size() ||
+        composed_.size() != other.composed_.size() || water_.size() != other.water_.size())
+        return false;
+    for (std::size_t i = 0; i < grids_.size(); ++i) {
+        const auto& a = grids_[i];
+        const auto& b = other.grids_[i];
+        if (a.region.tier != b.region.tier || a.region.support.min != b.region.support.min ||
+            a.region.support.max != b.region.support.max || a.origin != b.origin ||
+            a.side != b.side || a.column_offset != b.column_offset ||
+            a.sample_offset != b.sample_offset || a.water_bound != b.water_bound)
+            return false;
+    }
+    return true;
 }
 
 std::optional<FarFrozenRegion> FarFrozenObservation::Region(std::size_t region) const {

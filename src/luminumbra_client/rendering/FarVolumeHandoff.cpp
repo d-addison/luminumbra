@@ -399,6 +399,19 @@ FarVolumeHandoff::Entry* FarVolumeHandoff::Find(const World::FarTileKey& key,
                                                 FarVolumeAdmissionWork* work) {
     return const_cast<Entry*>(std::as_const(*this).Find(key, work));
 }
+std::shared_ptr<const World::FarFrozenObservation> FarVolumeHandoff::ReuseHeldObservation(
+    std::uint64_t world_epoch,
+    const World::FarTileKey& key,
+    std::shared_ptr<const World::FarFrozenObservation> image) const {
+    if (state_.world_epoch != world_epoch || !image)
+        return image;
+    if (const auto* old = Find(key); old && old->target && old->target->observation) {
+        const auto& held = old->target->observation;
+        if (held->SameReuseFacts(*image))
+            return held;
+    }
+    return image;
+}
 FarVolumeAdmissionWork FarVolumeHandoff::AdmissionWork() const {
     CheckOwner();
     return admission_work_;
@@ -587,13 +600,7 @@ bool FarVolumeHandoff::StageSessionTarget(
             wanted.identity.bake_generation = source->committed.generation;
             wanted.identity.content_hash = image->content_identity();
             wanted.identity.cave_policy = static_cast<std::uint8_t>(policy.caves);
-            if (state_.world_epoch == world_epoch && state_.target_serial == source->serial) {
-                const auto* old = Find(key);
-                if (old && old->target &&
-                    old->target->observation->content_identity() == image->content_identity()) {
-                    image = old->target->observation;
-                }
-            }
+            image = ReuseHeldObservation(world_epoch, key, std::move(image));
             auto input = MakeFarHandoffTileInput(std::move(wanted), std::move(image));
             if (!input) {
                 return refuse(FarWorldRefusal::AdmissionFailed);
@@ -1045,14 +1052,8 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
             wanted.identity.content_hash = image->content_identity();
             wanted.identity.cave_policy = static_cast<std::uint8_t>(pending.policy.caves);
             // An unchanged tile keeps its image, so a refresh does not hold it twice.
-            if (const auto* old = Find(wanted.identity.key); old && old->target) {
-                const auto& held = old->target->observation;
-                if (held->content_identity() == image->content_identity() &&
-                    held->durable_identity().generation == image->durable_identity().generation &&
-                    held->durable_identity().state == image->durable_identity().state &&
-                    held->use() == image->use())
-                    image = held;
-            }
+            image = ReuseHeldObservation(
+                pending.manifest.world_epoch, wanted.identity.key, std::move(image));
             auto input = MakeFarHandoffTileInput(std::move(wanted), std::move(image));
             if (!input)
                 return refuse(FarWorldRefusal::AdmissionFailed);

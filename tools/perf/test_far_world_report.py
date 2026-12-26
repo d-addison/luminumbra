@@ -77,6 +77,7 @@ class FarWorldReportTests(unittest.TestCase):
             run = result['runs'][0]
             self.assertEqual(run['source_work']['source_read_bytes']['sample_count'], 1)
             self.assertEqual(run['source_work']['source_read_bytes']['max'], 12)
+            self.assertNotIn('admission_records', run['source_work'])
             self.assertEqual(run['serving_target_overlap_bytes']['max'], 64)
             self.assertEqual(run['refresh_latency_ms']['max'], 4.5)
             self.assertEqual(run['station_settle_seconds']['sample_count'], 5)
@@ -200,6 +201,49 @@ class FarWorldReportTests(unittest.TestCase):
                 report.build_report(root, [], QUALIFIED)
             with self.assertRaises(ValueError):
                 report.build_report(root, ['a'] * 5, QUALIFIED)
+
+    def test_admission_records_reported_validated_and_consistent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = inputs('default')
+            benchmark, stations, refresh = data
+            for row in benchmark['far_world']['frames']:
+                row['refresh_work'] = dict(row['refresh_work'], admission_records=16384)
+            for row in stations['stations']:
+                row['snapshot']['refresh_work'] = dict(
+                    row['snapshot']['refresh_work'], admission_records=16384)
+            # Add a second publication with a different admission_records value.
+            second_work = dict(benchmark['far_world']['frames'][-1]['refresh_work'],
+                               admission_records=32768)
+            benchmark['far_world']['frames'][-1].update(
+                serving_serial=8, target_serial=8, manifest_fingerprint='12345',
+                refresh_work=second_work)
+            refresh['samples'].append(dict(
+                world_epoch=12, committed_generation=9, target_serial=8,
+                manifest_fingerprint='12345', serving_target_overlap_bytes=128,
+                refresh_latency_ms=5.5))
+            _, receipt = write_receipt(root, 'default', data)
+            run = report.report_run(root, receipt, QUALIFIED)
+            records = run['source_work']['admission_records']
+            self.assertEqual(records['sample_count'], 2)
+            self.assertEqual(records['p50'], 24576)
+            self.assertEqual(records['max'], 32768)
+            self.assertEqual(records['unit'], 'operations')
+
+            # Mixed presence across publications in one run fails closed.
+            mixed = copy.deepcopy(data)
+            del mixed[0]['far_world']['frames'][-1]['refresh_work']['admission_records']
+            _, receipt = write_receipt(root, 'default', mixed)
+            with self.assertRaisesRegex(ValueError, 'inconsistent admission_records'):
+                report.report_run(root, receipt, QUALIFIED)
+
+            # Invalid admission_records values fail validation.
+            for bad in (-1, 2**64, True, 1.5, None, '16384'):
+                broken = copy.deepcopy(data)
+                broken[0]['far_world']['frames'][0]['refresh_work']['admission_records'] = bad
+                _, receipt = write_receipt(root, 'default', broken)
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    report.report_run(root, receipt, QUALIFIED)
 
 
 if __name__ == '__main__':

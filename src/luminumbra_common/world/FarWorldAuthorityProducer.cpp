@@ -2158,7 +2158,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         break;
                     }
                     ++result.work;
-                    if (context->limits.frame_work)
+                    if (!discovery && context->world_owner && context->limits.frame_work)
                         context->limits.frame_work->Spend(1, 0);
                 }
                 if (discovery) {

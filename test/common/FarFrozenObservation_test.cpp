@@ -1395,4 +1395,96 @@ TEST(FarFrozenObservation, EachNestedLevelRefusesOnItsOwnDeadline) {
         EXPECT_EQ(session.counts().water, 0u);
     }
 }
+
+TEST(FarFrozenObservation, SameReuseFactsRequiresCheapExactFactsDespiteForcedHash) {
+    const auto pool = Pool();
+    const auto limits = Limits();
+    const auto region = SmallRegion(1);
+    const auto base_source = Source();
+    std::shared_ptr<const FarFrozenObservation> base, equal;
+    ASSERT_EQ(CaptureFarFrozenObservation({&region, 1}, base_source, limits, pool, base),
+              Error::None);
+    ASSERT_EQ(CaptureFarFrozenObservation({&region, 1}, base_source, limits, pool, equal),
+              Error::None);
+    ASSERT_TRUE(base);
+    ASSERT_TRUE(equal);
+    EXPECT_TRUE(base->SameReuseFacts(*equal));
+    const auto hash = base->content_identity();
+
+    const auto check_differs = [&](std::span<const FarFrozenRegion> regions,
+                                   FarFrozenCaptureSource mutated,
+                                   const std::shared_ptr<FarVolumeMemoryPool>& target_pool,
+                                   const char* label) {
+        SCOPED_TRACE(label);
+        mutated.force_content_identity_for_testing = hash;
+        std::shared_ptr<const FarFrozenObservation> other;
+        ASSERT_EQ(CaptureFarFrozenObservation(regions, mutated, limits, target_pool, other),
+                  Error::None);
+        ASSERT_TRUE(other);
+        ASSERT_EQ(other->content_identity(), hash);
+        EXPECT_FALSE(base->SameReuseFacts(*other));
+        EXPECT_FALSE(other->SameReuseFacts(*base));
+    };
+
+    const std::array two_regions{region, FarFrozenRegion{1, {{16, -16, -16}, {48, 16, 16}}}};
+    check_differs(two_regions, base_source, pool, "region_count_and_records");
+
+    const FarFrozenRegion shifted_y{1, {{-16, 0, -16}, {16, 32, 16}}};
+    check_differs({&shifted_y, 1}, base_source, pool, "vertical_span_shifted_same_counts");
+
+    const FarFrozenRegion taller_y{1, {{-16, -16, -16}, {16, 32, 16}}};
+    check_differs({&taller_y, 1}, base_source, pool, "vertical_span_taller_and_counts");
+
+    const FarFrozenRegion shifted_x{1, {{0, -16, -16}, {32, 16, 16}}};
+    check_differs({&shifted_x, 1}, base_source, pool, "horizontal_bounds");
+
+    const FarFrozenRegion tier2 = SmallRegion(2);
+    check_differs({&tier2, 1}, base_source, pool, "tier");
+
+    {
+        auto mutated = base_source;
+        mutated.water = [](std::int64_t, std::int64_t) {
+            return FarFrozenWaterSample{true, 0.0f};
+        };
+        check_differs({&region, 1}, mutated, pool, "water_bound_wet");
+    }
+    {
+        auto mutated = base_source;
+        mutated.water = [](std::int64_t, std::int64_t) {
+            return FarFrozenWaterSample{false, 1.0f};
+        };
+        check_differs({&region, 1}, mutated, pool, "water_bound_height");
+    }
+    {
+        auto mutated = base_source;
+        mutated.durable.generation = 8;
+        check_differs({&region, 1}, mutated, pool, "durable_generation");
+    }
+    {
+        auto mutated = base_source;
+        mutated.durable.state = FarEditedImageState::Prepared;
+        check_differs({&region, 1}, mutated, pool, "durable_state");
+    }
+    {
+        auto mutated = base_source;
+        mutated.use = FarFrozenUse::SessionRender;
+        check_differs({&region, 1}, mutated, pool, "use");
+    }
+    {
+        auto mutated = base_source;
+        mutated.pristine.caves = FarCaveMode::BoxFiltered;
+        check_differs({&region, 1}, mutated, pool, "caves");
+    }
+    {
+        auto mutated = base_source;
+        mutated.pristine.numeric = FarVolumeNumericProfile::RawFloat;
+        check_differs({&region, 1}, mutated, pool, "numeric");
+    }
+    {
+        auto mutated = base_source;
+        mutated.pristine.field_identity = 42;
+        check_differs({&region, 1}, mutated, pool, "pristine_identity");
+    }
+    check_differs({&region, 1}, base_source, Pool(), "memory_pool");
+}
 } // namespace

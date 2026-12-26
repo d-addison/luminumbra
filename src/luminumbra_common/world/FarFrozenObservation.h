@@ -105,6 +105,8 @@ struct FarFrozenCaptureSource {
     FarFrozenWaterOverride parked_water, live_water;
     // Codec-validated tiles pinned to the same snapshot as committed.
     std::shared_ptr<const std::vector<FarOverlayTile>> overlays;
+    // Test-only override for verifying collision guards; production leaves unset.
+    std::optional<std::uint64_t> force_content_identity_for_testing;
 };
 
 // Closed, spacing-aligned finite support. Capture adds one sample on every axis
@@ -260,6 +262,9 @@ public:
     std::uint64_t content_identity() const noexcept {
         return identity_;
     }
+    // Cheap exact match on fingerprint plus O(regions) structural, span/water
+    // bound, record-count and metadata facts; never scans sample payloads.
+    bool SameReuseFacts(const FarFrozenObservation& other) const noexcept;
     FarEditedImageIdentity durable_identity() const noexcept {
         return durable_;
     }
@@ -393,11 +398,15 @@ private:
     // The same tile sampled ahead by workers, if it was. Owned like the row.
     Systems::FarDensityBlock* ahead_ = nullptr;
     const Systems::FarDensityJobs* ahead_jobs_ = nullptr;
-    FarFrozenCaptureError
-    Step(std::uint64_t remaining, std::uint64_t& units, std::uint64_t& records);
+    FarFrozenCaptureError Step(std::uint64_t full_limit,
+                               std::uint64_t record_limit,
+                               std::uint64_t& units,
+                               std::uint64_t& records);
     FarFrozenCaptureError Column();
-    FarFrozenCaptureError
-    Density(std::uint64_t remaining, std::uint64_t& units, std::uint64_t& records);
+    FarFrozenCaptureError Density(std::uint64_t full_limit,
+                                  std::uint64_t record_limit,
+                                  std::uint64_t& units,
+                                  std::uint64_t& records);
     void HashStep();
     enum class Phase {
         Source,

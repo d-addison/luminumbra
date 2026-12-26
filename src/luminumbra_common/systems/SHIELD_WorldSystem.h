@@ -2289,6 +2289,10 @@ public:
     World::RegionCache<std::vector<float>>::Stats hydro_cache_stats() const {
         return m_hydro_cache->stats();
     }
+    // Tests only: returns once every queued bake has finished.
+    void wait_for_ground_bakes_for_testing() const {
+        wait_for_hydro_prefetch_jobs();
+    }
     // Tests only, before any request: runs on the worker before each far-land bake.
     void set_ground_bake_hook_for_testing(std::function<void()> hook) {
         m_ground_bake_hook = std::move(hook);
