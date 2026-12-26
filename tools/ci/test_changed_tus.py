@@ -3067,7 +3067,8 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
     def test_ci_over_budget_defers_after_scans_and_reports_success_evidence(self):
         clang = self.budget_databases()
         namespace = os.environ.get("CCACHE_NAMESPACE")
-        self.assertEqual(self.run_ci([self.header], clang_build_dir=clang), 0)
+        # A source alongside a header still requires exhaustive admission.
+        self.assertEqual(self.run_ci([self.a, self.header], clang_build_dir=clang), 0)
         report = self.ci_evidence()
         self.assertEqual(report["status"], "deferred")
         self.assertEqual(report["selected_count"], 6)
@@ -3111,15 +3112,16 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         gcc_database = self.build / "compile_commands.json"
         clang_database = clang / "compile_commands.json"
         original = gcc_database.read_text(encoding="utf-8")
-        for failure in ("warning policy", "clang metadata", "malformed", "partial",
-                        "unreadable", "deadline", "fingerprint"):
+        for failure in ("warning policy", "deferred warning policy", "clang metadata",
+                        "malformed", "partial", "unreadable", "deadline", "fingerprint"):
             self.commands.clear()
             gcc_database.write_text(original, encoding="utf-8")
             clang_database.write_text(original, encoding="utf-8")
             patches = []
-            if failure == "warning policy":
+            if failure in {"warning policy", "deferred warning policy"}:
                 invalid = json.loads(original)
-                invalid[0]["arguments"] += [self.cmake_policy_marker(), "-Wno-error=conversion"]
+                index = 0 if failure == "warning policy" else 1
+                invalid[index]["arguments"] += [self.cmake_policy_marker(), "-Wno-error=conversion"]
                 gcc_database.write_text(json.dumps(invalid), encoding="utf-8")
             elif failure == "clang metadata":
                 invalid = json.loads(original)
@@ -3389,6 +3391,185 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
                 clock.now += seconds
             return self.fake_execute(command, directory, check)
         return slow
+
+    def test_ci_header_wide_change_replays_module_and_direct_includers_first(self):
+        clock = self.fake_clock()
+        module = self.src / "widget"
+        module.mkdir()
+        self.header = module / "shared.hpp"
+        self.header.touch()
+        local = module / "owner.cpp"
+        local.write_text('#include "shared.hpp"\n', encoding="utf-8")
+        direct = self.src / "direct.cpp"
+        direct.write_text(" # include <widget/shared.hpp>\n", encoding="utf-8")
+        indirect = [self.src / f"client{i}.cpp" for i in range(16)]
+        for path in indirect:
+            path.touch()
+        files = [*indirect, direct, local]
+        # The analyzer sees the header in every file. Exhaustive scanning
+        # would take 1,440 seconds even before any replay.
+        slow = self.slow_execute(clock, lambda c: "-M" in c, 20)
+        scans, output = self.root / "scans.json", self.root / "output"
+        for order in (files, list(reversed(files))):
+            self.commands.clear()
+            self.raw = [self.raw_entry(path) for path in order]
+            self.save_db()
+            with self.subTest(first=order[0]), patch.object(tus.os, "cpu_count", return_value=1), \
+                    patch.object(tus, "execute", side_effect=slow), \
+                    patch.object(tus, "scan_identity", return_value="same job"):
+                code = self.run_ci([self.header], jobs=1, scan_file=scans, output=output)
+            self.assertEqual(code, 0, self.ci_log)
+            report = self.ci_evidence()
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["selected"]["gcc"], ["src/widget/owner.cpp", "src/direct.cpp"])
+            self.assertEqual(self.tidied_files(), [local, direct])
+            self.assertEqual(sum("--files0-from" in c for c, _ in self.commands), 2)
+            self.assertEqual(sum(c[0] == "ccache" for c, _ in self.commands), 2)
+            self.assertLess(report["progress"]["elapsed_seconds"], tus.CI_TIME_BUDGET_SECONDS)
+            self.assertEqual(report["progress"]["phases"]["scan-headers"],
+                             {"total": 36, "finished": 5})
+            self.assertFalse(scans.exists())
+            self.assertFalse(output.exists())
+            coverage = report["header_coverage"]
+            self.assertFalse(coverage["scan_complete"])
+            self.assertEqual(coverage["compiled"], ["src/direct.cpp", "src/widget/owner.cpp"])
+            self.assertEqual(coverage["left_for_full_build"],
+                             sorted(p.relative_to(self.root).as_posix() for p in indirect))
+            self.assertEqual(coverage["left_for_full_build_count"], 16)
+            self.assertIn("not evaluated", str(report["unsupported_configurations"]))
+        summary = (self.root / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("Compiled 2 files. Left 16 files for the full build.", summary)
+        self.assertIn("src/client15.cpp", summary)
+        self.assertNotIn('"status": "passed"', summary)
+
+    def test_ci_header_scan_reserves_replay_time_before_finding_every_consumer(self):
+        clock = self.fake_clock()
+        slow = self.slow_execute(clock, lambda c: "-M" in c, 5)
+        with patch.object(tus.os, "cpu_count", return_value=1), \
+                patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci([self.header], jobs=1, time_budget_seconds=290)
+        self.assertEqual(code, 0, self.ci_log)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "partial")
+        self.assertIn("reserving time for replay", report["selection_explanation"])
+        self.assertEqual(report["progress"]["phases"]["scan-headers"], {"total": 4, "finished": 2})
+        self.assertEqual(report["header_coverage"]["compiled"], ["src/a with spaces.cpp"])
+        self.assertEqual(report["header_coverage"]["left_for_full_build"], ["src/b.cpp"])
+        self.assertEqual(self.tidied_files(), [self.a])
+
+    def test_ci_header_deadline_during_scan_publishes_unfinished_work(self):
+        clock = self.fake_clock()
+
+        def hang(command, **kwargs):
+            clock.now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(tus.os, "cpu_count", return_value=1), \
+                patch.object(tus, "execute", EXECUTE), \
+                patch.object(tus._DEPS, "run_process", side_effect=hang) as process:
+            code = self.run_ci([self.header], jobs=1, time_budget_seconds=400)
+        self.assertEqual(code, tus.CI_BUDGET_EXIT_STATUS)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "budget_exceeded")
+        self.assertEqual(process.call_count, 1)
+        self.assertIn("-M", process.call_args.args[0])
+        self.assertEqual(report["progress"]["elapsed_seconds"], 400)
+        self.assertEqual(len(report["unfinished"]["scan-headers"]), 4)
+        self.assertEqual(report["header_coverage"]["compiled"], [])
+        self.assertEqual(report["header_coverage"]["left_for_full_build_count"], 2)
+
+    def test_ci_header_complete_scan_sizes_replay_to_remaining_job_time(self):
+        clock = self.fake_clock()
+        now = 1_700_000_000.0
+        elapsed = tus.CI_JOB_TIMEOUT_SECONDS - tus.CI_JOB_RESERVE_SECONDS - 360
+        slow = self.slow_execute(clock, lambda c: c[0] == "ccache", 60)
+        with patch.object(tus.os, "cpu_count", return_value=4), \
+                patch.object(tus.time, "time", return_value=now), \
+                patch.object(tus, "execute", side_effect=slow):
+            code = self.run_ci([self.header], jobs=1, job_started_epoch=now - elapsed)
+        self.assertEqual(code, 0, self.ci_log)
+        report = self.ci_evidence()
+        self.assertEqual(report["progress"]["budget_seconds"], 360)
+        self.assertTrue(report["header_coverage"]["scan_complete"])
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["selected_count"], 2)
+        self.assertEqual(report["compile_seconds"], 60)
+        self.assertEqual(self.tidied_files(), [self.a])
+        self.assertEqual(report["header_coverage"]["left_for_full_build"], ["src/b.cpp"])
+
+    def test_ci_header_complete_scan_preserves_database_order_and_proven_selection(self):
+        self.fake_clock()
+        # This literal include is inactive. Probe it first, then use the real
+        # dependency sets for selection and restore database order for reuse.
+        self.b.write_text('#if 0\n#include "transitive header.hpp"\n#endif\n', encoding="utf-8")
+        seen = []
+
+        def scan(entry):
+            seen.append(entry["file"])
+            return {self.a, self.header} if entry["file"] == self.a else {self.b}
+
+        with patch.object(tus.os, "cpu_count", return_value=1), \
+                patch.object(tus, "dependencies", side_effect=scan), \
+                patch.object(tus, "scan_identity", return_value="same job"), \
+                patch.object(tus, "publish_ci_scans") as publish:
+            code = self.run_ci([self.header], jobs=1, scan_file=self.root / "scans.json",
+                               output=self.root / "output")
+        self.assertEqual(code, 0, self.ci_log)
+        self.assertEqual(seen, [self.b, self.b, self.a, self.a])
+        publish.assert_called_once()
+        for label in ("gcc", "clang"):
+            self.assertEqual(publish.call_args.args[3][label], [{self.a, self.header}, {self.b}])
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["header_coverage"]["compiled"], ["src/a with spaces.cpp"])
+        self.assertEqual(report["header_coverage"]["left_for_full_build"], [])
+
+    def test_ci_header_no_file_fits_reports_zero_compiles(self):
+        self.fake_clock()
+        code = self.run_ci([self.header], time_budget_seconds=200)
+        self.assertEqual(code, 0, self.ci_log)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "deferred")
+        self.assertEqual(report["header_coverage"]["compiled"], [])
+        self.assertEqual(report["header_coverage"]["left_for_full_build"],
+                         ["src/a with spaces.cpp", "src/b.cpp"])
+        self.assertFalse(any("-c" in c or "-p" in c for c, _ in self.commands))
+
+    def test_ci_header_variant_limit_keeps_each_file_whole(self):
+        self.fake_clock()
+        clang = self.budget_databases()
+        self.assertEqual(self.run_ci([self.header], clang_build_dir=clang), 0, self.ci_log)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["selected_count"], 4)
+        self.assertEqual(report["header_coverage"]["compiled"], ["src/a with spaces.cpp"])
+        self.assertEqual(report["header_coverage"]["left_for_full_build"], ["src/b.cpp"])
+        self.assertEqual(sum(c[0] == "ccache" for c, _ in self.commands), 2)
+        self.assertEqual(self.tidied_files(), [self.a, self.a])
+
+    def test_ci_header_partial_replay_compile_error_fails_and_counts_only_successes(self):
+        self.fake_clock()
+        extra = self.src / "extra.cpp"
+        extra.touch()
+        self.raw.append(self.raw_entry(extra))
+        self.save_db()
+
+        def fail(command, directory, check=True):
+            if command[0] == "ccache" and str(self.b) in command:
+                raise tus.SelectionError("selected file did not compile")
+            return self.fake_execute(command, directory, check)
+
+        with patch.object(tus.os, "cpu_count", return_value=1), \
+                patch.object(tus, "execute", side_effect=fail):
+            code = self.run_ci([self.header], jobs=1)
+        self.assertEqual(code, 1, self.ci_log)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("selected file did not compile", report["error"])
+        self.assertEqual(report["header_coverage"]["compiled"], ["src/a with spaces.cpp"])
+        self.assertEqual(report["header_coverage"]["left_for_full_build"],
+                         ["src/b.cpp", "src/extra.cpp"])
+        self.assertEqual(self.tidied_files(), [])
 
     def test_ci_over_budget_replay_ends_with_named_result_and_evidence(self):
         clang = self.budget_databases(clang_variants=2)
