@@ -5124,7 +5124,9 @@ TEST(RegionalWaterWorkers, InlineAndQueuedColumnReadsRejectInvalidRecords) {
                 },
                 [&](const std::string&) { ++faults; });
             bool refused = false;
-            const auto inspect = [&] { refused = !shield.inspect_water_column(coords); };
+            const auto inspect = [&] {
+                refused = !shield.inspect_water_column(coords);
+            };
             if (from_worker) {
                 caller.wait(caller.dispatch_batch({inspect}));
             } else {

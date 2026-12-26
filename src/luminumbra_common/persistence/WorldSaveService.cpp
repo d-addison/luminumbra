@@ -5263,7 +5263,8 @@ std::size_t WorldSaveService::CheckpointReadScope::add_chunk(ChunkID id,
     if (size > remaining) {
         throw std::runtime_error("Decoded checkpoint byte limit");
     }
-    if (!m_data->chunks->insert_chunk(std::move(chunk))) {
+    auto& chunks = m_data->chunks;
+    if (!chunks || !chunks->insert_chunk(std::move(chunk))) {
         throw std::runtime_error("Duplicate checkpoint chunk");
     }
     m_data->payloads.emplace(id, payload);
@@ -5272,9 +5273,9 @@ std::size_t WorldSaveService::CheckpointReadScope::add_chunk(ChunkID id,
 
 bool WorldSaveService::CheckpointReadScope::save_chunks(const std::filesystem::path& directory,
                                                         std::vector<std::string>* errors) {
-    const bool saved =
-        m_data->chunks && WorldSaveService{}.save_world(*m_data->chunks, directory, errors);
-    m_data->chunks.reset();
+    auto& chunks = m_data->chunks;
+    const bool saved = chunks && WorldSaveService{}.save_world(*chunks, directory, errors);
+    chunks.reset();
     m_data->payloads.clear();
     return saved;
 }

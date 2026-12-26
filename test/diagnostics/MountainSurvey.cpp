@@ -97,6 +97,9 @@ Json Relief(const Grid& grid) {
 
 template<typename Visit>
 void Neighbors(std::size_t i, std::size_t side, const Visit& visit) {
+    if (side == 0) {
+        return;
+    }
     if (i % side != 0) {
         visit(i - 1);
     }

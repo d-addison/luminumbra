@@ -18758,7 +18758,8 @@ TEST_F(FoliageIndexTest, ReferenceDetectsAnUnsignalledSpringMove) {
     ASSERT_NO_FATAL_FAILURE(TickOnce(game));
     const auto& fault = game.GetRegionSchedulerFault();
     ASSERT_TRUE(fault.has_value());
-    EXPECT_EQ(fault.value().message, "Foliage ownership changed without a registry notification");
+    const std::string message = fault ? fault->message : std::string{};
+    EXPECT_EQ(message, "Foliage ownership changed without a registry notification");
 }
 
 TEST_F(FoliageIndexTest, WetBorderAdmitsAndUpdatesTheNeighborAfterPublication) {
