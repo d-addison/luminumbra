@@ -117,8 +117,7 @@ TEST(CreatureSpeciesRegistry, OnlyTheHuntersAttackPeople) {
         EXPECT_GE(species.attack->warn_ticks, 45u) << species.id << " warns for too short a time";
         EXPECT_GE(species.attack->windup_ticks, 10u) << species.id;
     }
-    EXPECT_EQ(hunters,
-              (std::set<std::string>{"gloomstalker", "mire_lurker", "ridgeback_stalker"}));
+    EXPECT_EQ(hunters, (std::set<std::string>{"gloomstalker", "mire_lurker", "ridgeback_stalker"}));
 }
 
 TEST(CreatureSpeciesRegistry, AnAttackWithAWrongValueIsRefused) {

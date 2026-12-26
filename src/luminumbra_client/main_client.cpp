@@ -1958,10 +1958,10 @@ static void TellWatching(Luminumbra::Client::App::WatchingNotice& notice,
         (void)visit->Watch(*now, eye);
         return;
     }
-    const auto result = session.SubmitCommand("hunters.watching " + std::to_string(body) +
-                                                  (*now ? " 1" : " 0"),
-                                              {Luminumbra::Commands::EntryPoint::Shortcut,
-                                               Luminumbra::Commands::Authority::Authoritative});
+    const auto result =
+        session.SubmitCommand("hunters.watching " + std::to_string(body) + (*now ? " 1" : " 0"),
+                              {Luminumbra::Commands::EntryPoint::Shortcut,
+                               Luminumbra::Commands::Authority::Authoritative});
     if (result.status != Luminumbra::Commands::Status::Queued &&
         result.status != Luminumbra::Commands::Status::Ok)
         LUMINUMBRA_CORE_WARN("The free camera: {}", result.message);

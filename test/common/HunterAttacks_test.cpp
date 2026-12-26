@@ -132,10 +132,10 @@ protected:
         const auto* kind = session->GetSpeciesTable()->Find(creature.species_id);
         if (!kind || !kind->attack)
             throw std::runtime_error("No hunter");
-        creature.move_speed = kind->move_speed;
+        creature.move_speed = 4.5f;
         return hunter;
     }
-    const CreatureAttackParams& Params(entt::entity hunter) const {
+    CreatureAttackParams Params(entt::entity hunter) const {
         const auto id = session->GetRegistry().get<Comp::CreatureComponent>(hunter).species_id;
         return Support::Value(session->GetSpeciesTable()->Find(id)->attack);
     }
@@ -352,9 +352,9 @@ TEST_F(HunterAttacksTest, AGuardHoldsItAndAWellTimedOneStopsItForLonger) {
             const auto* threat = ThreatOf(hunter);
             if (!threat || threat->stage == Stage::Recover)
                 break;
-            const bool now = !raised && threat->stage == Stage::WindUp &&
-                             session->GetSimulationTickCount() + 1 + early >=
-                                 threat->since + windup;
+            const bool now =
+                !raised && threat->stage == Stage::WindUp &&
+                session->GetSimulationTickCount() + 1 + early >= threat->since + windup;
             raised = raised || now;
             EXPECT_TRUE(Hold(now ? body::verbs::kGuard : 0));
             if (!session->BodyCombat().impacts.empty())
@@ -368,10 +368,10 @@ TEST_F(HunterAttacksTest, AGuardHoldsItAndAWellTimedOneStopsItForLonger) {
     };
     const auto block = met(12);
     const auto parry = met(1);
-    const auto recover = Support::Value(session->GetSpeciesTable()
-                                            ->Find(Comp::CreatureSpeciesId16("gloomstalker"))
-                                            ->attack)
-                             .recover_ticks;
+    const auto recover =
+        Support::Value(
+            session->GetSpeciesTable()->Find(Comp::CreatureSpeciesId16("gloomstalker"))->attack)
+            .recover_ticks;
     EXPECT_EQ(block.first, body::Defense::Block);
     EXPECT_EQ(block.second, recover);
     EXPECT_TRUE(parry.first == body::Defense::Parry || parry.first == body::Defense::Perfect);
@@ -594,7 +594,8 @@ TEST_F(HunterAttacksTest, AHunterThatCannotReachThePersonGivesUp) {
 // --- Saving, joining and cost ---
 
 TEST_F(HunterAttacksTest, AWorldThatIsJoinedInAnyStageGoesOnTheSame) {
-    for (const auto stage : {Stage::Warn, Stage::Close, Stage::WindUp, Stage::Recover, Stage::Leave}) {
+    for (const auto stage :
+         {Stage::Warn, Stage::Close, Stage::WindUp, Stage::Recover, Stage::Leave}) {
         SCOPED_TRACE(static_cast<int>(stage));
         const auto hunter = Bold();
         ASSERT_TRUE(Until([&] { return In(hunter, stage); }, 2000));
@@ -641,14 +642,14 @@ TEST_F(HunterAttacksTest, TheRecordOfTheWorldIsChecked) {
     ASSERT_EQ(module.components.size(), 1u);
     const auto& codec = module.components[0];
     std::string reason;
-    const auto valid = [&](std::vector<ComponentRecord> records) {
+    const auto valid = [&](std::vector<Luminumbra::ComponentRecord> records) {
         return codec.validate(records, reason);
     };
     EXPECT_TRUE(valid({}));
     EXPECT_TRUE(valid({{5, "\1"}}));
     EXPECT_FALSE(valid({{0, "\1"}}));
     EXPECT_FALSE(valid({{5, "x"}}));
-    std::vector<ComponentRecord> many;
+    std::vector<Luminumbra::ComponentRecord> many;
     for (std::uint64_t i = 1; i <= HunterAttacks::kMaxWatching + 1; ++i)
         many.push_back({i, "\1"});
     EXPECT_FALSE(valid(many));

@@ -350,8 +350,9 @@ void GameSession::HurtCreatureTarget(std::uint64_t id,
                                      const body::BodyImpact& impact,
                                      const std::array<std::int64_t, 3>& from_mm) {
     const auto view = m_registry.view<Comp::CreatureComponent>();
-    const auto entity = std::ranges::find_if(
-        view, [&](const auto candidate) { return luminumbra::ai::CreatureId(m_registry, candidate) == id; });
+    const auto entity = std::ranges::find_if(view, [&](const auto candidate) {
+        return luminumbra::ai::CreatureId(m_registry, candidate) == id;
+    });
     if (entity == view.end())
         return;
     const auto body = std::ranges::find(m_bodyParticipants, *entity, &BodyParticipant::entity);

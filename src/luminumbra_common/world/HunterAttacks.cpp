@@ -106,10 +106,8 @@ Command(HunterAttacks* own, std::string name, std::string description, bool with
                                      .type = Commands::ArgumentType::Float,
                                      .minimum = 1.0f,
                                      .maximum = kMaxCommandId});
-    command.arguments.push_back({.name = "value",
-                                 .type = Commands::ArgumentType::Float,
-                                 .minimum = 0.0f,
-                                 .maximum = 1.0f});
+    command.arguments.push_back(
+        {.name = "value", .type = Commands::ArgumentType::Float, .minimum = 0.0f, .maximum = 1.0f});
     command.authority = Commands::Authority::Authoritative;
     command.state = own;
     return command;
@@ -144,11 +142,11 @@ struct HunterAttacks::Hunter {
     const Params* params = nullptr;
     Place at;
     std::uint32_t hunger_ppm = 0;
-    bool full = false;    // simulated in full detail
-    bool strong = false;  // enough health to attack
-    bool flees = false;   // from a hit
-    bool warm = false;    // next to a burning hearth
-    bool rested = true;   // awake, grown and not driven off
+    bool full = false;   // simulated in full detail
+    bool strong = false; // enough health to attack
+    bool flees = false;  // from a hit
+    bool warm = false;   // next to a burning hearth
+    bool rested = true;  // awake, grown and not driven off
     std::uint32_t points = 0;
     std::size_t person = 0;
 };
@@ -175,9 +173,10 @@ struct HunterAttacks::Scene {
         const auto& p = *hunter.params;
         const std::int64_t notice = p.notice_mm;
         const std::int64_t near = std::max<std::int64_t>(notice - Level(hunter.at, person.at), 0);
-        std::int64_t points = p.boldness + p.close * near / notice +
-                              std::int64_t{p.injured} * (kFullHealth - person.health) / kFullHealth +
-                              std::int64_t{p.hungry} * hunter.hunger_ppm / 1'000'000;
+        std::int64_t points =
+            p.boldness + p.close * near / notice +
+            std::int64_t{p.injured} * (kFullHealth - person.health) / kFullHealth +
+            std::int64_t{p.hungry} * hunter.hunger_ppm / 1'000'000;
         for (const auto& other : people)
             if (other.key != person.key && other.stands &&
                 Level(other.at, person.at) < kT.company_mm)
@@ -224,8 +223,8 @@ struct HunterAttacks::Scene {
     void WalkOff(const Hunter& hunter) {
         auto& threat = registry.get<Threat>(hunter.entity);
         // A hunter that cannot go that way goes where it likes.
-        threat.steers = tick - threat.since < kT.walk_ticks &&
-                        Steer(hunter, threat.aim_x_mm, threat.aim_z_mm);
+        threat.steers =
+            tick - threat.since < kT.walk_ticks && Steer(hunter, threat.aim_x_mm, threat.aim_z_mm);
     }
 };
 
@@ -307,7 +306,7 @@ void HunterAttacks::Decide(GameSession& session, std::uint64_t tick) {
         registry.clear<Threat>();
         return;
     }
-    Scene scene{.session = session, .registry = registry, .tick = tick};
+    Scene scene{.session = session, .registry = registry, .tick = tick, .people = {}, .fires = {}};
     Gather(session, scene);
     const auto near = [&](const Place& at, const Params& params) {
         return std::ranges::any_of(scene.people, [&](const Person& person) {
@@ -371,10 +370,10 @@ void HunterAttacks::Decide(GameSession& session, std::uint64_t tick) {
 
     for (const auto& hunter : busy) {
         const auto& threat = registry.get<Threat>(hunter.entity);
-        const auto person =
-            std::ranges::find(scene.people,
-                              body::BodyKey{body::BodyKind::Avatar, threat.target, threat.target_generation},
-                              &Person::key);
+        const auto person = std::ranges::find(
+            scene.people,
+            body::BodyKey{body::BodyKind::Avatar, threat.target, threat.target_generation},
+            &Person::key);
         if (person == scene.people.end())
             continue;
         person->hunters += threat.stage == Stage::Leave ? 0u : 1u;
@@ -467,10 +466,9 @@ void HunterAttacks::Continue(Scene& scene, Hunter& hunter) const {
         return;
     }
     // One attack ends in time, however well it goes. A strike that began still lands.
-    const bool late = tick - threat.chase_tick > params.chase_ticks ||
-                      away > params.chase_mm ||
-                      Level(threat.start_x_mm - hunter.at.x, threat.start_z_mm - hunter.at.z) >
-                          params.chase_mm;
+    const bool late =
+        tick - threat.chase_tick > params.chase_ticks || away > params.chase_mm ||
+        Level(threat.start_x_mm - hunter.at.x, threat.start_z_mm - hunter.at.z) > params.chase_mm;
     if (stage == Stage::WindUp) {
         if (tick - threat.since < params.windup_ticks)
             return;
@@ -502,7 +500,8 @@ void HunterAttacks::CloseIn(Scene& scene, Hunter& hunter, const Person& person) 
     if (away <= params.reach_mm && std::abs(hunter.at.y - person.at.y) <= kT.strike_height_mm &&
         scene.Sees(hunter.at, person)) {
         // Another hunter may have struck at this player a moment ago.
-        if (person.struck != 0 && person.struck + kT.strike_gap_ticks > tick + params.windup_ticks) {
+        if (person.struck != 0 &&
+            person.struck + kT.strike_gap_ticks > tick + params.windup_ticks) {
             Mark(threat, hunter.at, tick);
             return;
         }
@@ -582,8 +581,8 @@ void HunterAttacks::Notice(Scene& scene, std::span<const Hunter> calm) const {
     for (const auto& wish : wishes) {
         auto& person = scene.people[wish.person];
         // The look comes last, because it is the only dear question.
-        if (person.hunters >= kT.hunters_per_player ||
-            scene.registry.all_of<Threat>(wish.entity) || !scene.Sees(wish.at, person))
+        if (person.hunters >= kT.hunters_per_player || scene.registry.all_of<Threat>(wish.entity) ||
+            !scene.Sees(wish.at, person))
             continue;
         ++person.hunters;
         auto& threat = scene.registry.emplace<Threat>(wish.entity);

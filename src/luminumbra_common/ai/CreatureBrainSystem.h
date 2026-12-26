@@ -505,7 +505,7 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 ? (threat->stage == Comp::CreatureThreatStage::Leave ? CreatureAction::Wander
                                                                      : CreatureAction::Hunt)
                 : DecideCreatureAction(
-                       s, species_definition ? species_definition->brain : CreatureBrainParams{});
+                      s, species_definition ? species_definition->brain : CreatureBrainParams{});
         cr.last_action = static_cast<int>(act);
 
         float dirx = 0.0f, dirz = 0.0f;
@@ -583,7 +583,7 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // same-role neighbour -> zero steer -> behaviour unchanged (keeps the 1v1 tests exact).
         if (!instinct && !steered &&
             (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
-                          act == CreatureAction::Wander)) {
+             act == CreatureAction::Wander)) {
             // Radius-query the SAME-ROLE grid for the 3x3 cell block around self (cell size ==
             // neighbour radius, so this is a superset of every neighbour within the cohesion
             // radius; ComputeFlockSteer distance-filters internally exactly as the old full

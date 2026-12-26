@@ -123,8 +123,8 @@ inline constexpr std::uint8_t kCreatureThreatStageCount = 5;
 // Only on a hunting animal that deals with a player, or recently did (world/HunterAttacks.h).
 struct CreatureThreatComponent {
     CreatureThreatStage stage = CreatureThreatStage::Warn;
-    std::uint64_t since = 0; // tick in which the stage began
-    std::uint64_t until = 0; // end of Recover and of Leave
+    std::uint64_t since = 0;     // tick in which the stage began
+    std::uint64_t until = 0;     // end of Recover and of Leave
     std::uint64_t seen_tick = 0; // last tick it was simulated, so a gap ends the attack
     std::uint64_t target = 0;
     std::uint32_t target_generation = 0;

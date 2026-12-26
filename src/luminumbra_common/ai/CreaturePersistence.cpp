@@ -976,7 +976,7 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
     if (const auto* c = r.try_get<C::CreatureThreatComponent>(e)) {
         // Far below the range, so that no distance overflows.
         constexpr std::int32_t kMost = 1'000'000'000;
-        const auto within = [](std::int32_t value, std::int32_t most = kMost) {
+        const auto within = [](std::int32_t value, std::int32_t most) {
             return value >= -most && value <= most;
         };
         const bool winds_up = c->stage == C::CreatureThreatStage::WindUp;
@@ -986,8 +986,9 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(static_cast<unsigned>(c->stage) < C::kCreatureThreatStageCount && c->target != 0 &&
                     c->since <= c->seen_tick && c->chase_tick <= c->seen_tick &&
                     c->mark_tick <= c->seen_tick && c->strike_tick <= c->seen_tick &&
-                    within(c->aim_x_mm, aim) && within(c->aim_z_mm, aim) && within(c->start_x_mm) &&
-                    within(c->start_z_mm) && within(c->mark_x_mm) && within(c->mark_z_mm) &&
+                    within(c->aim_x_mm, aim) && within(c->aim_z_mm, aim) &&
+                    within(c->start_x_mm, kMost) && within(c->start_z_mm, kMost) &&
+                    within(c->mark_x_mm, kMost) && within(c->mark_z_mm, kMost) &&
                     (aims || !winds_up) &&
                     (chased || c->stage == C::CreatureThreatStage::Warn ||
                      c->stage == C::CreatureThreatStage::Leave),
