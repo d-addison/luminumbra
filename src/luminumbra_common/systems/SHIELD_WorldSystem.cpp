@@ -7996,7 +7996,12 @@ void SHIELD_WorldSystem::GenerateChunkData(Luminumbra::Chunk& chunk, int target_
 
 std::shared_ptr<HighWaterSeedInputs>
 SHIELD_WorldSystem::request_water_seed_inputs(Chunk& chunk) const {
-    if (!m_water_system || !m_params.lakes_enabled ||
+    // A staged payload is read only by WaterSystem::update's per-chunk initialization, which
+    // returns first whenever regional scheduling owns water (the shipped default). Staging it
+    // there is dead work: about two thousand height and water-level samples per column and
+    // ~2 KiB kept on every chunk. The payload only ever saved sampling, so skipping it cannot
+    // change any generated or simulated value.
+    if (!m_water_system || m_water_system->regional_scheduling() || !m_params.lakes_enabled ||
         m_water_system->sim_resolution() != HighWaterSeedInputs::kResolution ||
         chunk.has_water_sim.load(std::memory_order_acquire)) {
         return {};

@@ -40,6 +40,11 @@
       "water_level_samples": 1024,
       "cache_resident_bytes": 8486912
     },
+    "regional_seed_staging": {
+      "seed_requests": 0,
+      "seed_height_samples": 0,
+      "staged_payloads": 0
+    },
     "simulation": {
       "water_cells": 64,
       "streaming_generation": 64,

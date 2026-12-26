@@ -3782,7 +3782,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertEqual(data["schema"], "luminumbra.deterministic_work_budgets.v1")
         self.assertEqual(set(data["limits"]),
                          {"idle", "foliage", "simulation", "terrain_upload", "water_upload",
-                          "worldgen_sampling"})
+                          "worldgen_sampling", "regional_seed_staging"})
         for limits in data["limits"].values():
             self.assertTrue(limits)
             for name, limit in limits.items():

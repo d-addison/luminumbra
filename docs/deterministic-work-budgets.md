@@ -174,3 +174,20 @@ was about 20 percent of requests, well below the 56 percent ceiling given by
 the number of distinct columns. Two chunks of the same column that are
 generated at the same moment both miss, and the table does not make one wait
 for the other.
+
+## Regional sessions stage no water-seed payload
+
+The payload a generation or meshing job stages on a chunk has exactly one reader:
+the per-chunk initialization inside `WaterSystem::update`. Regional scheduling owns
+water in every shipped session (`sim.active_regions` is on by default), and its
+update returns before that initialization, so the staged payload was never taken.
+Staging it cost about 4,600 columns of 512 samples per world and kept roughly
+2 KiB on every chunk. `request_water_seed_inputs` now returns nothing while
+regional scheduling is on; the per-chunk path, used by the worldgen preview and
+by sessions that turn active regions off, behaves as before. The payload only
+ever saved sampling, so no generated or simulated value depends on it.
+
+The `regional_seed_staging` section pins requests, height samples and staged
+payloads at zero for a nine-column, two-level scene with regional scheduling on.
+The same test runs the scene without regional scheduling as a control and
+requires it to request, sample and stage.
