@@ -2,6 +2,7 @@
 
 #include "../../AttributedGl.h"
 #include "../../GBuffer.h"
+#include "../../PerfLeverEnvironment.h"
 #include "../../StaticCasters.h"
 #include "../../passes/PassUniformLocations.h"
 #include "../../passes/StaticDrawPass.h"
@@ -427,26 +428,41 @@ void submit(const auto& batch,
             const StaticDraw& draw,
             const GlStore::Prepared& prepared,
             StaticFinishLod finish,
-            std::uint64_t world_tick = 0) {
+            std::uint64_t world_tick = 0,
+            const StaticDraw* previous = nullptr,
+            const GlStore::Prepared* bound = nullptr) {
     const auto& material = *draw.material;
     const bool glass = history_class(draw) == HistoryClass::Transparent;
-    draw_parameters(batch.program, draw, prepared, finish, world_tick);
+    const bool same_material = previous && previous->material == draw.material;
+    draw_parameters(batch.program, draw, prepared, finish, world_tick, same_material);
     const auto count = glass ? glass_units.size() : sampler_names.size();
-    for (size_t i = 0; !prepared.library && i < count; ++i) {
+    for (size_t i = 0; !same_material && !prepared.library && i < count; ++i) {
         const auto unit = glass ? glass_units[i] : static_cast<GLuint>(i);
         if (glass && (!unit || (unit > 2 && !material.glass.has_value())))
             continue;
-        glActiveTexture(GL_TEXTURE0 + unit);
-        glBindTexture(GL_TEXTURE_2D, prepared.bindings[i].texture->name);
-        glBindSampler(unit, prepared.bindings[i].sampler->name);
+        const auto& binding = prepared.bindings[i];
+        if (!bound || binding.texture != bound->bindings[i].texture) {
+            glActiveTexture(GL_TEXTURE0 + unit);
+            glBindTexture(GL_TEXTURE_2D, binding.texture->name);
+        }
+        if (!bound || binding.sampler != bound->bindings[i].sampler) {
+            glBindSampler(unit, binding.sampler->name);
+        }
     }
-    glFrontFace(draw.reverse_front_face ? GL_CW : GL_CCW);
-    if (material.double_sided)
-        glDisable(GL_CULL_FACE);
-    else
-        glEnable(GL_CULL_FACE);
+    if (!previous || previous->reverse_front_face != draw.reverse_front_face) {
+        glFrontFace(draw.reverse_front_face ? GL_CW : GL_CCW);
+    }
+    if (!previous || previous->material->double_sided != material.double_sided) {
+        if (material.double_sided) {
+            glDisable(GL_CULL_FACE);
+        } else {
+            glEnable(GL_CULL_FACE);
+        }
+    }
 
-    glBindVertexArray(prepared.mesh->vao);
+    if (!bound || bound->mesh != prepared.mesh) {
+        glBindVertexArray(prepared.mesh->vao);
+    }
     batch.write_identity(draw);
     AttributedGl::Submit(glDrawElements,
                          GLenum{GL_TRIANGLES},
@@ -565,6 +581,9 @@ bool Gl::draw_static(const StaticBatch& batch) {
     // Both arrays stay bound across ordinary draws and changes of material index.
     const LibraryObject* bound = nullptr;
     bool grain_bound = false;
+    const bool reuse = PerformanceLevers().Enabled(PerfLever::DrawSubmissionReuse);
+    const StaticDraw* previous = nullptr;
+    const GlStore::Prepared* previous_bindings = nullptr;
     const auto& eye = batch.view.eye();
     for (size_t i = 0; i < draws.size(); ++i) {
         if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
@@ -597,7 +616,13 @@ bool Gl::draw_static(const StaticBatch& batch) {
                draws[i],
                storage.prepared[i],
                SelectStaticFinish(draws[i], eye),
-               batch.caller ? batch.caller->world_tick : 0);
+               batch.caller ? batch.caller->world_tick : 0,
+               previous,
+               previous_bindings);
+        if (reuse) {
+            previous = &draws[i];
+            previous_bindings = &storage.prepared[i];
+        }
         ++batch.stats.draws;
         batch.stats.indices += draws[i].mesh->indices.size();
     }

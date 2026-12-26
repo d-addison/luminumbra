@@ -2,6 +2,7 @@
 
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/SurfaceWeatherFrame.h"
 #include "luminumbra_client/rendering/passes/GlassOitPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
@@ -197,6 +198,48 @@ TEST_F(RhiVulkanStatic, MatchesOpaqueCutMirroredAndTwoSidedModels) {
     // The four shapes fill half of the picture when nothing is cut away.
     EXPECT_GT(covered(), .4f);
     EXPECT_LT(covered(), .5f) << "the holes were filled";
+}
+
+TEST_F(RhiVulkanStatic, RepeatedMaterialsKeepAllAttachments) {
+    const auto mesh = pyramid("plain");
+    auto cut = material("cut");
+    cut->alpha_mode = StaticAlphaMode::Mask;
+    cut->wear.enabled = true;
+    cut->wear.edge_gain = .75;
+    cut->wear.layer_albedo = {.3, .8, .1};
+    map(*cut, StaticTextureRole::BaseColor) =
+        checks("holes", {255, 255, 255, 255}, {40, 200, 90, 0}, StaticEncoding::Srgb);
+    auto mirrored = place(mesh, cut, at(-1, -4, {-1, 1, 1}));
+    mirrored.variation.dirt = .7f;
+    const auto given = snapshot({place(mesh, cut, at(-3)),
+                                 mirrored,
+                                 place(pyramid("worn", true), cut, at(1)),
+                                 place(mesh, material("opaque"), at(3))});
+    const auto capture = [&](bool reuse) {
+        const auto switches = PerfLeverSwitches::Parse(reuse ? "" : "draw_submission_reuse");
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        clear();
+        EXPECT_EQ(render(given).draws, 4u);
+        EXPECT_GT(covered(), .3f);
+        EXPECT_LT(covered(), .5f);
+        std::vector<std::vector<float>> images;
+        for (const auto handle : scene.images) {
+            images.push_back(gl_values(handle));
+            images.push_back(vulkan_values(handle));
+            EXPECT_FALSE(images.back().empty());
+            if (handle == scene.position()) {
+                // RGB32F has an unused fourth channel in the Vulkan mirror.
+                auto& position = images.back();
+                for (std::size_t i = 3; i < position.size(); i += 4) {
+                    position[i] = 0;
+                }
+            }
+        }
+        return images;
+    };
+    const auto original = capture(false);
+    EXPECT_EQ(capture(true), original);
 }
 
 TEST_F(RhiVulkanStatic, MatchesEveryMapAndItsPlacement) {

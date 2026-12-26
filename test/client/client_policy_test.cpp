@@ -358,7 +358,8 @@ TEST(PerfLeverSwitches, DefaultsAndClosedIds) {
                                                            "cloud_reuse",
                                                            "ssao_fast_filter",
                                                            "gpu_timer_poll",
-                                                           "draw_preparation_reuse"});
+                                                           "draw_preparation_reuse",
+                                                           "draw_submission_reuse"});
     EXPECT_EQ(PerfLeverSwitches::Ids(), expected);
     for (const auto& value : {std::optional<std::string>{}, std::optional<std::string>{""}}) {
         const auto switches = PerfLeverSwitches::Parse(value);
@@ -410,7 +411,7 @@ TEST(PerfLeverSwitches, SingleAndCombinedOffSwitches) {
         "far_mdi,far_unmapped_geometry,far_command_reuse,far_wait_prune,"
         "far_copy_wait,far_flat_records,far_pool_split,far_visibility,"
         "shadow_reuse,ladder_sky_skip,cloud_reuse,ssao_fast_filter,gpu_timer_poll,"
-        "draw_preparation_reuse");
+        "draw_preparation_reuse,draw_submission_reuse");
     EXPECT_TRUE(all.Error().empty());
     for (std::size_t index = 0; index < ids.size(); ++index) {
         EXPECT_FALSE(all.Enabled(static_cast<PerfLever>(index)));

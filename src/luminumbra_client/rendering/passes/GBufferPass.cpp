@@ -2284,7 +2284,11 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
         }
     }
     auto& encoder = Rhi::current_device().graphics();
-    for (const auto& draw : view.planes ? lit : m_heldShadows) {
+    const bool group = PerformanceLevers().Enabled(PerfLever::DrawSubmissionReuse);
+    std::span<const HeldItemDraw> remaining(view.planes ? lit : m_heldShadows);
+    while (!remaining.empty()) {
+        const auto& draw = remaining.front();
+        remaining = remaining.subspan(1);
         if (draw.cascade != view.cascade || draw.level < 0) {
             continue;
         }
@@ -2296,8 +2300,34 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
         const auto* texture = albedo && view.static_model_tex
                                   ? view.static_model_tex(m_propMeshPaths[prop.materialPathIndex])
                                   : nullptr;
+        // The path and selected level identify the resident mesh, the material path
+        // its page, cutout and culling. Only join neighbours in this light's order.
+        std::span<const glm::mat4> models(&prop.model, 1);
+        if (group) {
+            m_litCasters.clear();
+            while (!remaining.empty() && m_litCasters.size() < kStaticInstanceCapacity) {
+                const auto& next = remaining.front();
+                if (next.cascade != draw.cascade || next.level != draw.level) {
+                    break;
+                }
+                const auto& candidate = m_staticPropCache[next.prop];
+                if (candidate.pathIndex != prop.pathIndex ||
+                    candidate.materialPathIndex != prop.materialPathIndex ||
+                    candidate.materialId != prop.materialId) {
+                    break;
+                }
+                if (m_litCasters.empty()) {
+                    m_litCasters.push_back(prop.model);
+                }
+                m_litCasters.push_back(candidate.model);
+                remaining = remaining.subspan(1);
+            }
+            if (!m_litCasters.empty()) {
+                models = m_litCasters;
+            }
+        }
         const Rhi::InstanceBatch batch{
-            m_instances.handle(), mesh->geometry(), mesh->indexCount, {&prop.model, 1}};
+            m_instances.handle(), mesh->geometry(), mesh->indexCount, models};
         if (encoder.draw_casters({caster.handle(),
                                   m_gbuffer.owner,
                                   texture && texture->maps[0] ? texture->maps[0] : albedo,
@@ -2306,10 +2336,12 @@ void GBufferPass::draw_held_casters(Shader& caster, const ShadowCasterView& view
                                   texture ? texture->albedoLayer : -1,
                                   mesh->hasWind ? 1.f : 0.f,
                                   texture && texture->doubleSided})) {
-            if (!view.planes)
-                m_heldStats.shadow_triangles += draw.cost();
-            if (view.detail)
-                view.detail->submit(draw.level, draw.cost());
+            if (!view.planes) {
+                m_heldStats.shadow_triangles += draw.cost() * models.size();
+            }
+            if (view.detail) {
+                view.detail->submit(draw.level, draw.cost(), models.size());
+            }
         }
     }
     Rhi::finish_casters();

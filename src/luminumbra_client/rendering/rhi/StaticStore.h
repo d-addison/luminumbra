@@ -392,55 +392,67 @@ inline void grain_parameters(ProgramHandle program,
                 glm::vec4(grain.mip_bias, grain.height_uv, grain.steps, grain.fade));
 }
 
-// Every parameter of one draw. The encoder binds the images and the mesh itself.
+// Within one immutable snapshot the same material object resolves to the same
+// maps, samplers and resident mips. Finish LOD, mesh channels and placement
+// parameters still belong to each draw, even between identical materials.
 template<class Prepared>
 void draw_parameters(ProgramHandle program,
                      const StaticDraw& draw,
                      const Prepared& prepared,
                      StaticFinishLod finish,
-                     std::uint64_t world_tick) {
+                     std::uint64_t world_tick,
+                     bool same_material = false) {
     const auto& material = *draw.material;
     set_uniform(program, "u_model", glm::mat4(glm::make_mat4(draw.model.data())));
     set_uniform(program, "u_normal", glm::mat3(glm::make_mat3(draw.normal.data())));
-    set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
     const bool glass = history_class(draw) == HistoryClass::Transparent;
-    set_uniform(
-        program,
-        "u_emissiveFactor",
-        glm::vec3(glm::make_vec3(material.emissive.data())) *
-            Value(material.emissive_strength * material.glow_intensity * material.glow_pulse));
+    if (!same_material) {
+        set_uniform(program, "u_baseFactor", glm::vec4(glm::make_vec4(material.base_color.data())));
+        set_uniform(
+            program,
+            "u_emissiveFactor",
+            glm::vec3(glm::make_vec3(material.emissive.data())) *
+                Value(material.emissive_strength * material.glow_intensity * material.glow_pulse));
+    }
     if (glass) {
         glass_parameters(program, material);
     } else {
-        const auto first =
-            prepared.library ? prepared.library->first : prepared.bindings.front().texture->first;
-        set_uniform(program, "u_firstMip", static_cast<float>(first));
-        set_uniform(program, "u_glowResponse", Value(material.glow_response));
-        set_uniform(program, "u_metallicFactor", Value(material.metallic));
-        set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+        if (!same_material) {
+            const auto first = prepared.library ? prepared.library->first
+                                                : prepared.bindings.front().texture->first;
+            set_uniform(program, "u_firstMip", static_cast<float>(first));
+            set_uniform(program, "u_glowResponse", Value(material.glow_response));
+            set_uniform(program, "u_metallicFactor", Value(material.metallic));
+            set_uniform(program, "u_roughnessFactor", Value(material.roughness));
+        }
         auto layer = prepared.finish;
         layer.x *= finish.layer_scale;
         set_uniform(program, "u_finishKind", static_cast<int>(finish.kind));
-        set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
+        if (!same_material) {
+            set_uniform(program, "u_finishF0", Value(material.finish.dielectric_f0));
+        }
         set_uniform(program, "u_finishLayer", layer);
-        set_uniform(program, "u_normalScale", Value(material.normal_scale));
-        set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
-        set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
-        set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
-        set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
-        // Library tiles carry RGB normals; kit BC5 normals store only XY.
-        const auto& normal = material.textures[2].texture;
-        set_uniform(program,
-                    "u_hasNormal",
-                    prepared.library                        ? 1
-                    : !normal                               ? 0
-                    : normal->storage == StaticStorage::Bc5 ? 2
-                                                            : 1);
-        set_uniform(program,
-                    "u_matlibEntry",
-                    prepared.library ? static_cast<int>(material.library_entry) + 1 : 0);
-        if (prepared.library)
-            set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
+        if (!same_material) {
+            set_uniform(program, "u_normalScale", Value(material.normal_scale));
+            set_uniform(program, "u_occlusionStrength", Value(material.occlusion_strength));
+            set_uniform(program, "u_alphaCutoff", Value(material.alpha_cutoff));
+            set_uniform(program, "u_mask", material.alpha_mode == StaticAlphaMode::Mask ? 1 : 0);
+            set_uniform(program, "u_doubleSided", material.double_sided ? 1 : 0);
+            // Library tiles carry RGB normals. Kit BC5 normals store only XY.
+            const auto& normal = material.textures[2].texture;
+            set_uniform(program,
+                        "u_hasNormal",
+                        prepared.library                        ? 1
+                        : !normal                               ? 0
+                        : normal->storage == StaticStorage::Bc5 ? 2
+                                                                : 1);
+            set_uniform(program,
+                        "u_matlibEntry",
+                        prepared.library ? static_cast<int>(material.library_entry) + 1 : 0);
+            if (prepared.library) {
+                set_uniform(program, "u_matlibStrip", material.strip_v[0], material.strip_v[1]);
+            }
+        }
         const auto& variation = draw.variation;
         set_uniform(program,
                     "u_propVariation",
@@ -495,6 +507,9 @@ void draw_parameters(ProgramHandle program,
             set_uniform(
                 program, "u_wearGrimeColor", glm::vec3(glm::make_vec3(wear.grime_color.data())));
         }
+    }
+    if (same_material) {
+        return;
     }
     const auto count = glass ? glass_units.size() : sampler_names.size();
     for (size_t i = 0; !prepared.library && i < count; ++i) {

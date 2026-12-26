@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/StaticCasters.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
@@ -180,6 +181,70 @@ TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
     EXPECT_GT(covered(1), 0u);
     EXPECT_EQ(covered(ShadowMap::CASCADE_COUNT - 1), 0u) << "trees are near only";
     EXPECT_GT(shadow_casters(), 0u);
+}
+
+TEST_F(RhiVulkanShadow, HeldRunsKeepCutoutDepthAndSubmissionOrder) {
+    Luminumbra::TestSupport::ScopedTempFile asset{"held-shadow-", ".lmesh"};
+    const auto root = asset.Path().parent_path();
+    luminumbra::test::WriteHeldCard(root);
+    entt::registry entities;
+    for (float x : {-6.f, -3.f, 0.f, 3.f, 6.f}) {
+        const auto entity = entities.create();
+        entities.emplace<Luminumbra::Components::TransformComponent>(entity).position = {x, 0, -4};
+        auto& prop = entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity);
+        prop.meshPath = "held.lmesh";
+        // Two matching pairs separated by a different material must stay three runs.
+        prop.materialId = x == 0.f ? 4u : 3u;
+    }
+    GBufferPass scene;
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_gbuffer(registry, side, side);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!scene.prepare_meshes(entities, root, UploadPresentation::Settled).pending) {
+            break;
+        }
+    }
+    ASSERT_TRUE(scene.cached_mesh("held.lmesh").has_value());
+    Camera camera;
+    camera.Position = {0, 0, 0};
+    std::array<glm::vec4, 6> planes{};
+    planes.fill(glm::vec4(0, 0, 0, 1));
+    context.camera = &camera;
+    context.frustum_planes = planes.data();
+    StaticModelTex cutout;
+    cutout.alphaTest = true;
+    cutout.doubleSided = true;
+    cutout.albedoLayer = 0;
+    input.static_model_texture_array = albedo;
+    input.static_model_tex = [&](const std::string&) {
+        return &cutout;
+    };
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
+                                      glm::orthoRH_NO(-8.f, 8.f, -4.f, 4.f, 0.f, 8.f));
+    input.held_items = &scene;
+    const auto capture = [&](bool reuse) {
+        const auto switches = PerfLeverSwitches::Parse(reuse ? "" : "draw_submission_reuse");
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        EXPECT_TRUE(scene.prepare_held_items(context, entities));
+        const auto before = shadow_casters();
+        const auto records = draws->draws();
+        frame();
+        const auto batches = (reuse ? 3u : 5u) * ShadowMap::CASCADE_COUNT;
+        EXPECT_EQ(shadow_casters() - before, batches);
+        // Vulkan records one depth clear per layer in addition to the caster draws.
+        EXPECT_EQ(draws->draws() - records, batches + ShadowMap::CASCADE_COUNT);
+        for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
+            EXPECT_EQ(covered(i), 5u * 2u * 8u);
+        }
+        const auto depth = pass.shadow_map().targets.depth;
+        return std::pair{gl_values(depth), vulkan_values(depth)};
+    };
+    const auto original = capture(false);
+    ASSERT_FALSE(original.second.empty());
+    EXPECT_EQ(capture(true), original);
+    scene.destroy_instanced_static_mesh();
+    scene.destroy_gbuffer(registry);
 }
 
 TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {
