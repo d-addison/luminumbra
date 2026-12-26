@@ -158,6 +158,7 @@ public:
     }
 
 private:
+    void reset_bush_depth();
     // Empties every layer, which readers see as full light.
     void clear_to_lit(const std::vector<glm::mat4>& light_space_matrices,
                       const CallerState& caller);
@@ -201,6 +202,7 @@ private:
     };
     std::array<BushDepth, kTreeCasterCascades> m_bushDepth{};
     Rhi::TextureHandle m_background{};
+    std::uint64_t m_lastBushFrame = 0;
     std::optional<std::uint64_t> m_last_frame;
 };
 

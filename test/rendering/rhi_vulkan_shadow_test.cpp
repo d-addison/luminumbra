@@ -5,6 +5,7 @@
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/StaticCasters.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
@@ -178,6 +179,96 @@ TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
     EXPECT_GT(shadow_casters(), 0u);
 }
 
+TEST_F(RhiVulkanPass, BushShadowBackgroundLifetime) {
+    // Use each device's own registry. Lockstep imports images for individual commands.
+    const auto check = [&](bool nativeVulkan) {
+        SCOPED_TRACE(nativeVulkan);
+        RenderResourceRegistry own;
+        ShadowPass sun;
+        sun.shadow_map().resolution = 32;
+        sun.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        ASSERT_TRUE(sun.init_shadow_map(own));
+        sun.set_tree_casters_enabled(true);
+        GBufferPass scene;
+        scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+        scene.register_cached_mesh(
+            "procgen://bush_0.lod2",
+            MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{0, .5f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                         {0, 2, 1}));
+        Camera camera;
+        RenderContext context;
+        context.camera = &camera;
+        entt::registry entities;
+        const auto bush = entities.create();
+        entities.emplace<Luminumbra::Components::TransformComponent>(bush);
+        entities.emplace<Luminumbra::Components::StaticMeshComponent>(bush).meshPath =
+            "procgen://bush_0";
+        ShadowPassInput input;
+        input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+        input.terrain_revision = 1;
+        input.bush_casters = &scene;
+        input.submit_terrain = [](const glm::vec4*) {
+            return TerrainSubmitStats{};
+        };
+        ModelDetailFrame detail;
+        input.cascade_detail = detail.shadow_cascades;
+        const auto render = [&](bool visible) {
+            ++input.frame_index;
+            detail = {};
+            entities.patch<Luminumbra::Components::TransformComponent>(
+                bush, [visible](auto& transform) { transform.position.x = visible ? 0.f : 8.f; });
+            scene.prepare_shadow_casters(context, entities, false);
+            sun.execute_external(context, input);
+            return own.texture("shadow_background");
+        };
+        const auto baseline = own.allocated_bytes();
+        EXPECT_FALSE(render(false));
+        const auto saved = render(true);
+        ASSERT_TRUE(saved);
+        if (nativeVulkan) {
+            EXPECT_TRUE(draws->texture(saved));
+        }
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        EXPECT_EQ(own.allocated_bytes(), baseline + 2 * 32 * 32 * sizeof(float));
+        EXPECT_EQ(render(false), saved);
+        EXPECT_EQ(render(true), saved);
+        EXPECT_EQ(render(false), saved);
+        input.frame_index += 117;
+        EXPECT_EQ(render(false), saved); // 119 empty frames, with a frozen clock.
+        EXPECT_FALSE(render(false));
+        EXPECT_EQ(own.allocated_bytes(), baseline);
+        EXPECT_FALSE(own.valid(saved));
+        if (nativeVulkan) {
+            EXPECT_FALSE(draws->texture(saved));
+        }
+        ASSERT_TRUE(render(true));
+        {
+            const auto off = PerfLeverSwitches::Parse("bush_shadows");
+            ASSERT_TRUE(off.Error().empty());
+            const PerfLeverProbe::Queries ids{};
+            PerfLeverProbe disable(off, ids, [](std::uint32_t) {});
+            EXPECT_FALSE(render(true));
+            EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 0u);
+            EXPECT_EQ(own.allocated_bytes(), baseline);
+        }
+        ASSERT_TRUE(render(true));
+        own.reset();
+        ASSERT_TRUE(sun.init_shadow_map(own));
+        ASSERT_TRUE(render(true));
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        input.unshadowed = true;
+        EXPECT_FALSE(render(true));
+        EXPECT_EQ(own.allocated_bytes(), baseline);
+        scene.destroy_instanced_static_mesh();
+        sun.destroy_shadow_map(own);
+    };
+    ASSERT_NO_FATAL_FAILURE(check(false));
+    const Rhi::DeviceScope scope(*draws);
+    ASSERT_NO_FATAL_FAILURE(check(true));
+}
+
 TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     GBufferPass scene;
     scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
@@ -207,6 +298,11 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
         lockstep([&] { pass.execute_external(context, input); });
         EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
     };
+    scene.prepare_shadow_casters(context, entities, false);
+    for (int frameIndex = 1; frameIndex < 8; ++frameIndex) {
+        ++input.frame_index;
+        scene.prepare_bush_casters(context, input);
+    }
     render();
     const auto whole = covered(0);
     EXPECT_GT(whole, 0u);
@@ -226,6 +322,31 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     context.time_seconds = 1.3f;
     render();
     EXPECT_NE(gl_values(pass.shadow_map().targets.depth), still);
+
+    // The pane is behind the card. Its tint must show through the cutout only.
+    glass({{.model = glm::translate(glm::mat4(1), glm::vec3(0, 0, .4f)),
+            .tint = {.25f, .5f, .75f},
+            .thickness = 1}});
+    pass.set_cascade_update_intervals({1, 8, 1, 1});
+    render();
+    const auto occluded = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(occluded.size(), layer_texels * ShadowMap::CASCADE_COUNT * 4);
+    const auto red = [](const auto& colors, std::size_t layer, std::size_t x) {
+        return colors[4 * (layer * layer_texels + side * (side / 2) + x)];
+    };
+    EXPECT_EQ(red(occluded, 0, 14), 1.f);
+    EXPECT_LT(red(occluded, 0, 18), .5f);
+    EXPECT_EQ(red(occluded, 1, 14), 1.f);
+    EXPECT_LT(red(occluded, 2, 14), .5f);
+    panes.front().model[3].z = -.4f;
+    context.time_seconds += .1f; // Refresh bush depth even on the skipped layer.
+    render();
+    const auto inFront = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(inFront.size(), occluded.size());
+    EXPECT_LT(red(inFront, 0, 14), .5f);
+    EXPECT_EQ(red(inFront, 1, 14), 1.f) << "Layer one kept its previous tint";
+    panes.clear();
+    pass.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
     entities.destroy(bush);
     render();
     EXPECT_EQ(covered(0), 0u);
@@ -253,6 +374,13 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     render();
     EXPECT_GT(covered(0), groundPixels);
     EXPECT_EQ(terrain_draws(), submitted);
+    // Read Vulkan's Save before the next command imports OpenGL's background.
+    const auto background = registry.texture("shadow_background");
+    ASSERT_TRUE(background);
+    const auto saved = vulkan_values(background);
+    ASSERT_EQ(saved.size(), layer_texels * kTreeCasterCascades);
+    ASSERT_GE(terrain.size(), saved.size());
+    EXPECT_TRUE(std::ranges::equal(saved, std::span(terrain).first(saved.size())));
     const auto mixed = gl_values(pass.shadow_map().targets.depth);
     ASSERT_EQ(mixed.size(), terrain.size());
     for (std::size_t i = 0; i < terrain.size(); ++i) {

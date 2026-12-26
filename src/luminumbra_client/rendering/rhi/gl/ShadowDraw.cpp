@@ -311,10 +311,13 @@ bool ShadowLayers::valid_loads(const RenderResourceRegistry& registry) const {
     }
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const auto& layer = layers[i];
+        if (layer.caster && !layer.depth) {
+            return false;
+        }
         if (layer.load == ShadowLoad::Clear) {
             continue;
         }
-        if (layers.size() != ShadowMap::CASCADE_COUNT || !layer.depth || layer.tint ||
+        if (layers.size() != ShadowMap::CASCADE_COUNT || !layer.depth ||
             (layer.load != ShadowLoad::Keep && (!desc || i >= desc->layers))) {
             return false;
         }
@@ -447,12 +450,7 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
         }
     }
     const bool panes = !draw.panes.empty();
-    bool any_tint = false;
-    for (const auto& layer : draw.layers) {
-        if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
-            return false;
-        any_tint |= layer.tint;
-    }
+    const bool any_tint = std::ranges::any_of(draw.layers, &ShadowLayer::tint);
     const auto tint_program = program_name(draw.tint);
     const auto quad = Resources::name(draw.resources, draw.quad);
     if ((panes && (!tint_program || !quad ||

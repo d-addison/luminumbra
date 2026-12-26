@@ -285,7 +285,7 @@ struct GBufferPass::BushCasters {
         float independent;
         float range;
         bool shared;   // Eligible in both light volumes.
-        float handoff; // Previous shared coverage, negative before the first draw.
+        float handoff; // This layer's previous coverage before the distance taper.
     };
     // Keep slot ownership separate from spatial coverage. A caster moving back
     // from a split must recover its coverage even with a stationary clock.
@@ -325,7 +325,7 @@ struct GBufferPass::BushCasters {
                       bool shared) {
             const auto old = std::ranges::lower_bound(history, entity, {}, &Reservation::entity);
             float coverage = 0;
-            float handoff = -1.f;
+            float handoff = 0.f;
             if (old != history.end() && old->entity == entity) {
                 old->candidate = SIZE_MAX; // Already reached by the walk.
                 coverage = old->coverage;
@@ -641,7 +641,8 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
         return;
     }
     const auto& camera = input.camera_position;
-    const bool reset = ctx.time_seconds < bushes.time ||
+    const bool gap = input.frame_index != bushes.frame && input.frame_index != bushes.frame + 1;
+    const bool reset = gap || ctx.time_seconds < bushes.time ||
                        glm::distance(camera, bushes.camera) > ShadowCascadeSchedule::kJumpDistanceM;
     constexpr float bucket = ShadowCascadeSchedule::kLightDriftChord;
     if (reset || glm::floor(camera) != glm::floor(bushes.camera) || splits != bushes.splits ||
@@ -771,7 +772,6 @@ void GBufferPass::BushCasters::Layer::select(const GBufferPass& pass, float step
     };
     // A retiring caster still owns its slot until the last stipple disappears.
     // Give the vacancies to the nearest challengers, fading them in as well.
-    bool retired = false;
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const auto& item = candidates[i];
         if (item.coverage > 0) {
@@ -779,16 +779,14 @@ void GBufferPass::BushCasters::Layer::select(const GBufferPass& pass, float step
                 i < count ? std::min(1.f, item.coverage + step) : item.coverage - step;
             if (amount > 0) {
                 reserve(i, amount);
-            } else {
-                retired = true;
             }
         }
     }
     for (std::size_t i = 0; i < count; ++i) {
         if (candidates[i].coverage == 0) {
-            // Remember a winner while its predecessor fades, even if the next
-            // bounded walk visits a different part of the index.
-            const float start = retired ? std::max(step, 1.f / 16.f) : 1.f;
+            // Remember waiting winners at zero. Any vacancy starts the same fade,
+            // with one stipple sample even if the clock has not advanced.
+            const float start = step > 0.f ? step : 1.f / 16.f;
             reserve(i, history.size() < kBushCasterBudget ? start : 0.f);
         }
     }
@@ -806,25 +804,19 @@ void GBufferPass::BushCasters::Layer::batch(const GBufferPass& pass,
         }
         const auto& item = candidates[slot.candidate];
         float target = slot.coverage;
-        float previous = item.handoff;
         if (item.shared && item.independent < 1.f) {
-            // Only this bush's eligibility and reservations govern its handoff.
-            // Both layers read the previous frame, regardless of batching order.
+            // Share the target, but never inherit the other layer's fade progress.
             const auto match =
                 std::ranges::lower_bound(other.history, slot.entity, {}, &Reservation::entity);
-            if (match != other.history.end() && match->entity == slot.entity) {
-                target = std::min(target, match->coverage);
-                const float prior = other.candidates[match->candidate].handoff;
-                if (previous < 0.f || (prior >= 0.f && prior < previous)) {
-                    previous = prior;
-                }
-            } else {
-                target = 0.f;
-            }
+            const float shared = match != other.history.end() && match->entity == slot.entity
+                                     ? std::min(target, match->coverage)
+                                     : 0.f;
+            target = glm::mix(shared, target, item.independent);
         }
-        slot.handoff =
-            previous < 0.f ? target : std::clamp(target, previous - step, previous + step);
-        const float coverage = glm::mix(slot.handoff, slot.coverage, item.independent) * item.range;
+        slot.handoff = item.coverage == 0.f
+                           ? target
+                           : std::clamp(target, item.handoff - step, item.handoff + step);
+        const float coverage = slot.handoff * item.range;
         if (coverage <= 0.f) {
             continue;
         }

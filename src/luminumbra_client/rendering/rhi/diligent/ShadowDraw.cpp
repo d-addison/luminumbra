@@ -75,12 +75,7 @@ bool FullscreenDevice::check_shadow(const ShadowDraw& draw) {
         !has_layers(texture(tint), draw.resolution, ShadowMap::CASCADE_COUNT))
         return refuse("the shadow images are not the current ones");
     const bool panes = !draw.panes.empty();
-    bool any_tint = false;
-    for (const auto& layer : draw.layers) {
-        if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
-            return refuse("the parts of a shadow layer do not match");
-        any_tint |= layer.tint;
-    }
+    const bool any_tint = std::ranges::any_of(draw.layers, &ShadowLayer::tint);
     if (!draw.depth_layers().valid_loads(draw.resources)) {
         return refuse("the shadow layer cannot load that background");
     }
