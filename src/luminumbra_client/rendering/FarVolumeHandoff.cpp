@@ -1032,6 +1032,7 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
             std::shared_ptr<const World::FarFrozenObservation> image;
             const auto capture = pending.producer->pump_frozen(budget - result.work, image);
             result.work += capture.work;
+            result.records += capture.records;
             if (!capture.result.ok()) {
                 session_capture_failure_ = capture.result;
                 return refuse(FarWorldProducerRefusal(capture.result));
@@ -1043,11 +1044,14 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
             wanted.identity.bake_generation = pending.manifest.committed_generation;
             wanted.identity.content_hash = image->content_identity();
             wanted.identity.cave_policy = static_cast<std::uint8_t>(pending.policy.caves);
-            if (pending.duplicate) {
-                const auto* old = Find(wanted.identity.key);
-                if (old && old->target &&
-                    old->target->observation->content_identity() == image->content_identity())
-                    image = old->target->observation;
+            // An unchanged tile keeps its image, so a refresh does not hold it twice.
+            if (const auto* old = Find(wanted.identity.key); old && old->target) {
+                const auto& held = old->target->observation;
+                if (held->content_identity() == image->content_identity() &&
+                    held->durable_identity().generation == image->durable_identity().generation &&
+                    held->durable_identity().state == image->durable_identity().state &&
+                    held->use() == image->use())
+                    image = held;
             }
             auto input = MakeFarHandoffTileInput(std::move(wanted), std::move(image));
             if (!input)
@@ -1062,6 +1066,8 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
             }
         } else {
             ++result.work;
+            if (pending.limits.frame_work)
+                pending.limits.frame_work->Spend(1, 0);
             const auto before = pending.height_observations;
             const auto refusal = AdmissionStep(pending);
             result.height_observations += pending.height_observations - before;

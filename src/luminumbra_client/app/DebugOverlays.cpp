@@ -449,9 +449,10 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
                         static_cast<unsigned long long>(work.source_copied_bytes),
                         static_cast<unsigned long long>(work.source_decode_work),
                         work.source_ms);
-            ImGui::Text("capture/admission work %llu/%llu height observations %llu",
+            ImGui::Text("capture/admission work %llu/%llu records %llu height observations %llu",
                         static_cast<unsigned long long>(work.capture_work),
                         static_cast<unsigned long long>(work.admission_work),
+                        static_cast<unsigned long long>(work.admission_records),
                         static_cast<unsigned long long>(work.admission_height_observations));
         } else {
             ImGui::TextUnformatted("refresh work: unavailable");

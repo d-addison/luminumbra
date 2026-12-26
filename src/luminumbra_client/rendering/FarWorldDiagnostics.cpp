@@ -82,6 +82,7 @@ nlohmann::json FarWorldRefreshWorkJson(const std::optional<FarWorldRefreshWork>&
             {"source_decode_work", work->source_decode_work},
             {"capture_work", work->capture_work},
             {"admission_work", work->admission_work},
+            {"admission_records", work->admission_records},
             {"admission_height_observations", work->admission_height_observations},
             {"source_ms", work->source_ms}};
 }

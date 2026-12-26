@@ -348,12 +348,20 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
                 break;
             }
             const bool publish = phase_ == Phase::Publish;
-            std::uint64_t units = 1;
-            const auto remaining = budget - result.work;
+            std::uint64_t units = 1, records = 0;
+            auto remaining = budget - result.work;
+            if (limits_.frame_work) {
+                const auto& left = *limits_.frame_work;
+                remaining =
+                    std::max<std::uint64_t>(1, std::min({remaining, left.full, left.records}));
+            }
             ++result.work;
             look = {};
-            result.error = Step(remaining, units);
+            result.error = Step(remaining, units, records);
             result.work += units - 1;
+            result.records += records;
+            if (limits_.frame_work)
+                limits_.frame_work->Spend(units, records);
             if (result.error != Error::None) {
                 break;
             }
@@ -388,7 +396,8 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
     return result;
 }
 FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remaining,
-                                                          std::uint64_t& units) {
+                                                          std::uint64_t& units,
+                                                          std::uint64_t& records) {
     if (!work_) {
         return Error::InvalidSource;
     }
@@ -537,7 +546,7 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remainin
                 grid.water_bound = {
                     true, std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest()};
             }
-            const auto error = density_phase_ ? Density(remaining, units) : Column();
+            const auto error = density_phase_ ? Density(remaining, units, records) : Column();
             if (error != Error::None) {
                 return error;
             }
@@ -565,6 +574,7 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Step(std::uint64_t remainin
                 HashStep();
                 ++units;
             }
+            records = units;
             break;
         case Phase::Publish:
             break;
@@ -637,7 +647,8 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Column() {
     return Error::None;
 }
 FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remaining,
-                                                             std::uint64_t& units) {
+                                                             std::uint64_t& units,
+                                                             std::uint64_t& records) {
     if (!work_) {
         return Error::InvalidSource;
     }
@@ -671,7 +682,9 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remai
             ahead_->grid() ==
                 Systems::FarDensityGrid{grid.origin, step, source_->pristine.caves, grid.side} &&
             ahead_jobs_->Take(*ahead_, x, y, z, batch);
-        if (!taken)
+        if (taken)
+            records = count;
+        else
             pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
         if (!work.CheckDeadline())
             return WorkError(work);

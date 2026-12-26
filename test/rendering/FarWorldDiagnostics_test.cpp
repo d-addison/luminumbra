@@ -361,7 +361,7 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     ProjectSessionManifest(*input, *output);
     output->source_failure = {FarWorldAuthorityProducer::Error::SourceReadExpired,
                               FarFrozenCaptureError::DeadlineExceeded};
-    output->refresh_work = FarWorldRefreshWork{11, 12, 13, 14, 15, 16, 1.25};
+    output->refresh_work = FarWorldRefreshWork{11, 12, 13, 14, 15, 16, 1.25, 17};
     const auto diagnostic_work = FarWorldDiagnosticJson(*output)["refresh_work"];
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
     SampleRing ring(2);
@@ -394,6 +394,7 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
                               {"source_decode_work", 13},
                               {"capture_work", 14},
                               {"admission_work", 15},
+                              {"admission_records", 17},
                               {"admission_height_observations", 16},
                               {"source_ms", 1.25}}));
     EXPECT_TRUE(parsed["far_world"]["frames"][1]["refresh_work"].is_null());

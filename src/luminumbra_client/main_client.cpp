@@ -10003,13 +10003,14 @@ int main(int argc, char* argv[]) {
                         LUMINUMBRA_CORE_WARN(
                             "  far-refresh: read_bytes={} copied_bytes={} decode_work={} "
                             "source_ms={:.3f} capture_work={} admission_work={} "
-                            "height_observations={} cpu_far_session_ms={:.3f}",
+                            "admission_records={} height_observations={} cpu_far_session_ms={:.3f}",
                             work.source_read_bytes,
                             work.source_copied_bytes,
                             work.source_decode_work,
                             work.source_ms,
                             work.capture_work,
                             work.admission_work,
+                            work.admission_records,
                             work.admission_height_observations,
                             renderPipeline.get_last_render_pass_stats().cpu_far_session_ms);
                     } else {

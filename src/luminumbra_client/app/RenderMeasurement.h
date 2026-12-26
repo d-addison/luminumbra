@@ -134,6 +134,7 @@ struct FarFrameSample {
         std::uint64_t source_read_bytes = 0, source_copied_bytes = 0, source_decode_work = 0;
         std::uint64_t capture_work = 0, admission_work = 0, admission_height_observations = 0;
         double source_ms = 0;
+        std::uint64_t admission_records = 0;
     };
     std::optional<RefreshWork> refresh_work;
     std::size_t generation_pending = 0, meshing_pending = 0, terrain_uploads_pending = 0;

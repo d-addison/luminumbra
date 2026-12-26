@@ -2690,8 +2690,12 @@ TEST_F(FarWorldFrozenComposeTest, PreparedTilesKeepTheirFingerprintsAndCounts) {
     params.caves_enabled = true;
     params.surface_breaks_enabled = true;
     policy.pristine_identity = 0;
+    // Work done by the captures of one run, copied and hashed records apart.
+    World::FarFrozenFrameWork spent;
+    bool limited = false;
     const auto run = [&](unsigned workers, std::vector<std::uint64_t>& identities) {
         SCOPED_TRACE(workers);
+        spent = {0, 0};
         JobSystem jobs;
         if (workers)
             jobs.startup(workers);
@@ -2736,19 +2740,32 @@ TEST_F(FarWorldFrozenComposeTest, PreparedTilesKeepTheirFingerprintsAndCounts) {
             World::FarFrozenCaptureWork work({100'000, 2'000'000, 200'000});
             auto bounded = limits;
             bounded.work = &work;
+            World::FarFrozenFrameWork frame;
+            bounded.frame_work = limited ? &frame : nullptr;
             ASSERT_TRUE(session.start_frozen(world, requests[i], policy, bounded, pool).ok());
             std::uint64_t pumps = 0;
             std::shared_ptr<const World::FarFrozenObservation> image;
             while (session.frozen_active()) {
-                const auto step = session.pump_frozen(257, image);
+                // Neither is a multiple of the 64 samples of a batch.
+                frame = {100, 700};
+                const auto step = session.pump_frozen(limited ? 100'000 : 257, image);
                 ASSERT_TRUE(step.result.ok()) << int(step.result.capture);
+                ASSERT_LE(step.records, step.work);
+                if (limited) {
+                    ASSERT_GT(step.work, 0u);
+                    ASSERT_LE(step.work - step.records, 100u);
+                    ASSERT_LE(step.records, 700u);
+                }
+                spent.full += step.work - step.records;
+                spent.records += step.records;
                 ++pumps;
             }
             ASSERT_TRUE(image);
             EXPECT_EQ(work.counts().density, 131u * 131u * 11u);
             identities.push_back(image->content_identity());
             // Nor does a tile take another frame because workers help with it.
-            identities.push_back(pumps);
+            if (!limited)
+                identities.push_back(pumps);
         }
         EXPECT_EQ(world->far_density_jobs().slabs_sampled() > 0, workers > 0);
         // Let go of the world while its job system still runs.
@@ -2763,6 +2780,22 @@ TEST_F(FarWorldFrozenComposeTest, PreparedTilesKeepTheirFingerprintsAndCounts) {
         std::vector<std::uint64_t> aided;
         ASSERT_NO_FATAL_FAILURE(run(workers, aided));
         EXPECT_EQ(aided, alone) << workers;
+    }
+    // The limits of one frame hold for whoever samples, and a copied sample counts
+    // as a record instead of as sampling.
+    limited = true;
+    std::vector<std::uint64_t> slow;
+    ASSERT_NO_FATAL_FAILURE(run(0, slow));
+    ASSERT_EQ(slow.size(), 6u);
+    for (std::size_t i = 0; i < slow.size(); ++i)
+        EXPECT_EQ(slow[i], alone[2 * i]);
+    const auto sampled = spent;
+    for (const unsigned workers : {1u, 4u}) {
+        std::vector<std::uint64_t> aided;
+        ASSERT_NO_FATAL_FAILURE(run(workers, aided));
+        EXPECT_EQ(aided, slow) << workers;
+        EXPECT_GT(spent.records, sampled.records) << workers;
+        EXPECT_EQ(spent.full + spent.records, sampled.full + sampled.records) << workers;
     }
 }
 

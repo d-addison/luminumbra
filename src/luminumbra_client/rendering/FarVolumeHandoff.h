@@ -18,6 +18,8 @@ struct FarHandoffAdmissionPump {
     // One preparation step, column observation, header, region or final span check.
     // Atomic publication uses the existing bounded descriptor/index commit.
     std::uint64_t work = 0;
+    // The part of `work` that only copied or hashed a finished sample.
+    std::uint64_t records = 0;
     // Actual indexed height reads in this pump, excluding source capture.
     std::uint64_t height_observations = 0;
 };
