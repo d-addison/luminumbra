@@ -14,18 +14,24 @@
 // when the variable is unset a marker costs one relaxed atomic load.
 
 #include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/NativeFileOwner.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
-#include <string>
+#include <optional>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #if defined(__linux__)
 #include <ctime>
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 namespace Luminumbra::Core {
@@ -46,22 +52,41 @@ public:
                std::uint64_t start_ns,
                std::uint64_t end_ns,
                std::uint64_t cpu_ns) {
-        const std::lock_guard lock(m_mutex);
-        if (!m_file)
+        // A host and a joining process can share a path. Format before the single native append.
+        char label_text[kLabelBytes];
+        CopyLabel(label, label_text);
+        char line[kLineBytes];
+        const int length = std::snprintf(line,
+                                         sizeof line,
+                                         "step\t%llu\t%llu\t%s\t%llu\t%llu\t%llu\t%llu\n",
+                                         static_cast<unsigned long long>(ProcessId()),
+                                         static_cast<unsigned long long>(ThreadId()),
+                                         label_text,
+                                         static_cast<unsigned long long>(index),
+                                         static_cast<unsigned long long>(start_ns),
+                                         static_cast<unsigned long long>(end_ns),
+                                         static_cast<unsigned long long>(cpu_ns));
+        if (length <= 0 || static_cast<std::size_t>(length) >= sizeof line) {
             return;
-        std::fprintf(m_file,
-                     "step\t%llu\t%llu\t%s\t%llu\t%llu\t%llu\t%llu\n",
-                     static_cast<unsigned long long>(ProcessId()),
-                     static_cast<unsigned long long>(ThreadId()),
-                     label,
-                     static_cast<unsigned long long>(index),
-                     static_cast<unsigned long long>(start_ns),
-                     static_cast<unsigned long long>(end_ns),
-                     static_cast<unsigned long long>(cpu_ns));
-        // A killed process still leaves the steps it finished.
-        if (++m_unflushed >= 64) {
-            std::fflush(m_file);
-            m_unflushed = 0;
+        }
+        const std::lock_guard lock(m_mutex);
+        if (!m_file) {
+            return;
+        }
+#if defined(_WIN32)
+        const auto bytes = static_cast<DWORD>(length);
+        DWORD written = 0;
+        const bool complete =
+            ::WriteFile(m_file->get(), line, bytes, &written, nullptr) != 0 && written == bytes;
+#else
+        const bool complete =
+            ::write(m_file->get(), line, static_cast<std::size_t>(length)) == length;
+#endif
+        if (!complete) {
+            // Another process could append before a retry. Leave any partial line unterminated
+            // for the reader to refuse and stop writing to this file.
+            m_enabled.store(false, std::memory_order_relaxed);
+            m_file.reset();
         }
     }
 
@@ -74,8 +99,9 @@ public:
     [[nodiscard]] static std::uint64_t ThreadCpuNs() {
 #if defined(__linux__)
         timespec now{};
-        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0)
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) {
             return 0;
+        }
         return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ULL +
                static_cast<std::uint64_t>(now.tv_nsec);
 #else
@@ -86,17 +112,30 @@ public:
 private:
     StepMarkerLog() {
         const auto path = ReadEnvironment("LUMINUMBRA_STEP_MARKERS");
-        if (!path || path->empty())
+        if (!path || path->empty()) {
             return;
-        // Append: the host and a joining process may be given the same path by mistake, and a
-        // line is written whole, so the file stays readable.
-        m_file = std::fopen(path->c_str(), "ae");
-        m_enabled.store(m_file != nullptr, std::memory_order_relaxed);
+        }
+#if defined(_WIN32)
+        const auto file = ::CreateFileA(path->c_str(),
+                                        FILE_APPEND_DATA,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr,
+                                        OPEN_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL,
+                                        nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return;
+        }
+#else
+        const int file = ::open(path->c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (file < 0) {
+            return;
+        }
+#endif
+        m_file.emplace(file);
+        m_enabled.store(true, std::memory_order_relaxed);
     }
-    ~StepMarkerLog() {
-        if (m_file)
-            std::fclose(m_file);
-    }
+    ~StepMarkerLog() = default;
     StepMarkerLog(const StepMarkerLog&) = delete;
     StepMarkerLog& operator=(const StepMarkerLog&) = delete;
 
@@ -115,10 +154,29 @@ private:
 #endif
     }
 
+    // Match profkit.steps._LABEL, including its one-byte minimum and 64-byte maximum.
+    static constexpr std::size_t kLabelBytes = 65;
+    // 4 fixed bytes + two ids, four 20-digit numbers, the label, seven separators: well under this.
+    static constexpr std::size_t kLineBytes = 384;
+
+    static void CopyLabel(const char* label, char (&out)[kLabelBytes]) {
+        std::size_t used = 0;
+        for (; label && used + 1 < kLabelBytes && label[used] != '\0'; ++used) {
+            const char ch = label[used];
+            const bool allowed = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                                 (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ':' ||
+                                 ch == '+' || ch == '-';
+            out[used] = allowed ? ch : '_';
+        }
+        if (used == 0) {
+            out[used++] = '_';
+        }
+        out[used] = '\0';
+    }
+
     std::atomic<bool> m_enabled{false};
     std::mutex m_mutex;
-    std::FILE* m_file = nullptr;
-    unsigned m_unflushed = 0;
+    std::optional<Filesystem::NativeFileOwner> m_file;
 };
 
 // Brackets one step. Construct it at the top of the step body.
@@ -134,8 +192,9 @@ public:
         }
     }
     ~StepMarker() {
-        if (!m_active)
+        if (!m_active) {
             return;
+        }
         const auto end = StepMarkerLog::NowNs();
         const auto cpu = StepMarkerLog::ThreadCpuNs();
         StepMarkerLog::Instance().Write(m_label, m_index, m_start, end, cpu - m_cpu);

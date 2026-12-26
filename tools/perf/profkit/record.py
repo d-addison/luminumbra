@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import DOCUMENT_SCHEMA, TOOL_VERSION, analysis, environment, names, perfscript, runner, scenarios, steps
+from . import (DOCUMENT_SCHEMA, TOOL_VERSION, analysis, environment, names, perfscript, runner,
+               scenarios, steps)
 
 
 def _dig(value: Any, path: str) -> Any:
@@ -25,15 +26,14 @@ def analyze_files(script: Path | None, marker_file: Path | None, threads: list[d
                   pid: int | None, period_hint_ns: int, systems: dict,
                   exclude: tuple[str, ...] = ()) -> dict[str, Any]:
     """Build the analysis from a perf-script text file and/or a marker file (either may be missing)."""
-    parsed = perfscript.parse_file(script, period_hint_ns) if script else perfscript.Parsed()
-    marks = steps.read_marker_file(marker_file) if marker_file and marker_file.is_file() else []
+    marks, marker_lines_refused = (steps.read_marker_file_checked(marker_file)
+                                   if marker_file and marker_file.is_file() else ([], 0))
     dropped = 0
-    if exclude and script:
-        parsed, dropped = perfscript.without(parsed, exclude)
     if not script:
         # Step timing alone is still evidence; build it without a function profile.
         main = steps.main_steps(marks, pid)
         block = analysis._step_block(main, "markers") if main else {"source": "none", "count": 0}
+        block["marker_lines_refused"] = marker_lines_refused
         if main:
             metric = analysis.step_metric(main)
             typical, slow, threshold = analysis.classify_steps(main, metric)
@@ -46,12 +46,21 @@ def analyze_files(script: Path | None, marker_file: Path | None, threads: list[d
                 100.0 * sum(analysis._step_cost(step, metric) for step in slow) / total, 1) if total else 0.0
             if slow:
                 block["slow_pattern"] = steps.period_of([step.index for step in slow])
-        return {"steps": block}
-    result = analysis.analyze(parsed, marks, threads, wall_s, systems, pid)
-    if exclude:
+        result: dict[str, Any] = {"steps": block}
+    else:
+        parsed = perfscript.parse_file(script, period_hint_ns)
+        if exclude:
+            parsed, dropped = perfscript.without(parsed, exclude)
+        result = analysis.analyze(parsed, marks, threads, wall_s, systems, pid)
+        result["marker_lines_refused"] = marker_lines_refused
+    if marker_lines_refused:
         result.setdefault("warnings", []).append(
-            f"filtered view: {dropped} samples whose stack contains {', '.join(exclude)} were left out, "
-            "so the shares below are shares of the remaining time")
+            "Incomplete or implausible step-marker lines were left out "
+            f"({marker_lines_refused} refused, {len(marks)} kept)")
+    if script and exclude:
+        result.setdefault("warnings", []).append(
+            f"filtered view: {dropped} samples whose stack contains {', '.join(exclude)} were "
+            "left out, so the shares below are shares of the remaining time")
         result["excluded"] = list(exclude)
     return result
 
@@ -164,7 +173,7 @@ def record(scenario_name: str, *, out_dir: Path, binaries: dict[str, Path], sour
         if "overall" in analysed:
             entry["profile"] = analysed
         else:
-            entry["steps"] = analysed["steps"]
+            entry.update(analysed)
             entry["threads"] = threads
             if process.get("profile") and perf["path"] is None:
                 entry["reasons"].append("function profile unevaluated: no usable profiler")
@@ -222,7 +231,7 @@ def document_from_files(name: str, script: Path | None, marker_file: Path | None
     if "overall" in analysed:
         entry["profile"] = analysed
     else:
-        entry["steps"] = analysed["steps"]
+        entry.update(analysed)
     return {
         "schema": DOCUMENT_SCHEMA, "tool_version": TOOL_VERSION, "kind": "profile",
         "status": "evaluated" if "profile" in entry else "unevaluated",

@@ -118,6 +118,8 @@ def render_process(process: dict[str, Any]) -> list[str]:
         steps = process.get("steps")
         if steps and steps.get("count"):
             lines.extend(_steps_lines(steps))
+        for warning in process.get("warnings", []):
+            lines.append(f"  WARNING: {warning}")
         return lines
     overall = profile["overall"]
     if overall["functions_self"]:
