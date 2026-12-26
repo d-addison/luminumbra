@@ -2,6 +2,7 @@
 // is stable and exact, and that the per-check path never formats state as text again.
 #include "../support/DeterministicWorkBudget.h"
 #include "../support/SessionBodyWorld.h"
+#include "../support/SessionFrozenWork.h"
 #include "../support/WaterSchedulerFixture.h"
 
 #include "luminumbra_common/core/AuthorityContributor.h"
@@ -9,6 +10,7 @@
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/world/AuthorityHashState.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
 
@@ -571,9 +573,12 @@ protected:
         std::vector<PlayerAvatar> avatars;
         std::unique_ptr<GameSession> session;
     };
-    std::unique_ptr<Built> Build(bool arrive = true) {
+    std::unique_ptr<Built> Build(bool arrive = true,
+                                 Luminumbra::JobSystem* pool = nullptr,
+                                 const std::function<void(GameSession&)>& before_open = {}) {
         auto built = std::make_unique<Built>();
-        built->session = Support::SessionBodyWorld(root.root_string(), jobs, built->players);
+        built->session = Support::SessionBodyWorld(
+            root.root_string(), pool ? *pool : jobs, built->players, {}, before_open);
         auto& session = *built->session;
         session.SetReplicatedSimulationAnchors({});
         auto chunk = Support::SchedulerChunk(0, 32);
@@ -714,6 +719,182 @@ TEST_F(SessionDigestSession, SessionCheckStaysInsideTheReviewedWorkBudget) {
     EXPECT_FALSE(Support::CompareWork(over, limits, report));
     over["bytes_folded"] = limits.at("bytes_folded");
     EXPECT_TRUE(Support::CompareWork(over, limits, report));
+}
+
+// ---------------------------------------------------------------------------------------
+// Regions that really are frozen
+// ---------------------------------------------------------------------------------------
+
+class SessionDigestFrozen : public SessionDigestSession {
+protected:
+    Luminumbra::JobSystem wide;
+
+    void SetUp() override {
+        SessionDigestSession::SetUp();
+        wide.startup(4);
+    }
+    // What every peer of a session shares: the scheduler config and the work that a module
+    // reports. Budget zero, so a region that no player visits is reduced and then frozen,
+    // one transition per tick, and woken again when the work stops.
+    static void Register(GameSession& game, bool work) {
+        game.SetRegionSchedulerConfig(Support::kFrozenScheduler);
+        std::string error;
+        if (!game.RegisterPlayModules(error) || !Support::RegisterFrozenWork(game, work))
+            throw std::runtime_error("Registration failed: " + error);
+    }
+    static void Scheduled(GameSession& game) {
+        Register(game, true);
+    }
+    std::unique_ptr<Built> BuildScheduled(Luminumbra::JobSystem* pool = nullptr) {
+        return Build(false, pool, Scheduled);
+    }
+    static bool IsFrozen(const GameSession& session, Luminumbra::world::RegionKey key) {
+        return Luminumbra::world::FrozenAuthority::Stamp(session.GetActiveRegionLedger(), key)
+            .has_value();
+    }
+    // Frozen regions that the session digest folds: those with authority chunks. A frozen
+    // ledger record without chunks (the work region here) has no entry in the projection.
+    static std::size_t FoldedFrozen(GameSession& session) {
+        std::size_t count = 0;
+        for (const auto& [rx, rz] : session.GetWorldSystem()->authority_region_keys())
+            count += IsFrozen(session, Luminumbra::world::RegionKey{rx, rz}) ? 1u : 0u;
+        return count;
+    }
+    static std::size_t Frozen(const GameSession& session) {
+        std::size_t count = 0;
+        for (const auto& entry : session.GetActiveRegionLedger().records())
+            count += IsFrozen(session, entry.first) ? 1u : 0u;
+        return count;
+    }
+};
+
+// Two worlds that are the same but for how many worker threads they have, driven through a
+// freeze and a thaw and a second freeze. Every tick compares the checks; the frozen counts
+// must be above zero at many of them, or the comparison would pass on an empty world.
+TEST_F(SessionDigestFrozen, PeersAgreeThroughAFreezeAndAThaw) {
+    auto narrow = BuildScheduled(&jobs);
+    auto broad = BuildScheduled(&wide);
+    std::size_t frozen_ticks = 0;
+    std::size_t thawed_after_frozen = 0;
+    std::size_t refrozen = 0;
+    bool was_frozen = false;
+    bool thawed = false;
+    for (std::uint64_t tick = 0; tick < 2 * Support::kFrozenPeriod + 20; ++tick) {
+        Tick(*narrow);
+        Tick(*broad);
+        const auto frozen = Frozen(*narrow->session);
+        ASSERT_EQ(frozen, Frozen(*broad->session)) << "tick " << tick;
+        const auto folded = FoldedFrozen(*narrow->session);
+        ASSERT_EQ(folded, FoldedFrozen(*broad->session)) << "tick " << tick;
+        ASSERT_EQ(Hash(*narrow), Hash(*broad)) << "tick " << tick << ", frozen " << frozen;
+        if (folded > 0) {
+            ++frozen_ticks;
+            refrozen += thawed ? 1u : 0u;
+            was_frozen = true;
+        } else if (was_frozen) {
+            ++thawed_after_frozen;
+            thawed = true;
+        }
+    }
+    // Frozen for most of the busy half of each period, live in between and again after it.
+    EXPECT_GT(frozen_ticks, Support::kFrozenBusy / 2);
+    EXPECT_GT(thawed_after_frozen, 0u);
+    EXPECT_GT(refrozen, 0u);
+}
+
+// A guest joins from a runtime checkpoint (RuntimeCheckpoint carries the ledger and the
+// frozen stamps), and a rejoin is the same restore later. Capture from a host whose far region
+// is frozen, restore into a world built the way a guest builds it (same scheduler config, same
+// module), and both must hash alike at the join tick and on every tick through the thaw and
+// the refreeze that follow. The frozen count is asserted at compared ticks, so the test cannot
+// pass on a world without a frozen region.
+TEST_F(SessionDigestFrozen, AGuestRestoredFromAFrozenHostStaysInStepThroughTheThaw) {
+    auto host = BuildScheduled();
+    const Luminumbra::world::RegionKey key{0, 0};
+    for (std::uint64_t tick = 0; tick < 20 && !IsFrozen(*host->session, key); ++tick)
+        Tick(*host);
+    ASSERT_TRUE(IsFrozen(*host->session, key));
+    ASSERT_GT(FoldedFrozen(*host->session), 0u);
+
+    Luminumbra::world::RuntimeCheckpointReport report;
+    const auto captured = Luminumbra::world::RuntimeCheckpoint::Capture(*host->session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(captured->Encode(bytes, report)) << report.error;
+
+    SessionPlayers joined;
+    auto copy = Luminumbra::world::RuntimeCheckpoint::Restore(
+        bytes,
+        Support::SessionBodyWorld(root.root_string(), wide, joined, {}, Scheduled),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    auto& guest = copy->session();
+    ASSERT_EQ(guest.GetSimulationTickCount(), host->session->GetSimulationTickCount());
+    EXPECT_TRUE(IsFrozen(guest, key)) << "the restored ledger keeps the region frozen";
+    ASSERT_EQ(joined.Hash(guest), std::optional<std::uint64_t>(Hash(*host)));
+
+    std::size_t frozen_ticks = 0;
+    std::size_t live_ticks = 0;
+    for (std::uint64_t tick = 0; tick < Support::kFrozenPeriod + 30; ++tick) {
+        Tick(*host);
+        Luminumbra::Net::SessionTickRecord record;
+        record.tick = guest.GetSimulationTickCount() + 1;
+        std::vector<PlayerAvatar> no_avatars;
+        ASSERT_TRUE(Support::AdvanceSession(guest, no_avatars, joined, record));
+        ASSERT_EQ(Frozen(guest), Frozen(*host->session)) << "tick " << tick;
+        ASSERT_EQ(FoldedFrozen(guest), FoldedFrozen(*host->session)) << "tick " << tick;
+        ASSERT_EQ(joined.Hash(guest), std::optional<std::uint64_t>(Hash(*host))) << "tick " << tick;
+        (FoldedFrozen(guest) > 0 ? frozen_ticks : live_ticks) += 1;
+    }
+    EXPECT_GT(frozen_ticks, 0u);
+    EXPECT_GT(live_ticks, 0u) << "the wake must be crossed too";
+}
+
+// A frozen ledger record without authority chunks has no entry in the regional projection,
+// so the regional fold cannot see it. The ledger is also part of the ecology slot, and this
+// test pins that: two worlds that differ only in whether the far region is frozen (the same
+// record exists in both, and the folded regions behave alike) must hash differently.
+TEST_F(SessionDigestFrozen, AFrozenRecordWithoutChunksChangesTheHash) {
+    auto worked = BuildScheduled();
+    auto idle = Build(false, nullptr, [](GameSession& game) { Register(game, false); });
+    const Luminumbra::world::RegionKey far = Support::kFrozenRegion;
+    bool differed = false;
+    for (std::uint64_t tick = 0; tick < Support::kFrozenBusy; ++tick) {
+        Tick(*worked);
+        Tick(*idle);
+        if (IsFrozen(*worked->session, far) && !IsFrozen(*idle->session, far) &&
+            FoldedFrozen(*worked->session) == FoldedFrozen(*idle->session)) {
+            differed = true;
+            EXPECT_NE(Hash(*worked), Hash(*idle)) << "tick " << tick;
+        }
+    }
+    ASSERT_TRUE(differed) << "the far region froze in one world only";
+    EXPECT_TRUE(worked->session->GetActiveRegionLedger().records().contains(far));
+    EXPECT_TRUE(idle->session->GetActiveRegionLedger().records().contains(far));
+}
+
+// The old text form hashed a frozen region by its ledger stamp and a live one by its live
+// digest. For a region that holds only chunk state the two are different numbers all the same
+// (the stamp is projected from the ledger at freeze time), so the old check already told a
+// frozen peer from a live one; the new form folds the flag as well, and so it cannot do less.
+TEST_F(SessionDigestFrozen, AFrozenStampIsNotTheLiveDigestOfTheSameRegion) {
+    namespace Wss = Luminumbra::Persistence;
+    auto built = BuildScheduled();
+    const Luminumbra::world::RegionKey key{0, 0};
+    for (std::uint64_t tick = 0; tick < 20 && !IsFrozen(*built->session, key); ++tick)
+        Tick(*built);
+    ASSERT_TRUE(IsFrozen(*built->session, key));
+    const auto stamp =
+        Luminumbra::world::FrozenAuthority::Stamp(built->session->GetActiveRegionLedger(), key);
+    if (!stamp)
+        FAIL() << "a frozen region has a stamp";
+    Wss::RegionDigestOperation operation(built->session->GetWorldSaveDir(), false);
+    const auto live =
+        operation.digest(key, built->session->GetWorldSystem()->region_digest_inputs(0, 0));
+    EXPECT_NE(*stamp, live);
 }
 
 } // namespace

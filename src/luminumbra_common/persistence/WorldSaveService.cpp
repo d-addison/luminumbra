@@ -7334,6 +7334,16 @@ std::uint64_t ComputeSessionDigest(const WorldStreamingState& state,
             CheckNextRegionKey(previous, region.key);
             digest.I32(region.key.x);
             digest.I32(region.key.z);
+            // A frozen region folds its ledger stamp and a live one its live digest, and the
+            // flag says which. The stamp is projected from the ledger when the region freezes
+            // and is not the live digest (see SessionDigestFrozen in SessionDigest_test.cpp),
+            // so the flag is needed, and it is safe because peers always agree on it: the
+            // ledger decides every transition from replicated inputs only (work units,
+            // replicated anchors, hold counters; ActiveRegionLedger::schedule), the scheduler
+            // config is part of the boot descriptor that a join refuses on mismatch, a joining
+            // guest receives the ledger and the stamps in the runtime checkpoint
+            // (RuntimeCheckpoint::Capture), and the freeze digest is computed synchronously at
+            // the freeze, not on a worker. The ledger itself is also in the ecology slot below.
             digest.Bool(region.frozen);
             digest.U64(region.digest);
         }
