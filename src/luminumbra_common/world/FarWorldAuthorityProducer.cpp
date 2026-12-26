@@ -2090,8 +2090,9 @@ struct FarWorldAuthorityProducer::FrozenComposition {
         try {
             const auto scope = context->world->acquire_worldgen_sample_scope();
             while (result.work < budget) {
+                FarFrozenCaptureDeadline::Reading look;
                 if (!discovery && context->world_owner && result.work != 0 &&
-                    context->limits.ShouldYield())
+                    context->limits.ShouldYield(look))
                     break;
                 if (!FrozenContext::Current(context.get())) {
                     const auto impl = context->producer.lock();
@@ -2102,7 +2103,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                             : FrozenResult{Error::None, FarFrozenCaptureError::IdentityMismatch};
                     break;
                 }
-                if (!context->work.CheckDeadline()) {
+                if (!context->work.CheckDeadline(look)) {
                     result.result.capture = FarFrozenCaptureError::DeadlineExceeded;
                     break;
                 }

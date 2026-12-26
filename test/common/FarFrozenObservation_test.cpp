@@ -1337,4 +1337,62 @@ TEST(FarFrozenObservation, WorldIdentityPumpsSplineAndDependencyBytesAndRejectsG
     world->set_seed(2);
     EXPECT_EQ(cursor.Pump(1).error, Error::IdentityMismatch);
 }
+
+// A capture nests its budget in the producer's and the session's, usually all on
+// one clock. One check is one look, and each level still refuses by itself.
+struct CountedClock {
+    mutable unsigned looks = 0;
+    std::uint64_t now = 0;
+    FarFrozenCaptureDeadline At(std::uint64_t expires_at) const {
+        return {[](const void* context) noexcept {
+                    const auto& clock = *static_cast<const CountedClock*>(context);
+                    ++clock.looks;
+                    return clock.now;
+                },
+                this,
+                expires_at};
+    }
+};
+
+TEST(FarFrozenObservation, NestedDeadlinesShareOneLookAtTheirClock) {
+    CountedClock clock, other;
+    const FarFrozenCaptureWork::Counts caps{4, 40, 4};
+    FarFrozenCaptureWork session(caps, nullptr, clock.At(100));
+    FarFrozenCaptureWork producer(caps, &session, clock.At(100), clock.At(100));
+    FarFrozenCaptureWork capture(caps, &producer, clock.At(100), other.At(100));
+
+    EXPECT_TRUE(capture.CheckDeadline());
+    EXPECT_EQ(clock.looks, 1u);
+    EXPECT_EQ(other.looks, 1u); // A different clock is still asked.
+    EXPECT_TRUE(capture.ChargeDensity(32));
+    EXPECT_EQ(clock.looks, 2u);
+    EXPECT_EQ(session.counts().density, 32u);
+    EXPECT_FALSE(capture.ChargeDensity(9));
+    EXPECT_EQ(capture.counts().density, 32u);
+    EXPECT_EQ(session.counts().density, 32u);
+
+    // Every new check looks again, so time spent between two is never missed.
+    clock.now = 100;
+    EXPECT_FALSE(capture.ChargeHeight());
+    EXPECT_TRUE(capture.deadline_exceeded());
+    EXPECT_EQ(session.counts().height, 0u);
+}
+
+TEST(FarFrozenObservation, EachNestedLevelRefusesOnItsOwnDeadline) {
+    const FarFrozenCaptureWork::Counts caps{4, 40, 4};
+    for (int expired = 0; expired < 4; ++expired) {
+        SCOPED_TRACE(expired);
+        CountedClock clock;
+        clock.now = 50;
+        const auto at = [&](int level) {
+            return clock.At(level == expired ? 50 : 51);
+        };
+        FarFrozenCaptureWork session(caps, nullptr, at(0));
+        FarFrozenCaptureWork producer(caps, &session, at(1), at(2));
+        FarFrozenCaptureWork capture(caps, &producer, at(3));
+        EXPECT_FALSE(capture.ChargeWater());
+        EXPECT_TRUE(capture.deadline_exceeded());
+        EXPECT_EQ(session.counts().water, 0u);
+    }
+}
 } // namespace

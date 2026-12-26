@@ -178,12 +178,7 @@ bool Before(const FarFrozenRegion& a, const FarFrozenRegion& b) {
 } // namespace
 
 bool FarFrozenCaptureWork::ChargeHeight() {
-    if (!CheckDeadline() || counts_.height >= limits_.height ||
-        (transaction_ && !transaction_->ChargeHeight())) {
-        return false;
-    }
-    ++counts_.height;
-    return true;
+    return CheckDeadline() && Charge(&Counts::height, 1);
 }
 std::uint64_t FarFrozenCaptureWork::RemainingDensity() const {
     const auto available = limits_.density - counts_.density;
@@ -193,28 +188,32 @@ bool FarFrozenCaptureWork::ChargeDensity() {
     return ChargeDensity(1);
 }
 bool FarFrozenCaptureWork::ChargeDensity(std::uint64_t count) {
-    if (!CheckDeadline() || !count || count > limits_.density - counts_.density ||
-        (transaction_ && !transaction_->ChargeDensity(count))) {
-        return false;
-    }
-    counts_.density += count;
-    return true;
+    return CheckDeadline() && Charge(&Counts::density, count);
 }
 bool FarFrozenCaptureWork::ChargeWater() {
-    if (!CheckDeadline() || counts_.water >= limits_.water ||
-        (transaction_ && !transaction_->ChargeWater())) {
+    return CheckDeadline() && Charge(&Counts::water, 1);
+}
+// The caller has just checked every deadline of the whole transaction chain.
+bool FarFrozenCaptureWork::Charge(std::uint64_t Counts::*kind, std::uint64_t count) {
+    if (!count || count > limits_.*kind - counts_.*kind ||
+        (transaction_ && !transaction_->Charge(kind, count))) {
         return false;
     }
-    ++counts_.water;
+    counts_.*kind += count;
     return true;
 }
 bool FarFrozenCaptureWork::CheckDeadline() {
+    FarFrozenCaptureDeadline::Reading look;
+    return CheckDeadline(look);
+}
+bool FarFrozenCaptureWork::CheckDeadline(FarFrozenCaptureDeadline::Reading& look) {
     source_changed_ = source_changed_ || (current_ && !current_(source_context_));
     if (source_changed_) {
         return false;
     }
-    const bool transaction_ok = !transaction_ || transaction_->CheckDeadline();
-    deadline_exceeded_ = deadline_exceeded_ || deadline_.expired() || source_deadline_.expired() ||
+    const bool transaction_ok = !transaction_ || transaction_->CheckDeadline(look);
+    deadline_exceeded_ = deadline_exceeded_ || deadline_.expired(look) ||
+                         source_deadline_.expired(look) ||
                          (transaction_ && transaction_->deadline_exceeded());
     return transaction_ok && !deadline_exceeded_ && !source_changed();
 }
@@ -328,9 +327,11 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
         return result;
     }
     auto& work = *work_;
+    // The check after one step also serves the start of the next.
+    FarFrozenCaptureDeadline::Reading look;
     try {
         while (result.work < budget) {
-            if (input_ && result.work != 0 && limits_.ShouldYield())
+            if (input_ && result.work != 0 && limits_.ShouldYield(look))
                 break;
             if (input_ &&
                 (!input_->owner || !input_->current || !input_->current(input_->owner.get()))) {
@@ -339,7 +340,7 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
             }
             // Preserve synchronous preflight refusal precedence and allocation timing.
             if (phase_ != Phase::Source && phase_ != Phase::Validate && phase_ != Phase::Allocate &&
-                !work.CheckDeadline()) {
+                !work.CheckDeadline(look)) {
                 result.error = WorkError(work);
                 break;
             }
@@ -347,6 +348,7 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
             std::uint64_t units = 1;
             const auto remaining = budget - result.work;
             ++result.work;
+            look = {};
             result.error = Step(remaining, units);
             result.work += units - 1;
             if (result.error != Error::None) {
@@ -356,7 +358,7 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
                 result.error = Error::IdentityMismatch;
                 break;
             }
-            if (units > 1 && !work.CheckDeadline()) {
+            if (units > 1 && !work.CheckDeadline(look)) {
                 result.error = WorkError(work);
                 break;
             }

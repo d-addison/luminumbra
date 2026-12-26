@@ -113,11 +113,29 @@ struct FarFrozenRegion {
 // clock/context must outlive synchronous capture and any retained source or cursor.
 // A null clock leaves the existing frame and operation allowances in force.
 struct FarFrozenCaptureDeadline {
+    // One look at a clock, for deadlines checked together with no work between.
+    // Keep it local to such a check: a reading kept across work would be stale.
+    class Reading {
+        friend struct FarFrozenCaptureDeadline;
+        std::uint64_t (*now_)(const void*) noexcept = nullptr;
+        const void* context_ = nullptr;
+        std::uint64_t value_ = 0;
+    };
     std::uint64_t (*now)(const void*) noexcept = nullptr;
     const void* context = nullptr;
     std::uint64_t expires_at = 0;
     bool expired() const {
         return now && now(context) >= expires_at;
+    }
+    bool expired(Reading& reading) const {
+        if (!now)
+            return false;
+        if (reading.now_ != now || reading.context_ != context) {
+            reading.now_ = now;
+            reading.context_ = context;
+            reading.value_ = now(context);
+        }
+        return reading.value_ >= expires_at;
     }
 };
 // Transaction accounting. Charge immediately before each callback,
@@ -147,6 +165,7 @@ public:
     std::uint64_t RemainingDensity() const;
     bool ChargeWater();
     bool CheckDeadline();
+    bool CheckDeadline(FarFrozenCaptureDeadline::Reading& reading);
     bool deadline_exceeded() const {
         return deadline_exceeded_ || (transaction_ && transaction_->deadline_exceeded());
     }
@@ -158,6 +177,7 @@ public:
     }
 
 private:
+    bool Charge(std::uint64_t Counts::*kind, std::uint64_t count);
     Counts limits_;
     Counts counts_;
     FarFrozenCaptureWork* transaction_;
@@ -182,6 +202,9 @@ struct FarFrozenCaptureLimits {
     const FarFrozenCaptureDeadline* frame_slice = nullptr;
     bool ShouldYield() const {
         return frame_slice && frame_slice->expired();
+    }
+    bool ShouldYield(FarFrozenCaptureDeadline::Reading& reading) const {
+        return frame_slice && frame_slice->expired(reading);
     }
 };
 enum class FarFrozenCaptureError : std::uint8_t {
