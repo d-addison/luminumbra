@@ -31,6 +31,7 @@
 #include "ActiveRegionLedger.h"
 #include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
+#include "GrownTrunks.h"
 #include "PlaceDiscovery.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
@@ -455,6 +456,10 @@ public:
     bool LoadWorldStateFrom(const std::filesystem::path& save_dir);
     std::size_t GetLastLoadedChunkCount() const {
         return m_lastLoadedChunkCount;
+    }
+    // What keeping the solid trunks of planted plants up to date cost so far.
+    const World::GrownTrunkTracker::Work& grown_trunk_work() const {
+        return m_grownTrunks.work();
     }
     // Nonempty admitted snapshot state, including durable records outside initial
     // resident retention. Empty initial snapshots leave fresh-world boot enabled.
@@ -1796,6 +1801,7 @@ private:
         luminumbra::core::SimulationClock::kCanonicalTickRateHz, 2u};
     luminumbra::simulation::OrderedEventBus m_simulationEventBus;
     std::shared_ptr<Systems::SHIELD_WorldSystem> m_worldSystem;
+    World::GrownTrunkTracker m_grownTrunks;
     std::unique_ptr<DrinkingPlaces> m_drinkingPlaces; // derived from the terrain, never saved
     std::unique_ptr<Systems::WaterSystem> m_waterSystem;
     std::unique_ptr<Systems::WindFieldSystem> m_windFieldSystem;

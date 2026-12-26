@@ -5,11 +5,15 @@
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/GrazeableComponent.h"
 #include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GrownTrunks.h"
@@ -24,11 +28,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -192,6 +198,154 @@ TEST(SceneSolidsTest, FellingAPlantChangesOnlyItsColumn) {
 
 // ---- places ----------------------------------------------------------------
 
+std::vector<body::RockPose> Bare(int, int) {
+    return {};
+}
+
+// What a full rebuild from the registry would give, column by column.
+void ExpectFullRebuild(const entt::registry& registry, const SceneSolids& solids, int columns) {
+    SceneSolids full({}, Bare);
+    full.SetGrown(GrownTrunks(registry));
+    for (int z = 0; z < columns; ++z)
+        for (int x = 0; x < columns; ++x) {
+            const auto expected = full.column(x, z, nullptr);
+            const auto actual = solids.column(x, z, nullptr);
+            ASSERT_EQ(actual != nullptr, expected != nullptr) << x << ", " << z;
+            if (!expected)
+                continue;
+            ASSERT_EQ(actual->digest, expected->digest) << x << ", " << z;
+            ASSERT_TRUE(std::ranges::equal(
+                actual->poses, expected->poses, {}, &body::RockPose::id, &body::RockPose::id));
+        }
+}
+
+TEST(SceneSolidsTest, AnUnchangedWorldMakesNoTrunkAndOnlyChangedPlantsAreMade) {
+    for (const int count : {1000, 4000, 16000}) {
+        SCOPED_TRACE(count);
+        entt::registry registry;
+        std::vector<entt::entity> plants;
+        // One plant in each column, 128 columns wide.
+        const auto at = [](int i) {
+            return Vec3((i % 128) * kColumn + 4, 8, (i / 128) * kColumn + 4);
+        };
+        for (int i = 0; i < count; ++i)
+            plants.push_back(Plant(registry, at(i), C::PlantStage::Fruiting));
+        SceneSolids solids({}, Bare);
+        GrownTrunkTracker tracker;
+        tracker.Refresh(registry, solids);
+        EXPECT_EQ(tracker.work().full, 1u);
+        EXPECT_EQ(tracker.work().trunks, static_cast<std::uint64_t>(count));
+
+        auto before = tracker.work();
+        const auto done = [&](std::uint64_t trunks, std::uint64_t columns) {
+            tracker.Refresh(registry, solids);
+            const auto& now = tracker.work();
+            EXPECT_EQ(now.trunks - before.trunks, trunks);
+            EXPECT_EQ(now.columns - before.columns, columns);
+            EXPECT_EQ(now.full, before.full);
+            before = now;
+        };
+        const auto kept = solids.column(0, 0, nullptr);
+        done(0, 0);
+        done(0, 0);
+        // Food above the healthy form does not change the trunk.
+        registry.emplace<C::GrazeableComponent>(plants[1]).biomass = 0.9f;
+        done(0, 0);
+        registry.get<C::GrazeableComponent>(plants[1]).biomass = 0.5f; // grazed
+        done(0, 1);
+        registry.get<C::GrazeableComponent>(plants[1]).biomass = 1.0f; // grown back
+        done(1, 1);
+        registry.get<C::TransformComponent>(plants[2]).position = at(3); // old and new column
+        done(1, 2);
+        registry.destroy(plants[4]);
+        done(0, 1);
+        const auto born = Plant(registry, at(4), C::PlantStage::Juvenile); // takes the index again
+        done(0, 0);
+        registry.get<C::PlantGrowthComponent>(born).stage =
+            static_cast<std::uint8_t>(C::PlantStage::Mature);
+        done(1, 1);
+        done(0, 0);
+        EXPECT_EQ(solids.column(0, 0, nullptr), kept) << "an unchanged column was made again";
+    }
+}
+
+TEST(SceneSolidsTest, ChangedPlantsGiveTheSameColumnsAsAFullRebuild) {
+    constexpr int kColumns = 4;
+    std::mt19937 random(2983);
+    const auto pick = [&](std::size_t limit) {
+        return random() % limit;
+    };
+    const auto place = [&] {
+        return Vec3(static_cast<float>(pick(kColumns * kColumn * 4)) / 4,
+                    8,
+                    static_cast<float>(pick(kColumns * kColumn * 4)) / 4);
+    };
+    entt::registry registry;
+    std::vector<entt::entity> plants;
+    std::uint64_t next = 1000;
+    const auto add = [&] {
+        const auto plant =
+            Plant(registry, place(), static_cast<C::PlantStage>(pick(C::kPlantStageCount)));
+        if (pick(2) == 0) // some keep the id made from their handle
+            registry.emplace<C::SimulationIdentityComponent>(plant).id = next--;
+        plants.push_back(plant);
+    };
+    // More than the limit in some columns, so its cut is compared too.
+    for (int i = 0; i < 700; ++i)
+        add();
+    auto solids = std::make_unique<SceneSolids>(SolidShapes{}, Bare);
+    GrownTrunkTracker tracker;
+    tracker.Refresh(registry, *solids);
+    for (int step = 0; step < 400; ++step) {
+        SCOPED_TRACE(step);
+        for (std::size_t change = pick(4); change > 0; --change) {
+            const auto index = pick(plants.size());
+            const auto plant = plants[index];
+            switch (pick(7)) {
+                case 0: // grows, is harvested or sprouts again
+                    registry.get<C::PlantGrowthComponent>(plant).stage =
+                        static_cast<std::uint8_t>(pick(C::kPlantStageCount));
+                    break;
+                case 1:
+                    registry.get_or_emplace<C::GrazeableComponent>(plant).biomass =
+                        static_cast<float>(pick(9)) / 8;
+                    break;
+                case 2:
+                    registry.get<C::TransformComponent>(plant).position = place();
+                    break;
+                case 3:
+                    registry.get<C::PlantGenomeComponent>(plant).genes[pick(C::kPlantGeneCount)] =
+                        static_cast<float>(pick(9)) / 8;
+                    break;
+                case 4:
+                    registry.get<C::PlantGrowthComponent>(plant).species_id =
+                        pick(2) == 0 ? F::WildTreeSpecies() : std::uint16_t{77};
+                    break;
+                case 5: // eaten, burnt down or dug out
+                    registry.destroy(plant);
+                    plants[index] = plants.back();
+                    plants.pop_back();
+                    break;
+                default:
+                    add();
+            }
+        }
+        if (step == 200) // another world opens
+            solids = std::make_unique<SceneSolids>(SolidShapes{}, Bare);
+        if (step == 300) {
+            registry.clear();
+            plants.clear();
+            for (int i = 0; i < 300; ++i)
+                add();
+        }
+        tracker.Refresh(registry, *solids);
+        ExpectFullRebuild(registry, *solids, kColumns);
+        if (HasFatalFailure())
+            return;
+    }
+    EXPECT_EQ(tracker.work().full, 2u);
+}
+
 TEST(SceneSolidsTest, PlayersAndAnimalsStartBesideATrunk) {
     const auto world = FlatWorld();
     const Vec3 trunk{4.5f, world->GetTerrainHeightAt(4.5f, 4.5f), 4.5f};
@@ -283,7 +437,7 @@ protected:
         host = Open(WorldSceneSolids({}));
         guest = Open(WorldSceneSolids({}));
     }
-    std::unique_ptr<Peer> Open(const SceneSolidSource& solids) {
+    std::unique_ptr<Peer> Open(const SceneSolidSource& solids, bool owner = true) {
         auto peer = std::make_unique<Peer>();
         peer->session =
             Support::SessionBodyWorld(root.root_string(), jobs, peer->players, {}, [&](auto& game) {
@@ -291,7 +445,8 @@ protected:
                 if (std::string error; !game.RegisterPlayModules(error))
                     throw std::runtime_error(error);
             });
-        peer->session->ConfigureOwnerContinuation(peer->avatars, 0, false, false);
+        if (owner) // not the target of a checkpoint
+            peer->session->ConfigureOwnerContinuation(peer->avatars, 0, false, false);
         return peer;
     }
     static bool Tick(Peer& peer,
@@ -305,6 +460,18 @@ protected:
     }
     static body::ColumnRocksPtr Column(GameSession& session, int x, int z) {
         return session.GetWorldSystem()->collision_rocks(x, z);
+    }
+    // The solids of the session, against the solids of a new world with the same plants.
+    static void LikeFullRebuild(GameSession& session) {
+        auto full = WorldSceneSolids({})(*session.GetWorldSystem());
+        full->SetGrown(GrownTrunks(session.GetRegistry()));
+        for (int z = -2; z < 3; ++z)
+            for (int x = -2; x < 9; ++x) {
+                const auto expected = full->column(x, z, nullptr);
+                const auto actual = Column(session, x, z);
+                ASSERT_EQ(actual ? actual->digest : 0, expected ? expected->digest : 0)
+                    << x << ", " << z;
+            }
     }
     // A trunk that stands alone on nearly level, dry ground.
     static Tree Lone(GameSession& session) {
@@ -568,6 +735,142 @@ TEST_F(SolidSessionTest, AFelledPlantLetsABodyThroughInTheSameTick) {
     Plant(registry, tree.at, C::PlantStage::Fruiting);
     ASSERT_TRUE(Tick(*peer));
     EXPECT_NE(Column(*peer->session, x, z), nullptr) << "it grew back";
+}
+
+TEST_F(SolidSessionTest, PlantChangesKeepEveryWorldAlikeAndOneThatJoins) {
+    auto& a = *host->session;
+    auto& b = *guest->session;
+    ASSERT_EQ(Hash(a), Hash(b));
+    const auto change = [&](const auto& work) {
+        work(a.GetRegistry());
+        work(b.GetRegistry());
+    };
+    const auto& world = *a.GetWorldSystem();
+    std::array<Vec3, 6> places;
+    for (std::size_t i = 0; i < places.size(); ++i) {
+        const float x = 3 + 20 * static_cast<float>(i), z = 5;
+        places[i] = {x, world.GetTerrainHeightAt(x, z), z};
+    }
+    const auto plant = [](entt::registry& registry, std::size_t i) {
+        std::vector<entt::entity> found;
+        for (const auto entity : registry.view<const C::PlantTag>())
+            found.push_back(entity);
+        std::ranges::sort(found, {}, [&](auto e) { return F::PlantSimulationId(registry, e); });
+        return found.at(i);
+    };
+    const auto same = [&] {
+        for (GameSession* session : {&a, &b})
+            ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*session));
+        ASSERT_EQ(Hash(a), Hash(b));
+    };
+    const auto tick = [&] {
+        ASSERT_TRUE(Tick(*host));
+        ASSERT_TRUE(Tick(*guest));
+        same();
+    };
+    change([&](entt::registry& registry) {
+        for (const auto& at : places)
+            Plant(registry, at, C::PlantStage::Fruiting);
+    });
+    ASSERT_NO_FATAL_FAILURE(tick());
+    EXPECT_EQ(GrownTrunks(a.GetRegistry()).size(), places.size());
+    // The systems of the game run on these plants while the ticks pass.
+    for (int i = 0; i < 20; ++i)
+        ASSERT_NO_FATAL_FAILURE(tick());
+
+    change([&](entt::registry& registry) { // grazed
+        registry.get_or_emplace<C::GrazeableComponent>(plant(registry, 0)).biomass = 0.2f;
+    });
+    ASSERT_NO_FATAL_FAILURE(tick());
+    change([&](entt::registry& registry) { // harvested
+        F::FarmingController farm;
+        const auto target = plant(registry, 1);
+        registry.get<C::PlantGrowthComponent>(target).stage =
+            static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        ASSERT_TRUE(farm.Harvest(registry, target).harvestable);
+    });
+    ASSERT_NO_FATAL_FAILURE(tick());
+    change([&](entt::registry& registry) { // burnt, but it still stands
+        auto& fuel = registry.get_or_emplace<C::CombustibleComponent>(plant(registry, 2));
+        fuel.set_state(C::BurnState::Burnt);
+    });
+    ASSERT_NO_FATAL_FAILURE(tick());
+    change([&](entt::registry& registry) { registry.destroy(plant(registry, 3)); }); // dug out
+    ASSERT_NO_FATAL_FAILURE(tick());
+
+    // A third player joins from a checkpoint of the host.
+    RuntimeCheckpointReport report;
+    std::string bytes, error;
+    const auto frozen = RuntimeCheckpoint::Capture(a, report);
+    ASSERT_TRUE(frozen) << report.error;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    auto joined = Open(WorldSceneSolids({}), false);
+    const auto world_joined =
+        RuntimeCheckpoint::Restore(bytes, std::move(joined->session), root.path(), report);
+    ASSERT_TRUE(world_joined) << report.error;
+    auto& c = world_joined->session();
+    ASSERT_TRUE(joined->players.BindRestored(c, error)) << error;
+    ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(c));
+    for (int i = 0; i < 5; ++i) {
+        Luminumbra::Net::SessionTickRecord record;
+        record.tick = c.GetSimulationTickCount() + 1;
+        ASSERT_NO_FATAL_FAILURE(tick());
+        ASSERT_TRUE(Support::AdvanceSession(c, world_joined->avatars(), joined->players, record));
+        ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(c));
+        ASSERT_EQ(Hash(c), Hash(a));
+    }
+}
+
+TEST_F(SolidSessionTest, ASaveGivesTheSameTrunksAfterALoad) {
+    const auto open = [this] {
+        auto game = std::make_unique<GameSession>();
+        game->SetRootPath(root.root_string());
+        game->SetJobSystem(&jobs);
+        game->SetActiveRegionsEnabled(true);
+        game->SetSceneSolidSource(WorldSceneSolids({}));
+        std::string error;
+        if (!game->RegisterPlayModules(error))
+            throw std::runtime_error(error);
+        if (!game->CreateWorld("Plants", "1337", "default"))
+            throw std::runtime_error(game->GetWorldOpenError());
+        return game;
+    };
+    const auto tick = [](GameSession& game) {
+        return game.TickSimulation(game.GetSimulationClock().fixed_dt()) == 1u;
+    };
+    auto session = open();
+    ASSERT_TRUE(tick(*session));
+    auto& registry = session->GetRegistry();
+    std::vector<entt::entity> plants;
+    for (int i = 0; i < 4; ++i) {
+        const float x = 3 + 20 * static_cast<float>(i), z = 5;
+        plants.push_back(Plant(registry,
+                               {x, session->GetWorldSystem()->GetTerrainHeightAt(x, z), z},
+                               C::PlantStage::Fruiting));
+    }
+    ASSERT_TRUE(tick(*session));
+    registry.get_or_emplace<C::GrazeableComponent>(plants[0]).biomass = 0.2f;
+    registry.destroy(plants[1]);
+    ASSERT_TRUE(tick(*session));
+    ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*session));
+    const std::size_t standing = GrownTrunks(registry).size();
+    EXPECT_GE(standing, 2u);
+
+    const auto save = root.path() / "plants";
+    std::filesystem::create_directories(save);
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+    // Changes after the save must not survive the load.
+    registry.destroy(plants[2]);
+    ASSERT_TRUE(tick(*session));
+    const auto full = session->grown_trunk_work().full;
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    EXPECT_EQ(session->grown_trunk_work().full, full + 1);
+    EXPECT_EQ(GrownTrunks(session->GetRegistry()).size(), standing);
+    ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*session));
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(tick(*session));
+        ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*session));
+    }
 }
 
 TEST_F(SolidSessionTest, NobodyArrivesInsideATrunk) {

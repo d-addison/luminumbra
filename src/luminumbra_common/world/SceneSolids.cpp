@@ -9,10 +9,13 @@
 #include "luminumbra/core/Types.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace Luminumbra::World {
 namespace {
@@ -34,6 +37,17 @@ int CellOf(int column) {
 std::pair<int, int> ColumnOf(const glm::vec3& at) {
     return {static_cast<int>(std::floor(at.x / static_cast<float>(CHUNK_SIZE_X))),
             static_cast<int>(std::floor(at.z / static_cast<float>(CHUNK_SIZE_Z)))};
+}
+
+// Tells the owners of solids apart too. It never reaches a digest or a save.
+std::uint64_t NextRevision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
+
+bool SamePose(const body::RockPose& a, const body::RockPose& b) {
+    return std::tie(a.id, a.shape, a.origin, a.yaw, a.scale, a.stretch) ==
+           std::tie(b.id, b.shape, b.origin, b.yaw, b.scale, b.stretch);
 }
 
 void MakeLocal(body::RockPose& pose, const std::pair<int, int>& column) {
@@ -191,6 +205,7 @@ SceneSolids::SceneSolids(const SolidShapes& kit, Stands stands)
     shapes->insert(shapes->end(), trunks->begin(), trunks->end());
     for (std::size_t kind = 0; kind < kBoulderKinds; ++kind)
         shapes->push_back(Boulder(kind));
+    m_grown_revision = NextRevision();
     m_grown_shape = static_cast<std::uint32_t>(shapes->size());
     shapes->push_back(GrownShape());
     m_shapes = std::move(shapes);
@@ -252,24 +267,61 @@ body::ColumnRocksPtr SceneSolids::column(int x, int z, const body::ColumnRocksPt
     return result;
 }
 
+body::RockPose SceneSolids::GrownPose(const GrownTrunk& trunk, Key column) const {
+    body::RockPose pose{trunk.id, m_grown_shape, trunk.base, 0, trunk.radius};
+    pose.stretch = trunk.height / (kGrownHeight * trunk.radius);
+    MakeLocal(pose, column);
+    return pose;
+}
+
 void SceneSolids::SetGrown(std::vector<GrownTrunk> trunks) {
     std::ranges::sort(trunks, {}, &GrownTrunk::id);
-    if (trunks == m_grown)
-        return;
     std::map<Key, Poses> columns;
     for (const auto& trunk : trunks) {
         const auto column = ColumnOf(trunk.base);
-        body::RockPose pose{trunk.id, m_grown_shape, trunk.base, 0, trunk.radius};
-        pose.stretch = trunk.height / (kGrownHeight * trunk.radius);
-        MakeLocal(pose, column);
-        columns[column].push_back(pose);
+        columns[column].push_back(GrownPose(trunk, column));
     }
+    if (std::ranges::equal(columns, m_grown_columns, [](const auto& a, const auto& b) {
+            return a.first == b.first && std::ranges::equal(a.second, b.second, SamePose);
+        }))
+        return;
     // A changed column is made again when somebody asks. An equal one keeps its digest.
     for (const auto* set : {&m_grown_columns, &columns})
         for (const auto& [column, poses] : *set)
             m_columns.erase(column);
     m_grown_columns = std::move(columns);
-    m_grown = std::move(trunks);
+    m_grown_revision = NextRevision();
+}
+
+std::size_t SceneSolids::ChangeGrown(std::span<const GrownTrunk> gone,
+                                     std::span<const GrownTrunk> come) {
+    std::set<Key> changed;
+    for (const auto& trunk : gone) {
+        const auto column = ColumnOf(trunk.base);
+        const auto grown = m_grown_columns.find(column);
+        if (grown == m_grown_columns.end())
+            continue;
+        auto& poses = grown->second;
+        const auto pose = std::ranges::find(poses, trunk.id, &body::RockPose::id);
+        if (pose == poses.end())
+            continue;
+        poses.erase(pose);
+        if (poses.empty())
+            m_grown_columns.erase(grown);
+        changed.insert(column);
+    }
+    for (const auto& trunk : come) {
+        const auto column = ColumnOf(trunk.base);
+        auto& poses = m_grown_columns[column];
+        poses.insert(std::ranges::upper_bound(poses, trunk.id, {}, &body::RockPose::id),
+                     GrownPose(trunk, column));
+        changed.insert(column);
+    }
+    for (const auto& column : changed)
+        m_columns.erase(column);
+    if (!changed.empty())
+        m_grown_revision = NextRevision();
+    return changed.size();
 }
 
 SceneSolidSource WorldSceneSolids(SolidShapes kit) {

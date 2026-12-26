@@ -4896,7 +4896,7 @@ void GameSession::InstallRockField() {
 
 void GameSession::RefreshGrownTrunks() {
     if (m_worldSystem && m_worldSystem->scene_solids())
-        m_worldSystem->scene_solids()->SetGrown(World::GrownTrunks(m_registry));
+        m_grownTrunks.Refresh(m_registry, *m_worldSystem->scene_solids());
 }
 
 Vec3 GameSession::SpawnClearOfRocks(const Vec3& spawn) const {
@@ -10986,6 +10986,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     // Restore the farming refusal before input can reach an unfinished window,
     // including the interval between loading and the first simulation update.
     FoliageStep::Initialize(*this);
+    m_grownTrunks.Reset();
     RefreshGrownTrunks();
 
     // Commit the validated cursor only after every refusing load step passes.

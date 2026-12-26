@@ -77,6 +77,13 @@ public:
     // Replaces the grown plants. Only the columns that change get a new digest, which is what
     // makes physics rebuild them.
     void SetGrown(std::vector<GrownTrunk> trunks);
+    // The same for some of them. `gone` lists trunks as they were set. Returns how many
+    // columns changed; no other column is visited.
+    std::size_t ChangeGrown(std::span<const GrownTrunk> gone, std::span<const GrownTrunk> come);
+    // Never 0. A new one after every change, and no two objects ever share one.
+    [[nodiscard]] std::uint64_t grown_revision() const {
+        return m_grown_revision;
+    }
 
     // 0 without kit trees.
     [[nodiscard]] std::uint64_t trunk_kit_digest() const {
@@ -87,13 +94,15 @@ private:
     [[nodiscard]] const std::vector<::luminumbra::body::RockPose>& scenery(int x, int z) const;
 
     using Key = std::pair<int, int>;
+    [[nodiscard]] ::luminumbra::body::RockPose GrownPose(const GrownTrunk& trunk, Key column) const;
     std::shared_ptr<const std::vector<::luminumbra::body::RockShape>> m_shapes;
     std::uint32_t m_first = 0; // kit rocks come before the shapes of this class
     std::uint32_t m_grown_shape = 0;
     std::uint64_t m_digest = 0;
     std::uint64_t m_kit_trunks = 0;
     Stands m_stands;
-    std::vector<GrownTrunk> m_grown; // ascending id
+    std::uint64_t m_grown_revision = 0;
+    // Ascending id in each column.
     std::map<Key, std::vector<::luminumbra::body::RockPose>> m_grown_columns;
     mutable std::map<Key, std::vector<::luminumbra::body::RockPose>> m_scenery;
     mutable std::map<Key, bool> m_cells;
