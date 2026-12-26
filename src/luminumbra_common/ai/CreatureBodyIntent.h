@@ -29,6 +29,9 @@ inline void BlendCreatureSurvivalWishes(entt::registry& registry,
         auto& cr = sv.get<Comp::CreatureComponent>(e);
         if (cr.eaten && registry.all_of<BodyWishSource>(e))
             continue;
+        if (const auto* threat = registry.try_get<Comp::CreatureThreatComponent>(e);
+            threat && threat->steers)
+            continue;
         if (cr.last_action == static_cast<int>(CreatureAction::Drink)) {
             if (const auto* th = registry.try_get<Comp::ThirstComponent>(e)) {
                 cr.wish_x += th->wish_x;

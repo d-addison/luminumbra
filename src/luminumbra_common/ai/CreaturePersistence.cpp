@@ -601,6 +601,24 @@ void Fields(Archive& a, C::CreatureWoundComponent& c) {
     a("hit_tick", c.hit_tick);
 }
 
+void Fields(Archive& a, C::CreatureThreatComponent& c) {
+    a("stage", c.stage);
+    a("since", c.since);
+    a("until", c.until);
+    a("seen_tick", c.seen_tick);
+    a("target", c.target);
+    a("target_generation", c.target_generation);
+    a("aim_x_mm", c.aim_x_mm);
+    a("aim_z_mm", c.aim_z_mm);
+    a("chase_tick", c.chase_tick);
+    a("start_x_mm", c.start_x_mm);
+    a("start_z_mm", c.start_z_mm);
+    a("mark_tick", c.mark_tick);
+    a("mark_x_mm", c.mark_x_mm);
+    a("mark_z_mm", c.mark_z_mm);
+    a("strike_tick", c.strike_tick);
+}
+
 void Fields(Archive& a, C::AlarmComponent& c) {
     a("level", c.level);
     a("alarmed", c.alarmed);
@@ -955,6 +973,26 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(c->health > 0 && c->health <= kFullCreatureHealth && std::isfinite(c->from_x) &&
                     std::isfinite(c->from_z),
                 "invalid creature wound");
+    if (const auto* c = r.try_get<C::CreatureThreatComponent>(e)) {
+        // Far below the range, so that no distance overflows.
+        constexpr std::int32_t kMost = 1'000'000'000;
+        const auto within = [](std::int32_t value, std::int32_t most = kMost) {
+            return value >= -most && value <= most;
+        };
+        const bool winds_up = c->stage == C::CreatureThreatStage::WindUp;
+        const bool aims = c->aim_x_mm != 0 || c->aim_z_mm != 0;
+        const std::int32_t aim = winds_up ? 10'000 : 1'000'000;
+        const bool chased = c->chase_tick != 0;
+        Require(static_cast<unsigned>(c->stage) < C::kCreatureThreatStageCount && c->target != 0 &&
+                    c->since <= c->seen_tick && c->chase_tick <= c->seen_tick &&
+                    c->mark_tick <= c->seen_tick && c->strike_tick <= c->seen_tick &&
+                    within(c->aim_x_mm, aim) && within(c->aim_z_mm, aim) && within(c->start_x_mm) &&
+                    within(c->start_z_mm) && within(c->mark_x_mm) && within(c->mark_z_mm) &&
+                    (aims || !winds_up) &&
+                    (chased || c->stage == C::CreatureThreatStage::Warn ||
+                     c->stage == C::CreatureThreatStage::Leave),
+                "invalid creature threat");
+    }
     if (const auto* c = r.try_get<C::AlarmComponent>(e)) {
         flag(c->alarmed);
         Normal(c->level);
@@ -1166,6 +1204,8 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::CreatureFlightComponent>(entity), context);
         else if (it.key() == "Wound")
             Decode(data, registry.emplace<C::CreatureWoundComponent>(entity), context);
+        else if (it.key() == "Threat")
+            Decode(data, registry.emplace<C::CreatureThreatComponent>(entity), context);
         else if (it.key() == "Alarm")
             Decode(data, registry.emplace<C::AlarmComponent>(entity), context);
         else if (it.key() == "PackHunter")
@@ -1318,6 +1358,8 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
             record.components["Flight"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::CreatureWoundComponent>(e))
             record.components["Wound"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        if (const auto* c = registry.try_get<C::CreatureThreatComponent>(e))
+            record.components["Threat"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::AlarmComponent>(e))
             record.components["Alarm"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::PackHunterComponent>(e))
@@ -1590,6 +1632,7 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::CircadianComponent>(source, destination);
         copy.template operator()<C::CreatureFlightComponent>(source, destination);
         copy.template operator()<C::CreatureWoundComponent>(source, destination);
+        copy.template operator()<C::CreatureThreatComponent>(source, destination);
         copy.template operator()<C::AlarmComponent>(source, destination);
         copy.template operator()<C::PackHunterComponent>(source, destination);
         copy.template operator()<C::TerritoryComponent>(source, destination);

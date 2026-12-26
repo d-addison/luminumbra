@@ -94,6 +94,15 @@ inline std::string ComputeEcologySubHash(const entt::registry& registry) {
             bytes << ",w:" << wound->health << ',' << wound->from_x << ',' << wound->from_z << ','
                   << wound->hit_tick;
         }
+        // Only a hunter that deals with a player has this.
+        if (const auto* threat = registry.try_get<Comp::CreatureThreatComponent>(e)) {
+            bytes << ",h:" << static_cast<int>(threat->stage) << ',' << threat->since << ','
+                  << threat->until << ',' << threat->target << ',' << threat->target_generation
+                  << ',' << threat->aim_x_mm << ',' << threat->aim_z_mm << ','
+                  << threat->chase_tick << ',' << threat->start_x_mm << ',' << threat->start_z_mm
+                  << ',' << threat->mark_tick << ',' << threat->mark_x_mm << ','
+                  << threat->mark_z_mm << ',' << threat->strike_tick;
+        }
         bytes << ';';
     }
     return ::Luminumbra::Persistence::StableChecksum(bytes.str());

@@ -11,5 +11,24 @@
     0.2
   ],
   "biomes": ["tundra", "alpine", "woodland"],
-  "nocturnal": true
+  "nocturnal": true,
+  "attack": {
+    "notice_mm": 14000,
+    "boldness": 250,
+    "close": 900,
+    "injured": 700,
+    "hungry": 300,
+    "company": 350,
+    "warn_ticks": 60,
+    "windup_ticks": 15,
+    "recover_ticks": 45,
+    "reach_mm": 1800,
+    "chase_ticks": 240,
+    "chase_mm": 20000,
+    "calm_ticks": 2700,
+    "min_health_ppm": 500000,
+    "strike_speed_mm_s": 1800,
+    "strike_mass_g": 2000,
+    "strike_region": "edge"
+  }
 }

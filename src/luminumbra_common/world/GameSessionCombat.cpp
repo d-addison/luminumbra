@@ -37,14 +37,6 @@ constexpr double kCreatureHeightMm = 900.0;
 constexpr double kCreatureRadiusMm = 350.0;
 constexpr double kCreatureMassG = 40000.0;
 
-// Persistent creatures have a stable number. The others exist only in this
-// session, so their handle is enough.
-std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity) {
-    if (const auto* identity = registry.try_get<Comp::SimulationIdentityComponent>(entity))
-        return identity->id;
-    return (std::uint64_t{1} << 40) | entt::to_integral(entity);
-}
-
 std::int64_t Millimetres(double metres) {
     return std::llround(metres * 1000.0);
 }
@@ -108,7 +100,7 @@ std::vector<luminumbra::game::CombatTarget> GameSession::CreaturesNear(std::span
         if (const auto* genome = m_registry.try_get<Comp::CreatureGenomeComponent>(entity))
             scale = std::clamp(static_cast<double>(genome->size_scale), 0.1, 10.0);
         luminumbra::game::CombatTarget target;
-        target.id = CreatureId(m_registry, entity);
+        target.id = luminumbra::ai::CreatureId(m_registry, entity);
         target.feet_mm = {Millimetres(at.x), Millimetres(at.y), Millimetres(at.z)};
         target.height_mm = static_cast<std::int32_t>(std::lround(kCreatureHeightMm * scale));
         target.radius_mm = static_cast<std::int32_t>(std::lround(kCreatureRadiusMm * scale));
@@ -359,7 +351,7 @@ void GameSession::HurtCreatureTarget(std::uint64_t id,
                                      const std::array<std::int64_t, 3>& from_mm) {
     const auto view = m_registry.view<Comp::CreatureComponent>();
     const auto entity = std::ranges::find_if(
-        view, [&](const auto candidate) { return CreatureId(m_registry, candidate) == id; });
+        view, [&](const auto candidate) { return luminumbra::ai::CreatureId(m_registry, candidate) == id; });
     if (entity == view.end())
         return;
     const auto body = std::ranges::find(m_bodyParticipants, *entity, &BodyParticipant::entity);

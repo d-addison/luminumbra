@@ -37,6 +37,7 @@
 #include "../core/FilesystemPath.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "../world/WorldgenFileReader.h"
+#include "CreatureAttackParams.h"
 #include "CreatureBrain.h" // CreatureBrainParams (per-species IAUS overrides)
 #include "CreatureFlightParams.h"
 #include "CreatureGenome.h" // SpeciesGenomeRanges (per-species gene bounds)
@@ -69,6 +70,8 @@ struct CreatureSpecies {
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
     // Flight data. Empty = the species never leaves the ground (and gets no flight state).
     std::optional<CreatureFlightParams> flight;
+    // How it attacks players. Empty = it never does.
+    std::optional<CreatureAttackParams> attack;
     // Damage points an animal of ordinary size takes before it dies (ai/CreatureWounds.h).
     std::uint32_t health_points = kDefaultCreatureHealthPoints;
 
@@ -173,6 +176,15 @@ ParseCreatureSpecies(const nlohmann::json& j, CreatureSpecies& out, std::string&
             return false;
         }
         out.flight = params;
+    }
+    if (j.contains("attack")) {
+        CreatureAttackParams params;
+        std::string reason;
+        if (!ParseCreatureAttack(j.at("attack"), params, reason)) {
+            err = "creature species '" + out.id + "': " + reason;
+            return false;
+        }
+        out.attack = params;
     }
     // Strict as well: a wrong number would silently change how hard the animal is to kill.
     if (j.contains("health")) {

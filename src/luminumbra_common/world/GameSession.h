@@ -139,6 +139,7 @@ class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
 class BodyHealthModule;
+class HunterAttacks;
 class BodyNeedsModule;
 class BodyPacks;
 class WorldContainers;
@@ -705,6 +706,9 @@ public:
     // Capacity/lifespan use fixed session rules until a versioned config identity admits
     // overrides. Low-level tick callers can still use fast synthetic lifecycle tuning.
     void SetReproductionTuning(const luminumbra::ai::ReproductionTuning& t);
+    [[nodiscard]] const luminumbra::ai::ReproductionTuning& ReproductionRules() const {
+        return m_reproductionTuning;
+    }
     void SetCircadianAmplitude(float a) {
         m_circadianAmplitude = a;
     }
@@ -1345,6 +1349,8 @@ public:
     [[nodiscard]] const BodyNeedsModule* Needs() const;
     // The health of everybody, and what a death costs. Null without the play modules.
     [[nodiscard]] BodyHealthModule* Health() const;
+    // The hunting animals that attack players. Null without the play modules.
+    [[nodiscard]] HunterAttacks* Hunters() const;
     // What the players carry beside the hand. Null without the play modules.
     [[nodiscard]] BodyPacks* Packs() const;
     // The containers that stand in the world. Null without the play modules.

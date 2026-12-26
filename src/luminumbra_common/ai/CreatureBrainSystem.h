@@ -493,9 +493,15 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // wanted, and a predator does too.
         const auto* wound = reg.try_get<Comp::CreatureWoundComponent>(e);
         const bool hurt = wound && wound->flees;
+        // A hunter that deals with a player goes where world/HunterAttacks.h sends it.
+        const auto* threat = reg.try_get<Comp::CreatureThreatComponent>(e);
+        const bool steered = !hurt && threat && threat->steers;
         const CreatureAction act =
             hurt ? CreatureAction::Flee
-                 : DecideCreatureAction(
+            : steered
+                ? (threat->stage == Comp::CreatureThreatStage::Leave ? CreatureAction::Wander
+                                                                     : CreatureAction::Hunt)
+                : DecideCreatureAction(
                        s, species_definition ? species_definition->brain : CreatureBrainParams{});
         cr.last_action = static_cast<int>(act);
 
@@ -554,6 +560,11 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 break;
         }
 
+        if (steered) {
+            dirx = threat->go_x;
+            dirz = threat->go_z;
+        }
+
         // Normalize the action heading to a unit direction so herd flocking (a unit-scale
         // steer) blends in at a comparable weight.
         float adirx = 0.0f, adirz = 0.0f;
@@ -567,7 +578,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // SAME-ROLE neighbours (from the pre-tick snapshot) so prey flee as a coherent herd
         // (and predators can pack) instead of each moving alone. A lone creature has no
         // same-role neighbour -> zero steer -> behaviour unchanged (keeps the 1v1 tests exact).
-        if (!instinct && (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
+        if (!instinct && !steered &&
+            (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
                           act == CreatureAction::Wander)) {
             // Radius-query the SAME-ROLE grid for the 3x3 cell block around self (cell size ==
             // neighbour radius, so this is a superset of every neighbour within the cohesion

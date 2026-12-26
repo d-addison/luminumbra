@@ -2,6 +2,7 @@
 
 #include "../components/AlarmComponents.h"
 #include "../components/MortalComponents.h"
+#include "../components/SimulationIdentityComponent.h"
 #include "CreatureSpeciesRegistry.h"
 
 #include <algorithm>
@@ -37,6 +38,12 @@ std::uint32_t CreatureHealthAt(const C::CreatureWoundComponent& wound,
     const auto healing = std::min<std::uint64_t>(since - rules.rest_ticks, kFullCreatureHealth);
     return static_cast<std::uint32_t>(
         std::min<std::uint64_t>(wound.health + healing * rules.heal_per_tick, kFullCreatureHealth));
+}
+
+std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity) {
+    if (const auto* identity = registry.try_get<C::SimulationIdentityComponent>(entity))
+        return identity->id;
+    return (std::uint64_t{1} << 40) | entt::to_integral(entity);
 }
 
 CreatureHurt HurtCreature(entt::registry& registry,

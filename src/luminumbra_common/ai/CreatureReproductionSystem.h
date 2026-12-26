@@ -259,6 +259,9 @@ RunMateSeekingOnTick(entt::registry& reg,
         auto& cr = view.get<Comp::CreatureComponent>(self.e);
         if (cr.last_action == static_cast<int>(CreatureAction::Flee))
             continue; // survival first
+        if (const auto* threat = reg.try_get<Comp::CreatureThreatComponent>(self.e);
+            threat && threat->steers)
+            continue;
         float best = tuning.mate_seek_radius, mx = 0.0f, mz = 0.0f;
         std::size_t best_index = snap.size();
         mates.Visit(self.x, self.z, [&](std::size_t candidate) {

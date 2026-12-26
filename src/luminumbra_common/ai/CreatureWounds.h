@@ -38,6 +38,10 @@ CreatureHealthAt(const Luminumbra::Components::CreatureWoundComponent& wound,
                  std::uint64_t tick,
                  const CreatureWoundRules& rules = {});
 
+// The number of a creature in combat, for example CombatTarget::id. Persistent creatures have a
+// stable one. The others exist only in this session, so their handle is enough.
+[[nodiscard]] std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity);
+
 enum class CreatureHurt : std::uint8_t {
     Nothing,
     Wounded,
