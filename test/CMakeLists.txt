@@ -6152,6 +6152,11 @@ if(_vl_python)
     add_test(NAME GroundTextureGenerator
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_ground_textures.py)
     set_tests_properties(GroundTextureGenerator PROPERTIES LABELS "tools" TIMEOUT 300)
+    # A generated figure with one clothing fault at a time: each must turn its own check red.
+    add_test(NAME CharacterLookCheck
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_character_look_check.py)
+    set_tests_properties(CharacterLookCheck PROPERTIES LABELS "tools" TIMEOUT 300
+        ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     add_test(NAME CaptureRepetition
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_capture_repetition.py)
     set_tests_properties(CaptureRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 60)

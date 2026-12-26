@@ -587,6 +587,20 @@ same skeleton: point `--source` at the new folder and, when that folder has no r
   reads the Lowhead and Dipsnout packs from `LUMINUMBRA_GAME_ROOT` (or the working folder) and
   skips when none is installed.
 
+#### Checking the clothes of a delivered model
+
+`python3 -I -B tools/assets/character_look_check.py <figure>.glb` plays every clip at 60 frames a
+second and fails when a coat or cape corner jumps. The limit comes from the limb under the cloth
+and from its free swing, never from the cloth's own movement. Joints that begin with `skirt_` or
+`hem_` are a coat, those that begin with `cape_` a cape; a figure without them has nothing to check.
+
+With `--parts <figure>.parts.json --checks tools/assets/character_looks/<race>.json` it also runs
+the limits kept for that figure: feet on the floor, limbs passing through the coat, spots showing
+through it, a crest in one piece, and so on. The head of the tool lists the kinds and the layout of
+the parts file, which is made with the GLB and, like it, is not committed. Give a new figure its
+own limits file. A kind that no existing limits file uses is worth a fault of its own in
+`tools/assets/test_character_look_check.py`, which shows that each check turns red on a bad figure.
+
 ### Animals
 
 - **File set**, in `game-assets/creatures/<species>/`: the mesh `.lmesh`, `idle` and `walk`
