@@ -2279,6 +2279,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
                                        .static_model_texture_array = {},
                                        .static_model_tex = input.static_model_tex,
                                        .detail = &casterDetail};
+    GBufferDrawStats lastStats;
     const auto populate = [&](const char* key, std::size_t count, const glm::vec3& position) {
         entities.clear();
         for (std::size_t i = 0; i < count; ++i) {
@@ -2290,6 +2291,7 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
         glCullFace(GL_BACK);
         const auto stats = pass.execute_external(ctx, entities, input);
+        lastStats = stats;
         EXPECT_EQ(stats.invalid_program_refusals, 0u);
         pass.prepare_shadow_casters(ctx, entities, input.tree_impostor_enabled);
     };
@@ -2343,6 +2345,25 @@ TEST(PassContext, ShadowTreeCasterSelectionBoundsDistanceAndMaterialRules) {
         EXPECT_EQ(depth < 1.0f, covered);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
     };
+    // A bush takes its coarser meshes by distance, on the way from the cache to the draw.
+    for (std::uint32_t level = 1; level <= 3; ++level) {
+        std::vector<std::uint32_t> indices;
+        for (std::uint32_t i = 0; i < 3 * (level + 1); ++i)
+            indices.push_back(i % 3);
+        pass.register_cached_mesh(
+            "procgen://bush_shadow.lod" + std::to_string(level),
+            MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{0, .5f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                         indices));
+    }
+    ctx.lod_view = LodView::FromProjection(1080, 2.4f);
+    for (const auto& [distance, triangles] :
+         {std::pair{19.f, 1u}, {21.f, 2u}, {49.f, 2u}, {51.f, 3u}, {149.f, 3u}, {151.f, 4u}}) {
+        populate("procgen://bush_shadow", 1, {0, 0, -distance});
+        EXPECT_EQ(lastStats.static_prop_triangles, triangles) << distance;
+    }
+    ctx.lod_view = {};
     populate("procgen://tree_shadow_leaf", 0, {0, 0, -3});
     EXPECT_EQ(countCasters(), 0u);
     for (const char* key : {"procgen://bush_shadow", "procgen://prop_shadow"}) {
