@@ -9,6 +9,8 @@ body#hud { background-color: transparent; decorator: none; }
 .hud-version { color: $muted; font-size: 0.875rem; }
 .hud-farming strong, .hud-farming-label { color: $accent; }
 .hud-farming { top: 92dp; right: 28dp; width: 352dp; max-width: 44%; }
+/* Messages sit left of the version and farming panels, never over them. */
+#hud .notification { top: 24dp; right: 396dp; }
 .hud-farming-label { margin-right: 12dp; text-transform: uppercase; }
 .hud-farming-crop { margin: 8dp 0; }
 .hud-farming-hint { color: $muted; font-size: 0.9375rem; }

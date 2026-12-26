@@ -1505,6 +1505,26 @@ TEST(UiSmokeTest, TheUnfinishedWorldNoticeStaysUntilItIsWithdrawn) {
         EXPECT_GE(note->GetAbsoluteOffset(Rml::BoxArea::Border).x, 0.0f);
         EXPECT_LE(note->GetAbsoluteOffset(Rml::BoxArea::Border).x + note->GetOffsetWidth(),
                   static_cast<float>(width));
+        // The message covers neither the version box nor the farming panel below it.
+        auto* farming = doc->GetElementById("farming_panel");
+        ASSERT_NE(farming, nullptr);
+        farming->SetClass("hidden", false);
+        ui.Update();
+        const auto note_at = note->GetAbsoluteOffset(Rml::BoxArea::Border);
+        for (const auto* id : {"version", "farming_panel"}) {
+            auto* other = doc->GetElementById(id);
+            ASSERT_NE(other, nullptr) << id;
+            ASSERT_TRUE(other->IsVisible()) << id;
+            const auto other_at = other->GetAbsoluteOffset(Rml::BoxArea::Border);
+            EXPECT_GT(other->GetOffsetWidth(), 0.0f) << id;
+            EXPECT_TRUE(note_at.x + note->GetOffsetWidth() <= other_at.x ||
+                        other_at.x + other->GetOffsetWidth() <= note_at.x ||
+                        note_at.y + note->GetOffsetHeight() <= other_at.y ||
+                        other_at.y + other->GetOffsetHeight() <= note_at.y)
+                << id << " at width " << width;
+        }
+        farming->SetClass("hidden", true);
+        ui.Update();
         ASSERT_TRUE(
             CaptureUiPng([&] { ui.Render(); },
                          gl.window(),
