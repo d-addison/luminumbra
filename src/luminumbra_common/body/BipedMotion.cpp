@@ -321,6 +321,13 @@ SweepFault BipedModules::Decide(const DecideInput& in, BodyState& proposed, Deci
     out.velocity_mm_s = {static_cast<int>(velocity.x),
                          air ? previous.velocity_mm_s[1] : 0,
                          static_cast<int>(velocity.z)};
+    // A body pressed into a wall may slide no faster than this wish gives.
+    // Coasting to a stop has no wish and is left to brake on its own.
+    if (moving) {
+        out.has_wish = true;
+        out.wish_mm_s = {static_cast<int>(wish.x), static_cast<int>(wish.z)};
+        out.wish_basis_mm_s = {out.velocity_mm_s[0], out.velocity_mm_s[2]};
+    }
     out.mass_g = mods.mass_g;
     proposed.gait = static_cast<std::uint8_t>(!moving ? 0 : mods.limp ? 5 : gait + 1);
     out.stamina_cost = AdvanceResources(

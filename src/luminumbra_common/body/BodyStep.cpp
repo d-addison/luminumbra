@@ -264,6 +264,15 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         const BodyEntry& entry = entries[item.index];
         MotionRequest request;
         request.delta_yaw = item.decision.delta_yaw;
+        if (item.decision.has_wish &&
+            item.decision.velocity_mm_s[0] == item.decision.wish_basis_mm_s[0] &&
+            item.decision.velocity_mm_s[2] == item.decision.wish_basis_mm_s[1]) {
+            // Knocks are not the controller's wish: they stay free to slide.
+            request.limit_slide = true;
+            for (std::size_t i = 0; i < 2; ++i)
+                request.wish_mm_s[i] = SaturateI32(
+                    static_cast<std::int64_t>(item.decision.wish_mm_s[i]) + item.impulse[2 * i]);
+        }
         MotionResult motion;
         auto profile = entry.profile;
         if (item.decision.suspend_gravity)

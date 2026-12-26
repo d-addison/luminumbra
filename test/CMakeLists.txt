@@ -628,6 +628,7 @@ add_executable(common_tests
     physics/BodyContactCourse_test.cpp
     physics/BodyConformance_test.cpp
     physics/BipedFeelOracle_test.cpp
+    physics/BodyWallSlide_test.cpp
     physics/HeldObjectCustody_test.cpp
     common/BodyAimTrace_test.cpp
     common/MeleePhase_test.cpp

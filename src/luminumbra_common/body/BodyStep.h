@@ -158,6 +158,16 @@ struct Decision {
     // Optional cleared action pose, immutable through Contacts. Posture still
     // selects the shapes to commit for the following tick.
     const SweepShapeSet* travel_shapes = nullptr;
+    // What the controller wants on the ground, before any contact. A wall
+    // contact limits how fast the body may slide along it to what this wish
+    // itself would give against the same wall (BodyMotion.h, wall slide). It
+    // holds only while `velocity_mm_s` still has the horizontal value the
+    // controller produced (`wish_basis_mm_s`): a module that rewrites the
+    // velocity (an action, a fall recovery, buoyancy) switches the limit off.
+    // Unset leaves every contact as it was.
+    bool has_wish = false;
+    std::array<std::int32_t, 2> wish_mm_s{};       // x, z
+    std::array<std::int32_t, 2> wish_basis_mm_s{}; // x, z of the velocity it came with
 };
 
 // Strafe and Forward axes scaled by pace, turned by the post-look yaw. A
