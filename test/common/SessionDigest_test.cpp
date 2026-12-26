@@ -454,7 +454,7 @@ private:
 TEST(SessionDigestRuntime, EveryRuntimeSlotChangesTheDigest) {
     const WorldStreamingState state;
     const auto digest = [&](const P::AuthorityRuntimeHashes& runtime,
-                            std::optional<P::SessionRegionDigests> regions = std::nullopt) {
+                            const std::optional<P::SessionRegionDigests>& regions = std::nullopt) {
         return P::ComputeSessionDigest(state, 3, regions, runtime);
     };
     const P::AuthorityRuntimeHashes empty;
@@ -657,8 +657,7 @@ TEST_F(SessionDigestSession, ASavedAndRestoredWorldHasTheSameDigest) {
     std::string error;
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
     const auto restored = joined.Hash(copy->session());
-    ASSERT_TRUE(restored.has_value());
-    EXPECT_EQ(*restored, Hash(*host));
+    EXPECT_EQ(restored, std::optional<std::uint64_t>(Hash(*host)));
 }
 
 TEST_F(SessionDigestSession, SessionCheckFormatsNoTextAndFoldsTheWorldDirectly) {
