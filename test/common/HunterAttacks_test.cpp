@@ -272,7 +272,8 @@ TEST_F(HunterAttacksTest, AWarningAndAWindUpAlwaysComeBeforeTheStrike) {
         for (int i = 0; i < 600 && hurt == 0; ++i) {
             ASSERT_TRUE(Tick());
             const auto stage = StageOf(hunter);
-            ASSERT_TRUE(stage) << "it let go";
+            if (!stage)
+                FAIL() << "it let go";
             if (stages.empty() || stages.back() != *stage)
                 stages.push_back(*stage);
             ++ticks[*stage];
@@ -455,8 +456,8 @@ TEST_F(HunterAttacksTest, OneHunterEngagesWhileTheOthersWait) {
             const auto* threat = ThreatOf(hunter);
             if (!threat)
                 continue;
-            dealing += threat->stage == Stage::Leave ? 0 : 1;
-            engaged += Attacks(hunter) ? 1 : 0;
+            dealing += threat->stage == Stage::Leave ? 0U : 1U;
+            engaged += Attacks(hunter) ? 1U : 0U;
             if (threat->strike_tick != 0 && strikes[hunter] != threat->strike_tick) {
                 strikes[hunter] = threat->strike_tick;
                 all.push_back(threat->strike_tick);
@@ -573,51 +574,71 @@ TEST_F(HunterAttacksTest, AFireKeepsHuntersAway) {
 
 // --- What it cannot reach ---
 
-TEST_F(HunterAttacksTest, AHunterThatCannotReachThePersonGivesUp) {
-    // The person stands in water that is too deep for the hunter on the shore, or a steep step lies
-    // between them.
+TEST_F(HunterAttacksTest, APersonOnAHighMoundIsOutOfReach) {
+    const float x = kX + 14.0f;
+    const float z = kZ;
+    const float ground = session->GetWorldSystem()->GetTerrainHeightAt(x, z);
+    ASSERT_TRUE(session->EditTerrain({x, ground + 1.0f, z}, 2.5f, true));
+    ASSERT_TRUE(Tick({Support::Arrival(2, Vec3(x, ground + 3.8f + 1.8f * 0.95f, z))}));
+    ASSERT_TRUE(Wait(30));
+    const auto* body = session->BodyRoster().Find(SessionBodyKey(2));
+    ASSERT_NE(body, nullptr);
+    ASSERT_GT(static_cast<float>(body->ledger.state().position_mm[1]) / 1000.0f, ground + 2.5f);
+    ASSERT_NO_FATAL_FAILURE(Weaken(2, kFullHealth / 4));
+    const auto before = Health(2).health;
+    const auto hunter = Hunter("gloomstalker", x + 7.0f, z, 1.0f);
+    ASSERT_TRUE(Until([&] { return Attacks(hunter); })) << "it tries";
+    ASSERT_TRUE(Until([&] { return In(hunter, Stage::Leave) || Health(2).health < before; }, 900))
+        << "it never stopped";
+    EXPECT_TRUE(In(hunter, Stage::Leave));
+    EXPECT_GE(Health(2).health, before);
+    // And it does not begin again at once.
+    ASSERT_TRUE(Wait(200));
+    EXPECT_FALSE(Attacks(hunter) || In(hunter, Stage::Warn));
+}
+
+TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
+    // The person stands on the shore and the hunter in water that is too deep to wade through.
     const auto* world = session->GetWorldSystem();
     const auto wet = [&](float x, float z) {
         return world->WaterLevelAt(x, z) - world->GetTerrainHeightAt(x, z);
     };
-    const auto stands = [&](float x, float z) {
-        for (const float dx : {-0.6f, 0.0f, 0.6f})
-            for (const float dz : {-0.6f, 0.0f, 0.6f})
-                if (std::abs(world->GetTerrainHeightAt(x + dx, z + dz) -
-                             world->GetTerrainHeightAt(x, z)) > 0.25f)
+    const auto deep = [&](float x, float z) {
+        for (const float dx : {-1.0f, 0.0f, 1.0f})
+            for (const float dz : {-1.0f, 0.0f, 1.0f})
+                if (wet(x + dx, z + dz) <= HunterAttacks::kTuning.wade_m)
                     return false;
-        return wet(x, z) < 0.9f;
+        return true;
     };
-    // Blocked farther from the person than any hunter reaches.
-    const auto blocked = [&](float x, float z, float dx, float dz, float away) {
-        for (float d = 2.8f; d < away; d += 0.3f)
-            if (wet(x + dx * d, z + dz * d) > 0.6f ||
-                world->GetTerrainHeightAt(x + dx * (d - 0.6f), z + dz * (d - 0.6f)) -
-                        world->GetTerrainHeightAt(x + dx * d, z + dz * d) >
-                    0.8f)
-                return true;
-        return false;
+    const auto fits = [&](float x, float z) {
+        std::string error;
+        return session->ProbeBodySpawn(Support::StandingEye(*session, x, z), error);
     };
     constexpr std::array<std::array<float, 2>, 4> kSides{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
     std::optional<std::array<float, 4>> found; // x, z of the person, x, z of the hunter
-    for (float x = -400.0f; x <= 400.0f && !found; x += 2.0f)
-        for (float z = -400.0f; z <= 400.0f && !found; z += 2.0f) {
-            if (!stands(x, z))
+    float deepest = 0.0f;
+    int shores = 0;
+    for (float x = -600.0f; x <= 600.0f && !found; x += 2.0f)
+        for (float z = -600.0f; z <= 600.0f && !found; z += 2.0f) {
+            const float water = wet(x, z);
+            deepest = std::max(deepest, water);
+            if (water > -0.1f || water < -3.0f)
                 continue;
             for (const auto [dx, dz] : kSides)
-                for (const float away : {4.0f, 6.0f, 8.0f}) {
-                    const float hx = x + dx * away;
-                    const float hz = z + dz * away;
-                    if (!found && stands(hx, hz) && wet(hx, hz) < 0.0f &&
-                        std::abs(world->GetTerrainHeightAt(x, z) -
-                                 world->GetTerrainHeightAt(hx, hz)) < 2.5f &&
-                        blocked(x, z, dx, dz, away))
-                        found = {x, z, hx, hz};
-                }
+                for (const float away : {6.0f, 8.0f, 10.0f})
+                    if (!found && deep(x + dx * away, z + dz * away)) {
+                        ++shores;
+                        if (fits(x, z))
+                            found = {x, z, x + dx * away, z + dz * away};
+                    }
         }
-    ASSERT_TRUE(found) << "this world has no such place";
+    if (!found)
+        FAIL() << "this world has no such place: " << shores << " shores, " << deepest << " m deep";
     const auto [x, z, from_x, from_z] = *found;
-    SCOPED_TRACE(testing::Message() << x << ' ' << z << " from " << from_x << ' ' << from_z);
+    SCOPED_TRACE(testing::Message()
+                 << x << ' ' << z << " from " << from_x << ' ' << from_z << ", water " << wet(x, z)
+                 << ", heights " << world->GetTerrainHeightAt(x, z) << ' '
+                 << world->GetTerrainHeightAt(from_x, from_z));
     ASSERT_NO_FATAL_FAILURE(Join(2, x, z));
     ASSERT_NO_FATAL_FAILURE(Weaken(2, kFullHealth / 4));
     const auto before = Health(2).health;
@@ -767,7 +788,7 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
         const auto& own = session->Health()->Find(id)->health;
         if (own.health < health && own.last == HurtBy::Creature) {
             ++run.strikes;
-            run.deaths += own.down() ? 1 : 0;
+            run.deaths += own.down() ? 1U : 0U;
         }
         health = own.health;
         if (i % (ticks / 10) == 0)
