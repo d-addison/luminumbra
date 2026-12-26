@@ -317,6 +317,13 @@ inline std::span<const HeavySubsystem> HeavySubsystemTable() {
          [](HeavyHashes& h) {
              h.world_hash += "x";
          }},
+        {"contributors",
+         true,
+         true,
+         nullptr,
+         [](HeavyHashes& h) {
+             h.sub.contributors["added"] += "x";
+         }},
     });
     return kTable;
 }
@@ -331,8 +338,8 @@ inline bool AuthoritativeStateEqual(const HeavyHashes& a, const HeavyHashes& b) 
             a.clock_bytes != b.clock_bytes || a.ledger_bytes != b.ledger_bytes ||
             a.sub.wind != b.sub.wind || a.sub.weather != b.sub.weather ||
             a.sub.aether != b.sub.aether || a.sub.aether_state != b.sub.aether_state ||
-            a.scent_hash != b.scent_hash || a.scent_bits != b.scent_bits ||
-            a.field_page_bytes != b.field_page_bytes) {
+            a.sub.contributors != b.sub.contributors || a.scent_hash != b.scent_hash ||
+            a.scent_bits != b.scent_bits || a.field_page_bytes != b.field_page_bytes) {
             return false;
         }
     }
