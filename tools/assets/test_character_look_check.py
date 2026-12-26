@@ -9,16 +9,19 @@ check made for it, and by no other.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import math
+import os
 import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -113,7 +116,8 @@ def meshes(fault):
     front = np.clip(0.5 + 6 * coat[0][:, 2], 0, 1)
     add("coat", coat, ("skirt_front", front), ("skirt_back", 1 - front))
     cape = [[(x, y, -0.14) for x in np.linspace(-0.2, 0.2, 6)] for y in np.linspace(1.4, 1.0, 6)]
-    add("cape", sheet(cape), ("cape_back", 1))
+    cape_weight = {"half-weight cape jumps": 0.5, "unweighted cape": 0}.get(fault, 1)
+    add("cape", sheet(cape), ("cape_back", cape_weight), ("chest", 1 - cape_weight))
 
     fan = np.radians(np.linspace(20, 160, 141))
     long = np.full(141, 0.13)
@@ -156,7 +160,7 @@ def clips(fault):
     if fault == "coat corner jumps":
         front = front.copy()
         front[20:23] += 60
-    if fault == "cape jumps":
+    if fault in ("cape jumps", "half-weight cape jumps"):
         cape = -8 - 3 * np.sin(phase)
         cape[40] -= 60
         walk["cape_back", "rotation"] = turned(cape)
@@ -174,7 +178,7 @@ def clips(fault):
     return {"idle": {("hips", "translation"): hips}, "walk": walk, "crouch": crouch}
 
 
-def write_figure(folder, fault=""):
+def write_figure(folder, fault="", edit=None):
     """figure.glb and figure.parts.json"""
     blob, views, accessors = bytearray(), [], []
 
@@ -236,8 +240,10 @@ def write_figure(folder, fault=""):
         "animations": animations,
         "accessors": accessors,
         "bufferViews": views,
-        "buffers": [{"byteLength": len(blob)}],
     }
+    if edit:
+        edit(document, store)
+    document["buffers"] = [{"byteLength": len(blob)}]
     text = json.dumps(document).encode()
     text += b" " * (-len(text) % 4)
     size = 12 + 8 + len(text) + 8 + len(blob)
@@ -300,11 +306,128 @@ class CharacterLookCheck(unittest.TestCase):
         code, text = self.run_tool(glb)
         self.assertEqual(code, 1, text)
 
+    def test_lod_zero_is_checked_even_when_a_coarser_mesh_comes_first(self):
+        def coarse_first(doc, store):
+            doc["meshes"][0]["extras"] = {"body_lod": 0}
+            triangle = {
+                "attributes": {
+                    "POSITION": store(np.eye(3), "<f4", "VEC3"),
+                    "JOINTS_0": store(np.zeros((3, 4)), "<u2", "VEC4"),
+                    "WEIGHTS_0": store([[1, 0, 0, 0]] * 3, "<f4", "VEC4"),
+                },
+                "indices": store([0, 1, 2], "<u2", "SCALAR"),
+            }
+            doc["meshes"].append({"extras": {"body_lod": 1}, "primitives": [triangle]})
+            doc["nodes"].insert(-1, {"name": "coarse", "mesh": 1, "skin": 0})
+
+        glb, _ = write_figure(self.folder, "cape jumps", coarse_first)
+        code, text = self.run_tool(glb)
+        self.assertEqual(code, 1, text)
+        self.assertIn("FAIL walk cape", text)
+
+    def test_a_matrix_on_a_joint_ancestor_moves_the_feet_below_the_floor(self):
+        def sink(doc, _):
+            transform = np.eye(4)
+            transform[1, 3] = -0.04
+            doc["nodes"].append({"matrix": transform.T.ravel().tolist(), "children": [0]})
+
+        glb, parts = write_figure(self.folder, edit=sink)
+        self.write_checks([CHECKS[0]])
+        code, text = self.run_tool(glb, "--parts", parts, "--checks", self.checks)
+        self.assertEqual(code, 1, text)
+        self.assertIn("FAIL floor", text)
+
+    def test_a_quarter_of_a_sparse_turn_follows_the_shortest_arc_at_constant_speed(self):
+        def turn(doc, store):
+            walk = doc["animations"][1]
+            # The first channel turns the cape. Negating the last key gives the same rotation.
+            keys = turned(np.array([0, 120]))
+            keys[1] *= -1
+            walk["samplers"][0] = {
+                "input": store([0, 1], "<f4", "SCALAR"),
+                "output": store(keys, "<f4", "VEC4"),
+            }
+
+        glb, _ = write_figure(self.folder, edit=turn)
+        matrices, _ = tool.Figure(glb).sample("walk", 4)
+        rotation = matrices[1, NAMES.index("cape_back"), :3, :3]
+        c = math.cos(math.pi / 6)
+        np.testing.assert_allclose(rotation, [[1, 0, 0], [0, c, 0.5], [0, -0.5, c]], atol=1e-6)
+
+    def test_a_morph_can_make_the_cloth_jump_without_moving_any_joint(self):
+        def jump(doc, store):
+            mesh = doc["meshes"][0]
+            primitive = mesh["primitives"][0]
+            count = doc["accessors"][primitive["attributes"]["POSITION"]]["count"]
+            delta = np.tile([0, 0, 0.4], (count, 1))
+            primitive["targets"] = [{"POSITION": store(delta, "<f4", "VEC3")}]
+            mesh["weights"] = [1]
+            doc["nodes"][-1]["weights"] = [0.5]
+            idle = doc["animations"][0]
+            target = {"node": len(doc["nodes"]) - 1, "path": "weights"}
+            idle["channels"].append({"sampler": len(idle["samplers"]), "target": target})
+            idle["samplers"].append(
+                {
+                    "input": store([0, 0.5, 0.75], "<f4", "SCALAR"),
+                    "output": store([0, 1, 0], "<f4", "SCALAR"),
+                    "interpolation": "STEP",
+                }
+            )
+
+        glb, _ = write_figure(self.folder, edit=jump)
+        figure = tool.Figure(glb)
+        _, defaults = figure.sample("walk", 1)
+        self.assertAlmostEqual(defaults[0, 0], 128 / 255)
+        code, text = self.run_tool(glb)
+        self.assertEqual(code, 1, text)
+        self.assertIn("FAIL idle coat", text)
+        self.assertIn("FAIL idle cape", text)
+
+    def test_every_unnamed_clip_and_half_weight_cloth_point_is_checked(self):
+        def unnamed(doc, _):
+            for animation in doc["animations"]:
+                del animation["name"]
+
+        glb, _ = write_figure(self.folder, "half-weight cape jumps", unnamed)
+        code, text = self.run_tool(glb)
+        self.assertEqual(code, 1, text)
+        self.assertIn("PASS anim0 cape", text)
+        self.assertIn("FAIL anim1 cape", text)
+        self.assertIn("PASS anim2 cape", text)
+
+    def test_unmeasurable_clothing_is_an_error(self):
+        def no_cloth(doc, _):
+            for node in doc["nodes"]:
+                node.pop("name", None)
+
+        def cubic(doc, _):
+            doc["animations"][0]["samplers"][0]["interpolation"] = "CUBICSPLINE"
+
+        for fault, edit, message in (
+            ("", no_cloth, "no coat or cape"),
+            ("", cubic, "unsupported CUBICSPLINE"),
+            ("unweighted cape", None, "no vertices"),
+            ("", lambda d, _: d.pop("animations"), "no clips"),
+            ("", lambda d, _: d["animations"][0]["channels"].clear(), "no duration"),
+            ("", lambda d, _: d["animations"][1].update(name="idle"), "duplicate clip"),
+            ("", lambda d, _: d["meshes"][0].update(extras={"body_lod": 1}), "LOD0"),
+            ("", lambda d, _: d["nodes"].append(d["nodes"][-1]), "LOD0"),
+        ):
+            with self.subTest(message):
+                glb, _ = write_figure(self.folder, fault, edit)
+                code, text = self.run_tool(glb)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
     def test_a_file_that_cannot_be_judged_is_an_error_and_not_a_pass(self):
         glb, parts = write_figure(self.folder)
         args = (glb, "--parts", parts, "--checks", self.checks)
         for checks, message in (
             ([CHECKS[0] | {"clip": "fly"}], "no 'fly' clip"),
+            ([CHECKS[1] | {"frames": 0}], "positive integer"),
+            ([CHECKS[2] | {"frames": -1}], "positive integer"),
+            ([CHECKS[2] | {"views": []}], "finite angle"),
+            ([CHECKS[3] | {"views": []}], "finite angle"),
             ([CHECKS[5] | {"parts": ["hat"]}], "no part begins with hat"),
             ([{"kind": "taste"}], "unknown kind"),
             ([{"kind": "run"}], "unknown kind"),
@@ -326,16 +449,55 @@ class CharacterLookCheck(unittest.TestCase):
         glb.write_bytes(b"not a model")
         self.assertEqual(self.run_tool(glb)[0], 2)
 
-    def test_the_shipped_limits_can_be_read(self):
-        files = sorted((HERE / "character_looks").glob("*.json"))
-        self.assertTrue(files)
-        for path in files:
+    def test_the_shipped_limits_have_all_arguments_and_keep_their_sample_counts(self):
+        common = [
+            ("ground", "crawl", 16, (), (1.0, 1.2)),
+            ("bare_band", "crawl", 4, (), (27, 12)),
+        ]
+        # Kind, clip, frames, camera angles and numeric limits in argument order.
+        expected = {
+            "sen": [*common, ("outline", "idle", 1, (), (1.2,))],
+            "ilo": [
+                *common,
+                ("visible_share", "idle", 1, (0, 20, -20), (0.5,)),
+                ("crossings", "crouch_walk", 12, (), (500,)),
+                ("crossings", "crouch_walk", 12, (), (1500,)),
+                ("crossings", "crouch", 4, (), (200,)),
+                ("islands", "run", 24, (0, 30, -30, 90, -90), (0.8,)),
+                ("folds", "idle", 1, (), (550,)),
+            ],
+        }
+        files = {p.stem: p for p in (HERE / "character_looks").glob("*.json")}
+        self.assertTrue(expected.keys() <= files.keys())
+        for race, path in files.items():
             with self.subTest(path.name):
                 recipe = HERE / "character_kits" / path.name
                 self.assertTrue(recipe.is_file(), "limits belong to a character with a recipe")
+                samples = []
                 for check in tool.read_looks(path):
-                    self.assertIn(check["kind"], tool.Looks.KINDS)
-                    self.assertTrue(check["name"])
+                    self.assertTrue(check.pop("name"))
+                    kind = check.pop("kind")
+                    self.assertIn(kind, tool.Looks.KINDS)
+                    signature = inspect.signature(getattr(tool.Looks, kind))
+                    args = signature.bind(None, **check).arguments
+                    self.assertTrue(args["clip"])
+                    frames = args.get("frames", 1)
+                    self.assertIs(type(frames), int)
+                    self.assertGreater(frames, 0)
+                    angles = tuple(tool.view_angles(args["views"])) if "views" in args else ()
+                    limits = []
+                    for key, value in args.items():
+                        if key in ("parts", "cover", "around", "body"):
+                            self.assertIsInstance(value, list)
+                            self.assertTrue(value)
+                            self.assertTrue(all(isinstance(p, str) and p for p in value))
+                        elif key not in ("self", "clip", "frames", "views"):
+                            self.assertIn(type(value), (int, float))
+                            self.assertTrue(math.isfinite(value) and value > 0)
+                            limits.append(value)
+                    samples.append((kind, args["clip"], frames, angles, tuple(limits)))
+                if race in expected:
+                    self.assertCountEqual(samples, expected[race])
 
 
 if __name__ == "__main__":

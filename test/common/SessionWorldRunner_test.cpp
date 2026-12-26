@@ -8,6 +8,7 @@
 
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -761,6 +762,41 @@ TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
     EXPECT_EQ(guest->hands()->items, carried.items);
     ASSERT_NO_FATAL_FAILURE(Steps(60));
     ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, ALockedPlayerRaceStopsTheHostAndLeavesTheSaveIntact) {
+    namespace fs = std::filesystem;
+    const auto path = root.path() / luminumbra::game::kRaceBodiesPath;
+    fs::create_directories(path.parent_path());
+    const auto original =
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"ilo":{"selectable":true}}})";
+    std::ofstream(path) << original;
+    auto config = Config();
+    config.avatar_count = 1;
+    config.host_character = "ilo";
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_EQ(host->SessionCharacter(1), "ilo");
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    const auto metadata = SavedMetadata();
+    ASSERT_TRUE(metadata.contains("session_players"));
+
+    fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / luminumbra::game::kRaceBodiesPath,
+                  path,
+                  fs::copy_options::overwrite_existing);
+    config.session_host = SessionJoinLimits{};
+    host = std::make_unique<ServerWorldRunner>(config);
+    EXPECT_FALSE(host->Boot());
+    EXPECT_NE(host->GetBootError().find("ilo"), std::string::npos) << host->GetBootError();
+    EXPECT_NE(host->GetBootError().find("not selectable"), std::string::npos);
+    host.reset();
+    EXPECT_EQ(SavedMetadata(), metadata);
+
+    std::ofstream(path) << original;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    EXPECT_EQ(host->SessionCharacter(1), "ilo");
 }
 
 TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {

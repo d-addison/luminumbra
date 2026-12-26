@@ -455,19 +455,42 @@ TEST(RaceBodies, TheDigestFollowsEveryValueAndNothingElse) {
         << "and a missing race";
 }
 
-// Red: a server never tells its session which race table it read, so every machine has the same
-// fingerprint whatever its table. Green: a booted world carries the digest of its own table, and
-// its join fingerprint follows it.
+// The complete player table that older hosts and guests hash, in its original order.
+constexpr const char* kOriginalRaces = R"({"schema":"luminumbra.race_bodies.v1","races":{
+        "lowhead":{"selectable":true,"eye_height_mm":1500,"view_forward_mm":368,
+            "stance_eye_mm":[1500,958,284],"stance_forward_mm":[368,533,357],
+            "wall_reach_mm":[700,900,650],"body_height_mm":1620},
+        "dipsnout":{"selectable":true,"eye_height_mm":1620,"view_forward_mm":63,
+            "stance_eye_mm":[1620,1098,419],"stance_forward_mm":[63,350,107],
+            "view_forward_by_pitch":[[0,63],[-45,83],[-90,333]],
+            "wall_reach_mm":[700,900,700],"body_height_mm":1850}
+    }})";
+constexpr std::uint64_t kOriginalRaceDigest = 0x4111c914acd91bb4ull;
+
+TEST(RaceBodies, VillagersKeepTheOriginalTwoRaceSessionDigest) {
+    game::RaceBodies original, shipped;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(original.Parse(kOriginalRaces, errors));
+    ASSERT_TRUE(shipped.Read(SourceRoot(), errors));
+    EXPECT_EQ(original.Digest(), kOriginalRaceDigest);
+    EXPECT_NE(shipped.Digest(), original.Digest());
+    EXPECT_EQ(original.SessionDigest(), original.Digest());
+    EXPECT_EQ(shipped.SessionDigest(), original.Digest());
+    game::RaceBodies locked;
+    ASSERT_TRUE(locked.Parse(Doc(R"({"selectable":false})"), errors));
+    EXPECT_NE(locked.Digest(), 0u);
+    EXPECT_EQ(locked.SessionDigest(), 0u);
+}
+
+// The fingerprint follows the player rows on both sides of a join.
 TEST(RaceBodies, ABootedWorldFingerprintsItsOwnRaceTable) {
-    const auto booted = [&](const std::string& table, std::uint64_t& digest) {
+    const auto booted = [](const std::string& table, std::uint64_t& digest, bool guest = false) {
         Luminumbra::TestSupport::HeadlessRoot root;
         if (!table.empty()) {
             const auto path = root.path() / game::kRaceBodiesPath;
             std::filesystem::create_directories(path.parent_path());
             std::ofstream(path) << table;
         }
-        // Only a world that hosts a session reads the table: the tables of the two sides of a
-        // session are what has to match.
         server::ServerWorldRunnerConfig config;
         config.root_path = root.root_string();
         config.seed = "1337";
@@ -478,14 +501,18 @@ TEST(RaceBodies, ABootedWorldFingerprintsItsOwnRaceTable) {
         Luminumbra::Net::SessionJoinLimits limits;
         limits.players = 2;
         limits.reserve_ticks = 100000;
-        config.session_host = limits;
+        if (guest)
+            config.joins_session = true;
+        else
+            config.session_host = limits;
         Runner runner(std::move(config));
         EXPECT_TRUE(runner.Boot()) << runner.GetBootError();
         if (!runner.Session())
             return std::uint64_t{0};
         digest = runner.Session()->GameTablesDigest();
-        // What a joining or hosting world sends: the same call as at the end of its boot.
-        return world::RuntimeCheckpoint::Fingerprint(*runner.Session());
+        EXPECT_EQ(runner.SessionFingerprint(),
+                  world::RuntimeCheckpoint::Fingerprint(*runner.Session()));
+        return runner.SessionFingerprint();
     };
     const std::string first = Doc(R"({"eye_height_mm":1500,"selectable":true})");
     const std::string second = Doc(R"({"eye_height_mm":1620,"selectable":true})");
@@ -505,6 +532,20 @@ TEST(RaceBodies, ABootedWorldFingerprintsItsOwnRaceTable) {
     EXPECT_EQ(one, repeat);
     EXPECT_NE(one, two) << "another table is another fingerprint";
     EXPECT_NE(one, bare);
+
+    const auto shipped =
+        Luminumbra::TestSupport::ReadClockTestFile(SourceRoot() / game::kRaceBodiesPath);
+    const std::string original = kOriginalRaces;
+    for (const bool old_host : {false, true}) {
+        SCOPED_TRACE(old_host ? "original host table" : "original guest table");
+        std::uint64_t host_digest = 0, guest_digest = 0;
+        const auto host = booted(old_host ? original : shipped, host_digest);
+        const auto guest = booted(old_host ? shipped : original, guest_digest, true);
+        EXPECT_NE(host, 0u);
+        EXPECT_EQ(host, guest);
+        EXPECT_EQ(host_digest, kOriginalRaceDigest);
+        EXPECT_EQ(guest_digest, kOriginalRaceDigest);
+    }
 }
 
 TEST(RaceBodies, ALoadedTableIsNeverNullAndNamesItsProblems) {

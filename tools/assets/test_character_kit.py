@@ -23,6 +23,13 @@ def png(path, side):
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", side, side))
 
 
+def delivery_maps(race):
+    maps = {"albedo": f"tex/{race}_base.png", "normal": f"tex/{race}_normal.png"}
+    if race != "dipsnout":
+        maps["orm"] = f"tex/{race}_orm.png"
+    return maps
+
+
 class CharacterKit(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -205,16 +212,22 @@ class CharacterKit(unittest.TestCase):
 
     def build_with(self, rig_speeds, clips, race="lowhead"):
         """A whole build with a stand-in asset processor that writes the scattered test mesh."""
-        recipe = kit.load_recipe(race)
         source = self.root / "src"
         (source / "out").mkdir(parents=True)
         (source / "tex").mkdir()
-        (source / recipe["glb"]).write_bytes(b"glb")
-        rig = {"roles": [{"id": "eye", "local": {"q": [0, 0, 0, 1], "t": [0, 0, 0]}}]}
+        (source / "out" / f"{race}.glb").write_bytes(b"glb")
+        rig = {
+            "roles": [
+                {"id": "eye", "local": {"q": [0, 0, 0, 1], "t": [0, 0, 0]}},
+                {"id": "hand_r"},
+            ],
+            "sockets": [{"id": "grip_r", "kind": "grip", "role": "hand_r"}],
+        }
         if rig_speeds is not None:
             rig["clip_speeds_m_s"] = rig_speeds
-        (source / recipe["rig_source"]).write_text(json.dumps(rig), encoding="utf-8")
-        for name in recipe["textures"].values():
+        rig_path = source / "out" / f"{race}.body_rig_source.json"
+        rig_path.write_text(json.dumps(rig), encoding="utf-8")
+        for name in delivery_maps(race).values():
             png(source / name, 1024)
         self.write_lmesh(self.root / "fixed.lmesh", self.scattered())
         asked = []
@@ -229,6 +242,7 @@ class CharacterKit(unittest.TestCase):
             # The rig source the engine reads has no field it does not know.
             rig_text = glb.with_name(f"{race}.body_rig_source.json").read_text(encoding="utf-8")
             self.assertNotIn("clip_speeds_m_s", rig_text)
+            self.assertEqual(json.loads(rig_text)["sockets"], rig["sockets"])
             shutil.copyfile(self.root / "fixed.lmesh", mesh)
             # The real processor pins the mesh it wrote in the kit manifest.
             mesh.with_name(f"{race}.body_rig.manifest.json").write_text(
@@ -238,7 +252,10 @@ class CharacterKit(unittest.TestCase):
 
         with mock.patch.object(kit, "run", processor):
             pack = kit.build(race, source, self.root / "pack", Path("asset_processor"), None)
-        self.assertEqual(len(asked), 1 + len(recipe["textures"]))
+        self.assertEqual(len(asked), 1 + len(delivery_maps(race)))
+        roles = json.loads((pack / "character.json").read_text(encoding="utf-8"))["roles"]
+        for role in ("player", "visitor"):
+            self.assertEqual(roles[role]["hand"], rig["sockets"][0]["id"])
         return pack
 
     def test_the_pack_carries_the_authored_speed_of_each_clip_it_has(self):
@@ -274,23 +291,29 @@ class CharacterKit(unittest.TestCase):
         self.assertEqual(sorted(recipe["textures"]), ["albedo", "normal"], "the delivered folder has no orm map")
         self.assertEqual((recipe["head_joint"], recipe["hide_joint"], recipe["hand"]), ("head", "neck", "grip_r"))
 
-    def test_every_recipe_builds_a_pack_from_a_folder_laid_out_as_it_says(self):
+    def test_every_recipe_builds_a_pack_from_the_delivered_layout(self):
         races = sorted(path.stem for path in (Path(kit.__file__).parent / "character_kits").glob("*.json"))
         self.assertTrue({"dipsnout", "ilo", "lowhead", "sen"} <= set(races))
         for race in races:
             with self.subTest(race=race):
                 recipe = kit.load_recipe(race)
                 self.assertEqual((recipe["race"], recipe["name"]), (race, race))
+                self.assertEqual(recipe["glb"], f"out/{race}.glb")
+                self.assertEqual(recipe["rig_source"], f"out/{race}.body_rig_source.json")
+                self.assertEqual(recipe["textures"], delivery_maps(race))
+                self.assertEqual((recipe["head_joint"], recipe["hide_joint"]), ("head", "neck"))
+                self.assertEqual(recipe["hand"], "grip_r")
                 pack = self.build_with({"walk": 1.25, "run": 6.0}, ["idle", "walk", "run"], race)
                 written = json.loads((pack / "character.json").read_text(encoding="utf-8"))
                 player = written["roles"]["player"]
-                self.assertEqual((written["race"], player["hand"]), (race, recipe["hand"]))
+                self.assertEqual(written["race"], race)
                 self.assertEqual(player["kit"], f"{race}.body_rig.manifest.json")
                 self.assertEqual({kind for kind in ("albedo", "normal", "orm") if kind in player},
-                                 set(recipe["textures"]))
-                for name in [player["kit"], *(player[kind] for kind in recipe["textures"])]:
+                                 set(delivery_maps(race)))
+                for name in [player["kit"], *(player[kind] for kind in delivery_maps(race))]:
                     self.assertTrue((pack / name).is_file(), name)
-                self.assertEqual(player["head_hidden"][0]["first"], 0)
+                self.assertEqual(player["head_hidden"], [{"first": 0, "count": 6}] * 2)
+                self.assertNotIn("head_hidden", written["roles"]["visitor"])
                 shutil.rmtree(self.root / "src")
                 shutil.rmtree(pack)
 

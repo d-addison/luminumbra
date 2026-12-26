@@ -76,25 +76,66 @@ def rotations(q: np.ndarray) -> np.ndarray:
     return np.stack(rows, -1).reshape(-1, 3, 3)
 
 
+def slerp(a: np.ndarray, b: np.ndarray, part: np.ndarray) -> np.ndarray:
+    """Shortest arc, with the same near-parallel cutoff as AnimationRuntime::SlerpQuat."""
+
+    def unit(q: np.ndarray) -> np.ndarray:
+        norm = np.linalg.norm(q, axis=1, keepdims=True)
+        if (norm == 0).any():
+            raise CheckError("a rotation key has zero length")
+        return q / norm
+
+    a, b = unit(a), unit(b)
+    dot = (a * b).sum(1, keepdims=True)
+    b = np.where(dot < 0, -b, b)
+    value = a + (b - a) * part
+    arc = np.abs(dot[:, 0]) <= 0.9995
+    angle = np.arccos(np.abs(dot[arc]))
+    value[arc] = (
+        a[arc] * np.sin((1 - part[arc]) * angle) + b[arc] * np.sin(part[arc] * angle)
+    ) / np.sin(angle)
+    return unit(value)
+
+
 class Figure:
-    """The first skinned mesh of a file with its clips. Up is +y and the figure looks along +z."""
+    """The skinned LOD0 mesh with its clips. Up is +y and the figure looks along +z."""
 
     def __init__(self, path: Path) -> None:
         self.doc, self.blob = read_glb(path)
         self.nodes = self.doc.get("nodes", [])
-        skinned = [n for n in self.nodes if "mesh" in n and "skin" in n]
-        if not skinned:
-            raise CheckError(f"{path} has no skinned mesh")
-        skin = self.doc["skins"][skinned[0]["skin"]]
+        skinned = [i for i, n in enumerate(self.nodes) if "mesh" in n and "skin" in n]
+        meshes = self.doc["meshes"]
+        # Only a standalone mesh can omit the level. Node order is unrelated to detail.
+        standalone = len(skinned) == 1 and "body_role" not in self.doc["asset"].get("extras", {})
+        lod0 = []
+        for i in skinned:
+            extras = meshes[self.nodes[i]["mesh"]].get("extras", {})
+            level = extras.get("body_lod", 0 if standalone else None)
+            if type(level) is int and level == 0:
+                lod0.append(i)
+        if len(lod0) != 1:
+            raise CheckError(f"{path} needs exactly one skinned LOD0 mesh")
+        self.mesh_node = lod0[0]
+        node = self.nodes[self.mesh_node]
+        mesh = meshes[node["mesh"]]
+        skin = self.doc["skins"][node["skin"]]
         self.joints = skin["joints"]
         self.names = [self.nodes[i].get("name", "") for i in self.joints]
         self.parent = {c: i for i, n in enumerate(self.nodes) for c in n.get("children", [])}
-        self.inverse = (
-            self.read(skin["inverseBindMatrices"]).reshape(-1, 4, 4).transpose(0, 2, 1).astype(float)
-        )
+        inverse = self.read(skin["inverseBindMatrices"])
+        if inverse.shape != (len(self.joints), 16):
+            raise CheckError("each joint needs an inverse bind matrix")
+        self.inverse = inverse.reshape(-1, 4, 4).transpose(0, 2, 1).astype(float)
         points, joints, weights, triangles, start = [], [], [], [], 0
-        for primitive in self.doc["meshes"][skinned[0]["mesh"]]["primitives"]:
+        primitives = mesh["primitives"]
+        for primitive in primitives:
+            if primitive.get("mode", 4) != 4:
+                raise CheckError("LOD0 must use triangles")
             attributes = primitive["attributes"]
+            if "JOINTS_1" in attributes or "WEIGHTS_1" in attributes:
+                raise CheckError("multiple sets of skin weights are unsupported")
+            if primitive.get("targets") and len(primitives) != 1:
+                raise CheckError("morph targets need a single LOD0 primitive")
             points.append(self.read(attributes["POSITION"]).astype(float))
             joints.append(self.read(attributes["JOINTS_0"]).astype(int))
             weights.append(self.read(attributes["WEIGHTS_0"]).astype(float))
@@ -103,11 +144,33 @@ class Figure:
         self.points = np.concatenate(points)
         self.skin_joints = np.concatenate(joints)
         self.skin_weights = np.concatenate(weights)
+        total = self.skin_weights.sum(1, keepdims=True)
+        if (total <= 0).any() or (self.skin_weights < 0).any():
+            raise CheckError("each vertex needs positive skin weight")
+        self.skin_weights /= total
         self.triangles = np.concatenate(triangles)
-        self.clips = {a.get("name", ""): a for a in self.doc.get("animations", [])}
+        targets = primitives[0].get("targets", [])
+        self.deltas = [
+            self.read(t["POSITION"]) if "POSITION" in t else np.zeros_like(self.points)
+            for t in targets
+        ]
+        defaults = node.get("weights", mesh.get("weights", [0] * len(targets)))
+        self.defaults = np.asarray(defaults, dtype=float)
+        if self.defaults.shape != (len(targets),) or any(
+            delta.shape != self.points.shape for delta in self.deltas
+        ):
+            raise CheckError("the LOD0 morph targets and weights do not match the mesh")
+        self.clips = {}
+        for i, animation in enumerate(self.doc.get("animations", [])):
+            name = animation.get("name") or f"anim{i}"
+            if name in self.clips:
+                raise CheckError(f"duplicate clip '{name}'")
+            self.clips[name] = animation
 
     def read(self, index: int) -> np.ndarray:
         accessor = self.doc["accessors"][index]
+        if "sparse" in accessor:
+            raise CheckError("sparse accessors are unsupported")
         view = self.doc["bufferViews"][accessor["bufferView"]]
         kind = np.dtype(COMPONENT[accessor["componentType"]])
         width = WIDTH[accessor["type"]]
@@ -116,35 +179,58 @@ class Figure:
         values = np.ndarray(
             (accessor["count"], width), kind, self.blob, offset, (stride, kind.itemsize)
         ).copy()
+        if not len(values) or not np.isfinite(values).all():
+            raise CheckError(f"accessor {index} is empty or has non-finite values")
         return values / np.iinfo(kind).max if accessor.get("normalized") else values
 
     def length(self, clip: str) -> float:
         if clip not in self.clips:
             raise CheckError(f"the figure has no '{clip}' clip")
-        return float(max(self.read(s["input"]).max() for s in self.clips[clip]["samplers"]))
+        animation = self.clips[clip]
+        lengths = [
+            self.read(animation["samplers"][c["sampler"]]["input"]).max()
+            for c in animation["channels"]
+        ]
+        if not lengths or max(lengths) <= 0:
+            raise CheckError(f"'{clip}' has no duration to sample")
+        return float(max(lengths))
 
-    def matrices(self, clip: str, frames: int) -> np.ndarray:
-        """Joint matrices (frame, joint, 4, 4) at evenly spaced times; the end is the start again."""
-        times = np.arange(frames) / frames * self.length(clip)
+    def sample(self, clip: str, frames: int) -> tuple[np.ndarray, np.ndarray]:
+        """Joint matrices and morph weights at evenly spaced times around the clip."""
+        # Compare STEP boundaries at the same precision as the keys and the animation runtime.
+        times = (np.arange(frames) / frames * self.length(clip)).astype(np.float32)
         moved = {}
         for channel in self.clips[clip]["channels"]:
+            node, path = channel["target"]["node"], channel["target"]["path"]
+            if (node, path) in moved:
+                raise CheckError(f"'{clip}' has duplicate {path} channels on node {node}")
             sampler = self.clips[clip]["samplers"][channel["sampler"]]
-            if sampler.get("interpolation", "LINEAR") != "LINEAR":
-                raise CheckError(f"'{clip}' has keys that are not linear")
+            mode = sampler.get("interpolation", "LINEAR")
+            if mode not in ("LINEAR", "STEP"):
+                raise CheckError(f"'{clip}' has unsupported {mode} keys")
             keys = self.read(sampler["input"])[:, 0].astype(float)
             values = self.read(sampler["output"]).astype(float)
-            low = np.clip(np.searchsorted(keys, times, side="right") - 1, 0, max(len(keys) - 2, 0))
+            if keys[0] < 0 or (np.diff(keys) <= 0).any():
+                raise CheckError(f"'{clip}' needs strictly increasing nonnegative key times")
+            if path == "weights":
+                if node != self.mesh_node or not self.deltas:
+                    raise CheckError(f"'{clip}' must animate the LOD0 morph targets")
+                values = values.reshape(len(keys), len(self.deltas))
+            elif path not in ("translation", "rotation", "scale") or "matrix" in self.nodes[node]:
+                raise CheckError(f"'{clip}' cannot sample {path} on node {node}")
+            elif values.shape != (len(keys), 4 if path == "rotation" else 3):
+                raise CheckError(f"'{clip}' has invalid {path} keys")
+            low = np.clip(np.searchsorted(keys, times, side="right") - 1, 0, len(keys) - 1)
             high = np.minimum(low + 1, len(keys) - 1)
-            span = np.maximum(keys[high] - keys[low], 1e-9)
+            span = np.where(high == low, 1, keys[high] - keys[low])
             part = np.clip((times - keys[low]) / span, 0, 1)[:, None]
             a, b = values[low], values[high]
-            turn = channel["target"]["path"] == "rotation"
-            if turn:
-                b = np.where((a * b).sum(1, keepdims=True) < 0, -b, b)
-            value = a + (b - a) * part
-            if turn:
-                value /= np.linalg.norm(value, axis=1, keepdims=True)
-            moved[channel["target"]["node"], channel["target"]["path"]] = value
+            if mode == "STEP":
+                moved[node, path] = a
+            elif path == "rotation":
+                moved[node, path] = slerp(a, b, part)
+            else:
+                moved[node, path] = a + (b - a) * part
         world: dict[int, np.ndarray] = {}
 
         def place(i: int) -> np.ndarray:
@@ -155,25 +241,45 @@ class Figure:
                     fixed = np.tile(np.array(node.get(path, rest), float), (frames, 1))
                     return moved.get((i, path), fixed)
 
-                m = np.tile(np.eye(4), (frames, 1, 1))
-                m[:, :3, :3] = rotations(track("rotation", [0, 0, 0, 1]))
-                m[:, :3, :3] *= track("scale", [1, 1, 1])[:, None]
-                m[:, :3, 3] = track("translation", [0, 0, 0])
+                if "matrix" in node:
+                    if any(key in node for key in ("translation", "rotation", "scale")):
+                        raise CheckError(f"node {i} mixes matrix and TRS transforms")
+                    local = np.array(node["matrix"], float).reshape(4, 4).T
+                    m = np.broadcast_to(local, (frames, 4, 4))
+                else:
+                    m = np.tile(np.eye(4), (frames, 1, 1))
+                    m[:, :3, :3] = rotations(track("rotation", [0, 0, 0, 1]))
+                    m[:, :3, :3] *= track("scale", [1, 1, 1])[:, None]
+                    m[:, :3, 3] = track("translation", [0, 0, 0])
                 world[i] = place(self.parent[i]) @ m if i in self.parent else m
             return world[i]
 
-        return np.stack([place(i) for i in self.joints], 1) @ self.inverse
+        matrices = np.stack([place(i) for i in self.joints], 1) @ self.inverse
+        morphs = moved.pop((self.mesh_node, "weights"), np.tile(self.defaults, (frames, 1)))
+        if any(i not in world for i, _ in moved):
+            raise CheckError(f"'{clip}' animates a node outside the skeleton")
+        if not np.isfinite(matrices).all() or not ((morphs >= 0) & (morphs <= 1)).all():
+            raise CheckError(f"'{clip}' has invalid transforms or morph weights")
+        # The renderer applies the pose's byte weights in bind space, before skinning.
+        return matrices, np.floor(morphs * 255 + 0.5) / 255
 
-    def skinned(self, matrices: np.ndarray, vertices: np.ndarray | None = None) -> np.ndarray:
+    def skinned(
+        self, matrices: np.ndarray, morphs: np.ndarray, vertices: np.ndarray | None = None
+    ) -> np.ndarray:
         pick = slice(None) if vertices is None else vertices
         points, joints, weights = (
             self.points[pick], self.skin_joints[pick], self.skin_weights[pick],
         )  # fmt: skip
+        deltas = [delta[pick] for delta in self.deltas]
         out = np.zeros((len(matrices), len(points), 3))
         for f, m in enumerate(matrices):
+            base = points
+            for weight, delta in zip(morphs[f], deltas, strict=True):
+                if weight:
+                    base = base + weight * delta
             for k in range(joints.shape[1]):
                 a = m[joints[:, k]]
-                moved = np.einsum("nij,nj->ni", a[:, :3, :3], points) + a[:, :3, 3]
+                moved = np.einsum("nij,nj->ni", a[:, :3, :3], base) + a[:, :3, 3]
                 out[f] += weights[:, k : k + 1] * moved
         return out
 
@@ -186,19 +292,23 @@ def cloth_movement(figure: Figure) -> list[dict]:
     groups = []
     for cloth, prefixes, parents, limb in CLOTH:
         hung = [i for i, n in enumerate(names) if n.startswith(prefixes)]
-        weight = (figure.skin_weights * np.isin(figure.skin_joints, hung)).sum(1)
-        vertices = np.nonzero(weight > 0.5)[0]
-        if not len(vertices):
+        if not hung:
             continue
+        weight = (figure.skin_weights * np.isin(figure.skin_joints, hung)).sum(1)
+        vertices = np.nonzero(weight >= 0.5)[0]
+        if not len(vertices):
+            raise CheckError(f"the {cloth} has no vertices to sample")
         parent = next((index[p] for p in parents if p in index), None)
         chains = [[index.get(j + side) for j in limb] for side in "lr"]
         if parent is None or any(None in c for c in chains):
             raise CheckError(f"the {cloth} hangs on a skeleton without {parents[0]} or {limb}")
         groups.append((cloth, vertices, parent, chains))
+    if groups and not figure.clips:
+        raise CheckError("the clothing has no clips to sample")
     rows = []
     for clip in figure.clips:
         frames = max(4, round(figure.length(clip) * FRAMES_PER_SECOND))
-        matrices = figure.matrices(clip, frames)
+        matrices, morphs = figure.sample(clip, frames)
         for cloth, vertices, parent, chains in groups:
             inverse = np.linalg.inv(matrices[:, parent])
 
@@ -222,7 +332,7 @@ def cloth_movement(figure: Figure) -> list[dict]:
                 limb_step = max(limb_step, step.max())
             swing = math.sqrt(2 * GRAVITY * longest * (1 - math.cos(math.pi / 4)))
             limit = limb_step + swing / FRAMES_PER_SECOND
-            x = local(figure.skinned(matrices, vertices))
+            x = local(figure.skinned(matrices, morphs, vertices))
             after, before = np.roll(x, -1, 0), np.roll(x, 1, 0)
             step = np.linalg.norm(after - x, axis=2)
             change = np.linalg.norm(after - 2 * x + before, axis=2)
@@ -356,6 +466,14 @@ def crossings(points: np.ndarray, edges: np.ndarray, triangles: np.ndarray) -> i
     return total
 
 
+def view_angles(views: list) -> list:
+    if not isinstance(views, list) or not views or any(
+        type(angle) not in (int, float) or not math.isfinite(angle) for angle in views
+    ):
+        raise CheckError("views must list at least one finite angle")
+    return views
+
+
 class Looks:
     """The checks of one race's limits file. Lengths in files are centimetres, areas cm2."""
 
@@ -372,15 +490,18 @@ class Looks:
         self.poses: dict[tuple[str, int], np.ndarray] = {}
 
     def of(self, *names: str) -> np.ndarray:
+        if any(not isinstance(name, str) or not name for name in names):
+            raise CheckError("part names must be nonempty strings")
         found = np.array([p.startswith(tuple(names)) for p in self.part])
         if not found.any():
             raise CheckError(f"no part begins with {' or '.join(names)}")
         return found
 
     def pose(self, clip: str, frames: int) -> np.ndarray:
+        if type(frames) is not int or frames <= 0:
+            raise CheckError("frames must be a positive integer")
         if (clip, frames) not in self.poses:
-            matrices = self.figure.matrices(clip, frames)
-            self.poses[clip, frames] = self.figure.skinned(matrices)
+            self.poses[clip, frames] = self.figure.skinned(*self.figure.sample(clip, frames))
         return self.poses[clip, frames]
 
     def centre(self, points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
@@ -407,11 +528,14 @@ class Looks:
     ) -> tuple[bool, str]:
         half, size, worst = 0.62, 420, (0.0, 0, 0)
         cloth = self.of(*cover)
+        angles = view_angles(views)
         for f, x in enumerate(self.pose(clip, frames)):
             centre = self.centre(x, cloth)
-            for azimuth in views:
+            for azimuth in angles:
                 image = look(x, self.figure.triangles, azimuth, 0, centre, half, size)
                 covered = (image >= 0) & cloth[np.maximum(image, 0)]
+                if not covered.any():
+                    raise CheckError(f"no cover visible in '{clip}' frame {f}, view {azimuth}")
                 spot = ~covered & ~outside(~covered) & (image >= 0)
                 worst = max(worst, (spot.sum() * (200 * half / size) ** 2, f, azimuth))
         text = f"largest {worst[0]:.1f} cm2 (frame {worst[1]} of {frames}, view {worst[2]})"
@@ -424,11 +548,14 @@ class Looks:
         part = self.of(*parts)
         centre = self.centre(x, self.of(*around))
         shares = []
-        for azimuth in views:
+        for azimuth in view_angles(views):
             image = look(x, self.figure.triangles, azimuth, 0, centre, 0.2, 700)
             alone = look(x, self.figure.triangles[part], azimuth, 0, centre, 0.2, 700)
             seen = (part[np.maximum(image, 0)] & (image >= 0)).sum()
-            shares.append(seen / max((alone >= 0).sum(), 1))
+            area = (alone >= 0).sum()
+            if not area:
+                raise CheckError(f"no part to measure in '{clip}' view {azimuth}")
+            shares.append(seen / area)
         share = float(np.mean(shares))
         return share > more_than, f"{share:.0%} is not hidden; needs more than {more_than:.0%}"
 
@@ -451,9 +578,11 @@ class Looks:
         for a in range(int(angle.min()) + 1, int(angle.max())):
             near = radius[np.abs(angle - a) < 0.75]
             reach.append(near.max() if len(near) else 0.0)
+        if not reach:
+            raise CheckError(f"no outline to measure in '{clip}'")
         reach_ = np.array(reach)
         lower = np.minimum(np.maximum.accumulate(reach_), np.maximum.accumulate(reach_[::-1])[::-1])
-        notch = float(100 * (lower - reach_).max()) if len(reach_) else 0.0
+        notch = float(100 * (lower - reach_).max())
         return notch < less_than_cm, f"deepest notch {notch:.1f} cm; needs less than {less_than_cm}"
 
     def folds(self, clip: str, parts: list, fewer_than: int) -> tuple[bool, str]:
@@ -470,6 +599,8 @@ class Looks:
         order = np.lexsort((pairs[:, 1], pairs[:, 0]))
         pairs, face = pairs[order], face[order]
         shared = (pairs[1:] == pairs[:-1]).all(1)
+        if not shared.any():
+            raise CheckError(f"no shared edges to measure in '{clip}'")
         turn = (normal[face[1:][shared]] * normal[face[:-1][shared]]).sum(1)
         sharp = int((np.degrees(np.arccos(np.clip(turn, -1, 1))) > 50).sum())
         return sharp < fewer_than, f"{sharp} sharp folds; needs fewer than {fewer_than}"
@@ -483,6 +614,8 @@ class Looks:
         t = self.figure.triangles
         top = rest[np.unique(t[self.of(*cover)]), 1].max()
         band = self.of(*parts) & (rest[t[:, 0], 1] > top - band_cm / 100)
+        if not band.any():
+            raise CheckError(f"no triangles to measure in the band in '{clip}'")
         for f, x in enumerate(self.pose(clip, frames)):
             centre = self.centre(x, self.of(*around))
             for azimuth in (-60, -30, 0, 30, 60):
@@ -530,7 +663,10 @@ def main(argv: list[str] | None = None) -> int:
                 ok, text = looks.run(check)
                 bad += not ok
                 print("PASS" if ok else "FAIL", f"{check.get('name', check['kind'])}: {text}")
-        for row in cloth_movement(figure):
+        movement = cloth_movement(figure)
+        if not movement and not args.checks:
+            raise CheckError("no coat or cape to sample")
+        for row in movement:
             bad += not row["ok"]
             print(
                 "PASS" if row["ok"] else "FAIL",
@@ -538,8 +674,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"{row['frame']}), sudden change {100 * row['change']:.1f} cm; "
                 f"allowed {100 * row['limit']:.1f}",
             )
-    except (CheckError, OSError, KeyError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
+    except (CheckError, OSError, LookupError, ValueError, TypeError, np.linalg.LinAlgError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"{bad} faults")
     return 1 if bad else 0

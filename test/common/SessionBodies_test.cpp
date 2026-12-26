@@ -4,6 +4,7 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/body/BodyOwners.h"
+#include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 
 #include <gtest/gtest.h>
@@ -331,6 +332,63 @@ TEST(SessionInputTest, TheRaceRidesInTheSpawnAndStaysInTheRoster) {
     SessionRoster old;
     ASSERT_TRUE(old.Restore(legacy)) << "a session saved before races still loads";
     EXPECT_TRUE(old.Find(1)->character.empty());
+}
+
+TEST_F(SessionBodiesTest, OnlySelectableOrLegacyCharactersCanArrive) {
+    const auto arrival = [&](const std::string& character) {
+        const SessionSpawn spawn{
+            .body = SessionBodyKey(2), .anchor = Place(1), .character = character};
+        return SessionEvent{Kind::Activate, 2, 1, Luminumbra::World::EncodeSessionSpawn(spawn)};
+    };
+    EXPECT_FALSE(players.Apply(*session, avatars, Next({arrival("lowhead")}))) << "no table";
+    EXPECT_TRUE(avatars.empty());
+    std::vector<std::string> errors;
+    players.SetRaces(luminumbra::game::LoadRaceBodies(LUMINUMBRA_SOURCE_ROOT, errors));
+    ASSERT_TRUE(errors.empty());
+    ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0))})));
+    const auto before = Support::SessionState(*session, players);
+    for (const auto* id : {"ilo", "sen", "unknown"}) {
+        SCOPED_TRACE(id);
+        const auto record = Next({{Kind::Suspend, 1, 1, {}}, arrival(id)});
+        EXPECT_FALSE(players.Apply(*session, avatars, record));
+        EXPECT_EQ(Support::SessionState(*session, players), before);
+        EXPECT_EQ(avatars.size(), 1u);
+    }
+    ASSERT_TRUE(Advance(Next({arrival("lowhead")})));
+    ASSERT_NE(players.roster().Find(1), nullptr);
+    ASSERT_NE(players.roster().Find(2), nullptr);
+    EXPECT_TRUE(players.roster().Find(1)->character.empty());
+    EXPECT_EQ(players.roster().Find(2)->character, "lowhead");
+}
+
+TEST_F(SessionBodiesTest, ACheckpointCannotGiveAPlayerALockedRace) {
+    auto races = std::make_shared<luminumbra::game::RaceBodies>();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(races->Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"ilo":{"selectable":true}}})", errors));
+    players.SetRaces(races);
+    const SessionSpawn spawn{.body = SessionBodyKey(1), .anchor = Place(0), .character = "ilo"};
+    const auto bytes = Luminumbra::World::EncodeSessionSpawn(spawn);
+    ASSERT_TRUE(Advance(Next({{Kind::Activate, 1, 1, bytes}})));
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+
+    SessionPlayers joined;
+    joined.SetRaces(luminumbra::game::LoadRaceBodies(LUMINUMBRA_SOURCE_ROOT, errors));
+    ASSERT_TRUE(errors.empty());
+    auto world =
+        RuntimeCheckpoint::Restore(checkpoint,
+                                   Support::SessionBodyWorld(root.root_string(), jobs, joined),
+                                   root.path(),
+                                   report);
+    ASSERT_TRUE(world) << report.error;
+    std::string error;
+    EXPECT_FALSE(joined.BindRestored(world->session(), error));
+    EXPECT_NE(error.find("ilo"), std::string::npos) << error;
+    EXPECT_NE(error.find("not selectable"), std::string::npos) << error;
 }
 
 TEST_F(SessionBodiesTest, ACheckpointWithMovingAndWaitingBodiesContinuesAlike) {
