@@ -1,0 +1,2582 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Luminumbra particle system v1",
+  "description": "See particle-systems.md for cross-references, budgets and asset checks.",
+  "x-maxBytes": 1000000,
+  "x-maxDepth": 32,
+  "x-maxChildDepth": 2,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "units",
+    "simulation_hz",
+    "seed",
+    "anchor",
+    "bounds_radius_m",
+    "max_particles",
+    "emitters"
+  ],
+  "properties": {
+    "schema": {"type": "string", "const": "luminumbra.particle_system.v1"},
+    "id": {"$ref": "#/$defs/name", "x-identity": true},
+    "units": {"$ref": "#/$defs/units"},
+    "simulation_hz": {"type": "integer", "const": 60, "x-unit": "Hz"},
+    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295, "x-unit": "1"},
+    "anchor": {"$ref": "#/$defs/name"},
+    "category": {
+      "type": "string",
+      "enum": ["ambient", "effect", "authored", "contact", "weather"],
+      "default": "ambient"
+    },
+    "priority": {"type": "integer", "minimum": 0, "maximum": 255, "x-unit": "1", "default": 100},
+    "bounds_radius_m": {"type": "number", "minimum": 0.001, "maximum": 1000, "x-unit": "m"},
+    "max_particles": {"type": "integer", "minimum": 1, "maximum": 65536, "x-unit": "particles"},
+    "parameters": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {"$ref": "#/$defs/parameter"},
+      "default": {}
+    },
+    "textures": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/texture"},
+      "default": []
+    },
+    "flipbooks": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/flipbook"},
+      "default": []
+    },
+    "emitters": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/emitter"}},
+    "events": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {"$ref": "#/$defs/phaseChange"},
+      "default": []
+    },
+    "attachments": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/attachment"},
+      "default": []
+    },
+    "editor": {"type": "object", "x-maxBytes": 65536},
+    "minimum_quality": {"$ref": "#/$defs/quality", "default": "low"},
+    "quality_policy": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+      "default": [1, 1, 1, 1],
+      "description": "Population factors in Low, Medium, High, Ultra order."
+    }
+  },
+  "$defs": {
+    "name": {"type": "string", "maxLength": 64, "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]*$"},
+    "binding": {"type": "string", "maxLength": 65, "pattern": "^\\$[a-zA-Z_][a-zA-Z0-9_-]*$"},
+    "phases": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 16,
+      "items": {"$ref": "#/$defs/name"},
+      "uniqueItems": true
+    },
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["length", "time", "velocity", "acceleration", "angle", "color", "up"],
+      "properties": {
+        "length": {"type": "string", "const": "m"},
+        "time": {"type": "string", "const": "s"},
+        "velocity": {"type": "string", "const": "m/s"},
+        "acceleration": {"type": "string", "const": "m/s2"},
+        "angle": {"type": "string", "const": "rad"},
+        "color": {"type": "string", "const": "linear_rgb"},
+        "up": {"type": "string", "const": "+Y"}
+      }
+    },
+    "float": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "range", "default"],
+      "properties": {
+        "type": {"type": "string", "const": "float"},
+        "range": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": -10000, "maximum": 10000, "x-unit": "1"},
+          "x-ordered": true
+        },
+        "default": {"type": "number", "minimum": -10000, "maximum": 10000, "x-unit": "1"}
+      }
+    },
+    "vec3": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "default"],
+      "properties": {
+        "type": {"type": "string", "const": "vec3"},
+        "default": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s"}
+        }
+      }
+    },
+    "enum": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "values", "default"],
+      "properties": {
+        "type": {"type": "string", "const": "enum"},
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {"$ref": "#/$defs/name"},
+          "uniqueItems": true
+        },
+        "default": {"$ref": "#/$defs/name"}
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "x-discriminator": ["type"],
+      "oneOf": [{"$ref": "#/$defs/float"}, {"$ref": "#/$defs/vec3"}, {"$ref": "#/$defs/enum"}]
+    },
+    "texture": {
+      "type": "object",
+      "x-maxFileBytes": 33554432,
+      "additionalProperties": false,
+      "required": ["id", "path", "sha256", "format", "channels", "size", "layers"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "path": {
+          "type": "string",
+          "maxLength": 240,
+          "pattern": "^([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\.ktx2$"
+        },
+        "sha256": {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"},
+        "format": {"type": "string", "const": "rgba8_linear"},
+        "channels": {
+          "type": "string",
+          "enum": ["emission_rgb_opacity_a", "density_rgb_opacity_a", "forward_rg_backward_ba"]
+        },
+        "size": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "integer", "minimum": 1, "maximum": 2048, "x-unit": "px"}
+        },
+        "layers": {"type": "integer", "minimum": 1, "maximum": 256, "x-unit": "layers"}
+      }
+    },
+    "linearBook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "texture", "frames", "fps", "loop", "interpolation"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "texture": {"$ref": "#/$defs/name"},
+        "frames": {"type": "integer", "minimum": 1, "maximum": 256, "x-unit": "frames"},
+        "fps": {"type": "number", "minimum": 0.001, "maximum": 240, "x-unit": "frames/s"},
+        "loop": {"type": "boolean"},
+        "interpolation": {"type": "string", "const": "linear"}
+      }
+    },
+    "flowBook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "texture",
+        "frames",
+        "fps",
+        "loop",
+        "interpolation",
+        "flow_texture",
+        "flow_scale_uv"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "texture": {"$ref": "#/$defs/name"},
+        "frames": {"type": "integer", "minimum": 1, "maximum": 256, "x-unit": "frames"},
+        "fps": {"type": "number", "minimum": 0.001, "maximum": 240, "x-unit": "frames/s"},
+        "loop": {"type": "boolean"},
+        "interpolation": {"type": "string", "const": "bidirectional_flow"},
+        "flow_texture": {"$ref": "#/$defs/name"},
+        "flow_scale_uv": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "UV"},
+        "flow_minimum_quality": {"$ref": "#/$defs/quality", "default": "low"}
+      }
+    },
+    "flipbook": {
+      "type": "object",
+      "x-discriminator": ["interpolation"],
+      "oneOf": [{"$ref": "#/$defs/linearBook"}, {"$ref": "#/$defs/flowBook"}]
+    },
+    "persistent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "mode", "count"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "spawn"},
+        "mode": {"type": "string", "const": "persistent"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 65536, "x-unit": "particles"}
+      }
+    },
+    "rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "mode", "per_second", "lifetime_s"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "spawn"},
+        "mode": {"type": "string", "const": "rate"},
+        "per_second": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 65536, "x-unit": "particles/s"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/rateResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "lifetime_s": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": 0.001, "maximum": 600, "x-unit": "s"},
+          "x-ordered": true
+        },
+        "warm_up_s": {"type": "number", "minimum": 0, "maximum": 5, "x-unit": "s", "default": 0},
+        "accept_events": {"type": "boolean", "default": false}
+      }
+    },
+    "eventSpawn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "mode", "lifetime_s"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "spawn"},
+        "mode": {"type": "string", "const": "event"},
+        "lifetime_s": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": 0.001, "maximum": 600, "x-unit": "s"},
+          "x-ordered": true
+        }
+      }
+    },
+    "point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "shape"},
+        "kind": {"type": "string", "const": "point"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        }
+      }
+    },
+    "disc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "radius_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "shape"},
+        "kind": {"type": "string", "const": "disc"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "radius_m": {"type": "number", "minimum": 0.0001, "maximum": 1000, "x-unit": "m"}
+      }
+    },
+    "sphere": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "radius_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "shape"},
+        "kind": {"type": "string", "const": "sphere"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "radius_m": {"type": "number", "minimum": 0.0001, "maximum": 1000, "x-unit": "m"}
+      }
+    },
+    "bend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "wind", "velocity", "response", "max_offset_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "bend"},
+        "wind": {
+          "x-parameter": "vec3",
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s"}
+            },
+            {"$ref": "#/$defs/binding"}
+          ]
+        },
+        "velocity": {
+          "x-parameter": "vec3",
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s"}
+            },
+            {"$ref": "#/$defs/binding"}
+          ]
+        },
+        "response": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+        "max_offset_m": {"type": "number", "minimum": 0, "maximum": 100, "x-unit": "m"},
+        "root_lock": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 1}
+      }
+    },
+    "velocity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "direction", "speed_mps"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "velocity"},
+        "direction": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1, "maximum": 1, "x-unit": "direction"}
+        },
+        "speed_mps": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "m/s"},
+          "x-ordered": true
+        },
+        "cone_rad": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3.141592653589793,
+          "x-unit": "rad",
+          "default": 0
+        },
+        "inherit": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0},
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        }
+      }
+    },
+    "force": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "acceleration"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "force"},
+        "acceleration": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s2"}
+        },
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        }
+      }
+    },
+    "wind": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "value", "response"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "wind"},
+        "value": {
+          "x-parameter": "vec3",
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s"}
+            },
+            {"$ref": "#/$defs/binding"}
+          ]
+        },
+        "response": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"}
+      }
+    },
+    "drag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "per_second"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "drag"},
+        "per_second": {"type": "number", "minimum": 0, "maximum": 100, "x-unit": "1/s"}
+      }
+    },
+    "curl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "frequency_per_m", "strength_mps2"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "curl"},
+        "frequency_per_m": {"type": "number", "minimum": 0.001, "maximum": 1000, "x-unit": "1/m"},
+        "strength_mps2": {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "m/s2"}
+      }
+    },
+    "collision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "surface", "response"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "collision"},
+        "surface": {"type": "string", "const": "ground_water"},
+        "response": {"type": "string", "enum": ["die", "bounce", "slide"]},
+        "restitution": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0.35},
+        "friction": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0.5}
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "on", "emit", "count"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "event"},
+        "on": {"type": "string", "enum": ["birth", "ground_impact", "death"]},
+        "emit": {"$ref": "#/$defs/name"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 256, "x-unit": "particles"}
+      }
+    },
+    "life": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "life"},
+        "size_m": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {"type": "number", "minimum": 0, "maximum": 100, "x-unit": "m"}
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "opacity": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"}
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "color": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+              }
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "interpolation": {"type": "string", "const": "linear", "default": "linear"},
+        "rotation_rad": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {"type": "number", "minimum": -100, "maximum": 100, "x-unit": "rad"}
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "angular_velocity_rad_s": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {"type": "number", "minimum": -100, "maximum": 100, "x-unit": "rad/s"}
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "emissive": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "relative"}
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "flipbook_phase": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_age"},
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"}
+            ]
+          },
+          "x-interpolation": "linear"
+        },
+        "size_jitter": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0},
+        "color_jitter": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0}
+      },
+      "anyOf": [
+        {"required": ["size_m"]},
+        {"required": ["opacity"]},
+        {"required": ["color"]},
+        {"required": ["rotation_rad"]},
+        {"required": ["angular_velocity_rad_s"]},
+        {"required": ["emissive"]},
+        {"required": ["flipbook_phase"]}
+      ]
+    },
+    "billboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "blend"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "render"},
+        "kind": {"type": "string", "const": "billboard"},
+        "blend": {"type": "string", "enum": ["premultiplied", "additive", "emission_extinction"]},
+        "emission_gain": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/gainResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "depth_fade_m": {"type": "number", "minimum": 0, "maximum": 10, "x-unit": "m", "default": 0},
+        "flipbook": {"$ref": "#/$defs/name"},
+        "lighting": {"type": "string", "enum": ["unlit", "sun_fire", "steam"], "default": "unlit"},
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "opacity": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "tint": {
+          "x-input-curve": true,
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+            },
+            {"$ref": "#/$defs/colorResponse"}
+          ],
+          "default": [1, 1, 1]
+        },
+        "phase_jitter": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0},
+        "lighting_minimum_quality": {"$ref": "#/$defs/quality", "default": "low"}
+      }
+    },
+    "streak": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "blend"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "render"},
+        "kind": {"type": "string", "const": "streak"},
+        "blend": {"type": "string", "enum": ["premultiplied", "additive", "emission_extinction"]},
+        "emission_gain": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/gainResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "depth_fade_m": {"type": "number", "minimum": 0, "maximum": 10, "x-unit": "m", "default": 0},
+        "aspect": {"type": "number", "minimum": 1, "maximum": 100, "x-unit": "1", "default": 1},
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "opacity": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "tint": {
+          "x-input-curve": true,
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+            },
+            {"$ref": "#/$defs/colorResponse"}
+          ],
+          "default": [1, 1, 1]
+        }
+      }
+    },
+    "flame_sheet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "blend", "flipbook", "size_m", "heat", "fuel", "wetness"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "render"},
+        "kind": {"type": "string", "const": "flame_sheet"},
+        "blend": {"type": "string", "enum": ["premultiplied", "additive", "emission_extinction"]},
+        "emission_gain": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/gainResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "depth_fade_m": {"type": "number", "minimum": 0, "maximum": 10, "x-unit": "m", "default": 0},
+        "flipbook": {"$ref": "#/$defs/name"},
+        "size_m": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": 0.0001, "maximum": 100, "x-unit": "m"}
+        },
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "heat": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "fuel": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "wetness": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "phase_jitter": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0},
+        "opacity": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "tint": {
+          "x-input-curve": true,
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+            },
+            {"$ref": "#/$defs/colorResponse"}
+          ],
+          "default": [1, 1, 1]
+        },
+        "rain": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 0
+        }
+      }
+    },
+    "module": {
+      "type": "object",
+      "x-discriminator": ["op", "mode", "kind"],
+      "oneOf": [
+        {"$ref": "#/$defs/persistent"},
+        {"$ref": "#/$defs/rate"},
+        {"$ref": "#/$defs/eventSpawn"},
+        {"$ref": "#/$defs/point"},
+        {"$ref": "#/$defs/disc"},
+        {"$ref": "#/$defs/sphere"},
+        {"$ref": "#/$defs/bend"},
+        {"$ref": "#/$defs/velocity"},
+        {"$ref": "#/$defs/force"},
+        {"$ref": "#/$defs/wind"},
+        {"$ref": "#/$defs/drag"},
+        {"$ref": "#/$defs/curl"},
+        {"$ref": "#/$defs/collision"},
+        {"$ref": "#/$defs/event"},
+        {"$ref": "#/$defs/life"},
+        {"$ref": "#/$defs/billboard"},
+        {"$ref": "#/$defs/streak"},
+        {"$ref": "#/$defs/flame_sheet"},
+        {"$ref": "#/$defs/burst"},
+        {"$ref": "#/$defs/box"},
+        {"$ref": "#/$defs/cone"},
+        {"$ref": "#/$defs/ring"},
+        {"$ref": "#/$defs/grounded_mark"}
+      ]
+    },
+    "emitter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "space", "max_particles", "modules"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "space": {"type": "string", "enum": ["local", "world"]},
+        "max_particles": {"type": "integer", "minimum": 1, "maximum": 65536, "x-unit": "particles"},
+        "enabled_phases": {"$ref": "#/$defs/phases", "default": []},
+        "modules": {"type": "array", "minItems": 2, "maxItems": 32, "items": {"$ref": "#/$defs/module"}},
+        "minimum_quality": {"$ref": "#/$defs/quality", "default": "low"},
+        "enabled_looks": {"$ref": "#/$defs/phases", "default": []}
+      }
+    },
+    "phaseChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["on", "from", "to", "emit", "count"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "on": {"type": "string", "const": "phase_change"},
+        "from": {"$ref": "#/$defs/name"},
+        "to": {"$ref": "#/$defs/name"},
+        "emit": {"$ref": "#/$defs/name"},
+        "count": {"type": "integer", "minimum": 1, "maximum": 256, "x-unit": "particles"}
+      }
+    },
+    "pointLight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "anchor", "color", "radius_m", "intensity"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "kind": {"type": "string", "const": "point_light"},
+        "anchor": {"$ref": "#/$defs/name"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "color": {
+          "x-input-curve": true,
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+            },
+            {"$ref": "#/$defs/colorResponse"}
+          ]
+        },
+        "radius_m": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0.001, "maximum": 1000, "x-unit": "m"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/radiusResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "intensity": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 10000, "x-unit": "relative"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/intensityResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "flicker": {"type": "string", "enum": ["none", "fire"], "default": "none"},
+        "casts_shadow": {"type": "boolean", "default": false},
+        "minimum_quality": {"$ref": "#/$defs/quality", "default": "low"},
+        "enabled_phases": {"$ref": "#/$defs/phases", "default": []},
+        "enabled_looks": {"$ref": "#/$defs/phases", "default": []},
+        "shadow_minimum_quality": {"$ref": "#/$defs/quality", "default": "high"},
+        "wind": {
+          "x-parameter": "vec3",
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s"}
+            },
+            {"$ref": "#/$defs/binding"}
+          ],
+          "default": [0, 0, 0]
+        },
+        "sway_m": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "m", "default": 0}
+      }
+    },
+    "sound": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "event", "anchor"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "kind": {"type": "string", "const": "sound"},
+        "event": {"$ref": "#/$defs/name"},
+        "anchor": {"$ref": "#/$defs/name"},
+        "group_by": {"type": "string", "const": "source", "default": "source"},
+        "enabled_phases": {"$ref": "#/$defs/phases", "default": []},
+        "gain": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "minimum_quality": {"$ref": "#/$defs/quality", "default": "low"},
+        "enabled_looks": {"$ref": "#/$defs/phases", "default": []}
+      }
+    },
+    "distortion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "anchor", "max_displacement_px"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "kind": {"type": "string", "const": "distortion"},
+        "anchor": {"$ref": "#/$defs/name"},
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "max_displacement_px": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "px"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/displacementResponse"}
+          ],
+          "x-parameter": "float"
+        },
+        "minimum_quality": {"$ref": "#/$defs/quality", "default": "high"},
+        "enabled_phases": {"$ref": "#/$defs/phases", "default": []},
+        "enabled_looks": {"$ref": "#/$defs/phases", "default": []},
+        "wind": {
+          "x-parameter": "vec3",
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m/s"}
+            },
+            {"$ref": "#/$defs/binding"}
+          ],
+          "default": [0, 0, 0]
+        },
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "size_m": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": 0.0001, "maximum": 100, "x-unit": "m"},
+          "default": [1, 1]
+        },
+        "max_offset_m": {"type": "number", "minimum": 0, "maximum": 100, "x-unit": "m", "default": 0}
+      }
+    },
+    "attachment": {
+      "type": "object",
+      "x-discriminator": ["kind"],
+      "oneOf": [
+        {"$ref": "#/$defs/pointLight"},
+        {"$ref": "#/$defs/sound"},
+        {"$ref": "#/$defs/distortion"}
+      ]
+    },
+    "quality": {"type": "string", "enum": ["low", "medium", "high", "ultra"]},
+    "scaleResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "gainResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "1"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "unitResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "colorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+              }
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "rateResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0, "maximum": 65536, "x-unit": "particles/s"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "burst": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "mode", "lifetime_s", "count"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "spawn"},
+        "mode": {"type": "string", "const": "burst"},
+        "lifetime_s": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"type": "number", "minimum": 0.001, "maximum": 600, "x-unit": "s"},
+          "x-ordered": true
+        },
+        "count": {"type": "integer", "minimum": 1, "maximum": 256, "x-unit": "particles"}
+      }
+    },
+    "box": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "extent_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "shape"},
+        "kind": {"type": "string", "const": "box"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "extent_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": 0.0001, "maximum": 1000, "x-unit": "m"}
+        }
+      }
+    },
+    "cone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "radius_m", "height_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "shape"},
+        "kind": {"type": "string", "const": "cone"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "radius_m": {"type": "number", "minimum": 0.0001, "maximum": 1000, "x-unit": "m"},
+        "height_m": {"type": "number", "minimum": 0.0001, "maximum": 1000, "x-unit": "m"}
+      }
+    },
+    "ring": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "radius_m"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "shape"},
+        "kind": {"type": "string", "const": "ring"},
+        "offset_m": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {"type": "number", "minimum": -1000, "maximum": 1000, "x-unit": "m"},
+          "default": [0, 0, 0]
+        },
+        "radius_m": {"type": "number", "minimum": 0.0001, "maximum": 1000, "x-unit": "m"}
+      }
+    },
+    "grounded_mark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op", "kind", "blend"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name", "x-identity": true},
+        "op": {"type": "string", "const": "render"},
+        "kind": {"type": "string", "const": "grounded_mark"},
+        "blend": {"type": "string", "enum": ["premultiplied", "additive", "emission_extinction"]},
+        "emission_gain": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1000, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/gainResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "depth_fade_m": {"type": "number", "minimum": 0, "maximum": 10, "x-unit": "m", "default": 0},
+        "flipbook": {"$ref": "#/$defs/name"},
+        "lighting": {"type": "string", "enum": ["unlit", "sun_fire", "steam"], "default": "unlit"},
+        "scale": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/scaleResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "opacity": {
+          "x-input-curve": true,
+          "anyOf": [
+            {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1"},
+            {"$ref": "#/$defs/binding"},
+            {"$ref": "#/$defs/unitResponse"}
+          ],
+          "x-parameter": "float",
+          "default": 1
+        },
+        "tint": {
+          "x-input-curve": true,
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "linear_rgb"}
+            },
+            {"$ref": "#/$defs/colorResponse"}
+          ],
+          "default": [1, 1, 1]
+        },
+        "phase_jitter": {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "1", "default": 0},
+        "lighting_minimum_quality": {"$ref": "#/$defs/quality", "default": "low"}
+      }
+    },
+    "radiusResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0.001, "maximum": 1000, "x-unit": "m"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "intensityResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0, "maximum": 10000, "x-unit": "relative"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    },
+    "displacementResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input", "curve"],
+      "properties": {
+        "input": {"$ref": "#/$defs/binding", "x-normalized-input": true},
+        "curve": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "prefixItems": [
+              {"type": "number", "minimum": 0, "maximum": 1, "x-unit": "normalized_input"},
+              {"type": "number", "minimum": 0, "maximum": 16, "x-unit": "px"}
+            ]
+          },
+          "x-interpolation": "linear"
+        }
+      }
+    }
+  },
+  "x-maxTotalTextureBytes": 37748736,
+  "x-minDirectionLength": 1e-06,
+  "examples": [
+    {
+      "schema": "luminumbra.particle_system.v1",
+      "id": "camp_fire",
+      "units": {
+        "length": "m",
+        "time": "s",
+        "velocity": "m/s",
+        "acceleration": "m/s2",
+        "angle": "rad",
+        "color": "linear_rgb",
+        "up": "+Y"
+      },
+      "simulation_hz": 60,
+      "seed": 215,
+      "anchor": "base",
+      "category": "effect",
+      "priority": 150,
+      "bounds_radius_m": 8,
+      "max_particles": 176,
+      "quality_policy": [0.35, 0.6, 0.85, 1],
+      "parameters": {
+        "heat": {"type": "float", "range": [0, 1], "default": 1},
+        "fuel": {"type": "float", "range": [0, 1], "default": 1},
+        "wetness": {"type": "float", "range": [0, 1], "default": 0},
+        "rain": {"type": "float", "range": [0, 1], "default": 0},
+        "ember": {"type": "float", "range": [0, 1], "default": 0},
+        "size": {"type": "float", "range": [0.1, 2], "default": 1},
+        "wind": {"type": "vec3", "default": [0, 0, 0]},
+        "velocity": {"type": "vec3", "default": [0, 0, 0]},
+        "phase": {
+          "type": "enum",
+          "values": ["burning", "starved", "embers", "doused", "out"],
+          "default": "burning"
+        },
+        "look": {"type": "enum", "values": ["realistic", "painted"], "default": "realistic"}
+      },
+      "textures": [
+        {
+          "id": "natural_map",
+          "path": "maps/natural.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "06b08cfda659fc820a3213ddfc6a8684633294962182cc8e5410e82acdc3181b",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "emission_rgb_opacity_a"
+        },
+        {
+          "id": "paint_map",
+          "path": "maps/paint.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "99954e7d6905bfd9a31e7299b39dd96f652b50d588ba20f47683507b68aa40c4",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "emission_rgb_opacity_a"
+        },
+        {
+          "id": "flow_map",
+          "path": "maps/flow.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "1602d59689874f4e4a3933545ba9752eca09284bbca42cd2d304acf173fba976",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "forward_rg_backward_ba"
+        },
+        {
+          "id": "smoke_map",
+          "path": "maps/smoke.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "a34468919fe71f71207cd7d892cba5dd376b4e7f1fbcb4ff8f7c995b04b4094a",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "density_rgb_opacity_a"
+        }
+      ],
+      "flipbooks": [
+        {
+          "id": "body",
+          "texture": "natural_map",
+          "flow_texture": "flow_map",
+          "frames": 2,
+          "fps": 24,
+          "loop": true,
+          "flow_scale_uv": 0.125,
+          "interpolation": "bidirectional_flow",
+          "flow_minimum_quality": "medium"
+        },
+        {
+          "id": "brush",
+          "texture": "paint_map",
+          "frames": 2,
+          "fps": 12,
+          "loop": true,
+          "interpolation": "linear"
+        },
+        {
+          "id": "cloud",
+          "texture": "smoke_map",
+          "frames": 2,
+          "fps": 16,
+          "loop": false,
+          "interpolation": "linear"
+        }
+      ],
+      "emitters": [
+        {
+          "id": "flame",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {
+              "op": "shape",
+              "kind": "box",
+              "extent_m": [0.2, 0.06, 0.2],
+              "offset_m": [0, 0.1, 0]
+            },
+            {
+              "op": "bend",
+              "wind": "$wind",
+              "velocity": "$velocity",
+              "response": 0.18,
+              "max_offset_m": 0.4,
+              "root_lock": 1
+            },
+            {
+              "op": "render",
+              "kind": "flame_sheet",
+              "flipbook": "body",
+              "size_m": [0.48, 0.85],
+              "scale": "$size",
+              "heat": "$heat",
+              "fuel": "$fuel",
+              "wetness": "$wetness",
+              "rain": "$rain",
+              "opacity": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.8], [1.0, 0.55]]},
+              "emission_gain": 6,
+              "tint": [1, 0.92, 0.78],
+              "phase_jitter": 1,
+              "depth_fade_m": 0.06,
+              "blend": "emission_extinction"
+            }
+          ],
+          "enabled_looks": ["realistic"],
+          "minimum_quality": "low"
+        },
+        {
+          "id": "painted_flame",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {
+              "op": "shape",
+              "kind": "box",
+              "extent_m": [0.2, 0.06, 0.2],
+              "offset_m": [0, 0.1, 0]
+            },
+            {
+              "op": "bend",
+              "wind": "$wind",
+              "velocity": "$velocity",
+              "response": 0.18,
+              "max_offset_m": 0.4,
+              "root_lock": 1
+            },
+            {
+              "op": "render",
+              "kind": "flame_sheet",
+              "flipbook": "brush",
+              "size_m": [0.48, 0.85],
+              "scale": "$size",
+              "heat": "$heat",
+              "fuel": "$fuel",
+              "wetness": "$wetness",
+              "rain": "$rain",
+              "opacity": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.8], [1.0, 0.55]]},
+              "emission_gain": 4,
+              "tint": [1, 0.65, 0.35],
+              "phase_jitter": 1,
+              "depth_fade_m": 0.06,
+              "blend": "additive"
+            }
+          ],
+          "enabled_looks": ["painted"],
+          "minimum_quality": "low"
+        },
+        {
+          "id": "core",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {
+              "op": "shape",
+              "kind": "box",
+              "extent_m": [0.2, 0.06, 0.2],
+              "offset_m": [0, 0.1, 0]
+            },
+            {
+              "op": "bend",
+              "wind": "$wind",
+              "velocity": "$velocity",
+              "response": 0.18,
+              "max_offset_m": 0.4,
+              "root_lock": 1
+            },
+            {
+              "op": "render",
+              "kind": "flame_sheet",
+              "flipbook": "body",
+              "size_m": [0.26, 0.64],
+              "scale": "$size",
+              "heat": "$heat",
+              "fuel": "$fuel",
+              "wetness": "$wetness",
+              "rain": "$rain",
+              "opacity": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.8], [1.0, 0.55]]},
+              "emission_gain": 6,
+              "tint": [1, 0.92, 0.78],
+              "phase_jitter": 1,
+              "depth_fade_m": 0.06,
+              "blend": "emission_extinction"
+            }
+          ],
+          "enabled_looks": ["realistic"],
+          "minimum_quality": "high"
+        },
+        {
+          "id": "smoke",
+          "max_particles": 60,
+          "space": "world",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "per_second": {"input": "$rain", "curve": [[0.0, 3.5], [0.5, 6.75], [1.0, 10]]},
+              "scale": {"input": "$fuel", "curve": [[0.0, 0.28], [1.0, 1]]},
+              "warm_up_s": 2,
+              "lifetime_s": [1.5, 3]
+            },
+            {
+              "op": "shape",
+              "kind": "cone",
+              "radius_m": 0.18,
+              "height_m": 0.36,
+              "offset_m": [0, 0.27, 0]
+            },
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.4, 0.8],
+              "cone_rad": 0.4,
+              "inherit": 0,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "force", "acceleration": [0, 1.2, 0], "scale": "$heat"},
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "drag", "per_second": 0.6},
+            {"op": "curl", "frequency_per_m": 2, "strength_mps2": 0.6},
+            {
+              "op": "life",
+              "size_m": [[0, 0.03], [0.5, 0.3], [1, 0.64]],
+              "opacity": [[0, 0], [0.2, 0.32], [1, 0]],
+              "rotation_rad": [[0, -0.35], [1, 0.35]],
+              "angular_velocity_rad_s": [[0, 0.8], [1, 0.1]],
+              "flipbook_phase": [[0, 0], [1, 1]],
+              "size_jitter": 0.24,
+              "color_jitter": 0.12
+            },
+            {
+              "op": "render",
+              "kind": "billboard",
+              "flipbook": "cloud",
+              "phase_jitter": 0.9,
+              "lighting": "sun_fire",
+              "opacity": {"input": "$wetness", "curve": [[0.0, 0.65], [1.0, 1]]},
+              "scale": "$size",
+              "tint": [0.46, 0.4, 0.37],
+              "blend": "premultiplied",
+              "depth_fade_m": 0.1,
+              "lighting_minimum_quality": "medium"
+            }
+          ]
+        },
+        {
+          "id": "smolder",
+          "max_particles": 9,
+          "space": "world",
+          "enabled_phases": ["embers"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "per_second": 3,
+              "scale": "$ember",
+              "warm_up_s": 1,
+              "lifetime_s": [1.5, 3]
+            },
+            {
+              "op": "shape",
+              "kind": "cone",
+              "radius_m": 0.18,
+              "height_m": 0.36,
+              "offset_m": [0, 0.27, 0]
+            },
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.4, 0.8],
+              "cone_rad": 0.4,
+              "inherit": 0,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "force", "acceleration": [0, 1.2, 0], "scale": "$heat"},
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "drag", "per_second": 0.6},
+            {"op": "curl", "frequency_per_m": 2, "strength_mps2": 0.6},
+            {
+              "op": "life",
+              "size_m": [[0, 0.03], [0.5, 0.3], [1, 0.64]],
+              "opacity": [[0, 0], [0.2, 0.32], [1, 0]],
+              "rotation_rad": [[0, -0.35], [1, 0.35]],
+              "angular_velocity_rad_s": [[0, 0.8], [1, 0.1]],
+              "flipbook_phase": [[0, 0], [1, 1]],
+              "size_jitter": 0.24,
+              "color_jitter": 0.12
+            },
+            {
+              "op": "render",
+              "kind": "billboard",
+              "flipbook": "cloud",
+              "phase_jitter": 0.9,
+              "lighting": "sun_fire",
+              "opacity": {"input": "$wetness", "curve": [[0.0, 0.65], [1.0, 1]]},
+              "scale": "$size",
+              "tint": [0.46, 0.4, 0.37],
+              "blend": "premultiplied",
+              "depth_fade_m": 0.1,
+              "lighting_minimum_quality": "medium"
+            }
+          ]
+        },
+        {
+          "id": "steam",
+          "max_particles": 32,
+          "space": "world",
+          "enabled_phases": ["burning", "starved", "embers", "doused"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "accept_events": true,
+              "per_second": {"input": "$rain", "curve": [[0.0, 0], [0.5, 1], [1.0, 7]]},
+              "scale": "$heat",
+              "lifetime_s": [0.5, 1.2]
+            },
+            {
+              "op": "shape",
+              "kind": "cone",
+              "radius_m": 0.18,
+              "height_m": 0.36,
+              "offset_m": [0, 0.27, 0]
+            },
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.5, 1.2],
+              "cone_rad": 0.4,
+              "inherit": 0,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "life", "size_m": [[0, 0.04], [1, 0.55]], "opacity": [[0, 0.45], [1, 0]]},
+            {
+              "op": "render",
+              "kind": "billboard",
+              "flipbook": "cloud",
+              "lighting": "steam",
+              "phase_jitter": 0.8,
+              "blend": "premultiplied",
+              "depth_fade_m": 0.08
+            }
+          ]
+        },
+        {
+          "id": "sparks",
+          "max_particles": 48,
+          "space": "world",
+          "enabled_phases": ["burning", "starved", "embers"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "accept_events": true,
+              "per_second": {"input": "$heat", "curve": [[0.0, 0], [0.5, 6], [1.0, 14]]},
+              "scale": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.65], [1.0, 0.05]]},
+              "warm_up_s": 1,
+              "lifetime_s": [0.45, 1.6]
+            },
+            {"op": "shape", "kind": "ring", "radius_m": 0.18},
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.8, 2.2],
+              "cone_rad": 0.4,
+              "inherit": 0,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "force", "acceleration": [0, -1.8, 0]},
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "drag", "per_second": 0.8},
+            {
+              "op": "collision",
+              "surface": "ground_water",
+              "response": "bounce",
+              "restitution": 0.3,
+              "friction": 0.6
+            },
+            {"op": "event", "on": "ground_impact", "emit": "cinder", "count": 1},
+            {
+              "op": "life",
+              "size_m": [[0, 0.009], [1, 0]],
+              "opacity": [[0, 1], [0.7, 0.8], [1, 0]],
+              "emissive": [[0, 5], [0.5, 2], [1, 0]],
+              "color": [[0, [1, 0.8, 0.3]], [1, [0.6, 0.06, 0.01]]]
+            },
+            {
+              "op": "render",
+              "kind": "streak",
+              "aspect": 3,
+              "blend": "additive",
+              "emission_gain": "$heat",
+              "opacity": {"input": "$wetness", "curve": [[0.0, 1], [1.0, 0.15]]},
+              "depth_fade_m": 0.025
+            }
+          ]
+        },
+        {
+          "id": "cinder",
+          "max_particles": 12,
+          "space": "world",
+          "enabled_phases": ["burning", "starved", "embers"],
+          "modules": [
+            {"op": "spawn", "mode": "event", "lifetime_s": [0.2, 0.6]},
+            {"op": "shape", "kind": "point"},
+            {
+              "op": "collision",
+              "surface": "ground_water",
+              "response": "slide",
+              "friction": 0.85
+            },
+            {"op": "life", "size_m": [[0, 0.007], [1, 0]], "emissive": [[0, 2], [1, 0]]},
+            {
+              "op": "render",
+              "kind": "grounded_mark",
+              "blend": "additive",
+              "tint": [1, 0.18, 0.03]
+            }
+          ],
+          "minimum_quality": "medium"
+        },
+        {
+          "id": "glow",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "point", "offset_m": [0, 0.01, 0]},
+            {"op": "life", "size_m": [[0, 0.51], [1, 0.51]]},
+            {
+              "op": "render",
+              "kind": "grounded_mark",
+              "blend": "additive",
+              "emission_gain": {"input": "$heat", "curve": [[0.0, 0], [0.5, 0.8], [1.0, 3]]},
+              "tint": [1, 0.16, 0.01],
+              "scale": "$size"
+            }
+          ]
+        },
+        {
+          "id": "coals",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["embers"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "point", "offset_m": [0, 0.01, 0]},
+            {"op": "life", "size_m": [[0, 0.51], [1, 0.51]]},
+            {
+              "op": "render",
+              "kind": "grounded_mark",
+              "blend": "additive",
+              "emission_gain": "$ember",
+              "tint": [1, 0.09, 0.01],
+              "scale": "$size"
+            }
+          ]
+        },
+        {
+          "id": "ignition",
+          "max_particles": 10,
+          "space": "world",
+          "enabled_phases": ["burning"],
+          "modules": [
+            {"op": "spawn", "mode": "burst", "count": 10, "lifetime_s": [0.08, 0.36]},
+            {"op": "shape", "kind": "sphere", "radius_m": 0.18},
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [1, 2],
+              "cone_rad": 0.4,
+              "inherit": 0,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "life", "size_m": [[0, 0.012], [1, 0]], "emissive": [[0, 4], [1, 0]]},
+            {"op": "render", "kind": "streak", "blend": "additive", "tint": [1, 0.6, 0.25]}
+          ],
+          "minimum_quality": "medium"
+        }
+      ],
+      "events": [
+        {"on": "phase_change", "from": "burning", "to": "doused", "emit": "steam", "count": 20},
+        {"on": "phase_change", "from": "starved", "to": "doused", "emit": "steam", "count": 20},
+        {"on": "phase_change", "from": "embers", "to": "doused", "emit": "steam", "count": 20},
+        {
+          "on": "phase_change",
+          "from": "starved",
+          "to": "burning",
+          "emit": "sparks",
+          "count": 12
+        },
+        {"on": "phase_change", "from": "embers", "to": "burning", "emit": "sparks", "count": 12},
+        {"on": "phase_change", "from": "out", "to": "burning", "emit": "sparks", "count": 12},
+        {"on": "phase_change", "from": "doused", "to": "burning", "emit": "sparks", "count": 12},
+        {"on": "phase_change", "from": "starved", "to": "embers", "emit": "sparks", "count": 2}
+      ],
+      "attachments": [
+        {
+          "kind": "point_light",
+          "id": "key_light",
+          "anchor": "base",
+          "enabled_phases": ["burning", "starved"],
+          "offset_m": [0, 0.7, 0],
+          "color": {"input": "$heat", "curve": [[0.0, [1, 0.3, 0.08]], [1.0, [1, 0.56, 0.24]]]},
+          "radius_m": {"input": "$heat", "curve": [[0.0, 1.5], [1.0, 7]]},
+          "intensity": {"input": "$heat", "curve": [[0.0, 0], [1.0, 4]]},
+          "scale": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.775], [1.0, 0.55]]},
+          "flicker": "fire",
+          "wind": "$wind",
+          "sway_m": 0.04,
+          "casts_shadow": true,
+          "shadow_minimum_quality": "high"
+        },
+        {
+          "kind": "point_light",
+          "id": "afterglow",
+          "anchor": "base",
+          "enabled_phases": ["embers"],
+          "offset_m": [0, 0.21, 0],
+          "color": [1, 0.24, 0.05],
+          "radius_m": 1.5,
+          "intensity": 0.8,
+          "scale": "$ember"
+        },
+        {
+          "kind": "distortion",
+          "anchor": "base",
+          "enabled_phases": ["burning", "starved"],
+          "minimum_quality": "high",
+          "offset_m": [0, 0.8, 0],
+          "size_m": [0.65, 1.05],
+          "wind": "$wind",
+          "max_offset_m": 0.38,
+          "scale": "$heat",
+          "max_displacement_px": {"input": "$rain", "curve": [[0.0, 2], [1.0, 0]]}
+        },
+        {
+          "kind": "sound",
+          "anchor": "base",
+          "event": "crackle",
+          "enabled_phases": ["burning", "starved", "embers"],
+          "gain": "$heat"
+        }
+      ]
+    },
+    {
+      "schema": "luminumbra.particle_system.v1",
+      "id": "torch",
+      "units": {
+        "length": "m",
+        "time": "s",
+        "velocity": "m/s",
+        "acceleration": "m/s2",
+        "angle": "rad",
+        "color": "linear_rgb",
+        "up": "+Y"
+      },
+      "simulation_hz": 60,
+      "seed": 619,
+      "anchor": "wick",
+      "category": "effect",
+      "priority": 180,
+      "bounds_radius_m": 5,
+      "max_particles": 92,
+      "quality_policy": [0.35, 0.6, 0.85, 1],
+      "parameters": {
+        "heat": {"type": "float", "range": [0, 1], "default": 1},
+        "fuel": {"type": "float", "range": [0, 1], "default": 1},
+        "wetness": {"type": "float", "range": [0, 1], "default": 0},
+        "rain": {"type": "float", "range": [0, 1], "default": 0},
+        "ember": {"type": "float", "range": [0, 1], "default": 0},
+        "size": {"type": "float", "range": [0.1, 2], "default": 1},
+        "wind": {"type": "vec3", "default": [0, 0, 0]},
+        "velocity": {"type": "vec3", "default": [0, 0, 0]},
+        "phase": {
+          "type": "enum",
+          "values": ["burning", "starved", "embers", "doused", "out"],
+          "default": "burning"
+        },
+        "look": {"type": "enum", "values": ["realistic", "painted"], "default": "painted"}
+      },
+      "textures": [
+        {
+          "id": "natural_map",
+          "path": "maps/natural.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "06b08cfda659fc820a3213ddfc6a8684633294962182cc8e5410e82acdc3181b",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "emission_rgb_opacity_a"
+        },
+        {
+          "id": "paint_map",
+          "path": "maps/paint.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "99954e7d6905bfd9a31e7299b39dd96f652b50d588ba20f47683507b68aa40c4",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "emission_rgb_opacity_a"
+        },
+        {
+          "id": "flow_map",
+          "path": "maps/flow.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "1602d59689874f4e4a3933545ba9752eca09284bbca42cd2d304acf173fba976",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "forward_rg_backward_ba"
+        },
+        {
+          "id": "smoke_map",
+          "path": "maps/smoke.ktx2",
+          "format": "rgba8_linear",
+          "sha256": "a34468919fe71f71207cd7d892cba5dd376b4e7f1fbcb4ff8f7c995b04b4094a",
+          "size": [1, 1],
+          "layers": 2,
+          "channels": "density_rgb_opacity_a"
+        }
+      ],
+      "flipbooks": [
+        {
+          "id": "body",
+          "texture": "natural_map",
+          "flow_texture": "flow_map",
+          "frames": 2,
+          "fps": 24,
+          "loop": true,
+          "flow_scale_uv": 0.125,
+          "interpolation": "bidirectional_flow",
+          "flow_minimum_quality": "medium"
+        },
+        {
+          "id": "brush",
+          "texture": "paint_map",
+          "frames": 2,
+          "fps": 12,
+          "loop": true,
+          "interpolation": "linear"
+        },
+        {
+          "id": "cloud",
+          "texture": "smoke_map",
+          "frames": 2,
+          "fps": 16,
+          "loop": false,
+          "interpolation": "linear"
+        }
+      ],
+      "emitters": [
+        {
+          "id": "flame",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "disc", "radius_m": 0.018},
+            {
+              "op": "bend",
+              "wind": "$wind",
+              "velocity": "$velocity",
+              "response": 0.12,
+              "max_offset_m": 0.16,
+              "root_lock": 1
+            },
+            {
+              "op": "render",
+              "kind": "flame_sheet",
+              "flipbook": "body",
+              "size_m": [0.13, 0.32],
+              "scale": "$size",
+              "heat": "$heat",
+              "fuel": "$fuel",
+              "wetness": "$wetness",
+              "rain": "$rain",
+              "opacity": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.8], [1.0, 0.55]]},
+              "emission_gain": 6,
+              "tint": [1, 0.92, 0.78],
+              "phase_jitter": 1,
+              "depth_fade_m": 0.018,
+              "blend": "emission_extinction"
+            }
+          ],
+          "enabled_looks": ["realistic"],
+          "minimum_quality": "low"
+        },
+        {
+          "id": "painted_flame",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "disc", "radius_m": 0.018},
+            {
+              "op": "bend",
+              "wind": "$wind",
+              "velocity": "$velocity",
+              "response": 0.12,
+              "max_offset_m": 0.16,
+              "root_lock": 1
+            },
+            {
+              "op": "render",
+              "kind": "flame_sheet",
+              "flipbook": "brush",
+              "size_m": [0.13, 0.32],
+              "scale": "$size",
+              "heat": "$heat",
+              "fuel": "$fuel",
+              "wetness": "$wetness",
+              "rain": "$rain",
+              "opacity": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.8], [1.0, 0.55]]},
+              "emission_gain": 4,
+              "tint": [1, 0.65, 0.35],
+              "phase_jitter": 1,
+              "depth_fade_m": 0.018,
+              "blend": "additive"
+            }
+          ],
+          "enabled_looks": ["painted"],
+          "minimum_quality": "low"
+        },
+        {
+          "id": "core",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "disc", "radius_m": 0.018},
+            {
+              "op": "bend",
+              "wind": "$wind",
+              "velocity": "$velocity",
+              "response": 0.12,
+              "max_offset_m": 0.16,
+              "root_lock": 1
+            },
+            {
+              "op": "render",
+              "kind": "flame_sheet",
+              "flipbook": "body",
+              "size_m": [0.08, 0.21],
+              "scale": "$size",
+              "heat": "$heat",
+              "fuel": "$fuel",
+              "wetness": "$wetness",
+              "rain": "$rain",
+              "opacity": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.8], [1.0, 0.55]]},
+              "emission_gain": 6,
+              "tint": [1, 0.92, 0.78],
+              "phase_jitter": 1,
+              "depth_fade_m": 0.018,
+              "blend": "emission_extinction"
+            }
+          ],
+          "enabled_looks": ["realistic"],
+          "minimum_quality": "high"
+        },
+        {
+          "id": "smoke",
+          "max_particles": 28,
+          "space": "world",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "per_second": {"input": "$rain", "curve": [[0.0, 3.5], [0.5, 6.75], [1.0, 10]]},
+              "scale": {"input": "$fuel", "curve": [[0.0, 0.28], [1.0, 1]]},
+              "warm_up_s": 2,
+              "lifetime_s": [1.5, 3]
+            },
+            {
+              "op": "shape",
+              "kind": "cone",
+              "radius_m": 0.025,
+              "height_m": 0.1,
+              "offset_m": [0, 0.14, 0]
+            },
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.4, 0.8],
+              "cone_rad": 0.4,
+              "inherit": 0.45,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "force", "acceleration": [0, 1.2, 0], "scale": "$heat"},
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "drag", "per_second": 0.6},
+            {"op": "curl", "frequency_per_m": 2, "strength_mps2": 0.6},
+            {
+              "op": "life",
+              "size_m": [[0, 0.03], [0.5, 0.14], [1, 0.32]],
+              "opacity": [[0, 0], [0.2, 0.32], [1, 0]],
+              "rotation_rad": [[0, -0.35], [1, 0.35]],
+              "angular_velocity_rad_s": [[0, 0.8], [1, 0.1]],
+              "flipbook_phase": [[0, 0], [1, 1]],
+              "size_jitter": 0.24,
+              "color_jitter": 0.12
+            },
+            {
+              "op": "render",
+              "kind": "billboard",
+              "flipbook": "cloud",
+              "phase_jitter": 0.9,
+              "lighting": "sun_fire",
+              "opacity": {"input": "$wetness", "curve": [[0.0, 0.65], [1.0, 1]]},
+              "scale": "$size",
+              "tint": [0.46, 0.4, 0.37],
+              "blend": "premultiplied",
+              "depth_fade_m": 0.1,
+              "lighting_minimum_quality": "medium"
+            }
+          ]
+        },
+        {
+          "id": "smolder",
+          "max_particles": 9,
+          "space": "world",
+          "enabled_phases": ["embers"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "per_second": 3,
+              "scale": "$ember",
+              "warm_up_s": 1,
+              "lifetime_s": [1.5, 3]
+            },
+            {
+              "op": "shape",
+              "kind": "cone",
+              "radius_m": 0.025,
+              "height_m": 0.1,
+              "offset_m": [0, 0.14, 0]
+            },
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.4, 0.8],
+              "cone_rad": 0.4,
+              "inherit": 0.45,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "force", "acceleration": [0, 1.2, 0], "scale": "$heat"},
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "drag", "per_second": 0.6},
+            {"op": "curl", "frequency_per_m": 2, "strength_mps2": 0.6},
+            {
+              "op": "life",
+              "size_m": [[0, 0.03], [0.5, 0.14], [1, 0.32]],
+              "opacity": [[0, 0], [0.2, 0.32], [1, 0]],
+              "rotation_rad": [[0, -0.35], [1, 0.35]],
+              "angular_velocity_rad_s": [[0, 0.8], [1, 0.1]],
+              "flipbook_phase": [[0, 0], [1, 1]],
+              "size_jitter": 0.24,
+              "color_jitter": 0.12
+            },
+            {
+              "op": "render",
+              "kind": "billboard",
+              "flipbook": "cloud",
+              "phase_jitter": 0.9,
+              "lighting": "sun_fire",
+              "opacity": {"input": "$wetness", "curve": [[0.0, 0.65], [1.0, 1]]},
+              "scale": "$size",
+              "tint": [0.46, 0.4, 0.37],
+              "blend": "premultiplied",
+              "depth_fade_m": 0.1,
+              "lighting_minimum_quality": "medium"
+            }
+          ]
+        },
+        {
+          "id": "steam",
+          "max_particles": 16,
+          "space": "world",
+          "enabled_phases": ["burning", "starved", "embers", "doused"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "accept_events": true,
+              "per_second": {"input": "$rain", "curve": [[0.0, 0], [0.5, 1], [1.0, 7]]},
+              "scale": "$heat",
+              "lifetime_s": [0.5, 1.2]
+            },
+            {
+              "op": "shape",
+              "kind": "cone",
+              "radius_m": 0.025,
+              "height_m": 0.1,
+              "offset_m": [0, 0.14, 0]
+            },
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.5, 1.2],
+              "cone_rad": 0.4,
+              "inherit": 0.45,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "life", "size_m": [[0, 0.04], [1, 0.24]], "opacity": [[0, 0.45], [1, 0]]},
+            {
+              "op": "render",
+              "kind": "billboard",
+              "flipbook": "cloud",
+              "lighting": "steam",
+              "phase_jitter": 0.8,
+              "blend": "premultiplied",
+              "depth_fade_m": 0.08
+            }
+          ]
+        },
+        {
+          "id": "sparks",
+          "max_particles": 24,
+          "space": "world",
+          "enabled_phases": ["burning", "starved", "embers"],
+          "modules": [
+            {
+              "op": "spawn",
+              "mode": "rate",
+              "accept_events": true,
+              "per_second": {"input": "$heat", "curve": [[0.0, 0], [0.5, 6], [1.0, 14]]},
+              "scale": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.65], [1.0, 0.05]]},
+              "warm_up_s": 1,
+              "lifetime_s": [0.45, 1.6]
+            },
+            {"op": "shape", "kind": "ring", "radius_m": 0.025},
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [0.8, 2.2],
+              "cone_rad": 0.4,
+              "inherit": 0.45,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "force", "acceleration": [0, -1.8, 0]},
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "drag", "per_second": 0.8},
+            {
+              "op": "collision",
+              "surface": "ground_water",
+              "response": "bounce",
+              "restitution": 0.3,
+              "friction": 0.6
+            },
+            {"op": "event", "on": "ground_impact", "emit": "cinder", "count": 1},
+            {
+              "op": "life",
+              "size_m": [[0, 0.009], [1, 0]],
+              "opacity": [[0, 1], [0.7, 0.8], [1, 0]],
+              "emissive": [[0, 5], [0.5, 2], [1, 0]],
+              "color": [[0, [1, 0.8, 0.3]], [1, [0.6, 0.06, 0.01]]]
+            },
+            {
+              "op": "render",
+              "kind": "streak",
+              "aspect": 3,
+              "blend": "additive",
+              "emission_gain": "$heat",
+              "opacity": {"input": "$wetness", "curve": [[0.0, 1], [1.0, 0.15]]},
+              "depth_fade_m": 0.025
+            }
+          ]
+        },
+        {
+          "id": "cinder",
+          "max_particles": 6,
+          "space": "world",
+          "enabled_phases": ["burning", "starved", "embers"],
+          "modules": [
+            {"op": "spawn", "mode": "event", "lifetime_s": [0.2, 0.6]},
+            {"op": "shape", "kind": "point"},
+            {
+              "op": "collision",
+              "surface": "ground_water",
+              "response": "slide",
+              "friction": 0.85
+            },
+            {"op": "life", "size_m": [[0, 0.007], [1, 0]], "emissive": [[0, 2], [1, 0]]},
+            {
+              "op": "render",
+              "kind": "grounded_mark",
+              "blend": "additive",
+              "tint": [1, 0.18, 0.03]
+            }
+          ],
+          "minimum_quality": "medium"
+        },
+        {
+          "id": "glow",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["burning", "starved"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "point", "offset_m": [0, 0.01, 0]},
+            {"op": "life", "size_m": [[0, 0.065], [1, 0.065]]},
+            {
+              "op": "render",
+              "kind": "billboard",
+              "blend": "additive",
+              "emission_gain": {"input": "$heat", "curve": [[0.0, 0], [0.5, 0.8], [1.0, 3]]},
+              "tint": [1, 0.16, 0.01],
+              "scale": "$size"
+            }
+          ]
+        },
+        {
+          "id": "coals",
+          "max_particles": 1,
+          "space": "local",
+          "enabled_phases": ["embers"],
+          "modules": [
+            {"op": "spawn", "mode": "persistent", "count": 1},
+            {"op": "shape", "kind": "point", "offset_m": [0, 0.01, 0]},
+            {"op": "life", "size_m": [[0, 0.065], [1, 0.065]]},
+            {
+              "op": "render",
+              "kind": "billboard",
+              "blend": "additive",
+              "emission_gain": "$ember",
+              "tint": [1, 0.09, 0.01],
+              "scale": "$size"
+            }
+          ]
+        },
+        {
+          "id": "ignition",
+          "max_particles": 4,
+          "space": "world",
+          "enabled_phases": ["burning"],
+          "modules": [
+            {"op": "spawn", "mode": "burst", "count": 4, "lifetime_s": [0.08, 0.36]},
+            {"op": "shape", "kind": "sphere", "radius_m": 0.025},
+            {
+              "op": "velocity",
+              "direction": [0, 1, 0],
+              "speed_mps": [1, 2],
+              "cone_rad": 0.4,
+              "inherit": 0.45,
+              "scale": {"input": "$heat", "curve": [[0.0, 0.25], [1.0, 1]]}
+            },
+            {"op": "wind", "value": "$wind", "response": 0.7},
+            {"op": "life", "size_m": [[0, 0.012], [1, 0]], "emissive": [[0, 4], [1, 0]]},
+            {"op": "render", "kind": "streak", "blend": "additive", "tint": [1, 0.6, 0.25]}
+          ],
+          "minimum_quality": "medium"
+        }
+      ],
+      "events": [
+        {"on": "phase_change", "from": "burning", "to": "doused", "emit": "steam", "count": 10},
+        {"on": "phase_change", "from": "starved", "to": "doused", "emit": "steam", "count": 10},
+        {"on": "phase_change", "from": "embers", "to": "doused", "emit": "steam", "count": 10},
+        {"on": "phase_change", "from": "starved", "to": "burning", "emit": "sparks", "count": 6},
+        {"on": "phase_change", "from": "embers", "to": "burning", "emit": "sparks", "count": 6},
+        {"on": "phase_change", "from": "out", "to": "burning", "emit": "sparks", "count": 6},
+        {"on": "phase_change", "from": "doused", "to": "burning", "emit": "sparks", "count": 6},
+        {"on": "phase_change", "from": "starved", "to": "embers", "emit": "sparks", "count": 2}
+      ],
+      "attachments": [
+        {
+          "kind": "point_light",
+          "id": "key_light",
+          "anchor": "wick",
+          "enabled_phases": ["burning", "starved"],
+          "offset_m": [0, 0.14, 0],
+          "color": {"input": "$heat", "curve": [[0.0, [1, 0.3, 0.08]], [1.0, [1, 0.56, 0.24]]]},
+          "radius_m": {"input": "$heat", "curve": [[0.0, 1.5], [1.0, 4]]},
+          "intensity": {"input": "$heat", "curve": [[0.0, 0], [1.0, 2.2]]},
+          "scale": {"input": "$rain", "curve": [[0.0, 1], [0.5, 0.775], [1.0, 0.55]]},
+          "flicker": "fire",
+          "wind": "$wind",
+          "sway_m": 0.018,
+          "casts_shadow": true,
+          "shadow_minimum_quality": "high"
+        },
+        {
+          "kind": "point_light",
+          "id": "afterglow",
+          "anchor": "wick",
+          "enabled_phases": ["embers"],
+          "offset_m": [0, 0.04, 0],
+          "color": [1, 0.24, 0.05],
+          "radius_m": 0.6,
+          "intensity": 0.35,
+          "scale": "$ember"
+        },
+        {
+          "kind": "distortion",
+          "anchor": "wick",
+          "enabled_phases": ["burning", "starved"],
+          "minimum_quality": "high",
+          "offset_m": [0, 0.28, 0],
+          "size_m": [0.16, 0.38],
+          "wind": "$wind",
+          "max_offset_m": 0.15,
+          "scale": "$heat",
+          "max_displacement_px": {"input": "$rain", "curve": [[0.0, 2], [1.0, 0]]}
+        },
+        {
+          "kind": "sound",
+          "anchor": "wick",
+          "event": "crackle",
+          "enabled_phases": ["burning", "starved", "embers"],
+          "gain": "$heat"
+        }
+      ]
+    }
+  ]
+}
