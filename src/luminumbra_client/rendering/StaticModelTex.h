@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace Luminumbra::Rendering {
 
@@ -30,6 +31,17 @@ struct StaticModelTex {
     std::array<std::uint32_t, 3> mapNames{}; // The same textures for the atlas bake.
     float meanRoughness = 0;                 // Of a page, for the far picture.
     glm::vec4 leafLight{1, 1, 1, 0};         // Tint and share of transmitted light.
+};
+
+// Looking up an already loaded material cannot import or replace a texture.
+struct StaticModelTexLookup {
+    using Table = std::unordered_map<std::string, StaticModelTex>;
+    const Table& textures;
+
+    const StaticModelTex* operator()(const std::string& path) const {
+        const auto it = textures.find(path);
+        return it == textures.end() ? nullptr : &it->second;
+    }
 };
 
 } // namespace Luminumbra::Rendering

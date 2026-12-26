@@ -111,7 +111,9 @@ struct DeferredScene {
     }
     struct Pixels {
         std::vector<Color> normal, albedo;
-        std::vector<Pair> motion;
+        std::vector<Pair> motion, material;
+        std::vector<std::array<float, 3>> authored_position;
+        std::vector<std::array<u16, 4>> emission;
         std::vector<float> depth;
         std::vector<Id> ids;
     };
@@ -140,22 +142,23 @@ struct DeferredScene {
         };
         Pixels pixels;
         if (RenderProbe::Name(g, g.authored())) {
-            plane("position",
-                  RenderProbe::Name(g, g.position()),
-                  GL_RGB,
-                  GL_FLOAT,
-                  GL_RGB32F,
-                  "RGB32F",
-                  std::array<float, 3>{});
-            const auto emission = plane("authored",
-                                        RenderProbe::Name(g, g.authored()),
-                                        GL_RGBA,
-                                        GL_HALF_FLOAT,
-                                        GL_RGBA16F,
-                                        "RGBA16F",
-                                        std::array<u16, 4>{});
-            EXPECT_EQ(std::ranges::any_of(emission, [](const auto& p) { return p[3] != 0; }),
-                      isolation.layer_mask != 0);
+            pixels.authored_position = plane("position",
+                                             RenderProbe::Name(g, g.position()),
+                                             GL_RGB,
+                                             GL_FLOAT,
+                                             GL_RGB32F,
+                                             "RGB32F",
+                                             std::array<float, 3>{});
+            pixels.emission = plane("authored",
+                                    RenderProbe::Name(g, g.authored()),
+                                    GL_RGBA,
+                                    GL_HALF_FLOAT,
+                                    GL_RGBA16F,
+                                    "RGBA16F",
+                                    std::array<u16, 4>{});
+            const bool lit =
+                std::ranges::any_of(pixels.emission, [](const auto& p) { return p[3] != 0; });
+            EXPECT_EQ(lit, isolation.layer_mask != 0);
         } else {
             plane("position",
                   RenderProbe::Name(g, g.position()),
@@ -179,13 +182,13 @@ struct DeferredScene {
                               GL_RGBA8,
                               "RGBA8",
                               Color{});
-        plane("material",
-              RenderProbe::Name(g, g.material()),
-              GL_RG,
-              GL_HALF_FLOAT,
-              GL_RG16F,
-              "RG16F",
-              Pair{});
+        pixels.material = plane("material",
+                                RenderProbe::Name(g, g.material()),
+                                GL_RG,
+                                GL_HALF_FLOAT,
+                                GL_RG16F,
+                                "RG16F",
+                                Pair{});
         pixels.motion = plane("motion",
                               RenderProbe::Name(g, g.motion()),
                               GL_RG,

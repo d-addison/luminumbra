@@ -1,4 +1,5 @@
 #include "synthetic_mesh_fixture.h"
+#include "luminumbra_client/rendering/Mesh.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 
 #include <array>
@@ -6,6 +7,34 @@
 #include <fstream>
 
 namespace luminumbra::test {
+
+void WriteHeldCard(const std::filesystem::path& directory) {
+    using namespace Luminumbra::Authoring;
+    using Luminumbra::Rendering::Vertex;
+    const LMeshHeader header{kLMeshWindMagic, 4, 6, {0, 0, 0, 1.5f}};
+    const auto vertices = std::to_array<Vertex>({{{-1, -1, 0}, {0, 0, 1}, {0, 0}},
+                                                 {{1, -1, 0}, {0, 0, 1}, {1, 0}},
+                                                 {{1, 1, 0}, {0, 0, 1}, {1, 1}},
+                                                 {{-1, 1, 0}, {0, 0, 1}, {0, 1}}});
+    const auto indices = std::to_array<std::uint32_t>({0, 1, 2, 0, 2, 3});
+    std::array<WindWeights, 4> wind{};
+    wind.fill({255, 0, 0, 0});
+    std::ofstream file((directory / "held.lmesh").string(), std::ios::binary);
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    const auto write = [&](const auto& data) {
+        file.write(reinterpret_cast<const char*>(&data), sizeof(data));
+    };
+    write(header);
+    write(vertices);
+    write(indices);
+    write(wind);
+    file.close();
+    std::ofstream manifest((directory / "kit.lods.json").string());
+    manifest.exceptions(std::ios::failbit | std::ios::badbit);
+    manifest << R"({"schema":"luminumbra.kit_lods.v1","parts":{"held":[)"
+                R"({"level":0,"mesh":"held.lmesh","detail_role":"held"}]}})";
+    manifest.close();
+}
 
 void WriteTwoBoneMesh(const std::filesystem::path& path, bool withLods, bool withMorph) {
     using namespace luminumbra::animation;

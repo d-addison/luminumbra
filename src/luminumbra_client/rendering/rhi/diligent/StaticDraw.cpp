@@ -1,5 +1,6 @@
 #include "../../DiagnosticReadback.h"
 #include "../../GBuffer.h"
+#include "../../PerfLeverEnvironment.h"
 #include "../../StaticCasters.h"
 #include "../GlassDraw.h"
 #include "../StaticStore.h"
@@ -337,6 +338,10 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
     if (!empty_views(program, empty))
         return false;
     Scenes::view_parameters(batch);
+    const bool reuse = PerformanceLevers().Enabled(PerfLever::DrawSubmissionReuse);
+    const StaticMaterial* previous = nullptr;
+    bool grain_bound = false;
+    Views previous_views;
     for (std::size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
         const auto& item = set.prepared[i];
@@ -349,25 +354,40 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
         const auto& eye = batch.view.eye();
         const auto grain = SelectStaticGrain(draw, item.grain, item.mesh->metres_per_uv, eye);
         Scenes::grain_parameters(batch.program, grain);
+        const bool same_material = previous == draw.material.get();
         Scenes::draw_parameters(batch.program,
                                 draw,
                                 item,
                                 SelectStaticFinish(draw, eye),
-                                batch.caller ? batch.caller->world_tick : 0);
-        auto views = empty;
-        if (grain.layer >= 0)
-            give(program, views, "u_grain", set.grain(device_));
-        if (item.library) {
-            auto* sampler = set.library_sampler.sampler.RawPtr();
-            give(program, views, "u_matlibBase", set.view(item.library->base, sampler));
-            give(program, views, "u_matlibData", set.view(item.library->data, sampler));
-        } else {
-            for (std::size_t k = 0; k < Scenes::sampler_names.size(); ++k) {
-                const auto& [map, sampler] = item.bindings[k];
-                give(program,
-                     views,
-                     Scenes::sampler_names[k],
-                     set.view(map->image, sampler->sampler));
+                                batch.caller ? batch.caller->world_tick : 0,
+                                same_material);
+        Views per_draw;
+        auto& views = reuse ? previous_views : per_draw;
+        // Grain can cross its distance cutoff between two placements of the same part.
+        if (!same_material || grain_bound != (grain.layer >= 0)) {
+            views = empty;
+            grain_bound = grain.layer >= 0;
+            if (grain_bound) {
+                give(program, views, "u_grain", set.grain(device_));
+            }
+            if (item.library) {
+                auto* sampler = set.library_sampler.sampler.RawPtr();
+                give(program, views, "u_matlibBase", set.view(item.library->base, sampler));
+                give(program, views, "u_matlibData", set.view(item.library->data, sampler));
+            } else {
+                for (std::size_t k = 0; k < Scenes::sampler_names.size(); ++k) {
+                    const auto& [map, sampler] = item.bindings[k];
+                    give(program,
+                         views,
+                         Scenes::sampler_names[k],
+                         set.view(map->image, sampler->sampler));
+                }
+            }
+            if (auto* probe = PerfLeverProbe::current) {
+                ++probe->vulkan_material_view_builds;
+            }
+            if (reuse) {
+                previous = draw.material.get();
             }
         }
         batch.write_identity(draw);

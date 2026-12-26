@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/Mesh.h"
+#include "luminumbra_client/rendering/PerfLeverProbe.h"
 #include "luminumbra_client/rendering/Shader.h"
 #include "luminumbra_client/rendering/StaticCasters.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
@@ -22,9 +23,14 @@
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <luminumbra/rendering/RenderView.h>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace VulkanTest {
 namespace {
@@ -34,6 +40,30 @@ class RhiVulkanShadow : public VulkanLockstep {
 protected:
     static constexpr unsigned side = 32;
     static constexpr std::size_t layer_texels = side * side;
+
+    // Each layer has four columns, with the leftmost bit at the left edge of a card.
+    GLuint cutout_array(unsigned first, unsigned second) {
+        GLuint name = 0;
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+        names.push_back(name);
+        // A registry image with one layer is not an array on Vulkan.
+        glTextureStorage3D(name, 1, GL_RGBA8, 4, 1, 2);
+        GLint layer = 0;
+        for (const auto mask : std::to_array({first, second})) {
+            std::array<std::array<std::uint8_t, 4>, 4> texels{};
+            for (std::size_t column = 0; column < texels.size(); ++column) {
+                if ((mask & (0b1000u >> column)) != 0) {
+                    texels[column].fill(255);
+                }
+            }
+            glTextureSubImage3D(
+                name, 0, 0, 0, layer, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+            ++layer;
+        }
+        glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        return name;
+    }
 
     void SetUp() override {
         ASSERT_NO_FATAL_FAILURE(VulkanLockstep::SetUp());
@@ -54,20 +84,7 @@ protected:
                 cast(shader, cascade);
         });
 
-        // The left half is solid and the right half is cut away.
-        constexpr std::array<std::array<std::uint8_t, 4>, 4> texels{
-            {{255, 255, 255, 255}, {255, 255, 255, 0}, {255, 255, 255, 255}, {255, 255, 255, 0}}};
-        GLuint image = 0;
-        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &image);
-        names.push_back(image);
-        // A registry image with one layer is not an array on Vulkan.
-        glTextureStorage3D(image, 1, GL_RGBA8, 2, 2, 2);
-        for (const int layer : {0, 1})
-            glTextureSubImage3D(
-                image, 0, 0, 0, layer, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
-        glTextureParameteri(image, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTextureParameteri(image, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        albedo = RenderProbe::Array(registry, "caster_albedo", image);
+        albedo = RenderProbe::Array(registry, "caster_albedo", cutout_array(0b1100, 0b1000));
         streams.create();
         card = MeshLoader::CreateFromArrays({{{-.3f, -.4f, 0}, {0, 0, 1}, {0, 0}},
                                              {{.3f, -.4f, 0}, {0, 0, 1}, {1, 0}},
@@ -158,6 +175,11 @@ protected:
                                    [](float value) { return value < .99f; });
     }
 
+    using HeldRuns = std::vector<std::vector<float>>;
+    void compare_held_runs(std::span<const std::uint32_t> materials,
+                           const HeldRuns& grouped,
+                           std::span<const unsigned> shadow_widths);
+
     ShadowPass pass;
     ShadowPassInput input;
     RenderContext context;
@@ -180,6 +202,171 @@ TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
     EXPECT_GT(covered(1), 0u);
     EXPECT_EQ(covered(ShadowMap::CASCADE_COUNT - 1), 0u) << "trees are near only";
     EXPECT_GT(shadow_casters(), 0u);
+}
+
+void RhiVulkanShadow::compare_held_runs(std::span<const std::uint32_t> materials,
+                                        const HeldRuns& grouped,
+                                        std::span<const unsigned> shadow_widths) {
+    Luminumbra::TestSupport::ScopedTempFile asset{"held-shadow-", ".lmesh"};
+    const auto root = asset.Path().parent_path();
+    luminumbra::test::WriteHeldCard(root);
+    entt::registry entities;
+    constexpr auto columns = std::to_array<float>({-6.f, -3.f, 0.f, 3.f, 6.f});
+    ASSERT_LE(materials.size(), columns.size());
+    ASSERT_EQ(materials.size(), shadow_widths.size());
+    const auto positions = std::span(columns).first(materials.size());
+    HeldRuns singles;
+    for (std::size_t index = 0; index < positions.size(); ++index) {
+        const auto x = positions[index];
+        singles.push_back({x});
+        const auto entity = entities.create();
+        entities.emplace<Luminumbra::Components::TransformComponent>(entity).position = {x, 0, -4};
+        auto& prop = entities.emplace<Luminumbra::Components::StaticMeshComponent>(entity);
+        prop.meshPath = "held.lmesh";
+        prop.materialId = materials[index];
+    }
+    GBufferPass scene;
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_gbuffer(registry, side, side);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!scene.prepare_meshes(entities, root, UploadPresentation::Settled).pending) {
+            break;
+        }
+    }
+    ASSERT_TRUE(scene.cached_mesh("held.lmesh").has_value());
+    Camera camera;
+    camera.Position = {0, 0, 0};
+    std::array<glm::vec4, 6> planes{};
+    planes.fill(glm::vec4(0, 0, 0, 1));
+    context.camera = &camera;
+    context.frustum_planes = planes.data();
+    input.static_model_texture_array = albedo;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
+                                      glm::orthoRH_NO(-8.f, 8.f, -4.f, 4.f, 0.f, 8.f));
+    input.held_items = &scene;
+    const auto capture = [&](bool reuse) {
+        SCOPED_TRACE(reuse);
+        const auto switches = PerfLeverSwitches::Parse(reuse ? "" : "draw_submission_reuse");
+        const PerfLeverProbe::Queries ids{};
+        std::array<HeldRuns, ShadowMap::CASCADE_COUNT> gl_runs, vk_runs;
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        arm.held_caster_submitted = [&](int cascade, const Rhi::CasterDraw& command) {
+            auto& runs = &Rhi::current_device() == draws.get() ? vk_runs : gl_runs;
+            auto& run = runs.at(static_cast<std::size_t>(cascade)).emplace_back();
+            for (const auto& model : command.batch.matrices) {
+                run.push_back(model[3].x);
+            }
+        };
+        EXPECT_TRUE(scene.prepare_held_items(context, entities));
+        const auto before = shadow_casters();
+        const auto records = draws->draws();
+        frame();
+        const auto& expected = reuse ? grouped : singles;
+        const auto batches = expected.size() * ShadowMap::CASCADE_COUNT;
+        EXPECT_EQ(shadow_casters() - before, batches);
+        // Vulkan records one depth clear per layer in addition to the caster draws.
+        EXPECT_EQ(draws->draws() - records, batches + ShadowMap::CASCADE_COUNT);
+        for (std::size_t layer = 0; layer < gl_runs.size(); ++layer) {
+            SCOPED_TRACE(layer);
+            EXPECT_EQ(gl_runs[layer], expected);
+            EXPECT_EQ(vk_runs[layer], expected);
+        }
+        const auto depth = pass.shadow_map().targets.depth;
+        return std::pair{gl_values(depth), vulkan_values(depth)};
+    };
+    const auto original = capture(false);
+    EXPECT_EQ(capture(true), original);
+    const auto check_depth = [&](std::span<const float> pixels) {
+        ASSERT_EQ(pixels.size(), layer_texels * ShadowMap::CASCADE_COUNT);
+        for (std::size_t layer = 0; layer < ShadowMap::CASCADE_COUNT; ++layer) {
+            SCOPED_TRACE(layer);
+            const auto plane = pixels.subspan(layer * layer_texels, layer_texels);
+            // Each card spans four columns and eight rows, with two columns between cards.
+            std::size_t total = 0;
+            for (std::size_t index = 0; index < positions.size(); ++index) {
+                SCOPED_TRACE(index);
+                for (unsigned row = side / 2 - 4; row < side / 2 + 4; ++row) {
+                    const auto start = row * side + 2 + index * 6;
+                    for (unsigned column = 0; column < 4; ++column) {
+                        EXPECT_EQ(plane[start + column] < 1.f, column < shadow_widths[index]);
+                    }
+                }
+                total += shadow_widths[index] * 8;
+            }
+            const auto hits = std::ranges::count_if(plane, [](float z) { return z < 1.f; });
+            EXPECT_EQ(static_cast<std::size_t>(hits), total);
+        }
+    };
+    check_depth(original.first);
+    check_depth(original.second);
+    scene.destroy_instanced_static_mesh();
+    scene.destroy_gbuffer(registry);
+}
+
+TEST_F(RhiVulkanShadow, HeldRunsKeepCutoutDepthAndSubmissionOrder) {
+    StaticModelTexLookup::Table textures;
+    auto& cutout = textures["held.lmesh"];
+    cutout.alphaTest = true;
+    cutout.doubleSided = true;
+    cutout.albedoLayer = 0;
+    input.static_model_tex = StaticModelTexLookup{textures};
+    // Two matching pairs separated by a different material must stay three runs.
+    compare_held_runs(std::to_array<std::uint32_t>({3, 3, 4, 3, 3}),
+                      {{-6.f, -3.f}, {0.f}, {3.f, 6.f}},
+                      std::to_array<unsigned>({2, 2, 2, 2, 2}));
+}
+
+TEST_F(RhiVulkanShadow, HeldRunsSnapshotEachMaterialLookup) {
+    const auto page = RenderProbe::Array(registry, "held_page", cutout_array(0b0011, 0b1110));
+    ASSERT_TRUE(page);
+    ASSERT_NE(page, albedo);
+    // Reuse one object, changing just one draw parameter at each boundary.
+    StaticModelTex material;
+    std::size_t lookups = 0;
+    input.static_model_tex = [&](const std::string&) {
+        const auto index = lookups++ % 5;
+        material.alphaTest = index >= 1;
+        material.albedoLayer = index >= 2 ? 1 : 0;
+        material.maps.front() = index >= 3 ? page : Rhi::TextureHandle{};
+        material.doubleSided = index < 4;
+        return &material;
+    };
+    // Solid, shared layers zero and one, page layer one, then a culled front face.
+    compare_held_runs(std::to_array<std::uint32_t>({3, 3, 3, 3, 3}),
+                      {{-6.f}, {-3.f}, {0.f}, {3.f}, {6.f}},
+                      std::to_array<unsigned>({4, 2, 1, 3, 0}));
+    // Each device resolves every card once per cascade in each switch position.
+    EXPECT_EQ(lookups, 2u * 2u * ShadowMap::CASCADE_COUNT * 5u);
+}
+
+TEST_F(RhiVulkanShadow, HeldCastersDrawBeforeTheNextPageReplacesTheirImport) {
+    const auto pages =
+        std::to_array<GLuint>({cutout_array(0b1000, 0b0100), cutout_array(0b1110, 0b0001)});
+    StaticModelTex material;
+    material.alphaTest = true;
+    material.doubleSided = true;
+    material.albedoLayer = 0;
+    std::size_t lookups = 0;
+    Rhi::TextureHandle previous_vulkan;
+    input.static_model_tex = [&](const std::string&) {
+        const auto previous = material.maps.front();
+        const auto source = pages.at(lookups++ % pages.size());
+        const auto page = RenderProbe::Array(registry, "held_page", source);
+        EXPECT_TRUE(registry.valid(page));
+        EXPECT_FALSE(registry.valid(previous));
+        if (&Rhi::current_device() == draws.get()) {
+            // Vulkan replays the callbacks after OpenGL, creating fresh generations.
+            // Retire the old binding there as well, keeping already recorded draws alive.
+            draws->images().erase(previous_vulkan);
+            mirror_image(page, "Held caster page");
+            previous_vulkan = page;
+        }
+        material.maps.front() = page;
+        return &material;
+    };
+    compare_held_runs(
+        std::to_array<std::uint32_t>({3, 3}), {{-6.f}, {-3.f}}, std::to_array<unsigned>({1, 3}));
+    EXPECT_EQ(lookups, 2u * 2u * ShadowMap::CASCADE_COUNT * pages.size());
 }
 
 TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {
