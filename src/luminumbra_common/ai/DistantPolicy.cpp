@@ -1,4 +1,5 @@
 #include "DistantPolicy.h"
+#include "CreatureWounds.h"
 
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
@@ -82,6 +83,7 @@ void ValidateSpecies(const Json& value) {
           "predator",
           "nocturnal",
           "rarity",
+          "health",
           "base_color",
           "biomes",
           "brain",
@@ -101,6 +103,8 @@ void ValidateSpecies(const Json& value) {
         Require(!value.contains(key) || value.at(key).is_boolean(), "Invalid species flag");
     if (value.contains("rarity"))
         Number(value.at("rarity"), 0, 1);
+    if (value.contains("health"))
+        Number(value.at("health"), 1, kMaxCreatureHealthPoints);
     if (value.contains("base_color")) {
         const auto& color = value.at("base_color");
         Require(color.is_array() && color.size() == 3, "Invalid species color");

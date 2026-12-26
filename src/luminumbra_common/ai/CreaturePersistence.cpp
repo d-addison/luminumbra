@@ -594,6 +594,13 @@ void Fields(Archive& a, C::CreatureFlightComponent& c) {
     a("site_valid", c.site_valid);
 }
 
+void Fields(Archive& a, C::CreatureWoundComponent& c) {
+    a("health", c.health);
+    a("from_x", c.from_x);
+    a("from_z", c.from_z);
+    a("hit_tick", c.hit_tick);
+}
+
 void Fields(Archive& a, C::AlarmComponent& c) {
     a("level", c.level);
     a("alarmed", c.alarmed);
@@ -944,6 +951,10 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
                     std::abs(c->vertical_speed) <= kMaxFlightSpeed,
                 "invalid creature flight");
     }
+    if (const auto* c = r.try_get<C::CreatureWoundComponent>(e))
+        Require(c->health > 0 && c->health <= kFullCreatureHealth && std::isfinite(c->from_x) &&
+                    std::isfinite(c->from_z),
+                "invalid creature wound");
     if (const auto* c = r.try_get<C::AlarmComponent>(e)) {
         flag(c->alarmed);
         Normal(c->level);
@@ -1153,6 +1164,8 @@ void DecodeComponents(entt::registry& registry,
             Decode(data, registry.emplace<C::CircadianComponent>(entity), context);
         else if (it.key() == "Flight")
             Decode(data, registry.emplace<C::CreatureFlightComponent>(entity), context);
+        else if (it.key() == "Wound")
+            Decode(data, registry.emplace<C::CreatureWoundComponent>(entity), context);
         else if (it.key() == "Alarm")
             Decode(data, registry.emplace<C::AlarmComponent>(entity), context);
         else if (it.key() == "PackHunter")
@@ -1303,6 +1316,8 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
             record.components["Circadian"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::CreatureFlightComponent>(e))
             record.components["Flight"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        if (const auto* c = registry.try_get<C::CreatureWoundComponent>(e))
+            record.components["Wound"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::AlarmComponent>(e))
             record.components["Alarm"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::PackHunterComponent>(e))
@@ -1574,6 +1589,7 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
         copy.template operator()<C::ThirstComponent>(source, destination);
         copy.template operator()<C::CircadianComponent>(source, destination);
         copy.template operator()<C::CreatureFlightComponent>(source, destination);
+        copy.template operator()<C::CreatureWoundComponent>(source, destination);
         copy.template operator()<C::AlarmComponent>(source, destination);
         copy.template operator()<C::PackHunterComponent>(source, destination);
         copy.template operator()<C::TerritoryComponent>(source, destination);

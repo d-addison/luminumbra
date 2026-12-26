@@ -83,6 +83,24 @@ TEST(CreatureSpeciesRegistry, DisplayNameFallsBackForUnregisteredId) {
     EXPECT_EQ(reg.Find(unknown), nullptr);
 }
 
+TEST(CreatureSpeciesRegistry, HealthIsAWholeNumberOfDamagePoints) {
+    CreatureSpeciesRegistry reg;
+    std::string err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"plain"})", err)) << err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"tough","health":220})", err)) << err;
+    const auto points = [&](const char* id) {
+        const auto* species = reg.Find(Components::CreatureSpeciesId16(id));
+        return species ? species->health_points : 0u;
+    };
+    EXPECT_EQ(points("plain"), 100u);
+    EXPECT_EQ(points("tough"), 220u);
+    for (const char* wrong : {"0", "-1", "1.5", "100001", "\"many\"", "null"}) {
+        const auto json = std::string(R"({"id":"wrong","health":)") + wrong + "}";
+        EXPECT_FALSE(reg.AddFromJsonText(json, err)) << wrong;
+    }
+    EXPECT_EQ(points("wrong"), 0u);
+}
+
 TEST(CreatureSpeciesRegistry, RejectsSpeciesWithoutId) {
     CreatureSpeciesRegistry reg;
     std::string err;

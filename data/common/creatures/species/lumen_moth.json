@@ -3,6 +3,7 @@
   "id": "lumen_moth",
   "display_name": "Veilwing",
   "predator": false,
+  "health": 8,
   "rarity": 0.85,
   "base_color": [
     0.72,

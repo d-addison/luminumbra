@@ -3,6 +3,7 @@
   "id": "ridgeback_stalker",
   "display_name": "Ridgeback Stalker",
   "predator": true,
+  "health": 220,
   "rarity": 0.7,
   "base_color": [
     0.3,

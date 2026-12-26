@@ -270,6 +270,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyMirror.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureFlight.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureWounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
@@ -287,6 +288,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/LivingDanger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ThrownHits.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ThrownItems.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionAction.cpp

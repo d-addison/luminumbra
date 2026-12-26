@@ -238,6 +238,7 @@ underscores in JSON keys; the float-bit suffix rule above applies afterward.
 | `Creature` | `is_predator`, `species_id`, `hunger`, `stamina`, `energy`, `move_speed`, `last_action`, `wish_x`, `wish_z`, `eaten` |
 | `Genome` | `move_speed`, `vigilance`, `hunger_threshold`, `size_scale`, `vision_cos_half_fov`, `vision_range`, `hearing_range`, `age_ticks`, `reproduce_cooldown`, `generation`, `female`, `courting_ticks` |
 | `Mortal` | `age_ticks`, `lifespan_ticks`, `dead` |
+| `Wound` | `health`, `from_x`, `from_z`, `hit_tick` (present only on a hurt creature; `health` is the share left in millionths at `hit_tick`, and it heals with time from there. The species file's `health`, 1 to 100,000 damage points, says how much a hit takes. See [Damage and death](damage-and-death.md)) |
 | `Decay` | `decay_ticks`, `decay_duration`, `nutrient_released_milli`, `fully_decomposed` |
 | `Thirst` | `thirst`, `wish_x`, `wish_z`, `drinking`, `water_proximity` |
 | `Circadian` | `nocturnal`, `activity` |

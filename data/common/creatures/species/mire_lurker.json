@@ -3,6 +3,7 @@
   "id": "mire_lurker",
   "display_name": "Mire Lurker",
   "predator": true,
+  "health": 180,
   "rarity": 0.78,
   "base_color": [
     0.24,

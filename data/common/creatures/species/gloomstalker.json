@@ -3,6 +3,7 @@
   "id": "gloomstalker",
   "display_name": "Gloomstalker",
   "predator": true,
+  "health": 140,
   "rarity": 0.3,
   "base_color": [
     0.16,

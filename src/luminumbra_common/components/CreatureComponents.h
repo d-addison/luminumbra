@@ -102,6 +102,15 @@ struct CreatureFlightComponent {
     return flight != nullptr && flight->mode != CreatureFlightMode::Grounded;
 }
 
+// Only on an animal that was hit and has not healed yet (ai/CreatureWounds.h).
+struct CreatureWoundComponent {
+    std::uint32_t health = 1'000'000; // millionths of its own full health, at hit_tick
+    float from_x = 0.0f;              // where the last hit came from, in metres
+    float from_z = 0.0f;
+    std::uint64_t hit_tick = 0;
+    bool flees = false; // follows from hit_tick; set again before each brain step
+};
+
 // Stable 16-bit creature SPECIES id derived from a species name string (FNV-1a folded
 // to 16 bits) — the same scheme foliage uses (foliage::SpeciesId16), kept here as a
 // dependency-light free function so the spawn sites and the species registry agree on the key.

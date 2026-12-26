@@ -143,6 +143,7 @@ class BodyPacks;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
+struct ThrownItem;
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
@@ -1264,6 +1265,14 @@ public:
                                                      const std::array<std::int32_t, 3>& delta_mm,
                                                      std::int64_t radius_mm);
 
+    // One tick of a thrown item, from where it is to `to_mm`, against the animals in its way.
+    // The first one it meets is hurt and runs from the thrower, `to_mm` becomes the place where
+    // they met, and the answer is true.
+    [[nodiscard]] bool ThrowAtCreatures(const ThrownItem& thrown,
+                                        std::array<std::int64_t, 3>& to_mm,
+                                        std::int64_t radius_mm,
+                                        std::uint64_t tick);
+
     // Fold only when enabled, inside the existing ecology hash slot.
     [[nodiscard]] std::string FoldClockIntoEcologyHash(const std::string& ecology_hash) const;
     // Enabled chunk slot hashes authoritative truth across residency/save history. The default
@@ -1662,6 +1671,12 @@ private:
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
+    [[nodiscard]] std::vector<luminumbra::game::CombatTarget>
+    CreaturesNear(std::span<const Vec3> around, double range_m) const;
+    void LogCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
+    void HurtCreatureTarget(std::uint64_t id,
+                            const body::BodyImpact& impact,
+                            const std::array<std::int64_t, 3>& from_mm);
     [[nodiscard]] luminumbra::game::CombatProps PropsForCombat() const;
     // Both must outlive the result.
     [[nodiscard]] luminumbra::game::CombatWorld

@@ -5,6 +5,7 @@
 #include "ai/CreatureFlight.h"
 #include "ai/CreaturePersistence.h"
 #include "ai/CreatureSpeciesRegistry.h"
+#include "ai/CreatureWounds.h"
 #include "core/JobSystem.h"
 
 #include <gtest/gtest.h>
@@ -190,5 +191,57 @@ TEST(GameSessionFlight, TakesOffGoesDistantIsRestoredInTheAirAndLands) {
     EXPECT_GT(position.y, terrain.Water(position.x, position.z));
     EXPECT_EQ(registry.get<C::CreatureFlightComponent>(bird).mode, CreatureFlightMode::Grounded);
     EXPECT_EQ(reloaded.get<C::CreatureRegionComponent>(copy).persistent_id, id);
+}
+
+// Wounds stay on an animal that the distant tier holds, heal there at the same rate, and are
+// saved with it.
+TEST(GameSessionFlight, AWoundIsKeptInTheDistantTierAndInASave) {
+    FlightWorld world;
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    auto& registry = game.GetRegistry();
+    const Vec3 start{100.0f, game.GetWorldSystem()->GetTerrainHeightAt(100.0f, 100.0f), 100.0f};
+    const auto animal = registry.create();
+    registry.emplace<C::TransformComponent>(animal).position = start;
+    registry.emplace<C::CreatureComponent>(animal).species_id = C::CreatureSpeciesId16(kSpecies);
+    ASSERT_TRUE(game.AdmitCreature(animal));
+    game.SetReplicatedSimulationAnchors({start});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_EQ(registry.get<C::CreatureCoarseComponent>(animal).tier, CreatureTier::Full);
+    ASSERT_EQ(A::HurtCreature(registry,
+                              animal,
+                              40,
+                              {start.x - 1.0f, start.z},
+                              game.GetSimulationTickCount(),
+                              game.GetSpeciesTable()),
+              A::CreatureHurt::Wounded);
+    const auto wound = registry.get<C::CreatureWoundComponent>(animal);
+    ASSERT_EQ(wound.health, 600'000u);
+
+    game.SetReplicatedSimulationAnchors({});
+    for (int i = 0; i < 20; ++i)
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_EQ(registry.get<C::CreatureCoarseComponent>(animal).tier, CreatureTier::Coarse);
+    ASSERT_TRUE(registry.all_of<C::CreatureWoundComponent>(animal));
+    EXPECT_EQ(registry.get<C::CreatureWoundComponent>(animal).health, wound.health);
+    EXPECT_EQ(registry.get<C::CreatureWoundComponent>(animal).hit_tick, wound.hit_tick);
+
+    ASSERT_TRUE(game.SaveWorldState());
+    GameSession restored;
+    world.Configure(restored);
+    ASSERT_TRUE(restored.LoadWorld(game.GetMetadata().worldId)) << restored.GetWorldOpenError();
+    auto& reloaded = restored.GetRegistry();
+    ASSERT_EQ(reloaded.view<C::CreatureWoundComponent>().size(), 1u);
+    const auto copy = *reloaded.view<C::CreatureWoundComponent>().begin();
+    EXPECT_EQ(reloaded.get<C::CreatureWoundComponent>(copy).health, wound.health);
+    EXPECT_EQ(A::ComputeEcologySubHash(reloaded), A::ComputeEcologySubHash(registry));
+
+    for (auto* session : {&game, &restored})
+        session->SetReplicatedSimulationAnchors({start});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    ASSERT_NO_FATAL_FAILURE(Tick(restored));
+    ASSERT_EQ(registry.get<C::CreatureCoarseComponent>(animal).tier, CreatureTier::Full);
+    EXPECT_EQ(registry.get<C::CreatureWoundComponent>(animal).health, wound.health);
+    EXPECT_EQ(A::ComputeEcologySubHash(reloaded), A::ComputeEcologySubHash(registry));
 }
 } // namespace

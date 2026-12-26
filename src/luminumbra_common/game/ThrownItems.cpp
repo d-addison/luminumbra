@@ -32,7 +32,7 @@ bool PutDown(GameSession& session, ThrownItem& thrown, bool on_solid) {
 }
 
 // True when it has come down.
-bool Fly(GameSession& session, ThrownItem& thrown, bool& on_solid) {
+bool Fly(GameSession& session, ThrownItem& thrown, std::uint64_t tick, bool& on_solid) {
     on_solid = false;
     if (thrown.ticks >= ThrownItems::kMaxTicks)
         return true;
@@ -46,13 +46,20 @@ bool Fly(GameSession& session, ThrownItem& thrown, bool& on_solid) {
     // Every world reads the same scene, so all of them put the item down here.
     if (!swept)
         return true;
+    auto at = swept->position_mm;
+    const bool struck = session.ThrowAtCreatures(thrown, at, ThrownItems::kRadiusMm, tick);
     auto moved = thrown.item;
-    moved.x_mm = swept->position_mm[0];
-    moved.y_mm = swept->position_mm[1];
-    moved.z_mm = swept->position_mm[2];
+    moved.x_mm = at[0];
+    moved.y_mm = at[1];
+    moved.z_mm = at[2];
     if (!GroundObjectStore::valid(moved))
         return true;
     thrown.item = moved;
+    // It hurts the animal once and then only falls down beside it.
+    if (struck) {
+        velocity = {0, std::min(velocity[1], 0), 0};
+        return false;
+    }
     const bool dropping = velocity[0] == 0 && velocity[2] == 0 && velocity[1] <= 0;
     if (swept->touched && velocity[1] <= 0 && (swept->up_q15 >= kFloorSlope || dropping)) {
         on_solid = !swept->terrain;
@@ -173,7 +180,7 @@ bool ThrownItems::Launch(std::uint64_t player,
 void ThrownItems::Step(GameSession& session, std::uint64_t tick) {
     std::erase_if(m_items, [&](ThrownItem& thrown) {
         bool on_solid = false;
-        if (!Fly(session, thrown, on_solid))
+        if (!Fly(session, thrown, tick, on_solid))
             return false;
         // One that found no room yet waits where it is.
         if (!PutDown(session, thrown, on_solid)) {

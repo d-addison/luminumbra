@@ -2,15 +2,17 @@
 // itself only reports. Items leave and enter the ground here, and creatures react.
 #include "GameSession.h"
 
-#include "../components/AlarmComponents.h"
+#include "../ai/CreatureWounds.h"
 #include "../components/CoreComponents.h"
 #include "../components/CreatureComponents.h"
 #include "../components/SimulationIdentityComponent.h"
 #include "../core/Log.h"
 #include "../game/BipedRoster.h"
+#include "../game/ThrownHits.h"
 #include "../game/ThrownItems.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "LooseProps.h"
+#include "PlayerAvatar.h"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +29,10 @@ namespace Comp = Luminumbra::Components;
 
 constexpr double kCreatureRangeM = 4.0;
 constexpr double kPropRangeM = 4.0;
+// A thrown item flies less than two metres in a tick, and the largest animal is ten sizes big.
+constexpr double kThrownRangeM = 12.0;
+// The owner may change this rule. It holds for every world.
+constexpr bool kThrownItemsHurtAnimals = true;
 constexpr double kCreatureHeightMm = 900.0;
 constexpr double kCreatureRadiusMm = 350.0;
 constexpr double kCreatureMassG = 40000.0;
@@ -72,7 +78,6 @@ PropAim(const body::BodyState& state, bool thrown, const Systems::SHIELD_WorldSy
 } // namespace
 
 std::vector<luminumbra::game::CombatTarget> GameSession::CombatTargets() const {
-    std::vector<luminumbra::game::CombatTarget> out;
     std::vector<Vec3> around;
     for (const auto& participant : m_bodyParticipants) {
         const auto motion = participant.biped && participant.biped->arms
@@ -81,6 +86,12 @@ std::vector<luminumbra::game::CombatTarget> GameSession::CombatTargets() const {
         if (motion)
             around.push_back(motion->position);
     }
+    return CreaturesNear(around, kCreatureRangeM);
+}
+
+std::vector<luminumbra::game::CombatTarget> GameSession::CreaturesNear(std::span<const Vec3> around,
+                                                                       double range_m) const {
+    std::vector<luminumbra::game::CombatTarget> out;
     if (around.empty())
         return out;
     const auto view = m_registry.view<Comp::CreatureComponent, Comp::TransformComponent>();
@@ -88,9 +99,9 @@ std::vector<luminumbra::game::CombatTarget> GameSession::CombatTargets() const {
         const auto& at = view.get<Comp::TransformComponent>(entity).position;
         if (view.get<Comp::CreatureComponent>(entity).eaten ||
             std::ranges::none_of(around, [&](const Vec3& body) {
-                return std::abs(static_cast<double>(at.x) - body.x) < kCreatureRangeM &&
-                       std::abs(static_cast<double>(at.y) - body.y) < kCreatureRangeM &&
-                       std::abs(static_cast<double>(at.z) - body.z) < kCreatureRangeM;
+                return std::abs(static_cast<double>(at.x) - body.x) < range_m &&
+                       std::abs(static_cast<double>(at.y) - body.y) < range_m &&
+                       std::abs(static_cast<double>(at.z) - body.z) < range_m;
             }))
             continue;
         double scale = 1.0;
@@ -265,14 +276,18 @@ void GameSession::ApplySpent(std::uint64_t tick) {
         m_combatLog.back().report.spent = m_bodyCombat.spent;
 }
 
+void GameSession::LogCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
+    constexpr std::size_t kLoggedReports = 64;
+    if (m_combatLog.size() == kLoggedReports)
+        m_combatLog.erase(m_combatLog.begin());
+    m_combatLog.push_back({++m_combatSerial, tick, report});
+}
+
 void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
     m_bodyCombat = report;
     if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty() ||
         !report.prop_releases.empty() || !report.spent.empty()) {
-        constexpr std::size_t kLoggedTicks = 64;
-        if (m_combatLog.size() == kLoggedTicks)
-            m_combatLog.erase(m_combatLog.begin());
-        m_combatLog.push_back({++m_combatSerial, tick, report});
+        LogCombat(report, tick);
     }
     for (const auto& take : report.taken) {
         const auto* participant = FindBodyParticipant(take.owner);
@@ -317,20 +332,64 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
         const auto& target = impact.id.target;
         if (target.kind != body::BodyKind::Creature)
             continue;
-        const auto view = m_registry.view<Comp::CreatureComponent>();
-        for (const auto entity : view) {
-            if (CreatureId(m_registry, entity) != target.id)
-                continue;
-            // Startled as if it had met a predator. The herd system spreads it and lets it fade.
-            if (auto* alarm = m_registry.try_get<Comp::AlarmComponent>(entity))
-                alarm->level = 1.0f;
-            const auto body =
-                std::ranges::find(m_bodyParticipants, entity, &BodyParticipant::entity);
-            if (body != m_bodyParticipants.end())
-                (void)QueueBodyImpulse(body->key, impact.impulse_mm_s, impact.tick);
-            break;
-        }
+        const auto* const attacker = m_bodyRoster.Find(impact.id.action.key);
+        HurtCreatureTarget(target.id,
+                           impact,
+                           attacker ? attacker->ledger.state().position_mm
+                                    : impact.contact.hit.point_mm);
     }
+}
+
+void GameSession::HurtCreatureTarget(std::uint64_t id,
+                                     const body::BodyImpact& impact,
+                                     const std::array<std::int64_t, 3>& from_mm) {
+    const auto view = m_registry.view<Comp::CreatureComponent>();
+    const auto entity = std::ranges::find_if(
+        view, [&](const auto candidate) { return CreatureId(m_registry, candidate) == id; });
+    if (entity == view.end())
+        return;
+    const auto body = std::ranges::find(m_bodyParticipants, *entity, &BodyParticipant::entity);
+    if (body != m_bodyParticipants.end())
+        (void)QueueBodyImpulse(body->key, impact.impulse_mm_s, impact.tick);
+    const auto from = Metres(from_mm);
+    (void)luminumbra::ai::HurtCreature(m_registry,
+                                       *entity,
+                                       impact.damage,
+                                       {static_cast<float>(from.x), static_cast<float>(from.z)},
+                                       impact.tick,
+                                       m_speciesTable.get());
+}
+
+bool GameSession::ThrowAtCreatures(const ThrownItem& thrown,
+                                   std::array<std::int64_t, 3>& to_mm,
+                                   std::int64_t radius_mm,
+                                   std::uint64_t tick) {
+    if constexpr (!kThrownItemsHurtAnimals)
+        return false;
+    const std::array around{Vec3(Metres(to_mm))};
+    const auto struck =
+        luminumbra::game::FirstStruck(CreaturesNear(around, kThrownRangeM),
+                                      {thrown.item.x_mm, thrown.item.y_mm, thrown.item.z_mm},
+                                      to_mm,
+                                      radius_mm);
+    if (!struck)
+        return false;
+    body::BodyImpact impact;
+    if (!luminumbra::game::ThrownImpact(*struck, thrown.velocity_mm_s, impact))
+        return false;
+    impact.tick = tick;
+    impact.id.action.key = World::SessionBodyKey(thrown.player);
+    const auto* const thrower = m_bodyRoster.Find(impact.id.action.key);
+    to_mm = struck->at_mm;
+    HurtCreatureTarget(
+        struck->target.id, impact, thrower ? thrower->ledger.state().position_mm : struck->at_mm);
+    // For eyes and ears, like a hit by hand.
+    luminumbra::game::CombatReport report;
+    report.carried.push_back(
+        {impact.id.action.key, luminumbra::game::GroundItemKey(thrown.item.id), {}, {}});
+    report.impacts.push_back(impact);
+    LogCombat(report, tick);
+    return true;
 }
 
 void GameSession::DropHeldItems(const body::BodyKey& owner) {

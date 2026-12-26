@@ -3,6 +3,7 @@
   "id": "glimmer_finch",
   "display_name": "Glintwick",
   "predator": false,
+  "health": 15,
   "rarity": 0.8,
   "base_color": [0.86, 0.78, 0.28],
   "biomes": ["plains", "wetland", "woodland"]

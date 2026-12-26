@@ -89,6 +89,11 @@ inline std::string ComputeEcologySubHash(const entt::registry& registry) {
                   << fl->anchor_x << ',' << fl->anchor_z << ',' << static_cast<int>(fl->circle_dir)
                   << ',' << static_cast<int>(fl->site_valid);
         }
+        // Only an animal that was hit has this one.
+        if (const auto* wound = registry.try_get<Comp::CreatureWoundComponent>(e)) {
+            bytes << ",w:" << wound->health << ',' << wound->from_x << ',' << wound->from_z << ','
+                  << wound->hit_tick;
+        }
         bytes << ';';
     }
     return ::Luminumbra::Persistence::StableChecksum(bytes.str());

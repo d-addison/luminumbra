@@ -197,6 +197,13 @@ void EveryComponent(entt::registry& r, entt::entity e, entt::entity target) {
         Nondefault(c.activity);
     }
     {
+        auto& c = r.get_or_emplace<C::CreatureWoundComponent>(e);
+        Nondefault(c.health);
+        Nondefault(c.from_x);
+        Nondefault(c.from_z);
+        Nondefault(c.hit_tick);
+    }
+    {
         auto& c = r.get_or_emplace<C::CreatureFlightComponent>(e);
         Nondefault(c.mode);
         Nondefault(c.agl);
@@ -564,6 +571,15 @@ void ExpectEveryField(const entt::registry& original,
         ExpectValue(actual.activity, expected.activity);
     }
     {
+        SCOPED_TRACE("CreatureWoundComponent");
+        const auto& expected = original.get<C::CreatureWoundComponent>(source);
+        const auto& actual = restored.get<C::CreatureWoundComponent>(destination);
+        ExpectValue(actual.health, expected.health);
+        ExpectValue(actual.from_x, expected.from_x);
+        ExpectValue(actual.from_z, expected.from_z);
+        ExpectValue(actual.hit_tick, expected.hit_tick);
+    }
+    {
         SCOPED_TRACE("CreatureFlightComponent");
         const auto& expected = original.get<C::CreatureFlightComponent>(source);
         const auto& actual = restored.get<C::CreatureFlightComponent>(destination);
@@ -906,6 +922,7 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("Thirst").at("data").size(), 5u) << "Thirst";
     ASSERT_EQ(components.at("Circadian").at("data").size(), 2u) << "Circadian";
     ASSERT_EQ(components.at("Flight").at("data").size(), 11u) << "Flight";
+    ASSERT_EQ(components.at("Wound").at("data").size(), 4u) << "Wound";
     ASSERT_EQ(components.at("Alarm").at("data").size(), 2u) << "Alarm";
     ASSERT_EQ(components.at("PackHunter").at("data").size(), 3u) << "PackHunter";
     ASSERT_EQ(components.at("Territory").at("data").size(), 4u) << "Territory";
@@ -938,7 +955,7 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("WaterSource").at("data").size(), 1u) << "WaterSource";
     ASSERT_EQ(components.at("WaterFlowSource").at("data").size(), 1u) << "WaterFlowSource";
     ASSERT_EQ(components.at("Controller").at("data").size(), 1u);
-    ASSERT_EQ(components.size(), 42u); // Flight is the newest
+    ASSERT_EQ(components.size(), 43u); // Wound is the newest
     EXPECT_FALSE(components.contains("CreaturePhysics"));
     EXPECT_EQ(components.at("Creature").at("data").at("wish_z_bits"), 0x80000000u);
     const auto bytes = A::SerializeCreatureSnapshot(snapshot);
@@ -1182,6 +1199,29 @@ TEST(CreaturePersistence, SaveWithoutFlightLoadsGroundedAndBadFlightRefuses) {
         j["entities"][0]["components"]["Flight"]["data"]["heading_z_bits"] = 0;
     }));
     EXPECT_TRUE(refuses([](auto& j) { j["entities"][0]["components"]["Flight"]["version"] = 2; }));
+}
+
+TEST(CreaturePersistence, SaveWithoutWoundLoadsUnhurtAndImpossibleWoundRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto unhurt =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_FALSE(unhurt["entities"][0]["components"].contains("Wound"));
+    r.emplace<C::CreatureWoundComponent>(e).health = 1;
+    const auto hurt =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    const auto refuses = [&](const char* key, const nlohmann::json& value) {
+        auto j = hurt;
+        j["entities"][0]["components"]["Wound"]["data"][key] = value;
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses("health", 1'000'000));
+    EXPECT_TRUE(refuses("health", 0));
+    EXPECT_TRUE(refuses("health", 1'000'001));
+    EXPECT_TRUE(refuses("from_x_bits", 0x7FC00000u)) << "no place";
+    EXPECT_TRUE(refuses("flees", true)) << "worked out, not saved";
 }
 
 TEST(CreaturePersistence, CompleteProjectionDetectsFieldsMissingFromLegacyEcologyHash) {

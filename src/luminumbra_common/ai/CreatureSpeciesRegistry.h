@@ -40,6 +40,7 @@
 #include "CreatureBrain.h" // CreatureBrainParams (per-species IAUS overrides)
 #include "CreatureFlightParams.h"
 #include "CreatureGenome.h" // SpeciesGenomeRanges (per-species gene bounds)
+#include "CreatureWounds.h"
 
 namespace luminumbra::ai {
 
@@ -68,6 +69,8 @@ struct CreatureSpecies {
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
     // Flight data. Empty = the species never leaves the ground (and gets no flight state).
     std::optional<CreatureFlightParams> flight;
+    // Damage points an animal of ordinary size takes before it dies (ai/CreatureWounds.h).
+    std::uint32_t health_points = kDefaultCreatureHealthPoints;
 
     // The spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
     // onto CreatureComponent::species_id.
@@ -170,6 +173,17 @@ ParseCreatureSpecies(const nlohmann::json& j, CreatureSpecies& out, std::string&
             return false;
         }
         out.flight = params;
+    }
+    // Strict as well: a wrong number would silently change how hard the animal is to kill.
+    if (j.contains("health")) {
+        const auto& health = j.at("health");
+        if (!health.is_number_unsigned() || health.get<std::uint64_t>() == 0 ||
+            health.get<std::uint64_t>() > kMaxCreatureHealthPoints) {
+            err = "creature species '" + out.id + "': 'health' must be a whole number from 1 to " +
+                  std::to_string(kMaxCreatureHealthPoints);
+            return false;
+        }
+        out.health_points = health.get<std::uint32_t>();
     }
     return true;
 }

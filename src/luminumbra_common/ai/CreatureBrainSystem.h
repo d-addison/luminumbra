@@ -489,14 +489,23 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
 
         const CreatureSpecies* species_definition =
             species ? species->Find(cr.species_id) : nullptr;
-        const CreatureAction act = DecideCreatureAction(
-            s, species_definition ? species_definition->brain : CreatureBrainParams{});
+        // An animal that was just hit runs from the place the hit came from, whatever else it
+        // wanted, and a predator does too.
+        const auto* wound = reg.try_get<Comp::CreatureWoundComponent>(e);
+        const bool hurt = wound && wound->flees;
+        const CreatureAction act =
+            hurt ? CreatureAction::Flee
+                 : DecideCreatureAction(
+                       s, species_definition ? species_definition->brain : CreatureBrainParams{});
         cr.last_action = static_cast<int>(act);
 
         float dirx = 0.0f, dirz = 0.0f;
         switch (act) {
             case CreatureAction::Flee:
-                if (found) {
+                if (hurt) {
+                    dirx = sx - wound->from_x;
+                    dirz = sz - wound->from_z;
+                } else if (found) {
                     dirx = sx - tx;
                     dirz = sz - tz;
                 }
