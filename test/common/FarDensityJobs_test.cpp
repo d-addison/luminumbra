@@ -158,10 +158,10 @@ TEST(FarDensityJobs, WithoutWorkersTheCallerSamples) {
 }
 
 TEST(FarDensityJobs, BusyWorkersDoNotHoldUpTheCaller) {
+    std::promise<void> started, release;
     JobSystem jobs;
     jobs.startup(1);
     const SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
-    std::promise<void> started, release;
     jobs.dispatch([&] {
         started.set_value();
         release.get_future().wait();
@@ -179,12 +179,12 @@ TEST(FarDensityJobs, BusyWorkersDoNotHoldUpTheCaller) {
 }
 
 TEST(FarDensityJobs, ACaptureCaughtUpWithTheWorkersCarriesOnItself) {
-    JobSystem jobs;
-    jobs.startup(1);
-    const SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
     std::promise<void> started, release;
     const auto released = release.get_future().share();
     std::atomic<int> calls = 0;
+    JobSystem jobs;
+    jobs.startup(1);
+    const SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
     world.far_density_jobs().set_hook_for_testing([&] {
         if (++calls == 1)
             started.set_value();
@@ -207,10 +207,10 @@ TEST(FarDensityJobs, ACaptureCaughtUpWithTheWorkersCarriesOnItself) {
 }
 
 TEST(FarDensityJobs, AFailedSlabIsLeftToTheCaller) {
+    std::atomic<int> calls = 0;
     JobSystem jobs;
     jobs.startup(2);
     SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
-    std::atomic<int> calls = 0;
     world.far_density_jobs().set_hook_for_testing([&] {
         ++calls;
         throw std::runtime_error("sampling failed");
@@ -256,10 +256,10 @@ TEST(FarDensityJobs, ABlockFromAnotherWorldgenIsNotUsed) {
 }
 
 TEST(FarDensityJobs, DroppingATileOrTheWorldDropsWhatIsWaiting) {
+    std::atomic<unsigned> slabs = 0;
     JobSystem jobs;
     jobs.startup(2);
     auto world = std::make_unique<SHIELD_WorldSystem>(&jobs, nullptr, Caves(), 1337);
-    std::atomic<unsigned> slabs = 0;
     world->far_density_jobs().set_hook_for_testing([&] {
         ++slabs;
         std::this_thread::sleep_for(20ms);
