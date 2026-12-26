@@ -643,6 +643,7 @@ add_executable(common_tests
     ../src/luminumbra_client/player/RemoteBodySounds.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
+    common/BodyStepIsolation_test.cpp
     ai/BodySourceEquivalence_test.cpp
     ai/TraversalClearanceTrace_test.cpp
     physics/TraversalPath_test.cpp

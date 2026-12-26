@@ -16,8 +16,15 @@
 //
 // Every failure (a budget, an overflowing sum, a refused candidate set) stops
 // the body at the last certified position and names the reason; nothing is
-// truncated silently. On SDF terrain the default profile matches the
-// character controller's 50 degree slope and 0.7 m step.
+// truncated silently. The last certified position is certified only at the
+// time of the window it was found in: it is NOT proven free at the end of the
+// tick against solids that move, or against neighbours. StepBodies proves the
+// end pose before it lets a faulted body publish (see BodyStep.h, Isolation).
+// The pass, cast, probe and candidate budgets belong to the body's whole tick:
+// the pair phase's re-integrations spend what the first integration left, and
+// the contacts a result lists are those of its last integration. On SDF
+// terrain the default profile matches the character controller's 50 degree
+// slope and 0.7 m step.
 
 #include "BodyState.h"
 #include "BodySweep.h"

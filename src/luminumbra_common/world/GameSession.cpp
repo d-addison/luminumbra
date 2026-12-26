@@ -7022,6 +7022,7 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
             break;
     }
     ++m_bodyTrace.published_steps;
+    m_bodyTrace.isolated_bodies += m_lastBodyStep.isolated;
     m_bodyTrace.publication_hash =
         (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
         1099511628211ull;
