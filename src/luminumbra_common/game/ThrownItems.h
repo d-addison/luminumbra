@@ -27,7 +27,7 @@ public:
     static constexpr std::string_view kModule = "thrown_items";
     static constexpr std::string_view kComponent = "game.thrown_items";
     // Raise it when the record or a number below or in the implementation changes.
-    static constexpr std::uint32_t kComponentVersion = 1;
+    static constexpr std::uint32_t kComponentVersion = 2;
     static constexpr std::size_t kMaxItems = Net::kMaxSessionPlayers * kSessionCarriedItems;
     static constexpr std::size_t kRecordBytes = SessionBytes::kItemBytes + 8 + 3 * 4 + 2;
     static constexpr std::int64_t kRadiusMm = 60;

@@ -223,6 +223,8 @@ Commands::Result EatHeld(GameSession* session) {
             return {Commands::Status::Failed, "There is nothing in your hand"};
         case SessionActionResult::NotFood:
             return {Commands::Status::Failed, "You cannot eat that"};
+        case SessionActionResult::Spoiled:
+            return {Commands::Status::Failed, "That food has spoiled"};
         case SessionActionResult::NotHungry:
             return {Commands::Status::Failed, "You are not hungry"};
         default:

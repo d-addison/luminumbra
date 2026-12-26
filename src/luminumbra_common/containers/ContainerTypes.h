@@ -4,13 +4,16 @@
 // ContainerComponent.
 //
 // The engine knows no game items. An item is a string id (`^[a-z][a-z0-9_]{0,63}$`), an
-// integer count, and engine-visible physical traits (mass in grams, volume in millilitres, a
-// per-slot stack limit and tags) supplied by an ItemTraitsTable that the game or a fixture
+// integer count, per-stack state and physical traits (mass in grams, volume in millilitres,
+// a per-slot stack limit and tags) supplied by an ItemTraitsTable that the game or a fixture
 // fills. Everything here is integer state so it can feed hashes, saves and replication.
 //
 // OPT-IN: a registry with no ContainerComponent does zero container work and contributes zero
 // bytes to any hash, save or replication message.
 
+#include "ItemState.h"
+
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +51,7 @@ struct ItemTraits {
     std::uint32_t volume_ml = 0;   // per unit
     std::uint32_t max_stack = 1;   // units per slot, 1..kMaxStackCount
     std::vector<std::string> tags; // sorted, unique
+    ItemStateKind state_kind = ItemStateKind::None;
 };
 
 // Deterministic id -> traits lookup. Owned by the game (or a test fixture).
@@ -67,6 +71,28 @@ private:
 struct ItemStack {
     std::string item_id; // empty when the slot is empty
     std::uint32_t count = 0;
+    ItemState state{};
+
+    // Checks possible without a catalogue, including while reading a replication delta.
+    [[nodiscard]] bool ValidState() const {
+        if (empty()) {
+            return state == ItemState{};
+        }
+        return state.Valid() && count <= kMaxStackCount && (count == 1 || state.condition == 100);
+    }
+
+    // Only after checking kind and room. The oldest batch wins so moving between stores
+    // can never renew food. Unmoved units keep their own date. Tools have no stack room.
+    void Merge(std::uint32_t units, ItemState incoming) {
+        count += units;
+        state.made_tick = (std::min)(state.made_tick, incoming.made_tick);
+    }
+    void Remove(std::uint32_t units) {
+        count -= units;
+        if (empty()) {
+            *this = {};
+        }
+    }
     [[nodiscard]] bool empty() const {
         return count == 0;
     }

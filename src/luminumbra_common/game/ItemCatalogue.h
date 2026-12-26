@@ -27,6 +27,26 @@ struct ItemRender {
     std::string model_id;
     std::uint32_t material_id = 0;
 };
+enum class ItemKind : std::uint8_t {
+    Plain,
+    Tool,
+    Food
+};
+enum class FoodState : std::uint8_t {
+    Raw,
+    Cooked,
+    Dried,
+    Burnt,
+    Spoiled
+};
+
+using Luminumbra::Containers::ItemState;
+
+struct FoodStatus {
+    FoodState state;
+    std::string_view id;
+};
+
 struct ItemDefinition {
     std::string id;
     std::uint32_t type = 0;
@@ -45,7 +65,22 @@ struct ItemDefinition {
     std::uint32_t food_milli = 0;
     // How many share one place of a container or a pack.
     std::uint32_t stack = Luminumbra::Containers::kMaxStackCount;
+    ItemKind kind = ItemKind::Plain;
+    std::string tool_action;
+    std::uint8_t wear_per_use = 0;
+    std::string repair_material;
+    FoodState food_state = FoodState::Raw;
+    std::uint32_t keep_ticks = 0;
+    std::string spoils_into; // empty means the same item in the spoiled state
+
+    [[nodiscard]] ItemState NewState(std::uint64_t tick) const;
+    [[nodiscard]] std::optional<FoodStatus> FoodAt(ItemState state, std::uint64_t tick) const;
+    [[nodiscard]] bool Spoiled(ItemState state, std::uint64_t tick) const;
 };
+
+// Thousandths of full speed. A worn-out tool still works.
+[[nodiscard]] std::uint32_t WorkSpeedMilli(std::uint32_t condition);
+[[nodiscard]] ItemState AfterUse(const ItemDefinition& item, ItemState state, bool succeeded);
 
 inline constexpr std::uint32_t kMaxFoodMilli = 1000;
 

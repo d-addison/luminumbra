@@ -212,14 +212,15 @@ std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands, 
         if (!stack.empty()) {
             const auto* item = items->FindByContainerId(stack.item_id);
             row.can_move = chest ? open && fits(chest->store, stack.item_id) : !held && !prop;
-            row.can_eat = item && item->food_milli > 0;
+            row.can_eat = item && item->food_milli > 0 &&
+                          !item->Spoiled(stack.state, hands.session.GetSimulationTickCount());
         }
         view.pack.push_back(std::move(row));
     }
     view.pack_load = PlacesTaken(pack);
     view.pack_full = std::ranges::none_of(pack.slots, &Containers::ItemStack::empty);
     if (const auto* item = held ? items->FindByType(held->type) : nullptr) {
-        view.hand = DescribeItem(*items, {item->container_id, 1});
+        view.hand = DescribeItem(*items, {item->container_id, 1, held->state});
         view.hand.can_move = fits(pack, item->container_id);
     } else if (held || prop) {
         view.hand = {

@@ -39,12 +39,14 @@ Refusal PlanInsert(const OpContext& ctx,
                    const ItemStore& store,
                    const std::string& item_id,
                    std::uint32_t count,
+                   ItemState state,
                    std::vector<ItemStack>& planned) {
     const ItemTraits* item = ctx.items.Find(item_id);
     if (!item)
         return Refusal::UnknownItem;
-    if (!ItemAccepted(store, *item))
+    if (!state.Fits(item->state_kind) || !ItemAccepted(store, *item)) {
         return Refusal::FilterRejected;
+    }
     planned = store.slots;
     std::uint32_t remaining = count;
     for (auto& slot : planned) {
@@ -52,7 +54,7 @@ Refusal PlanInsert(const OpContext& ctx,
             break;
         if (!slot.empty() && slot.item_id == item_id && slot.count < item->max_stack) {
             const std::uint32_t add = std::min(remaining, item->max_stack - slot.count);
-            slot.count += add;
+            slot.Merge(add, state);
             remaining -= add;
         }
     }
@@ -61,7 +63,7 @@ Refusal PlanInsert(const OpContext& ctx,
             break;
         if (slot.empty()) {
             const std::uint32_t add = std::min(remaining, item->max_stack);
-            slot = ItemStack{item_id, add};
+            slot = ItemStack{item_id, add, state};
             remaining -= add;
         }
     }
@@ -98,7 +100,8 @@ Refusal PlanMove(const OpContext& ctx,
                  std::vector<ItemStack>& planned) {
     if (const Refusal r = CheckSource(from, slot, count); r != Refusal::None)
         return r;
-    return PlanInsert(ctx, to, from.slots[slot].item_id, count, planned);
+    const auto& source = from.slots.at(slot);
+    return PlanInsert(ctx, to, source.item_id, count, source.state, planned);
 }
 
 void Emit(const OpContext& ctx, ContainerEvent event) {
@@ -313,7 +316,7 @@ std::uint32_t RoomFor(const OpContext& ctx,
     std::uint32_t fits = 0, above = count;
     while (fits < above) {
         const std::uint32_t middle = above - (above - fits) / 2;
-        if (PlanInsert(ctx, store, item_id, middle, planned) == Refusal::None)
+        if (PlanInsert(ctx, store, item_id, middle, {}, planned) == Refusal::None)
             fits = middle;
         else
             above = middle - 1;
@@ -321,12 +324,15 @@ std::uint32_t RoomFor(const OpContext& ctx,
     return fits;
 }
 
-Refusal
-Insert(const OpContext& ctx, ItemStore& store, const std::string& item_id, std::uint32_t count) {
+Refusal Insert(const OpContext& ctx,
+               ItemStore& store,
+               const std::string& item_id,
+               std::uint32_t count,
+               ItemState state) {
     if (count == 0)
         return Refusal::InvalidCount;
     std::vector<ItemStack> planned;
-    const Refusal refusal = PlanInsert(ctx, store, item_id, count, planned);
+    const Refusal refusal = PlanInsert(ctx, store, item_id, count, state, planned);
     if (refusal == Refusal::None)
         store.slots = std::move(planned);
     return refusal;
@@ -515,13 +521,11 @@ OpResult Take(const OpContext& ctx,
     if (const Refusal r = CheckTake(ctx, c, a, slot, count); r != Refusal::None)
         return Refused(ctx, id, c, Verb::Take, r, slot, count);
     std::vector<ItemStack> planned;
-    (void)PlanInsert(ctx, *a.inventory, c.store.slots[slot].item_id, count, planned);
+    (void)PlanMove(ctx, c.store, *a.inventory, slot, count, planned);
     const std::string item_id = c.store.slots[slot].item_id;
     a.inventory->slots = std::move(planned);
     ItemStack& source = c.store.slots[slot];
-    source.count -= count;
-    if (source.count == 0)
-        source.item_id.clear();
+    source.Remove(count);
     Bump(c);
     EmitCue(ctx, id, EventKind::ItemTaken, Verb::Take, CueRef{"", kTakeCue}, slot, count, item_id);
     return OpResult{Refusal::None, count};
@@ -537,12 +541,10 @@ OpResult Put(const OpContext& ctx,
         return Refused(ctx, id, c, Verb::Put, r, actor_slot, count);
     const std::string item_id = a.inventory->slots[actor_slot].item_id;
     std::vector<ItemStack> planned;
-    (void)PlanInsert(ctx, c.store, item_id, count, planned);
+    (void)PlanMove(ctx, *a.inventory, c.store, actor_slot, count, planned);
     c.store.slots = std::move(planned);
     ItemStack& source = a.inventory->slots[actor_slot];
-    source.count -= count;
-    if (source.count == 0)
-        source.item_id.clear();
+    source.Remove(count);
     Bump(c);
     EmitCue(
         ctx, id, EventKind::ItemPut, Verb::Put, CueRef{"", kPutCue}, actor_slot, count, item_id);
@@ -561,12 +563,10 @@ OpResult Transfer(const OpContext& ctx,
         return Refused(ctx, from_id, from, Verb::Transfer, r, slot, count);
     const std::string item_id = from.store.slots[slot].item_id;
     std::vector<ItemStack> planned;
-    (void)PlanInsert(ctx, to.store, item_id, count, planned);
+    (void)PlanMove(ctx, from.store, to.store, slot, count, planned);
     to.store.slots = std::move(planned);
     ItemStack& source = from.store.slots[slot];
-    source.count -= count;
-    if (source.count == 0)
-        source.item_id.clear();
+    source.Remove(count);
     Bump(from);
     Bump(to);
     EmitCue(ctx,

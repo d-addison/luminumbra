@@ -62,6 +62,8 @@ void HeldFields(Codec& codec, Held& held) {
     Scalar(codec, ground.despawn_after);
     Scalar(codec, ground.payload);
     Scalar(codec, ground.flags);
+    Scalar(codec, ground.state.condition);
+    Scalar(codec, ground.state.made_tick);
     Require(item.key.kind == BodyKind::Other && item.key.id == ground.id &&
             item.type == ground.type && GroundObjectStore::valid(ground));
 }

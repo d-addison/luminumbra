@@ -3,9 +3,10 @@
 // Container state persistence and world-hash contribution.
 //
 // Canonical bytes (little-endian, no padding, no addresses; also the exact save member bytes):
-//   "CTN1" | u16 version (1) | u32 container count | records ascending by identity id | u64 FNV-1a
+//   "CTN1" | u16 version (2) | u32 container count | records ascending by identity id | u64 FNV-1a
 //   record: u64 id | u16 definition length | definition id | u8 lid | u8 locked | u16 settle |
-//           u64 lock code | u16 slot count | per slot: u16 item length | item id | u32 count
+//           u64 lock code | u16 slot count | per slot:
+//          u16 item length | item id | u32 count | u8 condition | u64 made tick
 // With zero containers the encoding is EMPTY (zero bytes): no save member is written and the
 // authority contributor adds nothing to any hash, so worlds without containers stay
 // byte-identical to the pre-container format. Decoding is strict, bounded and transactional,
@@ -26,7 +27,7 @@ namespace Luminumbra::Containers {
 inline constexpr const char* kContainerStatePath = "chunks/region/container-state.ctn";
 inline constexpr std::size_t kMaxPersistedContainers = 65'536;
 inline constexpr std::size_t kMaxPersistedBytes = 16u * 1024u * 1024u;
-inline constexpr std::uint16_t kContainerFormatVersion = 1;
+inline constexpr std::uint16_t kContainerFormatVersion = 2;
 
 struct ContainerRecord {
     std::uint64_t id = 0; // SimulationIdentityComponent id

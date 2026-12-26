@@ -1191,10 +1191,11 @@ public:
     // Eats the item in the hand: it leaves the world and its food counts in this tick's body
     // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
     [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
-    // Eats an item of this type at once. The caller has it and takes it away on Done.
-    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner, std::uint32_t type);
-    // Done when the body could eat an item of this type now.
-    [[nodiscard]] SessionActionResult MayEat(const body::BodyKey& owner, std::uint32_t type) const;
+    // The caller takes the item away on Done. Decide freshness at the time of the request.
+    [[nodiscard]] SessionActionResult
+    EatItem(const body::BodyKey& owner, std::uint32_t type, Containers::ItemState state);
+    [[nodiscard]] SessionActionResult
+    MayEat(const body::BodyKey& owner, std::uint32_t type, Containers::ItemState state) const;
     // Puts an item that lies on the ground into a free hand in this tick's body step,
     // from any distance. The same rules as for SpendHeldItem. The item keeps lying
     // where it is when the hand cannot take it.
@@ -1241,7 +1242,8 @@ public:
                                     std::int64_t y_mm,
                                     std::int64_t z_mm,
                                     std::uint64_t despawn_after,
-                                    std::uint32_t payload);
+                                    std::uint32_t payload,
+                                    std::optional<Containers::ItemState> state = std::nullopt);
     std::uint64_t SpawnGroundObject(std::uint32_t type,
                                     Vec3 position,
                                     std::uint32_t despawn_after,

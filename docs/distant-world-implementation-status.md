@@ -319,8 +319,10 @@ in `src/luminumbra_common/world/GameSession.cpp`, and `save_ground_objects` and
 `test/common/GroundObjectStore_test.cpp` and `EmptyGroundMetadataSavePreservesNotifications`
 in `test/common/GameSessionHeadlessWorld_test.cpp` exercise the compatibility rules.
 
-The `luminumbra.ground_objects.v1` JSON envelope has an `objects` array and an
-optional `notifications` object. Notifications contain `next_sequence` (the
+The `luminumbra.ground_objects.v2` JSON envelope has an `objects` array and an
+optional `notifications` object. Each object stores `condition` and `made_tick`
+between `payload` and `flags`. These travel with the item across placements.
+Notifications contain `next_sequence` (the
 unsigned event sequence cursor) and `events`, ordered by strictly increasing
 sequence. Each event contains integer `tick`, signed 32-bit `lane`, unsigned
 `sequence` below the cursor, and string `topic` and `payload`; supported topics
@@ -330,8 +332,8 @@ The exhausted cursor `UINT64_MAX` remains saveable and loadable; the last event
 sequence is `UINT64_MAX - 1`.
 The whole file remains limited to 4 MiB, with nesting admitted by the shared
 64-container JSON depth limit before parsing. Missing notifications restore an
-empty queue and zero cursor, preserving older files. Empty delivery state keeps
-the existing object-file bytes; empty objects with delivery state retain the file.
+empty queue and zero cursor. Empty delivery state omits the notifications
+object. A pending delivery keeps the file even when the object array is empty.
 
 Metadata reconciliation outside a save transaction persists queued ground notifications and
 their sequence cursor even when no ground objects remain, while a store with no objects or

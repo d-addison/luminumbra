@@ -402,11 +402,11 @@ TEST(BodyPacksRecordTest, ImpossibleRecordsAreRefused) {
     ASSERT_TRUE(codec.encode(codec.state, registry, records));
     ASSERT_EQ(records.size(), 1u);
     std::string reason;
-    EXPECT_TRUE(codec.validate(records, reason)) << reason;
+    EXPECT_TRUE(codec.validate_with_state(codec.state, records, reason)) << reason;
     const auto refused = [&](auto change) {
         auto bad = records;
         change(bad.front());
-        return !codec.validate(bad, reason);
+        return !codec.validate_with_state(codec.state, bad, reason);
     };
     EXPECT_TRUE(refused([](auto& record) { record.entity = 0; }));
     EXPECT_TRUE(refused([](auto& record) { record.bytes.pop_back(); }));
@@ -414,6 +414,7 @@ TEST(BodyPacksRecordTest, ImpossibleRecordsAreRefused) {
     EXPECT_TRUE(refused([](auto& record) { record.bytes[0] = 0; })) << "an item without a count";
     EXPECT_TRUE(refused([](auto& record) { record.bytes[3] = 127; })) << "far too many";
     EXPECT_TRUE(refused([](auto& record) { record.bytes[5] = ' '; })) << "no item name";
+    EXPECT_TRUE(refused([](auto& record) { record.bytes.at(8) = 101; })) << "bad condition";
     pack.slots[0] = {};
     ASSERT_TRUE(packs.Set(1, pack));
     EXPECT_TRUE(packs.All().empty()) << "an empty pack needs no record";

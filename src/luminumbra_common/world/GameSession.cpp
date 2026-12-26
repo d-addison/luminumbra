@@ -12,6 +12,7 @@
 #include "../core/Profiler.h"
 #include "../core/SystemConfig.h"
 #include "../game/BipedRoster.h"
+#include "../game/ItemCatalogue.h"
 #include "../game/RuntimeCheckpoint.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
@@ -7238,7 +7239,8 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
                                              std::int64_t y_mm,
                                              std::int64_t z_mm,
                                              std::uint64_t despawn_after,
-                                             std::uint32_t payload) {
+                                             std::uint32_t payload,
+                                             std::optional<Containers::ItemState> state) {
     if (!m_activeRegionsEnabled)
         return 0;
     if (despawn_after > std::numeric_limits<std::uint32_t>::max()) {
@@ -7256,6 +7258,24 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     candidate.spawn_tick = tick;
     candidate.despawn_after = static_cast<std::uint32_t>(despawn_after);
     candidate.payload = payload;
+    // A new ground id need not mean a new item. Taking a batch from storage keeps its date.
+    const auto* catalogue = Items();
+    const auto* definition = catalogue ? catalogue->FindByType(type) : nullptr;
+    if (state) {
+        candidate.state = *state;
+    } else if (definition) {
+        candidate.state = definition->NewState(tick);
+    }
+    if (definition) {
+        const auto* traits = catalogue->ContainerTraits().Find(definition->container_id);
+        if (!traits || !candidate.state.Fits(traits->state_kind)) {
+            ++m_regionInputRejections.ground_spawns;
+            return 0;
+        }
+        if (definition->kind == luminumbra::game::ItemKind::Tool) {
+            candidate.despawn_after = 0;
+        }
+    }
     if (!m_worldSystem || m_regionFault.has_value() ||
         m_groundObjects.size() >= GroundObjectStore::kMaxObjects ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||

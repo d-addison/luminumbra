@@ -86,6 +86,10 @@ bool ValidateRecord(const ContainerRecord& record,
             error = "unknown item id in container: " + stack.item_id;
             return false;
         }
+        if (!stack.state.Fits(item->state_kind)) {
+            error = "invalid state for container item: " + stack.item_id;
+            return false;
+        }
         if (stack.count > item->max_stack) {
             error = "stack exceeds item stack limit: " + stack.item_id;
             return false;
@@ -170,6 +174,8 @@ std::string SerializeContainerSnapshot(const ContainerSnapshot& snapshot) {
             PutU(out, stack.item_id.size(), 2);
             out += stack.item_id;
             PutU(out, stack.count, 4);
+            PutU(out, stack.state.condition, 1);
+            PutU(out, stack.state.made_tick, 8);
         }
     }
     PutU(out, Fnv1a(out), 8);
@@ -254,6 +260,14 @@ bool DecodeContainerSnapshot(std::string_view bytes,
                 (item_len != 0 && !IsValidId(stack.item_id)))
                 return refuse("slot item id and count disagree");
             stack.count = static_cast<std::uint32_t>(stack_count);
+            std::uint64_t condition = 0;
+            if (!in.U(condition, 1) || !in.U(stack.state.made_tick, 8)) {
+                return refuse("invalid item state");
+            }
+            stack.state.condition = static_cast<std::uint8_t>(condition);
+            if (!stack.ValidState()) {
+                return refuse("invalid item state");
+            }
         }
         if (definitions && items) {
             const auto* def = definitions->Find(c.definition_id);

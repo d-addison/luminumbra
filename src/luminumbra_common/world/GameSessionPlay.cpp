@@ -76,10 +76,19 @@ const BodyNeedsModule* GameSession::Needs() const {
     return m_playModules ? &m_playModules->needs : nullptr;
 }
 
-SessionActionResult GameSession::MayEat(const body::BodyKey& owner, std::uint32_t type) const {
+SessionActionResult GameSession::MayEat(const body::BodyKey& owner,
+                                        std::uint32_t type,
+                                        Containers::ItemState state) const {
     using Result = SessionActionResult;
     const auto* items = Items();
     const auto* item = items ? items->FindByType(type) : nullptr;
+    const auto tick = GetSimulationTickCount();
+    if (state.made_tick > tick || !state.Valid()) {
+        return Result::Unavailable;
+    }
+    if (item && item->Spoiled(state, tick)) {
+        return Result::Spoiled;
+    }
     if (!item || item->food_milli == 0)
         return Result::NotFood;
     const auto* person = m_playModules ? m_playModules->needs.Find(owner.id) : nullptr;
@@ -88,8 +97,9 @@ SessionActionResult GameSession::MayEat(const body::BodyKey& owner, std::uint32_
     return BodyNeedsRules::Hungry(person->needs) ? Result::Done : Result::NotHungry;
 }
 
-SessionActionResult GameSession::EatItem(const body::BodyKey& owner, std::uint32_t type) {
-    const auto may = MayEat(owner, type);
+SessionActionResult
+GameSession::EatItem(const body::BodyKey& owner, std::uint32_t type, Containers::ItemState state) {
+    const auto may = MayEat(owner, type, state);
     if (may != SessionActionResult::Done)
         return may;
     const std::uint32_t food = Items()->FindByType(type)->food_milli * (kFullNeed / 1000);
@@ -106,12 +116,15 @@ SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner) {
     const auto& retained = held->retained;
     if (!retained)
         return Result::NothingHeld;
-    const auto may = MayEat(owner, retained->type);
+    const auto may = MayEat(owner, retained->type, retained->state);
     if (may != Result::Done)
         return may;
-    const bool spent = SpendHeldItem(owner, [this, owner](const GroundObject& item) {
-        if (EatItem(owner, item.type) != Result::Done)
+    // The body step can cross the expiry boundary. Commit the meal approved above once.
+    const auto food = Items()->FindByType(retained->type)->food_milli * (kFullNeed / 1000);
+    const bool spent = SpendHeldItem(owner, [this, owner, food](const GroundObject& item) {
+        if (!m_playModules->needs.Eat(owner.id, food)) {
             LUMINUMBRA_CORE_WARN("Body {} could not eat item {}.", owner.id, item.id);
+        }
     });
     return spent ? Result::Done : Result::Unavailable;
 }

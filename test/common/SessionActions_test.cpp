@@ -3,6 +3,7 @@
 
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
+#include "../support/StatefulItems.h"
 
 #include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/components/PlantComponents.h"
@@ -511,12 +512,19 @@ TEST_F(SessionActionsTest, AThrownItemFliesInAnArcAndLandsWhereItWasAimed) {
 }
 
 TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused) {
+    const auto items = Support::StatefulItems();
+    session->SetItems(items);
+    const auto made = session->GetSimulationTickCount();
     const auto at = Ground(101.0f, 102.0f);
-    ASSERT_NE(Drop(at), 0u);
+    const auto id = session->SpawnGroundObject(luminumbra::game::ItemTypeId("berries"), at, 0, 0);
+    ASSERT_NE(id, 0u);
     ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto carried = Support::Value(Hands(1).items.front());
+    EXPECT_EQ(carried.state.made_tick, made);
     ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 107.0f)), Result::Done);
     ASSERT_TRUE(Tick());
     ASSERT_EQ(Thrown().items().size(), 1u);
+    EXPECT_EQ(Thrown().items().front().item.state.made_tick, made);
 
     RuntimeCheckpointReport report;
     std::string checkpoint;
@@ -524,22 +532,26 @@ TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused)
     ASSERT_TRUE(captured) << report.error;
     ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
     SessionPlayers joined;
-    auto copy = RuntimeCheckpoint::Restore(
-        checkpoint,
-        Support::SessionBodyWorld(root.root_string(), jobs, joined, Species()),
-        root.path(),
-        report);
+    auto guest = Support::SessionBodyWorld(root.root_string(), jobs, joined, Species());
+    guest->SetItems(items);
+    auto copy = RuntimeCheckpoint::Restore(checkpoint, std::move(guest), root.path(), report);
     ASSERT_TRUE(copy) << report.error;
     std::string error;
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
     ASSERT_EQ(copy->session().Thrown()->items().size(), 1u);
+    EXPECT_EQ(copy->session().Thrown()->items().front().item.state.made_tick, made);
     for (int i = 0; i < 60; ++i) {
         const auto record = Next();
         ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
         ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
-        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << i;
+        const auto hash = players.Hash(*session);
+        ASSERT_TRUE(hash);
+        ASSERT_EQ(joined.Hash(copy->session()), hash) << i;
     }
     EXPECT_TRUE(copy->session().Thrown()->items().empty());
+    const auto* landed = copy->session().GetGroundObjects().find(id);
+    ASSERT_NE(landed, nullptr);
+    EXPECT_EQ(landed->state.made_tick, made);
     EXPECT_EQ(copy->session().GetGroundObjects().size(), session->GetGroundObjects().size());
 }
 
@@ -619,6 +631,7 @@ TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_EQ(static_cast<int>(Result::NotFood), 13);
     EXPECT_EQ(static_cast<int>(Result::NotOpen), 14);
     EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);
+    EXPECT_EQ(static_cast<int>(Result::Spoiled), 18);
 }
 
 // A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
@@ -730,11 +743,15 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, static_cast<char>(FirstUnknownKind()))))
         << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::NotHungry) + 1)))
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::Spoiled) + 1)))
         << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 0))) << "an item in an empty place";
+    constexpr auto kState =
+        kFirst + 29 + SessionActions::kItemBytes - Luminumbra::Containers::ItemState::kBytes;
+    EXPECT_FALSE(hands.Restore(damaged(kState, 101))) << "condition exceeds full";
+    EXPECT_FALSE(hands.Restore(damaged(kState + 1, 127))) << "made after pickup";
     auto twice = good;
     twice.replace(kSecond + 28,
                   1 + SessionActions::kItemBytes,
@@ -910,6 +927,18 @@ TEST_F(SessionEatingTest, FoodInTheHandOfTheBodyIsEatenInTheSameTick) {
     EXPECT_NEAR(Food(1), 600'000, 1'000);
 }
 
+TEST_F(SessionEatingTest, CarriedFoodCannotBeEatenAfterItSpoils) {
+    items = Support::StatefulItems();
+    session->SetItems(items);
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "berries"));
+    const auto before = Hands(1).items;
+    ASSERT_TRUE(before.front());
+    ASSERT_EQ(Do(1, Kind::Eat, Eye(1)), Result::Spoiled);
+    EXPECT_EQ(Hands(1).items, before);
+    EXPECT_NEAR(Food(1), 200'000, 1'000);
+}
+
 TEST_F(SessionEatingTest, WhatIsNotFoodStaysInTheHand) {
     ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
     const auto stone = std::ranges::find_if(items->Types(), [&](const auto& entry) {
@@ -923,6 +952,7 @@ TEST_F(SessionEatingTest, WhatIsNotFoodStaysInTheHand) {
 }
 
 TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
+    const auto made = session->GetSimulationTickCount();
     ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
     ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
     RuntimeCheckpointReport report;
@@ -945,6 +975,10 @@ TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
     ASSERT_TRUE(copy) << report.error;
     std::string error;
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    const auto* restored = joined.actions().Find(1);
+    ASSERT_NE(restored, nullptr);
+    const auto carried = Support::Value(restored->items.front());
+    EXPECT_EQ(carried.state.made_tick, made);
     for (int i = 0; i < 20; ++i) {
         const auto record = i == 10 ? Next({}, {{1, Input(1, Kind::Eat, Eye(1))}}) : Next();
         ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));

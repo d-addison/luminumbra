@@ -110,7 +110,7 @@ inline std::string GroundObjectDifference(const HeavyHashes& a, const HeavyHashe
         if (lhs == rhs) {
             continue;
         }
-        const std::array<std::pair<const char*, bool>, 10> fields{{
+        const auto fields = std::to_array<std::pair<const char*, bool>>({
             {"id", lhs.id == rhs.id},
             {"type", lhs.type == rhs.type},
             {"x_mm", lhs.x_mm == rhs.x_mm},
@@ -121,7 +121,9 @@ inline std::string GroundObjectDifference(const HeavyHashes& a, const HeavyHashe
             {"despawn_after", lhs.despawn_after == rhs.despawn_after},
             {"payload", lhs.payload == rhs.payload},
             {"flags", lhs.flags == rhs.flags},
-        }};
+            {"condition", lhs.state.condition == rhs.state.condition},
+            {"made_tick", lhs.state.made_tick == rhs.state.made_tick},
+        });
         for (const auto& [name, equal] : fields) {
             if (!equal) {
                 return "ground_objects[id=" + std::to_string(lhs.id) + "]." + name;

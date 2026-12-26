@@ -289,7 +289,7 @@ struct Actor {
         if (!carried || (result != Result::NothingHeld && result != Result::NotFood))
             return result;
         Handled(*carried);
-        const auto eaten = session.EatItem(self.body, carried->type);
+        const auto eaten = session.EatItem(self.body, carried->type, carried->state);
         if (eaten == Result::Done)
             carried.reset();
         return eaten;
@@ -588,7 +588,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::NotHungry) || player.seeds > kMaxCount ||
+            result > static_cast<std::uint8_t>(Result::Spoiled) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

@@ -122,11 +122,12 @@ double LevelDistance(const Walker& walker, const PlacedContainer& placed) {
 }
 
 // The hand as a store of one place, with an item in it or without.
-Containers::ItemStore Hand(const std::string& item = {}) {
+Containers::ItemStore Hand(const std::string& item = {}, Containers::ItemState state = {}) {
     constexpr auto kAny = std::uint64_t{std::numeric_limits<std::uint32_t>::max()};
     auto hand = Containers::MakeStore(1, kAny, kAny);
-    if (!item.empty())
-        hand.slots[0] = {item, 1};
+    if (!item.empty()) {
+        hand.slots.front() = {item, 1, state};
+    }
     return hand;
 }
 
@@ -357,7 +358,7 @@ WorldContainers::Choices(const body::BodyKey& key, const PlacedContainer& placed
         return {};
     const auto* held = m_session->HeldItemOf(key);
     const auto* item = held ? m_session->Items()->FindByType(held->type) : nullptr;
-    auto hand = Hand(item ? item->container_id : std::string());
+    auto hand = item ? Hand(item->container_id, held->state) : Hand();
     auto actor = ActorOf(*walker);
     actor.inventory = &hand;
     return Containers::ListContextActions(Context(nullptr), *state, actor);
@@ -422,13 +423,18 @@ ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
     if (const auto refusal = Containers::CheckTake(Context(nullptr), state, actor, request.slot, 1);
         refusal != Refusal::None)
         return AnswerOf(refusal);
-    const auto* item =
-        m_session->Items()->FindByContainerId(state.store.slots[request.slot].item_id);
+    const auto& stack = state.store.slots.at(request.slot);
+    const auto* item = m_session->Items()->FindByContainerId(stack.item_id);
     if (!item || ContainerItemTag(item->container_id) != request.item)
         return ContainerAnswer::NothingThere;
     // First the thing itself: when the world has no place for it, the container keeps it.
-    const auto object = m_session->SpawnGroundObject(
-        item->type, actor.x_mm, actor.y_mm, actor.z_mm, item->despawn_after, item->payload);
+    const auto object = m_session->SpawnGroundObject(item->type,
+                                                     actor.x_mm,
+                                                     actor.y_mm,
+                                                     actor.z_mm,
+                                                     item->despawn_after,
+                                                     item->payload,
+                                                     stack.state);
     if (object == 0)
         return ContainerAnswer::Unavailable;
     if (!Containers::Take(Context(&m_events), placed.identity, state, actor, request.slot, 1).ok())
@@ -446,17 +452,17 @@ ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
     if (!held)
         return ContainerAnswer::NothingHeld;
     const auto* item = m_session->Items()->FindByType(held->type);
-    // A container counts things and keeps nothing else about them.
+    // Stacks preserve condition and batch date but cannot hold arbitrary payloads.
     if (!item || held->payload != item->payload || item->payload != 0)
         return ContainerAnswer::Refused;
-    auto hand = Hand(item->container_id);
+    auto hand = Hand(item->container_id, held->state);
     actor.inventory = &hand;
     if (const auto refusal = Containers::CheckPut(Context(nullptr), state, actor, 0, 1);
         refusal != Refusal::None)
         return AnswerOf(refusal);
     const auto put = [this, id = placed.id, name = item->container_id, actor](
                          const GroundObject& spent) mutable {
-        auto rest = Hand(name);
+        auto rest = Hand(name, spent.state);
         actor.inventory = &rest;
         const auto* place = Find(id);
         auto* now = place ? Mutable(*place) : nullptr;
@@ -699,8 +705,10 @@ void WorldContainers::PlaceNearPlayers() {
                 for (const auto& loot : rule.loot) {
                     const auto count = loot.min + static_cast<std::uint32_t>(
                                                       rng.next_u64() % (loot.max - loot.min + 1u));
-                    if (count != 0)
-                        state->store.slots[slot++] = Containers::ItemStack{loot.item, count};
+                    const auto* item = m_session->Items()->FindByContainerId(loot.item);
+                    if (count != 0 && item) {
+                        state->store.slots.at(slot++) = {loot.item, count, item->NewState(m_tick)};
+                    }
                 }
             }
         }

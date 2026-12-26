@@ -3,6 +3,9 @@
   "items": [
     {
       "id": "berries",
+      "kind": "food",
+      "food_state": "raw",
+      "keep_ticks": 162000,
       "mass_g": 120,
       "volume_ml": 200,
       "despawn_after": 18000,
@@ -14,6 +17,9 @@
     },
     {
       "id": "cooked-fish",
+      "kind": "food",
+      "food_state": "cooked",
+      "keep_ticks": 540000,
       "mass_g": 450,
       "volume_ml": 500,
       "despawn_after": 18000,
@@ -35,6 +41,9 @@
     },
     {
       "id": "garden-greens",
+      "kind": "food",
+      "food_state": "raw",
+      "keep_ticks": 216000,
       "mass_g": 300,
       "volume_ml": 900,
       "despawn_after": 18000,
@@ -56,6 +65,9 @@
     },
     {
       "id": "raw-fish",
+      "kind": "food",
+      "food_state": "raw",
+      "keep_ticks": 108000,
       "mass_g": 500,
       "volume_ml": 550,
       "despawn_after": 18000,
@@ -77,6 +89,9 @@
     },
     {
       "id": "wild-root",
+      "kind": "food",
+      "food_state": "raw",
+      "keep_ticks": 432000,
       "mass_g": 250,
       "volume_ml": 280,
       "despawn_after": 18000,

@@ -3,6 +3,7 @@
 
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
+#include "../support/StatefulItems.h"
 
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
@@ -10,6 +11,7 @@
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/PlaceDiscovery.h"
 #include "luminumbra_common/world/StructurePlacement.h"
@@ -163,6 +165,296 @@ protected:
         return counts;
     }
 };
+
+void WithStatefulItems(GameSession& game) {
+    std::string error;
+    game.SetItems(Support::StatefulItems());
+    if (!game.RegisterPlayModules(error)) {
+        throw std::runtime_error(error);
+    }
+}
+
+class ItemStateWorldTest : public WorldContainersTest {
+protected:
+    void SetUp() override {
+        jobs.startup(1);
+        session =
+            Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithStatefulItems);
+        session->ConfigureOwnerContinuation(avatars, 0, false, false);
+    }
+
+    void Hungry() {
+        const auto command = "needs.set " + std::to_string(SessionBodyKey(1).id) + " 1 0 0.2";
+        ASSERT_EQ(session
+                      ->SubmitCommand(command,
+                                      {Luminumbra::Commands::EntryPoint::Headless,
+                                       Luminumbra::Commands::Authority::Authoritative,
+                                       Luminumbra::Commands::Permission::Modify})
+                      .status,
+                  Luminumbra::Commands::Status::Queued);
+        ASSERT_TRUE(Wait(2));
+    }
+};
+
+TEST_F(ItemStateWorldTest, WornToolsKeepTheirConditionThroughHandsChestPackAndDrop) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto key = SessionBodyKey(1);
+    const auto tag = ContainerItemTag("axe");
+    const Box::ItemStack worn{"axe", 1, {.condition = 0}};
+    auto pack = session->Packs()->Of(key.id);
+    pack.slots.front() = {"axe", 2};
+    EXPECT_FALSE(session->Packs()->Set(key.id, pack));
+    pack.slots.front() = worn;
+    pack.slots.at(1) = {"axe", 1, {.condition = 75}};
+    ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    EXPECT_EQ(session->Packs()->Use(key, {PackAct::Arrange, 0, 1, tag}), Result::NoRoom);
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Hold, 0, 0, tag}), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state, worn.state);
+    EXPECT_EQ(Held(1)->despawn_after, 0u);
+    const auto id = PlaceAt(100.6f, 101.5f);
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
+    ASSERT_TRUE(Wait(12));
+    ASSERT_EQ(Do(1, Kind::PutIn, {ContainerAct::Store, id}), Result::Done);
+    EXPECT_EQ(State(id).store.slots.front(), worn);
+    ASSERT_EQ(Do(1, Kind::TakeOut, Slot(id, 0, "axe")), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state, worn.state);
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Stow}), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(InPack(1, 0), worn);
+    EXPECT_EQ(InPack(1, 1).state.condition, 75);
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Hold, 0, 0, tag}), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    const auto ground_id = Held(1)->id;
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    ASSERT_TRUE(Wait(4));
+    const auto* dropped = session->GetGroundObjects().find(ground_id);
+    ASSERT_NE(dropped, nullptr);
+    EXPECT_EQ(dropped->state, worn.state);
+}
+
+TEST_F(ItemStateWorldTest, SwappingAndMovingFoodThroughAChestNeverRedatesIt) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    const auto key = SessionBodyKey(1);
+    const auto id = PlaceAt(100.6f, 101.5f);
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
+    ASSERT_TRUE(Wait(12));
+    auto pack = session->Packs()->Of(key.id);
+    const Box::ItemStack fruit{"berries", 3, {.made_tick = 4}};
+    const Box::ItemStack tool{"axe", 1, {.condition = 31}};
+    pack.slots.front() = fruit;
+    pack.slots.at(1) = tool;
+    ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    const auto tag = ContainerItemTag("berries");
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Arrange, 0, 1, tag}), Result::Done);
+    EXPECT_EQ(InPack(1, 0), tool);
+    EXPECT_EQ(InPack(1, 1), fruit);
+    ASSERT_EQ(Do(1, Kind::PutFromPack, {ContainerAct::PutFromPack, id, 1, tag}), Result::Done);
+    EXPECT_EQ(State(id).store.slots.front(), fruit);
+    EXPECT_EQ(InPack(1, 1), Box::ItemStack{});
+    ASSERT_EQ(Do(1, Kind::TakeOut, Slot(id, 0, "berries")), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state, fruit.state);
+    EXPECT_GT(Held(1)->spawn_tick, fruit.state.made_tick);
+    EXPECT_EQ(State(id).store.slots.front().state, fruit.state);
+    ASSERT_EQ(Do(1, Kind::PutIn, {ContainerAct::Store, id}), Result::Done);
+    EXPECT_EQ(State(id).store.slots.front(), fruit);
+    ASSERT_EQ(Do(1, Kind::TakeAll, {ContainerAct::TakeAll, id}), Result::Done);
+    EXPECT_EQ(InPack(1, 1), fruit);
+    EXPECT_EQ(State(id).store.slots.front(), Box::ItemStack{});
+}
+
+TEST_F(ItemStateWorldTest, TimeDoesNotRewriteStoresAndSpoiledFoodIsRefusedInPackAndHand) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    ASSERT_NO_FATAL_FAILURE(Hungry());
+    const auto key = SessionBodyKey(1);
+    const auto tag = ContainerItemTag("berries");
+    const auto made = session->GetSimulationTickCount();
+    const auto* item = session->Items()->FindByName("berries");
+    ASSERT_NE(item, nullptr);
+    auto pack = session->Packs()->Of(key.id);
+    pack.slots.front() = {"berries", 2, item->NewState(made)};
+    pack.slots.at(1) = {"berries", 19, item->NewState(made - 1)};
+    ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Arrange, 0, 1, tag}), Result::Done);
+    EXPECT_EQ(InPack(1, 0).count, 1u);
+    EXPECT_EQ(InPack(1, 0).state.made_tick, made);
+    EXPECT_EQ(InPack(1, 1).count, 20u);
+    EXPECT_EQ(InPack(1, 1).state.made_tick, made - 1);
+    const auto id = PlaceAt(100.6f, 101.5f);
+    ASSERT_NE(id, 0u);
+    State(id).store.slots.front() = InPack(1, 0);
+    const auto before = State(id);
+    const auto slots = session->Packs()->Of(key.id).slots;
+    EXPECT_TRUE(session->Packs()->Module().tasks.empty());
+    ASSERT_TRUE(Wait(4));
+    EXPECT_EQ(session->MayEat(key, item->type, InPack(1, 0).state), Result::Done);
+    EXPECT_EQ(session->MayEat(key, item->type, InPack(1, 1).state), Result::Spoiled);
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(session->Packs()->Of(key.id).slots, slots);
+    EXPECT_EQ(State(id).store.slots, before.store.slots);
+    EXPECT_EQ(State(id).revision, before.revision);
+    ASSERT_NE(session->Needs()->Find(key.id), nullptr);
+    const auto needs = session->Needs()->Find(key.id)->needs;
+    EXPECT_EQ(session->Packs()->Use(key, {PackAct::Eat, 0, 0, tag}), Result::Spoiled);
+    EXPECT_EQ(PackRefusalText(Result::Spoiled), "That food has spoiled");
+    EXPECT_EQ(session->Needs()->Find(key.id)->needs, needs);
+    EXPECT_EQ(session->Packs()->Of(key.id).slots, slots);
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Hold, 0, 0, tag}), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state.made_tick, made);
+    EXPECT_EQ(session->EatHeldItem(key), Result::Spoiled);
+    ASSERT_TRUE(Tick());
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state.made_tick, made);
+    EXPECT_LE(session->Needs()->Find(key.id)->needs.food, needs.food);
+}
+
+TEST_F(ItemStateWorldTest, AMealApprovedJustBeforeExpiryFeedsThePlayerOnce) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    ASSERT_NO_FATAL_FAILURE(Hungry());
+    const auto key = SessionBodyKey(1);
+    auto pack = session->Packs()->Of(key.id);
+    pack.slots.front() = {"berries", 1, {.made_tick = session->GetSimulationTickCount()}};
+    ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    const PackRequest hold{PackAct::Hold, 0, 0, ContainerItemTag("berries")};
+    ASSERT_EQ(session->Packs()->Use(key, hold), Result::Done);
+    ASSERT_TRUE(Wait(4));
+    ASSERT_NE(Held(1), nullptr);
+    ASSERT_EQ(session->EatHeldItem(key), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    EXPECT_EQ(Held(1), nullptr);
+    ASSERT_NE(session->Needs()->Find(key.id), nullptr);
+    EXPECT_NEAR(session->Needs()->Find(key.id)->needs.food, 320'000, 100);
+}
+
+TEST_F(ItemStateWorldTest, JoiningRestoresHandsPacksChestAndDroppedPackAndHashesEachMove) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto first = SessionBodyKey(1);
+    const auto second = SessionBodyKey(2);
+    auto pack = session->Packs()->Of(first.id);
+    const Box::ItemStack food{"raw_fish", 3, {.made_tick = 4}};
+    const Box::ItemStack tool{"axe", 1, {.condition = 42}};
+    pack.slots.at(1) = food;
+    pack.slots.at(2) = tool;
+    ASSERT_TRUE(session->Packs()->Set(first.id, pack));
+    const auto initial = players.Hash(*session);
+    ASSERT_TRUE(initial);
+    pack.slots.at(2).state.condition = 41;
+    ASSERT_TRUE(session->Packs()->Set(first.id, pack));
+    const auto changed = players.Hash(*session);
+    ASSERT_TRUE(changed);
+    EXPECT_NE(initial, changed);
+    const auto id = PlaceAt(100.6f, 101.5f);
+    ASSERT_NE(id, 0u);
+    State(id).store.slots.front() = food;
+    const auto chest_hash = players.Hash(*session);
+    ASSERT_TRUE(chest_hash);
+    State(id).store.slots.front().state.made_tick = 3;
+    const auto older = players.Hash(*session);
+    ASSERT_TRUE(older);
+    EXPECT_NE(chest_hash, older);
+
+    pack.slots.at(2) = tool;
+    ASSERT_TRUE(session->Packs()->Set(second.id, pack));
+    const PackRequest hold{PackAct::Hold, 2, 0, ContainerItemTag("axe")};
+    ASSERT_EQ(session->Packs()->Use(first, hold), Result::Done);
+    ASSERT_EQ(session->Packs()->Use(second, hold), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    ASSERT_NE(Held(2), nullptr);
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 2, 1, {}}}));
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    std::uint32_t dropped = 0;
+    for (const auto& placed : Boxes().All()) {
+        if (State(placed.id).definition_id == WorldContainers::kLeftPack) {
+            dropped = placed.id;
+        }
+    }
+    ASSERT_NE(dropped, 0u);
+    EXPECT_EQ(State(dropped).store.slots.front(), tool);
+    EXPECT_EQ(State(dropped).store.slots.at(1), food);
+
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(
+        checkpoint,
+        Support::SessionBodyWorld(root.root_string(), jobs, joined, {}, WithStatefulItems),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    auto& guest = copy->session();
+    ASSERT_TRUE(joined.BindRestored(guest, error)) << error;
+    ASSERT_NE(guest.HeldItemOf(first), nullptr);
+    EXPECT_EQ(guest.HeldItemOf(first)->state.condition, 41);
+    EXPECT_EQ(guest.Packs()->Of(first.id).slots.at(1), food);
+    const auto& boxes = *guest.PlacedContainers();
+    for (const auto place : {id, dropped}) {
+        const auto* restored = boxes.Find(place);
+        ASSERT_NE(restored, nullptr);
+        ASSERT_NE(boxes.StateOf(*restored), nullptr);
+        EXPECT_EQ(boxes.StateOf(*restored)->store.slots, State(place).store.slots);
+    }
+
+    for (int step = 0; step < 10; ++step) {
+        const auto record = step == 0 ? Next({}, {AskPack(1, Kind::StowInPack, {})}) : Next();
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(guest, copy->avatars(), joined, record));
+        const auto hash = players.Hash(*session);
+        ASSERT_TRUE(hash);
+        EXPECT_EQ(joined.Hash(guest), hash) << record.tick;
+    }
+    EXPECT_EQ(InPack(1, 0).state.condition, 41);
+    EXPECT_EQ(guest.Packs()->Of(first.id).slots.front(), InPack(1, 0));
+}
+
+TEST_F(ItemStateWorldTest, SaveAndLoadKeepBatchDatesAndToolCondition) {
+    session = std::make_unique<GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(&jobs);
+    session->SetActiveRegionsEnabled(true);
+    WithStatefulItems(*session);
+    ASSERT_TRUE(session->CreateWorld("Items", "1337", "default")) << session->GetWorldOpenError();
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    const auto made = session->GetSimulationTickCount();
+    ASSERT_GT(made, 0u);
+    const auto key = SessionBodyKey(1);
+    auto pack = session->Packs()->Of(key.id);
+    pack.slots.front() = {"axe", 1, {.condition = 8}};
+    pack.slots.at(1) = {"berries", 4, {.made_tick = made}};
+    ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    const auto id = PlaceAt(100.6f, 101.5f);
+    ASSERT_NE(id, 0u);
+    State(id).store.slots.at(2) = {"axe", 1, {.condition = 51}};
+    State(id).store.slots.at(3) = {"raw_fish", 3, {.made_tick = made}};
+    const auto chest = State(id).store.slots;
+    const auto fish = luminumbra::game::ItemTypeId("raw-fish");
+    const auto ground = session->SpawnGroundObject(fish, 100000, 90000, 100000, 0, 0);
+    ASSERT_NE(ground, 0u);
+    const auto save = root.path() / "items";
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+    ASSERT_TRUE(session->Packs()->Set(key.id, session->Packs()->Of(99)));
+    State(id).store.slots.at(2) = {};
+    ASSERT_TRUE(session->TakeGroundObject(ground));
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    EXPECT_EQ(session->Packs()->Of(key.id).slots, pack.slots);
+    ASSERT_NE(Boxes().Find(id), nullptr);
+    EXPECT_EQ(State(id).store.slots, chest);
+    const auto* restored = session->GetGroundObjects().find(ground);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->state.made_tick, made);
+}
 
 TEST(ContainerRequestTest, ARequestSurvivesItsActionAndItsCommand) {
     const ContainerRequest request{ContainerAct::Take, 4095, 63, ContainerItemTag("wild-root")};

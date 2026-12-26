@@ -64,7 +64,7 @@ Place(const Json& row, const ItemCatalogue& items, const Containers::ContainerTa
         Require(entry.is_object() && entry.size() == 3, "invalid loot keys");
         const auto name = entry.at("item").get<std::string>();
         const auto* item = items.FindByName(name);
-        // A stack holds only the kind of an item, so one with a payload would lose it.
+        // Stacks preserve item state but cannot store a custom payload.
         Require(item && item->payload == 0, "no container can hold " + name);
         ContainerLoot one{.item = item->container_id,
                           .min = Number(entry.at("min"), 0, Containers::kMaxStackCount),

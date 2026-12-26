@@ -3,7 +3,7 @@
 // The pack of each player: twelve places beside the hand.
 //
 // A session module. It saves, hashes, checkpoints and replicates the pack of every body that
-// carries something in it. An item in a pack is a kind and a count, as in a container, and the
+// carries something in it. Packs and containers use the same stacks and item state. The
 // item catalogue says how many share one place. Weight has no limit here.
 //
 // Every world of a session moves the items itself, at the same tick and in the order of the
@@ -19,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -59,7 +60,7 @@ public:
     static constexpr std::size_t kMaxPacks = 256;
     static constexpr std::string_view kModule = "body_packs";
     static constexpr std::string_view kComponent = "game.body_pack";
-    static constexpr std::uint32_t kComponentVersion = 1;
+    static constexpr std::uint32_t kComponentVersion = 2;
 
     [[nodiscard]] SessionModule Module();
     // Register before a world opens. This object must outlive the registration.
@@ -71,7 +72,7 @@ public:
     }
     // A copy, empty for a body that carries nothing.
     [[nodiscard]] Containers::ItemStore Of(std::uint64_t body) const;
-    // Replaces the pack. False, and nothing changes, when there are too many packs.
+    // Replaces the pack. Refuses impossible stacks or too many packs without changing it.
     bool Set(std::uint64_t body, const Containers::ItemStore& store);
 
     // Inside a tick, before the bodies step. What goes into the hand lies at the feet until the
@@ -90,6 +91,8 @@ private:
     void Insert(std::uint64_t body, const std::string& item, const GroundObject& spent);
     ComponentCodec Codec();
 
+    // Fixed at registration. Save validation can run on a worker while the world changes.
+    std::optional<Containers::ItemTraitsTable> m_traits;
     std::vector<BodyPack> m_packs;
     GameSession* m_session = nullptr; // while its world is open
 };

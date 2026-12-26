@@ -36,7 +36,8 @@ C::ItemTraitsTable MakeItems() {
     C::ItemTraitsTable items;
     std::string error;
     EXPECT_TRUE(items.Add("test_pebble", {10, 5, 20, {"mineral"}}, error)) << error;
-    EXPECT_TRUE(items.Add("test_apple", {150, 200, 10, {"food"}}, error)) << error;
+    EXPECT_TRUE(items.Add("test_apple", {150, 200, 10, {"food"}, C::ItemStateKind::Batch}, error))
+        << error;
     EXPECT_TRUE(items.Add("test_brick", {2000, 1500, 4, {"heavy"}}, error)) << error;
     EXPECT_TRUE(items.Add("test_flask", {300, 500, 1, {"liquid"}}, error)) << error;
     return items;
@@ -542,6 +543,74 @@ TEST_F(ContainerTest, TakePutMergeStacksLowestSlotFirstAndKeepEmptiedSlotsClean)
     EXPECT_EQ(bag.slots[0], (C::ItemStack{"test_pebble", 12}));
 }
 
+TEST_F(ContainerTest, SplitAndMergePreserveTheOldestDateOnlyInTheReceivingStack) {
+    OpenChest();
+    OpenJar();
+    const C::ItemState older{.made_tick = 7};
+    const C::ItemState newer{.made_tick = 90};
+    bag.slots.front() = {"test_apple", 5, newer};
+    chest.store.slots.front() = {"test_apple", 8, older};
+    jar.store.slots.front() = {"test_apple", 1, newer};
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 0, 4).ok());
+    EXPECT_EQ(bag.slots.front(), (C::ItemStack{"test_apple", 1, newer}));
+    EXPECT_EQ(chest.store.slots.front(), (C::ItemStack{"test_apple", 10, older}));
+    EXPECT_EQ(chest.store.slots.at(1), (C::ItemStack{"test_apple", 2, newer}));
+
+    ASSERT_TRUE(C::Transfer(Ctx(), kChestId, chest, kJarId, jar, Near(), 0, 2).ok());
+    EXPECT_EQ(jar.store.slots.front(), (C::ItemStack{"test_apple", 3, older}));
+    EXPECT_EQ(chest.store.slots.front(), (C::ItemStack{"test_apple", 8, older}));
+    ASSERT_TRUE(C::Take(Ctx(), kJarId, jar, Near(), 0, 3).ok());
+    EXPECT_EQ(bag.slots.front(), (C::ItemStack{"test_apple", 4, older}));
+    EXPECT_EQ(jar.store.slots.front(), C::ItemStack{});
+    ASSERT_EQ(C::Insert(Ctx(), bag, "test_apple", 1, {}), C::Refusal::None);
+    EXPECT_EQ(bag.slots.front().state.made_tick, 0u) << "tick zero is a real date";
+}
+
+TEST_F(ContainerTest, ToolsStaySeparateAndItemStateSurvivesSaveAndReplication) {
+    std::string error;
+    const auto kind = C::ItemStateKind::Condition;
+    ASSERT_FALSE(items.Add("test_axe", {10, 20, 2, {}, kind}, error));
+    ASSERT_TRUE(items.Add("test_axe", {10, 20, 1, {}, kind}, error)) << error;
+    const C::ItemState worn{.condition = 0};
+    const C::ItemState batch{.made_tick = 5'000'000'000};
+    ASSERT_EQ(C::Insert(Ctx(), bag, "test_axe", 1, worn), C::Refusal::None);
+    ASSERT_EQ(C::Insert(Ctx(), bag, "test_axe", 1), C::Refusal::None);
+    EXPECT_EQ(bag.slots.front(), (C::ItemStack{"test_axe", 1, worn}));
+    EXPECT_EQ(bag.slots.at(1), (C::ItemStack{"test_axe", 1}));
+    EXPECT_NE(C::Insert(Ctx(), bag, "test_axe", 1, batch), C::Refusal::None);
+    EXPECT_NE(C::Insert(Ctx(), bag, "test_apple", 1, worn), C::Refusal::None);
+
+    OpenChest();
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 0, 1).ok());
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 1, 1).ok());
+    ASSERT_EQ(C::Insert(Ctx(), chest.store, "test_apple", 2, batch), C::Refusal::None);
+    EXPECT_EQ(chest.store.slots.front().state, worn);
+    EXPECT_EQ(chest.store.slots.at(1).state.condition, 100);
+
+    entt::registry world;
+    const auto entity = world.create();
+    world.emplace<SimulationIdentityComponent>(entity, kChestId);
+    world.emplace<C::ContainerComponent>(entity, chest);
+    const auto bytes = C::CanonicalContainerState(world);
+    C::ContainerSnapshot loaded;
+    ASSERT_TRUE(C::LoadContainerSnapshot(bytes, defs, items, loaded, error)) << error;
+    entt::registry restored;
+    C::ApplyContainerSnapshot(restored, loaded);
+    EXPECT_EQ(C::CanonicalContainerState(restored), bytes);
+    const auto delta = C::BuildContainerDelta(restored, batch.made_tick, {});
+    C::ContainerDeltaMsg decoded;
+    ASSERT_TRUE(C::DecodeContainerDelta(C::EncodeContainerDelta(delta), decoded));
+    ASSERT_EQ(decoded.changed.size(), 1u);
+    EXPECT_EQ(decoded.changed.front().slots, chest.store.slots);
+    auto malformed = delta;
+    malformed.changed.front().slots.front().state.condition = 101;
+    EXPECT_FALSE(C::DecodeContainerDelta(C::EncodeContainerDelta(malformed), decoded));
+    malformed = delta;
+    --malformed.server_tick;
+    EXPECT_FALSE(C::DecodeContainerDelta(C::EncodeContainerDelta(malformed), decoded));
+    EXPECT_EQ(decoded.changed.front().slots, chest.store.slots);
+}
+
 TEST_F(ContainerTest, ExactMassAndVolumeBoundariesAreAdmitted) {
     OpenChest();
     Give(0, "test_brick", 4);
@@ -787,6 +856,10 @@ TEST_F(ContainerTest, DecodeRefusesStateThatViolatesTheKitDefinition) {
     refuses("unknown item", [&](auto& r) { chest_of(r).store.slots[1] = {"test_ghost", 1}; });
     refuses("stack over item limit",
             [&](auto& r) { chest_of(r).store.slots[1] = {"test_pebble", 21}; });
+    refuses("worn food", [&](auto& r) { chest_of(r).store.slots.front().state.condition = 42; });
+    refuses("dated brick", [&](auto& r) { chest_of(r).store.slots.at(2).state.made_tick = 1; });
+    refuses("dated empty slot",
+            [&](auto& r) { chest_of(r).store.slots.at(1).state.made_tick = 1; });
     refuses("filtered item", [&](auto& r) { chest_of(r).store.slots[1] = {"test_flask", 1}; });
     refuses("over the mass limit",
             [&](auto& r) { chest_of(r).store.slots[1] = {"test_brick", 4}; });
