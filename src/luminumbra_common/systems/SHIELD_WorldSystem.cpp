@@ -14,6 +14,7 @@
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
 #include "../world/WaterfallSites.h"
+#include "FarDensityJobs.h"
 #include "FarDensityRow.h"
 #include "RegionalWater.h"
 #include "WaterSystem.h"
@@ -835,6 +836,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
     , m_params(params)
     , m_seed(seed)
     , m_water_system(water_system) {
+    m_far_density_jobs = std::make_unique<FarDensityJobs>(*this);
     reinitialize_noise();
 }
 
@@ -855,6 +857,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     , m_humidity_generator(source.m_humidity_generator)
     , m_river_generator(source.m_river_generator)
     , m_water_system(nullptr) {
+    m_far_density_jobs = std::make_unique<FarDensityJobs>(*this);
     m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
@@ -2086,6 +2089,7 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
 }
 
 void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
+    m_far_density_jobs->Drain();
     const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
     if (m_job_system && m_hydro_prefetch_handle.counter) {
         m_job_system->wait(m_hydro_prefetch_handle);
@@ -2165,13 +2169,22 @@ void SHIELD_WorldSystem::visit_missing_ground(const GroundArea& area, Visit&& vi
 }
 
 std::size_t SHIELD_WorldSystem::ground_bake_workers() const {
-    if (!m_job_system)
-        return 0;
     {
         const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
         if (m_ground_bake_failed)
             return 0;
     }
+    return far_land_workers();
+}
+
+void SHIELD_WorldSystem::PlanFarDensity(
+    std::span<const std::shared_ptr<FarDensityBlock>> blocks) const {
+    m_far_density_jobs->Plan(blocks, m_job_system, far_land_workers());
+}
+
+std::size_t SHIELD_WorldSystem::far_land_workers() const {
+    if (!m_job_system)
+        return 0;
     const auto stats = m_job_system->get_runtime_stats();
     if (!stats.accepting_jobs || stats.stop_requested || stats.worker_count == 0)
         return 0;
@@ -2687,6 +2700,20 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     return std::max(filtered, analytic);
 }
 
+std::uint8_t
+FarDensityRow::SurfaceMaterial(std::size_t index, float x, std::int64_t z, float height) {
+    auto& column = taps_[index];
+    const auto bits = std::bit_cast<std::uint32_t>(height);
+    if (column.material_z != z || column.material_height_bits != bits) {
+        column.material = static_cast<std::uint8_t>(
+            world_.SurfaceVertexMaterial(x, static_cast<float>(z), height));
+        column.material_height_bits = bits;
+        column.material_z = z;
+        ++material_lookups_;
+    }
+    return column.material;
+}
+
 void FarDensityRow::Sample(const World::FarVolumePosition& first,
                            std::uint32_t spacing,
                            World::FarCaveMode mode,
@@ -2696,6 +2723,15 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
     if (output.size() > kBatch || heights.size() != output.size() ||
         x > taps_.size() - output.size())
         throw std::invalid_argument("Invalid far density row");
+    // A saturated generation no longer tells two worlds apart, so it never matches.
+    const auto generation = world_.m_water_seed_terrain_generation.load(std::memory_order_acquire);
+    const auto origin_x = static_cast<std::int64_t>(static_cast<std::uint64_t>(first.x) -
+                                                    static_cast<std::uint64_t>(x) * spacing);
+    const Key key{generation, origin_x, spacing, mode};
+    if (key_ != key || generation == std::numeric_limits<std::uint64_t>::max()) {
+        taps_.fill({});
+        key_ = key;
+    }
     const auto& params = world_.get_params();
     const bool filtered = spacing > 8;
     const bool noise =
@@ -2707,10 +2743,9 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
     };
     for (std::size_t i = 0; i < output.size(); ++i) {
         const auto p = position(i);
-        const auto material = p.y < heights[i] - 4.0f
-                                  ? MaterialType::Stone
-                                  : world_.SurfaceVertexMaterial(p.x, p.z, heights[i]);
-        output[i].material = static_cast<std::uint8_t>(material);
+        output[i].material = p.y < heights[i] - 4.0f
+                                 ? static_cast<std::uint8_t>(MaterialType::Stone)
+                                 : SurfaceMaterial(x + i, p.x, first.z, heights[i]);
         ValidateFarDensityPosition(p, heights[i]);
         if (!params.caves_enabled) {
             output[i].density = p.y - heights[i];
@@ -2790,15 +2825,30 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
                                  0.0f,
                                  seed);
     };
-    generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
-    generate(
-        world_.m_spaghetti_generator, params.spaghetti_frequency, world_.m_seed + 20, spaghetti);
-    generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    // The same comparison picks the noise-free branch below, so a batch without
+    // one deep position never reads these buffers.
+    const auto above_caves = [&](std::size_t j) {
+        return cave_surface_blend(base[j], cap[j]) == 0.0f;
+    };
+    bool deep = false;
+    for (std::size_t j = 0; j < count && !deep; ++j)
+        deep = !above_caves(j);
+    ++noise_batches_;
+    if (deep) {
+        generate(world_.m_cave_generator, params.cave_frequency, world_.m_seed + 1, cheese);
+        generate(world_.m_spaghetti_generator,
+                 params.spaghetti_frequency,
+                 world_.m_seed + 20,
+                 spaghetti);
+        generate(world_.m_worley_generator, params.worley_frequency, world_.m_seed + 21, worley);
+    } else {
+        ++skipped_noise_batches_;
+    }
     for (std::size_t i = 0; i < output.size(); ++i) {
         double sum = 0;
         for (std::size_t j = i * width; j < (i + 1) * width; ++j) {
             const auto density =
-                cave_surface_blend(base[j], cap[j]) == 0.0f
+                above_caves(j)
                     ? world_.EvaluateCaveDensity(positions[j], base[j], cap[j], carve[j])
                     : CombineCaveDensity(
                           params, base[j], cap[j], carve[j], cheese[j], spaghetti[j], worley[j]);

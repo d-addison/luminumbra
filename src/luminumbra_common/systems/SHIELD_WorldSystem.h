@@ -60,6 +60,8 @@ class GameSession;
 
 namespace Luminumbra::Systems {
 
+class FarDensityBlock;
+class FarDensityJobs;
 class PhysicsSystem;
 class WaterSystem;
 class WeatherSystem;                               // Weather-driven rain passthrough.
@@ -2198,10 +2200,13 @@ private:
     mutable std::set<HydroPrefetchKey> m_ground_bakes_open; // queued or running
     mutable std::size_t m_ground_bake_runners = 0;
     mutable bool m_ground_bake_failed = false;
+    std::unique_ptr<FarDensityJobs> m_far_density_jobs;
     mutable std::function<void()> m_ground_bake_hook;
     template<typename Visit>
     void visit_missing_ground(const GroundArea& area, Visit&& visit) const;
-    // How many workers may bake for the far land, 0 when none will.
+    // Workers the far land may use, 0 without a running job system.
+    std::size_t far_land_workers() const;
+    // How many of them may bake for the far land, 0 when none will.
     std::size_t ground_bake_workers() const;
     bool queue_ground_bakes(const GroundArea& area, bool urgent) const;
     void run_ground_bake(std::shared_ptr<GroundBakeRunner> runner) const;
@@ -2220,6 +2225,13 @@ public:
     // so the far-LOD scheduler (which holds a const SHIELD_WorldSystem*) can warm far
     // regions ahead of BuildPristineFarLodTile.
     void PrefetchHydroRegions(float cx, float cz, float radius_m) const;
+
+    // Has the workers sample these tiles ahead of their captures, first one first,
+    // instead of the tiles planned before.
+    void PlanFarDensity(std::span<const std::shared_ptr<FarDensityBlock>> blocks) const;
+    FarDensityJobs& far_density_jobs() const {
+        return *m_far_density_jobs;
+    }
 
     // Asks the workers for relief and lakes under the area that nobody has worked out yet.
     // Never waits. False when the queue is full: ask again later.

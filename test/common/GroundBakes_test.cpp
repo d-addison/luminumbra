@@ -98,11 +98,11 @@ TEST(GroundBakes, ReadyGroundNeedsNoBakeAndHasTheSameHeights) {
     for (const bool lakes : {false, true}) {
         const SHIELD_WorldSystem alone(nullptr, nullptr, Relief(lakes), 1337);
         for (const std::size_t workers : {1u, 4u}) {
+            std::atomic<unsigned> bakes = 0;
             JobSystem jobs;
             jobs.startup(workers);
             SHIELD_WorldSystem world(&jobs, nullptr, Relief(lakes), 1337);
             // Uneven delays finish the bakes in another order than they were asked for.
-            std::atomic<unsigned> bakes = 0;
             world.set_ground_bake_hook_for_testing([&] {
                 std::this_thread::sleep_for(std::chrono::microseconds(++bakes * 7919 % 3000));
             });
@@ -124,12 +124,12 @@ TEST(GroundBakes, ReadyGroundNeedsNoBakeAndHasTheSameHeights) {
 }
 
 TEST(GroundBakes, TheQueueIsBounded) {
-    JobSystem jobs;
-    jobs.startup(1);
-    SHIELD_WorldSystem world(&jobs, nullptr, Relief(false), 1337);
     std::promise<void> release;
     std::atomic<unsigned> bakes = 0;
     const auto released = release.get_future().share();
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, Relief(false), 1337);
     world.set_ground_bake_hook_for_testing([&] {
         ++bakes;
         released.wait();
@@ -146,12 +146,13 @@ TEST(GroundBakes, TheQueueIsBounded) {
 }
 
 TEST(GroundBakes, TerrainNearThePlayerWaitsForOneBakeAtMost) {
-    JobSystem jobs;
-    jobs.startup(1);
-    SHIELD_WorldSystem world(&jobs, nullptr, Relief(false), 1337);
     std::promise<void> started, release;
     std::atomic<unsigned> bakes = 0;
     const auto released = release.get_future().share();
+    std::promise<unsigned> ran;
+    JobSystem jobs;
+    jobs.startup(1);
+    SHIELD_WorldSystem world(&jobs, nullptr, Relief(false), 1337);
     world.set_ground_bake_hook_for_testing([&] {
         if (++bakes == 1)
             started.set_value();
@@ -159,18 +160,17 @@ TEST(GroundBakes, TerrainNearThePlayerWaitsForOneBakeAtMost) {
     });
     world.QueueGroundBakes({0.0f, 0.0f, 5'000.0f, 5'000.0f});
     started.get_future().wait();
-    std::promise<unsigned> ran;
     jobs.dispatch([&] { ran.set_value(bakes); });
     release.set_value();
     EXPECT_EQ(ran.get_future().get(), 1u);
 }
 
 TEST(GroundBakes, LeavingTheWorldDropsWhatIsWaiting) {
+    std::atomic<unsigned> bakes = 0;
+    std::promise<void> started;
     JobSystem jobs;
     jobs.startup(2);
     auto world = std::make_unique<SHIELD_WorldSystem>(&jobs, nullptr, Relief(true), 1337);
-    std::atomic<unsigned> bakes = 0;
-    std::promise<void> started;
     world->set_ground_bake_hook_for_testing([&] {
         if (++bakes == 1)
             started.set_value();
@@ -190,11 +190,11 @@ TEST(GroundBakes, WithoutWorkersTheCallerBakes) {
     const SHIELD_WorldSystem alone(nullptr, nullptr, Relief(false), 1337);
     EXPECT_EQ(alone.GroundStateOf(far), GroundState::Unaided);
 
+    std::promise<void> started;
+    std::atomic<unsigned> bakes = 0;
     JobSystem jobs;
     jobs.startup(2);
     SHIELD_WorldSystem world(&jobs, nullptr, Relief(false), 1337);
-    std::promise<void> started;
-    std::atomic<unsigned> bakes = 0;
     world.set_ground_bake_hook_for_testing([&] {
         if (++bakes == 1)
             started.set_value();

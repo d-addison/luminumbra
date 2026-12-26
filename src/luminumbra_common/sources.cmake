@@ -195,6 +195,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/systems/PhysicsSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/PropIsland.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/PropSolverCodec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/systems/FarDensityJobs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/SHIELD_WorldSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/WaterSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/systems/RegionalWater.cpp

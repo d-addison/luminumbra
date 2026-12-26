@@ -385,7 +385,9 @@ target_link_libraries(far_volume_facade_test PRIVATE gtest_main glm::glm nlohman
 luminumbra_configure_first_party_target(far_volume_facade_test)
 
 # Focused live-field regressions use the canonical world sampler, without a client.
-add_executable(far_pristine_field_test common/FarPristineField_test.cpp)
+add_executable(far_pristine_field_test
+    common/FarPristineField_test.cpp
+    common/FarDensityRow_test.cpp)
 target_include_directories(far_pristine_field_test PRIVATE ../src)
 target_compile_definitions(far_pristine_field_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
@@ -512,6 +514,7 @@ add_executable(common_tests
     common/FarVolumeWorld_test.cpp
     common/FarWorldAuthorityProducer_test.cpp
     common/FarWorldCapturePlan_test.cpp
+    common/FarDensityJobs_test.cpp
     common/GroundBakes_test.cpp
     common/FarFrozenObservation_test.cpp
     common/FarVolumeRuntime_test.cpp

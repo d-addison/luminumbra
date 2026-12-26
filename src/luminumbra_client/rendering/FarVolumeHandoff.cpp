@@ -6,6 +6,7 @@
 #include "luminumbra_client/rendering/FarVolumeResidency.h"
 #include "luminumbra_client/rendering/FarVolumeUpload.h"
 #include "luminumbra_client/rendering/FarWorldWaterMesh.h"
+#include "systems/FarDensityJobs.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include "world/Chunk.h"
 #include "world/FarEditedBake.h"
@@ -609,6 +610,8 @@ bool FarVolumeHandoff::StageSessionTarget(
 }
 
 void FarVolumeHandoff::ReleaseAdmission() {
+    if (admission_ && admission_->producer)
+        admission_->producer->cancel_prepared();
     if (admission_ && admission_->producer && admission_->phase == Admission::Phase::CapturePump) {
         admission_->producer->cancel_frozen();
     }
@@ -873,6 +876,12 @@ FarWorldRefusal FarVolumeHandoff::AdmissionStep(Admission& pending) {
                 return FarWorldRefusal::InvalidRequests;
             const auto pool = std::shared_ptr<World::FarVolumeMemoryPool>(
                 pending.memory, pending.memory->Pool(item_key.tier));
+            std::array<World::FarVolumeRequest, Systems::FarDensityJobs::kBlocks> next;
+            const auto ahead = std::min(next.size(), pending.count - pending.tile);
+            for (std::size_t i = 0; i < ahead; ++i)
+                next[i] = pending.requests[pending.tile + i].capture;
+            pending.producer->prepare_frozen(
+                pending.world, std::span(next).first(ahead), pending.policy, pending.limits);
             const auto result = pending.producer->start_frozen(
                 pending.world, item.capture, pending.policy, pending.limits, pool);
             if (!result.ok()) {
