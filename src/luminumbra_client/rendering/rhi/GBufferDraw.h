@@ -167,7 +167,7 @@ struct SkinnedDraw {
     std::span<const IndexRange> ranges = {};
     EntityID entity = entt::null;
     std::uintptr_t skeleton = 0;
-    // Albedo, normal and surface when the model has its own page. The first is then required.
+    // Page or shared arrays in albedo, normal, surface order. Albedo is required if supplied.
     std::array<TextureHandle, 3> maps = {};
 };
 

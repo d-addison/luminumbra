@@ -1,3 +1,4 @@
+#include "../OctaImpostor.h"
 #include "KitTexture.h"
 
 #include <transcoder/basisu_transcoder.h>
@@ -5,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -83,13 +85,46 @@ Rendering::StaticMip EncodeLevel(const std::vector<Pixel>& pixels, unsigned side
     }
     return level;
 }
+// The four corners of the octahedral square all encode the same pole.
+// Work in direction space across the folds, then premultiply by the new
+// coverage exactly as tree_impostor.frag expects. The axis permutation of
+// the view helpers cancels between decode and encode.
+void FilterDirection(std::vector<Pixel>& pixels,
+                     std::vector<std::uint8_t>& coverage,
+                     unsigned src,
+                     unsigned dst,
+                     unsigned side) {
+    Rendering::Vec3f sum{};
+    unsigned total = 0;
+    for (const auto at : {src, src + 1, src + side, src + side + 1}) {
+        const auto weight = coverage[at];
+        if (!weight) {
+            continue;
+        }
+        total += weight;
+        const float scale = static_cast<float>(weight);
+        const auto direction =
+            Rendering::OctaDecode({pixels[at][0] / scale, pixels[at][1] / scale});
+        sum.x += scale * direction.x;
+        sum.y += scale * direction.y;
+        sum.z += scale * direction.z;
+    }
+    const auto encoded = Rendering::OctaEncode(sum);
+    const auto alpha = static_cast<std::uint8_t>((total + 2) / 4);
+    coverage[dst] = alpha;
+    pixels[dst][0] = static_cast<std::uint8_t>(std::lround(encoded.x * alpha));
+    pixels[dst][1] = static_cast<std::uint8_t>(std::lround(encoded.y * alpha));
+}
 } // namespace
 
-Rendering::StaticTexture
-EncodeAtlas(std::span<const std::uint8_t> rgba, unsigned width, unsigned side) {
+Rendering::StaticTexture EncodeAtlas(std::span<const std::uint8_t> rgba,
+                                     unsigned width,
+                                     unsigned side,
+                                     std::vector<std::uint8_t> coverage) {
     if (!width || width > side || side > 2048 || !std::has_single_bit(side) ||
-        rgba.size() != width * width * 4)
+        rgba.size() != width * width * 4 || (!coverage.empty() && coverage.size() != side * side)) {
         throw std::invalid_argument("invalid atlas extent");
+    }
     Rendering::StaticTexture texture;
     texture.storage = Rendering::StaticStorage::Bc7;
     std::vector<Pixel> pixels(side * side);
@@ -106,10 +141,14 @@ EncodeAtlas(std::span<const std::uint8_t> rgba, unsigned width, unsigned side) {
         for (unsigned y = 0; y < half; ++y) {
             for (unsigned x = 0; x < half; ++x) {
                 const auto src = 2 * (y * side + x);
-                for (unsigned c = 0; c < 4; ++c) {
+                const auto dst = y * half + x;
+                if (!coverage.empty()) {
+                    FilterDirection(pixels, coverage, src, dst, side);
+                }
+                for (unsigned c = coverage.empty() ? 0u : 2u; c < 4; ++c) {
                     const int sum = pixels[src][c] + pixels[src + 1][c] + pixels[src + side][c] +
                                     pixels[src + side + 1][c];
-                    pixels[y * half + x][c] = static_cast<std::uint8_t>((sum + 2) / 4);
+                    pixels[dst][c] = static_cast<std::uint8_t>((sum + 2) / 4);
                 }
             }
         }

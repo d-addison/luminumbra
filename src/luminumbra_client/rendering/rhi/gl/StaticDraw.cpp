@@ -234,41 +234,47 @@ struct LibraryObject : LibraryEntry {
         std::swap(data, other.data);
     }
 
-    void upload_array(GLuint& name,
-                      GLenum format,
-                      GLsizei layers,
-                      const std::uint8_t* pixels,
-                      const char* label) const {
+    void upload_array(GLuint& name, GLenum format, GLsizei layers, const char* label) const {
         const auto edge = static_cast<GLsizei>(source->edge >> first);
         const auto levels =
             static_cast<GLsizei>(static_cast<unsigned>(std::bit_width(source->edge)) - first);
-        std::vector<std::uint8_t> reduced;
-        if (first) {
-            reduced = reduced_library(*source, static_cast<std::size_t>(layers), first, pixels);
-            pixels = reduced.data();
-        }
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
         Gl::label_gl_object(GL_TEXTURE, name, label);
         glTextureStorage3D(name, levels, format, edge, edge, layers);
-        glTextureSubImage3D(
-            name, 0, 0, 0, 0, edge, edge, layers, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        glGenerateTextureMipmap(name);
+        if (format == GL_RGBA8) {
+            library_data(*source, first, [&](auto layer, auto level, auto side, auto plane) {
+                const auto size = static_cast<GLsizei>(side);
+                glTextureSubImage3D(name,
+                                    static_cast<GLint>(level),
+                                    0,
+                                    0,
+                                    static_cast<GLint>(layer),
+                                    size,
+                                    size,
+                                    1,
+                                    GL_RGBA,
+                                    GL_UNSIGNED_BYTE,
+                                    plane.data());
+            });
+        } else {
+            std::vector<std::uint8_t> reduced;
+            const auto* pixels = source->base_srgb8_alpha8.data();
+            if (first) {
+                reduced = reduced_colour(*source, first);
+                pixels = reduced.data();
+            }
+            glTextureSubImage3D(
+                name, 0, 0, 0, 0, edge, edge, layers, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            glGenerateTextureMipmap(name);
+        }
         glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         Require(name && glGetError() == GL_NO_ERROR, "Static material library upload failed");
     }
 
     void upload() {
         const auto entries = static_cast<GLsizei>(source->entries);
-        upload_array(base,
-                     GL_SRGB8_ALPHA8,
-                     entries,
-                     source->base_srgb8_alpha8.data(),
-                     "static_draw_pass.material_library.base");
-        upload_array(data,
-                     GL_RGBA8,
-                     2 * entries,
-                     source->data_rgba8.data(),
-                     "static_draw_pass.material_library.data");
+        upload_array(base, GL_SRGB8_ALPHA8, entries, "static_draw_pass.material_library.base");
+        upload_array(data, GL_RGBA8, 2 * entries, "static_draw_pass.material_library.data");
     }
 };
 

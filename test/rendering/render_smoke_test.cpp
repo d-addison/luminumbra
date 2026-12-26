@@ -16872,12 +16872,15 @@ TEST(RenderSmokeTest, AllocationLedgerPipelineReconcilesTexturesAtEachRenderScal
                                 "terrain_normal",
                                 "terrain_roughness",
                                 "skinned_array",
+                                "skinned_normal",
                                 "taau_history_0",
                                 "taau_history_1",
                                 "shadow_tint_cascades"}) {
             EXPECT_GT(LedgerBytes(ledger, name), 0u) << name;
         }
         EXPECT_EQ(LedgerBytes(ledger, "terrain_roughness"), 27962020u);
+        EXPECT_EQ(LedgerBytes(ledger, "skinned_array"), 349524u);
+        EXPECT_EQ(LedgerBytes(ledger, "skinned_normal"), 349524u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_0"), 32u * 24u * 8u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_history_1"), 32u * 24u * 8u);
         EXPECT_EQ(LedgerBytes(ledger, "taau_depth_0"), 32u * 24u * 4u);
@@ -16919,6 +16922,7 @@ TEST(RenderSmokeTest, TexturePoolResizeReconcilesLiveMipStorageAndReturnsToBasel
                                 "terrain_normal",
                                 "terrain_roughness",
                                 "skinned_array",
+                                "skinned_normal",
                                 "material_lut"}) {
             const auto entry = std::find_if(
                 ledger.begin(), ledger.end(), [&](const auto& row) { return row.name == name; });

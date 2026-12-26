@@ -1963,16 +1963,17 @@ public:
     u32 skinned_texture_array() const {
         return m_scene_textures.skinned_texture_array();
     }
+    u32 skinned_normal_array() const {
+        return m_scene_textures.skinned_normal_array();
+    }
     int skinned_albedo_layer() const {
         return m_scene_textures.skinned_albedo_layer();
     }
     int skinned_normal_layer() const {
         return m_scene_textures.skinned_normal_layer();
     }
-    // Generic, data-driven texture-set loader. Uploads the albedo (.ltex) into
-    // layer 0 and the tangent-space normal (.ltex) into layer 1 of the skinned
-    // array, returning the layer indices through albedo_layer_out/normal_layer_out.
-    // A missing/mismatched file keeps that layer's flat fallback. Returns true if
+    // Albedo and tangent-space normal occupy layer zero of their respective arrays.
+    // A missing/mismatched file keeps the previous layer or flat fallback. Returns true if
     // the albedo loaded (the mesh is then UV-textured). Paths are caller-supplied,
     // so the engine carries no creature/asset names.
     bool load_skinned_texture_set(const std::filesystem::path& albedo_path,
@@ -1980,9 +1981,8 @@ public:
                                   int& albedo_layer_out,
                                   int& normal_layer_out);
     using SkinnedTextureFiles = Rhi::SceneTextures::SkinnedTextureFiles;
-    // Loads one pair per model: set i fills layers 2i and 2i + 1, which
-    // SkinnedMeshComponent::textureSet selects. Returns false if any file did not
-    // load; its layer keeps the flat fallback.
+    // SkinnedMeshComponent::textureSet selects a shared layer pair or a private page.
+    // A failed set gets a checker and makes the load return false.
     bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
 
     // Keep the qualified name used by the mesh and impostor hosts.

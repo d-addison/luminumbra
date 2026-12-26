@@ -3532,8 +3532,19 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
 
     int lastMask = LodFade::steps;
     auto& reduced = m_reducedPalette;
-    std::int32_t texture_set = -1;
+    std::optional<std::int32_t> previous_set;
     const Rhi::SkinnedPageView* page = nullptr;
+    // Shared plates use the same separate normal sampler as a private page. A caller
+    // supplying a single linear array can still select its own interleaved layers.
+    const bool split = stage.samples.skin && ctx.skinned_normals;
+    std::array<Rhi::TextureHandle, 3> shared{};
+    if (stage.samples.skin) {
+        shared[0] = stage.samples.skin;
+        if (ctx.skinned_normal_layer >= 0) {
+            // Both backends validate the normal binding, including a single linear array.
+            shared[1] = split ? ctx.skinned_normals : stage.samples.skin;
+        }
+    }
     auto* textures = ctx.scene_textures;
     const float pixels_per_slope = std::abs(skinned_proj[1][1]) * float(ctx.internal_h()) * 0.5f;
     for (auto entity : view) {
@@ -3627,8 +3638,9 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
             const auto morph = DrawMorphWeights(*mesh, &player);
             const auto skeleton = reinterpret_cast<std::uintptr_t>(player.skeleton);
             shader->setVec4("u_morphWeights", morph);
-            if (mesh_info.textureSet != texture_set) {
-                texture_set = mesh_info.textureSet;
+            const auto texture_set = mesh_info.textureSet;
+            if (texture_set != previous_set) {
+                previous_set = texture_set;
                 const auto set = static_cast<u32>(texture_set);
                 page = textures ? textures->skinned_pages().view(set) : nullptr;
                 // A negative layer means none is loaded.
@@ -3637,13 +3649,16 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                     albedo = 0;
                     normal = page->maps[1] ? 0 : -1;
                 } else if (stage.samples.skin && ctx.skinned_albedo_layer >= 0) {
-                    const int first = textures ? textures->skinned_set_layer(set) : 2 * texture_set;
+                    const int first = textures ? textures->skinned_set_layer(set)
+                                               : (split ? texture_set : 2 * texture_set);
                     albedo = first < 0 ? -1 : ctx.skinned_albedo_layer + first;
-                    normal = first < 0 ? -1 : ctx.skinned_normal_layer + first;
+                    if (first >= 0 && ctx.skinned_normal_layer >= 0) {
+                        normal = ctx.skinned_normal_layer + first;
+                    }
                 }
                 shader->setInt("u_skinnedAlbedoLayer", albedo);
                 shader->setInt("u_skinnedNormalLayer", normal);
-                shader->setInt("u_staticNormalsBound", page != nullptr);
+                shader->setInt("u_staticNormalsBound", page != nullptr || shared[1]);
                 shader->setInt("u_staticSurfaceLayer", page && page->maps[2] ? 0 : -1);
             }
             const SurfaceStateModel::SurfaceView coat_view{
@@ -3666,7 +3681,7 @@ void GBufferPass::geometry_pass_skinned_meshes(const RenderContext& ctx,
                                        ranges,
                                        entity,
                                        skeleton,
-                                       page ? page->maps : std::array<Rhi::TextureHandle, 3>{}})) {
+                                       page ? page->maps : shared})) {
                 stats.refusal = FarWorldRefusal::HostAttachFailed;
                 if (capture)
                     capture->abort();

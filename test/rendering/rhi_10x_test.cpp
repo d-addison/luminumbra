@@ -113,7 +113,8 @@ void check_arrays(Rhi::SceneTextures& textures,
     constexpr Pixel surface{255, 217, 0, 255};
     const auto& rock = kTerrainLayers.front();
     write_plate(root / rock.albedo, 1024, 2, red, blue);
-    write_plate(root / rock.normal, 1024, 2, up, {90, 30, 45, 255});
+    constexpr auto short_normal = std::to_array<unsigned char>({200, 128, 128, 255});
+    write_plate(root / rock.normal, 1024, 2, up, short_normal);
     write_plate(root / rock.roughness, 1024, 2, surface, {71, 72, 73, 74});
     textures.init_terrain_textures(root, 0);
     RenderContext ctx;
@@ -134,7 +135,8 @@ void check_arrays(Rhi::SceneTextures& textures,
     for (auto texture : {albedo, normal, roughness})
         EXPECT_EQ(level_value(texture, 10, GL_TEXTURE_WIDTH), 0);
     check_layer(capture, "reduced", albedo, GL_SRGB8_ALPHA8, 0, 9, 1, blue);
-    check_layer(capture, "reduced_normal", normal, GL_RGBA8, 0, 9, 1, {90, 30, 45, 255});
+    check_layer(capture, "reduced_normal_base", normal, GL_RGBA8, 0, 0, 512, short_normal);
+    check_layer(capture, "reduced_normal", normal, GL_RGBA8, 0, 9, 1, {255, 128, 128, 255});
     check_layer(capture, "reduced_roughness", roughness, GL_RGBA8, 0, 9, 1, {71, 72, 73, 74});
     check_layer(capture, "checker", albedo, GL_SRGB8_ALPHA8, 1, 0, 512, {255, 0, 220, 255}, true);
     check_layer(capture, "flat", normal, GL_RGBA8, 1, 0, 512, up);
@@ -143,31 +145,42 @@ void check_arrays(Rhi::SceneTextures& textures,
     textures.init_skinned_texture_array();
     textures.populate_gbuffer(ctx);
     const auto skin = RenderProbe::Name(ctx, ctx.skinned_textures);
+    const auto skin_normal = RenderProbe::Name(ctx, ctx.skinned_normals);
+    EXPECT_NE(skin, skin_normal);
+    EXPECT_EQ(skin_normal, textures.skinned_normal_array());
     EXPECT_EQ(ctx.skinned_albedo_layer, 0);
-    EXPECT_EQ(ctx.skinned_normal_layer, 1);
+    EXPECT_EQ(ctx.skinned_normal_layer, 0);
     check_layer(capture, "skin", skin, GL_SRGB8_ALPHA8, 0, 0, 256, {120, 150, 90, 255});
-    check_layer(capture, "skin_normal", skin, GL_SRGB8_ALPHA8, 1, 0, 256, up);
+    check_layer(capture, "skin_normal", skin_normal, GL_RGBA8, 0, 0, 256, up);
     const auto color_path = root / "color.ltex";
     const auto normal_path = root / "normal.ltex";
     const auto surface_path = root / "surface.ltex";
     write_plate(color_path, 256, 2, red, blue);
-    write_plate(normal_path, 256, 2, blue, red);
+    constexpr auto tilted = std::to_array<unsigned char>({204, 128, 230, 255});
+    write_plate(normal_path, 256, 2, tilted, red);
     int a = -1, n = -1;
     ASSERT_TRUE(textures.load_skinned_texture_set(color_path, normal_path, a, n));
     ASSERT_EQ(a, 0);
-    ASSERT_EQ(n, 1);
+    ASSERT_EQ(n, 0);
     check_layer(capture, "skin_tail", skin, GL_SRGB8_ALPHA8, a, 8, 1, red);
-    check_layer(capture, "skin_normal_tail", skin, GL_SRGB8_ALPHA8, n, 8, 1, blue);
+    check_layer(capture, "skin_normal_base", skin_normal, GL_RGBA8, n, 0, 256, tilted);
+    check_layer(capture, "skin_normal_tail", skin_normal, GL_RGBA8, n, 8, 1, tilted);
+    write_plate(normal_path, 256, 2, blue, red);
     ASSERT_TRUE(textures.load_skinned_texture_set(normal_path, {}, a, n));
+    check_layer(capture, "skin_kept", skin_normal, GL_RGBA8, n, 8, 1, tilted);
     check_layer(capture, "skin_replaced", skin, GL_SRGB8_ALPHA8, a, 8, 1, blue);
-    // Two models: the array grows under the same name and keeps one pair per set.
+    // Both names survive growth. Each set uses the same layer in both arrays.
+    const auto second = root / "second.ltex";
+    write_plate(second, 256, 1, up, red);
     ASSERT_TRUE(
-        textures.load_skinned_texture_sets({{color_path, normal_path}, {normal_path, color_path}}));
+        textures.load_skinned_texture_sets({{color_path, normal_path}, {normal_path, second}}));
     textures.populate_gbuffer(ctx);
     EXPECT_EQ(RenderProbe::Name(ctx, ctx.skinned_textures), skin);
+    EXPECT_EQ(RenderProbe::Name(ctx, ctx.skinned_normals), skin_normal);
+    EXPECT_EQ(textures.skinned_set_layer(1), 1);
     check_layer(capture, "skin_set0", skin, GL_SRGB8_ALPHA8, 0, 8, 1, red);
-    check_layer(capture, "skin_set1", skin, GL_SRGB8_ALPHA8, 2, 8, 1, blue);
-    check_layer(capture, "skin_set1_normal", skin, GL_SRGB8_ALPHA8, 3, 8, 1, red);
+    check_layer(capture, "skin_set1", skin, GL_SRGB8_ALPHA8, 1, 8, 1, blue);
+    check_layer(capture, "skin_set1_normal", skin_normal, GL_RGBA8, 1, 8, 1, up);
 
     write_plate(color_path, 512, 10, red, blue);
     write_plate(normal_path, 512, 10, up, red);
@@ -373,7 +386,7 @@ TEST(RhiMigration, ArraysFallbackAndFields) {
     Rhi::SceneTextures textures(registry);
     ASSERT_NO_FATAL_FAILURE(check_arrays(textures, file.Path().parent_path(), capture));
     ASSERT_NO_FATAL_FAILURE(check_lut(textures, capture));
-    EXPECT_EQ(textures.texture_count(), 8u);
+    EXPECT_EQ(textures.texture_count(), 9u);
     const auto pinned = registry.tracked_texture_bytes();
     const auto skins = textures.skinned_set_count();
     EXPECT_EQ(skins, 2u); // check_arrays leaves two animal models loaded.
@@ -410,7 +423,7 @@ TEST(RhiMigration, ArraysFallbackAndFields) {
     std::size_t draws = 0;
     ASSERT_NO_FATAL_FAILURE(check_fields(registry, textures, capture, draws));
     EXPECT_EQ(draws, 8u);
-    EXPECT_EQ(textures.texture_count(), 9u);
+    EXPECT_EQ(textures.texture_count(), 10u);
     EXPECT_EQ(registry.tracked_texture_bytes(), pinned);
     RenderContext ctx;
     textures.populate_gbuffer(ctx);
@@ -420,6 +433,7 @@ TEST(RhiMigration, ArraysFallbackAndFields) {
                                       RenderProbe::Name(ctx, ctx.terrain_normals),
                                       RenderProbe::Name(ctx, ctx.terrain_roughness),
                                       RenderProbe::Name(ctx, ctx.skinned_textures),
+                                      RenderProbe::Name(ctx, ctx.skinned_normals),
                                       RenderProbe::Name(ctx, ctx.material_lut),
                                       textures.static_model_texture_array(),
                                       textures.static_model_normal_array(),

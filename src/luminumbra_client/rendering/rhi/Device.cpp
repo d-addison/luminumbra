@@ -1,4 +1,5 @@
 #include "rendering/rhi/Device.h"
+#include "diligent/StaticImages.h"
 #include "rendering/kit/KitTexture.h"
 
 #include <cstring>
@@ -22,28 +23,6 @@ namespace Luminumbra::Rendering::Rhi {
 
 namespace {
 
-Diligent::TEXTURE_FORMAT TextureFormat(const StaticTexture& texture) {
-    using namespace Diligent;
-    const bool srgb = texture.encoding == StaticEncoding::Srgb;
-    switch (texture.storage) {
-        case StaticStorage::Bc1:
-            return TEX_FORMAT_BC1_UNORM_SRGB;
-        case StaticStorage::Bc5:
-            return TEX_FORMAT_BC5_UNORM;
-        case StaticStorage::Bc7:
-            return srgb ? TEX_FORMAT_BC7_UNORM_SRGB : TEX_FORMAT_BC7_UNORM;
-        case StaticStorage::Bc4:
-            return TEX_FORMAT_BC4_UNORM;
-        case StaticStorage::Bc6h:
-            return TEX_FORMAT_BC6H_UF16;
-        case StaticStorage::Rgba16f:
-            return TEX_FORMAT_RGBA16_FLOAT;
-        case StaticStorage::Rgba8:
-            return srgb ? TEX_FORMAT_RGBA8_UNORM_SRGB : TEX_FORMAT_RGBA8_UNORM;
-    }
-    throw std::invalid_argument("Unknown kit storage");
-}
-
 using KitResource = Diligent::RefCntAutoPtr<Diligent::ITexture>;
 
 KitResource UploadKitTexture(Diligent::IRenderDevice& device, const StaticTexture& texture) {
@@ -54,7 +33,10 @@ KitResource UploadKitTexture(Diligent::IRenderDevice& device, const StaticTextur
     desc.Width = texture.mips.front().width;
     desc.Height = texture.mips.front().height;
     desc.MipLevels = static_cast<Uint32>(texture.mips.size());
-    desc.Format = TextureFormat(texture);
+    desc.Format = DiligentBackend::image_format(texture);
+    if (desc.Format == TEX_FORMAT_UNKNOWN) {
+        throw std::invalid_argument("Unknown kit storage");
+    }
     desc.Usage = USAGE_IMMUTABLE;
     desc.BindFlags = BIND_SHADER_RESOURCE;
     std::vector<TextureSubResData> levels;
