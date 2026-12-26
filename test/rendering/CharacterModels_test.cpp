@@ -643,17 +643,17 @@ TEST(CharacterModelsTest, AClipWithoutAuthoredSpeedRefusesThePack) {
 }
 
 // The compiled packs are not part of the repository. Where they are installed
-// (tools/assets/character_kit.py lowhead|dipsnout ...) the game root is the folder named by
+// (tools/assets/character_kit.py lowhead|dipsnout|sen|ilo ...) the game root is the folder named by
 // LUMINUMBRA_GAME_ROOT, or the working folder; elsewhere the test says so and skips.
 TEST(CharacterModelsTest, EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead) {
     const char* named = std::getenv("LUMINUMBRA_GAME_ROOT");
     const fs::path root = named ? fs::path(named) : fs::current_path();
     std::vector<std::string> races;
-    for (const char* race : {"lowhead", "dipsnout"})
+    for (const char* race : {"lowhead", "dipsnout", "sen", "ilo"})
         if (fs::exists(root / kCharacterPacksDirectory / race / kCharacterPackFile))
             races.emplace_back(race);
     if (races.empty())
-        GTEST_SKIP() << "no Lowhead or Dipsnout pack installed below " << root.string();
+        GTEST_SKIP() << "no character pack installed below " << root.string();
 
     CharacterModels models;
     std::vector<std::string> errors;
