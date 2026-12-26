@@ -472,6 +472,7 @@ void RmlUiManager::Shutdown() {
     m_selectedWorldId.clear();
     m_settingsSaveFailed = false;
     m_notificationUntil = 0;
+    m_standingMessage.clear();
     m_density = 0;
     m_lastWidth = m_lastHeight = -1;
     m_audioManager = nullptr;
@@ -515,6 +516,7 @@ void RmlUiManager::Update() {
                     note->SetClass("hidden", true);
             m_notificationUntil = 0;
         }
+        ApplyStandingMessage();
         m_context->Update();
         if (UpdateHudLayout())
             m_context->Update();
@@ -705,6 +707,32 @@ void RmlUiManager::LoadDocument(const std::string& rml_path, bool reload) {
     }
     if (reload)
         LUMINUMBRA_CORE_INFO("UI hot-reloaded: {}", rml_path);
+}
+
+void RmlUiManager::ApplyStandingMessage() {
+    if (m_standingMessage.empty() || m_notificationUntil > 0)
+        return;
+    const auto encoded = Rml::StringUtilities::EncodeRml(m_standingMessage);
+    for (int i = 0; i < m_context->GetNumDocuments(); ++i) {
+        auto* document = m_context->GetDocument(i);
+        if (auto* note = document->GetElementById("notification")) {
+            note->SetClass("hidden", false);
+            auto* text = document->GetElementById("notification_text");
+            if (text && text->GetInnerRML() != encoded)
+                text->SetInnerRML(encoded);
+        }
+    }
+}
+
+void RmlUiManager::SetStandingMessage(const std::string& message) {
+    if (message == m_standingMessage)
+        return;
+    m_standingMessage = message;
+    if (m_context && message.empty() && m_notificationUntil == 0) {
+        for (int i = 0; i < m_context->GetNumDocuments(); ++i)
+            if (auto* note = m_context->GetDocument(i)->GetElementById("notification"))
+                note->SetClass("hidden", true);
+    }
 }
 
 void RmlUiManager::ShowMessage(const std::string& message) {

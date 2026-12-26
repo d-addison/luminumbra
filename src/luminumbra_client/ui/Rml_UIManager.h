@@ -253,6 +253,9 @@ public:
         SetSavedWorldList([scan = std::move(callback)](const std::stop_token&) { return scan(); });
     }
     void ShowMessage(const std::string& message);
+    // Stays in the same notification element, also across page loads, until set to "".
+    // A ShowMessage takes its place for that message's lifetime.
+    void SetStandingMessage(const std::string& message);
     // Place of a registered element that the host draws itself. text_px is its smallest text at
     // 100% size. Empty when the element is not registered.
     std::optional<UI::HudBox> HudOverlay(const std::string& id, float text_px);
@@ -371,6 +374,8 @@ private:
     SettingsBridge m_settingsBridge;
     float m_density = 0;
     double m_notificationUntil = 0;
+    std::string m_standingMessage;
+    void ApplyStandingMessage();
     bool m_populatingGraphics = false;
     bool m_settingsSaveFailed = false;
     bool m_developerDebuggerVisible = false;

@@ -75,6 +75,7 @@
 #include "ui/core/UIHotReload.h"
 #include "ui/core/UIStateManager.h"
 #include "world/WorldEntry.h"
+#include "world/WorldPresentation.h"
 #include "world/WorldgenOverride.h"
 
 namespace fs = std::filesystem;
@@ -1482,6 +1483,47 @@ TEST(UiSmokeTest, InGameDisplayFollowsSavedLayoutWithoutChangingMenus) {
 
     ASSERT_NE(LoadDocumentAndFind(ui, "pause.rml", "pause"), nullptr);
     EXPECT_FLOAT_EQ(ui.GetContext()->GetDensityIndependentPixelRatio(), density);
+}
+
+TEST(UiSmokeTest, TheUnfinishedWorldNoticeStaysUntilItIsWithdrawn) {
+    for (const auto& [width, height] : {std::pair{1920, 1080}, std::pair{3440, 1440}}) {
+        HiddenGlContext gl(width, height);
+        if (!gl.ready())
+            GTEST_SKIP() << gl.error();
+        HudScreens screens(gl.window(), 1.0f);
+        auto& ui = screens.ui;
+        auto* doc = LoadDocumentAndFind(ui, "hud.rml", "hud");
+        ASSERT_NE(doc, nullptr);
+        auto* note = doc->GetElementById("notification");
+        auto* text = doc->GetElementById("notification_text");
+        presentation_clock().set_capture_tick(0, 60);
+        ui.SetStandingMessage(Luminumbra::Client::LateWorldNotice::kText);
+        ui.Update();
+        ui.Update();
+        EXPECT_TRUE(note->IsVisible());
+        EXPECT_EQ(text->GetInnerRML(), Luminumbra::Client::LateWorldNotice::kText);
+        EXPECT_GE(note->GetAbsoluteOffset(Rml::BoxArea::Border).x, 0.0f);
+        EXPECT_LE(note->GetAbsoluteOffset(Rml::BoxArea::Border).x + note->GetOffsetWidth(),
+                  static_cast<float>(width));
+        ASSERT_TRUE(
+            CaptureUiPng([&] { ui.Render(); },
+                         gl.window(),
+                         ArtifactRoot() / ("late_world_" + std::to_string(width) + ".png")));
+
+        // Another message takes the element for its own lifetime, then the notice returns.
+        ui.ShowMessage("Settings saved");
+        ui.Update();
+        EXPECT_EQ(text->GetInnerRML(), "Settings saved");
+        presentation_clock().set_capture_tick(3600, 60); // well past any message lifetime
+        ui.Update();
+        EXPECT_TRUE(note->IsVisible());
+        EXPECT_EQ(text->GetInnerRML(), Luminumbra::Client::LateWorldNotice::kText);
+
+        ui.SetStandingMessage("");
+        ui.Update();
+        EXPECT_FALSE(note->IsVisible());
+        presentation_clock().use_wall_clock();
+    }
 }
 
 TEST(UiSmokeTest, AccessibilityThemeMotionCheckpointAndToastLifetime) {
