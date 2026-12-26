@@ -72,6 +72,7 @@ bool HasValidWaterColumnState(const Chunk& chunk);
 class CreatedWorldArtifacts;
 struct BoundPublicationStage;
 namespace detail {
+struct CheckpointInputs;
 struct NamespaceFlushObservation;
 struct StableVolumeIdentity;
 } // namespace detail
@@ -961,6 +962,26 @@ public:
 
     private:
         bool m_owner = false;
+    };
+
+    // One isolated restore, from admission through the retaining world read. The checkpoint
+    // and its member strings must stay alive and immutable until the scope ends.
+    class CheckpointReadScope {
+    public:
+        CheckpointReadScope(std::string_view plants, std::string_view creatures);
+        ~CheckpointReadScope();
+        CheckpointReadScope(const CheckpointReadScope&) = delete;
+        CheckpointReadScope& operator=(const CheckpointReadScope&) = delete;
+
+        // Throws on invalid input. Returns the decoded size to charge to the transfer.
+        [[nodiscard]] std::size_t
+        add_chunk(ChunkID id, bool owned, std::string_view payload, std::size_t remaining);
+        [[nodiscard]] bool save_chunks(const std::filesystem::path& directory,
+                                       std::vector<std::string>* errors);
+
+    private:
+        WorldReadScope m_reads;
+        std::unique_ptr<detail::CheckpointInputs> m_data;
     };
 
     // Thread-local per-save facts. While live for a directory, validate_save / has_world_save /
