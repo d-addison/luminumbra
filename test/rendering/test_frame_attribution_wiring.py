@@ -3781,7 +3781,8 @@ class FrameAttributionWiring(unittest.TestCase):
         data = json.loads(read(ROOT / "test/fixtures/deterministic-work-budgets.json"))
         self.assertEqual(data["schema"], "luminumbra.deterministic_work_budgets.v1")
         self.assertEqual(set(data["limits"]),
-                         {"idle", "foliage", "simulation", "terrain_upload", "water_upload"})
+                         {"idle", "foliage", "simulation", "terrain_upload", "water_upload",
+                          "worldgen_sampling"})
         for limits in data["limits"].values():
             self.assertTrue(limits)
             for name, limit in limits.items():
@@ -3889,7 +3890,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertLess(mesh.index("mesh_batch.chunks.push_back("), mesh.index(request))
         self.assertLess(mesh.index(request), mesh.index("lane_jobs.emplace_back("))
         worker = compact(block(mesh_source, "lane_jobs.emplace_back("))
-        compute = "ComputeHighWaterSeedInputs(*seed_inputs, scratch.get_coords(), *this);"
+        compute = "ComputeHighWaterSeedColumn( *seed_inputs, scratch.get_coords(), WaterSeedSite::MeshingScratch);"
         self.assertIn(compute, worker)
         self.assertLess(worker.index("acquire_worldgen_sample_scope()"), worker.index(compute))
         self.assertNotIn("request_water_seed_inputs", worker)
@@ -3904,7 +3905,7 @@ class FrameAttributionWiring(unittest.TestCase):
         preparation = compact(block(worker_source, "if (prepare_water)"))
         self.assertLess(preparation.index("stage_water_seed_inputs({})"),
                         preparation.index("request_water_seed_inputs(*chunk)"))
-        self.assertIn("ComputeHighWaterSeedInputs(*inputs, coords, *this);", preparation)
+        self.assertIn("ComputeHighWaterSeedColumn(*inputs, coords, WaterSeedSite::DurableLoad);", preparation)
         restore = compact(block(world, "bool SHIELD_WorldSystem::restore_authoritative_chunk("))
         self.assertIn("read_committed_chunk(coords, true)", restore)
         self.assertLess(restore.index("take_water_seed_inputs()"),

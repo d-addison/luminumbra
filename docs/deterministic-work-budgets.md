@@ -142,3 +142,35 @@ control injects limit-plus-one for every new field as for the existing sections.
 producers and existing native registration. It and `SimBudgetCaptureContract`
 run in isolated Python mode in their existing CTest entries and standard
 standalone Python lane. There are no new jobs, runners or timeouts.
+
+## Worldgen water-seed sampling
+
+Every chunk of a world column needs the same 256 terrain heights and 256 water
+levels for its water-seed inputs, and a column holds many vertically stacked
+chunks. `SHIELD_WorldSystem::ComputeHighWaterSeedColumn` keeps the result of
+the last columns it computed in a fixed-size table (`WaterSeedColumnCache`,
+4096 slots of 2,072 bytes, 8,486,912 bytes resident at most, allocated on first
+use). A hit copies the 512 floats; a miss runs the unchanged
+`ComputeWaterSeedInputs` and stores the result. The key is the column's x and
+z and the terrain generation counter that `reinitialize_noise` bumps, because
+the sampled heights depend on nothing else (not y, not voxel edits).
+
+The `worldgen_sampling` section counts the work of one fixed scene: four
+columns of eight stacked chunks, requested interleaved. `columns_computed`
+is the number of columns that were actually sampled, `height_samples` and
+`water_level_samples` are 256 per computed column, and `cache_resident_bytes`
+is the table's footprint. Without the table this scene computes 32 columns and
+8,192 samples of each kind, eight times the limit. The same test injects
+limit-plus-one for every counter.
+
+The table is split into 64 stripes, each guarded by its own mutex that is only
+ever try-locked. A lookup that finds its stripe busy counts as a miss and a
+store that finds it busy is skipped, so no thread ever waits for another and
+the table is never locked while a column is computed. `water_seed_work()`
+reports requests, hits and computations per call site, plus the busy counts.
+In the measured server runs the busy counts were 0 to 3, so contention is not
+what limits the hit rate. The hit rate measured on a 300-tick headless world
+was about 20 percent of requests, well below the 56 percent ceiling given by
+the number of distinct columns. Two chunks of the same column that are
+generated at the same moment both miss, and the table does not make one wait
+for the other.
