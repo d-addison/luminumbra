@@ -3337,8 +3337,9 @@ TEST(RegionConsumerGate, SessionReleasesResumingCapsulesBeforeFreezingAtBodyPool
         for (std::size_t index = 0; index < creatures.size(); ++index) {
             const bool denied = (index == 0) != reversed;
             creatures[index] = Creature(registry, denied ? 513.0f : 20.0f);
-            auto& position = registry.get<C::TransformComponent>(creatures[index]).position;
-            position.y = 10000.0f;
+            registry.patch<C::TransformComponent>(
+                creatures[index], [](auto& transform) { transform.position.y = 10000.0f; });
+            const auto& position = registry.get<C::TransformComponent>(creatures[index]).position;
             avatars[index] = physics->create_avatar_character(position);
             registry.emplace<C::CreaturePhysicsComponent>(creatures[index], avatars[index]);
             if (!denied) {
@@ -3388,8 +3389,9 @@ TEST(RegionConsumerGate, SessionDeniedAvatarStaysFrozenWithoutCapsuleAndRetriesO
     auto* physics = session.GetPhysicsSystem();
     ASSERT_NE(physics, nullptr);
     const auto creature = Creature(registry, 513.0f);
-    auto& position = registry.get<C::TransformComponent>(creature).position;
-    position.y = 10000.0f;
+    registry.patch<C::TransformComponent>(creature,
+                                          [](auto& transform) { transform.position.y = 10000.0f; });
+    const auto& position = registry.get<C::TransformComponent>(creature).position;
     const auto avatar = physics->create_avatar_character(position);
     registry.emplace<C::CreaturePhysicsComponent>(creature, avatar);
     physics->set_avatar_wish_velocity(avatar, {2.0f, 1.0f});

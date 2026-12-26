@@ -228,8 +228,9 @@ void ChangePlants(GameSession& session, std::uint64_t tick) {
         const auto seed = Plants::PlantSeed(registry, {24, 20, 8}, {}, 0, tick - 1);
         ASSERT_TRUE(registry.valid(seed));
         registry.emplace<Components::SoilFeederComponent>(seed);
-        registry.get<Components::PlantGrowthComponent>(seed).stage =
-            static_cast<std::uint8_t>(Components::PlantStage::Mature);
+        registry.patch<Components::PlantGrowthComponent>(seed, [](auto& growth) {
+            growth.stage = static_cast<std::uint8_t>(Components::PlantStage::Mature);
+        });
     }
     if (tick % 24 == 16) {
         Plants::FarmingController farm;

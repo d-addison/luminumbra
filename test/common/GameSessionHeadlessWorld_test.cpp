@@ -1875,7 +1875,8 @@ void PreparePendingSnapshot(GameSession& session,
 
     chunk->heightmap_data.front() = 42.0f;
     chunk->mark_voxel_data_dirty();
-    registry.get<C::PlantGrowthComponent>(plant).growth_points = 123;
+    registry.patch<C::PlantGrowthComponent>(plant,
+                                            [](auto& growth) { growth.growth_points = 123; });
     energy->QueueDeposit(2, 0, 0, 0, 1000);
     ASSERT_NO_FATAL_FAILURE(ApplySnapshotTestEnergy(session, 0));
 }
@@ -16596,9 +16597,10 @@ void CheckFoliageConsumerRollback(bool standard_exception,
         ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, first_id ? 0 : parent_id);
     session.GetRegistry().emplace<C::PlantRegionComponent>(
         plant, C::PlantRegionComponent{parent_id, 0, 0, std::uint64_t{31}});
-    auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(plant);
-    growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
-    growth.last_tick = std::uint64_t{31};
+    session.GetRegistry().patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        growth.last_tick = std::uint64_t{31};
+    });
     auto& crop = session.GetRegistry().emplace<C::CropLifecycleComponent>(plant);
     crop.lifespan_ticks = 1;
     session.GetRegistry().emplace<C::SoilFeederComponent>(plant);
@@ -16773,8 +16775,9 @@ void CheckFoliageCallbacks(bool birth, int failure) {
         const auto parent = ClockTestPlant(session.GetRegistry(), {34.0f, 0.0f, 32.0f}, parent_id);
         session.GetRegistry().emplace<C::PlantRegionComponent>(
             parent, C::PlantRegionComponent{parent_id, 0, 0, std::uint64_t{31}});
-        session.GetRegistry().get<C::PlantGrowthComponent>(parent).stage =
-            static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        session.GetRegistry().patch<C::PlantGrowthComponent>(parent, [](auto& growth) {
+            growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        });
         session.GetRegistry().emplace<C::CropLifecycleComponent>(parent).lifespan_ticks = 1;
     }
     const auto next_id = session.GetActiveRegionLedger().next_persistent_id();
@@ -16787,16 +16790,16 @@ void CheckFoliageCallbacks(bool birth, int failure) {
         ++callbacks;
         EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
         auto& live = session.GetRegistry();
-        auto& growth = live.get<C::PlantGrowthComponent>(plant);
+        const auto& growth = live.get<C::PlantGrowthComponent>(plant);
         EXPECT_EQ(growth.last_tick, 32u);
         EXPECT_EQ(live.view<C::PlantTag>().size(), birth ? 2u : 1u);
-        const auto identities = live.view<C::PlantRegionComponent>();
+        const auto identities = live.view<const C::PlantRegionComponent>();
         EXPECT_EQ(identities.size(), birth ? 1u : 0u);
         if (birth && !identities.empty()) {
-            EXPECT_EQ(identities.get<C::PlantRegionComponent>(identities.front()).persistent_id,
-                      next_id);
+            const auto& child = live.get<C::PlantRegionComponent>(identities.front());
+            EXPECT_EQ(child.persistent_id, next_id);
         }
-        Foliage::Water(growth);
+        live.patch<C::PlantGrowthComponent>(plant, [](auto& value) { Foliage::Water(value); });
         live.emplace<C::PlantHealthComponent>(plant);
         ground_id = session.SpawnGroundObject(1, 32000, 0, 32000, 0, 0);
         EXPECT_EQ(ground_id, next_id + static_cast<std::uint64_t>(birth));
@@ -16984,7 +16987,8 @@ void CheckFoliageCallbackRemoval(bool destroy) {
             session.GetRegistry().remove<C::PlantGrowthComponent>(plant);
         }
         replacement = ClockTestPlant(session.GetRegistry(), {36.0f, 0.0f, 32.0f});
-        session.GetRegistry().get<C::PlantGrowthComponent>(replacement).tended = 73;
+        session.GetRegistry().patch<C::PlantGrowthComponent>(
+            replacement, [](auto& growth) { growth.tended = 73; });
     });
     session.GetSimulationEventBus().publish(32, "foliage-removal", "");
     TickOnce(session);
@@ -17107,8 +17111,9 @@ TEST(GameSessionHeadlessWorldTest, WaterObserverAllocatorChangesRefuseStaleFolia
     const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, parent_id);
     session.GetRegistry().emplace<C::PlantRegionComponent>(
         plant, C::PlantRegionComponent{parent_id, 0, 0, std::uint64_t{31}});
-    session.GetRegistry().get<C::PlantGrowthComponent>(plant).stage =
-        static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    session.GetRegistry().patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    });
     session.GetRegistry().emplace<C::CropLifecycleComponent>(plant).lifespan_ticks = 1;
     const auto before = FoliageSnapshot(session.GetRegistry());
     const auto pages = session.GetFieldPages().serialize();
@@ -17483,8 +17488,10 @@ void CheckFoliagePrePrepareFaultRecovery(bool warm, bool populated) {
         // maximum stage's draw below regeneration so replay must change soil.
         auto& feeder = session.GetRegistry().emplace<C::SoilFeederComponent>(plant);
         feeder.uptake = 4;
-        auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(plant);
-        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Mature);
+        session.GetRegistry().patch<C::PlantGrowthComponent>(plant, [](auto& value) {
+            value.stage = static_cast<std::uint8_t>(C::PlantStage::Mature);
+        });
+        const auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(plant);
         ASSERT_GT(feeder.uptake * Foliage::SoilStageWeight(growth.stage) / 16, 0);
         ASSERT_LT(feeder.uptake * Foliage::SoilStageWeight(C::kPlantStageCount - 1) / 16,
                   Foliage::kSoilRegenPerTick);
@@ -18137,7 +18144,8 @@ TEST(GameSessionHeadlessWorldTest, FoliageThawToReducedResumesWithoutAnyDueOwner
     session.SetReplicatedSimulationAnchors({});
     const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8}, id);
     session.GetRegistry().emplace<C::PlantRegionComponent>(plant, id, 0, 0, std::uint64_t{30});
-    session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick = 30;
+    session.GetRegistry().patch<C::PlantGrowthComponent>(
+        plant, [](auto& growth) { growth.last_tick = 30; });
     ASSERT_NE(ActiveRegionLedger::phase(kFieldOwner, 2), 31u % 4);
     TickOnce(session);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
@@ -18170,7 +18178,8 @@ TEST(GameSessionHeadlessWorldTest, FoliageResumePublishesAndPersistsTheCompletio
     session.SetReplicatedSimulationAnchors({});
     const auto plant = ClockTestPlant(session.GetRegistry(), {8, 0, 8}, id);
     session.GetRegistry().emplace<C::PlantRegionComponent>(plant, id, 0, 0, std::uint64_t{30});
-    session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick = 30;
+    session.GetRegistry().patch<C::PlantGrowthComponent>(
+        plant, [](auto& growth) { growth.last_tick = 30; });
     ASSERT_FALSE(session.GetActiveRegionLedger().foliage_completion(kFieldOwner));
     TickOnce(session);
     ASSERT_FALSE(session.GetRegionSchedulerFault());
@@ -18514,8 +18523,9 @@ TEST_F(FoliageIndexTest, AnnualHarvestRetiresTheHandle) {
     auto& registry = game.GetRegistry();
     const auto plant = Plant();
     ASSERT_TRUE(registry.valid(plant));
-    registry.get<C::PlantGrowthComponent>(plant).stage =
-        static_cast<std::uint8_t>(C::PlantStage::Mature);
+    registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Mature);
+    });
     ASSERT_NO_FATAL_FAILURE(Advance());
     const auto before = game.GetFoliageIndexWork();
     Foliage::FarmingController farming;
@@ -18529,8 +18539,9 @@ TEST_F(FoliageIndexTest, PerennialHarvestChangesUptakeWithoutMovingThePlant) {
     auto& registry = game.GetRegistry();
     const auto plant = Plant();
     ASSERT_TRUE(registry.valid(plant));
-    registry.get<C::PlantGrowthComponent>(plant).stage =
-        static_cast<std::uint8_t>(C::PlantStage::Mature);
+    registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Mature);
+    });
     registry.emplace<C::CropLifecycleComponent>(plant).perennial = true;
     registry.emplace<C::SoilFeederComponent>(plant).uptake = 16;
     ASSERT_NO_FATAL_FAILURE(Advance());
@@ -18550,8 +18561,9 @@ TEST_F(FoliageIndexTest, SenescenceReplacesTheParentWithANewFeeder) {
     ASSERT_TRUE(registry.valid(parent));
     registry.emplace<C::CropLifecycleComponent>(parent).lifespan_ticks = 1;
     ASSERT_NO_FATAL_FAILURE(Advance());
-    registry.get<C::PlantGrowthComponent>(parent).stage =
-        static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    registry.patch<C::PlantGrowthComponent>(parent, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    });
     ASSERT_NO_FATAL_FAILURE(Advance());
     ASSERT_FALSE(registry.valid(parent));
     const auto children = registry.view<const C::SoilFeederComponent>();
@@ -18574,8 +18586,8 @@ TEST_F(FoliageIndexTest, DiseaseDeathStopsSubsequentGrowth) {
     health.infected_ticks = Foliage::kSickTicks - 1;
     ASSERT_NO_FATAL_FAILURE(Advance());
     ASSERT_TRUE(Foliage::PlantStandsDead(registry, plant));
-    auto& growth = registry.get<C::PlantGrowthComponent>(plant);
-    growth.tended = 100;
+    registry.patch<C::PlantGrowthComponent>(plant, [](auto& value) { value.tended = 100; });
+    const auto& growth = registry.get<C::PlantGrowthComponent>(plant);
     ASSERT_NO_FATAL_FAILURE(Advance());
     EXPECT_EQ(growth.tended, 100);
     EXPECT_EQ(growth.last_tick, game.GetSimulationTickCount());
@@ -18694,6 +18706,38 @@ TEST_F(FoliageIndexTest, PublishingAMovedSpringNotifiesItsNewOwner) {
     EXPECT_FALSE(game.GetFieldPages().irrigation().initialized({520, 8}));
 }
 
+TEST_F(FoliageIndexTest, SessionSpringMoveCannotSkipOwnerNotification) {
+    auto& registry = game.GetRegistry();
+    const auto spring = registry.create();
+    registry.emplace<C::TransformComponent>(spring, C::TransformComponent{.position = {520, 0, 8}});
+    registry.emplace<C::WaterSourceComponent>(spring).output = 800;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_EQ(game.GetFoliageMoisture({8, 0, 8}), 0);
+    const auto before = game.GetFoliageIndexWork().members;
+
+    const auto check_reads = [&]<class T>() {
+        using Direct = decltype(registry.get<T>(spring));
+        using Pointer = decltype(registry.try_get<T>(spring));
+        using Existing = decltype(registry.get_or_emplace<T>(spring));
+        using Viewed = decltype(registry.view<T>());
+        using Pool = decltype(registry.storage<T>());
+        EXPECT_TRUE((std::is_same_v<Direct, const T&>));
+        EXPECT_TRUE((std::is_same_v<Pointer, const T*>));
+        EXPECT_TRUE((std::is_same_v<Existing, const T&>));
+        EXPECT_TRUE((std::is_same_v<Viewed, decltype(registry.view<const T>())>));
+        EXPECT_TRUE((std::is_const_v<std::remove_reference_t<Pool>>));
+    };
+    check_reads.operator()<C::TransformComponent>();
+    check_reads.operator()<C::PlantRegionComponent>();
+    check_reads.operator()<C::PlantGrowthComponent>();
+    registry.patch<C::TransformComponent>(spring,
+                                          [](auto& transform) { transform.position = {8, 0, 8}; });
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageIndexWork().members, before + 2);
+    EXPECT_GT(game.GetFoliageMoisture({8, 0, 8}), 0);
+    EXPECT_FALSE(game.GetFieldPages().irrigation().initialized({520, 8}));
+}
+
 TEST_F(FoliageIndexTest, ReferenceDetectsAnUnsignalledSpringMove) {
     game.RebuildFoliageEachTickForTesting();
     auto& registry = game.GetRegistry();
@@ -18709,7 +18753,8 @@ TEST_F(FoliageIndexTest, ReferenceDetectsAnUnsignalledSpringMove) {
         spring, [](auto& transform) { transform.position = {520, 0, 8}; });
     ASSERT_NO_FATAL_FAILURE(Advance());
     // Deliberately bypass the update signal after the dormant handle is indexed.
-    game.GetRegistry().get<C::TransformComponent>(spring).position = {8, 0, 8};
+    const_cast<C::TransformComponent&>(registry.get<const C::TransformComponent>(spring))
+        .position = {8, 0, 8};
     ASSERT_NO_FATAL_FAILURE(TickOnce(game));
     const auto& fault = game.GetRegionSchedulerFault();
     ASSERT_TRUE(fault.has_value());
@@ -19302,6 +19347,61 @@ TEST(GameSessionHeadlessWorldTest, AbortedSpringAdmissionLeavesNoFoliageDeadline
     EXPECT_TRUE(session.SaveWorldStateTo(root.path() / "after-thaw"));
 }
 
+TEST(GameSessionHeadlessWorldTest, AbortedThawKeepsFirstPlantDeadline) {
+    const HeadlessRoot root, reference_root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession kept, rebuilt;
+    rebuilt.RebuildFoliageEachTickForTesting();
+    const auto owner = LongCadenceOwner();
+    auto ledger =
+        ScheduledFieldLedger(33,
+                             {{kFieldOwner, RegionState::Frozen}, {owner, RegionState::Reduced}},
+                             {std::numeric_limits<std::uint64_t>::max(), 10000, 6});
+    auto& frozen =
+        const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(kFieldOwner);
+    frozen.first_active = 0;
+    frozen.frozen_at = 1;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, 0));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(kept, root, jobs, ledger, fields));
+    ASSERT_NO_FATAL_FAILURE(
+        LoadScheduledFieldFixture(rebuilt, reference_root, jobs, ledger, fields));
+    const Luminumbra::Vec3 position{
+        static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)};
+    constexpr entt::entity kNullEntity = entt::null;
+    for (auto* session : {&kept, &rebuilt}) {
+        session->PinActiveRegion(kFieldOwner, true);
+        auto& registry = session->GetRegistry();
+        ASSERT_NE(Foliage::PlantSeed(registry, position, {}, 0, 33), kNullEntity);
+        ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+        ASSERT_EQ(session->GetWorldClock().tick(), 34u);
+        ASSERT_EQ(session->GetFoliageRegistryPublications(), 0u);
+        ASSERT_FALSE(Foliage::FarmingActionsAllowed(registry));
+        const auto check_deadline = [&] {
+            const auto& gate = registry.ctx().get<Foliage::FarmingReplayGate>();
+            ASSERT_NE(gate.owner_deadlines, nullptr);
+            ASSERT_TRUE(gate.owner_deadlines->contains(owner));
+            EXPECT_EQ(gate.owner_deadlines->at(owner),
+                      33u + Foliage::FoliageWindowReplay::kStepBudget);
+        };
+        ASSERT_NO_FATAL_FAILURE(check_deadline());
+        ASSERT_NO_FATAL_FAILURE(CompleteFoliageTick(*session));
+        ASSERT_EQ(session->GetWorldClock().tick(), 35u);
+        ASSERT_EQ(session->GetActiveRegionLedger().records().at(owner).last_ticked,
+                  ledger.records().at(owner).last_ticked);
+        ASSERT_TRUE(Foliage::FarmingActionsAllowed(registry));
+        ASSERT_NO_FATAL_FAILURE(check_deadline());
+        EXPECT_EQ(Foliage::PlantSeed(registry, position, {}, 0, 35), kNullEntity);
+    }
+    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    EXPECT_EQ(SessionWorldHash(kept), SessionWorldHash(rebuilt));
+    EXPECT_EQ(FoliageSnapshot(kept.GetRegistry()), FoliageSnapshot(rebuilt.GetRegistry()));
+    EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
+    EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
+}
+
 TEST(GameSessionHeadlessWorldTest, FoliageIndexesMatchAtEachPausedReplayStep) {
     const HeadlessRoot first_root, second_root;
     JobSystem jobs;
@@ -19476,10 +19576,11 @@ void CheckPlantOnlyPublicationDeadline(bool persistent, bool remove_plant) {
     ASSERT_NE(parent_owner, owner);
     registry.patch<C::TransformComponent>(parent,
                                           [&](auto& transform) { transform.position = position; });
-    auto& growth = registry.get<C::PlantGrowthComponent>(parent);
-    growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
-    growth.planted_tick = 33;
-    growth.last_tick = 33;
+    registry.patch<C::PlantGrowthComponent>(parent, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        growth.planted_tick = 33;
+        growth.last_tick = 33;
+    });
     registry.emplace<C::CropLifecycleComponent>(parent).lifespan_ticks = 1;
     // Crop lifecycle supports independent opt-in. Its non-PlantTag source must
     // not leave a field-owner deadline that could mask the child's missing one.
@@ -19615,8 +19716,8 @@ TEST(GameSessionHeadlessWorldTest, FoliageBetweenTickPlantsCannotSaveExpiredOwne
             registry,
             {static_cast<float>(owner.x * 512 + 8), 0, static_cast<float>(owner.z * 512 + 8)},
             id);
-        auto& growth = registry.get<C::PlantGrowthComponent>(plant);
-        growth.planted_tick = growth.last_tick = 32;
+        registry.patch<C::PlantGrowthComponent>(
+            plant, [](auto& growth) { growth.planted_tick = growth.last_tick = 32; });
         if (persistent) {
             registry.emplace<C::PlantRegionComponent>(
                 plant, id, owner.x, owner.z, std::uint64_t{32});
@@ -19862,8 +19963,9 @@ void CheckShortFoliageHarvestSources(bool perennial) {
         auto& registry = sessions[index]->GetRegistry();
         const auto plant = ClockTestPlant(registry, position);
         plants[index] = plant;
-        registry.get<C::PlantGrowthComponent>(plant).stage =
-            static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+            growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        });
         registry.emplace<C::SoilFeederComponent>(plant).uptake = 64;
         auto& crop = registry.emplace<C::CropLifecycleComponent>(plant);
         crop.perennial = perennial;
@@ -19930,8 +20032,9 @@ void CheckFrozenFoliageHarvestSources(bool perennial) {
         auto& registry = sessions[index]->GetRegistry();
         const auto plant = ClockTestPlant(registry, {8, 0, 8});
         plants[index] = plant;
-        registry.get<C::PlantGrowthComponent>(plant).stage =
-            static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+            growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+        });
         registry.emplace<C::SoilFeederComponent>(plant).uptake = 64;
         auto& crop = registry.emplace<C::CropLifecycleComponent>(plant);
         crop.perennial = perennial;
@@ -20071,8 +20174,9 @@ TEST(GameSessionHeadlessWorldTest, StaleFoliageInputsRefuseCreationBeforeTheNext
     ASSERT_NO_FATAL_FAILURE(BuildOrdinaryFoliageGap(session, root, jobs, 0));
     auto& registry = session.GetRegistry();
     const auto plant = ClockTestPlant(registry, {8, 0, 8});
-    registry.get<C::PlantGrowthComponent>(plant).stage =
-        static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    registry.patch<C::PlantGrowthComponent>(plant, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    });
     const auto fields = session.GetFieldPages().serialize();
     const auto plants = FoliageSnapshot(registry);
     const auto ledger = session.GetActiveRegionLedger().encode();
@@ -23615,7 +23719,8 @@ TEST(GameSessionHeadlessWorldTest, InterruptedPlantReplacementRetainsPreviousPay
     ASSERT_TRUE(session.SaveWorldState());
     const auto save = session.GetWorldSaveDir();
     const auto before = SavedPresetTestDiskBytes(save);
-    ++session.GetRegistry().get<C::PlantGrowthComponent>(plant).growth_points;
+    session.GetRegistry().patch<C::PlantGrowthComponent>(
+        plant, [](auto& growth) { ++growth.growth_points; });
     const auto live = session.ComputePlantSubHash();
     P::WorldSaveService::set_interrupt_before_region_replace_for_testing(true);
     const bool saved = session.SaveWorldState();

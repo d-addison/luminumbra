@@ -131,9 +131,12 @@ protected:
         ASSERT_TRUE(Thrown().items().empty());
     }
     void Ripen() {
-        for (const auto entity : session->GetRegistry().view<Comp::PlantGrowthComponent>())
-            session->GetRegistry().get<Comp::PlantGrowthComponent>(entity).stage =
-                static_cast<std::uint8_t>(Comp::PlantStage::Mature);
+        auto& registry = session->GetRegistry();
+        for (const auto entity : registry.view<const Comp::PlantGrowthComponent>()) {
+            registry.patch<Comp::PlantGrowthComponent>(entity, [](auto& growth) {
+                growth.stage = static_cast<std::uint8_t>(Comp::PlantStage::Mature);
+            });
+        }
     }
 };
 

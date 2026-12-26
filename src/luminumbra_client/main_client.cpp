@@ -7296,7 +7296,7 @@ int main(int argc, char* argv[]) {
                 auto& freg = gameSession->GetRegistry();
                 auto* fws = gameSession->GetWorldSystem();
                 auto fgview = freg.view<Luminumbra::Components::ForagerComponent,
-                                        Luminumbra::Components::TransformComponent>();
+                                        const Luminumbra::Components::TransformComponent>();
                 std::uint32_t totalDeliveries = 0;
                 int antCount = 0;
                 const int fgCells = gameSession->ScentFieldCells();
@@ -7309,7 +7309,8 @@ int main(int argc, char* argv[]) {
                     g_app.foragers.cellHeight.clear();
                 for (auto e : fgview) {
                     const auto& fg = fgview.get<Luminumbra::Components::ForagerComponent>(e);
-                    const auto& tf = fgview.get<Luminumbra::Components::TransformComponent>(e);
+                    const auto& tf =
+                        fgview.get<const Luminumbra::Components::TransformComponent>(e);
                     totalDeliveries += fg.deliveries;
                     ++antCount;
                     // Belt-and-suspenders with the ForagingSystem clamp: never map an off-grid cell

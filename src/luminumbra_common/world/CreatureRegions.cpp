@@ -649,7 +649,7 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
     if (!ActiveRegionLedger::valid_anchor(proposed) || proposed.y < -1048576 ||
         proposed.y >= 1048576)
         return false;
-    auto& position = m_registry.get<C::TransformComponent>(entity).position;
+    const auto& position = m_registry.get<C::TransformComponent>(entity).position;
     auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
     const RegionKey from{owner.owner_x, owner.owner_z};
     const auto target = ActiveRegionLedger::region_at(proposed);
@@ -683,8 +683,8 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
         }
     }
     if (position != proposed) {
-        position = proposed;
-        m_registry.patch<C::TransformComponent>(entity);
+        m_registry.patch<C::TransformComponent>(
+            entity, [&](auto& transform) { transform.position = proposed; });
     }
     return true;
 }
