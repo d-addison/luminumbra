@@ -53,6 +53,16 @@ TEST(LocalShadows, ChoosesOnlyALitFireInRange) {
     EXPECT_EQ(chooser.Choose(std::vector{lamp, distant, Fire(4, {0, 0, -32.5f})}, {}, kForward), 2);
 }
 
+TEST(LocalShadows, NearestFireWinsEvenBehindTheCamera) {
+    LocalShadowChooser chooser;
+    auto fires = std::to_array({Fire(1, {0, 0, -8}, 20.f), Fire(2, {0, 0, 3}, 1.f)});
+    EXPECT_EQ(chooser.Choose(fires, {}, kForward), 1);
+    fires.front().intensity = 80.f;
+    EXPECT_EQ(chooser.Choose(fires, {}, -kForward), 1);
+    fires.front().position.z = -1.f;
+    EXPECT_EQ(chooser.Choose(fires, {}, kForward), 0);
+}
+
 TEST(LocalShadows, TwoFiresKeepTheirChoice) {
     LocalShadowChooser chooser;
     std::vector fires{Fire(1, {-3.0f, 0.0f, -5.0f}), Fire(2, {3.0f, 0.0f, -5.0f})};

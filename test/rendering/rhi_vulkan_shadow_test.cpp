@@ -1,6 +1,8 @@
 #include "rhi_vulkan_terrain.h"
 
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/player/BodyView.h"
+#include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -10,16 +12,19 @@
 #include "luminumbra_client/rendering/passes/LocalShadowPass.h"
 #include "luminumbra_client/rendering/passes/ShadowPass.h"
 #include "luminumbra_client/rendering/passes/StaticDrawPass.h"
+#include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "pass_resource_probe.h"
 #include "synthetic_mesh_fixture.h"
 
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <functional>
 #include <luminumbra/rendering/RenderView.h>
+#include <utility>
 
 namespace VulkanTest {
 namespace {
@@ -355,6 +360,92 @@ TEST_F(RhiVulkanShadow, MatchesABodyInItsPose) {
     };
     frame();
     EXPECT_EQ(covered(0), 0u);
+}
+
+TEST_F(RhiVulkanShadow, SunAndFireShareTheWholePresentedBody) {
+    namespace anim = luminumbra::animation;
+    Luminumbra::TestSupport::ScopedTempFile asset{"body-lights-", ".lmesh"};
+    luminumbra::test::WriteTwoBoneMesh(asset.Path(), true, true);
+    anim::SkinnedMeshAsset source;
+    ASSERT_TRUE(anim::LoadSkinnedMeshAsset(asset.Path().string(), source));
+    const auto skeleton = anim::BuildSkeleton(source);
+    entt::registry entities;
+    const auto actor = entities.create();
+    auto& transform = entities.emplace<Luminumbra::Components::TransformComponent>(actor);
+    // Keep the coarse triangle's diagonal off pixel centres on both devices.
+    transform.position = {4.f + 1.f / 256.f, 0, -4};
+    transform.rotation = glm::quat(0.f, 0.f, 1.f, 0.f); // Show the back to both lights.
+    entities.emplace<Luminumbra::Components::SkinnedMeshComponent>(actor).meshPath =
+        asset.Path().filename().string();
+    auto& player = entities.emplace<anim::AnimationPlayerComponent>(actor);
+    player.skeleton = &skeleton;
+    player.palette.resize(32);
+    for (std::size_t i = 0; i < 16; i += 5) {
+        player.palette[i] = player.palette[i + 16] = 1.f;
+    }
+    GBufferPass scene;
+    scene.init_skinned_mesh(LUMINUMBRA_SOURCE_ROOT, true);
+    scene.prepare_meshes(entities, asset.Path().parent_path(), UploadPresentation::Settled);
+    Camera camera;
+    context.camera = &camera;
+    input.creature_casters = &scene;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
+                                      glm::orthoRH_NO(-2.f, 2.f, -2.f, 2.f, 0.f, 8.f));
+    const PointLight fire{{0, 0, 0}, 7.f, glm::vec3(1), 1.f, 1, true};
+    LocalShadowPass local;
+    LocalShadowInput around;
+    around.light = &fire;
+    around.submit_terrain = input.submit_terrain;
+    around.submit_skinned = [&](const glm::mat4& matrix, const glm::vec4(&planes)[6]) {
+        return scene.draw_creature_casters(matrix, planes, &fire);
+    };
+    glEnable(GL_CULL_FACE);
+    const auto render = [&] {
+        scene.prepare_creature_casters(context, entities, true);
+        EXPECT_EQ(scene.creature_caster_count(), 1u);
+        frame();
+        EXPECT_GT(covered(0), 0u);
+        EXPECT_EQ(covered(kTreeCasterCascades), 0u);
+        lockstep([&] { local.execute(registry, pass, around, Rhi::RasterState::QueryExternal()); });
+        EXPECT_TRUE(local.ready());
+        auto faces = local.ready() ? gl_values(local.targets().depth) : std::vector<float>{};
+        EXPECT_TRUE(std::ranges::any_of(faces, [](float value) { return value < 1.f; }));
+        return std::pair{gl_values(pass.shadow_map().targets.depth), std::move(faces)};
+    };
+    // First draw as another player. Moving just a joint, then just a morph,
+    // must move real depth on both devices and in both lights.
+    const auto rest = render();
+    player.palette[29] = 255.f / 512.f; // Exact offsets after the byte weights are applied.
+    const auto posed = render();
+    EXPECT_NE(rest.first, posed.first);
+    EXPECT_NE(rest.second, posed.second);
+    player.pose.morphWeights.front() = 255;
+    const auto whole = render();
+    EXPECT_NE(posed.first, whole.first);
+    EXPECT_NE(posed.second, whole.second);
+
+    auto body = std::make_shared<BodyViewFrame>();
+    body->model =
+        glm::translate(glm::mat4(1), transform.position) * glm::mat4_cast(transform.rotation);
+    body->palette = player.palette;
+    body->interior = {0, 3};
+    ASSERT_EQ(PlanBodyDraw(*body, BodyPass::Local, 2, 6).ranges.front().count, 0u);
+    // Neither the stale simulation transform nor its palette describes the owner.
+    transform.position.z = -80;
+    player.palette[29] = -1.f;
+    camera.Position.z = 10.f;
+    scene.select_body_view(actor, body, BodyPass::Local);
+    EXPECT_EQ(render(), whole) << "the eye hides one triangle, both lights still see it";
+    scene.select_body_view(actor, body, BodyPass::Observer);
+    const auto coarse = render();
+    EXPECT_NE(coarse.first, whole.first);
+    EXPECT_NE(coarse.second, whole.second);
+    auto next = std::make_shared<BodyViewFrame>(*body);
+    next->palette[29] = 0.f;
+    player.pose.morphWeights.front() = 0;
+    scene.select_body_view(actor, next, BodyPass::Local);
+    EXPECT_EQ(render(), rest);
+    local.destroy(registry);
 }
 
 // Authored models cast from what their own draw left on each device.
