@@ -85,9 +85,11 @@ WorldContentKit AdmitSnapshot(const fs::path& directory,
     const auto doc = Json::parse(manifest);
     const auto& parts = doc.at("parts");
     if (doc.at("schema") == "luminumbra.asset_kit.v2" &&
-        std::all_of(
-            parts.begin(), parts.end(), [](const Json& part) { return part.at("kind") == "prop"; }))
+        std::all_of(parts.begin(), parts.end(), [](const Json& part) {
+            return part.at("kind") == "prop" || part.contains("plant_growth");
+        })) {
         return LoadAssetKit(manifest, glbs, expected, options);
+    }
     return LoadWorldContentKit(Read(root / "data/common/atlas_biomes.json"),
                                Read(root / "data/common/atlas_content.json"),
                                manifest,

@@ -344,6 +344,16 @@ def compile_static_lods(kit, directory, manifest, processor, work):
     return kit_lods.readback(Path(work), manifest, kit.world_content_sha256)
 
 
+def standalone_kit(manifest):
+    return (manifest["schema"] == asset_kit.SCHEMA_V2
+            and all(part["kind"] == "prop" or "plant_growth" in part
+                    for part in manifest["parts"]))
+
+
+def static_parts(manifest):
+    return all(not part.get("prop", {}).get("morph") for part in manifest["parts"])
+
+
 def admit(kit, directory, checker, processor, library_args=None, *, strict=False,
           renderer=None, lod_reports=None):
     manifest = parse_json((directory / MANIFEST).read_bytes())
@@ -375,29 +385,27 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         for key, count in texture_counts(output, direct).items():
             totals[key] += count
 
-    if (manifest["schema"] == asset_kit.SCHEMA_V2
-            and all(part["kind"] == "prop" for part in manifest["parts"])):
-        # Standalone prop bundles use LoadAssetKit and its canonical manifest
-        # pin. The processor compiles all render levels in one clean directory.
+    if standalone_kit(manifest):
+        # Compile the prop and adult chains together against the canonical pin.
         if kit.part_sound is not None:
             raise ValueError("prop audio comes from physical materials")
         # LOD generation needs static geometry. Morph props keep their single
         # level and go through individual compilation and readback below.
-        if all(not part["prop"].get("morph", False) for part in manifest["parts"]):
+        if static_parts(manifest):
             with tempfile.TemporaryDirectory(dir=directory.parent) as work:
                 compiled = compile_static_lods(kit, directory, manifest, processor, work)
                 if renderer is not None:
                     from kit_turntable import compare_lods
                     reports = lod_reports if lod_reports is not None else directory.parent / "lod-reports"
                     compare_lods(directory, Path(work), processor, renderer, compiled,
-                                 reports / f"{kit.name}.json")
+                                 reports / f"{kit.name}.json", plants=plants)
                 for levels in compiled["parts"].values():
                     for level in levels:
                         if not level["generated"]:
                             _, _, direct, _ = profiles[level["material_glb"]]
                             if direct:
                                 count_maps(Path(work) / level["mesh"], direct)
-            # Fracture GLBs still go through individual compilation and readback.
+            # Keep fracture GLBs and non-adult stages for individual readback.
             for part in manifest["parts"]:
                 for lod in part["lods"]:
                     profiles.pop(lod["glb"], None)

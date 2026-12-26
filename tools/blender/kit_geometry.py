@@ -9,7 +9,7 @@ from pathlib import Path
 import struct
 
 from kit_contract import MIB, Refusal, integer, number, parse, require
-from validate_glb import COMPONENTS, TYPE_WIDTHS, Validator, parse_glb_bytes
+from validate_glb import COMPONENTS, TYPE_WIDTHS, GlbProfileError, Validator, parse_glb_bytes
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 
@@ -201,10 +201,17 @@ def plant_bounds(validator, grows):
     return size(*bounds[0]), size(*bounds[1])
 
 
+def parse_member(data):
+    try:
+        return parse_glb_bytes(data, json_loader=lambda text: parse(text, "glb.invalid"))
+    except GlbProfileError as error:
+        raise Refusal(error.rule) from error
+
+
 def plant_model(name, data, growth, library):
     import matlib
 
-    doc, binary = parse_glb_bytes(data, json_loader=lambda text: parse(text, "glb.invalid"))
+    doc, binary = parse_member(data)
     length = struct.unpack_from("<I", data, 12)[0]
     require(length % 4 == len(data) % 4 == 0
             and struct.unpack_from("<I", data, 20 + length)[0] == len(data) - length - 28
@@ -267,7 +274,7 @@ def preflight(data):
         and b"\0" not in data[20 : 20 + length],
         "glb.invalid",
     )
-    doc, binary = parse_glb_bytes(data, json_loader=lambda s: parse(s, "glb.invalid"))
+    doc, binary = parse_member(data)
     require(
         integer(doc["buffers"][0]["byteLength"]) and len(data) - 28 - length - len(binary) < 4, "glb.invalid"
     )
@@ -455,10 +462,23 @@ def sdk_piece(doc, binary, morph, library=None, grows=None):
             values = validator.read_accessor(index)
             budget -= len(values) * len(values[0])
             require(budget >= 0, "piece.limit")
-            pack = struct.Struct("<" + ("I" if slot in (3, 4) else "f") * len(values[0])).pack
+            unsigned = slot == 3 or (slot == 4 and "JOINTS_0" in attrs)
+            pack = struct.Struct("<" + ("I" if unsigned else "f") * len(values[0])).pack
             for lanes in values:
                 h.update(pack(*lanes))
         pos = validator.read_accessor(inputs[0])
+        if "_GROWTH_ORDER" in attrs:
+            index = attrs["_GROWTH_ORDER"]
+            order = doc["accessors"][index]
+            require(order["type"] == "SCALAR" and order["componentType"] == 5126
+                    and not order.get("normalized"), "accessor.format")
+            require(order["count"] == len(pos), "attribute.count")
+            budget -= len(pos)
+            require(budget >= 0, "piece.limit")
+            for vertex, (value,) in enumerate(validator.read_accessor(index)):
+                if not math.isfinite(value):
+                    raise Refusal("accessor.non_finite", vertex=vertex)
+                h.update(struct.pack("<f", value))
         draws[mesh].append(
             {
                 "vertices": len(pos),

@@ -69,6 +69,43 @@ class GlbError(ValueError):
     """Raised when a file cannot be decoded as a GLB."""
 
 
+class GlbProfileError(GlbError):
+    """A source representation the native importer cannot read consistently."""
+
+    def __init__(self, rule, message):
+        super().__init__(message)
+        self.rule = rule
+
+
+def check_property_names(text):
+    if "\\" not in text:
+        return
+    colon = re.compile(r"\s*:")
+    start = text.find('"')
+    while start >= 0:
+        _, end = json.decoder.scanstring(text, start + 1)
+        if "\\" in text[start:end] and colon.match(text, end):
+            raise GlbProfileError("glb.escaped_key", "Write glTF property names without JSON escapes.")
+        start = text.find('"', end)
+
+
+def check_growth_compression(document):
+    # Check the original views before decoding can replace an embedded fallback.
+    def rows(parent, key):
+        children = parent.get(key)
+        if isinstance(children, list):
+            yield from (row for row in children if isinstance(row, dict))
+
+    compressed = any(isinstance(view.get("extensions"), dict)
+                     and "EXT_meshopt_compression" in view["extensions"]
+                     for view in rows(document, "bufferViews"))
+    if compressed and any(isinstance(draw.get("attributes"), dict)
+                          and "_GROWTH_ORDER" in draw["attributes"]
+                          for mesh in rows(document, "meshes") for draw in rows(mesh, "primitives")):
+        raise GlbProfileError("plant.order_compressed",
+                              "Export growing stages without EXT_meshopt_compression.")
+
+
 def empty_location() -> dict[str, Any]:
     return {
         "mesh": None,
@@ -1593,7 +1630,9 @@ def parse_glb_bytes(
     if sum(1 for chunk_type, _ in chunks if chunk_type == JSON_CHUNK) != 1:
         raise GlbError("GLB must contain exactly one JSON chunk")
     try:
-        document = json_loader(chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0"))
+        text = chunks[0][1].decode("utf-8").rstrip(" \t\r\n\0")
+        document = json_loader(text)
+        check_property_names(text)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise GlbError(f"invalid GLB JSON chunk: {error}") from error
     if not isinstance(document, dict):
@@ -1604,6 +1643,7 @@ def parse_glb_bytes(
     binary_chunks = [payload for chunk_type, payload in chunks if chunk_type == BIN_CHUNK]
     if len(binary_chunks) != 1:
         raise GlbError("GLB must contain exactly one binary chunk")
+    check_growth_compression(document)
     used = document.get("extensionsUsed", [])
     if kit and isinstance(used, list) and any(
         name in used for name in ("EXT_meshopt_compression", "KHR_mesh_quantization")
@@ -1651,7 +1691,7 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
                                            processor=processor)
     except (OSError, GlbError) as error:
         finding = {
-            "rule_id": "glb.invalid",
+            "rule_id": error.rule if isinstance(error, GlbProfileError) else "glb.invalid",
             "severity": "error",
             "message": str(error),
             "location": empty_location(),

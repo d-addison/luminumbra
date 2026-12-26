@@ -518,6 +518,20 @@ class PlantGrowthTests(unittest.TestCase):
             self.assertIsNone(reason, f"accepted a broken kit: {reason}")
             self.assertEqual(messages, [warning] if warning else [])
 
+    def test_standalone_plant_admission(self):
+        if not CHECKER:
+            self.skipTest("needs --checker")
+        (self.root / "plain.glb").unlink()
+        glbs = {p.name: ak.sha256_hex(p.read_bytes()) for p in self.root.glob("*.glb")}
+        doc = dict(schema=ak.SCHEMA_V2, kit_id="garden", material_version=1, acoustic_version=1,
+                   parts=[self.part], glbs=glbs, species_variants={"oak_1": ["oak_1"]})
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        (self.root / "manifest.json").write_bytes(raw)
+        run = subprocess.run([CHECKER, "--admit", self.root, ak.sha256_hex(raw)],
+                             text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Admitted garden", run.stdout)
+
     def test_growing_and_non_growing(self):
         self.compare()
         self.growth["grows"] = False

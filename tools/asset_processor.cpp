@@ -54,6 +54,7 @@
 #include "luminumbra_common/animation/BodyRootPath.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
+#include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "luminumbra_common/authoring/WearBake.h"
 
@@ -2712,6 +2713,10 @@ static bool ProcessMesh(const std::string& input_path,
         std::cerr << "Error: Could not parse glTF file: " << input_path << std::endl;
         return false;
     }
+    if (Luminumbra::Authoring::KitJson::HasEscapedKey({data->json, data->json_size})) {
+        cgltf_free(data);
+        return ImportError("glb.escaped_key", "Write glTF property names without JSON escapes.");
+    }
 
     if (skinnedMorph && (data->file_type != cgltf_file_type_glb || data->buffers_count != 1 ||
                          data->buffers[0].uri || data->skins_count != 1 || !data->meshes_count ||
@@ -2809,7 +2814,8 @@ static bool ProcessMesh(const std::string& input_path,
     }
     // Standalone kits publish an index even for zero maps. Library-bound parts
     // sample shared tiles and carry no textures of their own.
-    const bool write_texture_index = kit && !linked;
+    const int prefabUv = lods ? lods->prefabUv : -1;
+    const bool write_texture_index = kit && !linked && prefabUv < 0;
     if (write_texture_index &&
         !Luminumbra::Kit::WriteKitTextures(*data, output_path, g_texture_mode)) {
         cgltf_free(data);
@@ -2900,6 +2906,27 @@ static bool ProcessMesh(const std::string& input_path,
             const size_t primitiveIndex = primitiveOffsets[meshIndex] + i;
             if (g_only_primitive >= 0 && primitiveIndex != static_cast<size_t>(g_only_primitive))
                 continue;
+            if (prefabUv >= 0) {
+                // A prefab instances this local draw and applies its own texture transform.
+                // Read the streams from the pinned GLB once, even for repeated nodes.
+                if (!primitives.empty()) {
+                    continue;
+                }
+                auto local = instance.mesh->primitives[i];
+                local.material = nullptr;
+                if (!AppendStaticPrimitive(local,
+                                           StaticInstance{instance.mesh},
+                                           primitiveIndex,
+                                           master_raw_vertices,
+                                           master_indices,
+                                           prefabUv,
+                                           wind)) {
+                    cgltf_free(data);
+                    return false;
+                }
+                primitives.push_back({master_raw_vertices.size(), master_indices.size(), -1});
+                continue;
+            }
             LMeshMaterial part;
             const auto* source = instance.mesh->primitives[i].material;
             const auto properties =
@@ -3036,17 +3063,27 @@ static bool ProcessMesh(const std::string& input_path,
         // Sparse computes relative error against the referenced subset extents.
         // Preserve disconnected components. Topology and error limits may stop
         // above the target; record actual counts instead of pruning canopy coverage.
-        const size_t simplified_count = meshopt_simplify(simplified.data(),
-                                                         optimized_indices.data(),
-                                                         optimized_indices.size(),
-                                                         &optimized_vertices[0].pos[0],
-                                                         unique_vertex_count,
-                                                         sizeof(Vertex),
-                                                         target_index_count,
-                                                         /*target_error*/ 0.10f,
-                                                         meshopt_SimplifySparse,
-                                                         &result_error);
-        simplified.resize(simplified_count);
+        if (streams.growth) {
+            if (!Luminumbra::Kit::SimplifyGrowth(optimized_vertices,
+                                                 optimized_indices,
+                                                 target_index_count,
+                                                 simplified,
+                                                 result_error)) {
+                return ImportError("kit.lod.boundary", "Cannot preserve plant borders and seams.");
+            }
+        } else {
+            const auto count = meshopt_simplify(simplified.data(),
+                                                optimized_indices.data(),
+                                                optimized_indices.size(),
+                                                &optimized_vertices[0].pos[0],
+                                                unique_vertex_count,
+                                                sizeof(Vertex),
+                                                target_index_count,
+                                                /*target_error*/ 0.10f,
+                                                meshopt_SimplifySparse,
+                                                &result_error);
+            simplified.resize(count);
+        }
         optimized_indices.swap(simplified);
         if (linked)
             primitives.front().indexEnd = optimized_indices.size();
@@ -3142,6 +3179,7 @@ int main(int argc, char* argv[]) {
             << "  --skinned-morph [--emit-lods]: compile named skinned GLB targets to .lmesh\n";
         std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";
         std::cerr << "  --kit --plant-manifest FILE: compile a pinned plant stage GLB\n";
+        std::cerr << "  --primitive N --prefab-uv SET: local draw of a pinned growing stage\n";
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
         std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
@@ -3290,6 +3328,7 @@ int main(int argc, char* argv[]) {
     // a render-only optimization and does not change the LOD0 output.
     Luminumbra::Kit::LibraryOptions library;
     std::string plantManifest;
+    int prefabUv = -1;
     bool kit = false;
     bool texture_mode = false;
     bool emit_lods = false;
@@ -3317,6 +3356,13 @@ int main(int argc, char* argv[]) {
             kit = true;
         } else if (arg == "--plant-manifest" && a + 1 < argc && plantManifest.empty()) {
             plantManifest = argv[++a];
+        } else if (arg == "--prefab-uv" && a + 1 < argc && prefabUv < 0) {
+            const std::string_view value(argv[++a]);
+            if (value.size() != 1 || value.front() < '0' || value.front() > '7') {
+                ImportError("kit.plant", "Expected a prefab UV set from 0 through 7.");
+                return 1;
+            }
+            prefabUv = value.front() - '0';
         } else if (arg == "--texture-mode" && a + 1 < argc) {
             if (!ParseTextureMode(argv[++a]))
                 return 1;
@@ -3336,6 +3382,12 @@ int main(int argc, char* argv[]) {
     }
     if (!plantManifest.empty() && !kit) {
         ImportError("kit.plant", "--plant-manifest requires --kit.");
+        return 1;
+    }
+    if (prefabUv >= 0 &&
+        (plantManifest.empty() || g_only_primitive < 0 || emit_lods || max_tris || g_bake_wear ||
+         !library.directory.empty() || !output_path.ends_with(".lmesh"))) {
+        ImportError("kit.plant", "Use --prefab-uv with a pinned plant and --primitive.");
         return 1;
     }
     if (output_path.ends_with(".finishes.json") &&
@@ -3366,6 +3418,11 @@ int main(int argc, char* argv[]) {
         if (!emit_lods) {
             build.firstGenerated = build.levels.size();
         }
+        if (prefabUv >= 0 && !build.streams.growth) {
+            ImportError("kit.plant", "Plant prefab draws require grows: true.");
+            return 1;
+        }
+        build.prefabUv = prefabUv;
         return ProcessMesh(argv[1], output_path, true, &build, library) ? 0 : 1;
     }
     if (!library.directory.empty() && !kit) {

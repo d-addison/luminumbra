@@ -15,6 +15,13 @@
 #include <stdexcept>
 #include <string_view>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace Luminumbra::Kit {
 namespace {
 namespace fs = std::filesystem;
@@ -27,7 +34,10 @@ using Payloads = std::map<std::string, std::vector<std::uint8_t>>;
 
 void ReportError(std::string_view error) {
     std::cerr << error << '\n';
-    if (error.find("plant.order_") != std::string_view::npos) {
+    if (error.find("plant.order_compressed") != std::string_view::npos) {
+        std::cerr << "Export growing stages without EXT_meshopt_compression in one embedded "
+                     "GLB buffer.\n";
+    } else if (error.find("plant.order_") != std::string_view::npos) {
         std::cerr << "Only plant_growth with grows: true requires _GROWTH_ORDER on every "
                      "primitive. Supply one unnormalized FLOAT SCALAR per POSITION, "
                      "finite and in [0, 1]. Omit it everywhere else.\n";
@@ -44,6 +54,62 @@ std::vector<std::uint8_t> Read(const fs::path& path) {
     return bytes;
 }
 
+void CheckDirect(const fs::path& path) {
+#ifdef _WIN32
+    // NTFS junctions are reparse points, too.
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        throw std::invalid_argument("kit.lod.link");
+    }
+#else
+    if (fs::is_symlink(path)) {
+        throw std::invalid_argument("kit.lod.link");
+    }
+#endif
+}
+
+fs::path PlantMemberPath(const fs::path& root, const fs::path& input) {
+    // Identify the ancestor by directory identity, even if the caller used
+    // different drive or parent casing. Inspect links before resolving them.
+    fs::path member;
+    auto current = fs::absolute(input);
+    for (;;) {
+        CheckDirect(current);
+        if (fs::equivalent(current, root)) {
+            break;
+        }
+        const auto leaf = current.filename();
+        if (current == current.root_path() || leaf == "..") {
+            throw std::invalid_argument("GLB is missing from the kit inventory " + input.string());
+        }
+        if (leaf != ".") {
+            member = member.empty() ? leaf : leaf / member;
+        }
+        current = current.parent_path();
+    }
+#ifdef _WIN32
+    // Kit inventory names admit only lowercase ASCII. Confirm the spelling
+    // still addresses the same file on case-sensitive Windows directories.
+    auto name = member.generic_string();
+    for (auto& c : name) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    member = name;
+    auto declared = root;
+    for (const auto& component : member) {
+        declared /= component;
+        CheckDirect(declared);
+    }
+#endif
+    const auto resolved = fs::canonical(input);
+    if (!fs::is_regular_file(resolved) || !fs::equivalent(root / member, resolved)) {
+        throw std::invalid_argument("kit.lod.inventory");
+    }
+    return member;
+}
+
 // Use the v2 entry point and its canonical pin. Inventory comes from the verified
 // snapshot directory, never paths taken from an unvalidated JSON document.
 WorldContentKit Load(const fs::path& source,
@@ -55,8 +121,7 @@ WorldContentKit Load(const fs::path& source,
     std::string manifest;
     std::uintmax_t remaining = 512u * 1024u * 1024u;
     for (const auto& entry : fs::recursive_directory_iterator(source)) {
-        if (entry.is_symlink())
-            throw std::invalid_argument("kit.lod.link");
+        CheckDirect(entry.path());
         if (entry.is_directory())
             continue;
         if (!entry.is_regular_file() || entry.file_size() > remaining)
@@ -151,10 +216,12 @@ bool LoadPlantMember(const std::string& input,
                      const std::string& manifest,
                      std::vector<std::uint8_t>& storage,
                      LodBuild& build) try {
-    const auto root = fs::absolute(manifest).lexically_normal().parent_path();
-    const auto name = fs::absolute(input).lexically_normal().lexically_relative(root);
-    const auto document = Read(manifest);
-    storage = Read(input);
+    CheckDirect(manifest);
+    const auto documentPath = fs::canonical(manifest);
+    const auto root = documentPath.parent_path();
+    const auto name = PlantMemberPath(root, input);
+    const auto document = Read(documentPath);
+    storage = Read(root / name);
     build.streams.growth = Client::App::ValidatePlantMember(
         {reinterpret_cast<const char*>(document.data()), document.size()},
         name.generic_string(),

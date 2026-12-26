@@ -53,6 +53,8 @@ struct LodBuild {
     std::span<const std::uint8_t> source;
     bool authoredWind = false;
     VertexStreams streams;
+    // A prefab owns the instance transforms and samples the original UV set.
+    int prefabUv = -1;
     std::size_t firstGenerated = 1;
     unsigned pixelLimit = 2;
     double authoredDeviationM = 0;
@@ -65,6 +67,12 @@ std::array<float, 4> StaticMeshSphere(std::span<const LodVertex> vertices,
 double MeasureDeviation(std::span<const LodVertex> vertices,
                         std::span<const std::uint32_t> previous,
                         std::span<const std::uint32_t> simplified);
+
+bool SimplifyGrowth(std::span<const LodVertex> vertices,
+                    std::span<const std::uint32_t> indices,
+                    std::size_t target,
+                    std::vector<std::uint32_t>& result,
+                    float& error);
 
 bool WriteStaticMesh(const std::string& path,
                      std::span<const LodVertex> vertices,

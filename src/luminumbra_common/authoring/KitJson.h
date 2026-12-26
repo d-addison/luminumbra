@@ -21,6 +21,33 @@ inline void Require(bool condition, const std::string& error) {
     }
 }
 
+// cgltf matches property names against the original JSON tokens. Walk strings in
+// parsed JSON so escapes in values (including quoted text) remain legal.
+inline bool HasEscapedKey(std::string_view text) {
+    if (text.find('\\') == std::string_view::npos) {
+        return false;
+    }
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '"') {
+            continue;
+        }
+        bool escaped = false;
+        while (++i < text.size() && text[i] != '"') {
+            if (text[i] == '\\') {
+                escaped = true;
+                ++i;
+            }
+        }
+        if (escaped && i < text.size()) {
+            const auto next = text.find_first_not_of(" \t\r\n", i + 1);
+            if (next != std::string_view::npos && text[next] == ':') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 inline Json Parse(std::string_view bytes) {
     // The parser otherwise treats an embedded zero byte as end of input.
     Require(bytes.find('\0') == std::string_view::npos, "embedded zero byte in kit JSON");

@@ -1392,10 +1392,14 @@ placement and the actual root contact visually.
 Every primitive at every level must carry [wind](@ref prop-kit-wind),
 including on a dead plant. Use zero weights for a rigid plant. Export
 static indexed triangles without joints, skins, animation or morph targets.
+Write GLB property names literally. JSON escapes are allowed in string values.
 
 * With `grows: true`, every primitive also needs one `_GROWTH_ORDER` value
   per `POSITION`. Export glTF `SCALAR`, `FLOAT` (5126), unnormalized.
   Every value must be finite and in the inclusive range 0 to 1.
+  Use one embedded buffer without `EXT_meshopt_compression`. Admission and
+  compilation refuse compressed views in growing stages, including those
+  with embedded fallback data, so they always read the same vertex values.
 * With `grows: false`, omit `_GROWTH_ORDER` on all five models and all
   their levels. These plants still have distinct stage models.
 

@@ -14,7 +14,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
-from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
+from fixtures.make_fixtures import GlbBuilder, make_document, write_garden, write_glb
 import kit_turntable as turntable
 from test_parts_library import identity
 
@@ -251,6 +251,26 @@ class Turntable(unittest.TestCase):
         if args is None:
             self.skipTest("render tests need --processor and --renderer")
         return args.processor, args.renderer
+
+    def test_growth_order_turntable(self):
+        processor, renderer = self.tools()
+        doc, binary = turntable.read_source(fixture(self.root), processor)
+        del doc["nodes"][0]["translation"]
+        source = self.root / "garden"
+        source.mkdir()
+        manifest = write_garden(source, doc, binary)
+        members = {p.name: identity(p) for p in source.iterdir()}
+        kit = parts.Kit("garden-v1", {"sha256": "a" * 64}, members, identity(manifest)["sha256"])
+        output = self.root / "output"
+        reports = self.root / "lod-reports"
+        parts.admit(kit, source, None, processor, renderer=renderer, lod_reports=reports)
+        turntable.render_kit(kit, source, output, processor, renderer, reports=reports)
+        data = json.loads((output / "leaf/part.json").read_bytes())
+        self.assertEqual(len(data["frames"]), 32)
+        self.assertEqual([row["triangles"] for row in data["lods"]], [1] * 5)
+        self.assertEqual(turntable.triangle_count(processor, source / "adult.glb",
+                                                  False, manifest), 1)
+        self.assertEqual(identity(source / "adult.glb"), members["adult.glb"])
 
     def test_finish_spheres(self):
         processor, renderer = self.tools()

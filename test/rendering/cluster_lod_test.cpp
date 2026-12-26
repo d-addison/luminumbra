@@ -99,6 +99,24 @@ TEST(ClusterLod, CanonicalBytesIncludeGeometryPaletteAndMeasuredError) {
     EXPECT_DOUBLE_EQ(scaled.draw.world_bounds.maximum[0], 5);
 }
 
+TEST(ClusterLod, GrowthStreamsKeepOriginalDraws) {
+    auto scene = Reference();
+    auto mesh = std::make_shared<StaticMesh>(*scene->draws.front().mesh);
+    mesh->wind.resize(mesh->vertices.size());
+    scene->draws.front().mesh = mesh;
+    ASSERT_TRUE(Bake(*scene).has_value());
+    mesh->growth_order.resize(mesh->vertices.size());
+    EXPECT_FALSE(Bake(*scene).has_value());
+    mesh->growth_order.front() = .75f;
+    for (auto& draw : scene->draws) {
+        draw.mesh = mesh;
+    }
+    EXPECT_FALSE(Bake(*scene).has_value());
+    ClusterLod lod(kBudget);
+    lod.Import(scene);
+    EXPECT_EQ(lod.Select(LodView{800}, {0, 0, 10000}), scene);
+}
+
 TEST(ClusterLod, TwoPixelsAndBothSidesOfTheBand) {
     const auto scene = Reference();
     const auto proxy_opt = Bake(*scene);
