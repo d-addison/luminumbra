@@ -1697,7 +1697,7 @@ class RuntimeConfigSourceContract(unittest.TestCase):
         self.assertIn("chunk=m_durable_chunk_loader(coords);", worker)
         self.assertLess(worker.index("chunk->get_coords()!=coords"),
                         worker.index("if(prepare_water)"))
-        self.assertIn("ComputeHighWaterSeedInputs(*inputs,coords,*this);", worker)
+        self.assertIn("ComputeHighWaterSeedColumn(*inputs,coords,WaterSeedSite::DurableLoad);", worker)
         self.assertLess(read.index("RunWorkerBoundary("),
                         read.index("m_durable_chunk_fault(error.what())"))
         helper = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorkerBoundary.h")
