@@ -157,7 +157,7 @@ class Validator:
             }
         )
 
-    def validate(self, *, static_morph: bool = False) -> str:
+    def validate(self, *, static_morph: bool = False, grows: bool | None = None) -> str:
         self._validate_extensions()
         self._validate_accessors()
         self._collect_primitives()
@@ -172,6 +172,12 @@ class Validator:
         self._body_profile(skinned)
 
         if self.profile == "kit":
+            if grows is not None:
+                nodes = self.document.get("nodes", [])
+                if skinned or any("skin" in node for node in nodes):
+                    self.add("plant.skin", "plant stages cannot use skinning")
+                if any("weights" in row for row in self.document["meshes"] + nodes):
+                    self.add("plant.morph", "plant stages cannot use morph weights")
             self.has_wind = any(
                 "_WIND" in row["attributes"] for _, _, row in self.mesh_primitives
                 if isinstance(row.get("attributes"), dict)
@@ -189,7 +195,7 @@ class Validator:
             return "static_morph"
 
         for mesh_index, primitive_index, primitive in self.mesh_primitives:
-            self._validate_primitive(mesh_index, primitive_index, primitive, skinned)
+            self._validate_primitive(mesh_index, primitive_index, primitive, skinned, grows=grows)
 
         if skinned:
             self._validate_skin_profile(skins)
@@ -468,7 +474,7 @@ class Validator:
 
     def _validate_primitive(
         self, mesh_index: int, primitive_index: int, primitive: dict[str, Any], skinned: bool,
-        *, morph: bool = False,
+        *, morph: bool = False, grows: bool | None = None,
     ) -> None:
         context = {"mesh": mesh_index, "primitive": primitive_index}
         if primitive.get("mode", 4) != 4:
@@ -527,11 +533,15 @@ class Validator:
 
         wind = None
         if self.profile == "kit":
+            if grows is not None:
+                self._validate_growth(attributes, position, grows, **context)
             for name in attributes:
+                if grows is not None and name == "_GROWTH_ORDER":
+                    continue
                 if name.startswith("_") and name != "_WIND":
                     self.add("attribute.custom", f"unknown kit attribute {name}",
                              attribute=name, **context)
-            if self.has_wind and "_WIND" not in attributes:
+            if (self.has_wind or grows is not None) and "_WIND" not in attributes:
                 self.add("attribute.wind_missing", "all primitives must supply _WIND",
                          attribute="_WIND", **context)
             elif self.has_wind:
@@ -592,6 +602,36 @@ class Validator:
                 attributes, "WEIGHTS_0", mesh_index, primitive_index, required=False
             )
             self._validate_influences(joints, weights, position_count, **context)
+
+    def _validate_growth(self, attributes, position, grows, *, mesh, primitive):
+        name = "_GROWTH_ORDER"
+        context = dict(mesh=mesh, primitive=primitive, attribute=name)
+        if not grows:
+            if name in attributes:
+                self.add("plant.order_forbidden", "grows is false", **context)
+            return
+        if name not in attributes:
+            self.add("plant.order_missing", "all primitives must supply _GROWTH_ORDER", **context)
+            return
+        ref = self._accessor_for_attribute(attributes, name, mesh, primitive)
+        if ref is None:
+            return
+        index, accessor = ref
+        context["accessor"] = index
+        if (accessor.get("type") != "SCALAR" or type(accessor.get("componentType")) is not int
+                or accessor.get("componentType") != 5126):
+            self.add("plant.order_format", "expected FLOAT SCALAR", **context)
+        elif accessor.get("normalized", False) is not False:
+            self.add("plant.order_normalized", "growth order cannot be normalized", **context)
+        elif self._count(ref) != self._count(position):
+            self.add("plant.order_count", "one growth value per POSITION", **context)
+        else:
+            values = self._decode_accessor(index, mesh, primitive, name)
+            for vertex, (value,) in enumerate(values or ()):
+                if not math.isfinite(value) or not 0 <= value <= 1:
+                    self.add("plant.order_range", "expected finite growth order in [0, 1]",
+                             vertex=vertex, **context)
+                    break
 
     def _validate_materials(self) -> None:
         materials = self.document.get("materials", [])
