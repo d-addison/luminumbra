@@ -60,6 +60,8 @@ bool ShadowPass::set_resolution(RenderResourceRegistry& registry, u32 resolution
     if (!Rhi::set_shadow_resolution(registry, m_shadow_map, resolution))
         return false;
     if (previous != resolution) {
+        (void)registry.release(m_background);
+        m_background = {};
         m_tint_layer_dirty.fill(false);
         m_schedule.invalidate();
     }
@@ -70,6 +72,9 @@ void ShadowPass::destroy_shadow_map(RenderResourceRegistry& registry) {
     if (m_registry != &registry)
         return;
     Rhi::destroy_shadow_map(registry, m_shadow_map);
+    (void)registry.release(m_background);
+    m_background = {};
+    m_bushDepth = {};
     m_registry = nullptr;
     m_tint_layer_dirty.fill(false);
     m_schedule.invalidate();
@@ -143,23 +148,6 @@ ShadowPass::execute(const RenderContext& ctx,
                                            .light_direction = input.light_direction,
                                            .resize_generation = input.resize_generation,
                                            .force_full_refresh = input.force_full_refresh});
-    std::array<BushDepth, kTreeCasterCascades> bushDepth{};
-    if (input.bush_casters && m_tree_casters_enabled && !ctx.frozen_replay &&
-        PerformanceLevers().Enabled(PerfLever::BushShadows) && m_caster_shader &&
-        m_caster_shader->IsValid()) {
-        input.bush_casters->prepare_bush_casters(
-            ctx, input, {m_cascade_splits[1], m_cascade_splits[2]});
-        for (std::size_t i = 0; i < bushDepth.size(); ++i) {
-            const auto revision = input.bush_casters->bush_caster_revision(i);
-            if (revision != 0) {
-                // Even without authored wind weights, the leaf shader sways with time.
-                bushDepth[i] = {input.bush_casters,
-                                revision,
-                                m_caster_shader->ProgramGeneration(),
-                                ctx.time_seconds};
-            }
-        }
-    }
     // Terrain needs a complete revision. Bushes have their own depth key below.
     // Other animated casters and glass may change without a terrain upload.
     const bool cacheable =
@@ -187,11 +175,6 @@ ShadowPass::execute(const RenderContext& ctx,
             render_cascade[layer] = false;
         saved = key;
     }
-    for (std::size_t i = 0; i < bushDepth.size(); ++i) {
-        if (bushDepth[i] != m_bushDepth[i]) {
-            render_cascade[i] = true;
-        }
-    }
     if (held) {
         input.held_items->plan_held_shadows(render_cascade, light_space_matrices);
     }
@@ -208,10 +191,6 @@ ShadowPass::execute(const RenderContext& ctx,
             continue;
         layers[index].depth = true;
         if (held) {
-            layers[index].caster = true;
-            cast = true;
-        }
-        if (index < bushDepth.size() && bushDepth[index].owner) {
             layers[index].caster = true;
             cast = true;
         }
@@ -240,25 +219,22 @@ ShadowPass::execute(const RenderContext& ctx,
             m_shadow_shader->use();
         }
     };
-    bool complete = true;
-    const auto caster = [&](int i) {
-        if (m_tree_casters_enabled && i < kTreeCasterCascades && m_tree_caster_draw) {
-            m_tree_caster_draw(*m_caster_shader, i);
-        }
+    const auto casterView = [&](int i) {
         const auto index = static_cast<std::size_t>(i);
-        const GBufferPass::ShadowCasterView view{
+        return GBufferPass::ShadowCasterView{
             .camera_position = input.camera_position,
             .time_seconds = ctx.time_seconds,
             .cascade = i,
             .static_model_texture_array = input.static_model_texture_array,
             .static_model_tex = input.static_model_tex,
             .detail = index < input.cascade_detail.size() ? &input.cascade_detail[index] : nullptr};
-        if (index < bushDepth.size() && bushDepth[index].owner &&
-            !input.bush_casters->draw_bush_casters(*m_caster_shader, view)) {
-            complete = false;
+    };
+    const auto caster = [&](int i) {
+        if (m_tree_casters_enabled && i < kTreeCasterCascades && m_tree_caster_draw) {
+            m_tree_caster_draw(*m_caster_shader, i);
         }
         if (held) {
-            input.held_items->draw_held_casters(*m_caster_shader, view);
+            input.held_items->draw_held_casters(*m_caster_shader, casterView(i));
         }
     };
     const Rhi::ShadowDraw draw{
@@ -282,14 +258,78 @@ ShadowPass::execute(const RenderContext& ctx,
     }
     ShadowCascadeSchedule::MergeMatrices(
         m_shadow_map.light_space_matrices, light_space_matrices, render_cascade);
-    for (std::size_t i = 0; i < layers.size(); ++i)
-        if (layers[i].tint)
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].tint) {
             m_tint_layer_dirty[i] = have_glass;
-    if (complete) {
+        }
+        if (i < m_bushDepth.size() && render_cascade[i]) {
+            m_bushDepth[i] = {}; // The scheduled clear already erased the old bushes.
+        }
+    }
+    m_last_frame = input.frame_index;
+
+    // Keep the normal caster plan intact. Even culling must use the retained
+    // projection when an animated bush changes on a skipped cascade.
+    std::array<BushDepth, kTreeCasterCascades> bushDepth{};
+    if (input.bush_casters && m_tree_casters_enabled && !ctx.frozen_replay &&
+        PerformanceLevers().Enabled(PerfLever::BushShadows) && m_caster_shader &&
+        m_caster_shader->IsValid()) {
+        input.bush_casters->prepare_bush_casters(ctx,
+                                                 input,
+                                                 {m_cascade_splits[1], m_cascade_splits[2]},
+                                                 m_shadow_map.light_space_matrices);
+        for (std::size_t i = 0; i < bushDepth.size(); ++i) {
+            const auto revision = input.bush_casters->bush_caster_revision(i);
+            if (revision != 0) {
+                bushDepth[i] = {input.bush_casters,
+                                revision,
+                                m_caster_shader->ProgramGeneration(),
+                                ctx.time_seconds};
+            }
+        }
+    }
+    std::array<Rhi::ShadowLayer, ShadowMap::CASCADE_COUNT> overlays{};
+    for (std::size_t i = 0; i < bushDepth.size(); ++i) {
+        if (bushDepth[i] == m_bushDepth[i]) {
+            continue;
+        }
+        auto load = Rhi::ShadowLoad::Keep;
+        if (m_bushDepth[i].owner) {
+            load = Rhi::ShadowLoad::Restore;
+        } else if (m_layers[i] || m_schedule.intervals()[i] > 1) {
+            // Only layers eligible for reuse need a copy of their original depth.
+            if (!m_background) {
+                m_background = Rhi::create_shadow_background(
+                    *m_registry, m_shadow_map.resolution, kTreeCasterCascades);
+            }
+            if (!m_background) {
+                return cascade_stats;
+            }
+            load = Rhi::ShadowLoad::Save;
+        }
+        overlays[i] = {.depth = true, .caster = bushDepth[i].owner != nullptr, .load = load};
+    }
+    if (std::ranges::any_of(overlays, &Rhi::ShadowLayer::depth)) {
+        const auto bushes = [&](int i) {
+            if (!input.bush_casters->draw_bush_casters(*m_caster_shader, casterView(i))) {
+                // Keep the saved background but retry an incomplete batch.
+                bushDepth[static_cast<std::size_t>(i)].revision = 0;
+            }
+        };
+        auto overlay = draw;
+        overlay.caster = m_caster_shader ? m_caster_shader->handle() : Rhi::ProgramHandle{};
+        overlay.tint = {};
+        overlay.quad = {};
+        overlay.panes = {};
+        overlay.matrices = m_shadow_map.light_space_matrices;
+        overlay.layers = overlays;
+        overlay.submit_caster = Rhi::ShadowSubmit(bushes);
+        overlay.background = m_background;
+        if (!Rhi::current_device().graphics().draw_shadow(overlay)) {
+            // A rejected overlay leaves the scheduled draw and its reuse plan intact.
+            return cascade_stats;
+        }
         m_bushDepth = bushDepth;
-        m_last_frame = input.frame_index;
-    } else {
-        m_schedule.invalidate();
     }
     return cascade_stats;
 }

@@ -2143,9 +2143,9 @@ struct BushSelectionScene {
         resident("procgen://bush_0.lod2");
     }
 
-    void resident(const std::string& path) {
+    void resident(const std::string& path, glm::vec4 bounds = {0, 0, 0, .25f}) {
         auto mesh = std::make_unique<Luminumbra::Rendering::Mesh>();
-        mesh->boundingSphere = {0, 0, 0, .25f};
+        mesh->boundingSphere = bounds;
         mesh->indexCount = 3 * Pass::kBushCasterTriangles;
         pass.register_cached_mesh(path, std::move(mesh));
     }
@@ -2171,13 +2171,17 @@ struct BushSelectionScene {
         const auto found = std::ranges::find(selected, entity, &Pass::BushCaster::entity);
         return found == selected.end() ? 0.f : found->coverage;
     }
+
+    void split_volumes() {
+        input.light_space_matrices[0] = glm::scale(glm::mat4(1), glm::vec3(1.f / 15.f));
+        input.light_space_matrices[1] =
+            glm::translate(glm::scale(glm::mat4(1), glm::vec3(.1f)), glm::vec3(0, 0, 25));
+    }
 };
 
 TEST(PassContext, ShadowBushSharesSplitCoverageUnderOneSidedPressure) {
     BushSelectionScene scene;
-    scene.input.light_space_matrices[0] = glm::scale(glm::mat4(1), glm::vec3(1.f / 15.f));
-    scene.input.light_space_matrices[1] =
-        glm::translate(glm::scale(glm::mat4(1), glm::vec3(.1f)), glm::vec3(0, 0, 25));
+    scene.split_volumes();
     const auto crossing = scene.add({0, 0, -15});
     const auto inside = scene.add({0, 0, -13.5f});
     scene.prepare();
@@ -2213,6 +2217,77 @@ TEST(PassContext, ShadowBushSharesSplitCoverageUnderOneSidedPressure) {
     EXPECT_EQ(scene.coverage(1, crossing), 1.f);
 }
 
+TEST(PassContext, ShadowBushOnlyFadesForItsOwnContestedHandoff) {
+    BushSelectionScene scene;
+    scene.split_volumes();
+    const auto edge = scene.add({0, 0, -14.6f});
+    for (std::size_t i = 1; i < BushSelectionScene::Pass::kBushCasterBudget; ++i) {
+        scene.add({0, 0, -20});
+    }
+    scene.prepare();
+    ASSERT_EQ(scene.coverage(0, edge), 1.f);
+    ASSERT_EQ(scene.coverage(1, edge), 0.f);
+    const auto before = scene.pass.bush_caster_revision(0);
+    const auto extra = scene.add({0, 0, -21});
+    ++scene.input.frame_index;
+    scene.prepare();
+    ASSERT_EQ(scene.coverage(1, extra), 1.f);
+    EXPECT_EQ(scene.coverage(0, edge), 1.f);
+    EXPECT_EQ(scene.pass.bush_caster_revision(0), before);
+
+    // Now the same bush really is eligible in the full layer. Its challenger
+    // slot must wait for a retirement, and coverage must change gradually.
+    scene.input.light_space_matrices[1][3].z -= .1f;
+    float previous = 1.f;
+    float lowest = 1.f;
+    for (int frame = 0; frame < 18; ++frame) {
+        ++scene.input.frame_index;
+        scene.prepare();
+        const float amount = scene.coverage(0, edge);
+        EXPECT_LE(std::abs(previous - amount), .126f);
+        lowest = std::min(lowest, amount);
+        previous = amount;
+    }
+    EXPECT_LT(lowest, .5f);
+    EXPECT_EQ(previous, 1.f);
+    EXPECT_EQ(scene.coverage(1, edge), 1.f);
+}
+
+TEST(PassContext, ShadowBushLowSunUsesReceiverFootprintAtBothSplits) {
+    BushSelectionScene scene;
+    scene.resident("procgen://bush_0.lod2", {0, .3f, 0, .3f});
+    scene.input.light_direction = glm::normalize(glm::vec3(0, -1, -10));
+    const auto whole = scene.add({0, 0, -28});
+    const auto partial = scene.add({0, 0, -31});
+    const auto end = scene.add({0, 0, -34});
+    scene.prepare();
+    EXPECT_EQ(scene.coverage(1, whole), 1.f);
+    EXPECT_GT(scene.coverage(1, partial), 0.f);
+    EXPECT_LT(scene.coverage(1, partial), 1.f);
+    EXPECT_EQ(scene.coverage(1, end), 0.f); // The top projects six metres to the split.
+    scene.input.light_direction.z *= -1.f;
+    scene.prepare();
+    EXPECT_EQ(scene.coverage(1, end), 1.f);
+
+    // Only the shadow reaches the first split. Force a retirement in the
+    // first cascade while the second still has ample room for the caster.
+    scene.input.light_direction.z *= -1.f;
+    scene.input.light_space_matrices[1] =
+        glm::translate(glm::scale(glm::mat4(1), glm::vec3(.1f)), glm::vec3(0, 0, 18));
+    const auto crossing = scene.add({0, 0, -9});
+    scene.prepare();
+    ASSERT_EQ(scene.coverage(0, crossing), 1.f);
+    ASSERT_EQ(scene.coverage(1, crossing), 1.f);
+    for (std::size_t i = 0; i < BushSelectionScene::Pass::kBushCasterBudget; ++i) {
+        scene.add({0, 0, -1});
+    }
+    scene.ctx.time_seconds += .05f;
+    scene.prepare();
+    EXPECT_GT(scene.coverage(0, crossing), 0.f);
+    EXPECT_LT(scene.coverage(0, crossing), 1.f);
+    EXPECT_EQ(scene.coverage(0, crossing), scene.coverage(1, crossing));
+}
+
 TEST(PassContext, ShadowBushTapersByViewDepthBeforeLastSupportedSplit) {
     BushSelectionScene scene;
     scene.input.camera_forward = {1, 0, 0};
@@ -2235,6 +2310,46 @@ TEST(PassContext, ShadowBushTapersByViewDepthBeforeLastSupportedSplit) {
     scene.camera.Position.x = -3.f;
     scene.prepare();
     EXPECT_EQ(scene.coverage(1, bush), partial);
+}
+
+TEST(PassContext, ShadowBushResumesPastRejectedResidentsAndAdmitsChallenger) {
+    using Pass = BushSelectionScene::Pass;
+    BushSelectionScene scene;
+    for (std::size_t i = 0; i < Pass::kBushCasterBudget; ++i) {
+        scene.add({12, 0, 0});
+    }
+    scene.prepare();
+    for (std::size_t i = 0; i < Pass::kBushCasterCandidateBudget; ++i) {
+        scene.add({1, 60, 0});
+    }
+    const auto challenger = scene.add({2, 0, 0});
+    const auto advance = [&] {
+        ++scene.input.frame_index;
+        scene.ctx.time_seconds += .05f;
+        scene.prepare();
+        for (std::size_t layer = 0; layer < Luminumbra::Rendering::kTreeCasterCascades; ++layer) {
+            EXPECT_EQ(scene.pass.bush_casters(layer).size(), Pass::kBushCasterBudget);
+        }
+    };
+    const auto startsAtRoot = [&] {
+        advance();
+        EXPECT_EQ(scene.pass.bush_caster_visits(), Pass::kBushCasterCandidateBudget);
+        EXPECT_EQ(scene.coverage(0, challenger), 0.f);
+    };
+    startsAtRoot();
+    scene.camera.Position.z = 1.f;
+    startsAtRoot();
+    scene.input.light_direction = glm::normalize(glm::vec3(.1f, -1, 0));
+    startsAtRoot();
+    scene.add({1, 60, 0});
+    startsAtRoot();
+    scene.resident("procgen://bush_0.lod2");
+    startsAtRoot();
+    for (int frame = 0; frame < 10; ++frame) {
+        advance();
+    }
+    EXPECT_EQ(scene.coverage(0, challenger), 1.f);
+    EXPECT_EQ(scene.coverage(1, challenger), 1.f);
 }
 
 TEST(PassContext, ShadowBushUnresolvedMeshesCannotStarveCloserResident) {
@@ -2552,12 +2667,12 @@ TEST(PassContext, ShadowBushDepthTracksWindStreamingAndPerLayerReuse) {
     }
     scene.register_cached_mesh("procgen://bush_0.lod2",
                                MeshLoader::CreateFromArrays(streamed, mesh.indices));
-    run(1);
+    run(0);
     EXPECT_GT(covered(0), 10);
     EXPECT_NE(depth, still);
     scene.register_cached_mesh("procgen://bush_0.lod2",
                                MeshLoader::CreateFromArrays(mesh.vertices, mesh.indices));
-    run(1);
+    run(0);
     EXPECT_EQ(depth, still);
     input.force_full_refresh = true;
     run(4);
@@ -2566,20 +2681,20 @@ TEST(PassContext, ShadowBushDepthTracksWindStreamingAndPerLayerReuse) {
     run(4);
     run(0);
     ctx.time_seconds = .9f;
-    run(1);
+    run(0);
     EXPECT_NE(depth, still);
     const auto windy = depth;
     entities.patch<TransformComponent>(bush, [](auto& transform) { transform.position.x = .35f; });
-    run(1);
+    run(0);
     EXPECT_GT(covered(0), 0);
     EXPECT_NE(depth, windy);
     run(0);
     const auto other = plant(4.f);
-    run(1);
+    run(0);
     EXPECT_GT(covered(0), 0);
     EXPECT_GT(covered(1), 10);
     entities.destroy(bush);
-    run(1);
+    run(0);
     EXPECT_EQ(covered(0), 0);
     EXPECT_GT(covered(1), 10);
     run(0);
@@ -2588,25 +2703,32 @@ TEST(PassContext, ShadowBushDepthTracksWindStreamingAndPerLayerReuse) {
         ASSERT_TRUE(off.Error().empty());
         const PerfLeverProbe::Queries ids{};
         PerfLeverProbe disable(off, ids, [](std::uint32_t) {});
-        run(1);
+        run(0);
         EXPECT_EQ(covered(1), 0);
         run(0);
     }
-    run(1);
+    run(0);
     EXPECT_GT(covered(1), 10);
-    // A change on a frame the interval schedule would skip must still redraw.
+    // Only the bushes refresh on skipped layers, using the retained projection.
     shadow.set_cascade_update_intervals({1, 8, 1, 1});
     input.frame_index = 31;
     run(4);
     run(4); // layer one is due on frame 33
     const auto previous = depth;
+    const auto retained = input.light_space_matrices[1];
+    input.light_space_matrices[1][3].x = -10.f;
     ctx.time_seconds = 2.5f;
-    run(4);
-    EXPECT_NE(depth, previous);
     run(3);
+    EXPECT_EQ(shadow.shadow_map().light_space_matrices[1], retained);
+    EXPECT_GT(covered(1), 10);
+    EXPECT_NE(depth, previous);
+    EXPECT_EQ(detail.shadow_cascades[1].submitted_triangles, mesh.indices.size() / 3);
+    run(3);
+    EXPECT_EQ(detail.shadow_cascades[1].submitted_triangles, 0u);
     entities.destroy(other);
-    run(4);
+    run(3);
     EXPECT_EQ(covered(1), 0);
+    input.light_space_matrices[1] = retained;
 
     // Keep the light projection fixed to measure only the coverage mask. An
     // adjusted shadow distance must move the taper with the actual second split.

@@ -101,9 +101,11 @@ public:
         float coverage;
     };
     // Call after prepare_shadow_casters, once the two light volumes are known.
+    // Scheduled passes supply the matrices paired with the retained depth.
     void prepare_bush_casters(const RenderContext& ctx,
                               const ShadowPassInput& input,
-                              glm::vec2 splits = {15.f, 40.f});
+                              glm::vec2 splits = {15.f, 40.f},
+                              std::span<const glm::mat4> matrices = {});
     std::size_t bush_caster_visits() const;
     std::span<const BushCaster> bush_casters(std::size_t layer) const;
     std::uint64_t bush_caster_revision(std::size_t layer) const;

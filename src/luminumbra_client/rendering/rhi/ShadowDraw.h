@@ -18,6 +18,7 @@ namespace Rhi {
 bool init_shadow_map(RenderResourceRegistry&, ShadowMap&);
 bool set_shadow_resolution(RenderResourceRegistry&, ShadowMap&, u32 resolution);
 void destroy_shadow_map(RenderResourceRegistry&, ShadowMap&);
+TextureHandle create_shadow_background(RenderResourceRegistry&, u32 resolution, u32 layers);
 // Use the captured pane generation or import a direct host's six-vertex quad.
 GeometryHandle shadow_quad(RenderResourceRegistry&, const ShadowPassInput&);
 
@@ -58,10 +59,20 @@ private:
     void (*submit_)(const void*, int);
 };
 
+// Clear starts a scheduled terrain draw. An overlay instead keeps the depth,
+// saves it before the first overlay, or restores it to erase the last overlay.
+enum class ShadowLoad {
+    Clear,
+    Keep,
+    Save,
+    Restore
+};
+
 struct ShadowLayer {
     bool depth = false;
     bool caster = false;
     bool tint = false;
+    ShadowLoad load = ShadowLoad::Clear;
 };
 
 // What the depth of every kind of shadow needs. Layer i uses matrix i, whose depth lies
@@ -73,6 +84,9 @@ struct ShadowLayers {
     std::span<const glm::mat4> matrices;
     std::span<const ShadowLayer> layers;
     ShadowSubmit submit_terrain, submit_caster;
+    TextureHandle background{};
+
+    bool valid_loads(const RenderResourceRegistry& registry) const;
 };
 
 struct ShadowDraw {
@@ -90,10 +104,18 @@ struct ShadowDraw {
     ShadowSubmit submit_terrain, submit_caster;
     GeometryHandle quad{};
     std::span<const GlassPaneItem> panes{};
+    TextureHandle background{};
 
     ShadowLayers depth_layers() const {
-        return {
-            resolution, caller, terrain, caster, matrices, layers, submit_terrain, submit_caster};
+        return {resolution,
+                caller,
+                terrain,
+                caster,
+                matrices,
+                layers,
+                submit_terrain,
+                submit_caster,
+                background};
     }
 };
 

@@ -244,12 +244,15 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     const auto terrain = gl_values(pass.shadow_map().targets.depth);
     const auto groundPixels = covered(0);
     ASSERT_GT(groundPixels, 0u);
+    const auto submitted = terrain_draws();
+    ASSERT_GT(submitted, 0u);
     const auto replacement = entities.create();
     entities.emplace<Luminumbra::Components::TransformComponent>(replacement).position = {0, 0, 0};
     entities.emplace<Luminumbra::Components::StaticMeshComponent>(replacement).meshPath =
         "procgen://bush_0";
     render();
     EXPECT_GT(covered(0), groundPixels);
+    EXPECT_EQ(terrain_draws(), submitted);
     const auto mixed = gl_values(pass.shadow_map().targets.depth);
     ASSERT_EQ(mixed.size(), terrain.size());
     for (std::size_t i = 0; i < terrain.size(); ++i) {
@@ -259,6 +262,7 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     }
     entities.destroy(replacement);
     render();
+    EXPECT_EQ(terrain_draws(), submitted);
     EXPECT_EQ(gl_values(pass.shadow_map().targets.depth), terrain);
     scene.destroy_instanced_static_mesh();
     scene.destroy_gbuffer(registry);

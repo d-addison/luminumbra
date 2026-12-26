@@ -98,7 +98,7 @@ public:
 
     // Per-cascade re-render intervals in frames (1 = every frame). A change, a resize, a
     // shader reset and resource recreation all force the next execute to render every
-    // cascade. A changed bush overrides a skip. Retained depth keeps its light-space matrix.
+    // cascade. Bushes can refresh separately over retained depth and its light-space matrix.
     void set_cascade_update_intervals(const ShadowCascadeSchedule::Intervals& intervals) noexcept {
         m_schedule.set_intervals(intervals);
     }
@@ -200,6 +200,7 @@ private:
         bool operator==(const BushDepth&) const = default;
     };
     std::array<BushDepth, kTreeCasterCascades> m_bushDepth{};
+    Rhi::TextureHandle m_background{};
     std::optional<std::uint64_t> m_last_frame;
 };
 
