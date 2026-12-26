@@ -371,9 +371,15 @@ namespace Luminumbra::world {
 bool GameSession::PrepareInitialSimulation(int surface_radius,
                                            int collision_radius,
                                            const std::stop_token& stop) {
+    return PrepareInitialSimulationSteps(surface_radius, collision_radius, stop).run();
+}
+
+Core::Steps GameSession::PrepareInitialSimulationSteps(int surface_radius,
+                                                       int collision_radius,
+                                                       std::stop_token stop) {
     if (stop.stop_requested() || !m_worldSystem || !m_physicsSystem ||
         !World::SurfaceRadiiSupported(surface_radius, collision_radius)) {
-        return false;
+        co_return false;
     }
     const bool loaded =
         RestoredOwnerContinuation() || RestoredWorldSnapshot() || GetLastLoadedChunkCount() > 0;
@@ -388,24 +394,31 @@ bool GameSession::PrepareInitialSimulation(int surface_radius,
     if (loaded)
         m_worldSystem->SetWaterBootPaused(true);
     if (!RestoredOwnerContinuation() &&
-        !m_worldSystem->EnsureSurfaceReadyNear(
+        !co_await m_worldSystem->PrepareSurfaceNear(
             m_metadata.spawnPoint, m_physicsSystem.get(), surface_radius, collision_radius)) {
-        return false;
+        co_return false;
     }
     BootSettleStats stats;
-    if (!SettleInitialSimulation({}, stats, stop))
-        return false;
+    if (!co_await SettleInitialSimulationSteps({}, &stats, stop))
+        co_return false;
     if (loaded)
         m_worldSystem->SetWaterBootPaused(false);
     m_worldSystem->sync_water_authority();
-    return true;
+    co_return true;
 }
 
 bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
                                           BootSettleStats& stats,
                                           const std::stop_token& stop) {
+    return SettleInitialSimulationSteps(anchors, &stats, stop).run();
+}
+
+Core::Steps GameSession::SettleInitialSimulationSteps(std::vector<Vec3> anchors,
+                                                      BootSettleStats* out,
+                                                      std::stop_token stop) {
+    auto& stats = *out;
     if (stop.stop_requested() || !m_worldSystem || !m_physicsSystem)
-        return false;
+        co_return false;
     auto* ws = m_worldSystem.get();
     auto* phys = m_physicsSystem.get();
     const auto* continuation = RestoredOwnerContinuation();
@@ -516,14 +529,13 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         }
         return required;
     };
-    const auto stream_once = [&] {
+    const auto update_world = [&] {
         if (anchors.empty()) {
             ws->update(
                 m_registry, continuation ? continuation->anchor : m_metadata.spawnPoint, phys);
         } else {
             ws->update(m_registry, anchors, phys);
         }
-        ws->wait_for_streaming_jobs();
     };
     // Residency: at most 400 streaming barriers, ending after eight stable counts.
     // Each update retains the streamer's existing radius/chunk budgets; snapshots
@@ -532,8 +544,10 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
     int stable = 0;
     for (int i = 0; !continuation && i < 400 && stable < 8; ++i) {
         if (stop.stop_requested())
-            return false;
-        stream_once();
+            co_return false;
+        co_yield Core::Steps::Pause{};
+        update_world();
+        co_await ws->SettleStreamingJobs();
         const std::size_t count = ws->snapshot_streamed_chunks().size();
         stable = (count == last_count) ? stable + 1 : 0;
         last_count = count;
@@ -559,8 +573,10 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         for (int i = 0; i < kInitSettleCap; ++i) {
             ++settle_iters;
             if (stop.stop_requested())
-                return false;
-            stream_once();
+                co_return false;
+            co_yield Core::Steps::Pause{};
+            update_world();
+            co_await ws->SettleStreamingJobs();
             settle_water();
             std::size_t crest_pending = 0;
             uninited_now = count_uninited(water_snapshot(), crest_pending);
@@ -580,8 +596,10 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         for (int i = 0; i < post_init_ticks; ++i) {
             ++settle_iters;
             if (stop.stop_requested())
-                return false;
-            stream_once();
+                co_return false;
+            co_yield Core::Steps::Pause{};
+            update_world();
+            co_await ws->SettleStreamingJobs();
             settle_water();
             const auto skipped = static_cast<std::uint64_t>(post_init_ticks - i - 1);
             if (ws->TryCompleteBootWaterSettle(m_registry, settle_anchors, phys, skipped))
@@ -589,11 +607,14 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         }
         // Consume the final regional write's render invalidations before resetting
         // its transient timeline. One additional streaming barrier, no water step.
-        if (regional_boot)
-            stream_once();
+        if (regional_boot) {
+            co_yield Core::Steps::Pause{};
+            update_world();
+            co_await ws->SettleStreamingJobs();
+        }
     }
     if (stop.stop_requested())
-        return false;
+        co_return false;
     // Settle-exit summary: the heavy oracle asserts the settle CONTRACT —
     // fresh boots initialize participating water; loaded boots skip the settle
     // (water paused, state preserved). awake > 0 is EXPECTED (the network flows
@@ -626,8 +647,8 @@ bool GameSession::SettleInitialSimulation(const std::vector<Vec3>& anchors,
         stats.water_settle_skipped = water_loaded_from_save;
         stats.legacy_water_cells_stepped = legacy_water_cells_stepped;
     }
-    return !regional_boot || water_loaded_from_save ||
-           (stats.water_chunks > 0 && stats.uninited == 0);
+    co_return !regional_boot || water_loaded_from_save ||
+        (stats.water_chunks > 0 && stats.uninited == 0);
 }
 
 struct GameSession::LoadedWorldState {

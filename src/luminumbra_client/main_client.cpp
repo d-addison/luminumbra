@@ -80,6 +80,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "core/RuntimeScenarioConfig.h"
 #include "core/ScenarioRunner.h"
 #include "core/StartupDisplay.h"
+#include "core/Steps.h"
 #include "core/StrictNumeric.h"
 #include "core/TimelapseVista.h"
 #include "debug/DebugCamera.h" // deterministic feature locator (--debug-goto cave|doline)
@@ -2864,7 +2865,8 @@ int main(int argc, char* argv[]) {
     if (g_app.capture.timelapse_frames == 0)
         g_app.hud.game->playerRace.LoadChoiceLogged();
     g_app.hud.game->playerRace.LoadModelsLogged(root_dir, g_app.hud.game->characters);
-    g_app.hud.game->characterPreview.Bind(&g_app.hud.game->characters, &g_app.hud.game->playerRace.Table());
+    g_app.hud.game->characterPreview.Bind(&g_app.hud.game->characters,
+                                          &g_app.hud.game->playerRace.Table());
     if (capture_body->enabled) {
         // The capture plays the race it names, whatever this player chose.
         if (!g_app.hud.game->playerRace.Table().Has(capture_body->race))
@@ -3989,7 +3991,21 @@ int main(int argc, char* argv[]) {
     std::unique_ptr<Luminumbra::Client::WorldScatterStreamer> world_scatter;
     std::shared_ptr<const Luminumbra::Client::WorldScatter> scatter_content; // what it streams
     std::uint64_t world_scatter_generation = 0;
+    // Settling an entered world, a part per frame so that the loading screen keeps moving. No other
+    // code may advance or replace the world while this is unfinished.
+    std::optional<Luminumbra::Core::Steps> entry_preparation;
+    // The result once it has ended, nothing before.
+    const auto advance_entry_preparation = [&]() -> std::optional<bool> {
+        constexpr auto kPartOfAFrame = std::chrono::milliseconds(25);
+        const auto until = std::chrono::steady_clock::now() + kPartOfAFrame;
+        entry_preparation->pump([&] { return std::chrono::steady_clock::now() >= until; });
+        if (!entry_preparation->finished())
+            return std::nullopt;
+        const auto ended = std::exchange(entry_preparation, std::nullopt);
+        return ended->result();
+    };
     auto prepare_world_entry = [&]() {
+        entry_preparation.reset();
         renderPipeline.prepare_world_swap();
         DrainBackgroundWorldScan(jobSystem);
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
@@ -5793,8 +5809,14 @@ int main(int argc, char* argv[]) {
                 Attribution::StageTimer water_timer(entry_presentation_work.water, true);
                 // Anchor on the spawn point, like the surface admission that loaded the
                 // band. This call never streams, so a camera elsewhere would miss chunks.
-                entry_water_prepared = world->PrepareInitialWaterPresentationNear(
-                    gameSession->GetMetadata().spawnPoint, presentation_radius());
+                if (!entry_preparation)
+                    entry_preparation = world->PresentInitialWaterNear(
+                        gameSession->GetMetadata().spawnPoint, presentation_radius());
+                const auto prepared = advance_entry_preparation();
+                entry_water_prepared = prepared.value_or(false);
+                // The first draw is long too and gets a frame of its own.
+                if (!prepared || entry_water_prepared)
+                    return true;
             }
             double scatter_ms = 0.0, foliage_ms = 0.0;
             UpdateFoliageScatter(g_app,
@@ -6035,19 +6057,24 @@ int main(int argc, char* argv[]) {
     };
     auto prepare_entry_horizon = [&]() {
         if (entry_horizon_prepared) {
-            return true;
+            return WorldEntryResult::Complete;
         }
         const bool capture_horizon = benchmark_v4 || runtime_boot_recorder.enabled() ||
                                      (scenario_config.active() && scenario_config.auto_enter_world);
         if (gameSession->GetWorldSystem() && gameSession->GetPhysicsSystem()) {
-            entry_horizon_prepared = gameSession->PrepareInitialSimulation(
-                capture_horizon ? scenario_config.horizon_radius : 12,
-                capture_horizon ? scenario_config.collision_radius : 4,
-                entry_stop.get_token());
-            return entry_horizon_prepared;
+            if (!entry_preparation)
+                entry_preparation = gameSession->PrepareInitialSimulationSteps(
+                    capture_horizon ? scenario_config.horizon_radius : 12,
+                    capture_horizon ? scenario_config.collision_radius : 4,
+                    entry_stop.get_token());
+            const auto prepared = advance_entry_preparation();
+            if (!prepared)
+                return WorldEntryResult::Pending;
+            entry_horizon_prepared = *prepared;
+            return *prepared ? WorldEntryResult::Complete : WorldEntryResult::Failed;
         }
         entry_horizon_prepared = true;
-        return true;
+        return WorldEntryResult::Complete;
     };
     auto drain_entry = [&]() {
         const auto drain_started = std::chrono::steady_clock::now();
@@ -6058,6 +6085,7 @@ int main(int argc, char* argv[]) {
         jobSystem.wait(entry_cpu_job);
         entry_cpu_job = {};
         entry_prepared_world.reset();
+        entry_preparation.reset();
         if (gameSession->WorldRevision() != entry_world_revision) {
             prepare_world_entry();
             renderPipeline.cancel_waterfall_adoption();
@@ -6319,10 +6347,13 @@ int main(int argc, char* argv[]) {
             case WorldEntryStage::GenerateChunks:
                 return dispatch_entry_chunks();
             case WorldEntryStage::PrepareHorizon:
-                if (!prepare_entry_horizon()) {
-                    refuse_world_entry("Surface preparation exceeds the supported work budget.",
-                                       false);
-                    return WorldEntryResult::Failed;
+                if (!entry_horizon_prepared) {
+                    if (prepare_entry_horizon() == WorldEntryResult::Failed) {
+                        refuse_world_entry("Surface preparation exceeds the supported work budget.",
+                                           false);
+                        return WorldEntryResult::Failed;
+                    }
+                    return WorldEntryResult::Pending;
                 }
                 // Stages run on the owner thread with the GL context current, like
                 // AdoptWaterfalls above. Build lazily created programs now instead of
@@ -7461,7 +7492,10 @@ int main(int argc, char* argv[]) {
                             g_app.loading.generation_dispatch_index,
                             g_app.loading.initial_chunks_to_load.size());
                     if (dispatched == Luminumbra::Client::WorldEntryResult::Complete) {
-                        if (!prepare_entry_horizon()) {
+                        const auto prepared = prepare_entry_horizon();
+                        if (prepared == Luminumbra::Client::WorldEntryResult::Pending)
+                            break;
+                        if (prepared == Luminumbra::Client::WorldEntryResult::Failed) {
                             if (g_loading_visualizer)
                                 g_loading_visualizer->EndVisualization();
                             SetGameState(window, gameStateManager, GameState::MAIN_MENU);
@@ -7643,11 +7677,12 @@ int main(int argc, char* argv[]) {
                     if (g_camera)
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                     if (g_app.hud.game->bodyShot.enabled() && g_camera)
-                        g_app.hud.game->bodyShot.Drive(*g_localPlayer,
-                                                       *gameSession,
-                                                       *g_camera,
-                                                       g_app.hud.game->playerRace.Body().speeds_mm_s,
-                                                       deltaTime);
+                        g_app.hud.game->bodyShot.Drive(
+                            *g_localPlayer,
+                            *gameSession,
+                            *g_camera,
+                            g_app.hud.game->playerRace.Body().speeds_mm_s,
+                            deltaTime);
                     else
                         host.ApplyGamepadFrame(gamepadFrame, deltaTime);
                     host.UpdateNoclip(deltaTime); // live input uses current ownership
@@ -7923,7 +7958,8 @@ int main(int argc, char* argv[]) {
                         if (g_localPlayer && !benchmark_v4 && advance_frame_simulation &&
                             scenario_drive == ScenarioRunner::InGameDrive::kFallThrough &&
                             !g_app.capture.timelapse_moon &&
-                            (g_app.capture.timelapse_frames <= 0 || g_app.hud.game->bodyShot.enabled())) {
+                            (g_app.capture.timelapse_frames <= 0 ||
+                             g_app.hud.game->bodyShot.enabled())) {
                             g_localPlayer->Present(deltaTime);
                             if (g_camera)
                                 g_app.hud.game->bodyShot.Frame(
@@ -11024,6 +11060,7 @@ int main(int argc, char* argv[]) {
 
     trace_shutdown("world_readers_drain_started");
     // Same drain order as prepare_world_entry, with the far-LOD wait visible.
+    entry_preparation.reset();
     renderPipeline.prepare_world_swap();
     trace_shutdown("far_lod_drained");
     DrainBackgroundWorldScan(jobSystem);

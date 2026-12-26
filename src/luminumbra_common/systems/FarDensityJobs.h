@@ -96,6 +96,8 @@ public:
 
     // Drops what has not started and waits for the slabs being sampled.
     void Drain();
+    // The same without waiting: drops what has not started. True once nothing runs any more.
+    bool Stop();
 
     std::uint64_t slabs_sampled() const {
         return sampled_.load(std::memory_order_relaxed);

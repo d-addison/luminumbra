@@ -509,6 +509,10 @@ public:
     bool PrepareInitialSimulation(int surface_radius,
                                   int collision_radius,
                                   const std::stop_token& stop = {});
+    // The same in parts, for a client that keeps drawing. Until it has finished, nothing else may
+    // advance this session. Drop unfinished steps before the world is cleared or replaced.
+    Core::Steps
+    PrepareInitialSimulationSteps(int surface_radius, int collision_radius, std::stop_token stop);
     // Runner variant: surface/rosters are already ready, loaded water already paused.
     // Empty anchors select spawn. Continuations skip streaming; callers resume loaded
     // water and publish authority after success. Never call from a live tick/frame.
@@ -1397,6 +1401,10 @@ public:
     std::filesystem::path GetSaveRootPath() const;
 
 private:
+    // The awaiting body or the blocking caller keeps the stats until this has ended.
+    Core::Steps SettleInitialSimulationSteps(std::vector<Vec3> anchors,
+                                             BootSettleStats* stats,
+                                             std::stop_token stop);
     [[nodiscard]] bool RegionalWaterEnabled() const {
         return m_activeRegionsEnabled && m_authorityProfile.regional_water;
     }
