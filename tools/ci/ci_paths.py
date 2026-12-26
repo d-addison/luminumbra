@@ -189,6 +189,7 @@ PYTHON_TESTS = (
     "tools/gates/test_far_ladder_oracle.py",
     "tools/perf/test_perf.py",
     "tools/perf/test_profile.py",
+    "tools/perf/test_coarse_vertex_wiring.py",
     "tools/perf/test_plan_qualification.py",
     "tools/perf/test_prepare_server_comparison.py",
     "tools/perf/test_reference_workloads.py",
