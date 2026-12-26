@@ -5092,6 +5092,56 @@ TEST(RegionalWaterWorkers, EvictedColumnLoadsOnCallingWorkerWhileTargetIoIsBusy)
     }
 }
 
+TEST(RegionalWaterWorkers, InlineAndQueuedColumnReadsRejectInvalidRecords) {
+    JobSystem caller, target;
+    caller.startup(1);
+    target.startup(1);
+    const IVec3 coords(0);
+    const auto misplaced = std::make_shared<Chunk>(IVec3(1, 0, 0));
+    misplaced->heightmap_data.assign(17u * 17u, 0.0f);
+    const auto incomplete = std::make_shared<Chunk>(coords);
+    FillWater(*incomplete, 4);
+    incomplete->set_water_authority();
+    incomplete->water_bed_mm.clear();
+    const auto check = [&](const char* label, const std::shared_ptr<Chunk>& record) {
+        SCOPED_TRACE(label);
+        for (const bool from_worker : {false, true}) {
+            SCOPED_TRACE(from_worker);
+            SHIELD_WorldSystem shield(&target, nullptr, TerrainGenParams{}, 1337);
+            WaterSystem water(&target, &shield);
+            shield.SetWaterSystem(&water);
+            shield.set_durable_residency(true);
+            shield.remember_durable_chunks({coords});
+            bool on_caller = false;
+            bool on_target_io = false;
+            int faults = 0;
+            shield.set_durable_chunk_loader(
+                [&](const IVec3&) {
+                    on_caller = caller.is_current_worker();
+                    on_target_io = target.io_executor().is_current_worker();
+                    return record;
+                },
+                [&](const std::string&) { ++faults; });
+            bool refused = false;
+            const auto inspect = [&] { refused = !shield.inspect_water_column(coords); };
+            if (from_worker) {
+                caller.wait(caller.dispatch_batch({inspect}));
+            } else {
+                inspect();
+            }
+            EXPECT_EQ(on_caller, from_worker);
+            EXPECT_EQ(on_target_io, !from_worker);
+            EXPECT_TRUE(refused);
+            EXPECT_TRUE(shield.durable_read_failed());
+            EXPECT_EQ(faults, 1);
+            EXPECT_TRUE(shield.snapshot_authoritative_chunks().empty());
+        }
+    };
+    check("missing", nullptr);
+    check("wrong column", misplaced);
+    check("incomplete water", incomplete);
+}
+
 TEST(RegionalWaterWorkers, RefusedInteriorPreservesPublicationAndAllowsRetry) {
     JobSystem jobs;
     jobs.startup(1);

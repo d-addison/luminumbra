@@ -1814,13 +1814,9 @@ private:
                                         std::size_t* succeeded_count = nullptr);
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds. Probes and regional reads skip that work.
-    enum class CommittedRead {
-        Probe,
-        RegionalColumn,
-        Restore
-    };
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
-                                                CommittedRead purpose = CommittedRead::Probe) const;
+                                                bool prepare_water = false) const;
+    void record_durable_read_failure(const char* message) const;
     void migrate_restored_water_column(const std::shared_ptr<Chunk>& chunk);
     // Capacity is reserved before resolution, so reserved renderer caches are
     // not necessarily admitted. Unsaved reservations survive admission cleanup
