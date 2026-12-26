@@ -1769,12 +1769,20 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     // Water preparation never streams, so world entry must use the admission anchor (the spawn
     // point), never the camera, which may sit outside the admitted band. Captures start there
     // too and judge the camera's surroundings only when the camera is outside that band.
+    // The notice for a world that opened early (#2987) may finish that same entry work.
+    const auto notice_start = source.find("if (late_world_notice.pending() && world");
+    const auto notice_end = source.find("late_world_notice.observe(", notice_start);
+    ASSERT_NE(notice_start, std::string::npos);
+    ASSERT_NE(notice_end, std::string::npos);
     std::size_t water_calls = 0;
+    std::size_t notice_calls = 0;
     for (auto at = source.find("PrepareInitialWaterPresentationNear("); at != std::string::npos;
          at = source.find("PrepareInitialWaterPresentationNear(", at + 1)) {
         ++water_calls;
         const auto call = source.substr(at, source.find(';', at) - at);
-        const bool entry = at >= preload_start && at < preload_end;
+        const bool notice = at >= notice_start && at < notice_end;
+        notice_calls += notice;
+        const bool entry = notice || (at >= preload_start && at < preload_end);
         EXPECT_NE(call.find(entry ? "GetMetadata().spawnPoint" : "center"), std::string::npos);
         EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
     }
@@ -1788,7 +1796,8 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     EXPECT_LT(band, at_spawn);
     EXPECT_LT(at_spawn, at_camera);
     EXPECT_NE(at_camera, std::string::npos);
-    EXPECT_EQ(water_calls, 2u);
+    EXPECT_EQ(water_calls, 3u);
+    EXPECT_EQ(notice_calls, 1u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);
     const auto simulation_gate = source.find("const bool simulate_frame = !timelapse_held && "
