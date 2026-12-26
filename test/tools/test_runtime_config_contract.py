@@ -1693,16 +1693,25 @@ class RuntimeConfigSourceContract(unittest.TestCase):
                             .read_text(encoding="utf-8"))
         read = cpp_block(world, "SHIELD_WorldSystem::read_committed_chunk(")
         self.assertEqual(read.count("RunWorkerBoundary("), 1)
-        self.assertIn("if(purpose==CommittedRead::RegionalColumn&&JobSystem::is_worker_thread())"
-                      '{load();}else{RunWorkerBoundary(m_job_system,"committed-chunk-read",load);}',
-                      read)
-        worker = cpp_block(read, "constautoload=[&]")
+        worker = cpp_block(read, "RunWorkerBoundary(m_job_system,\"committed-chunk-read\",[&]")
         self.assertIn("chunk=m_durable_chunk_loader(coords);", worker)
         self.assertLess(worker.index("chunk->get_coords()!=coords"),
-                        worker.index("if(purpose==CommittedRead::Restore)"))
+                        worker.index("if(prepare_water)"))
         self.assertIn("ComputeHighWaterSeedColumn(*inputs,coords,WaterSeedSite::DurableLoad);", worker)
         self.assertLess(read.index("RunWorkerBoundary("),
-                        read.index("m_durable_chunk_fault(error.what())"))
+                        read.index("record_durable_read_failure(error.what());returnnullptr;"))
+        fault = cpp_block(world, "SHIELD_WorldSystem::record_durable_read_failure(")
+        self.assertLess(fault.index("m_durable_read_failed=true;"),
+                        fault.index("m_durable_chunk_fault(message)"))
+        # A worker loads the column itself: its pool may be waiting for this read.
+        inspect = cpp_block(world, "SHIELD_WorldSystem::inspect_water_column(")
+        self.assertIn("if(!JobSystem::is_worker_thread()){"
+                      "committed=read_committed_chunk(coords);}elseif(m_durable_chunks.contains(id))",
+                      inspect)
+        own_read = cpp_block(inspect, "elseif(m_durable_chunks.contains(id))")
+        self.assertIn("committed=m_durable_chunk_loader(coords);", own_read)
+        self.assertNotIn("RunWorkerBoundary(", own_read)
+        self.assertIn("record_durable_read_failure(error.what());returnnullptr;", own_read)
         helper = compact_cpp((ROOT / "src/luminumbra_common/persistence/WorkerBoundary.h")
                              .read_text(encoding="utf-8"))
         self.assertIn("jobs->io_executor().dispatch(&Task::Execute,task,operation)", helper)

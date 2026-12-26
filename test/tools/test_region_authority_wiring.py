@@ -607,10 +607,9 @@ class RegionAuthorityWiring(unittest.TestCase):
     def test_committed_water_loading_state_settles_on_both_fallback_paths(self):
         source = SOURCE.read_text(encoding="utf-8")
         inspect = function(source, "SHIELD_WorldSystem::inspect_water_column(")
-        read = "read_committed_chunk(coords, CommittedRead::RegionalColumn)"
-        self.assertEqual(inspect.count("read_committed_chunk("), 1)
+        self.assertEqual(inspect.count("read_committed_chunk(coords)"), 1)
         self.assertLess(inspect.index("Regional water column is still loading"),
-                        inspect.index(read))
+                        inspect.index("read_committed_chunk(coords)"))
         guard = "if (committed && committed->get_state() == ChunkState::Loading)"
         self.assertIn(guard, inspect)
         normalize = function(inspect, guard)
