@@ -191,6 +191,22 @@ TEST_F(PlayerChoicesScreenTest, PlayersHurtEachOtherInANewWorldUnlessTurnedOff) 
     EXPECT_TRUE(ui_->GetWorldCreationPreviewState().players_hurt);
 }
 
+TEST_F(PlayerChoicesScreenTest, HuntersAttackPlayersInANewWorldUnlessTurnedOff) {
+    auto* page = Open("world_creation");
+    ASSERT_NE(page, nullptr);
+    auto* rules = page->GetElementById("world_rules_row");
+    auto* attack =
+        dynamic_cast<Rml::ElementFormControlSelect*>(page->GetElementById("world_hunters_attack"));
+    ASSERT_NE(rules, nullptr);
+    ASSERT_NE(attack, nullptr);
+    EXPECT_TRUE(rules->Contains(attack));
+    EXPECT_TRUE(ui_->GetWorldCreationPreviewState().hunters_attack);
+    attack->SetValue("off");
+    EXPECT_FALSE(ui_->GetWorldCreationPreviewState().hunters_attack);
+    attack->SetValue("on");
+    EXPECT_TRUE(ui_->GetWorldCreationPreviewState().hunters_attack);
+}
+
 TEST_F(PlayerChoicesScreenTest, LanguageChangesTheOpenScreenAndBack) {
     auto* settings = Open("settings");
     ASSERT_NE(settings, nullptr);

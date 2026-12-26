@@ -102,6 +102,8 @@ public:
              std::string_view species = {});
     // What death costs this player from now on, a world::DeathCost.
     bool ChooseDeathCost(std::uint32_t cost, const Vec3& eye);
+    // Whether this player looks through a free camera, so that hunters ignore the body.
+    bool Watch(bool watching, const Vec3& eye);
     // The same for a place that the caller picked: a loose prop, or where one goes.
     bool ActAt(world::SessionActionKind kind, const Vec3& aim);
     // The loose props of the visited world and the id of the player's body there. Null and

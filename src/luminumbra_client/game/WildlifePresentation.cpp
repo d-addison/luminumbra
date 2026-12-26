@@ -37,6 +37,9 @@ constexpr float kPositionSmoothing = 0.05f;
 constexpr float kTeleportDistance = 3.0f;
 constexpr float kTurnRate = 6.0f; // radians per second
 constexpr float kFallSeconds = 0.6f;
+constexpr float kThreatRate = 4.0f; // per second, from at ease to ready to strike
+constexpr float kThreatHead = 0.7f; // radians that the head goes down
+constexpr float kThreatLow = 0.2f;  // of the height that the body goes down
 constexpr float kFlightYawRate = 4.0f;      // radians per second a flyer turns to its heading
 constexpr float kAttitudeSmoothing = 0.25f; // seconds to ease banking and pitch
 constexpr float kGravity = 9.81f;           // m/s^2, for the bank of a coordinated turn
@@ -124,6 +127,42 @@ void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
     motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.look->rig->walk.duration);
 }
 
+// Shows what a hunter is about to do: it faces the player, lower and lower until it strikes.
+void TrackThreat(WildlifeMotion& motion, const C::CreatureThreatComponent* threat, float dt) {
+    using Stage = C::CreatureThreatStage;
+    float want = 0.0f;
+    if (threat && threat->stage == Stage::Warn)
+        want = 0.6f;
+    else if (threat && threat->stage == Stage::Close)
+        want = 0.4f;
+    else if (threat && threat->stage == Stage::WindUp)
+        want = 1.0f;
+    motion.threat = Approach(motion.threat, want, dt * kThreatRate);
+    if (!threat || threat->stage == Stage::Leave || motion.walking ||
+        (threat->aim_x_mm == 0 && threat->aim_z_mm == 0))
+        return;
+    const float turn = std::remainder(
+        std::atan2(static_cast<float>(threat->aim_x_mm), static_cast<float>(threat->aim_z_mm)) -
+            motion.yaw,
+        glm::two_pi<float>());
+    motion.yaw += std::clamp(turn, -kTurnRate * dt, kTurnRate * dt);
+}
+
+void LowerHead(const anim::Skeleton& skeleton, float angle, anim::Pose& pose) {
+    const auto head = std::ranges::find(
+        skeleton.joints, anim::HashJointName("head"), &anim::SkeletonJoint::nameHash);
+    const auto index = static_cast<std::size_t>(head - skeleton.joints.begin());
+    if (index >= pose.joints.size())
+        return;
+    auto& rotation = pose.joints[index].rotation;
+    const Quat turned = glm::angleAxis(angle, Vec3(1.0f, 0.0f, 0.0f)) *
+                        Quat(rotation[3], rotation[0], rotation[1], rotation[2]);
+    rotation[0] = turned.x;
+    rotation[1] = turned.y;
+    rotation[2] = turned.z;
+    rotation[3] = turned.w;
+}
+
 void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
     const auto& rig = *motion.look->rig;
     const auto sample = [&](const anim::AnimationClip& clip, double time) {
@@ -140,6 +179,8 @@ void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) 
                                        sample(rig.walk, motion.walk_time),
                                        motion.walk_weight);
     ApplyProportions(*motion.look, player.pose);
+    if (motion.threat > 0.0f)
+        LowerHead(rig.skeleton, motion.threat * kThreatHead, player.pose);
     anim::ComputeJointPalette(rig.skeleton, player.pose, player.palette);
     motion.pose_age = 0;
 }
@@ -207,7 +248,8 @@ Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& trans
         drawn = glm::rotate(drawn, motion.bank, Vec3(0.0f, 0.0f, 1.0f));
         drawn = glm::translate(drawn, -middle);
     }
-    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale);
+    const Vec3 low(1.0f, 1.0f - kThreatLow * motion.threat, 1.0f); // the feet stay on the ground
+    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale * low);
 }
 
 // --- Ants ---
@@ -386,7 +428,7 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
             }
             motion.fallen = Approach(motion.fallen, 1.0f, dt / kFallSeconds);
             motion.airborne = false; // a carcass lies where it fell
-            motion.bank = motion.pitch = 0.0f;
+            motion.bank = motion.pitch = motion.threat = 0.0f;
             if (decay && decay->decay_duration > 0) {
                 // Sink into the ground over the second half of decomposition.
                 const float progress = static_cast<float>(decay->decay_ticks) /
@@ -407,6 +449,7 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                        flight ? flight->mode : C::CreatureFlightMode::Grounded,
                        dt);
             UpdateGait(motion, transform.scale.y, dt);
+            TrackThreat(motion, registry.try_get<C::CreatureThreatComponent>(entity), dt);
             if (contacts && motion.walking && dt > 0.0f)
                 AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
         }
@@ -490,6 +533,10 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             default:
                 break;
         }
+        // Whatever it was doing before.
+        const auto* threat = registry.try_get<C::CreatureThreatComponent>(entity);
+        if (threat && threat->stage != C::CreatureThreatStage::Leave)
+            animal.doing = Doing::Threatening;
         heard.push_back(animal);
     }
     return heard;

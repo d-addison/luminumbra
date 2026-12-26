@@ -609,7 +609,7 @@ TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_FALSE(KnownSessionAction(0));
     for (std::uint8_t kind = 1; kind <= 24; ++kind)
         EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
-    EXPECT_FALSE(KnownSessionAction(25));
+    EXPECT_FALSE(KnownSessionAction(26));
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
     EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
     EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
@@ -617,6 +617,7 @@ TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_EQ(static_cast<int>(Kind::TakeToPack), 17);
     EXPECT_EQ(static_cast<int>(Kind::EatFromPack), 23);
     EXPECT_EQ(static_cast<int>(Kind::ChooseDeathCost), 24);
+    EXPECT_EQ(static_cast<int>(Kind::Watch), 25);
     EXPECT_EQ(static_cast<int>(Result::NotFood), 13);
     EXPECT_EQ(static_cast<int>(Result::NotOpen), 14);
     EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);

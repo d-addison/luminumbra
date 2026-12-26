@@ -45,6 +45,8 @@ enum class SessionActionKind : std::uint8_t {
     EatFromPack = 23,
     // Subject: a DeathCost of world/BodyHealth.h.
     ChooseDeathCost = 24,
+    // Subject: 1 while the player looks through a free camera, 0 after it.
+    Watch = 25,
 };
 
 struct SessionAction {

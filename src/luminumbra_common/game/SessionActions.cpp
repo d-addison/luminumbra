@@ -12,6 +12,7 @@
 #include "../world/BodyHealth.h"
 #include "../world/BodyPacks.h"
 #include "../world/GameSession.h"
+#include "../world/HunterAttacks.h"
 #include "../world/LooseProps.h"
 #include "../world/WorldContainers.h"
 #include "HarvestItems.h"
@@ -377,6 +378,14 @@ struct Actor {
                    : Result::Unsupported;
     }
 
+    Result Watch() const {
+        auto* const hunters = session.Hunters();
+        return action.subject <= 1 && hunters &&
+                       hunters->SetWatching(self.body.id, action.subject == 1)
+                   ? Result::Done
+                   : Result::Unsupported;
+    }
+
     Result Run() const {
         auto* const health = session.Health();
         const auto* person = health ? health->Find(self.body.id) : nullptr;
@@ -430,6 +439,8 @@ struct Actor {
                 return UsePack(PackAct::Eat);
             case Kind::ChooseDeathCost:
                 return ChooseDeathCost(health);
+            case Kind::Watch:
+                return Watch();
         }
         return Result::Unsupported;
     }

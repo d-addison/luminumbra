@@ -181,6 +181,22 @@ TEST(FoodAtHandTest, OnlyAHungryPlayerWithFoodIsAsked) {
     EXPECT_FALSE(choice.Update(*session, id, "keep", 100.0));
     EXPECT_FALSE(choice.Update(*session, id + 77, "lose", 100.0));
 
+    // So does the free camera, both ways.
+    WatchingNotice notice;
+    EXPECT_FALSE(notice.Update(*session, id, false, 1.0)) << "it is so already";
+    EXPECT_FALSE(notice.Update(*session, 0, true, 1.0)) << "nobody is there";
+    EXPECT_EQ(notice.Update(*session, id, true, 1.0), true);
+    EXPECT_FALSE(notice.Update(*session, id, true, 1.1));
+    ASSERT_EQ(session
+                  ->SubmitCommand("hunters.watching " + std::to_string(id) + " 1",
+                                  {Luminumbra::Commands::EntryPoint::Shortcut,
+                                   Luminumbra::Commands::Authority::Authoritative})
+                  .status,
+              Luminumbra::Commands::Status::Queued);
+    ASSERT_TRUE(tick({}));
+    EXPECT_FALSE(notice.Update(*session, id, true, 100.0));
+    EXPECT_EQ(notice.Update(*session, id, false, 100.0), false);
+
     // A death is told until the body gets up.
     EXPECT_EQ(DownNotice(*session, id), "");
     auto own =

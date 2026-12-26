@@ -486,6 +486,12 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
             auto heard = AnimalsHeard(*scene, app.hud.game->creatureSpecies, dressing.wildlife, pc);
+            // The surroundings do not imitate an animal that warns.
+            audio.soundscape.silenced.clear();
+            for (const auto& animal : heard)
+                if (animal.doing == Audio::AnimalDoing::Threatening)
+                    audio.soundscape.silenced.push_back("creature_" + std::string(animal.species) +
+                                                        "_call");
             if (sounds)
                 Audio::UseKnownVoices(&sounds->Library(), heard);
             const auto animals = audio.world.animals.Frame(heard, pc, deltaTime);

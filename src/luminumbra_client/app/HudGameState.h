@@ -66,6 +66,7 @@ struct HudGameState {
     std::uint64_t needsBody = 0;
     NeedsDisplay needs;
     DeathCostChoice deathCost;
+    WatchingNotice watching;
     std::string downNotice;
     Luminumbra::Client::WildlifeCapture wildlifeCapture;
 };

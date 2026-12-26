@@ -420,6 +420,8 @@ TEST(WorldSounds, AnimalsAreHeardWhenTheyStartToDoSomething) {
     EXPECT_EQ(run(AnimalDoing::Drinking, 10.0f), Events{"creature_drink"});
     EXPECT_EQ(run(AnimalDoing::Eating, 1.0f), Events{"creature_feed"});
     EXPECT_EQ(run(AnimalDoing::Hunting, 1.0f), Events{}) << "it wavers";
+    EXPECT_EQ(run(AnimalDoing::Threatening, 1.0f), Events{"creature_mire_lurker_call"})
+        << "a warning never waits";
     EXPECT_EQ(run(AnimalDoing::Quiet, 5.0f), Events{});
     animal.species = {};
     EXPECT_EQ(run(AnimalDoing::Hunting, 1.0f), Events{"creature_unknown_call"});

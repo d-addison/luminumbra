@@ -220,6 +220,7 @@ enum class AnimalDoing : std::uint8_t {
     Sleeping,
     Fleeing,
     Hunting,
+    Threatening, // a hunter that warns a player: always heard, before any other voice
 };
 
 // Where the sounds of an animal's movement come from. Exactly one source.
@@ -247,8 +248,8 @@ struct AnimalFrame {
     std::vector<WorldSound> sounds; // Voices and wingbeats.
 };
 
-// A voice when an animal starts to flee, hunt, eat, drink or sleep. First sight of an
-// animal is not a change.
+// A voice when an animal starts to flee, hunt, eat, drink, sleep or threaten. First sight of an
+// animal is not a change, unless it threatens.
 class AnimalSounds {
 public:
     static constexpr float kCallRangeM = 50.0f;

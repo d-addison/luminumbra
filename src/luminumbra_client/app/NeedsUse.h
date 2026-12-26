@@ -60,6 +60,19 @@ private:
     double m_next = 0.0;
 };
 
+// Asks the world, once in a while, until it knows whether the player of this body looks through a
+// free camera. Hunters ignore the body for that time.
+class WatchingNotice {
+public:
+    static constexpr double kAskSeconds = 0.5;
+    // What to send now, if anything.
+    [[nodiscard]] std::optional<bool>
+    Update(const world::GameSession& session, std::uint64_t body, bool watching, double now);
+
+private:
+    double m_next = 0.0;
+};
+
 // One row of the display. The page says which, see hud.rml.
 struct NeedRow {
     Need need = Need::Food;

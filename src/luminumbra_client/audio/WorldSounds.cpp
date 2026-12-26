@@ -284,6 +284,7 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
     AnimalFrame frame;
     std::map<std::uint64_t, Seen> seen;
     struct Voice {
+        bool threatens;
         float distance;
         std::uint64_t key;
         WorldSound sound;
@@ -295,7 +296,10 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
             continue;
         const auto old = m_seen.find(animal.key);
         if (old == m_seen.end()) {
-            seen.emplace(animal.key, Seen{.position = animal.position, .doing = animal.doing});
+            const bool threatens = animal.doing == AnimalDoing::Threatening;
+            seen.emplace(animal.key,
+                         Seen{.position = animal.position,
+                              .doing = threatens ? AnimalDoing::Quiet : animal.doing});
             continue;
         }
         Seen now = old->second;
@@ -335,6 +339,7 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
             switch (animal.doing) {
                 case AnimalDoing::Fleeing:
                 case AnimalDoing::Hunting:
+                case AnimalDoing::Threatening: // its call, until there are growls
                     event = "creature_" +
                             std::string(animal.species.empty() ? "unknown" : animal.species) +
                             "_call";
@@ -355,16 +360,22 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
                     break;
             }
             now.doing = animal.doing;
-            if (!event.empty() && distance <= range && now.rest_s <= 0.0f) {
+            const bool threatens = animal.doing == AnimalDoing::Threatening;
+            if (!event.empty() && distance <= range && (threatens || now.rest_s <= 0.0f)) {
                 now.rest_s = kVoiceRestS;
                 voices.push_back(
-                    {distance, animal.key, Named(event, animal.position, kVoiceIntensity)});
+                    {threatens,
+                     distance,
+                     animal.key,
+                     Named(event, animal.position, threatens ? 1.0f : kVoiceIntensity)});
             }
         }
         seen.emplace(animal.key, now);
     }
     m_seen = std::move(seen);
     std::sort(voices.begin(), voices.end(), [](const Voice& a, const Voice& b) {
+        if (a.threatens != b.threatens)
+            return a.threatens;
         return a.distance != b.distance ? a.distance < b.distance : a.key < b.key;
     });
     for (std::size_t i = 0; i < std::min(voices.size(), kMaxVoices); ++i)

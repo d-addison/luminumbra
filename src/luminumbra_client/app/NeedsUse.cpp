@@ -5,6 +5,7 @@
 #include "luminumbra_common/world/BodyHealth.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/HunterAttacks.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <algorithm>
@@ -140,6 +141,17 @@ std::optional<std::uint32_t> DeathCostChoice::Update(const world::GameSession& s
         return std::nullopt;
     m_next = now + kAskSeconds;
     return cost;
+}
+
+std::optional<bool> WatchingNotice::Update(const world::GameSession& session,
+                                           std::uint64_t body,
+                                           bool watching,
+                                           double now) {
+    const auto* hunters = session.Hunters();
+    if (body == 0 || !hunters || now < m_next || hunters->watching(body) == watching)
+        return std::nullopt;
+    m_next = now + kAskSeconds;
+    return watching;
 }
 
 const std::vector<NeedsDisplay::Row>& NeedsDisplay::Update(const std::vector<NeedRow>& rows,

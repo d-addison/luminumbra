@@ -187,6 +187,7 @@ public:
         bool wildfire = false;    // the rule of the new world
         bool survival = false;    // stronger needs in the new world
         bool players_hurt = true; // players hurt each other in the new world
+        bool hunters_attack = true; // hunting animals attack players in it
         int pane_x = 0;
         int pane_y = 0;
         int pane_w = 0;

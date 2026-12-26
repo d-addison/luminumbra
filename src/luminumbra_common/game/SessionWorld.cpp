@@ -11,6 +11,7 @@
 #include "../world/BodyHealth.h"
 #include "../world/BodyPacks.h"
 #include "../world/Chunk.h"
+#include "../world/HunterAttacks.h"
 #include "../world/LooseProps.h"
 #include "../world/TerrainSpawn.h"
 #include "BipedRoster.h"
@@ -330,6 +331,14 @@ bool SessionPlayers::Apply(GameSession& session,
                 continue;
         }
         (void)AdmitSessionInput(session, entry->body, record.tick, bytes);
+    }
+    if (auto* const hunters = session.Hunters()) {
+        // The body of a player who lost the connection stays, but no animal goes for it.
+        std::vector<luminumbra::body::BodyKey> absent;
+        for (const auto& entry : m_roster.entries())
+            if (entry.suspended)
+                absent.push_back(entry.body);
+        hunters->SetAbsent(std::move(absent));
     }
     LayDownGear(session, avatars);
     return true;

@@ -125,6 +125,7 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::Strike:
             return std::nullopt;    // the body swings
         case Kind::ChooseDeathCost: // VisitClient::ChooseDeathCost
+        case Kind::Watch:           // VisitClient::Watch
         case Kind::TendFire:        // VisitClient::TendFire knows the hearth
         case Kind::OpenContainer:   // VisitClient::UseContainer knows the container
         case Kind::CloseContainer:
