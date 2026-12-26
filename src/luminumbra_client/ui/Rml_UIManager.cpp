@@ -566,6 +566,9 @@ void RmlUiManager::QueueScreen(UI::ScreenStack next) {
             return;
         }
     }
+    if (m_activeDocument == "settings.rml" && path != m_activeDocument &&
+        m_settingsBridge.CancelRebind)
+        m_settingsBridge.CancelRebind();
     if (path != m_activeDocument && m_navigationAwayCallback)
         m_navigationAwayCallback();
     m_pendingStack = std::move(next);
@@ -1824,8 +1827,7 @@ void RmlUiManager::PopulateSettingsForm(Rml::ElementDocument* document) {
                 continue;
             if (auto* chip = document->GetElementById("kb_" + action)) {
                 const std::string label = b.GetKeybind(action);
-                if (!label.empty())
-                    chip->SetInnerRML(Rml::StringUtilities::EncodeRml(label));
+                chip->SetInnerRML(Rml::StringUtilities::EncodeRml(label));
             }
             ShowPadBinding(document, action);
         }
@@ -2289,8 +2291,8 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                     chip->SetInnerRML(pad ? "press a button" : "press a key");
                 if (auto* status = document->GetElementById("keybind_status"))
                     status->SetInnerRML(
-                        pad ? "Press a controller button, or hold a bumper and press one. "
-                              "Delete removes it, Escape cancels."
+                        pad ? "Press a button or hold a bumper for a chord. Hold Back and press "
+                              "B to cancel or X to clear. Escape cancels, Delete clears."
                             : "Press a key or a mouse button. Delete removes the mouse button, "
                               "Escape or B on the controller cancels.");
                 const auto& begin =

@@ -813,14 +813,16 @@ void DrawSettingsContents(ClientAppContext& app,
         for (const auto& def : Luminumbra::Client::kInputActionDefs) {
             const int idx = static_cast<int>(def.action);
             const int kc = systemConfig.keybind(def.name, def.default_key);
-            const char* kn = glfwGetKeyName(kc, 0);
+            const auto label = KeyDisplayLabel(kc);
             char btn[48];
             if (app.hud.rebindCaptureAction == idx)
                 std::snprintf(btn, sizeof(btn), "press a key...##%s", def.name);
-            else if (kn)
-                std::snprintf(btn, sizeof(btn), "%s##%s", kn, def.name);
             else
-                std::snprintf(btn, sizeof(btn), "key %d##%s", kc, def.name);
+                std::snprintf(btn,
+                              sizeof(btn),
+                              "%s##%s",
+                              label.empty() ? "not set" : label.c_str(),
+                              def.name);
             ImGui::Text("%-12s", def.name);
             ImGui::SameLine(150);
             if (ImGui::Button(btn)) {

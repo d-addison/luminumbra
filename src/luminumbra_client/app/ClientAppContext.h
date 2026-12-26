@@ -103,14 +103,12 @@ struct HudState {
     int rebindCaptureAction = -1;
     // The capture waits for a controller button instead of a key or mouse button.
     bool rebindCapturePad = false;
-    int rebindPadModifier = -1; // bumper held first, for a two-button binding
+    int rebindPadModifier = -1; // bumper for a chord, or Back for capture commands
     // A controller binding changed without the controller; the next poll applies it.
     bool padBindingsChanged = false;
-    // The controller, for its tool and its button names; the last button the player pressed
-    // was on it; and a held thing has a container in reach.
+    // The controller for tool and button names, and whether it was used last.
     const Input::GamepadInput* pad = nullptr;
     bool padLast = false;
-    bool putAwayPossible = false;
     std::string rebindStatus; // why the last rebind was refused; empty otherwise
 };
 

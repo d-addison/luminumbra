@@ -22,7 +22,33 @@ namespace Luminumbra::Client {
            action != InputAction::ToggleFreeCamera && action != InputAction::Screenshot;
 }
 
-[[nodiscard]] constexpr bool MayShareKey(InputAction a, InputAction b) {
+// GLFW has gaps between the named key ranges. Escape and F11 belong to the host.
+[[nodiscard]] constexpr bool IsPlayerKey(int key) {
+    return key != GLFW_KEY_F11 &&
+           (key == GLFW_KEY_SPACE || key == GLFW_KEY_APOSTROPHE ||
+            (key >= GLFW_KEY_COMMA && key <= GLFW_KEY_9) || key == GLFW_KEY_SEMICOLON ||
+            key == GLFW_KEY_EQUAL || (key >= GLFW_KEY_A && key <= GLFW_KEY_RIGHT_BRACKET) ||
+            key == GLFW_KEY_GRAVE_ACCENT || key == GLFW_KEY_WORLD_1 || key == GLFW_KEY_WORLD_2 ||
+            (key >= GLFW_KEY_ENTER && key <= GLFW_KEY_END) ||
+            (key >= GLFW_KEY_CAPS_LOCK && key <= GLFW_KEY_PAUSE) ||
+            (key >= GLFW_KEY_F1 && key <= GLFW_KEY_F25) ||
+            (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_EQUAL) ||
+            (key >= GLFW_KEY_LEFT_SHIFT && key <= GLFW_KEY_MENU));
+}
+
+[[nodiscard]] constexpr bool AcceptsKey(InputAction action, int key) {
+    if (!IsPlayerKey(key))
+        return false;
+    if (action != InputAction::Pause && action != InputAction::Pack)
+        return true;
+    if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER || key == GLFW_KEY_TAB ||
+        key == GLFW_KEY_SPACE || (key >= GLFW_KEY_RIGHT && key <= GLFW_KEY_UP))
+        return false;
+    return action != InputAction::Pack ||
+           (key != GLFW_KEY_H && key != GLFW_KEY_E && key != GLFW_KEY_X);
+}
+
+[[nodiscard]] constexpr bool SharesVerticalMotion(InputAction a, InputAction b) {
     const auto pair = [a, b](InputAction x, InputAction y) {
         return (a == x && b == y) || (a == y && b == x);
     };
@@ -33,13 +59,24 @@ namespace Luminumbra::Client {
            pair(InputAction::Crouch, InputAction::NoclipDown);
 }
 
+[[nodiscard]] constexpr bool MayShareKey(InputAction a, InputAction b) {
+    // The use prompt takes priority over planting on a shared key. The camera
+    // also supports the existing shutter binding on the jump/ascent key.
+    const auto pair = [a, b](InputAction x, InputAction y) {
+        return (a == x && b == y) || (a == y && b == x);
+    };
+    return SharesVerticalMotion(a, b) || pair(InputAction::FarmPlant, InputAction::Interact) ||
+           pair(InputAction::Screenshot, InputAction::Jump) ||
+           pair(InputAction::Screenshot, InputAction::NoclipUp);
+}
+
 // Mouse bindings retain the existing vertical movement aliases.
 [[nodiscard]] constexpr bool MayAliasMouseAction(InputAction action) {
     return action == InputAction::NoclipUp || action == InputAction::NoclipDown ||
            action == InputAction::Screenshot;
 }
 [[nodiscard]] inline bool MayShareButton(InputAction a, InputAction b) {
-    return MayShareKey(a, b) ||
+    return SharesVerticalMotion(a, b) ||
            (MayAliasMouseAction(a) && !MayAliasMouseAction(b) && HasBodyMeaning(b)) ||
            (MayAliasMouseAction(b) && !MayAliasMouseAction(a) && HasBodyMeaning(a));
 }

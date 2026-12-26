@@ -84,7 +84,7 @@ void DeveloperConsole::Draw(DeveloperFrameAdapter& frame) {
             if (m_dirty && ImGui::Button("Retry saving preferences"))
                 SavePreferences();
             if (IsCapturing())
-                ImGui::Text("Binding %s: press a key (Escape cancels)", m_capture.c_str());
+                ImGui::Text("Binding %s: press a key (Escape or B cancels)", m_capture.c_str());
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint(
                 "##Palette", "Find modules or commands", m_search.data(), m_search.size());

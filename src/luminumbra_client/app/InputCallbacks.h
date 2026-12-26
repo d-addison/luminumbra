@@ -56,12 +56,15 @@ struct InputCallbackBindings {
     // The local player's input host, null outside a world. While selected, the standalone
     // sink above does not receive a second copy of an event.
     LocalBodyHost* localBody = nullptr;
+    // Query the current world and hand before resolving a shared pack press.
+    std::function<bool()> canPutAway;
 };
 
 void InstallInputCallbacks(GLFWwindow* window);
 // Game-side hooks for a change of input owner or controller.
-void CancelWorldUse(HudState& hud);
+void CancelWorldUse(HudState& hud, bool other_held = false);
 void ResetPadToolDisplay(HudState& hud);
+void ResetPlayerInput(InputCallbackBindings& bindings, Input::GamepadInput& pad);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
 // Poll the controller once and dispatch the screen-owned input from that same sample.

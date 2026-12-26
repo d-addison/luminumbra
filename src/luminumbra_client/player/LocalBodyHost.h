@@ -46,6 +46,10 @@ public:
     [[nodiscard]] bool PadHeld(InputAction action) const {
         return m_capture.Open() && m_pad.active.test(static_cast<std::size_t>(action));
     }
+    [[nodiscard]] bool KeyboardOrMouseHeld(InputAction action) const {
+        const auto index = static_cast<std::size_t>(action);
+        return m_capture.Open() && (m_keysDown.test(index) || m_mouseDown.test(index));
+    }
     void ProcessKeyInput(int code, int event);
     void ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds);
     void ProcessMouseScroll(double offset);

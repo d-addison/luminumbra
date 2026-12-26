@@ -636,6 +636,153 @@ TEST_F(HudPadTest, SeedsPlantAndTendARipeCropAndTheHudFollowsTheLastDevice) {
     bindings.windowState = nullptr;
 }
 
+TEST_F(HudPadTest, DamagedShortcutsLeaveSettingsReachableOnEitherDevice) {
+    namespace App = Luminumbra::Client::App;
+    App::WindowState window_state;
+    bindings.windowState = &window_state;
+    bindings.systemConfig = &config;
+    config.user().keybinds = {
+        {"Screenshot", GLFW_KEY_F8}, {"Pause", GLFW_KEY_ENTER}, {"Pack", GLFW_KEY_TAB}};
+    config.user().pad_binds = {{"Interact", ""}, {"StanceTrimDown", ""}, {"Pause", "DpadDown"}};
+    player->ApplyKeyBindings(config);
+    pad.SetBindings(App::ResolvePadBindings(config));
+    const auto key = [&](int code) {
+        App::key_callback(context.window(), code, 0, GLFW_PRESS, 0);
+        App::key_callback(context.window(), code, 0, GLFW_RELEASE, 0);
+        ui->Update();
+        App::RefreshInputOwnership(context.window());
+    };
+    key(GLFW_KEY_ESCAPE);
+    ASSERT_TRUE(app.hud.paused);
+    key(GLFW_KEY_DOWN);
+    key(GLFW_KEY_ENTER);
+    ASSERT_NE(ui->GetContext()->GetDocument("settings"), nullptr);
+    key(GLFW_KEY_ESCAPE);
+    ASSERT_NE(ui->GetContext()->GetDocument("pause"), nullptr);
+    key(GLFW_KEY_ESCAPE);
+    EXPECT_TRUE(router.GameplayAllowed());
+
+    App::SetContainerOpen(context.window(), App::ContainerScreen::kPackOnly);
+    ui->Update();
+    key(GLFW_KEY_TAB);
+    EXPECT_NE(app.hud.containerOpen, 0u);
+    key(GLFW_KEY_ESCAPE);
+    ASSERT_TRUE(router.GameplayAllowed());
+    bindings.windowState = nullptr;
+
+    Frame();
+    Tap(Button::Start);
+    ASSERT_TRUE(app.hud.paused);
+    Tap(Button::DpadDown);
+    Tap(Button::A);
+    ASSERT_NE(ui->GetContext()->GetDocument("settings"), nullptr);
+    Tap(Button::B);
+    ASSERT_NE(ui->GetContext()->GetDocument("pause"), nullptr);
+    Tap(Button::B);
+    EXPECT_TRUE(router.GameplayAllowed());
+}
+
+TEST_F(HudPadTest, SettingsClearsRemovedBindingsAndCancelsCaptureOnDeparture) {
+    namespace App = Luminumbra::Client::App;
+    using Luminumbra::Client::InputAction;
+    bindings.systemConfig = &config;
+    Luminumbra::Client::SettingsBridge settings;
+    settings.BeginRebind = [this](const std::string& action) {
+        if (action == "NextTool")
+            app.hud.rebindCaptureAction = static_cast<int>(InputAction::NextTool);
+    };
+    App::WirePlayerChoices(settings,
+                           {.app = app,
+                            .config = config,
+                            .pad = pad,
+                            .apply = {},
+                            .set_color_vision = {},
+                            .set_language = {}});
+    ui->SetSettingsBridge(std::move(settings));
+    Tap(Button::Start);
+    Tap(Button::DpadDown);
+    Tap(Button::A);
+    auto* page = ui->GetContext()->GetDocument("settings");
+    ASSERT_NE(page, nullptr);
+    EXPECT_EQ(page->GetElementById("setting_toggle_Crouch"), nullptr);
+    auto* chip = page->GetElementById("kb_NextTool");
+    auto* status = page->GetElementById("keybind_status");
+    ASSERT_NE(chip, nullptr);
+    ASSERT_NE(status, nullptr);
+    for (const auto* id : {"settings_defaults", "settings_revert"}) {
+        SCOPED_TRACE(id);
+        ASSERT_TRUE(
+            App::BindMouseButton(config, InputAction::NextTool, GLFW_MOUSE_BUTTON_4).empty());
+        app.hud.rebindStatus = "conflict";
+        ui->RefreshDeveloperSettings();
+        ASSERT_EQ(chip->GetInnerRML(), "mouse 4");
+        ASSERT_EQ(status->GetInnerRML(), "conflict");
+        auto* button = page->GetElementById(id);
+        ASSERT_NE(button, nullptr);
+        button->Click();
+        EXPECT_TRUE(chip->GetInnerRML().empty());
+        EXPECT_TRUE(status->GetInnerRML().empty());
+        EXPECT_FALSE(config.user().toggle_actions.contains("Crouch"));
+    }
+    auto* pad_chip = page->GetElementById("pad_NextTool");
+    ASSERT_NE(pad_chip, nullptr);
+    pad_chip->Click();
+    ASSERT_TRUE(app.hud.rebindCapturePad);
+    EXPECT_NE(status->GetInnerRML().find("Hold Back"), std::string::npos);
+    Set(Button::RightBumper, true);
+    ASSERT_EQ(app.hud.rebindPadModifier, static_cast<int>(Button::RightBumper));
+    ui->RequestLoadDocument("play_together.rml");
+    ui->Update();
+    ASSERT_NE(ui->GetContext()->GetDocument("play_together"), nullptr);
+    EXPECT_EQ(app.hud.rebindCaptureAction, -1);
+    EXPECT_FALSE(app.hud.rebindCapturePad);
+    EXPECT_EQ(app.hud.rebindPadModifier, -1);
+    Set(Button::RightBumper, false);
+    EXPECT_EQ(router.NavigationOwner(), App::InputOwner::RmlUi);
+    EXPECT_FALSE(config.user().pad_binds.contains("NextTool"));
+}
+
+TEST_F(HudPadTest, RebindingPackKeepsTheAdvertisedCloseButtonsAndEatShortcut) {
+    namespace App = Luminumbra::Client::App;
+    namespace UI = Luminumbra::Client::UI;
+    config.user().pad_binds = {{"Grab", "Back"}, {"Pack", "Y"}};
+    pad.SetBindings(App::ResolvePadBindings(config));
+    ASSERT_EQ(pad.Bindings().Get(Luminumbra::Client::InputAction::Pack), Button::Y);
+    game_state = std::make_unique<App::HudGameState>();
+    app.hud.game = game_state.get();
+    game_state->containerScreen.Bind(*ui);
+    for (const auto close : {Button::B, Button::Back}) {
+        App::SetContainerOpen(context.window(), App::ContainerScreen::kPackOnly);
+        Frame();
+        auto* page = ui->GetContext()->GetDocument("container");
+        ASSERT_NE(page, nullptr);
+        EXPECT_NE(page->GetInnerRML().find("B or Back always closes"), std::string::npos);
+        UI::ContainerView view;
+        view.pack.resize(1);
+        view.pack.front().name = "Berries";
+        view.pack.front().can_eat = true;
+        UI::DrawContainer(*page, view);
+        int eats = 0;
+        UI::BindContainer(*page,
+                          {.drop = {},
+                           .hold = {},
+                           .eat =
+                               [&](UI::ItemSpot spot) {
+                                   EXPECT_EQ(spot.side, UI::ItemSide::Pack);
+                                   EXPECT_EQ(spot.slot, 0u);
+                                   ++eats;
+                               },
+                           .take_all = {}});
+        ui->Update();
+        Tap(Button::Y);
+        EXPECT_EQ(eats, 1);
+        EXPECT_NE(app.hud.containerOpen, 0u);
+        Tap(close);
+        EXPECT_EQ(app.hud.containerOpen, 0u);
+        EXPECT_TRUE(router.GameplayAllowed());
+    }
+}
+
 TEST_F(HudPadTest, StartSavesSettingsBeforeResuming) {
     int saves = 0;
     std::string saved_button;
@@ -890,6 +1037,12 @@ TEST(ContainerPageTest, ShowsTheContentsAndItsButtonsSayWhichPlaceWasMeant) {
     ui.Update();
     auto* page = FindDocumentByBodyId(ui.GetContext(), "container");
     ASSERT_NE(page, nullptr);
+    EXPECT_FALSE(Shown(page, "notification"));
+    ui.ShowMessage("Your pack is full.");
+    EXPECT_TRUE(Shown(page, "notification"));
+    auto* message = page->GetElementById("notification_text");
+    ASSERT_NE(message, nullptr);
+    EXPECT_EQ(message->GetInnerRML(), "Your pack is full.");
 
     UI::ContainerView view;
     view.title = "Chest";

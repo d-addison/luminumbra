@@ -225,7 +225,6 @@ bool HandleContainerVerbs(const PlayerVerbs& verbs,
     auto& game = *verbs.app.hud.game;
     auto& edges = verbs.app.interactions;
     const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
-    verbs.app.hud.putAwayPossible = ContainerScreen::CanPutAway(hands);
     if (verbs.Pressed(IA::PutAway, edges.putAway)) {
         game.containerScreen.PutAway(hands, now);
     }
@@ -248,10 +247,10 @@ bool HandleContainerVerbs(const PlayerVerbs& verbs,
     return true;
 }
 
-void CancelWorldUse(HudState& hud) {
+void CancelWorldUse(HudState& hud, bool other_held) {
     if (hud.game) {
         hud.game->plantUse.Leave(false);
-        hud.game->hearthUse.Leave(false, false);
+        hud.game->hearthUse.Leave(false, other_held);
         hud.game->usePrompt.clear();
     }
 }

@@ -51,8 +51,8 @@ using Input::PadBinding;
 [[nodiscard]] Input::GamepadBindings
 ResolvePadBindings(const luminumbra::core::SystemConfig& config);
 // Apply migration to the loaded settings before edits or a controls checkpoint.
-[[nodiscard]] Input::GamepadBindings
-LoadPadBindings(luminumbra::core::SystemConfig& config, std::string* report = nullptr);
+[[nodiscard]] Input::GamepadBindings LoadPadBindings(luminumbra::core::SystemConfig& config,
+                                                     std::string* report = nullptr);
 
 // Changes one binding and saves it in `config`. Returns why it was refused, or nothing.
 // kNoMouseButton and nullopt clear the binding.
@@ -64,12 +64,13 @@ BindMouseButton(luminumbra::core::SystemConfig& config, InputAction action, int 
 // Mouse and controller buttons that saved settings already use twice; empty when none.
 [[nodiscard]] std::string DescribeButtonConflicts(const luminumbra::core::SystemConfig& config);
 
+void CancelBindingCapture(ClientAppContext& app);
 // While a binding is being captured. Each returns true when it consumed the event and the
 // capture ended; app.hud.rebindStatus then says whether the change was refused.
 [[nodiscard]] bool
 CaptureMouseBinding(ClientAppContext& app, luminumbra::core::SystemConfig& config, int button);
 // A bumper held first makes a two-button binding; a bumper pressed and released alone binds
-// itself. Guide stays with the system.
+// itself. Back alone binds on release, Back+B cancels and Back+X clears.
 [[nodiscard]] bool CapturePadBinding(ClientAppContext& app,
                                      luminumbra::core::SystemConfig& config,
                                      Input::GamepadInput& pad);

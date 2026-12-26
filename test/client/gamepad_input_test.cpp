@@ -1091,6 +1091,46 @@ TEST(GamepadTools, ViewTappedOpensThePackAndHeldPutsAway) {
     EXPECT_TRUE(Pressed(at(4.0), InputAction::Pack));
 }
 
+TEST(GamepadTools, EitherReleaseEndsThePackChordExactlyOnce) {
+    using Button = GamepadButton;
+    for (const auto first : {Button::RightBumper, Button::Back}) {
+        for (const auto duration : {0.1, kPadHoldSeconds}) {
+            Rig rig;
+            auto layout = rig.pad.Bindings();
+            for (const auto action : {InputAction::Pack, InputAction::PutAway})
+                layout.Bind(action, Button::Back, Button::RightBumper);
+            rig.pad.SetBindings(layout);
+            rig.pad.SetModeContext({.put_away_possible = true});
+            Set(rig, Button::RightBumper, true);
+            EXPECT_TRUE(Quiet(rig.Poll()));
+            Set(rig, Button::Back, true);
+            EXPECT_TRUE(Quiet(rig.Poll()));
+            rig.pad.SetModeContext({.seconds = duration, .put_away_possible = true});
+            Set(rig, first, false);
+            const auto frame = rig.Poll();
+            EXPECT_EQ(Pressed(frame, InputAction::Pack), duration < kPadHoldSeconds);
+            EXPECT_EQ(Pressed(frame, InputAction::PutAway), duration >= kPadHoldSeconds);
+            EXPECT_EQ(frame.pressed.count(), 1u);
+            EXPECT_TRUE(Quiet(rig.Poll()));
+            Set(rig, Button::RightBumper, false);
+            Set(rig, Button::Back, false);
+            EXPECT_TRUE(Quiet(rig.Poll()));
+            EXPECT_EQ(rig.pad.Tool(), PadTool::Hands);
+        }
+    }
+}
+
+TEST(GamepadTools, LateModifierStillCancelsPlainPackTap) {
+    Rig rig;
+    rig.pad.SetModeContext({.put_away_possible = true});
+    Set(rig, GamepadButton::Back, true);
+    ASSERT_TRUE(Quiet(rig.Poll()));
+    Set(rig, GamepadButton::LeftBumper, true);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    Set(rig, GamepadButton::Back, false);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+}
+
 TEST(GamepadTools, ModifierReleaseCannotBecomeDigOrFireUse) {
     Rig rig;
     SelectTool(rig, PadTool::Spade);
@@ -1303,6 +1343,23 @@ TEST(GamepadTools, SharedAscentReturnsToHandsWithoutReplayingTheSpadeTrigger) {
     rig.pad.SetModeContext({.swimming = true});
     EXPECT_TRUE(Quiet(rig.Poll()));
     EXPECT_EQ(rig.pad.Tool(), PadTool::Seeds);
+}
+
+TEST(GamepadTools, EnteringNoclipFreesSharedAscentAndTheToolTrigger) {
+    Rig rig;
+    SelectTool(rig, PadTool::Spade);
+    Set(rig, GamepadButton::RightTrigger, true);
+    ASSERT_TRUE(Pressed(rig.Poll(), InputAction::TerrainDig));
+    rig.pad.SetModeContext({.noclip = true});
+    EXPECT_EQ(rig.pad.Tool(), PadTool::Hands);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    Set(rig, GamepadButton::RightTrigger, false);
+    rig.Poll();
+    Set(rig, GamepadButton::RightBumper, true);
+    EXPECT_TRUE(Held(rig.Poll(), InputAction::NoclipUp));
+    Set(rig, GamepadButton::RightBumper, false);
+    EXPECT_TRUE(Quiet(rig.Poll()));
+    EXPECT_EQ(rig.pad.Tool(), PadTool::Hands);
 }
 
 TEST(GamepadTools, ASeparateToolChordStillCyclesWhileSwimming) {

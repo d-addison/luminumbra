@@ -1,6 +1,7 @@
 #include "app/PlayerChoices.h"
 
 #include "app/ClientAppContext.h"
+#include "app/InputCallbacks.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/BindingRules.h"
 #include "player/LocalBodyHost.h"
@@ -148,6 +149,10 @@ std::string MouseButtonLabel(int button) {
 }
 
 std::string KeyDisplayLabel(int key) {
+    if (key >= GLFW_KEY_F1 && key <= GLFW_KEY_F25)
+        return "F" + std::to_string(key - GLFW_KEY_F1 + 1);
+    if (key >= GLFW_KEY_KP_0 && key <= GLFW_KEY_KP_9)
+        return "Keypad " + std::to_string(key - GLFW_KEY_KP_0);
     switch (key) {
         case GLFW_KEY_UNKNOWN:
             return {};
@@ -168,6 +173,57 @@ std::string KeyDisplayLabel(int key) {
             return "Esc";
         case GLFW_KEY_TAB:
             return "Tab";
+        case GLFW_KEY_BACKSPACE:
+            return "Backspace";
+        case GLFW_KEY_INSERT:
+            return "Insert";
+        case GLFW_KEY_DELETE:
+            return "Delete";
+        case GLFW_KEY_RIGHT:
+            return "Right";
+        case GLFW_KEY_LEFT:
+            return "Left";
+        case GLFW_KEY_DOWN:
+            return "Down";
+        case GLFW_KEY_UP:
+            return "Up";
+        case GLFW_KEY_PAGE_UP:
+            return "Page Up";
+        case GLFW_KEY_PAGE_DOWN:
+            return "Page Down";
+        case GLFW_KEY_HOME:
+            return "Home";
+        case GLFW_KEY_END:
+            return "End";
+        case GLFW_KEY_CAPS_LOCK:
+            return "Caps Lock";
+        case GLFW_KEY_SCROLL_LOCK:
+            return "Scroll Lock";
+        case GLFW_KEY_NUM_LOCK:
+            return "Num Lock";
+        case GLFW_KEY_PRINT_SCREEN:
+            return "Print Screen";
+        case GLFW_KEY_PAUSE:
+            return "Pause";
+        case GLFW_KEY_KP_DECIMAL:
+            return "Keypad .";
+        case GLFW_KEY_KP_DIVIDE:
+            return "Keypad /";
+        case GLFW_KEY_KP_MULTIPLY:
+            return "Keypad *";
+        case GLFW_KEY_KP_SUBTRACT:
+            return "Keypad -";
+        case GLFW_KEY_KP_ADD:
+            return "Keypad +";
+        case GLFW_KEY_KP_ENTER:
+            return "Keypad Enter";
+        case GLFW_KEY_KP_EQUAL:
+            return "Keypad =";
+        case GLFW_KEY_LEFT_SUPER:
+        case GLFW_KEY_RIGHT_SUPER:
+            return "Super";
+        case GLFW_KEY_MENU:
+            return "Menu";
         case GLFW_KEY_LEFT_BRACKET:
             return "[";
         case GLFW_KEY_RIGHT_BRACKET:
@@ -179,14 +235,14 @@ std::string KeyDisplayLabel(int key) {
         default:
             break;
     }
-    if (const char* n = glfwGetKeyName(key, 0); n && n[0]) {
+    if (const char* n = IsPlayerKey(key) ? glfwGetKeyName(key, 0) : nullptr; n && n[0]) {
         std::string s(n);
         for (char& c : s) {
             c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         }
         return s;
     }
-    return "?";
+    return "Key " + std::to_string(key);
 }
 
 bool PadPrompts(const HudState& hud) {
@@ -277,9 +333,9 @@ bool RequiredButton(InputAction action) {
            action == InputAction::PutAway;
 }
 
-// A is the only confirm button on the pause page, including for camera entry.
-bool TakesMenuConfirm(InputAction action, const PadBinding& binding) {
-    return action == InputAction::Pause && binding.button == Button::A && !binding.modifier;
+bool TakesMenuNavigation(InputAction action, const PadBinding& binding) {
+    return action == InputAction::Pause && !binding.modifier &&
+           UiNavigationKey(binding.button, false) != GLFW_KEY_UNKNOWN;
 }
 
 const InputActionDef*
@@ -349,7 +405,7 @@ Input::GamepadBindings ResolveButtons(std::map<std::string, std::string>& saved,
         }
         const auto binding = ParsePadBinding(found->second);
         if (!binding || binding->button == Button::Guide || binding->modifier == Button::Guide ||
-            TakesMenuConfirm(action, *binding)) {
+            TakesMenuNavigation(action, *binding)) {
             restore(def);
         } else if (binding != PadBindingOf(defaults, action)) {
             fixed.Unbind(action);
@@ -398,6 +454,8 @@ Input::GamepadBindings LoadPadBindings(Config& config, std::string* report) {
 }
 
 std::string BindMouseButton(Config& config, InputAction action, int button) {
+    if (button < kNoMouseButton || button > GLFW_MOUSE_BUTTON_LAST)
+        return "Not changed: unavailable mouse button.";
     if (!AcceptsMouseButton(action))
         return button == kNoMouseButton
                    ? std::string()
@@ -425,8 +483,8 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
             binding->button == binding->modifier) {
             return "Not changed: unavailable controller button.";
         }
-        if (TakesMenuConfirm(action, *binding)) {
-            return "Not changed: A confirms a selection in the pause menu.";
+        if (TakesMenuNavigation(action, *binding)) {
+            return "Not changed: that button navigates the pause menu.";
         }
         if (const auto* other = PadConflict(pad, action, *binding)) {
             return "Not changed: " + PadBindingLabel(binding) + " conflicts with " +
@@ -438,7 +496,13 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
 }
 
 std::string DescribeButtonConflicts(const Config& config) {
-    const auto mouse = ResolveMouseButtons(config);
+    auto mouse = DefaultMouseButtons();
+    const auto& overrides = config.user().mouse_binds;
+    for (const auto& def : kInputActionDefs) {
+        const auto it = overrides.find(def.name);
+        if (it != overrides.end() && AcceptsMouseButton(def.action))
+            mouse[Index(def.action)] = it->second;
+    }
     std::string text;
     auto saved = config.user().pad_binds;
     ResolveButtons(saved, &text);
@@ -461,6 +525,12 @@ std::string DescribeButtonConflicts(const Config& config) {
     return text;
 }
 
+void CancelBindingCapture(ClientAppContext& app) {
+    if (app.hud.rebindCaptureAction >= 0 || app.hud.rebindCapturePad ||
+        app.hud.rebindPadModifier >= 0)
+        EndCapture(app, {});
+}
+
 bool CaptureMouseBinding(ClientAppContext& app, Config& config, int button) {
     const auto action = CapturedAction(app);
     if (!action || app.hud.rebindCapturePad)
@@ -481,7 +551,7 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
         EndCapture(app, {});
         return true;
     }
-    const auto finish = [&](const PadBinding& binding) {
+    const auto finish = [&](const std::optional<PadBinding>& binding) {
         EndCapture(app, BindPadButton(config, *action, binding));
         pad.SetBindings(LoadPadBindings(config));
         return true;
@@ -491,15 +561,23 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
     int& first = app.hud.rebindPadModifier;
     // A primary arriving on the release poll cannot complete the chord.
     if (first >= 0 && !held.test(static_cast<std::size_t>(first))) {
-        return finish({static_cast<Button>(first), std::nullopt});
+        return finish(PadBinding{static_cast<Button>(first), std::nullopt});
     }
     if (first < 0) {
-        for (const auto bumper : {Button::LeftBumper, Button::RightBumper}) {
-            if (pressed.test(Index(bumper))) {
-                first = static_cast<int>(bumper);
+        for (const auto leader : {Button::Back, Button::LeftBumper, Button::RightBumper}) {
+            if (pressed.test(Index(leader))) {
+                first = static_cast<int>(leader);
                 break;
             }
         }
+    }
+    // Keep B, X and Back available as bindings, including bumper chords.
+    if (first == static_cast<int>(Button::Back)) {
+        if (pressed.test(Index(Button::B))) {
+            CancelBindingCapture(app);
+            return true;
+        }
+        return pressed.test(Index(Button::X)) && finish(std::nullopt);
     }
     for (std::size_t i = 0; i < pressed.size(); ++i) {
         const auto button = static_cast<Button>(i);
@@ -507,9 +585,9 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
             continue;
         }
         if (first >= 0) {
-            return finish({button, static_cast<Button>(first)});
+            return finish(PadBinding{button, static_cast<Button>(first)});
         }
-        return finish({button, std::nullopt});
+        return finish(PadBinding{button, std::nullopt});
     }
     return false;
 }
@@ -538,6 +616,7 @@ void WirePlayerChoices(SettingsBridge& bridge, PlayerChoicesHost host) {
         if (live)
             live();
     };
+    LoadKeyboardAndMouseBindings(config, app.hud.rebindStatus);
     pad.SetBindings(LoadPadBindings(config, &app.hud.rebindStatus));
 
     bridge.GetKeybind = [&config, key = std::move(bridge.GetKeybind)](const std::string& name) {
@@ -556,18 +635,23 @@ void WirePlayerChoices(SettingsBridge& bridge, PlayerChoicesHost host) {
                 : std::string();
         return label.empty() ? std::string("not set") : label;
     };
-    bridge.GetKeybindStatus = [&config, keys = std::move(bridge.GetKeybindStatus)] {
-        std::string status = keys ? keys() : std::string();
-        const auto buttons = DescribeButtonConflicts(config);
-        if (!status.empty() && !buttons.empty()) {
-            status += "; ";
-        }
-        return status + buttons;
+    bridge.GetKeybindStatus = [&app, &config, keys = std::move(bridge.GetKeybindStatus)] {
+        std::string status = app.hud.rebindStatus;
+        const auto append = [&](const std::string& text) {
+            if (!status.empty() && !text.empty())
+                status += "; ";
+            status += text;
+        };
+        if (keys)
+            append(keys());
+        append(DescribeButtonConflicts(config));
+        return status;
     };
     // Both captures share the keyboard's start, which finds the action and clears the status.
     const auto begin =
         std::make_shared<std::function<void(const std::string&)>>(std::move(bridge.BeginRebind));
     const auto start = [&app, begin](const std::string& name, bool pad_button) {
+        app.hud.rebindStatus.clear();
         app.hud.rebindCapturePad = pad_button;
         app.hud.rebindPadModifier = -1;
         if (*begin)
@@ -580,19 +664,25 @@ void WirePlayerChoices(SettingsBridge& bridge, PlayerChoicesHost host) {
         start(name, true);
     };
 
-    bridge.ResetControls = [&config, apply, keys = std::move(bridge.ResetControls)] {
+    bridge.CancelRebind = [&app] {
+        CancelBindingCapture(app);
+    };
+    bridge.ResetControls = [&app, &config, apply, keys = std::move(bridge.ResetControls)] {
+        EndCapture(app, {});
         config.user().mouse_binds.clear();
         config.user().pad_binds.clear();
         if (keys)
             keys();
         apply();
     };
-    bridge.ControlsCheckpoint = [&config,
+    bridge.ControlsCheckpoint = [&app,
+                                 &config,
                                  apply,
                                  keys = std::move(bridge.ControlsCheckpoint),
                                  mouse = config.user().mouse_binds,
                                  buttons = config.user().pad_binds](bool restore) mutable {
         if (restore) {
+            EndCapture(app, {});
             config.user().mouse_binds = mouse;
             config.user().pad_binds = buttons;
         } else {

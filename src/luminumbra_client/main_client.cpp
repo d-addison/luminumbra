@@ -2736,6 +2736,7 @@ int main(int argc, char* argv[]) {
     // can be applied immediately. Never hashed; missing overlay -> struct defaults.
     g_systemConfig = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(
         root_dir, luminumbra::core::SystemConfig::DefaultUserOverlayPath());
+    Luminumbra::Client::LoadKeyboardAndMouseBindings(g_systemConfig, g_app.hud.rebindStatus);
     runtime_state_recorder.bind_audio_acceptance(audioManager,
                                                  g_systemConfig,
                                                  g_uiManager,
@@ -3442,6 +3443,14 @@ int main(int argc, char* argv[]) {
         inputCallbackBindings.windowState = &g_windowState;
         inputCallbackBindings.camera = &g_camera;
         inputCallbackBindings.uiManager = &g_uiManager;
+        inputCallbackBindings.canPutAway = [&] {
+            if (!gameSession || !g_localPlayer)
+                return false;
+            const auto body =
+                gameSession.visiting() && together ? together->body_id() : LoneAvatar(*gameSession);
+            return ContainerScreen::CanPutAway(
+                {.session = *gameSession, .body = body, .send = {}, .pack = {}});
+        };
         glfwSetWindowUserPointer(window, &inputCallbackBindings);
         RefreshInputSettings(window);
         gamepadInput.SetBindings(
@@ -3757,7 +3766,7 @@ int main(int argc, char* argv[]) {
     // Player ownership marks a live gameplay presentation. Retiring it is the
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
-        gamepadInput.ResetTool();
+        ResetPlayerInput(inputCallbackBindings, gamepadInput);
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
@@ -4670,8 +4679,6 @@ int main(int argc, char* argv[]) {
             return "";
         };
         sb.GetKeybindStatus = [&]() -> std::string {
-            if (!g_app.hud.rebindStatus.empty())
-                return g_app.hud.rebindStatus;
             return Luminumbra::Client::DescribeBindingConflicts(
                 [&](const auto& def) { return g_systemConfig.keybind(def.name, def.default_key); });
         };

@@ -718,6 +718,62 @@ TEST_F(BodyDeviceParity, ToggledHoldsLatch) {
     }
 }
 
+TEST_F(BodyDeviceParity, PadDisconnectPreservesKeyboardAndMouseToggles) {
+    Luminumbra::Client::BodyBindingConfig config;
+    config.toggle.set(Idx(InputAction::Sprint));
+    config.toggle.set(Idx(InputAction::Aim));
+    BodyCapture capture(config);
+    capture.OnKey(GLFW_KEY_LEFT_SHIFT, GLFW_PRESS);
+    capture.OnKey(GLFW_KEY_LEFT_SHIFT, GLFW_RELEASE);
+    capture.OnMouseButton(GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS);
+    capture.OnMouseButton(GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE);
+    PadRig rig;
+    rig.backend.Hold(GamepadButton::RightTrigger);
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    ASSERT_TRUE(capture.Active().test(Idx(InputAction::Use)));
+    rig.backend.Disconnect();
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    EXPECT_FALSE(capture.Active().test(Idx(InputAction::Use)));
+    EXPECT_TRUE(capture.Active().test(Idx(InputAction::Sprint)));
+    EXPECT_TRUE(capture.Active().test(Idx(InputAction::Aim)));
+    capture.OnFocus(false);
+    EXPECT_TRUE(capture.Active().none());
+}
+
+TEST_F(BodyDeviceParity, ControllerBackLeavesDeveloperCaptureBeforeClosingConsole) {
+    namespace App = Luminumbra::Client::App;
+    OpenCallbacks();
+    if (HasFatalFailure())
+        return;
+    App::SetGamePaused(window_, true);
+    Tap(GLFW_KEY_F1);
+    ASSERT_TRUE(console_.IsOpen());
+    const auto original = console_.Bindings().Get("console.toggle");
+    console_.BeginRebind("console.toggle");
+    ASSERT_TRUE(console_.IsCapturing());
+    EndOfBatch();
+    ASSERT_EQ(router_.NavigationOwner(), App::InputOwner::Unfocused);
+    PadRig rig;
+    const auto poll = [&] {
+        rig.pad.Poll(Gate());
+        App::DispatchUiNavigation(window_, rig.pad);
+    };
+    rig.backend.Hold(GamepadButton::B);
+    poll();
+    ASSERT_FALSE(console_.IsCapturing());
+    EXPECT_EQ(console_.Bindings().Get("console.toggle"), original);
+    EXPECT_EQ(router_.NavigationOwner(), App::InputOwner::Developer);
+    poll();
+    EXPECT_TRUE(console_.IsOpen());
+    rig.backend.Release(GamepadButton::B);
+    poll();
+    rig.backend.Hold(GamepadButton::B);
+    poll();
+    EXPECT_FALSE(console_.IsOpen());
+    EXPECT_TRUE(app_.hud.paused);
+    EXPECT_EQ(router_.NavigationOwner(), App::InputOwner::RmlUi);
+}
+
 TEST_F(BodyDeviceParity, ControllerBackRestoresPauseBeforeReturningToPlay) {
     OpenCallbacks();
     if (HasFatalFailure())

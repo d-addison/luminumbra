@@ -331,7 +331,10 @@ void BodyCapture::Neutralize(Scope scope, bool withdraw) {
     }
     if (scope == Scope::All)
         m_look.Clear();
-    m_latch.Clear();
+    // A disconnected controller releases its physical holds. Toggles are shared
+    // across devices and can still be switched off with a key or mouse button.
+    if (scope != Scope::Pad)
+        m_latch.Clear();
     Update({});
 }
 

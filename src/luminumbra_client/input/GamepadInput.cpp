@@ -163,16 +163,17 @@ bool GamepadInput::CanCycleTool() const {
 }
 
 void GamepadInput::RestoreHandsIfStranded() {
-    if (m_context.swimming && m_tool != PadTool::Hands && !CanCycleTool()) {
+    if ((m_context.swimming || m_context.noclip) && m_tool != PadTool::Hands && !CanCycleTool()) {
         ChangeTool(PadTool::Hands, m_pressure);
     }
 }
 
 void GamepadInput::SetModeContext(const PadModeContext& context) {
-    const bool entering_water = context.swimming && !m_context.swimming;
+    const bool entering_ascent =
+        (context.swimming && !m_context.swimming) || (context.noclip && !m_context.noclip);
     m_context = context;
-    // A separate keyboard or mouse press may still cycle tools once in the water.
-    if (entering_water) {
+    // A separate keyboard or mouse press may still cycle tools after entry.
+    if (entering_ascent) {
         RestoreHandsIfStranded();
     }
 }
@@ -257,7 +258,7 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     m_navigationHeld = down;
     const auto blocked = gate.gameplay_allowed ? m_quarantined : m_navigationBlocked;
     ClaimButtons(gate, down & ~blocked, m_pressure & ~blocked);
-    m_menuPressed = NavigationPressed(InputAction::Pause);
+    m_menuPressed = InScope(InputAction::Pause, gate) && NavigationPressed(InputAction::Pause);
     if (gate.gameplay_allowed) {
         m_navigationPressed.reset();
     }
@@ -334,7 +335,7 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
 
 bool GamepadInput::InScope(InputAction action, const GamepadGate& gate) const {
     if (action == InputAction::Pause) {
-        return true;
+        return !gate.free_camera;
     }
     if (gate.free_camera) {
         return CameraOnly(action) || CameraMotion(action);
@@ -439,7 +440,10 @@ void GamepadInput::ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, 
     const bool pressed = frame.pressed.test(kPack);
     frame.pressed.reset(kPutAway);
     frame.held.reset(kPutAway);
-    const bool still_down = down.test(Index(*button));
+    // Either physical release ends the gesture. Losing a claim while both
+    // buttons are down still cancels it without producing a tap.
+    const auto modifier = m_bindings.Modifier(InputAction::Pack);
+    const bool still_down = down.test(Index(*button)) && (!modifier || down.test(Index(*modifier)));
     if (interrupted || (still_down && !frame.held.test(kPack))) {
         m_holdSince.reset();
         return;

@@ -196,6 +196,199 @@ TEST_F(PlayerChoicesTest, AMouseButtonChosenInSettingsWorksInPlay) {
     EXPECT_FALSE(player_->DeviceHeld(InputAction::Interact));
 }
 
+TEST_F(PlayerChoicesTest, MenuNavigationIsReservedDuringCaptureAndLoad) {
+    using Button = GamepadButton;
+    config_.user().keybinds = {{"Screenshot", GLFW_KEY_F9},
+                               {"FarmFertilize", GLFW_KEY_F8},
+                               {"LeanRight", GLFW_KEY_F7},
+                               {"BankRight", GLFW_KEY_F6},
+                               {"Jump", GLFW_KEY_F5},
+                               {"NoclipUp", GLFW_KEY_F4}};
+    const auto good = config_.user().keybinds;
+    for (const auto action : {InputAction::Pause, InputAction::Pack}) {
+        const auto& def = Client::kInputActionDefs[At(action)];
+        for (const int key : {GLFW_KEY_ENTER,
+                              GLFW_KEY_KP_ENTER,
+                              GLFW_KEY_TAB,
+                              GLFW_KEY_SPACE,
+                              GLFW_KEY_UP,
+                              GLFW_KEY_DOWN,
+                              GLFW_KEY_LEFT,
+                              GLFW_KEY_RIGHT,
+                              GLFW_KEY_H,
+                              GLFW_KEY_E,
+                              GLFW_KEY_X}) {
+            if (action == InputAction::Pause &&
+                (key == GLFW_KEY_H || key == GLFW_KEY_E || key == GLFW_KEY_X))
+                continue;
+            SCOPED_TRACE(key);
+            bridge_.BeginRebind(def.name);
+            Key(key);
+            EXPECT_LT(app_.hud.rebindCaptureAction, 0);
+            EXPECT_FALSE(app_.hud.rebindStatus.empty());
+            EXPECT_EQ(config_.user().keybinds, good);
+            config_.user().keybinds[def.name] = key;
+            EXPECT_EQ(Client::ResolvePlayerKeys(config_)[At(action)], def.default_key);
+            Client::LoadKeyboardAndMouseBindings(config_, app_.hud.rebindStatus);
+            EXPECT_EQ(config_.user().keybinds, good);
+        }
+    }
+    for (const auto button : {Button::A,
+                              Button::RightBumper,
+                              Button::DpadUp,
+                              Button::DpadDown,
+                              Button::DpadLeft,
+                              Button::DpadRight}) {
+        const PadBinding plain{button, std::nullopt};
+        SCOPED_TRACE(PadBindingText(plain));
+        // Free the navigation buttons, including chords with those primaries.
+        auto& saved = config_.user().pad_binds;
+        saved = {{"Jump", ""},
+                 {"PaceUp", ""},
+                 {"PaceDown", ""},
+                 {"Interact", ""},
+                 {"InteractOther", ""},
+                 {"NoclipUp", ""},
+                 {"FarmWater", ""},
+                 {"FarmFertilize", ""},
+                 {"Guard", ""},
+                 {"NextTool", "LeftBumper+LeftStick"},
+                 {"Traverse", ""},
+                 {"StanceTrimUp", ""},
+                 {"StanceTrimDown", ""},
+                 {"BankLeft", ""},
+                 {"BankRight", ""}};
+        EXPECT_FALSE(BindPadButton(config_, InputAction::Pause, plain).empty());
+        saved["Pause"] = PadBindingText(plain);
+        EXPECT_EQ(LoadPadBindings(config_).Get(InputAction::Pause), Button::Start);
+        EXPECT_FALSE(saved.contains("Pause"));
+    }
+}
+
+TEST_F(PlayerChoicesTest, DamagedBindingsAreRepairedBeforeEditingAndSwapsSurvive) {
+    config_.OverlayUserFromJsonString(R"({
+        "user": {
+            "controls": {
+                "MoveForward": -1, "Interact": 256, "Pack": 500, "MoveBack": 0,
+                "Jump": 10, "Crouch": 350, "LeanLeft": 4294967352,
+                "MoveLeft": 68, "MoveRight": 65, "Pause": 87, "Aim": 280,
+                "Reload": 280, "FarmPlant": 340, "FarmWater": 270, "NextTool": 300,
+                "Future": 432
+            },
+            "mouse_binds": {
+                "Use": 1, "Aim": 0, "Melee": -1, "Interact": 4294967296,
+                "Jump": 4, "Crouch": 4, "Sprint": 1, "Pack": 8, "Future": 9
+            },
+            "pad_binds": {"Pause": "A", "Interact": "RightBumper+X"}
+        }
+    })");
+    const auto keys = Client::ResolvePlayerKeys(config_);
+    const auto mouse = Client::ResolveMouseButtons(config_);
+    EXPECT_FALSE(config_.user().keybinds.contains("LeanLeft"));
+    EXPECT_FALSE(config_.user().mouse_binds.contains("Interact"));
+    for (const auto action : {InputAction::MoveForward,
+                              InputAction::MoveBack,
+                              InputAction::Jump,
+                              InputAction::Crouch,
+                              InputAction::Interact,
+                              InputAction::Pack,
+                              InputAction::LeanLeft,
+                              InputAction::Pause,
+                              InputAction::Reload,
+                              InputAction::FarmPlant,
+                              InputAction::FarmWater,
+                              InputAction::NextTool}) {
+        const auto& def = Client::kInputActionDefs[At(action)];
+        EXPECT_EQ(keys[At(action)], def.default_key) << def.name;
+    }
+    EXPECT_EQ(keys[At(InputAction::MoveLeft)], GLFW_KEY_D);
+    EXPECT_EQ(keys[At(InputAction::MoveRight)], GLFW_KEY_A);
+    EXPECT_EQ(keys[At(InputAction::Aim)], GLFW_KEY_CAPS_LOCK);
+    EXPECT_EQ(mouse[At(InputAction::Use)], GLFW_MOUSE_BUTTON_RIGHT);
+    EXPECT_EQ(mouse[At(InputAction::Aim)], GLFW_MOUSE_BUTTON_LEFT);
+    EXPECT_EQ(mouse[At(InputAction::Jump)], 4);
+    for (const auto action : {InputAction::Crouch,
+                              InputAction::Sprint,
+                              InputAction::Pack,
+                              InputAction::Interact,
+                              InputAction::Melee})
+        EXPECT_EQ(mouse[At(action)], Client::kNoMouseButton);
+    WireChoices();
+    const auto status = bridge_.GetKeybindStatus();
+    EXPECT_NE(status.find("Keyboard move forward"), std::string::npos);
+    EXPECT_NE(status.find("Mouse crouch"), std::string::npos);
+    EXPECT_NE(status.find("Controller pause"), std::string::npos);
+    EXPECT_EQ(bridge_.GetPadBinding("Interact"), "RB + X");
+    EXPECT_EQ(config_.user().keybinds.size(), 4u);
+    EXPECT_EQ(config_.user().keybinds.at("Future"), 432);
+    EXPECT_EQ(config_.user().mouse_binds.size(), 5u);
+    EXPECT_EQ(config_.user().mouse_binds.at("Future"), 9);
+    EXPECT_EQ(Client::ResolvePlayerKeys(config_), keys);
+    EXPECT_EQ(Client::ResolveMouseButtons(config_), mouse);
+    bridge_.BeginRebind("Aim");
+    Key(GLFW_KEY_F9);
+    EXPECT_EQ(player_->key(InputAction::Aim), GLFW_KEY_F9);
+    EXPECT_EQ(player_->key(InputAction::Reload), GLFW_KEY_4);
+    EXPECT_EQ(BindMouseButton(config_, InputAction::Jump, Client::kNoMouseButton), "");
+    EXPECT_EQ(Client::ResolveMouseButtons(config_)[At(InputAction::Crouch)],
+              Client::kNoMouseButton);
+}
+
+TEST_F(PlayerChoicesTest, BindingStatusKeepsKeyboardAndMouseWarningsAlongsideRepairs) {
+    Client::SettingsBridge settings;
+    settings.GetKeybindStatus = [&] {
+        return Client::DescribeBindingConflicts(
+            [&](const auto& def) { return config_.keybind(def.name, def.default_key); });
+    };
+    config_.user().pad_binds["Pause"] = "A";
+    WirePlayerChoices(settings,
+                      {.app = app_,
+                       .config = config_,
+                       .pad = pad_,
+                       .apply = {},
+                       .set_color_vision = {},
+                       .set_language = {}});
+    config_.user().keybinds["Jump"] = GLFW_KEY_W;
+    config_.user().mouse_binds["Sprint"] = GLFW_MOUSE_BUTTON_RIGHT;
+    const auto status = settings.GetKeybindStatus();
+    EXPECT_NE(status.find("Controller pause"), std::string::npos);
+    EXPECT_NE(status.find("move forward and jump"), std::string::npos);
+    EXPECT_NE(status.find("sprint and aim"), std::string::npos);
+}
+
+TEST(PlayerChoicesRules, RestoringADefaultRechecksEarlierOverrides) {
+    SystemConfig config;
+    config.user().keybinds = {{"MoveForward", GLFW_KEY_S}, {"MoveBack", GLFW_KEY_A}};
+    config.user().mouse_binds = {{"Use", GLFW_MOUSE_BUTTON_RIGHT},
+                                 {"Aim", GLFW_MOUSE_BUTTON_MIDDLE}};
+    std::string report;
+    Client::LoadKeyboardAndMouseBindings(config, report);
+    EXPECT_TRUE(config.user().keybinds.empty());
+    EXPECT_TRUE(config.user().mouse_binds.empty());
+    EXPECT_EQ(Client::ResolvePlayerKeys(config), Client::BodyCapture::DefaultKeys());
+    EXPECT_EQ(Client::ResolveMouseButtons(config), Client::DefaultMouseButtons());
+    EXPECT_FALSE(report.empty());
+}
+
+TEST_F(PlayerChoicesTest, NonPrintingKeysHaveReadableLabels) {
+    for (int key = GLFW_KEY_F1; key <= GLFW_KEY_F25; ++key)
+        EXPECT_EQ(KeyDisplayLabel(key), "F" + std::to_string(key - GLFW_KEY_F1 + 1));
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_LEFT), "Left");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_UP), "Up");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_BACKSPACE), "Backspace");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_INSERT), "Insert");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_DELETE), "Delete");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_PAGE_UP), "Page Up");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_PAGE_DOWN), "Page Down");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_HOME), "Home");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_END), "End");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_KP_ENTER), "Keypad Enter");
+    EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_KP_3), "Keypad 3");
+    bridge_.BeginRebind("Interact");
+    Key(GLFW_KEY_F8);
+    EXPECT_EQ(ActionPrompt(app_.hud, *player_, InputAction::Interact), "F8");
+}
+
 TEST_F(PlayerChoicesTest, AMouseButtonInUseIsRefusedAndNamed) {
     const auto mouse = Client::ResolveMouseButtons(config_);
     ASSERT_NE(mouse[At(InputAction::Use)], Client::kNoMouseButton);
@@ -257,6 +450,83 @@ TEST_F(PlayerChoicesTest, ClearingPackCannotRemoveEitherRoute) {
     EXPECT_EQ(swapped.Get(InputAction::Pack), GamepadButton::Y);
     EXPECT_EQ(swapped.Get(InputAction::PutAway), GamepadButton::Y);
     EXPECT_EQ(swapped.Get(InputAction::Grab), GamepadButton::Back);
+}
+
+TEST_F(PlayerChoicesTest, ControllerCanCancelClearAndStillBindBack) {
+    using Button = GamepadButton;
+    PadFrame({});
+    SetGamePaused(window_, true);
+    bridge_.BeginPadRebind("Crouch");
+    PadFrame({Button::Back});
+    ASSERT_TRUE(app_.hud.rebindCapturePad);
+    PadFrame({Button::Back, Button::B});
+    EXPECT_LT(app_.hud.rebindCaptureAction, 0);
+    EXPECT_FALSE(app_.hud.rebindCapturePad);
+    EXPECT_TRUE(config_.user().pad_binds.empty());
+    EXPECT_TRUE(app_.hud.rebindStatus.empty());
+    EXPECT_TRUE(app_.hud.paused);
+    PadFrame({});
+    bridge_.BeginPadRebind("Crouch");
+    PadFrame({Button::Back, Button::X});
+    EXPECT_FALSE(pad_.Bindings().Get(InputAction::Crouch));
+    EXPECT_EQ(config_.user().pad_binds.at("Crouch"), "");
+    PadFrame({});
+    bridge_.BeginPadRebind("Pause");
+    PadFrame({Button::Back, Button::X});
+    EXPECT_EQ(pad_.Bindings().Get(InputAction::Pause), Button::Start);
+    EXPECT_FALSE(app_.hud.rebindStatus.empty());
+    PadFrame({});
+    bridge_.BeginPadRebind("Pack");
+    PadFrame({Button::Back});
+    PadFrame({});
+    EXPECT_EQ(config_.user().pad_binds.at("Pack"), "Back");
+    PadFrame({Button::B});
+    EXPECT_FALSE(app_.hud.paused);
+}
+
+TEST_F(PlayerChoicesTest, LosingFocusForgetsPendingButtonsWithoutBindingThem) {
+    PadFrame({});
+    for (const auto first :
+         {GamepadButton::LeftBumper, GamepadButton::RightBumper, GamepadButton::Back}) {
+        bridge_.BeginPadRebind("Screenshot");
+        PadFrame({first});
+        ASSERT_EQ(app_.hud.rebindPadModifier, static_cast<int>(first));
+        window_focus_callback(window_, GLFW_FALSE);
+        PadFrame({});
+        window_focus_callback(window_, GLFW_TRUE);
+        PadFrame({});
+        EXPECT_TRUE(app_.hud.rebindCapturePad);
+        EXPECT_GE(app_.hud.rebindCaptureAction, 0);
+        EXPECT_EQ(app_.hud.rebindPadModifier, -1);
+        EXPECT_TRUE(config_.user().pad_binds.empty());
+        Key(GLFW_KEY_ESCAPE);
+        EXPECT_LT(app_.hud.rebindCaptureAction, 0);
+        EXPECT_FALSE(app_.hud.rebindCapturePad);
+    }
+}
+
+TEST_F(PlayerChoicesTest, WorldAndPauseTransitionsDisarmCaptures) {
+    GameStateManager states;
+    SetGameState(window_, states, GameState::IN_GAME);
+    SetGamePaused(window_, true);
+    PadFrame({});
+    bridge_.BeginPadRebind("Screenshot");
+    PadFrame({GamepadButton::RightBumper});
+    ASSERT_GE(app_.hud.rebindPadModifier, 0);
+    SetGamePaused(window_, false);
+    EXPECT_FALSE(app_.hud.rebindCapturePad);
+    EXPECT_EQ(app_.hud.rebindPadModifier, -1);
+    EXPECT_EQ(app_.hud.rebindCaptureAction, -1);
+    EXPECT_TRUE(router_.GameplayAllowed());
+    bridge_.BeginRebind("Jump");
+    RefreshInputOwnership(window_);
+    ASSERT_EQ(router_.NavigationOwner(), InputOwner::Unfocused);
+    SetGameState(window_, states, GameState::MAIN_MENU);
+    EXPECT_EQ(router_.NavigationOwner(), InputOwner::RmlUi);
+    EXPECT_EQ(app_.hud.rebindCaptureAction, -1);
+    Key(GLFW_KEY_F8);
+    EXPECT_TRUE(config_.user().keybinds.empty());
+    EXPECT_TRUE(config_.user().pad_binds.empty());
 }
 
 TEST_F(PlayerChoicesTest, CaptureRequiresTheBumperOnThePrimaryPress) {
@@ -375,6 +645,26 @@ TEST_F(PlayerChoicesTest, RebindingWaterCannotReviveRejectedDig) {
     EXPECT_FALSE(saved.contains("TerrainDig"));
     bridge_.ControlsCheckpoint(true);
     EXPECT_EQ(saved, unrelated);
+}
+
+TEST_F(PlayerChoicesTest, CrouchStepsStanceOnEveryPressWithoutAHoldSetting) {
+    const auto* spec = Client::BodyVerbSpec(InputAction::Crouch);
+    ASSERT_NE(spec, nullptr);
+    EXPECT_EQ(spec->verb, body::verbs::kStanceStep);
+    EXPECT_FALSE(spec->hold);
+    EXPECT_FALSE(Client::BodyToggleable(InputAction::Crouch));
+    EXPECT_FALSE(bridge_.fields.contains(ToggleFieldId("Crouch")));
+    Client::BodyBindingConfig local;
+    local.toggle.set(At(InputAction::Crouch));
+    Client::BodyCapture capture(local);
+    for (int press = 0; press < 2; ++press) {
+        capture.OnKey(GLFW_KEY_LEFT_CONTROL, GLFW_PRESS);
+        capture.OnKey(GLFW_KEY_LEFT_CONTROL, GLFW_RELEASE);
+        const auto intent = capture.Seal({});
+        ASSERT_EQ(intent.edges.size(), 1u);
+        EXPECT_EQ(intent.edges.front().verb, body::verbs::kStanceStep);
+        EXPECT_EQ(intent.edges.front().direction, body::EdgeDirection::Down);
+    }
 }
 
 TEST_F(PlayerChoicesTest, FieldsSaveAndApplyAtOnce) {
@@ -503,6 +793,27 @@ TEST_F(PlayerChoicesTest, CameraButtonsMustBeDistinctAndCanMove) {
     EXPECT_FALSE(app_.hud.freeCamera.active());
 }
 
+TEST_F(PlayerChoicesTest, PauseChordsCannotStealCameraExitOrScreenshot) {
+    using Button = GamepadButton;
+    PadFrame({});
+    for (const auto primary : {Button::A, Button::B}) {
+        const PadBinding chord{primary, Button::RightBumper};
+        ASSERT_TRUE(BindPadButton(config_, InputAction::Pause, chord).empty());
+        pad_.SetBindings(ResolvePadBindings(config_));
+        Key(GLFW_KEY_P);
+        ASSERT_TRUE(app_.hud.freeCamera.active());
+        PadFrame({});
+        PadFrame({Button::RightBumper});
+        PadFrame({Button::RightBumper, primary});
+        EXPECT_FALSE(pad_.MenuPressed());
+        EXPECT_EQ(app_.hud.freeCamera.TakeScreenshotRequest(), primary == Button::A);
+        EXPECT_EQ(app_.hud.freeCamera.active(), primary == Button::A);
+        if (app_.hud.freeCamera.active())
+            Key(GLFW_KEY_ESCAPE);
+        PadFrame({});
+    }
+}
+
 TEST_F(PlayerChoicesTest, PauseCanMoveToAChordAndBackToStart) {
     const PadBinding confirm{GamepadButton::A, std::nullopt};
     EXPECT_FALSE(BindPadButton(config_, InputAction::Pause, confirm).empty());
@@ -548,6 +859,66 @@ TEST_F(PlayerChoicesTest, MouseToolClickBetweenPollsCyclesOnce) {
     EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Seeds);
     PadFrame({});
     EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Seeds);
+}
+
+TEST_F(PlayerChoicesTest, ANewWorldAndAReconnectedPadStartWithHands) {
+    using Client::Input::PadTool;
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    PadFrame({});
+    PadFrame({GamepadButton::RightBumper});
+    PadFrame({});
+    ASSERT_EQ(pad_.Tool(), PadTool::Seeds);
+    game->padToolShown = pad_.Tool();
+    game->padToolShownUntil = 100.0;
+    ResetPlayerInput(bindings_, pad_);
+    EXPECT_EQ(pad_.Tool(), PadTool::Hands);
+    EXPECT_EQ(game->padToolShown, PadTool::Hands);
+    EXPECT_EQ(game->padToolShownUntil, 0.0);
+    app_.hud.game = nullptr;
+    ASSERT_TRUE(BindMouseButton(config_, InputAction::NextTool, GLFW_MOUSE_BUTTON_4).empty());
+    player_->ApplyKeyBindings(config_);
+    raw_.state.connected = false;
+    PadFrame({});
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_RELEASE);
+    PadFrame({});
+    raw_.state.connected = true;
+    PadFrame({});
+    EXPECT_EQ(pad_.Tool(), PadTool::Hands);
+}
+
+TEST_F(PlayerChoicesTest, PackUsesCurrentReachOnTheFirstPressAfterAMenu) {
+    bool possible = false;
+    int samples = 0;
+    bindings_.canPutAway = [&] {
+        ++samples;
+        return possible;
+    };
+    const auto poll = [&](bool down, double seconds) {
+        raw_.state.buttons.set(static_cast<std::size_t>(GamepadButton::Back), down);
+        return PollGamepad(window_, pad_, Client::Input::MakeGamepadGate(router_), seconds);
+    };
+    poll(false, 0.0);
+    SetGamePaused(window_, true);
+    poll(false, 0.1);
+    EXPECT_EQ(samples, 1);
+    possible = true;
+    SetGamePaused(window_, false);
+    // The change of owner still quarantines held buttons. Reach is live immediately.
+    poll(false, 0.2);
+    EXPECT_EQ(samples, 2);
+    EXPECT_TRUE(poll(true, 0.3).pressed.none());
+    const auto hold = poll(true, 0.9);
+    EXPECT_TRUE(hold.pressed.test(At(InputAction::PutAway)));
+    EXPECT_FALSE(hold.pressed.test(At(InputAction::Pack)));
+    poll(false, 1.0);
+    possible = false;
+    EXPECT_TRUE(poll(true, 1.1).pressed.test(At(InputAction::Pack)));
+    poll(false, 1.2);
+    possible = true;
+    EXPECT_TRUE(poll(true, 1.3).pressed.none());
+    EXPECT_TRUE(poll(false, 1.4).pressed.test(At(InputAction::Pack)));
 }
 
 TEST_F(PlayerChoicesTest, SwimmingBodyGetsVerticalIntentWithoutCycling) {
@@ -701,6 +1072,51 @@ TEST_F(PlayerChoicesTest, EitherReleaseCanFinishAnInteractChord) {
     app_.hud.game = nullptr;
 }
 
+TEST_F(PlayerChoicesTest, LosingPadUseDoesNotRestartAKeyboardOrMouseHold) {
+    using Button = GamepadButton;
+    using Luminumbra::world::HearthAction;
+    ASSERT_TRUE(BindMouseButton(config_, InputAction::Interact, GLFW_MOUSE_BUTTON_4).empty());
+    player_->ApplyKeyBindings(config_);
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    HearthOffer hearth;
+    hearth.id = 1;
+    hearth.tap = HearthAction::Add;
+    for (const bool mouse : {false, true}) {
+        raw_.state.connected = true;
+        PadFrame({});
+        const auto use = [&](int event) {
+            if (mouse)
+                Mouse(GLFW_MOUSE_BUTTON_4, event);
+            else
+                key_callback(window_, GLFW_KEY_F, 0, event, 0);
+        };
+        use(GLFW_PRESS);
+        PadFrame({Button::DpadDown});
+        ASSERT_TRUE(player_->PadHeld(InputAction::Interact));
+        EXPECT_EQ(game->hearthUse.Update(hearth, true, false, 0.0), HearthAction::Add);
+        const PlantOffer plant{.ripe = true};
+        ASSERT_FALSE(game->plantUse.Update(plant, true, 0.0));
+        for (int tick = 1; tick <= 5; ++tick)
+            ASSERT_FALSE(game->plantUse.Update(plant, true, tick * 0.1));
+        const auto progress = game->plantUse.Progress();
+        ASSERT_GT(progress, 0.0f);
+        raw_.state.connected = mouse;
+        PadFrame({Button::DpadDown, Button::LeftBumper});
+        ASSERT_FALSE(player_->PadHeld(InputAction::Interact));
+        const bool held = player_->KeyboardOrMouseHeld(InputAction::Interact);
+        ASSERT_TRUE(held);
+        EXPECT_FALSE(game->hearthUse.Update(hearth, held, false, 0.6));
+        EXPECT_FALSE(game->plantUse.Update(plant, held, 0.6));
+        EXPECT_GE(game->plantUse.Progress(), progress);
+        use(GLFW_RELEASE);
+        EXPECT_FALSE(game->hearthUse.Update(hearth, false, false, 0.7));
+        EXPECT_FALSE(game->plantUse.Update(plant, false, 0.7));
+        PadFrame({});
+    }
+    app_.hud.game = nullptr;
+}
+
 TEST_F(PlayerChoicesTest, MouseToolChangeCancelsHeldInteractChord) {
     using Button = GamepadButton;
     using Client::Input::GamepadAxis;
@@ -779,9 +1195,11 @@ TEST_F(PlayerChoicesTest, SharedPlantKeyDoesNotBlockSeedsTrigger) {
 }
 
 TEST_F(PlayerChoicesTest, HintsFollowBindingsLastDeviceAndDisconnect) {
+    config_.user().keybinds["Sprint"] = GLFW_KEY_K;
     config_.user().keybinds["FarmPlant"] = GLFW_KEY_LEFT_SHIFT;
     config_.user().pad_binds["Interact"] = "RightBumper+X";
     player_->ApplyKeyBindings(config_);
+    ASSERT_EQ(player_->key(InputAction::Sprint), GLFW_KEY_K);
     pad_.SetBindings(ResolvePadBindings(config_));
     PadFrame({});
     PadFrame({GamepadButton::RightBumper});

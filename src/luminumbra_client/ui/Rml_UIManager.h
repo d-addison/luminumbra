@@ -87,6 +87,7 @@ struct SettingsBridge {
     // The same for controller buttons.
     std::function<std::string(const std::string&)> GetPadBinding;
     std::function<void(const std::string&)> BeginPadRebind;
+    std::function<void()> CancelRebind;
     // Developer preferences share the console registry authority.
     std::function<bool()> GetPerfHud;
     std::function<void(bool)> SetPerfHud;
