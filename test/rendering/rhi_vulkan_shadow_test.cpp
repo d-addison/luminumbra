@@ -234,15 +234,36 @@ TEST_F(RhiVulkanPass, BushShadowBackgroundLifetime) {
         EXPECT_EQ(own.allocated_bytes(), baseline + 2 * 32 * 32 * sizeof(float));
         EXPECT_EQ(render(false), saved);
         EXPECT_EQ(render(true), saved);
-        EXPECT_EQ(render(false), saved);
-        input.frame_index += 117;
-        EXPECT_EQ(render(false), saved); // 119 empty frames, with a frozen clock.
+        // Settled, reusable layers still need their copy even when no overlay runs.
+        for (int frame = 0; frame < 128; ++frame) {
+            ASSERT_EQ(render(true), saved);
+        }
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 0u);
+        // Rewind and then repeat an index. Count only the empty frames actually drawn.
+        for (int frame = 1; frame < 120; ++frame) {
+            input.frame_index = 0;
+            ASSERT_EQ(render(false), saved);
+        }
+        input.frame_index = 0;
         EXPECT_FALSE(render(false));
         EXPECT_EQ(own.allocated_bytes(), baseline);
         EXPECT_FALSE(own.valid(saved));
         if (nativeVulkan) {
             EXPECT_FALSE(draws->texture(saved));
         }
+        // Removing the terrain revision forces a fresh base on every layer. Bushes
+        // still draw, but none can use the old background.
+        const auto unused = render(true);
+        ASSERT_TRUE(unused);
+        input.terrain_revision.reset();
+        for (int frame = 1; frame < 120; ++frame) {
+            ASSERT_EQ(render(true), unused);
+        }
+        EXPECT_FALSE(render(true));
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        EXPECT_FALSE(own.valid(unused));
+        EXPECT_EQ(own.allocated_bytes(), baseline);
+        input.terrain_revision = 2;
         ASSERT_TRUE(render(true));
         {
             const auto off = PerfLeverSwitches::Parse("bush_shadows");
@@ -337,20 +358,65 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     EXPECT_EQ(red(occluded, 0, 14), 1.f);
     EXPECT_LT(red(occluded, 0, 18), .5f);
     EXPECT_EQ(red(occluded, 1, 14), 1.f);
+    EXPECT_LT(red(occluded, 1, 20), .5f);
     EXPECT_LT(red(occluded, 2, 14), .5f);
+    // A pane moving alone waits for the schedule. Make the fresh projection miss
+    // the pane so a skipped layer can only tint correctly with its retained matrix.
+    const auto retained = input.light_space_matrices[1];
+    input.light_space_matrices[1][3].x = 4.f;
     panes.front().model[3].z = -.4f;
-    context.time_seconds += .1f; // Refresh bush depth even on the skipped layer.
     render();
     const auto inFront = gl_values(pass.shadow_map().targets.tint);
     ASSERT_EQ(inFront.size(), occluded.size());
     EXPECT_LT(red(inFront, 0, 14), .5f);
     EXPECT_EQ(red(inFront, 1, 14), 1.f) << "Layer one kept its previous tint";
-    panes.clear();
-    pass.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
-    entities.destroy(bush);
+
+    // Move the opaque half of the card from one sample to the other.
+    const auto moveBush = [&](float x) {
+        entities.patch<Luminumbra::Components::TransformComponent>(
+            bush, [x](auto& transform) { transform.position.x = x; });
+    };
+    panes.front().model[3].z = .4f;
+    moveBush(.32f);
+    context.time_seconds += .1f;
     render();
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    const auto moved = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(moved.size(), occluded.size());
+    EXPECT_LT(red(moved, 1, 14), .5f);
+    EXPECT_EQ(red(moved, 1, 20), 1.f);
+
+    // With no bushes left, the restore and glass draw share the first command.
+    moveBush(8.f);
+    const auto beforeRestore = compared();
+    render();
+    EXPECT_EQ(compared(), beforeRestore + 1);
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    EXPECT_EQ(covered(1), 0u);
+    const auto restored = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(restored.size(), occluded.size());
+    EXPECT_LT(red(restored, 1, 20), .5f);
+
+    // Let layer one refresh with both present, then remove both during the skip.
+    input.light_space_matrices[1] = retained;
+    moveBush(0.f);
+    render();
+    render();
+    ASSERT_GT(covered(1), 0u);
+    ASSERT_TRUE(tinted());
+    input.light_space_matrices[1][3].x = 4.f;
+    panes.clear();
+    entities.destroy(bush);
+    const auto beforeClear = compared();
+    render();
+    EXPECT_EQ(compared(), beforeClear + 1);
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
     EXPECT_EQ(covered(0), 0u);
     EXPECT_EQ(covered(1), 0u);
+    EXPECT_FALSE(tinted());
+    EXPECT_FALSE(pass.tint_dirty());
+    input.light_space_matrices[1] = retained;
+    pass.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
 
     // A separate patch of ground must survive both bush admission and removal.
     TerrainChunks ground;
@@ -679,6 +745,41 @@ TEST_F(RhiVulkanShadow, MatchesColoredGlassAndItsRemoval) {
     panes.clear();
     frame();
     EXPECT_FALSE(tinted()) << "glass that is gone still colors the light";
+}
+
+TEST_F(RhiVulkanShadow, RefusesPanesWithoutATintLayerBeforeDrawingDepth) {
+    frame();
+    glass({{.tint = {.25f, .5f, .75f}}});
+    Rhi::ShadowParameters parameters;
+    int submissions = 0;
+    const auto submit = [&](int) {
+        ++submissions;
+    };
+    Rhi::ShadowDraw draw{.resources = registry,
+                         .targets = pass.shadow_map().targets,
+                         .resolution = side,
+                         .caller = Rhi::RasterState::QueryExternal(),
+                         .terrain = pass.shader()->handle(),
+                         .tint = pass.tint_shader()->handle(),
+                         .parameters = parameters,
+                         .matrices = input.light_space_matrices,
+                         .layers = {},
+                         .submit_terrain = Rhi::ShadowSubmit(submit),
+                         .submit_caster = Rhi::ShadowSubmit(submit),
+                         .quad = input.pane,
+                         .panes = panes};
+    draw.layers[0].depth = true;
+    const auto run = [&] {
+        EXPECT_EQ(Rhi::current_device().graphics().draw_shadow(draw), expect_accepted);
+    };
+    expect_accepted = false;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    draw.layers[0].tint = true;
+    expect_accepted = true;
+    lockstep(run);
+    EXPECT_EQ(submissions, 2); // Once per backend.
+    EXPECT_TRUE(tinted());
 }
 
 TEST_F(RhiVulkanShadow, RefusesTheSameBrokenCasters) {

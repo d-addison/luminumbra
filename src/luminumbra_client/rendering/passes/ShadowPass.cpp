@@ -49,7 +49,7 @@ void ShadowPass::reset_bush_depth() {
         m_background = {};
     }
     m_bushDepth = {};
-    m_lastBushFrame = 0;
+    m_unusedBackgroundFrames = 0;
 }
 
 bool ShadowPass::init_shadow_map(RenderResourceRegistry& registry) {
@@ -189,16 +189,17 @@ ShadowPass::execute(const RenderContext& ctx,
                             m_tint_shader && m_tint_shader->IsValid();
     const bool bushesEnabled =
         m_tree_casters_enabled && PerformanceLevers().Enabled(PerfLever::BushShadows);
+    // Bush culling and glass both need the projection paired with the final depth,
+    // including when a departing bush is restored without a second draw.
+    std::array<glm::mat4, ShadowMap::CASCADE_COUNT> matrices;
+    for (std::size_t i = 0; i < matrices.size(); ++i) {
+        matrices[i] =
+            render_cascade[i] ? light_space_matrices[i] : m_shadow_map.light_space_matrices.at(i);
+    }
     std::array<Rhi::ShadowLayer, ShadowMap::CASCADE_COUNT> layers{}, overlays{};
     std::array<BushDepth, kTreeCasterCascades> bushDepth{};
     if (bushesEnabled && input.bush_casters && !ctx.frozen_replay && m_caster_shader &&
         m_caster_shader->IsValid()) {
-        // Cull against the projection that will actually be paired with each depth layer.
-        std::array<glm::mat4, kTreeCasterCascades> matrices{};
-        for (std::size_t i = 0; i < matrices.size(); ++i) {
-            matrices[i] = render_cascade[i] ? light_space_matrices[i]
-                                            : m_shadow_map.light_space_matrices.at(i);
-        }
         input.bush_casters->prepare_bush_casters(
             ctx, input, {m_cascade_splits[1], m_cascade_splits[2]}, matrices);
         for (std::size_t i = 0; i < bushDepth.size(); ++i) {
@@ -217,10 +218,6 @@ ShadowPass::execute(const RenderContext& ctx,
     bool cast = false;
     for (int i = 0; i < ShadowMap::CASCADE_COUNT; ++i) {
         const auto index = static_cast<std::size_t>(i);
-        // Keep the scheduled tint mask on the final opaque draw. Departing glass
-        // still clears every dirty layer, even those retaining their opaque depth.
-        auto& tintLayer = have_glass && updateBushes ? overlays[index] : layers[index];
-        tintLayer.tint = have_glass ? render_cascade[index] : m_tint_layer_dirty[index];
         if (!render_cascade[index]) {
             // Erase a departing bush once. A scheduled clear already does this for free.
             if (index < bushDepth.size() && m_bushDepth[index].owner && !bushDepth[index].owner) {
@@ -241,6 +238,21 @@ ShadowPass::execute(const RenderContext& ctx,
             cast = true;
         }
     }
+
+    // Tint after the final opaque write, including a restore or a moving bush on a
+    // skipped layer. Unchanged layers retain their tint until glass leaves the scene.
+    auto& tintLayers = have_glass && updateBushes ? overlays : layers;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        tintLayers[i].tint =
+            have_glass ? layers[i].depth || overlays[i].caster : m_tint_layer_dirty[i];
+    }
+    const auto attachPanes = [&](Rhi::ShadowDraw& command) {
+        if (have_glass && std::ranges::any_of(command.layers, &Rhi::ShadowLayer::tint)) {
+            command.tint = m_tint_shader->handle();
+            command.quad = Rhi::shadow_quad(*m_registry, input);
+            command.panes = *input.glass_items;
+        }
+    };
 
     const auto terrain = [&](int i) {
         glm::vec4 cascade_planes[6];
@@ -278,36 +290,37 @@ ShadowPass::execute(const RenderContext& ctx,
             input.held_items->draw_held_casters(*m_caster_shader, casterView(i));
         }
     };
-    const Rhi::ShadowDraw draw{
-        .resources = *m_registry,
-        .targets = m_shadow_map.targets,
-        .resolution = m_shadow_map.resolution,
-        .caller = caller,
-        .terrain = m_shadow_shader->handle(),
-        .caster = cast ? m_caster_shader->handle() : Rhi::ProgramHandle{},
-        .tint = have_glass ? m_tint_shader->handle() : Rhi::ProgramHandle{},
-        .parameters = m_parameters,
-        .matrices = light_space_matrices,
-        .layers = layers,
-        .submit_terrain = Rhi::ShadowSubmit(terrain),
-        .submit_caster = Rhi::ShadowSubmit(caster),
-        .quad = have_glass ? Rhi::shadow_quad(*m_registry, input) : Rhi::GeometryHandle{},
-        .panes = have_glass ? std::span(*input.glass_items) : std::span<const GlassPaneItem>{},
-        .background = restore};
+    Rhi::ShadowDraw draw{.resources = *m_registry,
+                         .targets = m_shadow_map.targets,
+                         .resolution = m_shadow_map.resolution,
+                         .caller = caller,
+                         .terrain = m_shadow_shader->handle(),
+                         .caster = cast ? m_caster_shader->handle() : Rhi::ProgramHandle{},
+                         .parameters = m_parameters,
+                         .matrices = matrices,
+                         .layers = layers,
+                         .submit_terrain = Rhi::ShadowSubmit(terrain),
+                         .submit_caster = Rhi::ShadowSubmit(caster),
+                         .background = restore};
+    attachPanes(draw);
     if (!Rhi::current_device().graphics().draw_shadow(draw)) {
         m_schedule.invalidate();
         return cascade_stats;
     }
     ShadowCascadeSchedule::MergeMatrices(
         m_shadow_map.light_space_matrices, light_space_matrices, render_cascade);
+    Rhi::TextureHandle overlayBackground{};
+    bool reusableBushes = false;
     for (std::size_t i = 0; i < bushDepth.size(); ++i) {
+        const bool reusable = m_layers[i] || m_schedule.intervals()[i] > 1;
+        reusableBushes |= reusable && bushDepth[i].owner;
         if (!overlays[i].caster) {
             continue;
         }
         auto load = Rhi::ShadowLoad::Keep;
         if (!render_cascade[i] && m_bushDepth[i].owner) {
             load = Rhi::ShadowLoad::Restore;
-        } else if (m_layers[i] || m_schedule.intervals()[i] > 1) {
+        } else if (reusable) {
             // Only layers eligible for reuse need a copy of their original depth.
             if (!m_background) {
                 m_background = Rhi::create_shadow_background(
@@ -319,6 +332,9 @@ ShadowPass::execute(const RenderContext& ctx,
                 continue;
             }
             load = Rhi::ShadowLoad::Save;
+        }
+        if (load != Rhi::ShadowLoad::Keep) {
+            overlayBackground = m_background;
         }
         overlays[i].depth = true;
         overlays[i].load = load;
@@ -332,10 +348,10 @@ ShadowPass::execute(const RenderContext& ctx,
         };
         auto overlay = draw;
         overlay.caster = m_caster_shader->handle();
-        overlay.matrices = m_shadow_map.light_space_matrices;
         overlay.layers = overlays;
         overlay.submit_caster = Rhi::ShadowSubmit(bushes);
-        overlay.background = m_background;
+        overlay.background = overlayBackground;
+        attachPanes(overlay);
         if (!Rhi::current_device().graphics().draw_shadow(overlay)) {
             m_schedule.invalidate();
             return cascade_stats;
@@ -348,13 +364,12 @@ ShadowPass::execute(const RenderContext& ctx,
     }
     m_last_frame = input.frame_index;
     m_bushDepth = bushDepth;
-    // A skipped layer needs one final restore. Keep the allocation through brief
-    // absences, counting rendered frames even when the animation clock is paused.
-    constexpr std::uint64_t retention = 120;
-    if (std::ranges::any_of(bushDepth, &BushDepth::owner)) {
-        m_lastBushFrame = input.frame_index;
-    } else if (m_background &&
-               (!bushesEnabled || input.frame_index - m_lastBushFrame >= retention)) {
+    // Keep saved depth while a skipped layer could still need it. Count successful
+    // submissions so a paused, skipped or rewound frame index cannot change the grace period.
+    constexpr int retention = 120;
+    if (reusableBushes) {
+        m_unusedBackgroundFrames = 0;
+    } else if (m_background && (!bushesEnabled || ++m_unusedBackgroundFrames >= retention)) {
         reset_bush_depth();
     }
     return cascade_stats;

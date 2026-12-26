@@ -451,17 +451,19 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
     }
     const bool panes = !draw.panes.empty();
     const bool any_tint = std::ranges::any_of(draw.layers, &ShadowLayer::tint);
-    const auto tint_program = program_name(draw.tint);
-    const auto quad = Resources::name(draw.resources, draw.quad);
-    if ((panes && (!tint_program || !quad ||
-                   (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
-                    (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
-                     !valid_quad(quad))))) ||
-        (!panes && (draw.quad || draw.tint)))
+    if ((panes && !any_tint) || (!panes && (draw.quad || draw.tint)))
         return false;
 
+    GLuint quad = 0;
     TintParameters tint{};
     if (any_tint && panes) {
+        const auto tint_program = program_name(draw.tint);
+        quad = Resources::name(draw.resources, draw.quad);
+        if (!tint_program || !quad ||
+            (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
+             (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
+              !valid_quad(quad))))
+            return false;
         tint = cache.tint.Get(draw.tint, [&] {
             return TintParameters{location(tint_program, "u_model", GL_FLOAT_MAT4),
                                   location(tint_program, "u_tint", GL_FLOAT_VEC3),

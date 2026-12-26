@@ -7,9 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <limits>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -48,13 +46,6 @@ ShadowCascadeSchedule Warm(const Intervals& intervals, std::uint64_t frame = 100
     schedule.set_intervals(intervals);
     EXPECT_EQ(Plan(schedule, At(frame)), kAll);
     return schedule;
-}
-
-std::string ReadSource(const char* relative) {
-    std::ifstream input(std::string(LUMINUMBRA_SOURCE_ROOT) + "/" + relative);
-    std::ostringstream text;
-    text << input.rdbuf();
-    return text.str();
 }
 
 TEST(ShadowCascadeSchedule, LowTableRendersNearCascadeEveryFrameAndFarOnesRoundRobin) {
@@ -283,16 +274,13 @@ TEST(ShadowCascadeSchedule, StaleCascadesKeepTheMatrixTheyWereRenderedWith) {
     }
 }
 
-TEST(ShadowCascadeSchedule, ShadowPassSkipsUnscheduledCascadesAndPresetsFeedTheSchedule) {
-    const std::string pass = ReadSource("src/luminumbra_client/rendering/passes/ShadowPass.cpp");
-    ASSERT_FALSE(pass.empty());
-    EXPECT_NE(pass.find("if (!render_cascade[static_cast<std::size_t>(i)])"), std::string::npos);
-    EXPECT_NE(pass.find("ShadowCascadeSchedule::MergeMatrices("), std::string::npos);
-    EXPECT_NE(pass.find("m_schedule.invalidate();"), std::string::npos);
-    const std::string pipeline = ReadSource("src/luminumbra_client/rendering/RenderPipeline.cpp");
-    ASSERT_FALSE(pipeline.empty());
-    EXPECT_NE(pipeline.find("m_shadow_pass->set_cascade_update_intervals("), std::string::npos);
-    EXPECT_NE(pipeline.find("shadow_input.force_full_refresh"), std::string::npos);
+TEST(ShadowCascadeSchedule, CaptureOverridesASkippedLayerOnTheSameFrameThenResumesRotation) {
+    auto schedule = Warm(kLow);
+    auto frame = At(101);
+    ASSERT_EQ(Plan(schedule, frame), (Mask{true, true, false, false}));
+    frame.force_full_refresh = true;
+    EXPECT_EQ(Plan(schedule, frame), kAll);
+    EXPECT_EQ(Plan(schedule, At(102)), (Mask{true, false, true, false}));
 }
 
 } // namespace

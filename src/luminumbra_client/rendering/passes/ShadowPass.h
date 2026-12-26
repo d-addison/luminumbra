@@ -202,7 +202,7 @@ private:
     };
     std::array<BushDepth, kTreeCasterCascades> m_bushDepth{};
     Rhi::TextureHandle m_background{};
-    std::uint64_t m_lastBushFrame = 0;
+    int m_unusedBackgroundFrames = 0;
     std::optional<std::uint64_t> m_last_frame;
 };
 

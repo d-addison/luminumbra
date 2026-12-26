@@ -74,23 +74,23 @@ bool FullscreenDevice::check_shadow(const ShadowDraw& draw) {
         !has_layers(texture(depth), draw.resolution, ShadowMap::CASCADE_COUNT) ||
         !has_layers(texture(tint), draw.resolution, ShadowMap::CASCADE_COUNT))
         return refuse("the shadow images are not the current ones");
-    const bool panes = !draw.panes.empty();
-    const bool any_tint = std::ranges::any_of(draw.layers, &ShadowLayer::tint);
     if (!draw.depth_layers().valid_loads(draw.resources)) {
         return refuse("the shadow layer cannot load that background");
     }
     if (!check_shadow_layers(draw.depth_layers()))
         return false;
-    if (!panes)
+    if (draw.panes.empty())
         return (!draw.quad && !draw.tint) || refuse("there are no panes to tint the shadow");
+    if (std::ranges::none_of(draw.layers, &ShadowLayer::tint))
+        return refuse("no shadow layer takes the panes");
     const auto* quad = lookup(geometry_, draw.quad);
     const auto* program = lookup(programs_, draw.tint);
     if (!program || !quad || quad->indices || quad->count < pane_vertices)
         return refuse("the panes of the shadow are not registered");
-    if (any_tint && (!has_parameter(program, "u_model", UniformType::Mat4) ||
-                     !has_parameter(program, "u_tint", UniformType::Vec3) ||
-                     !has_parameter(program, "u_thickness", UniformType::Float) ||
-                     !has_parameter(program, "u_lightSpaceMatrix", UniformType::Mat4)))
+    if (!has_parameter(program, "u_model", UniformType::Mat4) ||
+        !has_parameter(program, "u_tint", UniformType::Vec3) ||
+        !has_parameter(program, "u_thickness", UniformType::Float) ||
+        !has_parameter(program, "u_lightSpaceMatrix", UniformType::Mat4))
         return refuse("the tint program lacks a parameter");
     return true;
 }

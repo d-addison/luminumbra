@@ -294,26 +294,42 @@ struct GBufferPass::BushCasters {
         float coverage;
         std::size_t candidate;
         float handoff;
+        bool retiring;
     };
     struct Layer {
         glm::vec4 planes[6]{};
         glm::mat4 matrix{1.f};
         std::vector<Reservation> history; // sorted by entity for previous-frame lookup
+        std::vector<Reservation> liveHistory;
+        bool capturing = false;
         std::vector<BushCaster> selected;
         std::vector<Candidate> candidates;
         std::vector<Batch> batches, next;
         std::uint64_t revision = 0;
         float stopDistance = 0;
 
-        void begin(const glm::mat4& lightSpace, bool reset) {
+        void clearHistory() {
+            history.clear();
+            liveHistory.clear();
+        }
+
+        void begin(const glm::mat4& lightSpace, bool reset, bool capture) {
             matrix = lightSpace;
             PassGl::ExtractFrustumPlanes(matrix, planes, PassGl::ClipDepth::NegativeOneToOne);
             candidates.clear();
             selected.clear();
             stopDistance = 0;
             if (reset) {
-                history.clear();
+                clearHistory();
+            } else if (capture && !capturing) {
+                // A preview starts with the live incumbents, then keeps its own
+                // winners while the bounded search continues across preview frames.
+                liveHistory = history;
+            } else if (!capture && capturing) {
+                history.swap(liveHistory);
+                liveHistory.clear();
             }
+            capturing = capture;
         }
 
         void consider(std::size_t slot,
@@ -663,7 +679,7 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
     for (std::size_t i = 0; i < bushes.layers.size(); ++i) {
         const auto& matrix = i < matrices.size() ? matrices[i] : input.light_space_matrices.at(i);
         changed = changed || matrix != bushes.layers[i].matrix;
-        bushes.layers[i].begin(matrix, reset);
+        bushes.layers[i].begin(matrix, reset, input.force_full_refresh);
     }
 
     const auto prepareRegion = [&](StaticPropRegionKey key) {
@@ -724,9 +740,11 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
         kBushCasterCandidateBudget,
         [&](std::size_t slot) { return consider(slot, nullptr); },
         prepareRegion);
-    // Fade over 160 ms. Fixed-time captures get one eighth per changed submission,
-    // including camera motion within a frame. Repeating the same view advances nothing.
-    const float step = elapsed == 0.f && changed ? .125f : std::clamp(elapsed / .16f, 0.f, .25f);
+    // Fade over 160 ms, or one eighth per changed view with a fixed clock.
+    // A still must finish both retirement and admission in its only submission.
+    const float liveStep =
+        elapsed == 0.f && changed ? .125f : std::clamp(elapsed / .16f, 0.f, .25f);
+    const float step = input.force_full_refresh ? 1.f : liveStep;
     for (auto& layer : bushes.layers) {
         // Recheck the incumbents and at most one waiting challenger per slot.
         for (const auto& old : layer.history) {
@@ -768,7 +786,8 @@ void GBufferPass::BushCasters::Layer::select(const GBufferPass& pass, float step
     history.clear();
     const auto reserve = [&](std::size_t i, float coverage) {
         const auto& item = candidates[i];
-        history.push_back({pass.m_staticPropCache[item.slot].entity, coverage, i, item.handoff});
+        history.push_back(
+            {pass.m_staticPropCache[item.slot].entity, coverage, i, item.handoff, i >= count});
     };
     // A retiring caster still owns its slot until the last stipple disappears.
     // Give the vacancies to the nearest challengers, fading them in as well.
@@ -805,13 +824,16 @@ void GBufferPass::BushCasters::Layer::batch(const GBufferPass& pass,
         const auto& item = candidates[slot.candidate];
         float target = slot.coverage;
         if (item.shared && item.independent < 1.f) {
-            // Share the target, but never inherit the other layer's fade progress.
+            // A missing or retiring reservation limits both sides of the split.
+            // An admitted neighbour fades in without dimming this layer.
             const auto match =
                 std::ranges::lower_bound(other.history, slot.entity, {}, &Reservation::entity);
-            const float shared = match != other.history.end() && match->entity == slot.entity
-                                     ? std::min(target, match->coverage)
-                                     : 0.f;
-            target = glm::mix(shared, target, item.independent);
+            if (match == other.history.end() || match->entity != slot.entity ||
+                match->coverage == 0.f) {
+                target *= item.independent;
+            } else if (match->retiring) {
+                target = glm::mix(std::min(target, match->coverage), target, item.independent);
+            }
         }
         slot.handoff = item.coverage == 0.f
                            ? target
@@ -2228,7 +2250,7 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
             bushes.index.ResetSearch();
             bushes.visits = 0;
             for (auto& layer : bushes.layers) {
-                layer.history.clear();
+                layer.clearHistory();
                 layer.selected.clear();
                 layer.batches.clear();
             }
@@ -2256,7 +2278,7 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
     if (!sameRegistry) {
         clear_static_prop_cache();
         for (auto& layer : bushes.layers) {
-            layer.history.clear();
+            layer.clearHistory();
             layer.selected.clear();
         }
         m_skinFades.clear();
@@ -2280,6 +2302,7 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
                 return changes.replaced.contains(item.entity);
             };
             std::erase_if(layer.history, replaced);
+            std::erase_if(layer.liveHistory, replaced);
             std::erase_if(layer.selected, replaced);
         }
     }
