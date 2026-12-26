@@ -853,7 +853,13 @@ endif()
 luminumbra_configure_first_party_target(active_region_tour)
 
 # Frozen-water rendering exercises the client bridge and mesh implementation.
-add_executable(far_frozen_water_mesh_test rendering/FarFrozenWaterMesh_test.cpp)
+add_executable(far_frozen_water_mesh_test
+    rendering/FarFrozenWaterMesh_test.cpp
+    rendering/FarWaterDiagnostics.cpp
+    rendering/FarWaterDiagnostics_test.cpp
+)
+target_compile_definitions(far_frozen_water_mesh_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(far_frozen_water_mesh_test PRIVATE gtest_main luminumbra_client)
 luminumbra_configure_first_party_target(far_frozen_water_mesh_test)
 
