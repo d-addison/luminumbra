@@ -1,6 +1,7 @@
 """Policy and offline regression tests for the Linux CI image."""
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -193,18 +194,32 @@ class ImagePolicyTests(unittest.TestCase):
             required.extend(tokens[:-1])
         for pin in manifest.offline_deps.PINS.values():
             required.extend((pin.manifest, pin.patch))
+        # The verification step runs the Python floor check, which reads the documented version.
+        floor = CI / "check_python_floor.py"
+        self.assertIn("docs/development.md", floor.read_text(encoding="utf-8"))
+        required.append("docs/development.md")
+        pending, seen = [floor], set()
+        while pending:
+            script = pending.pop()
+            if script in seen:
+                continue
+            seen.add(script)
+            required.append(script.relative_to(ROOT).as_posix())
+            for node in ast.walk(ast.parse(script.read_text(encoding="utf-8"))):
+                names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                         else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+                pending.extend(sibling for name in names
+                               if (sibling := CI / f"{name}.py").is_file())
 
         def covered(path):
-            normalized = path.rstrip("/")
+            # GitHub applies the patterns in order; the last one that matches decides.
+            normalized, result = path.rstrip("/"), False
             for pattern in patterns:
-                if pattern.startswith("!"):
-                    continue
-                if pattern == normalized:
-                    return True
-                if pattern.endswith("/**") and (
-                        normalized == pattern[:-3] or normalized.startswith(pattern[:-2])):
-                    return True
-            return False
+                body = pattern.removeprefix("!")
+                if body == normalized or (body.endswith("/**") and (
+                        normalized == body[:-3] or normalized.startswith(body[:-2]))):
+                    result = not pattern.startswith("!")
+            return result
 
         missing = sorted({path for path in required if not covered(path)})
         self.assertEqual(missing, [], "ci-image.yml push.paths omits image build inputs")

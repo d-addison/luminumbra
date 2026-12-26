@@ -17,6 +17,8 @@ on:
       - 'tools/ci/dependency_outage.py'
       - 'tools/ci/dependency_source.py'
       - 'tools/ci/check_python_floor.py'
+      - 'tools/ci/check_python_text_encoding.py'
+      - 'docs/development.md'
       - 'tools/ci/test_ci_image.py'
       - 'tools/ci/path_safety.py'
       - 'tools/ci/jolt_startup.py'
