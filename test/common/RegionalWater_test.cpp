@@ -5,6 +5,8 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CropLifecycleComponents.h"
+#include "luminumbra_common/core/Environment.h"
+#include "luminumbra_common/core/IoExecutor.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/core/PhaseScheduler.h"
 #include "luminumbra_common/core/WaterSeedInputs.h"
@@ -14,24 +16,35 @@
 #include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WaterSystem.h"
+#include "luminumbra_common/systems/WeatherSystem.h"
+#include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "nlohmann/json.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <initializer_list>
+#include <iostream>
 #include <latch>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -4643,6 +4656,643 @@ auto CompletionBytes(const std::vector<Luminumbra::world::RegionWork>& work) {
             item.key, item.region_ticks, item.entity_updates, item.water_cells, item.page_updates);
     }
     return result;
+}
+
+// Serial timing baselines have no worker counter. Participation checks require a positive count.
+std::size_t WorkerCells(const auto& water) {
+    if constexpr (requires { water.regional_worker_cells(); }) {
+        return water.regional_worker_cells();
+    }
+    return 0;
+}
+
+struct WorkerWaterScene {
+    // Eight X borders, eight Z borders and all 64 interiors at 16x16.
+    static constexpr std::uint64_t kFullBudget = (32 + 64) * (2 * 256 + 4 * 16);
+    SHIELD_WorldSystem shield{nullptr, nullptr, TerrainGenParams{}, 1337};
+    WeatherSystem weather{1337};
+    WaterSystem water;
+    ActiveRegionLedger ledger = PlanningLedger({{0, 0}, {1, 0}, {0, 1}, {1, 1}});
+    entt::registry registry;
+    WorldStreamingState state;
+    std::vector<std::shared_ptr<Chunk>> chunks;
+    std::vector<world::RegionWork> completed;
+
+    explicit WorkerWaterScene(JobSystem* pool, bool borders = true)
+        : water(pool, &shield) {
+        water.SetRegionalScheduling(true);
+        water.SetSimResolution(16);
+        water.SetHydrology(false, 3, 1);
+        water.SetWeatherRain(&weather, 25);
+        ledger.set_local_anchor(Vec3(512, 0, 512));
+        const auto source = registry.create();
+        registry.emplace<Components::TransformComponent>(source).position =
+            Vec3(511.5f, 0.0f, 511.5f);
+        registry.emplace<Components::FlowingWaterSourceComponent>(source).flow_rate = 1.0f;
+        const int first = borders ? 28 : 27;
+        const int end = borders ? 36 : 32;
+        for (int z = first; z < end; ++z) {
+            for (int x = first; x < end; ++x) {
+                const auto depth = 1000 + (x < 32 ? 2000 : 0) + (z < 32 ? 1000 : 0);
+                auto chunk = TransactionChunkAt({x, 0, z}, depth, 16);
+                chunk->set_state(ChunkState::Idle);
+                chunk->water_src_mm.clear();
+                chunk->water_mesh_generated.store(true);
+                chunk->water_mesh_dirty_ticks = 14;
+                chunk->water_depth_mm.front() += 321;
+                EXPECT_TRUE(state.insert_chunk(chunk));
+                chunks.push_back(std::move(chunk));
+            }
+        }
+    }
+
+    void Step(std::uint64_t tick, std::uint64_t budget = kFullBudget) {
+        const auto& schedule = ledger.schedule(WorldClock(tick));
+        completed.clear();
+        water.UpdateRegional(registry, chunks, ledger, schedule, completed, budget);
+    }
+
+    std::uint64_t Digest() const {
+        return Persistence::ComputeWorldStreamingStateSessionDigest(state, 0);
+    }
+};
+
+struct WaterFieldSource : RegionalFieldSource {
+    WorldClock field_clock;
+    std::function<void()> on_sample;
+
+    const WorldClock& GetWorldClock() const override {
+        return field_clock;
+    }
+    Vec2 SampleRegionalWind(const Vec3&, WindLayer) const override {
+        return Vec2(0.0f);
+    }
+    WeatherSample SampleRegionalWeather(const Vec3&) const override {
+        if (on_sample) {
+            on_sample();
+        }
+        return {};
+    }
+    float SampleRegionalAether(const Vec3&) const override {
+        return 0.0f;
+    }
+    std::string ComputeRegionalWindSubHash() const override {
+        return {};
+    }
+    std::string ComputeRegionalWeatherSubHash() const override {
+        return {};
+    }
+    std::string ComputeRegionalAetherSubHash() const override {
+        return {};
+    }
+};
+
+struct ParallelWaterFieldSource final : WaterFieldSource {
+    bool CanSampleRegionalWeatherInParallel() const noexcept override {
+        return true;
+    }
+};
+
+TEST(RegionalWaterWorkers, UnverifiedWeatherAndReboundWindStayOnOwner) {
+    const TestSupport::HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    WaterFieldSource unverified;
+    world::GameSession session;
+    ASSERT_NO_FATAL_FAILURE(PrepareWaterSession(session, root, jobs));
+    WorkerWaterScene scene(&jobs, false);
+    // Block the sole worker so an unsafe dispatch is observable without deadlocking.
+    TransactionMeshGate gate(jobs, scene.shield);
+    scene.weather.BindRegionalSession(unverified);
+    EXPECT_FALSE(scene.weather.CanSamplePrecipitationInParallel());
+    scene.Step(1, 4096);
+    EXPECT_EQ(jobs.get_runtime_stats().high_priority_queue_depth, 0u);
+
+    scene.weather.BindRegionalSession(session);
+    auto& wind = *session.GetWindFieldSystem();
+    wind.BindRegionalSession(session);
+    EXPECT_TRUE(scene.weather.CanSamplePrecipitationInParallel());
+    wind.BindRegionalSession(unverified);
+    EXPECT_FALSE(scene.weather.CanSamplePrecipitationInParallel());
+    std::size_t samples = 0;
+    wind.BindRegionalBackend(
+        [&samples](const Vec3&, WindLayer) {
+            const Persistence::WorldSaveService::LiveSaveOwnership ownership;
+            ++samples;
+            return Vec2(0.0f);
+        },
+        [] { return std::string{}; });
+    EXPECT_FALSE(scene.weather.CanSamplePrecipitationInParallel());
+    scene.Step(2, 4096);
+    EXPECT_EQ(samples, 7u * 256);
+    EXPECT_EQ(jobs.get_runtime_stats().high_priority_queue_depth, 0u);
+    wind.BindRegionalSession(session);
+    EXPECT_TRUE(scene.weather.CanSamplePrecipitationInParallel());
+}
+
+TEST(RegionalWaterWorkers, WorkerUsesOwnerRoundingAndRestoresItsEnvironment) {
+    JobSystem jobs;
+    jobs.startup(1);
+    const int owner_mode = std::fegetround();
+    ASSERT_NE(owner_mode, -1);
+    const int worker_mode = owner_mode == FE_DOWNWARD ? FE_UPWARD : FE_DOWNWARD;
+    int before = -1;
+    jobs.wait(jobs.dispatch_batch({[&] {
+        if (std::fesetround(worker_mode) == 0) {
+            before = std::fegetround();
+        }
+    }}));
+    ASSERT_EQ(before, worker_mode);
+
+    ParallelWaterFieldSource source;
+    WorkerWaterScene serial(nullptr, false), parallel(&jobs, false);
+    for (auto* scene : {&serial, &parallel}) {
+        scene->registry.clear();
+        scene->water.SetHydrology(true, 1, 0);
+        scene->weather.BindRegionalSession(source);
+        scene->weather.AdoptRegionalWeather(0, Vec3(0.0f), {}, {});
+        for (const auto& chunk : scene->chunks) {
+            std::fill(chunk->water_depth_mm.begin(), chunk->water_depth_mm.end(), 1000);
+        }
+    }
+    serial.Step(1, 4 * 576);
+    std::promise<void> claimed;
+    const auto ready = claimed.get_future();
+    int during = -1;
+    bool owner_waited = false;
+    source.on_sample = [&] {
+        if (jobs.is_current_worker()) {
+            if (during == -1) {
+                during = std::fegetround();
+                claimed.set_value();
+            }
+        } else if (!owner_waited) {
+            owner_waited = true;
+            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+    };
+    parallel.Step(1, 4 * 576);
+    ASSERT_EQ(parallel.water.regional_work().visits.size(), 4u);
+    EXPECT_GT(WorkerCells(parallel.water), 0u);
+    EXPECT_EQ(during, owner_mode);
+    int after = -1;
+    jobs.wait(jobs.dispatch_batch({[&] {
+        after = std::fegetround();
+    }}));
+    EXPECT_EQ(after, worker_mode);
+    EXPECT_EQ(std::fegetround(), owner_mode);
+    EXPECT_EQ(parallel.Digest(), serial.Digest());
+    EXPECT_EQ(Persistence::ComputeWorldStreamingStateHash(parallel.state),
+              Persistence::ComputeWorldStreamingStateHash(serial.state));
+    for (const auto id : serial.water.regional_work().visits) {
+        const auto expected = serial.state.find_chunk(id);
+        const auto actual = parallel.state.find_chunk(id);
+        ASSERT_TRUE(expected);
+        ASSERT_TRUE(actual);
+        EXPECT_EQ(expected->water_depth_mm.front(), 1001);
+        EXPECT_EQ(TransactionBytes(*actual), TransactionBytes(*expected));
+    }
+}
+
+TEST(RegionalWaterWorkers, StagedBatchMatchesIndividualCheckedSteps) {
+    JobSystem jobs;
+    jobs.startup(4);
+    WorkerWaterScene reference(nullptr), batched(&jobs);
+    std::vector<Planning::Resident> residents;
+    for (const auto& chunk : reference.chunks) {
+        residents.push_back({.id = chunk->get_id(), .resolution = 16});
+    }
+    const auto sources = std::to_array({SourceAt(0, Vec3(511.5f, 0.0f, 511.5f))});
+    const auto& schedule = reference.ledger.schedule(WorldClock(1));
+    const auto plan = Planning::Build(
+        residents, sources, reference.ledger, schedule, {16, WorkerWaterScene::kFullBudget, true});
+    ASSERT_EQ(plan.interiors.size(), reference.chunks.size());
+    ASSERT_EQ(plan.sources.size(), 1u);
+    Planning::Transaction stage;
+    stage.BeginSourceActivity(reference.ledger, 1, reference.chunks, plan.regions);
+    for (const auto id : plan.interiors) {
+        stage.PrepareGrid(id, reference.shield, 16);
+        if (id == plan.sources.front().target) {
+            stage.Inject(plan.sources.front());
+        }
+        const auto result = stage.StepInterior(id,
+                                               reference.shield,
+                                               {.finite_hydrology = false,
+                                                .rain_mm = 3,
+                                                .evap_mm = 1,
+                                                .weather_rain = &reference.weather,
+                                                .weather_scale_mm = 25});
+        ASSERT_TRUE(result.applied);
+        stage.FinishInterior(id);
+    }
+    for (const auto& face : plan.faces) {
+        ASSERT_TRUE(stage.StepFace(face.positive, face.other, face.is_x).applied);
+    }
+    stage.Publish(&reference.shield);
+    batched.Step(1);
+    for (std::size_t i = 0; i < reference.chunks.size(); ++i) {
+        EXPECT_EQ(TransactionBytes(*reference.chunks[i]), TransactionBytes(*batched.chunks[i]));
+        EXPECT_EQ(reference.chunks[i]->water_mesh_invalidation_version,
+                  batched.chunks[i]->water_mesh_invalidation_version);
+    }
+    EXPECT_EQ(reference.ledger.encode(), batched.ledger.encode());
+}
+
+TEST(RegionalWaterWorkers, IntersectingBordersMatchSerialBytesAndHashes) {
+    for (const auto count : std::to_array<std::size_t>({1, 4})) {
+        SCOPED_TRACE(count);
+        JobSystem jobs;
+        jobs.startup(count);
+        WorkerWaterScene serial(nullptr), parallel(&jobs);
+        std::reverse(parallel.chunks.begin(), parallel.chunks.end());
+        std::size_t worker_cells = 0;
+        for (std::uint64_t tick = 1; tick <= 12; ++tick) {
+            SCOPED_TRACE(tick);
+            serial.Step(tick);
+            parallel.Step(tick);
+            const auto& work = parallel.water.regional_work();
+            ASSERT_EQ(work.visits.size(), 64u);
+            ASSERT_EQ(work.border_windows, 32u);
+            EXPECT_LE(work.total_cells, WorkerWaterScene::kFullBudget);
+            EXPECT_GT(parallel.water.debug_source_injected_mm(), 0);
+            EXPECT_EQ(WorkerCells(serial.water), 0u);
+            EXPECT_LE(WorkerCells(parallel.water), work.visits.size() * 256);
+            EXPECT_EQ(WorkerCells(parallel.water) % 256, 0u);
+            worker_cells += WorkerCells(parallel.water);
+            EXPECT_EQ(work, serial.water.regional_work());
+            EXPECT_EQ(parallel.ledger.encode(), serial.ledger.encode());
+            EXPECT_EQ(CompletionBytes(parallel.completed), CompletionBytes(serial.completed));
+            EXPECT_EQ(parallel.water.mesh_invalidations(), serial.water.mesh_invalidations());
+            EXPECT_EQ(parallel.Digest(), serial.Digest());
+            for (const auto& reference : serial.chunks) {
+                const auto actual = parallel.state.find_chunk(reference->get_id());
+                ASSERT_TRUE(actual);
+                EXPECT_EQ(TransactionBytes(*actual), TransactionBytes(*reference));
+                EXPECT_EQ(actual->water_mesh_invalidation_version,
+                          reference->water_mesh_invalidation_version);
+            }
+            if (tick == 1) {
+                const auto corner = parallel.state.find_chunk(Chunk::calculate_id({31, 0, 31}));
+                ASSERT_TRUE(corner);
+                // Both outgoing edges of the same spring cell cross region boundaries.
+                ASSERT_EQ(corner->water_edge_flux.size(), 512u);
+                EXPECT_GT(corner->water_edge_flux[510], 0);
+                EXPECT_GT(corner->water_edge_flux[511], 0);
+            }
+        }
+        EXPECT_GT(worker_cells, 0u);
+        EXPECT_EQ(Persistence::ComputeWorldStreamingStateHash(parallel.state),
+                  Persistence::ComputeWorldStreamingStateHash(serial.state));
+        parallel.water.ResetRegionalTimeline();
+        EXPECT_EQ(WorkerCells(parallel.water), 0u);
+    }
+}
+
+TEST(RegionalWaterWorkers, TinyAndBusyWindowsKeepQueuedWorkBounded) {
+    JobSystem jobs;
+    jobs.startup(1);
+    WorkerWaterScene scene(&jobs, false);
+    TransactionMeshGate gate(jobs, scene.shield);
+    scene.Step(1, 3 * 576);
+    ASSERT_EQ(scene.water.regional_work().visits.size(), 3u);
+    EXPECT_EQ(jobs.get_runtime_stats().queue_depth, 0u);
+    std::size_t samples = 0;
+    scene.weather.BindRegionalBackend(
+        [&samples](const Vec3&) {
+            ++samples;
+            return WeatherSample{};
+        },
+        [] { return std::string{}; });
+    scene.Step(2, 4096);
+    EXPECT_EQ(samples, 7u * 256);
+    EXPECT_EQ(jobs.get_runtime_stats().queue_depth, 0u);
+    scene.weather.BindRegionalBackend({}, {});
+    for (std::uint64_t tick = 3; tick <= 6; ++tick) {
+        scene.Step(tick, 4096);
+        EXPECT_EQ(scene.water.regional_work().visits.size(), 7u);
+        EXPECT_EQ(WorkerCells(scene.water), 0u);
+        EXPECT_EQ(jobs.get_runtime_stats().queue_depth, 1u);
+    }
+    const auto before = scene.Digest();
+    gate.Release();
+    jobs.shutdown();
+    EXPECT_EQ(scene.Digest(), before);
+    scene.Step(7, 4096);
+    EXPECT_EQ(WorkerCells(scene.water), 0u);
+}
+
+TEST(RegionalWaterWorkers, NestedStepNeverDispatchesToAnotherPool) {
+    JobSystem caller, target;
+    caller.startup(1);
+    target.startup(1);
+    WorkerWaterScene scene(&target);
+    TransactionMeshGate gate(target, scene.shield);
+    std::exception_ptr failure;
+    const auto handle = caller.dispatch_batch({[&] {
+        try {
+            scene.Step(1);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    }});
+    caller.wait(handle);
+    ASSERT_FALSE(failure);
+    EXPECT_EQ(scene.water.regional_work().visits.size(), 64u);
+    EXPECT_EQ(WorkerCells(scene.water), 0u);
+    EXPECT_EQ(target.get_runtime_stats().queue_depth, 0u);
+}
+
+TEST(RegionalWaterWorkers, EvictedColumnLoadsOnCallingWorkerWhileTargetIoIsBusy) {
+    LegacyWaterSave saved;
+    const auto pond = saved.add({0, 0, 0});
+    pond->set_water_authority();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(saved.write(errors, true));
+
+    JobSystem caller, target;
+    caller.startup(1);
+    target.startup(1);
+    for (const bool from_io : {false, true}) {
+        SCOPED_TRACE(from_io);
+        SHIELD_WorldSystem shield(&target, nullptr, TerrainGenParams{}, 1337);
+        WaterSystem water(&target, &shield);
+        shield.SetWaterSystem(&water);
+        water.SetRegionalScheduling(true);
+        water.SetSimResolution(4);
+        water.SetHydrology(true, 1, 0);
+        shield.set_durable_residency(true);
+        shield.remember_durable_chunks({pond->get_coords()});
+        // Fund just the saved column, independent of procedural waterfall sites.
+        shield.debug_set_waterfall_crest_columns({pond->get_id()});
+        std::thread::id reader;
+        bool on_target_io = false;
+        shield.set_durable_chunk_loader(
+            [&](const IVec3& coords) {
+                reader = std::this_thread::get_id();
+                on_target_io = target.io_executor().is_current_worker();
+                return Persistence::WorldSaveService::read_chunk(saved.path(), coords).chunk;
+            },
+            [](const std::string& error) { ADD_FAILURE() << error; });
+        // A main-thread admission still uses the world's I/O executor.
+        const auto original = shield.resolve_water_column(pond->get_coords());
+        ASSERT_TRUE(original);
+        ASSERT_TRUE(on_target_io);
+        shield.release_clean_parked_chunks();
+        ASSERT_TRUE(shield.snapshot_authoritative_chunks().empty());
+
+        // Stand in for saves waiting on live ownership. Release both lanes even
+        // on timeout so a queued read can finish and report the wrong thread.
+        struct Blocker {
+            std::promise<void> started;
+            std::shared_future<void> release;
+        };
+        std::promise<void> release;
+        const auto resume = release.get_future().share();
+        for (std::size_t i = 0; i < IoExecutor::kWorkerCount; ++i) {
+            const auto blocker = std::make_shared<Blocker>();
+            blocker->release = resume;
+            const auto started = blocker->started.get_future();
+            ASSERT_TRUE(target.io_executor().try_dispatch(
+                [](void* payload) {
+                    auto& state = *static_cast<Blocker*>(payload);
+                    state.started.set_value();
+                    state.release.wait();
+                },
+                blocker,
+                "busy-save"));
+            ASSERT_EQ(started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+
+        std::thread::id owner;
+        using Step = std::packaged_task<void()>;
+        const auto step = std::make_shared<Step>([&] {
+            owner = std::this_thread::get_id();
+            auto ledger = PlanningLedger({{0, 0}});
+            entt::registry registry;
+            std::vector<world::RegionWork> completed;
+            water.UpdateRegionalFromSimulation(
+                registry, {}, ledger, ExecutionSchedule(0, {{0, 0}}), completed);
+        });
+        auto done = step->get_future();
+        const auto run = +[](void* payload) {
+            (*static_cast<Step*>(payload))();
+        };
+        ASSERT_TRUE(from_io ? caller.io_executor().try_dispatch(run, step, "nested-water")
+                            : caller.try_dispatch(run, step, 1));
+        const auto status = done.wait_for(std::chrono::seconds(5));
+        release.set_value();
+        ASSERT_NO_THROW(done.get());
+        EXPECT_EQ(status, std::future_status::ready);
+        EXPECT_EQ(reader, owner);
+        EXPECT_FALSE(on_target_io);
+        EXPECT_EQ(water.regional_work().visits, std::vector<ChunkID>{pond->get_id()});
+        const auto restored = shield.snapshot_parked_chunks();
+        ASSERT_EQ(restored.size(), 1u);
+        EXPECT_NE(restored.front(), original);
+        EXPECT_EQ(restored.front()->water_depth_mm, std::vector<std::int32_t>(16, 1001));
+    }
+}
+
+TEST(RegionalWaterWorkers, InlineAndQueuedColumnReadsRejectInvalidRecords) {
+    JobSystem caller, target;
+    caller.startup(1);
+    target.startup(1);
+    const IVec3 coords(0);
+    const auto misplaced = std::make_shared<Chunk>(IVec3(1, 0, 0));
+    misplaced->heightmap_data.assign(17u * 17u, 0.0f);
+    const auto incomplete = std::make_shared<Chunk>(coords);
+    FillWater(*incomplete, 4);
+    incomplete->set_water_authority();
+    incomplete->water_bed_mm.clear();
+    const auto check = [&](const char* label, const std::shared_ptr<Chunk>& record) {
+        SCOPED_TRACE(label);
+        for (const bool from_worker : {false, true}) {
+            SCOPED_TRACE(from_worker);
+            SHIELD_WorldSystem shield(&target, nullptr, TerrainGenParams{}, 1337);
+            WaterSystem water(&target, &shield);
+            shield.SetWaterSystem(&water);
+            shield.set_durable_residency(true);
+            shield.remember_durable_chunks({coords});
+            bool on_caller = false;
+            bool on_target_io = false;
+            int faults = 0;
+            shield.set_durable_chunk_loader(
+                [&](const IVec3&) {
+                    on_caller = caller.is_current_worker();
+                    on_target_io = target.io_executor().is_current_worker();
+                    return record;
+                },
+                [&](const std::string&) { ++faults; });
+            bool refused = false;
+            const auto inspect = [&] { refused = !shield.inspect_water_column(coords); };
+            if (from_worker) {
+                caller.wait(caller.dispatch_batch({inspect}));
+            } else {
+                inspect();
+            }
+            EXPECT_EQ(on_caller, from_worker);
+            EXPECT_EQ(on_target_io, !from_worker);
+            EXPECT_TRUE(refused);
+            EXPECT_TRUE(shield.durable_read_failed());
+            EXPECT_EQ(faults, 1);
+            EXPECT_TRUE(shield.snapshot_authoritative_chunks().empty());
+        }
+    };
+    check("missing", nullptr);
+    check("wrong column", misplaced);
+    check("incomplete water", incomplete);
+}
+
+TEST(RegionalWaterWorkers, RefusedInteriorPreservesPublicationAndAllowsRetry) {
+    JobSystem jobs;
+    jobs.startup(1);
+    ParallelWaterFieldSource source;
+    WorkerWaterScene scene(&jobs);
+    scene.Step(1);
+    const auto prior_work = scene.water.regional_work();
+    const auto prior_workers = WorkerCells(scene.water);
+    const auto prior_completion = CompletionBytes(scene.completed);
+    const auto prior_invalidations = scene.water.mesh_invalidations();
+    const auto& schedule = scene.ledger.schedule(WorldClock(2));
+    const auto registers = scene.ledger.encode();
+    ASSERT_EQ(prior_work.visits.size(), scene.chunks.size());
+    ASSERT_EQ(prior_work.visits.front(), scene.chunks.front()->get_id());
+    auto& depth = scene.chunks.front()->water_depth_mm.back();
+    const auto saved = depth;
+    depth = std::numeric_limits<std::int32_t>::max();
+    std::vector<std::string> bytes;
+    for (const auto& chunk : scene.chunks) {
+        bytes.push_back(TransactionBytes(*chunk));
+    }
+    // Let the owner claim the overflowing grid first. Hold the worker inside the
+    // second grid while the owner passes the refusal and drains all other slots.
+    TransactionMeshGate start(jobs, scene.shield);
+    std::promise<void> claimed, last_owner_sample;
+    const auto worker_ready = claimed.get_future();
+    const auto owner_ready = last_owner_sample.get_future();
+    std::latch release(1);
+    std::size_t owner_samples = 0, worker_samples = 0;
+    bool overlapped = false;
+    source.on_sample = [&] {
+        if (jobs.is_current_worker()) {
+            if (++worker_samples == 1) {
+                claimed.set_value();
+                release.wait();
+            }
+        } else if (++owner_samples == 1) {
+            start.Release();
+            overlapped =
+                worker_ready.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        } else if (owner_samples == (scene.chunks.size() - 1) * 256) {
+            last_owner_sample.set_value();
+        }
+    };
+    scene.weather.BindRegionalSession(source);
+    auto step = std::async(std::launch::async, [&] {
+        scene.water.UpdateRegional(scene.registry,
+                                   scene.chunks,
+                                   scene.ledger,
+                                   schedule,
+                                   scene.completed,
+                                   WorkerWaterScene::kFullBudget);
+    });
+    const auto drained = owner_ready.wait_for(std::chrono::seconds(10));
+    const auto blocked = step.wait_for(std::chrono::milliseconds(50));
+    release.count_down();
+    EXPECT_THROW(step.get(), std::invalid_argument);
+    EXPECT_TRUE(overlapped);
+    EXPECT_EQ(drained, std::future_status::ready);
+    EXPECT_EQ(blocked, std::future_status::timeout);
+    EXPECT_EQ(worker_samples, 256u);
+    scene.weather.BindRegionalBackend({}, {});
+    EXPECT_EQ(scene.ledger.encode(), registers);
+    EXPECT_EQ(scene.water.regional_work(), prior_work);
+    EXPECT_EQ(WorkerCells(scene.water), prior_workers);
+    EXPECT_EQ(CompletionBytes(scene.completed), prior_completion);
+    EXPECT_EQ(scene.water.mesh_invalidations(), prior_invalidations);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        EXPECT_EQ(TransactionBytes(*scene.chunks[i]), bytes[i]);
+    }
+    depth = saved;
+    scene.water.UpdateRegional(scene.registry,
+                               scene.chunks,
+                               scene.ledger,
+                               schedule,
+                               scene.completed,
+                               WorkerWaterScene::kFullBudget);
+    EXPECT_GT(scene.completed.size(), prior_completion.size());
+}
+
+TEST(RegionalWaterWorkers, TimedWindowsMatchSerial) {
+    const bool measure = Core::ReadEnvironment("LUMINUMBRA_REGIONAL_WATER_BENCH") == "1";
+    const std::uint64_t ticks = measure ? 512 : 4;
+    constexpr std::uint64_t warmup = 8;
+    struct Window {
+        std::uint64_t budget;
+        std::size_t grids;
+    };
+    const auto windows =
+        std::to_array<Window>({{4 * 576, 4}, {4096, 7}, {WorkerWaterScene::kFullBudget, 64}});
+    for (const auto& [budget, grids] : windows) {
+        SCOPED_TRACE(grids);
+        std::optional<std::uint64_t> reference;
+        for (const auto count : std::to_array<std::size_t>({0, 1, 4})) {
+            SCOPED_TRACE(count);
+            JobSystem jobs;
+            if (count != 0) {
+                jobs.startup(count);
+            }
+            WorkerWaterScene scene(count == 0 ? nullptr : &jobs, grids == 64);
+            for (std::uint64_t tick = 1; tick <= warmup; ++tick) {
+                scene.Step(tick, budget);
+            }
+            std::size_t worker_cells = 0, interior_cells = 0, owner_only_ticks = 0;
+            const auto before = jobs.get_runtime_stats().worker_wake_permits;
+            using Clock = std::chrono::steady_clock;
+            Clock::duration elapsed{};
+            for (std::uint64_t tick = 1; tick <= ticks; ++tick) {
+                if (grids == 4 && count != 0) {
+                    // Measure the first dispatchable window from an idle pool.
+                    const auto deadline = Clock::now() + std::chrono::seconds(5);
+                    while (jobs.get_runtime_stats().sleeping_workers != count) {
+                        ASSERT_LT(Clock::now(), deadline);
+                        std::this_thread::yield();
+                    }
+                }
+                const auto start = Clock::now();
+                scene.Step(tick + warmup, budget);
+                elapsed += Clock::now() - start;
+                const auto visits = WorkerCells(scene.water);
+                worker_cells += visits;
+                if (visits == 0) {
+                    ++owner_only_ticks;
+                }
+                interior_cells += scene.water.regional_work().visits.size() * 256;
+            }
+            const auto permits = jobs.get_runtime_stats().worker_wake_permits - before;
+            EXPECT_EQ(interior_cells, ticks * grids * 256);
+            EXPECT_LE(worker_cells, interior_cells);
+            EXPECT_EQ(worker_cells % 256, 0u);
+            if (grids == 4) {
+                EXPECT_EQ(permits, count == 0 ? 0u : ticks);
+            }
+            const auto digest = scene.Digest();
+            if (reference) {
+                EXPECT_EQ(digest, *reference);
+            } else {
+                reference = digest;
+            }
+            if (measure) {
+                const auto us = std::chrono::duration<double, std::micro>(elapsed).count();
+                std::cout << "regional_water budget=" << budget << " workers=" << count
+                          << " us_per_tick=" << us / static_cast<double>(ticks)
+                          << " wake_permits=" << permits << " worker_visits=" << worker_cells / 256
+                          << " owner_only_ticks=" << owner_only_ticks
+                          << " worker_cells=" << worker_cells << " cells=" << interior_cells
+                          << " digest=" << digest << '\n';
+            }
+        }
+    }
 }
 
 TEST(RegionalWaterExecution, PublishesPlannedMassRegistersRevisionsAndOnlyParticipatingWork) {

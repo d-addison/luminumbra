@@ -6083,6 +6083,17 @@ std::string GameSession::ComputeRegionalAetherSubHash() const {
     return RegionalAmbientHash(16, false);
 }
 
+bool GameSession::CanSampleRegionalWindInParallel() const noexcept {
+    // Water finishes before field publication. Both page stores, the seed and
+    // the clock stay fixed, and missing channels use pure seed arithmetic.
+    return true;
+}
+
+bool GameSession::CanSampleRegionalWeatherInParallel() const noexcept {
+    // Weather reads the same tick view, then calls the current wind binding.
+    return !m_windFieldSystem || m_windFieldSystem->CanSampleWindInParallel();
+}
+
 Vec2 GameSession::SampleRegionalWind(const Vec3& position, Systems::WindLayer layer) const {
     // Stored signed words are 1/1024 m/s. Higher layers use exact powers of two.
     const float scale = layer == Systems::WindLayer::Ground ? 1.0f

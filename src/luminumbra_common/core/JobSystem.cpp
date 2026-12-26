@@ -501,6 +501,10 @@ bool JobSystem::is_current_worker() const noexcept {
     return CurrentWorkerPool() == this;
 }
 
+bool JobSystem::is_worker_thread() noexcept {
+    return CurrentWorkerPool() != nullptr || IoExecutor::is_worker_thread();
+}
+
 void JobSystem::worker_loop() {
     CurrentWorkerPool() = this;
     LUMIN_PROFILE_THREAD("Job worker");
