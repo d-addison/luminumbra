@@ -209,7 +209,7 @@ TEST(FarDensityJobs, ACaptureCaughtUpWithTheWorkersCarriesOnItself) {
 TEST(FarDensityJobs, AFailedSlabIsLeftToTheCaller) {
     std::atomic<int> calls = 0;
     JobSystem jobs;
-    jobs.startup(2);
+    jobs.startup(1);
     SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
     world.far_density_jobs().set_hook_for_testing([&] {
         ++calls;
@@ -218,19 +218,25 @@ TEST(FarDensityJobs, AFailedSlabIsLeftToTheCaller) {
     auto tile = MakeTile(world, 0);
     const auto pool = std::make_shared<World::FarVolumeMemoryPool>(kPool);
     auto block = Block(world, tile, pool);
+    // The only worker takes jobs in order, so whatever was planned has had its turn.
+    const auto let_the_worker_run = [&jobs] {
+        auto ran = std::make_shared<std::promise<void>>();
+        auto done = ran->get_future();
+        jobs.dispatch([ran] { ran->set_value(); });
+        done.wait();
+    };
     world.PlanFarDensity({&block, 1});
+    let_the_worker_run();
+    EXPECT_EQ(calls, 1);
     Reader reader;
     EXPECT_TRUE(
         SameBits(reader.Read(world, tile, block.get()), Reader{}.Read(world, tile, nullptr)));
     EXPECT_EQ(reader.copied, 0u);
     // Nothing more is tried in this world.
-    world.far_density_jobs().Drain();
-    const auto tried = calls.load();
-    EXPECT_GT(tried, 0);
     block = Block(world, tile, pool);
     world.PlanFarDensity({&block, 1});
-    world.far_density_jobs().Drain();
-    EXPECT_EQ(calls, tried);
+    let_the_worker_run();
+    EXPECT_EQ(calls, 1);
     // A reset world starts over.
     world.far_density_jobs().set_hook_for_testing({});
     world.set_seed(7331);
