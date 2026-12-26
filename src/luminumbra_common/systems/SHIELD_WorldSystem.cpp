@@ -2685,6 +2685,20 @@ float SHIELD_WorldSystem::SamplePristineFarDensity(const Vec3& wp,
     return std::max(filtered, analytic);
 }
 
+std::uint8_t
+FarDensityRow::SurfaceMaterial(std::size_t index, float x, std::int64_t z, float height) {
+    auto& column = taps_[index];
+    const auto bits = std::bit_cast<std::uint32_t>(height);
+    if (column.material_z != z || column.material_height_bits != bits) {
+        column.material = static_cast<std::uint8_t>(
+            world_.SurfaceVertexMaterial(x, static_cast<float>(z), height));
+        column.material_height_bits = bits;
+        column.material_z = z;
+        ++material_lookups_;
+    }
+    return column.material;
+}
+
 void FarDensityRow::Sample(const World::FarVolumePosition& first,
                            std::uint32_t spacing,
                            World::FarCaveMode mode,
@@ -2694,6 +2708,15 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
     if (output.size() > kBatch || heights.size() != output.size() ||
         x > taps_.size() - output.size())
         throw std::invalid_argument("Invalid far density row");
+    // A saturated generation no longer tells two worlds apart, so it never matches.
+    const auto generation = world_.m_water_seed_terrain_generation.load(std::memory_order_acquire);
+    const auto origin_x = static_cast<std::int64_t>(static_cast<std::uint64_t>(first.x) -
+                                                    static_cast<std::uint64_t>(x) * spacing);
+    const Key key{generation, origin_x, spacing, mode};
+    if (key_ != key || generation == std::numeric_limits<std::uint64_t>::max()) {
+        taps_.fill({});
+        key_ = key;
+    }
     const auto& params = world_.get_params();
     const bool filtered = spacing > 8;
     const bool noise =
@@ -2705,10 +2728,9 @@ void FarDensityRow::Sample(const World::FarVolumePosition& first,
     };
     for (std::size_t i = 0; i < output.size(); ++i) {
         const auto p = position(i);
-        const auto material = p.y < heights[i] - 4.0f
-                                  ? MaterialType::Stone
-                                  : world_.SurfaceVertexMaterial(p.x, p.z, heights[i]);
-        output[i].material = static_cast<std::uint8_t>(material);
+        output[i].material = p.y < heights[i] - 4.0f
+                                 ? static_cast<std::uint8_t>(MaterialType::Stone)
+                                 : SurfaceMaterial(x + i, p.x, first.z, heights[i]);
         ValidateFarDensityPosition(p, heights[i]);
         if (!params.caves_enabled) {
             output[i].density = p.y - heights[i];
