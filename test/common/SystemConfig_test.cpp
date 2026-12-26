@@ -1039,7 +1039,8 @@ TEST(SystemConfig, PopulatedSimulationConfigPinsEveryPositionAndByte) {
            "goal_weight": 37.25}},
         "reproduction": {"enabled": true, "params": {"maturity_ticks": 28.25,
            "cooldown_ticks": 29.25, "healthy_stamina": 30.25, "mate_seek_radius": 31.25,
-           "courtship_radius": 32.25, "courtship_ticks": 33.25, "spawn_radius": 34.25}},
+           "courtship_radius": 32.25, "courtship_ticks": 33.25, "spawn_radius": 34.25,
+           "lifespan_min_ticks": 38.25, "lifespan_max_ticks": 39.25, "old_age_percent": 40.25}},
         "scavenging": {"enabled": true, "params": {"hunger_threshold": 25.25,
            "feed_radius": 26.25, "feed_rate_per_tick": 27.25}},
         "thirst": {"enabled": true, "params": {"rise_rate_per_second": 22.25,
@@ -1052,7 +1053,8 @@ TEST(SystemConfig, PopulatedSimulationConfigPinsEveryPositionAndByte) {
            "stamina_rest_recover": 8.25, "stamina_move_drain": 9.25, "herd_weight": 10.25,
            "alignment_weight": 11.25, "catch_radius": 12.25, "catch_satiation": 13.25,
            "flock_neighbor_radius": 14.25, "flock_separation_radius": 15.25,
-           "flock_cohesion_weight": 16.25, "flock_separation_weight": 17.25}},
+           "flock_cohesion_weight": 16.25, "flock_separation_weight": 17.25,
+           "predator_hunger_growth_per_second": 41.25}},
         "erosion": {"enabled": true, "params": {}},
         "plant_growth": {"enabled": true, "params": {"mutation_rate": 0.25}}
     }})";
@@ -1065,7 +1067,7 @@ TEST(SystemConfig, PopulatedSimulationConfigPinsEveryPositionAndByte) {
         "herd_weight=10.25;alignment_weight=11.25;catch_radius=12.25;"
         "catch_satiation=13.25;flock_neighbor_radius=14.25;"
         "flock_separation_radius=15.25;flock_cohesion_weight=16.25;"
-        "flock_separation_weight=17.25;"
+        "flock_separation_weight=17.25;predator_hunger_growth_per_second=41.25;"
         "wildlife_foliage:en=1;graze_radius=18.25;graze_per_creature=19.25;"
         "regrow_per_tick=20.25;feed_per_graze=21.25;"
         "thirst:en=1;rise_rate_per_second=22.25;drink_rate_per_second=23.25;"
@@ -1075,6 +1077,7 @@ TEST(SystemConfig, PopulatedSimulationConfigPinsEveryPositionAndByte) {
         "reproduction:en=1;maturity_ticks=28.25;cooldown_ticks=29.25;"
         "healthy_stamina=30.25;mate_seek_radius=31.25;courtship_radius=32.25;"
         "courtship_ticks=33.25;spawn_radius=34.25;"
+        "lifespan_min_ticks=38.25;lifespan_max_ticks=39.25;old_age_percent=40.25;"
         "foraging:en=1;deposit=35.25;trail_weight=36.25;goal_weight=37.25;"
         "hydrology_weather:en=1;"
         "weather_events:en=1;"
@@ -1083,7 +1086,7 @@ TEST(SystemConfig, PopulatedSimulationConfigPinsEveryPositionAndByte) {
         "active_regions:en=1;";
     const auto config = SystemConfig::FromJsonString(text);
     EXPECT_EQ(config.CreateConfigRegistry().SerializeCanonical(), "config:v1:" + body);
-    EXPECT_EQ(config.ComputeConfigSubHash(), "398d29e33dfd10fb");
+    EXPECT_EQ(config.ComputeConfigSubHash(), "3ff17b48ee2cc410");
 
     // A presentation setting leaves the identity alone. A simulation value moves it.
     auto changed = nlohmann::json::parse(text);

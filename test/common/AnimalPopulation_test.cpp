@@ -388,7 +388,8 @@ TEST(AnimalPopulation, ALastAnimalStillLeavesYoung) {
     for (const bool female : {false, true}) {
         SCOPED_TRACE(female);
         Wildlife wildlife("default", 1337, kStretch);
-        wildlife.StepDistant(lives);
+        for (int step = 0; step < 8; ++step) // every region around the player opens
+            wildlife.StepDistant(lives);
         entt::entity last = entt::null;
         std::vector<entt::entity> others;
         for (const auto e : wildlife.registry.view<C::CreatureRegionComponent>()) {
