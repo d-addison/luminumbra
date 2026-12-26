@@ -252,8 +252,6 @@ using namespace Luminumbra::Client::App;
 using Luminumbra::Rendering::WritePixelBufferPpm;
 namespace Rhi = Luminumbra::Rendering::Rhi;
 
-// Short human label for a GLFW key code (for the settings controls list). Printable keys use
-// glfwGetKeyName; special keys are named explicitly.
 // Derive the user-preset slug (and world-type id "user_<slug>") from a display name.
 // Shared by the save/exists/rename bridges so collision detection matches save behaviour.
 static std::string UserPresetSlug(const std::string& displayName) {
@@ -269,45 +267,6 @@ static std::string UserPresetSlug(const std::string& displayName) {
     if (slug.empty())
         slug = "preset";
     return slug.substr(0, 32);
-}
-
-static std::string KeyDisplayLabel(int key) {
-    switch (key) {
-        case GLFW_KEY_SPACE:
-            return "Space";
-        case GLFW_KEY_ENTER:
-            return "Enter";
-        case GLFW_KEY_LEFT_SHIFT:
-        case GLFW_KEY_RIGHT_SHIFT:
-            return "Shift";
-        case GLFW_KEY_LEFT_CONTROL:
-        case GLFW_KEY_RIGHT_CONTROL:
-            return "Ctrl";
-        case GLFW_KEY_LEFT_ALT:
-        case GLFW_KEY_RIGHT_ALT:
-            return "Alt";
-        case GLFW_KEY_ESCAPE:
-            return "Esc";
-        case GLFW_KEY_TAB:
-            return "Tab";
-        case GLFW_KEY_LEFT_BRACKET:
-            return "[";
-        case GLFW_KEY_RIGHT_BRACKET:
-            return "]";
-        case GLFW_KEY_EQUAL:
-            return "=";
-        case GLFW_KEY_MINUS:
-            return "-";
-        default:
-            break;
-    }
-    if (const char* n = glfwGetKeyName(key, 0); n && n[0]) {
-        std::string s(n);
-        for (char& c : s)
-            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        return s;
-    }
-    return "?";
 }
 
 // Ambient wildlife is placed once per world, by one background job that reads the
@@ -1361,13 +1320,15 @@ struct PlayerVerbs {
         previous = now;
         return fired;
     }
+    [[nodiscard]] bool PlantPressed() const {
+        using IA = Luminumbra::Client::InputAction;
+        const int key = player.key(IA::FarmPlant);
+        const bool busy = !app.hud.game->usePrompt.empty() && key == player.key(IA::Interact);
+        return app.interactions.PlantPressed(Down(key), busy, player.DeviceHeld(IA::FarmPlant));
+    }
     // What a prompt calls an action: the controller button if the controller was used last.
     [[nodiscard]] std::string Label(Luminumbra::Client::InputAction action) const {
-        namespace App = Luminumbra::Client::App;
-        if (app.hud.padLast && app.hud.pad)
-            if (const auto bound = App::PadBindingOf(app.hud.pad->Bindings(), action))
-                return App::PadBindingLabel(bound);
-        return KeyDisplayLabel(player.key(action));
+        return ActionPrompt(app.hud, player, action);
     }
     // False when the sound engine has nothing for it, so the older recording plays instead.
     bool Send(Luminumbra::Client::Audio::WorldSound sound, const glm::vec3& at) const {
@@ -1555,12 +1516,9 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs,
     auto& held = verbs.app.interactions;
     using PlantVerb = Luminumbra::Client::App::PlantVerb;
     const auto used = UsePlantOrFood(verbs, &aim, busy, food);
-    // Settings saved before the use key existed may still plant with it. Using things wins.
-    const bool plant_key_is_busy =
-        !verbs.app.hud.game->usePrompt.empty() &&
-        verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
+    if (verbs.PlantPressed()) {
         PlantAtAim(verbs, aim);
+    }
     // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
     // PROMOTE it to a sim plant first (unification: one continuum).
     bool promoted = false;
@@ -1875,12 +1833,9 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         send(*used == PlantVerb::Water  ? Kind::Water
              : *used == PlantVerb::Feed ? Kind::Fertilize
                                         : Kind::Harvest);
-    // Settings saved before the use key existed may still plant with it. Using things wins.
-    const bool plant_key_is_busy =
-        !hud.game->usePrompt.empty() &&
-        verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
+    if (verbs.PlantPressed()) {
         send(Kind::Plant);
+    }
     ask(IA::FarmWater, held.farmWater, Kind::Water);
     ask(IA::FarmFertilize, held.farmFertilize, Kind::Fertilize);
     ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
@@ -2090,7 +2045,6 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_WARN("GameInput unavailable: {}. Falling back to GLFW.",
                              gamepad.fallback_reason);
     Luminumbra::Client::Input::GamepadInput gamepadInput(*gamepad.backend);
-    bool tool_key_was_down = false;
     RuntimePathOptions path_options;
     std::filesystem::path root_dir;
     try {
@@ -4979,42 +4933,38 @@ int main(int argc, char* argv[]) {
         g_uiManager->SetLanguage(g_systemConfig.user().language);
         g_uiManager->SetSettingsBridge(std::move(sb));
         g_app.hud.game->containerScreen.Bind(*g_uiManager);
-        // Pause document actions and keyboard/controller Back share the same transition.
-        g_uiManager->Actions().Register(
-            Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
-                if (act == "resume") {
-                    SetGamePaused(window, false);
-                } else if (act == "freecamera") {
-                    SetGamePaused(window, false);
-                    SetFreeCamera(window, true);
-                } else if (act == "quit" && gameSession.visiting()) {
-                    // The host keeps the world. update_visit shows the menu.
-                    together->Leave();
-                    SetGamePaused(window, false);
-                } else if (act == "quit") {
-                    if (!session_persistence_allowed())
-                        return;
-                    if (g_camera)
-                        gameSession->SetSpawnPoint(g_localPlayer
-                                                       ? g_localPlayer->Host().SavedSpawnAnchor()
-                                                       : g_camera->Position);
-                    // Complete accepted cache writes without dismantling the live world.
-                    renderPipeline.wait_for_accepted_far_tile_writes();
-                    if (!gameSession->SaveWorld()) {
-                        if (g_uiManager)
-                            g_uiManager->ShowMessage(
-                                "Could not save this world. Check available disk "
-                                "space and permissions before leaving.");
-                        return;
-                    }
-                    prepare_world_entry();
-                    release_player_controller();
-                    SetGamePaused(window, false);
-                    SetGameState(window, gameStateManager, GameState::MAIN_MENU);
-                    if (g_uiManager)
-                        g_uiManager->RequestLoadDocument("main_menu.rml");
+        WirePauseMenu(window, *g_uiManager, [&] {
+            if (gameSession.visiting()) {
+                // The host keeps the world. update_visit shows the menu.
+                together->Leave();
+                SetGamePaused(window, false);
+            } else {
+                if (!session_persistence_allowed()) {
+                    return;
                 }
-            });
+                if (g_camera) {
+                    gameSession->SetSpawnPoint(g_localPlayer
+                                                   ? g_localPlayer->Host().SavedSpawnAnchor()
+                                                   : g_camera->Position);
+                }
+                // Complete accepted cache writes without dismantling the live world.
+                renderPipeline.wait_for_accepted_far_tile_writes();
+                if (!gameSession->SaveWorld()) {
+                    if (g_uiManager) {
+                        g_uiManager->ShowMessage("Could not save this world. Check available disk "
+                                                 "space and permissions before leaving.");
+                    }
+                    return;
+                }
+                prepare_world_entry();
+                release_player_controller();
+                SetGamePaused(window, false);
+                SetGameState(window, gameStateManager, GameState::MAIN_MENU);
+                if (g_uiManager) {
+                    g_uiManager->RequestLoadDocument("main_menu.rml");
+                }
+            }
+        });
     }
 
     const bool worldgenGraphAtBoot = HasCommandLineFlag(argc, argv, "--worldgen-graph");
@@ -7169,26 +7119,7 @@ int main(int argc, char* argv[]) {
         const auto padGate = Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter);
         Luminumbra::Client::Input::GamepadFrame gamepadFrame;
         if (!scenario_config.active()) {
-            const bool put_away = std::exchange(g_app.hud.putAwayPossible, false);
-            gamepadInput.SetModeContext(
-                {glfwGetTime(), put_away, g_localPlayer && g_localPlayer->Host().Detached()});
-            gamepadFrame = gamepadInput.Poll(padGate);
-            g_app.hud.pad = &gamepadInput;
-            // The next tool has no key unless the player gives it one.
-            const int tool_key =
-                g_localPlayer ? g_localPlayer->Host().key(Luminumbra::Client::InputAction::NextTool)
-                              : GLFW_KEY_UNKNOWN;
-            const bool tool_down = tool_key != GLFW_KEY_UNKNOWN &&
-                                   uiInputRouter.GameplayKeyAllowed(tool_key) &&
-                                   glfwGetKey(window, tool_key) == GLFW_PRESS;
-            if (tool_down && !std::exchange(tool_key_was_down, tool_down))
-                gamepadInput.CycleTool();
-            tool_key_was_down = tool_down;
-            if (gamepadFrame.pressed.any() || gamepadFrame.move_x != 0.0f ||
-                gamepadFrame.move_y != 0.0f || gamepadFrame.look_x != 0.0f ||
-                gamepadFrame.look_y != 0.0f)
-                g_app.hud.padLast = true;
-            DispatchUiNavigation(window, gamepadInput);
+            gamepadFrame = PollGamepad(window, gamepadInput, padGate, glfwGetTime());
         }
         if (g_uiManager) {
             const bool playing = gameStateManager.GetCurrentState() == GameState::IN_GAME;
@@ -7581,11 +7512,6 @@ int main(int argc, char* argv[]) {
                         if (padGate.revision != uiInputRouter.Revision() ||
                             !uiInputRouter.GameplayAllowed())
                             gamepadFrame = {};
-                        if (gamepadFrame.pressed.test(static_cast<std::size_t>(
-                                Luminumbra::Client::InputAction::ToggleFreeCamera))) {
-                            SetFreeCamera(window, true);
-                            gamepadFrame = {};
-                        }
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                         g_localPlayer->Host().ApplyGamepadFrame(gamepadFrame, deltaTime);
                     }
@@ -7720,11 +7646,6 @@ int main(int argc, char* argv[]) {
                                              gamepadInput.BackendName());
                     if (gamepadFrame.disconnected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad disconnected");
-                    if (gamepadFrame.pressed.test(static_cast<std::size_t>(
-                            Luminumbra::Client::InputAction::ToggleFreeCamera))) {
-                        SetFreeCamera(window, true);
-                        gamepadFrame = {};
-                    }
                     if (g_camera)
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                     if (g_app.hud.game->bodyShot.enabled() && g_camera)
@@ -9643,6 +9564,7 @@ int main(int argc, char* argv[]) {
                     // Render-side, read-only observer.
                     if (g_localPlayer)
                         UpdateGameplayHud(g_app,
+                                          g_localPlayer->Host(),
                                           currentState,
                                           window,
                                           root_path_str,

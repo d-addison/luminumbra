@@ -35,10 +35,14 @@
 
 #include "app/GameScreens.h"
 #include "app/InputCallbacks.h"
+#include "app/PlayerChoices.h"
 #include "app/UiInputRouter.h"
 #include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
 #include "input/GlfwGamepadBackend.h"
+#include "luminumbra_common/core/SystemConfig.h"
+#include "player/LocalBodyHost.h"
+#include "rendering/Camera.h"
 #include "session/PlayTogetherMenu.h"
 #include "ui/ContainerPage.h"
 #include "ui/Rml_UIManager.h"
@@ -349,6 +353,194 @@ bool Shown(Rml::ElementDocument* page, const char* id) {
 }
 } // namespace
 
+namespace {
+class HudPadTest : public HudKeyboardTest {
+protected:
+    using Button = Luminumbra::Client::Input::GamepadButton;
+    using Axis = Luminumbra::Client::Input::GamepadAxis;
+
+    struct Backend final : Luminumbra::Client::Input::IGamepadBackend {
+        Luminumbra::Client::Input::GamepadRawState state;
+        const char* Name() const override {
+            return "test";
+        }
+        Luminumbra::Client::Input::GamepadRawState Poll() override {
+            return state;
+        }
+    };
+
+    void SetUp() override {
+        HudKeyboardTest::SetUp();
+        if (HasFatalFailure() || !context.ready()) {
+            return;
+        }
+        camera = std::make_unique<Luminumbra::Rendering::Camera>();
+        luminumbra::body::BodyState initial;
+        initial.key = {luminumbra::body::BodyKind::Avatar, 7, 1};
+        initial.control_epoch = 1;
+        initial.session_epoch = 1;
+        player = std::make_unique<Luminumbra::Client::LocalBodyHost>(*camera, initial);
+        bindings.camera = &camera;
+        bindings.localBody = player.get();
+        Luminumbra::Client::App::WirePauseMenu(context.window(), *ui, {});
+        backend.state.connected = true;
+        backend.state.device_id = 1;
+        Frame();
+        ASSERT_TRUE(router.GameplayAllowed());
+    }
+
+    void Frame() {
+        namespace App = Luminumbra::Client::App;
+        App::RefreshInputOwnership(context.window());
+        const auto gate = Luminumbra::Client::Input::MakeGamepadGate(router);
+        const auto frame = App::PollGamepad(context.window(), pad, gate, glfwGetTime());
+        EXPECT_TRUE(frame.held.none());
+        EXPECT_TRUE(frame.pressed.none());
+        EXPECT_EQ(frame.move_y, 0.0f);
+        EXPECT_EQ(frame.look_x, 0.0f);
+        ui->Update();
+        App::RefreshInputOwnership(context.window());
+        app.hud.freeCamera.ShowPlayer(*camera);
+        player->ApplyGamepadFrame(frame, 0.05);
+        App::UpdateFreeCamera(context.window(), 0.05f);
+    }
+
+    void Set(Button button, bool down) {
+        backend.state.buttons.set(static_cast<std::size_t>(button), down);
+        Frame();
+    }
+
+    void Tap(Button button) {
+        Set(button, true);
+        Set(button, false);
+    }
+
+    void Sticks(float amount) {
+        backend.state.axes[static_cast<std::size_t>(Axis::LeftY)] = amount;
+        backend.state.axes[static_cast<std::size_t>(Axis::RightX)] = amount;
+        Frame();
+    }
+
+    Backend backend;
+    luminumbra::core::SystemConfig config;
+    Luminumbra::Client::Input::GamepadInput pad{backend};
+    std::unique_ptr<Luminumbra::Rendering::Camera> camera;
+    std::unique_ptr<Luminumbra::Client::LocalBodyHost> player;
+};
+
+TEST_F(HudPadTest, StartNavigatesToCameraAndOnlyFreshInputControlsIt) {
+    const auto position = camera->Position;
+    const float yaw = camera->Yaw;
+    Set(Button::Start, true);
+    Frame();
+    ASSERT_TRUE(app.hud.paused);
+    Set(Button::Start, false);
+    auto* pause_page = ui->GetContext()->GetDocument("pause");
+    ASSERT_NE(pause_page, nullptr);
+    Tap(Button::DpadDown);
+    Tap(Button::DpadDown);
+    ASSERT_EQ(ui->GetContext()->GetFocusElement(), pause_page->GetElementById("free_camera_btn"));
+    Sticks(1.0f);
+    Set(Button::A, true);
+    ASSERT_FALSE(app.hud.paused);
+    auto& view = app.hud.freeCamera;
+    ASSERT_TRUE(view.active());
+    Frame();
+    EXPECT_FALSE(view.TakeScreenshotRequest()) << "confirm is still held";
+    EXPECT_EQ(camera->Position, position);
+    EXPECT_EQ(camera->Yaw, yaw);
+    Set(Button::A, false);
+    Sticks(0.0f);
+    Sticks(1.0f);
+    EXPECT_NE(camera->Position, position);
+    EXPECT_GT(camera->Yaw, yaw);
+    ASSERT_TRUE(player->Dispatch(1, [](const auto& intent) {
+        return intent.edges.empty() && intent.held == 0 && intent.look_yaw == 0 &&
+               intent.look_pitch == 0 && intent.axes == luminumbra::body::BodyIntentV1{}.axes;
+    }));
+    Tap(Button::A);
+    EXPECT_TRUE(view.TakeScreenshotRequest());
+    EXPECT_FALSE(view.TakeScreenshotRequest());
+
+    const auto moved = camera->Position;
+    Luminumbra::Client::App::window_focus_callback(context.window(), GLFW_FALSE);
+    Set(Button::A, true);
+    Luminumbra::Client::App::window_focus_callback(context.window(), GLFW_TRUE);
+    Frame();
+    EXPECT_EQ(camera->Position, moved);
+    EXPECT_FALSE(view.TakeScreenshotRequest());
+    backend.state.connected = false;
+    Frame();
+    backend.state.connected = true;
+    Set(Button::B, true);
+    EXPECT_TRUE(view.active()) << "buttons held on reconnect do nothing";
+    EXPECT_FALSE(view.TakeScreenshotRequest());
+    Set(Button::B, false);
+    Set(Button::B, true);
+    ASSERT_FALSE(view.active());
+    EXPECT_EQ(camera->Position, position);
+    EXPECT_EQ(camera->Yaw, yaw);
+    Frame();
+    Set(Button::B, false);
+    Set(Button::A, false);
+    Sticks(0.0f);
+    EXPECT_TRUE(router.GameplayAllowed());
+    EXPECT_TRUE(player->TakeFeedback().empty());
+}
+
+TEST_F(HudPadTest, StartSavesSettingsBeforeResuming) {
+    int saves = 0;
+    std::string saved_button;
+    bindings.systemConfig = &config;
+    Luminumbra::Client::SettingsBridge settings;
+    settings.BeginRebind = [this](const std::string& action) {
+        if (action == "Screenshot") {
+            app.hud.rebindCaptureAction =
+                static_cast<int>(Luminumbra::Client::InputAction::Screenshot);
+        }
+    };
+    settings.Save = [&] {
+        ++saves;
+        const auto& buttons = config.user().pad_binds;
+        if (const auto it = buttons.find("Screenshot"); it != buttons.end()) {
+            saved_button = it->second;
+        }
+        return true;
+    };
+    Luminumbra::Client::App::WirePlayerChoices(settings,
+                                               {.app = app,
+                                                .config = config,
+                                                .pad = pad,
+                                                .apply = {},
+                                                .set_color_vision = {},
+                                                .set_language = {}});
+    ui->SetSettingsBridge(std::move(settings));
+    Tap(Button::Start);
+    ASSERT_TRUE(app.hud.paused);
+    Tap(Button::DpadDown);
+    Tap(Button::A);
+    auto* page = ui->GetContext()->GetDocument("settings");
+    ASSERT_NE(page, nullptr);
+    auto* chip = page->GetElementById("pad_Screenshot");
+    ASSERT_NE(chip, nullptr);
+    chip->Click();
+    ASSERT_TRUE(app.hud.rebindCapturePad);
+    Tap(Button::X);
+    ASSERT_EQ(chip->GetInnerRML(), "X");
+    EXPECT_EQ(saves, 0);
+    Tap(Button::Start);
+    EXPECT_EQ(saves, 1);
+    EXPECT_EQ(saved_button, "X");
+    EXPECT_TRUE(app.hud.paused);
+    ASSERT_NE(ui->GetContext()->GetDocument("pause"), nullptr);
+    Tap(Button::Start);
+    EXPECT_FALSE(app.hud.paused);
+    EXPECT_EQ(saves, 1);
+    EXPECT_TRUE(router.GameplayAllowed());
+}
+
+} // namespace
+
 // From the state that GLFW reports for a pad to the place that is chosen on the page.
 TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
     namespace UI = Luminumbra::Client::UI;
@@ -366,10 +558,12 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
     backend.state.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] = -1;
     GamepadInput pad(backend);
     const auto frame = [&] {
-        const auto play = pad.Poll(MakeGamepadGate(router));
+        const auto play = Luminumbra::Client::App::PollGamepad(
+            context.window(), pad, MakeGamepadGate(router), glfwGetTime());
         EXPECT_TRUE(play.pressed.none()) << "the player must not act";
-        Luminumbra::Client::App::DispatchUiNavigation(context.window(), pad);
+        EXPECT_TRUE(play.held.none());
         ui->Update();
+        Luminumbra::Client::App::RefreshInputOwnership(context.window());
     };
     const auto tap = [&](int button) {
         backend.state.buttons[button] = GLFW_PRESS;
@@ -384,6 +578,13 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
     for (const auto size : {Rml::Vector2i(800, 600), Rml::Vector2i(3440, 1440)}) {
         SCOPED_TRACE(size.x);
         glfwSetWindowSize(context.window(), size.x, size.y);
+        Luminumbra::Client::App::RefreshInputOwnership(context.window());
+        frame();
+        backend.state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = GLFW_PRESS;
+        const auto opening = Luminumbra::Client::App::PollGamepad(
+            context.window(), pad, MakeGamepadGate(router), glfwGetTime());
+        ASSERT_TRUE(opening.pressed.test(
+            static_cast<std::size_t>(Luminumbra::Client::InputAction::Interact)));
         Luminumbra::Client::App::SetContainerOpen(context.window(), 3);
         ui->Update();
         auto* page = FindDocumentByBodyId(ui->GetContext(), "container");
@@ -397,7 +598,9 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         UI::BindContainer(*page, {}); // after the first draw, as the game does
         frame();
         frame();
-        ASSERT_EQ(focus(), "chest_0_move");
+        ASSERT_EQ(focus(), "chest_0_move") << "held open does not move the selection";
+        backend.state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = GLFW_RELEASE;
+        frame();
         tap(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
         EXPECT_EQ(focus(), "chest_1_move");
         tap(GLFW_GAMEPAD_BUTTON_DPAD_DOWN);
@@ -411,7 +614,12 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         EXPECT_EQ(focus(), "pack_0_move");
         tap(GLFW_GAMEPAD_BUTTON_DPAD_RIGHT);
         EXPECT_EQ(focus(), "pack_1_move");
+        backend.state.buttons[GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = GLFW_PRESS;
+        frame();
         tap(GLFW_GAMEPAD_BUTTON_B);
+        backend.state.buttons[GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = GLFW_RELEASE;
+        frame();
+        EXPECT_EQ(pad.Tool(), PadTool::Hands);
         EXPECT_EQ(app.hud.containerOpen, 0u);
         EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
         EXPECT_TRUE(SampleDrop(GLFW_PRESS));

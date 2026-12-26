@@ -16,11 +16,19 @@ namespace luminumbra::core {
 class SystemConfig;
 }
 namespace Luminumbra::Client {
+class LocalBodyHost;
 struct SettingsBridge;
-}
+} // namespace Luminumbra::Client
 
 namespace Luminumbra::Client::App {
 struct ClientAppContext;
+struct HudState;
+
+[[nodiscard]] std::string KeyDisplayLabel(int key);
+[[nodiscard]] bool PadPrompts(const HudState& hud);
+[[nodiscard]] std::string
+ActionPrompt(const HudState& hud, const LocalBodyHost& player, InputAction action);
+[[nodiscard]] std::string FarmHint(const HudState& hud, const LocalBodyHost& player);
 
 struct PadBinding {
     Input::GamepadButton button{};
@@ -62,7 +70,7 @@ BindMouseButton(luminumbra::core::SystemConfig& config, InputAction action, int 
 [[nodiscard]] bool
 CaptureMouseBinding(ClientAppContext& app, luminumbra::core::SystemConfig& config, int button);
 // A bumper held first makes a two-button binding; a bumper pressed and released alone binds
-// itself. Start and Guide stay with the menus.
+// itself. Guide stays with the system.
 [[nodiscard]] bool CapturePadBinding(ClientAppContext& app,
                                      luminumbra::core::SystemConfig& config,
                                      Input::GamepadInput& pad);

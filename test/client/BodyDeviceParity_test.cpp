@@ -463,6 +463,7 @@ TEST_F(BodyDeviceParity, PadBindingsMatchKeyboardKeys) {
             continue;
         SCOPED_TRACE(Name(action));
         PadRig rig;
+        rig.pad.SetModeContext({.swimming = action == InputAction::NoclipUp});
         rig.HoldBinding(action);
         const GamepadFrame frame = rig.Poll();
         EXPECT_TRUE(frame.pressed.test(i)) << "pad press";
@@ -624,7 +625,7 @@ TEST_F(BodyDeviceParity, LeanMatches) {
         rig.backend.Release(GamepadButton::LeftBumper);
         const GamepadFrame after = rig.Poll();
         EXPECT_FALSE(after.pressed.test(Idx(InputAction::Use)));
-        EXPECT_TRUE(after.held.test(Idx(InputAction::Use)));
+        EXPECT_FALSE(after.held.test(Idx(InputAction::Use)));
         EXPECT_FLOAT_EQ(after.lean, 0.0f);
     }
     {

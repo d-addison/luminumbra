@@ -1,5 +1,6 @@
 #include "player/LocalBodyHost.h"
 
+#include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
@@ -38,6 +39,7 @@ LocalBodyHost::LocalBodyHost(Rendering::Camera& camera,
 
 void LocalBodyHost::Observe(const body::BodyState& state) {
     m_feet = Metres(state.position_mm);
+    m_swimming = state.medium == static_cast<std::uint8_t>(body::SurfaceMode::Swim);
     m_crouching = state.posture != 0;
     m_grounded = state.support.kind != body::SupportKind::None;
 }
@@ -48,6 +50,7 @@ void LocalBodyHost::ApplyKeyBindings(const luminumbra::core::SystemConfig& confi
     m_lookYSign = config.user().invert_look ? -1.0f : 1.0f;
     m_keysDown.reset();
     m_mouseDown.reset();
+    m_mouseToolPressed = false;
     m_capture.Rebind(m_keys, m_mouse, ResolveToggles(config, m_config.toggle));
 }
 
@@ -125,11 +128,19 @@ void LocalBodyHost::OnMouseButton(int button, int event) {
         const bool press = event == GLFW_PRESS && m_capture.Open() && !m_mouseDown.test(i);
         if (press || event == GLFW_RELEASE)
             m_mouseDown.set(i, press);
-        if (press)
+        if (press) {
+            if (i == static_cast<std::size_t>(InputAction::NextTool)) {
+                m_mouseToolPressed = true;
+            }
             ApplyInputEvent(static_cast<InputAction>(i), GLFW_PRESS);
+        }
     }
     if (!m_detached)
         m_capture.OnMouseButton(button, event);
+}
+
+bool LocalBodyHost::TakeMouseToolPress() {
+    return std::exchange(m_mouseToolPressed, false);
 }
 
 double LocalBodyHost::LookScale() const {
@@ -151,6 +162,7 @@ void LocalBodyHost::ReleaseControls() {
     m_commands.Clear();
     m_keysDown.reset();
     m_mouseDown.reset();
+    m_mouseToolPressed = false;
     m_blockedPad |= m_pad.active;
     m_pad = {};
     m_look.Clear();

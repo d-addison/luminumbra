@@ -6,11 +6,13 @@
 #include <GLFW/glfw3.h>
 
 #include "app/ClientAppContext.h"
+#include "app/HudGameState.h"
 #include "app/InputCallbacks.h"
 #include "app/PlayerChoices.h"
 #include "app/UiInputRouter.h"
 #include "debug/DeveloperConsole.h"
 #include "input/GamepadGate.h"
+#include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/BindingRules.h"
 #include "player/LocalBodyHost.h"
@@ -27,6 +29,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <set>
 #include <string>
@@ -123,13 +126,19 @@ protected:
         key_callback(window_, key, 0, GLFW_PRESS, 0);
         key_callback(window_, key, 0, GLFW_RELEASE, 0);
     }
-    void PadFrame(std::initializer_list<GamepadButton> down) {
+    Client::Input::GamepadFrame PadFrame(std::initializer_list<GamepadButton> down) {
         raw_.state.buttons.reset();
-        for (const auto button : down)
+        for (const auto button : down) {
             raw_.state.buttons.set(static_cast<std::size_t>(button));
-        (void)pad_.Poll(Client::Input::MakeGamepadGate(router_));
-        DispatchUiNavigation(window_, pad_);
-        RefreshInputOwnership(window_); // as every frame of the game does
+        }
+        RefreshInputOwnership(window_);
+        const auto gate = Client::Input::MakeGamepadGate(router_);
+        const auto frame = PollGamepad(window_, pad_, gate, glfwGetTime());
+        RefreshInputOwnership(window_);
+        if (gate.revision == router_.Revision()) {
+            player_->ApplyGamepadFrame(frame, 0.016);
+        }
+        return frame;
     }
 
     bool glfw_ready_ = false;
@@ -252,6 +261,270 @@ TEST_F(PlayerChoicesTest, FieldsSaveAndApplyAtOnce) {
     }
 }
 
+TEST_F(PlayerChoicesTest, SavedJumpKeepsAWorkingToolChordInControls) {
+    config_.user().pad_binds["Jump"] = "RightBumper";
+    pad_.Bindings() = ResolvePadBindings(config_);
+    const auto chord = PadBindingOf(pad_.Bindings(), InputAction::NextTool);
+    ASSERT_TRUE(chord);
+    ASSERT_TRUE(chord->modifier);
+    EXPECT_EQ(bridge_.GetPadBinding("NextTool"), PadBindingLabel(chord));
+    EXPECT_NE(bridge_.GetKeybindStatus().find(PadBindingLabel(chord)), std::string::npos);
+    PadFrame({});
+    EXPECT_TRUE(PadFrame({GamepadButton::RightBumper}).pressed.test(At(InputAction::Jump)));
+    PadFrame({});
+    EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+    for (const auto action : {InputAction::FarmPlant, InputAction::TerrainDig}) {
+        PadFrame({*chord->modifier});
+        EXPECT_FALSE(PadFrame({*chord->modifier, chord->button}).pressed.any());
+        if (action == InputAction::FarmPlant) {
+            EXPECT_FALSE(PadFrame({chord->button}).held.any());
+            EXPECT_TRUE(PadFrame({}).pressed.test(At(InputAction::NextTool)));
+        } else {
+            EXPECT_TRUE(PadFrame({*chord->modifier}).pressed.test(At(InputAction::NextTool)));
+            EXPECT_FALSE(PadFrame({}).pressed.any());
+        }
+        EXPECT_EQ(pad_.Tool(), Client::Input::ToolOf(action));
+        const auto trigger = [&](Client::Input::GamepadAxis axis, InputAction expected) {
+            auto& pressure = raw_.state.axes[static_cast<std::size_t>(axis)];
+            pressure = 1.0f;
+            const auto frame = PadFrame({});
+            EXPECT_TRUE(frame.pressed.test(At(expected)));
+            EXPECT_EQ(frame.pressed.count(), 1u);
+            pressure = 0.0f;
+            EXPECT_FALSE(PadFrame({}).pressed.any());
+        };
+        trigger(Client::Input::GamepadAxis::RightTrigger, action);
+        trigger(Client::Input::GamepadAxis::LeftTrigger,
+                action == InputAction::FarmPlant ? InputAction::FarmCycleSpecies
+                                                 : InputAction::TerrainFill);
+    }
+}
+
+TEST(PlayerChoicesRules, ToolsCannotTakeCyclingOrWorldInteractions) {
+    for (const auto button :
+         {GamepadButton::RightBumper, GamepadButton::DpadDown, GamepadButton::DpadUp}) {
+        SystemConfig config;
+        const PadBinding conflict{button, std::nullopt};
+        EXPECT_FALSE(BindPadButton(config, InputAction::TerrainDig, conflict).empty());
+        EXPECT_TRUE(config.user().pad_binds.empty());
+        config.user().pad_binds["TerrainDig"] = PadBindingText(conflict);
+        const auto pad = ResolvePadBindings(config);
+        EXPECT_EQ(pad.Get(InputAction::TerrainDig), GamepadButton::RightTrigger);
+        EXPECT_EQ(pad.Get(InputAction::NextTool), GamepadButton::RightBumper);
+        EXPECT_EQ(pad.Get(InputAction::Interact), GamepadButton::DpadDown);
+        EXPECT_EQ(pad.Get(InputAction::InteractOther), GamepadButton::DpadUp);
+        EXPECT_NE(DescribeButtonConflicts(config).find("dig terrain"), std::string::npos);
+    }
+}
+
+TEST_F(PlayerChoicesTest, OldCameraButtonOnlyExitsAndLeavesFireAvailable) {
+    config_.user().pad_binds["ToggleFreeCamera"] = "DpadUp";
+    pad_.Bindings() = ResolvePadBindings(config_);
+    PadFrame({});
+    const auto fire = PadFrame({GamepadButton::DpadUp});
+    EXPECT_TRUE(fire.pressed.test(At(InputAction::InteractOther)));
+    EXPECT_FALSE(fire.held.test(At(InputAction::ToggleFreeCamera)));
+    EXPECT_FALSE(app_.hud.freeCamera.active());
+    PadFrame({});
+    Key(GLFW_KEY_P);
+    ASSERT_TRUE(app_.hud.freeCamera.active());
+    PadFrame({});
+    PadFrame({GamepadButton::B});
+    EXPECT_TRUE(app_.hud.freeCamera.active());
+    PadFrame({GamepadButton::DpadUp});
+    EXPECT_FALSE(app_.hud.freeCamera.active());
+    EXPECT_FALSE(PadFrame({GamepadButton::DpadUp}).held.any());
+}
+
+TEST_F(PlayerChoicesTest, CameraButtonsMustBeDistinctAndCanMove) {
+    const PadBinding back{GamepadButton::B, std::nullopt};
+    const PadBinding chord{GamepadButton::B, GamepadButton::RightBumper};
+    EXPECT_FALSE(BindPadButton(config_, InputAction::Screenshot, back).empty());
+    EXPECT_FALSE(BindPadButton(config_, InputAction::Screenshot, chord).empty());
+    config_.user().pad_binds["Screenshot"] = "B";
+    const auto repaired = ResolvePadBindings(config_);
+    EXPECT_EQ(repaired.Get(InputAction::Screenshot), GamepadButton::A);
+    EXPECT_EQ(repaired.Get(InputAction::ToggleFreeCamera), GamepadButton::B);
+    EXPECT_FALSE(DescribeButtonConflicts(config_).empty());
+    config_.user().pad_binds.clear();
+    PadFrame({});
+    bridge_.BeginPadRebind("ToggleFreeCamera");
+    PadFrame({GamepadButton::X});
+    ASSERT_EQ(bridge_.GetPadBinding("ToggleFreeCamera"), "X");
+    PadFrame({});
+    bridge_.BeginPadRebind("Screenshot");
+    PadFrame({GamepadButton::B});
+    ASSERT_EQ(bridge_.GetPadBinding("Screenshot"), "B");
+    PadFrame({});
+    Key(GLFW_KEY_P);
+    PadFrame({});
+    PadFrame({GamepadButton::B});
+    EXPECT_TRUE(app_.hud.freeCamera.TakeScreenshotRequest());
+    EXPECT_TRUE(app_.hud.freeCamera.active());
+    PadFrame({GamepadButton::X});
+    EXPECT_FALSE(app_.hud.freeCamera.active());
+}
+
+TEST_F(PlayerChoicesTest, PauseCanMoveToAChordAndBackToStart) {
+    const PadBinding confirm{GamepadButton::A, std::nullopt};
+    EXPECT_FALSE(BindPadButton(config_, InputAction::Pause, confirm).empty());
+    config_.user().pad_binds["Pause"] = "A";
+    EXPECT_EQ(ResolvePadBindings(config_).Get(InputAction::Pause), GamepadButton::Start);
+    config_.user().pad_binds.clear();
+    const PadBinding stolen{GamepadButton::Start, GamepadButton::RightBumper};
+    EXPECT_FALSE(BindPadButton(config_, InputAction::Interact, stolen).empty());
+    PadFrame({});
+    bridge_.BeginPadRebind("Pause");
+    PadFrame({GamepadButton::RightBumper});
+    PadFrame({GamepadButton::RightBumper, GamepadButton::X});
+    ASSERT_EQ(bridge_.GetPadBinding("Pause"), "RB + X");
+    PadFrame({});
+    PadFrame({GamepadButton::Start});
+    EXPECT_FALSE(app_.hud.paused);
+    for (const bool paused : {true, false}) {
+        PadFrame({GamepadButton::RightBumper});
+        PadFrame({GamepadButton::RightBumper, GamepadButton::X});
+        EXPECT_EQ(app_.hud.paused, paused);
+        PadFrame({});
+        EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+    }
+    bridge_.BeginPadRebind("Pause");
+    PadFrame({GamepadButton::Start});
+    EXPECT_EQ(bridge_.GetPadBinding("Pause"), "Start");
+    EXPECT_FALSE(app_.hud.paused);
+    PadFrame({});
+    PadFrame({GamepadButton::Start});
+    EXPECT_TRUE(app_.hud.paused);
+}
+
+TEST_F(PlayerChoicesTest, MouseToolClickBetweenPollsCyclesOnce) {
+    PadFrame({});
+    bridge_.BeginRebind("NextTool");
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_RELEASE);
+    PadFrame({});
+    ASSERT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_PRESS);
+    Mouse(GLFW_MOUSE_BUTTON_4, GLFW_RELEASE);
+    PadFrame({});
+    EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Seeds);
+    PadFrame({});
+    EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Seeds);
+}
+
+TEST_F(PlayerChoicesTest, SwimmingBodyGetsVerticalIntentWithoutCycling) {
+    body::BodyState swimmer;
+    swimmer.key = {body::BodyKind::Avatar, 7, 1};
+    swimmer.session_epoch = 1;
+    swimmer.control_epoch = 1;
+    swimmer.medium = static_cast<std::uint8_t>(body::SurfaceMode::Swim);
+    player_->Resync(swimmer);
+    PadFrame({});
+    PadFrame({GamepadButton::RightBumper});
+    ASSERT_TRUE(player_->Dispatch(1, [](const auto& intent) {
+        return intent.axes[static_cast<std::size_t>(body::BodyAxis::Vertical)] == body::kAxisMax &&
+               intent.edges.empty();
+    }));
+    PadFrame({});
+    EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+}
+
+TEST_F(PlayerChoicesTest, PauseCancelsPlantAndHearthTaps) {
+    using Luminumbra::world::HearthAction;
+    auto game = std::make_unique<HudGameState>();
+    app_.hud.game = game.get();
+    const PlantOffer ripe{.ripe = true};
+    HearthOffer hearth;
+    hearth.id = 1;
+    hearth.tap = HearthAction::Add;
+    hearth.hold = HearthAction::Light;
+    PadFrame({});
+    PadFrame({GamepadButton::DpadDown});
+    const auto use = [&] {
+        return player_->DeviceHeld(InputAction::Interact);
+    };
+    ASSERT_TRUE(use());
+    ASSERT_FALSE(game->plantUse.Update(ripe, use(), 0.0));
+    ASSERT_FALSE(game->hearthUse.Update(hearth, use(), false, 0.0));
+    PadFrame({GamepadButton::DpadDown, GamepadButton::Start});
+    ASSERT_TRUE(app_.hud.paused);
+    PadFrame({GamepadButton::DpadDown});
+    PadFrame({GamepadButton::DpadDown, GamepadButton::Start});
+    ASSERT_FALSE(app_.hud.paused);
+    PadFrame({GamepadButton::DpadDown});
+    EXPECT_FALSE(use());
+    EXPECT_FALSE(game->plantUse.Update(ripe, use(), 0.1));
+    EXPECT_FALSE(game->hearthUse.Update(hearth, use(), false, 0.1));
+    PadFrame({});
+    PadFrame({GamepadButton::DpadDown});
+    EXPECT_FALSE(game->plantUse.Update(ripe, use(), 0.2));
+    EXPECT_FALSE(game->hearthUse.Update(hearth, use(), false, 0.2));
+    PadFrame({});
+    EXPECT_EQ(game->plantUse.Update(ripe, use(), 0.3), PlantVerb::Harvest);
+    EXPECT_EQ(game->hearthUse.Update(hearth, use(), false, 0.3), HearthAction::Add);
+
+    PadFrame({GamepadButton::DpadDown});
+    ASSERT_TRUE(use());
+    ASSERT_FALSE(game->plantUse.Update(ripe, use(), 0.4));
+    ASSERT_FALSE(game->hearthUse.Update(hearth, use(), false, 0.4));
+    Key(GLFW_KEY_W);
+    raw_.state.connected = false;
+    PadFrame({});
+    EXPECT_FALSE(use());
+    EXPECT_FALSE(game->plantUse.Update(ripe, use(), 0.5));
+    EXPECT_FALSE(game->hearthUse.Update(hearth, use(), false, 0.5));
+    app_.hud.game = nullptr;
+}
+
+TEST_F(PlayerChoicesTest, SharedPlantKeyDoesNotBlockSeedsTrigger) {
+    config_.user().keybinds["FarmPlant"] = GLFW_KEY_F;
+    player_->ApplyKeyBindings(config_);
+    const bool shared = player_->key(InputAction::Interact) == player_->key(InputAction::FarmPlant);
+    ASSERT_TRUE(shared);
+    PadFrame({});
+    PadFrame({GamepadButton::RightBumper});
+    PadFrame({});
+    raw_.state.axes[static_cast<std::size_t>(Client::Input::GamepadAxis::RightTrigger)] = 1.0f;
+    PadFrame({});
+    auto& edges = app_.interactions;
+    EXPECT_TRUE(edges.PlantPressed(false, shared, player_->DeviceHeld(InputAction::FarmPlant)));
+    EXPECT_FALSE(edges.PlantPressed(false, shared, true));
+    EXPECT_FALSE(edges.PlantPressed(true, shared, false));
+    EXPECT_FALSE(edges.PlantPressed(true, false, false)) << "a prompt disappearing is no press";
+    EXPECT_TRUE(edges.PlantPressed(true, shared, true));
+}
+
+TEST_F(PlayerChoicesTest, HintsFollowBindingsLastDeviceAndDisconnect) {
+    config_.user().keybinds["FarmPlant"] = GLFW_KEY_LEFT_SHIFT;
+    config_.user().pad_binds["Interact"] = "RightBumper+X";
+    player_->ApplyKeyBindings(config_);
+    pad_.Bindings() = ResolvePadBindings(config_);
+    PadFrame({});
+    PadFrame({GamepadButton::RightBumper});
+    PadFrame({});
+    const auto seeds = FarmHint(app_.hud, *player_);
+    EXPECT_NE(seeds.find("RT</strong> plant"), std::string::npos);
+    EXPECT_NE(seeds.find("RB + X</strong> tend"), std::string::npos);
+    EXPECT_EQ(seeds.find("harvest"), std::string::npos);
+    PadFrame({GamepadButton::RightBumper});
+    PadFrame({});
+    ASSERT_EQ(pad_.Tool(), Client::Input::PadTool::Spade);
+    EXPECT_TRUE(PadPrompts(app_.hud));
+    Key(GLFW_KEY_W);
+    EXPECT_FALSE(PadPrompts(app_.hud));
+    const auto keyboard = FarmHint(app_.hud, *player_);
+    EXPECT_NE(keyboard.find("Shift</strong> plant"), std::string::npos);
+    EXPECT_EQ(keyboard.find("RT</strong>"), std::string::npos);
+    PadFrame({GamepadButton::A});
+    EXPECT_TRUE(PadPrompts(app_.hud));
+    raw_.state.connected = false;
+    PadFrame({});
+    EXPECT_FALSE(app_.hud.padLast);
+    EXPECT_FALSE(PadPrompts(app_.hud));
+    EXPECT_EQ(pad_.Tool(), Client::Input::PadTool::Hands);
+    EXPECT_EQ(FarmHint(app_.hud, *player_), keyboard);
+}
+
 TEST(PlayerChoicesRules, DefaultsHaveNoConflictAndEveryActionHasARow) {
     const SystemConfig config;
     EXPECT_EQ(DescribeButtonConflicts(config), "");
@@ -313,13 +586,18 @@ TEST(PlayerChoicesRules, OldSavedButtonsStillLoadAndNewDefaultsGiveWay) {
     const auto pad = ResolvePadBindings(config);
     EXPECT_EQ(pad.Get(InputAction::Jump), GamepadButton::RightBumper);
     EXPECT_EQ(pad.Get(InputAction::ToggleFreeCamera), GamepadButton::DpadUp);
-    EXPECT_FALSE(pad.Get(InputAction::NextTool).has_value());
-    EXPECT_FALSE(pad.Get(InputAction::InteractOther).has_value());
+    const auto next = PadBindingOf(pad, InputAction::NextTool);
+    ASSERT_TRUE(next);
+    EXPECT_TRUE(next->modifier);
+    EXPECT_NE(next->button, GamepadButton::RightBumper);
+    EXPECT_EQ(pad.Get(InputAction::InteractOther), GamepadButton::DpadUp);
     EXPECT_EQ(pad.Get(InputAction::PutAway), GamepadButton::Y) << "it follows the pack";
-    EXPECT_EQ(DescribeButtonConflicts(config), "");
+    const auto warning = DescribeButtonConflicts(config);
+    EXPECT_NE(warning.find("next tool"), std::string::npos);
+    EXPECT_NE(warning.find(PadBindingLabel(next)), std::string::npos);
 }
 
-TEST(PlayerChoicesRules, AToolActionCanBeMovedToAnyButtonOfTheTool) {
+TEST(PlayerChoicesRules, AToolActionCanShareAHandButton) {
     SystemConfig config;
     ASSERT_EQ(BindPadButton(config, InputAction::TerrainDig, PadBinding{GamepadButton::X, {}}), "");
     EXPECT_EQ(ResolvePadBindings(config).Get(InputAction::TerrainDig), GamepadButton::X);

@@ -134,6 +134,15 @@ enum class PadTool : std::uint8_t {
     }
 }
 
+// Only these actions can yield their button to a tool. In particular, cycling, vertical
+// motion and the uses promised by a world prompt must work in every tool.
+[[nodiscard]] constexpr bool ToolMayReplace(InputAction action) {
+    return ToolOf(action) != PadTool::Hands || action == InputAction::Use ||
+           action == InputAction::Aim || action == InputAction::Reload ||
+           action == InputAction::Jump || action == InputAction::Pack ||
+           action == InputAction::PutAway;
+}
+
 // How long View is held to put the held thing away.
 inline constexpr double kPadHoldSeconds = 0.5;
 
@@ -141,7 +150,8 @@ inline constexpr double kPadHoldSeconds = 0.5;
 struct PadModeContext {
     double seconds = 0.0;           // a clock that only increases
     bool put_away_possible = false; // a held thing and a container in reach
-    bool noclip = false;            // the next-tool button flies up instead
+    bool noclip = false;
+    bool swimming = false; // the next-tool button swims up instead
 };
 
 // Rebindable action to button map. Several actions may share a button.
@@ -151,8 +161,7 @@ struct PadModeContext {
 // button goes down while the modifier is already held. While a modifier is held, a plain
 // binding on a button that also completes a chord with that modifier is shadowed, and so is
 // the modifier's own plain binding while one of its chords (or the analog lean) is engaged.
-// A shadowed binding that becomes visible again reports held without a new press, so
-// releasing a modifier never replays a press.
+// A chord owns both plain buttons until each is physically released.
 class GamepadBindings {
 public:
     GamepadBindings();
@@ -177,6 +186,12 @@ private:
 struct GamepadGate {
     bool gameplay_allowed = true;
     std::uint64_t revision = 0;
+    bool free_camera = false;
+};
+
+struct CameraSticks {
+    StickValue move;
+    StickValue look;
 };
 
 struct GamepadFrame {
@@ -230,11 +245,17 @@ public:
     [[nodiscard]] PadTool Tool() const {
         return m_tool;
     }
+    // A separate sample for the detached camera. Never sent to the body.
+    [[nodiscard]] CameraSticks CameraInput(std::uint64_t revision) const {
+        return revision == m_seenRevision ? m_camera : CameraSticks{};
+    }
     void CycleTool();
     void ResetTool() {
         m_tool = PadTool::Hands;
+        m_nextTap.reset();
+        m_holdSince.reset();
     }
-    // Start went down in the last poll, in play or on a screen. It opens and closes the menu.
+    // The pause binding went down in the last poll, in play or on a screen.
     [[nodiscard]] bool MenuPressed() const {
         return m_menuPressed;
     }
@@ -266,13 +287,16 @@ private:
     GamepadButtonSet m_navigationHeld;
     GamepadButtonSet m_navigationPressed;
     GamepadButtonSet m_quarantined;
+    GamepadButtonSet m_consumed;
+    GamepadButtonSet m_navigationBlocked;
+    CameraSticks m_camera;
+    std::optional<GamepadButton> m_nextTap;
     void ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted);
     void ApplyTool(GamepadFrame& frame);
 
     PadModeContext m_context;
     PadTool m_tool = PadTool::Hands;
     std::optional<double> m_holdSince; // a press on the pack button that may become a hold
-    bool m_holdFired = false;
     bool m_menuPressed = false;
     bool m_leftStickQuarantined = false;
     bool m_rightStickQuarantined = false;

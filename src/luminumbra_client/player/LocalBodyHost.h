@@ -37,13 +37,20 @@ public:
 
     void ApplyKeyBindings(const luminumbra::core::SystemConfig& config);
     [[nodiscard]] int key(InputAction action) const;
+    [[nodiscard]] int MouseButton(InputAction action) const {
+        return m_mouse[static_cast<std::size_t>(action)];
+    }
     // Whether a mouse button or controller button bound to `action` is held. Keys are read
     // from the window by the verbs that use this.
     [[nodiscard]] bool DeviceHeld(InputAction action) const;
+    [[nodiscard]] bool PadHeld(InputAction action) const {
+        return m_capture.Open() && m_pad.active.test(static_cast<std::size_t>(action));
+    }
     void ProcessKeyInput(int code, int event);
     void ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds);
     void ProcessMouseScroll(double offset);
     void OnMouseButton(int button, int event);
+    [[nodiscard]] bool TakeMouseToolPress();
     void OnLook(double dx, double dy);
     void OnFocus(bool focused);
     void OnGate(const Input::GamepadGate& gate);
@@ -84,6 +91,9 @@ public:
         m_unappliedYaw = yaw;
         m_unappliedPitch = pitch;
     }
+    [[nodiscard]] bool Swimming() const {
+        return m_swimming;
+    }
     [[nodiscard]] bool Detached() const {
         return m_detached;
     }
@@ -123,6 +133,7 @@ private:
     Input::GamepadGate m_gate;
     BodyMouseMap m_mouse = DefaultMouseButtons();
     BodyActionSet m_mouseDown;
+    bool m_mouseToolPressed = false;
     float m_lookYSign = 1.0f; // -1 while "invert look" is on
     BodyActionSet m_keysDown;
     BodyActionSet m_blockedPad;
@@ -133,6 +144,7 @@ private:
     std::int32_t m_unappliedPitch = 0;
     bool m_detached = false;
     bool m_grounded = false;
+    bool m_swimming = false;
     bool m_crouching = false;
     float m_multiplier = 3.0f;
 };

@@ -126,6 +126,7 @@ TEST(SettingsBindings, DefaultsDoNotConflictAndEveryListedActionHasARow) {
         return def.default_key;
     };
     EXPECT_EQ(DescribeBindingConflicts(default_key), "");
+    EXPECT_EQ(FindBindingConflict(InputAction::NextTool, GLFW_KEY_UNKNOWN, default_key), nullptr);
 
     std::ifstream file(std::string(LUMINUMBRA_UI_DIR) + "/settings.rml");
     ASSERT_TRUE(file.good());
@@ -233,7 +234,6 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     world.in_world = true;
     router.SetOwnership(world);
     pad.Bindings().Bind(InputAction::FarmPlant, GamepadButton::A);
-    pad.CycleTool(); // the seeds are in hand, so A plants rather than jumps
     std::size_t planted = 0;
     const auto step = [&](float dt) {
         const auto gate = Input::MakeGamepadGate(router);
@@ -243,6 +243,12 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
         player->UpdateNoclip(dt);
     };
     step(0.016f);
+    const auto bumper = static_cast<std::size_t>(GamepadButton::RightBumper);
+    backend.state.buttons.set(bumper);
+    step(0.016f);
+    backend.state.buttons.reset(bumper);
+    step(0.016f);
+    ASSERT_EQ(pad.Tool(), Input::PadTool::Seeds);
     EnterNoclip();
     const glm::vec3 start = player->GetPosition();
 

@@ -16,10 +16,10 @@ namespace Luminumbra::Client {
     return action != InputAction::ToggleNoclip && action != InputAction::Count;
 }
 
-// Free camera and its screenshot are read from the keyboard and controller only.
+// Menu and camera shortcuts are read from the keyboard and controller only.
 [[nodiscard]] constexpr bool AcceptsMouseButton(InputAction action) {
-    return ListedInSettings(action) && action != InputAction::ToggleFreeCamera &&
-           action != InputAction::Screenshot;
+    return ListedInSettings(action) && action != InputAction::Pause &&
+           action != InputAction::ToggleFreeCamera && action != InputAction::Screenshot;
 }
 
 [[nodiscard]] constexpr bool MayShareKey(InputAction a, InputAction b) {
@@ -45,22 +45,30 @@ namespace Luminumbra::Client {
            (WorksDetachedOnly(b) && !WorksDetachedOnly(a) && HasBodyMeaning(a));
 }
 
-// On the controller the pack button is also held to put away, the next-tool button flies up
-// in noclip, and a tool's actions have their buttons only while that tool is out.
+[[nodiscard]] constexpr bool PadCameraOnly(InputAction action) {
+    return action == InputAction::ToggleFreeCamera || action == InputAction::Screenshot;
+}
+
 [[nodiscard]] inline bool MaySharePadButton(InputAction a, InputAction b) {
     const auto pair = [&](InputAction x, InputAction y) {
         return (a == x && b == y) || (a == y && b == x);
     };
+    if (PadCameraOnly(a) || PadCameraOnly(b)) {
+        return PadCameraOnly(a) != PadCameraOnly(b);
+    }
     return MayShareButton(a, b) || pair(InputAction::Pack, InputAction::PutAway) ||
            pair(InputAction::NextTool, InputAction::NoclipUp) ||
-           Input::ToolOf(a) != Input::ToolOf(b);
+           (Input::ToolMayReplace(a) && Input::ToolMayReplace(b) &&
+            Input::ToolOf(a) != Input::ToolOf(b));
 }
 
 // "FarmCycleSpecies" -> "farm cycle species". A few names need more than their words.
 [[nodiscard]] inline std::string ActionLabel(InputAction action) {
     switch (action) {
+        case InputAction::ToggleFreeCamera:
+            return "free camera (pad exits)";
         case InputAction::NoclipUp:
-            return "fly up (noclip)";
+            return "swim or fly up";
         case InputAction::NoclipDown:
             return "fly down (noclip)";
         case InputAction::TerrainDig:
@@ -91,8 +99,9 @@ namespace Luminumbra::Client {
 template<class KeyOf>
 [[nodiscard]] const InputActionDef*
 FindBindingConflict(InputAction action, int key, const KeyOf& key_of) {
-    if (!ListedInSettings(action))
+    if (!ListedInSettings(action) || key == GLFW_KEY_UNKNOWN) {
         return nullptr;
+    }
     for (const auto& def : kInputActionDefs) {
         if (def.action != action && ListedInSettings(def.action) && key_of(def) == key &&
             !MayShareKey(action, def.action))
@@ -109,6 +118,9 @@ template<class KeyOf>
         if (!ListedInSettings(def.action))
             continue;
         const int key = key_of(def);
+        if (key == GLFW_KEY_UNKNOWN) {
+            continue;
+        }
         for (const auto& other : kInputActionDefs) {
             if (other.action <= def.action || !ListedInSettings(other.action) ||
                 key_of(other) != key || MayShareKey(def.action, other.action))

@@ -85,6 +85,7 @@ bool HudSignatureMatches(std::string_view signature, const Parts&... parts) {
 // The farming HUD. Signature-gated and render-only (reads sim state). The free camera hides
 // the whole HUD, so nothing is updated behind it.
 void UpdateFarmHud(ClientAppContext& app,
+                   const LocalBodyHost& player,
                    Luminumbra::Rendering::Camera* camera,
                    Luminumbra::Client::Rml_UIManager* uiManager,
                    Luminumbra::world::GameSession* gameSession) {
@@ -138,16 +139,17 @@ void UpdateFarmHud(ClientAppContext& app,
                     }
                 }
             }
-            // Selected planting species (V cycles it) shown so the player knows
-            // what F plants. Species storage remains stable throughout this update.
+            // Species storage remains stable throughout this update.
             std::string_view selName = "wheat";
             if (app.hud.game->farmSpecies.loaded() && !app.hud.game->farmSpecies.all().empty())
                 selName = app.hud.game->farmSpecies
                               .all()[static_cast<std::size_t>(app.hud.game->farmSelectedSpecies) %
                                      app.hud.game->farmSpecies.all().size()]
                               .id;
+            const auto hint = show ? FarmHint(app.hud, player) : std::string();
             std::string_view crop_signature = app.hud.game->farmHudSig;
             const bool inventory_matches = ConsumeHudSignatureParts(crop_signature,
+                                                                    hint,
                                                                     show ? "1" : "0",
                                                                     selName,
                                                                     " - ",
@@ -162,7 +164,7 @@ void UpdateFarmHud(ClientAppContext& app,
                                                                 kStage[crop_stage],
                                                                 " - quality ",
                                                                 crop_quality,
-                                                                crop_ready ? " - ready (J)" : "")
+                                                                crop_ready ? " - ready" : "")
                                           : HudSignatureMatches(crop_signature, "no crop in reach");
             if (!inventory_matches || !crop_matches) {
                 const std::string inv =
@@ -173,10 +175,13 @@ void UpdateFarmHud(ClientAppContext& app,
                     cropText = std::string(crop_species) + " - " + kStage[crop_stage] +
                                " - quality " + std::to_string(crop_quality);
                     if (crop_ready) {
-                        cropText += " - ready (J)";
+                        cropText += " - ready";
                     }
                 }
-                app.hud.game->farmHudSig = (show ? "1" : "0") + inv + "|" + cropText;
+                app.hud.game->farmHudSig = hint + (show ? "1" : "0") + inv + "|" + cropText;
+                if (auto* e = uiManager->HostedElement("farm_hint")) {
+                    e->SetInnerRML(hint);
+                }
                 if (auto* e = uiManager->HostedElement("farming_panel"))
                     e->SetClass("hidden", !show);
                 if (auto* e = uiManager->HostedElement("farm_inv"))
@@ -194,7 +199,7 @@ void UpdateUsePrompt(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* u
     std::string prompt = std::exchange(game.usePrompt, {});
     if (app.hud.freeCamera.active())
         prompt.clear();
-    else if (app.hud.pad) {
+    else if (PadPrompts(app.hud)) {
         // Seeds and spade stay named; going back to empty hands is said for a moment.
         const auto tool = app.hud.pad->Tool();
         if (tool != game.padToolShown) {
@@ -275,6 +280,7 @@ void SaveFreeCameraScreenshot(ClientAppContext& app,
 } // namespace
 
 void UpdateGameplayHud(ClientAppContext& app,
+                       const LocalBodyHost& player,
                        GameState currentState,
                        GLFWwindow* window,
                        const std::string& root_path_str,
@@ -285,7 +291,7 @@ void UpdateGameplayHud(ClientAppContext& app,
                        const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
     if (currentState != GameState::IN_GAME || scenario_config.active() || app.hud.paused)
         return;
-    UpdateFarmHud(app, camera, uiManager, gameSession);
+    UpdateFarmHud(app, player, camera, uiManager, gameSession);
     UpdateUsePrompt(app, uiManager);
     UpdateNeeds(app, uiManager, audioManager, gameSession);
     SaveFreeCameraScreenshot(app, window, root_path_str, audioManager);

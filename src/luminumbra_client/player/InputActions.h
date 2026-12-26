@@ -66,6 +66,7 @@ enum class InputAction : int {
     PutAway,        // the held item into the container in reach; no key until the player picks one
     Pack,           // shows what the player carries
     NextTool,       // the controller's next tool: hands, seeds, spade
+    Pause,          // open or close the pause menu
     Count
 };
 
@@ -127,6 +128,7 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::PutAway, "PutAway", GLFW_KEY_UNKNOWN},
     {InputAction::Pack, "Pack", GLFW_KEY_C},
     {InputAction::NextTool, "NextTool", GLFW_KEY_UNKNOWN},
+    {InputAction::Pause, "Pause", GLFW_KEY_UNKNOWN},
 }};
 
 } // namespace Luminumbra::Client

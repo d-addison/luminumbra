@@ -3,13 +3,16 @@
 #include "app/ClientAppContext.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/BindingRules.h"
+#include "player/LocalBodyHost.h"
 #include "player/PlayerCommands.h"
 #include "ui/Rml_UIManager.h"
 
 #include <GLFW/glfw3.h>
+#include <RmlUi/Core/StringUtilities.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -145,6 +148,91 @@ std::string MouseButtonLabel(int button) {
     }
 }
 
+std::string KeyDisplayLabel(int key) {
+    switch (key) {
+        case GLFW_KEY_UNKNOWN:
+            return {};
+        case GLFW_KEY_SPACE:
+            return "Space";
+        case GLFW_KEY_ENTER:
+            return "Enter";
+        case GLFW_KEY_LEFT_SHIFT:
+        case GLFW_KEY_RIGHT_SHIFT:
+            return "Shift";
+        case GLFW_KEY_LEFT_CONTROL:
+        case GLFW_KEY_RIGHT_CONTROL:
+            return "Ctrl";
+        case GLFW_KEY_LEFT_ALT:
+        case GLFW_KEY_RIGHT_ALT:
+            return "Alt";
+        case GLFW_KEY_ESCAPE:
+            return "Esc";
+        case GLFW_KEY_TAB:
+            return "Tab";
+        case GLFW_KEY_LEFT_BRACKET:
+            return "[";
+        case GLFW_KEY_RIGHT_BRACKET:
+            return "]";
+        case GLFW_KEY_EQUAL:
+            return "=";
+        case GLFW_KEY_MINUS:
+            return "-";
+        default:
+            break;
+    }
+    if (const char* n = glfwGetKeyName(key, 0); n && n[0]) {
+        std::string s(n);
+        for (char& c : s) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        return s;
+    }
+    return "?";
+}
+
+bool PadPrompts(const HudState& hud) {
+    return hud.padLast && hud.pad && hud.pad->Connected();
+}
+
+std::string ActionPrompt(const HudState& hud, const LocalBodyHost& player, InputAction action) {
+    if (PadPrompts(hud)) {
+        return PadBindingLabel(PadBindingOf(hud.pad->Bindings(), action));
+    }
+    auto label = KeyDisplayLabel(player.key(action));
+    const auto mouse = MouseButtonLabel(player.MouseButton(action));
+    if (!mouse.empty()) {
+        label += (label.empty() ? "" : " / ") + mouse;
+    }
+    return label;
+}
+
+std::string FarmHint(const HudState& hud, const LocalBodyHost& player) {
+    std::string hint;
+    const auto add = [&](InputAction action, const char* verb) {
+        const auto label = ActionPrompt(hud, player, action);
+        if (!label.empty()) {
+            if (!hint.empty()) {
+                hint += " &#183; ";
+            }
+            hint += "<strong>" + Rml::StringUtilities::EncodeRml(label) + "</strong> " + verb;
+        }
+    };
+    const bool pad = PadPrompts(hud);
+    if (!pad || hud.pad->Tool() == Input::PadTool::Seeds) {
+        add(InputAction::FarmPlant, "plant");
+        add(InputAction::FarmCycleSpecies, "species");
+    } else {
+        add(InputAction::NextTool, "change tool");
+    }
+    if (pad) {
+        add(InputAction::Interact, "tend");
+    }
+    add(InputAction::FarmWater, "water");
+    add(InputAction::FarmFertilize, "fertilize");
+    add(InputAction::FarmHarvest, "harvest");
+    return hint;
+}
+
 std::string PadToolLine(Input::PadTool tool,
                         const std::function<std::string(InputAction)>& button,
                         std::string_view species) {
@@ -182,43 +270,149 @@ std::optional<PadBinding> PadBindingOf(const Input::GamepadBindings& bindings, I
     return PadBinding{*button, bindings.Modifier(action)};
 }
 
-Input::GamepadBindings ResolvePadBindings(const Config& config) {
-    auto bindings = Input::GamepadBindings::Defaults();
+namespace {
+
+bool RequiredButton(InputAction action) {
+    return action == InputAction::Pause || action == InputAction::ToggleFreeCamera ||
+           action == InputAction::NextTool;
+}
+
+// A is the only confirm button on the pause page, including for camera entry.
+bool TakesMenuConfirm(InputAction action, const PadBinding& binding) {
+    return action == InputAction::Pause && binding.button == Button::A && !binding.modifier;
+}
+
+const InputActionDef*
+PadConflict(const Input::GamepadBindings& pad, InputAction action, const PadBinding& binding) {
+    for (const auto& def : kInputActionDefs) {
+        if (def.action == action || PadCameraOnly(action) != PadCameraOnly(def.action)) {
+            continue;
+        }
+        const auto other = PadBindingOf(pad, def.action);
+        if (!other) {
+            continue;
+        }
+        if (*other == binding && !MaySharePadButton(action, def.action)) {
+            return &def;
+        }
+        // Pause and camera shortcuts fire before normal chord resolution.
+        const auto steals =
+            [](InputAction shortcut, const PadBinding& key, const PadBinding& chord) {
+                return !key.modifier &&
+                       (PadCameraOnly(shortcut) || shortcut == InputAction::Pause) &&
+                       (chord.modifier == key.button || chord.button == key.button);
+            };
+        if (steals(action, binding, *other) || steals(def.action, *other, binding)) {
+            return &def;
+        }
+    }
+    return nullptr;
+}
+
+void Assign(Input::GamepadBindings& pad, InputAction action, const PadBinding& binding) {
+    if (binding.modifier) {
+        pad.Bind(action, binding.button, *binding.modifier);
+    } else {
+        pad.Bind(action, binding.button);
+    }
+}
+
+std::optional<PadBinding> SpareChord(const Input::GamepadBindings& pad, InputAction action) {
+    for (const Button bumper : {Button::LeftBumper, Button::RightBumper}) {
+        for (std::size_t i = 0; i < Input::kGamepadButtonCount; ++i) {
+            const auto button = static_cast<Button>(i);
+            if (button == Button::Guide || button == Button::Start ||
+                button == Button::LeftBumper || button == Button::RightBumper) {
+                continue;
+            }
+            const PadBinding chord{button, bumper};
+            if (!PadConflict(pad, action, chord)) {
+                return chord;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+Input::GamepadBindings ResolveButtons(const Config& config, std::string* report) {
+    const auto defaults = Input::GamepadBindings::Defaults();
     const auto& saved = config.user().pad_binds;
-    for (const auto& def : kInputActionDefs) {
-        const auto found = saved.find(def.name);
-        if (found == saved.end() || !ListedInSettings(def.action))
-            continue;
-        const auto binding = ParsePadBinding(found->second);
-        if (binding && binding->modifier)
-            bindings.Bind(def.action, binding->button, *binding->modifier);
-        else if (binding)
-            bindings.Bind(def.action, binding->button);
-        else if (found->second.empty())
-            bindings.Unbind(def.action);
-        // Unreadable text keeps the default.
+    Input::GamepadBindings pad;
+    std::vector<InputAction> displaced;
+    const auto note = [&](InputAction action, const std::optional<PadBinding>& replacement) {
+        if (report) {
+            if (!report->empty()) {
+                *report += "; ";
+            }
+            *report += "Controller " + ActionLabel(action) +
+                       (replacement ? " reassigned to " + PadBindingLabel(replacement)
+                                    : " has no available button");
+        }
+    };
+
+    // Reserve menu and camera exit first. Saved choices precede defaults within each
+    // group. A tool binding can never evict the cycle button or a promised interaction.
+    for (int pass = 0; pass < 5; ++pass) {
+        for (const auto& def : kInputActionDefs) {
+            const auto action = def.action;
+            if (!ListedInSettings(action)) {
+                continue;
+            }
+            const auto found = saved.find(def.name);
+            const bool chosen = found != saved.end();
+            const bool tool = Input::ToolOf(action) != Input::PadTool::Hands;
+            const bool reserved =
+                action == InputAction::Pause || action == InputAction::ToggleFreeCamera;
+            const int priority = reserved ? 0 : (tool ? 3 : 1) + (chosen ? 0 : 1);
+            if (priority != pass) {
+                continue;
+            }
+            auto binding = PadBindingOf(defaults, action);
+            if (chosen) {
+                if (found->second.empty() && !RequiredButton(action)) {
+                    continue;
+                }
+                const auto parsed = ParsePadBinding(found->second);
+                if (parsed && parsed->button != Button::Guide &&
+                    parsed->modifier != Button::Guide) {
+                    binding = parsed;
+                }
+            } else if (action == InputAction::PutAway) {
+                continue; // follows the final pack binding below
+            }
+            if (!binding) {
+                continue;
+            }
+            if (TakesMenuConfirm(action, *binding) || PadConflict(pad, action, *binding)) {
+                displaced.push_back(action);
+            } else {
+                Assign(pad, action, *binding);
+            }
+        }
     }
-    // Put away is the pack button held, wherever the player moved the pack.
+
+    for (const auto action : displaced) {
+        auto replacement = PadBindingOf(defaults, action);
+        if (!replacement || PadConflict(pad, action, *replacement)) {
+            replacement = SpareChord(pad, action);
+        }
+        if (replacement) {
+            Assign(pad, action, *replacement);
+        }
+        note(action, replacement);
+    }
     if (!saved.contains("PutAway")) {
-        if (const auto pack = PadBindingOf(bindings, InputAction::Pack); !pack)
-            bindings.Unbind(InputAction::PutAway);
-        else if (pack->modifier)
-            bindings.Bind(InputAction::PutAway, pack->button, *pack->modifier);
-        else
-            bindings.Bind(InputAction::PutAway, pack->button);
+        if (const auto pack = PadBindingOf(pad, InputAction::Pack)) {
+            Assign(pad, InputAction::PutAway, *pack);
+        }
     }
-    // A default added since the player chose a button gives way to the player's choice.
-    for (const auto& def : kInputActionDefs) {
-        const auto binding = PadBindingOf(bindings, def.action);
-        if (!binding || saved.contains(def.name))
-            continue;
-        for (const auto& other : kInputActionDefs)
-            if (other.action != def.action && saved.contains(other.name) &&
-                PadBindingOf(bindings, other.action) == binding &&
-                !MaySharePadButton(def.action, other.action))
-                bindings.Unbind(def.action);
-    }
-    return bindings;
+    return pad;
+}
+
+} // namespace
+
+Input::GamepadBindings ResolvePadBindings(const Config& config) {
+    return ResolveButtons(config, nullptr);
 }
 
 std::string BindMouseButton(Config& config, InputAction action, int button) {
@@ -240,13 +434,20 @@ std::string
 BindPadButton(Config& config, InputAction action, const std::optional<PadBinding>& binding) {
     if (!ListedInSettings(action))
         return "Not changed.";
+    if (!binding && RequiredButton(action)) {
+        return "Choose another controller button for " + ActionLabel(action) + ".";
+    }
     if (binding) {
-        const auto pad = ResolvePadBindings(config);
-        if (const auto* other = FindButtonConflict(
-                action,
-                [&](InputAction a) { return PadBindingOf(pad, a) == binding; },
-                &MaySharePadButton))
+        if (binding->button == Button::Guide || binding->modifier == Button::Guide ||
+            binding->button == binding->modifier) {
+            return "Not changed: unavailable controller button.";
+        }
+        if (TakesMenuConfirm(action, *binding)) {
+            return "Not changed: A confirms a selection in the pause menu.";
+        }
+        if (const auto* other = PadConflict(ResolvePadBindings(config), action, *binding)) {
             return Refusal("that controller button", *other);
+        }
     }
     config.user().pad_binds[kInputActionDefs[Index(action)].name] = PadBindingText(binding);
     return {};
@@ -254,8 +455,8 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
 
 std::string DescribeButtonConflicts(const Config& config) {
     const auto mouse = ResolveMouseButtons(config);
-    const auto pad = ResolvePadBindings(config);
     std::string text;
+    const auto pad = ResolveButtons(config, &text);
     const auto note = [&](const char* what, InputAction a, InputAction b) {
         text += text.empty() ? "" : "; ";
         text += std::string(what) + ActionLabel(a) + " and " + ActionLabel(b);
@@ -301,7 +502,7 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
     int& first = app.hud.rebindPadModifier;
     for (std::size_t i = 0; i < pressed.size(); ++i) {
         const auto button = static_cast<Button>(i);
-        if (!pressed.test(i) || button == Button::Start || button == Button::Guide)
+        if (!pressed.test(i) || button == Button::Guide)
             continue;
         if (first >= 0 && first != static_cast<int>(i))
             return finish({button, static_cast<Button>(first)});
@@ -359,7 +560,11 @@ void WirePlayerChoices(SettingsBridge& bridge, PlayerChoicesHost host) {
     };
     bridge.GetKeybindStatus = [&config, keys = std::move(bridge.GetKeybindStatus)] {
         std::string status = keys ? keys() : std::string();
-        return status.empty() ? DescribeButtonConflicts(config) : status;
+        const auto buttons = DescribeButtonConflicts(config);
+        if (!status.empty() && !buttons.empty()) {
+            status += "; ";
+        }
+        return status + buttons;
     };
     // Both captures share the keyboard's start, which finds the action and clears the status.
     const auto begin =

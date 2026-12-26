@@ -11,6 +11,7 @@
 #include "debug/DeveloperConsole.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 struct GLFWwindow;
@@ -18,6 +19,8 @@ struct GLFWwindow;
 namespace Luminumbra::Client {
 namespace Input {
 class GamepadInput;
+struct GamepadFrame;
+struct GamepadGate;
 enum class GamepadButton : std::uint8_t;
 } // namespace Input
 class BodyCapture;
@@ -58,7 +61,13 @@ struct InputCallbackBindings {
 void InstallInputCallbacks(GLFWwindow* window);
 void RefreshInputOwnership(GLFWwindow* window);
 void RefreshInputSettings(GLFWwindow* window);
+// Poll the controller once and dispatch the screen-owned input from that same sample.
+Input::GamepadFrame PollGamepad(GLFWwindow* window,
+                                Input::GamepadInput& pad,
+                                const Input::GamepadGate& gate,
+                                double seconds);
 void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad);
+void WirePauseMenu(GLFWwindow* window, RmlUiManager& ui, std::function<void()> quit);
 // The key a controller button stands for on a screen, or GLFW_KEY_UNKNOWN.
 // `items_page` adds what only the page of a chest or the pack knows.
 int UiNavigationKey(Input::GamepadButton button, bool items_page);
@@ -83,7 +92,7 @@ void SetContainerOpen(GLFWwindow* window, std::uint32_t container);
 // Enters the free camera from the current view, or leaves it and restores that view.
 // Entering is refused outside a world and while paused.
 void SetFreeCamera(GLFWwindow* window, bool active);
-// Flies the free camera from the held movement keys and puts its pose on the camera.
+// Flies the free camera from movement keys and controller sticks.
 // Call once per frame after the player and world updates. No effect while inactive.
 void UpdateFreeCamera(GLFWwindow* window, float seconds);
 
