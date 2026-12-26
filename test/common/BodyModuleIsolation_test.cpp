@@ -1,28 +1,21 @@
-// A fault in ONE body's modules must never block the others (#2993).
+// A fault in one body's modules must never block the others.
 //
-// Detector BodyModuleIsolation.* steps rosters in which one body's module hook
-// faults on its own (decide_modules, attachments, contacts, an encoding that
-// fails, a settle that is refused) and two more bodies stay healthy.
-// Red: the step is Refused, nobody publishes, no ledger advances, and the same
-// tick refuses again for ever: one player's module stalls the world.
-// Green: the step publishes every body once. The faulted body is held where it
-// began (no turn, no motion, no cost) or has its attachment change dropped, or
-// has its own contacts dropped; its modules end the tick exactly as they began
-// it; the number of consecutive held ticks is in its outcome; the healthy bodies
-// publish exactly what they publish when nothing faults; the body walks out
-// again as soon as the fault is gone. A step with no checkpoint hook, and a
-// body whose begin state cannot be held, still refuse.
+// Every body publishes once. The faulted body is held where it began, or
+// loses just its attachment change or its contact pass. Distant peers must
+// publish exactly what they publish when nothing faults. The faulted body
+// resumes from the last state it actually committed.
 //
 // Hand-built candidates only: a flat slab and capsule bodies.
 
+#include "../support/BodyCourse.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/body/BodyIntent.h"
 #include "luminumbra_common/body/BodyRegistry.h"
 #include "luminumbra_common/body/BodyState.h"
 #include "luminumbra_common/body/BodyStep.h"
 #include "luminumbra_common/body/BodySweep.h"
+#include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/net/BodyPrediction.h"
-#include "../support/BodyCourse.h"
 
 #include <gtest/gtest.h>
 
@@ -30,7 +23,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <span>
 #include <string>
@@ -284,9 +276,7 @@ Plan Quiet(Fault fault) {
 
 // ----- one faulting body, others healthy -----------------------------------------
 
-// DISABLED: a healthy peer publishes a different state at ticks 4-5 (Decide, Encode) than
-// the unfaulted run. Open: is the peer reacting to the held victim, or is a fault leaking?
-TEST(BodyModuleIsolation, DISABLED_OneBodysModuleFaultNeverBlocksTheOthers) {
+TEST(BodyModuleIsolation, OneBodysModuleFaultNeverBlocksTheOthers) {
     for (const Expect& c : Cases()) {
         SCOPED_TRACE(c.name);
         constexpr std::uint64_t kTicks = 5;
@@ -295,32 +285,75 @@ TEST(BodyModuleIsolation, DISABLED_OneBodysModuleFaultNeverBlocksTheOthers) {
         const auto specs = Roster();
         body::BodyRegistry registry = Build(specs, kTicks);
         body::BodyRegistry clean = Build(specs, kTicks);
+        // The peers walk uninterrupted. Model the victim separately without
+        // injecting faults, so its recovery starts from the expected boundary.
+        body::BodyRegistry solo;
+        ASSERT_NE(clean.Find(plan.victim), nullptr);
+        ASSERT_TRUE(solo.Add(*clean.Find(plan.victim)));
         Modules modules;
         Modules reference_modules;
-        std::uint64_t tick = 0;
-        std::uint64_t reference_tick = 0;
-        for (tick = 1; tick <= kTicks; ++tick) {
+        Modules solo_modules;
+        for (std::uint64_t tick = 1; tick <= kTicks; ++tick) {
             SCOPED_TRACE("tick " + std::to_string(tick));
-            reference_tick = tick;
             const bool faulty = Active(plan, tick);
+            const bool held = faulty && c.isolation == body::Isolation::Held;
             const body::BodyState before = StateOf(registry, plan.victim);
             std::map<std::uint64_t, int> calls = modules.calls;
             const auto result = body::StepBodies(registry, tick, HooksFor(plan, tick, modules));
             const auto reference =
-                body::StepBodies(clean, tick, HooksFor(quiet, reference_tick, reference_modules));
+                body::StepBodies(clean, tick, HooksFor(quiet, tick, reference_modules));
             ASSERT_EQ(result.status, body::StepStatus::Published) << "one body stalled the world";
             ASSERT_EQ(reference.status, body::StepStatus::Published);
+            ASSERT_EQ(reference.isolated, 0U);
             ASSERT_EQ(result.published.size(), specs.size());
             EXPECT_EQ(result.isolated, faulty ? 1U : 0U);
-            EXPECT_EQ(result.held, faulty && c.isolation == body::Isolation::Held ? 1U : 0U);
+            EXPECT_EQ(result.held, held ? 1U : 0U);
+
+            body::BodyStepResult walk;
+            if (held) {
+                // Consume the command and last tick's impulse without running motion.
+                auto& entry = *solo.Find(plan.victim);
+                auto resolved = entry.ledger.Resolve(
+                    [](const body::LegalityQuery&) { return body::LegalityVerdict::Start(); });
+                resolved.next.velocity_mm_s = {};
+                ASSERT_TRUE(entry.ledger.Commit(std::move(resolved)));
+                entry.pending.clear();
+            } else {
+                auto hooks = HooksFor(quiet, tick, solo_modules);
+                if (faulty && c.fault == Fault::Contacts)
+                    hooks.contacts = {};
+                walk = body::StepBodies(solo, tick, hooks);
+                ASSERT_EQ(walk.status, body::StepStatus::Published);
+                ASSERT_EQ(walk.isolated, 0U);
+            }
 
             for (const Spec& spec : specs) {
+                SCOPED_TRACE("body " + std::to_string(spec.key.id));
                 const body::BodyOutcome* outcome = OutcomeOf(result, spec.key);
                 ASSERT_NE(outcome, nullptr);
                 EXPECT_EQ(outcome->disposition, body::BodyDisposition::Published);
                 // Every ledger advances exactly once, the victim's included.
                 EXPECT_EQ(StateOf(registry, spec.key).tick, tick);
                 const bool victim = spec.key == plan.victim;
+                const auto* actual = PublicationOf(result, spec.key);
+                ASSERT_NE(actual, nullptr);
+                EXPECT_TRUE(actual->pair_contacts.empty());
+                EXPECT_EQ(StateOf(registry, spec.key), actual->state);
+                const auto& expected = victim ? solo : clean;
+                EXPECT_EQ(registry.Find(spec.key)->pending, expected.Find(spec.key)->pending)
+                    << "what a faulted pass queued onto a target is gone";
+                if (victim && held) {
+                    const auto& want = StateOf(solo, spec.key);
+                    std::vector<std::uint8_t> bytes;
+                    ASSERT_TRUE(body::EncodeState(want, bytes).ok());
+                    EXPECT_EQ(actual->state, want);
+                    EXPECT_EQ(actual->state_hash, body::HashBytes(bytes));
+                } else {
+                    const auto* want = PublicationOf(victim ? walk : reference, spec.key);
+                    ASSERT_NE(want, nullptr);
+                    EXPECT_EQ(actual->state, want->state);
+                    EXPECT_EQ(actual->state_hash, want->state_hash);
+                }
                 if (victim && faulty) {
                     EXPECT_EQ(outcome->isolation, c.isolation);
                     EXPECT_EQ(outcome->fault, c.sweep);
@@ -329,17 +362,9 @@ TEST(BodyModuleIsolation, DISABLED_OneBodysModuleFaultNeverBlocksTheOthers) {
                         << "the modules of the faulted body keep nothing a fault wrote";
                     continue;
                 }
-                // A healthy body publishes what it publishes when nothing faults,
-                // and its modules ran once each, as they did.
                 EXPECT_EQ(outcome->isolation, body::Isolation::None);
                 EXPECT_EQ(outcome->held_ticks, 0U);
                 EXPECT_EQ(modules.calls[spec.key.id] - calls[spec.key.id], 3);
-                const auto* want = PublicationOf(reference, spec.key);
-                ASSERT_NE(want, nullptr);
-                EXPECT_EQ(PublicationOf(result, spec.key)->state, want->state);
-                EXPECT_EQ(PublicationOf(result, spec.key)->state_hash, want->state_hash);
-                EXPECT_EQ(registry.Find(spec.key)->pending, clean.Find(spec.key)->pending)
-                    << "what a faulted pass queued onto a target is gone";
             }
             if (!faulty)
                 continue;
@@ -358,7 +383,8 @@ TEST(BodyModuleIsolation, DISABLED_OneBodysModuleFaultNeverBlocksTheOthers) {
                 EXPECT_EQ(after.position_mm, want.position_mm);
                 EXPECT_EQ(after.velocity_mm_s, want.velocity_mm_s);
                 EXPECT_NE(after.pitch, 12345);
-                EXPECT_EQ(after.stamina, want.stamina + (c.fault == Fault::Contacts ? 1 : 0))
+                const auto dropped = c.fault == Fault::Contacts ? tick - plan.from + 1 : 0;
+                EXPECT_EQ(after.stamina, want.stamina + dropped)
                     << "a dropped pass leaves no cost behind";
                 EXPECT_EQ(OutcomeOf(result, plan.victim)->held_ticks, 0U);
                 EXPECT_EQ(result.contact_passes, c.fault == Fault::Contacts ? 1U : 0U);
@@ -610,24 +636,31 @@ net::BodyPredictionProxy Proxy(std::uint64_t) {
 // The host holds the owner for two ticks (a module fault the prediction cannot
 // know about). The prediction walks on, is corrected, and then both agree on
 // every later tick.
-// DISABLED: predicted stamina 9993 vs hosted 9992 (line 660). Open: real mismatch.
-TEST(BodyModuleIsolation, DISABLED_ThePredictionIsCorrectedAndConvergesOnTheHost) {
+TEST(BodyModuleIsolation, ThePredictionIsCorrectedAndConvergesOnTheHost) {
     net::BodyPrediction prediction(PredGroup(), kPredOwner, kPredProfileEpoch, Proxy);
     body::BodyRegistry host = PredGroup();
     Modules modules;
-    Plan plan{.victim = kPredOwner, .fault = Fault::Decide};
-    plan.from = 2;
-    plan.until = 3;
+    const Plan plan{.victim = kPredOwner, .fault = Fault::Decide};
     std::uint64_t tick = 0;
+    auto hooks = HooksFor(plan, tick, modules);
+    // Prediction runs DefaultDecision and the slab sweep. The synthetic contact
+    // hook also charges one point and queues an impulse even in empty space.
+    // Keep the decision fault as the only difference between the two runs.
+    hooks.contacts = {};
     std::int64_t first_step_z = 0;
     for (tick = 1; tick <= 3; ++tick) {
+        SCOPED_TRACE("tick " + std::to_string(tick));
         const body::BodyIntentV1 command = Command(kPredOwner, tick);
         ASSERT_EQ(host.Find(kPredOwner)->ledger.Admit(command).status, body::AdmitStatus::Accepted);
-        const auto result = body::StepBodies(host, tick, HooksFor(plan, tick, modules));
+        const auto result = body::StepBodies(host, tick, hooks);
         ASSERT_EQ(result.status, body::StepStatus::Published) << "the host stalled";
         ASSERT_EQ(prediction.RecordInput(command), net::PredictionStatus::Predicted);
-        if (tick == 1)
+        EXPECT_EQ(result.held, Active(plan, tick) ? 1U : 0U);
+        EXPECT_EQ(StateOf(prediction.group(), kPredOther), StateOf(host, kPredOther));
+        if (tick == 1) {
+            EXPECT_EQ(body::HashRegistry(prediction.group()), body::HashRegistry(host));
             first_step_z = host.Find(kPredOwner)->ledger.state().position_mm[2];
+        }
     }
     // The host held the owner; the prediction, which has no modules, walked.
     EXPECT_EQ(host.Find(kPredOwner)->ledger.state().position_mm[2], first_step_z)
@@ -642,102 +675,136 @@ TEST(BodyModuleIsolation, DISABLED_ThePredictionIsCorrectedAndConvergesOnTheHost
     const auto bytes = net::EncodeBodyCorrection(host, kPredProfileEpoch, Proxy(3).revision);
     const auto correction = prediction.Reconcile(3, bytes, true);
     ASSERT_EQ(correction.status, net::PredictionStatus::Replayed);
+    EXPECT_EQ(correction.replayed, 1U);
     EXPECT_NE(correction.error_mm[2], 0) << "the correction names the difference";
+    EXPECT_EQ(prediction.owner().tick, fourth.tick);
+    EXPECT_EQ(prediction.owner().stamina, kStartStamina - 2 * (kEffort >> 12))
+        << "only the first step and the replayed fourth step cost stamina";
 
     // From here both walk the same ticks and end in the same state.
     ASSERT_EQ(host.Find(kPredOwner)->ledger.Admit(fourth).status, body::AdmitStatus::Accepted);
     for (tick = 4; tick <= 6; ++tick) {
+        SCOPED_TRACE("tick " + std::to_string(tick));
         if (tick > 4) {
             const body::BodyIntentV1 command = Command(kPredOwner, tick);
             ASSERT_EQ(host.Find(kPredOwner)->ledger.Admit(command).status,
                       body::AdmitStatus::Accepted);
             ASSERT_EQ(prediction.RecordInput(command), net::PredictionStatus::Predicted);
         }
-        const auto result = body::StepBodies(host, tick, HooksFor(plan, tick, modules));
+        const auto result = body::StepBodies(host, tick, hooks);
         ASSERT_EQ(result.status, body::StepStatus::Published);
+        EXPECT_EQ(result.isolated, 0U);
         for (const body::BodyKey& key : {kPredOwner, kPredOther}) {
+            SCOPED_TRACE("body " + std::to_string(key.id));
             const auto& predicted = prediction.group().Find(key)->ledger.state();
             const auto& hosted = host.Find(key)->ledger.state();
             EXPECT_EQ(predicted.position_mm, hosted.position_mm) << "tick " << tick;
             EXPECT_EQ(predicted.velocity_mm_s, hosted.velocity_mm_s);
             EXPECT_EQ(predicted.stamina, hosted.stamina);
             EXPECT_EQ(predicted.tick, hosted.tick);
+            EXPECT_EQ(predicted, hosted);
         }
+        EXPECT_EQ(body::HashRegistry(prediction.group()), body::HashRegistry(host));
     }
-    EXPECT_EQ(body::HashRegistry(prediction.group()), body::HashRegistry(host));
 }
 
 // ----- the real player modules --------------------------------------------------------
 
-// The composed biped modules of a player fault after they ran: whatever they
-// changed is put back, the other body keeps walking, and the faulted player
-// ends every tick where the same player does when nothing faults, or, held,
-// where it began.
-// DISABLED: Course::step throws "tick 5 was not published" when the real player modules fault.
-// (The dangling-capture segfault in this test is fixed.)
-TEST(BodyModuleIsolation, DISABLED_TheRealPlayerModulesComeBackUnchangedFromAFault) {
+// Inject the fault after the real module has run, so its writes must be rolled back.
+TEST(BodyModuleIsolation, TheRealPlayerModulesComeBackUnchangedFromAFault) {
     using namespace body_course;
     for (const Fault fault : {Fault::Decide, Fault::Attach, Fault::Contacts}) {
-        SCOPED_TRACE(fault == Fault::Decide ? "Decide"
-                                            : fault == Fault::Attach ? "Attach" : "Contacts");
+        SCOPED_TRACE(fault == Fault::Decide   ? "Decide"
+                     : fault == Fault::Attach ? "Attach"
+                                              : "Contacts");
         const auto floor = [](std::uint64_t) {
             return std::vector{Box(1, {0, -500, 20000}, {2500, 500, 24000})};
         };
         Course faulty(CompilePolicy("balanced"), body_course::Standing(), floor);
         Course clean(CompilePolicy("balanced"), body_course::Standing(), floor);
-        faulty.tune = [&faulty, fault](StepHooks& hooks) {
-            const auto active = [&faulty] {
-                const auto tick = faulty.state().tick + 1;
-                return tick >= 5 && tick <= 7;
-            };
-            if (fault == Fault::Decide) {
-                hooks.decide_modules = [active, inner = hooks.decide_modules](
-                                           const DecideInput& input, BodyState& proposed,
-                                           Decision& decision) {
+        const Plan plan{.victim = kPlayer, .fault = fault, .from = 5, .until = 7};
+        faulty.tune = [&faulty, plan](StepHooks& hooks) {
+            if (!Active(plan, faulty.state().tick + 1))
+                return;
+            if (plan.fault == Fault::Decide) {
+                hooks.decide_modules = [inner = hooks.decide_modules](const DecideInput& input,
+                                                                      BodyState& proposed,
+                                                                      Decision& decision) {
                     const auto result = inner(input, proposed, decision);
-                    return input.key == kPlayer && active() ? SweepFault::CastBudget : result;
+                    EXPECT_EQ(result, SweepFault::None);
+                    return input.key == kPlayer ? SweepFault::CastBudget : result;
                 };
-            } else if (fault == Fault::Attach) {
-                hooks.attachments = [active, inner = hooks.attachments](BodyState& state,
-                                                                         SweepShapeSet& shapes) {
+            } else if (plan.fault == Fault::Attach) {
+                hooks.attachments = [inner = hooks.attachments](BodyState& state,
+                                                                SweepShapeSet& shapes) {
                     const auto result = inner(state, shapes);
-                    return state.key == kPlayer && active() ? SweepFault::CastBudget : result;
+                    EXPECT_EQ(result, SweepFault::None);
+                    return state.key == kPlayer ? SweepFault::CastBudget : result;
                 };
             } else {
-                hooks.contacts = [active, inner = hooks.contacts](std::span<ContactBody> bodies,
-                                                                   BodyKey& owner) {
+                hooks.contacts = [inner = hooks.contacts](std::span<ContactBody> bodies,
+                                                          BodyKey& owner) {
                     const auto result = inner(bodies, owner);
-                    if (result != SweepFault::None || !active())
+                    if (result != SweepFault::None)
                         return result;
-                    owner = kPlayer;
-                    return SweepFault::CastBudget;
+                    // The retry still runs for the NPC. A dropped player can be
+                    // a target, but no longer has an attack that can fault.
+                    for (const auto& participant : bodies) {
+                        if (participant.begin.key == kPlayer && !participant.dropped) {
+                            owner = kPlayer;
+                            return SweepFault::CastBudget;
+                        }
+                    }
+                    return SweepFault::None;
                 };
             }
         };
-        BodyState held;
-        for (int tick = 1; tick <= 12; ++tick) {
+        for (std::uint64_t tick = 1; tick <= 12; ++tick) {
             SCOPED_TRACE("tick " + std::to_string(tick));
             const BodyState before = faulty.state();
-            faulty.step(Forward());
-            clean.step(Forward());
-            const bool in_window = tick >= 5 && tick <= 7;
+            const auto npc_z = faulty.state(kNpc).position_mm[2];
+            const auto result = faulty.step(Forward());
+            const auto reference = clean.step(Forward());
+            const bool in_window = Active(plan, tick);
+            ASSERT_EQ(reference.isolated, 0U);
+            EXPECT_EQ(result.isolated, in_window ? 1U : 0U);
+            EXPECT_EQ(result.restarts, in_window && fault != Fault::Contacts ? 1U : 0U);
+            EXPECT_EQ(result.contact_passes, in_window && fault == Fault::Contacts ? 1U : 0U);
+            const auto* player = OutcomeOf(result, kPlayer);
+            ASSERT_NE(player, nullptr);
+            if (in_window) {
+                EXPECT_EQ(player->fault, SweepFault::CastBudget);
+                EXPECT_EQ(player->cause,
+                          fault == Fault::Contacts ? RefusalReason::Pairs : RefusalReason::Sweep);
+                EXPECT_EQ(player->isolation,
+                          fault == Fault::Decide ? Isolation::Held : Isolation::Rolled);
+            }
             // The other body is never touched by the player's fault.
+            EXPECT_GT(faulty.state(kNpc).position_mm[2], npc_z);
             EXPECT_EQ(faulty.local(kNpc), clean.local(kNpc));
+            EXPECT_EQ(faulty.entry(kNpc).pending, clean.entry(kNpc).pending);
+            EXPECT_EQ(faulty.entry(kNpc).shapes, clean.entry(kNpc).shapes);
+            const auto* npc = PublicationOf(result, kNpc);
+            const auto* peer = PublicationOf(reference, kNpc);
+            ASSERT_NE(npc, nullptr);
+            ASSERT_NE(peer, nullptr);
+            EXPECT_EQ(HashPublication(*npc), HashPublication(*peer));
             if (fault == Fault::Decide && in_window) {
                 EXPECT_EQ(faulty.state().position_mm, before.position_mm);
                 EXPECT_EQ(faulty.state().velocity_mm_s, (std::array<std::int32_t, 3>{0, 0, 0}));
                 EXPECT_EQ(faulty.state().stamina, before.stamina);
-                EXPECT_EQ(faulty.state().tick, static_cast<std::uint64_t>(tick));
-            } else if (fault != Fault::Decide || tick < 5) {
+                EXPECT_EQ(faulty.state().modules, before.modules);
+                EXPECT_EQ(faulty.state().tick, tick);
+                EXPECT_EQ(player->held_ticks, tick - plan.from + 1);
+            } else if (fault != Fault::Decide || tick < plan.from) {
                 EXPECT_EQ(faulty.state(), clean.state())
                     << "a dropped attachment or contact pass changes nothing else";
+            } else {
+                EXPECT_GT(faulty.state().position_mm[2], before.position_mm[2])
+                    << "the held player walks out again";
+                EXPECT_EQ(player->held_ticks, 0U);
             }
-            if (tick == 8)
-                held = faulty.state();
         }
-        if (fault == Fault::Decide)
-            EXPECT_GT(faulty.state().position_mm[2], held.position_mm[2])
-                << "the held player walks out again";
         EXPECT_EQ(faulty.entry().held_ticks, 0U);
     }
 }
