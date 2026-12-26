@@ -117,10 +117,16 @@ def command_frames(args: argparse.Namespace) -> int:
     except frames.FramesError as error:
         print(f"profile: {error}", file=sys.stderr)
         return 2
+    explicit = Path(args.build_record) if args.build_record else None
+    record = environment.find_build_record(Path(args.logs) if args.logs else Path(args.benchmark).resolve().parent, explicit)
+    if explicit is not None and not record:
+        print(f"profile: no compiler or build type could be read from --build-record {explicit} "
+              "(expected performance-build.json from the build directory, or a directory holding one)", file=sys.stderr)
+        return 2
     document = frames.build_document(
         capture, name=args.name, commit=args.commit, build_type=args.build_type, compiler=args.compiler, cpu=args.cpu,
         load_busy_pct=args.load_busy_pct, quiet=True if args.quiet else (None if args.load_busy_pct is None else False),
-        params=scenarios.parse_params(args.param))
+        params=scenarios.parse_params(args.param), build_record=record)
     out_dir = _out_dir(args, args.name)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "profile.json"
@@ -238,6 +244,9 @@ def parser() -> argparse.ArgumentParser:
     fr.add_argument("--commit", help="commit the client binary was built from")
     fr.add_argument("--build-type")
     fr.add_argument("--compiler")
+    fr.add_argument("--build-record", metavar="FILE_OR_DIR",
+                    help="performance-build.json of the client build (or the build directory): compiler and build type are read from it. "
+                         "Without it the nearest one at or above the logs directory is used, if there is one")
     fr.add_argument("--cpu", help="CPU of the machine that ran the client")
     fr.add_argument("--load-busy-pct", type=float, help="how busy the machine was before the run (percent)")
     fr.add_argument("--quiet", action="store_true", help="the machine was quiet (the owner booked the window)")

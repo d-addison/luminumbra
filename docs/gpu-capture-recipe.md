@@ -108,7 +108,9 @@ timing disabled. Exit normally so the summaries are written.
   measure different work and can overlap. The `frame` column identifies the swap,
   even when query results arrive several frames later. Join `attribution_frame`
   to `frame` in `logs/frame-attribution.csv` when present. It is empty on boot
-  and nested swaps and when the frame recorder is off.
+  and nested swaps and when the frame recorder is off. The `parent` column names
+  the pass this one was opened inside (empty for a top-level pass); GPU times are
+  inclusive, so a parent's time contains its children's.
 - `logs/pass-attribution-summary.csv` gives per-pass p50 and p99 for each clock,
   with sample counts. Each distribution uses up to 65,536 samples from the
   entire process, including warmup. For steady-state results also report the

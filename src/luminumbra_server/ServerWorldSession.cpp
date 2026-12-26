@@ -5,6 +5,7 @@
 #include "ServerWorldRunner.h"
 
 #include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/StepMarker.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
@@ -379,6 +380,10 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
 bool ServerWorldRunner::ApplySessionTick(const Net::SessionTickRecord& record,
                                          bool verify,
                                          std::optional<std::uint64_t>& hash) {
+    // Off unless LUMINUMBRA_STEP_MARKERS is set; see core/StepMarker.h. Observation only. It spans
+    // the tick and its optional verification hash, so a guest's slow steps show up as one step
+    // each.
+    const Luminumbra::Core::StepMarker step_marker("session_apply_tick", record.tick);
     hash.reset();
     if (!m_config.joins_session || !m_booted || !m_session)
         return false;
