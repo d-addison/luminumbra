@@ -2108,8 +2108,10 @@ void SHIELD_WorldSystem::set_hydro_cache_regions(std::size_t regions) {
 }
 
 void SHIELD_WorldSystem::bake_ground(const HydroPrefetchKey& key) const {
-    const auto [kind, x, z] = key;
-    if (kind == 0) {
+    // Plain values: clang-tidy misreads tuple bindings that a lambda captures.
+    const auto x = std::get<1>(key);
+    const auto z = std::get<2>(key);
+    if (std::get<0>(key) == 0) {
         m_hydro_cache->get({x, z}, [&] { return bake_hydro_region(x, z); });
     } else {
         m_lake_field->LakesNear(x, z);
