@@ -1496,7 +1496,7 @@ TEST(UiSmokeTest, TheUnfinishedWorldNoticeStaysUntilItIsWithdrawn) {
         ASSERT_NE(doc, nullptr);
         auto* note = doc->GetElementById("notification");
         auto* text = doc->GetElementById("notification_text");
-        presentation_clock().set_capture_tick(0, 60);
+        Luminumbra::Client::presentation_clock().set_capture_tick(0, 60);
         ui.SetStandingMessage(Luminumbra::Client::LateWorldNotice::kText);
         ui.Update();
         ui.Update();
@@ -1514,7 +1514,8 @@ TEST(UiSmokeTest, TheUnfinishedWorldNoticeStaysUntilItIsWithdrawn) {
         ui.ShowMessage("Settings saved");
         ui.Update();
         EXPECT_EQ(text->GetInnerRML(), "Settings saved");
-        presentation_clock().set_capture_tick(3600, 60); // well past any message lifetime
+        Luminumbra::Client::presentation_clock().set_capture_tick(
+            3600, 60); // well past any message lifetime
         ui.Update();
         EXPECT_TRUE(note->IsVisible());
         EXPECT_EQ(text->GetInnerRML(), Luminumbra::Client::LateWorldNotice::kText);
@@ -1522,7 +1523,7 @@ TEST(UiSmokeTest, TheUnfinishedWorldNoticeStaysUntilItIsWithdrawn) {
         ui.SetStandingMessage("");
         ui.Update();
         EXPECT_FALSE(note->IsVisible());
-        presentation_clock().use_wall_clock();
+        Luminumbra::Client::presentation_clock().use_wall_clock();
     }
 }
 
