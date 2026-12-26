@@ -180,6 +180,35 @@ class ImagePolicyTests(unittest.TestCase):
         self.assertEqual(publish["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
         self.assertIn('docker push "$CANDIDATE"', publish["run"])
 
+    def test_publisher_paths_cover_every_dockerfile_copy_and_pinned_source(self):
+        doc = load_yaml((ROOT / ".github/workflows" / BUILDER[0]).read_text(encoding="utf-8"))
+        patterns = doc["on"]["push"]["paths"]
+        recipe = (CI / "image/Dockerfile").read_text(encoding="utf-8")
+        required = []
+        for line in recipe.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("COPY ") or stripped.startswith("COPY --from="):
+                continue
+            tokens = [token for token in stripped.split()[1:] if not token.startswith("--")]
+            required.extend(tokens[:-1])
+        for pin in manifest.offline_deps.PINS.values():
+            required.extend((pin.manifest, pin.patch))
+
+        def covered(path):
+            normalized = path.rstrip("/")
+            for pattern in patterns:
+                if pattern.startswith("!"):
+                    continue
+                if pattern == normalized:
+                    return True
+                if pattern.endswith("/**") and (
+                        normalized == pattern[:-3] or normalized.startswith(pattern[:-2])):
+                    return True
+            return False
+
+        missing = sorted({path for path in required if not covered(path)})
+        self.assertEqual(missing, [], "ci-image.yml push.paths omits image build inputs")
+
     def test_source_action_never_populates_or_saves_from_image(self):
         restore, seed, stage, save = load_yaml((CI / "sources/action.yml").read_text(encoding="utf-8"))["runs"]["steps"]
         self.assertTrue(fallback_only(restore))
