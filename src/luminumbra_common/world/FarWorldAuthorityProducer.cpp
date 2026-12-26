@@ -1238,7 +1238,8 @@ std::uint64_t FarWorldAuthorityProducer::pump_capture(std::uint64_t budget,
                 return work;
             }
         }
-        while (work < budget && !frame_slice.expired()) {
+        // A slice spent before the first look still advances one unit, so loading always ends.
+        while (work < budget && (work == 0 || !frame_slice.expired())) {
             if (impl_->active->deadline.expired()) {
                 cancel_capture();
                 impl_->error = Error::SourceReadExpired;
@@ -1558,6 +1559,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
     FarVolumePosition lo{}, hi{}, node{};
     const FrozenRecord* other = nullptr;
     bool discovery = false;
+    bool baking = false;
     FarVolumeCoverageIntent coverage_intent;
     FarVolumeCoverageCursor coverage;
     FarVolumeRequest coverage_request;
@@ -2006,6 +2008,22 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             }
             const auto x = min_x + static_cast<std::int64_t>(cursor % side) * step;
             const auto z = min_z + static_cast<std::int64_t>(cursor / side) * step;
+            // Relief and lakes come from workers, one row at a time. Water is read at the
+            // middle of its cell, which lies in the same chunk column.
+            using World = Systems::SHIELD_WorldSystem;
+            constexpr auto edge_x = static_cast<float>(CHUNK_SIZE_X);
+            constexpr auto edge_z = static_cast<float>(CHUNK_SIZE_Z);
+            // Only a pump with a time limit has a frame to give back; others carry on here.
+            const auto* slice = c.limits.frame_slice;
+            if (cursor % side == 0 && slice && slice->now &&
+                c.world->GroundStateOf({static_cast<float>(min_x) - edge_x,
+                                        static_cast<float>(z) - edge_z,
+                                        static_cast<float>(max_x) + edge_x,
+                                        static_cast<float>(z) + edge_z}) ==
+                    World::GroundState::Baking) {
+                baking = true;
+                return {};
+            }
             std::optional<FarFrozenWaterSample> sample;
             for (unsigned layer = 0; layer < 3; ++layer) {
                 if (!c.work.ChargeWater()) {
@@ -2072,7 +2090,8 @@ struct FarWorldAuthorityProducer::FrozenComposition {
         try {
             const auto scope = context->world->acquire_worldgen_sample_scope();
             while (result.work < budget) {
-                if (!discovery && context->world_owner && context->limits.ShouldYield())
+                if (!discovery && context->world_owner && result.work != 0 &&
+                    context->limits.ShouldYield())
                     break;
                 if (!FrozenContext::Current(context.get())) {
                     const auto impl = context->producer.lock();
@@ -2104,8 +2123,13 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         result.result.source = Error::WaterUnavailable;
                     }
                 } else {
-                    ++result.work;
+                    baking = false;
                     result.result = Step();
+                    if (baking) {
+                        result.baking = true;
+                        break;
+                    }
+                    ++result.work;
                 }
                 if (discovery) {
                     if (!FrozenContext::Current(context.get())) {

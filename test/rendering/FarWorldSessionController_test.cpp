@@ -501,6 +501,73 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     EXPECT_EQ(UploadHashes(), hashes);
 }
 
+// Behind the loading screen a pump may take many operations, but not more time
+// than the screen can go without a frame (#2979).
+TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    ASSERT_NO_FATAL_FAILURE(FinishWarmup());
+    const auto manifest = renderer.Diagnostic().manifest_fingerprint;
+    const auto hashes = UploadHashes();
+    ASSERT_NE(hashes[0], 0u);
+
+    limits.loading_ticks_per_pump = 4;
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    std::uint64_t max_cost = 0;
+    unsigned planning_pumps = 0, admission_pumps = 0;
+    // The two later phases end because every pump gets some work done, however little.
+    for (unsigned source = 0; controller.phase() != Controller::Phase::Waiting;) {
+        const auto before = controller.phase();
+        const bool planning = before == Controller::Phase::Planning;
+        const bool admission = before == Controller::Phase::Admission;
+        ASSERT_LT(source += !planning && !admission, 4096u);
+        const auto work = controller.work().capture_work + controller.work().admission_work;
+        const auto start = ticks;
+        ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true), Controller::Phase::Refused);
+        if (planning || admission)
+            ASSERT_GT(controller.work().capture_work + controller.work().admission_work, work);
+        admission_pumps += admission;
+        if (planning) {
+            ++planning_pumps;
+            max_cost = std::max(max_cost, ticks - start);
+            EXPECT_LE(controller.planning().done, controller.planning().total);
+        }
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
+    EXPECT_GT(planning_pumps, 4u);
+    EXPECT_GT(admission_pumps, 4u);
+    // One operation and the return path may still look at the clock.
+    EXPECT_LE(max_cost, 6u * probes_per_ms);
+    ASSERT_NO_FATAL_FAILURE(FinishBuild());
+    ASSERT_NO_FATAL_FAILURE(AdvanceAndCapture());
+    EXPECT_EQ(renderer.Diagnostic().manifest_fingerprint, manifest);
+    EXPECT_EQ(UploadHashes(), hashes);
+}
+
+// One slow step can spend the whole slice before the next look at the clock. Such a pump must
+// still advance, or loading never ends.
+TEST_F(LiveLadderWater, SpentSliceStillAdvancesPlanningAndAdmission) {
+    limits.loading_ticks_per_pump = 4;
+    ASSERT_NO_FATAL_FAILURE(Settle());
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    for (const auto wanted : {Controller::Phase::Planning, Controller::Phase::Admission}) {
+        clock_step = 0;
+        // An unlimited pump reads the source itself; a sliced one polls the I/O thread, which
+        // pumps this fast would outrun.
+        for (unsigned i = 0; i < 4096 && controller.phase() != wanted; ++i)
+            ASSERT_NE(controller.Pump(++frame, controller.phase() == Controller::Phase::Source),
+                      Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), wanted);
+        clock_step = 8 * probes_per_ms;
+        for (unsigned i = 0; i < 64 && controller.phase() == wanted; ++i) {
+            const auto work = controller.work().capture_work + controller.work().admission_work;
+            ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true),
+                      Controller::Phase::Refused);
+            ASSERT_GT(controller.work().capture_work + controller.work().admission_work, work) << i;
+        }
+    }
+}
+
 TEST_F(LiveLadderWater, ExplicitCaptureIncludesMinorDriftAndRefusedReadPreservesServing) {
     const auto serial = producer->capture_status().serving_serial;
     ASSERT_NO_FATAL_FAILURE(StepWater(2));
@@ -1081,6 +1148,49 @@ void CheckReceiptSamples(const std::string& line, std::string_view field, std::u
     const auto samples = std::stoull(line.substr(offset + field.size()));
     EXPECT_GT(samples, 0u);
     EXPECT_LE(samples, bound) << line;
+}
+
+// A loading screen without vsync can draw thousands of frames while the workers bake. Those
+// frames must not run into the frame limit of a refresh (#2979).
+TEST_F(FarWorldSessionController, WaitingForWorkersDoesNotSpendTheFrameLimit) {
+    TestSupport::HeadlessRoot saved;
+    Luminumbra::world::GameSession session;
+    // Destroyed before the session, so that a failed check frees the waiting worker.
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(LUMINUMBRA_SOURCE_ROOT);
+    session.ApplySystemConfig(config);
+    session.SetRootPath(saved.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Automated Test World", "424242", "default"));
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    limits.refresh_frames = 1024;
+    ASSERT_NO_FATAL_FAILURE(BindSession(session, config));
+    // Far from everything that world creation has baked.
+    std::vector<FarTileKey> wanted;
+    ASSERT_EQ(ComputeFarWantedSet(24.0, -8.0, wanted), FarWantedError::None);
+    ASSERT_TRUE(controller.Request(std::span{&wanted.back(), 1}));
+    session.GetWorldSystem()->set_ground_bake_hook_for_testing([released] { released.wait(); });
+    const auto pump = [&] {
+        EXPECT_TRUE(session.PumpFarWorldAuthorityCapture(true));
+        return controller.Pump(++frame, true, {}, /*loading=*/true);
+    };
+    for (unsigned i = 0; i < 512 && controller.phase() != Controller::Phase::Planning; ++i) {
+        ASSERT_NE(pump(), Controller::Phase::Refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Planning);
+    for (unsigned i = 0; i < 2 * limits.refresh_frames; ++i)
+        ASSERT_EQ(pump(), Controller::Phase::Planning) << i;
+    release.set_value();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (controller.phase() == Controller::Phase::Planning &&
+           std::chrono::steady_clock::now() < end) {
+        ASSERT_NE(pump(), Controller::Phase::Refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(controller.phase(), Controller::Phase::Admission);
+    controller.Cancel();
 }
 
 TEST_F(FarWorldSessionController, FreshDefaultWorldAdmitsLadderWithCaptureWater) {

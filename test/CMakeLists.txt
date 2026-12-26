@@ -508,6 +508,7 @@ add_executable(common_tests
     common/FarVolumeWorld_test.cpp
     common/FarWorldAuthorityProducer_test.cpp
     common/FarWorldCapturePlan_test.cpp
+    common/GroundBakes_test.cpp
     common/FarFrozenObservation_test.cpp
     common/FarVolumeRuntime_test.cpp
     common/FarVolumeTierMemory_test.cpp

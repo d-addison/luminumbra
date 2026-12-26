@@ -4619,6 +4619,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // 1. Create the World System
     m_worldSystem =
         std::make_shared<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
+    if (m_groundCacheRegions)
+        m_worldSystem->set_hydro_cache_regions(m_groundCacheRegions);
     // Physics borrows the world for procedural audio queries. Teardown detaches
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
@@ -4939,6 +4941,8 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
 
     m_worldSystem =
         std::make_shared<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
+    if (m_groundCacheRegions)
+        m_worldSystem->set_hydro_cache_regions(m_groundCacheRegions);
     // Physics borrows the world for procedural audio queries. Teardown detaches
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());

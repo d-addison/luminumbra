@@ -1821,6 +1821,7 @@ void RenderPipeline::resume_far_world_readers() {
 void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& world_system,
                                                const Camera& camera,
                                                UploadPresentation presentation) {
+    const FrameCpuSteps::Scope step(m_cpu_steps, "FarSession");
     if (!m_far_session || m_far_world_preview || m_offscreen_target_active || m_far_world_paired ||
         !m_far_world_submission ||
         m_far_world->Selection(FarWorldPurpose::World).requested != FarWorldMode::Ladder)
@@ -1921,16 +1922,30 @@ void RenderPipeline::prepare_far_world_session(Systems::SHIELD_WorldSystem& worl
         state.previous = state.wanted;
     const bool warmup = presentation == UploadPresentation::Loading || benchmark_warmup;
     const auto pump_begin = std::chrono::steady_clock::now();
-    state.controller->Pump(m_far_world_frame + 1, warmup, [&] {
+    const auto before_copy = [&] {
         if (copy_only)
             drain();
-    });
+    };
+    const bool loading = presentation == UploadPresentation::Loading;
+    state.controller->Pump(m_far_world_frame + 1, warmup, before_copy, loading);
     // Keep the benchmark's wait and pump intervals disjoint.
     state.pump_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pump_begin)
             .count() -
         (copy_only ? state.wait_ms : 0.0);
     state.pumped_while_settling = presentation == UploadPresentation::Settled;
+}
+
+RenderPipeline::FarLandPreparation RenderPipeline::far_land_preparation() const {
+    if (!m_far_session || !m_far_session->controller)
+        return {};
+    const auto planning = m_far_session->controller->planning();
+    return {m_far_session->awaiting_authority(),
+            planning.done,
+            planning.total,
+            m_far_session->controller->work().capture_work,
+            m_far_session->wait_ms,
+            m_far_session->pump_ms};
 }
 
 void RenderPipeline::attach_farlod_job_system(JobSystem* job_system) {
@@ -2816,6 +2831,7 @@ void RenderPipeline::refresh_scatter_gpu_timers() {
 
 void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
     PassGl::push_debug_group(kGpuTimerPassNames[static_cast<size_t>(pass)]);
+    m_cpu_steps.begin(kGpuTimerPassNames[static_cast<size_t>(pass)], FrameCpuSteps::Clock::now());
     // Paired far-world redispatch suppresses queries, not command-stream annotations.
     // Every execution pushes here and pops before any end-helper early return.
     const auto index = static_cast<std::size_t>(pass);
@@ -2840,6 +2856,7 @@ void RenderPipeline::begin_gpu_pass_timer(GpuTimerPass pass) {
 
 void RenderPipeline::end_gpu_pass_timer(GpuTimerPass pass) {
     PassGl::pop_debug_group();
+    m_cpu_steps.end(FrameCpuSteps::Clock::now());
     const auto index = static_cast<std::size_t>(pass);
     const bool stage_timers =
         index < Client::Measurement::kLegacyPassCount || m_gpu_stage_attribution;
@@ -3498,6 +3515,7 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     m_mdi_stream.begin_frame();
     m_frame_stage_trace.clear();
     m_cpu_frame_t0 = std::chrono::steady_clock::now(); // CPU per-phase submit cost
+    const FrameCpuSteps::Scope prepare_step(m_cpu_steps, "Prepare");
 
     // One presentation snapshot per frame, shared by every pass
     // via RenderContext.time_seconds so converted passes are deterministic w.r.t.
@@ -3565,8 +3583,14 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     const double snapshot_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapshot_start)
             .count();
-    manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
-    manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
+    {
+        const FrameCpuSteps::Scope step(m_cpu_steps, "TerrainUpload");
+        manage_chunk_gpu_resources(renderable_chunk_snapshots, camera, snapshot_ms, presentation);
+    }
+    {
+        const FrameCpuSteps::Scope step(m_cpu_steps, "WaterUpload");
+        manage_water_gpu_resources(renderable_chunk_snapshots, camera, presentation);
+    }
     // Keep draining near uploads while the first immutable source is being
     // prepared. A terminal refusal or deferred benchmark entry still advances
     // and draws the fallback.

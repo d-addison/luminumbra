@@ -17,7 +17,8 @@
 #include "FarWorldReplay.h"
 #include "FarWorldSessionLimits.h"
 #include "FrameBufferObject.h" // FrameBufferObject (extracted)
-#include "GBuffer.h"           // GBuffer (extracted)
+#include "FrameCpuSteps.h"
+#include "GBuffer.h" // GBuffer (extracted)
 #include "GraphicsRuntimeConfig.h"
 #include "GroundPatch.h"
 #include "ImpostorCoverage.h"
@@ -1137,6 +1138,19 @@ public:
     // Installed only for a Ladder request. Binding waits for the saved world's
     // publication boundary, and is renewed after each world swap.
     void enable_far_world_session(JobSystem& jobs, const FarSessionHost& host);
+    // Distant land still being built for this world, for the loading screen.
+    // CPU time of every step rendered since the last call, including frames that
+    // only prepare the world and draw nothing.
+    FrameCpuSteps take_frame_cpu_steps() {
+        return m_cpu_steps.take();
+    }
+    struct FarLandPreparation {
+        bool active = false;
+        std::size_t planned = 0, wanted = 0;
+        std::uint64_t capture_work = 0;
+        double wait_ms = 0.0, pump_ms = 0.0; // this frame
+    };
+    FarLandPreparation far_land_preparation() const;
     const FarLadderBindingReport& far_ladder_binding_report() const noexcept {
         return m_far_ladder_binding;
     }
@@ -1572,6 +1586,7 @@ private:
         std::array<double, kGpuTimerPassCount> last_gpu_ms{};
     };
     GpuPassTimers m_gpu_timers;
+    FrameCpuSteps m_cpu_steps;
     std::unique_ptr<Client::Measurement::GpuPassTimingRing<Rhi::Timestamps>> m_pass_timing;
     std::unique_ptr<Client::Measurement::GpuPassTimingRecorder> m_pass_timing_recorder;
     bool m_pass_timing_csv_failed = false;

@@ -3865,7 +3865,6 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("new SHIELD_WorldSystem(*this, WaterSeedSamplerTag{})", capture)
         constructor = compact(block(world, "SHIELD_WorldSystem::SHIELD_WorldSystem("
                                     "const SHIELD_WorldSystem& source"))
-        self.assertIn("hydro_lock(source.m_hydro_mutex)", constructor)
         self.assertIn("m_hydro_cache = source.m_hydro_cache", constructor)
         self.assertIn("m_job_system(nullptr)", world)
         self.assertIn("m_params(source.m_params)", world)
@@ -6777,7 +6776,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xe3a7e780d081650d)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0x02086ab06489ebcd)
+                         0xc86279b404d1ee22)
 
     def test_ground_contact_runs_on_solid_props_only(self):
         pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")

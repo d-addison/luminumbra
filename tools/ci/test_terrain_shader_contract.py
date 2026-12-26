@@ -1,6 +1,7 @@
 """Source and interval contracts for the shipping terrain G-buffer shader."""
 
 import importlib.util
+import json
 import math
 from pathlib import Path
 import re
@@ -21,6 +22,22 @@ class TerrainShaderContract(unittest.TestCase):
         self.shader = source("res/shaders/g_buffer.frag")
         self.main = self.shader.split("void main()", 1)[1]
         self.terrain = self.shader.split("void terrainSurface(", 1)[1].split("void main()", 1)[0]
+
+    def test_no_land_program_writes_fragment_depth(self):
+        # One assignment, even behind a branch, turns off the early depth test for every draw of
+        # the program. It cost 40 ms per frame on distant land (#2978).
+        listing = json.loads((ROOT / "tools/ci/shader_programs.json").read_text(encoding="utf-8"))
+        shaders = set()
+        for program in listing["programs"]:
+            if any(layout.startswith("gbuffer_") for layout in program.get("layouts", ())):
+                shaders.update(name for name in program["stages"] if name.endswith(".frag"))
+        self.assertIn("g_buffer.frag", shaders)
+        for name in list(shaders):
+            shaders.update(re.findall(r'#include "([^"]+)"', (ROOT / "res/shaders" / name).read_text(
+                encoding="utf-8")))
+        for name in sorted(shaders):
+            with self.subTest(shader=name):
+                self.assertNotIn("gl_FragDepth", source(f"res/shaders/{name}"))
 
     def test_far_draw_record_std430_matches_cpp_layout_assertions(self):
         header = source("src/luminumbra_client/rendering/FarVolumeGpuBackend.h")

@@ -192,6 +192,19 @@ class UploadBudgetWiring(unittest.TestCase):
                       "entry_presentation_work.phases", accounting)
         self.assertIn("rb_scatter_ms += entry_presentation_work.scatter", accounting)
         self.assertIn("entry-split: total=", loop)
+        # A slow frame names its render step and the far land work from frame 1 on.
+        self.assertLess(loop.index("renderPipeline.take_frame_cpu_steps()"),
+                        loop.index("_wallMs > 12.0"))
+        self.assertIn("render-split: {}", loop)
+        self.assertIn("World presentation timeout: missing={} waited={:.1f}s frames={}", self.main)
+        # A height lookup can bake erosion, so the flight records positions only and looks
+        # the ground up after its last frame.
+        self.assertIn("g_app.profileFly.path.record(", loop)
+        flight = loop.index("g_app.profileFly.path.record(")
+        self.assertNotIn("GetTerrainHeightAt", loop[flight - 200:flight + 300])
+        self.assertLess(loop.index("PROFILEFLY end frames="),
+                        loop.index("g_app.profileFly.path.underground("))
+        self.assertLess(loop.index("far-prepare: tiles="), loop.index("far-session: generation="))
         self.assertIn("Entry readiness: stream_observations=", preload)
         self.assertIn("streaming.frames_observed", preload)
         self.assertIn("legacy_wanted=", preload)
@@ -1035,10 +1048,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("timelapse_mode_preparation_failed", self.main)
         self.assertIn("timelapse_presentation_timeout", self.main)
         self.assertLess(self.main.index("PrepareInitialWaterPresentationNear(", reset), render)
-        water_start = self.main.index("PrepareInitialWaterPresentationNear(", reset)
-        water_call = self.main[water_start:self.main.index(";", water_start)]
-        self.assertIn("gameSession->GetMetadata().spawnPoint", water_call)
-        self.assertNotIn("g_camera->Position", water_call)
+        # The spawn band counts only while the camera stands in it; a camera elsewhere is
+        # judged by the water around itself.
+        prepare = compact(body(self.main, "const auto prepare_timelapse_water ="))
+        self.assertIn("const auto spawn = gameSession->GetMetadata().spawnPoint;", prepare)
+        self.assertLess(prepare.index("CameraInSpawnBand("), prepare.index("prepare_band(spawn)"))
+        self.assertLess(prepare.index("prepare_band(spawn)"),
+                        prepare.index("prepare_band(g_camera->Position)"))
         self.assertIn("timelapse_mode_prepared || !timelapse_presentation_gate.waiting()",
                       compact(self.main))
 
@@ -1957,7 +1973,7 @@ class UploadBudgetWiring(unittest.TestCase):
                          r"if \(before_copy\) before_copy\(\); const auto error = copy_published\(")
         self.assertLess(prepare.index("quiesce_streaming_jobs_for_save()"), prepare.index("->Pump("))
         pump = body(read(RENDERING / "FarWorldSessionController.cpp"),
-                    "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+                    "FarWorldSessionController::Pump(")
         self.assertRegex(compact(pump), r"pump_capture\(.*?, before_copy\)")
         waiting = body(pump, "else if (phase_ == Phase::Waiting)")
         self.assertIn("FarWorldHandoffTargetReady", waiting)
@@ -2035,6 +2051,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
         self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup,", prepare)
+        # Loading frames are cut short by time, benchmark warmup only by operations.
+        self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
         self.assertLess(frame.index("prepare_far_world_session(world_system, camera, presentation)"),
                         frame.index("select_frame_far_world("))
@@ -2113,7 +2131,7 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertLess(refused.index("impl_->Record("), refused.index("impl_->plan.Cancel()"))
         cancel = body(controller, "void FarWorldSessionController::Cancel(")
         self.assertLess(cancel.index("impl_->Record("), cancel.index("impl_->plan.Cancel()"))
-        pump = body(controller, "FarWorldSessionController::Phase FarWorldSessionController::Pump(")
+        pump = body(controller, "FarWorldSessionController::Pump(")
         self.assertRegex(pump, r"if \(phase_ == Phase::Complete\)\s*state.Record\(")
         session = read(ROOT / "src/luminumbra_common/world/GameSession.cpp")
         boundary = body(session, "bool GameSession::PumpFarWorldAuthorityCapture(")
