@@ -579,8 +579,10 @@ class UploadBudgetWiring(unittest.TestCase):
         prepare = body(self.pipeline, "void RenderPipeline::prepare_frame(")
         self.assertIn("if (chunk.has_terrain_mesh() && found != m_scene.chunks.end())", prepare)
         water = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
-        self.assertIn("for (const auto& chunk : renderable_chunk_snapshots)", water)
-        self.assertIn("m_frame_water_input.draw_items.push_back(", water)
+        self.assertIn("m_water_draw_preparation.prepare(renderable_chunk_snapshots,", water)
+        assembly = body(read(RENDERING / "DrawPreparation.h"), "void prepare(")
+        self.assertIn("for (const auto& chunk : chunks)", assembly)
+        self.assertIn("m_input.draw_items.push_back(", assembly)
 
     def test_water_only_dispatch_preserves_ready_without_terrain_work(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
@@ -2640,7 +2642,9 @@ class UploadBudgetWiring(unittest.TestCase):
         refresh = body(read(RENDERING / "rhi/gl/Resources.h"), "static void renew_geometry(")
         self.assertIn("registry.m_imports->replace(handle, slot->object)", refresh)
         draw = body(self.pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(")
-        self.assertIn("PresentedLadderWaterEligible(", draw)
+        self.assertIn("m_water_draw_preparation.prepare(renderable_chunk_snapshots,", draw)
+        assembly = body(read(RENDERING / "DrawPreparation.h"), "void prepare(")
+        self.assertIn("PresentedLadderWaterEligible(", assembly)
         self.assertIn("water_data.SetPresentedLadderWaterUpload(", self.pipeline)
         presentation = body(self.storage_header, "void SetPresentedLadderWaterUpload(")
         self.assertIn("SetLadderWaterUpload(upload, mesh_version, enabled)", presentation)
@@ -3739,9 +3743,16 @@ class SkyLutContinuity(unittest.TestCase):
     def test_lever_sweep_keeps_the_water_pass_live_with_a_fixed_dry_input(self):
         pipeline = read(RENDERING / "RenderPipeline.cpp")
         snapshot = compact(body(pipeline, "void RenderPipeline::execute_stage_opaque_snapshot("))
-        self.assertIn("m_frame_water_input.draw_items.clear(); if (!PerfLeverProbe::current && "
-                      "m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {",
+        self.assertIn("bool dry_water = true;", read(RENDERING / "PerfLeverProbe.h"))
+        self.assertIn(".enabled = (!PerfLeverProbe::current || !PerfLeverProbe::current->dry_water) "
+                      "&& m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)",
                       snapshot)
+        self.assertIn("m_water_draw_preparation.prepare(renderable_chunk_snapshots, m_scene, "
+                      "inputs,", snapshot)
+        builder = read(RENDERING / "DrawPreparation.h")
+        self.assertIn("m_input.draw_items.clear();", body(builder, "void reset("))
+        self.assertIn("reset(); if (inputs.enabled) { for (const auto& chunk : chunks)",
+                      compact(body(builder, "void prepare(")))
         water = compact(body(pipeline, "void RenderPipeline::execute_stage_water("))
         self.assertIn("m_water_pass->execute(", water)
         self.assertNotIn("PerfLeverProbe::current", water)
