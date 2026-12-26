@@ -51,10 +51,27 @@ bool FoliageFieldPages::set(const ScentCellKey& cell, std::int32_t value, std::i
     if (!valid_cell(cell) || value < 0 || value > limit)
         return false;
     const auto [key, index] = Slot(cell);
-    if (!m_pages.contains(key) && m_pages.size() >= kMaxPages)
+    if (m_pages.size() >= kMaxPages && !m_pages.contains(key)) {
         return false;
+    }
     auto& page = m_pages[key];
-    page.mask[index / 64] |= std::uint64_t{1} << (index % 64);
+    const auto bit = std::uint64_t{1} << (index % 64);
+    const bool missing = (page.mask[index / 64] & bit) == 0;
+    if (!missing && page.cells[index] == value) {
+        return true;
+    }
+    // Edge discovery reads only presence and wetness. Flux still reads the exact values.
+    const auto boundary = [](std::int32_t axis) {
+        const auto offset = static_cast<std::uint32_t>(axis) & 511u;
+        return offset == 0 || offset == 511;
+    };
+    if ((missing || (page.cells[index] == 0) != (value == 0)) &&
+        (boundary(cell.x) || boundary(cell.z))) {
+        ++m_edgeRevision;
+    }
+    ++m_revision;
+    page.dirty = true;
+    page.mask[index / 64] |= bit;
     page.cells[index] = value;
     return true;
 }

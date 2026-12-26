@@ -1546,6 +1546,88 @@ bool FieldPageState::set_scent(ScentCellKey key, const ScentCell& values) {
     ClearScentFloor(m_scentFloors, key);
     return true;
 }
+namespace {
+// Each owner consists of 32 complete page columns. Do not walk dormant pages in
+// the same X stripe, even when a channel has no initialized cells for this owner.
+template<typename Pages, typename Visit>
+void VisitFoliageColumns(Pages& pages, RegionKey owner, const Visit& visit) {
+    if (owner.x < -32768 || owner.x > 32767 || owner.z < -32768 || owner.z > 32767) {
+        return;
+    }
+    for (int offset = 0; offset < 32; ++offset) {
+        const auto x = owner.x * 32 + offset;
+        const auto z = owner.z * 32;
+        const auto first = pages.lower_bound({x, z});
+        auto last = first;
+        while (last != pages.end() && last->first.x == x && last->first.z < z + 32) {
+            ++last;
+        }
+        if (first != last) {
+            visit(first, last);
+        }
+    }
+}
+} // namespace
+
+std::size_t FieldPageState::capture_foliage_owner(const FieldPageState& live, RegionKey owner) {
+    std::size_t copied = 0;
+    const auto capture = [&](FoliageFieldPages& target, const FoliageFieldPages& source) {
+        VisitFoliageColumns(source.m_pages, owner, [&](auto first, auto last) {
+            for (; first != last; ++first) {
+                if (target.m_pages.size() >= FoliageFieldPages::kMaxPages &&
+                    !target.m_pages.contains(first->first)) {
+                    throw std::length_error("Foliage staging refused");
+                }
+                auto& page = target.m_pages[first->first];
+                page = first->second;
+                page.dirty = false;
+                ++copied;
+            }
+            ++target.m_revision;
+            ++target.m_edgeRevision;
+        });
+    };
+    capture(m_soil, live.m_soil);
+    capture(m_irrigation, live.m_irrigation);
+    return copied;
+}
+
+void FieldPageState::discard_foliage_owner(RegionKey owner) {
+    for (auto* channel : {&m_soil, &m_irrigation}) {
+        VisitFoliageColumns(channel->m_pages, owner, [&](auto first, auto last) {
+            channel->m_pages.erase(first, last);
+            ++channel->m_revision;
+            ++channel->m_edgeRevision;
+        });
+    }
+}
+
+void FieldPageState::prepare_foliage_changes(FieldPageState& changes) {
+    const auto prepare = [](FoliageFieldPages& source, FoliageFieldPages& delta) {
+        // Adoption transfers new nodes and leaves existing ones here. Retain those
+        // allocations for consecutive changes to the same pages.
+        auto out = delta.m_pages.begin();
+        for (auto& [key, page] : source.m_pages) {
+            if (!page.dirty) {
+                continue;
+            }
+            while (out != delta.m_pages.end() && out->first < key) {
+                out = delta.m_pages.erase(out);
+            }
+            if (out != delta.m_pages.end() && out->first == key) {
+                out->second = page;
+                ++out;
+            } else {
+                delta.m_pages.emplace_hint(out, key, page);
+            }
+            page.dirty = false;
+        }
+        delta.m_pages.erase(out, delta.m_pages.end());
+    };
+    prepare(m_soil, changes.m_soil);
+    prepare(m_irrigation, changes.m_irrigation);
+}
+
 FieldPageState FieldPageState::foliage_snapshot() const {
     FieldPageState snapshot;
     snapshot.m_soil = m_soil;
@@ -1554,8 +1636,8 @@ FieldPageState FieldPageState::foliage_snapshot() const {
 }
 
 void FieldPageState::restore_foliage(FieldPageState&& snapshot) noexcept {
-    m_soil = std::move(snapshot.m_soil);
-    m_irrigation = std::move(snapshot.m_irrigation);
+    m_soil.replace(std::move(snapshot.m_soil));
+    m_irrigation.replace(std::move(snapshot.m_irrigation));
 }
 
 bool FieldPageState::update_scent(std::span<const std::pair<ScentCellKey, ScentCell>> updates) {

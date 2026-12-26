@@ -91,6 +91,7 @@
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/FoliageRegistryStage.h"
 #include "luminumbra_common/systems/IrrigationSystem.h"
+#include "luminumbra_common/systems/PlantDiseaseSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
 #include "luminumbra_common/systems/RegionalFoliage.h"
 #include "luminumbra_common/systems/RegionalWater.h"
@@ -17924,6 +17925,17 @@ TEST(GameSessionHeadlessWorldTest, FoliageHistoryDropsEveryEvictedOwnerIncluding
         }
     }
     EXPECT_EQ(session.GetFoliageHistorySize(), 0u);
+    // A new activation of the same key must not replay the evicted owner's gap.
+    session.PinActiveRegion(kFieldOwner, true);
+    auto& registry = session.GetRegistry();
+    const auto source = registry.create();
+    registry.emplace<C::TransformComponent>(source).position = {8, 0, 8};
+    registry.emplace<C::WaterSourceComponent>(source);
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetFoliageHistorySize(), 1u);
+    EXPECT_EQ(session.GetFoliageReplayCellVisits(), 256u);
+    EXPECT_GT(session.GetFoliageMoisture({8, 0, 8}), 0);
 }
 
 TEST(GameSessionHeadlessWorldTest, RefreezingFoliageRetainsOnlyUnpublishedResumeHistory) {
@@ -18425,6 +18437,291 @@ TEST(GameSessionHeadlessWorldTest, FoliagePublicationRefusesMissingFrozenOrChang
         EXPECT_FALSE(fs::exists(target));
         EXPECT_EQ(SavedPresetTestDiskBytes(session.GetWorldSaveDir()), disk);
     }
+}
+
+class FoliageIndexTest : public testing::Test {
+protected:
+    HeadlessRoot root;
+    JobSystem jobs;
+    GameSession game;
+
+    void SetUp() override {
+        jobs.startup(1);
+        const auto ledger = ScheduledFieldLedger(31, {{kFieldOwner, RegionState::Active}});
+        FieldPageState fields;
+        ASSERT_TRUE(Foliage::ActivateFoliagePage(fields, {8, 8}, true));
+        ASSERT_TRUE(Foliage::ActivateFoliagePage(fields, {8, 8}, false));
+        ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(game, root, jobs, ledger, fields));
+        ASSERT_NO_FATAL_FAILURE(Advance());
+    }
+
+    void Advance() {
+        ASSERT_NO_FATAL_FAILURE(TickOnce(game));
+        ASSERT_FALSE(game.GetRegionSchedulerFault());
+    }
+
+    entt::entity Plant() {
+        return Foliage::PlantSeed(
+            game.GetRegistry(), {8, 0, 8}, {}, 0, game.GetSimulationTickCount());
+    }
+};
+
+TEST_F(FoliageIndexTest, UnchangedInputsDoNotRebuildIndexesOrWindows) {
+    const auto plant = Plant();
+    ASSERT_TRUE(game.GetRegistry().valid(plant));
+    game.GetRegistry().emplace<C::SoilFeederComponent>(plant).uptake = 0;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto warm = game.GetFoliageIndexWork();
+    ASSERT_GT(warm.members, 0u);
+    ASSERT_GT(warm.windows, 0u);
+    ASSERT_GT(warm.border_scans, 0u);
+    ASSERT_EQ(warm.captured_pages, 2u);
+    ASSERT_EQ(warm.flattened_pages, 2u);
+    const auto publications = game.GetFoliageRegistryPublications();
+    for (int tick = 0; tick < 40; ++tick) {
+        ASSERT_NO_FATAL_FAILURE(Advance());
+        EXPECT_EQ(game.GetFoliageIndexWork(), warm);
+        EXPECT_EQ(game.GetFoliageReplayPreparationPages(), 0u);
+        EXPECT_EQ(game.GetFoliageReplayCellVisits(), 512u);
+    }
+    EXPECT_EQ(game.GetFoliageRegistryPublications(), publications + 40);
+}
+
+TEST_F(FoliageIndexTest, PlantingAdmitsOnlyTheNewMember) {
+    const auto before = game.GetFoliageIndexWork();
+    const auto plant = Plant();
+    ASSERT_TRUE(game.GetRegistry().valid(plant));
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageIndexWork().members, before.members + 1);
+    EXPECT_EQ(game.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick,
+              game.GetSimulationTickCount());
+}
+
+TEST_F(FoliageIndexTest, AnnualHarvestRetiresTheHandle) {
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant();
+    ASSERT_TRUE(registry.valid(plant));
+    registry.get<C::PlantGrowthComponent>(plant).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Mature);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto before = game.GetFoliageIndexWork();
+    Foliage::FarmingController farming;
+    ASSERT_TRUE(farming.Harvest(registry, plant).harvestable);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_FALSE(registry.valid(plant));
+    EXPECT_EQ(game.GetFoliageIndexWork().members, before.members + 1);
+}
+
+TEST_F(FoliageIndexTest, PerennialHarvestChangesUptakeWithoutMovingThePlant) {
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant();
+    ASSERT_TRUE(registry.valid(plant));
+    registry.get<C::PlantGrowthComponent>(plant).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Mature);
+    registry.emplace<C::CropLifecycleComponent>(plant).perennial = true;
+    registry.emplace<C::SoilFeederComponent>(plant).uptake = 16;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto taken = registry.get<C::SoilFeederComponent>(plant).absorbed;
+    ASSERT_EQ(taken, 8u);
+    const auto before = game.GetFoliageIndexWork();
+    Foliage::FarmingController farming;
+    ASSERT_TRUE(farming.Harvest(registry, plant).harvestable);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(registry.get<C::SoilFeederComponent>(plant).absorbed, taken + 2);
+    EXPECT_EQ(game.GetFoliageIndexWork(), before);
+}
+
+TEST_F(FoliageIndexTest, SenescenceReplacesTheParentWithANewFeeder) {
+    auto& registry = game.GetRegistry();
+    const auto parent = Plant();
+    ASSERT_TRUE(registry.valid(parent));
+    registry.emplace<C::CropLifecycleComponent>(parent).lifespan_ticks = 1;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    registry.get<C::PlantGrowthComponent>(parent).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_FALSE(registry.valid(parent));
+    const auto children = registry.view<const C::SoilFeederComponent>();
+    ASSERT_EQ(children.size(), 1u);
+    const auto child = children.front();
+    const auto before = game.GetFoliageIndexWork();
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageIndexWork().members, before.members + 2);
+    EXPECT_GT(registry.get<C::SoilFeederComponent>(child).absorbed, 0u);
+}
+
+TEST_F(FoliageIndexTest, DiseaseDeathStopsSubsequentGrowth) {
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant();
+    ASSERT_TRUE(registry.valid(plant));
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    auto& health = registry.emplace<C::PlantHealthComponent>(plant);
+    health.state = static_cast<std::uint8_t>(C::PlantDiseaseState::Infected);
+    health.resistance = 0;
+    health.infected_ticks = Foliage::kSickTicks - 1;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_TRUE(Foliage::PlantStandsDead(registry, plant));
+    auto& growth = registry.get<C::PlantGrowthComponent>(plant);
+    growth.tended = 100;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(growth.tended, 100);
+    EXPECT_EQ(growth.last_tick, game.GetSimulationTickCount());
+}
+
+TEST_F(FoliageIndexTest, FireBurnsOutAnAlreadyIndexedPlant) {
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant();
+    ASSERT_TRUE(registry.valid(plant));
+    auto& fuel = registry.emplace<C::CombustibleComponent>(plant);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    fuel.set_state(C::BurnState::Burning);
+    fuel.burn_ticks_remaining = 1;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(fuel.state(), C::BurnState::Burnt);
+    EXPECT_TRUE(Foliage::PlantStandsDead(registry, plant));
+}
+
+TEST_F(FoliageIndexTest, GrazingAndRegrowthUseThePublishedBiomass) {
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant();
+    ASSERT_TRUE(registry.valid(plant));
+    auto& grass = registry.emplace<C::GrazeableComponent>(plant);
+    grass.biomass = 1.0f;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto grazer = registry.create();
+    registry.emplace<C::TransformComponent>(grazer).position = {8, 0, 8};
+    registry.emplace<C::CreatureComponent>(grazer).move_speed = 0;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto bitten = grass.biomass;
+    EXPECT_LT(bitten, 1.0f);
+    EXPECT_EQ(grass.last_grazed_tick, game.GetSimulationTickCount());
+    registry.destroy(grazer);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_GT(grass.biomass, bitten);
+}
+
+TEST_F(FoliageIndexTest, SoilDrawAndRegenerationRetainTheSameCellOrder) {
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant();
+    ASSERT_TRUE(registry.valid(plant));
+    registry.emplace<C::SoilFeederComponent>(plant).uptake = 160;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto depleted = game.GetFieldPages().soil().sample({8, 8}, -1);
+    EXPECT_EQ(depleted, Foliage::kSoilBaseline - 10 + Foliage::kSoilRegenPerTick);
+    registry.remove<C::SoilFeederComponent>(plant);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFieldPages().soil().sample({8, 8}, -1),
+              depleted + Foliage::kSoilRegenPerTick);
+    EXPECT_EQ(game.GetFoliageReplayPreparationPages(), 0u);
+}
+
+TEST_F(FoliageIndexTest, NewWaterPageRefreshesOnlyIrrigation) {
+    auto& registry = game.GetRegistry();
+    const auto spring = registry.create();
+    registry.emplace<C::TransformComponent>(spring).position = {24, 0, 8};
+    auto& source = registry.emplace<C::WaterSourceComponent>(spring);
+    source.output = 4096;
+    const auto before = game.GetFoliageIndexWork();
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto wet = game.GetFieldPages().irrigation().sample({24, 8}, -1);
+    EXPECT_GT(wet, 0);
+    EXPECT_EQ(game.GetFoliageIndexWork().flattened_pages, before.flattened_pages + 2);
+    source.output = 0;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_LT(game.GetFieldPages().irrigation().sample({24, 8}, -1), wet);
+    EXPECT_EQ(game.GetFoliageReplayPreparationPages(), 0u);
+}
+
+TEST_F(FoliageIndexTest, UnscheduledFieldWritesInvalidateThePublishedMirror) {
+    // Model a bulk editor between ticks without going through foliage publication.
+    auto& fields = const_cast<FieldPageState&>(game.GetFieldPages());
+    ASSERT_TRUE(fields.set_soil({8, 8}, 121));
+    ASSERT_TRUE(fields.set_irrigation({8, 8}, 16000));
+    const auto before = game.GetFoliageIndexWork();
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageIndexWork().captured_pages, before.captured_pages + 2);
+    EXPECT_EQ(fields.soil().sample({8, 8}, -1), 121 + Foliage::kSoilRegenPerTick);
+    EXPECT_GT(fields.irrigation().sample({9, 8}, 0), 0);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageReplayPreparationPages(), 0u);
+}
+
+TEST_F(FoliageIndexTest, ActivatingAnOwnerAddsItsWindowAndSource) {
+    auto& registry = game.GetRegistry();
+    const auto spring = registry.create();
+    registry.emplace<C::TransformComponent>(spring).position = {520, 0, 8};
+    registry.emplace<C::WaterSourceComponent>(spring);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_FALSE(game.GetFieldPages().irrigation().initialized({520, 8}));
+    const auto before = game.GetFoliageIndexWork();
+    game.PinActiveRegion({1, 0}, true);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_GT(game.GetFieldPages().irrigation().sample({520, 8}, -1), 0);
+    EXPECT_EQ(game.GetFoliageIndexWork().windows, before.windows + 1);
+}
+
+TEST_F(FoliageIndexTest, WetBorderAdmitsAndUpdatesTheNeighborAfterPublication) {
+    game.PinActiveRegion({1, 0}, true);
+    auto& registry = game.GetRegistry();
+    const auto spring = registry.create();
+    registry.emplace<C::TransformComponent>(spring).position = {511, 0, 8};
+    registry.emplace<C::WaterSourceComponent>(spring).output = 16000;
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_GT(game.GetFoliageMoisture({511, 0, 8}), 0);
+    ASSERT_FALSE(game.GetFieldPages().irrigation().initialized({512, 8}));
+    const auto before = game.GetFoliageIndexWork();
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    const auto received = game.GetFoliageMoisture({512, 0, 8});
+    EXPECT_GT(received, 0);
+    EXPECT_GT(game.GetFoliageIndexWork().border_scans, before.border_scans);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_GT(game.GetFoliageMoisture({512, 0, 8}), received);
+    EXPECT_EQ(game.GetFoliageReplayPreparationPages(), 0u);
+}
+
+TEST_F(FoliageIndexTest, LoadingDiscardsAnUnrelatedWarmWindow) {
+    const auto saved = root.path() / "foliage-snapshot";
+    ASSERT_TRUE(game.SaveWorldStateTo(saved));
+    const auto plant = Plant();
+    ASSERT_TRUE(game.GetRegistry().valid(plant));
+    game.GetRegistry().emplace<C::WaterSourceComponent>(plant);
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    ASSERT_GT(game.GetFoliageMoisture({8, 0, 8}), 0);
+    ASSERT_TRUE(game.LoadWorldStateFrom(saved)) << game.GetWorldOpenError();
+    EXPECT_EQ(game.GetFoliageIndexWork(), GameSession::FoliageIndexWork{});
+    EXPECT_TRUE(game.GetRegistry().view<const C::PlantTag>().empty());
+    ASSERT_NO_FATAL_FAILURE(Advance());
+    EXPECT_EQ(game.GetFoliageMoisture({8, 0, 8}), 0);
+    EXPECT_EQ(game.GetFoliageIndexWork().captured_pages, 2u);
+}
+
+TEST(GameSessionHeadlessWorldTest, MixedFoliageCadencesOnlyCaptureEnteringWindows) {
+    const HeadlessRoot first_root, second_root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession kept, rebuilt;
+    const auto ledger = ScheduledFieldLedger(
+        31, {{kFieldOwner, RegionState::Active}, {{1, 0}, RegionState::Reduced}});
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, 100));
+    ASSERT_TRUE(fields.set_irrigation({511, 8}, 60000));
+    ASSERT_TRUE(fields.set_irrigation({512, 8}, 1));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(kept, first_root, jobs, ledger, fields));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(rebuilt, second_root, jobs, ledger, fields));
+    rebuilt.RebuildFoliageEachTickForTesting();
+    for (int tick = 0; tick < 20; ++tick) {
+        SCOPED_TRACE(tick);
+        for (auto* session : {&kept, &rebuilt}) {
+            ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
+            ASSERT_FALSE(session->GetRegionSchedulerFault());
+        }
+        ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+        EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
+        EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
+    }
+    // One constant owner and five entries by the owner scheduled every fourth tick.
+    EXPECT_EQ(kept.GetFoliageIndexWork().windows, 6u);
+    EXPECT_EQ(rebuilt.GetFoliageIndexWork().windows, 25u);
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageSelectionVisitsOnlyDueOwnerParticipantsAfterWarmup) {
