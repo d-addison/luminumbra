@@ -73,6 +73,32 @@ function(luminumbra_configure_steam_audio)
     target_include_directories(luminumbra_steam_audio SYSTEM INTERFACE "${LUMINUMBRA_STEAM_AUDIO_ROOT}/include")
     target_link_libraries(luminumbra_steam_audio INTERFACE luminumbra_phonon)
     target_compile_definitions(luminumbra_steam_audio INTERFACE LUMINUMBRA_HAS_STEAM_AUDIO=1)
+    # Every program lands in the one runtime directory. One step copies the files there, because
+    # two programs that each copied them after linking could collide in a parallel build.
+    set(runtime_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(multi_config)
+        string(APPEND runtime_dir "/$<CONFIG>")
+    endif()
+    get_target_property(library luminumbra_phonon IMPORTED_LOCATION)
+    get_filename_component(library_name "${library}" NAME)
+    set(sources "${library}" "${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa")
+    set(outputs "${runtime_dir}/${library_name}" "${runtime_dir}/steam-audio/sadie_ii_d1_48k.sofa")
+    file(GLOB_RECURSE notices RELATIVE "${LUMINUMBRA_STEAM_AUDIO_ROOT}/notices"
+        "${LUMINUMBRA_STEAM_AUDIO_ROOT}/notices/*")
+    foreach(notice IN LISTS notices)
+        list(APPEND sources "${LUMINUMBRA_STEAM_AUDIO_ROOT}/notices/${notice}")
+        list(APPEND outputs "${runtime_dir}/steam-audio/notices/${notice}")
+    endforeach()
+    foreach(source output IN ZIP_LISTS sources outputs)
+        get_filename_component(output_dir "${output}" DIRECTORY)
+        add_custom_command(OUTPUT "${output}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_dir}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${source}" "${output}"
+            DEPENDS "${source}"
+            VERBATIM)
+    endforeach()
+    add_custom_target(luminumbra_steam_audio_files DEPENDS ${outputs})
     message(STATUS "Steam Audio: verified ${platform} files at ${LUMINUMBRA_STEAM_AUDIO_ROOT}")
 endfunction()
 
@@ -81,15 +107,12 @@ function(luminumbra_deploy_steam_audio target)
     if(NOT TARGET luminumbra_phonon)
         return()
     endif()
+    get_target_property(target_dir ${target} RUNTIME_OUTPUT_DIRECTORY)
+    if(NOT target_dir STREQUAL CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+        message(FATAL_ERROR "Steam Audio: ${target} is built outside ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    endif()
     if(NOT WIN32)
         set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "$ORIGIN")
     endif()
-    add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:luminumbra_phonon>" "$<TARGET_FILE_DIR:${target}>"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/steam-audio"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa" "$<TARGET_FILE_DIR:${target}>/steam-audio"
-        COMMAND "${CMAKE_COMMAND}" -E copy_directory
-            "${LUMINUMBRA_STEAM_AUDIO_ROOT}/notices" "$<TARGET_FILE_DIR:${target}>/steam-audio/notices"
-        VERBATIM)
+    add_dependencies(${target} luminumbra_steam_audio_files)
 endfunction()
