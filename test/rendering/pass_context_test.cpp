@@ -12,6 +12,7 @@
 //     as cleared.
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/app/BushFoliage.h"
 #include "luminumbra_client/core/IsolationConfig.h"
 #include "luminumbra_client/core/PresentationClock.h"
 #include "luminumbra_client/debug/GpuInspector.h"
@@ -2016,6 +2017,527 @@ TEST(PassContext, ShadowCasterReloadInvalidatesOnlySuccessfulCasterSwaps) {
     EXPECT_NE(schedule.plan(input), all);
 }
 
+TEST(PassContext, ShadowBushCapsAreIndependentAndFadeAcrossTheDistanceTie) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    constexpr std::size_t budget = GBufferPass::kBushCasterBudget;
+    ASSERT_EQ(budget, 512u);
+    for (const bool reverse : {false, true}) {
+        GBufferPass pass;
+        entt::registry entities;
+        Camera camera;
+        RenderContext ctx;
+        ctx.camera = &camera;
+        ShadowPassInput input;
+        input.light_space_matrices.push_back(glm::scale(glm::mat4(1), glm::vec3(.125f)));
+        input.light_space_matrices.push_back(glm::translate(glm::mat4(1), glm::vec3(-16, 0, 0)));
+        const auto resident = [&](const std::string& path, std::uint32_t triangles) {
+            auto mesh = std::make_unique<Mesh>();
+            mesh->indexCount = triangles * 3;
+            mesh->boundingSphere = {0, 0, 0, .25f};
+            pass.register_cached_mesh(path, std::move(mesh));
+        };
+        const auto add = [&](const char* path, float x) {
+            const auto entity = entities.create();
+            entities.emplace<TransformComponent>(entity).position = {x, 0, 0};
+            entities.emplace<StaticMeshComponent>(entity).meshPath = path;
+            return entity;
+        };
+        const auto prepare = [&] {
+            input.camera_position = camera.Position;
+            pass.prepare_shadow_casters(ctx, entities, false);
+            pass.prepare_bush_casters(ctx, input);
+            EXPECT_LE(pass.bush_caster_visits(), GBufferPass::kBushCasterCandidateBudget);
+        };
+        resident("procgen://tree_keep_leaf", 4);
+        constexpr auto treeCount = GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades;
+        for (std::size_t i = 0; i < treeCount; ++i) {
+            add("procgen://tree_keep_leaf", 4);
+        }
+        prepare();
+        const auto trees = pass.shadow_caster_positions();
+        ASSERT_EQ(trees.size(), treeCount);
+        const auto treeVisits = pass.shadow_caster_prepared_visits();
+        const auto first = add("procgen://bush_0", reverse ? 5.f : -5.f);
+        const auto second = add("procgen://bush_0", reverse ? -5.f : 5.f);
+        const auto left = reverse ? second : first;
+        const auto right = reverse ? first : second;
+        add("procgen://bush_tree", 0);
+        for (std::size_t i = 2; i < budget; ++i) {
+            add("procgen://bush_0", 0);
+        }
+        const auto distant = add("procgen://bush_0", 16);
+        for (std::size_t i = 0; i < budget; ++i) {
+            add("procgen://bush_0", 16.5f);
+        }
+        resident("procgen://bush_0", 1600);
+        resident("procgen://bush_0.lod1", 400);
+        resident("procgen://bush_0.lod2", 121);
+        prepare();
+        EXPECT_TRUE(pass.bush_casters(0).empty());
+        resident("procgen://bush_0.lod2", 120);
+        resident("procgen://bush_tree.lod2", 120);
+        prepare();
+        ASSERT_EQ(pass.bush_casters(0).size(), budget);
+        ASSERT_EQ(pass.bush_casters(1).size(), budget);
+        EXPECT_EQ(pass.shadow_caster_positions(), trees);
+        EXPECT_EQ(pass.shadow_caster_prepared_visits(), treeVisits);
+        const auto coverage = [&](std::size_t layer, entt::entity entity) {
+            const auto chosen = pass.bush_casters(layer);
+            const auto found = std::ranges::find(chosen, entity, &GBufferPass::BushCaster::entity);
+            return found == chosen.end() ? 0.f : found->coverage;
+        };
+        EXPECT_EQ(coverage(0, left), 1.f);
+        EXPECT_EQ(coverage(0, right), 0.f);
+        EXPECT_EQ(coverage(0, distant), 0.f);
+        EXPECT_EQ(coverage(1, distant), 1.f);
+        EXPECT_EQ(coverage(1, left), 0.f);
+        for (const float x : {.05f, -.05f, .1f}) {
+            camera.Position.x = x;
+            ctx.time_seconds += .02f;
+            prepare();
+            EXPECT_EQ(coverage(0, left), 1.f);
+            EXPECT_EQ(coverage(0, right), 0.f);
+        }
+        camera.Position.x = 1.f;
+        ctx.time_seconds += .02f;
+        prepare();
+        EXPECT_GT(coverage(0, left), 0.f);
+        EXPECT_LT(coverage(0, left), 1.f);
+        EXPECT_EQ(coverage(0, right), 0.f);
+        for (int frame = 0; frame < 20; ++frame) {
+            ctx.time_seconds += .02f;
+            prepare();
+            ASSERT_EQ(pass.bush_casters(0).size(), budget);
+            ASSERT_EQ(pass.bush_casters(1).size(), budget);
+        }
+        EXPECT_EQ(coverage(0, left), 0.f);
+        EXPECT_EQ(coverage(0, right), 1.f);
+        EXPECT_EQ(pass.shadow_caster_positions(), trees);
+
+        // Enough nearer, rejected leaves to exhaust the whole BVH allowance. The
+        // distant cascade must keep its eligible incumbents beyond that cutoff.
+        for (std::size_t i = 0; i < GBufferPass::kBushCasterCandidateBudget; ++i) {
+            add("procgen://bush_missing", 1.f);
+        }
+        prepare();
+        EXPECT_EQ(pass.bush_caster_visits(), GBufferPass::kBushCasterCandidateBudget);
+        EXPECT_EQ(coverage(1, distant), 1.f);
+        EXPECT_EQ(pass.bush_casters(0).size(), budget);
+    }
+}
+
+TEST(PassContext, ShadowBushDepthTracksWindStreamingAndPerLayerReuse) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    using luminumbra::core::GraphicsPreset;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry resources;
+    GBufferPass scene;
+    ShadowPass shadow;
+    constexpr int side = 64;
+    constexpr std::size_t pixels = side * side;
+    shadow.shadow_map().resolution = side;
+    shadow.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(shadow.init_shadow_map(resources));
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_gbuffer(resources, side, side);
+    const auto shape = Luminumbra::Client::App::BuildBushShape(0);
+    const auto levels = GenerateBush(shape.lobes, shape.lo, shape.hi, 0);
+    const auto& mesh = levels.at(GBufferPass::kBushCasterLevel);
+    ASSERT_GT(mesh.indices.size(), 0u);
+    ASSERT_LE(mesh.indices.size(), 360u);
+    scene.register_cached_mesh("procgen://bush_0.lod2",
+                               MeshLoader::CreateFromArrays(mesh.vertices, mesh.indices));
+    entt::registry entities;
+    const auto plant = [&](float x) {
+        const auto entity = entities.create();
+        entities.emplace<TransformComponent>(entity).position = {x, -.4f, 0};
+        entities.emplace<StaticMeshComponent>(entity).meshPath = "procgen://bush_0";
+        return entity;
+    };
+    const auto bush = plant(0);
+    Camera camera;
+    RenderContext ctx;
+    ctx.registry = &resources;
+    ctx.camera = &camera;
+    ShadowPassInput input;
+    input.bush_casters = &scene;
+    input.terrain_revision = 1;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    input.light_space_matrices[1][3].x = -4.f;
+    int draws = 0;
+    input.submit_terrain = [&](const glm::vec4*) {
+        ++draws;
+        return TerrainSubmitStats{};
+    };
+    ModelDetailFrame detail;
+    input.cascade_detail = detail.shadow_cascades;
+    std::vector<float> depth(pixels * ShadowMap::CASCADE_COUNT);
+    const auto run = [&](int expectedDraws) {
+        ++input.frame_index;
+        draws = 0;
+        detail = {};
+        scene.prepare_shadow_casters(ctx, entities, false);
+        shadow.set_tree_caster_frame(camera.Position, ctx.time_seconds, false);
+        shadow.execute_external(ctx, input);
+        EXPECT_EQ(draws, expectedDraws);
+        const auto& map = shadow.shadow_map();
+        glGetTextureImage(RenderProbe::Name(map, map.targets.depth),
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(depth.size() * sizeof(float)),
+                          depth.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    const auto covered = [&](std::size_t layer) {
+        return std::ranges::count_if(std::span(depth).subspan(layer * pixels, pixels),
+                                     [](float value) { return value < 1.f; });
+    };
+    shadow.set_tree_casters_enabled(TreeCastersForPreset(GraphicsPreset::Low));
+    run(4);
+    EXPECT_EQ(covered(0), 0);
+    shadow.set_tree_casters_enabled(TreeCastersForPreset(GraphicsPreset::Medium));
+    run(4);
+    ASSERT_GT(covered(0), 10);
+    EXPECT_EQ(covered(1), 0);
+    EXPECT_EQ(covered(2), 0);
+    EXPECT_EQ(covered(3), 0);
+    EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, mesh.indices.size() / 3);
+    EXPECT_EQ(detail.shadow_cascades[0].lod_histogram[2], 1u);
+    const auto still = depth;
+    run(0);
+    EXPECT_EQ(depth, still);
+    // A newly resident mesh can have the same path and index count but different vertices.
+    auto streamed = mesh.vertices;
+    for (auto& vertex : streamed) {
+        vertex.pos.x *= .5f;
+    }
+    scene.register_cached_mesh("procgen://bush_0.lod2",
+                               MeshLoader::CreateFromArrays(streamed, mesh.indices));
+    run(1);
+    EXPECT_GT(covered(0), 10);
+    EXPECT_NE(depth, still);
+    scene.register_cached_mesh("procgen://bush_0.lod2",
+                               MeshLoader::CreateFromArrays(mesh.vertices, mesh.indices));
+    run(1);
+    EXPECT_EQ(depth, still);
+    input.force_full_refresh = true;
+    run(4);
+    EXPECT_EQ(depth, still);
+    input.force_full_refresh = false;
+    run(4);
+    run(0);
+    ctx.time_seconds = .9f;
+    run(1);
+    EXPECT_NE(depth, still);
+    const auto windy = depth;
+    entities.patch<TransformComponent>(bush, [](auto& transform) { transform.position.x = .35f; });
+    run(1);
+    EXPECT_GT(covered(0), 0);
+    EXPECT_NE(depth, windy);
+    run(0);
+    const auto other = plant(4.f);
+    run(1);
+    EXPECT_GT(covered(0), 0);
+    EXPECT_GT(covered(1), 10);
+    entities.destroy(bush);
+    run(1);
+    EXPECT_EQ(covered(0), 0);
+    EXPECT_GT(covered(1), 10);
+    run(0);
+    {
+        const auto off = PerfLeverSwitches::Parse("bush_shadows");
+        ASSERT_TRUE(off.Error().empty());
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe disable(off, ids, [](std::uint32_t) {});
+        run(1);
+        EXPECT_EQ(covered(1), 0);
+        run(0);
+    }
+    run(1);
+    EXPECT_GT(covered(1), 10);
+    // A change on a frame the interval schedule would skip must still redraw.
+    shadow.set_cascade_update_intervals({1, 8, 1, 1});
+    input.frame_index = 31;
+    run(4);
+    run(4); // layer one is due on frame 33
+    const auto previous = depth;
+    ctx.time_seconds = 2.5f;
+    run(4);
+    EXPECT_NE(depth, previous);
+    run(3);
+    entities.destroy(other);
+    run(4);
+    EXPECT_EQ(covered(1), 0);
+    scene.destroy_gbuffer(resources);
+    scene.destroy_instanced_static_mesh();
+    shadow.destroy_shadow_map(resources);
+}
+
+TEST(PassContext, ShadowBushRetirementFadesDepthAndKeepsTreePixels) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry resources;
+    GBufferPass scene;
+    ShadowPass shadow;
+    constexpr int side = 64;
+    shadow.shadow_map().resolution = side;
+    shadow.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(shadow.init_shadow_map(resources));
+    shadow.set_tree_casters_enabled(true);
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    for (const char* key : {"procgen://tree_test_bark", "procgen://bush_0.lod2"}) {
+        scene.register_cached_mesh(
+            key,
+            MeshLoader::CreateFromArrays({{{-.2f, -.2f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.2f, -.2f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{.2f, .2f, 0}, {0, 0, 1}, {1, 1}},
+                                          {{-.2f, .2f, 0}, {0, 0, 1}, {0, 1}}},
+                                         {0, 2, 1, 0, 3, 2}));
+    }
+    entt::registry entities;
+    const auto add = [&](const char* path, glm::vec3 position) {
+        const auto entity = entities.create();
+        entities.emplace<TransformComponent>(entity).position = position;
+        entities.emplace<StaticMeshComponent>(entity).meshPath = path;
+    };
+    add("procgen://tree_test_bark", {0, -.7f, 0});
+    Camera camera;
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ShadowPassInput input;
+    input.bush_casters = &scene;
+    input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+    input.submit_terrain = [](const glm::vec4*) {
+        return TerrainSubmitStats{};
+    };
+    ModelDetailFrame detail;
+    input.cascade_detail = detail.shadow_cascades;
+    shadow.set_tree_caster_draw([&](Shader& caster, int layer) {
+        scene.draw_shadow_casters(caster,
+                                  {.camera_position = camera.Position,
+                                   .time_seconds = ctx.time_seconds,
+                                   .cascade = layer,
+                                   .static_model_tex = input.static_model_tex});
+        EXPECT_EQ(scene.shadow_caster_work().submitted_instances, 1u);
+    });
+    std::array<float, side * side> depth{};
+    const auto render = [&] {
+        ++input.frame_index;
+        input.camera_position = camera.Position;
+        detail = {};
+        scene.prepare_shadow_casters(ctx, entities, false);
+        shadow.execute_external(ctx, input);
+        const auto& map = shadow.shadow_map();
+        glGetTextureSubImage(RenderProbe::Name(map, map.targets.depth),
+                             0,
+                             0,
+                             0,
+                             0,
+                             side,
+                             side,
+                             1,
+                             GL_DEPTH_COMPONENT,
+                             GL_FLOAT,
+                             static_cast<GLsizei>(sizeof(depth)),
+                             depth.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    };
+    render();
+    const auto tree = depth;
+    ASSERT_GT(std::ranges::count_if(tree, [](float z) { return z < 1.f; }), 50);
+    for (std::size_t i = 1; i < GBufferPass::kBushCasterBudget; ++i) {
+        add("procgen://bush_0", {0, 0, 0});
+    }
+    add("procgen://bush_0", {-.7f, 0, 0});
+    add("procgen://bush_0", {.7f, 0, 0});
+    const auto leftPixels = [&] {
+        render();
+        for (std::size_t i = 0; i < kTreeCasterCascades; ++i) {
+            EXPECT_EQ(detail.shadow_cascades[i].visible_instances(), 512u);
+            EXPECT_EQ(detail.shadow_cascades[i].submitted_triangles, 1024u);
+        }
+        int count = 0;
+        for (std::size_t i = 0; i < depth.size(); ++i) {
+            if (tree[i] < 1.f) {
+                EXPECT_EQ(depth[i], tree[i]);
+            }
+            if (i % side < side / 4 && depth[i] < 1.f) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    const int full = leftPixels();
+    ASSERT_GT(full, 50);
+    camera.Position.x = .5f;
+    ctx.time_seconds = .05f;
+    const int fading = leftPixels();
+    EXPECT_GT(fading, 0);
+    EXPECT_LT(fading, full);
+    for (int i = 0; i < 3; ++i) {
+        ctx.time_seconds += .05f;
+        render();
+    }
+    EXPECT_EQ(leftPixels(), 0);
+    scene.destroy_instanced_static_mesh();
+    shadow.destroy_shadow_map(resources);
+}
+
+TEST(PassContext, ShadowBushLeafMaskAndMovingDepthMatchTheVisiblePass) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Components;
+    HiddenGlContext gl;
+    ASSERT_TRUE(gl.ready()) << gl.error();
+    RenderResourceRegistry resources;
+    ShadowPass shadow;
+    GBufferPass scene;
+    constexpr int side = 64;
+    constexpr std::size_t pixels = side * side;
+    shadow.shadow_map().resolution = side;
+    shadow.init_shader(LUMINUMBRA_SOURCE_ROOT);
+    ASSERT_TRUE(shadow.init_shadow_map(resources));
+    shadow.set_tree_casters_enabled(true);
+    scene.init_geometry_shader(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_skinned_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_gbuffer(resources, side, side);
+    Camera camera;
+    camera.Front = {0, 0, -1};
+    camera.Zoom = 60;
+    Luminumbra::Client::ScenarioHarness::IsolationConfig isolation;
+    std::array<glm::vec4, 6> planes{};
+    planes.fill(glm::vec4(0, 0, 0, 1));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.registry = &resources;
+    ctx.frustum_planes = planes.data();
+    ctx.isolation = &isolation;
+    ctx.screen_width = ctx.screen_height = side;
+    const auto projection = camera.GetProjectionMatrix(side, side);
+    ctx.set_gbuffer_depth_contract(false, projection, {});
+    const GLuint lut = MakeFloatTexture(1, 1, {.2f, .6f, .9f, 1});
+    ctx.material_lut = RenderProbe::Texture(ctx, "material_lut", lut);
+    GBufferPassInput shown;
+    shown.root_path = LUMINUMBRA_SOURCE_ROOT;
+    shown.submit_terrain_chunks = [](const glm::vec4(&)[6]) {
+        return TerrainSubmitStats{};
+    };
+    shown.submit_ladder = [](const FarWorldPrepareDraw&) {
+        return FarWorldSubmitStats{};
+    };
+    ShadowPassInput sun;
+    sun.bush_casters = &scene;
+    sun.submit_terrain = [](const glm::vec4*) {
+        return TerrainSubmitStats{};
+    };
+    // Identical view, converting camera reversed depth to conventional light depth.
+    glm::mat4 clip(1);
+    clip[2][2] = -2.f;
+    clip[3][2] = 1.f;
+    sun.light_space_matrices.assign(ShadowMap::CASCADE_COUNT,
+                                    clip * projection * camera.GetViewMatrix());
+    entt::registry entities;
+    const auto bush = entities.create();
+    auto& place = entities.emplace<TransformComponent>(bush);
+    place.position = {.1f, -.1f, -2.f};
+    place.scale = {1.1f, .95f, .8f};
+    place.rotation = glm::angleAxis(.2f, glm::vec3(0, 1, 0));
+    entities.emplace<StaticMeshComponent>(bush).meshPath = "procgen://bush_0";
+    // Identical test cards isolate the two programs' cutout and wind from LOD differences.
+    for (const char* key : {"procgen://bush_0", "procgen://bush_0.lod2"}) {
+        scene.register_cached_mesh(
+            key,
+            MeshLoader::CreateFromArrays({{{-.7f, -.7f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.7f, -.7f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{.7f, .7f, 0}, {0, 0, 1}, {1, 1}},
+                                          {{-.7f, .7f, 0}, {0, 0, 1}, {0, 1}}},
+                                         {0, 1, 2, 0, 2, 3}));
+    }
+    GLuint texture = 0;
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &texture);
+    const auto texels = std::to_array<GLubyte>({255, 255, 255, 255, 255, 255, 255, 0});
+    glTextureStorage3D(texture, 1, GL_RGBA8, 2, 1, 1);
+    glTextureSubImage3D(texture, 0, 0, 0, 0, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+    glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    StaticModelTex leaves;
+    leaves.albedoLayer = 0;
+    leaves.doubleSided = true;
+    shown.static_model_tex = [&](const std::string& key) -> const StaticModelTex* {
+        return key == "procgen://bush_0" ? &leaves : nullptr;
+    };
+    sun.static_model_tex = shown.static_model_tex;
+    const auto compare = [&](float seconds) {
+        ctx.time_seconds = seconds;
+        sun.frame_index = ++ctx.frame_index;
+        sun.static_model_texture_array = shown.static_model_texture_array;
+        scene.prepare_shadow_casters(ctx, entities, false);
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        shadow.execute_external(ctx, sun);
+        glViewport(0, 0, side, side);
+        const auto stats = scene.execute_external(ctx, entities, shown);
+        EXPECT_EQ(stats.static_prop_triangles, 2u);
+        std::array<float, pixels> visible{};
+        std::vector<float> cast(pixels);
+        glGetTextureImage(RenderProbe::DepthImage(scene.gbuffer()),
+                          0,
+                          GL_DEPTH_COMPONENT,
+                          GL_FLOAT,
+                          static_cast<GLsizei>(sizeof(visible)),
+                          visible.data());
+        const auto& map = shadow.shadow_map();
+        glGetTextureSubImage(RenderProbe::Name(map, map.targets.depth),
+                             0,
+                             0,
+                             0,
+                             0,
+                             side,
+                             side,
+                             1,
+                             GL_DEPTH_COMPONENT,
+                             GL_FLOAT,
+                             static_cast<GLsizei>(cast.size() * sizeof(float)),
+                             cast.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        std::size_t covered = 0;
+        float error = 0;
+        for (std::size_t i = 0; i < pixels; ++i) {
+            if (!std::isfinite(cast[i]) || !std::isfinite(visible[i])) {
+                ADD_FAILURE() << "Non-finite depth at pixel " << i;
+                break;
+            }
+            if (cast[i] < 1.f) {
+                ++covered;
+            }
+            error = std::max(error, std::abs(1.f - cast[i] - visible[i]));
+        }
+        EXPECT_GT(covered, 100u);
+        EXPECT_LT(error, 1e-5f);
+        return std::pair{covered, std::move(cast)};
+    };
+    const auto procedural = compare(0.f);
+    shown.static_model_texture_array = RenderProbe::Array(resources, "bush", texture);
+    const auto opaque = compare(0.f);
+    leaves.alphaTest = true;
+    const auto masked = compare(0.f);
+    EXPECT_LT(procedural.first, opaque.first);
+    EXPECT_LT(masked.first, procedural.first);
+    EXPECT_NE(compare(.9f).second, masked.second);
+    scene.destroy_gbuffer(resources);
+    scene.destroy_instanced_static_mesh();
+    scene.destroy_skinned_mesh();
+    shadow.destroy_shadow_map(resources);
+    glDeleteTextures(1, &texture);
+    glDeleteTextures(1, &lut);
+}
+
 TEST(PassContext, ShadowTreeCasterContentOrderWinsAcrossDenseForestPermutations) {
     using namespace Luminumbra::Rendering;
     using namespace Luminumbra::Components;
@@ -2144,18 +2666,32 @@ TEST(PassContext, ShadowTreeCasterSupportAndCacheChangesApplyOutsideTheView) {
     GBufferPass pass;
     auto mesh = std::make_unique<Mesh>();
     mesh->indexCount = 3;
-    const char* path = "procgen://bush_tree_support_leaf";
+    const char* path = "procgen://rock_tree_support_leaf";
     pass.register_cached_mesh(path, std::move(mesh));
+    auto shrub = std::make_unique<Mesh>();
+    shrub->indexCount = 3;
+    shrub->boundingSphere = {0, 0, 0, .5f};
+    pass.register_cached_mesh("procgen://bush_tree_support_leaf.lod2", std::move(shrub));
     entt::registry registry;
     const auto entity = registry.create();
     registry.emplace<TransformComponent>(entity).position = {1, 1, 1};
     registry.emplace<StaticMeshComponent>(entity).meshPath = path;
+    const auto bush = registry.create();
+    registry.emplace<TransformComponent>(bush).position = {1, 1, 1};
+    registry.emplace<StaticMeshComponent>(bush).meshPath = "procgen://bush_tree_support_leaf";
+    ShadowPassInput sun;
+    sun.light_space_matrices.assign(kTreeCasterCascades, glm::mat4(1));
     Camera camera({0, 1, 0}, {0, 1, 0}, -90, 0);
     RenderContext ctx;
     ctx.camera = &camera;
     const auto expectCount = [&](std::size_t count) {
         pass.prepare_shadow_casters(ctx, registry, false);
         EXPECT_EQ(pass.shadow_caster_positions().size(), count);
+        if (!ctx.frozen_replay) {
+            pass.prepare_bush_casters(ctx, sun);
+            EXPECT_EQ(pass.bush_casters(0).size(), count);
+            EXPECT_EQ(pass.bush_caster_revision(0) != 0, count != 0);
+        }
     };
     expectCount(1); // No support owner: retain generated dressing.
     Systems::TerrainGenParams params;
@@ -2182,6 +2718,8 @@ TEST(PassContext, ShadowTreeCasterSupportAndCacheChangesApplyOutsideTheView) {
     expectCount(1);
     registry.patch<StaticMeshComponent>(
         entity, [](auto& component) { component.meshPath = "procgen://ordinary_prop"; });
+    registry.patch<StaticMeshComponent>(
+        bush, [](auto& component) { component.meshPath = "procgen://ordinary_prop"; });
     expectCount(0); // Same population, changed classification.
 }
 

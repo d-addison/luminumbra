@@ -108,7 +108,8 @@ public:
     std::size_t Visit(const std::array<float, 2>& camera,
                       float distance,
                       std::size_t budget,
-                      Visitor&& visitor) {
+                      Visitor&& visitor,
+                      bool adjacentOnly = false) {
         m_frontier.clear();
         if (!std::isfinite(camera[0]) || !std::isfinite(camera[1]) || !std::isfinite(distance) ||
             distance < 0 || budget == 0)
@@ -128,8 +129,26 @@ public:
                 std::push_heap(m_frontier.begin(), m_frontier.end(), Later);
             }
         };
-        for (const auto& part : m_parts)
-            enqueue(part, 0);
+        if (adjacentOnly) {
+            // A search within one region width touches at most nine roots, regardless
+            // of how much of the distant world is resident.
+            const auto [x, z] = StaticPropRegionOf(camera[0], camera[1]);
+            if (x == std::numeric_limits<int>::min()) {
+                return 0;
+            }
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    const auto part = m_parts.find({x + dx, z + dz});
+                    if (part != m_parts.end()) {
+                        enqueue(*part, 0);
+                    }
+                }
+            }
+        } else {
+            for (const auto& part : m_parts) {
+                enqueue(part, 0);
+            }
+        }
         std::size_t visits = 0;
         while (!m_frontier.empty() && visits < budget) {
             std::pop_heap(m_frontier.begin(), m_frontier.end(), Later);
@@ -211,27 +230,90 @@ private:
     std::vector<Entry> m_frontier;
 };
 
+struct GBufferPass::BushCasters {
+    // Only draw inputs participate in depth reuse. No surface colours or ECS IDs.
+    struct Batch {
+        Rhi::GeometryHandle mesh;
+        std::uint32_t indices = 0;
+        ShadowCasterMaterial material;
+        int fade = 0;
+        std::vector<glm::mat4> models;
+        bool operator==(const Batch&) const = default;
+    };
+    struct Candidate {
+        std::size_t slot;
+        Mesh* mesh;
+        float score;
+        std::size_t order;
+        float coverage;
+    };
+    struct Layer {
+        glm::vec4 planes[6]{};
+        std::vector<BushCaster> selected; // sorted by entity for previous-frame lookup
+        std::vector<Candidate> candidates;
+        std::vector<Batch> batches, next;
+        std::uint64_t revision = 0;
+        float stopDistance = 0;
+
+        void begin(const glm::mat4& matrix, bool reset) {
+            PassGl::ExtractFrustumPlanes(matrix, planes, PassGl::ClipDepth::NegativeOneToOne);
+            candidates.clear();
+            stopDistance = 0;
+            if (reset) {
+                selected.clear();
+            }
+        }
+
+        void consider(std::size_t slot, entt::entity entity, Mesh* mesh, float distance) {
+            const auto old = std::ranges::lower_bound(selected, entity, {}, &BushCaster::entity);
+            float coverage = 0;
+            if (old != selected.end() && old->entity == entity) {
+                coverage = std::exchange(old->coverage, 0.f);
+            }
+            // A challenger must get appreciably closer before an incumbent retires.
+            constexpr float hysteresis = .75f;
+            const float score = distance + (coverage > 0 ? 0.f : hysteresis);
+            if (candidates.size() < kBushCasterBudget) {
+                stopDistance = std::max(stopDistance, score);
+            }
+            candidates.push_back({slot, mesh, score, candidates.size(), coverage});
+        }
+
+        bool fullBefore(float horizontal) const {
+            return candidates.size() >= kBushCasterBudget && horizontal > stopDistance;
+        }
+    };
+    TreeShadowCasterIndex index;
+    std::array<Layer, kTreeCasterCascades> layers;
+    std::size_t visits = 0;
+    float time = 0;
+    glm::vec3 camera{0};
+
+    void select(GBufferPass& pass, Layer& layer, const ShadowCasterView& view, float step);
+};
+
 GBufferPass::ShadowCasterMaterial
-GBufferPass::classify_shadow_caster(const InstanceBatchCached& batch,
+GBufferPass::classify_shadow_caster(const std::string& basePath,
+                                    const Mesh& mesh,
+                                    float windStrength,
                                     const ShadowCasterView& view) {
-    const auto* texture = view.static_model_tex ? view.static_model_tex(batch.basePath) : nullptr;
+    const auto* texture = view.static_model_tex ? view.static_model_tex(basePath) : nullptr;
     if (texture && view.static_model_texture_array) {
         return {.albedo = texture->maps[0] ? texture->maps[0] : view.static_model_texture_array,
                 .alpha_test = texture->alphaTest ? 3 : 0,
                 .albedo_layer = texture->albedoLayer,
                 .two_sided = texture->doubleSided,
-                .wind_strength = batch.windStrength};
+                .wind_strength = windStrength};
     }
     // Match geometry_pass_static_meshes, including its procedural fallback when no array exists.
-    const bool isLeaf = batch.basePath.ends_with("_leaf");
-    const bool isBush = batch.basePath.starts_with("procgen://bush_");
+    const bool isLeaf = basePath.ends_with("_leaf");
+    const bool isBush = basePath.starts_with("procgen://bush_");
     const bool leafCards = isLeaf || isBush;
     return {.albedo = view.static_model_texture_array,
             .alpha_test = leafCards ? 2 : 0,
             .albedo_layer = -1,
             .two_sided = leafCards,
-            .wind_strength = batch.mesh && batch.mesh->hasWind ? batch.windStrength
-                                                               : (leafCards ? 0.85f : 0.0f)};
+            .wind_strength = mesh.hasWind ? windStrength : (leafCards ? 0.85f : 0.0f)};
 }
 
 bool GBufferPass::static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp) {
@@ -433,6 +515,200 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     release_anchor_chunks();
 }
 
+void GBufferPass::prepare_bush_casters(const RenderContext& ctx, const ShadowPassInput& input) {
+    auto& bushes = *m_bushCasters;
+    const auto& camera = input.camera_position;
+    const bool reset = ctx.time_seconds < bushes.time ||
+                       glm::distance(camera, bushes.camera) > ShadowCascadeSchedule::kJumpDistanceM;
+    // Fade across 160 ms of presentation time. A stalled frame cannot skip the whole fade.
+    const float step = std::clamp((ctx.time_seconds - bushes.time) / .16f, 0.f, .25f);
+    bushes.time = ctx.time_seconds;
+    bushes.camera = camera;
+    for (std::size_t i = 0; i < bushes.layers.size(); ++i) {
+        bushes.layers[i].begin(input.light_space_matrices.at(i), reset);
+    }
+
+    const auto consider = [&](std::size_t slot, BushCasters::Layer* only) {
+        const auto& prop = m_staticPropCache[slot];
+        const auto offset = prop.position - camera;
+        const float horizontal = glm::length(glm::vec2(offset.x, offset.z));
+        if (!only && std::ranges::all_of(bushes.layers, [&](const auto& layer) {
+                return layer.fullBefore(horizontal);
+            })) {
+            return false; // The horizontal BVH distance bounds every remaining 3D score.
+        }
+        if (horizontal > kStaticPropRegionSize || !prop.bush) {
+            return true;
+        }
+        const auto& path = m_propLodPaths[prop.pathIndex][kBushCasterLevel];
+        const auto found = m_meshCache.find(path);
+        Mesh* mesh = found == m_meshCache.end() ? nullptr : found->second.get();
+        if (!mesh || !mesh->indexCount || mesh->indexCount % 3u != 0 ||
+            mesh->indexCount > 3u * kBushCasterTriangles) {
+            return true;
+        }
+        auto sphere = TransformInstanceSphere(prop.model, mesh->boundingSphere, 1.f);
+        // windSway displaces in (1, 0, .6) by at most .085 per unit of local height.
+        const float height = mesh->boundingSphere.y + mesh->boundingSphere.w;
+        sphere.w += .10f * std::max(1.f, height);
+        bool supported = false;
+        for (auto& layer : bushes.layers) {
+            if ((only && only != &layer) || InstanceSphereCulled(sphere, layer.planes)) {
+                continue;
+            }
+            if (!supported && !static_prop_supported(ctx, prop)) {
+                break;
+            }
+            supported = true;
+            layer.consider(slot, prop.entity, mesh, glm::length(offset));
+        }
+        return true;
+    };
+    bushes.visits = bushes.index.Visit(
+        {camera.x, camera.z},
+        kStaticPropRegionSize,
+        kBushCasterCandidateBudget,
+        [&](std::size_t slot) { return consider(slot, nullptr); },
+        true);
+    for (auto& layer : bushes.layers) {
+        // Recheck up to 512 incumbents beyond the walk cutoff so a dense region cannot
+        // make them blink. Removed, unsupported or out-of-volume bushes leave immediately.
+        for (const auto& old : layer.selected) {
+            if (old.coverage > 0) {
+                const auto slot = m_staticPropSlots.find(old.entity);
+                if (slot != m_staticPropSlots.end()) {
+                    consider(slot->second, &layer);
+                }
+            }
+        }
+        bushes.select(*this,
+                      layer,
+                      {.camera_position = camera,
+                       .time_seconds = ctx.time_seconds,
+                       .static_model_texture_array = input.static_model_texture_array,
+                       .static_model_tex = input.static_model_tex},
+                      step);
+    }
+    release_anchor_chunks();
+}
+
+void GBufferPass::BushCasters::select(GBufferPass& pass,
+                                      Layer& layer,
+                                      const ShadowCasterView& view,
+                                      float step) {
+    auto& candidates = layer.candidates;
+    const auto count = std::min(kBushCasterBudget, candidates.size());
+    if (count < candidates.size()) {
+        // Equal scores keep the index's canonical traversal order.
+        std::partial_sort(candidates.begin(),
+                          candidates.begin() + static_cast<std::ptrdiff_t>(count),
+                          candidates.end(),
+                          [](const Candidate& a, const Candidate& b) {
+                              return std::tie(a.score, a.order) < std::tie(b.score, b.order);
+                          });
+    }
+    const bool saturated = layer.selected.size() == kBushCasterBudget;
+    layer.selected.clear();
+    std::size_t groups = 0;
+    const auto append = [&](const Candidate& item, float coverage) {
+        const auto& prop = pass.m_staticPropCache[item.slot];
+        layer.selected.push_back({prop.entity, coverage});
+        const int fade = std::clamp(static_cast<int>((1.f - coverage) * 16.f), 0, 15);
+        const auto handle = item.mesh->geometry();
+        std::size_t group = 0;
+        while (group < groups &&
+               (layer.next[group].mesh != handle || layer.next[group].fade != fade)) {
+            ++group;
+        }
+        if (group == groups) {
+            if (groups == layer.next.size()) {
+                layer.next.emplace_back();
+            }
+            ++groups;
+            auto& batch = layer.next[group];
+            batch.models.clear();
+            batch.mesh = handle;
+            batch.indices = item.mesh->indexCount;
+            batch.fade = fade;
+            batch.material = classify_shadow_caster(
+                pass.m_propMeshPaths[prop.materialPathIndex], *item.mesh, 1.f, view);
+        }
+        layer.next[group].models.push_back(prop.model);
+    };
+    // A retiring caster still owns its slot until the last stipple disappears.
+    // Give the vacancies to the nearest challengers, fading them in as well.
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto& item = candidates[i];
+        if (item.coverage > 0) {
+            const float amount =
+                i < count ? std::min(1.f, item.coverage + step) : item.coverage - step;
+            if (amount > 0) {
+                append(item, amount);
+            }
+        }
+    }
+    for (std::size_t i = 0; i < count && layer.selected.size() < kBushCasterBudget; ++i) {
+        if (candidates[i].coverage == 0) {
+            append(candidates[i], saturated ? std::max(step, 1.f / 16.f) : 1.f);
+        }
+    }
+    std::ranges::sort(layer.selected, {}, &BushCaster::entity);
+    layer.next.resize(groups);
+    if (layer.next != layer.batches) {
+        ++layer.revision;
+    }
+    layer.next.swap(layer.batches);
+}
+
+std::size_t GBufferPass::bush_caster_visits() const {
+    return m_bushCasters->visits;
+}
+
+std::span<const GBufferPass::BushCaster> GBufferPass::bush_casters(std::size_t layer) const {
+    return m_bushCasters->layers.at(layer).selected;
+}
+
+std::uint64_t GBufferPass::bush_caster_revision(std::size_t layer) const {
+    const auto& state = m_bushCasters->layers.at(layer);
+    return state.batches.empty() ? 0 : state.revision;
+}
+
+bool GBufferPass::draw_bush_casters(Shader& caster, const ShadowCasterView& view) {
+    static_assert(kBushCasterBudget <= kStaticInstanceCapacity);
+    if (view.planes || view.cascade < 0 || view.cascade >= kTreeCasterCascades ||
+        !Rhi::bind_casters(caster.handle(),
+                           m_instances.handle(),
+                           view.time_seconds,
+                           m_gbuffer.owner,
+                           view.static_model_texture_array)) {
+        return false;
+    }
+    auto& encoder = Rhi::current_device().graphics();
+    const auto& layer = m_bushCasters->layers[static_cast<std::size_t>(view.cascade)];
+    bool complete = true;
+    for (const auto& batch : layer.batches) {
+        const auto& material = batch.material;
+        caster.setInt("u_bushFade", batch.fade);
+        if (encoder.draw_casters({caster.handle(),
+                                  m_gbuffer.owner,
+                                  material.albedo,
+                                  {m_instances.handle(), batch.mesh, batch.indices, batch.models},
+                                  material.alpha_test,
+                                  material.albedo_layer,
+                                  material.wind_strength,
+                                  material.two_sided})) {
+            if (view.detail) {
+                view.detail->submit(kBushCasterLevel, batch.indices / 3u, batch.models.size());
+            }
+        } else {
+            complete = false;
+        }
+    }
+    caster.setInt("u_bushFade", 0);
+    Rhi::finish_casters();
+    return complete;
+}
+
 void GBufferPass::prepare_authored_casters(const StaticDrawSnapshot* snapshot,
                                            const glm::vec3& camera) {
     m_authoredCasters.clear();
@@ -477,7 +753,8 @@ void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& vi
         const auto& models = inside(batch.mats, batch.mesh->boundingSphere);
         if (models.empty())
             continue;
-        const auto material = classify_shadow_caster(batch, view);
+        const auto material =
+            classify_shadow_caster(batch.basePath, *batch.mesh, batch.windStrength, view);
         const Rhi::InstanceBatch instances{
             m_instances.handle(), batch.mesh->geometry(), batch.mesh->indexCount, models};
         if (encoder.draw_casters({caster.handle(),
@@ -691,7 +968,8 @@ struct GBufferPass::IndirectProps {
 
 GBufferPass::GBufferPass()
     : m_mesh_preparation(std::make_unique<MeshPreparation>())
-    , m_treeCasterIndex(std::make_unique<TreeShadowCasterIndex>()) {}
+    , m_treeCasterIndex(std::make_unique<TreeShadowCasterIndex>())
+    , m_bushCasters(std::make_unique<BushCasters>()) {}
 
 GBufferPass::~GBufferPass() = default;
 
@@ -1759,6 +2037,9 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
     recover_instance_history();
     if (!sameRegistry) {
         clear_static_prop_cache();
+        for (auto& layer : m_bushCasters->layers) {
+            layer.selected.clear();
+        }
         m_skinFades.clear();
         auto observer = std::make_shared<StaticPropChanges>();
         (*events)->observers.push_back(observer);
@@ -1802,6 +2083,7 @@ void GBufferPass::clear_static_prop_cache() {
     m_staticPropAllCandidates.clear();
     m_staticPropIndex.Clear();
     m_treeCasterIndex->Clear();
+    m_bushCasters->index.Clear();
     m_mesh_preparation->roots = {};
     m_mesh_preparation->regionRoots.clear();
     m_anchorChunks.clear();
@@ -1865,8 +2147,9 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
             const auto slot = found->second;
             const auto& cp = m_staticPropCache[slot];
             remember(cp);
-            if (cp.impostorTree)
+            if (cp.impostorTree || cp.bush) {
                 regions.insert(cp.region);
+            }
             remove_static_prop(slot);
         }
         // A reused slot must never match the bytes its last owner left in a stream.
@@ -2027,8 +2310,9 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
         cp.region = StaticPropRegionOf(cp.position.x, cp.position.z);
         if (cp.lodChain)
             m_heldDirty = true;
-        if (cp.impostorTree)
+        if (cp.impostorTree || cp.bush) {
             regions.insert(cp.region);
+        }
         std::size_t index = m_staticPropCache.size();
         if (m_staticPropFreeSlots.empty()) {
             m_staticPropCache.push_back(cp);
@@ -2081,12 +2365,14 @@ void GBufferPass::index_tree_region(StaticPropRegionKey key) {
     // independent of registry ids, insertion order, hashes and mesh arrival timing.
     // Exact duplicates are interchangeable: every draw-affecting property is equal.
     std::vector<std::size_t> order;
+    std::size_t bushCount = 0;
     FarTileVisibility::Roots roots;
     bool rooted = false;
     for (const auto i : m_staticPropIndex.Slots(key)) {
         auto& cp = m_staticPropCache[i];
-        if (!cp.impostorTree)
+        if (!cp.impostorTree && !cp.bush) {
             continue;
+        }
         cp.impostorLeaf = cp.leafPart;
         if (cp.authoredTree) {
             roots.Include(cp.position);
@@ -2096,8 +2382,12 @@ void GBufferPass::index_tree_region(StaticPropRegionKey key) {
         for (int column = 0; column < 4; ++column)
             for (int row = 0; row < 4; ++row)
                 finite = finite && std::isfinite(cp.model[column][row]);
-        if (finite)
+        if (finite) {
             order.push_back(i);
+            if (cp.bush) {
+                ++bushCount;
+            }
+        }
     }
     std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         const auto& lhs = m_staticPropCache[a];
@@ -2110,7 +2400,9 @@ void GBufferPass::index_tree_region(StaticPropRegionKey key) {
                std::tie(m_propMeshPaths[rhs.pathIndex], rhs.materialId);
     });
     std::vector<TreeShadowCasterIndex::Item> items;
-    items.reserve(order.size());
+    std::vector<TreeShadowCasterIndex::Item> bushes;
+    items.reserve(order.size() - bushCount);
+    bushes.reserve(bushCount);
     const CachedStaticProp* representative = nullptr;
     for (std::size_t rank = 0; rank < order.size(); ++rank) {
         const auto index = order[rank];
@@ -2123,9 +2415,12 @@ void GBufferPass::index_tree_region(StaticPropRegionKey key) {
             else
                 representative = &cp;
         }
-        items.push_back({.position = {cp.position.x, cp.position.z}, .key = rank, .prop = index});
+        // A procedural bush name can itself contain "tree". It never uses a tree slot.
+        auto& owners = cp.bush ? bushes : items;
+        owners.push_back({.position = {cp.position.x, cp.position.z}, .key = rank, .prop = index});
     }
     m_treeCasterIndex->Build(key, std::move(items));
+    m_bushCasters->index.Build(key, std::move(bushes));
     if (rooted)
         m_mesh_preparation->regionRoots.insert_or_assign(key, roots);
     else

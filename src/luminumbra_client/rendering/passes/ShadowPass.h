@@ -98,7 +98,7 @@ public:
 
     // Per-cascade re-render intervals in frames (1 = every frame). A change, a resize, a
     // shader reset and resource recreation all force the next execute to render every
-    // cascade. Cascades the schedule skips keep their depth layer and light-space matrix.
+    // cascade. A changed bush overrides a skip. Retained depth keeps its light-space matrix.
     void set_cascade_update_intervals(const ShadowCascadeSchedule::Intervals& intervals) noexcept {
         m_schedule.set_intervals(intervals);
     }
@@ -191,6 +191,15 @@ private:
         bool operator==(const Layer&) const = default;
     };
     std::array<std::optional<Layer>, ShadowMap::CASCADE_COUNT> m_layers{};
+    // Separate from terrain so motion and removal override an interval skip too.
+    struct BushDepth {
+        const GBufferPass* owner = nullptr;
+        std::uint64_t revision = 0;
+        std::uint64_t shader = 0;
+        float time = 0;
+        bool operator==(const BushDepth&) const = default;
+    };
+    std::array<BushDepth, kTreeCasterCascades> m_bushDepth{};
     std::optional<std::uint64_t> m_last_frame;
 };
 

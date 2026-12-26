@@ -92,6 +92,20 @@ public:
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
     void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    static constexpr std::size_t kBushCasterBudget = 512;
+    static constexpr std::size_t kBushCasterCandidateBudget = 8192;
+    static constexpr int kBushCasterLevel = 2;
+    static constexpr std::uint32_t kBushCasterTriangles = 120;
+    struct BushCaster {
+        entt::entity entity;
+        float coverage;
+    };
+    // Call after prepare_shadow_casters, once the two light volumes are known.
+    void prepare_bush_casters(const RenderContext& ctx, const ShadowPassInput& input);
+    std::size_t bush_caster_visits() const;
+    std::span<const BushCaster> bush_casters(std::size_t layer) const;
+    std::uint64_t bush_caster_revision(std::size_t layer) const;
+    bool draw_bush_casters(Shader& caster, const ShadowCasterView& view);
     // Reserve main-view detail before the shadow schedule commits any draws.
     bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
     bool has_held_items() const {
@@ -532,11 +546,16 @@ private:
         int albedo_layer = -1;
         bool two_sided = false;
         float wind_strength = 0.0f;
+        bool operator==(const ShadowCasterMaterial&) const = default;
     };
-    static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
+    static ShadowCasterMaterial classify_shadow_caster(const std::string& basePath,
+                                                       const Mesh& mesh,
+                                                       float windStrength,
                                                        const ShadowCasterView& view);
     // At most 256 batches and 1,024 selected matrices total; query pops are capped at 8,192 nodes.
     std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
+    struct BushCasters;
+    std::unique_ptr<BushCasters> m_bushCasters;
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
     std::vector<StaticCasterGroup> m_authoredCasters;

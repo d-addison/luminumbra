@@ -143,9 +143,24 @@ ShadowPass::execute(const RenderContext& ctx,
                                            .light_direction = input.light_direction,
                                            .resize_generation = input.resize_generation,
                                            .force_full_refresh = input.force_full_refresh});
-    // Only reuse opaque terrain whose complete revision the caller owns.
-    // Animated foliage and glass may change without a terrain upload. Preserve
-    // explicit interval scheduling, capture refreshes and frozen replay.
+    std::array<BushDepth, kTreeCasterCascades> bushDepth{};
+    if (input.bush_casters && m_tree_casters_enabled && !ctx.frozen_replay &&
+        PerformanceLevers().Enabled(PerfLever::BushShadows) && m_caster_shader &&
+        m_caster_shader->IsValid()) {
+        input.bush_casters->prepare_bush_casters(ctx, input);
+        for (std::size_t i = 0; i < bushDepth.size(); ++i) {
+            const auto revision = input.bush_casters->bush_caster_revision(i);
+            if (revision != 0) {
+                // Even without authored wind weights, the leaf shader sways with time.
+                bushDepth[i] = {input.bush_casters,
+                                revision,
+                                m_caster_shader->ProgramGeneration(),
+                                ctx.time_seconds};
+            }
+        }
+    }
+    // Terrain needs a complete revision. Bushes have their own depth key below.
+    // Other animated casters and glass may change without a terrain upload.
     const bool cacheable =
         !has_body && !held && PerformanceLevers().Enabled(PerfLever::ShadowReuse) &&
         input.terrain_revision && !ctx.frozen_replay && !input.force_full_refresh &&
@@ -171,6 +186,11 @@ ShadowPass::execute(const RenderContext& ctx,
             render_cascade[layer] = false;
         saved = key;
     }
+    for (std::size_t i = 0; i < bushDepth.size(); ++i) {
+        if (bushDepth[i] != m_bushDepth[i]) {
+            render_cascade[i] = true;
+        }
+    }
     if (held) {
         input.held_items->plan_held_shadows(render_cascade, light_space_matrices);
     }
@@ -187,6 +207,10 @@ ShadowPass::execute(const RenderContext& ctx,
             continue;
         layers[index].depth = true;
         if (held) {
+            layers[index].caster = true;
+            cast = true;
+        }
+        if (index < bushDepth.size() && bushDepth[index].owner) {
             layers[index].caster = true;
             cast = true;
         }
@@ -215,21 +239,25 @@ ShadowPass::execute(const RenderContext& ctx,
             m_shadow_shader->use();
         }
     };
+    bool complete = true;
     const auto caster = [&](int i) {
         if (m_tree_casters_enabled && i < kTreeCasterCascades && m_tree_caster_draw) {
             m_tree_caster_draw(*m_caster_shader, i);
         }
+        const auto index = static_cast<std::size_t>(i);
+        const GBufferPass::ShadowCasterView view{
+            .camera_position = input.camera_position,
+            .time_seconds = ctx.time_seconds,
+            .cascade = i,
+            .static_model_texture_array = input.static_model_texture_array,
+            .static_model_tex = input.static_model_tex,
+            .detail = index < input.cascade_detail.size() ? &input.cascade_detail[index] : nullptr};
+        if (index < bushDepth.size() && bushDepth[index].owner &&
+            !input.bush_casters->draw_bush_casters(*m_caster_shader, view)) {
+            complete = false;
+        }
         if (held) {
-            const auto index = static_cast<std::size_t>(i);
-            input.held_items->draw_held_casters(
-                *m_caster_shader,
-                {.camera_position = input.camera_position,
-                 .time_seconds = ctx.time_seconds,
-                 .cascade = i,
-                 .static_model_texture_array = input.static_model_texture_array,
-                 .static_model_tex = input.static_model_tex,
-                 .detail =
-                     index < input.cascade_detail.size() ? &input.cascade_detail[index] : nullptr});
+            input.held_items->draw_held_casters(*m_caster_shader, view);
         }
     };
     const Rhi::ShadowDraw draw{
@@ -256,7 +284,12 @@ ShadowPass::execute(const RenderContext& ctx,
     for (std::size_t i = 0; i < layers.size(); ++i)
         if (layers[i].tint)
             m_tint_layer_dirty[i] = have_glass;
-    m_last_frame = input.frame_index;
+    if (complete) {
+        m_bushDepth = bushDepth;
+        m_last_frame = input.frame_index;
+    } else {
+        m_schedule.invalidate();
+    }
     return cascade_stats;
 }
 

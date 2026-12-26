@@ -1,6 +1,7 @@
 #include "rhi_vulkan_terrain.h"
 
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/GBufferTargets.h"
 #include "luminumbra_client/rendering/LocalShadows.h"
 #include "luminumbra_client/rendering/Mesh.h"
@@ -175,6 +176,92 @@ TEST_F(RhiVulkanShadow, MatchesTreesInTheNearCascades) {
     EXPECT_GT(covered(1), 0u);
     EXPECT_EQ(covered(ShadowMap::CASCADE_COUNT - 1), 0u) << "trees are near only";
     EXPECT_GT(shadow_casters(), 0u);
+}
+
+TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
+    GBufferPass scene;
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_gbuffer(registry, side, side);
+    scene.register_cached_mesh("procgen://bush_0.lod2", std::move(card));
+    Camera camera;
+    context.camera = &camera;
+    context.registry = &registry;
+    entt::registry entities;
+    const auto bush = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(bush).position = {0, 0, 0};
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(bush).meshPath =
+        "procgen://bush_0";
+    StaticModelTex leaves;
+    leaves.albedoLayer = 0;
+    leaves.doubleSided = true;
+    input.static_model_texture_array = albedo;
+    input.static_model_tex = [&](const std::string& path) -> const StaticModelTex* {
+        return path == "procgen://bush_0" ? &leaves : nullptr;
+    };
+    input.bush_casters = &scene;
+    input.terrain_revision = 1;
+    pass.set_tree_caster_frame(camera.Position, 0, false);
+    const auto render = [&] {
+        scene.prepare_shadow_casters(context, entities, false);
+        ++input.frame_index;
+        lockstep([&] { pass.execute_external(context, input); });
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    };
+    render();
+    const auto whole = covered(0);
+    EXPECT_GT(whole, 0u);
+    EXPECT_GT(covered(1), 0u);
+    EXPECT_EQ(covered(2), 0u);
+    EXPECT_EQ(covered(3), 0u);
+    EXPECT_EQ(shadow_casters(), 2u);
+    leaves.alphaTest = true;
+    render();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), whole);
+    const auto still = gl_values(pass.shadow_map().targets.depth);
+    const auto count = shadow_casters();
+    render();
+    EXPECT_EQ(shadow_casters(), count);
+    EXPECT_EQ(gl_values(pass.shadow_map().targets.depth), still);
+    context.time_seconds = 1.3f;
+    render();
+    EXPECT_NE(gl_values(pass.shadow_map().targets.depth), still);
+    entities.destroy(bush);
+    render();
+    EXPECT_EQ(covered(0), 0u);
+    EXPECT_EQ(covered(1), 0u);
+
+    // A separate patch of ground must survive both bush admission and removal.
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add({-.7f, -.4f, .2f}, .2f, 3));
+    input.submit_terrain = [&](const glm::vec4*) {
+        submit_terrain(ground.pool, ground.stream, ground.submission());
+        return TerrainSubmitStats{};
+    };
+    glDisable(GL_CULL_FACE);
+    input.terrain_revision = 2;
+    render();
+    const auto terrain = gl_values(pass.shadow_map().targets.depth);
+    const auto groundPixels = covered(0);
+    ASSERT_GT(groundPixels, 0u);
+    const auto replacement = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(replacement).position = {0, 0, 0};
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(replacement).meshPath =
+        "procgen://bush_0";
+    render();
+    EXPECT_GT(covered(0), groundPixels);
+    const auto mixed = gl_values(pass.shadow_map().targets.depth);
+    ASSERT_EQ(mixed.size(), terrain.size());
+    for (std::size_t i = 0; i < terrain.size(); ++i) {
+        if (terrain[i] < 1.f) {
+            EXPECT_EQ(mixed[i], terrain[i]);
+        }
+    }
+    entities.destroy(replacement);
+    render();
+    EXPECT_EQ(gl_values(pass.shadow_map().targets.depth), terrain);
+    scene.destroy_instanced_static_mesh();
+    scene.destroy_gbuffer(registry);
 }
 
 TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {

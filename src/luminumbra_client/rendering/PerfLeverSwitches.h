@@ -26,6 +26,7 @@ enum class PerfLever : std::size_t {
     CloudReuse,
     SsaoFastFilter,
     GpuTimerPoll,
+    BushShadows,
 
     Count
 };
@@ -51,7 +52,8 @@ public:
                 "ladder_sky_skip",
                 "cloud_reuse",
                 "ssao_fast_filter",
-                "gpu_timer_poll"};
+                "gpu_timer_poll",
+                "bush_shadows"};
     }
 
     bool Enabled(PerfLever lever) const {
