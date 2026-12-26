@@ -63,7 +63,15 @@ in `ServerWorldRunner.cpp` appends one tab-separated line per tick: label, index
 start and end time, and the thread's CPU time. `record` sets the variable for you.
 The default is off: the cost is one relaxed atomic load per step. The log is
 observation only. Simulation code, hashes, saves and checkpoints never read it,
-so it cannot change identity. Without markers (an older binary) the tool infers steps
+so it cannot change identity. Each line is formatted whole and written with one
+flushed write to a file opened for appending, so several processes may share one marker
+file and no line is torn. The reader still checks every line (field count, id range,
+step length, thread CPU against wall time) and refuses a line with merged digits; the
+count of refused lines is in the document (`marker_lines_refused`) and, when it is not
+zero, in its warnings. A merge that happens to leave every number plausible (a slightly
+smaller CPU figure, say) cannot be told from a real line; the whole-line writer, tested
+with six concurrent processes in `tools/perf/test_step_marker_processes.py`, is what
+prevents it. Without markers (an older binary) the tool infers steps
 from gaps in the samples and says in the summary that this is unreliable.
 
 ### Reading the summary

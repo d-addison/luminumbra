@@ -26,7 +26,8 @@ def analyze_files(script: Path | None, marker_file: Path | None, threads: list[d
                   exclude: tuple[str, ...] = ()) -> dict[str, Any]:
     """Build the analysis from a perf-script text file and/or a marker file (either may be missing)."""
     parsed = perfscript.parse_file(script, period_hint_ns) if script else perfscript.Parsed()
-    marks = steps.read_marker_file(marker_file) if marker_file and marker_file.is_file() else []
+    marks, marker_lines_refused = (steps.read_marker_file_checked(marker_file)
+                                   if marker_file and marker_file.is_file() else ([], 0))
     dropped = 0
     if exclude and script:
         parsed, dropped = perfscript.without(parsed, exclude)
@@ -39,6 +40,7 @@ def analyze_files(script: Path | None, marker_file: Path | None, threads: list[d
             typical, slow, threshold = analysis.classify_steps(main, metric)
             block["slow_metric"] = metric
             block["slow_threshold_ms"] = analysis.ms(threshold)
+            block["marker_lines_refused"] = marker_lines_refused
             block["typical"] = analysis._step_block(typical, "markers")
             block["slow"] = analysis._step_block(slow, "markers")
             total = sum(analysis._step_cost(step, metric) for step in main)
@@ -48,6 +50,11 @@ def analyze_files(script: Path | None, marker_file: Path | None, threads: list[d
                 block["slow_pattern"] = steps.period_of([step.index for step in slow])
         return {"steps": block}
     result = analysis.analyze(parsed, marks, threads, wall_s, systems, pid)
+    result["marker_lines_refused"] = marker_lines_refused
+    if marker_lines_refused:
+        result.setdefault("warnings", []).append(
+            f"{marker_lines_refused} step-marker lines were torn or implausible and were left out "
+            f"({len(marks)} kept)")
     if exclude:
         result.setdefault("warnings", []).append(
             f"filtered view: {dropped} samples whose stack contains {', '.join(exclude)} were left out, "

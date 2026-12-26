@@ -9,6 +9,7 @@ and every document says which source it used.
 from __future__ import annotations
 
 import bisect
+import re
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
@@ -30,25 +31,65 @@ class Step:
         return self.end_ns - self.start_ns
 
 
-def read_markers(lines: Iterable[str]) -> list[Step]:
-    steps = []
+# A marker line is accepted only when every field is plausible. A line that two writers tore and
+# merged (digits of one number from one process, the rest from another) still has eight fields and
+# parses as integers, so the shape alone does not catch it; these bounds do. They are far outside
+# anything a real step can reach and are deliberately generous, so a real line is never refused.
+_LABEL = re.compile(r"[A-Za-z0-9_.:+\-]{1,64}\Z")
+MAX_ID = 2 ** 22                     # a pid or tid: Linux's hard ceiling for kernel.pid_max (the header writes 0 elsewhere)
+MAX_INDEX = 2 ** 48                  # a step counter
+MAX_STEP_WALL_NS = 24 * 3600 * 10 ** 9   # a step longer than a day is a damaged number
+CPU_SLACK_NS = 1_000_000             # the thread clock is read just outside the steady clock's window; a real line has been seen 12 % over under load
+
+
+def _plausible(pid: int, tid: int, label: str, index: int, start: int, end: int, cpu: int) -> bool:
+    if not (0 <= pid <= MAX_ID and 0 <= tid <= MAX_ID and 0 <= index <= MAX_INDEX):
+        return False
+    if not _LABEL.match(label):
+        return False
+    if start < 0 or end < start or end - start > MAX_STEP_WALL_NS:
+        return False
+    # CPU time used by one thread inside the step cannot exceed the step's wall time by much (twice
+    # it plus 1 ms, because the two clocks are read at slightly different moments); 0 means "no
+    # thread clock" and is allowed. A merged number is orders of magnitude off, not 12 % off.
+    return 0 <= cpu <= (end - start) * 2 + CPU_SLACK_NS
+
+
+def read_markers_checked(lines: Iterable[str]) -> tuple[list[Step], int]:
+    """(steps, number of non-empty lines refused). A refused line is torn, merged or implausible."""
+    found: list[Step] = []
+    refused = 0
     for raw in lines:
-        parts = raw.rstrip("\n").split("\t")
+        text = raw.rstrip("\r\n")
+        if not text.strip():
+            continue
+        parts = text.split("\t")
         if len(parts) != 8 or parts[0] != "step":
+            refused += 1
             continue
         try:
             pid, tid, index, start, end, cpu = (int(parts[i]) for i in (1, 2, 4, 5, 6, 7))
         except ValueError:
+            refused += 1
             continue
-        if end < start:
+        if not _plausible(pid, tid, parts[3], index, start, end, cpu):
+            refused += 1
             continue
-        steps.append(Step(pid, tid, parts[3], index, start, end, cpu if cpu > 0 else None))
-    return steps
+        found.append(Step(pid, tid, parts[3], index, start, end, cpu if cpu > 0 else None))
+    return found, refused
+
+
+def read_markers(lines: Iterable[str]) -> list[Step]:
+    return read_markers_checked(lines)[0]
+
+
+def read_marker_file_checked(path) -> tuple[list[Step], int]:
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        return read_markers_checked(handle)
 
 
 def read_marker_file(path) -> list[Step]:
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        return read_markers(handle)
+    return read_marker_file_checked(path)[0]
 
 
 def main_steps(steps: Sequence[Step], pid: int | None = None) -> list[Step]:

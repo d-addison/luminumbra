@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -46,23 +47,32 @@ public:
                std::uint64_t start_ns,
                std::uint64_t end_ns,
                std::uint64_t cpu_ns) {
+        // The whole line is formatted first and handed to the file in ONE write. Several processes
+        // may append to the same file (a host and a joining process given one path), and the file
+        // is opened in append mode, so each write lands whole; a line split across two writes could
+        // be interleaved with another process's line and merge its digits.
+        char label_text[kLabelBytes];
+        CopyLabel(label, label_text);
+        char line[kLineBytes];
+        const int length = std::snprintf(line,
+                                         sizeof line,
+                                         "step\t%llu\t%llu\t%s\t%llu\t%llu\t%llu\t%llu\n",
+                                         static_cast<unsigned long long>(ProcessId()),
+                                         static_cast<unsigned long long>(ThreadId()),
+                                         label_text,
+                                         static_cast<unsigned long long>(index),
+                                         static_cast<unsigned long long>(start_ns),
+                                         static_cast<unsigned long long>(end_ns),
+                                         static_cast<unsigned long long>(cpu_ns));
+        if (length <= 0 || static_cast<std::size_t>(length) >= sizeof line)
+            return; // cannot happen with the bounded label; a cut line would be worse than none
         const std::lock_guard lock(m_mutex);
         if (!m_file)
             return;
-        std::fprintf(m_file,
-                     "step\t%llu\t%llu\t%s\t%llu\t%llu\t%llu\t%llu\n",
-                     static_cast<unsigned long long>(ProcessId()),
-                     static_cast<unsigned long long>(ThreadId()),
-                     label,
-                     static_cast<unsigned long long>(index),
-                     static_cast<unsigned long long>(start_ns),
-                     static_cast<unsigned long long>(end_ns),
-                     static_cast<unsigned long long>(cpu_ns));
-        // A killed process still leaves the steps it finished.
-        if (++m_unflushed >= 64) {
-            std::fflush(m_file);
-            m_unflushed = 0;
-        }
+        // Flushed per line: the buffer is empty before each line, so the line goes out as a single
+        // write, and a killed process still leaves every step it finished.
+        std::fwrite(line, 1, static_cast<std::size_t>(length), m_file);
+        std::fflush(m_file);
     }
 
     [[nodiscard]] static std::uint64_t NowNs() {
@@ -115,10 +125,24 @@ private:
 #endif
     }
 
+    // A label is a short literal; it is cut at 64 bytes and anything that would break the line
+    // (tab, newline, other control bytes) becomes '_'.
+    static constexpr std::size_t kLabelBytes = 65;
+    // 4 fixed bytes + two ids, four 20-digit numbers, the label, seven separators: well under this.
+    static constexpr std::size_t kLineBytes = 384;
+
+    static void CopyLabel(const char* label, char (&out)[kLabelBytes]) {
+        std::size_t used = 0;
+        for (; label && label[used] != '\0' && used + 1 < kLabelBytes; ++used) {
+            const auto byte = static_cast<unsigned char>(label[used]);
+            out[used] = (byte < 0x20 || byte == 0x7f) ? '_' : label[used];
+        }
+        out[used] = '\0';
+    }
+
     std::atomic<bool> m_enabled{false};
     std::mutex m_mutex;
     std::FILE* m_file = nullptr;
-    unsigned m_unflushed = 0;
 };
 
 // Brackets one step. Construct it at the top of the step body.
