@@ -1,7 +1,7 @@
 #pragma once
 
 // One frame of world input. Solo play and visits use the same action edges and prompts.
-#include "app/PlantUse.h"
+#include "luminumbra/core/Types.h"
 #include "player/InputActions.h"
 
 #include <cstdint>
@@ -28,6 +28,7 @@ struct WorldSound;
 } // namespace Luminumbra::Client
 
 namespace Luminumbra::Client::App {
+enum class PlantVerb : std::uint8_t;
 struct ClientAppContext;
 struct ContainerHands;
 struct ProcgenPlantState;

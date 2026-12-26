@@ -5,6 +5,7 @@
 #include "app/HudGameState.h"
 #include "app/InputCallbacks.h"
 #include "app/NeedsUse.h"
+#include "app/PlantUse.h"
 #include "app/PlayerChoices.h"
 #include "app/ProcgenPalettes.h"
 #include "app/UiInputRouter.h"
@@ -244,6 +245,14 @@ bool HandleContainerVerbs(const PlayerVerbs& verbs,
         SetContainerOpen(verbs.window, seen->id);
     }
     return true;
+}
+
+void CancelWorldUse(HudState& hud) {
+    if (hud.game) {
+        hud.game->plantUse.Leave(false);
+        hud.game->hearthUse.Leave(false, false);
+        hud.game->usePrompt.clear();
+    }
 }
 
 } // namespace Luminumbra::Client::App

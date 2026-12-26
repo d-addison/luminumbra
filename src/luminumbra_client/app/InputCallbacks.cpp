@@ -4,7 +4,6 @@
 
 #include "app/DeveloperKeyDispatch.h"
 #include "app/GameplayBindingCapture.h"
-#include "app/HudGameState.h"
 #include "app/InputCallbacks.h"
 #include "app/PlayerChoices.h"
 #include "player/BindingRules.h"
@@ -63,14 +62,6 @@ void HandleUiBack(GLFWwindow* window) {
             SetContainerOpen(window, 0);
         else if (b.app->hud.paused)
             SetGamePaused(window, false);
-    }
-}
-
-void CancelWorldUse(HudState& hud) {
-    if (hud.game) {
-        hud.game->plantUse.Leave(false);
-        hud.game->hearthUse.Leave(false, false);
-        hud.game->usePrompt.clear();
     }
 }
 
