@@ -124,7 +124,7 @@ public:
         return m_join ? m_join->resume() : std::nullopt;
     }
     // Bytes of the checkpoint so far, and in all. Zero bytes in all without a transfer.
-    [[nodiscard]] std::size_t transferred_bytes() const {
+    [[nodiscard]] std::size_t staged_bytes() const {
         return m_join ? m_join->staged_bytes() : 0;
     }
     [[nodiscard]] std::size_t transfer_bytes() const {

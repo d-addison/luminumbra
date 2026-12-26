@@ -13,7 +13,8 @@ import tempfile
 
 SOURCE = Path(__file__).resolve().parents[2]
 DROPS = 2
-LIMIT = 450
+# The memory checker makes the server several times slower, so that build passes a longer limit.
+LIMIT = int(sys.argv[2]) if len(sys.argv) > 2 else 450
 
 
 def make_root(directory):

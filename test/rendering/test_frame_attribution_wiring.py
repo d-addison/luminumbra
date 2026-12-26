@@ -2646,7 +2646,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn("bool rendered = false;", refresh)
         preview = compact(block(refresh, "if (previewActive)"))
         self.assertEqual(preview,
-                         "if (uiManager && worldgenPreview) DrawCharacterPreview( app, window, "
+                         "if (uiManager && worldgenPreview) DrawCharacterPreview(app, window, "
                          "render_delta, renderPipeline, *uiManager, *worldgenPreview); rendered = "
                          "worldgenPreview->render_to_backbuffer(renderPipeline, render_delta);")
         # A replayed frame leaves the figure alone, and so does a refused one: the diorama refuses
