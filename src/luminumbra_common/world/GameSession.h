@@ -957,6 +957,15 @@ public:
     [[nodiscard]] std::uint32_t GetFoliageReplayRemainingSteps() const;
     [[nodiscard]] std::uint64_t GetFoliageReplayCellVisits() const;
     [[nodiscard]] std::uint64_t GetFoliageReplayPreparationPages() const;
+    struct FoliageIndexWork {
+        std::uint64_t members = 0, windows = 0, captured_pages = 0, flattened_pages = 0;
+        std::uint64_t border_scans = 0;
+        bool operator==(const FoliageIndexWork&) const = default;
+    };
+    [[nodiscard]] FoliageIndexWork GetFoliageIndexWork() const;
+    [[nodiscard]] bool SameFoliageIndexes(const GameSession& other) const;
+    // Defined only in the test seam, like the partial authority profile constructor.
+    void RebuildFoliageEachTickForTesting();
     // Lifetime terrain height/material query pairs; derived cache work, never hashed or saved.
     [[nodiscard]] std::uint64_t GetPlantTerrainQueryMisses() const;
     // Read-only diagnostics of the live legacy foliage grids.
@@ -1455,6 +1464,7 @@ private:
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
+    bool m_rebuildFoliageEachTick = false;
     std::unique_ptr<luminumbra::foliage::PlantTerrainCache> m_plantTerrainCache;
     luminumbra::ai::EcologyTuning m_ecologyTuning{}; // Defaults match compiled constants.
     luminumbra::ai::WildlifeFoliageTuning

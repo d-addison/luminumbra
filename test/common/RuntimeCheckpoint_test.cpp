@@ -3,6 +3,8 @@
 
 #include "luminumbra_common/ai/CreatureBodyCodec.h"
 #include "luminumbra_common/ai/EcologyHash.h"
+#include "luminumbra_common/components/IrrigationComponents.h"
+#include "luminumbra_common/components/SoilComponents.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
@@ -175,6 +177,43 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Continue(session, hashes));
     }
 };
+
+TEST_F(RuntimeCheckpointTest, FoliageRestoresFromAuthorityWithColdIndexes) {
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    host->PinActiveRegion({0, 0}, true);
+    auto& registry = host->GetRegistry();
+    const auto plant = Support::ClockTestPlant(registry, {8, 20, 8});
+    registry.emplace<Luminumbra::Components::SoilFeederComponent>(plant);
+    registry.emplace<Luminumbra::Components::WaterSourceComponent>(plant);
+    for (int step = 0; step < 4; ++step) {
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    }
+    ASSERT_GT(host->GetFoliageMoisture({8, 20, 8}), 0);
+    ASSERT_GT(host->GetFoliageIndexWork().flattened_pages, 0u);
+    RuntimeCheckpointReport report;
+    const auto checkpoint = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(checkpoint) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(checkpoint->Encode(bytes, report)) << report.error;
+    auto receiver = Fresh();
+    receiver->RebuildFoliageEachTickForTesting();
+    auto restored = RuntimeCheckpoint::Restore(bytes, std::move(receiver), root.path(), report);
+    ASSERT_TRUE(restored) << report.error;
+    auto& guest = restored->session();
+    guest.SetReplicatedSimulationAnchors({});
+    EXPECT_EQ(guest.GetFoliageIndexWork(), GameSession::FoliageIndexWork{});
+    EXPECT_EQ(Hash(guest), Hash(*host));
+    for (int step = 0; step < 16; ++step) {
+        SCOPED_TRACE(step);
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_NO_FATAL_FAILURE(Advance(guest));
+        EXPECT_EQ(guest.GetFieldPages().serialize(), host->GetFieldPages().serialize());
+        EXPECT_EQ(Hash(guest), Hash(*host));
+    }
+    EXPECT_GT(guest.GetFoliageIndexWork().flattened_pages,
+              host->GetFoliageIndexWork().flattened_pages);
+}
 
 TEST_F(RuntimeCheckpointTest, AVisitorGetsTheSameAnimalsWithTheirBodies) {
     namespace A = luminumbra::ai;

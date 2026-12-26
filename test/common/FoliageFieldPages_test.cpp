@@ -17,10 +17,78 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 using namespace Luminumbra::world;
+TEST(FoliageFieldPages, SparseCapturePublishesOnlyChangedMasksAndValues) {
+    FieldPageState live, candidate, delta;
+    ASSERT_TRUE(live.set_soil({-1, -1}, 72));
+    ASSERT_TRUE(live.set_soil({0, 0}, 38));
+    ASSERT_TRUE(live.set_irrigation({-512, -2}, 5));
+    ASSERT_EQ(candidate.capture_foliage_owner(live, {-1, -1}), 2u);
+    EXPECT_FALSE(candidate.soil().initialized({0, 0}));
+    const auto before = candidate.soil().revision();
+    ASSERT_TRUE(candidate.set_soil({-1, -1}, 72));
+    EXPECT_FALSE(candidate.set_soil({-1, -1}, -1));
+    EXPECT_EQ(candidate.soil().revision(), before);
+    candidate.prepare_foliage_changes(delta);
+    EXPECT_TRUE(delta.empty());
+    ASSERT_TRUE(candidate.set_soil({-2, -1}, FieldPageState::kSoilBaseline));
+    EXPECT_GT(candidate.soil().revision(), before);
+    candidate.prepare_foliage_changes(delta);
+    ASSERT_EQ(delta.soil().pages().size(), 1u);
+    EXPECT_TRUE(delta.irrigation().empty());
+    ASSERT_TRUE(live.can_adopt_foliage(delta));
+    live.adopt_foliage(std::move(delta));
+    EXPECT_TRUE(live.soil().initialized({-2, -1}));
+    EXPECT_EQ(live.soil().sample({-1, -1}, 0), 72);
+    EXPECT_EQ(live.soil().sample({0, 0}, 0), 38);
+    candidate.prepare_foliage_changes(delta);
+    EXPECT_TRUE(delta.empty());
+    candidate.discard_foliage_owner({-1, -1});
+    EXPECT_TRUE(candidate.empty());
+}
+
+TEST(FoliageFieldPages, BorderDiscoveryTracksPresenceAndWetnessOnEitherSideOfZero) {
+    FieldPageState fields;
+    for (const int x : std::to_array({-512, -1, 0, 511})) {
+        const auto empty = fields.irrigation().edge_revision();
+        ASSERT_TRUE(fields.set_irrigation({x, -2}, 0));
+        const auto dry = fields.irrigation().edge_revision();
+        EXPECT_GT(dry, empty);
+        ASSERT_TRUE(fields.set_irrigation({x, -2}, 7));
+        const auto wet = fields.irrigation().edge_revision();
+        EXPECT_GT(wet, dry);
+        ASSERT_TRUE(fields.set_irrigation({x, -2}, 12));
+        ASSERT_TRUE(fields.set_irrigation({x < 0 ? -511 : 1, -2}, 4));
+        EXPECT_EQ(fields.irrigation().edge_revision(), wet);
+        ASSERT_TRUE(fields.set_irrigation({x, -2}, 0));
+        EXPECT_GT(fields.irrigation().edge_revision(), wet);
+    }
+}
+
+TEST(FoliageFieldPages, RestoringEqualGenerationInputsInvalidatesBothChannels) {
+    FieldPageState fields, other;
+    ASSERT_TRUE(fields.set_soil({4, 4}, 11));
+    ASSERT_TRUE(fields.set_irrigation({0, 4}, 12));
+    ASSERT_TRUE(other.set_soil({4, 4}, 21));
+    ASSERT_TRUE(other.set_irrigation({0, 4}, 0));
+    const auto soil = fields.soil().revision();
+    const auto water = fields.irrigation().revision();
+    const auto edge = fields.irrigation().edge_revision();
+    fields.restore_foliage(other.foliage_snapshot());
+    EXPECT_GT(fields.soil().revision(), soil);
+    EXPECT_GT(fields.irrigation().revision(), water);
+    EXPECT_GT(fields.irrigation().edge_revision(), edge);
+    EXPECT_EQ(fields.serialize(), other.serialize());
+    const auto restored = fields.irrigation().revision();
+    fields.clear();
+    EXPECT_GT(fields.irrigation().revision(), restored);
+    EXPECT_TRUE(fields.empty());
+}
+
 TEST(FoliageFieldPages, ExactUnitsAndInitializedBaselineSurviveTypedSave) {
     FieldPageState state;
     const ScentCellKey negative{-1, -1}, positive{512, 0};
