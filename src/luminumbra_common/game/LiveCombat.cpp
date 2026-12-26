@@ -778,13 +778,65 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
     }
 }
 
+namespace {
+// How long every list of the report was. Adding a member to either report
+// breaks the bindings below: extend the mark and the rewind with it.
+struct ReportMark {
+    std::size_t traces = 0;
+    std::size_t transfers = 0;
+    std::size_t taken = 0;
+    std::size_t carried = 0;
+    std::size_t impacts = 0;
+    std::size_t prop_releases = 0;
+    std::size_t spent = 0;
+};
+
+ReportMark MarkOf(CombatReport& report) {
+    auto& [custody, taken, carried, impacts, prop_releases, spent] = report;
+    auto& [traces, transfers] = custody;
+    return {traces.size(),
+            transfers.size(),
+            taken.size(),
+            carried.size(),
+            impacts.size(),
+            prop_releases.size(),
+            spent.size()};
+}
+
+template <typename T>
+void CutBack(std::vector<T>& list, std::size_t size) {
+    if (list.size() > size)
+        list.erase(list.begin() + static_cast<std::ptrdiff_t>(size), list.end());
+}
+
+void Rewind(CombatReport& report, const ReportMark& mark) {
+    auto& [custody, taken, carried, impacts, prop_releases, spent] = report;
+    auto& [traces, transfers] = custody;
+    CutBack(traces, mark.traces);
+    CutBack(transfers, mark.transfers);
+    CutBack(taken, mark.taken);
+    CutBack(carried, mark.carried);
+    CutBack(impacts, mark.impacts);
+    CutBack(prop_releases, mark.prop_releases);
+    CutBack(spent, mark.spent);
+}
+} // namespace
+
+std::function<void()> LiveCombat::Checkpoint(Fighter& fighter) {
+    return [this, &fighter, saved = fighter, mark = MarkOf(m_report)] {
+        std::destroy_at(&fighter);
+        std::construct_at(&fighter, saved);
+        Rewind(m_report, mark);
+    };
+}
+
 void LiveCombat::Contacts(std::span<ContactBody> roster) {
     for (auto& participant : roster)
         if (auto* fighter = Find(participant.end.key))
             fighter->body = &participant;
     std::vector<RoleContact> hits;
     for (auto& participant : roster)
-        if (auto* fighter = Find(participant.end.key))
+        if (auto* fighter = Find(participant.end.key); fighter && !participant.dropped)
             Trace(*fighter, hits);
     std::sort(hits.begin(), hits.end(), ContactBefore);
     for (auto first = hits.begin(); first != hits.end();) {

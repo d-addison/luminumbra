@@ -94,6 +94,8 @@ private:
         LiveCombat::Fighter* fighter = nullptr;
     };
     [[nodiscard]] Seat* Find(const body::BodyKey& key);
+    // The seat's modules and the shapes the registry holds for it, as they are now.
+    [[nodiscard]] std::function<void()> Checkpoint(Seat& seat);
 
     std::vector<std::unique_ptr<Seat>> m_seats; // stable addresses, reused each tick
     std::size_t m_used = 0;

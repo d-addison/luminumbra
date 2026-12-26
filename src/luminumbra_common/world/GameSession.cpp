@@ -7011,14 +7011,35 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         case body::StepStatus::Idle:
             ++m_bodyTrace.idle_steps;
             return;
-        case body::StepStatus::Refused:
+        case body::StepStatus::Refused: {
             ++m_bodyTrace.refused_steps;
+            m_bodyTrace.step_restarts += m_lastBodyStep.restarts;
+            m_bodyTrace.contact_passes += m_lastBodyStep.contact_passes;
+            // A refusal that repeats every tick is named once, not once per tick.
+            const LoggedRefusal now{true, m_lastBodyStep.reason, m_lastBodyStep.fault,
+                                    m_lastBodyStep.faulted};
+            if (!m_loggedRefusal.valid || m_loggedRefusal.reason != now.reason ||
+                m_loggedRefusal.fault != now.fault || !(m_loggedRefusal.faulted == now.faulted)) {
+                m_loggedRefusal = now;
+                ++m_bodyTrace.refusal_logs;
+                LUMINUMBRA_CORE_WARN(
+                    "Body step {} refused: reason {}, fault {}, body kind {} id {} generation {}.",
+                    tick, static_cast<int>(now.reason), body::SweepFaultName(now.fault),
+                    static_cast<int>(now.faulted.kind), now.faulted.id, now.faulted.generation);
+            }
             return;
+        }
         case body::StepStatus::Published:
             break;
     }
+    m_loggedRefusal = {};
     ++m_bodyTrace.published_steps;
     m_bodyTrace.isolated_bodies += m_lastBodyStep.isolated;
+    m_bodyTrace.held_bodies += m_lastBodyStep.held;
+    m_bodyTrace.max_held_ticks =
+        std::max(m_bodyTrace.max_held_ticks, m_lastBodyStep.max_held_ticks);
+    m_bodyTrace.step_restarts += m_lastBodyStep.restarts;
+    m_bodyTrace.contact_passes += m_lastBodyStep.contact_passes;
     m_bodyTrace.publication_hash =
         (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
         1099511628211ull;

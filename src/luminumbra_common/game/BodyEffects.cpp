@@ -341,6 +341,8 @@ struct Exchange {
             Find(participant.end.key).body = &participant;
         for (auto& participant : roster) {
             owner = participant.end.key;
+            if (participant.dropped)
+                continue; // its own contacts are out of this pass
             if (auto f = Trace(Find(owner), hits); f != SweepFault::None)
                 return f;
         }

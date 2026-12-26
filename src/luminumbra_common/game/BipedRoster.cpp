@@ -262,9 +262,30 @@ BipedRoster::Seat* BipedRoster::Find(const body::BodyKey& key) {
     return nullptr;
 }
 
+std::function<void()> BipedRoster::Checkpoint(Seat& seat) {
+    // Everything one body's modules keep outside its BodyState: the ground
+    // actions, the fighter and the combat report, and the shapes the registry
+    // holds for it (the hands attach there). Each is copied whole.
+    return [&seat,
+            actions = *seat.actions,
+            shapes = seat.entry->shapes,
+            fighter = seat.fighter ? m_combat.Checkpoint(*seat.fighter) : std::function<void()>{}] {
+        seat.actions.emplace(actions);
+        seat.entry->shapes = shapes;
+        if (fighter)
+            fighter();
+    };
+}
+
 void BipedRoster::Bind(body::StepHooks& hooks) {
     if (m_used == 0)
         return;
+    hooks.checkpoint = [this, other = hooks.checkpoint](
+                           const body::BodyKey& key) -> std::function<void()> {
+        if (auto* seat = Find(key))
+            return Checkpoint(*seat);
+        return other ? other(key) : std::function<void()>{};
+    };
     hooks.decide_modules =
         [this, decide = hooks.decide, other = hooks.decide_modules](
             const body::DecideInput& in, body::BodyState& state, body::Decision& out) {

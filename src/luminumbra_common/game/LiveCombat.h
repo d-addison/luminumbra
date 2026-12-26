@@ -178,6 +178,10 @@ public:
     [[nodiscard]] body::SweepFault
     Attachments(Fighter& fighter, body::BodyState& state, body::SweepShapeSet& shapes);
     void Contacts(std::span<body::ContactBody> roster);
+    // Puts one fighter, and what the report holds, back as they are now. The
+    // closure copies the whole fighter, so a member added later is covered; the
+    // report is cut back to its current length. May be called any number of times.
+    [[nodiscard]] std::function<void()> Checkpoint(Fighter& fighter);
 
 private:
     [[nodiscard]] Fighter* Find(const body::BodyKey& key);

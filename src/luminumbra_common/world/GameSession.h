@@ -1067,6 +1067,11 @@ public:
         std::uint64_t refused_steps = 0;
         std::uint64_t isolated_bodies =
             0; // bodies a published step ended alone after their own fault
+        std::uint64_t held_bodies = 0; // bodies a published step held in place (Held or Unproven)
+        std::uint32_t max_held_ticks = 0; // the longest run of held ticks any body has had
+        std::uint64_t step_restarts = 0;  // steps started over after a module fault
+        std::uint64_t contact_passes = 0; // contacts passes rerun after dropping an attacker
+        std::uint64_t refusal_logs = 0;   // distinct refusals written to the log
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
         std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads
@@ -1654,6 +1659,15 @@ private:
     std::unique_ptr<luminumbra::game::BipedRoster> m_bipeds; // one tick's stable module storage
     std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
+    // The last refusal written to the log, so a fault that repeats every tick is
+    // named once. Cleared by any step that is not refused. Never hashed or saved.
+    struct LoggedRefusal {
+        bool valid = false;
+        body::RefusalReason reason = body::RefusalReason::None;
+        body::SweepFault fault = body::SweepFault::None;
+        body::BodyKey faulted;
+    };
+    LoggedRefusal m_loggedRefusal;
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
     luminumbra::game::CombatReport m_bodyCombat;

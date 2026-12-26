@@ -40,11 +40,40 @@
 // it. Neighbours see its shortened path as an ordinary frozen path, within the
 // shared pair budget and in key order, whatever the storage order.
 //
-// A fault that belongs to shared state still makes the whole step Refused: a
-// module hook (decide_modules, attachments, contacts) that failed after it
-// wrote report entries nobody can roll back from here, an unencodable state or
-// a failed settle hook. No ledger, impulse queue or publication moves, and the
-// same tick can run again and produces exactly what a first attempt would.
+// A fault in one body's MODULE hooks is isolated the same way, provided the
+// host supplies `StepHooks::checkpoint` (without it nothing proves the module's
+// own members can be put back, and the fault still refuses the step):
+//
+//   decide_modules faulted     the body is Held for the whole tick: no turn, no
+//                              motion, no stamina cost. The step starts again
+//                              from the module members as they were before it
+//                              began, with that body held, so its half-written
+//                              module state cannot leak into anything.
+//   attachments faulted        the attachment change is dropped (Rolled): the
+//                              body keeps its swept pose and its shapes. Same
+//                              restart.
+//   contacts faulted           the attacker the hook names is dropped from the
+//                              contacts pass (ContactBody::dropped, Rolled) and
+//                              the pass runs again from the same snapshot, once
+//                              per attacker, in key order.
+//   encode or settle refused   the body is Held and the step starts again, if
+//                              the state it began the tick in encodes and
+//                              settles.
+//   a pair fault that names no body that can still change
+//                              the bodies whose swept bounds touch the bodies
+//                              it names are Held; none named: every body that
+//                              can still change.
+//
+// A body Held or Unproven by any of this is counted in BodyEntry::held_ticks
+// (consecutive ticks) and BodyOutcome::held_ticks, so a permanent fault shows.
+//
+// What still makes the whole step Refused (nothing changes; the host logs the
+// reason once): a body whose begin state cannot be encoded or settled, a
+// module hook that faults without a checkpoint, a contacts fault that names no
+// body of the roster or one already dropped, and a restart budget
+// (kMaxStepRestarts) that ran out. No ledger, impulse queue or publication
+// moves, and the same tick can run again and produces exactly what a first
+// attempt would.
 //
 // A body whose ledger is not at tick - 1 is NotDue and a body the frozen view
 // does not cover is Waiting; both are skipped without consuming anything.
@@ -115,6 +144,16 @@ enum class Isolation : std::uint8_t {
     return "none";
 }
 
+// The stage a fault came from. On a refused step it names why nothing published;
+// on an isolated body (BodyOutcome::cause) it names what the body was isolated for.
+enum class RefusalReason : std::uint8_t {
+    None = 0,
+    Sweep,  // a body's motion or one of its module hooks faulted
+    Pairs,  // neighbour resolution or the contacts pass faulted
+    Encode, // a settled state cannot be encoded
+    Settle, // the host refused the settled state
+};
+
 struct BodyOutcome {
     BodyKey key;
     BodyDisposition disposition = BodyDisposition::NotDue;
@@ -122,6 +161,11 @@ struct BodyOutcome {
     // only: neither enters a publication hash or a wire or save layout.
     SweepFault fault = SweepFault::None;
     Isolation isolation = Isolation::None;
+    // The stage the fault came from, and for how many consecutive ticks,
+    // counting this one, the body has now ended Held or Unproven. Both are
+    // diagnostics only, like `fault` and `isolation`.
+    RefusalReason cause = RefusalReason::None;
+    std::uint32_t held_ticks = 0;
     friend constexpr bool operator==(const BodyOutcome&, const BodyOutcome&) = default;
 };
 
@@ -129,14 +173,6 @@ enum class StepStatus : std::uint8_t {
     Idle = 0, // nothing was due: nothing happened
     Published,
     Refused,
-};
-
-enum class RefusalReason : std::uint8_t {
-    None = 0,
-    Sweep,  // a body's motion faulted
-    Pairs,  // neighbour resolution faulted
-    Encode, // a settled state cannot be encoded
-    Settle, // the host refused the settled state
 };
 
 // The default locomotion speed at full axis and full pace.
@@ -195,6 +231,9 @@ struct ContactBody {
     BodyState& end;
     std::uint16_t& cost;
     std::vector<BodyImpulse>& pending;
+    // Set when this body's own contacts must not be evaluated in this pass: it
+    // is held for the tick, or its own contacts faulted. It can still be hit.
+    bool dropped = false;
 };
 
 struct StepHooks {
@@ -219,8 +258,24 @@ struct StepHooks {
     // After every body's sweep and posture, before the end pose is sampled.
     // Resolve attachment changes against the roster's settled transforms.
     std::function<SweepFault(BodyState&, SweepShapeSet&)> attachments;
+    // `bodies` is in key order. A fault must name the attacker it belongs to in
+    // `owner`: that attacker is dropped (ContactBody::dropped) and the pass runs
+    // again on the same roster, whose scratch (state, cost, queued impulses) is
+    // put back first. Everything else the hook touches goes through `checkpoint`.
     std::function<SweepFault(std::span<ContactBody>, BodyKey&)> contacts;
+    // What a body's modules keep outside BodyState: returns a closure that puts
+    // those members back exactly as they are now, however often it is called.
+    // Taken for each due body before the step, and for the whole roster before
+    // each contacts pass; run only after a fault. A module snapshots by copying
+    // its whole state, so a member added later is covered without touching
+    // this. Unset: module faults refuse the step.
+    std::function<std::function<void()>(const BodyKey&)> checkpoint;
 };
+
+// The most times one step starts over after module faults (BodyStep.h header).
+// Decide, attachment and settle faults each surface all at once, so three
+// cover them; one more is spare.
+inline constexpr std::uint32_t kMaxStepRestarts = 4;
 
 struct BodyPublication {
     std::uint64_t tick = 0;
@@ -243,6 +298,10 @@ struct BodyStepResult {
     SweepFault fault = SweepFault::None;
     BodyKey faulted;                        // the body a refusal names, when one does
     std::uint32_t isolated = 0;             // bodies that ended the tick isolated
+    std::uint32_t held = 0;                 // of those, bodies Held or Unproven
+    std::uint32_t max_held_ticks = 0;       // the longest run of held ticks of any body
+    std::uint32_t restarts = 0;             // times the step started over after a module fault
+    std::uint32_t contact_passes = 0;       // contacts passes rerun after dropping an attacker
     std::vector<BodyOutcome> outcomes;      // every body, in key order
     std::vector<StageVisit> visits;         // in visit order
     std::vector<BodyPublication> published; // in key order; empty unless Published

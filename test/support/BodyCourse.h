@@ -221,6 +221,8 @@ struct Course {
     std::optional<float> water_level;
     bool reversed = false; // registration, admission and gather order
     BodyRegistry registry;
+    // Changes the hooks after the roster bound its modules (a test wraps one).
+    std::function<void(StepHooks&)> tune;
 
     Course(std::shared_ptr<const BipedPolicy> compiled,
            const BodyState& spawn,
@@ -320,6 +322,8 @@ struct Course {
         }
         StepHooks hooks;
         roster.Bind(hooks);
+        if (tune)
+            tune(hooks);
         const auto result = StepBodies(registry, tick, hooks);
         roster.End();
         if (result.status != StepStatus::Published || result.published.size() != 2)
