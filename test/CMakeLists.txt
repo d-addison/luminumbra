@@ -3025,6 +3025,29 @@ add_test(NAME WorldgenProbeSmoke
             --out "${CMAKE_CURRENT_BINARY_DIR}/worldgen_probe_smoke.json")
 set_tests_properties(WorldgenProbeSmoke PROPERTIES LABELS "perf" TIMEOUT 120)
 
+# The survey and its fixtures are diagnostic only. Keep the CLI free of gtest.
+add_library(mountain_survey STATIC diagnostics/MountainSurvey.cpp)
+target_include_directories(mountain_survey PUBLIC ../src ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(mountain_survey PUBLIC LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+target_link_libraries(mountain_survey PUBLIC luminumbra_common nlohmann_json)
+luminumbra_configure_first_party_target(mountain_survey)
+luminumbra_pin_fp_determinism(mountain_survey)
+
+add_executable(mountain_probe diagnostics/mountain_probe.cpp)
+target_link_libraries(mountain_probe PRIVATE mountain_survey)
+luminumbra_configure_first_party_target(mountain_probe)
+luminumbra_pin_fp_determinism(mountain_probe)
+
+add_executable(mountain_survey_test shield/mountain_survey_test.cpp)
+target_link_libraries(mountain_survey_test PRIVATE mountain_survey gtest_main)
+luminumbra_configure_first_party_target(mountain_survey_test)
+add_test(NAME MountainSurvey COMMAND mountain_survey_test --gtest_filter=MountainSurvey.*)
+add_test(NAME MountainProbeSmoke
+    COMMAND mountain_probe --out "${CMAKE_CURRENT_BINARY_DIR}/mountain-smoke"
+            --seed 424242 --size-m 640 --step-m 16
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/worldgen/mountains/bold.json")
+set_tests_properties(MountainProbeSmoke PROPERTIES LABELS "perf" TIMEOUT 120)
+
 # Manual cold-load latency diagnostic. It exercises twenty interactive loads at
 # radius 12/4 with the watchdog armed, but deliberately makes no machine-speed
 # claim. The required performance workflow uses paired relative observations.
