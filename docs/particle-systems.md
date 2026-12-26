@@ -244,8 +244,9 @@ The effect directory is the content root. An explicit alias for that directory r
 the same root as the source. Within it use exact-case forward-slash relative `.ktx2` paths up
 to 240 ASCII characters. Absolute paths, dot segments, drive names, links and reparse points
 are refused. Reuse texture IDs across flipbooks. Duplicate paths and hard-link aliases are
-errors. Keep up to 16 external textures, at most 32 MiB per file and 36 MiB for all files
-combined, including headers and metadata. The checksum is lowercase SHA-256 of the full file.
+errors. Keep up to 16 external textures, at most 32 MiB per file and 36 MiB plus 64 KiB
+(37,814,272 bytes) for all files combined, allowing 4 KiB of KTX2 headers and metadata per texture.
+The checksum is lowercase SHA-256 of the full file.
 
 Use uncompressed linear RGBA8 KTX2 images or arrays, one face, 1 through 2048 pixels per axis,
 1 through 256 layers and a complete mip chain down to 1 × 1. A non-array image counts as one

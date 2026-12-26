@@ -62,7 +62,7 @@ luminumbra_configure_first_party_target(capture_profile_test_support)
 
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 add_executable(particle_format_test authoring/particle_format_test.cpp)
-target_link_libraries(particle_format_test PRIVATE gtest_main luminumbra_particle_format lumfx_support)
+target_link_libraries(particle_format_test PRIVATE gtest_main luminumbra_particle_format)
 luminumbra_configure_first_party_target(particle_format_test)
 add_dependencies(particle_format_test lumfx)
 

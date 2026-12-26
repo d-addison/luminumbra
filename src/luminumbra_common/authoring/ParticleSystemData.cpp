@@ -16,7 +16,15 @@
 #include <stdexcept>
 #include <utility>
 
-#if !defined(_WIN32) || defined(__CYGWIN__)
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -100,6 +108,15 @@ public:
             throw std::domain_error("invalid particle filename");
 #if defined(_WIN32) && !defined(__CYGWIN__)
         using Input = Filesystem::VerifiedFileInput;
+        const auto is_reparse = [](const fs::path& target) {
+            std::error_code error;
+            const auto native = Filesystem::NativeFilePath(target, error);
+            if (error)
+                return false;
+            const DWORD attributes = GetFileAttributesW(native.c_str());
+            return attributes != INVALID_FILE_ATTRIBUTES &&
+                   (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        };
         if (!handle_)
             handle_ =
                 std::make_unique<Input>(Filesystem::CanonicalPath(root_), Input::Kind::Directory);
@@ -114,13 +131,23 @@ public:
             try {
                 pinned.push_back(std::make_unique<Input>(child, Input::Kind::Directory));
             } catch (const std::exception&) {
-                throw std::domain_error("cannot pin texture folder");
+                if (is_reparse(child))
+                    throw std::domain_error("redirected texture folder");
+                throw;
             }
             parent = pinned.back().get();
             if (parent->resolved_path().native() != child.native())
                 throw std::domain_error("incorrect texture folder spelling");
         }
-        Input input(*parent, leaf);
+        std::optional<Input> opened;
+        try {
+            opened.emplace(*parent, leaf);
+        } catch (const std::exception&) {
+            if (is_reparse(parent->resolved_path() / leaf))
+                throw std::domain_error("redirected texture path");
+            throw;
+        }
+        Input& input = *opened;
         if (remaining &&
             input.resolved_path().native() != (parent->resolved_path() / leaf).native())
             throw std::domain_error("incorrect texture filename spelling");
@@ -145,13 +172,27 @@ public:
             if (part == "." || part == "..")
                 throw std::domain_error("invalid texture folder");
             const int child = ::openat(parent, part.c_str(), directory_flags | O_NOFOLLOW);
-            if (child < 0)
-                throw std::domain_error("cannot pin texture folder");
+            if (child < 0) {
+                const int open_error = errno;
+                struct stat entry {};
+                if (open_error == ELOOP ||
+                    (open_error == ENOTDIR &&
+                     ::fstatat(parent, part.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+                     S_ISLNK(entry.st_mode)))
+                    throw std::domain_error("redirected texture folder");
+                throw std::runtime_error("cannot open texture folder");
+            }
             folder.emplace(child);
             parent = folder->get();
         }
-        const Descriptor input(
-            ::openat(parent, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        const int fd =
+            ::openat(parent, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) {
+            if (errno == ELOOP)
+                throw std::domain_error("redirected texture path");
+            throw std::runtime_error("cannot open particle input");
+        }
+        const Descriptor input(fd);
         struct stat info {};
         if (::fstat(input.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0)
             throw std::runtime_error("invalid particle input");
@@ -892,6 +933,7 @@ void Validation::textures(Json& source,
                           ParticleChecksums checksums) {
     const auto& rule = ParticleSystemSchema().at("$defs").at("texture");
     const auto limit = rule.at("x-maxFileBytes").get<std::size_t>();
+    // 36 MiB pixel budget plus 4 KiB of KTX2 headers and metadata per texture (up to 16).
     std::size_t remaining = ParticleSystemSchema().at("x-maxTotalTextureBytes").get<std::size_t>();
     std::set<std::string> paths;
     rows(source, "textures", [&](Json& texture, const std::string& path) {

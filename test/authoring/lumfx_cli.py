@@ -13,6 +13,9 @@ import sys
 import tempfile
 import unittest
 
+# 36 MiB pixel budget plus 4 KiB of KTX2 headers and metadata per texture (up to 16).
+MAX_TOTAL_TEXTURE_BYTES = 36 * 1024 * 1024 + 16 * 4096
+
 
 def image(width=4, height=2, layers=2, total=None):
     """Small linear RGBA8 KTX2 array, including a descriptor and reverse-ordered mips."""
@@ -421,14 +424,29 @@ class Lumfx(unittest.TestCase):
         self.reject("asset_io", "/textures/0/path")
         self.source["textures"][0]["path"] = "a" * 236 + ".ktx2"
         self.reject("invalid_string", "/textures/0/path")
+        self.source["textures"][0]["path"] = "missing_dir/color.ktx2"
+        self.reject("asset_io", "/textures/0/path")
+        (self.file.parent / "notadir").write_bytes(b"x")
+        self.source["textures"][0]["path"] = "notadir/color.ktx2"
+        self.reject("asset_io", "/textures/0/path")
+        (self.maps / "subdir.ktx2").mkdir()
+        self.source["textures"][0]["path"] = "maps/subdir.ktx2"
+        self.reject("asset_io", "/textures/0/path")
         if os.name == "posix":
             (self.maps / "link.ktx2").symlink_to(self.root / "outside.ktx2")
             self.source["textures"][0]["path"] = "maps/link.ktx2"
-            self.reject("asset_io", "/textures/0/path")
+            self.reject("path", "/textures/0/path")
+            (self.maps / "dangling.ktx2").symlink_to(self.root / "absent.ktx2")
+            self.source["textures"][0]["path"] = "maps/dangling.ktx2"
+            self.reject("path", "/textures/0/path")
             (self.file.parent / "escape").symlink_to(self.root, target_is_directory=True)
             self.source["textures"][0]["path"] = "escape/outside.ktx2"
             self.reject("path", "/textures/0/path", "refresh")
             self.source["textures"][0]["path"] = "escape/missing.ktx2"
+            self.reject("path", "/textures/0/path", "refresh")
+            (self.file.parent / "dangling_dir").symlink_to(self.root / "absent_dir",
+                                                           target_is_directory=True)
+            self.source["textures"][0]["path"] = "dangling_dir/outside.ktx2"
             self.reject("path", "/textures/0/path", "refresh")
 
     def test_asset_references_and_index_ranges(self):
@@ -453,6 +471,9 @@ class Lumfx(unittest.TestCase):
         self.reject("reference", "/flipbooks/0/flow_texture")
         self.source["flipbooks"][0]["flow_texture"] = "color"
         self.reject("channels", "/flipbooks/0/flow_texture")
+        self.source["flipbooks"][0]["flow_texture"] = "flow"
+        self.source["flipbooks"][1]["texture"] = "flow"
+        self.reject("channels", "/flipbooks/1/texture")
 
         data = image(width=2)
         flow = self.maps / "flow.ktx2"
@@ -469,6 +490,15 @@ class Lumfx(unittest.TestCase):
                 data[at] ^= 1
                 flow.write_bytes(data)
                 self.reject("texture", "/textures/1/path", "refresh")
+        data = image()
+        data[165] = 0
+        flow.write_bytes(data)
+        self.save()
+        self.command("refresh", self.file)
+        self.command("check", self.file)
+        data[165] = 2
+        flow.write_bytes(data)
+        self.reject("texture", "/textures/1/path", "refresh")
         for data in (image()[:79], image()[:104], image()[:-1], image() + b"\0"):
             flow.write_bytes(data)
             self.reject("texture", "/textures/1/path", "refresh")
@@ -533,9 +563,31 @@ class Lumfx(unittest.TestCase):
         os.link(color, alias)
         self.source["textures"][1]["path"] = "maps/alias.ktx2"
         self.reject("duplicate_value", "/textures/1/path")
+        self.assertEqual(self.command("schema")["x-maxTotalTextureBytes"], MAX_TOTAL_TEXTURE_BYTES)
+        smoke = self.maps / "smoke.ktx2"
+        flame_data = image(256, 256, 48)
+        flow_data = image(256, 256, 48)
+        smoke_data = image(128, 128, 48)
+        self.assertGreater(len(flame_data) + len(flow_data) + len(smoke_data), 36 * 1024 * 1024)
+        color.write_bytes(flame_data)
+        flow.write_bytes(flow_data)
+        smoke.write_bytes(smoke_data)
         self.source = scene()
-        for path, mib in ((color, 32), (flow, 4)):
-            path.write_bytes(image(total=mib * 1024 * 1024))
+        self.source["textures"] = [
+            texture("color", flame_data, (256, 256), 48),
+            texture("flow", flow_data, (256, 256), 48),
+            dict(texture("smoke", smoke_data, (128, 128), 48), channels="density_rgb_opacity_a"),
+        ]
+        for book in self.source["flipbooks"]:
+            book["frames"] = 48
+        self.save()
+        self.command("check", self.file)
+        smoke.unlink()
+
+        self.source = scene()
+        for path, size in ((color, 32 * 1024 * 1024),
+                           (flow, MAX_TOTAL_TEXTURE_BYTES - 32 * 1024 * 1024)):
+            path.write_bytes(image(total=size))
         self.save()
         self.command("refresh", self.file)
         self.command("check", self.file)
@@ -545,6 +597,17 @@ class Lumfx(unittest.TestCase):
 
     def test_texture_layout_and_non_array(self):
         flow = self.maps / "flow.ktx2"
+
+        def with_kvd(kvd):
+            data = image()
+            data[244:244] = kvd
+            struct.pack_into("<II", data, 56, 244, len(kvd))
+            for level in range(3):
+                offset = 80 + 24 * level
+                struct.pack_into("<Q", data, offset,
+                                 struct.unpack_from("<Q", data, offset)[0] + len(kvd))
+            return data
+
         data = image()
         data[244:244] = b"junk"
         for level in range(3):
@@ -552,10 +615,22 @@ class Lumfx(unittest.TestCase):
             struct.pack_into("<Q", data, offset, struct.unpack_from("<Q", data, offset)[0] + 4)
         flow.write_bytes(data)
         self.reject("texture", "/textures/1/path", "refresh")
-        data = image(total=512)
-        struct.pack_into("<I", data, 244, 0xffffffff)
-        flow.write_bytes(data)
-        self.reject("texture", "/textures/1/path", "refresh")
+        flow.write_bytes(with_kvd(struct.pack("<I", 3) + b"k\0v\0"))
+        self.save()
+        self.command("refresh", self.file)
+        self.command("check", self.file)
+        for label, bad_kvd in (
+            ("short_header", b"\0\0"),
+            ("short_entry", struct.pack("<I", 1) + b"k\0\0\0"),
+            ("oversize_entry", struct.pack("<I", 0xffffffff) + b"k\0\0\0"),
+            ("empty_key", struct.pack("<I", 2) + b"\0a\0\0"),
+            ("missing_nul", struct.pack("<I", 2) + b"ab\0\0"),
+            ("short_padding", struct.pack("<I", 3) + b"k\0v"),
+            ("nonzero_padding", struct.pack("<I", 3) + b"k\0v\x01"),
+        ):
+            with self.subTest(kvd=label):
+                flow.write_bytes(with_kvd(bad_kvd))
+                self.reject("texture", "/textures/1/path", "refresh")
         data = image(layers=0)
         for asset in self.source["textures"]:
             (self.file.parent / asset["path"]).write_bytes(data)
@@ -648,25 +723,30 @@ class Lumfx(unittest.TestCase):
         self.assertEqual(set(self.file.parent.iterdir()), before)
 
     def test_redirected_folders_and_case(self):
+        expected = "path" if (self.file.parent / "Maps/color.ktx2").exists() else "asset_io"
         for spelling in ("maps/Color.ktx2", "Maps/color.ktx2"):
-            self.source["textures"][0]["path"] = spelling
-            self.save()
-            failure = self.command("check", self.file, success=False)
-            self.assertEqual(failure["diagnostics"][0]["pointer"], "/textures/0/path")
+            with self.subTest(spelling=spelling):
+                self.source["textures"][0]["path"] = spelling
+                self.reject(expected, "/textures/0/path")
         self.source = scene()
         self.save()
         link = self.root / "alias"
         redirect = self.file.parent / "escape"
+        leaf_redirect = self.maps / "link.ktx2"
         if os.name == "nt":
-            for folder, target in ((link, self.file.parent), (redirect, self.root)):
+            for folder, target in ((link, self.file.parent), (redirect, self.root),
+                                   (leaf_redirect, self.root)):
                 subprocess.run(["cmd", "/c", "mklink", "/J", folder, target],
                                check=True, capture_output=True)
                 self.addCleanup(folder.rmdir)
         else:
             link.symlink_to(self.file.parent, target_is_directory=True)
             redirect.symlink_to(self.root, target_is_directory=True)
+            leaf_redirect.symlink_to(self.root / "outside.ktx2")
         self.command("check", link / self.file.name)
         self.source["textures"][0]["path"] = "escape/absent.ktx2"
+        self.reject("path", "/textures/0/path")
+        self.source["textures"][0]["path"] = "maps/link.ktx2"
         self.reject("path", "/textures/0/path")
 
     def test_compact_format_is_stable(self):

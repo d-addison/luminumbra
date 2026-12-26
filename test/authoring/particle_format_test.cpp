@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <locale>
 #include <random>
 #include <span>
@@ -161,6 +162,9 @@ TEST(ParticleFormat, DiagnosticLimitAndDocumentBudgets) {
     const auto future = Parse(effect);
     Rejected(future, "unsupported_version", "/schema");
     EXPECT_EQ(future.diagnostics.size(), 1u);
+    // 36 MiB pixel budget plus 4 KiB of KTX2 headers and metadata per texture (up to 16).
+    EXPECT_EQ(ParticleSystemSchema().at("x-maxTotalTextureBytes").get<std::size_t>(),
+              std::size_t{36} * 1024 * 1024 + std::size_t{16} * 4096);
 }
 
 TEST(ParticleFormat, IndependentDiagnosticsAndSchemaTypes) {
@@ -214,6 +218,12 @@ TEST(ParticleFormat, ParameterSitesAndLinearCurves) {
     EXPECT_DOUBLE_EQ(curves.back().sample(0.75).front(), 0.375);
     EXPECT_DOUBLE_EQ(curves.back().sample(0).front(), 1);
     EXPECT_DOUBLE_EQ(curves.back().sample(1).front(), 0);
+    EXPECT_EQ(curves.front().sample(-0.1), (std::array<double, 3>{1, 0, 0}));
+    EXPECT_EQ(curves.front().sample(1.5), (std::array<double, 3>{0, 1, 0}));
+    EXPECT_DOUBLE_EQ(curves.back().sample(-0.1).front(), 1);
+    EXPECT_DOUBLE_EQ(curves.back().sample(1.5).front(), 0);
+    EXPECT_DOUBLE_EQ(curves.back().sample(std::numeric_limits<double>::quiet_NaN()).front(), 0);
+    EXPECT_EQ(ParticleCurve{}.sample(0.5), (std::array<double, 3>{0, 0, 0}));
     modules.at(2)["interpolation"] = "linear";
     const auto named = Parse(effect);
     ASSERT_TRUE(named.system.has_value());
@@ -255,6 +265,13 @@ TEST(ParticleFormat, EmitterBudgetsAndModuleOrder) {
     ASSERT_TRUE(Parse(effect).system.has_value());
     RejectChange(effect, "/emitters/0/modules/0/count", 5, "capacity");
     RejectChange(effect, "/max_particles", 3, "capacity");
+    {
+        auto pair = effect;
+        pair.at("emitters").push_back(Child("second"));
+        pair["max_particles"] = 8;
+        ASSERT_TRUE(Parse(pair).system.has_value());
+        RejectChange(pair, "/max_particles", 7, "capacity");
+    }
     std::swap(modules.front(), modules.back());
     Rejected(Parse(effect), "module_order", "/emitters/0/modules");
     std::swap(modules.front(), modules.back());

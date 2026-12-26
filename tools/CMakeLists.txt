@@ -64,22 +64,18 @@ inline constexpr unsigned char kParticleSchema[] = {
 0};
 }
 ]=] @ONLY)
-    # Only standalone consumers need copies of the engine's common file and digest helpers.
-    add_library(lumfx_support STATIC
-        ../src/luminumbra_common/authoring/PrefabDigest.cpp
-        ../src/luminumbra_common/core/FilesystemPath.cpp)
-    luminumbra_configure_first_party_target(lumfx_support)
     add_library(luminumbra_particle_format STATIC
         ../src/luminumbra_common/authoring/ParticleSystemData.cpp
         ../src/luminumbra_common/authoring/ParticleBake.cpp)
     target_include_directories(luminumbra_particle_format
         PUBLIC "${CMAKE_SOURCE_DIR}/src" PRIVATE "${_particle_generated}")
-    target_link_libraries(luminumbra_particle_format PUBLIC nlohmann_json::nlohmann_json)
+    target_link_libraries(luminumbra_particle_format
+        PUBLIC nlohmann_json::nlohmann_json luminumbra_file_support)
     luminumbra_configure_first_party_target(luminumbra_particle_format)
     luminumbra_pin_fp_determinism(luminumbra_particle_format)
 
     add_executable(lumfx lumfx/main.cpp)
-    target_link_libraries(lumfx PRIVATE luminumbra_particle_format lumfx_support)
+    target_link_libraries(lumfx PRIVATE luminumbra_particle_format)
     luminumbra_configure_first_party_target(lumfx)
     if(MINGW)
         target_link_options(lumfx PRIVATE -municode)
