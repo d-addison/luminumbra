@@ -54,6 +54,19 @@ def ping(port, timeout=1.0):
     return advertisement(beacon) if marker == "LUR1" else None
 
 
+def in_flight(connection):
+    """Drain what the host sent. False once the host has given up and closed."""
+    connection.setblocking(False)
+    try:
+        while connection.recv(65536):
+            pass
+    except BlockingIOError:
+        return True
+    except ConnectionError:
+        pass
+    return False
+
+
 class ServerDiscovery(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -258,6 +271,32 @@ class ServerDiscovery(unittest.TestCase):
                       lambda: (state(endpoint) or [""])[0] == "unreachable", 25)
         self.wait_for("its expiry", lambda: state(endpoint) is None, 40)
 
+    def assert_ticks_advance_during_requests(self, host, port, held):
+        """Order events instead of timing them, so a slow machine cannot fail this.
+
+        The tick thread answers probes, one tick or more for each. Replies that
+        arrive while a directory request is still open prove that ticks ran while
+        it hung; a call that blocks the tick answers only after the request closed.
+        A machine too slow to fit the probes into one request gets another one.
+        """
+        replies_needed, requests_needed = 3, 2
+        seen, tried, proven = 0, 0, 0
+        while proven < requests_needed:
+            self.assertLess(tried, 8, "no tick ran while a directory request was open\n"
+                            + self.text(host))
+            self.wait_for("the host to try its directory again", lambda: len(held) > seen)
+            connection, seen = held[seen], seen + 1
+            if not in_flight(connection):
+                continue
+            tried += 1
+            replies = 0
+            while replies < replies_needed:
+                self.wait_for("the tick thread to answer a probe", lambda: ping(port))
+                if not in_flight(connection):
+                    break
+                replies += 1
+            proven += replies == replies_needed
+
     def test_a_hung_or_lost_directory_never_stalls_the_host(self):
         port = free_port()
         held = []
@@ -276,15 +315,7 @@ class ServerDiscovery(unittest.TestCase):
             host = self.host(port, *self.announce(),
                              *self.registration(hung.getsockname()[1], "a" * 64))
             self.wait_until_up(host, port)
-            # The tick thread answers probes, so a blocked tick shows up as a late reply.
-            slowest, deadline = 0.0, time.monotonic() + 15
-            while time.monotonic() < deadline:
-                began = time.monotonic()
-                self.assertIsNotNone(ping(port, 2.5), "the tick thread stopped answering")
-                slowest = max(slowest, time.monotonic() - began)
-                time.sleep(0.15)
-            self.assertGreaterEqual(len(held), 2, "the host never tried its directory")
-            self.assertLess(slowest, 1.5)
+            self.assert_ticks_advance_during_requests(host, port, held)
             if os.name == "posix":
                 # Closing alone would leave the accepting thread blocked.
                 hung.shutdown(socket.SHUT_RDWR)

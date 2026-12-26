@@ -3708,6 +3708,40 @@ class ChangedTranslationUnitsTests(unittest.TestCase):
         self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)
         self.assertEqual(self.ci_evidence()["gcc_selection"]["scan_variants"], 3)
 
+    def test_ci_full_selection_forced_by_ci_files_defers_without_scanning(self):
+        # #2999: a CI input next to native changes selected every unit, then
+        # spent the whole budget scanning a tree it was going to defer.
+        clang = self.budget_databases()
+        workflow = self.root / ".github/workflows/ci.yml"
+        with patch.object(tus, "CI_REPLAY_VARIANT_BUDGET", 1):
+            self.assertEqual(self.run_ci([workflow, self.header, self.a], clang_build_dir=clang), 0)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "deferred")
+        self.assertEqual(report["selected_count"], 6)
+        self.assertFalse(any("-M" in c or "-c" in c or "-p" in c for c, _ in self.commands))
+        for text in ("This job compiled and linted none of them.",
+                     "Every unit selected because of: .github/workflows/ci.yml.",
+                     "Dependency scans skipped"):
+            self.assertIn(text, report["reason"])
+        self.assertIn("because of: .github/workflows/ci.yml", self.ci_log)
+
+    def test_ci_suites_and_other_workflows_select_no_unit_and_say_so(self):
+        clang = self.budget_databases()
+        inert = [self.root / name for name in (
+            ".github/workflows/release.yml", "tools/ci/test_tidy_shard.py",
+            "tools/gates/test_server_discovery.py")]
+        self.assertEqual(self.run_ci(inert, clang_build_dir=clang), 0)
+        report = self.ci_evidence()
+        self.assertEqual(report["status"], "No native work selected.")
+        self.assertEqual(report["selected_count"], 0)
+        self.assertFalse(any("-M" in c or "-c" in c or "-p" in c for c, _ in self.commands))
+        for path in inert:
+            self.assertIn(path.relative_to(self.root).as_posix(), report["selection_explanation"])
+        for name in (".github/workflows/ci.yml", "tools/ci/changed_tus.py", "tools/ci/ci_paths.py",
+                     "scripts/tidy.sh", ".clang-tidy", "tools/assets/test_matlib.py",
+                     "test/CMakeLists.txt"):
+            self.assertTrue(tus.requires_full_selection(Path(name)), name)
+
     def test_ci_logs_selection_count_first_entries_and_route_disagreement(self):
         clang = self.budget_databases(clang_variants=2)
         self.assertEqual(self.run_ci(full_selection=True, clang_build_dir=clang), 0)

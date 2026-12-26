@@ -807,8 +807,23 @@ def parallel(function, items, jobs: int):
         raise SelectionError(str(error)) from error
 
 
+def cannot_change_a_unit(relative: Path) -> bool:
+    """CI inputs that no configure, preprocess, compile or lint step reads (#2999).
+
+    Python test suites of the CI tools run in their own steps and lanes, and
+    only ci.yml describes this job; the other workflows cannot reach it.
+    """
+    name = relative.as_posix()
+    if name in _PATHS.NATIVE_PYTHON_INPUTS:
+        return False
+    if name.startswith(("tools/ci/", "tools/gates/", "tools/qualify/")):
+        return relative.name.startswith("test_") and relative.suffix == ".py"
+    return (name.startswith(".github/workflows/") and relative.suffix in {".yml", ".yaml"}
+            and name != ".github/workflows/ci.yml")
+
+
 def requires_full_selection(relative: Path) -> bool:
-    if relative.suffix.lower() in SOURCE_SUFFIXES | HEADER_SUFFIXES:
+    if relative.suffix.lower() in SOURCE_SUFFIXES | HEADER_SUFFIXES or cannot_change_a_unit(relative):
         return False
     # Only known non-native edits can avoid selection. Unknown inputs invalidate
     # the graph, including flags, dependency pins, scripts and extensionless files.
@@ -936,13 +951,16 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
 
     `scan_runner(function, items, jobs)` replaces the plain parallel map, so a
     caller can bound and log the scans. A full selection that proves nothing
-    (no changed source or header) selects every entry regardless of scans; with
-    `scan_full` false it skips them, which only drops included-source evidence.
+    selects every entry regardless of scans. With `scan_full` false it skips
+    them unless they still have something to prove: a deleted source or header,
+    or a changed source with no command of its own. Skipping otherwise only
+    drops included-source evidence (#2999).
     """
     by_file = {entry["file"] for entry in entries}
     sources, headers = set(), set()
     deleted_sources = set()
     full = False
+    causes, unselecting = [], []
     for path in sorted(changed):
         relative = path.relative_to(root)
         suffix = path.suffix.lower()
@@ -955,15 +973,22 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
                 # and may be included by other TUs, so the scans must still run.
                 deleted_sources.add(path)
                 full = True
+                causes.append(relative.as_posix())
         elif suffix in HEADER_SUFFIXES:
             headers.add(checked_resolve(path))
-            full |= not path.exists()
+            if not path.exists():
+                full = True
+                causes.append(relative.as_posix())
         elif suffix in SOURCE_SUFFIXES or requires_full_selection(relative):
             full = True
+            causes.append(relative.as_posix())
+        elif cannot_change_a_unit(relative):
+            unselecting.append(relative.as_posix())
     if (full or headers) and not entries:
         raise SelectionError("incomplete selection: no first-party compile database entries")
     scans = []
-    skip_scans = full and not (sources or headers or deleted_sources) and not scan_full
+    skip_scans = (full and not scan_full and not deleted_sources
+                  and not sources - by_file and all(p.exists() for p in headers))
     if (full or headers or sources) and not skip_scans:
         scans = (scan_runner or parallel)(dependencies, entries, jobs)
     matched_sources = set().union(*scans) if scans else set()
@@ -1012,6 +1037,7 @@ def select(root: Path, entries: list[dict], changed: set[Path], jobs=2,
                 raise SelectionError(f"stale database entry for deleted TU: {entry['file']}")
             selected.append(entry)
     return selected, {"full_selection": full, "selection_fallback": fallback, "scan_variants": len(scans),
+                      "full_selection_causes": causes, "cannot_change_a_unit": unselecting,
                       "scan_skipped": skip_scans,
                       "cache": "disabled; fresh dependency scans",
                       "included_sources": sorted(p.relative_to(root).as_posix() for p in included_sources)}
@@ -1565,6 +1591,30 @@ class _CiPublicationError(Exception):
     """Internal exit-status signal, including when publication overrides cancellation."""
 
 
+def explain_selection(report: dict) -> str:
+    """Say why the units were selected and whether dependencies were scanned."""
+    details = [report[key] for key in ("gcc_selection", "clang_selection") if key in report]
+    def names(key):
+        found = sorted({name for detail in details for name in detail.get(key, ())})
+        return ", ".join(found[:5]) + (f" and {len(found) - 5} more" if len(found) > 5 else "")
+    causes, inert = names("full_selection_causes"), names("cannot_change_a_unit")
+    fallback = sorted({why for detail in details for why in detail.get("selection_fallback", ())})
+    if causes:
+        text = f"Every unit selected because of: {causes}."
+    elif fallback:
+        text = f"Every unit selected because: {'; '.join(fallback)}."
+    else:
+        text = "Selected the units that consume a changed source or header."
+    if inert:
+        text += f" Selecting no unit by themselves (no build step reads them): {inert}."
+    skipped = [detail.get("scan_skipped", False) for detail in details]
+    if skipped and all(skipped):
+        text += " Dependency scans skipped: they could not change this selection."
+    elif any(skipped):
+        text += " Dependency scans skipped for one compiler database."
+    return text
+
+
 def ci_checks(args, root: Path) -> int:
     try:
         return _ci_checks(args, root)
@@ -1722,11 +1772,14 @@ def _ci_checks(args, root: Path) -> int:
                 publish_ci_scans(args.scan_file, args.output, scan_id, raw_scans)
             except (OSError, ValueError) as error:
                 budget.log(f"cannot pass scans to the strict ratchet: {error}")
+        report["selection_explanation"] = explain_selection(report)
+        budget.log(report["selection_explanation"])
         if report["selected_count"] > CI_REPLAY_VARIANT_BUDGET:
             report["status"] = "deferred"
             report["reason"] = (
                 f"Selection of {report['selected_count']} command variants exceeds the fast-lane "
-                f"budget of {CI_REPLAY_VARIANT_BUDGET}; deferred to the full required builds.")
+                f"budget of {CI_REPLAY_VARIANT_BUDGET}; deferred to the full required builds. "
+                "This job compiled and linted none of them. " + report["selection_explanation"])
             return 0
         os.environ["CCACHE_NAMESPACE"] = report["cache_namespace"]
         if not shutil.which("ccache"):

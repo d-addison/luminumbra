@@ -461,6 +461,9 @@ def header_consumers(args, root: Path, budget, label: str, entries: list[dict], 
         if cached:
             scans.append([cached[id(entry)] for entry in items])
         else:
+            # The fast checks hand over no scans for a full selection (#2999), so
+            # these may be the job's only ones: preprocessing uses every CPU.
+            jobs = max(jobs, min(CT.CI_SCAN_JOBS, os.cpu_count() or 1))
             scans.append(budget.map("scan-" + label, function, items, jobs,
                                     lambda index, entry: CT.unit_name(root, entry, index)))
         return scans[-1]
