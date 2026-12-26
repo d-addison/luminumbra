@@ -532,9 +532,21 @@ void CheckCoverageAndCounts() {
         c.obstacles.push_back(Box(10 + i, {5000, 500, 0}, {10, 10, 10}));
     const auto before = HashRegistry(c.registry);
     c.Queue({});
-    EXPECT_EQ(c.Run().fault, SweepFault::PairBudget);
+    // The held work of one body ran out of its pair budget. That is the body's
+    // own fault (#2977): its posture change is dropped and counted, and the step
+    // still publishes it once instead of refusing the roster.
+    const auto exhausted = c.Run();
+    ASSERT_EQ(exhausted.status, StepStatus::Published);
+    ASSERT_EQ(exhausted.outcomes.size(), 2u);
+    for (const auto& outcome : exhausted.outcomes) {
+        // The holder faults on its own work; the other body is untouched.
+        EXPECT_EQ(outcome.fault,
+                  outcome.key == kPlayer ? SweepFault::PairBudget : SweepFault::None);
+        EXPECT_EQ(outcome.isolation, outcome.key == kPlayer ? Isolation::Rolled : Isolation::None);
+    }
+    EXPECT_EQ(exhausted.isolated, 1u);
     EXPECT_GT(c.report.traces.front().held.pairs.rejected, 128u);
-    EXPECT_EQ(before, HashRegistry(c.registry));
+    EXPECT_NE(before, HashRegistry(c.registry));
     HeldWork limit;
     EXPECT_EQ(limit.Charge(4, 2, 16), SweepFault::None);
     EXPECT_EQ(limit.pairs.peak, 128u);

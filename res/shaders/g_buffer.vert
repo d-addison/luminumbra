@@ -76,6 +76,9 @@ uniform int u_farWorldLadder;
 uniform vec3 u_farRelativeOrigin;
 uniform vec3 u_farWorldOrigin;
 uniform float u_farTileEdge;
+#ifdef LUMINUMBRA_FAR_WORLD_LADDER
+uniform float u_farRayBiasMeters;
+#endif
 
 // far-region geometry clip band (meters). Set > 0
 // only for far draws (live/static/skinned keep them 0 -> clip inert).
@@ -188,4 +191,18 @@ void main()
 
     // Calculate the final clip-space position for rasterization
     gl_Position = projection * viewPos;
+#ifdef LUMINUMBRA_FAR_WORLD_LADDER
+    // Push distant land back along the view ray so that nearer land wins. Moving a point p to
+    // p * (1 + bias / r) is, in homogeneous terms, (p, r / (r + bias)). Under a perspective
+    // projection only clip z changes, so coverage, w and every varying stay as they were. Doing
+    // it here instead of writing fragment depth keeps the early depth test for all land.
+    if (u_farWorldLadder == 1) {
+        float bias = u_farUseRecords == 1 ? u_farRecords[aFarRecord].tier_values.w
+                                          : u_farRayBiasMeters;
+        float radius = length(viewPos.xyz);
+        // The fragment stage refuses an invalid bias, position or zero radius.
+        if (bias > 0.0 && radius > 0.0)
+            gl_Position = projection * vec4(viewPos.xyz, radius / (radius + bias));
+    }
+#endif
 }

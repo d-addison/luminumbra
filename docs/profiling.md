@@ -144,12 +144,59 @@ python3 tools/perf/profile.py frames --logs RUNDIR/logs --out-dir RUNDIR/report
 python3 tools/perf/profile.py frames --benchmark RUNDIR/render-benchmark.json
 ```
 
-The report gives p50, p95 and p99 frame time, the share of CPU zones (`cpu:foliage`,
-`cpu:render`, …) and GPU passes (`gpu:shadow`, …), which zone or pass the slow
-frames spend extra time in, whether slow frames recur, and the five slowest frames
-with their three largest causes. A pass whose timer was not ready or was dropped is
-listed as unavailable, never counted as zero. A software renderer, or fewer than
-30 frames, makes the result **unevaluated**.
+The report starts with a **verdict**, GPU-bound or CPU-bound, and the evidence: the
+GPU time of a frame (the sum of the top-level pass timers) against the CPU's own work
+(frame time minus `cpu:present`, which is the CPU waiting for the GPU to finish). The
+side that needs at least 1.25 times as long as the other is the limit; closer numbers
+are called balanced, and time that is neither is stated as "unexplained" (a frame cap,
+vsync or idle time).
+
+**Start-up and steady play are reported apart.** Start-up ends at the first of 20
+frames in a row in which the simulation ran (`sim_ms > 0`); a capture with no
+simulation zone uses the first frame with a `gbuffer` pass, and one with neither is
+treated as all steady. Steady play is the headline; start-up has one line (length,
+worst frame, when the world was first drawn) and appears in the over-time table. Fewer
+than 30 steady frames keep everything and say so.
+
+**GPU pass times are inclusive**: `far_world` is inside `terrain`, which is inside
+`gbuffer`, so adding the rows counts the same milliseconds three times. The table
+shows each pass indented under its parent with its inclusive p50/p95/p99, its **self**
+time (inclusive minus the passes inside it) and two shares: of the frame's top-level
+time, by self time (these add up to 100 %), and the inclusive share. The nesting comes
+from the engine: `pass-attribution.csv` has a `parent` column (written by
+`GpuPassTiming.h`). A capture made before that column existed falls back to
+`tools/perf/profkit/gpu_pass_nesting.json`, whose every entry cites the source line
+that opens the scope, and a test checks that each of those lines still exists and that
+every pass the engine can time is in the table. A pass that sits in different parents
+(`hiz_pyramid`) is counted in no sum. A child that took longer than its parent in a
+frame, or a pass missing from the table, is listed under the notes, not hidden. The CPU
+zones are disjoint by design and checked on the data (their sum must equal the frame).
+
+The **over-time table** shows the median of every top-level pass, plus `GPU top-level
+total`, in eight windows of frames across the whole run, start-up included, with
+"rises" or "falls" for a clear trend. It is where a cost that grows as the world loads
+(`far_world` going from nothing to 44 ms) becomes visible; a steady-play median alone
+hides it.
+
+Hitches: the report names a period only when at least three slow frames fall into it
+(a gap of 2 or more frames, or one position of a repeating cycle); consecutive slow
+frames are described as "one slow stretch", and an observed period from only a few
+slow frames is marked as a hint. It also gives the share of slow frames, which zone or
+pass they spend extra time in, and the five slowest frames with their three largest
+causes. A pass whose timer was not ready or was dropped is listed as unavailable,
+never counted as zero. A software renderer, or fewer than 30 frames, makes the result
+**unevaluated**.
+
+The compiler, build type and commit come from the build record when there is one: pass
+`--build-record FILE_OR_DIR` (`performance-build.json`, written by
+`cmake/performance_manifest.cmake` into the build directory, or the external record
+that has `source_sha`), or let the tool look at and above the logs directory. Without a
+record the report says "not recorded".
+
+To add a pass to the engine's timers: add its name to the pass list in
+`GpuPassTiming.h` (or `RenderMeasurement.h`) and a line to `gpu_pass_nesting.json`
+under `top_level` or `parents` with the file and the source text that opens it. The test
+`test_every_pass_the_engine_can_time_is_classified…` fails until you do.
 
 The commands for the graphics host are printed, not run, by:
 
@@ -209,5 +256,6 @@ slow function and a planted periodic hitch, and checks that both are named; that
 equal builds compare as equal; and that a planted 10 % slowdown is detected, or
 reported as undetectable at the current load. The CI tests run the parsers and
 statistics on recorded sample files under `tools/perf/testdata/profile/`, so CI needs
-no `perf`. The client-frame fixtures are generated in the test, synthetic by design:
-no real graphics-card capture has been recorded yet.
+no `perf`. The client-frame fixtures are of two kinds: a synthetic capture generated in the test,
+and `tools/perf/testdata/profile/fly/`, rows cut from the first real run on an NVIDIA
+card (every 12th start-up frame and the first 54 steady frames).

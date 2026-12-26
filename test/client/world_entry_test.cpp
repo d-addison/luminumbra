@@ -2,6 +2,8 @@
 #include "../support/PersistenceFileOps.h"
 #include "../support/SessionEnergyTick.h"
 #include "../support/WorldgenTestData.h"
+#include "luminumbra_client/app/ProfileFlyGround.h"
+#include "luminumbra_client/rendering/FrameCpuSteps.h"
 #include "luminumbra_client/world/WorldEntry.h"
 #include "luminumbra_client/world/WorldPresentation.h"
 #include "luminumbra_common/core/FilesystemPath.h"
@@ -128,21 +130,77 @@ constexpr bool PresentationPolicyBlocksUntilReady() {
             return false;
         }
     }
-    WorldPresentationGate frames;
-    for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationFrameDeadline; ++frame) {
-        if (frames.observe({}, 0s) != WorldPresentationState::Waiting) {
-            return false;
-        }
-    }
     WorldPresentationGate wall;
-    return frames.observe({}, 0s) == WorldPresentationState::TimedOut && !frames.waiting() &&
-           wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline - 1ns) ==
+    return wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline - 1ns) ==
                WorldPresentationState::Waiting &&
            wall.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline) ==
                WorldPresentationState::TimedOut &&
            !wall.waiting();
 }
 static_assert(PresentationPolicyBlocksUntilReady());
+
+// A fast PC draws many loading frames per second. Counting them would end the wait
+// long before the deadline, although the same work is still running.
+constexpr bool PresentationIsBoundedByTimeOnly() {
+    using Luminumbra::Client::kWorldPresentationFrameDeadline;
+    WorldPresentationGate gate;
+    for (unsigned frame = 0; frame <= kWorldPresentationFrameDeadline; ++frame)
+        if (gate.observe({}, 0s) != WorldPresentationState::Waiting)
+            return false;
+    gate.restart_for_view();
+    return gate.waiting() && gate.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline) ==
+                                 WorldPresentationState::TimedOut;
+}
+static_assert(PresentationIsBoundedByTimeOnly());
+
+// Water around a capture camera far from the spawn: the evicted spawn band can never be
+// prepared again and does not show, so only the band around the camera decides.
+constexpr bool TimelapseWaterFollowsTheCamera() {
+    using Luminumbra::Client::CameraInSpawnBand;
+    const auto yes = [] {
+        return true;
+    };
+    const auto no = [] {
+        return false;
+    };
+    Luminumbra::Client::TimelapseWater away, near_spawn, never;
+    return !away.prepare(false, no, no) && away.prepare(false, no, yes) &&
+           !away.prepare(false, yes, no) && !near_spawn.prepare(true, no, no) &&
+           near_spawn.prepare(true, yes, no) && near_spawn.prepare(true, no, no) &&
+           !never.prepare(true, no, no) && CameraInSpawnBand(-12, 12, 0, 0, 12) &&
+           !CameraInSpawnBand(0, 13, 0, 0, 12) && !CameraInSpawnBand(-13, 0, 0, 0, 12);
+}
+static_assert(TimelapseWaterFollowsTheCamera());
+
+TEST(ProfileFly, ReportsWhenTheCameraWasInsideAHill) {
+    Luminumbra::Client::ProfileFlyPath path;
+    path.start(1.0);
+    // 100 frames per second along x at a fixed height of 10 m.
+    for (int frame = 0; frame <= 100; ++frame)
+        path.record(frame * 0.01, static_cast<float>(frame), 10.0f, 0.0f);
+    EXPECT_GT(path.samples(), 10u);
+    EXPECT_LT(path.samples(), 25u);
+    const auto hills = path.underground([](float x, float) {
+        if (x > 85.0f)
+            return 11.0f;
+        return x > 20.0f && x < 50.0f ? 10.0f + (x > 30.0f && x < 40.0f ? 9.0f : 2.0f) : 4.0f;
+    });
+    ASSERT_EQ(hills.size(), 2u);
+    EXPECT_NEAR(hills[0].begin, 0.25, 0.06);
+    EXPECT_NEAR(hills[0].end, 0.45, 0.06);
+    EXPECT_FLOAT_EQ(hills[0].deepest, 9.0f);
+    EXPECT_FLOAT_EQ(hills[1].deepest, 1.0f);
+    EXPECT_TRUE(path.underground([](float, float) { return 10.0f; }).empty());
+}
+
+constexpr bool PresentationStepsReportFarLand() {
+    using Luminumbra::Client::DescribeWorldPresentation;
+    const auto planning = DescribeWorldPresentation(true, 30, 120);
+    return planning.fraction == 0.25f && planning.done == 30 && planning.total == 120 &&
+           DescribeWorldPresentation(true, 0, 0).total == 1 &&
+           DescribeWorldPresentation(false, 30, 120).done == 0;
+}
+static_assert(PresentationStepsReportFarLand());
 
 constexpr bool PresentationFailurePolicy() {
     WorldPresentationGate waiting;
@@ -193,26 +251,6 @@ constexpr bool PresentationViewsShareDeadline() {
     if (view.observe(kPresentationReady, 0s) != WorldPresentationState::Ready) {
         return false;
     }
-    WorldPresentationGate frames;
-    for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationFrameDeadline - 2;
-         ++frame) {
-        frames.observe({}, 0s);
-    }
-    auto exhausted = frames;
-    frames.observe(kPresentationReady, 0s);
-    if (frames.waiting()) {
-        return false;
-    }
-    frames.restart_for_view();
-    if (frames.observe(kPresentationReady, 0s) != WorldPresentationState::TimedOut) {
-        return false;
-    }
-    frames.restart_for_view();
-    exhausted.observe({}, 0s);
-    if (exhausted.observe(kPresentationReady, 0s) != WorldPresentationState::Ready) {
-        return false;
-    }
-    exhausted.restart_for_view();
     WorldPresentationGate wall;
     for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame) {
         wall.observe(kPresentationReady, 0s);
@@ -223,7 +261,7 @@ constexpr bool PresentationViewsShareDeadline() {
         return false;
     }
     wall.restart_for_view();
-    return frames.timed_out() && exhausted.timed_out() && wall.timed_out();
+    return wall.timed_out();
 }
 static_assert(PresentationViewsShareDeadline());
 
@@ -333,6 +371,42 @@ TEST(WorldPresentation, EmptyPublishedTerrainAndWaterPreparationPreserveAuthorit
     }
 }
 
+TEST(WorldPresentation, CaptureWaterIsJudgedAroundACameraFarFromTheSpawn) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Presentation", "1337", "default"));
+    auto* world = session.GetWorldSystem();
+    const auto spawn = session.GetMetadata().spawnPoint;
+    constexpr int kRadius = 1;
+    world->debug_set_streaming_radius_cap(kRadius + 1);
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), kRadius, kRadius));
+    ASSERT_TRUE(world->PrepareInitialWaterPresentationNear(spawn, kRadius, true));
+
+    const Luminumbra::Vec3 camera(spawn.x + 1200.0f, spawn.y + 60.0f, spawn.z - 800.0f);
+    const auto around_spawn = [&] {
+        return world->PrepareInitialWaterPresentationNear(spawn, kRadius, true);
+    };
+    const auto around_camera = [&] {
+        return world->PrepareInitialWaterPresentationNear(camera, kRadius, true);
+    };
+    Luminumbra::Client::TimelapseWater water;
+    // The spawn band is still loaded here, but the picture shows other land.
+    EXPECT_FALSE(water.prepare(false, around_spawn, around_camera));
+    // The world is held while a capture waits: streaming runs, simulation does not.
+    bool prepared = false;
+    for (int pass = 0; pass < 600 && !prepared; ++pass) {
+        world->update(session.GetRegistry(), camera, session.GetPhysicsSystem(), false);
+        world->wait_for_streaming_jobs();
+        prepared = water.prepare(false, around_spawn, around_camera);
+    }
+    EXPECT_FALSE(around_spawn());
+    EXPECT_TRUE(prepared);
+}
+
 TEST(WorldPresentation, WaterPreparationNeedsTheAdmissionAnchorNotAnotherChunkColumn) {
     const Luminumbra::TestSupport::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
@@ -388,7 +462,7 @@ TEST(WorldPresentation, EveryMissingPartBlocksAndNamesItsFailure) {
     }
 }
 
-TEST(WorldPresentation, MinimumFramesAndBothDeadlineBoundariesAreDeterministic) {
+TEST(WorldPresentation, MinimumFramesAndWallDeadlineBoundaryAreDeterministic) {
     WorldPresentationGate minimum;
     for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame) {
         EXPECT_EQ(minimum.observe(kPresentationReady, 0s), WorldPresentationState::Waiting);
@@ -396,12 +470,16 @@ TEST(WorldPresentation, MinimumFramesAndBothDeadlineBoundariesAreDeterministic) 
     EXPECT_EQ(minimum.observe(kPresentationReady, 0s), WorldPresentationState::Ready);
     EXPECT_FALSE(minimum.timed_out());
     WorldPresentationGate frames;
-    for (unsigned frame = 1; frame < Luminumbra::Client::kWorldPresentationFrameDeadline; ++frame) {
+    for (unsigned frame = 0; frame <= Luminumbra::Client::kWorldPresentationFrameDeadline;
+         ++frame) {
         EXPECT_EQ(frames.observe({}, 0s), WorldPresentationState::Waiting);
     }
-    EXPECT_EQ(frames.observe({}, 0s), WorldPresentationState::TimedOut);
+    EXPECT_EQ(frames.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline),
+              WorldPresentationState::TimedOut);
     EXPECT_FALSE(frames.waiting());
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
+    EXPECT_EQ(frames.waited_seconds(), 120.0);
+    EXPECT_EQ(frames.frames(), Luminumbra::Client::kWorldPresentationFrameDeadline + 2);
     EXPECT_EQ(frames.observe(kPresentationReady, 0s), WorldPresentationState::TimedOut);
     EXPECT_EQ(frames.missing_parts(), "terrain,horizon,water,foliage,uploads,streaming");
     WorldPresentationGate wall;
@@ -1669,6 +1747,8 @@ std::string ReadSource(const std::filesystem::path& relative) {
 // the scheduling contract above without those services or a wall clock.
 TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     const auto source = ReadSource("src/luminumbra_client/main_client.cpp");
+    // The far land needs more baked relief than a server keeps (#2979).
+    EXPECT_NE(source.find("SHIELD_WorldSystem::kClientHydroCacheRegions"), std::string::npos);
     const auto bypass_start = source.find("if (bypass_loading_ui)");
     const auto bypass_end = source.find("// Hide the main menu UI", bypass_start);
     ASSERT_NE(bypass_start, std::string::npos);
@@ -1685,16 +1765,28 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     const auto preload = source.substr(preload_start, preload_end - preload_start);
     EXPECT_EQ(preload.find("world->update("), std::string::npos);
     EXPECT_NE(preload.find("PrepareInitialWaterPresentationNear("), std::string::npos);
-    // Water preparation never streams, so it must use the admission anchor (the spawn
-    // point) at both call sites, never the camera, which may sit outside the admitted band.
+    // Water preparation never streams, so world entry must use the admission anchor (the spawn
+    // point), never the camera, which may sit outside the admitted band. Captures start there
+    // too and judge the camera's surroundings only when the camera is outside that band.
     std::size_t water_calls = 0;
     for (auto at = source.find("PrepareInitialWaterPresentationNear("); at != std::string::npos;
          at = source.find("PrepareInitialWaterPresentationNear(", at + 1)) {
         ++water_calls;
         const auto call = source.substr(at, source.find(';', at) - at);
-        EXPECT_NE(call.find("GetMetadata().spawnPoint"), std::string::npos);
+        const bool entry = at >= preload_start && at < preload_end;
+        EXPECT_NE(call.find(entry ? "GetMetadata().spawnPoint" : "center"), std::string::npos);
         EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
     }
+    const auto capture_start = source.find("return timelapse_water.prepare(");
+    ASSERT_NE(capture_start, std::string::npos);
+    const auto capture =
+        source.substr(capture_start, source.find("};", capture_start) - capture_start);
+    const auto band = capture.find("CameraInSpawnBand(");
+    const auto at_spawn = capture.find("prepare_band(spawn)");
+    const auto at_camera = capture.find("prepare_band(g_camera->Position)");
+    EXPECT_LT(band, at_spawn);
+    EXPECT_LT(at_spawn, at_camera);
+    EXPECT_NE(at_camera, std::string::npos);
     EXPECT_EQ(water_calls, 2u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);
@@ -1902,3 +1994,26 @@ TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {
 }
 
 } // namespace
+
+TEST(FrameCpuSteps, ChargesNestedWorkOnceAndNamesTheSlowestStep) {
+    using Steps = Luminumbra::Rendering::FrameCpuSteps;
+    using std::chrono::milliseconds;
+    static constexpr const char* kPrepare = "Prepare";
+    static constexpr const char* kUpload = "TerrainUpload";
+    const Steps::Clock::time_point start{};
+    Steps steps;
+    steps.begin(kPrepare, start);
+    steps.begin(kUpload, start + milliseconds(2));
+    steps.end(start + milliseconds(12));
+    steps.end(start + milliseconds(15));
+    steps.begin(kUpload, start + milliseconds(40));
+    steps.end(start + milliseconds(41));
+    EXPECT_DOUBLE_EQ(steps.sum(), 16.0);
+    const Steps frame = steps.take();
+    EXPECT_EQ(frame.describe(20.0),
+              "slowest=TerrainUpload:11.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=4.000");
+    // Work outside every step must not be blamed on a named one.
+    EXPECT_EQ(frame.describe(116.0),
+              "slowest=unnamed:100.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=100.000");
+    EXPECT_DOUBLE_EQ(steps.sum(), 0.0);
+}

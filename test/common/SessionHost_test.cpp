@@ -81,7 +81,7 @@ protected:
         const bool active = Until([&] {
             guest.Poll();
             transfer = std::max(transfer, guest.transfer_bytes());
-            transferred = std::max(transferred, guest.transferred_bytes());
+            transferred = std::max(transferred, guest.staged_bytes());
             return guest.phase() == SessionJoinPhase::Active ||
                    guest.phase() == SessionJoinPhase::Failed;
         });

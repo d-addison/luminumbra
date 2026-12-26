@@ -22,8 +22,8 @@ constexpr char clip_distance[] = "lumin_clip_distance";
 struct Refused : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
-[[noreturn]] void refuse(std::string reason) {
-    throw Refused(std::move(reason));
+[[noreturn]] void refuse(const std::string& reason) {
+    throw Refused(reason);
 }
 
 struct TypeInfo {
@@ -153,6 +153,11 @@ struct Varying {
     std::optional<std::uint32_t> location;
     std::uint32_t slots = 1;
 };
+std::uint32_t location_of(const Varying& varying) {
+    if (!varying.location)
+        refuse("no location was given to " + varying.name);
+    return *varying.location;
+}
 struct Edit {
     std::size_t begin, end;
     std::string text;
@@ -991,9 +996,10 @@ void assign_locations(std::vector<Varying>& varyings) {
     for (auto& varying : varyings) {
         if (varying.location)
             continue;
-        varying.location = 0;
-        while (!free(*varying.location, varying.slots))
-            ++*varying.location;
+        std::uint32_t location = 0;
+        while (!free(location, varying.slots))
+            ++location;
+        varying.location = location;
         claim(varying);
     }
 }
@@ -1043,7 +1049,7 @@ void link_clipping(VulkanProgram& program, Stage& vertex, Stage& fragment) {
         return;
     std::uint32_t location = 0;
     for (const auto& output : vertex.outputs)
-        location = std::max(location, *output.location + output.slots);
+        location = std::max(location, location_of(output) + output.slots);
     const auto declare = [&](std::string& text, const Stage& stage, const char* storage) {
         text.insert(stage.header_end,
                     "layout(location = " + std::to_string(location) + ") " + storage + " float " +
@@ -1155,7 +1161,7 @@ to_vulkan(std::string_view vertex, std::string_view fragment, std::string& error
         program.defaults.resize((program.defaults.size() + 15) / 16 * 16);
         link_varyings(first, second);
         for (const auto& input : first.inputs)
-            program.inputs.push_back({input.name, input.type, *input.location, input.slots});
+            program.inputs.push_back({input.name, input.type, location_of(input), input.slots});
         if (first.clips)
             rename_main(second);
         program.vertex = emit(program, members, first);

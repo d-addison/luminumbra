@@ -17,10 +17,34 @@
 //   Settle    debit the cost once and validate the state that would publish
 //   Publish   commit every ledger, then publish one settled record per body
 //
-// Nothing is changed until every body has settled. A terminal fault (a sweep
-// budget, a refused gather, an unencodable state or a failed settle hook) makes
-// the whole step Refused: no ledger, impulse queue or publication moves, and
-// the same tick can run again and produces exactly what a first attempt would.
+// Nothing is changed until every body has settled. A fault that belongs to ONE
+// body's motion (a pass, cast, probe, pair or candidate budget, an arithmetic
+// overflow, a refused gather, a posture the budget could not check) never
+// blocks the others: that body is isolated and still publishes, once, so its
+// ledger advances exactly once and the tick is never repeated for it.
+//
+//   Stopped   the swept pose where its motion stopped, proven free of overlap
+//             at the end of the tick against the world and every neighbour's
+//             final path. It keeps the velocity the contacts left it.
+//   Held      the pose it began the tick in, proven the same way. Its velocity
+//             is zero and its support and remainders are as they were.
+//   Unproven  the pose it began the tick in, which could not be proven (the
+//             candidate set itself failed, or a neighbour ends inside it). The
+//             outcome is marked so hosts and traces can see it.
+//   Rolled    a posture change the budget could not check was dropped; the
+//             body keeps its swept pose and its previous shapes.
+//
+// An isolated body's decision still applies: its stamina cost is debited once,
+// the queued impulses it consumed are consumed, and the module state written
+// before the sweep stays, because the combat report was already produced from
+// it. Neighbours see its shortened path as an ordinary frozen path, within the
+// shared pair budget and in key order, whatever the storage order.
+//
+// A fault that belongs to shared state still makes the whole step Refused: a
+// module hook (decide_modules, attachments, contacts) that failed after it
+// wrote report entries nobody can roll back from here, an unencodable state or
+// a failed settle hook. No ledger, impulse queue or publication moves, and the
+// same tick can run again and produces exactly what a first attempt would.
 //
 // A body whose ledger is not at tick - 1 is NotDue and a body the frozen view
 // does not cover is Waiting; both are skipped without consuming anything.
@@ -66,9 +90,38 @@ enum class BodyDisposition : std::uint8_t {
     Refused, // eligible, but the step as a whole was refused
 };
 
+// How an isolated body ended its tick. None for every body without a fault.
+enum class Isolation : std::uint8_t {
+    None = 0,
+    Stopped,  // swept pose, proven free at the end of the tick
+    Held,     // start pose, proven free at the end of the tick
+    Unproven, // start pose that could not be proven; marked
+    Rolled,   // posture change dropped; the swept pose stands
+};
+
+[[nodiscard]] constexpr const char* IsolationName(Isolation isolation) {
+    switch (isolation) {
+        case Isolation::None:
+            return "none";
+        case Isolation::Stopped:
+            return "stopped";
+        case Isolation::Held:
+            return "held";
+        case Isolation::Unproven:
+            return "unproven";
+        case Isolation::Rolled:
+            return "rolled";
+    }
+    return "none";
+}
+
 struct BodyOutcome {
     BodyKey key;
     BodyDisposition disposition = BodyDisposition::NotDue;
+    // The fault that isolated this body, and how it ended the tick. Diagnostics
+    // only: neither enters a publication hash or a wire or save layout.
+    SweepFault fault = SweepFault::None;
+    Isolation isolation = Isolation::None;
     friend constexpr bool operator==(const BodyOutcome&, const BodyOutcome&) = default;
 };
 
@@ -179,6 +232,7 @@ struct BodyStepResult {
     RefusalReason reason = RefusalReason::None;
     SweepFault fault = SweepFault::None;
     BodyKey faulted;                        // the body a refusal names, when one does
+    std::uint32_t isolated = 0;             // bodies that ended the tick isolated
     std::vector<BodyOutcome> outcomes;      // every body, in key order
     std::vector<StageVisit> visits;         // in visit order
     std::vector<BodyPublication> published; // in key order; empty unless Published

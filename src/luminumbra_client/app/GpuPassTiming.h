@@ -78,6 +78,10 @@ struct GpuPassTimingFrame {
     std::uint64_t attribution_frame = 0; // Normal main-loop swap only.
     std::array<bool, kAttributedPassCount> issued{};
     std::array<std::optional<double>, kAttributedPassCount> ms{}, cpu_ms{};
+    // The pass that was open when this one began, plus one; 0 means a top-level pass. Pass times
+    // are inclusive, so a nested pass is also part of its parent's time: a report must not add them
+    // up.
+    std::array<std::uint8_t, kAttributedPassCount> parent_plus_one{};
 };
 
 static_assert(std::string_view(kPassNames[16]) == "foliage_count" &&
@@ -183,6 +187,7 @@ public:
         slot.begun = {};
         slot.ended = {};
         slot.repeated = {};
+        slot.open_depth = 0;
         slot.pending = false;
         active_ = &slot;
         if (supported_)
@@ -207,6 +212,13 @@ public:
         active_->begun[pass] = true;
         active_->frame.issued[pass] = true;
         active_->frame.cpu_ms[pass].reset();
+        // Record the engine's own nesting: the innermost scope still open when this one begins.
+        active_->frame.parent_plus_one[pass] =
+            active_->open_depth == 0
+                ? 0
+                : static_cast<std::uint8_t>(active_->open[active_->open_depth - 1] + 1);
+        if (active_->open_depth < active_->open.size())
+            active_->open[active_->open_depth++] = static_cast<std::uint8_t>(pass);
         if (supported_)
             backend_.stamp(active_->queries[1 + 2 * pass]);
         active_->start[pass] = Clock::now();
@@ -218,6 +230,12 @@ public:
             active_->repeated[pass] || active_->ended[pass] || !active_->begun[pass];
         active_->ended[pass] = true;
         active_->frame.issued[pass] = true;
+        for (std::size_t depth = active_->open_depth; depth > 0; --depth) {
+            if (active_->open[depth - 1] == pass) {
+                active_->open_depth = depth - 1;
+                break;
+            }
+        }
         auto& cpu = active_->frame.cpu_ms[pass];
         if (active_->repeated[pass])
             cpu.reset();
@@ -327,6 +345,9 @@ private:
         GpuPassTimingFrame frame;
         std::array<typename Clock::time_point, kAttributedPassCount> start{};
         std::array<bool, kAttributedPassCount> begun{}, ended{}, repeated{};
+        // Passes begun and not yet ended, outermost first (nesting depth is far below 16).
+        std::array<std::uint8_t, 16> open{};
+        std::size_t open_depth = 0;
         bool pending = false;
     };
     std::optional<double> pair_ms(std::uint64_t begin, std::uint64_t end) const {
@@ -406,6 +427,9 @@ inline void write_pass_attribution(std::ostream& out, const GpuPassTimingFrame& 
             write_gpu_pass_timing_number(out, *gpu);
         else
             out << "unavailable";
+        out << ',';
+        if (const auto parent = frame.parent_plus_one[pass]; parent != 0)
+            out << kAttributedPassNames[parent - 1];
         out << '\n';
     }
 }
@@ -536,7 +560,7 @@ public:
         paired_.imbue(std::locale::classic());
         paired_.open(logs_ / "pass-attribution.csv");
         if (paired_)
-            paired_ << "frame,attribution_frame,status,pass,cpu_ms,gpu_ms\n";
+            paired_ << "frame,attribution_frame,status,pass,cpu_ms,gpu_ms,parent\n";
     }
     bool active() const {
         return enabled_ && !finished_ && output_.is_open() && output_.good() && paired_.is_open() &&

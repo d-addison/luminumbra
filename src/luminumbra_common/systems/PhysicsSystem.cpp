@@ -1368,13 +1368,23 @@ JPH::ShapeSettings::ShapeResult GroundShape(const body::ViewColumn& column) {
                 JPH::Vec3::sReplicate(0.5f))
             .ToInt();
     };
+    // Jolt collides with the quantized corners, and its narrow phase asserts on a face normal
+    // near zero. A sliver that passes the test on the exact corners can fail it there.
+    const auto flat_when_quantized = [&](JPH::UVec4 q0, JPH::UVec4 q1, JPH::UVec4 q2) {
+        const auto corner = [&](JPH::UVec4 q) {
+            return JPH::Vec3(q.ToFloat()) / compress_scale;
+        };
+        const JPH::Vec3 first = corner(q0);
+        return (corner(q1) - first).Cross(corner(q2) - first).IsNearZero(2.0e-12f);
+    };
     bool removed_any = false;
     for (int t = static_cast<int>(settings.mIndexedTriangles.size()) - 1; t >= 0; --t) {
         const JPH::IndexedTriangle& tri = settings.mIndexedTriangles[static_cast<std::size_t>(t)];
         const JPH::UVec4 q0 = quantize(tri.mIdx[0]);
         const JPH::UVec4 q1 = quantize(tri.mIdx[1]);
         const JPH::UVec4 q2 = quantize(tri.mIdx[2]);
-        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2) {
+        if (tri.IsDegenerate(settings.mTriangleVertices) || q0 == q1 || q1 == q2 || q0 == q2 ||
+            flat_when_quantized(q0, q1, q2)) {
             settings.mIndexedTriangles[static_cast<std::size_t>(t)] =
                 settings.mIndexedTriangles.back();
             settings.mIndexedTriangles.pop_back();

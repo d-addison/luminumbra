@@ -137,7 +137,8 @@ TEST_P(DiscoveredPlacesSessionTest, ComingNearIsRecordedOnceSavedAndNotHashed) {
     Configure(session);
     ASSERT_TRUE(session.CreateWorld("Places", "4242", "default"));
     const auto place = StandingPlace(session);
-    ASSERT_TRUE(place);
+    if (!place)
+        FAIL() << "no place to stand at";
     const auto hash = Hash(session);
 
     // Too far above, then beside it, then again.
@@ -178,7 +179,8 @@ TEST_P(DiscoveredPlacesSessionTest, EveryPlayerOfAHostedWorldAddsToOneList) {
     ASSERT_TRUE(host.CreateWorld("Host", "4242", "default"));
     ASSERT_TRUE(visitor.CreateWorld("Visitor", "4242", "default"));
     const auto place = StandingPlace(host);
-    ASSERT_TRUE(place);
+    if (!place)
+        FAIL() << "no place to stand at";
     const std::vector<Vec3> players{Beside(*place, 2000.0f), Beside(*place, 3.0f)};
     host.SetReplicatedSimulationAnchors(players);
     visitor.SetReplicatedSimulationAnchors(players);
@@ -191,7 +193,8 @@ TEST_P(DiscoveredPlacesSessionTest, DamagedListRefusesTheLoad) {
     Configure(session);
     ASSERT_TRUE(session.CreateWorld("Damaged", "4242", "default"));
     const auto place = StandingPlace(session);
-    ASSERT_TRUE(place);
+    if (!place)
+        FAIL() << "no place to stand at";
     session.SetLocalPlayerSimulationPosition(Beside(*place, 0.0f), false);
     const auto save = m_root.path() / "damaged";
     ASSERT_TRUE(session.SaveWorldStateTo(save, nullptr, true));

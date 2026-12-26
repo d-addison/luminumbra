@@ -281,12 +281,14 @@ TEST(BodyTickOwnership, StagesFaultPublishesNothing) {
         EXPECT_EQ(entry.ledger.state().tick, 1U);
     }
 
-    // A faulted sweep refuses the same way.
+    // A fault of shared state refuses the same way: a failed attachment hook
+    // runs after the bodies' reports were written, so nothing may publish.
+    // (A refused gather on one or every body no longer refuses the step: it
+    // isolates the bodies it belongs to; see BodyStepIsolation_test.cpp.)
     body::StepHooks gone = BaseHooks();
-    gone.candidates =
-        [](const body::BodyKey&, const body::BodyState&, body::CandidateSet&, body::WorkBudget&) {
-            return body::SweepFault::UnknownGeometry;
-        };
+    gone.attachments = [](body::BodyState&, body::SweepShapeSet&) {
+        return body::SweepFault::UnknownGeometry;
+    };
     const body::BodyStepResult swept = body::StepBodies(registry, 2, gone);
     EXPECT_EQ(swept.status, body::StepStatus::Refused);
     EXPECT_EQ(swept.reason, body::RefusalReason::Sweep);

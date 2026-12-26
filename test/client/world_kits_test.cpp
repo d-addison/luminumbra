@@ -522,8 +522,11 @@ TEST_F(WorldKitRefusal, ACoverSurfaceIsReadFromItsPinnedDirectoryOrRefused) {
     Has(surface({{"directory", "cover_surface"}, {"sha256", digest}}), "surface.json");
     // The kit without a surface keeps the engine's cards.
     EXPECT_EQ(RefuseKit([&](Json& kit) { kit = original; }), "");
-    EXPECT_FALSE(Load(root).coverSurface);
-    EXPECT_TRUE(Load(root).cover->coverSlots.empty());
+    const auto plain = Load(root);
+    EXPECT_FALSE(plain.coverSurface);
+    if (!plain.cover)
+        FAIL() << "the kit has no cover";
+    EXPECT_TRUE(plain.cover->coverSlots.empty());
 }
 
 class WorldKitProps : public WorldKitRefusal {

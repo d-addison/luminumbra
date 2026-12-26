@@ -425,6 +425,11 @@ struct PairResolution {
     // bounds for integration. A material recheck lists just blocking pairs.
     std::vector<std::pair<std::size_t, std::size_t>> neighbours;
     std::vector<PairContact> contacts; // ordered by (toi, first, second, hit order)
+    // When `fault` is set: the indices (in typed-key order) of the bodies the
+    // fault belongs to. A cast or candidate fault names its pair or its body; an
+    // exhausted pair budget names every body whose swept bounds overlap another's,
+    // listed without spending any budget. Empty when no body is to blame.
+    std::vector<std::size_t> faulted;
 };
 
 // Sorts bodies by typed key, tests every overlapping swept pair once (lower
@@ -435,6 +440,15 @@ struct PairResolution {
                                           WorkBudget& budget,
                                           PairResolution& out,
                                           bool material_contact = false);
+// The same, where `frozen[i] != 0` marks a body whose path is fixed for good (an
+// isolated one). A pair of two frozen bodies cannot be changed by either, so it
+// is neither tested nor counted. `frozen` is indexed like `bodies`; an empty
+// span freezes nobody, which is the overload above.
+[[nodiscard]] SweepFault ResolveBodyPairs(std::span<const SweepBody> bodies,
+                                          WorkBudget& budget,
+                                          PairResolution& out,
+                                          bool material_contact,
+                                          std::span<const std::uint8_t> frozen);
 
 [[nodiscard]] bool PairBefore(const PairContact& a, const PairContact& b);
 

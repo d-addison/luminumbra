@@ -53,8 +53,7 @@ std::optional<float> SessionVisit::progress() const {
     const auto all = m_guest ? m_guest->transfer_bytes() : 0;
     if (all == 0)
         return std::nullopt;
-    return std::min(1.0f,
-                    static_cast<float>(m_guest->transferred_bytes()) / static_cast<float>(all));
+    return std::min(1.0f, static_cast<float>(m_guest->staged_bytes()) / static_cast<float>(all));
 }
 
 bool SessionVisit::Begin(VisitTarget target) {

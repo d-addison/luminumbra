@@ -8,6 +8,8 @@ text in testdata/profile/ (a planted-defect program and a trimmed session-host c
 import io
 import json
 import math
+import re
+import shutil
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 import random
@@ -19,7 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from profkit import analysis, check, clientruns, compare, frames, flame, names, perfscript, record, report, scenarios, selftest, stats, steps  # noqa: E402
+from profkit import analysis, check, clientruns, compare, environment, frames, flame, names, nesting, perfscript, record, report, scenarios, selftest, stats, steps  # noqa: E402
 
 DATA = HERE / "testdata" / "profile"
 PLANTED_PID = 45777
@@ -81,6 +83,20 @@ class PerfScript(unittest.TestCase):
 
 
 class StepMarkers(unittest.TestCase):
+
+    def test_a_wrapping_label_on_the_same_thread_is_the_step(self):
+        # A guest: `session_apply_tick` wraps `server_tick`, and one apply may retry the inner step.
+        lines = []
+        for n in range(10):
+            lines.append(f"step\t1\t7\tserver_tick\t{n}\t{n * 100 + 10}\t{n * 100 + 20}\t5")
+            lines.append(f"step\t1\t7\tsession_apply_tick\t{n}\t{n * 100}\t{n * 100 + 90}\t60")
+        lines.append("step\t1\t7\tserver_tick\t99\t2000\t2010\t5")
+        chosen = steps.main_steps(steps.read_markers(lines))
+        self.assertEqual({step.label for step in chosen}, {"session_apply_tick"})
+        # Without a wider label the busiest series stays as it was.
+        host = steps.main_steps(steps.read_markers(line for line in lines if "server_tick" in line))
+        self.assertEqual({step.label for step in host}, {"server_tick"})
+
     def test_marker_file_reads(self):
         marks = steps.read_marker_file(DATA / "planted.steps.tsv")
         self.assertEqual(len(marks), 30)
@@ -485,6 +501,366 @@ class ClientFrames(unittest.TestCase):
             for path in written:
                 ElementTree.fromstring(path.read_text(encoding="utf-8"))
         self.assertEqual(names_, ["client.flame.gpu.svg", "client.flame.slow.svg", "client.flame.svg"])
+
+
+FLY = DATA / "fly"
+REPO = HERE.parents[1]
+
+
+def fly_document(**options):
+    """The client report of FLY: rows cut from the first real NVIDIA capture (RTX 5070 Ti, a --profile-fly run), start-up and steady play."""
+    capture = frames.read_logs(options.pop("logs", FLY))
+    return frames.build_document(capture, name="fly", commit=None, build_type=None, compiler=None, cpu="test", load_busy_pct=3.0,
+                                 quiet=True, params={}, **options)
+
+
+def fly_block(**options):
+    return fly_document(**options)["processes"][0]["profile"]
+
+
+class NestedGpuPasses(unittest.TestCase):
+    """GPU pass times are inclusive: far_world 43 ms is inside terrain 45 ms inside gbuffer 46 ms. The first real report summed all three."""
+
+    def test_split_gives_self_time_and_counts_top_level_passes_once(self):
+        split = nesting.Nesting().split({"gbuffer": 46.0, "terrain": 45.0, "far_world": 43.0, "shadow": 1.0, "cloud_dome": 0.4, "skybox": 0.5})
+        self.assertAlmostEqual(split.top_level_ms, 47.5)
+        self.assertEqual(split.parent["far_world"], "terrain")
+        self.assertEqual(split.parent["terrain"], "gbuffer")
+        self.assertIsNone(split.parent["gbuffer"])
+        self.assertAlmostEqual(split.self_ms["far_world"], 43.0)
+        self.assertAlmostEqual(split.self_ms["terrain"], 2.0)
+        self.assertAlmostEqual(split.self_ms["gbuffer"], 1.0)
+        self.assertAlmostEqual(sum(split.self_ms.values()), split.top_level_ms)
+
+    def test_a_pass_whose_parent_has_no_time_is_top_level_and_a_longer_child_is_reported(self):
+        split = nesting.Nesting().split({"far_world": 5.0})
+        self.assertAlmostEqual(split.top_level_ms, 5.0)
+        split = nesting.Nesting().split({"terrain": 1.0, "far_world": 3.0})
+        self.assertEqual(split.violations, ["terrain"])
+
+    def test_a_pass_with_a_varying_parent_is_in_no_sum_and_an_unknown_pass_is_reported(self):
+        split = nesting.Nesting().split({"gbuffer": 10.0, "hiz_pyramid": 2.0, "brand_new_pass": 1.0})
+        self.assertAlmostEqual(split.top_level_ms, 11.0)
+        self.assertEqual(split.excluded, {"hiz_pyramid"})
+        self.assertEqual(split.unknown, {"brand_new_pass"})
+        self.assertAlmostEqual(split.self_ms["gbuffer"], 10.0)
+
+    def test_the_real_capture_is_not_counted_three_times(self):
+        capture = frames.read_logs(FLY)
+        steady = [frame for frame in capture.frames if frame.index >= 677]
+        naive = stats.median([sum(frame.gpu.values()) for frame in steady])
+        block = fly_block()["frames"]
+        top = block["gpu_frame_ms"]["p50"]
+        self.assertGreater(naive, 1.5 * top)
+        self.assertAlmostEqual(top, 51.0, delta=3.0)
+        by_name = {row["name"]: row for row in block["gpu_passes"]}
+        self.assertEqual(by_name["far_world"]["parent"], "terrain")
+        self.assertEqual(by_name["terrain"]["parent"], "gbuffer")
+        self.assertIsNone(by_name["gbuffer"]["parent"])
+        self.assertGreater(by_name["gbuffer"]["inclusive_share_pct"], 85.0)
+        self.assertLess(by_name["gbuffer"]["share_pct"], 2.0)
+        self.assertGreater(by_name["far_world"]["share_pct"], 80.0)
+        self.assertAlmostEqual(sum(row["share_pct"] for row in block["gpu_passes"] if row["share_pct"] is not None), 100.0, delta=0.5)
+        self.assertEqual(block["gpu_passes"][0]["name"], "far_world")
+
+    def test_the_text_shows_inclusive_and_self_and_the_nesting(self):
+        text = report.render_text(fly_document())
+        self.assertIn("inclusive p50 / p95 / p99", text)
+        self.assertIn("own share", text)
+        self.assertRegex(text, r"\n\s+\d+\.\d %\s+\d+\.\d %\s{3}gbuffer\s")
+        self.assertRegex(text, r"\n\s+\d+\.\d %\s+\d+\.\d %\s{5}terrain\s")
+        self.assertRegex(text, r"\n\s+\d+\.\d %\s+\d+\.\d %\s{7}far_world\s")   # two levels deep
+
+    def test_the_slowest_frames_do_not_name_a_pass_with_the_pass_it_sits_in(self):
+        for row in fly_block()["steps"]["slowest"]:
+            zones = {item["zone"] for item in row["doing"]}
+            self.assertFalse({"gpu:far_world", "gpu:terrain"} <= zones, row)
+
+    def test_the_engine_parent_column_beats_the_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            for name in ("frame-attribution.csv", "gpu-pass-timing.json"):
+                shutil.copy(FLY / name, copy / name)
+            table = nesting.Nesting()
+            lines = (FLY / "pass-attribution.csv").read_text(encoding="utf-8").splitlines()
+            out = [lines[0] + ",parent"]
+            for line in lines[1:]:
+                name = line.split(",")[3]
+                parent = "" if name == "instanced_static_mesh" else (table.parents.get(name) or "")   # the engine says: this one is top level
+                out.append(f"{line},{parent}")
+            (copy / "pass-attribution.csv").write_text("\n".join(out) + "\n", encoding="utf-8")
+            capture = frames.read_logs(copy)
+            block = fly_block(logs=copy)["frames"]
+        self.assertEqual(capture.frames[-1].parent["far_world"], "terrain")
+        self.assertIn("engine", block["nesting"]["source"])
+        rows = {row["name"]: row for row in block["gpu_passes"]}
+        self.assertIsNone(rows["instanced_static_mesh"]["parent"])
+        self.assertGreater(block["gpu_frame_ms"]["p50"], fly_block()["frames"]["gpu_frame_ms"]["p50"] - 0.01)
+
+    def test_the_table_without_the_column_says_where_it_came_from(self):
+        block = fly_block()["frames"]
+        self.assertIn("table", block["nesting"]["source"])
+        self.assertEqual(block["nesting"]["unknown_passes"], [])
+
+    def test_every_pass_the_engine_can_time_is_classified_and_every_claim_is_in_its_source(self):
+        table = nesting.load_table()
+        listed = set(table["top_level"]) | set(table["parents"]) | set(table["parent_varies"])
+        header = (REPO / "src/luminumbra_client/app/GpuPassTiming.h").read_text(encoding="utf-8")
+        groups = re.search(r"std::to_array<const char\*>\(\{(.*?)\}\)", header, re.S).group(1)
+        engine = set(re.findall(r'"([A-Za-z_]+)"', groups))
+        measurement = (REPO / "src/luminumbra_client/app/RenderMeasurement.h").read_text(encoding="utf-8")
+        engine |= set(re.findall(r'"([A-Za-z_]+)"', re.search(r"kPassNames = \{(.*?)\};", measurement, re.S).group(1)))
+        self.assertGreater(len(engine), 40)
+        self.assertEqual(sorted(engine - listed), [], "a timed pass is missing from tools/perf/profkit/gpu_pass_nesting.json")
+        self.assertEqual(sorted(listed - engine), [], "the table names a pass the engine no longer times")
+        for kind in ("top_level", "parents", "parent_varies"):
+            for name, entry in table[kind].items():
+                source = (REPO / entry["file"]).read_text(encoding="utf-8")
+                self.assertIn(entry["needle"], source, f"{name}: {entry['file']} no longer contains {entry['needle']!r}")
+        for name, entry in table["parents"].items():
+            self.assertTrue(entry["parent"] in table["top_level"] or entry["parent"] in table["parents"], name)
+
+
+class SteadyPlayAndStartUp(unittest.TestCase):
+    def test_startup_is_split_off_at_the_first_playable_frame(self):
+        block = fly_block()["frames"]
+        startup, steady = block["startup"], block["steady"]
+        self.assertTrue(startup["split"])
+        self.assertEqual((steady["first_frame"], steady["last_frame"], steady["frames"]), (677, 730, 54))
+        self.assertEqual((startup["frames"], startup["last_frame"]), (44, 662))   # the fixture keeps every 12th start-up frame
+        self.assertGreater(startup["worst_ms"], 10_000)
+        self.assertEqual(startup["worst_frame"], 8)
+        self.assertEqual(startup["first_world_frame"], 222)
+        self.assertEqual(fly_document()["work"]["steady_frames"], 54)
+
+    def test_the_headline_is_steady_play(self):
+        steps_ = fly_block()["steps"]
+        self.assertEqual(steps_["count"], 54)
+        self.assertLess(steps_["wall_ms"]["max"], 1000.0)
+        self.assertAlmostEqual(steps_["wall_ms"]["p50"], 75.0, delta=8.0)
+        zones = {row["name"]: row for row in fly_block()["frames"]["cpu_zones"]}
+        self.assertGreater(zones["present"]["share_pct"], 40.0)   # with start-up counted, `render` (seconds per frame) took the lead
+
+    def test_the_text_reports_both_and_says_what_ended_start_up(self):
+        text = report.render_text(fly_document())
+        self.assertIn("Start-up (frames 1-662", text)
+        self.assertIn("simulation ran", text)
+        self.assertIn("Worst start-up frame 8 took 17.", text)
+        self.assertIn("Steady play: frames 677-730 (54 frames)", text)
+
+    def test_without_a_simulation_zone_the_first_world_frame_ends_start_up(self):
+        capture = frames.read_logs(FLY)
+        for frame in capture.frames:
+            frame.cpu.pop("sim", None)
+        self.assertEqual(frames.find_ready(capture.frames)[0], next(i for i, f in enumerate(capture.frames) if "gbuffer" in f.gpu))
+        for frame in capture.frames:
+            frame.gpu.clear()
+        self.assertIsNone(frames.find_ready(capture.frames)[0])
+        block = frames.analyze(capture)["frames"]
+        self.assertFalse(block["startup"]["split"])
+        self.assertEqual(block["steady"]["frames"], len(capture.frames))
+
+    def test_a_run_that_is_playable_from_the_first_frame_has_no_startup(self):
+        block = frames_document()["processes"][0]["profile"]["frames"]
+        self.assertFalse(block["startup"]["split"])
+        self.assertIn("none found", block["startup"]["note"])
+
+    def test_too_few_steady_frames_keep_everything_and_say_so(self):
+        capture = frames.read_logs(FLY)
+        capture.frames = [frame for frame in capture.frames if frame.index <= 700]   # 24 frames after the boundary
+        block = frames.analyze(capture)["frames"]
+        self.assertFalse(block["startup"]["split"])
+        self.assertIn("fewer than the 30", block["startup"]["note"])
+
+
+class Verdict(unittest.TestCase):
+    def test_the_real_capture_is_gpu_bound_with_the_evidence(self):
+        verdict = fly_block()["frames"]["verdict"]
+        self.assertEqual(verdict["bound"], "gpu")
+        self.assertAlmostEqual(verdict["gpu_ms_p50"], 51.0, delta=3.0)
+        self.assertAlmostEqual(verdict["cpu_work_ms_p50"], 27.0, delta=4.0)
+        self.assertAlmostEqual(verdict["present_ms_p50"], 47.8, delta=2.0)
+        self.assertGreater(verdict["gpu_slower_frames_pct"], 80.0)
+        self.assertGreater(verdict["unexplained_ms_p50"], 15.0)
+
+    def test_the_verdict_is_the_first_thing_in_the_text(self):
+        text = report.render_text(fly_document())
+        self.assertLess(text.index("VERDICT: GPU-bound"), text.index("Start-up"))
+        self.assertLess(text.index("VERDICT: GPU-bound"), text.index("Frames:"))
+        self.assertIn("`present`", text)
+        self.assertIn("waiting for the GPU", text)
+
+    def test_a_cpu_heavy_frame_is_cpu_bound_and_no_gpu_time_is_unknown(self):
+        capture = frames.read_logs(FLY)
+        for frame in capture.frames:
+            frame.cpu["sim"] = frame.cpu.get("sim", 0.0) + 100.0
+            frame.total_ms += 100.0
+        self.assertEqual(frames.analyze(capture)["frames"]["verdict"]["bound"], "cpu")
+        for frame in capture.frames:
+            frame.gpu.clear()
+        self.assertEqual(frames.analyze(capture)["frames"]["verdict"]["bound"], "unknown")
+
+    def test_close_numbers_are_balanced_not_a_verdict(self):
+        capture = frames.read_logs(FLY)
+        for frame in capture.frames:
+            frame.cpu["sim"] = frame.cpu.get("sim", 0.0) + 20.0     # 27 -> 47 ms of work against 51 ms of GPU
+            frame.total_ms += 20.0
+        self.assertEqual(frames.analyze(capture)["frames"]["verdict"]["bound"], "balanced")
+
+
+class HitchPeriod(unittest.TestCase):
+    @staticmethod
+    def slow(indices):
+        return [steps.Step(0, 0, "frame", index, index * 1000, index * 1000 + 900, None) for index in indices]
+
+    def test_consecutive_slow_frames_have_no_period(self):
+        self.assertIsNone(steps.period_of(range(4, 12)))
+        self.assertIsNone(steps.period_of_steps(self.slow(range(4, 12))))
+        self.assertIsNone(steps.period_of_steps(self.slow([4, 5, 6, 7, 8])))
+
+    def test_a_few_slow_frames_are_not_a_period(self):
+        self.assertIsNone(steps.period_of_steps(self.slow([10, 20])))
+        self.assertIsNone(steps.period_of([10, 20]))
+
+    def test_a_real_period_still_is_one_and_says_how_it_was_found(self):
+        found = steps.period_of_steps(self.slow(range(10, 100, 10)))
+        self.assertEqual((found["every"], found["method"]), (10, "gaps"))
+        self.assertIn("recur every 10 frames", steps.describe_pattern(found, "frames"))
+        phase = steps.period_of_steps(self.slow([1 + 4 * k for k in (3, 4, 7, 9, 10, 14, 18, 19, 22, 26, 30, 31)]))
+        self.assertEqual((phase["every"], phase["method"]), (4, "phase"))
+        self.assertIn("same position of a 4-frame cycle", steps.describe_pattern(phase, "frames"))
+
+    def test_the_real_steady_hitch_is_every_fourth_frame_and_start_up_does_not_make_a_period(self):
+        text = report.render_text(fly_document())
+        self.assertNotIn("recur every 1 frames", text)
+        capture = frames.read_logs(FLY)
+        startup_only = [frame for frame in capture.frames if frame.index < 677]
+        for frame in startup_only[:8]:        # 17 s frames in a row, as in the first report
+            frame.total_ms = 17_000.0
+        pattern = frames.analyze(frames.Capture("x", startup_only[:8]))["steps"]["slow_pattern"]
+        self.assertIsNone(pattern)
+
+    def test_consecutive_slow_frames_are_called_a_stretch_in_the_text(self):
+        capture = frames.read_logs(FLY)
+        steady = [frame for frame in capture.frames if frame.index >= 677]
+        for frame in steady[10:16]:
+            frame.total_ms += 400.0
+        document = frames.build_document(frames.Capture("x", steady, adapter=capture.adapter), name="s", commit=None, build_type=None, compiler=None,
+                                         cpu=None, load_busy_pct=None, quiet=None, params={})
+        block = document["processes"][0]["profile"]["steps"]
+        self.assertEqual(block["slow_runs"]["longest_frames"], 6)
+        text = report.render_text(document)
+        self.assertIn("one slow stretch", text)
+        self.assertNotIn("recur every", text)
+
+
+class PassCostOverTime(unittest.TestCase):
+    def test_far_world_rising_while_tiles_load_is_shown(self):
+        over = fly_block()["frames"]["over_time"]
+        self.assertEqual(len(over["windows"]), 8)
+        rows = {row["name"]: row for row in over["series"]}
+        far = rows["far_world"]
+        self.assertEqual(far["trend"], "rises")
+        self.assertLess(far["p50_ms"][0], 10.0)
+        self.assertGreater(far["p50_ms"][-1], 35.0)
+        self.assertEqual(rows["GPU top-level total"]["trend"], "rises")
+        self.assertEqual(over["windows"][0]["first_frame"], 1)
+
+    def test_the_text_has_the_table(self):
+        text = report.render_text(fly_document())
+        self.assertIn("Over the whole run, start-up included", text)
+        self.assertRegex(text, r"far_world\s+[\d.]+(\s+[\d.-]+){7}\s+<- rises")
+
+    def test_too_few_frames_have_no_table(self):
+        capture = frames.read_logs(FLY)
+        capture.frames = capture.frames[:30]
+        self.assertIsNone(frames.analyze(capture)["frames"]["over_time"])
+
+
+class CpuZones(unittest.TestCase):
+    def test_the_real_zones_add_up_to_the_frame(self):
+        check_ = fly_block()["frames"]["nesting"]["cpu_zones"]
+        self.assertTrue(check_["checked"] and check_["disjoint"], check_)
+        self.assertLess(abs(check_["median_residual_ms"]), 0.05)
+
+    def test_zones_that_do_not_add_up_are_reported(self):
+        capture = frames.read_logs(FLY)
+        for frame in capture.frames:
+            frame.cpu["render"] = frame.cpu.get("render", 0.0) + 20.0   # a zone that also counts another zone's time
+        profile = frames.analyze(capture)
+        self.assertFalse(profile["frames"]["nesting"]["cpu_zones"]["disjoint"])
+        self.assertTrue(any("do not add up" in warning for warning in profile["warnings"]))
+
+
+class BuildRecord(unittest.TestCase):
+    RECORD = {"schema": "luminumbra.performance_build.v1", "compiler": {"id": "MSVC", "version": "19.44.35215.0", "target": "x64"},
+              "configuration": {"build_type": "Release"}, "system": {"name": "Windows", "processor": "AMD64"}}
+
+    def test_the_compiler_and_build_type_come_from_the_record_next_to_the_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "build" / "logs").mkdir(parents=True)
+            shutil.copytree(FLY, root / "build" / "logs" / "fly")
+            (root / "build" / "performance-build.json").write_text(json.dumps(self.RECORD), encoding="utf-8")
+            found = environment.find_build_record(root / "build" / "logs" / "fly")
+            document = fly_document(logs=root / "build" / "logs" / "fly", build_record=found)
+        self.assertEqual(found["compiler"], "MSVC 19.44.35215.0 (x64)")
+        self.assertEqual(found["build_type"], "Release")
+        binary = document["stamp"]["binary"]
+        self.assertEqual((binary["compiler"], binary["build_type"]), ("MSVC 19.44.35215.0 (x64)", "Release"))
+        text = report.render_text(document)
+        self.assertIn("compiler MSVC 19.44.35215.0 (x64)", text)
+        self.assertIn("build Release", text)
+        self.assertIn("performance-build.json", text)
+
+    def test_options_win_over_the_record_and_no_record_says_not_recorded(self):
+        document = fly_document(build_record=environment.read_build_record(self.write_record()))
+        self.assertEqual(document["stamp"]["binary"]["compiler"], "MSVC 19.44.35215.0 (x64)")
+        capture = frames.read_logs(FLY)
+        explicit = frames.build_document(capture, name="x", commit="abc", build_type="RelWithDebInfo", compiler="clang 19", cpu=None,
+                                         load_busy_pct=None, quiet=None, params={}, build_record=environment.read_build_record(self.write_record()))
+        self.assertEqual((explicit["stamp"]["binary"]["compiler"], explicit["stamp"]["binary"]["build_type"]), ("clang 19", "RelWithDebInfo"))
+        text = report.render_text(fly_document())
+        self.assertIn("compiler not recorded", text)
+        self.assertIn("--build-record", text)
+
+    def test_the_external_build_record_gives_the_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "record.json"
+            path.write_text(json.dumps({"source_sha": "0123456789abcdef0123456789abcdef01234567", "compiler": "clang 19.1", "build_type": "Release"}), encoding="utf-8")
+            info = environment.read_build_record(path)
+        self.assertEqual((info["commit"][:7], info["compiler"], info["build_type"]), ("0123456", "clang 19.1", "Release"))
+
+    def test_a_file_that_is_not_a_build_record_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "other.json"
+            path.write_text(json.dumps({"hello": 1}), encoding="utf-8")
+            self.assertEqual(environment.read_build_record(path), {})
+            path.write_text("not json", encoding="utf-8")
+            self.assertEqual(environment.read_build_record(path), {})
+            self.assertEqual(environment.find_build_record(Path(directory), Path(directory) / "missing.json"), {})
+
+    def test_the_command_line_takes_the_record(self):
+        from profile import main  # noqa: PLC0415 (path inserted above)
+        record_path = self.write_record()
+        with tempfile.TemporaryDirectory() as directory:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["frames", "--logs", str(FLY), "--build-record", str(record_path), "--out-dir", directory, "--quiet"])
+            self.assertEqual(code, 0)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(main(["frames", "--logs", str(FLY), "--build-record", str(Path(directory) / "none.json"), "--out-dir", directory]), 2)
+        self.assertIn("compiler MSVC", out.getvalue())
+        self.assertIn("--build-record", err.getvalue())
+
+    def write_record(self) -> Path:
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = directory / "performance-build.json"
+        path.write_text(json.dumps(self.RECORD), encoding="utf-8")
+        return path
+
 
 
 class ClientRuns(unittest.TestCase):
