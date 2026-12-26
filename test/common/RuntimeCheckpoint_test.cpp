@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <stop_token>
@@ -255,18 +256,64 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     Luminumbra::JobSystem guest_jobs;
     guest_jobs.startup(4);
     auto host = Fresh("1337", true);
+    auto serial = Fresh("1337", true, &guest_jobs);
+    ASSERT_NE(serial->GetWorldSaveDir().string(), host->GetWorldSaveDir().string());
     const auto pond = Support::SchedulerChunk(0, 16);
     ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(pond));
+    ASSERT_TRUE(serial->GetWorldSystem()->adopt_streamed_chunk(Support::SchedulerChunk(0, 16)));
     const Vec3 anchor(40, 0, 40);
     host->SetReplicatedSimulationAnchors({anchor});
+    serial->SetReplicatedSimulationAnchors({anchor});
+    // A tick entered on another pool's worker must use the serial interior loop.
+    // Both worlds retain the ordinary weather and wind wiring and live I/O pools.
+    const auto advance_serial = [&] {
+        std::uint32_t advanced = 0;
+        jobs.wait(jobs.dispatch_batch({[&] {
+            advanced = serial->TickSimulation(serial->GetSimulationClock().fixed_dt());
+        }}));
+        ASSERT_EQ(advanced, 1u);
+        ASSERT_FALSE(serial->GetRegionSchedulerFault());
+        ASSERT_EQ(serial->GetWaterSystem()->regional_worker_cells(), 0u);
+    };
+    std::size_t host_cells = 0;
     for (int step = 0; step < 4; ++step) {
+        ASSERT_NO_FATAL_FAILURE(advance_serial());
         ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_TRUE(host->GetFieldPages().has_ambient());
+        host_cells += host->GetWaterSystem()->regional_worker_cells();
+        EXPECT_EQ(host->GetWaterSystem()->regional_work(),
+                  serial->GetWaterSystem()->regional_work());
+        EXPECT_EQ(Hash(*host), Hash(*serial));
     }
+    ASSERT_GT(host_cells, 0u);
+    EXPECT_EQ(host->GetWeatherSystem()->ComputeWeatherSubHash(),
+              host->ComputeRegionalWeatherSubHash());
+    EXPECT_EQ(host->GetWindFieldSystem()->ComputeWindSubHash(), host->ComputeRegionalWindSubHash());
     ASSERT_GT(host->GetWaterSystem()->regional_work().water_cells, 0u);
     ASSERT_TRUE(std::any_of(pond->water_edge_flux.begin(),
                             pond->water_edge_flux.end(),
                             [](std::int32_t flux) { return flux != 0; }));
+    // Capture all authority before saving can evict clean parked columns.
+    const auto records = [](GameSession& game) {
+        std::map<Luminumbra::ChunkID, std::string> result;
+        for (const auto& chunk : game.GetWorldSystem()->snapshot_authoritative_chunks()) {
+            if (chunk->has_simulation_authority()) {
+                result.emplace(chunk->get_id(), P::SerializeChunkRecordPayloadJson(*chunk));
+            }
+        }
+        return result;
+    };
+    const auto expected = records(*serial);
+    ASSERT_GT(expected.size(), 1u);
+    ASSERT_EQ(records(*host), expected);
+    ASSERT_TRUE(serial->SaveWorldState());
     ASSERT_TRUE(host->SaveWorldState());
+    const auto saved_region = [](GameSession& game) {
+        return Support::ReadClockTestFile(Service::region_file_path(game.GetWorldSaveDir(), 0, 0));
+    };
+    const auto saved = saved_region(*serial);
+    ASSERT_FALSE(saved.empty());
+    EXPECT_EQ(saved_region(*host), saved);
 
     RuntimeCheckpointReport report;
     const auto frozen = RuntimeCheckpoint::Capture(*host, report);
@@ -275,6 +322,10 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
     ASSERT_EQ(report.tick, host->GetSimulationTickCount());
     ASSERT_EQ(report.authority_hash, Hash(*host));
+    ASSERT_EQ(report.authority_hash, Hash(*serial));
+    for (const auto& [id, payload] : expected) {
+        EXPECT_NE(bytes.find(payload), std::string::npos) << id;
+    }
 
     auto loaded = Fresh("1337", false, &guest_jobs);
     ASSERT_TRUE(loaded->LoadWorldStateFrom(host->GetWorldSaveDir())) << loaded->GetWorldOpenError();
@@ -285,21 +336,28 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     auto& guest = joined->session();
     ASSERT_EQ(Hash(guest), Hash(*host));
     ASSERT_EQ(Hash(*loaded), Hash(*host));
+    std::size_t loaded_cells = 0, joined_cells = 0;
     for (int step = 0; step < 6; ++step) {
         SCOPED_TRACE(step);
-        ASSERT_NO_FATAL_FAILURE(Advance(*host));
-        const auto& work = host->GetWaterSystem()->regional_work();
+        ASSERT_NO_FATAL_FAILURE(advance_serial());
+        const auto& work = serial->GetWaterSystem()->regional_work();
         ASSERT_GT(work.water_cells, 0u);
         EXPECT_LE(work.total_cells, 4096u);
-        for (auto* peer : {loaded.get(), &guest}) {
+        const auto ledger = serial->GetActiveRegionLedger().encode();
+        const auto chunks = serial->ComputeChunkStateHash();
+        const auto authority = Hash(*serial);
+        for (auto* peer : {host.get(), loaded.get(), &guest}) {
             ASSERT_NO_FATAL_FAILURE(Advance(*peer));
             EXPECT_EQ(peer->GetWaterSystem()->regional_work(), work);
-            EXPECT_EQ(peer->GetActiveRegionLedger().encode(),
-                      host->GetActiveRegionLedger().encode());
-            EXPECT_EQ(peer->ComputeChunkStateHash(), host->ComputeChunkStateHash());
-            EXPECT_EQ(Hash(*peer), Hash(*host));
+            EXPECT_EQ(peer->GetActiveRegionLedger().encode(), ledger);
+            EXPECT_EQ(peer->ComputeChunkStateHash(), chunks);
+            EXPECT_EQ(Hash(*peer), authority);
         }
+        loaded_cells += loaded->GetWaterSystem()->regional_worker_cells();
+        joined_cells += guest.GetWaterSystem()->regional_worker_cells();
     }
+    EXPECT_GT(loaded_cells, 0u);
+    EXPECT_GT(joined_cells, 0u);
 }
 
 TEST_F(RuntimeCheckpointTest, PopulatedWetContinuation) {

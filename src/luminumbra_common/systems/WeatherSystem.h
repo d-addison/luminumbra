@@ -224,10 +224,11 @@ public:
     // storm contribution). In-region reads the precip field; out-of-region
     // returns the category base only.
     [[nodiscard]] float PrecipitationAt(const Vec3& world_pos) const;
-    // The session field view and storm index are read-only during the water pass.
-    // Compatibility callbacks can capture arbitrary owner-thread state.
+    // The local grid and storm index are read-only during water. Recheck the source
+    // each pass because its dependencies can be rebound independently.
     [[nodiscard]] bool CanSamplePrecipitationInParallel() const noexcept {
-        return !m_regional_sample;
+        const auto* source = m_sessionBinding.session;
+        return !m_regional_sample && (!source || source->CanSampleRegionalWeatherInParallel());
     }
     // Rain alone: zero while it snows. `sustained` is what the region or the schedule holds
     // for minutes; `total` adds the storm cells, which pass in seconds. Rules that need

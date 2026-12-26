@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -979,7 +980,7 @@ struct InteriorSlot {
 
 // The owner holds live save ownership, so waiting for queued jobs could deadlock.
 // Only a successful claim permits access to the borrowed slots, grids and samplers.
-// Once every slot is complete, late helpers can only increment next and return.
+// Late helpers only touch the batch itself once every slot is complete.
 struct InteriorBatch {
     InteriorBatch(std::span<InteriorSlot> work,
                   SHIELD_WorldSystem& world,
@@ -992,6 +993,7 @@ struct InteriorBatch {
     const std::span<InteriorSlot> slots;
     SHIELD_WorldSystem* const shield;
     const WaterKernels::InteriorInputs inputs;
+    std::fenv_t owner_environment{};
     std::atomic<std::size_t> next{0};
     std::atomic<std::size_t> remaining;
 
@@ -1024,6 +1026,22 @@ struct InteriorBatch {
         }
     }
 
+    void DrainWorker() noexcept {
+        // A different rounding mode can change even a persisted 1 mm delta.
+        // Claim nothing unless we can save and switch environments.
+        if (next.load(std::memory_order_relaxed) >= slots.size()) {
+            return;
+        }
+        std::fenv_t previous{};
+        if (std::fegetenv(&previous) != 0) {
+            return;
+        }
+        if (std::fesetenv(&owner_environment) == 0) {
+            Drain(true);
+        }
+        std::fesetenv(&previous);
+    }
+
     void Complete() noexcept {
         Drain(false);
         auto pending = remaining.load(std::memory_order_acquire);
@@ -1040,7 +1058,11 @@ void RunInteriors(JobSystem& jobs,
                   SHIELD_WorldSystem& shield,
                   const WaterKernels::InteriorInputs& inputs) {
     const auto batch = std::make_shared<InteriorBatch>(slots, shield, inputs);
-    std::vector<Job> tasks(workers, [batch] { batch->Drain(true); });
+    if (std::fegetenv(&batch->owner_environment) != 0) {
+        batch->Complete();
+        return;
+    }
+    std::vector<Job> tasks(workers, [batch] { batch->DrainWorker(); });
     try {
         jobs.dispatch_many(std::move(tasks), JobPriority::High);
     } catch (...) {
