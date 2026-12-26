@@ -59,6 +59,58 @@ TEST(RegionCache, TheNextInLineBuildsAfterAFailure) {
     EXPECT_EQ(second.get(), 5);
 }
 
+TEST(RegionCache, ACallerThatWillNotWaitGetsNothingFromABusyRegion) {
+    Cache cache(8);
+    std::promise<void> started, finish;
+    auto first = std::async(std::launch::async, [&] {
+        return *cache.get({0, 0}, [&] {
+            started.set_value();
+            finish.get_future().wait();
+            return 7;
+        });
+    });
+    started.get_future().wait();
+    EXPECT_EQ(cache.try_get({0, 0}, [] { return 5; }), nullptr);
+    EXPECT_EQ(*cache.try_get({1, 0}, [] { return 5; }), 5) << "other regions are free";
+    EXPECT_EQ(cache.stats().waits, 0u);
+    auto second =
+        std::async(std::launch::async, [&] { return *cache.get({0, 0}, [] { return 5; }); });
+    while (cache.stats().waits == 0)
+        std::this_thread::yield();
+    finish.set_value();
+    EXPECT_EQ(first.get(), 7);
+    EXPECT_EQ(second.get(), 7);
+    EXPECT_EQ(cache.stats().waits, 1u);
+    EXPECT_EQ(*cache.try_get({0, 0}, [] { return 5; }), 7);
+}
+
+TEST(RegionCache, OfTwoValuesForOneRegionTheFirstStays) {
+    Cache cache(8);
+    const auto first = std::make_shared<const int>(1);
+    EXPECT_EQ(cache.insert({2, 2}, first), first);
+    EXPECT_EQ(cache.insert({2, 2}, std::make_shared<const int>(1)), first);
+    EXPECT_EQ(cache.stats().entries, 1u);
+}
+
+TEST(RegionCache, MakingRoomLooksAtAFewRegionsHoweverManyThereAre) {
+    constexpr int kSize = 4096;
+    Cache cache(kSize);
+    for (int i = 0; i < kSize; ++i)
+        cache.insert({i, 0}, std::make_shared<const int>(i));
+    EXPECT_EQ(cache.stats().looks, 0u);
+    // Every region is in use, which is the longest search there is.
+    std::uint64_t looks = 0;
+    for (int i = 0; i < 100; ++i) {
+        for (int j = 0; j < kSize; ++j)
+            cache.read({j, 0}, [](const Cache::Entry&) {});
+        cache.insert({i, 1}, std::make_shared<const int>(i));
+        const auto now = cache.stats().looks;
+        EXPECT_LE(now - looks, 16u);
+        looks = now;
+    }
+    EXPECT_GE(looks, 100u);
+}
+
 TEST(RegionCache, StaysWithinItsSizeAndKeepsRegionsInUse) {
     Cache cache(64);
     int visited = 0;

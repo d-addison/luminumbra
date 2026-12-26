@@ -6,9 +6,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <map>
 #include <set>
@@ -190,6 +192,50 @@ TEST(LakeField, ColumnsAreTheSameInEveryOrderAndFromAWarmCache) {
     EXPECT_EQ(shared.work().noise_samples, forward_field.work().noise_samples)
         << "threads that need the same lake wait for one of them";
     EXPECT_EQ(shared.work().ground_samples, forward_field.work().ground_samples);
+}
+
+TEST(LakeField, AThreadWorksOnOtherCellsWhileAnotherIsBusyWithOne) {
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    std::atomic<int> calls = 0;
+    const LakeField field(
+        {},
+        [&](std::span<const float>, std::span<const float>, std::span<float> out) {
+            std::ranges::fill(out, -1.0f); // no lake anywhere, so a cell needs one shape
+            if (++calls == 1)
+                released.wait();
+        },
+        [](auto, auto, auto, auto) {});
+    {
+        const std::jthread first([&] { field.LakesNear(0, 0); });
+        while (calls == 0)
+            std::this_thread::yield();
+        const std::jthread second([&] { field.LakesNear(0, 0); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (calls < 9 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_EQ(calls, 9) << "the other eight cells do not wait for the first";
+        release.set_value();
+    }
+    EXPECT_EQ(calls, 9) << "no cell is computed twice";
+    EXPECT_LE(field.work().waits, 1u);
+    EXPECT_TRUE(field.known(0, 0));
+}
+
+TEST(LakeField, TheCacheKeepsNoMoreThanItNeedsAndStaysWithinItsSize) {
+    const auto flat = [](float, float) {
+        return 80.0f;
+    };
+    const auto lakes = Field({{300.0f, 300.0f, 0.9f, 200.0f}}, flat);
+    ASSERT_EQ(lakes.LakesNear(0, 0)->size(), 1u);
+    // The noise of a whole reach is 64 KB. This lake is some 400 m across, a seventh of that.
+    EXPECT_LT(lakes.memory().bytes, 24u * 1024u);
+
+    const auto dry = Field({}, flat);
+    const auto cells = static_cast<int>(LakeField::kMaxCachedCells);
+    for (int i = 0; i < cells / 9 + 50; ++i)
+        dry.LakesNear(3 * i, 0);
+    EXPECT_EQ(dry.memory().shapes, LakeField::kMaxCachedCells);
 }
 
 std::vector<fs::path> Presets() {

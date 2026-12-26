@@ -1,11 +1,13 @@
 #include "LakeField.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -18,7 +20,6 @@ constexpr std::size_t kNodes = static_cast<std::size_t>(kSide) * kSide;
 constexpr int kContours = 8;
 // Fewer wet nodes than this (about 40 m across) is not worth a lake.
 constexpr int kMinWetNodes = 12;
-constexpr std::size_t kMaxCachedCells = 4096;
 
 float NodeWorld(std::int64_t node) {
     return static_cast<float>(node * LakeField::kPitchM);
@@ -80,15 +81,6 @@ std::optional<Region> CloseContour(const std::vector<float>& noise,
     return region;
 }
 
-template<typename Map, typename Key>
-void EvictFarthest(Map& map, const Key& centre) {
-    if (map.size() <= kMaxCachedCells)
-        return;
-    map.erase(std::ranges::max_element(map, {}, [&](const auto& entry) {
-        return std::max(std::llabs(entry.first.first - centre.first),
-                        std::llabs(entry.first.second - centre.second));
-    }));
-}
 } // namespace
 
 // The noise around the highest peak of one cell. It needs no ground.
@@ -96,9 +88,18 @@ struct LakeField::Shape {
     bool exists = false;
     std::int64_t peak_x = 0, peak_z = 0;
     float peak = 0.0f;
-    std::vector<float> noise;    // kNodes, centred on the peak
+    std::vector<float> noise;    // centred on the peak, one node beyond the widest contour
     std::vector<float> contours; // the ones that close, widest first
     int extent = 0;              // reach of the widest one, in nodes
+    int kept() const {
+        return extent + 1;
+    }
+};
+
+struct LakeField::Caches {
+    RegionCache<Shape> shapes{kMaxCachedCells};
+    RegionCache<std::shared_ptr<const Lake>> candidates{kMaxCachedCells};
+    RegionCache<Lakes> near{kMaxCachedCells};
 };
 
 bool LakeField::Lake::holds(std::int64_t node_x, std::int64_t node_z) const {
@@ -114,14 +115,8 @@ LakeField::LakeField(const Params& params,
                      const LakeField* warm)
     : m_params(params)
     , m_noise(std::move(noise))
-    , m_ground(std::move(ground)) {
-    if (warm) {
-        const std::shared_lock lock(warm->m_mutex);
-        m_shapes = warm->m_shapes;
-        m_candidates = warm->m_candidates;
-        m_near = warm->m_near;
-    }
-}
+    , m_ground(std::move(ground))
+    , m_caches(warm ? warm->m_caches : std::make_shared<Caches>()) {}
 
 LakeField::~LakeField() = default;
 
@@ -198,8 +193,19 @@ LakeField::Shape LakeField::build_shape(Key cell) const {
             shape.contours.push_back(contour);
         }
         shape.exists = !shape.contours.empty();
+        // Only the widest contour and its neighbours are ever read again.
+        std::vector<float> kept;
+        if (shape.exists) {
+            const int reach = shape.kept();
+            kept.reserve(static_cast<std::size_t>(2 * reach + 1) * (2 * reach + 1));
+            for (int z = kReach - reach; z <= kReach + reach; ++z) {
+                const auto row = shape.noise.begin() + Index(kReach - reach, z);
+                kept.insert(kept.end(), row, row + 2 * reach + 1);
+            }
+        }
+        shape.noise = std::move(kept);
     }
-    const std::unique_lock lock(m_mutex);
+    const std::lock_guard lock(m_work_mutex);
     m_work.noise_samples += samples;
     return shape;
 }
@@ -207,9 +213,17 @@ LakeField::Shape LakeField::build_shape(Key cell) const {
 std::shared_ptr<const LakeField::Lake> LakeField::build_candidate(const Shape& shape) const {
     if (!shape.exists)
         return nullptr;
+    // The contours never look beyond the kept part.
+    std::vector<float> noise(kNodes, std::numeric_limits<float>::lowest());
+    for (int z = -shape.kept(), at = 0; z <= shape.kept(); ++z) {
+        const int width = 2 * shape.kept() + 1;
+        std::copy_n(shape.noise.begin() + at,
+                    width,
+                    noise.begin() + Index(kReach - shape.kept(), kReach + z));
+        at += width;
+    }
     // Ground for the widest contour and its bank serves every narrower one.
-    const auto widest =
-        CloseContour(shape.noise, shape.peak_x, shape.peak_z, shape.contours.front());
+    const auto widest = CloseContour(noise, shape.peak_x, shape.peak_z, shape.contours.front());
     std::vector<int> slot(kNodes, -1), sampled;
     for (const int node : widest->nodes) {
         for (int i = 0; i < 9; ++i) {
@@ -227,7 +241,7 @@ std::shared_ptr<const LakeField::Lake> LakeField::build_candidate(const Shape& s
     }
     m_ground(xs, zs, bed, hold);
     {
-        const std::unique_lock lock(m_mutex);
+        const std::lock_guard lock(m_work_mutex);
         m_work.ground_samples += xs.size();
     }
 
@@ -235,7 +249,7 @@ std::shared_ptr<const LakeField::Lake> LakeField::build_candidate(const Shape& s
     float best_contour = 0.0f, best_level = 0.0f;
     int best_wet = kMinWetNodes - 1;
     for (const float contour : shape.contours) {
-        auto region = CloseContour(shape.noise, shape.peak_x, shape.peak_z, contour);
+        auto region = CloseContour(noise, shape.peak_x, shape.peak_z, contour);
         // The shore runs through the lattice squares with corners on both sides, so the ground
         // has to stand above the water at all of their corners.
         float lowest = std::numeric_limits<float>::max();
@@ -259,7 +273,7 @@ std::shared_ptr<const LakeField::Lake> LakeField::build_candidate(const Shape& s
         for (const int node : region->nodes) {
             const auto at = static_cast<std::size_t>(node);
             const float ground = bed[static_cast<std::size_t>(slot[at])];
-            const float weight = (shape.noise[at] - contour) / (shape.peak - contour);
+            const float weight = (noise[at] - contour) / (shape.peak - contour);
             wet += ground - CarveDepth(ground, level, weight, m_params) < level ? 1 : 0;
         }
         if (wet > best_wet) {
@@ -295,55 +309,30 @@ std::shared_ptr<const LakeField::Lake> LakeField::build_candidate(const Shape& s
         for (int x = min_x; x <= max_x; ++x) {
             const auto at = static_cast<std::size_t>(Index(x, z));
             // Another hill of the noise can stand in this rectangle; it is not this lake.
-            const bool other = best->inside[at] == 0 && shape.noise[at] >= best_contour;
-            lake->field.push_back(other ? best_contour - 1.0f : shape.noise[at]);
+            const bool other = best->inside[at] == 0 && noise[at] >= best_contour;
+            lake->field.push_back(other ? best_contour - 1.0f : noise[at]);
         }
     }
     return lake;
 }
 
-template<typename Value, typename Build>
-std::shared_ptr<const Value> LakeField::once(std::map<Key, std::shared_ptr<const Value>>& entries,
-                                             std::set<Key>& building,
-                                             Key cell,
-                                             Build&& build) const {
-    {
-        const std::shared_lock lock(m_mutex);
-        if (const auto found = entries.find(cell); found != entries.end())
-            return found->second;
-    }
-    std::unique_lock lock(m_mutex);
-    m_built.wait(lock, [&] { return !building.contains(cell); });
-    if (const auto found = entries.find(cell); found != entries.end())
-        return found->second;
-    building.insert(cell);
-    lock.unlock();
-    std::shared_ptr<const Value> value;
-    try {
-        value = build();
-    } catch (...) {
-        lock.lock();
-        building.erase(cell);
-        m_built.notify_all();
-        throw;
-    }
-    lock.lock();
-    building.erase(cell);
-    m_built.notify_all();
-    entries.try_emplace(cell, value);
-    EvictFarthest(entries, cell);
-    return value;
+std::shared_ptr<const LakeField::Shape> LakeField::shape(Key cell, bool wait) const {
+    const auto build = [&] {
+        return build_shape(cell);
+    };
+    return wait ? m_caches->shapes.get(cell, build) : m_caches->shapes.try_get(cell, build);
 }
 
-std::shared_ptr<const LakeField::Shape> LakeField::shape(Key cell) const {
-    return once(m_shapes, m_building_shapes, cell, [&] {
-        return std::make_shared<const Shape>(build_shape(cell));
-    });
-}
-
-std::shared_ptr<const LakeField::Lake> LakeField::candidate(Key cell) const {
-    return once(
-        m_candidates, m_building_candidates, cell, [&] { return build_candidate(*shape(cell)); });
+std::shared_ptr<const std::shared_ptr<const LakeField::Lake>>
+LakeField::candidate(Key cell, bool wait) const {
+    // The shape comes first: a build must not find it missing and wait for another thread.
+    const auto mine = shape(cell, wait);
+    if (!mine)
+        return nullptr;
+    const auto build = [&] {
+        return build_candidate(*mine);
+    };
+    return wait ? m_caches->candidates.get(cell, build) : m_caches->candidates.try_get(cell, build);
 }
 
 bool LakeField::Touch(const Lake& a, const Lake& b) {
@@ -367,17 +356,24 @@ bool LakeField::Touch(const Lake& a, const Lake& b) {
 
 // A lake gives way to every candidate with a higher peak that it touches, even one that gives way
 // itself. That needs no order between the decisions, so it looks no further than the rivals.
-std::shared_ptr<const LakeField::Lake> LakeField::lake(Key cell) const {
-    const auto mine = shape(cell);
+LakeField::Decision LakeField::lake(Key cell, bool wait) const {
+    const Decision busy{true, nullptr}, none;
+    const auto mine = shape(cell, wait);
+    if (!mine)
+        return busy;
     if (!mine->exists)
-        return nullptr;
-    const auto own = candidate(cell);
+        return none;
+    const auto own = candidate(cell, wait);
     if (!own)
-        return nullptr;
+        return busy;
+    if (!*own)
+        return none;
     for (int dz = -kRivalCells; dz <= kRivalCells; ++dz) {
         for (int dx = -kRivalCells; dx <= kRivalCells; ++dx) {
             const Key at{cell.first + dx, cell.second + dz};
-            const auto rival = at == cell ? mine : shape(at);
+            const auto rival = at == cell ? mine : shape(at, wait);
+            if (!rival)
+                return busy;
             if (at == cell || !rival->exists ||
                 !Higher(rival->peak,
                         rival->peak_x,
@@ -391,41 +387,56 @@ std::shared_ptr<const LakeField::Lake> LakeField::lake(Key cell) const {
             if (std::llabs(rival->peak_x - mine->peak_x) > reach ||
                 std::llabs(rival->peak_z - mine->peak_z) > reach)
                 continue;
-            if (const auto other = candidate(at); other && Touch(*own, *other))
-                return nullptr;
+            const auto other = candidate(at, wait);
+            if (!other)
+                return busy;
+            if (*other && Touch(**own, **other))
+                return none;
         }
     }
-    return own;
+    return {false, *own};
 }
 
 std::shared_ptr<const LakeField::Lakes> LakeField::LakesNear(std::int64_t cell_x,
                                                              std::int64_t cell_z) const {
     const Key cell{cell_x, cell_z};
-    {
-        const std::shared_lock lock(m_mutex);
-        if (const auto found = m_near.find(cell); found != m_near.end())
-            return found->second;
+    std::shared_ptr<const Lakes> known;
+    if (m_caches->near.read(cell, [&](const auto& value) { known = value; }))
+        return known;
+    // Cells that another thread is busy with come last, so that threads which need the same lakes
+    // share the work. A given up cell asked for nothing that it does not need.
+    constexpr int kSpan = 2 * kColumnCells + 1;
+    std::array<std::shared_ptr<const Lake>, kSpan * kSpan> found;
+    std::array<int, kSpan * kSpan> open;
+    std::iota(open.begin(), open.end(), 0);
+    auto left = open.size();
+    for (bool wait = false; left > 0;) {
+        const auto before = left;
+        left = 0;
+        for (std::size_t i = 0; i < before; ++i) {
+            const int at = open[i];
+            auto decision =
+                lake({cell_x + at % kSpan - kColumnCells, cell_z + at / kSpan - kColumnCells},
+                     wait && i == 0);
+            if (decision.busy)
+                open[left++] = at;
+            else
+                found[static_cast<std::size_t>(at)] = std::move(decision.lake);
+        }
+        wait = left == before;
     }
     auto around = std::make_shared<Lakes>();
     const std::int64_t first_x = cell_x * kCellNodes, first_z = cell_z * kCellNodes;
-    for (int dz = -kColumnCells; dz <= kColumnCells; ++dz) {
-        for (int dx = -kColumnCells; dx <= kColumnCells; ++dx) {
-            auto found = lake({cell_x + dx, cell_z + dz});
-            if (found && found->min_x <= first_x + kCellNodes &&
-                found->min_x + found->width > first_x && found->min_z <= first_z + kCellNodes &&
-                found->min_z + found->height > first_z)
-                around->push_back(std::move(found));
-        }
+    for (auto& lake : found) {
+        if (lake && lake->min_x <= first_x + kCellNodes && lake->min_x + lake->width > first_x &&
+            lake->min_z <= first_z + kCellNodes && lake->min_z + lake->height > first_z)
+            around->push_back(std::move(lake));
     }
-    const std::unique_lock lock(m_mutex);
-    auto result = m_near.try_emplace(cell, std::move(around)).first->second;
-    EvictFarthest(m_near, cell);
-    return result;
+    return m_caches->near.insert(cell, around);
 }
 
 bool LakeField::known(std::int64_t cell_x, std::int64_t cell_z) const {
-    const std::shared_lock lock(m_mutex);
-    return m_near.contains({cell_x, cell_z});
+    return m_caches->near.contains({cell_x, cell_z});
 }
 
 std::optional<LakeField::Column> LakeField::At(const Lakes& lakes, float world_x, float world_z) {
@@ -467,8 +478,30 @@ float LakeField::RiverSurface(const Column& column, float surface) const {
 }
 
 LakeField::Work LakeField::work() const {
-    const std::shared_lock lock(m_mutex);
-    return m_work;
+    const std::lock_guard lock(m_work_mutex);
+    auto work = m_work;
+    work.waits = m_caches->shapes.stats().waits + m_caches->candidates.stats().waits;
+    return work;
+}
+
+LakeField::Memory LakeField::memory() const {
+    Memory memory;
+    m_caches->shapes.for_each([&](const Shape& shape) {
+        ++memory.shapes;
+        memory.bytes +=
+            sizeof(Shape) + (shape.noise.capacity() + shape.contours.capacity()) * sizeof(float);
+    });
+    m_caches->candidates.for_each([&](const std::shared_ptr<const Lake>& lake) {
+        ++memory.candidates;
+        memory.bytes += sizeof(lake);
+        if (lake)
+            memory.bytes += sizeof(Lake) + lake->field.capacity() * sizeof(float);
+    });
+    m_caches->near.for_each([&](const Lakes& lakes) {
+        ++memory.cells;
+        memory.bytes += sizeof(lakes) + lakes.capacity() * sizeof(lakes.front());
+    });
+    return memory;
 }
 
 } // namespace Luminumbra::World
