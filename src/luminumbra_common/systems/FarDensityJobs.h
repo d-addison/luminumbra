@@ -112,7 +112,7 @@ private:
         std::size_t z = 0;
     };
     Claim ClaimSlab();
-    void Run(JobSystem& jobs, std::shared_ptr<Runner> runner);
+    std::function<void()> MakeJob(JobSystem& jobs, std::shared_ptr<Runner> runner);
     void SampleSlab(FarDensityBlock& block, std::size_t z) const;
 
     const SHIELD_WorldSystem& world_;

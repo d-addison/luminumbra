@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -52,6 +53,11 @@ public:
         size_t normal_priority_queue_depth = 0;
         bool accepting_jobs = false;
         bool stop_requested = false;
+        // Workers waiting without a wake permit. Wake totals count releases
+        // and permits since startup, including shutdown but excluding job waits.
+        std::size_t sleeping_workers = 0;
+        std::uint64_t worker_wake_calls = 0;
+        std::uint64_t worker_wake_permits = 0;
     };
 
     ~JobSystem();
@@ -60,6 +66,8 @@ public:
     void startup(std::size_t worker_count = 0);
     void shutdown();
     void dispatch(Job job, JobPriority priority = JobPriority::Normal);
+    // Move a group into one lane in order, without a completion barrier.
+    void dispatch_many(std::vector<Job> jobs, JobPriority priority = JobPriority::Normal);
     // Nonblocking admission under the queue lock. The shared payload owns all
     // task state until execution finishes; no callable wrapper is allocated.
     // Rejects when either lane's combined depth reaches queue_limit, or closed.
@@ -133,7 +141,26 @@ private:
         std::size_t m_size = 0;
     };
 
+#if defined(__linux__)
+    // A counted release must also bound the number of kernel wakeups. A
+    // standard semaphore can implement release(1) with a broadcast.
+    class WorkerSemaphore {
+    public:
+        void release(std::ptrdiff_t count) noexcept;
+        void acquire() noexcept;
+
+    private:
+        alignas(4) std::atomic<std::uint32_t> m_permits{0};
+    };
+#endif
+
     void worker_loop();
+    template<typename Iterator>
+    bool enqueue_batch(Iterator first,
+                       Iterator last,
+                       const std::shared_ptr<JobCompletionState>& completion,
+                       JobPriority priority);
+    void unlock_and_wake(std::unique_lock<std::mutex>& lock, std::size_t count);
     // Requires m_queue_mutex to be held.
     PooledQueue& queue_for(JobPriority priority);
     // the fast/slow-job determinism
@@ -162,7 +189,16 @@ private:
     std::uint64_t m_throttle_seed = 0;
     std::uint64_t m_throttle_pop_counter = 0;
     mutable std::mutex m_queue_mutex;
-    std::condition_variable m_condition;
+    // Register under m_queue_mutex and reserve each sleeper at most once.
+    // The semaphore retains releases made before the worker enters acquire().
+    std::size_t m_sleeping_workers = 0;
+    std::uint64_t m_worker_wake_calls = 0;
+    std::uint64_t m_worker_wake_permits = 0;
+#if defined(__linux__)
+    WorkerSemaphore m_worker_wake;
+#else
+    std::counting_semaphore<> m_worker_wake{0};
+#endif
     std::atomic<bool> m_stop_threads = false;
     bool m_accepting_jobs = false;
 };
