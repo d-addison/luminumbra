@@ -80,6 +80,7 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
 #include "pass_resource_probe.h"
 #include "rendering/rhi/WindowHost.h"
@@ -17097,6 +17098,225 @@ TEST(RenderSmokeTest, SettledPreparationHasNoScratchAllocationsAndPreservesSubmi
         }
         EXPECT_EQ(read_albedo(), expected_albedo);
         EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    }
+}
+
+TEST(RenderSmokeTest, DrawPreparationTracksReorderingPruningAndInvalidWater) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto switches = PerfLeverSwitches::Parse("");
+    const PerfLeverProbe::Queries ids{};
+    PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+    const auto owner = [](int x) {
+        auto chunk = std::make_unique<Luminumbra::Chunk>(Luminumbra::IVec3{x, 0, 0});
+        chunk->mesh_vertices.resize(3);
+        chunk->mesh_indices = {0, 1, 2};
+        return chunk;
+    };
+    const auto first = owner(0);
+    const auto second = owner(1);
+    const auto replacement = owner(0);
+    RenderPipeline pipeline;
+    const auto check = [&](const std::vector<Luminumbra::Chunk*>& chunks,
+                           std::size_t terrain,
+                           std::size_t rebuilt,
+                           bool skip,
+                           std::size_t failures = 0) {
+        EXPECT_EQ(TerrainCullingTestPeer::PrepareInventory(pipeline, chunks), terrain);
+        const auto& counts = pipeline.get_last_render_pass_stats().preparation;
+        EXPECT_EQ(counts.snapshots_rebuilt, rebuilt);
+        EXPECT_EQ(counts.snapshots_reused + counts.snapshots_rebuilt, chunks.size());
+        EXPECT_EQ(counts.water_scans_skipped, skip ? 1u : 0u);
+        EXPECT_EQ(pipeline.get_last_mesh_upload_stats().water_upload_failures, failures);
+    };
+    check({first.get(), second.get()}, 2, 2, false);
+    check({first.get(), second.get()}, 2, 0, true);
+    check({second.get(), first.get()}, 2, 2, false);
+    check({second.get(), replacement.get()}, 2, 1, false);
+    replacement->mesh_indices.clear();
+    check({second.get(), replacement.get()}, 1, 1, true);
+    replacement->mesh_vertices.clear();
+    check({second.get(), replacement.get()}, 1, 1, true);
+    check({second.get()}, 1, 0, false);
+    // Unequal empty/nonempty arrays must be retried even on a snapshot hit.
+    second->water_mesh_vertices.resize(3);
+    check({second.get()}, 1, 1, false, 1);
+    check({second.get()}, 1, 0, false, 1);
+    second->water_mesh_vertices.clear();
+    check({second.get()}, 1, 1, false);
+    check({second.get()}, 1, 0, true);
+    check({}, 0, 0, false);
+}
+
+TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChanges) {
+    using namespace Luminumbra::Rendering;
+    using namespace Luminumbra::Client::ScenarioHarness;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    struct Frame {
+        std::vector<std::byte> commands, origins, color, motion, output;
+        std::vector<glm::mat4> models;
+        std::vector<std::uint32_t> elements;
+        glm::vec2 jitter{};
+    };
+    const auto make_chunk = [](int x) {
+        auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3{x, 0, 0});
+        chunk->set_state(Luminumbra::ChunkState::Ready);
+        chunk->mesh_vertices = {{{0, 4, 0}, {0, 1, 0}, 3u},
+                                {{0, 4, 16}, {0, 1, 0}, 3u},
+                                {{16, 4, 0}, {0, 1, 0}, 3u},
+                                {{16, 4, 16}, {0, 1, 0}, 3u}};
+        chunk->mesh_indices = {0u, 1u, 2u, 2u, 1u, 3u};
+        chunk->water_mesh_vertices = chunk->mesh_vertices;
+        for (auto& vertex : chunk->water_mesh_vertices) {
+            vertex.position.y = 6.0f;
+            vertex.material_id = 0;
+        }
+        chunk->water_mesh_indices = chunk->mesh_indices;
+        chunk->mesh_version.store(1u);
+        chunk->water_mesh_version.store(1u);
+        return chunk;
+    };
+    const auto sequence = [&](bool reuse, std::vector<Frame>& frames) {
+        const auto switches = PerfLeverSwitches::Parse(reuse ? "" : "draw_preparation_reuse");
+        ASSERT_TRUE(switches.Error().empty());
+        const PerfLeverProbe::Queries ids{};
+        PerfLeverProbe arm(switches, ids, [](std::uint32_t) {});
+        arm.dry_water = false;
+        RenderPipeline pipeline;
+        pipeline.enable_static_model_content(false);
+        ASSERT_TRUE(pipeline.startup(64, 64, SourceRoot()));
+        pipeline.set_far_world_mode(FarWorldMode::Legacy);
+        pipeline.set_far_lod_enabled(false);
+        pipeline.set_taau_enabled(true);
+        pipeline.set_time_of_day(0.25f);
+        pipeline.set_time_of_day_hold(true);
+        Luminumbra::Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+        const auto first = make_chunk(0);
+        ASSERT_TRUE(world.adopt_streamed_chunk(first));
+        entt::registry registry;
+        Camera camera({14, 18, 8}, {0, 1, 0}, -90, -89);
+        const auto read = [&](GLuint texture, GLenum format, std::size_t channels) {
+            std::vector<std::byte> result(pipeline.internal_width() * pipeline.internal_height() *
+                                          channels * sizeof(float));
+            glGetTextureImage(
+                texture, 0, format, GL_FLOAT, static_cast<GLsizei>(result.size()), result.data());
+            return result;
+        };
+        const auto draw =
+            [&](std::size_t water_count, std::size_t changed, bool rebuild_list, bool skip_scan) {
+                SCOPED_TRACE(frames.size());
+                // Both tiny fixture meshes fit the hidden entry progress allowance.
+                pipeline.render_frame(
+                    registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+                ASSERT_TRUE(pipeline.render_uploads_settled());
+                const auto& stats = pipeline.get_last_render_pass_stats();
+                const auto& counts = stats.preparation;
+                ASSERT_GT(stats.terrain_draws, 0u);
+                EXPECT_EQ(stats.water_draws, water_count);
+                EXPECT_EQ(counts.snapshots_rebuilt + counts.snapshots_reused, stats.snapshot_count);
+                EXPECT_EQ(stats.snapshot_count, world.renderable_chunks_view().size());
+                EXPECT_EQ(counts.snapshots_rebuilt, reuse ? changed : stats.snapshot_count);
+                EXPECT_EQ(counts.water_lists_rebuilt, (!reuse || rebuild_list) ? 1u : 0u);
+                EXPECT_EQ(counts.water_lists_reused, (reuse && !rebuild_list) ? 1u : 0u);
+                EXPECT_EQ(counts.water_scans_skipped, (reuse && skip_scan) ? 1u : 0u);
+
+                auto& frame = frames.emplace_back();
+                const auto commands = pipeline.terrain_command_bytes();
+                ASSERT_FALSE(commands.empty());
+                frame.commands.assign(commands.begin(), commands.end());
+                const auto origins = std::as_bytes(pipeline.terrain_origins());
+                frame.origins.assign(origins.begin(), origins.end());
+                // Handles are scoped to each registry. Check exact generations against
+                // that arm's resident records, then compare logical draws across arms.
+                const auto draws = pipeline.prepared_water_draws();
+                ASSERT_EQ(draws.size(), water_count);
+                if (water_count != 0) {
+                    for (const auto* owner : world.renderable_chunks_view()) {
+                        if (owner->water_mesh_indices.empty()) {
+                            continue;
+                        }
+                        ASSERT_LT(frame.models.size(), draws.size());
+                        const auto& item = draws[frame.models.size()];
+                        EXPECT_EQ(item.geometry,
+                                  TerrainCullingTestPeer::WaterGeometry(pipeline, owner->get_id()));
+                        EXPECT_EQ(item.element_count, owner->water_mesh_indices.size());
+                        frame.models.push_back(item.model);
+                        frame.elements.push_back(item.element_count);
+                    }
+                    EXPECT_EQ(frame.models.size(), water_count);
+                }
+                const auto& lit = pipeline.lighting_fbo();
+                const auto& gbuffer = pipeline.gbuffer();
+                frame.color = read(RenderProbe::Name(lit, lit.scene.color), GL_RGBA, 4);
+                frame.motion = read(RenderProbe::Name(gbuffer, gbuffer.motion()), GL_RG, 2);
+                frame.jitter = pipeline.taau_jitter_ndc();
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                frame.output.resize(64 * 64 * 4);
+                glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, frame.output.data());
+                ASSERT_EQ(glGetError(), GL_NO_ERROR);
+            };
+        draw(1, 1, true, false);
+        camera.Position.x += 0.5f;
+        draw(1, 0, false, false);
+        camera.Position.x += 0.25f;
+        draw(1, 0, false, true);
+        const auto second = make_chunk(1);
+        ASSERT_TRUE(world.adopt_streamed_chunk(second));
+        // Insertion may reorder the entire world view.
+        const auto& streamed = world.renderable_chunks_view();
+        ASSERT_EQ(streamed.size(), 2u);
+        draw(2, streamed.front() == first.get() ? 1u : 2u, true, false);
+        first->mesh_vertices.back().position.y += 1.0f;
+        ++first->mesh_version;
+        draw(2, 1, false, false);
+        first->near_terrain_snapshot.store(
+            std::make_shared<Luminumbra::World::NearTerrainMeshSnapshot>());
+        draw(2, 1, false, true);
+        first->mark_voxel_data_dirty();
+        draw(2, 1, false, true);
+        first->water_mesh_vertices.back().position.y += 0.5f;
+        ++first->water_mesh_version;
+        draw(2, 1, true, false);
+        pipeline.set_isolation_config({.layer_mask = IsolationLayer::All & ~IsolationLayer::Water,
+                                       .backdrop = BackdropMode::Scene});
+        draw(0, 0, true, false);
+        pipeline.set_isolation_config({});
+        draw(2, 0, true, true);
+        // Shading quality is live but does not change world-space draw items.
+        pipeline.set_ssao_quality(1);
+        draw(2, 0, false, true);
+        pipeline.clear_all_chunk_data();
+        draw(2, 2, true, false);
+        second->water_mesh_vertices.clear();
+        second->water_mesh_indices.clear();
+        ++second->water_mesh_version;
+        draw(1, 1, true, false);
+        pipeline.shutdown();
+    };
+
+    std::vector<Frame> reference, cached;
+    ASSERT_NO_FATAL_FAILURE(sequence(false, reference));
+    ASSERT_NO_FATAL_FAILURE(sequence(true, cached));
+    ASSERT_EQ(cached.size(), 13u);
+    ASSERT_EQ(reference.size(), cached.size());
+    EXPECT_NE(reference.at(1).jitter, reference.at(2).jitter);
+    EXPECT_NE(reference.at(1).motion, reference.at(2).motion);
+    EXPECT_NE(reference.at(7).color, reference.at(8).color);
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto& expected = reference.at(i);
+        const auto& actual = cached.at(i);
+        EXPECT_EQ(actual.commands, expected.commands);
+        EXPECT_EQ(actual.origins, expected.origins);
+        EXPECT_EQ(actual.models, expected.models);
+        EXPECT_EQ(actual.elements, expected.elements);
+        EXPECT_EQ(actual.jitter, expected.jitter);
+        EXPECT_EQ(actual.motion, expected.motion);
+        EXPECT_EQ(actual.color, expected.color);
+        EXPECT_EQ(actual.output, expected.output);
     }
 }
 

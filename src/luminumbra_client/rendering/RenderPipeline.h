@@ -7,6 +7,7 @@
 #include "CaptureManifest.h"
 #include "CoverSurface.h"
 #include "DiagnosticCapture.h"
+#include "DrawPreparation.h"
 #include "luminumbra_client/app/GpuPassTiming.h"
 #include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/world/BiomeAtmosphere.h"
@@ -213,6 +214,7 @@ public:
     struct RenderPassFrameStats {
         HeldItemStats held_items{};
         ModelDetailFrame model_detail;
+        DrawPreparationStats preparation{};
         size_t snapshot_count = 0;
         size_t culling_hierarchy_rebuilds = 0;
         size_t culling_hierarchy_chunks = 0;
@@ -749,6 +751,9 @@ public:
     }
     std::span<const glm::vec4> terrain_origins() const {
         return {m_mdi_origin_scratch.data(), m_mdi_origin_scratch.size()};
+    }
+    std::span<const WaterDrawItem> prepared_water_draws() const {
+        return m_water_draw_preparation.input().draw_items;
     }
     std::span<const Landmark> prepared_landmarks() const {
         return m_landmarks;
@@ -1363,6 +1368,7 @@ private:
         size_t terrain_index_count = 0;
         size_t water_vertex_count = 0;
         size_t water_index_count = 0;
+        bool terrain_metadata_valid = true;
         bool water_metadata_valid = true;
         std::shared_ptr<const World::NearTerrainMeshSnapshot> near_terrain_snapshot;
 
@@ -1392,6 +1398,10 @@ private:
         RenderScratchAllocator<MeshUploadCandidate>(m_preparation_scratch_allocations)};
     u64 m_terrain_resource_frame = 0;
     u64 m_water_resource_frame = 0;
+    u64 m_chunk_order_revision = 0;
+    bool m_snapshots_valid = false;
+    std::optional<u64> m_settled_water_revision;
+    bool m_settled_water_ladder = false;
     TerrainResidencyRevision m_terrain_residency{m_preparation_scratch_allocations};
     NearTerrainRefinementCache m_near_terrain_refinement;
     UploadQueue<MeshUploadCandidate> m_terrain_upload_queue;
@@ -1437,6 +1447,7 @@ private:
     RenderContext make_waterfall_context(const Camera& camera);
     RenderContext make_luminance_meter_context();
 
+    void invalidate_draw_preparation();
     void build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks);
 
     //   (the  unlock): render_frame is split into prepare_frame (ALL
@@ -1801,7 +1812,7 @@ private:
     std::unique_ptr<SsaoPass> m_ssao_pass;
     std::unique_ptr<LightingPass> m_lighting_pass;
     std::unique_ptr<WaterPass> m_water_pass;
-    WaterPassInput m_frame_water_input;
+    WaterDrawPreparation m_water_draw_preparation;
     bool m_water_visibility_capture_enabled = false;
     std::unique_ptr<SkyboxPass> m_skybox_pass;
     std::unique_ptr<ParticlePass> m_particle_pass;          //

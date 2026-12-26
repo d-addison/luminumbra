@@ -64,6 +64,7 @@ class LadderTest(unittest.TestCase):
             work["env:LUMIN_PERF_LEVERS_OFF"] = off
         mdi = "far_mdi" not in off.split(",")
         reference = mdi and "far_flat_records" in off.split(",")
+        reuse = "draw_preparation_reuse" not in off.split(",")
         row = dict(frame=400, gpu_frame=400, far_mdi_commands=int(mdi),
                    far_mdi_indices=6*int(mdi), gpu_timer_unavailable={},
                    passes={name: dict(issued=True, ms=2 if reference else 1)
@@ -74,7 +75,13 @@ class LadderTest(unittest.TestCase):
         return dict(schema="luminumbra.render_benchmark.v3", frames=1, warmup_frames=400,
                     gl_renderer=HARDWARE.copy(), width=3840, height=1600,
                     profile={"name": "quality"},
-                    avg=dict(sim_tick_ms=2, streaming_ms=1, render_frame_wall_ms=3),
+                    avg=dict(sim_tick_ms=2, streaming_ms=1, render_frame_wall_ms=3,
+                             cpu_prepare_ms=0.75),
+                    draw_preparation=dict(snapshots_reused=2*int(reuse),
+                                          snapshots_rebuilt=2*int(not reuse),
+                                          water_lists_reused=int(reuse),
+                                          water_lists_rebuilt=int(not reuse),
+                                          water_scans_skipped=int(reuse)),
                     settings={}, ssao_quality=3, cloud_quality=2,
                     debug_overrides=dict(active=work, declared=work.copy()),
                     workload=dict(script=tool.FLIGHT, camera_samples=[dict(tick=1)], actual_ticks=1),
@@ -129,6 +136,32 @@ class LadderTest(unittest.TestCase):
                                      {lever: [clock]} if other_half < 0 else {})
                     self.assertEqual(summary["levers"][lever][clock]["band"], [-0.5, other_half])
 
+    def test_draw_preparation_reports_measured_work_and_rejects_disabled_hits(self):
+        order = tool.ladder_order()
+        arms = [self.arm(off) for off in order]
+        for arm in arms:
+            arm.update(width=3440, height=1440)
+        result = tool.ladder_summary(arms, ticks=1)
+        index = order.index("draw_preparation_reuse")
+        self.assertEqual((result["width"], result["height"]), (3440, 1440))
+        self.assertEqual(result["runs"][0]["cpu_prepare_ms"]["mean"], 0.75)
+        self.assertEqual(result["runs"][0]["draw_preparation"]["snapshots_reused"], 2)
+        self.assertEqual(result["runs"][index]["draw_preparation"]["snapshots_rebuilt"], 2)
+        arms[index]["draw_preparation"]["water_scans_skipped"] = 1
+        with self.assertRaisesRegex(ValueError, "unexpected reuse"):
+            tool.ladder_summary(arms, ticks=1)
+
+    def test_archived_ladder_does_not_invent_preparation_counts(self):
+        arms = [self.arm(off) for off in tool.ladder_order() if off != "draw_preparation_reuse"]
+        for arm in arms:
+            del arm["draw_preparation"]
+        result = tool.ladder_summary(arms, ticks=1)
+        self.assertNotIn("draw_preparation_reuse", result["levers"])
+        self.assertNotIn("draw_preparation", result["runs"][0])
+        arms[-1] = self.arm("")
+        with self.assertRaisesRegex(ValueError, "mixed preparation"):
+            tool.ladder_summary(arms, ticks=1)
+
     def test_ladder_mirror_and_conditional_mdi_pair(self):
         order = tool.ladder_order()
         self.assertEqual(order, order[::-1])
@@ -137,7 +170,7 @@ class LadderTest(unittest.TestCase):
         self.assertEqual(singles, {"far_copy_wait", "far_pool_split", "far_flat_records",
                                    "far_visibility", "shadow_reuse", "ladder_sky_skip",
                                    "cloud_reuse", "ssao_fast_filter", "gpu_timer_poll",
-                                   "far_mdi", "far_unmapped_geometry"})
+                                   "draw_preparation_reuse", "far_mdi", "far_unmapped_geometry"})
         arms = [self.arm(off) for off in order]
         for off, arm in zip(order, arms, strict=True):
             if off == "far_mdi,far_flat_records":

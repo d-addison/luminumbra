@@ -397,6 +397,14 @@ void DrawGpuProfilerContents(Luminumbra::Rendering::RenderPipeline& renderPipeli
         DrawModelDetail("shadow", gp.model_detail.shadow_cascades[i]);
     }
     ImGui::Separator();
+    const auto& prep = gp.preparation;
+    ImGui::Text("Chunk snapshots   %llu reused   %llu rebuilt",
+                static_cast<unsigned long long>(prep.snapshots_reused),
+                static_cast<unsigned long long>(prep.snapshots_rebuilt));
+    ImGui::Text("Water lists       %llu reused   %llu rebuilt   %llu upload scans skipped",
+                static_cast<unsigned long long>(prep.water_lists_reused),
+                static_cast<unsigned long long>(prep.water_lists_rebuilt),
+                static_cast<unsigned long long>(prep.water_scans_skipped));
     ImGui::Text("terrain: %5zu draws  %5zu chunks  %7zu tris",
                 gp.terrain_draws,
                 gp.terrain_visible_chunks,

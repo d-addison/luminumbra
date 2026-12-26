@@ -1947,10 +1947,14 @@ TEST(FarWorldWaterContract, ProductionWaterUsesIndependentReadinessAndCombinedSu
     // the current snapshot is waiting for adoption. Check calls within their
     // owning functions without depending on local names or line wrapping.
     const auto draw = ExtractBlock(pipeline, "void RenderPipeline::execute_stage_opaque_snapshot(");
-    EXPECT_TRUE(std::regex_search(draw, std::regex(R"(\.\s*PresentedLadderWaterEligible\s*\()")));
-    ExpectContains(draw, "m_frame_water_input.draw_items.push_back(");
+    ExpectContains(draw, "m_water_draw_preparation.prepare(renderable_chunk_snapshots,");
+    const auto builder = ReadShader("src/luminumbra_client/rendering/DrawPreparation.h");
+    const auto assembly = ExtractBlock(builder, "void prepare(");
+    EXPECT_TRUE(
+        std::regex_search(assembly, std::regex(R"(\.\s*PresentedLadderWaterEligible\s*\()")));
+    ExpectContains(assembly, "m_input.draw_items.push_back(");
     const auto water = ExtractBlock(pipeline, "void RenderPipeline::execute_stage_water(");
-    ExpectContains(water, "const auto& water_input = m_frame_water_input;");
+    ExpectContains(water, "const auto& water_input = m_water_draw_preparation.input();");
     EXPECT_TRUE(std::regex_search(water, std::regex(R"(water_ctx\s*,\s*water_input\s*,)")));
     const auto prepare = ExtractBlock(pipeline, "void RenderPipeline::prepare_frame(");
     EXPECT_TRUE(

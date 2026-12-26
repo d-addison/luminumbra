@@ -2008,7 +2008,7 @@ void RenderPipeline::prepare_world_swap() {
     m_capture_waterfall_geometry = false;
     m_particle_pass->clear_waterfall_spray();
     ++m_far_world_epoch;
-    m_frame_prepared.valid = false;
+    invalidate_draw_preparation();
     reset_view_history(HistoryReset::WorldSwap);
     // The drain retains resident meshes; keep their inventory until rebind or shutdown.
 }
@@ -3109,37 +3109,86 @@ std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::v
         cands, enabled ? m_lightning_state : quiet, m_point_lights_this_frame);
 }
 
+void RenderPipeline::invalidate_draw_preparation() {
+    m_frame_prepared.valid = false;
+    m_frame_prepared.renderable_chunk_snapshots.clear();
+    m_snapshots_valid = false;
+    m_settled_water_revision.reset();
+    m_water_draw_preparation.reset();
+}
+
 void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable_chunks) {
     auto& snapshots = m_frame_prepared.renderable_chunk_snapshots;
-    snapshots.clear();
+    auto& stats = m_last_render_pass_stats.preparation;
+    const bool reuse =
+        m_snapshots_valid && PerformanceLevers().Enabled(PerfLever::DrawPreparationReuse);
+    m_snapshots_valid = false;
     if (snapshots.capacity() < renderable_chunks.size()) {
         snapshots.reserve(renderable_chunks.size());
         ++m_preparation_scratch_allocations;
     }
-    m_terrain_residency.begin_frame();
-
+    // Match by slot to preserve the producer's exact order without a second index.
+    // A changed view can reorder equal-sized populations. Never follow old pointers.
+    const auto old_size = snapshots.size();
+    bool order_changed = !reuse;
+    bool terrain_changed = false;
+    bool water_changed = false;
+    std::size_t count = 0;
     for (const auto* chunk : renderable_chunks) {
         if (!chunk) {
             continue;
         }
 
-        ChunkMeshSnapshot snapshot;
-        snapshot.id = chunk->get_id();
-        snapshot.coords = chunk->get_coords();
-        snapshot.source_chunk = chunk;
-        snapshot.mesh_version = chunk->mesh_version.load(std::memory_order_acquire);
-        snapshot.near_terrain_snapshot =
-            chunk->near_terrain_snapshot.load(std::memory_order_acquire);
-        snapshot.water_mesh_version = chunk->water_mesh_version.load(std::memory_order_acquire);
-        snapshot.terrain_vertex_count = chunk->mesh_vertices.size();
-        snapshot.terrain_index_count = chunk->mesh_indices.size();
-        snapshot.water_vertex_count = chunk->water_mesh_vertices.size();
-        snapshot.water_index_count = chunk->water_mesh_indices.size();
-
+        // Mesh publication is fenced by renderable_chunks_view(). Evidence can
+        // be withdrawn by an edit independently of either version. Check counts
+        // as well because pruning can release the arrays before republication.
+        const auto version = chunk->mesh_version.load(std::memory_order_acquire);
+        auto evidence = chunk->near_terrain_snapshot.load(std::memory_order_acquire);
+        const auto water_version = chunk->water_mesh_version.load(std::memory_order_acquire);
+        const auto vertices = chunk->mesh_vertices.size();
+        const auto indices = chunk->mesh_indices.size();
+        const auto water_vertices = chunk->water_mesh_vertices.size();
+        const auto water_indices = chunk->water_mesh_indices.size();
         const u32 version_after_metadata = chunk->mesh_version.load(std::memory_order_acquire);
         const u32 water_version_after_metadata =
             chunk->water_mesh_version.load(std::memory_order_acquire);
+
+        auto& snapshot = count < old_size ? snapshots[count] : snapshots.emplace_back();
+        ++count;
+        const bool same_owner = reuse && snapshot.source_chunk == chunk &&
+                                snapshot.id == chunk->get_id() &&
+                                snapshot.coords == chunk->get_coords();
+        const bool same_water = reuse && snapshot.water_metadata_valid &&
+                                snapshot.water_mesh_version == water_version &&
+                                water_version_after_metadata == water_version &&
+                                snapshot.water_vertex_count == water_vertices &&
+                                snapshot.water_index_count == water_indices;
+        if (same_owner && same_water && snapshot.terrain_metadata_valid &&
+            snapshot.mesh_version == version && version_after_metadata == version &&
+            snapshot.terrain_vertex_count == vertices && snapshot.terrain_index_count == indices &&
+            snapshot.near_terrain_snapshot == evidence) {
+            ++stats.snapshots_reused;
+            continue;
+        }
+
+        ++stats.snapshots_rebuilt;
+        order_changed = order_changed || !same_owner;
+        water_changed = water_changed || !same_water;
+        const bool had_terrain = snapshot.has_terrain_mesh();
+        snapshot.id = chunk->get_id();
+        snapshot.coords = chunk->get_coords();
+        snapshot.source_chunk = chunk;
+        snapshot.mesh_version = version;
+        snapshot.near_terrain_snapshot = std::move(evidence);
+        snapshot.water_mesh_version = water_version;
+        snapshot.terrain_vertex_count = vertices;
+        snapshot.terrain_index_count = indices;
+        snapshot.water_vertex_count = water_vertices;
+        snapshot.water_index_count = water_indices;
+        snapshot.terrain_metadata_valid = true;
+        snapshot.water_metadata_valid = true;
         if (version_after_metadata != snapshot.mesh_version) {
+            snapshot.terrain_metadata_valid = false;
             snapshot.near_terrain_snapshot.reset();
             snapshot.mesh_version = version_after_metadata;
             snapshot.terrain_vertex_count = 0;
@@ -3152,12 +3201,26 @@ void RenderPipeline::build_chunk_snapshots(const std::vector<Chunk*>& renderable
             snapshot.water_index_count = 0;
         }
 
-        snapshots.push_back(snapshot);
-        if (snapshot.has_terrain_mesh()) {
-            m_terrain_residency.mark(snapshot.id);
-        }
+        terrain_changed = terrain_changed || had_terrain != snapshot.has_terrain_mesh();
     }
-    m_terrain_residency.end_frame();
+    snapshots.resize(count);
+    order_changed = order_changed || count != old_size;
+    if (order_changed) {
+        ++m_chunk_order_revision;
+    }
+    if (order_changed || water_changed) {
+        m_settled_water_revision.reset();
+    }
+    if (order_changed || terrain_changed) {
+        m_terrain_residency.begin_frame();
+        for (const auto& snapshot : snapshots) {
+            if (snapshot.has_terrain_mesh()) {
+                m_terrain_residency.mark(snapshot.id);
+            }
+        }
+        m_terrain_residency.end_frame();
+    }
+    m_snapshots_valid = true;
 }
 
 void RenderPipeline::ensure_terrain_culling_hierarchy(
@@ -3564,10 +3627,10 @@ void RenderPipeline::prepare_frame(entt::registry& registry,
     m_last_mesh_upload_stats.asset_uploads_deferred = assets.pending;
     const auto snapshot_start = std::chrono::steady_clock::now();
     const auto& renderable_chunks = world_system.renderable_chunks_view();
+    m_last_render_pass_stats = {};
     build_chunk_snapshots(renderable_chunks);
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     m_last_mesh_upload_stats.snapshot_count = renderable_chunk_snapshots.size();
-    m_last_render_pass_stats = {};
     m_last_render_pass_stats.point_lights = m_point_lights_this_frame.size();
     m_last_render_pass_stats.strike_lights = strike_lights;
     m_last_render_pass_stats.snapshot_count = renderable_chunk_snapshots.size();
@@ -4479,7 +4542,7 @@ void RenderPipeline::execute_stage_skybox(const Camera& camera) {
 Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {
     const auto& schedule = frame_schedule(static_cast<bool>(m_gbuffer_pass->gbuffer().authored()));
     Rendering::FrameGraphFacts facts;
-    facts.water_has_draws = !m_frame_water_input.draw_items.empty();
+    facts.water_has_draws = !m_water_draw_preparation.input().draw_items.empty();
     facts.glass_has_work =
         (!m_glass_pane_items.empty() && m_scene.glass()) || m_gbuffer_pass->static_glass();
     // The resolve stage needs the fullscreen quad and a usable shader. A resolve shader that
@@ -4506,24 +4569,17 @@ void RenderPipeline::execute_stage_opaque_snapshot(const Camera& camera) {
     const auto& renderable_chunk_snapshots = m_frame_prepared.renderable_chunk_snapshots;
     // The timing fixture needs a dry input even if a distant streamed chunk
     // contains water. Keep the graph, water pass and both skip decisions live.
-    m_frame_water_input.draw_items.clear();
-    if (!PerfLeverProbe::current &&
-        m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
-        for (const auto& chunk : renderable_chunk_snapshots) {
-            auto it = m_scene.water.find(chunk.id);
-            if (it != m_scene.water.end() &&
-                WaterPreparationDrawConsumes(it->second.element_count) &&
-                (m_frame_far_selection.effective != FarWorldMode::Ladder ||
-                 it->second.PresentedLadderWaterEligible(m_water_pass->shader() &&
-                                                         m_water_pass->shader()->IsValid()))) {
-                glm::mat4 model = glm::translate(
-                    glm::mat4(1.0f),
-                    glm::vec3(chunk.coords * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z)));
-                m_frame_water_input.draw_items.push_back(
-                    {model, it->second.geometry, it->second.element_count});
-            }
-        }
-    }
+    const WaterDrawPreparation::Inputs inputs{
+        .chunk_order = m_chunk_order_revision,
+        .enabled = (!PerfLeverProbe::current || !PerfLeverProbe::current->dry_water) &&
+                   m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water),
+        .ladder = m_frame_far_selection.effective == FarWorldMode::Ladder,
+        .shader_ready = m_water_pass->shader() && m_water_pass->shader()->IsValid()};
+    m_water_draw_preparation.prepare(renderable_chunk_snapshots,
+                                     m_scene,
+                                     inputs,
+                                     PerformanceLevers().Enabled(PerfLever::DrawPreparationReuse),
+                                     m_last_render_pass_stats.preparation);
     // 7. SNAPSHOT THE LIT OPAQUE+SKY SCENE, THEN WATER PASS BLENDS OVER IT.
     // Water keeps depth writes off for transparency. Drawing the sky first prevents
     // cloud/aurora sky pixels from overwriting water over far-depth/background
@@ -4562,7 +4618,7 @@ void RenderPipeline::execute_stage_water(const Camera& camera) {
     if (m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)) {
         // Consume the chunk-ordered list prepared before the opaque snapshot.
         RenderContext water_ctx = make_water_context(camera);
-        const auto& water_input = m_frame_water_input;
+        const auto& water_input = m_water_draw_preparation.input();
         begin_gpu_pass_timer(GpuTimerPass::Water);
         const WaterDrawStats water_stats = m_water_pass->execute(
             water_ctx, water_input, camera, m_water_visibility_capture_enabled);
@@ -5352,7 +5408,7 @@ void RenderPipeline::clear_all_chunk_data() {
     m_near_terrain_upload_queue.clear();
     m_near_terrain_refinement.clear();
     m_water_upload_queue.clear();
-    m_frame_water_input.draw_items.clear();
+    invalidate_draw_preparation();
     m_scene.clear();
     ++m_shadow_terrain_revision;
     LUMINUMBRA_CORE_INFO("Cleared chunk render data cache");
@@ -5594,7 +5650,7 @@ void RenderPipeline::cleanup_gpu_resources() {
     m_near_terrain_upload_queue.clear();
     m_near_terrain_refinement.clear();
     m_water_upload_queue.clear();
-    m_frame_water_input.draw_items.clear();
+    invalidate_draw_preparation();
     m_mdi_stream.destroy_mdi_buffers();
     m_mdi_command_scratch.clear();
     m_mdi_command_scratch.shrink_to_fit();
@@ -5775,6 +5831,21 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
             return m_scene.chunks;
     }();
     constexpr u32 inactive_ttl = Water ? 30 : 15;
+    // Water distance affects queue priority only. A scan with no candidates,
+    // failures or inactive records has no work until one of its inputs changes.
+    // Keep the measurement above live, including on the fast path.
+    const bool current_inventory =
+        m_snapshots_valid && &chunks == &m_frame_prepared.renderable_chunk_snapshots;
+    const bool ladder = m_frame_far_selection.effective == FarWorldMode::Ladder;
+    if constexpr (Water) {
+        if (current_inventory && m_settled_water_revision == m_scene.water_revision() &&
+            m_settled_water_ladder == ladder &&
+            PerformanceLevers().Enabled(PerfLever::DrawPreparationReuse)) {
+            ++m_last_render_pass_stats.preparation.water_scans_skipped;
+            return;
+        }
+        m_settled_water_revision.reset();
+    }
     auto& resource_frame = Water ? m_water_resource_frame : m_terrain_resource_frame;
     resource_frame = NextRenderFrameStamp(resource_frame, records);
     auto& candidates = m_upload_candidate_scratch;
@@ -5880,10 +5951,12 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
 
     auto& expired = m_expired_scratch;
     expired.clear();
+    bool all_active = true;
     for (auto& [id, data] : records) {
-        if (data.last_seen_frame == resource_frame)
+        if (data.last_seen_frame == resource_frame) {
             data.frames_since_inactive = 0;
-        else {
+        } else {
+            all_active = false;
             if constexpr (!Water) {
                 m_near_terrain_refinement.forget(id);
             }
@@ -6028,6 +6101,11 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
     if (queue.size() || (!Water && m_near_terrain_upload_queue.size()))
         (Water ? stats.water_nearest_deferred_distance_sq
                : stats.terrain_nearest_deferred_distance_sq) = nearest_deferred;
+    if (Water && current_inventory && all_active && stats.water_upload_candidates == 0 &&
+        queue.size() == 0) {
+        m_settled_water_revision = m_scene.water_revision();
+        m_settled_water_ladder = ladder;
+    }
     // Release snapshot owners at the same boundary as the local candidate lists.
     candidates.clear();
     refinement_candidates.clear();
