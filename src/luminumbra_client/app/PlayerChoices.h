@@ -35,6 +35,12 @@ struct PadBinding {
 [[nodiscard]] std::string PadBindingLabel(const std::optional<PadBinding>& binding);
 [[nodiscard]] std::string MouseButtonLabel(int button);
 
+// The prompt line that names the controller's tool and what its buttons do. `button` gives
+// the name of an action's button; `species` is what seeds would plant.
+[[nodiscard]] std::string PadToolLine(Input::PadTool tool,
+                                      const std::function<std::string(InputAction)>& button,
+                                      std::string_view species);
+
 [[nodiscard]] std::optional<PadBinding> PadBindingOf(const Input::GamepadBindings& bindings,
                                                      InputAction action);
 // The compiled defaults with the saved changes on top.

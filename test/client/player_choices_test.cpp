@@ -186,8 +186,9 @@ TEST_F(PlayerChoicesTest, DeleteRemovesTheMouseButtonOfTheChosenAction) {
 }
 
 TEST_F(PlayerChoicesTest, ControllerButtonsAndChordsAreCaptured) {
-    // PutAway has no controller button until the player gives it one.
-    ASSERT_FALSE(PadBindingOf(pad_.Bindings(), InputAction::PutAway));
+    // Put away starts as the pack button held.
+    ASSERT_EQ(PadBindingOf(pad_.Bindings(), InputAction::PutAway),
+              PadBindingOf(pad_.Bindings(), InputAction::Pack));
     PadFrame({});
     bridge_.BeginPadRebind("PutAway");
     PadFrame({});
@@ -302,3 +303,40 @@ TEST(PlayerChoicesRules, ChoicesSurviveARestart) {
 }
 
 } // namespace
+
+TEST(PlayerChoicesRules, OldSavedButtonsStillLoadAndNewDefaultsGiveWay) {
+    SystemConfig config;
+    config.user().pad_binds["Jump"] = "RightBumper";
+    config.user().pad_binds["ToggleFreeCamera"] = "DpadUp";
+    config.user().pad_binds["Pack"] = "Y";
+    config.user().pad_binds["Grab"] = "Back";
+    const auto pad = ResolvePadBindings(config);
+    EXPECT_EQ(pad.Get(InputAction::Jump), GamepadButton::RightBumper);
+    EXPECT_EQ(pad.Get(InputAction::ToggleFreeCamera), GamepadButton::DpadUp);
+    EXPECT_FALSE(pad.Get(InputAction::NextTool).has_value());
+    EXPECT_FALSE(pad.Get(InputAction::InteractOther).has_value());
+    EXPECT_EQ(pad.Get(InputAction::PutAway), GamepadButton::Y) << "it follows the pack";
+    EXPECT_EQ(DescribeButtonConflicts(config), "");
+}
+
+TEST(PlayerChoicesRules, AToolActionCanBeMovedToAnyButtonOfTheTool) {
+    SystemConfig config;
+    ASSERT_EQ(BindPadButton(config, InputAction::TerrainDig, PadBinding{GamepadButton::X, {}}), "");
+    EXPECT_EQ(ResolvePadBindings(config).Get(InputAction::TerrainDig), GamepadButton::X);
+    EXPECT_NE(BindPadButton(config, InputAction::TerrainFill, PadBinding{GamepadButton::X, {}}), "")
+        << "two actions of one tool";
+}
+
+TEST(PlayerChoicesRules, TheToolLineNamesTheToolAndItsButtons) {
+    const auto button = [](InputAction action) {
+        return std::string(action == InputAction::TerrainDig ? "RT" : "LT");
+    };
+    const std::string spade =
+        Luminumbra::Client::App::PadToolLine(Client::Input::PadTool::Spade, button, "");
+    EXPECT_NE(spade.find("Spade"), std::string::npos) << spade;
+    EXPECT_NE(spade.find("<strong>RT</strong> dig"), std::string::npos) << spade;
+    EXPECT_NE(spade.find("<strong>LT</strong> fill"), std::string::npos) << spade;
+    const std::string seeds =
+        Luminumbra::Client::App::PadToolLine(Client::Input::PadTool::Seeds, button, "wheat");
+    EXPECT_NE(seeds.find("Seeds: wheat"), std::string::npos) << seeds;
+}

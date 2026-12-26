@@ -233,6 +233,7 @@ TEST_F(GamepadPlayerController, CapturedInputNeverReachesThePlayerOrReplaysAfter
     world.in_world = true;
     router.SetOwnership(world);
     pad.Bindings().Bind(InputAction::FarmPlant, GamepadButton::A);
+    pad.CycleTool(); // the seeds are in hand, so A plants rather than jumps
     std::size_t planted = 0;
     const auto step = [&](float dt) {
         const auto gate = Input::MakeGamepadGate(router);

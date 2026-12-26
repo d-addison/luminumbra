@@ -929,8 +929,9 @@ void RmlUiManager::BindEventListeners(Rml::ElementDocument* document) {
     // Pause menu (pause.rml): route resume / quit-to-menu back to main_client (it owns cursor +
     // state).
     if (document->GetId() == "pause") {
-        for (const auto& [id, action] :
-             {std::pair{"resume_btn", "resume"}, std::pair{"quit_menu_btn", "quit"}}) {
+        for (const auto& [id, action] : {std::pair{"resume_btn", "resume"},
+                                         std::pair{"free_camera_btn", "freecamera"},
+                                         std::pair{"quit_menu_btn", "quit"}}) {
             if (auto* button = document->GetElementById(id);
                 button && !button->HasAttribute("data-ui-action"))
                 AddClickSoundListener(button, [this, command = action](Rml::Event&) {

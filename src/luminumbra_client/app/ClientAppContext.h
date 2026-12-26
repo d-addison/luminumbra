@@ -53,6 +53,10 @@ namespace Luminumbra::Rendering {
 class CaptureVerdict;
 }
 
+namespace Luminumbra::Client::Input {
+class GamepadInput;
+}
+
 namespace Luminumbra::Client::App {
 
 using Rendering::CaptureFeaturePolicy;
@@ -102,6 +106,11 @@ struct HudState {
     int rebindPadModifier = -1; // bumper held first, for a two-button binding
     // A controller binding changed without the controller; the next poll applies it.
     bool padBindingsChanged = false;
+    // The controller, for its tool and its button names; the last button the player pressed
+    // was on it; and a held thing has a container in reach.
+    const Input::GamepadInput* pad = nullptr;
+    bool padLast = false;
+    bool putAwayPossible = false;
     std::string rebindStatus; // why the last rebind was refused; empty otherwise
 };
 

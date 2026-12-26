@@ -6,6 +6,7 @@
 #include "app/HudDocumentSignatures.h"
 #include "app/HudGameState.h"
 #include "app/NeedsPanel.h"
+#include "app/PlayerChoices.h"
 #include "audio/IAudioManager.h"
 #include "core/Log.h"
 #include "core/RuntimeScenarioConfig.h"
@@ -193,6 +194,29 @@ void UpdateUsePrompt(ClientAppContext& app, Luminumbra::Client::Rml_UIManager* u
     std::string prompt = std::exchange(game.usePrompt, {});
     if (app.hud.freeCamera.active())
         prompt.clear();
+    else if (app.hud.pad) {
+        // Seeds and spade stay named; going back to empty hands is said for a moment.
+        const auto tool = app.hud.pad->Tool();
+        if (tool != game.padToolShown) {
+            game.padToolShown = tool;
+            game.padToolShownUntil = glfwGetTime() + 2.0;
+        }
+        if (tool != Input::PadTool::Hands || glfwGetTime() < game.padToolShownUntil) {
+            const auto& all = game.farmSpecies.all();
+            const std::string species =
+                all.empty()
+                    ? std::string()
+                    : all[static_cast<std::size_t>(game.farmSelectedSpecies) % all.size()].id;
+            prompt = PadToolLine(
+                         tool,
+                         [&](InputAction action) {
+                             const auto bound = PadBindingOf(app.hud.pad->Bindings(), action);
+                             return bound ? PadBindingLabel(bound) : std::string();
+                         },
+                         species) +
+                     prompt;
+        }
+    }
     auto* element = uiManager ? uiManager->HostedElement("use_prompt") : nullptr;
     // A reloaded page starts hidden, whatever was shown before.
     if (element &&

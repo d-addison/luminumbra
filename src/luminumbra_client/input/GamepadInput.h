@@ -113,6 +113,37 @@ struct StickValue {
 StickValue ApplyRadialDeadzone(float x, float y, float deadzone);
 float ApplyTriggerDeadzone(float value, float deadzone);
 
+// What the controller has out. Some actions work only while their tool is out, so that one
+// button can swing in one and plant or dig in another.
+enum class PadTool : std::uint8_t {
+    Hands,
+    Seeds,
+    Spade
+};
+
+[[nodiscard]] constexpr PadTool ToolOf(InputAction action) {
+    switch (action) {
+        case InputAction::FarmPlant:
+        case InputAction::FarmCycleSpecies:
+            return PadTool::Seeds;
+        case InputAction::TerrainDig:
+        case InputAction::TerrainFill:
+            return PadTool::Spade;
+        default:
+            return PadTool::Hands;
+    }
+}
+
+// How long View is held to put the held thing away.
+inline constexpr double kPadHoldSeconds = 0.5;
+
+// What the game tells the controller about this frame.
+struct PadModeContext {
+    double seconds = 0.0;           // a clock that only increases
+    bool put_away_possible = false; // a held thing and a container in reach
+    bool noclip = false;            // the next-tool button flies up instead
+};
+
 // Rebindable action to button map. Several actions may share a button.
 //
 // An action may also be bound as a chord: a modifier button held while the action button
@@ -193,6 +224,20 @@ public:
     GamepadBindings& Bindings() {
         return m_bindings;
     }
+    void SetModeContext(const PadModeContext& context) {
+        m_context = context;
+    }
+    [[nodiscard]] PadTool Tool() const {
+        return m_tool;
+    }
+    void CycleTool();
+    void ResetTool() {
+        m_tool = PadTool::Hands;
+    }
+    // Start went down in the last poll, in play or on a screen. It opens and closes the menu.
+    [[nodiscard]] bool MenuPressed() const {
+        return m_menuPressed;
+    }
     const GamepadBindings& Bindings() const {
         return m_bindings;
     }
@@ -221,6 +266,14 @@ private:
     GamepadButtonSet m_navigationHeld;
     GamepadButtonSet m_navigationPressed;
     GamepadButtonSet m_quarantined;
+    void ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted);
+    void ApplyTool(GamepadFrame& frame);
+
+    PadModeContext m_context;
+    PadTool m_tool = PadTool::Hands;
+    std::optional<double> m_holdSince; // a press on the pack button that may become a hold
+    bool m_holdFired = false;
+    bool m_menuPressed = false;
     bool m_leftStickQuarantined = false;
     bool m_rightStickQuarantined = false;
 };

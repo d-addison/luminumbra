@@ -194,6 +194,8 @@ void char_callback(GLFWwindow* window, unsigned int codepoint) {
 }
 void mouse_button_callback(GLFWwindow* window, int button, int action, int mods) {
     auto& b = CallbackBindings(window);
+    if (action == GLFW_PRESS)
+        b.app->hud.padLast = false;
     RefreshInputOwnership(window);
     const auto owner =
         b.router ? b.router->MouseButton(button, action == GLFW_PRESS) : InputOwner::Gameplay;
@@ -307,6 +309,12 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
         return;
     }
     const auto owner = b.router->NavigationOwner();
+    // Start opens the menu from play and closes it again.
+    if (pad.MenuPressed() && b.in_world &&
+        (owner == InputOwner::Gameplay || (owner == InputOwner::RmlUi && b.app->hud.paused))) {
+        SetGamePaused(window, !b.app->hud.paused);
+        return;
+    }
     const auto pressed = pad.NavigationPresses();
     if (pressed.none() || owner == InputOwner::Unfocused || owner == InputOwner::Gameplay)
         return;
@@ -345,6 +353,8 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
 void key_callback(GLFWwindow* window, int key, int scancode, int action, int mods) {
     InputCallbackBindings& bindings = CallbackBindings(window);
     ClientAppContext& app = *bindings.app;
+    if (action == GLFW_PRESS)
+        app.hud.padLast = false;
     luminumbra::core::SystemConfig& systemConfig = *bindings.systemConfig;
     WindowState& windowState = *bindings.windowState;
     Luminumbra::Client::Rml_UIManager* uiManager = bindings.uiManager->get();

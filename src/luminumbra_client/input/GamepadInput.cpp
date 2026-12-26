@@ -55,8 +55,7 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::Sprint, GamepadButton::LeftStick);
     bindings.Bind(InputAction::NoclipUp, GamepadButton::RightBumper);
     bindings.Bind(InputAction::NoclipDown, GamepadButton::LeftBumper);
-    bindings.Bind(InputAction::ToggleFreeCamera, GamepadButton::DpadUp);
-    bindings.Bind(InputAction::Screenshot, GamepadButton::RightTrigger);
+    bindings.Bind(InputAction::Screenshot, GamepadButton::A);
     // Body controls. Plain buttons first, then chords on the left bumper (which keeps its
     // plain NoclipDown binding while no chord is engaged).
     bindings.Bind(InputAction::Use, GamepadButton::RightTrigger);
@@ -68,6 +67,13 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::PaceUp, GamepadButton::DpadRight);
     bindings.Bind(InputAction::Interact, GamepadButton::DpadDown);
     bindings.Bind(InputAction::Pack, GamepadButton::Back);
+    bindings.Bind(InputAction::PutAway, GamepadButton::Back); // held, see ApplyHold
+    bindings.Bind(InputAction::InteractOther, GamepadButton::DpadUp);
+    bindings.Bind(InputAction::NextTool, GamepadButton::RightBumper);
+    bindings.Bind(InputAction::FarmPlant, GamepadButton::RightTrigger);
+    bindings.Bind(InputAction::FarmCycleSpecies, GamepadButton::LeftTrigger);
+    bindings.Bind(InputAction::TerrainDig, GamepadButton::RightTrigger);
+    bindings.Bind(InputAction::TerrainFill, GamepadButton::LeftTrigger);
     constexpr GamepadButton kChord = GamepadButton::LeftBumper;
     bindings.Bind(InputAction::LeanLeft, GamepadButton::LeftTrigger, kChord);
     bindings.Bind(InputAction::LeanRight, GamepadButton::RightTrigger, kChord);
@@ -136,6 +142,7 @@ bool GamepadInput::NavigationPressed(InputAction action) const {
 GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     GamepadFrame frame;
     m_navigationPressed.reset();
+    m_menuPressed = false;
     const GamepadRawState raw = m_backend.Poll();
     const bool connected = raw.connected && raw.device_id >= 0;
     const bool swapped = m_connected && connected && raw.device_id != m_device;
@@ -149,6 +156,8 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
         m_navigationHeld.reset();
         m_quarantined.reset();
         m_triggerDown.reset();
+        m_holdSince.reset();
+        m_holdFired = false;
         m_leftStickQuarantined = false;
         m_rightStickQuarantined = false;
     }
@@ -188,6 +197,8 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     // while gameplay is blocked, never a button held across a screen change.
     if (!fresh && !gate.gameplay_allowed)
         m_navigationPressed = down & ~m_navigationHeld;
+    m_menuPressed = !fresh && down.test(Index(GamepadButton::Start)) &&
+                    !m_navigationHeld.test(Index(GamepadButton::Start));
     m_navigationHeld = down;
 
     // A fresh device starts with everything it already holds quarantined, and so does any
@@ -199,6 +210,8 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
     }
     if (!gate.gameplay_allowed) {
         m_previous.reset();
+        m_holdSince.reset();
+        m_holdFired = false;
         return frame;
     }
 
@@ -277,7 +290,111 @@ GamepadFrame GamepadInput::Poll(const GamepadGate& gate) {
         frame.held.set(i, !shadowed && effective.test(bit));
         frame.pressed.set(i, !shadowed && newly_down.test(bit));
     }
+    ApplyHold(frame, down, revision_changed);
+    ApplyTool(frame);
     return frame;
+}
+
+void GamepadInput::CycleTool() {
+    m_tool = m_tool == PadTool::Hands   ? PadTool::Seeds
+             : m_tool == PadTool::Seeds ? PadTool::Spade
+                                        : PadTool::Hands;
+    // A button already down does nothing in the new tool until it is let go.
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        const auto action = static_cast<InputAction>(i);
+        const auto button = m_bindings.Get(action);
+        if (button && ToolOf(action) != PadTool::Hands && m_navigationHeld.test(Index(*button)))
+            m_quarantined.set(Index(*button));
+    }
+}
+
+// Where the pack and put away share a button, a tap opens the pack and a hold puts away.
+// The tap acts when the button comes up, and only while a hold is possible.
+void GamepadInput::ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted) {
+    constexpr auto kPack = static_cast<std::size_t>(InputAction::Pack);
+    constexpr auto kPutAway = static_cast<std::size_t>(InputAction::PutAway);
+    const auto button = m_bindings.Get(InputAction::Pack);
+    if (!button || m_bindings.Get(InputAction::PutAway) != button ||
+        m_bindings.Modifier(InputAction::PutAway) != m_bindings.Modifier(InputAction::Pack)) {
+        m_holdSince.reset();
+        m_holdFired = false;
+        return;
+    }
+    const bool pressed = frame.pressed.test(kPack);
+    frame.pressed.reset(kPutAway);
+    frame.held.reset(kPutAway);
+    if (pressed && m_context.put_away_possible) {
+        m_holdSince = m_context.seconds;
+        m_holdFired = false;
+    }
+    if (!m_holdSince)
+        return;
+    frame.pressed.reset(kPack);
+    frame.held.reset(kPack);
+    // The same button finishing a chord, such as cancel, is neither a tap nor a hold.
+    bool chorded = false;
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        const auto action = static_cast<InputAction>(i);
+        chorded |= i != kPack && i != kPutAway && frame.held.test(i) &&
+                   m_bindings.Modifier(action) && m_bindings.Get(action) == button;
+    }
+    const bool still_down = down.test(Index(*button));
+    if (interrupted || chorded) {
+        m_holdSince.reset();
+        m_holdFired = false;
+    } else if (!still_down) {
+        if (!m_holdFired) {
+            frame.pressed.set(kPack);
+            frame.held.set(kPack);
+        }
+        m_holdSince.reset();
+        m_holdFired = false;
+    } else if (!m_holdFired && m_context.seconds - *m_holdSince >= kPadHoldSeconds) {
+        m_holdFired = true;
+        frame.pressed.set(kPutAway);
+        frame.held.set(kPutAway);
+    }
+}
+
+// An action of a tool that shares its button with something else works only while that tool
+// is out, and then it alone has the button. One with a button to itself always works.
+void GamepadInput::ApplyTool(GamepadFrame& frame) {
+    constexpr auto kNext = static_cast<std::size_t>(InputAction::NextTool);
+    if (m_context.noclip) {
+        frame.pressed.reset(kNext);
+        frame.held.reset(kNext);
+    }
+    const auto same = [&](InputAction a, InputAction b) {
+        return m_bindings.Get(a) == m_bindings.Get(b) &&
+               m_bindings.Modifier(a) == m_bindings.Modifier(b);
+    };
+    GamepadActionSet off;
+    for (std::size_t i = 0; i < kInputActionCount; ++i) {
+        const auto action = static_cast<InputAction>(i);
+        if (ToolOf(action) == PadTool::Hands || !m_bindings.Get(action))
+            continue;
+        GamepadActionSet others;
+        for (std::size_t j = 0; j < kInputActionCount; ++j) {
+            const auto other = static_cast<InputAction>(j);
+            if (ToolOf(other) != ToolOf(action) && same(action, other))
+                others.set(j);
+        }
+        if (others.none())
+            continue;
+        if (ToolOf(action) != m_tool) {
+            off.set(i);
+            continue;
+        }
+        off |= others;
+        if (*m_bindings.Get(action) == GamepadButton::LeftTrigger)
+            frame.left_trigger = 0.0f;
+        else if (*m_bindings.Get(action) == GamepadButton::RightTrigger)
+            frame.right_trigger = 0.0f;
+    }
+    frame.held &= ~off;
+    frame.pressed &= ~off;
+    if (frame.pressed.test(kNext))
+        CycleTool();
 }
 
 } // namespace Luminumbra::Client::Input

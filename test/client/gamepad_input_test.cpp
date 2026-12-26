@@ -172,18 +172,18 @@ TEST(GamepadInputFrame, TriggersAreDigitalWithHysteresisAndAnalog) {
     EXPECT_GT(frame.right_trigger, 0.0f);
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.9f);
     frame = rig.Poll();
-    EXPECT_TRUE(Pressed(frame, InputAction::Screenshot));
-    EXPECT_TRUE(Held(frame, InputAction::Screenshot));
+    EXPECT_TRUE(Pressed(frame, InputAction::Use));
+    EXPECT_TRUE(Held(frame, InputAction::Use));
     // Inside the hysteresis band the trigger stays down without a second press.
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.5f);
     frame = rig.Poll();
-    EXPECT_TRUE(Held(frame, InputAction::Screenshot));
-    EXPECT_FALSE(Pressed(frame, InputAction::Screenshot));
+    EXPECT_TRUE(Held(frame, InputAction::Use));
+    EXPECT_FALSE(Pressed(frame, InputAction::Use));
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.1f);
     frame = rig.Poll();
-    EXPECT_FALSE(Held(frame, InputAction::Screenshot));
+    EXPECT_FALSE(Held(frame, InputAction::Use));
     rig.backend.Axis(GamepadAxis::RightTrigger, 0.9f);
-    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Screenshot));
+    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Use));
 }
 
 TEST(GamepadInputFrame, PressedIsEdgeTriggeredAndHeldIsLevel) {
@@ -205,7 +205,8 @@ TEST(GamepadInputFrame, PressedIsEdgeTriggeredAndHeldIsLevel) {
 TEST(GamepadBindingsTest, DefaultsRebindUnbindAndShare) {
     const GamepadBindings defaults = GamepadBindings::Defaults();
     EXPECT_EQ(defaults.Get(InputAction::Jump), GamepadButton::A);
-    EXPECT_FALSE(defaults.Get(InputAction::FarmPlant).has_value());
+    EXPECT_EQ(defaults.Get(InputAction::FarmPlant), GamepadButton::RightTrigger);
+    EXPECT_FALSE(defaults.Get(InputAction::FarmWater).has_value()) << "use does it";
     EXPECT_EQ(defaults.Get(InputAction::Interact), GamepadButton::DpadDown);
     EXPECT_EQ(defaults.Get(InputAction::Pack), GamepadButton::Back);
 
@@ -753,5 +754,159 @@ TEST(GameInputHotplug, ReusedDeviceBetweenPollsQuarantinesHeldButtonsAndSticks) 
     reading.buttons = 4;
     EXPECT_TRUE(Pressed(poll(), InputAction::Jump));
 }
+
+void Set(Rig& rig, GamepadButton button, bool down) {
+    if (button == GamepadButton::LeftTrigger)
+        rig.backend.Axis(GamepadAxis::LeftTrigger, down ? 0.9f : 0.0f);
+    else if (button == GamepadButton::RightTrigger)
+        rig.backend.Axis(GamepadAxis::RightTrigger, down ? 0.9f : 0.0f);
+    else if (down)
+        rig.backend.Press(button);
+    else
+        rig.backend.Release(button);
+}
+
+void SelectTool(Rig& rig, PadTool tool) {
+    while (rig.pad.Tool() != tool)
+        rig.pad.CycleTool();
+}
+
+GamepadFrame PressOnce(Rig& rig, GamepadButton button) {
+    Set(rig, button, true);
+    const GamepadFrame frame = rig.Poll();
+    Set(rig, button, false);
+    rig.Poll();
+    return frame;
+}
+
+TEST(GamepadTools, EveryPlayActionIsReachedWithTheControllerAlone) {
+    const GamepadBindings defaults = GamepadBindings::Defaults();
+    for (const auto& def : kInputActionDefs) {
+        const InputAction action = def.action;
+        SCOPED_TRACE(def.name);
+        switch (action) {
+            case InputAction::MoveForward: // the left stick
+            case InputAction::MoveBack:
+            case InputAction::MoveLeft:
+            case InputAction::MoveRight:
+            case InputAction::FarmWater: // use, on the plant
+            case InputAction::FarmFertilize:
+            case InputAction::FarmHarvest:
+            case InputAction::ToggleFreeCamera: // the pause menu
+            case InputAction::ToggleNoclip:     // a developer command
+                continue;
+            default:
+                break;
+        }
+        const auto button = defaults.Get(action);
+        ASSERT_TRUE(button.has_value());
+        Rig rig;
+        SelectTool(rig, ToolOf(action));
+        PadModeContext context;
+        context.put_away_possible = true;
+        context.noclip = action == InputAction::NoclipUp;
+        rig.pad.SetModeContext(context);
+        if (const auto modifier = defaults.Modifier(action)) {
+            Set(rig, *modifier, true);
+            rig.Poll();
+        }
+        Set(rig, *button, true);
+        GamepadFrame frame = rig.Poll();
+        if (action == InputAction::PutAway) {
+            context.seconds = kPadHoldSeconds;
+            rig.pad.SetModeContext(context);
+            frame = rig.Poll();
+        } else if (action == InputAction::Pack) {
+            Set(rig, *button, false);
+            frame = rig.Poll();
+        }
+        EXPECT_TRUE(Pressed(frame, action));
+    }
+}
+
+TEST(GamepadTools, OneButtonDoesOneThingInEachTool) {
+    for (const PadTool tool : {PadTool::Hands, PadTool::Seeds, PadTool::Spade}) {
+        for (std::size_t b = 0; b < kGamepadButtonCount; ++b) {
+            SCOPED_TRACE(testing::Message()
+                         << "tool " << static_cast<int>(tool) << " button " << b);
+            Rig rig;
+            SelectTool(rig, tool);
+            const GamepadFrame frame = PressOnce(rig, static_cast<GamepadButton>(b));
+            int acting = 0;
+            for (const auto& def : kInputActionDefs) {
+                // These work only in noclip or the free camera.
+                if (def.action != InputAction::NoclipUp && def.action != InputAction::NoclipDown &&
+                    def.action != InputAction::Screenshot)
+                    acting += Pressed(frame, def.action) ? 1 : 0;
+            }
+            EXPECT_LE(acting, 1);
+        }
+    }
+}
+
+TEST(GamepadTools, ATriggerNeverBothUsesTheToolAndTheHand) {
+    Rig rig;
+    SelectTool(rig, PadTool::Spade);
+    Set(rig, GamepadButton::RightTrigger, true);
+    GamepadFrame frame = rig.Poll();
+    EXPECT_TRUE(Pressed(frame, InputAction::TerrainDig));
+    EXPECT_FALSE(Held(frame, InputAction::Use));
+    EXPECT_FALSE(Held(frame, InputAction::FarmPlant));
+    EXPECT_EQ(frame.right_trigger, 0.0f);
+
+    // The trigger stays down while the tool changes: it does nothing until let go.
+    Set(rig, GamepadButton::RightBumper, true);
+    rig.Poll();
+    EXPECT_EQ(rig.pad.Tool(), PadTool::Hands);
+    frame = rig.Poll();
+    EXPECT_FALSE(Held(frame, InputAction::Use));
+    Set(rig, GamepadButton::RightBumper, false);
+    Set(rig, GamepadButton::RightTrigger, false);
+    rig.Poll();
+    Set(rig, GamepadButton::RightTrigger, true);
+    frame = rig.Poll();
+    EXPECT_TRUE(Pressed(frame, InputAction::Use));
+    EXPECT_FALSE(Held(frame, InputAction::TerrainDig));
+}
+
+TEST(GamepadTools, ViewTappedOpensThePackAndHeldPutsAway) {
+    Rig rig;
+    PadModeContext context;
+    context.put_away_possible = true;
+    const auto at = [&](double seconds) {
+        context.seconds = seconds;
+        rig.pad.SetModeContext(context);
+        return rig.Poll();
+    };
+    Set(rig, GamepadButton::Back, true);
+    EXPECT_FALSE(Held(at(1.0), InputAction::Pack)) << "not before it is let go";
+    Set(rig, GamepadButton::Back, false);
+    GamepadFrame frame = at(1.1);
+    EXPECT_TRUE(Pressed(frame, InputAction::Pack));
+    EXPECT_FALSE(Held(frame, InputAction::PutAway));
+
+    Set(rig, GamepadButton::Back, true);
+    at(2.0);
+    frame = at(2.0 + kPadHoldSeconds);
+    EXPECT_TRUE(Pressed(frame, InputAction::PutAway));
+    EXPECT_FALSE(Held(frame, InputAction::Pack));
+    Set(rig, GamepadButton::Back, false);
+    EXPECT_FALSE(Held(at(3.0), InputAction::Pack)) << "a hold is not also a tap";
+
+    // Nothing to put away: the pack opens as the button goes down.
+    context.put_away_possible = false;
+    Set(rig, GamepadButton::Back, true);
+    EXPECT_TRUE(Pressed(at(4.0), InputAction::Pack));
+}
+
+TEST(GamepadTools, StartIsSeenInPlayOnce) {
+    Rig rig;
+    Set(rig, GamepadButton::Start, true);
+    rig.Poll();
+    EXPECT_TRUE(rig.pad.MenuPressed());
+    rig.Poll();
+    EXPECT_FALSE(rig.pad.MenuPressed());
+}
+
 } // namespace
 } // namespace Luminumbra::Client::Input

@@ -62,6 +62,8 @@ struct HudGameState {
     PlantUse plantUse;
     std::string usePrompt;
     std::string usePromptShown;
+    Input::PadTool padToolShown = Input::PadTool::Hands;
+    double padToolShownUntil = 0.0; // glfwGetTime
     // The body whose needs are shown: the player's own, alone or visiting. 0 for none.
     std::uint64_t needsBody = 0;
     NeedsDisplay needs;

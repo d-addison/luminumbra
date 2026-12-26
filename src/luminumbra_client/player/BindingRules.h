@@ -4,6 +4,7 @@
 
 #include "BodyBindings.h"
 #include "InputActions.h"
+#include "input/GamepadInput.h"
 
 #include <string>
 
@@ -42,6 +43,17 @@ namespace Luminumbra::Client {
     return MayShareKey(a, b) ||
            (WorksDetachedOnly(a) && !WorksDetachedOnly(b) && HasBodyMeaning(b)) ||
            (WorksDetachedOnly(b) && !WorksDetachedOnly(a) && HasBodyMeaning(a));
+}
+
+// On the controller the pack button is also held to put away, the next-tool button flies up
+// in noclip, and a tool's actions have their buttons only while that tool is out.
+[[nodiscard]] inline bool MaySharePadButton(InputAction a, InputAction b) {
+    const auto pair = [&](InputAction x, InputAction y) {
+        return (a == x && b == y) || (a == y && b == x);
+    };
+    return MayShareButton(a, b) || pair(InputAction::Pack, InputAction::PutAway) ||
+           pair(InputAction::NextTool, InputAction::NoclipUp) ||
+           Input::ToolOf(a) != Input::ToolOf(b);
 }
 
 // "FarmCycleSpecies" -> "farm cycle species". A few names need more than their words.

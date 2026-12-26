@@ -72,10 +72,12 @@ std::string Join(const std::optional<PadBinding>& binding, const char* between, 
 
 // The first other listed action for which `same` holds and which may not share a button.
 template<class Same>
-const InputActionDef* FindButtonConflict(InputAction action, const Same& same) {
+const InputActionDef* FindButtonConflict(InputAction action,
+                                         const Same& same,
+                                         bool (*may_share)(InputAction, InputAction)) {
     for (const auto& def : kInputActionDefs)
         if (def.action != action && ListedInSettings(def.action) && same(def.action) &&
-            !MayShareButton(action, def.action))
+            !may_share(action, def.action))
             return &def;
     return nullptr;
 }
@@ -143,6 +145,36 @@ std::string MouseButtonLabel(int button) {
     }
 }
 
+std::string PadToolLine(Input::PadTool tool,
+                        const std::function<std::string(InputAction)>& button,
+                        std::string_view species) {
+    const auto verb = [&](InputAction action, const char* what) {
+        const std::string name = button(action);
+        return name.empty() ? std::string()
+                            : " &#183; <strong>" + name + "</strong> " + std::string(what);
+    };
+    switch (tool) {
+        case Input::PadTool::Seeds: {
+            std::string line = "<div>Seeds";
+            if (!species.empty()) {
+                line += ": ";
+                for (const char c : species)
+                    line += c == '<'   ? std::string("&lt;")
+                            : c == '&' ? std::string("&amp;")
+                                       : std::string(1, c);
+            }
+            return line + verb(InputAction::FarmPlant, "plant") +
+                   verb(InputAction::FarmCycleSpecies, "change seed") + "</div>";
+        }
+        case Input::PadTool::Spade:
+            return "<div>Spade" + verb(InputAction::TerrainDig, "dig") +
+                   verb(InputAction::TerrainFill, "fill") + "</div>";
+        case Input::PadTool::Hands:
+            break;
+    }
+    return "<div>Hands</div>";
+}
+
 std::optional<PadBinding> PadBindingOf(const Input::GamepadBindings& bindings, InputAction action) {
     const auto button = bindings.Get(action);
     if (!button)
@@ -166,6 +198,26 @@ Input::GamepadBindings ResolvePadBindings(const Config& config) {
             bindings.Unbind(def.action);
         // Unreadable text keeps the default.
     }
+    // Put away is the pack button held, wherever the player moved the pack.
+    if (!saved.contains("PutAway")) {
+        if (const auto pack = PadBindingOf(bindings, InputAction::Pack); !pack)
+            bindings.Unbind(InputAction::PutAway);
+        else if (pack->modifier)
+            bindings.Bind(InputAction::PutAway, pack->button, *pack->modifier);
+        else
+            bindings.Bind(InputAction::PutAway, pack->button);
+    }
+    // A default added since the player chose a button gives way to the player's choice.
+    for (const auto& def : kInputActionDefs) {
+        const auto binding = PadBindingOf(bindings, def.action);
+        if (!binding || saved.contains(def.name))
+            continue;
+        for (const auto& other : kInputActionDefs)
+            if (other.action != def.action && saved.contains(other.name) &&
+                PadBindingOf(bindings, other.action) == binding &&
+                !MaySharePadButton(def.action, other.action))
+                bindings.Unbind(def.action);
+    }
     return bindings;
 }
 
@@ -177,7 +229,7 @@ std::string BindMouseButton(Config& config, InputAction action, int button) {
     if (button != kNoMouseButton) {
         const auto mouse = ResolveMouseButtons(config);
         if (const auto* other = FindButtonConflict(
-                action, [&](InputAction a) { return mouse[Index(a)] == button; }))
+                action, [&](InputAction a) { return mouse[Index(a)] == button; }, &MayShareButton))
             return Refusal("that mouse button", *other);
     }
     config.user().mouse_binds[kInputActionDefs[Index(action)].name] = button;
@@ -191,7 +243,9 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
     if (binding) {
         const auto pad = ResolvePadBindings(config);
         if (const auto* other = FindButtonConflict(
-                action, [&](InputAction a) { return PadBindingOf(pad, a) == binding; }))
+                action,
+                [&](InputAction a) { return PadBindingOf(pad, a) == binding; },
+                &MaySharePadButton))
             return Refusal("that controller button", *other);
     }
     config.user().pad_binds[kInputActionDefs[Index(action)].name] = PadBindingText(binding);
@@ -211,13 +265,14 @@ std::string DescribeButtonConflicts(const Config& config) {
             continue;
         const auto held = PadBindingOf(pad, def.action);
         for (const auto& other : kInputActionDefs) {
-            if (other.action <= def.action || !ListedInSettings(other.action) ||
-                MayShareButton(def.action, other.action))
+            if (other.action <= def.action || !ListedInSettings(other.action))
                 continue;
-            if (mouse[Index(def.action)] != kNoMouseButton &&
+            if (!MayShareButton(def.action, other.action) &&
+                mouse[Index(def.action)] != kNoMouseButton &&
                 mouse[Index(def.action)] == mouse[Index(other.action)])
                 note("Actions share a mouse button: ", def.action, other.action);
-            if (held && held == PadBindingOf(pad, other.action))
+            if (!MaySharePadButton(def.action, other.action) && held &&
+                held == PadBindingOf(pad, other.action))
                 note("Actions share a controller button: ", def.action, other.action);
         }
     }

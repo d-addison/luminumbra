@@ -1361,6 +1361,14 @@ struct PlayerVerbs {
         previous = now;
         return fired;
     }
+    // What a prompt calls an action: the controller button if the controller was used last.
+    [[nodiscard]] std::string Label(Luminumbra::Client::InputAction action) const {
+        namespace App = Luminumbra::Client::App;
+        if (app.hud.padLast && app.hud.pad)
+            if (const auto bound = App::PadBindingOf(app.hud.pad->Bindings(), action))
+                return App::PadBindingLabel(bound);
+        return KeyDisplayLabel(player.key(action));
+    }
     // False when the sound engine has nothing for it, so the older recording plays instead.
     bool Send(Luminumbra::Client::Audio::WorldSound sound, const glm::vec3& at) const {
         sound.state.position = at;
@@ -1461,8 +1469,6 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     auto& game = *verbs.app.hud.game;
-    const int use_key = verbs.player.key(IA::Interact);
-    const int other_key = verbs.player.key(IA::InteractOther);
     const bool use = verbs.Down(IA::Interact);
     const bool other = verbs.Down(IA::InteractOther);
     const auto* hearth =
@@ -1483,8 +1489,10 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
             result.status != Luminumbra::Commands::Status::Ok)
             LUMINUMBRA_CORE_WARN("Hearth: {}", result.message);
     }
-    game.usePrompt = App::HearthPrompt(
-        offer, KeyDisplayLabel(use_key), KeyDisplayLabel(other_key), game.hearthUse.Progress());
+    game.usePrompt = App::HearthPrompt(offer,
+                                       verbs.Label(IA::Interact),
+                                       verbs.Label(IA::InteractOther),
+                                       game.hearthUse.Progress());
     return true;
 }
 
@@ -1503,7 +1511,7 @@ static std::optional<Luminumbra::Client::App::PlantVerb> UsePlantOrFood(const Pl
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     auto& game = *verbs.app.hud.game;
-    const std::string use_key = KeyDisplayLabel(verbs.player.key(IA::Interact));
+    const std::string use_key = verbs.Label(IA::Interact);
     const bool use = verbs.Down(IA::Interact);
     const bool pressed = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
     const auto* world = verbs.session.GetWorldSystem();
@@ -1731,13 +1739,12 @@ static bool HandlePropVerbs(
     const auto held = props->HeldBy(body);
     const auto sight =
         App::PropInSight(*props, eye, front, App::kPropSightMetres, held ? held->id : 0);
-    verbs.app.hud.game->usePrompt =
-        App::PropPrompt(*props,
-                        held,
-                        sight,
-                        {.take = KeyDisplayLabel(verbs.player.key(IA::Interact)),
-                         .toss = KeyDisplayLabel(verbs.player.key(IA::Throw)),
-                         .strike = KeyDisplayLabel(verbs.player.key(IA::Melee))});
+    verbs.app.hud.game->usePrompt = App::PropPrompt(*props,
+                                                    held,
+                                                    sight,
+                                                    {.take = verbs.Label(IA::Interact),
+                                                     .toss = verbs.Label(IA::Throw),
+                                                     .strike = verbs.Label(IA::Melee)});
     if (use && held)
         send(App::PropVerb::Release, App::PropSetDownAim(*props, held->id, ground, eye, front));
     else if (use && sight)
@@ -1756,6 +1763,7 @@ static bool HandleContainerVerbs(const PlayerVerbs& verbs,
     auto& game = *verbs.app.hud.game;
     auto& edges = verbs.app.interactions;
     const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
+    verbs.app.hud.putAwayPossible = App::ContainerScreen::CanPutAway(hands);
     if (verbs.Pressed(IA::PutAway, edges.putAway))
         game.containerScreen.PutAway(hands, now);
     if (verbs.Pressed(IA::Pack, edges.pack) && game.containerScreen.OpenPack(hands)) {
@@ -1768,8 +1776,8 @@ static bool HandleContainerVerbs(const PlayerVerbs& verbs,
             : App::ContainerInSight(hands, glm::dvec3(verbs.Eye()), glm::dvec3(verbs.camera.Front));
     if (!seen)
         return false;
-    game.usePrompt = App::ContainerPrompt(
-        *seen, *verbs.session.PlacedContainers(), KeyDisplayLabel(verbs.player.key(IA::Interact)));
+    game.usePrompt =
+        App::ContainerPrompt(*seen, *verbs.session.PlacedContainers(), verbs.Label(IA::Interact));
     if (use) {
         game.containerScreen.Open(hands, seen->id, now);
         Luminumbra::Client::App::SetContainerOpen(verbs.window, seen->id);
@@ -2082,6 +2090,7 @@ int main(int argc, char* argv[]) {
         LUMINUMBRA_CORE_WARN("GameInput unavailable: {}. Falling back to GLFW.",
                              gamepad.fallback_reason);
     Luminumbra::Client::Input::GamepadInput gamepadInput(*gamepad.backend);
+    bool tool_key_was_down = false;
     RuntimePathOptions path_options;
     std::filesystem::path root_dir;
     try {
@@ -4020,6 +4029,7 @@ int main(int argc, char* argv[]) {
     // Player ownership marks a live gameplay presentation. Retiring it is the
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
+        gamepadInput.ResetTool();
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
@@ -4974,6 +4984,9 @@ int main(int argc, char* argv[]) {
             Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
                 if (act == "resume") {
                     SetGamePaused(window, false);
+                } else if (act == "freecamera") {
+                    SetGamePaused(window, false);
+                    SetFreeCamera(window, true);
                 } else if (act == "quit" && gameSession.visiting()) {
                     // The host keeps the world. update_visit shows the menu.
                     together->Leave();
@@ -7156,7 +7169,25 @@ int main(int argc, char* argv[]) {
         const auto padGate = Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter);
         Luminumbra::Client::Input::GamepadFrame gamepadFrame;
         if (!scenario_config.active()) {
+            const bool put_away = std::exchange(g_app.hud.putAwayPossible, false);
+            gamepadInput.SetModeContext(
+                {glfwGetTime(), put_away, g_localPlayer && g_localPlayer->Host().Detached()});
             gamepadFrame = gamepadInput.Poll(padGate);
+            g_app.hud.pad = &gamepadInput;
+            // The next tool has no key unless the player gives it one.
+            const int tool_key =
+                g_localPlayer ? g_localPlayer->Host().key(Luminumbra::Client::InputAction::NextTool)
+                              : GLFW_KEY_UNKNOWN;
+            const bool tool_down = tool_key != GLFW_KEY_UNKNOWN &&
+                                   uiInputRouter.GameplayKeyAllowed(tool_key) &&
+                                   glfwGetKey(window, tool_key) == GLFW_PRESS;
+            if (tool_down && !std::exchange(tool_key_was_down, tool_down))
+                gamepadInput.CycleTool();
+            tool_key_was_down = tool_down;
+            if (gamepadFrame.pressed.any() || gamepadFrame.move_x != 0.0f ||
+                gamepadFrame.move_y != 0.0f || gamepadFrame.look_x != 0.0f ||
+                gamepadFrame.look_y != 0.0f)
+                g_app.hud.padLast = true;
             DispatchUiNavigation(window, gamepadInput);
         }
         if (g_uiManager) {
