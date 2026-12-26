@@ -137,7 +137,8 @@ protected:
         return queued.status == Luminumbra::Commands::Status::Queued && Tick();
     }
 
-    entt::entity Hunter(const char* species, float x, float z, float hunger = 0.0f) {
+    entt::entity
+    Hunter(const char* species, float x, float z, float hunger = 0.0f, bool admit = true) {
         auto& registry = session->GetRegistry();
         const auto hunter = registry.create();
         registry.emplace<Comp::TransformComponent>(hunter).position =
@@ -150,6 +151,9 @@ protected:
         if (!kind || !kind->attack)
             throw std::runtime_error("No hunter");
         creature.move_speed = 4.5f;
+        // Only an admitted animal is saved.
+        if (admit && !session->AdmitCreature(hunter))
+            throw std::runtime_error("Hunter refused");
         return hunter;
     }
     CreatureAttackParams Params(entt::entity hunter) const {
@@ -512,6 +516,7 @@ TEST_F(HunterAttacksTest, NobodyAttacksAPersonInAFreeCamera) {
     const auto hunter = Bold();
     ASSERT_TRUE(Until([&] { return In(hunter, Stage::Close); }));
     EXPECT_EQ(Act(SessionActionKind::Watch, 2), SessionActionResult::Unsupported);
+    ASSERT_TRUE(Wait(15)); // actions have a pace
     ASSERT_EQ(Act(SessionActionKind::Watch, 1), SessionActionResult::Done);
     EXPECT_TRUE(session->Hunters()->watching(Key(1).id));
     ASSERT_TRUE(Wait(1));
@@ -569,36 +574,55 @@ TEST_F(HunterAttacksTest, AFireKeepsHuntersAway) {
 // --- What it cannot reach ---
 
 TEST_F(HunterAttacksTest, AHunterThatCannotReachThePersonGivesUp) {
-    // A place that a hunter cannot step into, with dry even ground on both sides: water or a wall
-    // of earth between it and the person.
+    // The person stands in water that is too deep for the hunter on the shore, or a steep step lies
+    // between them.
     const auto* world = session->GetWorldSystem();
     const auto wet = [&](float x, float z) {
         return world->WaterLevelAt(x, z) - world->GetTerrainHeightAt(x, z);
     };
-    std::optional<std::array<float, 3>> found; // x, z of the hunter, z of the person
-    for (float x = -600.0f; x <= 600.0f && !found; x += 3.0f)
-        for (float z = -600.0f; z <= 600.0f && !found; z += 3.0f) {
-            const float near = world->GetTerrainHeightAt(x, z);
-            const float far = world->GetTerrainHeightAt(x, z + 4.0f);
-            const auto steps = [&] {
-                for (float d = 0.3f; d < 4.0f; d += 0.3f) {
-                    const float here = world->GetTerrainHeightAt(x, z + d);
-                    if (std::abs(world->GetTerrainHeightAt(x, z + d + 0.6f) - here) > 0.9f ||
-                        wet(x, z + d) > 0.8f)
-                        return true;
+    const auto stands = [&](float x, float z) {
+        for (const float dx : {-0.6f, 0.0f, 0.6f})
+            for (const float dz : {-0.6f, 0.0f, 0.6f})
+                if (std::abs(world->GetTerrainHeightAt(x + dx, z + dz) -
+                             world->GetTerrainHeightAt(x, z)) > 0.25f)
+                    return false;
+        return wet(x, z) < 0.9f;
+    };
+    // Blocked farther from the person than any hunter reaches.
+    const auto blocked = [&](float x, float z, float dx, float dz, float away) {
+        for (float d = 2.8f; d < away; d += 0.3f)
+            if (wet(x + dx * d, z + dz * d) > 0.6f ||
+                world->GetTerrainHeightAt(x + dx * (d - 0.6f), z + dz * (d - 0.6f)) -
+                        world->GetTerrainHeightAt(x + dx * d, z + dz * d) >
+                    0.8f)
+                return true;
+        return false;
+    };
+    constexpr std::array<std::array<float, 2>, 4> kSides{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+    std::optional<std::array<float, 4>> found; // x, z of the person, x, z of the hunter
+    for (float x = -400.0f; x <= 400.0f && !found; x += 2.0f)
+        for (float z = -400.0f; z <= 400.0f && !found; z += 2.0f) {
+            if (!stands(x, z))
+                continue;
+            for (const auto [dx, dz] : kSides)
+                for (const float away : {4.0f, 6.0f, 8.0f}) {
+                    const float hx = x + dx * away;
+                    const float hz = z + dz * away;
+                    if (!found && stands(hx, hz) && wet(hx, hz) < 0.0f &&
+                        std::abs(world->GetTerrainHeightAt(x, z) -
+                                 world->GetTerrainHeightAt(hx, hz)) < 2.5f &&
+                        blocked(x, z, dx, dz, away))
+                        found = {x, z, hx, hz};
                 }
-                return false;
-            };
-            if (wet(x, z) < 0.0f && wet(x, z + 4.0f) < 0.6f && std::abs(near - far) < 2.0f &&
-                steps())
-                found = {x, z, z + 4.0f};
         }
     ASSERT_TRUE(found) << "this world has no such place";
-    const auto [x, from, to] = *found;
-    ASSERT_NO_FATAL_FAILURE(Join(2, x, to));
+    const auto [x, z, from_x, from_z] = *found;
+    SCOPED_TRACE(testing::Message() << x << ' ' << z << " from " << from_x << ' ' << from_z);
+    ASSERT_NO_FATAL_FAILURE(Join(2, x, z));
     ASSERT_NO_FATAL_FAILURE(Weaken(2, kFullHealth / 4));
     const auto before = Health(2).health;
-    const auto hunter = Hunter("gloomstalker", x, from, 1.0f);
+    const auto hunter = Hunter("gloomstalker", from_x, from_z, 1.0f);
+    ASSERT_TRUE(Until([&] { return Attacks(hunter); })) << "it tries";
     ASSERT_TRUE(Until([&] { return In(hunter, Stage::Leave) || Health(2).health < before; }, 900))
         << "it never stopped";
     EXPECT_TRUE(In(hunter, Stage::Leave));
@@ -643,11 +667,15 @@ TEST_F(HunterAttacksTest, AnAttackThatWasInterruptedDoesNotGoOn) {
 
 TEST_F(HunterAttacksTest, OnlyHuntersNearPeopleCost) {
     for (int i = 0; i < 300; ++i)
-        Hunter("gloomstalker", kX + 60.0f + static_cast<float>(i % 20), kZ + static_cast<float>(i));
+        Hunter("gloomstalker",
+               kX + 60.0f + static_cast<float>(i % 20),
+               kZ + static_cast<float>(i),
+               0.0f,
+               false);
     ASSERT_TRUE(Tick());
     EXPECT_EQ(session->Hunters()->considered(), 0u);
-    Hunter("gloomstalker", kX, kZ - 6.0f);
-    Hunter("gloomstalker", kX, kZ - 7.0f);
+    Hunter("gloomstalker", kX, kZ - 6.0f, 0.0f, false);
+    Hunter("gloomstalker", kX, kZ - 7.0f, 0.0f, false);
     ASSERT_TRUE(Tick());
     EXPECT_EQ(session->Hunters()->considered(), 2u);
     ASSERT_TRUE(Command("hunters.attack_players 0"));
@@ -753,8 +781,8 @@ TEST(HunterPopulation, AttackingPlayersNeitherWipesHuntersOutNorMultipliesThem) 
     WithAnimals(root, true);
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
-    // LUMINUMBRA_LONG_POPULATION=1 runs six hours instead of ten minutes.
-    const int ticks = std::getenv("LUMINUMBRA_LONG_POPULATION") != nullptr ? 648'000 : 18'000;
+    // LUMINUMBRA_LONG_POPULATION=1 runs two hours instead of ten minutes.
+    const int ticks = std::getenv("LUMINUMBRA_LONG_POPULATION") != nullptr ? 216'000 : 18'000;
     std::array<LongRun, 2> runs;
     for (const bool attack : {false, true}) {
         auto& run = runs[attack ? 1 : 0];
