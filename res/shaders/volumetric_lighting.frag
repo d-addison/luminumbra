@@ -35,10 +35,9 @@ uniform float u_skyDayFactor;  // night-darkening envelope (matches the dome)
 // far field hazes (the FarLodHorizon sky-ratio premise is unaffected).
 uniform float u_aerialDensity = 0.00045;
 uniform float u_aerialMaxDistance = 1600.0;
-//  controllable atmosphere: HDR scale of the sky in-scatter veil, and a
-// warmth blend (0 = raw sky-view hue -> bluer/crisp aerial; 1 = warmed land
-// veil with b clamped <= g -> warm hazy depth without blue-tinting ground).
-uniform float u_inscatterStrength = 60.0;
+// The artist's scatter control scales both the sky sample and the diffuse veil.
+#define DEFAULT_INSCATTER_STRENGTH 60.0
+uniform float u_inscatterStrength = DEFAULT_INSCATTER_STRENGTH;
 // Sky in-scatter shares the dome's exposure exemption: post.frag multiplies by
 // this value, so the veil colour divides it out and meets the dome at the horizon.
 uniform float u_displayExposure = 1.0;
@@ -114,6 +113,28 @@ vec3 litValleyMist(vec3 inscatter, vec3 hue) {
     vec3 pale = mix(vec3(0.82, 0.84, 0.90), hue, 0.35);
     float illumination = max(dot(inscatter, weights), 0.0);
     return pale * min(MIST_RADIANCE, illumination / max(dot(pale, weights), 1e-4));
+}
+
+// Thin haze over land shares the valley layer's diffuse light scale. Otherwise
+// leaving the mist replaces a muted source with the full HDR horizon, even when
+// the optical depth barely changes. Keep dim light and the twilight palette.
+vec3 daylightHaze(vec3 inscatter, vec3 hue, float warmth) {
+    float gain = max(u_inscatterStrength, 0.0) / DEFAULT_INSCATTER_STRENGTH;
+    float diffuse = MIST_RADIANCE * gain;
+    float light = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
+    if (light <= diffuse || diffuse <= 0.0) {
+        return inscatter;
+    }
+
+    // Use the daytime takeover of TwilightAmbientWeight in ExposureModel.h.
+    // As the directional light exceeds the diffuse scale, give the excess
+    // fraction of the warm tint the same pale hue as the mist. At zero warmth
+    // keep the original sky chromaticity.
+    float daylight = smoothstep(0.10, 0.30, u_sunCosZenith);
+    float retained = diffuse / mix(diffuse, light, daylight);
+    // Evaluate the palette at reference strength so gain is applied only once.
+    vec3 pale = litValleyMist(inscatter / gain, hue) * gain;
+    return mix(inscatter * retained, pale, (1.0 - retained) * warmth);
 }
 
 // Extinction without illumination paints black over already-lit ground. Fade
@@ -263,21 +284,13 @@ void main() {
     inscatter *= warmTint;
     inscatter.b = min(inscatter.b, inscatter.g);   // warmed: never blue-dominant
 
-    //  controllable atmosphere: blend between the raw sky-view in-scatter
-    // (bluer, crisp aerial perspective) and the warmed land veil. warmth=1
-    // reproduces the prior FarLodHorizon-safe warm haze; warmth<1 lets distance
-    // read with cooler atmospheric blue when the look calls for it.
-    inscatter = mix(rawInscatter, inscatter, clamp(u_atmosphereWarmth, 0.0, 1.0));
+    float warmth = clamp(u_atmosphereWarmth, 0.0, 1.0);
+    inscatter = mix(rawInscatter, inscatter, warmth);
 
-    // This pass composites over the scene-linear lighting target, so the
-    // in-scatter stays HDR radiance. post.frag maps terrain, haze and the sky
-    // dome through the same filmic curve, so distance fades into the horizon.
-
-    // Mist shares the sky in-scatter luminance rather than adding a constant pale
-    // light source as the ground darkens. Its pale hue remains palette-coherent.
-    // Where mist supplies the opacity it also supplies all of the colour: HDR sky
-    // radiance behind a 0.9 veil would outshine the ground it is meant to cover.
+    // Both sources stay scene-linear. Mist supplies the colour in proportion
+    // to its share of the opacity, including the entire veil in dense valleys.
     vec3 mistColor = litValleyMist(inscatter, aHue);
+    inscatter = daylightHaze(inscatter, aHue, warmth);
     float mistShare = clamp(groundFog / max(fog, 1e-4), 0.0, 1.0);
     inscatter = mix(inscatter, mistColor, mistShare);
     // This veil is composited after the weather overlay. A storm deck blocks

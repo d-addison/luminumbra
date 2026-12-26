@@ -195,6 +195,11 @@ public:
     void SetRegionalScheduling(bool enabled) {
         m_regional_scheduling = enabled;
     }
+    // True when regional scheduling owns water. The per-chunk update path, which is the only
+    // reader of a staged water-seed payload, then returns before it initializes any chunk.
+    [[nodiscard]] bool regional_scheduling() const {
+        return m_regional_scheduling;
+    }
     // Adoption starts a new execution timeline; repeated ticks still refuse within it.
     void ResetRegionalTimeline();
     struct RegionalWork {

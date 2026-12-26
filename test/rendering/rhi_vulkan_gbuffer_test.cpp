@@ -353,8 +353,24 @@ TEST_F(RhiVulkanGBuffer, MatchesActorsWithTheirPreviousPose) {
               entities.get<Components::SkinnedMeshComponent>(actors[1]).textureSet);
     frame();
     EXPECT_EQ(skinned(), 10u);
+    // Changing only the shared normal must reach the G-buffer even beside a private page.
+    const auto flat = gl_values(pass.gbuffer().normal());
+    const auto colour = gl_values(pass.gbuffer().albedo());
+    context.skinned_normals =
+        RenderProbe::Array(registry, "tilted_normals", array({{227, 128, 210, 255}}));
+    frame();
+    EXPECT_EQ(skinned(), 12u);
+    EXPECT_NE(gl_values(pass.gbuffer().normal()), flat);
+    const auto tilted = gl_values(pass.gbuffer().albedo());
+    ASSERT_EQ(tilted.size(), colour.size());
+    for (std::size_t i = 0; i < colour.size(); ++i) {
+        if (i % 4 != 3) { // Alpha holds roughness, which can depend on the normal.
+            EXPECT_EQ(tilted[i], colour[i]);
+        }
+    }
     context.scene_textures = nullptr;
     context.skinned_textures = {};
+    context.skinned_normals = {};
 }
 
 TEST_F(RhiVulkanGBuffer, MatchesTerrainBesideAProp) {

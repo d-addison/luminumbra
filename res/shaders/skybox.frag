@@ -193,7 +193,10 @@ float cloudCoverageAt(vec2 worldXZ) {
 // sample the sky-view LUT for a view direction. u = azimuth around the
 // sun [0,2pi]->[0,1]; v = view zenith [0 (up), pi (down)]->[0,1].
 vec3 sampleSkyView(vec3 viewDir) {
-    float cosV = clamp(viewDir.y, -1.0, 1.0);
+    // Beyond the terrain ring a downward ray still sees horizon air. Match
+    // sampleSkyInscatter's elevation so the bilinear footprint stays above the
+    // planet in the ground-level LUT. Only the daylight lookup needs this.
+    float cosV = clamp(viewDir.y, 0.02, 1.0);
     float zenith = acos(cosV);
     vec2 vh = normalize(vec2(viewDir.x, viewDir.z) + 1e-5);
     vec2 sh = normalize(vec2(u_sunDirection.x, u_sunDirection.z) + 1e-5);

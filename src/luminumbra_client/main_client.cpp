@@ -3883,6 +3883,7 @@ int main(int argc, char* argv[]) {
     std::optional<std::uint64_t> budget_timing_frame;
     bool budget_storage_complete = true;
     Measurement::FarRenderSample far_render;
+    Luminumbra::Rendering::DrawPreparationStats tick_preparation;
     const auto begin_budget_frame = [&] {
         if (!budget_measurement)
             return std::chrono::steady_clock::time_point{};
@@ -3896,6 +3897,7 @@ int main(int argc, char* argv[]) {
             return;
         const auto end = std::chrono::steady_clock::now();
         const auto& s = renderPipeline.get_last_render_pass_stats();
+        tick_preparation.add(s.preparation);
         far_render.session_ms += s.cpu_far_session_ms;
         far_render.wait_ms += s.cpu_far_wait_ms;
         far_render.pump_ms += s.cpu_far_pump_ms;
@@ -4090,6 +4092,9 @@ int main(int argc, char* argv[]) {
 
     Luminumbra::Client::WorldPresentationGate entry_presentation_gate;
     Luminumbra::Client::WorldPresentationGate timelapse_presentation_gate;
+    Luminumbra::Client::LateWorldNotice late_world_notice;
+    std::chrono::steady_clock::time_point late_world_checked_at{};
+    std::optional<bool> late_world_diagnostics; // The setting to put back.
     Luminumbra::Client::TimelapseWater timelapse_water;
     std::chrono::steady_clock::time_point entry_presentation_started_at{};
     std::chrono::steady_clock::time_point timelapse_presentation_started_at{};
@@ -4104,6 +4109,13 @@ int main(int argc, char* argv[]) {
     auto finish_world_entry = [&](bool staged_entry = false) {
         entry_presentation_gate = {};
         timelapse_presentation_gate = {};
+        late_world_notice = {};
+        if (auto* legacy = renderPipeline.legacy_far_compatibility();
+            legacy && late_world_diagnostics)
+            legacy->set_coverage_diagnostics_enabled(*late_world_diagnostics);
+        late_world_diagnostics.reset();
+        if (g_uiManager)
+            g_uiManager->SetStandingMessage("");
         timelapse_water = {};
         entry_presentation_started = false;
         entry_horizon_prepared = false;
@@ -5857,6 +5869,11 @@ int main(int argc, char* argv[]) {
             readiness, std::chrono::steady_clock::now() - entry_presentation_started_at);
         if (was_waiting && entry_presentation_gate.timed_out()) {
             log_presentation_timeout(entry_presentation_gate);
+            late_world_notice.begin(
+                entry_presentation_gate,
+                !scenario_config.no_ui && !scenario_config.active() && !benchmark_v4 &&
+                    g_app.capture.render_benchmark_path.empty() &&
+                    g_app.capture.timelapse_frames == 0 && !runtime_boot_recorder.enabled());
             if (world) {
                 const auto& streaming = world->get_streaming_telemetry_stats();
                 LUMINUMBRA_CORE_WARN(
@@ -6708,6 +6725,7 @@ int main(int argc, char* argv[]) {
             g_app.capture.render_benchmark_warmup + g_app.benchmark.measuredFrames);
         budget_timing_frame.reset();
         far_render = {};
+        tick_preparation = {};
         if (!benchmark_v3 && g_rb_active && upload_warmup_complete &&
             g_app.benchmark.measuredFrames < g_app.capture.render_benchmark_frames)
             budget_timing_frame = measured_frame_id;
@@ -7142,6 +7160,31 @@ int main(int argc, char* argv[]) {
             DispatchUiNavigation(window, gamepadInput);
         }
         if (g_uiManager) {
+            const bool playing = gameStateManager.GetCurrentState() == GameState::IN_GAME;
+            const auto now = std::chrono::steady_clock::now();
+            auto* const world = playing && gameSession ? gameSession->GetWorldSystem() : nullptr;
+            if (late_world_notice.pending() && world && g_camera &&
+                now - late_world_checked_at >= std::chrono::milliseconds(500)) {
+                late_world_checked_at = now;
+                auto* legacy = renderPipeline.legacy_far_compatibility();
+                if (legacy && !late_world_diagnostics) {
+                    // The horizon reports through these; the first check only turns them on.
+                    late_world_diagnostics = legacy->coverage_diagnostics().enabled;
+                    legacy->set_coverage_diagnostics_enabled(true);
+                }
+                if (!entry_water_prepared) {
+                    entry_water_prepared = world->PrepareInitialWaterPresentationNear(
+                        gameSession->GetMetadata().spawnPoint, presentation_radius());
+                }
+                late_world_notice.observe(ObserveWorldPresentation(*world,
+                                                                   renderPipeline,
+                                                                   g_camera->Position,
+                                                                   presentation_radius(),
+                                                                   entry_water_prepared));
+                if (!late_world_notice.pending() && legacy && late_world_diagnostics)
+                    legacy->set_coverage_diagnostics_enabled(*late_world_diagnostics);
+            }
+            g_uiManager->SetStandingMessage(playing ? late_world_notice.text() : "");
             g_uiManager->Update();
             RefreshInputOwnership(window);
             if (runtime_state_recorder.audio_controls_changed()) {
@@ -10412,6 +10455,7 @@ int main(int argc, char* argv[]) {
                 rb_present += present_ms;
                 rb_wall += wall_ms;
                 rb_cpu_prep += s.cpu_prepare_ms;
+                g_app.benchmark.drawPreparation.add(tick_preparation);
                 rb_cpu_shadow += s.cpu_shadow_ms;
                 rb_cpu_gbuf += s.cpu_gbuffer_ms;
                 rb_cpu_post += s.cpu_post_ms;
@@ -10472,6 +10516,12 @@ int main(int argc, char* argv[]) {
                     terrain_coverage_frames = nlohmann::json::array();
                 }
                 j["frames"] = rb_count;
+                const auto& preparation = g_app.benchmark.drawPreparation;
+                j["draw_preparation"] = {{"snapshots_reused", preparation.snapshots_reused},
+                                         {"snapshots_rebuilt", preparation.snapshots_rebuilt},
+                                         {"water_lists_reused", preparation.water_lists_reused},
+                                         {"water_lists_rebuilt", preparation.water_lists_rebuilt},
+                                         {"water_scans_skipped", preparation.water_scans_skipped}};
                 j["warmup_frames"] = g_app.capture.render_benchmark_warmup;
                 j["upload_settling_frames"] = {{"warmup", upload_warmup_wait_frames},
                                                {"capture", upload_capture_wait_frames}};

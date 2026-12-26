@@ -119,8 +119,12 @@ ShadowPass::execute(const RenderContext& ctx,
 
     // Cascades the schedule skips keep their depth layer and the light-space matrix they
     // were rendered with; the lighting pass reads these matrices, so they stay paired.
-    // Animated owners invalidate even amortised layers on entry, motion and removal.
-    const bool has_body = body_casters && body_casters->has_body_caster() && !ctx.frozen_replay;
+    // An explicit owner-only submission is redundant when the same pass already
+    // prepared the shared list. The owner counts against its budget exactly once.
+    const bool creatures = input.creature_casters && !ctx.frozen_replay &&
+                           input.creature_casters->has_creature_casters();
+    const bool has_body = body_casters && body_casters->has_body_caster() && !ctx.frozen_replay &&
+                          !(creatures && input.creature_casters == body_casters);
     const bool held =
         input.held_items && !ctx.frozen_replay && m_caster_shader && m_caster_shader->IsValid();
     if (has_body || m_had_body || held != m_had_held) {
@@ -128,10 +132,6 @@ ShadowPass::execute(const RenderContext& ctx,
     }
     m_had_held = held;
     m_had_body = has_body;
-    // Animals move every frame but cast only near the camera, so the far layers keep
-    // their reuse. A layer they leave has no saved key and renders once without them.
-    const bool creatures = input.creature_casters && !ctx.frozen_replay &&
-                           input.creature_casters->has_creature_casters();
     const bool consecutive = m_last_frame && input.frame_index == *m_last_frame + 1;
     if (!consecutive || m_schedule.refresh_pending())
         for (auto& layer : m_layers)
@@ -143,6 +143,15 @@ ShadowPass::execute(const RenderContext& ctx,
                                            .light_direction = input.light_direction,
                                            .resize_generation = input.resize_generation,
                                            .force_full_refresh = input.force_full_refresh});
+    // An amortised near layer must still follow a changing pose and clear the last
+    // silhouette on departure. Leave the far layers on their usual schedule.
+    // Each producer owns its shader. A new producer or successful reload changes the handle.
+    const auto program = creatures ? input.creature_casters->skinned_caster_shader()->handle()
+                                   : Rhi::ProgramHandle{};
+    const auto revision = creatures ? input.creature_casters->creature_caster_revision() : 0;
+    if (program != m_creature_program || revision != m_creature_revision) {
+        std::fill_n(render_cascade.begin(), kTreeCasterCascades, true);
+    }
     // Only reuse opaque terrain whose complete revision the caller owns.
     // Animated foliage and glass may change without a terrain upload. Preserve
     // explicit interval scheduling, capture refreshes and frozen replay.
@@ -210,8 +219,11 @@ ShadowPass::execute(const RenderContext& ctx,
             m_shadow_shader->use();
         }
         if (creatures && i < kTreeCasterCascades) {
-            input.creature_casters->draw_creature_casters(
-                light_space_matrices[static_cast<std::size_t>(i)], cascade_planes);
+            const auto index = static_cast<std::size_t>(i);
+            const auto skinned = input.creature_casters->draw_creature_casters(
+                light_space_matrices[index], cascade_planes);
+            cascade_stats[index].draws += skinned.draws;
+            cascade_stats[index].indices += skinned.indices;
             m_shadow_shader->use();
         }
     };
@@ -256,6 +268,8 @@ ShadowPass::execute(const RenderContext& ctx,
     for (std::size_t i = 0; i < layers.size(); ++i)
         if (layers[i].tint)
             m_tint_layer_dirty[i] = have_glass;
+    m_creature_program = program;
+    m_creature_revision = revision;
     m_last_frame = input.frame_index;
     return cascade_stats;
 }

@@ -143,12 +143,17 @@ TEST_F(RhiVulkanGround, ReplacesAndUnloadsWater) {
             7, {0, 0, 0}, payload, false, false, {created, grown, reused, failures});
     };
     const auto low = patch(1, 4), high = patch(90, 9);
+    const auto empty_revision = scene.water_revision();
     upload(low, 1);
     ASSERT_EQ(scene.water.size(), 1u);
+    const auto first_revision = scene.water_revision();
+    EXPECT_NE(empty_revision, first_revision);
     const auto first = scene.water.at(7).geometry;
     EXPECT_TRUE(own.valid(first));
     expect_mesh(first, 0, 0, low);
     upload(high, 2);
+    const auto second_revision = scene.water_revision();
+    EXPECT_NE(first_revision, second_revision);
     const auto second = scene.water.at(7).geometry;
     EXPECT_NE(first, second);
     EXPECT_FALSE(own.valid(first));
@@ -157,13 +162,16 @@ TEST_F(RhiVulkanGround, ReplacesAndUnloadsWater) {
     EXPECT_EQ(created, 2u);
     EXPECT_EQ(grown + reused + failures, 0u);
     scene.unload_water(7);
+    EXPECT_NE(second_revision, scene.water_revision());
     EXPECT_TRUE(scene.water.empty());
     EXPECT_FALSE(own.valid(second));
     EXPECT_FALSE(draws->vertex_buffer(second));
 
     upload(low, 3);
+    const auto retained_revision = scene.water_revision();
     vulkan->lose("removed by the test");
     upload(high, 4);
+    EXPECT_EQ(retained_revision, scene.water_revision());
     EXPECT_EQ(failures, 1u);
     EXPECT_EQ(scene.water.at(7).mesh_version, 3u) << "the old water stays";
 }

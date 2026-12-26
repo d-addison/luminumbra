@@ -150,8 +150,9 @@ struct RenderContext {
     Rhi::TextureHandle terrain_roughness{}; // <- m_terrainRoughnessArray
     int terrain_roughness_valid = 0;        // <- m_terrainRoughnessValid
     Rhi::TextureHandle skinned_textures{};  // <- m_skinnedTextureArray
-    int skinned_albedo_layer = 0;           // <- m_skinnedAlbedoLayer
-    int skinned_normal_layer = 0;           // <- m_skinnedNormalLayer
+    Rhi::TextureHandle skinned_normals{};
+    int skinned_albedo_layer = 0; // <- m_skinnedAlbedoLayer
+    int skinned_normal_layer = 0; // <- m_skinnedNormalLayer
     // Which image each texture set of a moving model uses. Null in scenes without sets.
     Rhi::SceneTextures* scene_textures = nullptr;
 

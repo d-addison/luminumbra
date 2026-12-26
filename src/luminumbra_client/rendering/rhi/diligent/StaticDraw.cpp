@@ -64,7 +64,9 @@ RefCntAutoPtr<ITexture> make_layers(DeviceVk& device,
                                     std::uint32_t edge,
                                     TEXTURE_FORMAT format,
                                     std::uint32_t layers,
-                                    std::span<const std::uint8_t> pixels) {
+                                    std::span<const std::uint8_t> pixels,
+                                    const StaticTextureArray* data_maps = nullptr,
+                                    unsigned first = 0) {
     Diligent::TextureDesc desc;
     desc.Name = "Static scene library";
     desc.Type = RESOURCE_DIM_TEX_2D_ARRAY;
@@ -72,11 +74,27 @@ RefCntAutoPtr<ITexture> make_layers(DeviceVk& device,
     desc.ArraySize = layers;
     desc.MipLevels = static_cast<Uint32>(std::bit_width(edge));
     desc.Format = format;
-    desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-    desc.MiscFlags = MISC_TEXTURE_FLAG_GENERATE_MIPS;
+    desc.BindFlags = BIND_SHADER_RESOURCE;
+    if (!data_maps) {
+        desc.BindFlags |= BIND_RENDER_TARGET;
+        desc.MiscFlags = MISC_TEXTURE_FLAG_GENERATE_MIPS;
+    }
     RefCntAutoPtr<ITexture> image;
     device.device().CreateTexture(desc, nullptr, &image);
     Scenes::Require(image, "Static material library upload failed");
+    if (data_maps) {
+        Scenes::library_data(*data_maps, first, [&](auto layer, auto level, auto side, auto plane) {
+            const TextureSubResData data{plane.data(), Uint64{4} * side};
+            device.context().UpdateTexture(image,
+                                           level,
+                                           layer,
+                                           Box{0, side, 0, side},
+                                           data,
+                                           RESOURCE_STATE_TRANSITION_MODE_TRANSITION,
+                                           RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        });
+        return image;
+    }
     const std::size_t layer_bytes = std::size_t{4} * edge * edge;
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
         const TextureSubResData data{pixels.data() + layer * layer_bytes, Uint64{4} * edge};
@@ -100,20 +118,6 @@ RefCntAutoPtr<ITexture> make_layers(DeviceVk& device,
     return image;
 }
 
-RefCntAutoPtr<ITexture> make_library(DeviceVk& device,
-                                     const StaticTextureArray& source,
-                                     unsigned first,
-                                     TEXTURE_FORMAT format,
-                                     std::uint32_t layers,
-                                     std::span<const std::uint8_t> pixels) {
-    std::vector<std::uint8_t> reduced;
-    if (first) {
-        reduced = Scenes::reduced_library(source, layers, first, pixels.data());
-        pixels = reduced;
-    }
-    return make_layers(device, source.edge >> first, format, layers, pixels);
-}
-
 // The four close-up relief tiles, one array layer each.
 RefCntAutoPtr<ITexture> make_grain_tiles(DeviceVk& device) {
     using namespace SurfaceStateModel;
@@ -134,15 +138,16 @@ void upload(DeviceVk& device, TextureObject& result) {
 }
 void upload(DeviceVk& device, LibraryObject& result) {
     const auto& source = *result.source;
-    const auto entries = static_cast<std::uint32_t>(source.entries);
-    result.base = make_library(device,
-                               source,
-                               result.first,
-                               TEX_FORMAT_RGBA8_UNORM_SRGB,
-                               entries,
-                               source.base_srgb8_alpha8);
-    result.data = make_library(
-        device, source, result.first, TEX_FORMAT_RGBA8_UNORM, 2 * entries, source.data_rgba8);
+    const auto edge = source.edge >> result.first;
+    std::vector<std::uint8_t> reduced;
+    std::span<const std::uint8_t> pixels = source.base_srgb8_alpha8;
+    if (result.first) {
+        reduced = Scenes::reduced_colour(source, result.first);
+        pixels = reduced;
+    }
+    result.base = make_layers(device, edge, TEX_FORMAT_RGBA8_UNORM_SRGB, source.entries, pixels);
+    result.data = make_layers(
+        device, edge, TEX_FORMAT_RGBA8_UNORM, 2 * source.entries, {}, &source, result.first);
 }
 void upload(IRenderDevice& device, MeshObject& result) {
     const auto make = [&](const auto& records, BIND_FLAGS use) {

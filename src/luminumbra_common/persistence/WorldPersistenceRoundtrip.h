@@ -162,7 +162,7 @@ bool HasValidWaterPersistenceState(const Chunk& chunk);
 // it is zero after failure or when a noncanonical input needs the general decoder.
 class WorldStreamingSnapshotDecoder {
 public:
-    bool load(const std::string& json_text,
+    bool load(std::string_view json_text,
               WorldStreamingState& out_state,
               std::vector<std::string>& errors,
               const ChunkAuthorityLoadPolicy& authority = {});

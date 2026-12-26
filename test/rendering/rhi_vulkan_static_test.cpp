@@ -330,6 +330,35 @@ TEST_F(RhiVulkanStatic, MatchesTheMaterialLibrary) {
     render(snapshot(std::move(draws)));
 }
 
+TEST_F(RhiVulkanStatic, SamplesLinearLibraryData) {
+    auto library = std::make_shared<StaticTextureArray>();
+    library->identity = "linear data";
+    library->edge = 4;
+    library->entries = 1;
+    constexpr std::size_t plane = 4 * 4 * 4;
+    library->base_srgb8_alpha8.assign(plane, 128);
+    library->data_rgba8.assign(2 * plane, 128);
+    for (std::size_t i = 2; i < plane; i += 4) {
+        library->data_rgba8[i] = 255;
+    }
+    auto tile = material("tile");
+    tile->library = library;
+    tile->metallic = 1;
+    ASSERT_EQ(render(snapshot({place(pyramid("shape"), tile, at(0))})).draws, 1u);
+    const auto depth = gl_values(scene.depth());
+    const auto values = gl_values(scene.material());
+    ASSERT_EQ(values.size(), 2 * depth.size());
+    std::size_t hits = 0;
+    for (std::size_t i = 0; i < depth.size(); ++i) {
+        if (depth[i] > 0) {
+            ++hits;
+            EXPECT_NEAR(values[2 * i], 128.f / 255.f, .002f) << "metal";
+            EXPECT_NEAR(values[2 * i + 1], 128.f / 255.f, .002f) << "occlusion";
+        }
+    }
+    EXPECT_GT(hits, 0u);
+}
+
 TEST_F(RhiVulkanStatic, MatchesCompressedImages) {
     // One block of BC1: two colours, and each pixel picks one of four mixes.
     const std::vector<std::uint8_t> block{0x00, 0xf8, 0x1f, 0x00, 0xe4, 0x1b, 0xb1, 0x4e};
@@ -430,6 +459,25 @@ TEST_F(RhiVulkanStatic, RefusesABadModelBeforeDrawingAnything) {
     EXPECT_EQ(covered(), 0);
     expect_accepted = true;
     EXPECT_EQ(render(snapshot({place(mesh, material("good"), at(-2))})).draws, 1u);
+}
+
+TEST_F(RhiVulkanStatic, RefusesSrgbDataMaps) {
+    const auto mesh = pyramid("shape");
+    for (const auto role : {StaticTextureRole::Normal,
+                            StaticTextureRole::MetallicRoughness,
+                            StaticTextureRole::Occlusion,
+                            StaticTextureRole::Thickness,
+                            StaticTextureRole::Transmission}) {
+        SCOPED_TRACE(static_cast<int>(role));
+        auto tile = material("bad encoding");
+        map(*tile, role) =
+            checks("data", {128, 128, 255, 255}, {64, 64, 192, 255}, StaticEncoding::Srgb);
+        expect_accepted = false;
+        EXPECT_THROW(render(snapshot({place(mesh, tile, at(0))})), std::invalid_argument);
+        EXPECT_EQ(covered(), 0);
+    }
+    expect_accepted = true;
+    EXPECT_EQ(render(snapshot({place(mesh, material("good"), at(0))})).draws, 1u);
 }
 
 // Blended models are prepared here and drawn by the glass pass after lighting.

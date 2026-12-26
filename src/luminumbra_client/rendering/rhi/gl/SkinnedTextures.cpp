@@ -1,4 +1,4 @@
-// Which image each set of a moving model gets: a layer of the shared array of 256 pixel plates, or
+// Which image each set of a moving model gets: a layer in the shared arrays, or
 // a page with its own size. A file that cannot be used never passes for a plain colour.
 #include "../../kit/KitTexture.h"
 #include "../PassResources.h"
@@ -170,7 +170,7 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
                 maps = {};
                 error = "the graphics card refused its textures";
             }
-            m_skinned_layers.push_back(static_cast<int>(2 * plates.size()));
+            m_skinned_layers.push_back(static_cast<int>(plates.size()));
             auto& plate = plates.emplace_back();
             if (error.empty()) {
                 for (std::size_t map = 0; map < plate.texels.size(); ++map)
@@ -189,17 +189,21 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
         }
     }
     init_skinned_texture_array(static_cast<int>(plates.size()));
-    if (!m_skinnedTextureArray && !m_device.skinned)
+    if (skinned_albedo_layer() < 0) {
         return false;
+    }
     bool written = true;
-    int layer = 0;
-    for (const auto& plate : plates)
-        for (const auto& texels : plate.texels) {
-            if (!texels.empty())
-                written &= write_skinned_layer(texels.data(), layer);
-            ++layer;
+    u32 layer = 0;
+    for (const auto& plate : plates) {
+        for (std::size_t map = 0; map < plate.texels.size(); ++map) {
+            const auto& pixels = plate.texels[map];
+            if (!pixels.empty()) {
+                written &= write_skinned_layer(pixels.data(), layer, map == 1);
+            }
         }
-    finish_skinned_textures();
+        ++layer;
+    }
+    written &= finish_skinned_textures();
     LUMINUMBRA_CORE_INFO("Moving model textures: {} shared sets, {} with their own size "
                          "({:.1f} MiB on the card, {:.1f} MiB waiting), {} not usable.",
                          plates.size() - m_skinned_errors.size(),
@@ -213,7 +217,7 @@ bool SceneTextures::load_skinned_texture_sets(const std::vector<SkinnedTextureFi
 int SceneTextures::skinned_set_layer(u32 set) const {
     if (set < m_skinned_layers.size())
         return m_skinned_layers[set];
-    return skinned_albedo_layer() < 0 ? -1 : static_cast<int>(2 * set);
+    return skinned_albedo_layer() < 0 ? -1 : static_cast<int>(set);
 }
 
 } // namespace Luminumbra::Rendering::Rhi

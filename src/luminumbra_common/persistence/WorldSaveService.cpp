@@ -2899,7 +2899,7 @@ SaveWorkCounts& SaveWork() {
     return counts;
 }
 
-bool CompressPayload(const std::string& payload,
+bool CompressPayload(std::string_view payload,
                      RegionRecord& record,
                      std::vector<std::string>* errors,
                      std::uint64_t& bytes_compressed) {
@@ -2936,6 +2936,7 @@ struct ChunkEncodeWork {
     std::exception_ptr exception{};
     std::uint64_t bytes_compressed = 0;
     bool serialized = false;
+    std::string_view checkpoint_payload{};
 };
 
 // Matches the budget of the admitted-record cache that receives the retained inputs.
@@ -3025,10 +3026,14 @@ void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
             }
             if (hook)
                 hook(index);
-            item.inputs = ChunkSnapshotInputBytes(*item.chunk);
-            item.serialized = true;
-            const std::string payload =
-                SerializeChunkRecordPayloadJson(*item.chunk, &item.strict_water_valid);
+            std::string encoded;
+            auto payload = item.checkpoint_payload;
+            if (payload.empty()) {
+                item.inputs = ChunkSnapshotInputBytes(*item.chunk);
+                item.serialized = true;
+                encoded = SerializeChunkRecordPayloadJson(*item.chunk, &item.strict_water_valid);
+                payload = encoded;
+            }
             if (!CompressPayload(payload, item.record, &item.errors, item.bytes_compressed)) {
                 in_flight.release(admitted);
                 admitted = 0;
@@ -3036,9 +3041,9 @@ void EncodeChunkRecords(std::vector<ChunkEncodeWork>& work) {
                 return;
             }
             // A JSON null follows ':', '[' or ','; none of those occur in base64 data.
-            item.has_null = payload.find(":null") != std::string::npos ||
-                            payload.find("[null") != std::string::npos ||
-                            payload.find(",null") != std::string::npos;
+            item.has_null = payload.find(":null") != std::string_view::npos ||
+                            payload.find("[null") != std::string_view::npos ||
+                            payload.find(",null") != std::string_view::npos;
             // Inputs beyond the cache budget would be dropped by the cache anyway.
             if (retained_inputs.fetch_add(item.inputs.size(), std::memory_order_relaxed) +
                     item.inputs.size() >
@@ -3584,6 +3589,15 @@ bool ChunkRecordHasBoundedStructure(std::string_view payload) {
     return true;
 }
 
+// The record header also determines provenance and transient revisions on a retained chunk.
+void ApplyRecordFlags(Chunk& chunk, std::uint8_t flags) {
+    if ((flags & kRecordFlagEdited) != 0u && !chunk.has_water_authority()) {
+        chunk.mark_sdf_loaded_or_edited();
+    } else if ((flags & kRecordFlagEdited) == 0u) {
+        chunk.mark_sdf_generated_current_params();
+    }
+}
+
 std::shared_ptr<Chunk> DecodeChunkRecord(const RegionRecord& record,
                                          const std::filesystem::path& path,
                                          std::vector<std::string>* errors,
@@ -3636,11 +3650,7 @@ std::shared_ptr<Chunk> DecodeChunkRecord(const RegionRecord& record,
     }
     // Save-dirty is transient, but the container's sticky edited flag is the
     // durable authority bit. Pristine cached chunks stay regenerable.
-    if ((record.flags & kRecordFlagEdited) != 0u && !chunks.front()->has_water_authority()) {
-        chunks.front()->mark_sdf_loaded_or_edited();
-    } else if ((record.flags & kRecordFlagEdited) == 0u) {
-        chunks.front()->mark_sdf_generated_current_params();
-    }
+    ApplyRecordFlags(*chunks.front(), record.flags);
     return chunks.front();
 }
 
@@ -3743,6 +3753,7 @@ std::atomic<std::size_t>& PendingChunkAdmissionByteLimit() {
 // of a large save; a record past the bound is decoded again if a later read retains it.
 class PendingChunkAdmissionMap {
 public:
+    detail::CheckpointInputs* checkpoint = nullptr;
     struct Admission {
         RegionRecord record;
         ChunkRecordFacts facts;
@@ -5196,6 +5207,78 @@ std::string CheckRegionPayloads(const SaveFormatRegistry& registry,
 
 } // namespace
 
+struct detail::CheckpointInputs {
+    CheckpointInputs* previous = nullptr;
+    std::optional<WorldStreamingState> chunks{std::in_place};
+    std::unordered_map<ChunkID, std::string_view> payloads;
+    std::string_view plant_bytes, creature_bytes;
+    std::shared_ptr<Ecs::EntityRegistrySnapshot> plants;
+    std::shared_ptr<SessionRoster> creatures;
+};
+
+namespace {
+detail::CheckpointInputs* CurrentCheckpoint() {
+    auto& pending = PendingChunkAdmissions();
+    return pending ? pending->checkpoint : nullptr;
+}
+} // namespace
+
+WorldSaveService::CheckpointReadScope::CheckpointReadScope(std::string_view plants,
+                                                           std::string_view creatures)
+    : m_data(std::make_unique<detail::CheckpointInputs>()) {
+    m_data->plant_bytes = plants;
+    m_data->creature_bytes = creatures;
+    if (auto& pending = PendingChunkAdmissions()) {
+        m_data->previous = std::exchange(pending->checkpoint, m_data.get());
+    }
+}
+
+WorldSaveService::CheckpointReadScope::~CheckpointReadScope() {
+    if (auto& pending = PendingChunkAdmissions()) {
+        pending->checkpoint = m_data->previous;
+    }
+}
+
+std::size_t WorldSaveService::CheckpointReadScope::add_chunk(ChunkID id,
+                                                             bool owned,
+                                                             std::string_view payload,
+                                                             std::size_t remaining) {
+    WorldStreamingSnapshotDecoder decoder;
+    WorldStreamingState singleton;
+    std::vector<std::string> errors;
+    const ChunkAuthorityLoadPolicy policy{
+        .strict_water = true, .terrain_edited = owned, .validate_record_authority = true};
+    // The decoder checks nesting before either JSON parser sees the bounded record.
+    if (!m_data->chunks || payload.size() > SavedInputLimits::kRegionRecordBytes ||
+        !decoder.load(payload, singleton, errors, policy) || singleton.size() != 1) {
+        throw std::runtime_error("Invalid checkpoint terrain or water");
+    }
+    auto chunk = singleton.find_chunk(id);
+    bool valid_water = false;
+    if (!chunk || chunk->has_simulation_authority() != owned ||
+        SerializeChunkRecordPayloadJson(*chunk, &valid_water) != payload || !valid_water) {
+        throw std::runtime_error("Noncanonical checkpoint chunk");
+    }
+    const auto size = sizeof(Chunk) + ChunkSnapshotInputByteCount(*chunk);
+    if (size > remaining) {
+        throw std::runtime_error("Decoded checkpoint byte limit");
+    }
+    if (!m_data->chunks->insert_chunk(std::move(chunk))) {
+        throw std::runtime_error("Duplicate checkpoint chunk");
+    }
+    m_data->payloads.emplace(id, payload);
+    return size;
+}
+
+bool WorldSaveService::CheckpointReadScope::save_chunks(const std::filesystem::path& directory,
+                                                        std::vector<std::string>* errors) {
+    const bool saved =
+        m_data->chunks && WorldSaveService{}.save_world(*m_data->chunks, directory, errors);
+    m_data->chunks.reset();
+    m_data->payloads.clear();
+    return saved;
+}
+
 std::string SaveFormatRegistry::DecodeRegion(std::string_view bytes,
                                              std::vector<RegionRecord>& records) const {
     struct RegionInput {
@@ -6140,7 +6223,46 @@ bool WorldSaveService::PreparedPlantWrite::publish(const std::filesystem::path& 
 }
 
 namespace {
-bool ReadPlantMember(Ecs::EntityRegistrySnapshot& out,
+// Only the pure decode travels between readers. Each still opens and bounds the member,
+// and validates its index, identities and ownership against the current siblings.
+using PlantSnapshot = Ecs::EntityRegistrySnapshot;
+
+std::shared_ptr<PlantSnapshot> ReadPlants(const std::string& bytes, std::string& error) {
+    auto* checkpoint = CurrentCheckpoint();
+    const bool matches = checkpoint && checkpoint->plant_bytes == bytes;
+    if (matches && checkpoint->plants) {
+        return checkpoint->plants;
+    }
+    auto plants = std::make_shared<PlantSnapshot>();
+    ++SaveWork().plant_decodes;
+    if (!DecodeSessionPlants(bytes, *plants, error)) {
+        return {};
+    }
+    if (matches) {
+        checkpoint->plants = plants;
+    }
+    return plants;
+}
+
+std::shared_ptr<SessionRoster> ReadCreatures(const std::string& bytes, std::string& error) {
+    auto* checkpoint = CurrentCheckpoint();
+    const bool matches = checkpoint && checkpoint->creature_bytes == bytes;
+    // A nested retaining read must never move from another caller's active validation.
+    if (matches && checkpoint->creatures.use_count() == 1) {
+        return checkpoint->creatures;
+    }
+    auto creatures = std::make_shared<SessionRoster>();
+    ++SaveWork().creature_decodes;
+    if (!creatures->Load(bytes, error)) {
+        return {};
+    }
+    if (matches) {
+        checkpoint->creatures = creatures;
+    }
+    return creatures;
+}
+
+bool ReadPlantMember(std::shared_ptr<PlantSnapshot>& out,
                      const std::filesystem::path& save_dir,
                      std::vector<std::string>* errors,
                      const std::stop_token& stop,
@@ -6170,14 +6292,14 @@ bool ReadPlantMember(Ecs::EntityRegistrySnapshot& out,
             !SavedInputFile(WorldSaveService::active_regions_path(save_dir)).missing() ||
             !SavedInputFile(save_dir / "aether_state.efs").missing())
             return refuse("unsupported save format, missing luminumbra.plants.v2.");
-        out = {};
+        out = std::make_shared<PlantSnapshot>();
         return true;
     }
     std::string bytes, error;
     if (!input.read(bytes, SavedInputLimits::kPlantFileBytes, stop))
         return refuse("unreadable or oversized plant payload.");
-    Ecs::EntityRegistrySnapshot candidate;
-    if (!DecodeSessionPlants(bytes, candidate, error)) {
+    auto candidate = ReadPlants(bytes, error);
+    if (!candidate) {
         AddError(errors, error);
         return false;
     }
@@ -6206,7 +6328,17 @@ bool WorldSaveService::load_plant_entities(Luminumbra::Ecs::EntityRegistrySnapsh
                                            const std::stop_token& stop) {
     const detail::SnapshotReadOwnership ownership;
     LUMIN_PROFILE_ZONE_N("File plant entities load");
-    return ReadPlantMember(out, save_dir, errors, stop, true);
+    std::shared_ptr<PlantSnapshot> plants;
+    if (!ReadPlantMember(plants, save_dir, errors, stop, true)) {
+        return false;
+    }
+    // Only the adopting caller needs a mutable copy. Validation borrows the original.
+    if (plants.use_count() == 1) {
+        out = std::move(*plants);
+    } else {
+        out = *plants;
+    }
+    return true;
 }
 
 bool WorldSaveService::read_plant_cursor(const std::filesystem::path& save_dir,
@@ -8895,17 +9027,18 @@ bool WorldSaveService::member_digest_cancellable(const std::filesystem::path& sa
                 return false;
             }
         } else if (relative == "chunks/region/plant-entities.json") {
-            Ecs::EntityRegistrySnapshot plants;
-            if (!DecodeSessionPlants(member_bytes, plants, error))
+            if (!ReadPlants(member_bytes, error)) {
                 return false;
+            }
         } else if (relative == kRetiredPlantPath) {
             error = "Corrupt plant authority: unsupported plant identity sidecar.";
             return false;
         } else if (relative == kSessionRosterPath) {
-            SessionRoster snapshot;
-            if (!snapshot.Load(member_bytes, error))
+            const auto snapshot = ReadCreatures(member_bytes, error);
+            if (!snapshot) {
                 return false;
-            if (snapshot.empty()) {
+            }
+            if (snapshot->empty()) {
                 error = "Corrupt creature authority: empty creature member.";
                 return false;
             }
@@ -10881,7 +11014,7 @@ std::string LoadSavedContainerIdentities(const SavedInputFile& input,
                                          const world::ActiveRegionLedger& ledger,
                                          const world::GroundObjectStore& ground,
                                          const Ecs::EntityRegistrySnapshot& plants,
-                                         const SessionRoster& roster,
+                                         const SessionRoster* roster,
                                          const std::stop_token& stop) {
     std::string bytes, error;
     Containers::ContainerSnapshot containers;
@@ -10890,7 +11023,9 @@ std::string LoadSavedContainerIdentities(const SavedInputFile& input,
     if (!Containers::ValidateContainerMemberFraming(bytes, error, &containers))
         return "Corrupt container authority: " + error;
     std::set<std::uint64_t> ids;
-    roster.CollectIds(ids);
+    if (roster) {
+        roster->CollectIds(ids);
+    }
     return ValidateContainerIdentities(containers, ledger, ground, plants, std::move(ids));
 }
 
@@ -10901,13 +11036,18 @@ std::string LoadSavedCreatureRoster(const SavedInputFile& input,
                                     const world::GroundObjectStore& ground,
                                     const Ecs::EntityRegistrySnapshot& plants,
                                     const std::stop_token& stop,
-                                    SessionRoster& roster) {
+                                    std::shared_ptr<SessionRoster>& roster) {
     std::string bytes, error;
-    if (!input.read(bytes, SessionRoster::MaxBytes(), stop) || !roster.Load(bytes, error) ||
-        roster.empty() || !roster.Validate(ledger, ground, plants, error))
+    if (!input.read(bytes, SessionRoster::MaxBytes(), stop)) {
+        return "Corrupt creature authority: missing or invalid roster.";
+    }
+    roster = ReadCreatures(bytes, error);
+    if (!roster || roster->empty() || !roster->Validate(ledger, ground, plants, error)) {
         return error.empty() ? "Corrupt creature authority: missing or invalid roster." : error;
-    if (!roster.OwnersPopulated(ledger))
+    }
+    if (!roster->OwnersPopulated(ledger)) {
         return "Corrupt creature authority: unpopulated owner.";
+    }
     return {};
 }
 
@@ -10919,7 +11059,7 @@ std::string LoadSavedRosterAndContainers(const SavedInputFile& creature_input,
                                          const world::GroundObjectStore& ground,
                                          const Ecs::EntityRegistrySnapshot& plants,
                                          const std::stop_token& stop,
-                                         SessionRoster& roster) {
+                                         std::shared_ptr<SessionRoster>& roster) {
     if (!creature_input.missing()) {
         std::string error =
             LoadSavedCreatureRoster(creature_input, ledger, ground, plants, stop, roster);
@@ -10928,7 +11068,8 @@ std::string LoadSavedRosterAndContainers(const SavedInputFile& creature_input,
     }
     if (container_input == nullptr)
         return {};
-    return LoadSavedContainerIdentities(*container_input, ledger, ground, plants, roster, stop);
+    return LoadSavedContainerIdentities(
+        *container_input, ledger, ground, plants, roster.get(), stop);
 }
 } // namespace
 
@@ -10946,9 +11087,11 @@ void ObserveFarEdit(FarEditInventory* far_edits, ChunkID chunk_id, bool terrain_
 bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_dir,
                                              std::uint64_t minimum_id,
                                              std::vector<std::string>* errors) {
-    Ecs::EntityRegistrySnapshot plants;
-    if (!ReadPlantMember(plants, save_dir, errors, {}, false))
+    std::shared_ptr<PlantSnapshot> decoded;
+    if (!ReadPlantMember(decoded, save_dir, errors, {}, false)) {
         return false;
+    }
+    const auto& plants = *decoded;
     world::ActiveRegionLedger ledger;
     if (!load_active_regions(ledger, save_dir, errors))
         return false;
@@ -10968,7 +11111,7 @@ bool WorldSaveService::validate_plant_commit(const std::filesystem::path& save_d
     }
     const SavedInputFile creatures(save_dir / kSessionRosterPath);
     if (!creatures.missing()) {
-        SessionRoster roster;
+        std::shared_ptr<SessionRoster> roster;
         error = LoadSavedCreatureRoster(creatures, ledger, ground, plants, {}, roster);
         if (!error.empty()) {
             AddError(errors, error);
@@ -11011,7 +11154,7 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
                                        luminumbra::ai::CreatureSnapshot* creatures,
                                        SimulationPendingState* pending,
                                        FarEditInventory* far_edits) const {
-    SessionRoster roster;
+    std::shared_ptr<SessionRoster> roster;
     const detail::SnapshotReadOwnership ownership;
     const SavedJsonReadScope json_reads;
     DecodeCounter().fetch_add(1, std::memory_order_acq_rel);
@@ -11348,9 +11491,11 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
             if (indexed || regional_containers || !creature_input.missing() ||
                 !SavedInputFile(plant_entities_path(save_dir)).missing() ||
                 !SavedInputFile(plant_identities_path(save_dir)).missing()) {
-                Ecs::EntityRegistrySnapshot plants;
-                if (!load_plant_entities(plants, save_dir, &errors, stop))
+                std::shared_ptr<PlantSnapshot> decoded;
+                if (!ReadPlantMember(decoded, save_dir, &errors, stop, true)) {
                     return reject("");
+                }
+                const auto& plants = *decoded;
                 if (!indexed)
                     return reject("Corrupt plant authority: missing snapshot index.");
                 if (SavedInputFile(active_regions_path(save_dir)).missing() &&
@@ -11403,8 +11548,17 @@ bool WorldSaveService::load_world_impl(WorldStreamingState& state,
         }
         if (pending)
             *pending = std::move(staged_pending);
-        if (creatures)
-            roster.MoveTo(*creatures);
+        if (creatures) {
+            if (auto* checkpoint = CurrentCheckpoint();
+                checkpoint && checkpoint->creatures == roster) {
+                checkpoint->creatures.reset();
+            }
+            if (roster) {
+                roster->MoveTo(*creatures);
+            } else {
+                SessionRoster{}.MoveTo(*creatures);
+            }
+        }
         if (payloads_verified)
             *payloads_verified = !indexed;
         return true;
@@ -11541,6 +11695,11 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
     try {
         if (!validate_save(save_dir, errors))
             return false;
+        auto& pending = PendingChunkAdmissions();
+        const auto* checkpoint = pending ? pending->checkpoint : nullptr;
+        // Only the private, immutable output of add_chunk has already passed the strict
+        // decoder and the canonical round trip. An unrelated save on this thread has not.
+        const bool staging = checkpoint && checkpoint->chunks && &*checkpoint->chunks == &state;
         std::set<std::pair<int, int>> dirty_regions;
         if (dirty_only) {
             for (const auto id : state.dirty_chunk_ids()) {
@@ -11581,6 +11740,7 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
             std::vector<RegionRecord> records;
             if (!ReadRegionFile(path, records, errors, {}, true))
                 return false;
+            const bool fresh = staging && records.empty();
             std::map<std::pair<std::uint8_t, std::uint64_t>, std::size_t> record_index;
             for (std::size_t i = 0; i < records.size(); ++i) {
                 record_index[{records[i].lod_level, records[i].id}] = i;
@@ -11625,6 +11785,10 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
                 }
                 const bool water_authority = chunk->has_water_authority();
                 work.push_back({chunk, std::move(record), std::string{}, water_authority});
+                if (fresh) {
+                    work.back().checkpoint_payload = checkpoint->payloads.at(chunk->get_id());
+                    work.back().strict_water_valid = true;
+                }
             }
 
             EncodeChunkRecords(work);
@@ -11679,9 +11843,19 @@ bool WorldSaveService::PreparedWorldWrite::prepare(const WorldStreamingState& st
 
             if (!AdmitRegionWrite(records, errors))
                 return false;
-            for (const auto& entry : encoded)
+            for (const auto& entry : encoded) {
+                const auto& record = records[entry.offset];
                 AdmittedChunkRecordCache().remember(
-                    ChunkRecordKeyOf(records[entry.offset]), entry.facts, entry.inputs);
+                    ChunkRecordKeyOf(record), entry.facts, entry.inputs);
+                if (fresh && pending) {
+                    // As in DecodeChunkRecord. The retaining read must still match the entire
+                    // header and compressed payload. Over budget it decodes normally.
+                    if (auto chunk = state.find_chunk(record.id)) {
+                        ApplyRecordFlags(*chunk, record.flags);
+                        pending->retain(record, entry.facts, chunk);
+                    }
+                }
+            }
             for (auto& chunk : verified) {
                 if (chunk->has_terrain_authority() && !chunk->sdf_data.empty())
                     candidate->resident[chunk->get_id()] = std::move(chunk);

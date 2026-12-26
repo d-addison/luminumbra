@@ -80,6 +80,22 @@ struct KitProp {
     bool morph = false; // GLBs are validated with the morph profile and may carry targets.
 };
 
+struct KitPlantStage {
+    std::string stage;
+    std::vector<std::string> lodGlbs;
+    std::vector<std::optional<double>> maxDeviationM;
+    std::optional<std::size_t> closeupTriangles;
+    std::string closeupReason;
+};
+
+struct KitPlantGrowth {
+    // Every stage is rooted at the origin with +Y up.
+    std::string texturePage;
+    bool grows = false;
+    std::vector<KitPlantStage> stages; // Sprout, young, adult, old, dead.
+    std::vector<std::string> warnings; // Outline advice survives bundle and variation joins.
+};
+
 struct KitPart {
     std::string kind;
     std::string soundId;              // Empty for props, whose audio comes from material_id.
@@ -88,6 +104,7 @@ struct KitPart {
     bool held = false;
     bool hero = false;
     std::vector<std::optional<double>> maxDeviationM; // Parallel to lodGlbs.
+    std::optional<KitPlantGrowth> plantGrowth{};      // lodGlbs above stays the adult chain.
 
     [[nodiscard]] unsigned LodPixelLimit() const {
         return held || hero ? 1U : 2U;

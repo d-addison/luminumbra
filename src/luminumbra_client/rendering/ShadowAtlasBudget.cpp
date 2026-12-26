@@ -446,7 +446,12 @@ ShadowAtlasSelection ShadowAtlasSelector::select(const glm::vec3& camera_pos,
         if (candidate.casts_shadow && IsFiniteVec3(candidate.position) &&
             std::isfinite(candidate.radius) && candidate.radius > 0.0f &&
             std::isfinite(candidate.intensity) && candidate.intensity > 0.0f) {
-            const float base_priority = ComputeBasePriority(safe_cam_pos, safe_cam_fwd, candidate);
+            // Keep the existing retention bonus for near ties. A fire's flicker and
+            // the direction the player looks must not move its shadow to a distant fire.
+            const auto offset = candidate.position - safe_cam_pos;
+            const float base_priority =
+                config_.prefer_nearest ? 1.f / (1.f + glm::dot(offset, offset))
+                                       : ComputeBasePriority(safe_cam_pos, safe_cam_fwd, candidate);
             if (base_priority > 0.0f) {
                 scored.valid_contribution = true;
                 const bool was_shadowed = std::binary_search(

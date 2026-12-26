@@ -7,11 +7,14 @@
 #include "luminumbra_client/rendering/TreeAtlasBake.h"
 #include "luminumbra_client/rendering/rhi/PassResources.h"
 #include "luminumbra_client/rendering/rhi/SceneTextures.h"
+#include "luminumbra_client/rendering/rhi/diligent/StaticImages.h"
+#include "luminumbra_client/rendering/rhi/gl/KitTexture.h"
 #include "rhi_vulkan_pass_fixture.h"
 
 #include <bit>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <luminumbra/rendering/StaticScene.h>
 #include <memory>
 #include <string_view>
@@ -41,7 +44,9 @@ Plane plane(std::uint32_t side, unsigned seed) {
 void write_plate(const std::filesystem::path& path,
                  std::uint32_t side,
                  std::uint16_t levels,
-                 unsigned seed) {
+                 unsigned seed,
+                 const Plane& base = {}) {
+    ASSERT_TRUE(base.empty() || base.size() == std::size_t{side} * side);
     std::filesystem::create_directories(path.parent_path());
     std::ofstream file(path, std::ios::binary);
     const auto write = [&](auto value) {
@@ -54,7 +59,7 @@ void write_plate(const std::filesystem::path& path,
     write(side);
     write(std::uint8_t{4});
     for (unsigned level = 0; level < levels; ++level, side /= 2) {
-        const auto pixels = plane(side, seed + level);
+        const auto pixels = level == 0 && !base.empty() ? base : plane(side, seed + level);
         file.write(reinterpret_cast<const char*>(pixels.data()),
                    static_cast<std::streamsize>(pixels.size() * sizeof(Texel)));
     }
@@ -106,6 +111,53 @@ protected:
         GLint value = 0;
         glGetTextureLevelParameteriv(texture, level, key, &value);
         return value;
+    }
+
+    void expect_format(Rhi::TextureHandle gl_image,
+                       Rhi::TextureHandle vk_image,
+                       bool colour,
+                       StaticStorage storage = StaticStorage::Rgba8) {
+        const auto* image = draws->texture(vk_image);
+        ASSERT_TRUE(image);
+        expect_native(gl_name(gl_image), *image, colour, storage);
+    }
+
+    // Check native storage independently. A byte readback alone misses sRGB decoding,
+    // and backend agreement alone would also accept the same mistake on both devices.
+    static void expect_native(GLuint name,
+                              const Diligent::ITexture& image,
+                              bool colour,
+                              StaticStorage storage) {
+        expect_gl_format(name, image.GetDesc().MipLevels, colour, storage);
+        expect_vk_format(image, colour, storage);
+    }
+
+    static void
+    expect_gl_format(GLuint name, std::uint32_t levels, bool colour, StaticStorage storage) {
+        ASSERT_TRUE(glIsTexture(name));
+        const bool bc7 = storage == StaticStorage::Bc7;
+        const bool bc5 = storage == StaticStorage::Bc5;
+        const GLint expected =
+            bc5   ? GL_COMPRESSED_RG_RGTC2
+            : bc7 ? (colour ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GL_COMPRESSED_RGBA_BPTC_UNORM)
+                  : (colour ? GL_SRGB8_ALPHA8 : GL_RGBA8);
+        ASSERT_GT(levels, 0u);
+        for (std::uint32_t mip = 0; mip < levels; ++mip) {
+            EXPECT_EQ(level_value(name, static_cast<GLint>(mip), GL_TEXTURE_INTERNAL_FORMAT),
+                      expected);
+        }
+    }
+
+    static void
+    expect_vk_format(const Diligent::ITexture& image, bool colour, StaticStorage storage) {
+        const bool bc7 = storage == StaticStorage::Bc7;
+        const bool bc5 = storage == StaticStorage::Bc5;
+        const auto native =
+            bc5   ? Diligent::TEX_FORMAT_BC5_UNORM
+            : bc7 ? (colour ? Diligent::TEX_FORMAT_BC7_UNORM_SRGB : Diligent::TEX_FORMAT_BC7_UNORM)
+                  : (colour ? Diligent::TEX_FORMAT_RGBA8_UNORM_SRGB
+                            : Diligent::TEX_FORMAT_RGBA8_UNORM);
+        EXPECT_EQ(image.GetDesc().Format, native);
     }
 
     // Large levels are compared in the first layers only.
@@ -233,7 +285,8 @@ void main() {
         const auto both = contexts();
         for (const auto image : {&RenderContext::terrain_textures,
                                  &RenderContext::terrain_normals,
-                                 &RenderContext::skinned_textures}) {
+                                 &RenderContext::skinned_textures,
+                                 &RenderContext::skinned_normals}) {
             SCOPED_TRACE(image == &RenderContext::skinned_textures);
             ASSERT_NO_FATAL_FAILURE(
                 expect_same_picture(both->gl.*image, both->vulkan.*image, false, sample));
@@ -264,9 +317,12 @@ TEST_F(RhiVulkanSceneTexture, LoadsTerrainAndReplacesItAtHalfSize) {
         EXPECT_EQ(both->vulkan.terrain_roughness_valid, 0);
         for (const auto image : {&RenderContext::terrain_textures,
                                  &RenderContext::terrain_normals,
-                                 &RenderContext::terrain_roughness})
+                                 &RenderContext::terrain_roughness}) {
+            expect_format(
+                both->gl.*image, both->vulkan.*image, image == &RenderContext::terrain_textures);
             ASSERT_NO_FATAL_FAILURE(
                 expect_same_image(gl_name(both->gl.*image), both->vulkan.*image, 2));
+        }
         const auto& means = textures->terrain_layer_means();
         const auto& expected = reference->terrain_layer_means();
         ASSERT_EQ(means.size(), kTerrainLayers.size());
@@ -299,7 +355,10 @@ TEST_F(RhiVulkanSceneTexture, LoadsSkinnedSetsAndKeepsWhatCannotBeReplaced) {
     const auto same = [&] {
         const auto both = contexts();
         EXPECT_EQ(both->vulkan.skinned_albedo_layer, 0);
-        EXPECT_EQ(both->vulkan.skinned_normal_layer, 1);
+        EXPECT_EQ(both->vulkan.skinned_normal_layer, 0);
+        expect_format(both->gl.skinned_textures, both->vulkan.skinned_textures, true);
+        expect_format(both->gl.skinned_normals, both->vulkan.skinned_normals, false);
+        expect_same_image(gl_name(both->gl.skinned_normals), both->vulkan.skinned_normals, 0);
         expect_same_image(gl_name(both->gl.skinned_textures), both->vulkan.skinned_textures, 2);
     };
     EXPECT_EQ(textures->skinned_albedo_layer(), -1);
@@ -316,7 +375,7 @@ TEST_F(RhiVulkanSceneTexture, LoadsSkinnedSetsAndKeepsWhatCannotBeReplaced) {
         EXPECT_TRUE(images.load_skinned_texture_set(
             folder / "color.ltex", folder / "normal.ltex", albedo, normal));
         EXPECT_EQ(albedo, 0);
-        EXPECT_EQ(normal, 1);
+        EXPECT_EQ(normal, 0);
     });
     ASSERT_NO_FATAL_FAILURE(same());
     on_both([&](auto& images) {
@@ -330,6 +389,38 @@ TEST_F(RhiVulkanSceneTexture, LoadsSkinnedSetsAndKeepsWhatCannotBeReplaced) {
                                               {folder / "normal.ltex", folder / "color.ltex"}}));
     });
     ASSERT_NO_FATAL_FAILURE(same());
+}
+
+TEST_F(RhiVulkanSceneTexture, SamplesLinearNormalAndItsVectorMip) {
+    // Opposing X slopes should give a unit +Z normal, even with unequal alpha.
+    constexpr auto tilted = std::to_array<unsigned char>({204, 128, 230, 255});
+    Plane slopes(256 * 256, tilted);
+    for (std::size_t i = 1; i < slopes.size(); i += 2) {
+        slopes[i] = {51, 127, 230, 0};
+    }
+    const auto path = folder / "slopes.ltex";
+    write_plate(path, 256, 1, 0, slopes);
+    on_both(
+        [&](auto& images) { ASSERT_TRUE(images.load_skinned_texture_sets({{path, path, {}}})); });
+    const auto both = contexts();
+    expect_format(both->gl.skinned_normals, both->vulkan.skinned_normals, false);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_same_picture(both->gl.skinned_normals,
+                            both->vulkan.skinned_normals,
+                            false,
+                            "color = textureLod(u_page, vec3(vec2(0.5 / 256.0), 0.0), "
+                            "gl_FragCoord.x < 8.0 ? 0.0 : 8.0); "
+                            "if (gl_FragCoord.x < 1.0) { color.a = TexCoords.y; }"));
+    constexpr auto flat = std::to_array<unsigned char>({128, 128, 255, 128});
+    for (const auto& pixels : {gl_pixels(), vulkan_pixels(*drawn)}) {
+        for (std::size_t i = 0; i < pixels.size(); i += 4) {
+            const auto& want = i / 4 % width < 8 ? tilted : flat;
+            const std::size_t channels = (i / 4) % width == 0 ? 3 : 4;
+            for (std::size_t c = 0; c < channels; ++c) {
+                EXPECT_NEAR(pixels[i + c], want[c], 1) << i << " channel " << c;
+            }
+        }
+    }
 }
 
 TEST_F(RhiVulkanSceneTexture, StaysAsSharpAtGrazingAngles) {
@@ -348,14 +439,14 @@ TEST_F(RhiVulkanSceneTexture, StaysAsSharpWithExplicitGradients) {
 TEST_F(RhiVulkanSceneTexture, KeepsTheAuthoredLevelsOfModels) {
     on_both([](auto& images) { images.init_static_model_texture_array(); });
     const auto same = [&] {
-        const std::array expected{reference->static_model_texture_array(),
-                                  reference->static_model_normal_array(),
-                                  reference->static_model_surface_array()};
+        const auto expected = std::to_array(
+            {reference->model_albedo(), reference->model_normal(), reference->model_surface()});
         const std::array actual{
             textures->model_albedo(), textures->model_normal(), textures->model_surface()};
         for (std::size_t map = 0; map < actual.size(); ++map) {
             SCOPED_TRACE(map);
-            ASSERT_NO_FATAL_FAILURE(expect_same_image(expected[map], actual[map], 0));
+            expect_format(expected[map], actual[map], map == 0);
+            ASSERT_NO_FATAL_FAILURE(expect_same_image(gl_name(expected[map]), actual[map], 0));
         }
         expect_same_accounts();
     };
@@ -401,6 +492,49 @@ StaticTexture page_map(StaticStorage storage, StaticEncoding encoding, unsigned 
     return map;
 }
 
+TEST_F(RhiVulkanSceneTexture, StaticKitFormatsFollowMapRole) {
+    namespace Kit = Luminumbra::Kit;
+    const auto directory = std::filesystem::path(KIT_FIXTURE_DIR) / "moving_model";
+    const Rhi::Gl::TextureUnpack unpack;
+    for (const auto kind : {Kit::MapKind::Color, Kit::MapKind::Normal, Kit::MapKind::Orm}) {
+        const bool colour = kind == Kit::MapKind::Color;
+        const bool normal = kind == Kit::MapKind::Normal;
+        const auto file = directory / (colour ? "color.ktx2" : normal ? "normal.ktx2" : "orm.ktx2");
+        std::ifstream input(file, std::ios::binary);
+        ASSERT_TRUE(input);
+        const std::vector<std::uint8_t> payload{std::istreambuf_iterator<char>(input), {}};
+        for (const bool blocks : {false, true}) {
+            if (blocks && !vulkan->snapshot().adapter.block_compression) {
+                continue;
+            }
+            const auto map = Kit::Transcode(payload, kind, {.bc5 = blocks, .bc7 = blocks});
+            const auto storage = !blocks  ? StaticStorage::Rgba8
+                                 : normal ? StaticStorage::Bc5
+                                          : StaticStorage::Bc7;
+            ASSERT_EQ(map.storage, storage);
+            ASSERT_EQ(map.encoding, colour ? StaticEncoding::Srgb : StaticEncoding::Linear);
+            GLuint name = 0;
+            ASSERT_TRUE(Rhi::Gl::UploadSampledTexture(map, {}, name, "kit"));
+            names.push_back(name);
+            const auto image = Vk::static_image(vulkan->device(), map, 0);
+            ASSERT_TRUE(image);
+            expect_native(name, *image, colour, storage);
+        }
+    }
+}
+
+TEST(AtlasNormals, FiltersAcrossOctahedralFolds) {
+    // All four codes point to the same pole. Their average code points the other way.
+    constexpr auto corners_rgba = std::to_array<std::uint8_t>(
+        {0, 0, 64, 100, 255, 0, 64, 100, 0, 255, 64, 100, 255, 255, 64, 100});
+    const auto map = Luminumbra::Kit::EncodeAtlas(corners_rgba, 2, 2, {255, 255, 255, 255});
+    const auto sample = Luminumbra::Kit::LastTexel(map);
+    EXPECT_GT(sample[0], 250);
+    EXPECT_GT(sample[1], 250);
+    EXPECT_NEAR(sample[2], 64, 2);
+    EXPECT_NEAR(sample[3], 100, 2);
+}
+
 TEST_F(RhiVulkanSceneTexture, DrawsModelPagesOfBothKinds) {
     for (const auto storage : {StaticStorage::Rgba8, StaticStorage::Bc7}) {
         SCOPED_TRACE(static_cast<int>(storage));
@@ -412,12 +546,22 @@ TEST_F(RhiVulkanSceneTexture, DrawsModelPagesOfBothKinds) {
         std::vector<Rhi::SceneTextures::ModelPage> pages;
         on_both([&](auto& images) { pages.push_back(images.upload_model_page(maps)); });
         EXPECT_NEAR(pages[1].roughness, pages[0].roughness, 1e-5f);
+        std::vector<Rhi::SceneTextures::CoverArrays> covers;
+        on_both([&](auto& images) {
+            covers.push_back(images.upload_cover_pages(std::span(&maps, 1)));
+        });
         for (std::size_t map = 0; map < maps.size(); ++map) {
             SCOPED_TRACE(map);
+            expect_format(pages[0].maps[map], pages[1].maps[map], map == 0, storage);
+            expect_format(covers[0].maps[map], covers[1].maps[map], map == 0, storage);
             ASSERT_NO_FATAL_FAILURE(expect_same_picture(pages[0].maps[map], pages[1].maps[map]));
+            ASSERT_NO_FATAL_FAILURE(expect_same_picture(covers[0].maps[map], covers[1].maps[map]));
         }
         expect_same_accounts();
-        on_both([](auto& images) { images.release_model_pages(); });
+        on_both([](auto& images) {
+            images.release_model_pages();
+            images.release_cover_pages();
+        });
         EXPECT_FALSE(own.valid(pages[1].maps[0]));
         EXPECT_FALSE(draws->texture(pages[1].maps[0]));
         EXPECT_EQ(textures->model_page_bytes(), 0u);
@@ -457,6 +601,8 @@ TEST_F(RhiVulkanSceneTexture, KeepsTheAtlasOfDistantTrees) {
         EXPECT_EQ(own.allocated_bytes(), 2 * TreeAtlasBytes(side));
         {
             const Rhi::DeviceScope back(*opengl_device);
+            expect_format(opengl.albedo, trees.albedo, false, StaticStorage::Bc7);
+            expect_format(opengl.normal, trees.normal, false, StaticStorage::Bc7);
             ASSERT_NO_FATAL_FAILURE(expect_same_picture(opengl.albedo, trees.albedo, true));
             ASSERT_NO_FATAL_FAILURE(expect_same_picture(opengl.normal, trees.normal, true));
         }
@@ -497,6 +643,7 @@ TEST_F(RhiVulkanSceneTexture, KeepsMaterialsAndFields) {
                           GL_UNSIGNED_BYTE,
                           sizeof(want),
                           want.data());
+        expect_format(both->gl.material_lut, both->vulkan.material_lut, false);
         auto* lut = draws->texture(both->vulkan.material_lut);
         ASSERT_TRUE(lut);
         const auto got = vulkan->read(*lut, 4);
@@ -532,13 +679,15 @@ TEST_F(RhiVulkanSceneTexture, KeepsMaterialsAndFields) {
 // A model with textures of its own size gets the same picture on both devices.
 TEST_F(RhiVulkanSceneTexture, GrowsThePagesOfMovingModels) {
     const std::filesystem::path made = std::filesystem::path(KIT_FIXTURE_DIR) / "moving_model";
+    const auto support = Rhi::Gl::KitTextureSupport();
+    const bool blocks = vulkan->snapshot().adapter.block_compression;
     write_plate(folder / "color.ltex", 512, 10, 5);
     write_plate(folder / "small.ltex", 256, 9, 5);
     on_both([&](auto& images) {
         images.skinned_pages().configure({4096, 64 * kTextureMiB});
         EXPECT_TRUE(images.load_skinned_texture_sets(
             {{made / "color.ktx2", made / "normal.ktx2", made / "orm.ktx2"},
-             {folder / "color.ltex", {}, {}},
+             {folder / "color.ltex", folder / "color.ltex", folder / "color.ltex"},
              {folder / "small.ltex", {}, {}}}));
         EXPECT_EQ(images.skinned_set_layer(2), 0);
     });
@@ -551,13 +700,28 @@ TEST_F(RhiVulkanSceneTexture, GrowsThePagesOfMovingModels) {
             EXPECT_EQ(got->side, side);
             for (std::size_t map = 0; map < 3; ++map) {
                 SCOPED_TRACE(map);
-                ASSERT_EQ(bool(want->maps[map]), bool(got->maps[map]));
-                if (want->maps[map]) {
+                ASSERT_TRUE(want->maps[map] && got->maps[map]);
+                const auto storage = [&](bool compressed) {
+                    if (set != 0 || !compressed) {
+                        return StaticStorage::Rgba8;
+                    }
+                    return map == 1 ? StaticStorage::Bc5 : StaticStorage::Bc7;
+                };
+                const auto* image = draws->texture(got->maps[map]);
+                ASSERT_TRUE(image);
+                const auto gl_format = storage(map == 1 ? support.bc5 : support.bc7);
+                expect_vk_format(*image, map == 0, storage(blocks));
+                expect_gl_format(
+                    gl_name(want->maps[map]), image->GetDesc().MipLevels, map == 0, gl_format);
+                // Raw BC5 reads zero for blue. The RGBA fallback already rebuilt Z.
+                if (gl_format == storage(blocks)) {
                     ASSERT_NO_FATAL_FAILURE(expect_same_picture(want->maps[map], got->maps[map]));
                 }
             }
         }
-        EXPECT_EQ(textures->skinned_pages().bytes(), reference->skinned_pages().bytes());
+        if (blocks == support.bc5 && blocks == support.bc7) {
+            EXPECT_EQ(textures->skinned_pages().bytes(), reference->skinned_pages().bytes());
+        }
     };
     ASSERT_NO_FATAL_FAILURE(same(128));
     on_both([&](auto& images) {

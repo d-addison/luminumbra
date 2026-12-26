@@ -860,7 +860,7 @@ TEST(DeterministicWorkBudget, OccupiedPromotionLaneKeepsRefusedCandidatesInBackl
 
 TEST(DeterministicWorkBudget, EveryPinnedLimitRejectsAnInjectedExcess) {
     const auto data = TestSupport::WorkBudgetData();
-    ASSERT_EQ(data.size(), 7u);
+    ASSERT_EQ(data.size(), 8u);
     for (const auto& [scenario, values] : data.items()) {
         (void)values;
         const auto limits = WorkLimits(scenario);
@@ -1286,5 +1286,63 @@ TEST(DeterministicWorkBudget, WaterSeedInputsSampleOncePerColumnNotOncePerChunk)
         std::ostringstream report;
         EXPECT_FALSE(CompareWork(plus_one, limits, report)) << name;
     }
+}
+
+// Regional scheduling owns water in every shipped session and never reads a staged water-seed
+// payload, so generating chunks there must request, sample and stage none. The same scene without
+// regional scheduling is the control: it must still do the work, so a counter that never moves
+// cannot pass this by itself. Counts only, no clock.
+WorkCounts MeasureRegionalSeedStaging(bool regional, std::uint64_t& staged_payloads) {
+    JobSystem jobs;
+    jobs.startup(2);
+    auto params = Test::SyntheticTerrainParams();
+    params.lakes_enabled = true;
+    Systems::SHIELD_WorldSystem world(&jobs, nullptr, params, 1337);
+    Systems::WaterSystem water(&jobs, &world);
+    water.SetSimResolution(HighWaterSeedInputs::kResolution);
+    water.SetRegionalScheduling(regional);
+    world.SetWaterSystem(&water);
+    std::vector<IVec3> coords;
+    for (int z = -1; z <= 1; ++z) {
+        for (int x = -1; x <= 1; ++x) {
+            for (int y = -1; y <= 0; ++y)
+                coords.emplace_back(x, y, z);
+        }
+    }
+    world.dispatch_generation_jobs(coords);
+    world.wait_for_streaming_jobs();
+    staged_payloads = 0;
+    for (const auto& chunk : world.snapshot_streamed_chunks()) {
+        if (chunk && chunk->water_seed_inputs())
+            ++staged_payloads;
+    }
+    const auto work = world.water_seed_work();
+    jobs.shutdown();
+    return {{"seed_requests", work.total_requested()},
+            {"seed_height_samples", work.height_samples()},
+            {"staged_payloads", staged_payloads}};
+}
+
+TEST(DeterministicWorkBudget, RegionalSchedulingDoesNoWaterSeedWork) {
+    std::uint64_t staged = 0;
+    const auto observed = MeasureRegionalSeedStaging(true, staged);
+    EXPECT_TRUE(CheckWork(observed, "regional_seed_staging"));
+    EXPECT_EQ(observed.at("seed_requests"), 0u);
+    std::uint64_t control_staged = 0;
+    const auto control = MeasureRegionalSeedStaging(false, control_staged);
+    EXPECT_GT(control.at("seed_requests"), 0u);
+    EXPECT_GT(control.at("seed_height_samples"), 0u);
+    EXPECT_GT(control.at("staged_payloads"), 0u);
+    const auto limits = WorkLimits("regional_seed_staging");
+    for (const auto& [name, limit] : limits) {
+        (void)limit;
+        auto plus_one = observed;
+        plus_one[name] = limits.at(name) + 1;
+        std::ostringstream report;
+        EXPECT_FALSE(CompareWork(plus_one, limits, report)) << name;
+    }
+    // The control would break the limits, which is what the old behaviour looked like.
+    std::ostringstream report;
+    EXPECT_FALSE(CompareWork(control, limits, report));
 }
 } // namespace

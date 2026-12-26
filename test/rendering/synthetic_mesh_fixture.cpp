@@ -7,9 +7,10 @@
 
 namespace luminumbra::test {
 
-void WriteTwoBoneMesh(const std::filesystem::path& path, bool withLods) {
+void WriteTwoBoneMesh(const std::filesystem::path& path, bool withLods, bool withMorph) {
     using namespace luminumbra::animation;
-    const Lms2Header header{.version = withLods ? kLms2LodVersion : kLms2Version,
+    const auto version = withLods ? kLms2LodVersion : kLms2Version;
+    const Lms2Header header{.version = withMorph ? kLms2MorphVersion : version,
                             .vertexCount = 4,
                             .indexCount = 6,
                             .jointCount = 2,
@@ -46,6 +47,23 @@ void WriteTwoBoneMesh(const std::filesystem::path& path, bool withLods) {
                 write(vertex);
             }
             write(triangle);
+        }
+    }
+    if (withMorph) {
+        if (!withLods) {
+            write(std::to_array<uint32_t>({UINT32_MAX, 1}));
+        }
+        write(uint32_t{1});
+        SkinMorphTarget target{};
+        target.name.front() = 'x';
+        write(target);
+        // Each coarser triangle has its own deltas, distinct from the full quad.
+        for (int level = 0; level < (withLods ? 4 : 1); ++level) {
+            MorphDelta delta{};
+            delta.position.front() = level == 0 ? .5f : -.5f;
+            for (int vertex = 0; vertex < (level == 0 ? 4 : 3); ++vertex) {
+                write(delta);
+            }
         }
     }
     file.close();

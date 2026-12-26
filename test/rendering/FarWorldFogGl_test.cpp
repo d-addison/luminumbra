@@ -201,6 +201,29 @@ protected:
     static float DepthAt(double axial, double plane) {
         return static_cast<float>(.1 * (plane / axial - 1) / (plane - .1));
     }
+
+    void BindDaylight(Shader& shader, const SkyAtmosphereLut& sky, const SunGeometry& sun) {
+        Bind(shader, "u_transmittanceLut", sky.transmittance_texture());
+        Bind(shader, "u_skyViewLut", sky.sky_view_texture());
+        shader.setVec3("u_sunDirection", -sun.direction);
+        shader.setFloat("u_sunCosZenith", sun.upFactor);
+        shader.setFloat("u_skyDayFactor", sun.skyDomeDayFactor);
+        shader.setFloat("u_aerialMaxDistance", 3000);
+        shader.setFloat("u_displayExposure", PostPass::cinematic_defaults().exposure);
+        const auto projection = ReversedZPerspective(glm::radians(45.f), 1, .1f, 3200);
+        shader.setMat4("u_inverseProjection", glm::inverse(projection));
+    }
+
+    // Aim the centre ray at a given elevation without changing range or azimuth.
+    glm::vec4 HazeAt(Shader& shader, Camera& camera, float distance, float height) {
+        camera.Pitch = glm::degrees(std::asin((height - camera.Position.y) / distance));
+        camera.updateCameraVectors();
+        shader.setVec3("u_viewPos", camera.Position);
+        shader.setMat4("u_inverseView", glm::inverse(camera.GetViewMatrix()));
+        Depth(shader, "gDepth", std::vector<float>(extent * extent, DepthAt(distance, 3200)));
+        return Draw();
+    }
+
     static glm::vec3 PositionAt(int x, int y, double axial, double fov, glm::vec2 jitter) {
         constexpr double pi = 3.14159265358979323846;
         const double scale = std::tan(fov * pi / 360);
@@ -240,6 +263,77 @@ std::unique_ptr<Shader> DisplayShader(const char* fragment = "post.frag") {
                                          (root / fragment).string().c_str());
     EXPECT_TRUE(post->IsValid()) << post->Diagnostic();
     return post;
+}
+
+TEST_F(FarWorldFogGl, LowSunHazeKeepsTheSameGroundColourAcrossTheMistTop) {
+    const auto sun = ComputeSunGeometry(.2f, -kSeasonalTiltAmplitude);
+    SkyAtmosphereLut sky;
+    ASSERT_TRUE(sky.initialize(-sun.direction));
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    BindDaylight(*program, sky, sun);
+    Camera camera;
+    camera.Position = {0, 170, 0};
+    camera.Yaw = 45;
+    auto grade = PostPass::cinematic_defaults();
+    grade.exposure = AutoExposureForElevation(sun.upFactor);
+    DisplayProbe display;
+    const auto presented = [&](glm::vec4 veil, float ground) {
+        const auto hdr = glm::mix(glm::vec3(ground), glm::vec3(veil), veil.a);
+        return glm::vec3(display.pixel(glm::vec4(hdr, 1), grade));
+    };
+    for (const float distance : std::to_array({225.f, 350.f, 1000.f, 2000.f})) {
+        SCOPED_TRACE(distance);
+        const auto below = HazeAt(*program, camera, distance, 59);
+        const auto above = HazeAt(*program, camera, distance, 71);
+        EXPECT_GT(below.a, above.a);
+        EXPECT_GT(above.a, 0.f);
+        const auto soil = presented(below, .08f);
+        const auto summit = presented(above, .08f);
+        const auto lighter = presented(below, .12f);
+        // Changing elevation should matter less than changing the ground reflectance.
+        for (int channel = 0; channel < 3; ++channel) {
+            EXPECT_LT(std::abs(summit[channel] - soil[channel]), lighter[channel] - soil[channel]);
+        }
+    }
+}
+
+TEST_F(FarWorldFogGl, DaylightHazeRetainsTerrainContrastAtKilometreRanges) {
+    const auto sun = ComputeSunGeometry(0, -kSeasonalTiltAmplitude);
+    SkyAtmosphereLut sky;
+    ASSERT_TRUE(sky.initialize(-sun.direction));
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    BindDaylight(*program, sky, sun);
+    Camera camera;
+    camera.Position = {60, 120, 60};
+    camera.Yaw = 200;
+    const auto grade = PostPass::cinematic_defaults();
+    DisplayProbe display;
+    const float mean_density = (1.f - std::exp(-120.f / 250.f)) / (120.f / 250.f);
+    for (const float distance : std::to_array({1000.f, 2000.f, 3000.f})) {
+        SCOPED_TRACE(distance);
+        const auto veil = HazeAt(*program, camera, distance, 0);
+        EXPECT_NEAR(veil.a, 1.f - std::exp(-distance * .00045f * mean_density), .0001f);
+        const auto contrast = [&](glm::vec3 air) {
+            const auto show = [&](float level) {
+                const auto hdr = glm::mix(glm::vec3(level), air, veil.a);
+                const auto rgb = glm::vec3(display.pixel(glm::vec4(hdr, 1), grade));
+                return glm::dot(rgb, glm::vec3(.2126f, .7152f, .0722f));
+            };
+            return show(.30f) - show(.08f);
+        };
+        // The same opacity of the brightest diffuse mist is a reference for
+        // how much material contrast should survive the filmic shoulder.
+        EXPECT_GT(veil.g, 0.f);
+        EXPECT_GE(contrast(glm::vec3(veil)), contrast(glm::vec3(kMistRadiance / grade.exposure)));
+
+        // Above the extinction gate the artist's scatter scale is a linear gain.
+        program->setFloat("u_inscatterStrength", 60.f / 16.f);
+        const auto dimmed = Draw();
+        Near(dimmed, glm::vec4(glm::vec3(veil) / 16.f, veil.a), .0001f);
+        program->setFloat("u_inscatterStrength", 60);
+    }
 }
 
 TEST_F(FarWorldFogGl, StormDuskMistLosesTheClearSunTintWithoutChangingOpacityOrLuma) {

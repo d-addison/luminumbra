@@ -346,14 +346,21 @@ class WaterPreparationContract(unittest.TestCase):
         pipeline = source("src/luminumbra_client/rendering/RenderPipeline.cpp")
         snapshot = pipeline.split("void RenderPipeline::execute_stage_opaque_snapshot(", 1)[1].split(
             "void RenderPipeline::execute_stage_water(", 1)[0]
-        self.assertIn("m_frame_water_input.draw_items.clear();", snapshot)
-        self.assertIn("WaterPreparationDrawConsumes(it->second.element_count)", snapshot)
-        self.assertIn("PresentedLadderWaterEligible", snapshot)
+        # The list is reused only for unchanged inputs and the same water revision.
+        preparation = source("src/luminumbra_client/rendering/DrawPreparation.h")
+        reused = ("if (reuse && m_cached_inputs == inputs && "
+                  "m_water_revision == scene.water_revision()) {")
+        self.assertIn(reused, preparation)
+        self.assertIn("m_cached_inputs.reset(); m_input.draw_items.clear();", preparation)
+        rebuild = preparation.split(reused, 1)[1]
+        self.assertLess(rebuild.index("reset();"), rebuild.index("m_input.draw_items.push_back("))
+        self.assertIn("!WaterPreparationDrawConsumes(it->second.element_count)", rebuild)
+        self.assertIn("!it->second.PresentedLadderWaterEligible(inputs.shader_ready)", rebuild)
         self.assertIn("m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Water)",
                       snapshot)
         # The graph prunes the snapshot unless water, glass or an outside capture consumes it.
         self.assertEqual(pipeline.count("plan_frame_passes();"), 1)
-        self.assertLess(snapshot.index("m_frame_water_input.draw_items.push_back("),
+        self.assertLess(snapshot.index("m_water_draw_preparation.prepare("),
                         snapshot.index("auto frame_plan = plan_frame_passes();"))
         self.assertIn("m_frame_plan = std::move(frame_plan);", snapshot)
         self.assertIn('const bool snapshot_pruned = m_frame_plan.prunes("opaque_snapshot");',
@@ -365,7 +372,7 @@ class WaterPreparationContract(unittest.TestCase):
         # The frame facts come from one helper that the snapshot and glass stages share.
         plan = pipeline.split("Rendering::RenderGraphPlan RenderPipeline::plan_frame_passes() const {", 1)[1].split(
             "void RenderPipeline::execute_stage_opaque_snapshot(", 1)[0]
-        self.assertIn("facts.water_has_draws = !m_frame_water_input.draw_items.empty();", plan)
+        self.assertIn("facts.water_has_draws = !m_water_draw_preparation.input().draw_items.empty();", plan)
         # Static kit glass meshes also schedule the OIT stages, with or without pane quads.
         self.assertIn("facts.glass_has_work = (!m_glass_pane_items.empty() && m_scene.glass()) || "
                       "m_gbuffer_pass->static_glass();", plan)
@@ -412,7 +419,7 @@ class WaterPreparationContract(unittest.TestCase):
             "const WaterVisibilityMask&", 1)[0]
         self.assertIn("water_ctx, water_input, camera, m_water_visibility_capture_enabled",
                       water)
-        self.assertIn("const auto& water_input = m_frame_water_input;", water)
+        self.assertIn("const auto& water_input = m_water_draw_preparation.input();", water)
         self.assertNotIn("draw_items.push_back", water)
 
     def test_weather_snapshot_uses_the_graph_and_preserves_the_activation_guard(self):

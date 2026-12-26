@@ -1,6 +1,8 @@
 #include "rhi_vulkan_lockstep.h"
 
 #include "luminumbra_client/rendering/Camera.h"
+#include "luminumbra_client/rendering/DrawPreparation.h"
+#include "luminumbra_client/rendering/PerfLeverSwitches.h"
 #include "luminumbra_client/rendering/passes/GBufferPass.h"
 #include "luminumbra_client/rendering/passes/LightingPass.h"
 #include "luminumbra_client/rendering/passes/WaterPass.h"
@@ -103,8 +105,8 @@ protected:
         glDisable(GL_SCISSOR_TEST);
     }
 
-    WaterDrawStats run(const WaterPassInput& input, bool visibility = false) {
-        const Camera camera({20, 10, 12}, {0, 0, -1}, -90, -89);
+    WaterDrawStats run(const WaterPassInput& input, bool visibility = false, float offset = 0) {
+        const Camera camera({20 + offset, 10, 12}, {0, 0, -1}, -90, -89);
         glm::mat4 projection(0);
         projection[0][0] = 1.f / 20;
         projection[1][1] = 1.f / 12;
@@ -113,7 +115,7 @@ protected:
         RenderContext context;
         context.registry = &registry;
         context.camera = &camera;
-        context.view = glm::lookAt(glm::vec3(20, 10, 12), glm::vec3(20, 0, 12), {0, 0, -1});
+        context.view = glm::lookAt(camera.Position, glm::vec3(20 + offset, 0, 12), {0, 0, -1});
         context.projection = context.gbuffer_projection = projection;
         context.gbuffer_inverse_projection = glm::inverse(projection);
         context.far_world_ladder = true;
@@ -125,8 +127,8 @@ protected:
         context.motion_vectors = gbuffer.gbuffer().motion();
         context.prev_view_proj =
             glm::translate(glm::mat4(1), glm::vec3(.05f, .02f, 0)) * projection * context.view;
-        context.time_seconds = 1.5f;
-        context.prev_time = 1.45f;
+        context.time_seconds = 1.5f + offset;
+        context.prev_time = 1.45f + offset;
         context.motion_history_valid = true;
         context.sun.direction = glm::normalize(glm::vec3(0, -1, -.5f));
         context.sun.color = glm::vec3(1);
@@ -171,6 +173,107 @@ TEST_F(RhiVulkanWater, MatchesTheSurfacePatternAndMotion) {
     EXPECT_LT(color_at(24, 6, 3), .45f);
     expect_detail(gl_values(lighting.lighting_fbo().scene.color), .1f, "water color");
     expect_detail(gl_values(gbuffer.gbuffer().motion()), 1e-3f, "water motion");
+}
+
+TEST_F(RhiVulkanWater, DrawPreparationPreservesColorAndMotionOnBothDevices) {
+    image_tolerance = 2e-3f;
+    WaterDrawPreparation cached, reference;
+    DrawPreparationStats hits, baseline;
+    const auto enabled = PerfLeverSwitches::Parse("");
+    const auto disabled = PerfLeverSwitches::Parse("draw_preparation_reuse");
+    ASSERT_TRUE(disabled.Error().empty());
+    Rhi::SceneStorage scene(registry);
+    struct Owner {
+        Luminumbra::ChunkID id;
+        Luminumbra::IVec3 coords;
+    };
+    std::vector<Owner> chunks{{1, {0, 0, 0}}};
+    WaterDrawPreparation::Inputs inputs{1, true, false, true};
+    std::size_t created = 0, grown = 0, reused = 0, failures = 0;
+    const auto publish = [&](Owner owner, std::uint32_t version, float level) {
+        Rhi::ChunkMeshPayload payload;
+        payload.mesh_version = version;
+        payload.vertices = {{{0, level, 8}, {0, 1, 0}, 0u},
+                            {{16, level, 8}, {.1f, .99f, 0}, 0u},
+                            {{16, level, 16}, {0, .99f, .1f}, 0u},
+                            {{0, level, 16}, {0, 1, 0}, 0u}};
+        payload.indices = {0, 1, 2, 0, 2, 3};
+        scene.upload_water_mesh(
+            owner.id, owner.coords, payload, true, false, {created, grown, reused, failures});
+        EXPECT_EQ(failures, 0u);
+    };
+    const auto compare = [&](float offset, bool expect_hit, std::size_t expected_count) {
+        SCOPED_TRACE(baseline.water_lists_rebuilt);
+        const auto before = hits.water_lists_reused;
+        constexpr auto lever = PerfLever::DrawPreparationReuse;
+        cached.prepare(chunks, scene, inputs, enabled.Enabled(lever), hits);
+        reference.prepare(chunks, scene, inputs, disabled.Enabled(lever), baseline);
+        const auto& retained = cached.input();
+        const auto& rebuilt = reference.input();
+        EXPECT_EQ(hits.water_lists_reused - before, expect_hit ? 1u : 0u);
+        ASSERT_EQ(rebuilt.draw_items.size(), expected_count);
+        ASSERT_EQ(retained.draw_items.size(), rebuilt.draw_items.size());
+        for (std::size_t i = 0; i < rebuilt.draw_items.size(); ++i) {
+            const auto& item = retained.draw_items.at(i);
+            const auto& expected = rebuilt.draw_items.at(i);
+            EXPECT_EQ(item.model, expected.model);
+            EXPECT_EQ(item.geometry, expected.geometry);
+            EXPECT_EQ(item.geometry, scene.water.at(chunks.at(i).id).geometry);
+            EXPECT_EQ(item.element_count, expected.element_count);
+        }
+        if (rebuilt.draw_items.empty()) {
+            return;
+        }
+        const auto pixels = [&](const WaterPassInput& prepared) {
+            fill_scene();
+            const auto stats = run(prepared, false, offset);
+            EXPECT_EQ(stats.water_draws, prepared.draw_items.size());
+            EXPECT_TRUE(water.motion_written());
+            const auto color =
+                attachment(RenderProbe::Framebuffer(lighting.lighting_fbo()), GL_COLOR_ATTACHMENT0);
+            const auto motion = gbuffer.gbuffer().motion();
+            return std::to_array(
+                {gl_values(color), gl_values(motion), vulkan_values(color), vulkan_values(motion)});
+        };
+        const auto expected_pixels = pixels(rebuilt);
+        for (const auto& values : expected_pixels) {
+            expect_detail(values, 1e-3f, "prepared water color or motion");
+        }
+        EXPECT_EQ(pixels(retained), expected_pixels);
+    };
+    publish(chunks.front(), 1, 0);
+    compare(0, false, 1);
+    compare(1, true, 1);
+    chunks.push_back({2, {1, 0, 0}});
+    publish(chunks.back(), 1, 0);
+    ++inputs.chunk_order;
+    compare(1, false, 2);
+    std::swap(chunks.front(), chunks.back());
+    ++inputs.chunk_order;
+    compare(1, false, 2);
+    compare(0, true, 2);
+    publish(chunks.front(), 2, .5f);
+    compare(0, false, 2);
+    inputs.enabled = false;
+    compare(0, false, 0);
+    inputs.enabled = true;
+    compare(0, false, 2);
+    inputs.ladder = true;
+    compare(0, false, 2);
+    inputs.shader_ready = false;
+    compare(0, false, 0);
+    inputs.shader_ready = true;
+    compare(0, false, 2);
+    scene.clear();
+    compare(0, false, 0);
+    publish(chunks.front(), 2, .5f);
+    publish(chunks.back(), 1, 0);
+    compare(0, false, 2);
+    compare(1, true, 2);
+    EXPECT_EQ(hits.water_lists_reused, 3u);
+    EXPECT_EQ(hits.water_lists_rebuilt, 11u);
+    EXPECT_EQ(baseline.water_lists_reused, 0u);
+    EXPECT_EQ(baseline.water_lists_rebuilt, 14u);
 }
 
 TEST_F(RhiVulkanWater, BlendsOverlappingSheetsInTheirOrder) {

@@ -7,9 +7,17 @@
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <new>
 #include <string>
 #include <utility>
+
+#if defined(__linux__)
+#include <cerrno>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace Luminumbra {
 
@@ -195,6 +203,43 @@ JobSystem::PooledJob JobSystem::PooledQueue::pop_at(std::size_t offset) {
     return pop();
 }
 
+#if defined(__linux__)
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+static_assert(sizeof(std::atomic<std::uint32_t>) == 4);
+
+void JobSystem::WorkerSemaphore::release(std::ptrdiff_t count) noexcept {
+    // At most one permit per worker. Always wake this many, even when a
+    // concurrent dispatch still has unclaimed permits in the word.
+    m_permits.fetch_add(static_cast<std::uint32_t>(count), std::memory_order_release);
+    const auto limit = static_cast<int>(count);
+    if (::syscall(SYS_futex, &m_permits, FUTEX_WAKE_PRIVATE, limit, nullptr, nullptr, 0) < 0) {
+        // Admission is already visible. A broken futex cannot safely strand
+        // its sleepers or report the submitted jobs as rejected.
+        std::terminate();
+    }
+}
+
+void JobSystem::WorkerSemaphore::acquire() noexcept {
+    auto available = m_permits.load(std::memory_order_relaxed);
+    for (;;) {
+        if (available == 0) {
+            // The kernel checks for zero as it parks us. A permit published
+            // in the gap prevents sleep unless another waiter already took it.
+            if (::syscall(SYS_futex, &m_permits, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0) < 0 &&
+                errno != EAGAIN && errno != EINTR) {
+                std::terminate();
+            }
+            available = m_permits.load(std::memory_order_relaxed);
+        } else if (m_permits.compare_exchange_strong(available,
+                                                     available - 1,
+                                                     std::memory_order_acquire,
+                                                     std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+#endif
+
 // ---- JobSystem ----------------------------------------------------------
 
 JobSystem::~JobSystem() {
@@ -221,6 +266,8 @@ void JobSystem::startup(std::size_t worker_count) {
         m_stop_threads.store(false, std::memory_order_release);
         m_accepting_jobs = true;
         m_consecutive_high_served = 0;
+        m_worker_wake_calls = 0;
+        m_worker_wake_permits = 0;
 
         // opt-in adversarial job-service
         // throttle. Read ONCE at startup (mirrors LUMINUMBRA_JOB_WORKERS);
@@ -266,9 +313,8 @@ void JobSystem::shutdown() {
 
         m_accepting_jobs = false;
         m_stop_threads.store(true, std::memory_order_release);
+        unlock_and_wake(lock, m_sleeping_workers);
     }
-
-    m_condition.notify_all();
 
     for (std::thread& worker : m_workers) {
         if (worker.joinable()) {
@@ -311,50 +357,88 @@ JobSystem::PooledJob JobSystem::throttled_pop(PooledQueue& queue) {
     return queue.pop_at(static_cast<std::size_t>(x % window));
 }
 
+void JobSystem::unlock_and_wake(std::unique_lock<std::mutex>& lock, std::size_t count) {
+    // Deduct before unlocking so concurrent producers cannot count the same
+    // sleeper twice. A permit is for one trip through the wait loop, even if
+    // another worker takes the work before the sleeper gets the lock back.
+    const auto wake = std::min(count, m_sleeping_workers);
+    if (wake == 0) {
+        lock.unlock();
+        return;
+    }
+    m_sleeping_workers -= wake;
+    ++m_worker_wake_calls;
+    m_worker_wake_permits += wake;
+    lock.unlock();
+    m_worker_wake.release(static_cast<std::ptrdiff_t>(wake));
+}
+
 void JobSystem::dispatch(Job job, JobPriority priority) {
     if (!job) {
         return;
     }
 
-    bool accepted = false;
-    {
-        LUMIN_PROFILE_LOCK(
-            std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
-        if (m_accepting_jobs && !m_stop_threads.load(std::memory_order_acquire)) {
-            // store the caller's Job directly in a
-            // pooled slot (no second std::function wrapper). Single dispatch has
-            // no completion handle.
-            queue_for(priority).push(PooledJob{std::move(job), nullptr, nullptr, {}});
-            accepted = true;
-        }
-    }
-
-    if (!accepted) {
+    LUMIN_PROFILE_LOCK(std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
+    if (!m_accepting_jobs || m_stop_threads.load(std::memory_order_acquire)) {
+        lock.unlock();
         LUMINUMBRA_CORE_WARN("JobSystem rejected job dispatch while shutting down.");
         return;
     }
-
-    m_condition.notify_one();
+    queue_for(priority).push(PooledJob{std::move(job), nullptr, nullptr, {}});
+    unlock_and_wake(lock, 1);
 }
 
 bool JobSystem::try_dispatch(void (*task)(void*),
                              std::shared_ptr<void> payload,
                              std::size_t queue_limit,
                              JobPriority priority) {
-    if (!task)
+    if (!task) {
         return false;
-    {
-        LUMIN_PROFILE_LOCK(
-            std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
-        // Subtraction avoids overflowing the combined lane depth.
-        if (!m_accepting_jobs || m_stop_threads.load(std::memory_order_acquire) ||
-            m_high_queue.size() >= queue_limit ||
-            m_normal_queue.size() >= queue_limit - m_high_queue.size())
-            return false;
-        queue_for(priority).push(PooledJob{{}, {}, task, std::move(payload)});
     }
-    m_condition.notify_one();
+    LUMIN_PROFILE_LOCK(std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
+    // Subtraction avoids overflowing the combined lane depth.
+    if (!m_accepting_jobs || m_stop_threads.load(std::memory_order_acquire) ||
+        m_high_queue.size() >= queue_limit ||
+        m_normal_queue.size() >= queue_limit - m_high_queue.size()) {
+        return false;
+    }
+    queue_for(priority).push(PooledJob{{}, {}, task, std::move(payload)});
+    unlock_and_wake(lock, 1);
     return true;
+}
+
+template<typename Iterator>
+bool JobSystem::enqueue_batch(Iterator first,
+                              Iterator last,
+                              const std::shared_ptr<JobCompletionState>& completion,
+                              JobPriority priority) {
+    LUMIN_PROFILE_LOCK(std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
+    if (!m_accepting_jobs || m_stop_threads.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    auto& queue = queue_for(priority);
+    const auto before = queue.size();
+    try {
+        for (; first != last; ++first) {
+            queue.push(PooledJob{*first, completion, nullptr, {}});
+        }
+    } catch (...) {
+        // A callable copy or ring growth can throw after a prefix was admitted.
+        unlock_and_wake(lock, queue.size() - before);
+        throw;
+    }
+    unlock_and_wake(lock, queue.size() - before);
+    return true;
+}
+
+void JobSystem::dispatch_many(std::vector<Job> jobs, JobPriority priority) {
+    if (!jobs.empty() && !enqueue_batch(std::make_move_iterator(jobs.begin()),
+                                        std::make_move_iterator(jobs.end()),
+                                        nullptr,
+                                        priority)) {
+        LUMINUMBRA_CORE_WARN("JobSystem rejected batch dispatch while shutting down.");
+    }
 }
 
 JobHandle JobSystem::dispatch_batch(const std::vector<Job>& jobs, JobPriority priority) {
@@ -365,26 +449,7 @@ JobHandle JobSystem::dispatch_batch(const std::vector<Job>& jobs, JobPriority pr
     auto completion = std::make_shared<JobCompletionState>(static_cast<int>(jobs.size()));
     JobHandle handle{std::shared_ptr<std::atomic<int>>(completion, &completion->counter),
                      completion};
-    bool accepted = false;
-
-    {
-        LUMIN_PROFILE_LOCK(
-            std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
-        if (m_accepting_jobs && !m_stop_threads.load(std::memory_order_acquire)) {
-            PooledQueue& queue = queue_for(priority);
-            for (const auto& job : jobs) {
-                // each slot carries the caller's Job
-                // and a shared completion handle. The worker decrements the
-                // counter via run_slot's Finisher on every exit path -- the old
-                // per-job CompletionGuard lambda (which forced a heap-allocated
-                // wrapper std::function) is gone.
-                queue.push(PooledJob{job, completion, nullptr, {}});
-            }
-            accepted = true;
-        }
-    }
-
-    if (!accepted) {
+    if (!enqueue_batch(jobs.begin(), jobs.end(), completion, priority)) {
         // same lost-wakeup discipline as
         // complete_job -- drop the counter to 0 and notify with completion->mutex
         // HELD so a waiter that called wait concurrently with this rejection
@@ -396,10 +461,7 @@ JobHandle JobSystem::dispatch_batch(const std::vector<Job>& jobs, JobPriority pr
             completion->condition.notify_all();
         }
         LUMINUMBRA_CORE_WARN("JobSystem rejected batch dispatch while shutting down.");
-        return handle;
     }
-
-    m_condition.notify_all();
     return handle;
 }
 
@@ -429,6 +491,9 @@ JobSystem::RuntimeStats JobSystem::get_runtime_stats() const {
     stats.queue_depth = stats.high_priority_queue_depth + stats.normal_priority_queue_depth;
     stats.accepting_jobs = m_accepting_jobs;
     stats.stop_requested = m_stop_threads.load(std::memory_order_acquire);
+    stats.sleeping_workers = m_sleeping_workers;
+    stats.worker_wake_calls = m_worker_wake_calls;
+    stats.worker_wake_permits = m_worker_wake_permits;
     return stats;
 }
 
@@ -444,9 +509,12 @@ void JobSystem::worker_loop() {
         {
             LUMIN_PROFILE_LOCK(
                 std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
-            LUMIN_PROFILE_WAIT("Worker condition wait", m_condition.wait(lock, [this] {
-                return !m_high_queue.empty() || !m_normal_queue.empty() || m_stop_threads.load();
-            }));
+            while (m_high_queue.empty() && m_normal_queue.empty() && !m_stop_threads.load()) {
+                ++m_sleeping_workers;
+                lock.unlock();
+                LUMIN_PROFILE_WAIT("Worker condition wait", m_worker_wake.acquire());
+                LUMIN_PROFILE_WAIT("Job queue lock wait", lock.lock());
+            }
 
             if (m_stop_threads.load() && m_high_queue.empty() && m_normal_queue.empty()) {
                 CurrentWorkerPool() = nullptr;

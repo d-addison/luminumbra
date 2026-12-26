@@ -4,6 +4,7 @@
 #include "../passes/StaticDrawPass.h"
 #include "../static_scene/StaticFinishLod.h"
 #include "../static_scene/StaticGrain.h"
+#include "MaterialMips.h"
 #include "Program.h"
 #include "StaticDraw.h"
 #include "authoring/GlassOptics.h"
@@ -84,34 +85,64 @@ struct LibraryEntry : PooledTexture {
     std::shared_ptr<const StaticTextureArray> source;
 };
 
-// The library carries only level zero. Filter the requested base on
-// the CPU so an over-budget full array never needs staging in VRAM.
-inline std::vector<std::uint8_t> reduced_library(const StaticTextureArray& source,
-                                                 std::size_t layers,
-                                                 unsigned first,
-                                                 const std::uint8_t* pixels) {
+// The library carries only level zero. Filter colour in linear light when the
+// budget drops the largest levels, without first allocating the full array.
+inline std::vector<std::uint8_t> reduced_colour(const StaticTextureArray& source, unsigned first) {
+    const auto linear = [] {
+        std::array<double, 256> table{};
+        for (std::size_t i = 0; i < table.size(); ++i) {
+            const auto v = static_cast<double>(i) / 255;
+            table[i] = v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4);
+        }
+        return table;
+    }();
     std::vector<std::uint8_t> reduced;
     const auto stride = 1u << first;
     const auto width = source.edge;
     const auto edge = width >> first;
-    reduced.reserve(layers * edge * edge * 4u);
-    for (std::size_t layer = 0; layer < layers; ++layer) {
+    const auto& pixels = source.base_srgb8_alpha8;
+    reduced.reserve(source.entries * edge * edge * 4u);
+    for (std::size_t layer = 0; layer < source.entries; ++layer) {
         for (unsigned y = 0; y < width; y += stride) {
             for (unsigned x = 0; x < width; x += stride) {
-                std::array<unsigned, 4> sum{};
+                std::array<double, 4> sum{};
                 for (unsigned j = y; j < y + stride; ++j) {
                     for (unsigned i = x; i < x + stride; ++i) {
                         const auto start = ((layer * width + j) * width + i) * 4u;
-                        for (unsigned k = 0; k < 4; ++k)
-                            sum[k] += static_cast<unsigned>(pixels[start + k]);
+                        for (unsigned k = 0; k < 3; ++k) {
+                            sum[k] += linear[pixels[start + k]];
+                        }
+                        sum[3] += pixels[start + 3];
                     }
                 }
-                for (const auto channel : sum)
-                    reduced.push_back(static_cast<std::uint8_t>(channel >> (2 * first)));
+                const double count = static_cast<double>(stride * stride);
+                for (unsigned k = 0; k < 3; ++k) {
+                    const auto v = sum[k] / count;
+                    const auto encoded =
+                        v <= .0031308 ? 12.92 * v : 1.055 * std::pow(v, 1. / 2.4) - .055;
+                    reduced.push_back(static_cast<std::uint8_t>(std::lround(255 * encoded)));
+                }
+                reduced.push_back(static_cast<std::uint8_t>(std::lround(sum[3] / count)));
             }
         }
     }
     return reduced;
+}
+
+// Even data layers carry normal and height, odd layers carry ORM.
+template<class Write>
+void library_data(const StaticTextureArray& source, unsigned first, Write write) {
+    const auto bytes = std::size_t{4} * source.edge * source.edge;
+    for (std::uint32_t layer = 0; layer < 2 * source.entries; ++layer) {
+        const auto pixels = std::span(source.data_rgba8).subspan(layer * bytes, bytes);
+        const auto map = layer % 2 == 0 ? MaterialMap::Normal : MaterialMap::Surface;
+        const auto upload = [&](auto level, auto side, auto data) {
+            write(layer, level, side, data);
+            return true;
+        };
+        Require(material_levels(pixels, source.edge, map, first, upload),
+                "Invalid material library mip chain");
+    }
 }
 
 using SamplerKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
@@ -210,18 +241,20 @@ inline void validate_draw(const StaticDraw& draw) {
                        material.occlusion_strength,
                        material.alpha_cutoff})
         Require(Value(value) >= 0 && value <= 1, "Invalid static material scalar");
+    for (const auto role : {StaticTextureRole::MetallicRoughness,
+                            StaticTextureRole::Normal,
+                            StaticTextureRole::Occlusion,
+                            StaticTextureRole::Thickness,
+                            StaticTextureRole::Transmission}) {
+        const auto& texture = material.textures[static_cast<std::size_t>(role)].texture;
+        Require(!texture || texture->encoding == StaticEncoding::Linear,
+                "Static data maps require linear samples");
+    }
     if (const auto& glass = material.glass) {
         Require(material.alpha_mode == StaticAlphaMode::Blend && !material.double_sided &&
                     material.metallic == 0 && material.base_color[3] > 0 &&
                     Authoring::ValidGlassOptics(*glass),
                 "Invalid static glass optics");
-        for (const auto role : {StaticTextureRole::Thickness,
-                                StaticTextureRole::Transmission,
-                                StaticTextureRole::MetallicRoughness}) {
-            const auto& texture = material.textures[static_cast<size_t>(role)].texture;
-            Require(!texture || texture->encoding == StaticEncoding::Linear,
-                    "Glass data maps require linear samples");
-        }
     }
     Require(Value(material.normal_scale) >= 0, "Invalid normal scale");
     const glm::dmat4 world = glm::make_mat4(draw.model.data());

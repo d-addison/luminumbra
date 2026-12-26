@@ -679,66 +679,586 @@ GeneratedTreeTexture Pack(const Layer& source) {
     return out;
 }
 
-// Sprays per mesh level. A coarser level keeps the first sprays of the finer one and enlarges
-// them, so the leaf area, and with it the colour and light of a far bush, stays the same.
-constexpr std::array<std::size_t, kBushMeshLevels> kBushSprays{72, 28, 18};
-constexpr float kBushSpray = .50f;
-// Share of the scattered box that the leaves fill sideways. The box is more than twice as wide
-// as it is tall, and leaves spread over all of it lie on the ground like a mat.
-constexpr float kBushWidth = .72f;
-
-// One rounded mass of leaves. A bush is a few of them grown together, so its outline has
-// shoulders and dents, not the clipped dome of a hedge.
-struct BushMass {
-    glm::vec3 center, radius;
+// One part of a bush crown: where it stands, how wide it is and where its top ends, as shares
+// of half the bush's width and of its height.
+struct BushPart {
+    float x, z, width, top, height;
+};
+struct BushCrown {
+    std::array<BushPart, 5> parts;
+    std::size_t count;
 };
 
-// How far the leaves reach from the heart in one direction, and the mass that ends there.
-std::pair<float, std::size_t>
-BushReach(std::span<const BushMass> masses, const glm::vec3& heart, const glm::vec3& way) {
-    std::pair<float, std::size_t> best{0.f, 0};
-    for (std::size_t i = 0; i < masses.size(); ++i) {
-        const auto d = way / masses[i].radius;
-        const auto o = (heart - masses[i].center) / masses[i].radius;
-        const float a = glm::dot(d, d), b = glm::dot(o, d);
-        const float root = b * b - a * (glm::dot(o, o) - 1);
-        if (root <= 0)
-            continue;
-        const float reach = (dm::Sqrt(root) - b) / a;
-        if (reach > best.first)
-            best = {reach, i};
-    }
-    return best;
+// Each bush has its own habit, so that a stand of them does not repeat one outline.
+constexpr std::array<BushCrown, 6> kBushCrowns{{
+    // A mound with one tall heart.
+    {{{{-.05f, -.09f, .58f, .95f, .44f},
+       {.33f, -.34f, .50f, .63f, .34f},
+       {.16f, .36f, .57f, .73f, .36f},
+       {-.19f, .32f, .59f, .79f, .36f},
+       {-.27f, -.52f, .42f, .56f, .32f}}},
+     5},
+    // Leans to one side and steps down on the other.
+    {{{{.32f, .10f, .58f, .95f, .43f},
+       {-.26f, -.34f, .54f, .75f, .38f},
+       {-.46f, .24f, .54f, .69f, .37f},
+       {.12f, .47f, .51f, .64f, .33f}}},
+     4},
+    // Two heads with a saddle between them.
+    {{{{-.40f, .10f, .52f, .95f, .44f},
+       {.44f, -.12f, .52f, .82f, .41f},
+       {.02f, -.46f, .50f, .63f, .34f},
+       {.04f, .46f, .50f, .61f, .33f}}},
+     4},
+    // Steps that wind up around the stem.
+    {{{{-.04f, .02f, .51f, .95f, .38f},
+       {.42f, .14f, .50f, .76f, .34f},
+       {-.02f, .50f, .48f, .62f, .32f},
+       {-.46f, .02f, .50f, .58f, .31f},
+       {.02f, -.48f, .50f, .58f, .32f}}},
+     5},
+    // An open ring of heads, lower in the middle.
+    {{{{.44f, .22f, .50f, .95f, .42f},
+       {-.24f, .46f, .50f, .70f, .37f},
+       {-.46f, -.24f, .52f, .84f, .42f},
+       {.24f, -.46f, .50f, .63f, .34f},
+       {.0f, .0f, .46f, .58f, .32f}}},
+     5},
+    // One broad head over two shoulders.
+    {{{{-.20f, .02f, .64f, .95f, .46f},
+       {.46f, .28f, .50f, .66f, .36f},
+       {.30f, -.46f, .51f, .72f, .38f}}},
+     3},
+}};
+
+// A cluster of leaves cut out of the leaf texture: where it hangs on its twig and which way it
+// grows there. Every card shows its cut at one scale, so no leaf is stretched.
+struct LeafCut {
+    std::array<glm::vec2, 4> corner;
+    glm::vec2 stem, growth;
+};
+constexpr std::array<LeafCut, 3> kTwigCuts{{
+    {{{{.320f, .624f}, {.748f, .624f}, {.619f, .990f}, {.440f, .990f}}}, {.510f, .624f}, {0, 1}},
+    {{{{.511f, .442f}, {.725f, .211f}, {.972f, .401f}, {.794f, .656f}}},
+     {.600f, .345f},
+     {.970f, .243f}},
+    {{{{.483f, .398f}, {.215f, .625f}, {.024f, .478f}, {.301f, .168f}}},
+     {.400f, .290f},
+     {-.930f, .368f}},
+}};
+// Seen from afar one card carries the whole spray, with leaves of the same size.
+constexpr LeafCut kSprayCut{
+    {{{.01f, .15f}, {.99f, .15f}, {.99f, .995f}, {.01f, .995f}}}, {.5f, .55f}, {0, 1}};
+constexpr glm::vec2 kLeafMiddle{.506f, .488f}; // where the leaves of the texture are densest
+constexpr glm::vec2 kShade{.2646f, .3018f};    // a texel of a leaf in the shade
+constexpr glm::vec2 kLeaf{.3838f, .3173f};     // and one in the mean colour of all leaves
+constexpr glm::vec2 kTwigBark{.5f, .05f};
+constexpr float kLeafTexture = .337f; // side of the texture, as a share of the bush's height
+
+// What one mesh level is made of. The coarser ones have no wood and fewer, larger cards, so more
+// of their closed body shows between the leaves.
+struct BushDetail {
+    std::size_t triangles; // the most the level may have
+    bool is_near, leaves;
+    float body; // closed inside, as a share of each crown part
+    unsigned bodyAround;
+    float bodyShade; // turns the light of the body from the sky to the ground
+};
+constexpr std::array<BushDetail, kBushMeshLevels> kBushDetails{{
+    {1600, true, true, .58f, 5, 0},
+    {400, false, true, .64f, 4, .35f},
+    {120, false, true, 1.02f, 4, .35f},
+    {36, false, false, 1.04f, 7, .30f},
+}};
+constexpr std::size_t kBushTwigs = 96;     // branch ends with a tuft of leaves
+constexpr std::size_t kBushBareTwigs = 24; // those that show their wood
+constexpr float kInnerLeaves = .72f;       // how far out the leaves over the near body lie
+
+std::size_t Triangles(const MeshPayload& mesh) {
+    return mesh.indices.size() / 3;
 }
 
-// One spray on the body of a bush. It climbs the side with its face outwards. The normals are
-// those of its rounded mass: the crown takes the sun, and the skirt and the dents stay deeper.
-Spray BushSpray(const glm::vec3& middle,
-                const glm::vec3& out,
-                const glm::vec3& heart,
-                float height,
-                bool loose,
-                Rng& rng) {
-    const auto across = glm::normalize(glm::cross(kUp, Level(out)));
-    const float splay = loose ? rng.next_range(.5f, .9f) : rng.next_range(-.10f, .34f);
-    const float lean = rng.next_range(-.7f, .7f);
-    const auto y = glm::normalize(glm::cross(out, across) + across * lean + out * splay);
-    const auto facing = glm::normalize(out - y * glm::dot(out, y));
-    const auto x = glm::cross(y, facing);
-    const float size = kBushSpray * rng.next_range(.8f, 1.15f);
-
-    // The same folded kite as a tree spray.
-    Spray spray{};
-    constexpr std::array<glm::vec3, 4> corner{
-        glm::vec3(0, -.5f, 0), {.5f, -.08f, -.17f}, {0, .5f, -.05f}, {-.5f, -.08f, -.17f}};
-    for (std::size_t k = 0; k < corner.size(); ++k) {
-        const auto& c = corner[k];
-        spray.position[k] = middle + (y * c.y + x * c.x + facing * c.z) * size;
-        spray.normal[k] = glm::normalize(glm::normalize(spray.position[k] - heart) + facing * .35f +
-                                         kUp * glm::mix(.27f, .46f, height));
-    }
-    return spray;
+// Leaves turn to the sky: a normal levels off smoothly before it points down into the dark.
+glm::vec3 LeafNormal(const glm::vec3& out, const glm::vec3& facing, float shade) {
+    constexpr float least = .25f;
+    auto normal = out + facing * .30f + kUp * .42f;
+    normal.y =
+        .5f * (normal.y + least + dm::Sqrt((normal.y - least) * (normal.y - least) + .04f)) - shade;
+    return glm::normalize(normal);
 }
+
+void AddQuad(MeshPayload& mesh, const std::array<Vertex, 4>& corners) {
+    const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+    mesh.vertices.insert(mesh.vertices.end(), corners.begin(), corners.end());
+    for (const unsigned index : {0u, 1u, 2u, 0u, 2u, 3u})
+        mesh.indices.push_back(first + index);
+}
+
+struct LeafCard {
+    glm::vec3 base, along, facing; // where it hangs, where it grows and where it looks
+    glm::vec3 out;                 // away from the middle of its part of the crown
+    float scale;                   // metres per side of the texture
+    float shade;                   // deeper cards are darker
+    bool mirrored;
+};
+
+void AddCard(MeshPayload& mesh, const LeafCard& card, const LeafCut& cut, float floor) {
+    auto facing = card.facing - card.along * glm::dot(card.facing, card.along);
+    facing = glm::dot(facing, facing) < 1e-5f ? Level(card.along) : glm::normalize(facing);
+    const auto x = glm::cross(card.along, facing) * (card.mirrored ? -1.f : 1.f);
+    std::array<Vertex, 4> corners;
+    float lowest = floor;
+    for (std::size_t k = 0; k < corners.size(); ++k) {
+        const auto q = cut.corner[k] - cut.stem;
+        const float up = glm::dot(q, cut.growth);
+        const float over = q.x * cut.growth.y - q.y * cut.growth.x;
+        // Folded along one diagonal, so that a card seen on edge is still a tuft.
+        const float fold = k % 2 ? .055f : 0.f;
+        const auto at = card.base + (card.along * up + x * over - facing * fold) * card.scale;
+        lowest = std::min(lowest, at.y);
+        corners[k] = {at, LeafNormal(card.out, facing, card.shade), cut.corner[k]};
+    }
+    for (auto& corner : corners) // lies on the soil instead of growing into it
+        corner.pos.y += floor - lowest;
+    AddQuad(mesh, corners);
+}
+
+// Bare wood as one or two crossed strips.
+void AddStrips(MeshPayload& mesh,
+               const glm::vec3& from,
+               const glm::vec3& to,
+               float thick,
+               float thin,
+               bool crossed,
+               const glm::vec2& bark) {
+    const auto side = Level(glm::normalize(to - from));
+    const auto over = glm::cross(side, glm::normalize(to - from));
+    const auto normal = glm::normalize(over + kUp * .05f);
+    const auto strip = [&](const glm::vec3& w) {
+        AddQuad(mesh,
+                {{{from - w * thick, normal, bark},
+                  {from + w * thick, normal, bark},
+                  {to + w * thin, normal, bark},
+                  {to - w * thin, normal, bark}}});
+    };
+    strip(side);
+    if (crossed)
+        strip(over);
+}
+
+struct CrownPart {
+    glm::vec3 center, radius;
+
+    glm::vec3 at(const glm::vec3& way, float share, float floor) const {
+        auto point = center + way * radius * share;
+        point.y = std::max(point.y, floor);
+        return point;
+    }
+    // Zero in the middle and one on the surface.
+    float depth(const glm::vec3& point) const {
+        return glm::length((point - center) / radius);
+    }
+};
+
+glm::vec3 BallPoint(unsigned ring, unsigned rings, float step, unsigned around, float spin) {
+    const float tilt = dm::kPi * static_cast<float>(ring) / static_cast<float>(rings);
+    const float turn = spin + dm::kTwoPi * (step + .5f * static_cast<float>(ring % 2)) /
+                                  static_cast<float>(around);
+    const float flat = dm::Sin(tilt);
+    return {dm::Cos(turn) * flat, dm::Cos(tilt), dm::Sin(turn) * flat};
+}
+
+// The closed inside of one crown part: two staggered rings under a lid, or under a
+// tip where it can be seen. No sky shows through it. Near it is only the shade between the leaves.
+// Farther off it carries their light.
+void AddBody(MeshPayload& mesh,
+             const CrownPart& part,
+             const BushDetail& detail,
+             unsigned around,
+             float spin,
+             float floor) {
+    const glm::vec2 upper = detail.is_near ? glm::vec2(.66f, .75f) : glm::vec2(.84f, .54f);
+    const glm::vec2 lower = detail.is_near ? glm::vec2(.88f, -.47f) : glm::vec2(.84f, -.66f);
+    const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+    for (unsigned ring = 0; ring < 2; ++ring)
+        for (unsigned k = 0; k < around; ++k) {
+            const float turn = spin + dm::kTwoPi *
+                                          (static_cast<float>(k) + .5f * static_cast<float>(ring)) /
+                                          static_cast<float>(around);
+            const auto rim = ring == 0 ? upper : lower;
+            const glm::vec3 out(dm::Cos(turn) * rim.x, rim.y, dm::Sin(turn) * rim.x);
+            mesh.vertices.push_back({part.at(out, detail.body, floor + .01f),
+                                     detail.is_near ? glm::normalize(glm::vec3(out.x, .1f, out.z))
+                                                    : LeafNormal(out, out, detail.bodyShade),
+                                     detail.bodyShade > 0 ? kLeaf : kShade});
+        }
+    const auto triangle = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        mesh.indices.insert(mesh.indices.end(), {first + a, first + b, first + c});
+    };
+    if (detail.is_near) {
+        for (unsigned k = 0; k + 2 < around; ++k)
+            triangle(0, k + 2, k + 1);
+    } else {
+        mesh.vertices.push_back({part.at(kUp, .94f * detail.body, floor), kUp, kLeaf});
+        for (unsigned k = 0; k < around; ++k)
+            triangle(2 * around, (k + 1) % around, k);
+    }
+    for (unsigned k = 0; k < around; ++k) {
+        const auto next = (k + 1) % around;
+        triangle(k, next, around + k);
+        triangle(next, around + next, around + k);
+    }
+}
+
+// One skin over the whole crown, for a bush of a few pixels: rings around the stem that follow the
+// outermost part in every direction.
+void AddSkin(MeshPayload& mesh,
+             const std::vector<CrownPart>& crown,
+             const BushDetail& detail,
+             const glm::vec3& foot,
+             float tall,
+             float spin) {
+    constexpr std::array<float, 3> rises{.9f, .28f, -.38f};
+    const auto middle = foot + kUp * (.42f * tall);
+    const unsigned around = detail.bodyAround;
+    const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
+    const auto add = [&](const glm::vec3& way) {
+        float reach = .2f * tall;
+        for (const auto& part : crown) { // where the way leaves the part
+            const auto from = (middle - part.center) / part.radius, step = way / part.radius;
+            const float a = glm::dot(step, step), b = glm::dot(from, step);
+            const float inside = b * b - a * (glm::dot(from, from) - 1);
+            if (inside > 0)
+                reach = std::max(reach, (dm::Sqrt(inside) - b) / a);
+        }
+        auto at = middle + way * (reach * detail.body);
+        at.y = std::max(at.y, foot.y);
+        mesh.vertices.push_back({at, LeafNormal(way, way, detail.bodyShade), kLeaf});
+    };
+    for (unsigned ring = 0; ring < rises.size(); ++ring)
+        for (unsigned k = 0; k < around; ++k) {
+            const float turn =
+                spin + dm::kTwoPi * (static_cast<float>(k) + .5f * static_cast<float>(ring % 2)) /
+                           static_cast<float>(around);
+            // An uneven top ring, or the crown would end in a flat lid.
+            const float uneven = ring == 0 ? (k % 2 ? .25f : -.25f) : 0.f;
+            add(glm::normalize(glm::vec3(dm::Cos(turn), rises[ring] + uneven, dm::Sin(turn))));
+        }
+    add(kUp);
+    const auto triangle = [&](unsigned a, unsigned b, unsigned c) {
+        mesh.indices.insert(mesh.indices.end(), {first + a, first + b, first + c});
+    };
+    for (unsigned k = 0; k < around; ++k) {
+        const unsigned next = (k + 1) % around;
+        triangle(3 * around, next, k);
+        triangle(k, next, around + k);
+        triangle(next, around + next, around + k);
+        triangle(around + k, around + next, 2 * around + next);
+        triangle(around + k, 2 * around + next, 2 * around + k);
+    }
+}
+
+// Inner leaves just over the body, at the leaf size of the twigs.
+void AddShell(MeshPayload& mesh, const CrownPart& part, float scale, float floor, Rng& rng) {
+    constexpr unsigned around = 6, rings = 4;
+    const float spin = rng.next_range(0.f, dm::kTwoPi);
+    for (unsigned ring = 0; ring < rings; ++ring)
+        for (unsigned k = 0; k < around; ++k) {
+            const auto step = static_cast<float>(k);
+            const std::array ways{BallPoint(ring, rings, step, around, spin),
+                                  BallPoint(ring, rings, step + 1, around, spin),
+                                  BallPoint(ring + 1, rings, step + 1, around, spin),
+                                  BallPoint(ring + 1, rings, step, around, spin)};
+            std::array<glm::vec3, 4> at;
+            for (std::size_t c = 0; c < at.size(); ++c)
+                at[c] = part.at(ways[c], kInnerLeaves, floor + .01f);
+            // The caps are triangles: two of their corners are the pole.
+            const std::array<unsigned, 6> order{0, 1, 2, 0, 2, 3};
+            for (unsigned half = 0; half < 2; ++half) {
+                if ((ring == 0 && half == 0) || (ring + 1 == rings && half == 1))
+                    continue;
+                const auto a = at[order[half * 3]], b = at[order[half * 3 + 1]],
+                           c = at[order[half * 3 + 2]];
+                const auto across = glm::cross(b - a, c - a);
+                if (glm::dot(across, across) < 1e-12f)
+                    continue; // flat on the soil
+                const auto middle = (a + b + c) / 3.f;
+                const auto plane = glm::normalize(across);
+                const auto side = Level(plane), over = glm::cross(side, plane);
+                const float roll = rng.next_range(0.f, dm::kTwoPi);
+                const float cosine = dm::Cos(roll) / scale, sine = dm::Sin(roll) / scale;
+                for (unsigned corner = half * 3; corner < half * 3 + 3; ++corner) {
+                    const auto& p = at[order[corner]];
+                    const float u = glm::dot(p - middle, side), v = glm::dot(p - middle, over);
+                    const auto& way = ways[order[corner]];
+                    mesh.indices.push_back(static_cast<std::uint32_t>(mesh.vertices.size()));
+                    mesh.vertices.push_back(
+                        {p,
+                         glm::normalize(glm::vec3(way.x, .22f, way.z)),
+                         kLeafMiddle + glm::vec2(u * cosine - v * sine, u * sine + v * cosine)});
+                }
+            }
+        }
+}
+
+// Grows one mesh of a bush: stems from one foot, boughs to every part of the crown, twigs to
+// the light and a tuft of leaves on each of them.
+class BushGrowth {
+public:
+    BushGrowth(const BushDetail& detail,
+               const std::vector<CrownPart>& crown,
+               const glm::vec3& foot,
+               float tall,
+               Rng rng)
+        : m_detail(detail)
+        , m_crown(crown)
+        , m_foot(foot)
+        , m_tall(tall)
+        , m_rng(rng) {}
+
+    MeshPayload grow() {
+        if (!m_detail.leaves) {
+            AddSkin(m_mesh, m_crown, m_detail, m_foot, m_tall, m_rng.next_range(0.f, dm::kTwoPi));
+            return std::move(m_mesh);
+        }
+        for (const auto& part : m_crown) {
+            AddBody(m_mesh,
+                    part,
+                    m_detail,
+                    m_detail.bodyAround,
+                    m_rng.next_range(0.f, dm::kTwoPi),
+                    m_foot.y);
+            if (m_detail.is_near)
+                AddShell(m_mesh, part, leaf() * 1.08f, m_foot.y, m_rng);
+        }
+        if (m_detail.is_near) {
+            grow_wood();
+            grow_twigs();
+        }
+        fill();
+        return std::move(m_mesh);
+    }
+
+private:
+    struct Spot {
+        glm::vec3 at{0}, way{0}; // the point and its direction from the middle of its part
+        std::size_t part = 0;
+        float share = 0; // of the part's radius
+    };
+    static constexpr std::size_t kBoughs = 4;
+
+    const BushDetail& m_detail;
+    const std::vector<CrownPart>& m_crown;
+    glm::vec3 m_foot;
+    float m_tall;
+    Rng m_rng;
+    MeshPayload m_mesh;
+    std::vector<std::array<glm::vec3, kBoughs>> m_boughs;
+    std::vector<glm::vec3> m_leaves; // the middle of every card
+    std::size_t m_cuts = 0;
+
+    float leaf() const {
+        return kLeafTexture * m_tall;
+    }
+
+    bool room(std::size_t triangles) const {
+        return Triangles(m_mesh) + triangles <= m_detail.triangles;
+    }
+
+    void grow_wood() {
+        for (const auto& part : m_crown) {
+            const float lean = m_rng.next_range(0.f, dm::kTwoPi);
+            const auto root =
+                m_foot + glm::vec3(dm::Cos(lean), 0, dm::Sin(lean)) * (.030f * m_tall);
+            const auto fork = glm::mix(root, part.center, .62f);
+            AddStrips(m_mesh, root, fork, .009f * m_tall, .006f * m_tall, true, kShade);
+            const float spin = m_rng.next_range(0.f, dm::kTwoPi);
+            auto& boughs = m_boughs.emplace_back();
+            for (std::size_t b = 0; b < kBoughs; ++b) {
+                const float stray = m_rng.next_range(-.2f, .2f);
+                const float turn = spin + dm::kTwoPi * (static_cast<float>(b) + stray) / kBoughs;
+                const float rise = b == 0 ? .45f : m_rng.next_range(-.25f, .3f);
+                boughs[b] =
+                    part.at({dm::Cos(turn) * .45f, rise, dm::Sin(turn) * .45f}, 1, m_foot.y);
+                AddStrips(
+                    m_mesh, fork, boughs[b], .007f * m_tall, .005f * m_tall, false, kTwigBark);
+            }
+        }
+    }
+
+    // The open spot of the crown that is farthest from everything in `taken`.
+    Spot widest_gap(const std::vector<glm::vec3>& taken, float inner, float outer, int tries) {
+        float area = 0;
+        for (const auto& part : m_crown)
+            area += part.radius.x * part.radius.y;
+        Spot best;
+        float widest = -1;
+        for (int attempt = 0; attempt < tries; ++attempt) {
+            Spot spot;
+            float pick = m_rng.next_range(0.f, area);
+            for (; spot.part + 1 < m_crown.size(); ++spot.part)
+                if ((pick -= m_crown[spot.part].radius.x * m_crown[spot.part].radius.y) < 0)
+                    break;
+            const auto& part = m_crown[spot.part];
+            const float rise = m_rng.next_range(-.97f, 1.f);
+            const float turn = m_rng.next_range(0.f, dm::kTwoPi);
+            const float flat = dm::Sqrt(1 - rise * rise);
+            const float soil = m_rng.next_range(.05f, .12f) * m_tall;
+            spot.share = m_rng.next_range(inner, outer);
+            spot.way = {dm::Cos(turn) * flat, rise, dm::Sin(turn) * flat};
+            spot.at = part.center + spot.way * part.radius * spot.share;
+            if (spot.at.y < m_foot.y + .06f * m_tall) {
+                if (flat < .35f)
+                    continue; // under the bush
+                spot.at.y = m_foot.y + soil;
+            }
+            bool buried = false;
+            for (std::size_t other = 0; other < m_crown.size(); ++other)
+                buried |= other != spot.part && m_crown[other].depth(spot.at) < inner - .03f;
+            if (buried)
+                continue;
+            float gap = 1e9f;
+            for (const auto& there : taken)
+                gap = std::min(gap, glm::distance(there, spot.at));
+            if (gap > widest) {
+                widest = gap;
+                best = spot;
+            }
+        }
+        return best;
+    }
+
+    void grow_twigs() {
+        std::vector<glm::vec3> tips;
+        std::vector<Spot> spots;
+        const float first = m_rng.next_range(0.f, dm::kTwoPi);
+        constexpr std::size_t low = 7;
+        for (std::size_t i = 0; i < kBushTwigs; ++i) {
+            Spot spot;
+            if (i < low) { // around the foot, down to the soil
+                const float stray = m_rng.next_range(-.3f, .3f);
+                const float turn = first + dm::kTwoPi * (static_cast<float>(i) + stray) / low;
+                const float away = m_rng.next_range(.12f, .20f);
+                const float up = m_rng.next_range(.07f, .16f);
+                spot.way = {dm::Cos(turn), 0, dm::Sin(turn)};
+                spot.at = m_foot + glm::vec3(spot.way.x * away, up, spot.way.z * away) * m_tall;
+                spot.share = .9f;
+                for (std::size_t p = 1; p < m_crown.size(); ++p)
+                    if (m_crown[p].depth(spot.at) < m_crown[spot.part].depth(spot.at))
+                        spot.part = p;
+            } else {
+                spot = widest_gap(tips, .86f, 1.02f, 40);
+            }
+            tips.push_back(spot.at);
+            spots.push_back(spot);
+        }
+        // The wood shows where a twig stands alone.
+        std::vector<std::pair<float, std::size_t>> alone;
+        for (std::size_t i = 0; i < tips.size(); ++i) {
+            std::vector<float> apart;
+            for (const auto& other : tips)
+                apart.push_back(glm::distance(other, tips[i]));
+            std::nth_element(apart.begin(), apart.begin() + 3, apart.end()); // the third nearest
+            alone.push_back({-apart[3], i});
+        }
+        std::sort(alone.begin(), alone.end());
+        std::vector<bool> bare(tips.size());
+        for (std::size_t i = 0; i < std::min(kBushBareTwigs, alone.size()); ++i)
+            bare[alone[i].second] = true;
+        for (std::size_t i = 0; i < spots.size(); ++i)
+            grow_tuft(spots[i], bare[i]);
+    }
+
+    // A few leaf clusters laid around a twig end like shingles, and a pair of crossed ones that
+    // go on where the twig ends.
+    void grow_tuft(const Spot& spot, bool wood) {
+        const auto& part = m_crown[spot.part];
+        const auto& boughs = m_boughs[spot.part];
+        const auto from = *std::min_element(
+            boughs.begin(), boughs.end(), [&](const glm::vec3& a, const glm::vec3& b) {
+                return glm::distance(a, spot.at) < glm::distance(b, spot.at);
+            });
+        const auto out = glm::normalize(spot.way / part.radius);
+        const auto twig = glm::normalize(spot.at - from);
+        if (wood)
+            AddStrips(m_mesh, from, spot.at, .008f * m_tall, .007f * m_tall, true, kTwigBark);
+        const auto side = Level(out), over = glm::cross(side, out);
+        const float spin = m_rng.next_range(0.f, dm::kTwoPi);
+        const float low = glm::clamp(1 - (spot.at.y - m_foot.y) / (.30f * m_tall), 0.f, 1.f);
+        constexpr int shingles = 3;
+        for (int c = 0; c < shingles; ++c) {
+            const float stray = m_rng.next_range(-.25f, .25f);
+            const float turn = spin + dm::kTwoPi * (static_cast<float>(c) + stray) / shingles;
+            const auto sideways = side * dm::Cos(turn) + over * dm::Sin(turn);
+            const float open = m_rng.next_range(.15f, .50f);
+            const float rise = m_rng.next_range(.15f, .6f) * (1 - 1.7f * low);
+            const float back = m_rng.next_range(.1f, .5f);
+            const auto along = glm::normalize(sideways + out * open + kUp * rise);
+            add_leaves(spot,
+                       spot.at + (sideways * .07f - twig * (back * .33f) - along * .05f) * leaf(),
+                       along,
+                       out + jitter(.45f));
+        }
+        const float open = m_rng.next_range(1.1f, 1.8f);
+        const float rise = m_rng.next_range(.15f, .6f) * (1 - 1.7f * low);
+        const auto along =
+            glm::normalize(side * dm::Cos(spin) + over * dm::Sin(spin) + out * open + kUp * rise);
+        const auto base = spot.at - twig * (leaf() * .12f);
+        const auto face = Level(along);
+        const float roll = m_rng.next_range(0.f, dm::kPi);
+        const auto facing = face * dm::Cos(roll) + glm::cross(face, along) * dm::Sin(roll);
+        add_leaves(spot, base, along, facing);
+        add_leaves(spot, base, along, glm::cross(facing, along));
+    }
+
+    glm::vec3 jitter(float most) {
+        const float x = m_rng.next_range(-most, most);
+        const float y = m_rng.next_range(0.f, most);
+        return {x, y, m_rng.next_range(-most, most)};
+    }
+
+    void add_leaves(const Spot& spot,
+                    const glm::vec3& base,
+                    const glm::vec3& along,
+                    const glm::vec3& facing) {
+        const float scale = leaf() * m_rng.next_range(.94f, 1.f);
+        const bool mirrored = m_rng.next_unit() < .5f;
+        const auto& cut = m_detail.is_near ? kTwigCuts[m_cuts++ % kTwigCuts.size()] : kSprayCut;
+        AddCard(m_mesh,
+                {base,
+                 along,
+                 facing,
+                 glm::normalize(spot.way / m_crown[spot.part].radius),
+                 scale,
+                 std::max(0.f, .73f * (1.04f - spot.share)),
+                 mirrored},
+                cut,
+                m_foot.y);
+        m_leaves.push_back(base + along * (m_detail.is_near ? .2f * leaf() : 0));
+    }
+
+    // Single cards over the widest gaps left, until the level is as fine as it may be. Far cards
+    // are the whole crown: every other one stands out of it for a leafy outline, or every one
+    // where there are few.
+    void fill() {
+        const bool sparse = m_detail.triangles < 200; // too few cards to hide the body
+        for (int card = 0; room(2); ++card) {
+            const bool stands = !m_detail.is_near && (sparse || card % 2);
+            const auto spot = m_detail.is_near ? widest_gap(m_leaves, .72f, .86f, 90)
+                              : sparse         ? widest_gap(m_leaves, .84f, .96f, 40)
+                                               : widest_gap(m_leaves, .80f, .92f, 40);
+            const auto out = glm::normalize(spot.way / m_crown[spot.part].radius);
+            const auto side = Level(out), over = glm::cross(side, out);
+            const float turn = m_rng.next_range(0.f, dm::kTwoPi);
+            const float open = stands ? m_rng.next_range(.8f, 1.4f) : m_rng.next_range(.05f, .2f);
+            const auto along =
+                glm::normalize(side * dm::Cos(turn) + over * dm::Sin(turn) + out * open);
+            const auto facing = out + jitter(.18f);
+            add_leaves(
+                spot, spot.at - along * (m_detail.is_near ? .2f * leaf() : 0), along, facing);
+        }
+    }
+};
 
 } // namespace
 
@@ -749,95 +1269,37 @@ std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> 
     std::array<MeshPayload, kBushMeshLevels> levels;
     if (lobes.empty())
         return levels;
-    // One raised body that stands on the soil. The lobes only swell its sides.
-    auto rng = Rng::seeded(kBushStream, seed);
-    const float floor = std::min(lo.y, 0.f);
-    const float tall = hi.y - std::max(lo.y, 0.f);
-    const float wide = .5f * kBushWidth * rng.next_range(.86f, 1.f);
-    const float deep = .5f * kBushWidth * rng.next_range(.86f, 1.f);
-    const glm::vec3 half(wide * (hi.x - lo.x), .62f * tall, deep * (hi.z - lo.z));
-    const glm::vec3 heart((lo.x + hi.x) * .5f, hi.y - half.y, (lo.z + hi.z) * .5f);
+    // Leaves over the whole scattered box, which is about twice as wide as it is tall, would lie
+    // on the ground like a mat.
+    constexpr float width = .72f;
+    const glm::vec3 foot((lo.x + hi.x) * .5f, std::min(lo.y, 0.f), (lo.z + hi.z) * .5f);
+    const float tall = hi.y - foot.y;
+    const auto half = (hi - lo) * (.5f * width);
+    const auto& habit = kBushCrowns[seed % kBushCrowns.size()];
+    std::vector<CrownPart> crown;
+    for (const auto& part : std::span(habit.parts).first(habit.count))
+        crown.push_back(
+            {foot + glm::vec3(part.x * half.x, (part.top - part.height) * tall, part.z * half.z),
+             {part.width * half.x, part.height * tall, part.width * half.z}});
 
-    // A core that closes every side, and smaller masses around it at uneven heights.
-    std::vector<BushMass> masses{{heart - glm::vec3(0, half.y * .10f, 0), half * .70f}};
-    const std::size_t shoulders = 3 + seed % 3;
-    const float first = rng.next_range(0.f, 6.2831853f);
-    for (std::size_t i = 0; i < shoulders; ++i) {
-        const float turn = first + (static_cast<float>(i) + rng.next_range(-.25f, .25f)) *
-                                       6.2831853f / static_cast<float>(shoulders);
-        const float size = rng.next_range(.44f, .60f);
-        const float rise = i == 0 ? .42f : rng.next_range(-.42f, .20f);
-        const float away = i == 0 ? .22f : .98f - size;
-        masses.push_back(
-            {heart + half * glm::vec3(dm::Cos(turn) * away, rise, dm::Sin(turn) * away),
-             half * glm::vec3(size, size * rng.next_range(.95f, 1.2f), size)});
-    }
-
-    std::vector<Spray> sprays;
-    sprays.reserve(kBushSprays[0]);
-    for (std::size_t i = 0; i < kBushSprays[0]; ++i) {
-        // Every prefix of this sequence covers the whole body evenly. The two steps must be
-        // unrelated: the golden angle with the golden ratio puts all sprays on one thin spiral.
-        const float turn =
-            static_cast<float>(i) * (.7548777f * 6.2831853f) + rng.next_range(-.3f, .3f);
-        const float part = (static_cast<float>(i) + .5f) * .5698403f;
-        const float rise = -.48f + 1.46f * (part - std::floor(part));
-        const float flat = dm::Sqrt(std::max(0.f, 1 - rise * rise));
-        const glm::vec3 round(dm::Cos(turn) * flat, rise, dm::Sin(turn) * flat);
-        float swell = 0;
-        for (const auto& lobe : lobes) {
-            const glm::vec3 to(lobe.center.x - heart.x, 0, lobe.center.z - heart.z);
-            const float reach = glm::dot(to, to);
-            if (reach > 1e-6f)
-                swell = std::max(swell, glm::dot(round, to) / dm::Sqrt(reach));
-        }
-        // Some sprays stand clear of the body and break its edge.
-        const bool loose = i % 6 == 3;
-        const auto way = round * half;
-        const auto [reach, mass] = BushReach(masses, heart, way);
-        const float depth = loose ? rng.next_range(1.06f, 1.22f) : rng.next_range(.86f, .98f);
-        const auto middle = heart + way * (reach * depth + .06f * swell);
-        const auto& body = masses[mass];
-        sprays.push_back(BushSpray(middle,
-                                   glm::normalize((middle - body.center) / body.radius / half),
-                                   body.center - glm::vec3(0, body.radius.y * .6f, 0),
-                                   glm::clamp((middle.y - floor) / (hi.y - floor), 0.f, 1.f),
-                                   loose,
-                                   rng));
-    }
-
-    // A placed bush keeps the height it was scattered with, stays inside its box, and its
-    // lowest leaves reach the soil.
     for (std::size_t level = 0; level < levels.size(); ++level) {
-        const float grow =
-            dm::Sqrt(static_cast<float>(kBushSprays[0]) / static_cast<float>(kBushSprays[level]));
         auto& mesh = levels[level];
-        for (std::size_t i = 0; i < kBushSprays[level]; ++i) {
-            auto spray = sprays[i];
-            const auto middle = (spray.position[0] + spray.position[2]) * .5f;
-            // Bend the spray around the body. A flat one stands off its edge and turns its
-            // unlit back to anyone looking from the other side.
-            const float shell = glm::length((middle - heart) / half);
-            for (auto& corner : spray.position) {
-                corner = middle + (corner - middle) * grow;
-                const auto from = (corner - heart) / half;
-                const float reach = std::max(glm::length(from), 1e-3f);
-                corner = heart + half * from * (glm::mix(reach, shell, .4f) / reach);
-            }
-            AddSpray(mesh, spray);
-        }
-        mesh.wind.clear(); // Bushes sway by height, like the ground cover around them.
-        glm::vec3 from(mesh.vertices.front().pos), to(from);
+        mesh = BushGrowth(kBushDetails[level],
+                          crown,
+                          foot,
+                          tall,
+                          Rng::seeded(kBushStream, seed * kBushMeshLevels + level))
+                   .grow();
+        // A placed bush keeps the height it was scattered with and stays inside its box.
+        float from = 1e9f, to = -1e9f;
         for (const auto& vertex : mesh.vertices) {
-            from = glm::min(from, vertex.pos);
-            to = glm::max(to, vertex.pos);
+            from = std::min(from, vertex.pos.y);
+            to = std::max(to, vertex.pos.y);
         }
-        // Each level gets the same outline, or a bush would swell as it changes level.
-        const glm::vec3 low(heart.x - half.x, floor, heart.z - half.z);
-        const glm::vec3 high(heart.x + half.x, hi.y, heart.z + half.z);
-        const auto fit = (high - low) / (to - from);
-        for (auto& vertex : mesh.vertices)
-            vertex.pos = glm::min(low + (vertex.pos - from) * fit, high);
+        for (auto& vertex : mesh.vertices) {
+            vertex.pos.y = foot.y + (vertex.pos.y - from) * (tall / (to - from));
+            vertex.pos = glm::clamp(vertex.pos, glm::min(lo, foot), hi);
+        }
     }
     return levels;
 }

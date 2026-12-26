@@ -67,33 +67,38 @@ FarDensityJobs::~FarDensityJobs() {
 void FarDensityJobs::Plan(std::span<const std::shared_ptr<FarDensityBlock>> blocks,
                           JobSystem* jobs,
                           std::size_t workers) {
-    std::size_t starts = 0;
+    // Keep the owners outside the lock so rejection or an allocation failure
+    // can release counted runners through their normal destructor.
+    std::vector<Job> initial;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         blocks_.clear();
         const auto generation = world_.water_seed_terrain_generation();
-        if (!jobs || workers == 0 || (failed_ && failed_generation_ == generation))
+        if (!jobs || workers == 0 || (failed_ && failed_generation_ == generation)) {
             return;
+        }
         std::size_t open = 0;
         for (const auto& block : blocks.first(std::min(blocks.size(), kBlocks))) {
             if (!block || block->next_ == block->slabs_.size() ||
-                block->world_generation_ != generation)
+                block->world_generation_ != generation) {
                 continue;
+            }
             blocks_.push_back(block);
             open += block->slabs_.size() - block->next_;
         }
         const auto wanted = std::min(workers, open);
-        starts = wanted - std::min(wanted, runners_);
-    }
-    for (; starts > 0; --starts) {
-        auto runner = std::make_shared<Runner>(*this);
-        {
-            const std::lock_guard<std::mutex> lock(mutex_);
+        if (wanted <= runners_) {
+            return;
+        }
+        initial.reserve(wanted - runners_);
+        while (runners_ < wanted) {
+            auto runner = std::make_shared<Runner>(*this);
+            initial.push_back(MakeJob(*jobs, runner));
             ++runners_;
             runner->counted = true;
         }
-        Run(*jobs, std::move(runner));
     }
+    jobs->dispatch_many(std::move(initial));
 }
 
 FarDensityJobs::Claim FarDensityJobs::ClaimSlab() {
@@ -110,18 +115,20 @@ FarDensityJobs::Claim FarDensityJobs::ClaimSlab() {
     return {};
 }
 
-void FarDensityJobs::Run(JobSystem& jobs, std::shared_ptr<Runner> runner) {
-    jobs.dispatch([this, &jobs, runner = std::move(runner)]() {
+std::function<void()> FarDensityJobs::MakeJob(JobSystem& jobs, std::shared_ptr<Runner> runner) {
+    return [this, &jobs, owner = std::move(runner)]() {
         const auto claim = ClaimSlab();
-        if (!claim.block)
+        if (!claim.block) {
             return;
+        }
         // Whatever goes wrong here, the capture samples the rest and reports it.
         bool failed = false;
         try {
             const auto scope = world_.acquire_worldgen_sample_scope();
             if (claim.block->world_generation_ == world_.water_seed_terrain_generation()) {
-                if (hook_)
+                if (hook_) {
                     hook_();
+                }
                 SampleSlab(*claim.block, claim.z);
                 sampled_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -136,12 +143,13 @@ void FarDensityJobs::Run(JobSystem& jobs, std::shared_ptr<Runner> runner) {
                 failed_generation_ = claim.block->world_generation_;
                 blocks_.clear();
             }
-            if (blocks_.empty())
+            if (blocks_.empty()) {
                 return;
+            }
         }
         // One slab per job, so that other work gets its turn.
-        Run(jobs, runner);
-    });
+        jobs.dispatch(MakeJob(jobs, owner));
+    };
 }
 
 void FarDensityJobs::SampleSlab(FarDensityBlock& block, std::size_t z) const {

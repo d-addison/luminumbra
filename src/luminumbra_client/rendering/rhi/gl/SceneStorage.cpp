@@ -189,6 +189,7 @@ void SceneStorage::upload_water_mesh(ChunkID id,
         data.element_count = index_count;
         data.mesh_version = payload.mesh_version;
         auto [it, inserted] = water.try_emplace(id, std::move(data));
+        ++water_revision_;
         if (!inserted) {
             auto previous = std::move(it->second);
             it->second = std::move(data);
@@ -339,6 +340,7 @@ void SceneStorage::unload_water(ChunkID id) {
     if (it != water.end()) {
         recycle_water(std::move(it->second));
         water.erase(it);
+        ++water_revision_;
     }
 }
 
@@ -360,6 +362,7 @@ bool SceneStorage::unload_chunk(ChunkID id) {
 }
 
 void SceneStorage::clear_records() {
+    ++water_revision_;
     chunks.clear();
     free_chunks_.clear();
     for (auto& [id, data] : water) {

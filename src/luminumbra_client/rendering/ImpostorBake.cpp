@@ -16,6 +16,7 @@
 
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering {
@@ -199,9 +200,15 @@ TreeAtlasBake BakeRuntimeTreeAtlas(const std::string& root,
     result.radius = atlas.radius;
     const auto width = static_cast<unsigned>(atlas.size);
     result.albedo = Kit::EncodeAtlas(atlas.rgba, width, tier.side);
+    std::vector<std::uint8_t> coverage(tier.side * tier.side);
+    for (unsigned y = 0; y < width; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            coverage[y * tier.side + x] = atlas.rgba[4 * (y * width + x) + 3];
+        }
+    }
     if (!atlas.textures.read_normal_rgb(atlas.rgba, true))
         throw std::runtime_error("failed to read impostor surface");
-    result.normal = Kit::EncodeAtlas(atlas.rgba, width, tier.side);
+    result.normal = Kit::EncodeAtlas(atlas.rgba, width, tier.side, std::move(coverage));
     return result;
 }
 

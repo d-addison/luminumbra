@@ -2,6 +2,7 @@
 #include "../../RenderContext.h"
 #include "../../TerrainLayers.h"
 #include "../../kit/KitTexture.h"
+#include "../MaterialMips.h"
 #include "../PassResources.h"
 #include "KitTexture.h"
 #include "LegacyLabels.h"
@@ -96,6 +97,47 @@ void fill_layers(int side, int first, int count, Texel color) {
         upload_layer(first + i, 0, side, plane.data());
 }
 
+// Mutable storage keeps imported GL names valid when the layer count changes.
+void allocate_normals(GLuint name, int side, int layers) {
+    for (int mip = 0; side > 0; ++mip, side /= 2) {
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                     mip,
+                     GL_RGBA8,
+                     side,
+                     side,
+                     layers,
+                     0,
+                     GL_RGBA,
+                     GL_UNSIGNED_BYTE,
+                     nullptr);
+        glClearTexImage(name, mip, GL_RGBA, GL_UNSIGNED_BYTE, kFlatNormal.data());
+    }
+}
+
+bool flat_normals(PassResources& device, TextureHandle image, u32 side, u32 layer) {
+    const std::vector<Texel> plane(std::size_t{side} * side, kFlatNormal);
+    for (u32 mip = 0; side > 0; ++mip, side /= 2) {
+        if (!device.write(image, mip, layer, texels(plane.data(), side))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool write_normals(
+    PassResources* device, TextureHandle image, u32 side, u32 layer, const unsigned char* pixels) {
+    const auto write = [&](u32 mip, u32 width, std::span<const std::uint8_t> data) {
+        if (device) {
+            return device->write(image, mip, layer, std::as_bytes(data));
+        }
+        upload_layer(
+            static_cast<int>(layer), static_cast<int>(mip), static_cast<int>(width), data.data());
+        return true;
+    };
+    const auto base = std::span(pixels, std::size_t{4} * side * side);
+    return material_levels(base, side, MaterialMap::Normal, 0, write);
+}
+
 void repeat_with_mips() {
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -158,20 +200,23 @@ void SceneTextures::init_device_terrain(PassResources& device,
                    label,
                    {.side = side, .layers = layers, .levels = levels, .format = format}))
             return std::nullopt;
+        const bool normal = plate == &TerrainLayerAssets::normal;
         std::size_t missing = 0;
         bool kept = true;
         for (u32 layer = 0; layer < layers; ++layer) {
             LtexCpuImage image;
             const auto* first = load_plate(root / (kTerrainLayers[layer].*plate), first_mip, image);
             if (first) {
-                kept &= device.write(slot, 0, layer, texels(first, side));
+                kept &= normal ? write_normals(&device, slot, side, layer, first)
+                               : device.write(slot, 0, layer, texels(first, side));
             } else {
                 kept &= fallback(slot, layer);
                 ++missing;
             }
         }
-        if (!device.fill_levels(slot) || !kept)
+        if (!kept || (!normal && !device.fill_levels(slot))) {
             return std::nullopt;
+        }
         return missing;
     };
     const auto flat = [&](Texel color) {
@@ -195,12 +240,13 @@ void SceneTextures::init_device_terrain(PassResources& device,
     if (albedo &&
         device.read(m_device.terrain, levels - 1, std::as_writable_bytes(std::span(means))))
         m_terrain_layer_means = linear_means(means);
-    const auto normals = load(m_device.normals,
-                              "terrain_normal",
-                              "terrain.normal_array",
-                              StorageFormat::RGBA8Unorm,
-                              &TerrainLayerAssets::normal,
-                              flat(kFlatNormal));
+    const auto normals = load(
+        m_device.normals,
+        "terrain_normal",
+        "terrain.normal_array",
+        StorageFormat::RGBA8Unorm,
+        &TerrainLayerAssets::normal,
+        [&](TextureHandle image, u32 layer) { return flat_normals(device, image, side, layer); });
     const auto roughness = load(m_device.roughness,
                                 "terrain_roughness",
                                 "terrain.roughness_array",
@@ -223,8 +269,7 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
     const int layer_count = static_cast<int>(assets.size());
     m_terrain_texture_fallback_layers = 0;
 
-    // The authored plates carry the complete box-filtered chain. Upload
-    // only the selected base, then generate its tail in the array as usual.
+    // Select the resident base before generating the colour and scalar tails.
     const auto upload_plate = [&](const char* relative, int layer) {
         LtexCpuImage img;
         const auto* plate = load_plate(root / relative, first_mip, img);
@@ -287,19 +332,11 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
     if (shrink)
         Gl::clear_array_level(10, GL_RGBA8);
     Gl::label_gl_object(GL_TEXTURE, m_terrainNormalArray, "terrain.normal_array");
-    glTexImage3D(GL_TEXTURE_2D_ARRAY,
-                 0,
-                 GL_RGBA8,
-                 res,
-                 res,
-                 layer_count,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    for (int i = 0; i < layer_count; ++i) {
-        if (!upload_plate(assets[static_cast<std::size_t>(i)].normal, i)) {
-            fill_layers(res, i, 1, kFlatNormal);
+    allocate_normals(m_terrainNormalArray, res, layer_count);
+    for (std::size_t i = 0; i < assets.size(); ++i) {
+        LtexCpuImage image;
+        if (const auto* plate = load_plate(root / assets[i].normal, first_mip, image)) {
+            write_normals(nullptr, {}, static_cast<u32>(res), static_cast<u32>(i), plate);
         }
     }
     repeat_with_mips();
@@ -307,7 +344,6 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
     if (terrain_anisotropy_supported) {
         glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY, terrain_anisotropy);
     }
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
 
     // One missing roughness plate switches the shader to the per-material scalar.
     if (!m_terrainRoughnessArray)
@@ -361,81 +397,113 @@ void SceneTextures::init_terrain_textures(const std::filesystem::path& root, uns
 }
 
 void SceneTextures::init_skinned_texture_array(int set_count) {
-    // Each set is an sRGB pair in one array: even layers albedo, odd layers normal.
-    const int res = kSkinnedTextureResolution;
-    const int layer_count = 2 * std::max(set_count, 1);
+    constexpr int res = kSkinnedTextureResolution;
+    constexpr u32 side = res;
+    constexpr auto levels = static_cast<u32>(std::bit_width(side));
+    const auto layers = static_cast<u32>(std::max(set_count, 1));
     constexpr Texel skin{120, 150, 90, 255};
 
     if (auto* device = PassResources::current()) {
-        const auto side = static_cast<u32>(res);
-        const auto layers = static_cast<u32>(layer_count);
-        if (!renew(*device,
-                   m_device.skinned,
-                   "skinned_array",
-                   "skinned.texture_array",
-                   {.side = side,
-                    .layers = layers,
-                    .levels = static_cast<u32>(std::bit_width(side)),
-                    .format = StorageFormat::RGBA8Srgb,
-                    .anisotropic = false}))
+        const auto allocate =
+            [&](TextureHandle& image, const char* key, const char* label, StorageFormat format) {
+                return renew(*device,
+                             image,
+                             key,
+                             label,
+                             {.side = side,
+                              .layers = layers,
+                              .levels = levels,
+                              .format = format,
+                              .anisotropic = false});
+            };
+        const auto discard = [&] {
+            for (auto* image : {&m_device.skinned, &m_device.skin_normals}) {
+                if (*image) {
+                    (void)m_render_registry.release(*image);
+                    *image = {};
+                }
+            }
+            m_skinned_sets = 0;
+        };
+        if (!allocate(m_device.skinned,
+                      "skinned_array",
+                      "skinned.texture_array",
+                      StorageFormat::RGBA8Srgb) ||
+            !allocate(m_device.skin_normals,
+                      "skinned_normal",
+                      "skinned.normal_array",
+                      StorageFormat::RGBA8Unorm)) {
+            discard();
             return;
-        m_skinned_sets = layers / 2;
-        for (u32 layer = 0; layer < layers; ++layer)
-            fill_layer(*device, m_device.skinned, side, layer, layer % 2 ? kFlatNormal : skin);
-        finish_skinned_textures();
+        }
+        for (u32 layer = 0; layer < layers; ++layer) {
+            if (!fill_layer(*device, m_device.skinned, side, layer, skin) ||
+                !flat_normals(*device, m_device.skin_normals, side, layer)) {
+                discard();
+                return;
+            }
+        }
+        if (!finish_skinned_textures()) {
+            discard();
+            return;
+        }
+        m_skinned_sets = layers;
         return;
     }
 
     const Gl::TextureUnpack unpack;
-    if (!m_skinnedTextureArray)
-        glGenTextures(1, &m_skinnedTextureArray);
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
-    Gl::label_gl_object(GL_TEXTURE, m_skinnedTextureArray, "skinned.texture_array");
+    const auto count = static_cast<int>(layers);
+    const auto bind = [&](u32& name, const char* label) {
+        if (!name) {
+            glGenTextures(1, &name);
+        }
+        glBindTexture(GL_TEXTURE_2D_ARRAY, name);
+        Gl::label_gl_object(GL_TEXTURE, name, label);
+        repeat_with_mips();
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, static_cast<int>(levels - 1));
+    };
+    bind(m_skinnedNormalArray, "skinned.normal_array");
+    allocate_normals(m_skinnedNormalArray, res, count);
+    bind(m_skinnedTextureArray, "skinned.texture_array");
     glTexImage3D(GL_TEXTURE_2D_ARRAY,
                  0,
                  GL_SRGB8_ALPHA8,
                  res,
                  res,
-                 layer_count,
+                 count,
                  0,
                  GL_RGBA,
                  GL_UNSIGNED_BYTE,
                  nullptr);
-
-    for (int layer = 0; layer < layer_count; layer += 2) {
-        fill_layers(res, layer, 1, skin);
-        fill_layers(res, layer + 1, 1, kFlatNormal);
-    }
-    repeat_with_mips();
-    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 10);
-    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-
+    fill_layers(res, 0, count, skin);
+    finish_skinned_textures();
     m_render_registry.track_texture_allocation(
         "skinned_array",
         m_skinnedTextureArray,
-        array_description(res, static_cast<u32>(layer_count), StorageFormat::RGBA8Srgb),
-        9);
-    m_skinned_sets = static_cast<u32>(layer_count) / 2;
-    LUMINUMBRA_CORE_INFO("Skinned texture array allocated ({} layers, {}x{}, flat fallback).",
-                         layer_count,
-                         res,
-                         res);
+        array_description(side, layers, StorageFormat::RGBA8Srgb),
+        levels);
+    m_render_registry.track_texture_allocation(
+        "skinned_normal",
+        m_skinnedNormalArray,
+        array_description(side, layers, StorageFormat::RGBA8Unorm),
+        levels);
+    m_skinned_sets = layers;
+    LUMINUMBRA_CORE_INFO(
+        "Skinned texture arrays allocated ({} sets, {}x{}, flat fallback).", layers, res, res);
 }
 
-void SceneTextures::finish_skinned_textures() {
+// Normal levels were written with their base. Only colour needs hardware filtering.
+bool SceneTextures::finish_skinned_textures() {
     if (auto* device = PassResources::owner(m_device.skinned)) {
-        device->fill_levels(m_device.skinned);
-        return;
+        return device->fill_levels(m_device.skinned);
     }
     glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
     glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    return true;
 }
 
-// The caller rebuilds the mips once for all layers.
-bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, int layer) {
+bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, bool normal) {
     constexpr int res = kSkinnedTextureResolution;
     LtexCpuImage img;
     if (!load_ltex_cpu_image(path, img) || img.width != static_cast<uint32_t>(res) ||
@@ -447,16 +515,25 @@ bool SceneTextures::upload_skinned_texture(const std::filesystem::path& path, in
                               res);
         return false;
     }
-    return write_skinned_layer(img.bytes.data(), layer);
+    return write_skinned_layer(img.bytes.data(), 0, normal);
 }
 
-bool SceneTextures::write_skinned_layer(const unsigned char* bytes, int layer) {
-    constexpr int res = kSkinnedTextureResolution;
-    if (auto* device = PassResources::owner(m_device.skinned))
-        return device->write(m_device.skinned, 0, static_cast<u32>(layer), texels(bytes, res));
-    const Gl::TextureUnpack unpack;
-    glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
-    upload_layer(layer, 0, res, bytes);
+bool SceneTextures::write_skinned_layer(const unsigned char* pixels, u32 layer, bool normal) {
+    constexpr u32 side = kSkinnedTextureResolution;
+    const auto image = normal ? m_device.skin_normals : m_device.skinned;
+    auto* device = PassResources::owner(image);
+    std::optional<Gl::TextureUnpack> unpack;
+    if (!device) {
+        unpack.emplace();
+        glBindTexture(GL_TEXTURE_2D_ARRAY, normal ? m_skinnedNormalArray : m_skinnedTextureArray);
+    }
+    if (normal) {
+        return write_normals(device, image, side, layer, pixels);
+    }
+    if (device) {
+        return device->write(image, 0, layer, texels(pixels, side));
+    }
+    upload_layer(static_cast<int>(layer), 0, kSkinnedTextureResolution, pixels);
     return true;
 }
 
@@ -473,22 +550,17 @@ bool SceneTextures::load_skinned_texture_set(const std::filesystem::path& albedo
     if (albedo_layer_out < 0)
         return false; // Another device could not make the array.
     const int res = kSkinnedTextureResolution;
-    std::optional<Gl::TextureUnpack> unpack;
-    if (!m_device.skinned) {
-        unpack.emplace();
-        glBindTexture(GL_TEXTURE_2D_ARRAY, m_skinnedTextureArray);
+    const bool albedo_ok = !albedo_path.empty() && upload_skinned_texture(albedo_path, false);
+    if (!normal_path.empty()) {
+        upload_skinned_texture(normal_path, true);
     }
-
-    const bool albedo_ok = !albedo_path.empty() && upload_skinned_texture(albedo_path, 0);
-    if (!normal_path.empty())
-        upload_skinned_texture(normal_path, 1);
-    finish_skinned_textures();
+    const bool finished = finish_skinned_textures();
 
     LUMINUMBRA_CORE_INFO("Skinned texture set loaded (albedo {}, {}x{}).",
                          albedo_ok ? "textured" : "fallback",
                          res,
                          res);
-    return albedo_ok;
+    return albedo_ok && finished;
 }
 
 void SceneTextures::init_static_model_texture_array() {
@@ -515,9 +587,16 @@ void SceneTextures::init_static_model_texture_array() {
                         .levels = kStaticModelTextureMips,
                         .format = map ? StorageFormat::RGBA8Unorm : StorageFormat::RGBA8Srgb}))
                 continue;
-            for (u32 layer = 0; layer < static_cast<u32>(layers); ++layer)
-                fill_layer(*device, image, static_cast<u32>(res), layer, fallbacks[map]);
-            device->fill_levels(image);
+            for (u32 layer = 0; layer < static_cast<u32>(layers); ++layer) {
+                if (map == 1) {
+                    flat_normals(*device, image, static_cast<u32>(res), layer);
+                } else {
+                    fill_layer(*device, image, static_cast<u32>(res), layer, fallbacks[map]);
+                }
+            }
+            if (map != 1) {
+                device->fill_levels(image);
+            }
         }
         m_staticModelNextLayer = 0;
         return;
@@ -546,10 +625,11 @@ void SceneTextures::init_static_model_texture_array() {
                        res,
                        res,
                        layers);
-        fill_layers(res, 0, layers, fallback);
+        for (int level = 0; level < kStaticModelTextureMips; ++level) {
+            glClearTexImage(texture, level, GL_RGBA, GL_UNSIGNED_BYTE, fallback.data());
+        }
         repeat_with_mips();
         Gl::set_bound_texture_array_anisotropy(anisotropy);
-        glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
         m_render_registry.track_texture_allocation(
             key, texture, array_description(res, layers, format), 10);
     };
@@ -784,7 +864,8 @@ SceneTextures::upload_cover_pages(std::span<const std::array<StaticTexture, 3>> 
         const auto format = page_format(first);
         glTexStorage3D(GL_TEXTURE_2D_ARRAY,
                        static_cast<GLsizei>(first.mips.size()),
-                       Gl::native_format(format).storage,
+                       blocks && srgb ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM
+                                      : Gl::native_format(format).storage,
                        static_cast<GLsizei>(first.mips.front().width),
                        static_cast<GLsizei>(first.mips.front().height),
                        static_cast<GLsizei>(pages.size()));
@@ -1118,7 +1199,7 @@ std::size_t SceneTextures::pinned_bytes(bool include_models, unsigned first_mip,
     const auto models =
         include_models ? 3 * bytes(kStaticModelTextureResolution, kStaticModelTextureLayers) : 0;
     return 3 * bytes(terrain, static_cast<u32>(kTerrainLayers.size())) + models +
-           bytes(kSkinnedTextureResolution, 2 * skinned_sets) + 256 * 4 * 4;
+           2 * bytes(kSkinnedTextureResolution, skinned_sets) + 256 * 4 * 4;
 }
 
 std::size_t SceneTextures::static_model_texture_bytes() const {
@@ -1144,6 +1225,7 @@ std::size_t SceneTextures::texture_count() const {
                                        m_materialLUT,
                                        m_groundPatch,
                                        m_skinnedTextureArray,
+                                       m_skinnedNormalArray,
                                        m_staticModelTextureArray,
                                        m_staticModelNormalArray,
                                        m_staticModelSurfaceArray});
@@ -1153,6 +1235,7 @@ std::size_t SceneTextures::texture_count() const {
                                        m_device.materials,
                                        m_device.ground,
                                        m_device.skinned,
+                                       m_device.skin_normals,
                                        m_device.models[0],
                                        m_device.models[1],
                                        m_device.models[2],
@@ -1203,6 +1286,7 @@ void SceneTextures::populate_gbuffer(RenderContext& ctx) {
     ctx.terrain_normals = pick(m_device.normals, "terrain_normals", m_terrainNormalArray);
     ctx.terrain_roughness = pick(m_device.roughness, "terrain_roughness", m_terrainRoughnessArray);
     ctx.skinned_textures = pick(m_device.skinned, "skinned_textures", m_skinnedTextureArray);
+    ctx.skinned_normals = pick(m_device.skin_normals, "skinned_normals", m_skinnedNormalArray);
 }
 
 TextureHandle SceneTextures::material_lut() const {
@@ -1359,6 +1443,7 @@ void SceneTextures::destroy() {
                           &m_terrainRoughnessArray,
                           &m_materialLUT,
                           &m_skinnedTextureArray,
+                          &m_skinnedNormalArray,
                           &m_staticModelTextureArray,
                           &m_staticModelNormalArray,
                           &m_staticModelSurfaceArray})
@@ -1369,6 +1454,7 @@ void SceneTextures::destroy() {
                              m_device.materials,
                              m_device.ground,
                              m_device.skinned,
+                             m_device.skin_normals,
                              m_device.models[0],
                              m_device.models[1],
                              m_device.models[2]})
