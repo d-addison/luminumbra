@@ -3,6 +3,7 @@
 #include "FarVolumeRuntime.h"
 #include "core/IoExecutor.h"
 #include "persistence/SaveTransaction.h"
+#include "systems/FarDensityJobs.h"
 #include "systems/FarDensityRow.h"
 #include "systems/SHIELD_WorldSystem.h"
 #include <algorithm>
@@ -629,6 +630,14 @@ struct FarWorldAuthorityProducer::Impl {
     std::shared_ptr<SourceCapture> active, serving;
     std::shared_ptr<FrozenComposition> frozen;
     std::weak_ptr<CoverageColumns> columns;
+    // Tiles being sampled ahead of their captures. The workers' queue lets go of
+    // a tile as soon as nothing here or in the active capture holds it.
+    struct Prepared {
+        FarVolumeRequest request;
+        std::shared_ptr<const void> columns;
+        std::shared_ptr<Systems::FarDensityBlock> block;
+    };
+    std::vector<Prepared> prepared;
     std::uint64_t serial = 0;
     std::uint32_t age = 0;
     bool TryRead(IoExecutor* io,
@@ -1307,6 +1316,7 @@ void FarWorldAuthorityProducer::retire() {
     impl_->FenceRead(true);
     // Retire first: no subsequent source operation can reacquire eligibility.
     cancel_frozen();
+    cancel_prepared();
     invalidate_source();
     impl_->serving.reset();
     impl_->requested = false;
@@ -1428,6 +1438,7 @@ struct FarWorldAuthorityProducer::FrozenContext {
     std::shared_ptr<const Systems::SHIELD_WorldSystem> world_owner;
     Systems::FarDensityRow pristine_row;
     std::shared_ptr<CoverageColumns::Tile> columns;
+    std::shared_ptr<Systems::FarDensityBlock> ahead;
     void BindColumns(bool discovery) {
         const auto impl = producer.lock();
         const auto cache = impl ? impl->columns.lock() : nullptr;
@@ -1909,8 +1920,21 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     observation.Start(input, bounded, c.pool);
                     // Only the retained world path can batch a proven pristine
                     // tile. Water has its own independent layer resolution.
-                    if (c.world_owner && !c.has_terrain)
+                    const auto prepared =
+                        std::ranges::find_if(impl->prepared, [&c](const auto& candidate) {
+                            return candidate.columns == c.columns;
+                        });
+                    if (c.columns && prepared != impl->prepared.end()) {
+                        c.ahead = std::move(prepared->block);
+                        impl->prepared.erase(prepared);
+                    }
+                    if (c.world_owner && !c.has_terrain) {
                         observation.pristine_row_ = &c.pristine_row;
+                        observation.ahead_ = c.ahead.get();
+                        observation.ahead_jobs_ = &c.world->far_density_jobs();
+                    } else {
+                        c.ahead.reset();
+                    }
                     phase = Phase::Capture;
                 }
                 break;
@@ -2281,6 +2305,73 @@ FarWorldAuthorityProducer::pump_frozen(std::uint64_t budget,
         cancel_frozen();
     }
     return result;
+}
+void FarWorldAuthorityProducer::prepare_frozen(
+    const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
+    std::span<const FarVolumeRequest> next,
+    const FrozenPolicy& policy,
+    const FarFrozenCaptureLimits& limits) {
+    auto& impl = *impl_;
+    const auto cache = impl.columns.lock();
+    const auto* const source = world.get();
+    if (impl.retired || !source || !cache || !impl.serving ||
+        cache->source.lock() != impl.serving || cache->world.lock() != world ||
+        cache->generation != source->water_seed_terrain_generation()) {
+        cancel_prepared();
+        return;
+    }
+    try {
+        std::vector<Impl::Prepared> prepared;
+        std::vector<std::shared_ptr<Systems::FarDensityBlock>> blocks;
+        for (const auto& request :
+             next.first(std::min(next.size(), Systems::FarDensityJobs::kBlocks))) {
+            const auto tile = std::ranges::find_if(cache->tiles, [&](const auto& candidate) {
+                return candidate && candidate->complete && candidate->key == request.key &&
+                       candidate->identity == policy.pristine_identity;
+            });
+            const auto tier = FarTierAt(request.key.tier);
+            if (tile == cache->tiles.end() || !tier)
+                continue;
+            const auto step = std::int64_t(tier->sample_spacing_meters);
+            const auto edge = std::int64_t(tier->tile_edge_meters);
+            const auto [min_y, max_y] = request.span;
+            constexpr auto kLimit = kFarVolumeExactCoordinateLimitMeters;
+            constexpr auto side = CoverageColumns::Tile::side;
+            if (min_y < -kLimit || max_y > kLimit || min_y >= max_y || edge / step + 3 != side)
+                continue;
+            const auto rows = static_cast<std::size_t>((max_y - min_y) / step + 3);
+            if (rows > limits.max_density_samples / (side * side))
+                continue;
+            const Systems::FarDensityGrid grid{
+                {request.key.x * edge - step, min_y - step, request.key.z * edge - step},
+                tier->sample_spacing_meters,
+                policy.caves,
+                {side, rows, side}};
+            const auto old = std::ranges::find_if(impl.prepared, [&](const auto& candidate) {
+                return candidate.request == request && candidate.columns == *tile &&
+                       candidate.block->grid() == grid;
+            });
+            auto block = old != impl.prepared.end()
+                             ? old->block
+                             : Systems::FarDensityBlock::Make(grid,
+                                                              *tile,
+                                                              (*tile)->heights,
+                                                              cache->generation,
+                                                              memory_,
+                                                              limits.max_bytes);
+            if (!block)
+                break;
+            blocks.push_back(block);
+            prepared.push_back({request, *tile, std::move(block)});
+        }
+        impl.prepared = std::move(prepared);
+        source->PlanFarDensity(blocks);
+    } catch (const std::bad_alloc&) {
+        cancel_prepared();
+    }
+}
+void FarWorldAuthorityProducer::cancel_prepared() {
+    impl_->prepared.clear();
 }
 void FarWorldAuthorityProducer::cancel_frozen() {
     impl_->frozen.reset();

@@ -172,6 +172,14 @@ public:
                               const FrozenPolicy& policy,
                               const FarFrozenCaptureLimits& limits,
                               const std::shared_ptr<FarVolumeMemoryPool>& pool);
+    // Has workers sample the tiles that will be captured next, in capture order,
+    // from their retained coverage columns. Optional: a capture samples whatever
+    // was not prepared, with the same result. Replaces the earlier preparation.
+    void prepare_frozen(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
+                        std::span<const FarVolumeRequest> next,
+                        const FrozenPolicy& policy,
+                        const FarFrozenCaptureLimits& limits);
+    void cancel_prepared();
     FrozenPump pump_frozen(std::uint64_t budget,
                            std::shared_ptr<const FarFrozenObservation>& output);
     void cancel_frozen();

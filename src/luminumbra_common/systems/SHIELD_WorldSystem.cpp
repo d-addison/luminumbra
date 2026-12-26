@@ -14,6 +14,7 @@
 #include "../world/MarchingCubes.h"
 #include "../world/NearTerrainMeshSnapshot.h"
 #include "../world/WaterfallSites.h"
+#include "FarDensityJobs.h"
 #include "FarDensityRow.h"
 #include "RegionalWater.h"
 #include "WaterSystem.h"
@@ -835,6 +836,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(JobSystem* job_system,
     , m_params(params)
     , m_seed(seed)
     , m_water_system(water_system) {
+    m_far_density_jobs = std::make_unique<FarDensityJobs>(*this);
     reinitialize_noise();
 }
 
@@ -855,6 +857,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     , m_humidity_generator(source.m_humidity_generator)
     , m_river_generator(source.m_river_generator)
     , m_water_system(nullptr) {
+    m_far_density_jobs = std::make_unique<FarDensityJobs>(*this);
     m_waterfall_crest_cache = std::make_unique<WaterfallCrestCache>();
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
@@ -2086,6 +2089,7 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
 }
 
 void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
+    m_far_density_jobs->Drain();
     const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
     if (m_job_system && m_hydro_prefetch_handle.counter) {
         m_job_system->wait(m_hydro_prefetch_handle);
@@ -2163,13 +2167,22 @@ void SHIELD_WorldSystem::visit_missing_ground(const GroundArea& area, Visit&& vi
 }
 
 std::size_t SHIELD_WorldSystem::ground_bake_workers() const {
-    if (!m_job_system)
-        return 0;
     {
         const std::lock_guard<std::mutex> lock(m_hydro_prefetch_mutex);
         if (m_ground_bake_failed)
             return 0;
     }
+    return far_land_workers();
+}
+
+void SHIELD_WorldSystem::PlanFarDensity(
+    std::span<const std::shared_ptr<FarDensityBlock>> blocks) const {
+    m_far_density_jobs->Plan(blocks, m_job_system, far_land_workers());
+}
+
+std::size_t SHIELD_WorldSystem::far_land_workers() const {
+    if (!m_job_system)
+        return 0;
     const auto stats = m_job_system->get_runtime_stats();
     if (!stats.accepting_jobs || stats.stop_requested || stats.worker_count == 0)
         return 0;

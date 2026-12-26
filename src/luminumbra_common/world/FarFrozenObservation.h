@@ -11,6 +11,8 @@
 #include <utility>
 
 namespace Luminumbra::Systems {
+class FarDensityBlock;
+class FarDensityJobs;
 class FarDensityRow;
 }
 
@@ -363,6 +365,9 @@ private:
     // validating the complete halo. The input owner retains this scratch.
     friend class FarWorldAuthorityProducer;
     Systems::FarDensityRow* pristine_row_ = nullptr;
+    // The same tile sampled ahead by workers, if it was. Owned like the row.
+    Systems::FarDensityBlock* ahead_ = nullptr;
+    const Systems::FarDensityJobs* ahead_jobs_ = nullptr;
     FarFrozenCaptureError Step(std::uint64_t remaining, std::uint64_t& units);
     FarFrozenCaptureError Column();
     FarFrozenCaptureError Density(std::uint64_t remaining, std::uint64_t& units);

@@ -1,4 +1,5 @@
 #include "FarFrozenObservation.h"
+#include "systems/FarDensityJobs.h"
 #include "systems/FarDensityRow.h"
 #include "world/FarEditedBake.h"
 #include "world/FarTierTable.h"
@@ -273,6 +274,8 @@ CaptureFarFrozenObservation(std::span<const FarFrozenRegion> regions,
 
 void FarFrozenObservation::Capture::Cancel() {
     pristine_row_ = nullptr;
+    ahead_ = nullptr;
+    ahead_jobs_ = nullptr;
     image_.reset();
     work_.reset();
     source_ = nullptr;
@@ -655,14 +658,21 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t remai
         // Pristine and composed are identical, including the normal halo.
         const auto count = std::min<std::uint64_t>(
             {remaining, grid.side[0] - x, Systems::FarDensityRow::kBatch, work.RemainingDensity()});
+        std::array<FarVolumeSample, Systems::FarDensityRow::kBatch> row;
+        auto batch = std::span(row).first(count);
+        // Charged alike, whoever sampled the row.
         if (!work.ChargeDensity(count))
             return WorkError(work);
         units = count;
         const auto heights =
             std::span(image_->heights_).subspan(grid.column_offset + z * grid.side[0] + x, count);
-        std::array<FarVolumeSample, Systems::FarDensityRow::kBatch> row;
-        auto batch = std::span(row).first(count);
-        pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
+        const bool taken =
+            ahead_ &&
+            ahead_->grid() ==
+                Systems::FarDensityGrid{grid.origin, step, source_->pristine.caves, grid.side} &&
+            ahead_jobs_->Take(*ahead_, x, y, z, batch);
+        if (!taken)
+            pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
         if (!work.CheckDeadline())
             return WorkError(work);
         for (const auto& value : batch) {
