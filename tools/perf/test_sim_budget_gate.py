@@ -241,6 +241,8 @@ class SimBudgetGateTests(unittest.TestCase):
             "worldgen_sampling": dict(columns_computed=4, height_samples=1024,
                                       water_level_samples=1024, cache_resident_bytes=8486912),
             "session_digest": dict(calls=1, bytes_folded=40000),
+            "regional_seed_staging": dict(seed_requests=0, seed_height_samples=0,
+                                          staged_payloads=0),
         })
         registration = (root / "test/CMakeLists.txt").read_text(encoding="utf-8")
         cmake = re.sub(r"#[^\n]*", "", registration)

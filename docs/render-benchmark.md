@@ -347,6 +347,7 @@ Pool creation precedes rendering. The four-arm flat-lands sweep remains unchange
 | `cloud_reuse` | Redraw the reduced dome on every frame. |
 | `ssao_fast_filter` | Restore the full horizon math and original bilateral and box filters. |
 | `gpu_timer_poll` | Poll both legacy pass timestamp endpoints before reading results. |
+| `draw_preparation_reuse` | Rebuild chunk records, terrain membership and water preparation. |
 
 The session still prepares saved sources only at a tick boundary with publication
 fenced. The default drain runs immediately before copying published chunks,
@@ -359,6 +360,55 @@ Compare both orders and check the actual indirect counts. Join measured
 `far_budget.frames[].timing_frame` to `frame_samples[].frame` for tier draws,
 indices, refusals and uploads. Report unsettled frames separately and check
 streaming and simulation time for work displaced by a shorter session wait.
+
+### Drawing preparation during movement
+
+The GPU profiler overlay shows the last frame. The benchmark's `draw_preparation`
+object totals all render calls in measured ticks, excluding warmup and final capture.
+`snapshots_reused` and `snapshots_rebuilt` count individual chunk records.
+`water_lists_reused` and `water_lists_rebuilt` count whole ordered lists, including
+empty lists. `water_scans_skipped` counts avoided upload discovery passes.
+
+- **Chunk snapshots** observe completed streaming jobs first. Match each slot by
+  owner, ID, coordinates, terrain and water versions, array sizes and immutable
+  near-terrain evidence. Edits can withdraw evidence before remeshing. Retry
+  unstable metadata next frame. Validation still reads every renderable chunk.
+  Record writes scale with changes, including reordered slots.
+- **Terrain membership** updates on owner, order or terrain presence changes.
+  The hierarchy uses exact membership. Recompute frustum planes, distance,
+  refinement eligibility, LOD and visible commands for the current view.
+  Membership refresh scales with resident chunks, culling with nodes visited
+  and submission with visible chunks.
+- **Upload discovery** observes camera distance and terrain halo dependencies
+  each frame. Skip a settled water scan only while the inventory, resident
+  revision and Ladder mode match and no record needs aging. Retry pending or
+  invalid uploads. Scans grow with chunks and retained slots. Transfer cost
+  grows with changed geometry. A settled water check takes constant time.
+- **Water draws** use chunk order for blending and coordinates for translations.
+  Successful uploads, replacements, unloads and clears change the resident
+  revision. Failed uploads retain the previous geometry. Check water isolation,
+  the dry timing fixture, Ladder mode and shader readiness on every dispatch.
+  A hit avoids the chunk walk and matrix construction. Submission still grows
+  with wet chunks and shading with covered pixels.
+- **Static props** already track registry edits, mesh generations, fallback
+  resolution and spatial bounds in GBufferPass. Visibility, terrain support,
+  quality settings, LOD hysteresis, fades and previous transforms can change
+  per frame. Reindexing grows with dirty regions or reloads. Selection and
+  batching grow with candidates and material groups.
+- **Per-frame inputs** include camera matrices, jitter, previous view and time,
+  wind, lights and animation. Reevaluate opaque copy consumers and targets.
+  Matrix and clock updates have fixed cost. Light and instance work grows with
+  scene density. Copies grow with output pixels.
+
+Compare the default and disabled arms on one build with identical settings, camera
+path and streaming inputs. Compare ordered commands and origins, water transforms,
+index counts and resident generations, then compare color and motion pixels exactly
+within each backend. Check both moving hits and rebuilds after arrivals, edits,
+layer changes and resource replacement. Compare CPU preparation, submit and frame
+wall times separately. The frame budget at 120 Hz is 8.33 ms at 3440×1440.
+Use `--capture-size 3440x1440` throughout the mirrored ladder sweep for this
+target. The reader also accepts the existing 3840×1600 sweep and rejects mixed
+sizes or mixed sets of counters. Archived sweeps retain their original arm order.
 
 ### Ladder submission and pass checks
 

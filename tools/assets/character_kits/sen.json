@@ -1,0 +1,16 @@
+{
+  "race": "sen",
+  "name": "sen",
+  "glb": "out/sen.glb",
+  "rig_source": "out/sen.body_rig_source.json",
+  "textures": {
+    "albedo": "tex/sen_base.png",
+    "normal": "tex/sen_normal.png",
+    "orm": "tex/sen_orm.png"
+  },
+  "rig_corrections": [],
+  "head_joint": "head",
+  "hide_joint": "neck",
+  "hand": "grip_r",
+  "scale": 1.0
+}

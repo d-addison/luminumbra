@@ -2905,7 +2905,7 @@ std::string SerializeChunkAuthoritySnapshotJson(const Chunk& chunk, bool omit_wa
     return StableDump(snapshot);
 }
 
-bool WorldStreamingSnapshotDecoder::load(const std::string& json_text,
+bool WorldStreamingSnapshotDecoder::load(std::string_view json_text,
                                          WorldStreamingState& out_state,
                                          std::vector<std::string>& errors,
                                          const ChunkAuthorityLoadPolicy& authority) {

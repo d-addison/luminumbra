@@ -69,7 +69,9 @@ bool aabb_outside_frustum(const glm::vec3& aabb_min,
     return false;
 }
 
-// build a flat water sheet for a far tile. Emits one
+} // namespace
+
+// Build a flat water sheet for a far tile. Emits one
 // quad per sample-grid cell that touches a water-flagged sample, placed at the
 // global waterline (SEA_LEVEL). Vertices are region-local in X/Z (matching the
 // terrain mesh convention) and absolute in Y; normals point up; the material id
@@ -134,6 +136,7 @@ void BuildFarLodWaterSheet(const Luminumbra::World::FarLodTile& tile,
     }
 }
 
+namespace {
 Luminumbra::World::FarLodTile
 rebase_authoritative_tile(const Luminumbra::Systems::SHIELD_WorldSystem& world,
                           Luminumbra::World::FarLodTile&& stale,
@@ -580,12 +583,20 @@ bool derive_assembly_water(World::FarLodTile& tile,
 
 void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
                              const World::FarLodTile& tile,
-                             World::FarLodRegionMesh& out) {
+                             World::FarLodRegionMesh& out,
+                             std::vector<u8>* inland_flags) {
     const u32 n = tile.samples_per_side;
     const std::size_t count = static_cast<std::size_t>(n) * n;
     const auto& params = world.get_params();
-    if (n < 2 || tile.height_q.size() < count || (!params.rivers_enabled && !params.lakes_enabled))
+    if (n < 2 || tile.height_q.size() < count) {
         return;
+    }
+    if (inland_flags) {
+        inland_flags->assign(count, 0);
+    }
+    if (!params.rivers_enabled && !params.lakes_enabled) {
+        return;
+    }
     const int step = World::FarLodSampleStepMeters(tile.tier);
     const float origin_x = static_cast<float>(tile.rx) * kRegionSize;
     const float origin_z = static_cast<float>(tile.rz) * kRegionSize;
@@ -598,8 +609,12 @@ void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
                 world.WaterLevelAt(origin_x + static_cast<float>(x * static_cast<u32>(step)),
                                    origin_z + static_cast<float>(z * static_cast<u32>(step))) -
                 kFarInlandWaterDrop;
-            if (level > SEA_LEVEL && level > World::DequantizeFarLodHeight(tile.height_q[i]))
+            if (level > SEA_LEVEL && level > World::DequantizeFarLodHeight(tile.height_q[i])) {
                 surface[i] = level;
+                if (inland_flags) {
+                    (*inland_flags)[i] = World::kFarLodSampleFlagWater;
+                }
+            }
         }
     // A dry corner continues the wet level into the bank, so the terrain depth draws the
     // waterline instead of the sample grid. All cells around it share that one level: a

@@ -136,8 +136,10 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
              {"scents", h.scent_hash},
          }},
     };
+    auto& sub = result["sub_hashes"];
+    for (const auto& [id, hash] : h.sub.contributors)
+        sub[id] = hash;
     if (h.active_regions) {
-        auto& sub = result["sub_hashes"];
         h.regional.AppendTo(sub);
         sub["ecology"] = h.ecology;
         sub["plants"] = h.plants;

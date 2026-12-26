@@ -66,7 +66,7 @@ public:
 
     void init_terrain_textures(const std::filesystem::path& root, unsigned first_mip);
     void init_material_lut(const MaterialTextureLut& materials);
-    // Growing respecifies the same texture name, so handles held elsewhere stay valid.
+    // Growing respecifies the same GL names, so handles held elsewhere stay valid.
     void init_skinned_texture_array(int set_count = 1);
     void init_static_model_texture_array();
     bool load_skinned_texture_set(const std::filesystem::path& albedo_path,
@@ -79,15 +79,15 @@ public:
         std::filesystem::path normal;
         std::filesystem::path surface; // Occlusion, roughness and metal.
     };
-    // Plates of 256 pixels share one array. A set with any other size, a .ktx2 file or a surface
-    // map gets a page of its own. An empty path means that the model has no such map. A file that
+    // Plates of 256 pixels share parallel arrays. Other sizes, .ktx2 files and sets with a
+    // surface map get their own pages. An empty path means the model has no such map. A file that
     // cannot be used is reported, turns its model into a magenta checker, and makes this false.
     bool load_skinned_texture_sets(const std::vector<SkinnedTextureFiles>& sets);
     // One text for each set that cannot be used.
     const std::vector<std::string>& skinned_errors() const {
         return m_skinned_errors;
     }
-    // The base colour layer of a set in the shared array, with its normals in the next one.
+    // The same layer selects a set in both the colour and the normal array.
     // Negative for a set with its own page.
     int skinned_set_layer(u32 set) const;
     SkinnedPageStore& skinned_pages() {
@@ -170,7 +170,7 @@ public:
         return m_terrain_texture_fallback_layers;
     }
     static std::size_t pinned_bytes(bool include_models, unsigned first_mip, u32 skinned_sets);
-    // Albedo and normal pairs in the skinned array, one per animal model.
+    // Albedo and normal pairs in the skinned arrays, one per animal model.
     u32 skinned_set_count() const;
     std::size_t static_model_texture_bytes() const;
     std::size_t texture_count() const;
@@ -179,11 +179,16 @@ public:
     u32 skinned_texture_array() const {
         return m_skinnedTextureArray;
     }
+    u32 skinned_normal_array() const {
+        return m_skinnedNormalArray;
+    }
     int skinned_albedo_layer() const {
-        return m_skinnedTextureArray || m_device.skinned ? 0 : -1;
+        const bool ready = (m_skinnedTextureArray && m_skinnedNormalArray) ||
+                           (m_device.skinned && m_device.skin_normals);
+        return ready ? 0 : -1;
     }
     int skinned_normal_layer() const {
-        return m_skinnedTextureArray || m_device.skinned ? 1 : -1;
+        return skinned_albedo_layer();
     }
     u32 static_model_texture_array() const {
         return m_staticModelTextureArray;
@@ -197,9 +202,9 @@ public:
 
 private:
     static constexpr int kSkinnedTextureResolution = 256;
-    bool upload_skinned_texture(const std::filesystem::path& path, int layer);
-    bool write_skinned_layer(const unsigned char* texels, int layer);
-    void finish_skinned_textures();
+    bool upload_skinned_texture(const std::filesystem::path& path, bool normal);
+    bool write_skinned_layer(const unsigned char* pixels, u32 layer, bool normal);
+    bool finish_skinned_textures();
     static StaticTexture read_skinned_plate(const std::filesystem::path& path, bool color);
     static std::array<std::future<StaticTexture>, 3>
     read_skinned_maps(const SkinnedTextureFiles& files);
@@ -231,7 +236,7 @@ private:
     // The same images on a device other than OpenGL, which has no names for them.
     struct DeviceTextures {
         TextureHandle terrain, normals, roughness;
-        TextureHandle materials, ground, skinned;
+        TextureHandle materials, ground, skinned, skin_normals;
         std::array<TextureHandle, 3> models; // Albedo, normal, surface.
     };
     // Gives back what the slot held and makes the image anew.
@@ -259,6 +264,7 @@ private:
     u32 m_groundPatch = 0;
     u32 m_materialLUT = 0;
     u32 m_skinnedTextureArray = 0;
+    u32 m_skinnedNormalArray = 0;
     u32 m_skinned_sets = 0; // Set with the array, on either backend.
     SkinnedPageStore m_skinned_pages;
     std::vector<int> m_skinned_layers; // For each set, or empty before any were loaded.

@@ -3,7 +3,7 @@
 Status: implemented for OpenGL and Vulkan. The look and the cost on a real card are not
 proven yet.
 
-One campfire near the player casts real shadows, on OpenGL and on Vulkan. Animals, held
+The nearest eligible campfire casts shadows on OpenGL and Vulkan. Players, animals, held
 items, trees, authored rocks and plants and terrain within the fire's light block it, and
 the shadows move when they move. The player's own body casts too, for the sun and for the
 fire, with the head that the first person view hides. It is always the first of the 32
@@ -14,8 +14,10 @@ moving casters. All other point lights stay unshadowed.
 - Only what stands within 40 m of the camera is prepared as a caster. A fire is eligible
   only if its whole reach lies inside that distance, so a full fire farther away than
   about 33 m casts no shadows.
-- The fire uses the caster list of the sun. If the tree-caster setting is off, props and
-  animals cast nothing from the fire either.
+- The fire shares the sun's list of moving casters. After the local body, the nearest
+  players and animals fill the remaining slots in order of camera distance, then entity
+  id. Distance includes the visual offset. Turning off tree casters also turns off
+  shadows from props, players and animals.
 - The filter is about two shadow texels wide. In an inside corner, such as the foot of a
   wall, it leaves a soft dim line up to 5 cm high at 6 m from the fire.
 
@@ -38,8 +40,9 @@ moving casters. All other point lights stay unshadowed.
 2. `PointLight` gains a source id and a flag at the end of the struct, so existing
    initializers keep their meaning.
 3. After `GatherFramePointLights`, a `ShadowAtlasSelector` limited to one light picks
-   from the flagged lights that kept a slot. Its hysteresis stops two fires from
-   swapping every frame. The chosen index goes to the lighting pass, or -1 for none.
+   from the flagged lights that kept a slot. It ranks fires by distance so turning the
+   camera or flickering flames cannot change the choice. Hysteresis keeps the current
+   fire when distances are close. The lighting pass gets its index, or -1 for none.
 
 With no lit fire in range the pass records no draws.
 
@@ -63,12 +66,16 @@ draw loop for one layer into a helper that both calls use.
 | Caster | Change needed |
 |---|---|
 | Terrain | None; culled by the face's planes |
-| Animals | None |
-| Player body | A moving caster like the animals, from its own frame and with its head |
+| Animals and other players | Use the visible model, morph weights and joint palette |
+| Local body | Use the presented frame and include the head even in first person |
 | Trees, props, hearth stones | Filter the prepared groups by sphere against radius and face |
 | Held items | Draw by plane test, not by cascade number |
 
-All six faces are redrawn each frame while a fire is chosen, because the light sways.
+The renderer checks membership each frame because poses and transforms can change in
+place. It reuses the order and unchanged palettes across frames. Each shadow view draws
+the camera's target mesh once per surviving actor, even during a camera LOD crossfade.
+Changes to the moving casters refresh the two near sun cascades. Each of the six fire
+faces filters the same selection by sphere and frustum each frame as the light sways.
 
 ## Shading
 

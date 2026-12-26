@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -161,7 +162,7 @@ bool HasValidWaterPersistenceState(const Chunk& chunk);
 // it is zero after failure or when a noncanonical input needs the general decoder.
 class WorldStreamingSnapshotDecoder {
 public:
-    bool load(const std::string& json_text,
+    bool load(std::string_view json_text,
               WorldStreamingState& out_state,
               std::vector<std::string>& errors,
               const ChunkAuthorityLoadPolicy& authority = {});
@@ -290,6 +291,11 @@ struct WorldStreamingStateSubHashes {
     // LREC1 localization) when sim.aether_state is ON. Empty when the layer is
     // off/absent/all-zero (the default world: always empty, byte-identical).
     std::string aether_state;
+    // One entry for each contributor whose state the composite reads as raw bytes
+    // (containers, components, ...): its id and the checksum of its state, empty for empty
+    // state. Diagnostic only: the composite never reads this. Filled when a capture asks for
+    // both the composite and the sub-hashes.
+    std::map<std::string, std::string> contributors;
 };
 
 // Computes the chunk-derived per-system sub-hashes (terrain/mesh/water). Pure

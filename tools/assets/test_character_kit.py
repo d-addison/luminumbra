@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import character_kit as kit  # noqa: E402
@@ -202,33 +203,43 @@ class CharacterKit(unittest.TestCase):
             (self.root / name).write_bytes(b"x")
         self.assertEqual(kit.staged_clips(self.root, "lowhead"), ["crouch_walk", "idle"])
 
-    def build_with(self, rig_speeds, clips):
+    def build_with(self, rig_speeds, clips, race="lowhead"):
         """A whole build with a stand-in asset processor that writes the scattered test mesh."""
+        recipe = kit.load_recipe(race)
         source = self.root / "src"
         (source / "out").mkdir(parents=True)
         (source / "tex").mkdir()
-        (source / "out" / "lowhead.glb").write_bytes(b"glb")
+        (source / recipe["glb"]).write_bytes(b"glb")
         rig = {"roles": [{"id": "eye", "local": {"q": [0, 0, 0, 1], "t": [0, 0, 0]}}]}
         if rig_speeds is not None:
             rig["clip_speeds_m_s"] = rig_speeds
-        (source / "out" / "lowhead.body_rig_source.json").write_text(json.dumps(rig), encoding="utf-8")
-        for name in ("lowhead_base", "lowhead_normal", "lowhead_orm"):
-            png(source / "tex" / f"{name}.png", 1024)
+        (source / recipe["rig_source"]).write_text(json.dumps(rig), encoding="utf-8")
+        for name in recipe["textures"].values():
+            png(source / name, 1024)
         self.write_lmesh(self.root / "fixed.lmesh", self.scattered())
-        processor = self.root / "processor.sh"
-        names = " ".join(clips)
-        processor.write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = "--encode-ktx2" ]; then printf x > "$4"; exit 0; fi\n'
+        asked = []
+
+        def processor(command):
+            """What asset_processor leaves behind; a function, so that no shell or built tool is needed."""
+            asked.append(command)
+            if command[1] == "--encode-ktx2":
+                Path(command[4]).write_bytes(b"x")
+                return
+            glb, mesh = Path(command[1]), Path(command[2])
             # The rig source the engine reads has no field it does not know.
-            f'if grep -q clip_speeds_m_s "$(dirname "$1")/lowhead.body_rig_source.json"; then exit 7; fi\n'
-            f'cp "{self.root}/fixed.lmesh" "$2"\n'
+            rig_text = glb.with_name(f"{race}.body_rig_source.json").read_text(encoding="utf-8")
+            self.assertNotIn("clip_speeds_m_s", rig_text)
+            shutil.copyfile(self.root / "fixed.lmesh", mesh)
             # The real processor pins the mesh it wrote in the kit manifest.
-            f'printf \'{{"mesh":{{"bytes":1,"file":"lowhead.lmesh","sha256":"0"}}}}\' > "$(dirname "$2")/lowhead.body_rig.manifest.json"\n'
-            f'for c in {names}; do printf x > "$(dirname "$2")/lowhead.$c.lanim"; done\n',
-            encoding="utf-8")
-        processor.chmod(0o755)
-        return kit.build("lowhead", source, self.root / "pack", processor, None)
+            mesh.with_name(f"{race}.body_rig.manifest.json").write_text(
+                json.dumps({"mesh": {"bytes": 1, "file": f"{race}.lmesh", "sha256": "0"}}), encoding="utf-8")
+            for clip in clips:
+                mesh.with_name(f"{race}.{clip}.lanim").write_bytes(b"x")
+
+        with mock.patch.object(kit, "run", processor):
+            pack = kit.build(race, source, self.root / "pack", Path("asset_processor"), None)
+        self.assertEqual(len(asked), 1 + len(recipe["textures"]))
+        return pack
 
     def test_the_pack_carries_the_authored_speed_of_each_clip_it_has(self):
         pack = self.build_with({"walk": 1.25, "jog": 3.6, "run": 6.0}, ["idle", "walk", "run"])
@@ -257,19 +268,31 @@ class CharacterKit(unittest.TestCase):
             self.assertFalse((self.root / "pack").exists())
             shutil.rmtree(self.root / "src")
 
-    def test_the_dipsnout_recipe_names_what_the_delivered_folder_holds(self):
+    def test_the_dipsnout_recipe_has_no_orm_map_and_hides_from_the_neck(self):
         recipe = kit.load_recipe("dipsnout")
         self.assertEqual((recipe["race"], recipe["name"]), ("dipsnout", "dipsnout"))
         self.assertEqual(sorted(recipe["textures"]), ["albedo", "normal"], "the delivered folder has no orm map")
         self.assertEqual((recipe["head_joint"], recipe["hide_joint"], recipe["hand"]), ("head", "neck", "grip_r"))
-        source = Path("/build/luminumbra/characters/dipsnout-v2")
-        if source.is_dir():
-            for name in (recipe["glb"], recipe["rig_source"], *recipe["textures"].values()):
-                self.assertTrue((source / name).is_file(), name)
-            rig = json.loads((source / recipe["rig_source"]).read_text(encoding="utf-8"))
-            ids = {role["id"] for role in rig["roles"]}
-            self.assertTrue({recipe["head_joint"], recipe["hide_joint"], "eye"} <= ids)
-            self.assertIn(recipe["hand"], {socket["id"] for socket in rig["sockets"]})
+
+    def test_every_recipe_builds_a_pack_from_a_folder_laid_out_as_it_says(self):
+        races = sorted(path.stem for path in (Path(kit.__file__).parent / "character_kits").glob("*.json"))
+        self.assertTrue({"dipsnout", "ilo", "lowhead", "sen"} <= set(races))
+        for race in races:
+            with self.subTest(race=race):
+                recipe = kit.load_recipe(race)
+                self.assertEqual((recipe["race"], recipe["name"]), (race, race))
+                pack = self.build_with({"walk": 1.25, "run": 6.0}, ["idle", "walk", "run"], race)
+                written = json.loads((pack / "character.json").read_text(encoding="utf-8"))
+                player = written["roles"]["player"]
+                self.assertEqual((written["race"], player["hand"]), (race, recipe["hand"]))
+                self.assertEqual(player["kit"], f"{race}.body_rig.manifest.json")
+                self.assertEqual({kind for kind in ("albedo", "normal", "orm") if kind in player},
+                                 set(recipe["textures"]))
+                for name in [player["kit"], *(player[kind] for kind in recipe["textures"])]:
+                    self.assertTrue((pack / name).is_file(), name)
+                self.assertEqual(player["head_hidden"][0]["first"], 0)
+                shutil.rmtree(self.root / "src")
+                shutil.rmtree(pack)
 
     def test_the_eye_comes_from_the_recipe_or_else_from_the_rig_source(self):
         rig = self.root / "rig.json"

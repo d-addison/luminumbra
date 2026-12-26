@@ -2,13 +2,19 @@
 #include "../support/SessionJoinLink.h"
 #include "../support/WaterSchedulerFixture.h"
 
+#include "luminumbra_common/components/CombustionComponents.h"
+#include "luminumbra_common/components/IrrigationComponents.h"
+#include "luminumbra_common/components/SoilComponents.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/net/SessionJoin.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/PlantDiseaseSystem.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -195,6 +201,153 @@ void ExpectSameTrace(const Trace& host, const Trace& joined) {
         }
     }
     EXPECT_GT(compared, 5u);
+}
+
+namespace Plants = luminumbra::foliage;
+namespace Components = Luminumbra::Components;
+
+void ChangePlants(GameSession& session, std::uint64_t tick) {
+    auto& registry = session.GetRegistry();
+    if (tick == 1) {
+        session.SetReplicatedSimulationAnchors({});
+        session.PinActiveRegion({0, 0}, true);
+        session.PinActiveRegion({1, 0}, true);
+    }
+    if (tick == 2) {
+        const auto spring = Support::ClockTestPlant(registry, {511, 20, 8});
+        registry.emplace<Components::SoilFeederComponent>(spring);
+        registry.emplace<Components::WaterSourceComponent>(spring).output = 16000;
+    }
+    if (tick % 24 == 3) {
+        const auto seed = Plants::PlantSeed(registry, {24, 20, 8}, {}, 0, tick - 1);
+        ASSERT_TRUE(registry.valid(seed));
+        registry.emplace<Components::SoilFeederComponent>(seed);
+        registry.get<Components::PlantGrowthComponent>(seed).stage =
+            static_cast<std::uint8_t>(Components::PlantStage::Mature);
+    }
+    if (tick % 24 == 16) {
+        Plants::FarmingController farm;
+        const auto plants =
+            registry.view<const Components::PlantTag, const Components::SoilFeederComponent>(
+                entt::exclude<Components::WaterSourceComponent>);
+        ASSERT_NE(plants.begin(), plants.end());
+        const auto target = *plants.begin();
+        ASSERT_TRUE(farm.Harvest(registry, target).harvestable);
+        ASSERT_FALSE(registry.valid(target));
+    }
+    if (tick == 20) {
+        const auto infected = Support::ClockTestPlant(registry, {32, 20, 8});
+        auto& health = registry.emplace<Components::PlantHealthComponent>(infected);
+        health.state = static_cast<std::uint8_t>(Components::PlantDiseaseState::Infected);
+        health.resistance = 0;
+        health.infected_ticks = Plants::kSickTicks - 1;
+    }
+    if (tick == 42) {
+        const auto burning = Support::ClockTestPlant(registry, {48, 20, 8});
+        auto& fuel = registry.emplace<Components::CombustibleComponent>(burning);
+        fuel.set_state(Components::BurnState::Burning);
+        fuel.burn_ticks_remaining = 3;
+    }
+}
+
+void CompareFoliage(Host& kept, Host& rebuilt) {
+    ASSERT_TRUE(kept.session->SameFoliageIndexes(*rebuilt.session));
+    EXPECT_EQ(kept.session->GetFieldPages().serialize(),
+              rebuilt.session->GetFieldPages().serialize());
+    EXPECT_EQ(WorldHash(*kept.session, kept.players), WorldHash(*rebuilt.session, rebuilt.players));
+}
+
+TEST_F(SessionJoinWorldTest, FoliageMatchesFullRebuildThroughUnloadReloadAndJoin) {
+    const auto save = root.path() / "planted";
+    {
+        Host kept, rebuilt;
+        kept.session = Fresh(kept.players);
+        rebuilt.session = Fresh(rebuilt.players);
+        rebuilt.session->RebuildFoliageEachTickForTesting();
+        for (std::uint64_t tick = 1; tick <= 144; ++tick) {
+            SCOPED_TRACE(tick);
+            for (auto* world : {&kept, &rebuilt}) {
+                ASSERT_NO_FATAL_FAILURE(ChangePlants(*world->session, tick));
+                SessionTickRecord record;
+                record.tick = tick;
+                ASSERT_TRUE(Support::AdvanceSession(
+                    *world->session, world->avatars, world->players, record));
+            }
+            ASSERT_NO_FATAL_FAILURE(CompareFoliage(kept, rebuilt));
+        }
+        const auto& live = kept.session->GetRegistry();
+        const auto fuels = live.view<const Components::CombustibleComponent>();
+        const auto sick = live.view<const Components::PlantHealthComponent>();
+        ASSERT_EQ(fuels.size(), 1u);
+        ASSERT_EQ(sick.size(), 1u);
+        EXPECT_TRUE(Plants::PlantStandsDead(live, fuels.front()));
+        EXPECT_TRUE(Plants::PlantStandsDead(live, sick.front()));
+        EXPECT_GT(kept.session->GetFoliageMoisture({512, 20, 8}), 0);
+        EXPECT_LT(kept.session->GetFoliageIndexWork().flattened_pages,
+                  rebuilt.session->GetFoliageIndexWork().flattened_pages);
+        const auto reference = root.path() / "reference";
+        ASSERT_TRUE(kept.session->SaveWorldStateTo(save));
+        ASSERT_TRUE(rebuilt.session->SaveWorldStateTo(reference));
+        using Save = Luminumbra::Persistence::WorldSaveService;
+        const auto members = std::to_array(
+            {&Save::plant_entities_path, &Save::field_pages_path, &Save::active_regions_path});
+        for (const auto member : members) {
+            const auto bytes = Support::ReadClockTestFile(member(save));
+            ASSERT_FALSE(bytes.empty()) << member(save).filename().string();
+            EXPECT_EQ(bytes, Support::ReadClockTestFile(member(reference)));
+        }
+    }
+
+    // Both sessions have been destroyed. Load the same disk generation into fresh
+    // hosts, then feed the real join host's records to both on every fixed tick.
+    Host kept, rebuilt;
+    for (auto* world : {&kept, &rebuilt}) {
+        auto loaded = Fresh(world->players);
+        ASSERT_TRUE(loaded->LoadWorldStateFrom(save)) << loaded->GetWorldOpenError();
+        ASSERT_EQ(loaded->GetSimulationTickCount(), 144u);
+        ASSERT_EQ(loaded->GetFoliageIndexWork(), GameSession::FoliageIndexWork{});
+        if (world == &rebuilt) {
+            loaded->RebuildFoliageEachTickForTesting();
+        }
+        ASSERT_NO_FATAL_FAILURE(world->Start(std::move(loaded)));
+    }
+    auto link = std::make_shared<Support::LinkState>();
+    Joiner guest;
+    guest.Start(
+        std::make_shared<Support::LinkEnd>(link, 1),
+        [&] {
+            auto receiver = Fresh(*guest.players);
+            receiver->RebuildFoliageEachTickForTesting();
+            return receiver;
+        },
+        root.path());
+    ASSERT_TRUE(kept.join->AddConnection(std::make_shared<Support::LinkEnd>(link, 0)));
+    int active_ticks = 0;
+    for (int step = 0; step < 900 && active_ticks < 64; ++step) {
+        SCOPED_TRACE(step);
+        kept.join->Poll();
+        const auto& record = kept.join->BeginTick();
+        for (auto* world : {&kept, &rebuilt}) {
+            ASSERT_TRUE(
+                Support::AdvanceSession(*world->session, world->avatars, world->players, record));
+        }
+        ASSERT_NO_FATAL_FAILURE(CompareFoliage(kept, rebuilt));
+        const auto hash = WorldHash(*kept.session, kept.players);
+        kept.trace.emplace(record.tick, hash);
+        kept.join->EndTick(hash);
+        link->Advance();
+        guest.Step();
+        if (guest.active()) {
+            ++active_ticks;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ASSERT_EQ(active_ticks, 64) << guest.error << DescribeSessionJoinRefusal(guest.join->refusal());
+    ASSERT_GT(guest.restores, 0);
+    ASSERT_TRUE(guest.world);
+    EXPECT_GT(guest.world->session().GetFoliageIndexWork().flattened_pages, 0u);
+    ExpectSameTrace(kept.trace, guest.trace);
 }
 
 TEST_F(SessionJoinWorldTest, FirstPlayersJoinAWetEditedWorldThatKeepsRunning) {

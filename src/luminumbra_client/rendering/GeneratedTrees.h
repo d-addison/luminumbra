@@ -26,9 +26,10 @@ struct BushLobe {
     glm::vec3 scale;
 };
 
-// A shrub made of the trees' leaf sprays, for the "leaf_spray" texture: near, distant and
-// farthest mesh. Each mesh fills the box from `lo` to `hi`, extended down to local height 0.
-inline constexpr std::size_t kBushMeshLevels = 3;
+// A shrub made of the trees' leaf sprays, for the "leaf_spray" texture: one mesh for each range
+// of kBushLodDistance, nearest first. Each mesh fills the box from `lo` to `hi`, extended down to
+// local height 0.
+inline constexpr std::size_t kBushMeshLevels = 4;
 std::array<MeshPayload, kBushMeshLevels> GenerateBush(std::span<const BushLobe> lobes,
                                                       const glm::vec3& lo,
                                                       const glm::vec3& hi,

@@ -99,6 +99,9 @@ FarLodWorkerBuildOutcome BuildFarLodWorkerTile(const Systems::SHIELD_WorldSystem
                                                int rz,
                                                const std::filesystem::path& save_dir);
 
+// Sea coverage comes exclusively from the tile's water flags.
+void BuildFarLodWaterSheet(const World::FarLodTile& tile, World::FarLodRegionMesh& out);
+
 // Metres the far river sheet sits below the generated level. The far tile overlaps
 // the outer live chunks; the live water must stay in front there.
 inline constexpr float kFarInlandWaterDrop = 0.35f;
@@ -106,9 +109,11 @@ inline constexpr float kFarInlandWaterDrop = 0.35f;
 // Appends the generated river and lake surfaces that lie above sea level. Tile
 // samples flag only seabeds, so without this a river stops where live water stops
 // and shows its bare bed beyond. Pure and worker safe; the tile is not changed.
+// Optional diagnostic flags describe only this sheet, before extending it into dry banks.
 void AppendFarLodInlandWater(const Systems::SHIELD_WorldSystem& world,
                              const World::FarLodTile& tile,
-                             World::FarLodRegionMesh& out);
+                             World::FarLodRegionMesh& out,
+                             std::vector<u8>* inland_flags = nullptr);
 
 class FarLodSystem {
 public:

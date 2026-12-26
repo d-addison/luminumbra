@@ -35,6 +35,8 @@ nlohmann::json SmokeSubHashes(const SmokeRunResult& run, bool summary) {
         sub["plants"] = run.plant_hash;
     if (run.regional)
         run.regional->AppendTo(sub);
+    for (const auto& [id, hash] : run.sub_hashes.contributors)
+        sub[id] = hash;
     return sub;
 }
 
@@ -158,6 +160,7 @@ int WriteSmokeArtifact(const ServerCliOptions& options,
         first.sub_hashes.weather == replay.sub_hashes.weather &&
         first.sub_hashes.aether == replay.sub_hashes.aether &&
         first.sub_hashes.aether_state == replay.sub_hashes.aether_state &&
+        first.sub_hashes.contributors == replay.sub_hashes.contributors &&
         first.scent_hash == replay.scent_hash && first.ecology_hash == replay.ecology_hash &&
         first.plant_hash == replay.plant_hash && first.regional == replay.regional;
 

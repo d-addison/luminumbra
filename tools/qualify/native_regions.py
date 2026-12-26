@@ -34,7 +34,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -108,42 +108,68 @@ def golden_pins(root: Path | str) -> list[dict]:
 # Recording header (the existing identity API: the boot descriptor)
 # --------------------------------------------------------------------------
 
+# `ReplayStream.h` (`SupportedVersion`, `kLrec1PackagesVersion`) and `PackageIdentity.h`.
+LREC_VERSIONS = range(3, 11)
+LREC_PACKAGES_VERSION = 11
+MAX_PACKAGES = 64
+PACKAGE_ID = re.compile(r"[a-z0-9_.:-]{1,80}")
+
+
 def parse_lrec_header(raw: bytes) -> dict:
     """Parse the fixed header of an LREC1 recording, including the boot descriptor.
 
     Layout from `ReplayStream.cpp` (`AppendHeader`, `EncodeBootDescriptor`): little-endian,
-    six u32-length-prefixed strings after the fixed fields, then a u32-length blob that
-    starts with `AUBD`, a u16 version, and the u32 authority rules revision.
+    an optional package list and six u32-length-prefixed strings after the fixed fields, then
+    a u32-length blob that starts with `AUBD`, a u16 version, and the u32 authority rules
+    revision. A file version of 11 announces the package list, which starts with the version
+    of the rest of the layout; `version` in the result is always that inner version.
     """
     if not raw.startswith(b"LREC1") or len(raw) < 42:
         raise ValueError("not an LREC1 recording")
     version = struct.unpack_from("<H", raw, 6)[0]
     position = 42
 
+    def number(layout: str) -> int:
+        nonlocal position
+        size = struct.calcsize(layout)
+        if position + size > len(raw):
+            raise ValueError("truncated recording header")
+        (value,) = struct.unpack_from(layout, raw, position)
+        position += size
+        return value
+
     def string() -> str:
         nonlocal position
-        if position + 4 > len(raw):
-            raise ValueError("truncated recording header")
-        (size,) = struct.unpack_from("<I", raw, position)
-        position += 4
+        size = number("<I")
         if size > 1 << 20 or position + size > len(raw):
             raise ValueError("bad recording header string")
         text = raw[position:position + size].decode("utf-8")
         position += size
         return text
 
-    header: dict[str, Any] = {"version": version}
+    packages: list[dict] = []
+    if version == LREC_PACKAGES_VERSION:
+        version = number("<H")
+        count = number("<I")
+        if not 1 <= count <= MAX_PACKAGES:
+            raise ValueError("bad recording package count")
+        for _ in range(count):
+            packages.append({"id": string(), "digest": number("<Q")})
+        if (any(not PACKAGE_ID.fullmatch(entry["id"]) or not entry["digest"] for entry in packages)
+                or len({entry["id"] for entry in packages}) != count):
+            raise ValueError("bad recording package list")
+    if version not in LREC_VERSIONS:
+        raise ValueError("unsupported recording version")
+
+    header: dict[str, Any] = {"version": version, "packages": packages}
     for name in ("seed_string", "preset", "start_world_hash", "engine_version",
                  "system_config_identity", "preset_content_hash"):
         header[name] = string()
     if version in (7, 8):
         string()
     header["authority_boot"] = None
-    if version in (5, 6):
-        if position + 4 > len(raw):
-            raise ValueError("missing boot descriptor")
-        (size,) = struct.unpack_from("<I", raw, position)
-        position += 4
+    if version in (5, 6, 9, 10):
+        size = number("<I")
         blob = raw[position:position + size]
         if len(blob) != size or blob[:4] != b"AUBD" or size < 18:
             raise ValueError("bad boot descriptor")
@@ -159,13 +185,18 @@ def parse_lrec_header(raw: bytes) -> dict:
 
 
 def build_lrec(*, revision: int, preset: str, seed: str, engine_version: str, start_hash: str,
-               identity: str, version: int = 5) -> bytes:
+               identity: str, version: int = 5, packages: Sequence[tuple[str, int]] = ()) -> bytes:
     """A header-only recording for fixtures: the same bytes layout the engine writes."""
     def text(value: str) -> bytes:
         data = value.encode("utf-8")
         return struct.pack("<I", len(data)) + data
     out = bytearray(b"LREC1\x00")
-    out += struct.pack("<HHQQQII", version, 30, 0, 1337, 0, 1, 1)
+    out += struct.pack("<HHQQQII", LREC_PACKAGES_VERSION if packages else version,
+                       30, 0, 1337, 0, 1, 1)
+    if packages:
+        out += struct.pack("<HI", version, len(packages))
+        for name, digest in packages:
+            out += text(name) + struct.pack("<Q", digest)
     for value in (seed, preset, start_hash, engine_version, identity, "c" * 16):
         out += text(value)
     blob = (b"AUBD" + struct.pack("<HIII", 1, revision, 1337, 1) + text(identity)

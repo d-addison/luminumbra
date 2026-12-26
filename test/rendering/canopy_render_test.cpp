@@ -399,7 +399,7 @@ void CheckTierResidency(bool smallGpu) {
             } else if (entry.name == "terrain_albedo" || entry.name == "terrain_normal" ||
                        entry.name == "terrain_roughness" ||
                        entry.name.starts_with("static_model_") || entry.name == "material_lut" ||
-                       entry.name == "skinned_array") {
+                       entry.name == "skinned_array" || entry.name == "skinned_normal") {
                 pinned += entry.bytes;
             }
         }

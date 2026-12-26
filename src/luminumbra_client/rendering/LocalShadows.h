@@ -26,8 +26,8 @@ inline constexpr float kLocalShadowNearM = 0.25f;
 
 class LocalShadowChooser {
 public:
-    // The index of the light to draw shadows for, or -1. A light keeps its place against
-    // another of nearly the same importance, so that two fires do not take turns.
+    // The nearest eligible fire, or -1. Keep the current choice at similar distances
+    // so that two fires do not take turns.
     [[nodiscard]] int
     Choose(std::span<const PointLight> lights, const glm::vec3& camera, const glm::vec3& forward);
     void Reset() {
@@ -39,7 +39,8 @@ private:
                                     .atlas_height = 2 * kLocalShadowSize,
                                     .max_shadowed_lights = 1,
                                     .min_tile_size = kLocalShadowSize,
-                                    .max_tile_size = kLocalShadowSize}};
+                                    .max_tile_size = kLocalShadowSize,
+                                    .prefer_nearest = true}};
 };
 
 } // namespace Luminumbra::Rendering

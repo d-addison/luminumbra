@@ -3,10 +3,14 @@
 
 #include "luminumbra_common/ai/CreatureBodyCodec.h"
 #include "luminumbra_common/ai/EcologyHash.h"
+#include "luminumbra_common/components/IrrigationComponents.h"
+#include "luminumbra_common/components/SoilComponents.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/fields/EnergyFieldState.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/net/ServerDiscovery.h"
+#include "luminumbra_common/persistence/SavedInputLimits.h"
+#include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
@@ -37,6 +41,7 @@ using Luminumbra::world::OwnerContinuationOptions;
 using Luminumbra::world::RuntimeCheckpoint;
 using Luminumbra::world::RuntimeCheckpointLimits;
 using Luminumbra::world::RuntimeCheckpointReport;
+using Service = P::WorldSaveService;
 
 class RuntimeCheckpointTest : public testing::Test {
 protected:
@@ -176,6 +181,43 @@ protected:
     }
 };
 
+TEST_F(RuntimeCheckpointTest, FoliageRestoresFromAuthorityWithColdIndexes) {
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    host->PinActiveRegion({0, 0}, true);
+    auto& registry = host->GetRegistry();
+    const auto plant = Support::ClockTestPlant(registry, {8, 20, 8});
+    registry.emplace<Luminumbra::Components::SoilFeederComponent>(plant);
+    registry.emplace<Luminumbra::Components::WaterSourceComponent>(plant);
+    for (int step = 0; step < 4; ++step) {
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    }
+    ASSERT_GT(host->GetFoliageMoisture({8, 20, 8}), 0);
+    ASSERT_GT(host->GetFoliageIndexWork().flattened_pages, 0u);
+    RuntimeCheckpointReport report;
+    const auto checkpoint = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(checkpoint) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(checkpoint->Encode(bytes, report)) << report.error;
+    auto receiver = Fresh();
+    receiver->RebuildFoliageEachTickForTesting();
+    auto restored = RuntimeCheckpoint::Restore(bytes, std::move(receiver), root.path(), report);
+    ASSERT_TRUE(restored) << report.error;
+    auto& guest = restored->session();
+    guest.SetReplicatedSimulationAnchors({});
+    EXPECT_EQ(guest.GetFoliageIndexWork(), GameSession::FoliageIndexWork{});
+    EXPECT_EQ(Hash(guest), Hash(*host));
+    for (int step = 0; step < 16; ++step) {
+        SCOPED_TRACE(step);
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_NO_FATAL_FAILURE(Advance(guest));
+        EXPECT_EQ(guest.GetFieldPages().serialize(), host->GetFieldPages().serialize());
+        EXPECT_EQ(Hash(guest), Hash(*host));
+    }
+    EXPECT_GT(guest.GetFoliageIndexWork().flattened_pages,
+              host->GetFoliageIndexWork().flattened_pages);
+}
+
 TEST_F(RuntimeCheckpointTest, AVisitorGetsTheSameAnimalsWithTheirBodies) {
     namespace A = luminumbra::ai;
     const auto source = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data/common";
@@ -198,8 +240,12 @@ TEST_F(RuntimeCheckpointTest, AVisitorGetsTheSameAnimalsWithTheirBodies) {
     const auto frozen = RuntimeCheckpoint::Capture(*host, report);
     ASSERT_TRUE(frozen) << report.error;
     ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
-    const auto visited = RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report);
+    auto candidate = Fresh();
+    const auto before = Service::work_counts();
+    const auto visited =
+        RuntimeCheckpoint::Restore(bytes, std::move(candidate), root.path(), report);
     ASSERT_TRUE(visited) << report.error;
+    EXPECT_EQ((Service::work_counts() - before).creature_decodes, 1u);
     EXPECT_EQ(visited->session().GetRegistry().view<A::CreatureBodyComponent>().size(), bodies);
     EXPECT_EQ(A::ComputeEcologySubHash(visited->session().GetRegistry()),
               A::ComputeEcologySubHash(host->GetRegistry()));
@@ -405,6 +451,151 @@ void ResealCheckpoint(std::string& bytes) {
         bytes.data(), bytes.size(), Luminumbra::Core::kFnv1a64StandardBasis);
     for (unsigned i = 0; i < 8; ++i)
         bytes.push_back(static_cast<char>((digest >> (8 * i)) & 255));
+}
+
+TEST_F(RuntimeCheckpointTest, ReusesCanonicalRecordsAndMatchesRegionDecode) {
+    auto host = Fresh();
+    host->SetReplicatedSimulationAnchors({});
+    ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    Support::ClockTestPlant(host->GetRegistry(), {8, 20, 8});
+    const auto pond = Support::SchedulerChunk(0, 32);
+    pond->water_edge_flux.front() = 273;
+    const auto land = Support::SchedulerChunk(1, 32);
+    land->clear_water_data();
+    land->sdf_data.front() = 3.75f;
+    ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(pond));
+    ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(land));
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    ASSERT_EQ(report.chunks, 2u);
+    const auto expected = Hash(*host);
+    host.reset();
+
+    // Force the original region reader to materialize both residents from disk.
+    const auto reference = [&] {
+        struct ResetBudget {
+            ~ResetBudget() {
+                Service::set_pending_chunk_admission_byte_limit_for_testing(256u * 1024u * 1024u);
+            }
+        } const reset;
+        Service::set_pending_chunk_admission_byte_limit_for_testing(0);
+        auto candidate = Fresh();
+        const auto before = Service::work_counts();
+        auto world = RuntimeCheckpoint::Restore(bytes, std::move(candidate), root.path(), report);
+        EXPECT_EQ((Service::work_counts() - before).chunk_decodes, 2u);
+        return world;
+    }();
+    ASSERT_TRUE(reference) << report.error;
+    EXPECT_EQ(Hash(reference->session()), expected);
+
+    auto candidate = Fresh();
+    const auto before = Service::work_counts();
+    const auto joined =
+        RuntimeCheckpoint::Restore(bytes, std::move(candidate), root.path(), report);
+    ASSERT_TRUE(joined) << report.error;
+    const auto work = Service::work_counts() - before;
+    EXPECT_EQ(work.plant_decodes, 1u);
+    EXPECT_EQ(work.owners_rewritten, 2u);
+    EXPECT_GT(work.bytes_compressed, 0u);
+    EXPECT_EQ(work.owners_serialized, 0u);
+    EXPECT_EQ(work.chunk_decodes, 0u);
+    EXPECT_EQ(Service::pending_chunk_admission_count_for_testing(), 0u);
+    EXPECT_EQ(Hash(joined->session()), expected);
+    for (const auto& original : std::to_array({pond, land})) {
+        const auto coords = original->get_coords();
+        const auto left = reference->session().GetWorldSystem()->find_streamed_chunk(coords);
+        const auto right = joined->session().GetWorldSystem()->find_streamed_chunk(coords);
+        ASSERT_TRUE(left);
+        ASSERT_TRUE(right);
+        EXPECT_NE(left, right);
+        EXPECT_EQ(P::ChunkSnapshotInputBytes(*left), P::ChunkSnapshotInputBytes(*right));
+        EXPECT_EQ(left->water_rest_level, right->water_rest_level);
+        EXPECT_EQ(left->authority_stamp(), right->authority_stamp());
+        EXPECT_EQ(left->water_seed_edit_generation(), right->water_seed_edit_generation());
+        EXPECT_EQ(left->sdf_provenance(), right->sdf_provenance());
+    }
+    ASSERT_NO_FATAL_FAILURE(Advance(reference->session()));
+    ASSERT_NO_FATAL_FAILURE(Advance(joined->session()));
+    EXPECT_EQ(Hash(reference->session()), Hash(joined->session()));
+}
+
+TEST_F(RuntimeCheckpointTest, ResealedDamageCannotReuseAValidRecord) {
+    auto host = Fresh();
+    const auto pond = Support::SchedulerChunk(0, 32);
+    ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(pond));
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    const auto payload = P::SerializeChunkRecordPayloadJson(*pond);
+    const auto start = bytes.find(payload);
+    ASSERT_NE(start, std::string::npos);
+    ASSERT_TRUE(RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report)) << report.error;
+    const auto refuse = [&](std::string damaged, const char* reason) {
+        ResealCheckpoint(damaged);
+        EXPECT_FALSE(RuntimeCheckpoint::Restore(damaged, Fresh(), root.path(), report));
+        EXPECT_EQ(report.error, reason);
+    };
+
+    // The ownership flag and little-endian byte count immediately precede the record.
+    ASSERT_GE(start, 5u);
+    ASSERT_EQ(bytes.at(start - 5), '\1');
+    auto damaged = bytes;
+    damaged.at(start - 5) = '\0';
+    refuse(std::move(damaged), "Invalid checkpoint terrain or water");
+    damaged = bytes;
+    damaged.replace(start - 4, 4, 4, '\xff');
+    refuse(std::move(damaged), "Checkpoint count or field limit");
+
+    damaged = bytes;
+    constexpr auto depth = P::SavedInputLimits::kJsonNestingDepth + 1;
+    ASSERT_GT(payload.size(), depth);
+    damaged.replace(start, depth, depth, '[');
+    refuse(std::move(damaged), "Invalid checkpoint terrain or water");
+    // A well-formed JSON record with the same chunk data still needs canonical spelling.
+    const auto fields = payload.find("\"persisted_fields\"");
+    ASSERT_NE(fields, std::string::npos);
+    damaged = bytes;
+    damaged.at(start + fields + 1) = 'P';
+    refuse(std::move(damaged), "Noncanonical checkpoint chunk");
+
+    const auto plants = bytes.find("luminumbra.plants.v2");
+    ASSERT_NE(plants, std::string::npos);
+    damaged = bytes;
+    damaged.at(plants) = 'X';
+    ResealCheckpoint(damaged);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(damaged, Fresh(), root.path(), report));
+    EXPECT_NE(report.error.find("plant"), std::string::npos) << report.error;
+    ASSERT_TRUE(RuntimeCheckpoint::Restore(bytes, Fresh(), root.path(), report)) << report.error;
+}
+
+TEST_F(RuntimeCheckpointTest, RechecksDifferentBytesDuringTheSameRestore) {
+    std::string bytes;
+    ASSERT_TRUE(Service::prepare_plant_entities({}, bytes));
+    ASSERT_FALSE(bytes.empty());
+    const auto path = Service::plant_entities_path(root.path());
+    std::filesystem::create_directories(path.parent_path());
+    ASSERT_TRUE(std::ofstream(path.string(), std::ios::binary) << bytes);
+    const Service::CheckpointReadScope reads(bytes, {});
+    const auto before = Service::work_counts();
+    P::MemberDigest digest;
+    std::string error;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(Service::member_digest(root.path(), Service::kPlantPath, digest, error))
+            << error;
+        ASSERT_TRUE(digest.present);
+    }
+    EXPECT_EQ((Service::work_counts() - before).plant_decodes, 1u);
+    auto changed = bytes;
+    changed.front() = '!';
+    ASSERT_TRUE(std::ofstream(path.string(), std::ios::binary) << changed);
+    EXPECT_FALSE(Service::member_digest(root.path(), Service::kPlantPath, digest, error));
+    EXPECT_EQ((Service::work_counts() - before).plant_decodes, 2u);
+    EXPECT_NE(error.find("plant"), std::string::npos) << error;
 }
 
 TEST_F(RuntimeCheckpointTest, RejectsIncompatibleTruncatedAndResealedDivergence) {

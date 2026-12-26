@@ -29,6 +29,7 @@
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "player/FreeCamera.h"
+#include "rendering/DrawPreparationStats.h"
 #include "rendering/EffectAnchors.h"
 #include "rendering/EffectHost.h"
 #include "rendering/LightningBolt.h"
@@ -435,6 +436,7 @@ struct RenderBenchmarkState {
     double power = 0.0;
     double clock = 0.0;
     double cpuPrepare = 0.0;
+    Rendering::DrawPreparationStats drawPreparation{};
     double cpuShadow = 0.0;
     double cpuGbuffer = 0.0;
     double cpuPost = 0.0;

@@ -7,12 +7,15 @@
 #include "luminumbra_common/destruction/FractureSet.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace Luminumbra::Client::App {
@@ -365,6 +368,109 @@ void CheckVersions(const Json& document) {
             "unsupported acoustic version");
 }
 
+struct KitLods {
+    bool v2;
+    const Json& files;
+    Names& usedFiles;
+    Names& lodFiles;
+
+    void Load(const Json& lods, const std::string& id, auto& entry) const {
+        Require(lods.is_array() && !lods.empty() && lods.size() <= (v2 ? 5U : 4U),
+                "invalid LOD count " + id);
+        double previous = 0;
+        for (const auto& lod : lods) {
+            Require(!lod.contains("sound_id"), "per-LOD sound change " + id);
+            if (v2) {
+                FieldsOptional(lod, {"level", "glb"}, {"max_deviation_m"});
+            } else {
+                Fields(lod, {"level", "glb"});
+            }
+            const auto& level = lod.at("level");
+            Require(level.is_number_unsigned() && level == entry.lodGlbs.size(),
+                    "non-contiguous LOD " + id);
+            entry.maxDeviationM.emplace_back();
+            if (lod.contains("max_deviation_m")) {
+                const auto& value = lod.at("max_deviation_m");
+                const auto deviation = value.is_number() ? value.get<double>() : 0;
+                Require(std::isfinite(deviation) && deviation > 0 && deviation >= previous,
+                        "invalid max_deviation_m " + id + " LOD" +
+                            std::to_string(entry.lodGlbs.size()));
+                previous = deviation;
+                entry.maxDeviationM.back() = deviation;
+            }
+            Require(lod.at("glb").is_string(), "unresolved GLB");
+            const auto name = lod.at("glb").get<std::string>();
+            Require(files.contains(name), "unresolved GLB " + name);
+            Require(std::find(entry.lodGlbs.begin(), entry.lodGlbs.end(), name) ==
+                        entry.lodGlbs.end(),
+                    "repeated LOD file " + id);
+            entry.lodGlbs.push_back(name);
+            usedFiles.insert(name);
+            lodFiles.insert(name);
+        }
+    }
+};
+
+struct StageLimit {
+    const char* name;
+    std::size_t triangles;
+    std::size_t mib;
+};
+
+constexpr auto kStageLimits = std::to_array<StageLimit>({
+    {"sprout", 1200, 1},
+    {"young", 4000, 2},
+    {"adult", 12000, 4},
+    {"old", 10000, 4},
+    {"dead", 6000, 3},
+});
+
+KitPlantGrowth LoadPlantGrowth(const Json& part, const std::string& id, const KitLods& reader) {
+    const auto& object = part.at("plant_growth");
+    Fields(object, {"schema", "root", "up", "texture_page", "grows", "stages"});
+    Require(object.at("schema") == "luminumbra.plant_growth.v1", "invalid plant_growth schema");
+    (void)Vec3(object.at("root"), 0, 0, "plant root");
+    Require(object.at("up") == "+Y", "invalid plant up");
+    KitPlantGrowth growth;
+    Require(object.at("texture_page").is_string(), "invalid texture_page");
+    growth.texturePage = Id(object, "texture_page");
+    Require(object.at("grows").is_boolean(), "grows must be a boolean");
+    growth.grows = object.at("grows").get<bool>();
+    const auto& stages = object.at("stages");
+    Require(stages.is_array() && stages.size() == kStageLimits.size(),
+            "expected five plant stages");
+    Names seen;
+    for (const auto& row : stages) {
+        FieldsOptional(row, {"stage", "lods"}, {"closeup_triangles", "closeup_reason"});
+        auto& stage = growth.stages.emplace_back();
+        stage.stage = kStageLimits.at(growth.stages.size() - 1).name;
+        Require(row.at("stage") == stage.stage, "expected plant stage " + stage.stage);
+        if (row.contains("closeup_triangles") || row.contains("closeup_reason")) {
+            Require(stage.stage == "adult" || stage.stage == "old",
+                    "closeup requires adult or old");
+            const auto cap = row.value("closeup_triangles", Json(nullptr));
+            Require(cap.is_number_unsigned() && cap >= 1 && cap <= 20000,
+                    "invalid closeup_triangles");
+            stage.closeupTriangles = cap.get<std::size_t>();
+            Require(row.contains("closeup_reason") && row.at("closeup_reason").is_string(),
+                    "invalid closeup_reason");
+            stage.closeupReason = row.at("closeup_reason").get<std::string>();
+            Require(stage.closeupReason.find_first_not_of(" \t\r\n\f\v") != std::string::npos,
+                    "invalid closeup_reason");
+        }
+        reader.Load(row.at("lods"), id + " " + stage.stage, stage);
+        Require(stage.lodGlbs.size() == part.at("lods").size(),
+                "plant LOD count mismatch " + stage.stage);
+        if (stage.stage == "adult") {
+            Require(row.at("lods") == part.at("lods"), "adult LOD mismatch");
+        }
+        for (const auto& name : stage.lodGlbs) {
+            Require(seen.insert(name).second, "repeated plant GLB " + stage.stage);
+        }
+    }
+    return growth;
+}
+
 using Bytes = std::span<const std::uint8_t>;
 
 std::uint32_t Word(Bytes data, std::size_t offset, bool bigEndian = false) {
@@ -413,7 +519,7 @@ void MeasureTextures(const Json& doc, Bytes binary, KitGlbUsage& usage) {
 
 // Mesh accessors describe local draws. Traverse the selected scene to charge every instance,
 // including nodes that reference the same mesh and excluding unselected library meshes.
-std::uint64_t IndexedTriangles(const Json& doc) {
+std::uint64_t IndexedTriangles(const Json& doc, std::vector<std::size_t>* selected = nullptr) {
     std::vector<std::uint64_t> counts;
     for (const auto& mesh : doc.at("meshes")) {
         std::uint64_t total = 0;
@@ -455,6 +561,9 @@ std::uint64_t IndexedTriangles(const Json& doc) {
         pending.pop_back();
         Require(!visited.at(i), "repeated node");
         visited[i] = true;
+        if (selected) {
+            selected->push_back(i);
+        }
         const auto& node = nodes.at(i);
         if (node.contains("mesh"))
             total += counts.at(Index(node.at("mesh")));
@@ -466,18 +575,508 @@ std::uint64_t IndexedTriangles(const Json& doc) {
     return total;
 }
 
-std::uint64_t MeasureTriangles(Bytes bytes, const std::string& name) try {
+struct DetailGlb {
+    Json doc;
+    Bytes binary;
+};
+
+DetailGlb ReadDetail(Bytes bytes, const std::string& name) try {
     Require(bytes.size() >= 28 && Word(bytes, 0) == 0x46546c67 && Word(bytes, 4) == 2 &&
                 Word(bytes, 8) == bytes.size() && Word(bytes, 16) == 0x4e4f534a,
             "invalid GLB");
     const auto size = Word(bytes, 12);
     Require(size <= bytes.size() - 28, "invalid GLB");
-    const auto doc = Parse({reinterpret_cast<const char*>(bytes.data() + 20), size});
+    auto doc = Parse({reinterpret_cast<const char*>(bytes.data() + 20), size});
     const auto bin = bytes.subspan(20 + size);
     Require(Word(bin, 4) == 0x004e4942 && Word(bin, 0) == bin.size() - 8, "invalid GLB");
-    return IndexedTriangles(doc);
+    return {std::move(doc), bin.subspan(8)};
 } catch (const std::exception&) {
     throw std::invalid_argument("invalid detail GLB " + name);
+}
+
+std::uint64_t MeasureTriangles(Bytes bytes, const std::string& name) try {
+    return IndexedTriangles(ReadDetail(bytes, name).doc);
+} catch (const std::exception&) {
+    throw std::invalid_argument("invalid detail GLB " + name);
+}
+
+// A view into the pinned BIN chunk. Validate the entire strided range before any read.
+struct PlantStream {
+    Bytes bytes;
+    std::size_t count;
+    std::size_t stride;
+
+    double Float(std::size_t vertex, std::size_t lane = 0) const {
+        return std::bit_cast<float>(Word(bytes, vertex * stride + lane * 4));
+    }
+};
+
+const Json& Accessor(const Json& doc, const Json& ref) {
+    Require(ref.is_number_unsigned(), "attribute.accessor");
+    const auto& accessors = doc.at("accessors");
+    Require(accessors.is_array() && ref < accessors.size(), "accessor.reference");
+    return accessors.at(Index(ref));
+}
+
+PlantStream
+Stream(const DetailGlb& glb, const Json& accessor, std::size_t lanes, std::size_t width) {
+    const auto& view = glb.doc.at("bufferViews").at(Index(accessor.at("bufferView")));
+    const auto start = view.contains("byteOffset") ? Index(view.at("byteOffset")) : 0;
+    const auto offset = accessor.contains("byteOffset") ? Index(accessor.at("byteOffset")) : 0;
+    const auto length = Index(view.at("byteLength"));
+    const auto count = Index(accessor.at("count"));
+    const auto element = width * lanes;
+    const auto stride = view.contains("byteStride") ? Index(view.at("byteStride")) : element;
+    Require(Index(view.at("buffer")) == 0 && start % width == 0 && offset % width == 0 &&
+                stride >= element &&
+                (!view.contains("byteStride") || (stride <= 252 && stride % 4 == 0)) &&
+                start <= glb.binary.size() && length <= glb.binary.size() - start &&
+                offset <= length && element <= length - offset && count > 0 &&
+                count - 1 <= (length - offset - element) / stride,
+            "accessor.data");
+    return {glb.binary.subspan(start + offset, length - offset), count, stride};
+}
+
+PlantStream FloatStream(const DetailGlb& glb,
+                        const Json& attributes,
+                        const std::string& key,
+                        std::size_t lanes) {
+    const auto& accessor = Accessor(glb.doc, attributes.at(key));
+    Require(accessor.at("type") == (lanes == 3 ? "VEC3" : "VEC2") &&
+                Index(accessor.at("componentType")) == 5126,
+            "accessor.format");
+    const auto stream = Stream(glb, accessor, lanes, 4);
+    for (std::size_t i = 0; i < stream.count; ++i) {
+        for (std::size_t j = 0; j < lanes; ++j) {
+            Require(std::isfinite(stream.Float(i, j)), "accessor.non_finite");
+        }
+    }
+    return stream;
+}
+
+void CheckPlantIndices(const DetailGlb& glb, const Json& ref, std::size_t vertices) {
+    const auto& accessor = Accessor(glb.doc, ref);
+    const auto type = Index(accessor.at("componentType"));
+    Require(accessor.at("type") == "SCALAR" && (type == 5121 || type == 5123 || type == 5125),
+            "accessor.format");
+    const auto width = type == 5121 ? 1U : type == 5123 ? 2U : 4U;
+    const auto stream = Stream(glb, accessor, 1, width);
+    for (std::size_t i = 0; i < stream.count; ++i) {
+        std::uint32_t vertex = 0;
+        for (std::size_t j = 0; j < width; ++j) {
+            vertex = (vertex << 8) | stream.bytes[i * stream.stride + width - 1 - j];
+        }
+        Require(vertex < vertices, "index.range");
+    }
+}
+
+struct PlantPrimitive {
+    PlantStream positions;
+    std::optional<PlantStream> order;
+};
+
+PlantPrimitive ReadPlantPrimitive(const DetailGlb& glb, const Json& row, bool grows) {
+    Require(!row.contains("targets"), "primitive.morph_targets");
+    const auto& attrs = row.at("attributes");
+    for (const auto& item : attrs.items()) {
+        const auto& key = item.key();
+        Require(!key.starts_with("JOINTS_") && !key.starts_with("WEIGHTS_"), "plant.skin");
+        Require(!key.starts_with('_') || key == "_WIND" || key == "_GROWTH_ORDER",
+                "attribute.custom");
+    }
+    Require(attrs.contains("POSITION"), "attribute.position");
+    Require(attrs.contains("NORMAL"), "attribute.normal");
+    PlantPrimitive result{FloatStream(glb, attrs, "POSITION", 3), std::nullopt};
+    const auto count = result.positions.count;
+    std::string uv = "TEXCOORD_0";
+    if (row.contains("material")) {
+        const auto slot = Index(row.at("material"));
+        Require(glb.doc.contains("materials") && slot < glb.doc.at("materials").size(),
+                "material.slot");
+        const auto& material = glb.doc.at("materials").at(slot);
+        if (material.contains("pbrMetallicRoughness")) {
+            const auto& pbr = material.at("pbrMetallicRoughness");
+            if (pbr.contains("baseColorTexture")) {
+                const auto& texture = pbr.at("baseColorTexture");
+                if (texture.contains("texCoord")) {
+                    uv = "TEXCOORD_" + std::to_string(Index(texture.at("texCoord")));
+                }
+            }
+        }
+    }
+    Require(attrs.contains(uv), "attribute.texcoord");
+    Require(FloatStream(glb, attrs, "NORMAL", 3).count == count &&
+                FloatStream(glb, attrs, uv, 2).count == count,
+            "attribute.count");
+    Require(attrs.contains("_GROWTH_ORDER") == grows,
+            grows ? "plant.order_missing" : "plant.order_forbidden");
+    if (grows) {
+        const auto& order = Accessor(glb.doc, attrs.at("_GROWTH_ORDER"));
+        Require(order.value("type", "") == "SCALAR" && order.contains("componentType") &&
+                    order.at("componentType").is_number_unsigned() &&
+                    order.at("componentType") == 5126,
+                "plant.order_format");
+        if (order.contains("normalized")) {
+            const auto& flag = order.at("normalized");
+            Require(flag.is_boolean() && !flag.get<bool>(), "plant.order_normalized");
+        }
+        Require(Index(order.at("count")) == count, "plant.order_count");
+        const auto stream = Stream(glb, order, 1, 4);
+        for (std::size_t i = 0; i < count; ++i) {
+            const double value = stream.Float(i);
+            Require(std::isfinite(value) && value >= 0 && value <= 1, "plant.order_range");
+        }
+        result.order = stream;
+    }
+    Require(attrs.contains("_WIND"), "attribute.wind_missing");
+    const auto& wind = Accessor(glb.doc, attrs.at("_WIND"));
+    Require(wind.at("type") == "VEC4" && Index(wind.at("componentType")) == 5121,
+            "accessor.format");
+    Require(wind.contains("normalized") && wind.at("normalized").is_boolean() &&
+                wind.at("normalized").get<bool>(),
+            "attribute.wind_normalized");
+    Require(Stream(glb, wind, 4, 1).count == count, "attribute.count");
+    CheckPlantIndices(glb, row.at("indices"), count);
+    return result;
+}
+
+// Column-major glTF transforms, matching kit_geometry.matrix and scene.
+using PlantMatrix = std::array<double, 16>;
+constexpr auto kIdentity = std::to_array<double>({1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+
+PlantMatrix LocalMatrix(const Json& node) {
+    constexpr double limit = 3.4028234663852886e38;
+    if (node.contains("matrix")) {
+        const auto& values = node.at("matrix");
+        Require(!node.contains("scale") && !node.contains("translation") &&
+                    !node.contains("rotation") && values.is_array() && values.size() == 16,
+                "scene.transform");
+        PlantMatrix m{};
+        for (std::size_t i = 0; i < m.size(); ++i) {
+            m[i] = Number(values.at(i), -limit, limit, "matrix");
+        }
+        Require(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1, "scene.transform");
+        const auto det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) +
+                         m[8] * (m[1] * m[6] - m[2] * m[5]);
+        Require(det != 0, "scene.transform");
+        return m;
+    }
+    const auto scale = node.contains("scale") ? Vec3(node.at("scale"), -limit, limit, "scale")
+                                              : std::to_array<double>({1, 1, 1});
+    Require(scale[0] != 0 && scale[1] != 0 && scale[2] != 0, "scene.transform");
+    const auto t = node.contains("translation")
+                       ? Vec3(node.at("translation"), -limit, limit, "translation")
+                       : KitVec3{};
+    auto q = std::to_array<double>({0, 0, 0, 1});
+    if (node.contains("rotation")) {
+        const auto& values = node.at("rotation");
+        Require(values.is_array() && values.size() == q.size(), "scene.transform");
+        for (std::size_t i = 0; i < q.size(); ++i) {
+            q[i] = Number(values.at(i), -limit, limit, "rotation");
+        }
+    }
+    const auto [x, y, z, w] = q;
+    Require(std::abs(x * x + y * y + z * z + w * w - 1) <= 1e-5, "scene.rotation");
+    const auto [a, b, c] = scale;
+    return std::to_array<double>({
+        (1 - 2 * y * y - 2 * z * z) * a,
+        (2 * x * y + 2 * z * w) * a,
+        (2 * x * z - 2 * y * w) * a,
+        0,
+        (2 * x * y - 2 * z * w) * b,
+        (1 - 2 * x * x - 2 * z * z) * b,
+        (2 * y * z + 2 * x * w) * b,
+        0,
+        (2 * x * z + 2 * y * w) * c,
+        (2 * y * z - 2 * x * w) * c,
+        (1 - 2 * x * x - 2 * y * y) * c,
+        0,
+        t[0],
+        t[1],
+        t[2],
+        1,
+    });
+}
+
+PlantMatrix Compose(const PlantMatrix& parent, const PlantMatrix& local) {
+    PlantMatrix result{};
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        for (std::size_t j = 0; j < 4; ++j) {
+            result[i] += parent[4 * j + i % 4] * local[i - i % 4 + j];
+        }
+        Require(std::isfinite(result[i]), "node.transform");
+    }
+    return result;
+}
+
+struct PlantBounds {
+    KitVec3 low{}, high{};
+    bool empty = true;
+
+    void Include(const KitVec3& point) {
+        for (std::size_t i = 0; i < point.size(); ++i) {
+            low[i] = empty ? point[i] : std::min(low[i], point[i]);
+            high[i] = empty ? point[i] : std::max(high[i], point[i]);
+        }
+        empty = false;
+    }
+
+    Point2 Size() const {
+        return {high[1] - low[1], std::max(high[0] - low[0], high[2] - low[2])};
+    }
+
+    bool Matches(const PlantBounds& previous) const {
+        if (empty || previous.empty) {
+            return false;
+        }
+        // Any intersection means one uniform scale puts both dimensions within 25%.
+        const auto before = previous.Size();
+        const auto now = Size();
+        double minimum = 0;
+        double maximum = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < now.size(); ++i) {
+            if (now[i] == 0 || before[i] == 0) {
+                if (now[i] != before[i]) {
+                    return false;
+                }
+            } else {
+                minimum = std::max(minimum, 0.75 * before[i] / now[i]);
+                maximum = std::min(maximum, 1.25 * before[i] / now[i]);
+            }
+        }
+        return minimum <= maximum;
+    }
+};
+
+struct PlantModel {
+    std::uint64_t triangles = 0;
+    Json slots = Json::array();
+    Json page = Json::array();
+    PlantBounds finished, initial;
+
+    void Include(const std::vector<PlantPrimitive>& mesh, const PlantMatrix& matrix) {
+        for (const auto& primitive : mesh) {
+            const auto& positions = primitive.positions;
+            for (std::size_t i = 0; i < positions.count; ++i) {
+                KitVec3 point{};
+                for (std::size_t j = 0; j < point.size(); ++j) {
+                    point[j] = matrix[j] * positions.Float(i) +
+                               matrix[4 + j] * positions.Float(i, 1) +
+                               matrix[8 + j] * positions.Float(i, 2) + matrix[12 + j];
+                    Require(std::isfinite(point[j]), "node.transform");
+                }
+                finished.Include(point);
+                if (primitive.order && primitive.order->Float(i) == 0) {
+                    initial.Include(point);
+                }
+            }
+        }
+    }
+};
+
+void MeasurePlantScene(PlantModel& model, const DetailGlb& glb, bool grows) {
+    const auto& doc = glb.doc;
+    Require(!doc.contains("skins") || doc.at("skins").empty(), "plant.skin");
+    Require(!doc.contains("animations") ||
+                (doc.at("animations").is_array() && doc.at("animations").empty()),
+            "animation.static");
+    Require(!doc.contains("nodes") || doc.at("nodes").is_array(), "scene.hierarchy");
+    Require(!doc.contains("scenes") || doc.at("scenes").is_array(), "scene.hierarchy");
+    Require(!doc.contains("scene") || (doc.contains("scenes") && !doc.at("scenes").empty()),
+            "scene.ambiguous");
+    Require(doc.at("meshes").is_array() && !doc.at("meshes").empty(), "mesh.missing");
+    for (const auto& accessor : doc.at("accessors")) {
+        Require(accessor.is_object(), "accessor.invalid");
+        Require(!accessor.contains("sparse"), "accessor.sparse");
+    }
+    std::vector<std::vector<PlantPrimitive>> meshes;
+    for (const auto& mesh : doc.at("meshes")) {
+        Require(!mesh.contains("weights"), "plant.morph");
+        Require(mesh.at("primitives").is_array() && !mesh.at("primitives").empty(),
+                "primitive.missing");
+        auto& primitives = meshes.emplace_back();
+        for (const auto& row : mesh.at("primitives")) {
+            primitives.push_back(ReadPlantPrimitive(glb, row, grows));
+        }
+    }
+    std::vector<std::size_t> selected;
+    model.triangles = IndexedTriangles(doc, &selected);
+    if (selected.empty()) {
+        for (const auto& mesh : meshes) {
+            model.Include(mesh, kIdentity);
+        }
+        return;
+    }
+    const auto& nodes = doc.at("nodes");
+    std::vector<std::optional<std::size_t>> parents(nodes.size());
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes.at(i);
+        Require(node.is_object(), "scene.hierarchy");
+        Require(!node.contains("skin"), "plant.skin");
+        Require(!node.contains("weights"), "plant.morph");
+        if (node.contains("children")) {
+            Require(node.at("children").is_array(), "scene.hierarchy");
+            for (const auto& child : node.at("children")) {
+                auto& parent = parents.at(Index(child));
+                Require(!parent, "scene.hierarchy");
+                parent = i;
+            }
+        }
+    }
+    std::map<std::size_t, PlantMatrix> world;
+    for (const auto i : selected) {
+        const auto& node = nodes.at(i);
+        auto matrix = LocalMatrix(node);
+        if (const auto parent = parents.at(i)) {
+            Require(world.contains(*parent), "scene.hierarchy");
+            matrix = Compose(world.at(*parent), matrix);
+        } else {
+            Require(matrix[12] == 0 && matrix[13] == 0 && matrix[14] == 0, "plant.root");
+            Require(matrix[4] == 0 && matrix[6] == 0 && matrix[5] > 0, "plant.up");
+        }
+        world.emplace(i, matrix);
+        if (node.contains("mesh")) {
+            model.Include(meshes.at(Index(node.at("mesh"))), matrix);
+        }
+    }
+}
+
+PlantModel ReadPlant(Bytes bytes, const std::string& name, const KitPlantGrowth& growth) {
+    auto glb = ReadDetail(bytes, name);
+    const auto& doc = glb.doc;
+    PlantModel model;
+    try {
+        Require(bytes.size() % 4 == 0 && Word(bytes, 12) % 4 == 0 &&
+                    doc.at("asset").at("version") == "2.0" && doc.at("buffers").is_array() &&
+                    doc.at("buffers").size() == 1 && !doc.at("buffers").front().contains("uri"),
+                "glb.invalid");
+        const auto length = Index(doc.at("buffers").front().at("byteLength"));
+        Require(length <= glb.binary.size(), "glb.invalid");
+        const auto& asset = doc.at("asset");
+        if (asset.contains("extras") && asset.at("extras").contains("texture_page")) {
+            Require(asset.at("extras").at("texture_page") == growth.texturePage,
+                    "plant.texture_page");
+        }
+        Json images = Json::array();
+        if (doc.contains("images")) {
+            for (const auto& image : doc.at("images")) {
+                const auto& view = doc.at("bufferViews").at(Index(image.at("bufferView")));
+                const auto start = view.contains("byteOffset") ? Index(view.at("byteOffset")) : 0;
+                const auto size = Index(view.at("byteLength"));
+                Require(start <= length && size <= length - start, "invalid map");
+                images.push_back(Sha256(glb.binary.subspan(start, size)));
+            }
+        }
+        Json bindings = Json::array();
+        if (doc.contains("materials")) {
+            Require(doc.at("materials").is_array(), "material.invalid");
+            for (const auto& row : doc.at("materials")) {
+                Require(row.is_object() && (!row.contains("name") || row.at("name").is_string()),
+                        "material.invalid");
+                const auto extras = row.value("extras", Json::object());
+                model.slots.push_back(Json::array(
+                    {row.value("name", ""), extras.value("luminumbra_matlib", Json(nullptr))}));
+                const auto pbr = row.value("pbrMetallicRoughness", Json::object());
+                bindings.push_back(Json::array({
+                    pbr.value("baseColorTexture", Json(nullptr)),
+                    pbr.value("metallicRoughnessTexture", Json(nullptr)),
+                    row.value("normalTexture", Json(nullptr)),
+                    row.value("occlusionTexture", Json(nullptr)),
+                    row.value("emissiveTexture", Json(nullptr)),
+                }));
+            }
+        }
+        model.page = Json::array({images, doc.value("textures", Json::array()), bindings});
+        glb.binary = glb.binary.first(length);
+        MeasurePlantScene(model, glb, growth.grows);
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument(name + ": " + error.what());
+    } catch (const std::exception&) {
+        throw std::invalid_argument("invalid detail GLB " + name);
+    }
+    return model;
+}
+
+void CheckPartDetail(const KitPart& part,
+                     const std::string& id,
+                     std::size_t level,
+                     std::uint64_t triangles,
+                     const KitGlbUsage& usage) {
+    const auto where = id + " LOD" + std::to_string(level) + " limit ";
+    if (part.prop || level == 4) {
+        const auto cap = part.TriangleLimit(level);
+        Require(triangles <= cap && (level != 4 || triangles > 0),
+                "triangle budget exceeded " + where + std::to_string(cap));
+    }
+    if (part.held || !part.hero) {
+        // Placed sets use density, with the 4k threshold reserved for heroes.
+        const auto edge = part.held ? (part.hero ? 4096U : 2048U) : 4096U - 1;
+        Require(usage.textureEdge <= edge,
+                "texture budget exceeded " + where + std::to_string(edge));
+    }
+}
+
+void CheckPlants(WorldContentKit& kit, const Json& manifest, const KitGlbs* glbs) {
+    Names trees;
+    if (manifest.contains("tree_species")) {
+        for (const auto& anchor : kit.treeSpecies) {
+            const auto& variants = kit.speciesVariants.at(anchor);
+            trees.insert(variants.begin(), variants.end());
+        }
+    }
+    std::map<std::tuple<std::string, bool, std::string>, PlantModel> models;
+    for (auto& [id, part] : kit.parts) {
+        if (!part.plantGrowth) {
+            continue;
+        }
+        auto& growth = *part.plantGrowth;
+        const PlantModel* reference = nullptr;
+        std::vector<PlantBounds> previous(part.lodGlbs.size());
+        for (std::size_t i = 0; i < growth.stages.size(); ++i) {
+            const auto& stage = growth.stages.at(i);
+            Require(!stage.closeupTriangles || trees.contains(id), "closeup requires tree_species");
+            if (!glbs) {
+                continue;
+            }
+            const auto limit = kStageLimits.at(i);
+            const auto normal = limit.triangles;
+            const auto caps = std::to_array<std::size_t>({
+                stage.closeupTriangles.value_or(normal),
+                normal * 60 / 100,
+                normal * 35 / 100,
+                normal * 20 / 100,
+                Authoring::kLod4MaxTriangles,
+            });
+            for (std::size_t level = 0; level < stage.lodGlbs.size(); ++level) {
+                const auto& name = stage.lodGlbs.at(level);
+                const auto bytes = glbs->at(name);
+                const auto where = id + " " + stage.stage + " LOD" + std::to_string(level);
+                if (level == 0) {
+                    const auto maxBytes = (stage.closeupTriangles ? 6 : limit.mib) * 1024 * 1024;
+                    Require(bytes.size() <= maxBytes,
+                            "byte budget exceeded " + where + " limit " + std::to_string(maxBytes));
+                }
+                const auto key = std::make_tuple(name, growth.grows, growth.texturePage);
+                if (!models.contains(key)) {
+                    models.emplace(key, ReadPlant(bytes, name, growth));
+                }
+                const auto& model = models.at(key);
+                const auto cap = caps.at(level);
+                Require(model.triangles > 0 && model.triangles <= cap,
+                        "triangle budget exceeded " + where + " limit " + std::to_string(cap));
+                CheckPartDetail(part, id, level, model.triangles, kit.glbUsage.at(name));
+                if (!reference) {
+                    reference = &model;
+                }
+                Require(model.slots == reference->slots, "plant material slots mismatch " + where);
+                Require(model.page == reference->page, "plant texture page mismatch " + where);
+                if (growth.grows && i > 0 && !model.initial.Matches(previous.at(level))) {
+                    growth.warnings.push_back("plant initial bounds differ by over 25% " + where);
+                }
+                previous.at(level) = model.finished;
+            }
+        }
+    }
 }
 
 void CheckDetails(const Json& parts, const WorldContentKit& kit, const KitGlbs& glbs) {
@@ -485,23 +1084,15 @@ void CheckDetails(const Json& parts, const WorldContentKit& kit, const KitGlbs& 
     for (const auto& row : parts) {
         const auto& id = row.at("id").get_ref<const std::string&>();
         const auto& part = kit.parts.at(id);
+        if (part.plantGrowth) {
+            continue; // The stage checks include the adult.
+        }
         for (std::size_t level = 0; level < part.lodGlbs.size(); ++level) {
             const auto& name = part.lodGlbs[level];
-            if (!cache.contains(name))
+            if (!cache.contains(name)) {
                 cache.emplace(name, MeasureTriangles(glbs.at(name), name));
-            const auto triangles = cache.at(name);
-            const auto where = id + " LOD" + std::to_string(level) + " limit ";
-            if (part.prop || level == 4) {
-                const auto cap = part.TriangleLimit(level);
-                Require(triangles <= cap && (level != 4 || triangles > 0),
-                        "triangle budget exceeded " + where + std::to_string(cap));
             }
-            if (part.held || !part.hero) {
-                // Placed sets use density, with the 4k threshold reserved for heroes.
-                const auto edge = part.held ? (part.hero ? 4096U : 2048U) : 4096U - 1;
-                Require(kit.glbUsage.at(name).textureEdge <= edge,
-                        "texture budget exceeded " + where + std::to_string(edge));
-            }
+            CheckPartDetail(part, id, level, cache.at(name), kit.glbUsage.at(name));
         }
     }
 }
@@ -580,8 +1171,17 @@ void CheckMaterials(const WorldContentKit& kit, Findings& findings) {
                     untinted.insert(slot.id);
             }
         };
-        for (const auto& file : part.lodGlbs)
-            collect(file);
+        if (part.plantGrowth) {
+            for (const auto& stage : part.plantGrowth->stages) {
+                for (const auto& file : stage.lodGlbs) {
+                    collect(file);
+                }
+            }
+        } else {
+            for (const auto& file : part.lodGlbs) {
+                collect(file);
+            }
+        }
         if (part.prop && !part.prop->fractureGlb.empty())
             collect(part.prop->fractureGlb);
         for (const auto& name : untinted)
@@ -649,6 +1249,18 @@ Findings VarietyFindings(const WorldContentKit& kit,
     }
     if (kit.admission != KitAdmission::Mod)
         RequireVariety(findings);
+    return findings;
+}
+
+Findings KitWarnings(const WorldContentKit& kit,
+                     const VariationSets& variations,
+                     bool strictVariants = false) {
+    auto findings = VarietyFindings(kit, variations, strictVariants);
+    for (const auto& item : kit.parts) {
+        if (const auto& growth = item.second.plantGrowth) {
+            findings.insert(findings.end(), growth->warnings.begin(), growth->warnings.end());
+        }
+    }
     return findings;
 }
 
@@ -801,8 +1413,12 @@ void LoadParts(WorldContentKit& kit,
         if (prop) {
             Require(part.contains("prop"), "unexpected kit fields");
             FieldsOptional(part, {"id", "kind", "lods", "prop"}, {"detail_role", "detail_tier"});
-        } else
+        } else if (v2 && part.contains("plant_growth")) {
+            Fields(part, {"id", "kind", "sound_id", "lods", "plant_growth"});
+            Require(part.at("kind") == "scatter", "plant_growth requires scatter");
+        } else {
             Fields(part, {"id", "kind", "sound_id", "lods"});
+        }
         const auto id = Id(part, "id");
         KitPart entry;
         entry.kind = Id(part, "kind");
@@ -822,38 +1438,10 @@ void LoadParts(WorldContentKit& kit,
                 "unknown part kind " + id);
         if (!prop)
             Require(sounds.insert(entry.soundId).second, "duplicate sound_id " + entry.soundId);
-        const auto& lods = part.at("lods");
-        Require(lods.is_array() && !lods.empty() && lods.size() <= (v2 ? 5U : 4U),
-                "invalid LOD count " + id);
-        double previous = 0;
-        for (const auto& lod : lods) {
-            Require(!lod.contains("sound_id"), "per-LOD sound change " + id);
-            if (v2)
-                FieldsOptional(lod, {"level", "glb"}, {"max_deviation_m"});
-            else
-                Fields(lod, {"level", "glb"});
-            const auto& level = lod.at("level");
-            Require(level.is_number_unsigned() && level == entry.lodGlbs.size(),
-                    "non-contiguous LOD " + id);
-            entry.maxDeviationM.emplace_back();
-            if (lod.contains("max_deviation_m")) {
-                const auto& value = lod.at("max_deviation_m");
-                const auto deviation = value.is_number() ? value.get<double>() : 0;
-                Require(std::isfinite(deviation) && deviation > 0 && deviation >= previous,
-                        "invalid max_deviation_m " + id + " LOD" +
-                            std::to_string(entry.lodGlbs.size()));
-                previous = deviation;
-                entry.maxDeviationM.back() = deviation;
-            }
-            Require(lod.at("glb").is_string(), "unresolved GLB");
-            const auto name = lod.at("glb").get<std::string>();
-            Require(files.contains(name), "unresolved GLB " + name);
-            Require(std::find(entry.lodGlbs.begin(), entry.lodGlbs.end(), name) ==
-                        entry.lodGlbs.end(),
-                    "repeated LOD file " + id);
-            entry.lodGlbs.push_back(name);
-            usedFiles.insert(name);
-            lodFiles.insert(name);
+        const KitLods reader{v2, files, usedFiles, lodFiles};
+        reader.Load(part.at("lods"), id, entry);
+        if (part.contains("plant_growth")) {
+            entry.plantGrowth = LoadPlantGrowth(part, id, reader);
         }
         if (prop) {
             entry.prop = LoadProp(part.at("prop"), options, fileNames);
@@ -872,10 +1460,16 @@ void LoadParts(WorldContentKit& kit,
         Require(!lodFiles.contains(name), "fracture GLB is also a LOD " + name);
     Require(usedFiles.size() == files.size(), "unused GLB");
     LoadFractures(kit, sidecars, glbs, fractureFiles.size());
-    if (v2 && glbs)
+    if (v2 && glbs) {
         CheckDetails(parts, kit, *glbs);
+    }
     LoadSpecies(kit, manifest);
-    kit.warnings = VarietyFindings(kit, kit.variations, options.strictVariants);
+    if (std::any_of(parts.begin(), parts.end(), [](const Json& row) {
+            return row.contains("plant_growth");
+        })) {
+        CheckPlants(kit, manifest, glbs);
+    }
+    kit.warnings = KitWarnings(kit, kit.variations, options.strictVariants);
 }
 
 BiomeScatterBindings ScatterBindings(const Json& bindings) {
@@ -1070,7 +1664,7 @@ WorldContentKit MergeKitBundles(std::span<const WorldContentKit> bundles) {
     }
     Require(indices.size() == first.bundle.count && *indices.rbegin() + 1 == first.bundle.count,
             "missing bundle index");
-    merged.warnings = VarietyFindings(merged, merged.variations);
+    merged.warnings = KitWarnings(merged, merged.variations);
     return merged;
 }
 
@@ -1078,7 +1672,7 @@ void WorldContentKit::loadVariationSets(std::string_view sidecar) {
     Require(bundle.count == 1, "merge bundles before variation binding");
     auto candidate = Authoring::LoadVariationSets(
         sidecar, kitId, [this](const std::string& id) { return parts.contains(id); });
-    warnings = VarietyFindings(*this, candidate);
+    warnings = KitWarnings(*this, candidate);
     variations = std::move(candidate);
 }
 

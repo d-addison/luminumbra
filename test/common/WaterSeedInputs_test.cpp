@@ -2901,6 +2901,42 @@ TEST(WaterSeedInputs, BootSurfaceAndGenerationJobsRespectPresetAndResolutionElig
     jobs.shutdown();
 }
 
+// Regional scheduling owns water in every shipped session, and its update returns before the
+// per-chunk initialization that is the only reader of a staged payload. A payload staged there
+// would cost about two thousand samples per column and stay on the chunk for nothing.
+TEST(WaterSeedInputs, RegionalSchedulingStagesNoPayloadAndDoesNoSeedWork) {
+    JobSystem jobs;
+    jobs.startup(2);
+    for (const bool regional : {false, true}) {
+        auto params = SeedParams();
+        params.lakes_enabled = true;
+        SHIELD_WorldSystem world(&jobs, nullptr, params, 777);
+        WaterSystem water(&jobs, &world);
+        Systems::PhysicsSystem physics;
+        water.SetSimResolution(16);
+        water.SetRegionalScheduling(regional);
+        ASSERT_EQ(water.regional_scheduling(), regional);
+        world.SetWaterSystem(&water);
+        const std::vector<IVec3> coords{IVec3(10, 0, 10), IVec3(10, -1, 10), IVec3(-3, 0, 5)};
+        world.dispatch_generation_jobs(coords);
+        world.wait_for_streaming_jobs();
+        ASSERT_TRUE(world.EnsureSurfaceReadyNear(Vec3(-48.0f, 0.0f, -32.0f), &physics, 0, 0));
+        for (const auto& chunk : world.snapshot_streamed_chunks()) {
+            ASSERT_TRUE(chunk);
+            EXPECT_EQ(chunk->water_seed_inputs() != nullptr, !regional);
+        }
+        const auto work = world.water_seed_work();
+        if (regional) {
+            EXPECT_EQ(work.total_requested(), 0u);
+            EXPECT_EQ(work.total_computed(), 0u);
+            EXPECT_EQ(work.height_samples(), 0u);
+        } else {
+            EXPECT_GT(work.total_requested(), 0u);
+        }
+    }
+    jobs.shutdown();
+}
+
 TEST(WaterSeedInputs, AdoptionDropsInputsFromTheProducingWorld) {
     SeedFixture source;
     auto chunk = source.chunks().begin()->second;

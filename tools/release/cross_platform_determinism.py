@@ -26,7 +26,8 @@ LANE_FIELDS = {"schema", "toolchain", "commit", "binary_sha256", "hash_revision"
 DIGEST_FIELDS = ("replay_sha256", "smoke_authority_sha256")
 RESULT_FIELDS = {"authority_rules_revision", "checkpoints_verified", *DIGEST_FIELDS, *HASH_FIELDS}
 SMOKE_HASHES = {"terrain", "water", "entities", "wind", "weather", "aether", "aether_state",
-                "scents", "ecology", "plants"}
+                "scents", "ecology", "plants", "components", "containers", "destruction",
+                "trace_fields"}
 
 
 def load_contract() -> dict:

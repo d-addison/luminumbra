@@ -7,6 +7,7 @@
 #include <luminumbra/rendering/StaticRenderer.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -166,12 +167,20 @@ TEST(MaterialLibraryGL, SharedPartsAndLinearTile) {
     const auto frame = renderer.Render(View(), scene);
     EXPECT_EQ(frame.draw_count, 16u);
     EXPECT_EQ(frame.uploaded_textures, 2u);
-    EXPECT_EQ(counts.uploads, 2u);
+    // One whole colour array and one upload per layer and mip of the data array.
+    const auto& tiles = scene->draws.front().material->library;
+    ASSERT_TRUE(tiles);
+    const auto levels = static_cast<unsigned>(std::bit_width(tiles->edge));
+    const auto uploads = 1u + 2u * tiles->entries * levels;
+    EXPECT_EQ(counts.uploads, uploads);
     EXPECT_EQ(counts.binds, 2u);
     ASSERT_NE(counts.data_array, 0u);
     GLint format = 0;
-    glGetTextureLevelParameteriv(counts.data_array, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-    EXPECT_EQ(format, GL_RGBA8);
+    for (unsigned level = 0; level < levels; ++level) {
+        glGetTextureLevelParameteriv(
+            counts.data_array, static_cast<GLint>(level), GL_TEXTURE_INTERNAL_FORMAT, &format);
+        EXPECT_EQ(format, GL_RGBA8);
+    }
     // The second checker texel carries height 16 in the normal's alpha channel.
     const auto entry = scene->draws.front().material->library_entry;
     std::array<std::uint8_t, 4> normal{};
@@ -209,7 +218,7 @@ TEST(MaterialLibraryGL, SharedPartsAndLinearTile) {
     EXPECT_NEAR(sums[2] / covered, .081, .006);
     EXPECT_NEAR(sums[3] / covered, 200. / 255., .006);
     EXPECT_EQ(renderer.Render(View(), scene).uploaded_textures, 0u);
-    EXPECT_EQ(counts.uploads, 2u);
+    EXPECT_EQ(counts.uploads, uploads);
     EXPECT_EQ(counts.binds, 4u);
 
     // A strip changes the layer and V transform without replacing either array.
@@ -227,7 +236,7 @@ TEST(MaterialLibraryGL, SharedPartsAndLinearTile) {
         EXPECT_NEAR(sample[0], red, .005);
         EXPECT_NEAR(sample[3], roughness / 255., .005);
     }
-    EXPECT_EQ(counts.uploads, 2u);
+    EXPECT_EQ(counts.uploads, uploads);
     EXPECT_EQ(counts.binds, 8u);
 
     // The world-space tint must affect a shared tile even without baked vertex wear.

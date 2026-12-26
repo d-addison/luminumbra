@@ -157,6 +157,46 @@ TEST(FarDensityJobs, WithoutWorkersTheCallerSamples) {
     EXPECT_EQ(reader.copied, 0u);
 }
 
+TEST(FarDensityJobs, PlanStartsTheRunnerLimitWithOneWake) {
+    constexpr std::size_t kWorkers = 4;
+    constexpr std::size_t kRunners = kWorkers - 1;
+    std::atomic<std::size_t> entered{0};
+    std::atomic<bool> timed_out{false};
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
+    const auto tile = MakeTile(world, 0);
+    const auto pool = std::make_shared<World::FarVolumeMemoryPool>(kPool);
+    const auto block = Block(world, tile, pool);
+    ASSERT_TRUE(block);
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    world.far_density_jobs().set_hook_for_testing([&, gate] {
+        ++entered;
+        if (gate.wait_for(10s) != std::future_status::ready) {
+            timed_out = true;
+        }
+    });
+    ASSERT_TRUE(Eventually([&] { return jobs.get_runtime_stats().sleeping_workers == kWorkers; }));
+    const auto before = jobs.get_runtime_stats();
+    world.PlanFarDensity({&block, 1});
+    ASSERT_TRUE(Eventually([&] { return entered.load() >= kRunners; }));
+    // Replanning the same block while the first slabs are held needs no more runners.
+    world.PlanFarDensity({&block, 1});
+    const auto held = jobs.get_runtime_stats();
+    EXPECT_EQ(entered.load(), kRunners);
+    EXPECT_EQ(held.sleeping_workers, 1u);
+    EXPECT_EQ(held.queue_depth, 0u);
+    EXPECT_EQ(held.worker_wake_calls - before.worker_wake_calls, 1u);
+    EXPECT_EQ(held.worker_wake_permits - before.worker_wake_permits, kRunners);
+    release.set_value();
+    ASSERT_TRUE(
+        Eventually([&] { return world.far_density_jobs().slabs_sampled() == tile.grid.side[2]; }));
+    world.far_density_jobs().Drain();
+    EXPECT_FALSE(timed_out.load());
+    EXPECT_EQ(entered.load(), tile.grid.side[2]);
+}
+
 TEST(FarDensityJobs, BusyWorkersDoNotHoldUpTheCaller) {
     std::promise<void> started, release;
     JobSystem jobs;

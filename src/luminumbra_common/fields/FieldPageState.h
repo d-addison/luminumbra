@@ -191,8 +191,8 @@ public:
         m_scentChanges.changes.clear();
         m_scentChanges.scratch.clear();
         m_scentCaptureVisits = 0;
-        m_soil = {};
-        m_irrigation = {};
+        m_soil.replace({});
+        m_irrigation.replace({});
     }
 
     struct OwnerWeather {
@@ -246,6 +246,11 @@ public:
     // channels for both border reads and rollback, without copying ambient state.
     [[nodiscard]] FieldPageState foliage_snapshot() const;
     void restore_foliage(FieldPageState&& snapshot) noexcept;
+    // Private foliage candidate only. Capture whole pages once on entry, remove them on
+    // departure and prepare just the writes for the allocation-free adoption below.
+    std::size_t capture_foliage_owner(const FieldPageState& live, RegionKey owner);
+    void discard_foliage_owner(RegionKey owner);
+    void prepare_foliage_changes(FieldPageState& changes);
     [[nodiscard]] bool can_adopt_foliage(const FieldPageState& candidate) const {
         return m_soil.can_adopt(candidate.m_soil) && m_irrigation.can_adopt(candidate.m_irrigation);
     }

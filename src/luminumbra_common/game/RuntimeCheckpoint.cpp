@@ -11,6 +11,7 @@
 #include "../persistence/ExploredAreaPersistence.h"
 #include "../persistence/PlantPersistence.h"
 #include "../persistence/SavedInputLimits.h"
+#include "../persistence/SavedJsonAdmission.h"
 #include "../persistence/SimulationPendingState.h"
 #include "../persistence/TraceFieldPersistence.h"
 #include "../replay/ReplayStream.h"
@@ -889,7 +890,7 @@ bool RuntimeCheckpoint::Encode(std::string& output,
 namespace {
 void StageCheckpoint(const fs::path& directory,
                      const CheckpointMembers& members,
-                     const WorldStreamingState& chunks,
+                     Service::CheckpointReadScope& reads,
                      std::uint64_t tick,
                      const std::stop_token& stop) {
     ActiveRegionLedger ledger;
@@ -912,7 +913,7 @@ void StageCheckpoint(const fs::path& directory,
     };
     checked(facts.validate(&errors));
     checked(transaction.begin(&errors));
-    checked(Service{}.save_world(chunks, directory, &errors));
+    checked(reads.save_chunks(directory, &errors));
     for (const auto& slot : kMembers) {
         const auto& member = members.*slot.value;
         if (!member.empty()) {
@@ -926,7 +927,7 @@ void StageCheckpoint(const fs::path& directory,
 }
 
 void ReadCheckpointChunks(CheckpointReader& input,
-                          WorldStreamingState& chunks,
+                          Service::CheckpointReadScope& reads,
                           RuntimeCheckpointReport& report,
                           const std::stop_token& stop) {
     report.chunks = input.count(Limits::kMaxChunks);
@@ -938,28 +939,8 @@ void ReadCheckpointChunks(CheckpointReader& input,
         previous = id;
         const bool owned = input.flag();
         const auto record = input.field(P::SavedInputLimits::kRegionRecordBytes);
-        RequireCheckpoint(P::SavedInputLimits::JsonDepthAllowed(record),
-                          "Checkpoint chunk nesting limit");
-        const std::string bytes(record);
-        WorldStreamingState singleton;
-        std::vector<std::string> errors;
-        P::ChunkAuthorityLoadPolicy policy;
-        policy.strict_water = true;
-        policy.terrain_edited = owned;
-        policy.validate_record_authority = true;
-        RequireCheckpoint(
-            P::LoadWorldStreamingStateSnapshotJson(bytes, singleton, errors, policy) &&
-                singleton.size() == 1,
-            "Invalid checkpoint terrain or water");
-        auto chunk = singleton.find_chunk(id);
-        RequireCheckpoint(chunk && chunk->has_simulation_authority() == owned &&
-                              P::SerializeChunkRecordPayloadJson(*chunk) == bytes,
-                          "Noncanonical checkpoint chunk");
-        const auto size = sizeof(Chunk) + P::ChunkSnapshotInputByteCount(*chunk);
-        RequireCheckpoint(size <= Limits::kMaxBytes - report.captured_bytes,
-                          "Decoded checkpoint byte limit");
-        report.captured_bytes += size;
-        RequireCheckpoint(chunks.insert_chunk(std::move(chunk)), "Duplicate checkpoint chunk");
+        report.captured_bytes +=
+            reads.add_chunk(id, owned, record, Limits::kMaxBytes - report.captured_bytes);
     }
 }
 
@@ -1059,8 +1040,9 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
             members.*slot.value = value;
             report.captured_bytes += value.size();
         }
-        RequireCheckpoint(P::SavedInputLimits::JsonDepthAllowed(members.metadata),
-                          "Checkpoint metadata nesting limit");
+        RequireCheckpoint(members.metadata.find('\0') == std::string::npos &&
+                              P::AdmitMetadataText(members.metadata),
+                          "Checkpoint metadata admission refused");
         const auto metadata = nlohmann::json::parse(members.metadata);
         const auto& point = metadata.at("spawnPoint");
         RequireCheckpoint(point.at("x") == spawn.x && point.at("y") == spawn.y &&
@@ -1071,9 +1053,13 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                               P::StableChecksum(candidate->m_savedPresetJson),
                           "Checkpoint preset mismatch");
         auto result = std::unique_ptr<RestoredCheckpointWorld>(new RestoredCheckpointWorld);
-        {
-            WorldStreamingState chunks;
-            ReadCheckpointChunks(input, chunks, report, stop);
+        result->m_session = std::move(candidate);
+        auto& receiver = *result->m_session;
+        const auto prepared = [&] {
+            const P::SavedJsonReadScope json_reads;
+            P::SavedJsonReadScope::active()->remember(members.metadata, true, metadata);
+            Service::CheckpointReadScope reads(members.plants, members.creatures);
+            ReadCheckpointChunks(input, reads, report, stop);
             RequireCheckpoint(!scratch_parent.empty() && !stop.stop_requested(),
                               "Checkpoint staging refused");
             auto directory =
@@ -1081,17 +1067,16 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
             RequireCheckpoint(fs::create_directory(directory),
                               "Checkpoint scratch creation failed");
             result->m_directory = std::move(directory);
-            StageCheckpoint(result->m_directory, members, chunks, report.tick, stop);
-        }
-        result->m_session = std::move(candidate);
-        auto& receiver = *result->m_session;
-        receiver.m_metadata.spawnPoint = spawn;
-        std::string refused;
-        // The host's players decide which bodies there are, not this world's own plan.
-        if (receiver.BodyPlan() && !receiver.BindSavedBodies(owners, refused))
-            throw std::runtime_error("Checkpoint bodies refused: " + refused);
-        const auto prepared = GameSession::PrepareWorldState(
-            receiver.CaptureWorldPreparationOptions(), result->m_directory, stop);
+            StageCheckpoint(result->m_directory, members, reads, report.tick, stop);
+            receiver.m_metadata.spawnPoint = spawn;
+            std::string refused;
+            // The host's players decide which bodies there are, not this world's own plan.
+            if (receiver.BodyPlan() && !receiver.BindSavedBodies(owners, refused)) {
+                throw std::runtime_error("Checkpoint bodies refused: " + refused);
+            }
+            return GameSession::PrepareWorldState(
+                receiver.CaptureWorldPreparationOptions(), result->m_directory, stop);
+        }();
         if (!receiver.AdoptPreparedWorld(prepared))
             throw std::runtime_error("Checkpoint adoption refused: " +
                                      receiver.GetWorldOpenError());

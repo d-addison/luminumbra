@@ -3,6 +3,7 @@
 #include <cmath>
 #include <glm/common.hpp>
 #include <limits>
+#include <optional>
 
 namespace Luminumbra::Rendering {
 bool ValidFarWorldWaterBound(const FarWorldWaterBound& bound) noexcept {
@@ -51,6 +52,7 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
             float height;
             std::uint16_t index;
             bool wet, used;
+            std::optional<std::uint16_t> ground;
         };
         static_assert(kFarWorldWaterSamples <= std::numeric_limits<std::uint16_t>::max());
         std::pmr::vector<Corner> samples(scope.resource());
@@ -69,7 +71,7 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                      (bound.known_dry ||
                       water.WaterCapability() == FarWorldWaterCapability::ExplicitlyDry)))
                     return fail(FarWorldWaterError::InvalidObservation);
-                samples[z * 129 + x] = {sample->surface_height, 0, sample->wet, false};
+                samples[z * 129 + x] = {sample->surface_height, 0, sample->wet, false, {}};
             }
         }
         const auto wet_cell = [&samples](std::size_t x, std::size_t z) {
@@ -78,6 +80,7 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                    samples[base + 130].wet;
         };
         std::size_t cells = 0, added_vertices = 0;
+        bool has_dry_corner = false;
         for (std::size_t z = 0; z < 128; ++z) {
             for (std::size_t x = 0; x < 128; ++x) {
                 if (!wet_cell(x, z))
@@ -87,6 +90,7 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                     auto& corner = samples[z * 129 + x + offset];
                     if (!corner.used) {
                         corner.used = true;
+                        has_dry_corner = has_dry_corner || !corner.wet;
                         ++added_vertices;
                     }
                 }
@@ -107,6 +111,27 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
         const auto vertex_bytes = std::uint64_t(vertex_count) * sizeof(FarTileVertex);
         if (index_count > (limits.bytes - vertex_bytes) / sizeof(std::uint32_t))
             return fail(FarWorldWaterError::ByteLimit);
+        // A dry observation is the bed at the simulation cell centre. Its height
+        // can exceed the ground drawn at the grid node. Marching cubes stays inside
+        // each grid cell, so a surface at that node must have a vertex there.
+        // Only indexed crossings count, and the top one hides any caves below it.
+        if (has_dry_corner) {
+            constexpr auto pitch = static_cast<unsigned>(kFarTileHorizontalDivisor) / 128u;
+            for (const auto index : terrain.indices) {
+                if (index >= terrain.vertices.size()) {
+                    return fail(FarWorldWaterError::InvalidObservation);
+                }
+                const auto& p = terrain.vertices[index].position;
+                if (p[0] % pitch != 0 || p[2] % pitch != 0 || p[0] / pitch > 128u ||
+                    p[2] / pitch > 128u) {
+                    continue;
+                }
+                auto& corner = samples[(p[2] / pitch) * 129u + p[0] / pitch];
+                if (corner.used && !corner.wet && (!corner.ground || p[1] > *corner.ground)) {
+                    corner.ground = p[1];
+                }
+            }
+        }
         FarVolumeRenderMesh candidate;
         candidate.request = terrain.request;
         candidate.origin_meters = terrain.origin_meters;
@@ -144,6 +169,11 @@ bool BuildFarWorldWaterMesh(const FarVolumeRenderMesh& terrain,
                 if (!EncodeFarTileVertex(
                         local, {0, 1, 0}, kFarWorldWaterMaterial, tier->tile_edge_meters, encoded))
                     return fail(FarWorldWaterError::SpanRefused);
+                // Keep full triangles under normal banks. End only a protruding
+                // dry vertex at the exact encoded ground, once for all incident cells.
+                if (corner.ground && encoded.position[1] > *corner.ground) {
+                    encoded.position[1] = *corner.ground;
+                }
                 candidate.vertices.push_back(encoded);
                 const auto position = DecodeFarTilePosition(encoded, tier->tile_edge_meters);
                 if (auto& bounds = candidate.bounds; bounds.has_value()) {

@@ -116,6 +116,39 @@ admitted kit, then sample the shipped texture plates through the live and far
 G-buffer paths. They use the existing calibrated plates pending delivery of
 producer material samples. The fixture adds no runtime textures.
 
+## Authoring plant stages {#parts-plant-growth}
+
+Use the [plant stage manifest and budgets](@ref prop-kit-plant-growth)
+for each scatter variant that has life stages. Start with its adult model
+and leave its existing LOD rows on the part. Copy those rows to `adult`
+inside `plant_growth.stages`. Export matching levels for `sprout`, `young`,
+`old` and `dead`. Give every file its own inventory entry. Keep the root
+at (0, 0, 0), +Y up, with the same page, slot order and wind channels.
+
+For visible growth, paint `_GROWTH_ORDER` on all levels. Zero means present
+at the start. Give every existing part zero, even where it has grown thicker
+or longer. Raise the values on new growth from the root towards each tip.
+Start each leaf after the point on the stem that supports it. Vertices
+with value 1 appear last. Withering follows the same values backwards.
+For a plant that changes stage without growing visibly, set `grows` to
+`false` and omit the stream.
+
+Preview each transition by hiding vertices above zero on the incoming
+model. Scale the remaining model uniformly about the root and compare it
+with the finished outgoing one from the front and side. Check branches,
+gaps, attachment points and silhouette at every LOD. A bounds warning
+means the two sizes cannot agree within 25% with a single scale, or the
+starting model is empty. Equal spans alone cannot establish the layout.
+Plan for a short dithered overlap while the incoming model scales from the
+previous size. Prefer a change out of view when possible.
+
+Run `python3 tools/assets/asset_kit.py manifest.json --glb-dir KIT` with the
+directory holding the pinned GLBs. Omitting `--glb-dir` checks the manifest
+and inventory references alone. The kit loader currently admits the five
+chains and keeps drawing the adult. Growth reveal and compilation of the
+new stream are separate work. The standalone kit profile has no
+`grows` declaration and will reject the extra attribute.
+
 ## Living plant variants
 
 The pinned `atlas-fixture-v1` shares `near.glb` and `far.glb` across scatter
