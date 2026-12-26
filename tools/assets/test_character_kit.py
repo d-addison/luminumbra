@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import character_kit as kit  # noqa: E402
@@ -216,20 +217,29 @@ class CharacterKit(unittest.TestCase):
         for name in recipe["textures"].values():
             png(source / name, 1024)
         self.write_lmesh(self.root / "fixed.lmesh", self.scattered())
-        processor = self.root / "processor.sh"
-        names = " ".join(clips)
-        processor.write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = "--encode-ktx2" ]; then printf x > "$4"; exit 0; fi\n'
+        asked = []
+
+        def processor(command):
+            """What asset_processor leaves behind; a function, so that no shell or built tool is needed."""
+            asked.append(command)
+            if command[1] == "--encode-ktx2":
+                Path(command[4]).write_bytes(b"x")
+                return
+            glb, mesh = Path(command[1]), Path(command[2])
             # The rig source the engine reads has no field it does not know.
-            f'if grep -q clip_speeds_m_s "$(dirname "$1")/{race}.body_rig_source.json"; then exit 7; fi\n'
-            f'cp "{self.root}/fixed.lmesh" "$2"\n'
+            rig_text = glb.with_name(f"{race}.body_rig_source.json").read_text(encoding="utf-8")
+            self.assertNotIn("clip_speeds_m_s", rig_text)
+            shutil.copyfile(self.root / "fixed.lmesh", mesh)
             # The real processor pins the mesh it wrote in the kit manifest.
-            f'printf \'{{"mesh":{{"bytes":1,"file":"{race}.lmesh","sha256":"0"}}}}\' > "$(dirname "$2")/{race}.body_rig.manifest.json"\n'
-            f'for c in {names}; do printf x > "$(dirname "$2")/{race}.$c.lanim"; done\n',
-            encoding="utf-8")
-        processor.chmod(0o755)
-        return kit.build(race, source, self.root / "pack", processor, None)
+            mesh.with_name(f"{race}.body_rig.manifest.json").write_text(
+                json.dumps({"mesh": {"bytes": 1, "file": f"{race}.lmesh", "sha256": "0"}}), encoding="utf-8")
+            for clip in clips:
+                mesh.with_name(f"{race}.{clip}.lanim").write_bytes(b"x")
+
+        with mock.patch.object(kit, "run", processor):
+            pack = kit.build(race, source, self.root / "pack", Path("asset_processor"), None)
+        self.assertEqual(len(asked), 1 + len(recipe["textures"]))
+        return pack
 
     def test_the_pack_carries_the_authored_speed_of_each_clip_it_has(self):
         pack = self.build_with({"walk": 1.25, "jog": 3.6, "run": 6.0}, ["idle", "walk", "run"])
