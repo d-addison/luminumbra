@@ -1150,6 +1150,48 @@ void CheckReceiptSamples(const std::string& line, std::string_view field, std::u
     EXPECT_LE(samples, bound) << line;
 }
 
+// A loading screen without vsync can draw thousands of frames while the workers bake. Those
+// frames must not run into the frame limit of a refresh (#2979).
+TEST_F(FarWorldSessionController, WaitingForWorkersDoesNotSpendTheFrameLimit) {
+    TestSupport::HeadlessRoot saved;
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    Luminumbra::world::GameSession session;
+    const auto config = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(LUMINUMBRA_SOURCE_ROOT);
+    session.ApplySystemConfig(config);
+    session.SetRootPath(saved.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateWorld("Automated Test World", "424242", "default"));
+    limits = FarWorldSessionLimits(limits.capture.clock.now, this);
+    limits.refresh_frames = 1024;
+    ASSERT_NO_FATAL_FAILURE(BindSession(session, config));
+    // Far from everything that world creation has baked.
+    std::vector<FarTileKey> wanted;
+    ASSERT_EQ(ComputeFarWantedSet(24.0, -8.0, wanted), FarWantedError::None);
+    ASSERT_TRUE(controller.Request(std::span{&wanted.back(), 1}));
+    session.GetWorldSystem()->set_ground_bake_hook_for_testing([released] { released.wait(); });
+    const auto pump = [&] {
+        EXPECT_TRUE(session.PumpFarWorldAuthorityCapture(true));
+        return controller.Pump(++frame, true, {}, /*loading=*/true);
+    };
+    for (unsigned i = 0; i < 512 && controller.phase() != Controller::Phase::Planning; ++i) {
+        ASSERT_NE(pump(), Controller::Phase::Refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(controller.phase(), Controller::Phase::Planning);
+    for (unsigned i = 0; i < 2 * limits.refresh_frames; ++i)
+        ASSERT_EQ(pump(), Controller::Phase::Planning) << i;
+    release.set_value();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (controller.phase() == Controller::Phase::Planning &&
+           std::chrono::steady_clock::now() < end) {
+        ASSERT_NE(pump(), Controller::Phase::Refused);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(controller.phase(), Controller::Phase::Admission);
+    controller.Cancel();
+}
+
 TEST_F(FarWorldSessionController, FreshDefaultWorldAdmitsLadderWithCaptureWater) {
     TestSupport::HeadlessRoot saved;
     Luminumbra::world::GameSession session;

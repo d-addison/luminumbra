@@ -135,6 +135,8 @@ struct FarWorldSessionController::Impl {
     FarFrozenCaptureWork::Counts measured_samples;
     std::uint64_t start_ticks = 0, elapsed_ticks = 0;
     std::uint64_t source_frames = 0, preparation_frames = 0;
+    // Frames that only waited for workers do not count against refresh_frames.
+    std::uint64_t baking_frames = 0;
     bool receipt_pending = false;
     bool SameWanted() const {
         if (successor_count != tile_count)
@@ -308,7 +310,7 @@ void FarWorldSessionController::Begin() {
     state.source_operations = 0;
     state.measured_source = {};
     state.measured_samples = {};
-    state.source_frames = state.preparation_frames = 0;
+    state.source_frames = state.preparation_frames = state.baking_frames = 0;
     state.receipt_pending = true;
     state.start_frame = state.frame.value_or(0);
     const auto& clock = state.limits.capture.clock;
@@ -490,7 +492,8 @@ FarWorldSessionController::Pump(std::uint64_t frame,
     }
     if (phase_ == Phase::Refused)
         return phase_;
-    if (frame - state.start_frame >= state.limits.refresh_frames || state.deadline.expired()) {
+    if (frame - state.start_frame - state.baking_frames >= state.limits.refresh_frames ||
+        state.deadline.expired()) {
         Refuse(FarWorldRefusal::AdmissionFailed, {Producer::Error::DeadlineExceeded});
         return phase_;
     }
@@ -587,6 +590,7 @@ FarWorldSessionController::Pump(std::uint64_t frame,
     } else if (phase_ == Phase::Planning) {
         const auto result = state.plan.Pump(slice);
         work_.capture_work += result.work;
+        state.baking_frames += result.baking && result.work == 0;
         if (!result.ok()) {
             const auto failure = PlanFailure(result);
             Refuse(FarWorldProducerRefusal(failure), failure);

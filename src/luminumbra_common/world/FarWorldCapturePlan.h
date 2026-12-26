@@ -73,9 +73,9 @@ public:
     // A unit starts one tile, pumps one producer unit, commits one descriptor,
     // or publishes the image. operations bounds the entire transaction. Refusal
     // (including expiry, invalid span and pool exhaustion) preserves accepted().
-    // Workers bake the ground ahead of the sampling. A pump that finds the next row still
-    // missing returns at once with baking set; a pump that does not advances by a unit at
-    // least. The plan never depends on who baked, in which order or when.
+    // Workers bake the ground ahead of the sampling. A pump with a frame slice that
+    // finds the next row still missing returns at once with baking set; any other pump
+    // advances by a unit at least. The plan never depends on who baked, in which order or when.
     Result Pump(std::uint64_t allowance);
     void Cancel();
     // Drop the binding and monotone history before using another world/epoch.

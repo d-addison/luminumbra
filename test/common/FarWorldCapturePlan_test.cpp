@@ -411,8 +411,7 @@ TEST_F(FarWorldCapturePlan, WorkersBakeAheadAndThePlanStaysTheSame) {
                                        &clock,
                                        0};
         auto timed = sampling;
-        if (run == Case::ShortSlices)
-            timed.frame_slice = &slice;
+        timed.frame_slice = &slice;
         Plan ahead{pool};
         ASSERT_EQ(ahead.SetWanted(keys), Plan::Error::None);
         ASSERT_TRUE(ahead.Start(producer, baked, policy, timed, limits).ok());
@@ -420,7 +419,7 @@ TEST_F(FarWorldCapturePlan, WorkersBakeAheadAndThePlanStaysTheSame) {
         std::uint64_t work = 0;
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(120);
         while (ahead.active() && std::chrono::steady_clock::now() < end) {
-            slice.expires_at = clock.now + 700;
+            slice.expires_at = clock.now + (run == Case::ShortSlices ? 700 : 1u << 20);
             const auto result = ahead.Pump(1u << 20);
             ASSERT_TRUE(result.ok()) << static_cast<int>(result.error);
             work += result.work;
@@ -463,7 +462,11 @@ TEST_F(FarWorldCapturePlan, LeavingWhileWorkersBakeIsSafe) {
     const std::array<FarTileKey, 1> keys{{{1, 0, 0}}};
     ASSERT_EQ(plan.SetWanted(keys), Plan::Error::None);
     ASSERT_NO_FATAL_FAILURE(Capture());
-    ASSERT_TRUE(plan.Start(producer, world, policy, sampling, limits).ok());
+    FarFrozenCaptureDeadline slice{
+        [](const void*) noexcept { return std::uint64_t{0}; }, nullptr, 1};
+    auto timed = sampling;
+    timed.frame_slice = &slice;
+    ASSERT_TRUE(plan.Start(producer, world, policy, timed, limits).ok());
     Plan::Result result;
     for (unsigned i = 0; i < 16 && !result.baking; ++i)
         ASSERT_TRUE((result = plan.Pump(1u << 20)).ok());

@@ -2013,11 +2013,14 @@ struct FarWorldAuthorityProducer::FrozenComposition {
             using World = Systems::SHIELD_WorldSystem;
             constexpr auto edge_x = static_cast<float>(CHUNK_SIZE_X);
             constexpr auto edge_z = static_cast<float>(CHUNK_SIZE_Z);
-            if (cursor % side == 0 && c.world->GroundStateOf({static_cast<float>(min_x) - edge_x,
-                                                              static_cast<float>(z) - edge_z,
-                                                              static_cast<float>(max_x) + edge_x,
-                                                              static_cast<float>(z) + edge_z}) ==
-                                          World::GroundState::Baking) {
+            // Only a pump with a time limit has a frame to give back; others carry on here.
+            const auto* slice = c.limits.frame_slice;
+            if (cursor % side == 0 && slice && slice->now &&
+                c.world->GroundStateOf({static_cast<float>(min_x) - edge_x,
+                                        static_cast<float>(z) - edge_z,
+                                        static_cast<float>(max_x) + edge_x,
+                                        static_cast<float>(z) + edge_z}) ==
+                    World::GroundState::Baking) {
                 baking = true;
                 return {};
             }
