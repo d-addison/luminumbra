@@ -548,13 +548,20 @@ database entries, unreadable or malformed inputs, publication failures and
 compiler/tidy failures remain failures. At or below 5 variants replay proceeds.
 Dependency scans remain exhaustive; the budget bounds replay work only.
 
-Dependency scans stay exhaustive whenever they prove something: a changed
-or deleted source or a changed header, or a full selection that fits the replay budget. A full
-selection with no changed or deleted source and no changed header (an empty or uncertain diff,
-or a non-C++ input) selects every variant regardless of scans, so when a compiler's
-database alone exceeds the replay budget the deferral is certain and the scans
-are skipped. The report records `scan_skipped` and the
-`*_unconfigured_sources` field says it was not evaluated.
+A change outside the C and C++ suffixes selects every unit when it could change
+how one is configured, compiled or linted. Python test suites under `tools/ci/`,
+`tools/gates/` and `tools/qualify/` (except those a build step runs) and
+workflows other than `ci.yml` cannot, so they select no unit by themselves.
+
+Dependency scans run whenever they can still prove something: a selection that
+is not already full, a deleted source or header, a changed source with no
+command of its own, or a full selection that fits the replay budget. Otherwise
+the full selection is certain to be deferred and the scans are skipped, even
+when changed sources and headers accompany the input that forced it. The report
+records `scan_skipped`, the `*_unconfigured_sources` field says it was not
+evaluated, and `selection_explanation` names the paths that selected every unit
+(or none). A deferred job says that it compiled and linted nothing. The strict
+ratchet then scans its own scope itself.
 
 The `route` step never selects translation units: its summary always shows
 `selected: []` and carries a `selection_note` saying so. The `ci` step prints
