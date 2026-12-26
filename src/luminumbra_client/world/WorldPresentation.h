@@ -134,6 +134,10 @@ public:
     [[nodiscard]] constexpr bool timed_out() const {
         return m_state == WorldPresentationState::TimedOut;
     }
+    // The parts still unfinished at the last observation, one bit each.
+    [[nodiscard]] constexpr std::uint32_t missing() const {
+        return m_missing;
+    }
     // How long the wait lasted, and the frames drawn meanwhile. Frames never end the wait.
     [[nodiscard]] constexpr double waited_seconds() const {
         return std::chrono::duration<double>(m_waited).count();
@@ -168,6 +172,31 @@ private:
     std::chrono::steady_clock::duration m_waited{};
     std::uint32_t m_missing = 0;
     WorldPresentationState m_state = WorldPresentationState::Waiting;
+};
+
+// Tells the player that the world opened before everything had loaded. Each part that was
+// missing has to be observed finished once; walking on may start new streaming, which is
+// not the load they were told about. Capture and --no-ui runs never show it.
+class LateWorldNotice {
+public:
+    static constexpr const char* kText =
+        "The world is still loading. Some places may look unfinished for a moment.";
+
+    constexpr void begin(const WorldPresentationGate& gate, bool player_sees_ui) {
+        m_pending = player_sees_ui && gate.timed_out() ? gate.missing() : 0;
+    }
+    constexpr void observe(const WorldPresentationReadiness& now) {
+        m_pending &= now.missing();
+    }
+    [[nodiscard]] constexpr bool pending() const {
+        return m_pending != 0;
+    }
+    [[nodiscard]] constexpr const char* text() const {
+        return pending() ? kText : "";
+    }
+
+private:
+    std::uint32_t m_pending = 0;
 };
 
 } // namespace Luminumbra::Client

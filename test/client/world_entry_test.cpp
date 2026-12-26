@@ -95,6 +95,7 @@ void Advance(WorldEntry<Request>& entry, Runner& runner) {
         [&] { return runner.drain(); });
 }
 
+using Luminumbra::Client::LateWorldNotice;
 using Luminumbra::Client::WorldPresentationGate;
 using Luminumbra::Client::WorldPresentationReadiness;
 using Luminumbra::Client::WorldPresentationState;
@@ -2016,4 +2017,48 @@ TEST(FrameCpuSteps, ChargesNestedWorkOnceAndNamesTheSlowestStep) {
     EXPECT_EQ(frame.describe(116.0),
               "slowest=unnamed:100.000ms TerrainUpload=11.000 Prepare=5.000 unnamed=100.000");
     EXPECT_DOUBLE_EQ(steps.sum(), 0.0);
+}
+
+TEST(LateWorldNotice, ATimeoutIsToldUntilEveryMissingPartHasFinished) {
+    auto partial = kPresentationReady;
+    partial.horizon = false;
+    partial.foliage = false;
+    WorldPresentationGate gate;
+    gate.observe(partial, Luminumbra::Client::kWorldPresentationWallDeadline);
+    ASSERT_TRUE(gate.timed_out());
+    LateWorldNotice notice;
+    notice.begin(gate, true);
+    EXPECT_STREQ(notice.text(), LateWorldNotice::kText);
+    notice.observe(partial);
+    EXPECT_TRUE(notice.pending());
+
+    // The horizon finishes; walking on has started new streaming, which does not count.
+    auto later = partial;
+    later.horizon = true;
+    later.streaming = false;
+    notice.observe(later);
+    EXPECT_TRUE(notice.pending());
+    later.foliage = true;
+    notice.observe(later);
+    EXPECT_FALSE(notice.pending());
+    EXPECT_STREQ(notice.text(), "");
+    notice.observe(partial);
+    EXPECT_FALSE(notice.pending()) << "a finished load is not reported again";
+}
+
+TEST(LateWorldNotice, AWorldThatLoadedOrARunWithoutAPlayerSaysNothing) {
+    WorldPresentationGate loaded;
+    for (unsigned frame = 0; frame < Luminumbra::Client::kWorldPresentationMinimumFrames; ++frame)
+        loaded.observe(kPresentationReady, 1s);
+    ASSERT_FALSE(loaded.waiting());
+    LateWorldNotice notice;
+    notice.begin(loaded, true);
+    EXPECT_STREQ(notice.text(), "");
+
+    WorldPresentationGate late;
+    late.observe({}, Luminumbra::Client::kWorldPresentationWallDeadline);
+    notice.begin(late, false); // --no-ui and capture runs
+    EXPECT_STREQ(notice.text(), "");
+    notice.begin(late, true);
+    EXPECT_TRUE(notice.pending());
 }
