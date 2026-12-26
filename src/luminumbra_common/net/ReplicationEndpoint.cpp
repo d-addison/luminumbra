@@ -1244,8 +1244,11 @@ void ReplicationClient::ApplyContainerFrame(const std::vector<std::uint8_t>& fra
     std::vector<std::uint8_t> payload;
     Containers::ContainerDeltaMsg delta;
     if (!DecodeContainerFrame(frame, ReplMessageType::ContainerDelta, payload) ||
-        !Containers::DecodeContainerDelta(payload, delta) || delta.empty())
+        !Containers::DecodeContainerDelta(
+            payload, delta, m_containerItems ? &*m_containerItems : nullptr) ||
+        delta.empty()) {
         return;
+    }
     // Deltas are unreliable and can reorder: an older tick must not regress newer state.
     if (delta.server_tick < m_container_last_tick)
         return;

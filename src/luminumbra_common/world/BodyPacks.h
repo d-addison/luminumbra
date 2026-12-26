@@ -63,6 +63,10 @@ public:
     static constexpr std::uint32_t kComponentVersion = 2;
 
     [[nodiscard]] SessionModule Module();
+    [[nodiscard]] static bool Admit(const ComponentRecord& record,
+                                    const Containers::ItemTraitsTable* items,
+                                    std::uint64_t tick,
+                                    std::string& reason);
     // Register before a world opens. This object must outlive the registration.
     [[nodiscard]] bool Register(GameSession& session, std::string& error);
 
@@ -77,7 +81,9 @@ public:
 
     // Inside a tick, before the bodies step. What goes into the hand lies at the feet until the
     // hand closes around it; what is stowed leaves the hand in the same step.
-    SessionActionResult Use(const luminumbra::body::BodyKey& body, const PackRequest& request);
+    SessionActionResult Use(const luminumbra::body::BodyKey& body,
+                            const PackRequest& request,
+                            std::optional<std::uint64_t> tick = std::nullopt);
     // For a body that is gone: what it held joins its pack, so that it does not decay. An item
     // that does not fit, or keeps something of its own, stays on the ground.
     void Collect(std::uint64_t body, const GroundObject& held);
@@ -87,8 +93,9 @@ public:
 
 private:
     SessionActionResult Stow(const luminumbra::body::BodyKey& body);
-    SessionActionResult Hold(const luminumbra::body::BodyKey& body, std::uint32_t slot);
-    void Insert(std::uint64_t body, const std::string& item, const GroundObject& spent);
+    SessionActionResult Hold(const luminumbra::body::BodyKey& body,
+                             const Containers::ItemStack& stack);
+    bool Insert(std::uint64_t body, const std::string& item, const GroundObject& spent);
     ComponentCodec Codec();
 
     // Fixed at registration. Save validation can run on a worker while the world changes.

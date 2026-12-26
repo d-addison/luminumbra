@@ -602,7 +602,14 @@ TEST_F(ContainerTest, ToolsStaySeparateAndItemStateSurvivesSaveAndReplication) {
     ASSERT_TRUE(C::DecodeContainerDelta(C::EncodeContainerDelta(delta), decoded));
     ASSERT_EQ(decoded.changed.size(), 1u);
     EXPECT_EQ(decoded.changed.front().slots, chest.store.slots);
+    ASSERT_TRUE(C::DecodeContainerDelta(C::EncodeContainerDelta(delta), decoded, &items));
     auto malformed = delta;
+    malformed.changed.front().slots.at(1).count = 2;
+    EXPECT_FALSE(C::DecodeContainerDelta(C::EncodeContainerDelta(malformed), decoded, &items));
+    malformed = delta;
+    malformed.changed.front().slots.at(2) = {"test_apple", 1, {.condition = 42}};
+    EXPECT_FALSE(C::DecodeContainerDelta(C::EncodeContainerDelta(malformed), decoded, &items));
+    malformed = delta;
     malformed.changed.front().slots.front().state.condition = 101;
     EXPECT_FALSE(C::DecodeContainerDelta(C::EncodeContainerDelta(malformed), decoded));
     malformed = delta;

@@ -69,6 +69,10 @@ public:
         return m_combat.report();
     }
 
+    bool KeepHeld(body::BodyState& state, body::SweepShapeSet& shapes, CombatReport& out) {
+        return m_combat.KeepHeld(state, shapes, out);
+    }
+
     // False leaves the body out: the host must hold it at its last state.
     [[nodiscard]] bool Add(body::BodyEntry& entry,
                            std::shared_ptr<const BipedPolicy> policy,

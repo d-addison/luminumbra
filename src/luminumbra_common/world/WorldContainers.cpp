@@ -457,27 +457,26 @@ ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
         return ContainerAnswer::Refused;
     auto hand = Hand(item->container_id, held->state);
     actor.inventory = &hand;
-    if (const auto refusal = Containers::CheckPut(Context(nullptr), state, actor, 0, 1);
-        refusal != Refusal::None)
-        return AnswerOf(refusal);
+    // Later commands in this batch must see the space already promised to other hands.
+    const auto prior = m_reserved.find(placed.identity);
+    auto reserved = prior == m_reserved.end() ? state : prior->second;
+    const auto move = Containers::Put(Context(nullptr), placed.identity, reserved, actor, 0, 1);
+    if (!move.ok()) {
+        return AnswerOf(move.refusal);
+    }
     const auto put = [this, id = placed.id, name = item->container_id, actor](
                          const GroundObject& spent) mutable {
         auto rest = Hand(name, spent.state);
         actor.inventory = &rest;
         const auto* place = Find(id);
         auto* now = place ? Mutable(*place) : nullptr;
-        if (now && Containers::Put(Context(&m_events), place->identity, *now, actor, 0, 1).ok())
-            return;
-        // Somebody else took the last room in the same step.
-        auto back = spent;
-        back.x_mm = actor.x_mm;
-        back.y_mm = actor.y_mm;
-        back.z_mm = actor.z_mm;
-        if (!m_session->ReturnGroundObject(back))
-            LUMINUMBRA_CORE_WARN("The item {} found no place in the world.", back.id);
+        return now && Containers::Put(Context(&m_events), place->identity, *now, actor, 0, 1).ok();
     };
-    return m_session->SpendHeldItem(key, put) ? ContainerAnswer::Done
-                                              : ContainerAnswer::Unavailable;
+    if (!m_session->TransferHeldItem(key, put)) {
+        return ContainerAnswer::Unavailable;
+    }
+    m_reserved.insert_or_assign(placed.identity, std::move(reserved));
+    return ContainerAnswer::Done;
 }
 
 ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
@@ -615,6 +614,7 @@ void WorldContainers::SupplyFrame(const PlacedContainer& placed, ContainerCompon
 }
 
 void WorldContainers::Step(std::uint64_t tick) {
+    m_reserved.clear();
     m_tick = tick;
     if (!m_catalogue)
         return;

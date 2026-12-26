@@ -284,12 +284,12 @@ struct Actor {
             if (const auto& item = held->retained)
                 Handled(*item);
         }
-        const auto result = session.EatHeldItem(self.body);
+        const auto result = session.EatHeldItem(self.body, tick);
         auto& carried = player.items[player.in_hand];
         if (!carried || (result != Result::NothingHeld && result != Result::NotFood))
             return result;
         Handled(*carried);
-        const auto eaten = session.EatItem(self.body, carried->type, carried->state);
+        const auto eaten = session.EatItem(self.body, carried->type, carried->state, tick);
         if (eaten == Result::Done)
             carried.reset();
         return eaten;
@@ -329,7 +329,7 @@ struct Actor {
 
     Result UsePack(PackAct act) const {
         auto* const packs = session.Packs();
-        return packs ? packs->Use(self.body, PackRequestOf(act, action.subject))
+        return packs ? packs->Use(self.body, PackRequestOf(act, action.subject), tick)
                      : Result::Unsupported;
     }
 
@@ -503,16 +503,47 @@ void SessionActions::Begin() {
     m_deeds.clear();
 }
 
-bool SessionActions::ItemsAreElsewhere(const GameSession& session) const {
+bool SessionActions::ItemsFit(const GameSession& session) const {
     const auto* thrown = session.Thrown();
-    return std::ranges::any_of(m_players, [&](const auto& entry) {
-        return std::ranges::any_of(entry.second.items, [&](const auto& item) {
-            return item && ((thrown && thrown->Flies(item->id)) ||
-                            std::ranges::any_of(session.BodyCustody(), [&](const auto& held) {
-                                return held.object.key.id == item->id;
-                            }));
-        });
+    return CheckItems([&](const GroundObject& item) {
+        return GameSession::ValidItemAt(item, session.Items(), session.GetSimulationTickCount()) &&
+               !session.GetGroundObjects().find(item.id) && (!thrown || !thrown->Flies(item.id)) &&
+               std::ranges::none_of(session.BodyCustody(), [&](const auto& held) {
+                   return held.retained && held.retained->id == item.id;
+               });
     });
+}
+
+bool SessionActions::CheckItems(const std::function<bool(const GroundObject&)>& fits) const {
+    if (!std::ranges::all_of(m_waiting, fits)) {
+        return false;
+    }
+    return std::ranges::all_of(m_players, [&](const auto& entry) {
+        return std::ranges::all_of(entry.second.items,
+                                   [&](const auto& item) { return !item || fits(*item); });
+    });
+}
+
+void SessionActions::AppendItems(std::string& bytes) const {
+    for (const auto& [id, player] : m_players) {
+        for (std::size_t slot = 0; slot < player.items.size(); ++slot) {
+            if (const auto& item = player.items[slot]) {
+                bytes.push_back('V');
+                Put(bytes, id);
+                Put(bytes, static_cast<std::uint8_t>(slot));
+                Put(bytes, player.in_hand);
+                PutItem(bytes, *item);
+            }
+        }
+    }
+    for (const auto& item : m_waiting) {
+        bytes.push_back('D');
+        PutItem(bytes, item);
+    }
+}
+
+void SessionActions::RetryDrops(GameSession& session) {
+    std::erase_if(m_waiting, [&](const auto& item) { return session.ReturnGroundObject(item); });
 }
 
 void SessionActions::Depart(GameSession& session, std::uint64_t player, const Vec3& position) {
@@ -528,8 +559,9 @@ void SessionActions::Depart(GameSession& session, std::uint64_t player, const Ve
             item->y_mm = (*aim)[1];
             item->z_mm = (*aim)[2];
         }
-        if (!aim || !session.ReturnGroundObject(*item))
-            LUMINUMBRA_CORE_WARN("An item of a player that left could not be put down.");
+        if (!session.ReturnGroundObject(*item)) {
+            m_waiting.push_back(*item);
+        }
     }
     m_players.erase(found);
 }
@@ -559,6 +591,9 @@ void SessionActions::Capture(std::string& bytes) const {
             PutItem(bytes, item.value_or(GroundObject{}));
         }
     }
+    for (const auto& item : m_waiting) {
+        PutItem(bytes, item);
+    }
 }
 
 bool SessionActions::Restore(std::string_view bytes) {
@@ -572,8 +607,12 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         return false;
     std::size_t at = 8;
     const auto count = Get<std::uint32_t>(bytes, at);
-    if (count > Net::kMaxSessionPlayers || bytes.size() != 12 + count * kPlayerBytes)
+    const auto base = 12 + count * kPlayerBytes;
+    if (count > Net::kMaxSessionPlayers || bytes.size() < base ||
+        (bytes.size() - base) % kItemBytes != 0 ||
+        (bytes.size() - base) / kItemBytes > kMaxWaiting) {
         return false;
+    }
     std::map<std::uint64_t, Player> players;
     std::vector<std::uint64_t> items;
     std::uint64_t previous = 0;
@@ -608,9 +647,19 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         }
         players.emplace(id, player);
     }
+    std::vector<GroundObject> waiting;
+    while (at < bytes.size()) {
+        const auto item = GetItem(bytes, at);
+        if (!GroundObjectStore::valid(item)) {
+            return false;
+        }
+        items.push_back(item.id);
+        waiting.push_back(item);
+    }
     std::ranges::sort(items);
     if (std::ranges::adjacent_find(items) != items.end())
         return false;
+    m_waiting = std::move(waiting);
     m_players = std::move(players);
     m_deeds.clear();
     return true;

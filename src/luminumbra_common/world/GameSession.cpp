@@ -635,6 +635,7 @@ struct GameSession::LoadedWorldState {
     WorldStreamingState chunks;
     std::vector<IVec3> durable_inventory;
     WorldClock clock;
+    std::uint64_t item_tick = 0;
     std::shared_ptr<const Systems::WeatherSchedule> weather_schedule;
     std::unique_ptr<Systems::WeatherSystem> weather_system;
     std::uint64_t weather_schedule_tick = 0;
@@ -2435,6 +2436,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_moving_anchor = m_ownerMovingAnchor,
             .owner_water_smoke = m_ownerWaterSmoke,
             .container_tables = m_containerTables,
+            .items = m_items,
             .rock_fields = m_rockFieldSource,
             .scene_solids = m_sceneSolidSource,
             .rock_kit_required = m_rockKitRequired,
@@ -2474,7 +2476,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
         options.content_roots != m_contentRoots || options.components != RegisteredComponents() ||
-        options.fractures != m_destruction.fracture_library() ||
+        options.items != m_items || options.fractures != m_destruction.fracture_library() ||
         options.active_regions != m_activeRegionsEnabled ||
         options.regional_water != RegionalWaterEnabled() ||
         options.aether_state != m_aetherStateEnabled ||
@@ -3233,6 +3235,10 @@ void GameSession::ResetBodyRoster() {
     m_bodyParticipants.clear();
     m_bodyRoster = {};
     m_bodyCustody.clear();
+    m_meals.clear();
+    m_handSpends.clear();
+    m_handSpendFollowUps.clear();
+    m_handGifts.clear();
     m_bodyCombat = {};
     m_combatLog.clear();
     m_lastBodyStep = {};
@@ -7187,6 +7193,7 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         m_bodyTickHooks.before(tick);
     }
     StepReadyBodies(tick, admission);
+    m_meals.clear();
     m_handSpends.clear();
     m_handSpendFollowUps.clear();
     m_handGifts.clear();
@@ -7315,6 +7322,14 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
 
     if (m_bipeds) {
         m_bipeds->Bind(hooks);
+        hooks.commit_attachments = [this, committed = false](body::BodyState& state,
+                                                             body::SweepShapeSet& shapes) mutable {
+            if (!committed) {
+                ApplyHands(m_bipeds->combat());
+                committed = true;
+            }
+            return HeldItemOf(state.key) && m_bipeds->KeepHeld(state, shapes, m_bodyCombat);
+        };
     }
     m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
     if (m_bipeds) {
@@ -7336,7 +7351,7 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
         1099511628211ull;
     if (m_bipeds) {
-        ApplyCombat(m_bipeds->combat(), tick);
+        ApplyCombat(m_bodyCombat, tick);
     }
     // One settled commit, mirrored once per body in key order.
     for (const body::BodyPublication& publication : m_lastBodyStep.published) {
@@ -7566,20 +7581,13 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     } else if (definition) {
         candidate.state = definition->NewState(tick);
     }
-    if (definition) {
-        const auto* traits = catalogue->ContainerTraits().Find(definition->container_id);
-        if (!traits || !candidate.state.Fits(traits->state_kind)) {
-            ++m_regionInputRejections.ground_spawns;
-            return 0;
-        }
-        if (definition->kind == luminumbra::game::ItemKind::Tool) {
-            candidate.despawn_after = 0;
-        }
+    if (definition && definition->kind == luminumbra::game::ItemKind::Tool) {
+        candidate.despawn_after = 0;
     }
     if (!m_worldSystem || m_regionFault.has_value() ||
         m_groundObjects.size() >= GroundObjectStore::kMaxObjects ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
-        !GroundObjectStore::valid(candidate)) {
+        !ValidItemAt(candidate, catalogue, tick)) {
         ++m_regionInputRejections.ground_spawns;
         return 0;
     }
@@ -7670,8 +7678,9 @@ bool GameSession::RestGroundObject(GroundObject object) {
 bool GameSession::PutGroundObject(GroundObject object) {
     if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
-        !GroundObjectStore::valid(object))
+        !ValidItemAt(object, Items(), m_worldClock.tick())) {
         return false;
+    }
     const auto height = GroundHeightMm(object);
     if (m_regionFault.has_value() ||
         !m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object)))
@@ -8151,6 +8160,9 @@ GameSession::CaptureRuntimeHashes(bool want_composite,
         runtime.ecology = authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
         runtime.plant = ComputePlantSubHash();
         runtime.containers = Containers::CanonicalContainerState(m_registry);
+        if (const auto carried = CarriedItems(); !carried.empty()) {
+            runtime.ecology = Persistence::StableChecksum(runtime.ecology + "|carried:" + carried);
+        }
         runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
         if (!m_registry.view<const Components::DestructibleComponent>().empty())
             runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
@@ -8628,18 +8640,15 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
     Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
     if (directory_error)
         return false;
-    if (!PersistSavedPreset(save_dir, m_savedPresetJson, artifacts))
+    GroundObjectStore ground;
+    if (!GroundObjectsToSave(ground) ||
+        !PersistSavedPreset(save_dir, m_savedPresetJson, artifacts)) {
         return false;
+    }
     if (m_activeRegionsEnabled) {
         const auto notifications = CaptureGroundNotifications();
         return Persistence::WorldSaveService::save_metadata_active_regions_and_ground_objects(
-            bytes,
-            m_activeRegionLedger,
-            GroundObjectsToSave(),
-            notifications,
-            save_dir,
-            nullptr,
-            artifacts);
+            bytes, m_activeRegionLedger, ground, notifications, save_dir, nullptr, artifacts);
     }
     return Persistence::WorldSaveService::save_metadata(bytes, save_dir, nullptr, artifacts);
 }
@@ -9669,6 +9678,9 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         return false;
     }
 
+    if (!GroundObjectsToSave(snapshot.m_groundObjects)) {
+        return false;
+    }
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
                 m_simulationEventBus, m_energyFieldState.get(), snapshot.pending_bytes))
@@ -9677,7 +9689,6 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         if (!m_regionDurableDirectory.empty() && m_regionDurableDirectory != snapshot.save_dir)
             snapshot.inventory = m_worldSystem->durable_chunk_inventory();
         snapshot.m_activeRegionLedger = m_activeRegionLedger;
-        snapshot.m_groundObjects = GroundObjectsToSave();
         snapshot.notifications = CaptureGroundNotifications();
         snapshot.m_fieldPages = m_fieldPages;
     }
@@ -10913,20 +10924,27 @@ bool GameSession::ReadPreparedWorldState(
         error = "Incompatible configuration: regional energy state requires sim.aether_state.";
         return false;
     }
+    const auto tick_base =
+        state.continuation       ? state.continuation->simulation_tick
+        : options.active_regions ? state.clock.tick()
+        : state.weather_schedule ? state.weather_schedule_tick
+        : state.legacy_ambient_tick != 0
+            ? state.legacy_ambient_tick
+            : (resetting_clock || options.weather_schedule ? 0 : options.simulation_tick);
+    state.item_tick = tick_base;
+    for (const auto& container : state.containers.containers) {
+        for (const auto& stack : container.state.store.slots) {
+            if (stack.state.made_tick > tick_base) {
+                state.input_refused = true;
+                error = "Saved-input admission refused: future batch in a container.";
+                return false;
+            }
+        }
+    }
     if (options.aether_state) {
         if (cancelled())
             return false;
         const Persistence::SavedInputFile input(save_dir / "aether_state.efs");
-        const auto tick_base =
-            state.continuation ? state.continuation->simulation_tick
-            : options.active_regions
-                ? state.clock.tick()
-                : (state.weather_schedule ? state.weather_schedule_tick
-                                          : (state.legacy_ambient_tick != 0
-                                                 ? state.legacy_ambient_tick
-                                                 : (resetting_clock || options.weather_schedule
-                                                        ? std::uint64_t{0}
-                                                        : options.simulation_tick)));
         // Only the synchronous snapshot wrapper supplies existing energy. Worker
         // preparation passes nullptr and never reads a live session object.
         // Regional absence always denotes the default two channels.
@@ -11114,6 +11132,19 @@ bool GameSession::ReadPreparedWorldState(
         state.input_refused = true;
         return false;
     }
+    std::span<const body::HeldContinuation> custody;
+    if (state.body_owners) {
+        custody = state.body_owners->custody;
+    }
+    if (!AdmitItemRecords(state.components,
+                          custody,
+                          state.ground_objects,
+                          options.items.get(),
+                          tick_base,
+                          error)) {
+        state.input_refused = true;
+        return false;
+    }
     if (!AdoptFrozenProjection(state, save_dir, stop, error)) {
         state.input_refused = true;
         return false;
@@ -11121,9 +11152,35 @@ bool GameSession::ReadPreparedWorldState(
     return !cancelled();
 }
 
+bool GameSession::AdoptCheckpoint(const std::shared_ptr<WorldPreparation>& prepared,
+                                  std::vector<ComponentBlock> components,
+                                  std::uint64_t tick) {
+    if (prepared && prepared->ready) {
+        auto& saved = prepared->loaded;
+        if (!saved.continuation || saved.item_tick != tick) {
+            m_worldOpenError = "Checkpoint tick or owner mismatch";
+            return false;
+        }
+        // Checkpoint components travel separately from the other world members.
+        // Join them to the candidate so every item is admitted before publication.
+        saved.components = std::move(components);
+    }
+    return AdoptPreparedWorld(prepared);
+}
+
 // Full opening replaces the world. Only in-session adoption has live residents
 // outside the saved roster, or a newer allocator cursor which must survive.
 bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
+    const auto& custody = saved.body_owners ? saved.body_owners->custody : m_bodyCustody;
+    if (!AdmitItemRecords(saved.components,
+                          custody,
+                          saved.ground_objects,
+                          Items(),
+                          saved.item_tick,
+                          m_worldOpenError,
+                          m_sessionPlayers)) {
+        return false;
+    }
     const auto next = std::max(saved.plants.next_id, m_activeRegionLedger.next_persistent_id());
     const auto refuse = [this]() {
         m_worldOpenError = "Corrupt plant authority: conflicting participant identity or capacity.";

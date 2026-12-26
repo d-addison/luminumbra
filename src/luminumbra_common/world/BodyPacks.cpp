@@ -102,7 +102,7 @@ Containers::OpContext Context(const luminumbra::game::ItemCatalogue& items) {
 }
 
 bool FitsPack(const ItemStore& store,
-              const std::optional<Containers::ItemTraitsTable>& items,
+              const Containers::ItemTraitsTable* items,
               std::uint64_t tick) {
     return std::ranges::all_of(store.slots, [&](const ItemStack& stack) {
         if (stack.empty()) {
@@ -181,7 +181,8 @@ ItemStore BodyPacks::Of(std::uint64_t body) const {
 
 bool BodyPacks::Set(std::uint64_t body, const ItemStore& store) {
     const auto tick = m_session ? m_session->GetSimulationTickCount() : WorldClock::kTickLimit;
-    if (body == 0 || store.slots.size() != kPlaces || !FitsPack(store, m_traits, tick)) {
+    if (body == 0 || store.slots.size() != kPlaces ||
+        !FitsPack(store, m_traits ? &*m_traits : nullptr, tick)) {
         return false;
     }
     const auto found = std::ranges::lower_bound(m_packs, body, {}, &BodyPack::body);
@@ -200,44 +201,66 @@ bool BodyPacks::Set(std::uint64_t body, const ItemStore& store) {
     return true;
 }
 
-Result BodyPacks::Use(const body::BodyKey& key, const PackRequest& request) {
+Result BodyPacks::Use(const body::BodyKey& key,
+                      const PackRequest& request,
+                      std::optional<std::uint64_t> tick) {
     const auto* items = m_session ? m_session->Items() : nullptr;
-    if (!items)
+    if (!items) {
         return Result::Unsupported;
-    if (request.act == PackAct::Stow)
+    }
+    if (request.act == PackAct::Stow) {
         return Stow(key);
-    if (request.slot >= kPlaces || request.to >= kPlaces)
+    }
+    if (request.slot >= kPlaces || request.to >= kPlaces) {
         return Result::Unsupported;
-    auto pack = Of(key.id);
-    auto& stack = pack.slots[request.slot];
-    if (stack.empty() || ContainerItemTag(stack.item_id) != request.item)
+    }
+    const auto found = std::ranges::lower_bound(m_packs, key.id, {}, &BodyPack::body);
+    if (found == m_packs.end() || found->body != key.id) {
         return Result::NothingThere;
-    if (request.act == PackAct::Hold)
-        return Hold(key, request.slot);
+    }
+    auto& stack = found->store.slots.at(request.slot);
+    if (stack.empty() || ContainerItemTag(stack.item_id) != request.item) {
+        return Result::NothingThere;
+    }
+    // Validate the entire source first. Once the destination accepts, removing one unit
+    // in place cannot fail, even when this was the last occupied slot.
+    const auto at = tick.value_or(m_session->GetSimulationTickCount());
+    if (!FitsPack(found->store, &items->ContainerTraits(), at)) {
+        return Result::Unavailable;
+    }
     if (request.act == PackAct::Arrange) {
-        auto& other = pack.slots[request.to];
+        auto& other = found->store.slots.at(request.to);
         const auto* traits = items->ContainerTraits().Find(stack.item_id);
-        if (request.to == request.slot || !traits)
+        if (request.to == request.slot || !traits) {
             return Result::Unsupported;
+        }
         if (other.item_id != stack.item_id) {
             std::swap(stack, other);
         } else {
             const auto room = traits->max_stack - (std::min)(other.count, traits->max_stack);
             const auto moved = (std::min)(room, stack.count);
-            if (moved == 0)
+            if (moved == 0) {
                 return Result::NoRoom;
+            }
             other.Merge(moved, stack.state);
             stack.Remove(moved);
         }
-        return Set(key.id, pack) ? Result::Done : Result::Unavailable;
+        return Result::Done;
     }
     const auto* item = items->FindByContainerId(stack.item_id);
-    const auto eaten = item ? m_session->EatItem(key, item->type, stack.state) : Result::NotFood;
-    if (eaten != Result::Done)
-        return eaten;
-    stack.Remove(1);
-    static_cast<void>(Set(key.id, pack)); // a known pack always takes its new contents
-    return Result::Done;
+    if (!item) {
+        return Result::NotAccepted;
+    }
+    const auto result = request.act == PackAct::Hold
+                            ? Hold(key, stack)
+                            : m_session->EatItem(key, item->type, stack.state, at);
+    if (result == Result::Done) {
+        stack.Remove(1);
+        if (std::ranges::all_of(found->store.slots, &ItemStack::empty)) {
+            m_packs.erase(found);
+        }
+    }
+    return result;
 }
 
 Result BodyPacks::Stow(const body::BodyKey& key) {
@@ -252,29 +275,22 @@ Result BodyPacks::Stow(const body::BodyKey& key) {
     if (Containers::RoomFor(Context(*m_session->Items()), pack, item->container_id, 1) == 0)
         return Result::NoRoom;
     const auto put = [this, key, name = item->container_id](const GroundObject& spent) {
-        Insert(key.id, name, spent);
+        return Insert(key.id, name, spent);
     };
-    return m_session->SpendHeldItem(key, put) ? Result::Done : Result::Unavailable;
+    return m_session->TransferHeldItem(key, put) ? Result::Done : Result::Unavailable;
 }
 
-void BodyPacks::Insert(std::uint64_t body, const std::string& item, const GroundObject& spent) {
+bool BodyPacks::Insert(std::uint64_t body, const std::string& item, const GroundObject& spent) {
     auto pack = Of(body);
-    if (Containers::Insert(Context(*m_session->Items()), pack, item, 1, spent.state) ==
-            Containers::Refusal::None &&
-        Set(body, pack)) {
-        return;
-    }
-    // Something else took the last room in the same step.
-    if (!m_session->ReturnGroundObject(spent))
-        LUMINUMBRA_CORE_WARN("The item {} found no place in the world.", spent.id);
+    return Containers::Insert(Context(*m_session->Items()), pack, item, 1, spent.state) ==
+               Containers::Refusal::None &&
+           Set(body, pack);
 }
 
-Result BodyPacks::Hold(const body::BodyKey& key, std::uint32_t slot) {
+Result BodyPacks::Hold(const body::BodyKey& key, const ItemStack& stack) {
     const auto* props = m_session->Props();
     if (m_session->HeldItemOf(key) || (props && props->HeldBy(key.id)))
         return Result::HandsFull;
-    auto pack = Of(key.id);
-    auto& stack = pack.slots.at(slot);
     const auto* item = m_session->Items()->FindByContainerId(stack.item_id);
     const auto feet = FeetOf(*m_session, key);
     if (!item || !feet)
@@ -289,8 +305,6 @@ Result BodyPacks::Hold(const body::BodyKey& key, std::uint32_t slot) {
                                                      stack.state);
     if (object == 0)
         return Result::Unavailable;
-    stack.Remove(1);
-    static_cast<void>(Set(key.id, pack)); // a known pack always takes its new contents
     // A hand that something else fills in this step leaves it at the feet.
     static_cast<void>(m_session->GiveGroundItem(key, object));
     return Result::Done;
@@ -302,15 +316,12 @@ void BodyPacks::Collect(std::uint64_t body, const GroundObject& held) {
     if (!item || held.payload != 0 || item->payload != 0 ||
         Containers::RoomFor(Context(*items), Of(body), item->container_id, 1) == 0)
         return;
-    // The ground may have refused it. Then this is the only one.
-    auto spent = held;
-    if (m_session->GetGroundObjects().find(held.id)) {
-        const auto taken = m_session->TakeGroundObject(held.id);
-        if (!taken)
-            return;
-        spent = *taken;
+    const auto* ground = m_session->GetGroundObjects().find(held.id);
+    const auto before = Of(body);
+    if (ground && Insert(body, item->container_id, *ground) &&
+        !m_session->TakeGroundObject(held.id)) {
+        static_cast<void>(Set(body, before));
     }
-    Insert(body, item->container_id, spent);
 }
 
 void BodyPacks::PutDown(std::uint64_t body, const Vec3& position) {
@@ -326,6 +337,22 @@ void BodyPacks::PutDown(std::uint64_t body, const Vec3& position) {
         return;
     }
     static_cast<void>(Set(body, EmptyPack())); // emptying a pack always works
+}
+
+bool BodyPacks::Admit(const ComponentRecord& record,
+                      const Containers::ItemTraitsTable* items,
+                      std::uint64_t tick,
+                      std::string& reason) {
+    ItemStore store;
+    if (const char* refusal = Decode(record, store)) {
+        reason = refusal;
+        return false;
+    }
+    if (!FitsPack(store, items, tick)) {
+        reason = "pack contents disagree with the world clock or catalogue";
+        return false;
+    }
+    return true;
 }
 
 ComponentCodec BodyPacks::Codec() {
@@ -346,18 +373,9 @@ ComponentCodec BodyPacks::Codec() {
                 reason = "too many packs";
                 return false;
             }
-            ItemStore store;
-            for (const auto& record : records) {
-                if (const char* refusal = Decode(record, store)) {
-                    reason = refusal;
-                    return false;
-                }
-                if (traits && !FitsPack(store, traits, WorldClock::kTickLimit)) {
-                    reason = "pack contents disagree with the item catalogue";
-                    return false;
-                }
-            }
-            return true;
+            return std::ranges::all_of(records, [&](const auto& record) {
+                return Admit(record, traits ? &*traits : nullptr, WorldClock::kTickLimit, reason);
+            });
         };
     codec.decode =
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
@@ -433,7 +451,8 @@ SessionModule BodyPacks::Module() {
                                     {static_cast<PackAct>(std::distance(kActNames.begin(), act)),
                                      whole(1),
                                      whole(2),
-                                     whole(3)});
+                                     whole(3)},
+                                    call.tick);
         if (result != Result::Done)
             return {Commands::Status::Failed, std::string(PackRefusalText(result))};
         return {Commands::Status::Ok, "Pack"};

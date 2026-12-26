@@ -178,6 +178,7 @@ public:
     [[nodiscard]] body::SweepFault
     Attachments(Fighter& fighter, body::BodyState& state, body::SweepShapeSet& shapes);
     void Contacts(std::span<body::ContactBody> roster);
+    bool KeepHeld(body::BodyState& state, body::SweepShapeSet& shapes, CombatReport& out);
 
 private:
     [[nodiscard]] Fighter* Find(const body::BodyKey& key);

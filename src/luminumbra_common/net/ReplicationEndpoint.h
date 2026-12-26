@@ -461,6 +461,11 @@ public:
         return m_destruction_mirror;
     }
 
+    // Supply the game's traits before receiving its first container frame.
+    void SetContainerItems(const Containers::ItemTraitsTable& items) {
+        m_containerItems = items;
+    }
+
     // Client-side mirror of the containers the server has replicated to us, keyed by identity
     // id. Updated by PumpInbound; stale (older server tick) container frames are ignored.
     [[nodiscard]] const std::map<std::uint64_t, Containers::ContainerReplState>&
@@ -493,6 +498,7 @@ private:
     std::uint32_t m_player_id = 0;
     ILockstepTransport* m_transport = nullptr;
     std::map<std::uint64_t, Containers::ContainerReplState> m_container_mirror;
+    std::optional<Containers::ItemTraitsTable> m_containerItems;
     std::uint64_t m_container_last_tick = 0;
     // Applied but not yet acknowledged to the server (merged, later wins).
     Containers::AckedRevisions m_container_ack_changed;

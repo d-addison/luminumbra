@@ -171,6 +171,27 @@ TEST_F(LiveCombatTest, AnItemIsInTheHandOrOnTheGroundAndNeverBoth) {
     EXPECT_EQ(dropped->flags & GroundObject::kHeld, 0);
 }
 
+TEST_F(LiveCombatTest, RefusedDropKeepsTheOriginalGripForRetry) {
+    const auto id = Take();
+    const auto hand = Hands(1);
+    const auto* held = session->HeldItemOf(SessionBodyKey(1));
+    ASSERT_NE(held, nullptr);
+    // Occupy that ground key to force insertion to fail at the end of the step.
+    ASSERT_TRUE(session->ReturnGroundObject(*held));
+    const auto drop = Hand(body::HandVerb::Drop, hand.grab);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, drop)}}));
+    EXPECT_TRUE(session->BodyCombat().custody.transfers.empty());
+    ASSERT_TRUE(Wait(3));
+    EXPECT_EQ(Hands(1).object, hand.object);
+    EXPECT_EQ(Hands(1).grab, hand.grab);
+    ASSERT_TRUE(session->TakeGroundObject(id));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, drop)}}));
+    ASSERT_TRUE(Wait(3));
+    EXPECT_FALSE(Hands(1).object.valid());
+    EXPECT_TRUE(session->BodyCustody().empty());
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+}
+
 TEST_F(LiveCombatTest, AnItemOutOfReachStaysWhereItIs) {
     const auto id = Item(100.0f, 96.0f);
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(id))}}));

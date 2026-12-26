@@ -101,8 +101,17 @@ bool SessionPlayers::Register(GameSession& session,
         return false;
     m_policy = std::move(policy);
     m_actions.SetSeeds(std::move(seeds));
+    auto module = StateModule(m_actions);
+    module.state = this;
+    module.start = [](void* state, GameSession& world, ModuleRegistry&) noexcept {
+        world.m_sessionPlayers = static_cast<SessionPlayers*>(state);
+        return true;
+    };
+    module.stop = [](void*, GameSession& world) noexcept {
+        world.m_sessionPlayers = nullptr;
+    };
     return session.RegisterModule("players", StateModule(m_roster)) == SessionModuleResult::Ok &&
-           session.RegisterModule("actions", StateModule(m_actions)) == SessionModuleResult::Ok;
+           session.RegisterModule("actions", std::move(module)) == SessionModuleResult::Ok;
 }
 
 void SessionPlayers::SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races) {
@@ -199,7 +208,7 @@ bool SessionPlayers::AdoptSaved(GameSession& session,
         return BodiesMatch(session, roster);
     };
     if (!m_roster.entries().empty() || !roster.Restore(record.roster) ||
-        !actions.RestoreSaved(record.actions) || actions.ItemsAreElsewhere(session) || !fits()) {
+        !actions.RestoreSaved(record.actions) || !actions.ItemsFit(session) || !fits()) {
         error = "The saved session players do not belong to the bodies of this world.";
         return false;
     }
@@ -221,8 +230,8 @@ bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
         error = "The restored bodies do not belong to the restored players.";
         return false;
     }
-    if (m_actions.ItemsAreElsewhere(session)) {
-        error = "A restored player carries an item that is also somewhere else.";
+    if (!m_actions.ItemsFit(session)) {
+        error = "A restored player carries an invalid or duplicate item.";
         return false;
     }
     for (const auto& entry : entries) {
@@ -246,27 +255,40 @@ bool SessionPlayers::Change(GameSession& session,
     std::vector<std::pair<std::uint64_t, Vec3>> gone;
     // In the hands of those whose place expired. Whoever leaves by choice lets go of theirs.
     std::vector<std::pair<std::uint64_t, Luminumbra::world::GroundObject>> held;
+    std::size_t needed = m_actions.m_waiting.size();
     for (const auto& event : record.events) {
         const auto* entry = m_roster.Find(event.player);
         if (event.kind == Net::SessionEventKind::Depart && entry &&
             entry->avatar < avatars.size()) {
             departed.emplace_back(event.player, avatars[entry->avatar].position);
             gone.emplace_back(entry->body.id, avatars[entry->avatar].position);
-            // A body found in a save has no epoch: its player had no place any more.
-            if (!entry->suspended && entry->epoch != 0)
-                continue;
-            for (const auto& item : session.BodyCustody())
-                if (item.object.parent == entry->body && item.retained)
-                    held.emplace_back(entry->body.id, *item.retained);
-            if (const auto* hands = m_actions.Find(event.player))
-                for (const auto& item : hands->items)
-                    if (item)
-                        held.emplace_back(entry->body.id, *item);
+            // A body found in a save has no epoch. Pack what it held, as for an expired place.
+            const auto reserve = [&](const GroundObject& item) {
+                ++needed;
+                if (entry->suspended || entry->epoch == 0) {
+                    held.emplace_back(entry->body.id, item);
+                }
+            };
+            if (const auto* grip = session.HeldItemOf(entry->body)) {
+                reserve(*grip);
+            }
+            if (const auto* hands = m_actions.Find(event.player)) {
+                for (const auto& item : hands->items) {
+                    if (item) {
+                        reserve(*item);
+                    }
+                }
+            }
         }
     }
     std::vector<World::PlayerAvatar> projected;
     projected.reserve(change.order.size());
-    if (!session.ChangeBodyOwners(change, m_policy, error)) {
+    // Reserve all retry space before removing any owners.
+    if (needed > SessionActions::kMaxWaiting) {
+        return false;
+    }
+    m_actions.m_waiting.reserve(needed);
+    if (!session.ChangeBodyOwners(change, m_policy, m_actions.m_waiting, error)) {
         LUMINUMBRA_CORE_ERROR("Session players refused at tick {}: {}", record.tick, error);
         return false;
     }
@@ -299,6 +321,7 @@ bool SessionPlayers::Apply(GameSession& session,
     if (record.tick != session.GetSimulationTickCount() + 1 ||
         (!record.events.empty() && !Change(session, avatars, record)))
         return false;
+    m_actions.RetryDrops(session);
     for (const auto& input : record.inputs) {
         if (input.player == kSessionCommandPlayer) {
             if (input.bytes.size() <= kCommandHeader ||

@@ -635,7 +635,7 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
         if (!EncodeState(state, bytes).ok()) {
             return refuse(RefusalReason::Encode, SweepFault::None, item.key);
         }
-        // Publication uses exactly the bytes admitted by the settlement gate.
+        // A refused hand transfer refreshes this digest at publication.
         item.state_hash = HashBytes(bytes);
         if (hooks.settle && !hooks.settle(item.key, state)) {
             return refuse(RefusalReason::Settle, SweepFault::None, item.key);
@@ -663,6 +663,10 @@ BodyStepResult StepBodies(BodyRegistry& registry, std::uint64_t tick, const Step
     result.published.reserve(work.size());
     for (Work& item : work) {
         BodyEntry& entry = entries[item.index];
+        if (hooks.commit_attachments && hooks.commit_attachments(item.proposed, item.end_shapes)) {
+            item.state_hash = StateHashOf(item.proposed);
+            item.pose_end = pose_of(item, item.proposed, PoseBoundary::End);
+        }
         item.resolved.next = item.proposed;
         (void)entry.ledger.Commit(std::move(item.resolved));
         if (hooks.posture || hooks.attachments)

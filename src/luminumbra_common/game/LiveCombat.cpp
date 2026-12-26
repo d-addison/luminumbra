@@ -204,6 +204,7 @@ public:
     GroundActions& actions;
     BodyKey key;
     HandState hands;
+    HandState before_transfer;
     MeleeClock clock;
     Reaction reacting = Reaction::None;
     CustodyReason reason = CustodyReason::None;
@@ -535,6 +536,7 @@ void LiveCombat::Spend(Fighter& a, SweepShapeSet& shapes) {
 }
 
 SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& shapes) {
+    a.before_transfer = a.hands;
     if (a.holding())
         Spend(a, shapes);
     if (a.holding() && (a.release || a.hands.pending_drop))
@@ -548,6 +550,26 @@ SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& 
     trace.reason = a.reason;
     m_report.custody.traces.push_back(trace);
     return BodyHands::Write(a.profile, a.hands, state) ? SweepFault::None : SweepFault::BadShape;
+}
+
+bool LiveCombat::KeepHeld(BodyState& state, SweepShapeSet& shapes, CombatReport& out) {
+    const auto* fighter = Find(state.key);
+    if (!fighter || !fighter->before_transfer.object.valid() || fighter->holding()) {
+        return false;
+    }
+    // A refused request ends here. A later drop still addresses the original grab.
+    HandState kept;
+    kept.object = fighter->before_transfer.object;
+    kept.grab = fighter->before_transfer.grab;
+    if (!BodyHands::Write(fighter->profile, kept, state) ||
+        !Attach(shapes, fighter->kit.carry, fighter->after)) {
+        return false;
+    }
+    out.carried.push_back({state.key,
+                           kept.object,
+                           GripPose(fighter->kit.carry, fighter->after, state),
+                           state.velocity_mm_s});
+    return true;
 }
 
 namespace {

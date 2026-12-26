@@ -173,6 +173,7 @@ private:
     int m_unfitSeed = 0;
     std::vector<luminumbra::body::SolidKey> m_solids;
     Containers::ContainerEventStream m_events;
+    std::unordered_map<std::uint64_t, Containers::ContainerComponent> m_reserved;
     std::uint64_t m_tick = 0;
 };
 

@@ -63,8 +63,10 @@ public:
         return m_landed;
     }
     [[nodiscard]] ComponentCodec Codec();
+    [[nodiscard]] static bool Decode(const ComponentRecord& record, ThrownItem& thrown);
 
 private:
+    GameSession* m_session = nullptr;
     std::vector<ThrownItem> m_items;
     std::vector<SessionDeed> m_landed;
 };

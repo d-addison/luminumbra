@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -35,10 +36,12 @@ LoadSessionSeeds(const std::filesystem::path& directory);
 
 class SessionActions {
 public:
-    static constexpr std::uint32_t kStateVersion = 2;
+    static constexpr std::uint32_t kStateVersion = 3;
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
-    static constexpr std::size_t kMaxStateBytes = 12 + Net::kMaxSessionPlayers * kPlayerBytes;
+    static constexpr std::size_t kMaxWaiting = Net::kMaxSessionPlayers * (kSessionCarriedItems + 1);
+    static constexpr std::size_t kMaxStateBytes =
+        12 + Net::kMaxSessionPlayers * kPlayerBytes + kMaxWaiting * kItemBytes;
 
     using Player = SessionHands;
 
@@ -63,9 +66,12 @@ public:
                std::uint64_t player,
                std::uint64_t tick,
                const SessionAction& action);
-    // True when an item that a player carries also flies, or is in a hand of a body.
-    [[nodiscard]] bool ItemsAreElsewhere(const GameSession& session) const;
-    // The player is gone. What it carried lies where it stood.
+    // Check the candidate inventory against the incoming world before publishing it.
+    [[nodiscard]] bool ItemsFit(const GameSession& session) const;
+    [[nodiscard]] bool CheckItems(const std::function<bool(const GroundObject&)>& fits) const;
+    void AppendItems(std::string& bytes) const;
+    // Keep custody until there is room on the ground, even across a save.
+    void RetryDrops(GameSession& session);
     void Depart(GameSession& session, std::uint64_t player, const Vec3& position);
 
     // Null until the player's first action.
@@ -83,6 +89,8 @@ public:
     [[nodiscard]] bool RestoreSaved(std::string_view bytes);
 
 private:
+    friend class SessionPlayers;
+    std::vector<GroundObject> m_waiting;
     std::shared_ptr<const SessionSeeds> m_seeds;
     std::shared_ptr<const luminumbra::game::RaceBodies> m_races;
     std::map<std::uint64_t, Player> m_players;

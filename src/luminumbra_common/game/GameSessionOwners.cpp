@@ -134,6 +134,7 @@ bool GameSession::ReadSavedBodyPlan(const std::filesystem::path& save_directory,
 bool GameSession::ChangeBodyOwners(
     const body::BodyOwnerChange& change,
     const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
+    std::vector<GroundObject>& waiting,
     std::string& error) {
     const auto current = m_continuationOptions.body_plan;
     const auto refuse = [&error](const char* reason) {
@@ -191,8 +192,7 @@ bool GameSession::ChangeBodyOwners(
     auto bipeds = m_bipeds || change.added.empty()
                       ? nullptr
                       : std::make_unique<luminumbra::game::BipedRoster>();
-    // Nothing below can fail for the group. An item that finds no room is lost, as any other
-    // refused drop is, and equally in every world.
+    // The caller reserved retry space for anything that cannot be put down.
     m_continuationOptions.body_plan = std::move(next);
     m_bodyRoster = std::move(roster);
     m_bodyCustody = std::move(custody);
@@ -200,9 +200,15 @@ bool GameSession::ChangeBodyOwners(
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();
-    for (const auto& item : dropped)
-        if (m_groundObjects.insert(item) && !ActivateGroundRegion(item))
+    for (const auto& item : dropped) {
+        if (m_groundObjects.insert(item)) {
+            if (ActivateGroundRegion(item)) {
+                continue;
+            }
             m_groundObjects.erase(item.id);
+        }
+        waiting.push_back(item);
+    }
     error.clear();
     return true;
 }

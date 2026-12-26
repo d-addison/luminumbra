@@ -141,7 +141,9 @@ std::vector<std::uint8_t> EncodeContainerDelta(const ContainerDeltaMsg& msg) {
     return out;
 }
 
-bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDeltaMsg& out) {
+bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame,
+                          ContainerDeltaMsg& out,
+                          const ItemTraitsTable* items) {
     if (frame.empty()) {
         out = {};
         return true;
@@ -184,6 +186,13 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDelta
             stack.state.condition = static_cast<std::uint8_t>(condition);
             if (!stack.ValidState() || stack.state.made_tick > msg.server_tick) {
                 return false;
+            }
+            if (items && !stack.empty()) {
+                const auto* traits = items->Find(stack.item_id);
+                if (!traits || stack.count > traits->max_stack ||
+                    !stack.state.Fits(traits->state_kind)) {
+                    return false;
+                }
             }
         }
         msg.changed.push_back(std::move(state));

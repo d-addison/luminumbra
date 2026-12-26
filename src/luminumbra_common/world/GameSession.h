@@ -140,6 +140,7 @@ struct Hearth;
 class LooseProps;
 class BodyNeedsModule;
 class BodyPacks;
+class SessionPlayers;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
@@ -328,6 +329,7 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
         RockFieldSource rock_fields{};
         SceneSolidSource scene_solids{};
         bool rock_kit_required = false;
@@ -1147,6 +1149,7 @@ public:
     // avatars and ConfigureOwnerContinuation afterwards.
     bool ChangeBodyOwners(const body::BodyOwnerChange& change,
                           const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
+                          std::vector<GroundObject>& waiting,
                           std::string& error);
     // Names the bodies of a captured owner state in the plan of this session, before that state
     // is adopted. For a headless plan. False leaves the plan as it is.
@@ -1197,14 +1200,23 @@ public:
     // step keeps its item.
     using SpentItem = std::function<void(const GroundObject&)>;
     bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
+    // A destination that can refuse. Only a successful transfer empties the hand.
+    using ItemDestination = std::function<bool(const GroundObject&)>;
+    bool TransferHeldItem(const body::BodyKey& owner, ItemDestination accept);
     // Eats the item in the hand: it leaves the world and its food counts in this tick's body
     // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
-    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
+    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner,
+                                                  std::optional<std::uint64_t> tick = std::nullopt);
     // The caller takes the item away on Done. Decide freshness at the time of the request.
+    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner,
+                                              std::uint32_t type,
+                                              Containers::ItemState state,
+                                              std::optional<std::uint64_t> tick = std::nullopt);
     [[nodiscard]] SessionActionResult
-    EatItem(const body::BodyKey& owner, std::uint32_t type, Containers::ItemState state);
-    [[nodiscard]] SessionActionResult
-    MayEat(const body::BodyKey& owner, std::uint32_t type, Containers::ItemState state) const;
+    MayEat(const body::BodyKey& owner,
+           std::uint32_t type,
+           Containers::ItemState state,
+           std::optional<std::uint64_t> tick = std::nullopt) const;
     // Puts an item that lies on the ground into a free hand in this tick's body step,
     // from any distance. The same rules as for SpendHeldItem. The item keeps lying
     // where it is when the hand cannot take it.
@@ -1343,6 +1355,9 @@ public:
     [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
         return m_items.get();
     }
+    [[nodiscard]] static bool ValidItemAt(const GroundObject& object,
+                                          const luminumbra::game::ItemCatalogue* items,
+                                          std::uint64_t tick);
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     // What players have thrown and still flies. Null without the play modules.
@@ -1435,7 +1450,20 @@ private:
     struct SimulationSchedule;
     struct PlayModules;
     const AuthorityProfileOptions m_authorityProfile;
+    friend class SessionPlayers;
+    SessionPlayers* m_sessionPlayers = nullptr; // while the actions module is registered
     std::shared_ptr<const luminumbra::game::ItemCatalogue> m_items;
+    static bool AdmitItemRecords(std::span<const ComponentBlock> blocks,
+                                 std::span<const body::HeldContinuation> custody,
+                                 const GroundObjectStore& ground,
+                                 const luminumbra::game::ItemCatalogue* items,
+                                 std::uint64_t tick,
+                                 std::string& error,
+                                 const SessionPlayers* players = nullptr);
+    bool AdoptCheckpoint(const std::shared_ptr<WorldPreparation>& prepared,
+                         std::vector<ComponentBlock> components,
+                         std::uint64_t tick);
+    [[nodiscard]] std::string CarriedItems() const;
     std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;
@@ -1685,7 +1713,8 @@ private:
     luminumbra::game::CombatReport m_bodyCombat;
     // The requests of this tick, and what follows each of them.
     std::vector<luminumbra::game::CombatSpend> m_handSpends;
-    std::vector<SpentItem> m_handSpendFollowUps;
+    std::vector<ItemDestination> m_handSpendFollowUps;
+    std::vector<body::BodyKey> m_meals;
     std::vector<luminumbra::game::CombatGift> m_handGifts;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
@@ -1695,14 +1724,13 @@ private:
     [[nodiscard]] luminumbra::game::CombatWorld
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                 const luminumbra::game::CombatProps& props) const;
-    void ApplySpent(std::uint64_t tick);
+    void ApplyHands(const luminumbra::game::CombatReport& report);
     void ApplyToProps(const luminumbra::game::CombatReport& report);
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     void PutDown(GroundObject object, const body::SweepPose& at);
-    // False when it fell at the hand instead of flying.
-    bool Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
+    bool Release(GroundObject object, body::CustodyEvent& event);
     void DropHeldItems(const body::BodyKey& owner);
-    [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
+    [[nodiscard]] bool GroundObjectsToSave(GroundObjectStore& store) const;
     void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);

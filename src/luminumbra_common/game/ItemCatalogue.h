@@ -73,6 +73,13 @@ struct ItemDefinition {
     std::uint32_t keep_ticks = 0;
     std::string spoils_into; // empty means the same item in the spoiled state
 
+    [[nodiscard]] bool Accepts(ItemState state, std::uint32_t despawn) const {
+        using Luminumbra::Containers::ItemStateKind;
+        if (kind == ItemKind::Tool) {
+            return despawn == 0 && state.Fits(ItemStateKind::Condition);
+        }
+        return state.Fits(kind == ItemKind::Food ? ItemStateKind::Batch : ItemStateKind::None);
+    }
     [[nodiscard]] ItemState NewState(std::uint64_t tick) const;
     [[nodiscard]] std::optional<FoodStatus> FoodAt(ItemState state, std::uint64_t tick) const;
     [[nodiscard]] bool Spoiled(ItemState state, std::uint64_t tick) const;

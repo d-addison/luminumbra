@@ -99,6 +99,7 @@ private:
                               std::vector<World::PlayerAvatar>& avatars,
                               const Net::SessionTickRecord& record);
 
+    friend class RuntimeCheckpoint;
     World::SessionRoster m_roster;
     SessionActions m_actions;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;

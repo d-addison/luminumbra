@@ -70,7 +70,8 @@ using InterestFilter = std::function<bool(std::uint64_t)>;
 [[nodiscard]] std::vector<std::uint8_t> EncodeContainerDelta(const ContainerDeltaMsg& msg);
 // Strict and bounded; `out` changes only on success. Empty input is an empty message.
 [[nodiscard]] bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame,
-                                        ContainerDeltaMsg& out);
+                                        ContainerDeltaMsg& out,
+                                        const ItemTraitsTable* items = nullptr);
 
 // What a client reports back after applying a delta: the revisions it now holds and the ids it
 // dropped. The server folds it into that client's AckedRevisions. Acks travel unreliably, so a
