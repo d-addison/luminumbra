@@ -174,6 +174,15 @@ public:
     WaterKernels::Result StepInterior(ChunkID id,
                                       SHIELD_WorldSystem& shield,
                                       const WaterKernels::InteriorInputs& inputs);
+    struct InteriorTotals {
+        std::int64_t source_mm = 0, sink_mm = 0;
+        std::size_t worker_cells = 0;
+    };
+    // Prepared and injected plan interiors, strictly increasing. Includes FinishInterior.
+    [[nodiscard]] InteriorTotals StepInteriors(std::span<const ChunkID> ids,
+                                               SHIELD_WorldSystem& shield,
+                                               const WaterKernels::InteriorInputs& inputs,
+                                               JobSystem* jobs);
     WaterKernels::Result StepFace(ChunkID positive, ChunkID other, bool is_x);
     // Preparation and physical inputs mutate private storage only. Preparation preserves
     // integer bed/depth by endpoint-aligned bilinear sampling and accounts volume changes.
@@ -192,6 +201,10 @@ public:
     [[nodiscard]] const Chunk* staged(ChunkID id) const noexcept;
     [[nodiscard]] std::size_t participants_visited() const noexcept {
         return m_visited;
+    }
+    // Capture plus checked kernel deltas. Publish independently sums the final grids.
+    [[nodiscard]] std::int64_t expected_volume_qmm() const noexcept {
+        return m_expectedVolume;
     }
 
 private:

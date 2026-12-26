@@ -81,6 +81,8 @@ public:
     RuntimeStats get_runtime_stats() const;
     // True only on a worker belonging to this pool, including shutdown draining.
     bool is_current_worker() const noexcept;
+    // CPU and I/O workers must avoid nested waits, even across different pools.
+    static bool is_worker_thread() noexcept;
     // Owned with the CPU pool, so every host and standalone world shares its
     // existing startup/shutdown lifetime without a process-global executor.
     IoExecutor& io_executor() noexcept {

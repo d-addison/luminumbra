@@ -79,6 +79,7 @@ struct Result {
     bool applied = false;
     bool saturated = false;
     bool water_mesh_invalidated = false; // The step reached the water remesh interval.
+    bool mesh_cadence_due = false;       // Interior depth changed by more than 1 mm.
     std::int64_t source_mm = 0;
     std::int64_t sink_mm = 0;
     std::int64_t depth_before = 0;
@@ -93,6 +94,9 @@ Result StepInterior(Chunk& chunk,
                     SHIELD_WorldSystem& shield,
                     const InteriorInputs& inputs,
                     OverflowPolicy policy = OverflowPolicy::Refuse);
+// Exclusive transaction copy only. On refusal discard the copy. The owner handles
+// cadence, dirty notices and publication after all interiors have finished.
+Result StepStagedInterior(Chunk& grid, SHIELD_WorldSystem& shield, const InteriorInputs& inputs);
 // Equal resolution is required. Refuse validates that owner is the neighbor's immediate
 // -X or -Z chunk; Saturate retains the legacy caller's topology selection.
 Result StepSharedFace(Chunk& owner,
@@ -215,6 +219,11 @@ public:
     };
     [[nodiscard]] const RegionalWork& regional_work() const {
         return m_regional_work;
+    }
+    // Actual worker visits in the last published step. Scheduling diagnostics stay
+    // separate from deterministic work, save records and hashes.
+    [[nodiscard]] std::size_t regional_worker_cells() const {
+        return m_regional_worker_cells;
     }
     // Explicit simulation admission; session integration is separate. The supplied
     // schedule is authoritative; planning filters it to admitted due owners. Admission uses
@@ -478,6 +487,7 @@ private:
     bool m_regional_scheduling = false;
     std::optional<std::uint64_t> m_last_regional_tick;
     RegionalWork m_regional_work;
+    std::size_t m_regional_worker_cells = 0;
     JobSystem* m_job_system;
     SHIELD_WorldSystem* m_shield_system;
 

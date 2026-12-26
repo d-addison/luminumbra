@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -50,11 +51,13 @@ protected:
         jobs.startup(1);
     }
 
-    std::unique_ptr<GameSession> Fresh(const std::string& seed = "1337", bool persistent = false) {
+    std::unique_ptr<GameSession> Fresh(const std::string& seed = "1337",
+                                       bool persistent = false,
+                                       Luminumbra::JobSystem* pool = nullptr) {
         auto game =
             std::make_unique<GameSession>(OwnerContinuationOptions{.owner_continuation = true});
         game->SetRootPath(root.root_string());
-        game->SetJobSystem(&jobs);
+        game->SetJobSystem(pool ? pool : &jobs);
         game->SetActiveRegionsEnabled(true);
         game->SetAetherStateEnabled(true);
         const bool created = persistent ? game->CreateWorld("Checkpoint", seed, "default")
@@ -246,6 +249,57 @@ TEST_F(RuntimeCheckpointTest, ARestoredWorldShowsItsFarTerrainWithoutChangingIt)
     }
     EXPECT_TRUE(producer->capture_status().latest_ready)
         << static_cast<int>(producer->capture_status().error);
+}
+
+TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
+    Luminumbra::JobSystem guest_jobs;
+    guest_jobs.startup(4);
+    auto host = Fresh("1337", true);
+    const auto pond = Support::SchedulerChunk(0, 16);
+    ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(pond));
+    const Vec3 anchor(40, 0, 40);
+    host->SetReplicatedSimulationAnchors({anchor});
+    for (int step = 0; step < 4; ++step) {
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+    }
+    ASSERT_GT(host->GetWaterSystem()->regional_work().water_cells, 0u);
+    ASSERT_TRUE(std::any_of(pond->water_edge_flux.begin(),
+                            pond->water_edge_flux.end(),
+                            [](std::int32_t flux) { return flux != 0; }));
+    ASSERT_TRUE(host->SaveWorldState());
+
+    RuntimeCheckpointReport report;
+    const auto frozen = RuntimeCheckpoint::Capture(*host, report);
+    ASSERT_TRUE(frozen) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
+    ASSERT_EQ(report.tick, host->GetSimulationTickCount());
+    ASSERT_EQ(report.authority_hash, Hash(*host));
+
+    auto loaded = Fresh("1337", false, &guest_jobs);
+    ASSERT_TRUE(loaded->LoadWorldStateFrom(host->GetWorldSaveDir())) << loaded->GetWorldOpenError();
+    loaded->SetReplicatedSimulationAnchors({anchor});
+    const auto joined =
+        RuntimeCheckpoint::Restore(bytes, Fresh("1337", false, &guest_jobs), root.path(), report);
+    ASSERT_TRUE(joined) << report.error;
+    auto& guest = joined->session();
+    ASSERT_EQ(Hash(guest), Hash(*host));
+    ASSERT_EQ(Hash(*loaded), Hash(*host));
+    for (int step = 0; step < 6; ++step) {
+        SCOPED_TRACE(step);
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        const auto& work = host->GetWaterSystem()->regional_work();
+        ASSERT_GT(work.water_cells, 0u);
+        EXPECT_LE(work.total_cells, 4096u);
+        for (auto* peer : {loaded.get(), &guest}) {
+            ASSERT_NO_FATAL_FAILURE(Advance(*peer));
+            EXPECT_EQ(peer->GetWaterSystem()->regional_work(), work);
+            EXPECT_EQ(peer->GetActiveRegionLedger().encode(),
+                      host->GetActiveRegionLedger().encode());
+            EXPECT_EQ(peer->ComputeChunkStateHash(), host->ComputeChunkStateHash());
+            EXPECT_EQ(Hash(*peer), Hash(*host));
+        }
+    }
 }
 
 TEST_F(RuntimeCheckpointTest, PopulatedWetContinuation) {
