@@ -13,6 +13,7 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 
 namespace Luminumbra::Kit {
 namespace {
@@ -23,6 +24,15 @@ using Client::App::KitPart;
 using Client::App::LoadAssetKit;
 using Client::App::WorldContentKit;
 using Payloads = std::map<std::string, std::vector<std::uint8_t>>;
+
+void ReportError(std::string_view error) {
+    std::cerr << error << '\n';
+    if (error.find("plant.order_") != std::string_view::npos) {
+        std::cerr << "Only plant_growth with grows: true requires _GROWTH_ORDER on every "
+                     "primitive. Supply one unnormalized FLOAT SCALAR per POSITION, "
+                     "finite and in [0, 1]. Omit it everywhere else.\n";
+    }
+}
 
 std::vector<std::uint8_t> Read(const fs::path& path) {
     const auto size = fs::file_size(path);
@@ -72,8 +82,9 @@ Json CompilePart(const Payloads& payloads,
                  const std::string& id,
                  const KitPart& part,
                  MeshCompiler compile) {
-    if (!part.prop.has_value() || part.prop->morph)
-        throw std::invalid_argument("kit.lod.static: expected a static prop " + id);
+    if (!part.plantGrowth && (!part.prop || part.prop->morph)) {
+        throw std::invalid_argument("kit.lod.static: expected a static prop or plant " + id);
+    }
 
     // Authored levels are a validated contiguous prefix. Never attempt to
     // simplify to their budgets, even speculatively, or fall back on a bad GLB.
@@ -96,6 +107,7 @@ Json CompilePart(const Payloads& payloads,
             authored.firstGenerated = authored.levels.size();
             auto& job = level ? authored : build;
             job.source = payloads.at(glb);
+            job.streams.growth = part.plantGrowth && part.plantGrowth->grows;
             if (!compile(glb, path.string(), true, &job))
                 throw std::invalid_argument("kit.lod.compile: " + glb);
             if (level && authored.authoredWind != build.authoredWind)
@@ -135,6 +147,25 @@ Json CompilePart(const Payloads& payloads,
 }
 } // namespace
 
+bool LoadPlantMember(const std::string& input,
+                     const std::string& manifest,
+                     std::vector<std::uint8_t>& storage,
+                     LodBuild& build) try {
+    const auto root = fs::absolute(manifest).lexically_normal().parent_path();
+    const auto name = fs::absolute(input).lexically_normal().lexically_relative(root);
+    const auto document = Read(manifest);
+    storage = Read(input);
+    build.streams.growth = Client::App::ValidatePlantMember(
+        {reinterpret_cast<const char*>(document.data()), document.size()},
+        name.generic_string(),
+        storage);
+    build.source = storage;
+    return true;
+} catch (const std::exception& error) {
+    ReportError(error.what());
+    return false;
+}
+
 bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,
@@ -156,7 +187,7 @@ bool CompileKit(const std::string& source,
         throw std::runtime_error("kit.lod.write: cannot write compiled manifest");
     return true;
 } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
+    ReportError(error.what());
     return false;
 }
 } // namespace Luminumbra::Kit

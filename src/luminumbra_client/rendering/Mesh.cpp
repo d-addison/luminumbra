@@ -4,6 +4,7 @@
 #include "kit/KitTexture.h"
 #include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -186,7 +187,8 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         LUMINUMBRA_CORE_ERROR("Failed to read mesh header: {}", resolvedPath.string());
         return nullptr;
     }
-    const bool hasWind = header.magic == Authoring::kLMeshWindMagic;
+    const bool hasWind = Authoring::HasLMeshWind(header.magic);
+    const bool hasGrowth = header.magic == Authoring::kLMeshGrowthMagic;
     if (!hasWind && header.magic != Authoring::kLMeshLegacyMagic &&
         header.magic != Authoring::kLMeshMagic) {
         LUMINUMBRA_CORE_ERROR("Invalid mesh file format for: {}", resolvedPath.string());
@@ -201,8 +203,11 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
     const auto indexBytes = static_cast<std::uintmax_t>(header.indexCount) * sizeof(uint32_t);
     const auto windStride = hasWind ? sizeof(Authoring::WindWeights) : 0;
     const auto windBytes = static_cast<std::uintmax_t>(header.vertexCount) * windStride;
+    const auto growthBytes =
+        hasGrowth ? static_cast<std::uintmax_t>(header.vertexCount) * sizeof(float) : 0;
     const auto expectedSize =
         static_cast<std::uintmax_t>(sizeof(LMeshHeader)) + vertexBytes + indexBytes + windBytes +
+        growthBytes +
         (header.magic == Authoring::kLMeshMagic ? sizeof(Authoring::LMeshMaterial) : 0);
 
     // Measure and consume the same stream; never stat/reopen the pathname.
@@ -249,6 +254,15 @@ std::unique_ptr<MeshPayload> MeshLoader::Read(const std::string& path, bool opti
         if (!inFile.read(reinterpret_cast<char*>(payload->wind.data()),
                          static_cast<std::streamsize>(windBytes))) {
             LUMINUMBRA_CORE_ERROR("Failed to read mesh wind: {}", resolvedPath.string());
+            return nullptr;
+        }
+    }
+    if (hasGrowth) {
+        payload->growthOrder.resize(header.vertexCount);
+        if (!inFile.read(reinterpret_cast<char*>(payload->growthOrder.data()),
+                         static_cast<std::streamsize>(growthBytes)) ||
+            !std::ranges::all_of(payload->growthOrder, Authoring::ValidGrowthOrder)) {
+            LUMINUMBRA_CORE_ERROR("Invalid mesh growth order: {}", resolvedPath.string());
             return nullptr;
         }
     }

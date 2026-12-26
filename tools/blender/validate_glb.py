@@ -531,12 +531,17 @@ class Validator:
         self._check_accessor_shape(texcoord, "VEC2", {5126}, texcoord_name, **context)
         self._check_accessor_shape(index_accessor, "SCALAR", {5121, 5123, 5125}, "INDICES", **context)
 
+        # The SDK reads ordinary geometry first. Its kit pass validates declared
+        # stages together, including the member name in any growth diagnostic.
+        if grows is None and "_GROWTH_ORDER" in attributes:
+            self._validate_growth(attributes, position, None, **context)
+
         wind = None
         if self.profile == "kit":
             if grows is not None:
                 self._validate_growth(attributes, position, grows, **context)
             for name in attributes:
-                if grows is not None and name == "_GROWTH_ORDER":
+                if name == "_GROWTH_ORDER":
                     continue
                 if name.startswith("_") and name != "_WIND":
                     self.add("attribute.custom", f"unknown kit attribute {name}",
@@ -608,7 +613,8 @@ class Validator:
         context = dict(mesh=mesh, primitive=primitive, attribute=name)
         if not grows:
             if name in attributes:
-                self.add("plant.order_forbidden", "grows is false", **context)
+                self.add("plant.order_forbidden", "requires a plant stage with grows: true",
+                         **context)
             return
         if name not in attributes:
             self.add("plant.order_missing", "all primitives must supply _GROWTH_ORDER", **context)
@@ -623,7 +629,7 @@ class Validator:
             self.add("plant.order_format", "expected FLOAT SCALAR", **context)
         elif accessor.get("normalized", False) is not False:
             self.add("plant.order_normalized", "growth order cannot be normalized", **context)
-        elif self._count(ref) != self._count(position):
+        elif type(accessor.get("count")) is not int or self._count(ref) != self._count(position):
             self.add("plant.order_count", "one growth value per POSITION", **context)
         else:
             values = self._decode_accessor(index, mesh, primitive, name)
@@ -1638,7 +1644,8 @@ def validate_wind_lods(parts, wind_glbs: set[str]) -> None:
 
 
 def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
-                    processor: Path | None = None) -> tuple[dict[str, Any], int]:
+                    processor: Path | None = None,
+                    grows: bool | None = None) -> tuple[dict[str, Any], int]:
     try:
         document, binary = parse_glb_bytes(path.read_bytes(), kit=profile in ("kit", "morph"),
                                            processor=processor)
@@ -1658,11 +1665,13 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
         }, 1
     validator = Validator(path, document, binary, profile, matlib)
     validator.processor = processor
-    return report_for_validator(validator)
+    return report_for_validator(validator, grows=grows)
 
-def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:
+
+def report_for_validator(validator: Validator, *,
+                         grows: bool | None = None) -> tuple[dict[str, Any], int]:
     """Run the CLI profile on already decoded bytes, preserving the accessor cache."""
-    detected = validator.validate()
+    detected = validator.validate(grows=grows)
     report = {
         "path": os.fspath(validator.source),
         "valid": not validator.findings,

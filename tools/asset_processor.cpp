@@ -399,7 +399,7 @@ bool IsWindTuple(const cgltf_accessor& accessor) {
            !accessor.is_sparse && accessor.buffer_view;
 }
 
-bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
+bool ValidateVertexChannels(const cgltf_data& data, bool checkWind, bool grows, KitWind& wind) {
     bool missing = false;
     for (size_t i = 0; i < data.meshes_count; ++i) {
         const auto& mesh = data.meshes[i];
@@ -408,9 +408,31 @@ bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
             const auto* position =
                 cgltf_find_accessor(&primitive, cgltf_attribute_type_position, 0);
             bool present = false;
+            bool ordered = false;
             for (size_t k = 0; k < primitive.attributes_count; ++k) {
                 const auto& attr = primitive.attributes[k];
                 const std::string_view name(attr.name);
+                if (name == "_GROWTH_ORDER") {
+                    if (!grows) {
+                        return ImportError("plant.order_forbidden",
+                                           "_GROWTH_ORDER requires --kit --plant-manifest FILE "
+                                           "and a stage with grows: true.");
+                    }
+                    // ReadPlant checked the pinned bytes, including JSON types and every
+                    // strided sample. Check the decoded layout before copying from cgltf.
+                    const auto& order = *attr.data;
+                    if (ordered || !position || order.count != position->count ||
+                        order.type != cgltf_type_scalar || order.normalized || order.is_sparse ||
+                        !order.buffer_view || order.component_type != cgltf_component_type_r_32f) {
+                        return ImportError("plant.order_format",
+                                           "Supply one unnormalized FLOAT SCALAR per POSITION.");
+                    }
+                    ordered = true;
+                    continue;
+                }
+                if (!checkWind) {
+                    continue;
+                }
                 if (name == "COLOR_0" && IsWindTuple(*attr.data))
                     wind.response = true;
                 if (!name.starts_with('_'))
@@ -423,6 +445,10 @@ bool ValidateKitWind(const cgltf_data& data, KitWind& wind) {
                     return ImportError("attribute.wind",
                                        "Supply one normalized UBYTE VEC4 per vertex.");
                 present = true;
+            }
+            if (grows && (!ordered || !present)) {
+                return ImportError("plant.order_missing",
+                                   "Supply _WIND and _GROWTH_ORDER on every growing primitive.");
             }
             missing |= !present;
             wind.authored |= present;
@@ -472,12 +498,16 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
     if (glassUv >= 0)
         wantedUv = glassUv;
     const cgltf_accessor* weights = nullptr;
+    const cgltf_accessor* order = nullptr;
     const cgltf_accessor* light = nullptr;
     const cgltf_accessor *position = nullptr, *normal = nullptr, *uv = nullptr;
     for (size_t i = 0; i < primitive.attributes_count; ++i) {
         const auto& attr = primitive.attributes[i];
         if (wind.authored && std::string_view(attr.name) == "_WIND")
             weights = attr.data;
+        if (std::string_view(attr.name) == "_GROWTH_ORDER") {
+            order = attr.data;
+        }
         if (!wind.authored && wind.response && std::string_view(attr.name) == "COLOR_0" &&
             IsWindTuple(*attr.data))
             weights = attr.data;
@@ -514,6 +544,10 @@ bool AppendStaticPrimitive(const cgltf_primitive& primitive,
         return fail("mesh.limit", "Geometry exceeds the 32-bit mesh format.");
     for (size_t i = 0; i < position->count; ++i) {
         Vertex vertex{};
+        if (order && (!cgltf_accessor_read_float(order, i, &vertex.growthOrder, 1) ||
+                      !Luminumbra::Authoring::ValidGrowthOrder(vertex.growthOrder))) {
+            return fail("plant.order_range", "Expected finite _GROWTH_ORDER in [0, 1].");
+        }
         if (weights) {
             const auto* bytes = cgltf_buffer_view_data(weights->buffer_view) + weights->offset +
                                 i * weights->stride;
@@ -2487,7 +2521,7 @@ static bool WriteStaticMeshFile(const std::string& output_path,
                                 std::span<const uint32_t> optimized_indices,
                                 const Luminumbra::Kit::LodSurface& surface,
                                 bool wrote_texture_index,
-                                bool windStream) {
+                                Luminumbra::Kit::VertexStreams streams) {
     if (!wrote_texture_index && Luminumbra::Kit::HasKitTextureCompanions(output_path))
         return ImportError("textures.stale",
                            "Choose an output without old kit texture companions.");
@@ -2503,8 +2537,12 @@ static bool WriteStaticMeshFile(const std::string& output_path,
 
     const auto& [material, glass, maps] = surface;
     const bool has_material = material != LMeshMaterial{} || glass.transmission > 0 || maps.roles;
-    if (windStream && (g_bake_wear || has_material))
+    if (streams.growth && !streams.wind) {
+        return ImportError("attribute.wind_missing", "Growth order requires _WIND.");
+    }
+    if (streams.wind && (g_bake_wear || has_material)) {
         return ImportError("mesh.wind", "Wind requires a standalone kit geometry stream.");
+    }
     if (g_bake_wear && has_material) {
         return ImportError(
             "mesh.wear",
@@ -2535,7 +2573,8 @@ static bool WriteStaticMeshFile(const std::string& output_path,
     }
 
     LMeshHeader header;
-    header.magic = windStream     ? Luminumbra::Authoring::kLMeshWindMagic
+    header.magic = streams.growth ? Luminumbra::Authoring::kLMeshGrowthMagic
+                   : streams.wind ? Luminumbra::Authoring::kLMeshWindMagic
                    : g_bake_wear  ? luminumbra::authoring::kWearMeshMagic
                    : has_material ? Luminumbra::Authoring::kLMeshMagic
                                   : Luminumbra::Authoring::kLMeshLegacyMagic;
@@ -2549,9 +2588,14 @@ static bool WriteStaticMeshFile(const std::string& output_path,
         outFile.write(reinterpret_cast<const char*>(&vertex), offsetof(Vertex, wind));
     outFile.write(reinterpret_cast<const char*>(optimized_indices.data()),
                   static_cast<std::streamsize>(optimized_indices.size() * sizeof(uint32_t)));
-    if (windStream) {
+    if (streams.wind) {
         for (const auto& vertex : optimized_vertices)
             outFile.write(reinterpret_cast<const char*>(vertex.wind.data()), sizeof(vertex.wind));
+        if (streams.growth) {
+            for (const auto& vertex : optimized_vertices) {
+                outFile.write(reinterpret_cast<const char*>(&vertex.growthOrder), sizeof(float));
+            }
+        }
     } else if (g_bake_wear) {
         outFile.write(reinterpret_cast<const char*>(wear.data()),
                       static_cast<std::streamsize>(wear.size() * sizeof(wear[0])));
@@ -2712,16 +2756,17 @@ static bool ProcessMesh(const std::string& input_path,
     }
 
     KitWind wind;
-    if ((kit || WindOnly()) && !ValidateKitWind(*data, wind)) {
+    const bool grows = kit && lods && lods->streams.growth;
+    if (!ValidateVertexChannels(*data, kit || WindOnly(), grows, wind)) {
         cgltf_free(data);
         return false;
     }
     // Explicit wear bakes retain their existing format for color-only inputs.
     wind.response = kit && wind.response && !data->skins_count && !g_bake_wear;
-    const bool windStream = wind.authored || wind.response;
+    const Luminumbra::Kit::VertexStreams streams{wind.authored || wind.response, grows};
     if (lods) {
         lods->authoredWind = wind.authored;
-        lods->windStream = windStream;
+        lods->streams = streams;
     }
     if (kit && output_path.ends_with(".finishes.json")) {
         const bool ok = Luminumbra::Kit::CompileKitMaterials(*data, output_path);
@@ -2736,7 +2781,7 @@ static bool ProcessMesh(const std::string& input_path,
     const bool linked = !bindings.references.empty();
     if (linked && lods && g_bake_wear) {
         cgltf_free(data);
-        return ImportError("matlib.wear", "Library LODs require LMSH. Omit --bake-wear.");
+        return ImportError("matlib.wear", "Library LODs do not support --bake-wear.");
     }
     // Identical geometry can have the same digest across different profiles.
     // Check every mesh we will replace before writing even the texture index.
@@ -2921,7 +2966,7 @@ static bool ProcessMesh(const std::string& input_path,
     cgltf_free(data);
     // One LMS4 record describes one surface. Multi-draw kits keep their
     // separate prefab/range bindings. Never apply the last slot to every draw.
-    if (mixed || linked || emit_lods || (kit && (windStream || g_bake_wear)))
+    if (mixed || linked || emit_lods || (kit && (streams.wind || g_bake_wear)))
         surface = {};
     if (lods)
         lods->surface = surface;
@@ -3026,7 +3071,7 @@ static bool ProcessMesh(const std::string& input_path,
                              optimized_indices,
                              surface,
                              write_texture_index,
-                             windStream))
+                             streams))
         return false;
     if (!bindings.Write(mesh_path, library.pin, primitives, optimized_indices.size()))
         return ImportError("mesh.output", "Failed to write static mesh or material bindings.");
@@ -3053,10 +3098,10 @@ static bool ProcessMesh(const std::string& input_path,
 bool Luminumbra::Kit::WriteStaticMesh(const std::string& output_path,
                                       std::span<const LodVertex> optimized_vertices,
                                       std::span<const uint32_t> optimized_indices,
-                                      bool windStream,
+                                      VertexStreams streams,
                                       const LodSurface& surface) {
     return WriteStaticMeshFile(
-        output_path, optimized_vertices, optimized_indices, surface, false, windStream);
+        output_path, optimized_vertices, optimized_indices, surface, false, streams);
 }
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path) {
@@ -3096,6 +3141,7 @@ int main(int argc, char* argv[]) {
         std::cerr
             << "  --skinned-morph [--emit-lods]: compile named skinned GLB targets to .lmesh\n";
         std::cerr << "  --kit --emit-lods: generate static kit LOD1 through LOD4 from LOD0\n";
+        std::cerr << "  --kit --plant-manifest FILE: compile a pinned plant stage GLB\n";
         std::cerr << "  --kit: enforce kit material rules for mesh or morph output, or compile "
                      "material bindings to .finishes.json\n";
         std::cerr << "  --encode-kit or --decode-kit: transcode kit geometry to a GLB\n";
@@ -3243,6 +3289,7 @@ int main(int argc, char* argv[]) {
     // picks these by camera distance; missing variants fall back to LOD0. This is
     // a render-only optimization and does not change the LOD0 output.
     Luminumbra::Kit::LibraryOptions library;
+    std::string plantManifest;
     bool kit = false;
     bool texture_mode = false;
     bool emit_lods = false;
@@ -3268,6 +3315,8 @@ int main(int argc, char* argv[]) {
             a += 3;
         } else if (arg == "--kit") {
             kit = true;
+        } else if (arg == "--plant-manifest" && a + 1 < argc && plantManifest.empty()) {
+            plantManifest = argv[++a];
         } else if (arg == "--texture-mode" && a + 1 < argc) {
             if (!ParseTextureMode(argv[++a]))
                 return 1;
@@ -3285,8 +3334,13 @@ int main(int argc, char* argv[]) {
             return 1;
         }
     }
-    if (output_path.ends_with(".finishes.json") && (!kit || argc != 4)) {
-        ImportError("kit.finish", "Finish readback requires only --kit.");
+    if (!plantManifest.empty() && !kit) {
+        ImportError("kit.plant", "--plant-manifest requires --kit.");
+        return 1;
+    }
+    if (output_path.ends_with(".finishes.json") &&
+        (!kit || argc != (plantManifest.empty() ? 4 : 6))) {
+        ImportError("kit.finish", "Use --kit with an optional --plant-manifest for finishes.");
         return 1;
     }
     if (texture_mode && !kit) {
@@ -3297,15 +3351,23 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error: --leaf-light is for the .lmesh leaves of a canopy tree" << std::endl;
         return 1;
     }
-    if (kit && emit_lods) {
-        if (max_tris || !output_path.ends_with(".lmesh")) {
-            std::cerr << "kit.lod: use an unmodified LOD0 and a .lmesh output\n";
-            return 1;
-        }
-        Luminumbra::Kit::LodBuild build;
-        return ProcessMesh(argv[1], output_path, true, &build, library) ? 0 : 1;
+    if (kit && emit_lods && (max_tris || !output_path.ends_with(".lmesh"))) {
+        std::cerr << "kit.lod: use an unmodified LOD0 and a .lmesh output\n";
+        return 1;
     }
     g_max_tris = max_tris;
+    if (kit && (emit_lods || !plantManifest.empty())) {
+        Luminumbra::Kit::LodBuild build;
+        std::vector<std::uint8_t> storage;
+        if (!plantManifest.empty() &&
+            !Luminumbra::Kit::LoadPlantMember(argv[1], plantManifest, storage, build)) {
+            return 1;
+        }
+        if (!emit_lods) {
+            build.firstGenerated = build.levels.size();
+        }
+        return ProcessMesh(argv[1], output_path, true, &build, library) ? 0 : 1;
+    }
     if (!library.directory.empty() && !kit) {
         std::cerr << "Error: --matlib requires --kit" << std::endl;
         return 1;

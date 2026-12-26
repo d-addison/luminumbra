@@ -16,8 +16,9 @@ struct LodVertex {
     float pos[3];
     float norm[3];
     float uv[2];
-    // Include the bytes in the weld key and every fetch remap.
+    // Include both channels in the weld key and every fetch remap.
     std::array<std::uint8_t, 4> wind;
+    float growthOrder = 0;
 };
 
 // Appending a primitive gives it its own indices, including along material boundaries.
@@ -41,12 +42,17 @@ struct LodSurface {
     Authoring::LMeshMaps maps;
 };
 
+struct VertexStreams {
+    bool wind = false;
+    bool growth = false;
+};
+
 struct LodBuild {
     LodSurface surface;
     // Manifest mode compiles the very bytes checked by LoadAssetKit.
     std::span<const std::uint8_t> source;
     bool authoredWind = false;
-    bool windStream = false;
+    VertexStreams streams;
     std::size_t firstGenerated = 1;
     unsigned pixelLimit = 2;
     double authoredDeviationM = 0;
@@ -63,7 +69,7 @@ double MeasureDeviation(std::span<const LodVertex> vertices,
 bool WriteStaticMesh(const std::string& path,
                      std::span<const LodVertex> vertices,
                      std::span<const std::uint32_t> indices,
-                     bool windStream,
+                     VertexStreams streams,
                      const LodSurface& surface);
 
 bool GenerateLods(const std::string& basePath,
@@ -73,6 +79,11 @@ bool GenerateLods(const std::string& basePath,
                   LodBuild& build);
 
 using MeshCompiler = bool (*)(const std::string&, const std::string&, bool, LodBuild*);
+bool LoadPlantMember(const std::string& input,
+                     const std::string& manifest,
+                     std::vector<std::uint8_t>& storage,
+                     LodBuild& build);
+
 bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,

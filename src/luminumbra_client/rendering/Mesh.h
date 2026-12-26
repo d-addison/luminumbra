@@ -66,6 +66,7 @@ struct MeshMaps {
 struct MeshPayload {
     std::vector<Vertex> vertices;
     std::vector<Authoring::WindWeights> wind;
+    std::vector<float> growthOrder; // CPU only, in the same order as vertices.
     std::vector<SkinnedVertex> skinnedVertices;
     std::vector<luminumbra::animation::MorphDelta> morphDeltas;
     std::vector<uint32_t> indices;

@@ -243,6 +243,12 @@ void ValidateOfficialModSet(std::span<const WorldContentKit> kits);
 // and joins the inventory to decoded members before admitting the kit.
 void ValidateAssetKitManifest(std::string_view manifest);
 
+// Check one pinned stage model for single-file compilation. Returns its grows declaration.
+// Cross-stage comparisons and bundle budgets remain the responsibility of LoadAssetKit.
+[[nodiscard]] bool ValidatePlantMember(std::string_view manifest,
+                                       const std::string& name,
+                                       std::span<const std::uint8_t> bytes);
+
 // Canonical manifest digest used as the pin for LoadAssetKit.
 [[nodiscard]] std::string AssetKitDigest(std::string_view manifest);
 

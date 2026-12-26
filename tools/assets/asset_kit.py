@@ -418,6 +418,28 @@ def part_files(part):
         yield fracture, None
 
 
+def plant_members(parts):
+    """Return the declaration for each stage GLB and reject incompatible shared uses."""
+    plants = {}
+    ordinary = set()
+    for part in parts:
+        growth = part.get("plant_growth")
+        for name, _ in part_files(part):
+            if growth is None:
+                ordinary.add(name)
+            else:
+                require(plants.setdefault(name, growth["grows"]) == growth["grows"],
+                        f"{name}: plant.order_forbidden")
+    for name in sorted(ordinary.intersection(plants)):
+        require(not plants[name], f"{name}: plant.order_forbidden")
+    return plants
+
+
+def has_growth_order(doc):
+    return any("_GROWTH_ORDER" in row.get("attributes", {})
+               for mesh in doc.get("meshes", []) for row in mesh.get("primitives", []))
+
+
 def library_usage(parts, slots, library):
     """Join physical slots and count each untinted material once per part across strips and LODs."""
     counts = Counter()
@@ -522,6 +544,7 @@ def check_library_parts(parts, glbs, library, v2, warning_sink=None):
                 import matlib
                 from validate_glb import Validator, parse_glb_bytes
                 doc, binary = parse_glb_bytes(data)
+                require(not has_growth_order(doc), f"{name}: plant.order_forbidden")
                 rows = doc.get("materials", [])
                 bound = matlib.references(rows)
                 has_custom_attr = any(
@@ -657,6 +680,7 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
+    plant_members(parts)
     require(len(sidecars) == len(fracture_files), "fracture sidecar inventory mismatch")
     for glb in sorted(fracture_files):
         name = glb[:-4] + ".fracture.json"

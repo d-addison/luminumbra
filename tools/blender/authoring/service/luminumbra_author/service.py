@@ -408,7 +408,8 @@ class BuildService:
                 info = {"format": "VIGNETTE", "schema": VIGNETTE_SCHEMA, "bytes": len(data)}
             elif plan.tasks[path.name]["kind"] == "mesh":
                 info = mesh_info(data)
-                require(info["format"] == "LMSH", "output.prefab_skin", "Static prefab produced a skinned mesh.")
+                require(info["format"] in ("LMSH", "LMS5", "LMS6"), "output.prefab_skin",
+                        "Static prefab produced an unsupported mesh.")
                 info.pop("joint_ids")
             else:
                 info = texture_info(data)

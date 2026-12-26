@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
 import make_matlib_seed
 from test_matlib import surface as library_surface
-from fixtures.make_fixtures import GlbBuilder, write_glb
+from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
 from test_part_admission import surface, texture
 
 PROCESSOR = None
@@ -28,7 +28,7 @@ PANEL_MESHES = ("panel.lmesh", "panel.lod1.lmesh", "panel.lod2.lmesh", "panel.lo
                 "panel.lod4.lmesh")
 
 
-def panel(path, n=16, *, pin=None, wind=False, response=False, extra_triangle=False,
+def panel(path, n=16, *, pin=None, wind=False, growth=False, response=False, extra_triangle=False,
           split=False, scale=1):
     """Three curved patches. Split UVs at x=1 and materials at x=2 (same UV on both sides)."""
     builder = GlbBuilder()
@@ -70,16 +70,28 @@ def panel(path, n=16, *, pin=None, wind=False, response=False, extra_triangle=Fa
             attrs["COLOR_0"] = builder.accessor("B", mask, "VEC4", 5121, count=count, normalized=True)
         if wind:
             packed = []
+            orders = []
             for k in range(count):
-                # Coincident vertices on the material seam differ only in phase.
+                # Coincident vertices at x=2 differ only in phase or only in growth order.
                 row = k // (n + 1) % (n + 1)
-                lanes = (row * 15, (31 * row) % 256, 255 - row, 17 + len(primitives))
-                expected.add((*positions[3*k:3*k+3], *normals[3*k:3*k+3], *uvs[2*k:2*k+2], *lanes))
+                phase = 17 if growth else 17 + len(primitives)
+                lanes = (row * 15, (31 * row) % 256, 255 - row, phase)
+                vertex = (*positions[3*k:3*k+3], *normals[3*k:3*k+3], *uvs[2*k:2*k+2], *lanes)
+                if growth:
+                    order, = struct.unpack("<f", struct.pack("<f", k / (count - 1)))
+                    orders.extend((-2, order))
+                    vertex += (order,)
+                expected.add(vertex)
                 packed.extend((0, 0, 0, 0, *lanes))
             ref = builder.accessor("B", packed, "VEC4", 5121, count=count, normalized=True)
             builder.accessors[ref]["byteOffset"] = 4
             builder.views[-1]["byteStride"] = 8
             attrs["_WIND"] = ref
+            if growth:
+                ref = builder.accessor("f", orders, "SCALAR", 5126, count=count)
+                builder.accessors[ref]["byteOffset"] = 4
+                builder.views[-1]["byteStride"] = 8
+                attrs["_GROWTH_ORDER"] = ref
         index = builder.accessor("I", indices, "SCALAR", 5125, count=len(indices))
         primitives.append(dict(attributes=attrs, indices=index, material=len(primitives)))
     glass = dict(surface("glass"), name="glass_panel", alphaMode="BLEND")
@@ -159,6 +171,204 @@ class KitLods(unittest.TestCase):
     def emit(self, *options):
         return subprocess.run([PROCESSOR, self.base, self.root / "panel.lmesh", "--kit",
                                "--emit-lods", *options], capture_output=True, text=True)
+
+    def plant(self):
+        stages = []
+        for stage in ("sprout", "young", "adult", "old", "dead"):
+            path = self.base if stage == "adult" else self.source / f"{stage}.glb"
+            vertices = panel(path, 16 if stage == "adult" else 8, wind=True, growth=True)
+            if stage == "adult":
+                self.expected = vertices
+            stages.append(dict(stage=stage, lods=[dict(level=0, glb=path.name)]))
+        growth = dict(schema="luminumbra.plant_growth.v1", root=[0, 0, 0], up="+Y",
+                      texture_page="leaves", grows=True, stages=stages)
+        part = dict(id="panel", kind="scatter", sound_id="rustle", plant_growth=growth,
+                    lods=stages[2]["lods"])
+        self.plant_doc = dict(schema=parts.asset_kit.SCHEMA_V2, kit_id="garden",
+                              material_version=1, acoustic_version=1, parts=[part],
+                              species_variants={"panel": ["panel"]})
+        self.manifest = self.source / "manifest.json"
+        self.pin_plant()
+
+    def pin_plant(self):
+        self.plant_doc["glbs"] = {p.name: parts.file_digest(p) for p in self.source.glob("*.glb")}
+        self.manifest.write_bytes(json.dumps(self.plant_doc, sort_keys=True,
+                                             separators=(",", ":")).encode())
+
+    def test_growth_order_follows_vertices_through_welding_fetch_and_lods(self):
+        self.plant()
+        pin = parts.file_digest(self.manifest)
+        kit = parts.Kit("garden", {}, self.plant_doc["glbs"], pin)
+        self.assertEqual(set(parts.validate_parts(kit, self.source, PROCESSOR)), set(kit.members))
+        result = self.compile(self.source, "garden", pin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        directory = self.root / "garden"
+        rows = parts.kit_lods.readback(directory, self.plant_doc, pin)["parts"]["panel"]
+        result = self.emit("--plant-manifest", self.manifest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(len({v[:-1] for v in self.expected}), len(self.expected))
+
+        def read_vertices(data):
+            magic, count, indices = struct.unpack_from("<4sII", data)
+            self.assertEqual(magic, b"LMS6")
+            end = 28 + 32 * count
+            wind = end + 4 * indices
+            growth = wind + 4 * count
+            vertices = struct.iter_unpack("<8f", data[28:end])
+            weights = struct.iter_unpack("<4B", data[wind:growth])
+            orders = struct.iter_unpack("<f", data[growth:])
+            decoded = {v + w + o for v, w, o in zip(vertices, weights, orders, strict=True)}
+            self.assertEqual(len(decoded), count)
+            return decoded
+
+        for level, row in enumerate(rows):
+            data = (self.root / row["mesh"]).read_bytes()
+            self.assertEqual(data, (directory / row["mesh"]).read_bytes())
+            actual = read_vertices(data)
+            if level == 0:
+                self.assertEqual(actual, self.expected)
+            else:
+                self.assertTrue(actual and actual < self.expected)
+            for damaged in (data[:-1], data + b"x", data[:-4] + struct.pack("<f", math.nan),
+                            data[:-4] + struct.pack("<f", 1.1), b"LMS5" + data[4:]):
+                with self.assertRaises(ValueError):
+                    parts.mesh_info(damaged)
+
+        compact = self.root / "compact.lmesh"
+        subprocess.run([PROCESSOR, self.base, compact, "--kit", "--plant-manifest",
+                        self.manifest, "--max-tris", "300"], check=True)
+        actual = read_vertices(compact.read_bytes())
+        self.assertTrue(actual and actual < self.expected)
+
+    def test_growth_order_manifest_checks_nonadult_stages_before_compilation(self):
+        self.plant()
+        path = self.source / "sprout.glb"
+        panel(path, 8, wind=True)
+        self.pin_plant()
+        run = self.compile(self.source, "incomplete", parts.file_digest(self.manifest))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("sprout.glb: plant.order_missing", run.stderr)
+        self.assertFalse((self.root / "incomplete").exists())
+
+    def test_growth_order_requires_declared_pinned_stage(self):
+        self.plant()
+        output = self.root / "result.lmesh"
+
+        def refuse(rule, *options, source=self.base):
+            run = subprocess.run([PROCESSOR, source, output, *options],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(rule, run.stderr)
+            self.assertFalse(output.exists())
+
+        for profile, flags in (("ordinary", ()), ("kit", ("--kit",))):
+            report, status = parts.report_for_path(self.base, profile=profile)
+            self.assertNotEqual(status, 0)
+            self.assertIn("plant.order_forbidden", {r["rule_id"] for r in report["findings"]})
+            refuse("plant.order_forbidden", *flags)
+        refuse("plant.order_forbidden", "--wind")
+        refuse("requires --kit", "--plant-manifest", self.manifest)
+        options = ["--kit", "--plant-manifest", self.manifest]
+        copy_path = self.root / "copy.glb"
+        copy_path.write_bytes(self.base.read_bytes())
+        refuse("missing from the kit inventory", *options, source=copy_path)
+        part = self.plant_doc["parts"][0]
+        part["plant_growth"]["grows"] = False
+        self.pin_plant()
+        refuse("plant.order_forbidden", *options)
+        part["plant_growth"]["grows"] = True
+        self.pin_plant()
+        self.base.write_bytes((self.source / "young.glb").read_bytes())
+        refuse("GLB digest mismatch", *options)
+        del part["plant_growth"]
+        for name in ("sprout", "young", "old", "dead"):
+            part["lods"].append(dict(level=len(part["lods"]), glb=name + ".glb"))
+        self.pin_plant()
+        refuse("expected a plant_growth stage model", *options)
+
+    def test_growth_order_refusals_include_unselected_primitives(self):
+        self.plant()
+        doc, binary = parts.parse_glb_bytes(self.base.read_bytes())
+        attrs = doc["meshes"][0]["primitives"][1]["attributes"]
+        order = doc["accessors"][attrs["_GROWTH_ORDER"]]
+        view = doc["bufferViews"][order["bufferView"]]
+        start = view["byteOffset"] + order["byteOffset"]
+        output = self.root / "refused.lmesh"
+
+        def refuse(rule, payload=binary):
+            write_glb(self.base, doc, payload)
+            self.pin_plant()
+            run = subprocess.run([PROCESSOR, self.base, output, "--kit",
+                                  "--plant-manifest", self.manifest, "--primitive", "0"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(rule, run.stderr)
+            self.assertFalse(output.exists())
+
+        original = order.copy()
+        for field, value, rule in (("type", "VEC2", "plant.order_format"),
+                                   ("type", 1, "plant.order_format"),
+                                   ("componentType", 5125, "plant.order_format"),
+                                   ("componentType", 5126.0, "plant.order_format"),
+                                   ("normalized", True, "plant.order_normalized"),
+                                   ("normalized", 0, "plant.order_normalized"),
+                                   ("count", order["count"] - 1, "plant.order_count"),
+                                   ("count", order["count"] + 1, "plant.order_count"),
+                                   ("count", True, "plant.order_count"),
+                                   ("sparse", {}, "accessor.sparse"),
+                                   ("byteOffset", 8, "accessor.data")):
+            with self.subTest(field=field, value=value):
+                order[field] = value
+                refuse(rule)
+                order.clear()
+                order.update(original)
+        for value in (-.01, 1.01, math.nan, math.inf, -math.inf):
+            with self.subTest(value=value):
+                payload = bytearray(binary)
+                struct.pack_into("<f", payload, start, value)
+                refuse("plant.order_range", bytes(payload))
+        for attr, rule in (("_WIND", "attribute.wind_missing"),
+                           ("_GROWTH_ORDER", "plant.order_missing")):
+            saved = attrs.pop(attr)
+            refuse(rule)
+            attrs[attr] = saved
+        attrs["_UNKNOWN"] = attrs["_GROWTH_ORDER"]
+        refuse("attribute.custom")
+
+    def test_growth_order_absent_keeps_exact_wind_bytes(self):
+        self.plant()
+        doc, binary = make_document(skinned=False)
+        builder = GlbBuilder()
+        builder.binary.extend(binary)
+        builder.views = doc["bufferViews"]
+        builder.accessors = doc["accessors"]
+        wind = bytes((0, 0, 0, 0, 17, 33, 1, 7, 255, 127, 88, 56))
+        attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+        attrs["_WIND"] = builder.accessor("B", list(wind), "VEC4", 5121,
+                                           count=3, normalized=True)
+        write_glb(self.base, doc, bytes(builder.binary))
+        output = self.root / "wind.lmesh"
+        subprocess.run([PROCESSOR, self.base, output, "--kit"], check=True)
+        expected = struct.pack("<4sII4f", b"LMS5", 3, 3, .5, .5, 0, math.sqrt(.5))
+        for x, y in ((0, 0), (1, 0), (0, 1)):
+            expected += struct.pack("<8f", x, y, 0, 0, 0, 1, x, y)
+        expected += struct.pack("<3I", 0, 1, 2) + wind
+        self.assertEqual(output.read_bytes(), expected)
+
+        # Presence comes from the declaration, even when every order is zero.
+        for grows in (False, True):
+            if grows:
+                attrs["_GROWTH_ORDER"] = builder.accessor("f", [0, 0, 0], "SCALAR", 5126, count=3)
+                builder.accessors[-1]["normalized"] = False
+            for path in self.source.glob("*.glb"):
+                write_glb(path, doc, bytes(builder.binary))
+            self.plant_doc["parts"][0]["plant_growth"]["grows"] = grows
+            self.pin_plant()
+            stage = self.root / f"stage-{grows}.lmesh"
+            subprocess.run([PROCESSOR, self.source / "young.glb", stage, "--kit",
+                            "--plant-manifest", self.manifest], check=True)
+            stage_bytes = b"LMS6" + expected[4:] + bytes(12) if grows else expected
+            self.assertEqual(stage.read_bytes(), stage_bytes)
 
     def test_wind_stream_survives_welding_and_all_generated_levels(self):
         expected = panel(self.base, wind=True, response=True)

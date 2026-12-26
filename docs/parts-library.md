@@ -144,10 +144,23 @@ previous size. Prefer a change out of view when possible.
 
 Run `python3 tools/assets/asset_kit.py manifest.json --glb-dir KIT` with the
 directory holding the pinned GLBs. Omitting `--glb-dir` checks the manifest
-and inventory references alone. The kit loader currently admits the five
-chains and keeps drawing the adult. Growth reveal and compilation of the
-new stream are separate work. The standalone kit profile has no
-`grows` declaration and will reject the extra attribute.
+and inventory references alone. To compile one stage, give the processor
+the manifest that declares the GLB. For example, from the engine root
+with an existing output directory, run
+
+```sh
+asset_processor export/young.glb build/preview/young.lmesh --kit \
+  --plant-manifest export/manifest.json
+```
+
+The input path relative to the manifest directory must name a stage LOD
+and the input bytes must match its inventory digest. Add `--emit-lods` to
+preview generated levels from a stage's LOD0. Plain `--kit` has no growth
+declaration and refuses `_GROWTH_ORDER`. The parts library supplies the
+manifest for each stage automatically. For bundles of static props and
+staged plants, `--kit-manifest` checks the full inventory and compiles the
+part's usual LOD rows, which describe the adult for a plant. The client
+still draws the adult without a growth reveal.
 
 ## Living plant variants
 
@@ -876,7 +889,7 @@ asset_processor part.glb build/preview/part.lmesh --kit --emit-lods \
   --matlib "$lib" "$pin" "$registry"
 ```
 
-Distribute each LMSH mesh with its own `.lmesh.matlib.json` companion,
+Distribute each LMSH, LMS5 or LMS6 library mesh with its own `.lmesh.matlib.json` companion,
 including pairs such as `part.lod2.lmesh` and `part.lod2.lmesh.matlib.json`.
 All levels share the library digest and ordered material and strip references.
 Each `luminumbra.matlib.draws.v2` companion records its own mesh digest and

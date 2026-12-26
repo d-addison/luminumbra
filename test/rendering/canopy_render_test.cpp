@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -951,6 +952,35 @@ void LinkWindProgram(GLuint program, bool shadow) {
     std::array<char, 512> message{};
     glGetProgramInfoLog(program, static_cast<GLsizei>(message.size()), nullptr, message.data());
     ASSERT_EQ(linked, GL_TRUE) << message.data();
+}
+
+TEST(PlantMeshReadback, GrowthAndWindAreIndependentCpuStreams) {
+    namespace A = Luminumbra::Authoring;
+    const Luminumbra::TestSupport::ScopedTempFile fixture("growth-", ".lmesh");
+    const A::LMeshHeader header{A::kLMeshGrowthMagic, 3, 3, {0, 0, 0, 3}};
+    const std::array<Vertex, 3> vertices{};
+    constexpr auto indices = std::to_array<std::uint32_t>({0, 1, 2});
+    constexpr auto wind = std::to_array<A::WindWeights>({{0, 0, 0, 8}, {1, 2, 3, 4}, {9, 8, 7, 6}});
+    const auto read = [&](float last) {
+        const auto order = std::to_array<float>({0.f, .375f, last});
+        std::ofstream file(fixture.Path(), std::ios::binary);
+        file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(vertices.data()), sizeof(vertices));
+        file.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+        file.write(reinterpret_cast<const char*>(wind.data()), sizeof(wind));
+        file.write(reinterpret_cast<const char*>(order.data()), sizeof(order));
+        file.close();
+        return MeshLoader::Read(fixture.Path().string());
+    };
+    const auto payload = read(1.f);
+    ASSERT_TRUE(payload);
+    EXPECT_TRUE(std::ranges::equal(payload->wind, wind));
+    EXPECT_EQ(payload->growthOrder, (std::vector<float>{0.f, .375f, 1.f}));
+    EXPECT_EQ(payload->upload_bytes(), sizeof(vertices) + sizeof(indices) + sizeof(wind));
+    EXPECT_FALSE(read(-.25f));
+    const auto truncated = sizeof(header) + sizeof(vertices) + sizeof(indices) + sizeof(wind);
+    std::filesystem::resize_file(fixture.Path(), truncated);
+    EXPECT_FALSE(MeshLoader::Read(fixture.Path().string()));
 }
 
 TEST_F(CanopyRender, AuthoredWindWeightsAndBranchPhase) {

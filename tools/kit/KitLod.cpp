@@ -13,7 +13,7 @@
 namespace Luminumbra::Kit {
 namespace {
 static_assert(MESHOPTIMIZER_VERSION == 220, "Review the kit LOD version and byte vector");
-static_assert(sizeof(LodVertex) == 36);
+static_assert(sizeof(LodVertex) == 40);
 
 // Projected diameter in pixels at each nominal switch. The first entry is
 // the full-resolution reference. Triangle percentages are acceptance limits.
@@ -77,7 +77,7 @@ Draw Weld(std::span<const LodVertex> vertices,
         index -= static_cast<std::uint32_t>(vertexStart);
 
     // Weld complete attribute tuples within this draw. UV islands, hard normals,
-    // wind phases and adjacent material draws must remain independent.
+    // wind phases, growth orders and adjacent material draws must remain independent.
     std::vector<unsigned int> remap(vertices.size());
     const auto count = meshopt_generateVertexRemap(remap.data(),
                                                    local.data(),
@@ -279,7 +279,7 @@ bool GenerateLods(const std::string& basePath,
         if (surface.maps.roles)
             surface.maps.generated_level = static_cast<std::uint32_t>(level);
         if (!WriteStaticMesh(
-                path, meshes[level].vertices, meshes[level].indices, build.windStream, surface))
+                path, meshes[level].vertices, meshes[level].indices, build.streams, surface))
             return false;
         std::cout << "LOD" << level << ": " << build.levels[level].triangles << " triangles, error "
                   << build.levels[level].maxDeviationM << " m\n";

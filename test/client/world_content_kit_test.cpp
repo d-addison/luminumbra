@@ -430,6 +430,9 @@ TEST_F(WorldContentKitTest, PlantGrowthPreservesAdultAndAdvisesAfterMerge) {
     EXPECT_EQ(plant.stages.back().lodGlbs.at(0), "dead.glb");
     const auto& adult = plant.stages.at(2);
     EXPECT_EQ(adult.closeupTriangles, 16000U);
+    EXPECT_EQ(part.TriangleLimit(0), 16000U);
+    EXPECT_EQ(part.TriangleLimit(1), 7200U);
+    EXPECT_TRUE(ValidatePlantMember(text, "old.glb", glbs.at("old.glb")));
     EXPECT_EQ(adult.closeupReason, "Visible forks");
     EXPECT_EQ(part.lodGlbs, adult.lodGlbs);
     EXPECT_EQ(part.maxDeviationM, adult.maxDeviationM);

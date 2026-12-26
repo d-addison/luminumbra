@@ -11,6 +11,7 @@
 #include <cstring>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -75,11 +76,15 @@ std::vector<glm::vec3> TriangleCorners(const std::string& mesh, const std::strin
     std::memcpy(&header, mesh.data(), sizeof(header));
     const std::size_t indices = sizeof(header) + std::size_t{header.vertexCount} * kVertexBytes;
     Require((header.magic == Authoring::kLMeshLegacyMagic ||
-             header.magic == Authoring::kLMeshMagic ||
-             header.magic == Authoring::kLMeshWindMagic) &&
+             header.magic == Authoring::kLMeshMagic || Authoring::HasLMeshWind(header.magic)) &&
                 header.indexCount % 3 == 0 &&
                 mesh.size() >= indices + std::size_t{header.indexCount} * sizeof(std::uint32_t),
             "unknown trunk mesh " + name);
+    if (header.magic == Authoring::kLMeshGrowthMagic) {
+        Require(Authoring::ValidGrowthMesh(
+                    std::as_bytes(std::span(mesh)), header.vertexCount, header.indexCount),
+                "invalid trunk growth order " + name);
+    }
     std::vector<glm::vec3> corners(header.indexCount);
     for (std::size_t i = 0; i < corners.size(); ++i) {
         std::uint32_t vertex = 0;

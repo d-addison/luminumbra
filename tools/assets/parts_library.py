@@ -317,11 +317,14 @@ def texture_counts(output, direct=()):
 def validate_parts(kit, directory, processor, library=None):
     profiles = {}
     wind_glbs = set()
+    parts = parse_json((directory / MANIFEST).read_bytes()).get("parts", [])
+    plants = asset_kit.plant_members(parts)
     for name in kit.members:
         if name == MANIFEST or name.endswith(".fracture.json"):
             continue
         profile = "morph" if name in kit.morphs else "kit"
-        report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
+        report, status = report_for_path(directory / name, profile=profile, matlib=library,
+                                         processor=processor, grows=plants.get(name))
         if status:
             raise ValueError(f"{name}: {report['findings']}")
         if report.get("wind"):
@@ -330,7 +333,7 @@ def validate_parts(kit, directory, processor, library=None):
         profiles[name] = (detected, report.get("finishes"), report.get("direct_textures"),
                           report.get("body"))
     if wind_glbs:
-        validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
+        validate_wind_lods(parts, wind_glbs)
     return profiles
 
 
@@ -358,7 +361,8 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         root, pin, registry = library_args
         library = pin, matlib.load(root, pin, registry)[1]
         options = ["--matlib", *library_args]
-    if "fracture_sidecars" in manifest:
+    plants = asset_kit.plant_members(manifest.get("parts", []))
+    if "fracture_sidecars" in manifest or plants:
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, directory),
                                 asset_kit.material_ids(ROOT / "data/common/physical_materials.json"),
                                 library=library)
@@ -423,7 +427,9 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
         # identically named LODs in different producer subdirectories.
         with tempfile.TemporaryDirectory(dir=directory.parent) as work:
             output = Path(work) / ("part.lmorph" if profile == "morph" else "part.lmesh")
-            subprocess.run([processor, directory / name, output, "--kit", *options], check=True)
+            context = ["--plant-manifest", directory / MANIFEST] if name in plants else []
+            subprocess.run([processor, directory / name, output, "--kit", *context, *options],
+                           check=True)
             try:
                 if profile == "morph":
                     from kit_geometry import lmor
@@ -444,13 +450,17 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
                 # Library-bound parts sample shared tiles and write no texture index.
                 if direct or library is None or Path(f"{output}.textures.json").exists():
                     count_maps(output, direct)
-                if info["format"] not in {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}[profile]:
+                formats = {"static": ("LMSH", "LMS3", "LMS4", "LMS5"), "skinned": ("LMS2",)}
+                if name in plants:
+                    formats["static"] = ("LMS6",) if plants[name] else ("LMS5",)
+                if info["format"] not in formats[profile]:
                     raise ValueError("compiled mesh profile mismatch")
                 for clip in output.parent.glob("*.lanim"):
                     clip_info(clip.read_bytes(), info["joint_ids"], info.get("morph"))
                 if finishes is not None:
                     table = output.with_suffix(".finishes.json")
-                    subprocess.run([processor, directory / name, table, "--kit"], check=True)
+                    subprocess.run([processor, directory / name, table, "--kit", *context],
+                                   check=True)
                     if parse_json(table.read_bytes()) != finishes:
                         raise ValueError("finish table differs from validated materials")
             except (OSError, ValueError) as error:

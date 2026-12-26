@@ -3,6 +3,7 @@
 #include "AuthoredGrain.h"
 #include "KitFinishTable.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -336,7 +338,8 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
     const auto bytes = Read(mesh, 256u << 20, "matlib.mesh");
     constexpr std::size_t header = 28;
     static_assert(sizeof(StaticVertex) == 32);
-    const bool wind = Text(bytes).starts_with("LMS5");
+    const bool growth = Text(bytes).starts_with("LMS6");
+    const bool wind = growth || Text(bytes).starts_with("LMS5");
     Require(doc.at("mesh_sha256") == Sha256(bytes) && bytes.size() >= header &&
                 (wind || Text(bytes).starts_with("LMSH")),
             "matlib.mesh");
@@ -349,10 +352,16 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
         return result;
     };
     const auto vertices = word(4), indices = word(8);
+    Require(vertices > 0 && vertices <= 4000000 && indices <= 12000000, "matlib.mesh");
     const auto start = header + sizeof(StaticVertex) * vertices;
-    Require(vertices > 0 && vertices <= 4000000 && indices <= 12000000 &&
-                bytes.size() == start + 4ull * indices + (wind ? 4ull * vertices : 0),
-            "matlib.mesh");
+    const auto windStart = start + sizeof(std::uint32_t) * indices;
+    const auto windEnd = windStart + (wind ? sizeof(Authoring::WindWeights) * vertices : 0);
+    if (growth) {
+        Require(Authoring::ValidGrowthMesh(std::as_bytes(std::span(bytes)), vertices, indices),
+                "matlib.growth");
+    } else {
+        Require(bytes.size() == windEnd, "matlib.mesh");
+    }
 
     // Compact each draw independently. A vertex shared by two ranges must
     // remain reachable in either draw without copying the entire mesh.
@@ -381,10 +390,15 @@ std::vector<StaticDraw> MaterialLibrary::LoadPart(const Path& mesh,
                 auto& vertex = submesh->vertices.emplace_back();
                 std::memcpy(
                     &vertex, bytes.data() + header + sizeof(vertex) * index, sizeof(vertex));
-                if (wind)
+                if (wind) {
                     std::memcpy(submesh->wind.emplace_back().data(),
-                                bytes.data() + start + 4ull * indices + 4ull * index,
-                                4);
+                                bytes.data() + windStart + sizeof(Authoring::WindWeights) * index,
+                                sizeof(Authoring::WindWeights));
+                }
+                if (growth) {
+                    submesh->growth_order.push_back(
+                        std::bit_cast<float>(word(windEnd + sizeof(float) * index)));
+                }
                 Require(strip.empty() || (vertex.uv[1] >= 0 && vertex.uv[1] <= 1), "matlib.uv");
                 auto& box = submesh->bounds;
                 for (std::size_t axis = 0; axis < 3; ++axis) {

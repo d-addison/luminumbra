@@ -526,6 +526,15 @@ class PlantGrowthTests(unittest.TestCase):
         self.model(grows=True)
         self.compare("young_1.glb: plant.order_forbidden")
 
+    def test_growth_order_forbidden_on_plain_and_shared_members(self):
+        plain = self.root / "plain.glb"
+        original = plain.read_bytes()
+        plain.write_bytes((self.root / "sprout_0.glb").read_bytes())
+        self.compare("plain.glb: plant.order_forbidden")
+        plain.write_bytes(original)
+        self.doc["parts"][0]["lods"][0]["glb"] = "young_1.glb"
+        self.compare("young_1.glb: plant.order_forbidden")
+
     def test_manifest(self):
         path = "/parts/1/plant_growth"
         for field, value, reason in [
@@ -589,10 +598,13 @@ class PlantGrowthTests(unittest.TestCase):
     def test_growth_accessors(self):
         for change, reason in [
             ({"type": "VEC2"}, "plant.order_format"),
+            ({"type": 1}, "plant.order_format"),
             ({"componentType": 5125}, "plant.order_format"),
+            ({"componentType": 5126.0}, "plant.order_format"),
             ({"normalized": True}, "plant.order_normalized"),
             ({"normalized": 0}, "plant.order_normalized"),
             ({"count": 3}, "plant.order_count"),
+            ({"count": True}, "plant.order_count"),
             ({"byteOffset": 8}, "accessor.data"),
             ({"sparse": {}}, "accessor.sparse"),
         ]:
