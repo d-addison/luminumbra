@@ -535,25 +535,38 @@ list tracked first-party sources with neither their own entry nor a proven
 consumer in that compiler's scans. Included sources with proven consumers are
 excluded. Unsupported platforms/backends retain their specialized full gates.
 
-The single default `CI_REPLAY_VARIANT_BUDGET` in `tools/ci/changed_tus.py` is
-5 total command variants across GCC and Clang, counted after union and target
-expansion. Selection, coverage, command admission and fingerprint checks run
-after the cheap dependency scans and before expensive replay or the budget
-decision. Missing-consumer refusals still fail when full selection would exceed
-the replay budget. Above 5 variants the lane reports `status: deferred`,
-the selected count and budget, and states that the selection exceeds the
-fast-lane budget and is deferred to the full required builds. Only that explicit
-over-budget decision can turn omitted replay into success; refusals, missing
-database entries, unreadable or malformed inputs, publication failures and
-compiler/tidy failures remain failures. At or below 5 variants replay proceeds.
-Dependency scans remain exhaustive; the budget bounds replay work only.
+The default `CI_REPLAY_VARIANT_BUDGET` in `tools/ci/changed_tus.py` is 5 total
+command variants across GCC and Clang, counted after union and target expansion.
+When a source or build input changes, an oversized selection still defers as a
+whole after admission and fingerprinting. Missing consumers, malformed inputs,
+failed dependency scans, compiler or tidy errors and publication failures still
+fail the job.
+
+When headers are the only native changes, CI scans in worker-sized batches.
+It tries literal includers first, favoring the header's own module and breaking
+ties by repository path. Include text only affects priority. Compiler scans in
+either context establish consumption. CI stops when confirmed consumers exceed
+the replay budget or time runs short. It gives confirmed consumers first choice
+of replay slots, keeping all variants of each file together. The time estimate
+uses whole worker batches, the costs below, any extra recorded tidy time and a
+15-second margin for setup and reporting.
+
+The summary and evidence list successful GCC compiles in `header_coverage.compiled`
+and the remaining candidate files in `header_coverage.left_for_full_build`.
+A file counts as compiled only once every GCC variant succeeds. An incomplete
+scan leaves every configured file in the candidate set because additional
+consumers are unknown. In that case `scan_complete` is false and the
+`*_unconfigured_sources` fields say they were not evaluated. A clean subset
+reports `partial`, or `deferred` if no file fits. Both exit 0. The required
+builds and tidy shards cover the rest. Only a complete scan and successful
+replay of the entire selection can report `passed`.
 
 A change outside the C and C++ suffixes selects every unit when it could change
 how one is configured, compiled or linted. Python test suites under `tools/ci/`,
 `tools/gates/` and `tools/qualify/` (except those a build step runs) and
 workflows other than `ci.yml` cannot, so they select no unit by themselves.
 
-Dependency scans run whenever they can still prove something: a selection that
+Outside the bounded header case, dependency scans run for a selection that
 is not already full, a deleted source or header, a changed source with no
 command of its own, or a full selection that fits the replay budget. Otherwise
 the full selection is certain to be deferred and the scans are skipped, even
@@ -585,8 +598,7 @@ at the deadline. The command then publishes evidence with
 `progress` snapshot, and exits with status 3 instead of being cancelled by the
 job timeout with no evidence.
 
-Tidy time is not budgeted apart from the scans: the job timeout bounds all of
-it, and a slow dependency scan leaves less for tidy. A tidy unit whose recorded
+Scans, compiles and tidy share a deadline. A tidy unit whose recorded
 time is at least the budget left when the tidy phase starts therefore cannot be
 judged, and running it would only end the whole job `budget_exceeded`. The
 recorded seconds per source file live in `tools/ci/fast_tidy_timings.json`
@@ -607,9 +619,8 @@ The sizing estimate is 60 CPU-seconds per GCC compile and 90 CPU-seconds per
 tidy configuration, with two tidy configurations per Clang variant. Five total
 variants allow at most 7 replay minutes on two vCPUs, including partially
 occupied worker batches: a nonempty union requires at least one variant in each
-compiler database. This leaves roughly five minutes for other work in a
-12-minute target; the job timeout stays 20 minutes. These are estimates, not
-completed per-variant measurements; hosted duration qualification is pending.
+compiler database. The 20-minute command budget also covers scans and
+admission. Hosted duration qualification of these estimates is pending.
 There is no recorded hosted percentile distribution in the workflow or these
 docs. The reported observations are one similar-head success at 15.5 minutes
 and three cap cancellations at 20 minutes during concurrent PR validation;
@@ -717,9 +728,10 @@ diagnostics at that path to the template. Before scanning, it checks the hashes
 of both files against the adjacent `.sha256` file written by CMake. Reconfigure
 each affected build directory after a template edit or if the hashes are missing.
 
-For header changes, fast-checks passes its raw, per-command dependencies to
-the committed-only ratchet through a temporary file on the same runner. The
-ratchet checks the SHA-256 from the preceding step, both ordered compile
+For header changes, fast-checks passes complete raw, per-command dependencies
+to the committed-only ratchet through a temporary file on the same runner.
+Early stops publish no scan file or digest, so the ratchet scans its own scope.
+Before reuse the ratchet checks the SHA-256 from the preceding step, both ordered compile
 databases, the job and include environment, and the configured checkout's
 content digest. The digest includes generated and untracked files, so even
 a new header that shadows an existing include invalidates the scans. The

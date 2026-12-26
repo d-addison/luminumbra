@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Select changed translation units, then compile or lint them without linking.
 
-Selection is deliberately uncached: every header scan uses every command
-variant, in ordinary and clang analyzer preprocessing contexts. No Git fetches.
+Selection uses fresh ordinary and analyzer dependency scans. Local selection
+is exhaustive. CI can stop a header scan early and report partial coverage.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import fnmatch
 import functools
 import hashlib
@@ -45,8 +46,12 @@ HEADER_SUFFIXES = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc"}
 # GCC compile and 90 per tidy configuration (two per Clang variant), five
 # variants take at most seven replay minutes on two workers, including
 # partially occupied batches: a nonempty union has at least one variant in
-# each compiler database. Dependency scans remain exhaustive.
+# each compiler database.
 CI_REPLAY_VARIANT_BUDGET = 5
+CI_COMPILE_SECONDS = 60
+CI_TIDY_SECONDS = 2 * 90
+# Allow for command admission, scratch setup and publishing the result.
+CI_REPLAY_MARGIN_SECONDS = 15
 # Wall-clock budget for the whole `ci` command (dependency scans, replay and
 # tidy). The fast-compile job has timeout-minutes 35 (CI_JOB_TIMEOUT_SECONDS,
 # pinned to the workflow by a test) and spends an unpredictable time on
@@ -176,8 +181,8 @@ class CiBudget:
                                for phase, state in self.phases.items()},
                     "unit_seconds": {phase: dict(units) for phase, units in self.unit_seconds.items()}}
 
-    def map(self, phase: str, function, items, jobs: int, name):
-        """Run `function` over `items` like `parallel`, logging each finished unit."""
+    def map(self, phase: str, function, items, jobs: int, name, *, stop_after=None):
+        """Optionally check for an early stop after each worker-sized batch."""
         items = list(items)
         names = [name(index, item) for index, item in enumerate(items)]
         state = {"names": names, "finished": set()}
@@ -208,7 +213,20 @@ class CiBudget:
                      f"{self.seconds:g}s budget used)")
             return result
 
-        results = parallel(unit, list(enumerate(items)), jobs)
+        pairs = list(enumerate(items))
+        if stop_after is None:
+            results = parallel(unit, pairs, jobs)
+        else:
+            # Never queue the rest of the database. Decide in input order once
+            # the workers have drained, independent of their completion order.
+            results = []
+            for offset in range(0, len(items), jobs):
+                batch = parallel(unit, pairs[offset:offset + jobs], jobs)
+                results.extend(batch)
+                if self.remaining() <= 0:
+                    self.note_exceeded(phase)
+                if self.exceeded or stop_after(items[offset:offset + jobs], batch):
+                    break
         if self.exceeded is not None:
             left = [n for n in names if n not in state["finished"]]
             raise BudgetExceeded(f"{self.exceeded}: {len(left)} of {len(names)} units unfinished")
@@ -1115,7 +1133,7 @@ def check_arguments(entry: dict, profile="none") -> list[str]:
     return command
 
 
-def first_party_warning_policy(entry: dict) -> bool:
+def first_party_warning_policy(entry: dict, *, fatal=False) -> bool:
     """Read the CMake helper's private marker, never a source/target name.
 
     Walk option operands so a definition-looking include path cannot opt in.
@@ -1136,17 +1154,7 @@ def first_party_warning_policy(entry: dict) -> bool:
                 raise SelectionError("unsupported first-party warning policy marker: " + option + value)
             enabled = True
         index += 2 if arg in INPUT_VALUE_OPTIONS else 1
-    return enabled
-
-
-def compile_command(entry: dict, output: Path, ccache=False, warning_profile="none",
-                    fatal_profile=False) -> list[str]:
-    """Replay each variant exactly, then append the optional profile."""
-    strict = fatal_profile and first_party_warning_policy(entry)
-    # CI replays targets outside the helper with only their normal flags.
-    # The explicit local approximation remains independent of target policy.
-    command = check_arguments(entry, "none" if fatal_profile and not strict else warning_profile)
-    if strict:
+    if enabled and fatal:
         # CI enforces the complete contract independently of the local profile,
         # which deliberately preserves target-family calibration exceptions.
         if "-w" in command or "-Wno-everything" in command:
@@ -1162,6 +1170,17 @@ def compile_command(entry: dict, output: Path, ccache=False, warning_profile="no
             if flag.startswith("-Wno-") and flag not in {
                     "-Wno-error", "-Wno-fatal-errors", "-Wno-error=unused-parameter"}:
                 raise SelectionError(f"CI cannot enforce fatal warning categories with {flag}")
+    return enabled
+
+
+def compile_command(entry: dict, output: Path, ccache=False, warning_profile="none",
+                    fatal_profile=False) -> list[str]:
+    """Replay each variant exactly, then append the optional profile."""
+    strict = fatal_profile and first_party_warning_policy(entry, fatal=True)
+    # CI replays targets outside the helper with only their normal flags.
+    # The explicit local approximation remains independent of target policy.
+    command = check_arguments(entry, "none" if fatal_profile and not strict else warning_profile)
+    if strict:
         command += ["-Wall", "-Wextra", "-Wpedantic", "-Wunused", "-Wmissing-field-initializers",
                     "-Werror=all", "-Werror=extra", "-Werror=pedantic", "-Werror=shadow=global",
                     "-Werror=conversion", "-Werror=sign-conversion", "-Werror=narrowing",
@@ -1394,7 +1413,16 @@ def publish_ci_summary(destination: Path | None, report: dict) -> None:
             for label, records in report.get("command_variants", {}).items()}
         text = json.dumps(summary, sort_keys=True, indent=2, ensure_ascii=True)
         with destination.open("a", encoding="utf-8") as stream:
-            stream.write("\n### Fast compile / GCC + clang-tidy\n\n<pre>" +
+            stream.write("\n### Fast compile / GCC + clang-tidy\n\n")
+            if "header_coverage" in report:
+                coverage = report["header_coverage"]
+                done = coverage["compiled_count"]
+                left = coverage["left_for_full_build_count"]
+                stream.write(f"**{report['status']}**. "
+                             f"Compiled {done} file{'s' if done != 1 else ''}. "
+                             f"Left {left} file{'s' if left != 1 else ''} for the full build. "
+                             "See `header_coverage` for both lists.\n\n")
+            stream.write("<pre>" +
                          text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") +
                          "</pre>\n")
 
@@ -1525,6 +1553,144 @@ def load_tidy_timings(root: Path) -> dict[str, float]:
     return {name: float(seconds) for name, seconds in units.items()}
 
 
+def header_order(root: Path, files: set[Path], headers: set[Path]) -> dict[Path, int]:
+    """Use literal includes only to order probes. Compiler scans prove consumption."""
+    directories = {path.parent for path in headers}
+    # Public include/luminumbra/<module> headers have implementations under
+    # src/<library>/<module>. Private headers usually live beside their users.
+    modules = {path.parent.name for path in headers if path.is_relative_to(root / "include")}
+    names = {path.name for path in headers}
+    include = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\r\n]+)[>"]', re.M)
+
+    def priority(path):
+        if not path.is_file():
+            raise SelectionError(f"stale database entry for deleted TU: {path}")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        direct = any(Path(match[1]).name in names for match in include.finditer(text))
+        relative = path.relative_to(root)
+        same_module = path.parent in directories or bool(modules.intersection(relative.parts[:-1]))
+        return not direct, not same_module, relative.as_posix()
+
+    return {path: rank for rank, path in enumerate(sorted(files, key=priority))}
+
+
+class HeaderSelection:
+    """Plan whole files across both databases, keeping unknown consumers visible."""
+
+    def __init__(self, root: Path, databases: dict[str, list[dict]], headers: set[Path],
+                 jobs: int, timings: dict[str, float]):
+        self.root = root
+        self.databases = databases
+        self.jobs = jobs
+        self.timings = timings
+        self.headers = {checked_resolve(path) for path in headers}
+        self.counts = {label: Counter(e["file"] for e in entries)
+                       for label, entries in databases.items()}
+        self.candidates = set(self.counts["gcc"]) | set(self.counts["clang"])
+        self.order = header_order(root, self.candidates, self.headers)
+        self.consumers: set[Path] = set()
+        self.scanned = Counter()
+        self.stop_reason: str | None = None
+        self.replay: dict[str, list[dict]] = {}
+
+    def fit(self, files: set[Path], remaining: float) -> tuple[list[Path], float]:
+        """Keep all variants of each admitted file, including partly filled batches."""
+        chosen = []
+        gcc = clang = extra = cost = 0
+        for path in sorted(files, key=lambda p: (p not in self.consumers, self.order[p])):
+            next_gcc = gcc + self.counts["gcc"][path]
+            next_clang = clang + self.counts["clang"][path]
+            if next_gcc + next_clang > CI_REPLAY_VARIANT_BUDGET:
+                continue
+            recorded = self.timings.get(path.relative_to(self.root).as_posix(), 0)
+            slow = extra + max(0, recorded - CI_TIDY_SECONDS) * (next_clang - clang)
+            seconds = (math.ceil(next_gcc / self.jobs) * CI_COMPILE_SECONDS
+                       + math.ceil(next_clang / self.jobs) * CI_TIDY_SECONDS + slow)
+            if seconds + CI_REPLAY_MARGIN_SECONDS <= remaining:
+                chosen.append(path)
+                gcc, clang, extra, cost = next_gcc, next_clang, slow, seconds
+        return chosen, cost
+
+    def scan(self, budget: CiBudget) -> dict[str, list[set[Path]]]:
+        """Return database-ordered scans only when both databases are complete."""
+        tasks = [(label, index, entry) for label, entries in self.databases.items()
+                 for index, entry in enumerate(entries)]
+        tasks.sort(key=lambda task: self.order[task[2]["file"]])
+        jobs = max(self.jobs, min(CI_SCAN_JOBS, os.cpu_count() or 1))
+
+        def stop_after(batch, scans):
+            for (label, _, entry), found in zip(batch, scans, strict=True):
+                self.scanned[label] += 1
+                if self.headers & found:
+                    self.consumers.add(entry["file"])
+            if sum(self.scanned.values()) == len(tasks):
+                return False
+            left = budget.remaining()
+            fitting, cost = self.fit(self.consumers, left)
+            # Leave room for at least one replay batch and a final scan batch.
+            reserve = max(cost, CI_COMPILE_SECONDS + CI_TIDY_SECONDS)
+            if fitting and len(fitting) < len(self.consumers):
+                self.stop_reason = "confirmed consumers exceed the replay budget"
+            elif left <= reserve + 2 * CI_REPLAY_MARGIN_SECONDS:
+                self.stop_reason = "reserving time for replay"
+            return self.stop_reason is not None
+
+        scans = budget.map("scan-headers", lambda task: dependencies(task[2]), tasks, jobs,
+                           lambda _, task: task[0] + ":" + unit_name(self.root, task[2], task[1]),
+                           stop_after=stop_after)
+        if self.stop_reason:
+            budget.log(f"stopped after {len(scans)} of {len(tasks)} scans: {self.stop_reason}")
+            return {}
+        ordered = {label: [None] * len(entries) for label, entries in self.databases.items()}
+        for (label, index, _), found in zip(tasks, scans, strict=True):
+            ordered[label][index] = found
+        return ordered
+
+    def select_replay(self, candidates: set[Path], budget: CiBudget, report: dict) -> None:
+        self.candidates = candidates
+        # Deferring a file must not excuse a warning-policy violation. This
+        # check uses the database flags without launching compiler probes.
+        for entry in self.databases["gcc"]:
+            if entry["file"] in candidates:
+                first_party_warning_policy(entry, fatal=True)
+        chosen, cost = self.fit(candidates, budget.remaining())
+        rank = {path: index for index, path in enumerate(chosen)}
+        for label, entries in self.databases.items():
+            self.replay[label] = sorted((e for e in entries if e["file"] in rank),
+                                        key=lambda e: rank[e["file"]])
+        report["estimated_replay_seconds"] = cost
+        if self.stop_reason:
+            scope = (f"Dependency scans stopped early ({self.stop_reason}). "
+                     "Every configured file remains a possible consumer.")
+        elif any(report[label + "_selection"].get("full_selection") for label in self.databases):
+            scope = "Scans finished but could not narrow the set of possible consumers."
+        else:
+            scope = "Scans finished in both databases."
+        report["selection_explanation"] = (
+            f"{scope} Header replay selected {len(chosen)} of {len(candidates)} candidate files. "
+            "Confirmed consumers get priority, followed by other candidates in include and "
+            "module order.")
+
+    def coverage(self, report: dict) -> dict:
+        """Count a file as compiled only after every GCC variant has succeeded."""
+        finished = report["progress"]["unit_seconds"].get("compile", {})
+        compiled = Counter(entry["file"] for index, entry in enumerate(self.replay.get("gcc", []))
+                           if unit_name(self.root, entry, index) in finished)
+        done, left = [], []
+        for path in sorted(self.candidates):
+            name = path.relative_to(self.root).as_posix()
+            if compiled[path] and compiled[path] == self.counts["gcc"][path]:
+                done.append(name)
+            else:
+                left.append(name)
+        return {"compiled": done, "compiled_count": len(done),
+                "left_for_full_build": left, "left_for_full_build_count": len(left),
+                "confirmed_consumers": sorted(p.relative_to(self.root).as_posix()
+                                              for p in self.consumers),
+                "scan_complete": all(self.scanned[label] == len(entries)
+                                     for label, entries in self.databases.items())}
+
+
 def tidy_unjudged(root: Path, selected: list[dict], timings: dict[str, float],
                   remaining: float) -> dict[int, dict]:
     """Select the tidy units whose recorded time cannot fit the budget left.
@@ -1615,6 +1781,13 @@ def explain_selection(report: dict) -> str:
     return text
 
 
+def record_ci_selection(report: dict, root: Path, label: str, entries: list[dict]) -> None:
+    report["selected"][label] = [e["file"].relative_to(root).as_posix() for e in entries]
+    report["command_variants"][label] = [
+        {"file": e["file"].relative_to(root).as_posix(), "directory": str(e["directory"]),
+         "arguments": clean_arguments(e["arguments"])} for e in entries]
+
+
 def ci_checks(args, root: Path) -> int:
     try:
         return _ci_checks(args, root)
@@ -1645,6 +1818,7 @@ def _ci_checks(args, root: Path) -> int:
     global _ACTIVE_BUDGET
     _ACTIVE_BUDGET = budget
     namespace_before = os.environ.get("CCACHE_NAMESPACE")
+    header_plan = None
     try:
         if job_started is not None:
             budget.log(f"{job_elapsed:.0f}s of the job already used; time budget {seconds:g}s")
@@ -1686,6 +1860,7 @@ def _ci_checks(args, root: Path) -> int:
                    "translation units; the selection below is the real one")
         tracked = [root / os.fsdecode(p) for p in subprocess.check_output(
             ["git", "ls-files", "-z"], cwd=root).split(b"\0") if p]
+        timings = load_tidy_timings(root)
         # Only a changed header or template could need these scans again.
         scan_id, raw_scans = None, {}
         if getattr(args, "scan_file", None) and args.output and any(
@@ -1694,6 +1869,14 @@ def _ci_checks(args, root: Path) -> int:
                 scan_id = scan_identity(root, databases)
             except (OSError, ValueError) as error:
                 budget.log(f"cannot identify inputs for scan reuse: {error}")
+        # Source changes need exhaustive proof in each compiler, even alongside
+        # a header. Keep the existing full-selection route for build inputs.
+        headers = {p for p in changed if p.suffix.lower() in HEADER_SUFFIXES}
+        if headers and all(p.suffix.lower() not in SOURCE_SUFFIXES
+                           and not requires_full_selection(p.relative_to(root))
+                           for p in changed - headers):
+            header_plan = HeaderSelection(root, databases, headers, args.jobs, timings)
+            raw_scans = header_plan.scan(budget)
         selections = {}
         for label, entries in databases.items():
             build = builds[label]
@@ -1701,6 +1884,8 @@ def _ci_checks(args, root: Path) -> int:
             # as standalone TUs. Its coverage refusal precedes expensive replay
             # and cannot be bypassed by the replay deferral budget.
             def scan_runner(function, items, jobs, label=label):
+                if header_plan:
+                    return raw_scans[label]
                 jobs = max(jobs, min(CI_SCAN_JOBS, os.cpu_count() or 1))
                 scans = budget.map("scan-" + label, function, items, jobs,
                                    lambda index, entry: unit_name(root, entry, index))
@@ -1710,26 +1895,37 @@ def _ci_checks(args, root: Path) -> int:
             # A full selection that must prove nothing is deferred whenever this
             # database alone exceeds the replay budget, so scanning it is pure
             # delay (the 32-minute silent run): skip the scans in that case.
-            selected, selection = select(root, entries, changed, args.jobs, build,
-                                         scan_runner=scan_runner,
-                                         scan_full=len(entries) <= CI_REPLAY_VARIANT_BUDGET)
-            budget.log(f"{label}: selected {len(selected)} of {len(entries)} command variants "
+            if header_plan and header_plan.stop_reason:
+                # A partial scan cannot rule out any indirect or generated
+                # consumer. Keep every file as a candidate for the full build.
+                selected = entries
+                selection = {"full_selection": True, "scan_variants": header_plan.scanned[label],
+                             "selection_fallback": [header_plan.stop_reason]}
+            else:
+                selected, selection = select(root, entries, changed, args.jobs, build,
+                                             scan_runner=scan_runner,
+                                             scan_full=len(entries) <= CI_REPLAY_VARIANT_BUDGET)
+            action = "considering" if header_plan else "selected"
+            budget.log(f"{label}: {action} {len(selected)} of {len(entries)} command variants "
                        f"(full_selection={selection.get('full_selection')}, "
                        f"scan_skipped={selection.get('scan_skipped', False)}, "
                        f"fallback={selection.get('selection_fallback') or 'none'})")
             selections[label] = selected
             report[label + "_selection"] = selection
-            report["selected"][label] = [e["file"].relative_to(root).as_posix() for e in selected]
-            report["command_variants"][label] = [
-                {"file": e["file"].relative_to(root).as_posix(), "directory": str(e["directory"]),
-                 "arguments": clean_arguments(e["arguments"])} for e in selected]
-            configured = {e["file"] for e in entries}
-            configured.update(root / p for p in selection.get("included_sources", []))
-            missing = sorted(p.relative_to(root).as_posix() for p in tracked
-                             if p.suffix.lower() in SOURCE_SUFFIXES and first_party(p.relative_to(root))
-                             and checked_resolve(p) not in configured)
-            if selection.get("scan_skipped"):
+            if not header_plan:
+                # Keep the first selection visible if the other compiler fails.
+                record_ci_selection(report, root, label, selected)
+            if header_plan and header_plan.stop_reason:
+                missing = "not evaluated: incomplete header dependency scans"
+            elif selection.get("scan_skipped"):
                 missing = "not evaluated: dependency scan skipped for a deferred full selection"
+            else:
+                configured = {e["file"] for e in entries}
+                configured.update(root / p for p in selection.get("included_sources", []))
+                missing = sorted(p.relative_to(root).as_posix() for p in tracked
+                                 if p.suffix.lower() in SOURCE_SUFFIXES
+                                 and first_party(p.relative_to(root))
+                                 and checked_resolve(p) not in configured)
             report["unsupported_configurations"].append({label + "_unconfigured_sources": missing})
         # Union the dependency-expanded file selections across compiler contexts.
         # Replay every variant in each database; a cross-context missing TU fails.
@@ -1737,11 +1933,15 @@ def _ci_checks(args, root: Path) -> int:
         for label, entries in databases.items():
             if union - {e["file"] for e in entries}:
                 raise SelectionError(f"selected TU missing from {label} database")
-            selections[label] = [e for e in entries if e["file"] in union]
-            report["selected"][label] = [e["file"].relative_to(root).as_posix() for e in selections[label]]
-            report["command_variants"][label] = [
-                {"file": e["file"].relative_to(root).as_posix(), "directory": str(e["directory"]),
-                 "arguments": clean_arguments(e["arguments"])} for e in selections[label]]
+        if header_plan:
+            header_plan.select_replay(union, budget, report)
+            selections = header_plan.replay
+        else:
+            report["selection_explanation"] = explain_selection(report)
+            for label, entries in databases.items():
+                selections[label] = [e for e in entries if e["file"] in union]
+        for label, entries in selections.items():
+            record_ci_selection(report, root, label, entries)
         gcc = selections["gcc"]
         # Admission and identity precede budget deferral. In particular, a
         # warning-policy refusal or unsafe Clang replay cannot become success.
@@ -1759,7 +1959,6 @@ def _ci_checks(args, root: Path) -> int:
         report["command_fingerprint"] = hashlib.sha256(
             json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
         report["cache_namespace"] = ci_cache_key(root, gcc, tracked)
-        timings = load_tidy_timings(root)
         report["selected_count"] = sum(len(selected) for selected in selections.values())
         report["replay_variant_budget"] = CI_REPLAY_VARIANT_BUDGET
         first = [f"{label}:{e['file'].relative_to(root).as_posix()}"
@@ -1772,8 +1971,12 @@ def _ci_checks(args, root: Path) -> int:
                 publish_ci_scans(args.scan_file, args.output, scan_id, raw_scans)
             except (OSError, ValueError) as error:
                 budget.log(f"cannot pass scans to the strict ratchet: {error}")
-        report["selection_explanation"] = explain_selection(report)
         budget.log(report["selection_explanation"])
+        if header_plan and not gcc:
+            report["status"] = "deferred"
+            report["reason"] = ("No complete file fits the remaining time and variant budget. "
+                                "All candidates are left for the full required builds.")
+            return 0
         if report["selected_count"] > CI_REPLAY_VARIANT_BUDGET:
             report["status"] = "deferred"
             report["reason"] = (
@@ -1821,7 +2024,12 @@ def _ci_checks(args, root: Path) -> int:
                                 "left after the scans and compiles; the required clang-tidy shards judge it")
             print(f"fast checks: {CI_UNJUDGED_RESULT}: {names}", file=sys.stderr)
             return CI_UNJUDGED_EXIT_STATUS
-        report["status"] = "passed" if union else "No native work selected."
+        if header_plan and (header_plan.stop_reason or len({e["file"] for e in gcc}) < len(union)):
+            report["status"] = "partial"
+            report["reason"] = ("Only the selected files were compiled and linted. "
+                                "The full required builds cover the remaining candidates.")
+        else:
+            report["status"] = "passed" if union else "No native work selected."
         return 0
     except BudgetExceeded as error:
         report["status"] = CI_BUDGET_RESULT
@@ -1836,6 +2044,8 @@ def _ci_checks(args, root: Path) -> int:
     finally:
         report[phase] = round(time.monotonic() - started, 3)
         report["progress"] = budget.snapshot()
+        if header_plan:
+            report["header_coverage"] = header_plan.coverage(report)
         if namespace_before is None:
             os.environ.pop("CCACHE_NAMESPACE", None)
         else:
