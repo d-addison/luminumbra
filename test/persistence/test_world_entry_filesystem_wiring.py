@@ -888,8 +888,10 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
 
     def test_far_cache_drains_before_saves_cleanup_and_live_preset_changes(self):
         source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
-        pause = source.split('} else if (act == "quit") {', 1)[1].split(
-            'SetGameState(window, gameStateManager, GameState::MAIN_MENU)', 1)[0]
+        callback = body(source, "WirePauseMenu(window, *g_uiManager, [&]")
+        self.assertIn("together->Leave();", body(callback, "if (gameSession.visiting())"))
+        pause = body(callback, "} else {")
+        self.assertEqual(body(pause, "if (!session_persistence_allowed())").strip(), "return;")
         self.assertLess(pause.index("if (!session_persistence_allowed())"),
                         pause.index("prepare_world_entry();"))
         self.assertLess(pause.index("renderPipeline.wait_for_accepted_far_tile_writes();"),

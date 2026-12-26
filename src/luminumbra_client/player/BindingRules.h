@@ -26,40 +26,62 @@ namespace Luminumbra::Client {
     const auto pair = [a, b](InputAction x, InputAction y) {
         return (a == x && b == y) || (a == y && b == x);
     };
-    // Ascent and descent apply only in noclip, jump and crouch only while walking.
+    // The keyboard layout also uses the jumping and crouching keys for vertical motion.
     return pair(InputAction::Jump, InputAction::NoclipUp) ||
            pair(InputAction::Jump, InputAction::NoclipDown) ||
            pair(InputAction::Crouch, InputAction::NoclipUp) ||
            pair(InputAction::Crouch, InputAction::NoclipDown);
 }
 
-// Mouse and controller buttons are fewer than keys. An action that works only in noclip or
-// the free camera may also share a button with a body action, which works in neither.
-[[nodiscard]] constexpr bool WorksDetachedOnly(InputAction action) {
+// Mouse bindings retain the existing vertical movement aliases.
+[[nodiscard]] constexpr bool MayAliasMouseAction(InputAction action) {
     return action == InputAction::NoclipUp || action == InputAction::NoclipDown ||
            action == InputAction::Screenshot;
 }
 [[nodiscard]] inline bool MayShareButton(InputAction a, InputAction b) {
     return MayShareKey(a, b) ||
-           (WorksDetachedOnly(a) && !WorksDetachedOnly(b) && HasBodyMeaning(b)) ||
-           (WorksDetachedOnly(b) && !WorksDetachedOnly(a) && HasBodyMeaning(a));
+           (MayAliasMouseAction(a) && !MayAliasMouseAction(b) && HasBodyMeaning(b)) ||
+           (MayAliasMouseAction(b) && !MayAliasMouseAction(a) && HasBodyMeaning(a));
 }
 
-[[nodiscard]] constexpr bool PadCameraOnly(InputAction action) {
-    return action == InputAction::ToggleFreeCamera || action == InputAction::Screenshot;
-}
-
-[[nodiscard]] inline bool MaySharePadButton(InputAction a, InputAction b) {
+// Both capture and loading check the whole gesture, including buttons held as modifiers.
+[[nodiscard]] constexpr bool MaySharePadButton(InputAction a,
+                                               const Input::PadBinding& left,
+                                               InputAction b,
+                                               const Input::PadBinding& right) {
     const auto pair = [&](InputAction x, InputAction y) {
         return (a == x && b == y) || (a == y && b == x);
     };
-    if (PadCameraOnly(a) || PadCameraOnly(b)) {
-        return PadCameraOnly(a) != PadCameraOnly(b);
+    if (Input::CameraOnly(a) != Input::CameraOnly(b) &&
+        !Input::CameraMotion(Input::CameraOnly(a) ? b : a)) {
+        return true;
     }
-    return MayShareButton(a, b) || pair(InputAction::Pack, InputAction::PutAway) ||
-           pair(InputAction::NextTool, InputAction::NoclipUp) ||
-           (Input::ToolMayReplace(a) && Input::ToolMayReplace(b) &&
-            Input::ToolOf(a) != Input::ToolOf(b));
+    if (left == right) {
+        // Vertical movement also reaches a swimming body. Only the tool tap yields to ascent.
+        return pair(InputAction::NextTool, InputAction::NoclipUp) ||
+               pair(InputAction::Pack, InputAction::PutAway) ||
+               (Input::ToolMayReplace(a) && Input::ToolMayReplace(b) &&
+                Input::ToolOf(a) != Input::ToolOf(b));
+    }
+    if (left.modifier && right.modifier) {
+        return left.modifier != right.button || right.modifier != left.button;
+    }
+    // A plain verb on the modifier would fire before the chord could claim it. Only
+    // continuous vertical motion and the deferred tool tap are safe there.
+    const auto compatible =
+        [](InputAction action, const Input::PadBinding& plain, const Input::PadBinding& chord) {
+            if (!chord.modifier) {
+                return true;
+            }
+            if (chord.modifier == plain.button) {
+                return action == InputAction::NextTool || action == InputAction::NoclipUp ||
+                       action == InputAction::NoclipDown;
+            }
+            // Shortcuts run before the plain primary can be shadowed.
+            return plain.button != chord.button ||
+                   (action != InputAction::Pause && !Input::CameraOnly(action));
+        };
+    return compatible(a, left, right) && compatible(b, right, left);
 }
 
 // "FarmCycleSpecies" -> "farm cycle species". A few names need more than their words.

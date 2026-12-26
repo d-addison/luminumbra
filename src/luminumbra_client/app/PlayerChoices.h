@@ -30,11 +30,7 @@ struct HudState;
 ActionPrompt(const HudState& hud, const LocalBodyHost& player, InputAction action);
 [[nodiscard]] std::string FarmHint(const HudState& hud, const LocalBodyHost& player);
 
-struct PadBinding {
-    Input::GamepadButton button{};
-    std::optional<Input::GamepadButton> modifier;
-    bool operator==(const PadBinding&) const = default;
-};
+using Input::PadBinding;
 
 // "LeftBumper+A" in the settings file. Empty text means no button.
 [[nodiscard]] std::string PadBindingText(const std::optional<PadBinding>& binding);

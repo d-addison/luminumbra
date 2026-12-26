@@ -40,6 +40,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/LocalBodySession.h"
 #include "app/MenuScreens.h"
 #include "app/PlayerChoices.h"
+#include "app/PlayerVerbs.h"
 #include "app/ProcgenPalettes.h"
 #include "app/PropSounds.h"
 #include "app/PropUse.h"
@@ -1292,63 +1293,6 @@ static void PlayEvent(Luminumbra::Client::IAudioManager& audio,
         audio.PlayOneShot(event, at);
 }
 
-struct PlayerVerbs {
-    ClientAppContext& app;
-    GLFWwindow* window;
-    const UiInputRouter& router;
-    const Luminumbra::Client::LocalBodyHost& player;
-    Luminumbra::Rendering::Camera& camera;
-    Luminumbra::Client::IAudioManager* audio;
-    Luminumbra::world::GameSession& session;
-    // Where the action ray starts: the settled eye of the own body, as the host works it out,
-    // and else the camera. The camera is smoothed on its way there.
-    std::optional<glm::vec3> ray = {};
-
-    [[nodiscard]] glm::vec3 Eye() const {
-        return ray ? *ray : glm::vec3(camera.Position);
-    }
-    [[nodiscard]] bool Down(int key) const {
-        return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
-    }
-    // The action's key, or the mouse or controller button the player gave it.
-    [[nodiscard]] bool Down(Luminumbra::Client::InputAction action) const {
-        return Down(player.key(action)) || player.DeviceHeld(action);
-    }
-    [[nodiscard]] bool Pressed(Luminumbra::Client::InputAction action, bool& previous) const {
-        const bool now = Down(action);
-        const bool fired = now && !previous;
-        previous = now;
-        return fired;
-    }
-    [[nodiscard]] bool PlantPressed() const {
-        using IA = Luminumbra::Client::InputAction;
-        const int key = player.key(IA::FarmPlant);
-        const bool busy = !app.hud.game->usePrompt.empty() && key == player.key(IA::Interact);
-        return app.interactions.PlantPressed(Down(key), busy, player.DeviceHeld(IA::FarmPlant));
-    }
-    // What a prompt calls an action: the controller button if the controller was used last.
-    [[nodiscard]] std::string Label(Luminumbra::Client::InputAction action) const {
-        return ActionPrompt(app.hud, player, action);
-    }
-    // False when the sound engine has nothing for it, so the older recording plays instead.
-    bool Send(Luminumbra::Client::Audio::WorldSound sound, const glm::vec3& at) const {
-        sound.state.position = at;
-        return Luminumbra::Client::Audio::SendWorldSound(
-            audio->Sounds(), audio->PhysicalMaterials(), sound, app.audio.world.gaps);
-    }
-    void Play(const char* event, const glm::vec3& at) const {
-        if (audio && !Send({.event = event, .material = {}}, at))
-            audio->PlayOneShot(event, at);
-    }
-    void Strike(std::string_view material, const char* recording, const glm::vec3& at) const {
-        if (audio && !Send({.event = {},
-                            .material = std::string(material),
-                            .contact = Luminumbra::Client::Audio::SurfaceContact::Impact},
-                           at))
-            audio->PlayOneShot(recording, at);
-    }
-};
-
 static void UpdateFarmSpecies(ClientAppContext& g_app,
                               const std::filesystem::path& root_dir,
                               double frame_seconds) {
@@ -1363,40 +1307,6 @@ static void UpdateFarmSpecies(ClientAppContext& g_app,
         LUMINUMBRA_CORE_WARN("Farm species: {}", error);
     if (species_update == SpeciesUpdate::Recovered)
         LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
-}
-
-// FarmCycleSpecies (V) cycles the selected species to plant.
-static void CycleFarmSpecies(const PlayerVerbs& verbs) {
-    auto& hud = verbs.app.hud;
-    const auto& species = hud.game->farmSpecies.all();
-    if (!verbs.Pressed(Luminumbra::Client::InputAction::FarmCycleSpecies,
-                       verbs.app.interactions.farmCycleSpecies) ||
-        species.empty())
-        return;
-    hud.game->farmSelectedSpecies =
-        (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
-    if (verbs.audio)
-        verbs.audio->PlayOneShot2D("ui_button_click");
-    LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
-                         species[static_cast<std::size_t>(hud.game->farmSelectedSpecies)].id);
-}
-
-static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
-    auto& hud = verbs.app.hud;
-    const auto& species = hud.game->farmSpecies.all();
-    if (species.empty())
-        return;
-    const std::uint64_t tick = verbs.session.GetSimulationTickCount();
-    const luminumbra::foliage::SpeciesTemplate& tmpl =
-        species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()];
-    auto rng = luminumbra::core::DeterministicRng::seeded(
-        luminumbra::foliage::kPlantSeedOffset,
-        static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.x * 8.0f)),
-        static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
-    if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
-        return;
-    verbs.Play(VerbEvent::kPlant, glm::vec3(aim.x, aim.y, aim.z));
-    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
 // For trying a fire: a stand-in hearth on the ground two metres ahead of the player.
@@ -1455,110 +1365,6 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
                                        verbs.Label(IA::InteractOther),
                                        game.hearthUse.Progress());
     return true;
-}
-
-struct FoodUse {
-    std::uint64_t body = 0;
-    const Luminumbra::world::SessionHands* hands = nullptr; // what a visitor carries
-    std::function<void()> eat;                              // asks the simulation
-};
-
-// The use key on the plant or wild tree at `aim`, or else on the food in the hand, with its
-// prompt. Null `aim`: the player looks at no ground. `busy`: the key means something else.
-static std::optional<Luminumbra::Client::App::PlantVerb> UsePlantOrFood(const PlayerVerbs& verbs,
-                                                                        const Luminumbra::Vec3* aim,
-                                                                        bool busy,
-                                                                        const FoodUse& food) {
-    using IA = Luminumbra::Client::InputAction;
-    namespace App = Luminumbra::Client::App;
-    auto& game = *verbs.app.hud.game;
-    const std::string use_key = verbs.Label(IA::Interact);
-    const bool use = verbs.Down(IA::Interact);
-    const bool pressed = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
-    const auto* world = verbs.session.GetWorldSystem();
-    game.needsBody = food.body;
-    const auto chosen = App::ChoosePlantOrFood(
-        busy,
-        world && aim && !busy ? game.plantUse.OfferAt(verbs.session.GetRegistry(), *world, *aim)
-                              : std::nullopt,
-        busy ? std::nullopt : App::FoodAtHand(verbs.session, food.body, food.hands));
-    if (chosen.plant) {
-        const auto verb = game.plantUse.Update(*chosen.plant, use, glfwGetTime());
-        game.usePrompt = App::PlantPrompt(*chosen.plant, use_key, game.plantUse.Progress());
-        return verb;
-    }
-    game.plantUse.Leave(use);
-    if (chosen.food) {
-        game.usePrompt = App::EatPrompt(*chosen.food, use_key);
-        if (pressed)
-            food.eat();
-    }
-    return std::nullopt;
-}
-
-// Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
-// via the deterministic FarmingSystem verbs (FarmingController).
-static void HandleFarmingVerbs(const PlayerVerbs& verbs,
-                               ProcgenPlantState& g_procgen,
-                               bool busy,
-                               const FoodUse& food) {
-    using IA = Luminumbra::Client::InputAction;
-    CycleFarmSpecies(verbs);
-    const auto& camera = verbs.camera;
-    const glm::vec3 ahead = glm::normalize(glm::vec3(camera.Front.x, 0.0f, camera.Front.z));
-    const glm::vec3 aimXZ = glm::vec3(camera.Position) + ahead * 3.0f;
-    const auto* world = verbs.session.GetWorldSystem();
-    const float aimY = world ? world->GetTerrainHeightAt(aimXZ.x, aimXZ.z) : aimXZ.y;
-    const Luminumbra::Vec3 aim(aimXZ.x, aimY, aimXZ.z);
-    const glm::vec3 aimSnd(aim.x, aim.y, aim.z);
-    auto& registry = verbs.session.GetRegistry();
-    auto& farming = verbs.app.hud.game->farming;
-    auto& held = verbs.app.interactions;
-    using PlantVerb = Luminumbra::Client::App::PlantVerb;
-    const auto used = UsePlantOrFood(verbs, &aim, busy, food);
-    if (verbs.PlantPressed()) {
-        PlantAtAim(verbs, aim);
-    }
-    // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
-    // PROMOTE it to a sim plant first (unification: one continuum).
-    bool promoted = false;
-    const auto pick = [&]() -> entt::entity {
-        entt::entity e = luminumbra::foliage::FarmingController::NearestPlant(registry, aim, 3.0f);
-        if (e != entt::null)
-            return e;
-        e = PromoteNearestScatter(
-            g_procgen, registry, aim, 3.0f, verbs.session.GetSimulationTickCount());
-        if (e != entt::null) {
-            promoted = true;
-            verbs.Play(VerbEvent::kPlant, aimSnd);
-            LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
-            return e;
-        }
-        return world ? PlantToTend(registry, *world, aim, verbs.session.GetSimulationTickCount())
-                     : e;
-    };
-    const auto asked = [&](IA key, bool& previous, PlantVerb verb) {
-        return verbs.Pressed(key, previous) || used == verb;
-    };
-    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water) && farming.Water(registry, pick()))
-        verbs.Play(VerbEvent::kWater, aimSnd);
-    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed) &&
-        farming.Fertilize(registry, pick()))
-        verbs.Play(VerbEvent::kFertilize, aimSnd);
-    if (asked(IA::FarmHarvest, held.farmHarvest, PlantVerb::Harvest)) {
-        const auto hr = luminumbra::game::HarvestIntoWorld(verbs.session, farming, pick());
-        if (hr.harvestable) {
-            verbs.Play(VerbEvent::kHarvest, aimSnd);
-            LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
-                                 hr.yield,
-                                 hr.seeds,
-                                 farming.harvests);
-        }
-    }
-    // A promotion suppressed a scatter instance -> rebuild the scatter cache so
-    // the next composite re-bake (RebakeAllPlants) drops the now-promoted dup.
-    if (promoted)
-        BakeProcgenPlants(g_procgen);
 }
 
 // Digging picks its sample from the material we're cutting into.
@@ -1708,39 +1514,6 @@ static bool HandlePropVerbs(
     else if (use && sight)
         send(App::PropVerb::PickUp, sight->aim);
     return held || sight;
-}
-
-// Open the container in front of the player with the use key, open the pack anywhere, and put the
-// held item away. True while the use key means a container.
-static bool HandleContainerVerbs(const PlayerVerbs& verbs,
-                                 const Luminumbra::Client::App::ContainerHands& hands,
-                                 bool busy,
-                                 double now) {
-    using IA = Luminumbra::Client::InputAction;
-    namespace App = Luminumbra::Client::App;
-    auto& game = *verbs.app.hud.game;
-    auto& edges = verbs.app.interactions;
-    const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
-    verbs.app.hud.putAwayPossible = App::ContainerScreen::CanPutAway(hands);
-    if (verbs.Pressed(IA::PutAway, edges.putAway))
-        game.containerScreen.PutAway(hands, now);
-    if (verbs.Pressed(IA::Pack, edges.pack) && game.containerScreen.OpenPack(hands)) {
-        App::SetContainerOpen(verbs.window, App::ContainerScreen::kPackOnly);
-        return true;
-    }
-    const auto* seen =
-        busy
-            ? nullptr
-            : App::ContainerInSight(hands, glm::dvec3(verbs.Eye()), glm::dvec3(verbs.camera.Front));
-    if (!seen)
-        return false;
-    game.usePrompt =
-        App::ContainerPrompt(*seen, *verbs.session.PlacedContainers(), verbs.Label(IA::Interact));
-    if (use) {
-        game.containerScreen.Open(hands, seen->id, now);
-        Luminumbra::Client::App::SetContainerOpen(verbs.window, seen->id);
-    }
-    return true;
 }
 
 // Every frame in a world, also while the container's page owns the input.

@@ -330,11 +330,18 @@ Input::GamepadFrame PollGamepad(GLFWwindow* window,
 
     const auto frame = pad.Poll(gate);
     hud.pad = frame.connected ? &pad : nullptr;
-    if (frame.disconnected_event) {
-        // A keyboard event may have changed the hints during a controller hold.
-        if (player && player->PadHeld(InputAction::Interact)) {
+    // A late modifier takes a plain use button away before its physical release.
+    // For a bound chord either release is a legitimate end to the interaction.
+    if (player && player->PadHeld(InputAction::Interact)) {
+        const auto use = PadBindingOf(pad.Bindings(), InputAction::Interact);
+        const bool taken = use && !use->modifier &&
+                           pad.NavigationHeld().test(static_cast<std::size_t>(use->button)) &&
+                           !frame.held.test(static_cast<std::size_t>(InputAction::Interact));
+        if (frame.disconnected_event || taken) {
             CancelWorldUse(hud);
         }
+    }
+    if (frame.disconnected_event) {
         hud.padLast = false;
         hud.rebindPadModifier = -1;
         if (hud.game) {
@@ -372,9 +379,10 @@ void DispatchUiNavigation(GLFWwindow* window, Input::GamepadInput& pad) {
     if (b.systemConfig && std::exchange(b.app->hud.padBindingsChanged, false))
         pad.Bindings() = ResolvePadBindings(*b.systemConfig);
     if (b.app->hud.rebindCaptureAction >= 0) {
-        if (b.window_focused && b.systemConfig && CapturePadBinding(*b.app, *b.systemConfig, pad) &&
-            b.uiManager && *b.uiManager) {
-            (*b.uiManager)->RefreshDeveloperSettings();
+        if (b.window_focused && b.systemConfig && CapturePadBinding(*b.app, *b.systemConfig, pad)) {
+            if (b.uiManager && *b.uiManager) {
+                (*b.uiManager)->RefreshDeveloperSettings();
+            }
             RefreshInputOwnership(window);
         }
         return;
@@ -636,14 +644,6 @@ void UpdateFreeCamera(GLFWwindow* window, float seconds) {
     auto& view = b.app->hud.freeCamera;
     if (!camera || !view.active())
         return;
-    const auto held = [&](InputAction action) {
-        const int key = PlayerKey(b, action);
-        return key >= 0 && (!b.router || b.router->FreeCameraKeyAllowed(key)) &&
-               glfwGetKey(window, key) == GLFW_PRESS;
-    };
-    const auto axis = [&](InputAction positive, InputAction negative) {
-        return (held(positive) ? 1.0f : 0.0f) - (held(negative) ? 1.0f : 0.0f);
-    };
     Input::CameraSticks sticks;
     if (b.router && b.router->NavigationOwner() == InputOwner::FreeCamera && b.app->hud.pad) {
         sticks = b.app->hud.pad->CameraInput(b.router->Revision());
@@ -655,11 +655,20 @@ void UpdateFreeCamera(GLFWwindow* window, float seconds) {
             view.Look(*camera, sticks.look.x * pixels, sticks.look.y * sign * pixels);
         }
     }
+    const auto held = [&](InputAction action) {
+        const int key = PlayerKey(b, action);
+        return key >= 0 && (!b.router || b.router->FreeCameraKeyAllowed(key)) &&
+               glfwGetKey(window, key) == GLFW_PRESS;
+    };
+    const auto axis = [](bool positive, bool negative) {
+        return (positive ? 1.0f : 0.0f) - (negative ? 1.0f : 0.0f);
+    };
     view.Move(*camera,
-              {axis(InputAction::MoveRight, InputAction::MoveLeft) + sticks.move.x,
-               axis(InputAction::NoclipUp, InputAction::NoclipDown),
-               axis(InputAction::MoveForward, InputAction::MoveBack) + sticks.move.y},
-              held(InputAction::Sprint),
+              {axis(held(InputAction::MoveRight), held(InputAction::MoveLeft)) + sticks.move.x,
+               axis(held(InputAction::NoclipUp) || sticks.up,
+                    held(InputAction::NoclipDown) || sticks.down),
+               axis(held(InputAction::MoveForward), held(InputAction::MoveBack)) + sticks.move.y},
+              held(InputAction::Sprint) || sticks.fast,
               seconds);
     view.Apply(*camera);
 }

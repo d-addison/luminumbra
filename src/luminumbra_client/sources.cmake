@@ -315,6 +315,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/PropUse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/StandInShapes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerChoices.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/app/PlayerVerbs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/LocalBodySession.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/BoxFigure.cpp
     ${CMAKE_CURRENT_LIST_DIR}/app/PlayerStandIns.cpp

@@ -105,10 +105,22 @@ class PlayTogetherWiring(unittest.TestCase):
         self.assertIn("gameSession ? &gameSession.scene() : nullptr", call[:900])
 
     def test_quitting_a_visit_does_not_save_it(self):
-        visit = between(self.main, 'act == "quit" && gameSession.visiting()',
-                        'else if (act == "quit")')
-        self.assertIn("together->Leave()", visit)
+        callbacks = read("luminumbra_client/app/InputCallbacks.cpp")
+        self.assertIn('else if (action == "quit" && on_quit) { on_quit(); }', callbacks)
+        callback = between(self.main, "WirePauseMenu(window, *g_uiManager, [&]", "});")
+        visit = between(callback, "if (gameSession.visiting())", "} else {")
+        self.in_order(visit, "together->Leave()", "SetGamePaused(window, false)")
         self.assertNotIn("Save", visit)
+        self.in_order(callback, "} else {", "if (!session_persistence_allowed()) { return; }",
+                      "gameSession->SaveWorld()", "GameState::MAIN_MENU")
+
+    def test_solo_and_visit_dispatch_world_input(self):
+        visit = between(self.main, "static void HandleVisitVerbs(", "static void ShowVisitAnswers(")
+        self.in_order(visit, "HandleContainerVerbs(", "UsePlantOrFood(",
+                      "if (verbs.PlantPressed()) { send(Kind::Plant); }")
+        play = between(self.main, "static void HandlePlayerVerbs(", "HandleTerraformVerbs(verbs);")
+        self.in_order(play, "HandleVisitVerbs(", "return;", "HandleContainerVerbs(",
+                      "HandleFarmingVerbs(")
 
 
 if __name__ == "__main__":

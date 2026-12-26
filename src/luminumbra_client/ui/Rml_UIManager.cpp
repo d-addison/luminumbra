@@ -2292,7 +2292,7 @@ void RmlUiManager::BindSettingsListeners(Rml::ElementDocument* document) {
                         pad ? "Press a controller button, or hold a bumper and press one. "
                               "Delete removes it, Escape cancels."
                             : "Press a key or a mouse button. Delete removes the mouse button, "
-                              "Escape cancels.");
+                              "Escape or B on the controller cancels.");
                 const auto& begin =
                     pad ? m_settingsBridge.BeginPadRebind : m_settingsBridge.BeginRebind;
                 if (begin)

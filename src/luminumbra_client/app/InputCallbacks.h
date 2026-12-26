@@ -92,7 +92,7 @@ void SetContainerOpen(GLFWwindow* window, std::uint32_t container);
 // Enters the free camera from the current view, or leaves it and restores that view.
 // Entering is refused outside a world and while paused.
 void SetFreeCamera(GLFWwindow* window, bool active);
-// Flies the free camera from movement keys and controller sticks.
+// Flies the free camera from movement keys, sticks and the camera's controller bindings.
 // Call once per frame after the player and world updates. No effect while inactive.
 void UpdateFreeCamera(GLFWwindow* window, float seconds);
 

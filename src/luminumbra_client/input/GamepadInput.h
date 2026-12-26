@@ -143,6 +143,15 @@ enum class PadTool : std::uint8_t {
            action == InputAction::PutAway;
 }
 
+[[nodiscard]] constexpr bool CameraOnly(InputAction action) {
+    return action == InputAction::ToggleFreeCamera || action == InputAction::Screenshot;
+}
+
+[[nodiscard]] constexpr bool CameraMotion(InputAction action) {
+    return action == InputAction::NoclipUp || action == InputAction::NoclipDown ||
+           action == InputAction::Sprint;
+}
+
 // How long View is held to put the held thing away.
 inline constexpr double kPadHoldSeconds = 0.5;
 
@@ -151,17 +160,21 @@ struct PadModeContext {
     double seconds = 0.0;           // a clock that only increases
     bool put_away_possible = false; // a held thing and a container in reach
     bool noclip = false;
-    bool swimming = false; // the next-tool button swims up instead
+    bool swimming = false; // ascent takes precedence over a shared tool button
+};
+
+struct PadBinding {
+    GamepadButton button{};
+    std::optional<GamepadButton> modifier;
+    bool operator==(const PadBinding&) const = default;
 };
 
 // Rebindable action to button map. Several actions may share a button.
 //
 // An action may also be bound as a chord: a modifier button held while the action button
-// goes down. A chord is held while both buttons are held, and pressed only when its action
-// button goes down while the modifier is already held. While a modifier is held, a plain
-// binding on a button that also completes a chord with that modifier is shadowed, and so is
-// the modifier's own plain binding while one of its chords (or the analog lean) is engaged.
-// A chord owns both plain buttons until each is physically released.
+// goes down. Only a fresh action press starts a chord, which ends when either button
+// comes up. A chord (including an analog lean) suppresses both plain buttons until
+// each is physically released.
 class GamepadBindings {
 public:
     GamepadBindings();
@@ -173,6 +186,9 @@ public:
     void Unbind(InputAction action);
     std::optional<GamepadButton> Get(InputAction action) const;
     std::optional<GamepadButton> Modifier(InputAction action) const;
+    [[nodiscard]] bool Same(InputAction a, InputAction b) const {
+        return Get(a) == Get(b) && Modifier(a) == Modifier(b);
+    }
 
 private:
     static constexpr std::uint8_t kUnbound = 0xff;
@@ -192,6 +208,9 @@ struct GamepadGate {
 struct CameraSticks {
     StickValue move;
     StickValue look;
+    bool up = false;
+    bool down = false;
+    bool fast = false;
 };
 
 struct GamepadFrame {
@@ -239,9 +258,7 @@ public:
     GamepadBindings& Bindings() {
         return m_bindings;
     }
-    void SetModeContext(const PadModeContext& context) {
-        m_context = context;
-    }
+    void SetModeContext(const PadModeContext& context);
     [[nodiscard]] PadTool Tool() const {
         return m_tool;
     }
@@ -281,7 +298,8 @@ private:
     std::uint64_t m_seenRevision = 0;
     bool m_haveRevision = false;
     GamepadButtonSet m_triggerDown;
-    GamepadButtonSet m_previous;
+    GamepadButtonSet m_previousPressure; // includes analog lean below the digital threshold
+    GamepadActionSet m_activeChords;
     // Physical buttons (including digital triggers) down at the previous poll, kept across
     // blocked polls so UI navigation reacts to a fresh press only.
     GamepadButtonSet m_navigationHeld;
@@ -292,6 +310,11 @@ private:
     CameraSticks m_camera;
     std::optional<GamepadButton> m_nextTap;
     void ApplyHold(GamepadFrame& frame, const GamepadButtonSet& down, bool interrupted);
+    void ResolveButtons(GamepadFrame& frame,
+                        const GamepadButtonSet& down,
+                        const GamepadButtonSet& pressed,
+                        bool camera);
+    void ChangeTool(PadTool tool, const GamepadButtonSet& already_down);
     void ApplyTool(GamepadFrame& frame);
 
     PadModeContext m_context;

@@ -14,10 +14,8 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
-#include <map>
 #include <memory>
 #include <utility>
-#include <vector>
 
 namespace Luminumbra::Client::App {
 namespace {
@@ -274,7 +272,8 @@ namespace {
 
 bool RequiredButton(InputAction action) {
     return action == InputAction::Pause || action == InputAction::ToggleFreeCamera ||
-           action == InputAction::NextTool;
+           action == InputAction::NextTool || action == InputAction::Pack ||
+           action == InputAction::PutAway;
 }
 
 // A is the only confirm button on the pause page, including for camera entry.
@@ -285,24 +284,9 @@ bool TakesMenuConfirm(InputAction action, const PadBinding& binding) {
 const InputActionDef*
 PadConflict(const Input::GamepadBindings& pad, InputAction action, const PadBinding& binding) {
     for (const auto& def : kInputActionDefs) {
-        if (def.action == action || PadCameraOnly(action) != PadCameraOnly(def.action)) {
-            continue;
-        }
         const auto other = PadBindingOf(pad, def.action);
-        if (!other) {
-            continue;
-        }
-        if (*other == binding && !MaySharePadButton(action, def.action)) {
-            return &def;
-        }
-        // Pause and camera shortcuts fire before normal chord resolution.
-        const auto steals =
-            [](InputAction shortcut, const PadBinding& key, const PadBinding& chord) {
-                return !key.modifier &&
-                       (PadCameraOnly(shortcut) || shortcut == InputAction::Pause) &&
-                       (chord.modifier == key.button || chord.button == key.button);
-            };
-        if (steals(action, binding, *other) || steals(def.action, *other, binding)) {
+        if (def.action != action && other &&
+            !MaySharePadButton(action, binding, def.action, *other)) {
             return &def;
         }
     }
@@ -317,96 +301,85 @@ void Assign(Input::GamepadBindings& pad, InputAction action, const PadBinding& b
     }
 }
 
-std::optional<PadBinding> SpareChord(const Input::GamepadBindings& pad, InputAction action) {
-    for (const Button bumper : {Button::LeftBumper, Button::RightBumper}) {
-        for (std::size_t i = 0; i < Input::kGamepadButtonCount; ++i) {
-            const auto button = static_cast<Button>(i);
-            if (button == Button::Guide || button == Button::Start ||
-                button == Button::LeftBumper || button == Button::RightBumper) {
-                continue;
-            }
-            const PadBinding chord{button, bumper};
-            if (!PadConflict(pad, action, chord)) {
-                return chord;
-            }
-        }
-    }
-    return std::nullopt;
-}
-
 Input::GamepadBindings ResolveButtons(const Config& config, std::string* report) {
     const auto defaults = Input::GamepadBindings::Defaults();
     const auto& saved = config.user().pad_binds;
-    Input::GamepadBindings pad;
-    std::vector<InputAction> displaced;
-    const auto note = [&](InputAction action, const std::optional<PadBinding>& replacement) {
+    auto fixed = defaults;
+    if (!saved.contains("PutAway")) {
+        fixed.Unbind(InputAction::PutAway);
+    }
+    std::array<std::optional<PadBinding>, kInputActionCount> changes{};
+    const auto restore = [&](InputAction action) {
+        const auto original = PadBindingOf(defaults, action);
+        // Put away defaults to holding the resolved pack button, even after a swap.
+        if (action == InputAction::PutAway) {
+            fixed.Unbind(action);
+        } else if (original) {
+            Assign(fixed, action, *original);
+        }
         if (report) {
             if (!report->empty()) {
                 *report += "; ";
             }
-            *report += "Controller " + ActionLabel(action) +
-                       (replacement ? " reassigned to " + PadBindingLabel(replacement)
-                                    : " has no available button");
+            *report += "Controller " + ActionLabel(action);
+            if (action == InputAction::PutAway) {
+                *report += " restored to the pack button";
+            } else {
+                *report += (original ? " restored to " + PadBindingLabel(original)
+                                     : " has no default button");
+            }
         }
     };
 
-    // Reserve menu and camera exit first. Saved choices precede defaults within each
-    // group. A tool binding can never evict the cycle button or a promised interaction.
-    for (int pass = 0; pass < 5; ++pass) {
-        for (const auto& def : kInputActionDefs) {
-            const auto action = def.action;
-            if (!ListedInSettings(action)) {
-                continue;
-            }
-            const auto found = saved.find(def.name);
-            const bool chosen = found != saved.end();
-            const bool tool = Input::ToolOf(action) != Input::PadTool::Hands;
-            const bool reserved =
-                action == InputAction::Pause || action == InputAction::ToggleFreeCamera;
-            const int priority = reserved ? 0 : (tool ? 3 : 1) + (chosen ? 0 : 1);
-            if (priority != pass) {
-                continue;
-            }
-            auto binding = PadBindingOf(defaults, action);
-            if (chosen) {
-                if (found->second.empty() && !RequiredButton(action)) {
-                    continue;
-                }
-                const auto parsed = ParsePadBinding(found->second);
-                if (parsed && parsed->button != Button::Guide &&
-                    parsed->modifier != Button::Guide) {
-                    binding = parsed;
-                }
-            } else if (action == InputAction::PutAway) {
-                continue; // follows the final pack binding below
-            }
-            if (!binding) {
-                continue;
-            }
-            if (TakesMenuConfirm(action, *binding) || PadConflict(pad, action, *binding)) {
-                displaced.push_back(action);
-            } else {
-                Assign(pad, action, *binding);
-            }
+    // Reserve unchanged defaults. Remove all changed bindings together so a saved
+    // swap is valid even when neither half would be valid on its own.
+    for (const auto& def : kInputActionDefs) {
+        const auto action = def.action;
+        const auto found = saved.find(def.name);
+        if (!ListedInSettings(action) || found == saved.end()) {
+            continue;
+        }
+        if (found->second.empty() && !RequiredButton(action)) {
+            fixed.Unbind(action);
+            continue;
+        }
+        const auto binding = ParsePadBinding(found->second);
+        if (!binding || binding->button == Button::Guide || binding->modifier == Button::Guide ||
+            TakesMenuConfirm(action, *binding)) {
+            restore(action);
+        } else if (binding != PadBindingOf(defaults, action)) {
+            fixed.Unbind(action);
+            changes[Index(action)] = binding;
         }
     }
 
-    for (const auto action : displaced) {
-        auto replacement = PadBindingOf(defaults, action);
-        if (!replacement || PadConflict(pad, action, *replacement)) {
-            replacement = SpareChord(pad, action);
+    // Restoring one default can invalidate a previously accepted change. Each retry
+    // retires one override, leaving unrelated choices (including swaps) intact.
+    for (;;) {
+        auto pad = fixed;
+        bool retry = false;
+        for (const auto& def : kInputActionDefs) {
+            auto& binding = changes[Index(def.action)];
+            if (!binding) {
+                continue;
+            }
+            if (PadConflict(pad, def.action, *binding)) {
+                restore(def.action);
+                binding.reset();
+                retry = true;
+                break;
+            }
+            Assign(pad, def.action, *binding);
         }
-        if (replacement) {
-            Assign(pad, action, *replacement);
+        if (!retry) {
+            if (!pad.Get(InputAction::PutAway)) {
+                if (const auto pack = PadBindingOf(pad, InputAction::Pack)) {
+                    Assign(pad, InputAction::PutAway, *pack);
+                }
+            }
+            return pad;
         }
-        note(action, replacement);
     }
-    if (!saved.contains("PutAway")) {
-        if (const auto pack = PadBindingOf(pad, InputAction::Pack)) {
-            Assign(pad, InputAction::PutAway, *pack);
-        }
-    }
-    return pad;
 }
 
 } // namespace
@@ -446,7 +419,8 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
             return "Not changed: A confirms a selection in the pause menu.";
         }
         if (const auto* other = PadConflict(ResolvePadBindings(config), action, *binding)) {
-            return Refusal("that controller button", *other);
+            return "Not changed: " + PadBindingLabel(binding) + " conflicts with " +
+                   ActionLabel(other->action) + ".";
         }
     }
     config.user().pad_binds[kInputActionDefs[Index(action)].name] = PadBindingText(binding);
@@ -456,7 +430,7 @@ BindPadButton(Config& config, InputAction action, const std::optional<PadBinding
 std::string DescribeButtonConflicts(const Config& config) {
     const auto mouse = ResolveMouseButtons(config);
     std::string text;
-    const auto pad = ResolveButtons(config, &text);
+    ResolveButtons(config, &text);
     const auto note = [&](const char* what, InputAction a, InputAction b) {
         text += text.empty() ? "" : "; ";
         text += std::string(what) + ActionLabel(a) + " and " + ActionLabel(b);
@@ -464,7 +438,6 @@ std::string DescribeButtonConflicts(const Config& config) {
     for (const auto& def : kInputActionDefs) {
         if (!ListedInSettings(def.action))
             continue;
-        const auto held = PadBindingOf(pad, def.action);
         for (const auto& other : kInputActionDefs) {
             if (other.action <= def.action || !ListedInSettings(other.action))
                 continue;
@@ -472,9 +445,6 @@ std::string DescribeButtonConflicts(const Config& config) {
                 mouse[Index(def.action)] != kNoMouseButton &&
                 mouse[Index(def.action)] == mouse[Index(other.action)])
                 note("Actions share a mouse button: ", def.action, other.action);
-            if (!MaySharePadButton(def.action, other.action) && held &&
-                held == PadBindingOf(pad, other.action))
-                note("Actions share a controller button: ", def.action, other.action);
         }
     }
     return text;
@@ -490,8 +460,16 @@ bool CaptureMouseBinding(ClientAppContext& app, Config& config, int button) {
 
 bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInput& pad) {
     const auto action = CapturedAction(app);
-    if (!action || !app.hud.rebindCapturePad)
+    if (!action) {
         return false;
+    }
+    if (!app.hud.rebindCapturePad) {
+        if (!pad.NavigationPresses().test(Index(Button::B))) {
+            return false;
+        }
+        EndCapture(app, {});
+        return true;
+    }
     const auto finish = [&](const PadBinding& binding) {
         EndCapture(app, BindPadButton(config, *action, binding));
         pad.Bindings() = ResolvePadBindings(config);
@@ -500,19 +478,28 @@ bool CapturePadBinding(ClientAppContext& app, Config& config, Input::GamepadInpu
     const auto pressed = pad.NavigationPresses();
     const auto held = pad.NavigationHeld();
     int& first = app.hud.rebindPadModifier;
+    // A primary arriving on the release poll cannot complete the chord.
+    if (first >= 0 && !held.test(static_cast<std::size_t>(first))) {
+        return finish({static_cast<Button>(first), std::nullopt});
+    }
+    if (first < 0) {
+        for (const auto bumper : {Button::LeftBumper, Button::RightBumper}) {
+            if (pressed.test(Index(bumper))) {
+                first = static_cast<int>(bumper);
+                break;
+            }
+        }
+    }
     for (std::size_t i = 0; i < pressed.size(); ++i) {
         const auto button = static_cast<Button>(i);
-        if (!pressed.test(i) || button == Button::Guide)
+        if (!pressed.test(i) || button == Button::Guide || first == static_cast<int>(i)) {
             continue;
-        if (first >= 0 && first != static_cast<int>(i))
+        }
+        if (first >= 0) {
             return finish({button, static_cast<Button>(first)});
-        if (button != Button::LeftBumper && button != Button::RightBumper)
-            return finish({button, std::nullopt});
-        first = static_cast<int>(i);
+        }
+        return finish({button, std::nullopt});
     }
-    // The bumper went up again with nothing else pressed, so it is the binding.
-    if (first >= 0 && !held.test(static_cast<std::size_t>(first)))
-        return finish({static_cast<Button>(first), std::nullopt});
     return false;
 }
 

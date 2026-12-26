@@ -33,14 +33,24 @@
 #include <utility>
 #include <vector>
 
+#include "../support/SessionBodyWorld.h"
+#include "app/DebugOverlays.h"
 #include "app/GameScreens.h"
+#include "app/HudGameState.h"
 #include "app/InputCallbacks.h"
 #include "app/PlayerChoices.h"
+#include "app/PlayerVerbs.h"
+#include "app/ProcgenPalettes.h"
 #include "app/UiInputRouter.h"
 #include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
 #include "input/GlfwGamepadBackend.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/SessionAction.h"
 #include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
 #include "session/PlayTogetherMenu.h"
@@ -181,6 +191,7 @@ protected:
     }
 
     HiddenGlContext context;
+    std::unique_ptr<Luminumbra::Client::App::HudGameState> game_state;
     std::unique_ptr<Luminumbra::Client::RmlUiManager> ui;
     Rml::ElementDocument* hud = nullptr;
     Luminumbra::Client::App::ClientAppContext app;
@@ -389,11 +400,16 @@ protected:
         ASSERT_TRUE(router.GameplayAllowed());
     }
 
-    void Frame() {
+    Luminumbra::Client::Input::GamepadFrame Poll() {
         namespace App = Luminumbra::Client::App;
         App::RefreshInputOwnership(context.window());
         const auto gate = Luminumbra::Client::Input::MakeGamepadGate(router);
-        const auto frame = App::PollGamepad(context.window(), pad, gate, glfwGetTime());
+        return App::PollGamepad(context.window(), pad, gate, glfwGetTime());
+    }
+
+    void Frame() {
+        namespace App = Luminumbra::Client::App;
+        const auto frame = Poll();
         EXPECT_TRUE(frame.held.none());
         EXPECT_TRUE(frame.pressed.none());
         EXPECT_EQ(frame.move_y, 0.0f);
@@ -488,6 +504,138 @@ TEST_F(HudPadTest, StartNavigatesToCameraAndOnlyFreshInputControlsIt) {
     EXPECT_TRUE(player->TakeFeedback().empty());
 }
 
+TEST_F(HudPadTest, CameraUsesItsOwnVerticalAndSpeedBindings) {
+    namespace App = Luminumbra::Client::App;
+    using Luminumbra::Client::FreeCamera;
+    App::SetFreeCamera(context.window(), true);
+    Frame();
+    ASSERT_TRUE(app.hud.freeCamera.active());
+    const float start = camera->Position.y;
+    Tap(Button::RightBumper);
+    EXPECT_FLOAT_EQ(camera->Position.y, start + 0.05f * FreeCamera::kSpeed);
+    Tap(Button::LeftBumper);
+    EXPECT_FLOAT_EQ(camera->Position.y, start);
+    Set(Button::LeftStick, true);
+    Tap(Button::RightBumper);
+    Set(Button::LeftStick, false);
+    const float fast = start + 0.05f * FreeCamera::kFastSpeed;
+    EXPECT_FLOAT_EQ(camera->Position.y, fast);
+
+    config.user().pad_binds["NoclipUp"] = "RightBumper+X";
+    pad.Bindings() = App::ResolvePadBindings(config);
+    Set(Button::RightBumper, true);
+    EXPECT_FLOAT_EQ(camera->Position.y, fast);
+    Tap(Button::X);
+    Set(Button::RightBumper, false);
+    EXPECT_FLOAT_EQ(camera->Position.y, fast + 0.05f * FreeCamera::kSpeed);
+    EXPECT_EQ(pad.Tool(), Luminumbra::Client::Input::PadTool::Hands);
+}
+
+TEST_F(HudPadTest, SeedsPlantAndTendARipeCropAndTheHudFollowsTheLastDevice) {
+    namespace App = Luminumbra::Client::App;
+    namespace Farm = luminumbra::foliage;
+    namespace Components = Luminumbra::Components;
+    App::WindowState window_state;
+    bindings.windowState = &window_state;
+    bindings.systemConfig = &config;
+    config.user().keybinds["FarmPlant"] = GLFW_KEY_F;
+    player->ApplyKeyBindings(config);
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    auto jobs = std::make_unique<Luminumbra::JobSystem>();
+    jobs->startup(1);
+    auto session = std::make_unique<Luminumbra::world::GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(jobs.get());
+    ASSERT_TRUE(session->CreateTransientWorld("Farming", "1337", "default"));
+    game_state = std::make_unique<App::HudGameState>();
+    app.hud.game = game_state.get();
+    game_state->farmSpecies.Update(0.0, SourceRoot() / "data/common/foliage/species");
+    ASSERT_FALSE(game_state->farmSpecies.all().empty());
+    camera->Position = Luminumbra::TestSupport::StandingEye(*session, 100.0f, 100.0f);
+    camera->Front = {0.0f, 0.0f, -1.0f};
+    const App::PlayerVerbs verbs{
+        app, context.window(), router, *player, *camera, nullptr, *session};
+    App::ProcgenPlantState plants;
+    bool busy = true;
+    const auto play = [&] {
+        player->ApplyGamepadFrame(Poll(), 0.016);
+        // Another use prompt owns F, which is also the player's planting key.
+        game_state->usePrompt = busy ? "F to open" : "";
+        App::HandleFarmingVerbs(verbs, plants, busy, {});
+    };
+    const auto press = [&](Button button, bool down) {
+        backend.state.buttons.set(static_cast<std::size_t>(button), down);
+        play();
+    };
+    const auto seeds = game_state->farming.seeds;
+    press(Button::RightBumper, true);
+    auto& trigger = backend.state.axes[static_cast<std::size_t>(Axis::RightTrigger)];
+    trigger = 1.0f;
+    press(Button::RightBumper, false);
+    ASSERT_EQ(game_state->farming.seeds, seeds - 1);
+    play();
+    EXPECT_EQ(game_state->farming.seeds, seeds - 1);
+    trigger = 0.0f;
+    play();
+
+    auto& registry = session->GetRegistry();
+    const auto crop = Farm::FarmingController::NearestPlant(registry, {100.0f, 0.0f, 97.0f}, 0.1f);
+    ASSERT_NE(crop, entt::null);
+    busy = false;
+    auto& growth = registry.get<Components::PlantGrowthComponent>(crop);
+    growth.stage = static_cast<std::uint8_t>(Components::PlantStage::Mature);
+    growth.stress_points = 1000;
+    const auto before = growth.tended;
+    press(Button::RightBumper, true);
+    press(Button::DpadLeft, true);
+    press(Button::DpadLeft, false);
+    ASSERT_TRUE(registry.valid(crop));
+    EXPECT_GT(growth.tended, before);
+    EXPECT_EQ(growth.stress_points, 1000u);
+    press(Button::DpadRight, true);
+    press(Button::DpadRight, false);
+    press(Button::RightBumper, false);
+    ASSERT_TRUE(registry.valid(crop));
+    EXPECT_LT(growth.stress_points, 1000u);
+    EXPECT_EQ(game_state->farming.harvests, 0);
+
+    const auto draw = [&] {
+        App::UpdateGameplayHud(app,
+                               *player,
+                               GameState::IN_GAME,
+                               context.window(),
+                               SourceRoot().string(),
+                               camera.get(),
+                               ui.get(),
+                               nullptr,
+                               session.get(),
+                               {});
+        ui->Update();
+    };
+    draw();
+    auto* hint = ui->HostedElement("farm_hint");
+    auto* prompt = ui->HostedElement("use_prompt");
+    ASSERT_NE(hint, nullptr);
+    ASSERT_NE(prompt, nullptr);
+    EXPECT_NE(hint->GetInnerRML().find("RT</strong> plant"), std::string::npos);
+    EXPECT_NE(hint->GetInnerRML().find("RB + D-pad left"), std::string::npos);
+    EXPECT_NE(prompt->GetInnerRML().find("Seeds"), std::string::npos);
+    EXPECT_NE(prompt->GetInnerRML().find("Harvest"), std::string::npos);
+    App::key_callback(context.window(), GLFW_KEY_W, 0, GLFW_PRESS, 0);
+    App::key_callback(context.window(), GLFW_KEY_W, 0, GLFW_RELEASE, 0);
+    draw();
+    const auto key = App::KeyDisplayLabel(GLFW_KEY_F);
+    EXPECT_NE(hint->GetInnerRML().find(key + "</strong> plant"), std::string::npos);
+    EXPECT_EQ(hint->GetInnerRML().find("RT</strong>"), std::string::npos);
+    EXPECT_TRUE(prompt->IsClassSet("hidden"));
+    EXPECT_TRUE(prompt->GetInnerRML().empty());
+    press(Button::DpadDown, true);
+    EXPECT_EQ(game_state->farming.harvests, 0);
+    press(Button::DpadDown, false);
+    EXPECT_EQ(game_state->farming.harvests, 1);
+    bindings.windowState = nullptr;
+}
+
 TEST_F(HudPadTest, StartSavesSettingsBeforeResuming) {
     int saves = 0;
     std::string saved_button;
@@ -523,7 +671,27 @@ TEST_F(HudPadTest, StartSavesSettingsBeforeResuming) {
     ASSERT_NE(page, nullptr);
     auto* chip = page->GetElementById("pad_Screenshot");
     ASSERT_NE(chip, nullptr);
-    chip->Click();
+    const auto navigate = [&](Rml::Element* target) {
+        for (int step = 0; step < 150 && ui->GetContext()->GetFocusElement() != target; ++step) {
+            Tap(Button::RightBumper);
+        }
+        return target && ui->GetContext()->GetFocusElement() == target;
+    };
+    ASSERT_TRUE(navigate(page->GetElementById("tab_controls")));
+    Tap(Button::A);
+    ASSERT_TRUE(navigate(chip->GetParentNode()));
+    Tap(Button::A);
+    ASSERT_GE(app.hud.rebindCaptureAction, 0);
+    ASSERT_FALSE(app.hud.rebindCapturePad);
+    Tap(Button::B);
+    ASSERT_LT(app.hud.rebindCaptureAction, 0);
+    ASSERT_TRUE(app.hud.paused);
+    ASSERT_EQ(router.NavigationOwner(), Luminumbra::Client::App::InputOwner::RmlUi);
+    ASSERT_EQ(ui->GetContext()->GetFocusElement(), chip->GetParentNode());
+    EXPECT_FALSE(config.user().keybinds.contains("Screenshot"));
+    Tap(Button::DpadDown);
+    ASSERT_EQ(ui->GetContext()->GetFocusElement(), chip);
+    Tap(Button::A);
     ASSERT_TRUE(app.hud.rebindCapturePad);
     Tap(Button::X);
     ASSERT_EQ(chip->GetInnerRML(), "X");
@@ -543,8 +711,59 @@ TEST_F(HudPadTest, StartSavesSettingsBeforeResuming) {
 
 // From the state that GLFW reports for a pad to the place that is chosen on the page.
 TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
-    namespace UI = Luminumbra::Client::UI;
+    namespace App = Luminumbra::Client::App;
+    namespace Support = Luminumbra::TestSupport;
+    namespace World = Luminumbra::world;
     using namespace Luminumbra::Client::Input;
+    Support::HeadlessRoot root;
+    auto jobs = std::make_unique<Luminumbra::JobSystem>();
+    jobs->startup(1);
+    World::SessionPlayers players;
+    std::vector<Luminumbra::World::PlayerAvatar> avatars;
+    std::string error;
+    const auto items = luminumbra::game::ItemCatalogue::Installed(SourceRoot(), error);
+    ASSERT_TRUE(items) << error;
+    auto session = Support::SessionBodyWorld(
+        root.root_string(), *jobs, players, {}, [&](World::GameSession& world) {
+            world.SetItems(items);
+            ASSERT_TRUE(world.RegisterPlayModules(error)) << error;
+        });
+    session->ConfigureOwnerContinuation(avatars, 0, false, false);
+    const auto eye = Support::StandingEye(*session, 100.0f, 100.0f);
+    for (int step = 0; step <= 10; ++step) {
+        Luminumbra::Net::SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        if (step == 0) {
+            record.events.push_back(Support::Arrival(1, eye));
+        }
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+    }
+    const float height = session->GetWorldSystem()->GetTerrainHeightAt(100.6f, 101.5f);
+    const glm::vec3 target{100.6f, height, 101.5f};
+    const auto at = World::SessionActionAim(target);
+    ASSERT_TRUE(at);
+    auto* containers = session->PlacedContainers();
+    ASSERT_NE(containers, nullptr);
+    const auto chest = containers->Place("ruin_chest", *at, 0);
+    ASSERT_NE(chest, 0u);
+    game_state = std::make_unique<App::HudGameState>();
+    app.hud.game = game_state.get();
+    game_state->containerScreen.Bind(*ui);
+    Luminumbra::Rendering::Camera camera(eye);
+    camera.Front = glm::normalize(target - eye);
+    luminumbra::body::BodyState initial;
+    initial.key = Luminumbra::World::SessionBodyKey(1);
+    initial.session_epoch = 1;
+    initial.control_epoch = 1;
+    auto host = std::make_unique<Luminumbra::Client::LocalBodyHost>(camera, initial);
+    bindings.localBody = host.get();
+    const App::PlayerVerbs verbs{app, context.window(), router, *host, camera, nullptr, *session};
+    std::vector<World::ContainerRequest> requests;
+    const App::ContainerHands hands{
+        .session = *session,
+        .body = 1,
+        .send = [&](const auto& request) { requests.push_back(request); },
+        .pack = {}};
     struct Pad final : IGamepadBackend {
         GLFWgamepadstate state{};
         const char* Name() const override {
@@ -562,6 +781,7 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
             context.window(), pad, MakeGamepadGate(router), glfwGetTime());
         EXPECT_TRUE(play.pressed.none()) << "the player must not act";
         EXPECT_TRUE(play.held.none());
+        host->ApplyGamepadFrame(play, 0.016);
         ui->Update();
         Luminumbra::Client::App::RefreshInputOwnership(context.window());
     };
@@ -580,22 +800,24 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         glfwSetWindowSize(context.window(), size.x, size.y);
         Luminumbra::Client::App::RefreshInputOwnership(context.window());
         frame();
+        ASSERT_TRUE(App::HandleContainerVerbs(verbs, hands, false, 0.0));
+        EXPECT_EQ(app.hud.containerOpen, 0u);
+        EXPECT_TRUE(requests.empty());
         backend.state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = GLFW_PRESS;
         const auto opening = Luminumbra::Client::App::PollGamepad(
             context.window(), pad, MakeGamepadGate(router), glfwGetTime());
         ASSERT_TRUE(opening.pressed.test(
             static_cast<std::size_t>(Luminumbra::Client::InputAction::Interact)));
-        Luminumbra::Client::App::SetContainerOpen(context.window(), 3);
+        host->ApplyGamepadFrame(opening, 0.016);
+        ASSERT_TRUE(App::HandleContainerVerbs(verbs, hands, false, 0.1));
+        ASSERT_EQ(requests.size(), 1u);
+        EXPECT_EQ(requests.front().act, World::ContainerAct::Open);
+        EXPECT_EQ(requests.front().id, chest);
+        ASSERT_EQ(app.hud.containerOpen, chest);
         ui->Update();
         auto* page = FindDocumentByBodyId(ui->GetContext(), "container");
         ASSERT_NE(page, nullptr);
-        UI::ContainerView view;
-        view.title = "Chest";
-        view.rows.resize(8);
-        view.rows[0] = {.name = "Log", .count = 2, .picture = "item-shape-log", .can_move = true};
-        view.pack.resize(12);
-        UI::DrawContainer(*page, view);
-        UI::BindContainer(*page, {}); // after the first draw, as the game does
+        ASSERT_TRUE(game_state->containerScreen.Update(hands, ui.get(), 0.2));
         frame();
         frame();
         ASSERT_EQ(focus(), "chest_0_move") << "held open does not move the selection";
@@ -621,10 +843,13 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         frame();
         EXPECT_EQ(pad.Tool(), PadTool::Hands);
         EXPECT_EQ(app.hud.containerOpen, 0u);
+        game_state->containerScreen.Leave(hands);
+        requests.clear();
         EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
         EXPECT_TRUE(SampleDrop(GLFW_PRESS));
         EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
     }
+    bindings.localBody = nullptr;
 }
 
 TEST_F(HudKeyboardTest, AContainerTakesTheInputAndEscapeGivesItBack) {
