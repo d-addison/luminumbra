@@ -3316,6 +3316,46 @@ void ExpectCaptureSubHashes(const Persistence::WorldStreamingStateSubHashes& act
     EXPECT_EQ(actual.aether_state, expected.aether_state);
 }
 
+// A composite that moves must name the part that moved it.
+TEST(AuthorityHashCapture, EveryRawContributorHasItsOwnNamedPart) {
+    namespace P = Persistence;
+    WorldStreamingState state;
+    const std::array<std::pair<const char*, std::string P::AuthorityRuntimeHashes::*>, 4> parts{
+        {{"components", &P::AuthorityRuntimeHashes::components},
+         {"containers", &P::AuthorityRuntimeHashes::containers},
+         {"destruction", &P::AuthorityRuntimeHashes::destruction},
+         {"trace_fields", &P::AuthorityRuntimeHashes::trace_fields}}};
+    const auto empty = P::CaptureAuthorityHashes(state, 0);
+    ASSERT_TRUE(empty.capture.has_value());
+    if (!empty.capture)
+        return;
+    std::map<std::string, std::string> none;
+    for (const auto& [name, member] : parts)
+        none.emplace(name, "");
+    EXPECT_EQ(empty.capture->sub.contributors, none);
+    for (const auto& [name, member] : parts) {
+        SCOPED_TRACE(name);
+        P::AuthorityRuntimeHashes runtime;
+        runtime.*member = "state";
+        const auto changed = P::CaptureAuthorityHashes(state, 0, std::nullopt, {}, runtime);
+        ASSERT_TRUE(changed.capture.has_value());
+        if (!changed.capture)
+            return;
+        EXPECT_NE(changed.capture->composite, empty.capture->composite);
+        auto expected = none;
+        expected[name] = P::StableChecksum("state");
+        EXPECT_EQ(changed.capture->sub.contributors, expected);
+        // The part is a report only: a capture without parts gives the same composite.
+        const auto alone = P::CaptureAuthorityHashes(
+            state, 0, std::nullopt, {}, runtime, P::AuthorityCaptureParts::Composite);
+        ASSERT_TRUE(alone.capture.has_value());
+        if (!alone.capture)
+            return;
+        EXPECT_EQ(alone.capture->composite, changed.capture->composite);
+        EXPECT_TRUE(alone.capture->sub.contributors.empty());
+    }
+}
+
 TEST(AuthorityHashCapture, PreparationKeepsLegacyPrecedenceAndRegionalFolds) {
     const auto make_owner = [](int x, float height, ChunkState lifecycle) {
         auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
