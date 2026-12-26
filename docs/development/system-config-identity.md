@@ -276,6 +276,13 @@ The shipping configuration advances to `bf6db63ff12b73ff` and the off profile to
 `9efc075f55a44727`. Peers, replays and saves from revision 26 (21 without active
 regions) are refused.
 
+Animal lives were added within the same revision. Four settings, `lifespan_min_ticks`,
+`lifespan_max_ticks`, `old_age_percent` and `predator_hunger_growth_per_second`, do not have
+a slot in the table. Each one that differs from its compiled default appends ASCII
+`lifetimes:v1:`, its parameter byte and its value (u32, or binary32 for the hunger rate)
+after the calendar. A configuration that does not set them keeps its bytes. The composed
+game sets them, together with slower growth, and identifies as `6afa26bda775db78`.
+
 The same step to `kNonRegionalAuthorityRulesRevision` 21 also floors a water source to its
 cell before subtracting the chunk origin. Without active regions, sources at negative
 fractional positions could fill the next cell; positions at or above zero and whole metres

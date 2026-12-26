@@ -83,6 +83,12 @@ ResolveWildlifeFoliageTuning(const core::SystemConfig& c) {
     t.mate_seek_radius = c.param(P::ReproMateSeekRadius, t.mate_seek_radius);
     t.courtship_radius = c.param(P::ReproCourtshipRadius, t.courtship_radius);
     t.spawn_radius = c.param(P::ReproSpawnRadius, t.spawn_radius);
+    t.lifespan_min_ticks = static_cast<std::uint32_t>(
+        c.param(P::ReproLifespanMinTicks, static_cast<float>(t.lifespan_min_ticks)));
+    t.lifespan_max_ticks = static_cast<std::uint32_t>(
+        c.param(P::ReproLifespanMaxTicks, static_cast<float>(t.lifespan_max_ticks)));
+    t.old_age_percent = static_cast<std::uint32_t>(
+        c.param(P::ReproOldAgePercent, static_cast<float>(t.old_age_percent)));
     return t;
 }
 

@@ -212,6 +212,13 @@ bool DistantPolicy::TryAdd(DistantPopulation& counts,
     return true;
 }
 
+bool DistantPolicy::RoomToBreed(std::uint16_t species, std::size_t living_in_region) const {
+    if (!m_founders)
+        return true;
+    const auto founded = std::count(m_founders->begin(), m_founders->end(), species);
+    return founded == 0 || living_in_region <= static_cast<std::size_t>(founded) + 1;
+}
+
 SquareKey DistantPolicy::SquareAt(std::int64_t x_mm, std::int64_t z_mm) {
     const auto square = [](std::int64_t mm) {
         const auto quotient = mm / WildlifeBounds::kSquareMm;

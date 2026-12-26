@@ -13,7 +13,8 @@ enum class RegionRngTag : std::uint64_t {
     CreatureNeeds = 41,
     CreatureTravel = 42,
     Population = 43,
-    CreatureReproduction = 44
+    CreatureReproduction = 44,
+    Lifetimes = 45
 };
 
 class RegionRng {

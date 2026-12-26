@@ -10,6 +10,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -76,6 +77,9 @@ struct DistantPopulation {
     std::map<SquareKey, SquareLoad> squares;
 };
 
+// Living animals by region x, region z and species.
+using RegionHerds = std::map<std::tuple<std::int32_t, std::int32_t, std::uint16_t>, std::size_t>;
+
 class DistantPolicy {
 public:
     static constexpr std::string_view kSchema = "luminumbra.distant_policy.v1";
@@ -117,6 +121,11 @@ public:
     [[nodiscard]] const std::optional<FounderList>& Founders() const {
         return m_founders;
     }
+
+    // Whether a species may have more young in a region that holds this many of it. Herds stay
+    // near the size with which their region was founded, so births replace the dead. A policy
+    // that founds none of the species leaves only the population limits.
+    [[nodiscard]] bool RoomToBreed(std::uint16_t species, std::size_t living_in_region) const;
 
     // Three fixed-width hex digests in policy, species manifest, population order.
     [[nodiscard]] const std::string& Identity() const {

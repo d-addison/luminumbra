@@ -43,6 +43,10 @@ T Increment(T value) {
     return value == std::numeric_limits<T>::max() ? value : value + 1;
 }
 
+inline std::uint32_t Later(std::uint32_t age, std::uint32_t elapsed) {
+    return age + std::min(elapsed, std::numeric_limits<std::uint32_t>::max() - age);
+}
+
 inline std::uint32_t Pressure(float value) {
     if (!(value >= 0 && value <= 1))
         throw std::invalid_argument("Invalid coarse creature pressure");
@@ -63,10 +67,18 @@ struct Step {
     bool dies = false;
     unsigned direction = 0;
     bool evaluated = false;
+    // Natural lifetimes: the ticks this step covers. Zero follows the policy's own cadences.
+    std::uint32_t elapsed = 0;
+    std::uint32_t age = 0;
+    std::uint32_t lifespan = kEndlessLifespan;
+    bool bred = false;
 };
 
-inline Step
-Project(const entt::registry& registry, entt::entity entity, const DistantPolicy& policy) {
+inline Step Project(const entt::registry& registry,
+                    entt::entity entity,
+                    const DistantPolicy& policy,
+                    const ReproductionTuning& tuning,
+                    const ActiveRegionLedger& ledger) {
     const auto& region = registry.get<C::CreatureRegionComponent>(entity);
     const auto& creature = registry.get<C::CreatureComponent>(entity);
     const auto& c = registry.get<C::CreatureCoarseComponent>(entity);
@@ -83,11 +95,21 @@ Project(const entt::registry& registry, entt::entity entity, const DistantPolicy
     const auto& rules = *policy.Find(creature.species_id); // roster admitted by TryAdd
     const auto* genome = registry.try_get<C::CreatureGenomeComponent>(entity);
     // Readiness is a previous-state decision. This step's needs and travel cannot change it.
-    const bool ready = genome && !creature.is_predator && rules.reproduce_cadences &&
-                       c.age_cadences >= 90 && c.reproduce_cadences >= rules.reproduce_cadences &&
-                       !c.reproduce_cooldown_cadences &&
-                       c.hunger_ppm <= Pressure(genome->hunger_threshold) &&
-                       c.thirst_ppm <= 300000 && Pressure(creature.stamina) >= 500000;
+    const bool natural =
+        tuning.NaturalLifetimes() && !rules.lifespan_cadences && !rules.reproduce_cadences;
+    // Distant animals do not breed on needs that nothing advances or satisfies out there.
+    const bool content =
+        !rules.coarse_need_rate_ppm ||
+        (genome && c.hunger_ppm <= Pressure(genome->hunger_threshold) && c.thirst_ppm <= 300000);
+    const bool ready =
+        natural ? genome && content && !genome->reproduce_cooldown &&
+                      LifeStageOf(genome->age_ticks, tuning.maturity_ticks) != LifeStage::Young &&
+                      creature.stamina >= tuning.healthy_stamina
+                : genome && !creature.is_predator && rules.reproduce_cadences &&
+                      c.age_cadences >= 90 && c.reproduce_cadences >= rules.reproduce_cadences &&
+                      !c.reproduce_cooldown_cadences &&
+                      c.hunger_ppm <= Pressure(genome->hunger_threshold) &&
+                      c.thirst_ppm <= 300000 && Pressure(creature.stamina) >= 500000;
 
     std::int64_t distance = rules.coarse_travel_m_per_cadence * 1000;
     // The unauthored continuation oracle already sends explicit kinematic requests.
@@ -100,16 +122,27 @@ Project(const entt::registry& registry, entt::entity entity, const DistantPolicy
             512.0f);
         distance = static_cast<std::int64_t>(static_cast<double>(metres) * 1000);
     }
-    return {entity,
-            region.persistent_id,
-            {region.owner_x, region.owner_z},
-            creature.species_id,
-            rules,
-            c,
-            distance,
-            ready,
-            genome && genome->female,
-            creature.is_predator};
+    Step step{entity,
+              region.persistent_id,
+              {region.owner_x, region.owner_z},
+              creature.species_id,
+              rules,
+              c,
+              distance,
+              ready,
+              genome && genome->female,
+              creature.is_predator};
+    if (natural) {
+        // A region that was frozen meanwhile does not make up for the time.
+        const auto shift = ledger.records().at(step.owner).cadence_shift;
+        step.elapsed = static_cast<std::uint32_t>(
+            std::min(ledger.tick() - region.region_stamp, std::uint64_t{1} << shift));
+        if (const auto* mortal = registry.try_get<C::MortalComponent>(entity)) {
+            step.age = mortal->age_ticks;
+            step.lifespan = mortal->lifespan_ticks;
+        }
+    }
+    return step;
 }
 
 inline void Evaluate(Step& step, std::uint64_t seed, std::uint64_t tick) {
@@ -125,7 +158,10 @@ inline void Evaluate(Step& step, std::uint64_t seed, std::uint64_t tick) {
     c.reproduce_cadences = Increment(c.reproduce_cadences);
     if (c.reproduce_cooldown_cadences)
         --c.reproduce_cooldown_cadences;
-    step.dies = step.rules.lifespan_cadences && c.age_cadences >= step.rules.lifespan_cadences;
+    step.dies = step.elapsed ? step.lifespan != kEndlessLifespan &&
+                                   std::uint64_t{step.age} + step.elapsed >= step.lifespan
+                             : step.rules.lifespan_cadences &&
+                                   c.age_cadences >= step.rules.lifespan_cadences;
     if (step.dies)
         step.ready = false;
     if (!step.ready || !step.female)
@@ -173,16 +209,23 @@ inline void EvaluateAll(std::vector<Step>& steps,
 using Cell = std::tuple<RegionKey, std::uint16_t, std::int64_t, std::int64_t>;
 using Mates = std::map<Cell, std::vector<Step*>>;
 
+// Distant animals take a few long straight steps, which almost never end beside each other.
+// Under natural lifetimes any partner in the region counts as found. One cell holds them all.
+inline Cell CellOf(const Step& step) {
+    const auto size = step.elapsed ? kRegionMm * 65536 : kCourtshipMm;
+    return {step.owner, step.species, step.next.x_mm / size, step.next.z_mm / size};
+}
+
 inline Step* Mate(const Step& mother, const Mates& males) {
     Step* best = nullptr;
-    auto limit = kCourtshipMm * kCourtshipMm;
+    auto limit =
+        mother.elapsed ? std::numeric_limits<std::int64_t>::max() : kCourtshipMm * kCourtshipMm;
+    const auto cell = CellOf(mother);
     const auto& c = mother.next;
     for (int x = -1; x <= 1; ++x) {
         for (int z = -1; z <= 1; ++z) {
-            const auto it = males.find({mother.owner,
-                                        mother.species,
-                                        c.x_mm / kCourtshipMm + x,
-                                        c.z_mm / kCourtshipMm + z});
+            const auto it = males.find(
+                {mother.owner, mother.species, std::get<2>(cell) + x, std::get<3>(cell) + z});
             if (it == males.end())
                 continue;
             for (auto* male : it->second) {
@@ -297,17 +340,15 @@ struct Pair {
     Step* father;
 };
 
-inline std::vector<Pair>
-ReserveBirths(std::vector<Step>& steps, const DistantPolicy& policy, DistantPopulation& counts) {
+inline std::vector<Pair> ReserveBirths(std::vector<Step>& steps,
+                                       const DistantPolicy& policy,
+                                       DistantPopulation& counts,
+                                       RegionHerds& herds) {
     std::vector<Pair> pairs;
     Mates males;
     for (auto& step : steps)
         if (step.ready && !step.female)
-            males[{step.owner,
-                   step.species,
-                   step.next.x_mm / kCourtshipMm,
-                   step.next.z_mm / kCourtshipMm}]
-                .push_back(&step);
+            males[CellOf(step)].push_back(&step);
 
     for (auto& mother : steps) {
         if (!mother.ready || !mother.female)
@@ -322,15 +363,22 @@ ReserveBirths(std::vector<Step>& steps, const DistantPolicy& policy, DistantPopu
         c.courting_cadences = Increment(c.courting_cadences);
         const auto key = mother.owner;
         const auto square = DistantPolicy::SquareAt(c.x_mm, c.z_mm);
-        if (c.courting_cadences < 3 || !policy.SquareOpen(counts, square, mother.predator) ||
+        auto& herd = herds[{key.x, key.z, mother.species}];
+        // A cub stays with its mother, in a square that has room for only one grown hunter.
+        const bool hunter = mother.predator && !mother.elapsed;
+        if (c.courting_cadences < 3 ||
+            (mother.elapsed && !policy.RoomToBreed(mother.species, herd)) ||
+            !policy.SquareOpen(counts, square, hunter) ||
             !policy.TryAdd(counts, mother.species, key.x, key.z))
             continue;
         policy.Arrive(counts, square, mother.predator);
+        ++herd;
 
         pairs.push_back({&mother, father});
         for (auto* parent : {&mother, father}) {
             parent->next.reproduce_cadences = 0;
             parent->next.courting_cadences = 0;
+            parent->bred = true;
             parent->next.reproduce_cooldown_cadences = parent->rules.reproduce_cadences;
         }
     }
@@ -341,7 +389,8 @@ inline CreatureBirth Inherit(const Pair& pair,
                              const entt::registry& registry,
                              const CreatureSpeciesRegistry& species,
                              std::uint64_t seed,
-                             std::uint64_t tick) {
+                             std::uint64_t tick,
+                             const ReproductionTuning& tuning) {
     const auto& mother = *pair.mother;
     const auto* father = pair.father;
     const auto& c = mother.next;
@@ -363,6 +412,8 @@ inline CreatureBirth Inherit(const Pair& pair,
     birth.female = (core::DeterministicRng::mix(child_seed) & 1) == 0;
     birth.generation = Increment(std::max(a.generation, b.generation));
     birth.species_id = mother.species;
+    if (mother.elapsed)
+        InheritLife(registry, mother.entity, tuning, rng.next_u64(), birth);
     birth.x = Metres(c.x_mm, key.x);
     birth.y = static_cast<float>(static_cast<double>(c.y_mm) / 1000);
     birth.z = Metres(c.z_mm, key.z);
@@ -386,12 +437,15 @@ inline void StepCoarseCreatures(entt::registry& registry,
     // Limits cover the complete durable roster, including full, off-due and
     // retained carcass records. Death releases capacity only on actual removal.
     DistantPopulation counts;
+    RegionHerds herds;
     std::vector<entt::entity> entities;
     for (const auto e : registry.view<C::CreatureRegionComponent>()) {
         const auto& owner = registry.get<C::CreatureRegionComponent>(e);
         const auto species_id = registry.get<C::CreatureComponent>(e).species_id;
         if (!policy.TryAdd(counts, species_id, owner.owner_x, owner.owner_z))
             throw std::invalid_argument("Invalid coarse creature population");
+        if (!DecompIsDead(registry, e))
+            ++herds[{owner.owner_x, owner.owner_z, species_id}];
         if (policy.Bounds() && !DecompIsDead(registry, e))
             policy.Arrive(counts,
                           CreatureSquare(registry, e),
@@ -414,20 +468,20 @@ inline void StepCoarseCreatures(entt::registry& registry,
                 continue;
             corpses.insert(e);
         } else {
-            steps.push_back(Project(registry, e, policy));
+            steps.push_back(Project(registry, e, policy, tuning, ledger));
         }
         ++updates[{owner.owner_x, owner.owner_z}];
     }
     EvaluateAll(steps, world_seed, ledger.tick(), jobs);
     // Births reserve their mother's previous location first. Both reservation
     // passes use persistent ID order, independent of worker completion order.
-    const auto pairs = ReserveBirths(steps, policy, counts);
+    const auto pairs = ReserveBirths(steps, policy, counts, herds);
     if (pairs.size() > ActiveRegionLedger::kPersistentIdLimit - ledger.next_persistent_id())
         throw std::length_error("Coarse offspring identity allocation refused");
     std::vector<CreatureBirth> births;
     births.reserve(pairs.size());
     for (const auto& pair : pairs)
-        births.push_back(Inherit(pair, registry, species, world_seed, ledger.tick()));
+        births.push_back(Inherit(pair, registry, species, world_seed, ledger.tick(), tuning));
     for (std::size_t i = 0; i < births.size(); ++i) {
         auto& birth = births[i];
         const auto& c = pairs[i].mother->next;
@@ -451,6 +505,17 @@ inline void StepCoarseCreatures(entt::registry& registry,
         const auto e = step.entity;
         auto& owner = registry.get<C::CreatureRegionComponent>(e);
         owner = {step.id, step.owner.x, step.owner.z, ledger.tick()};
+        if (step.elapsed) {
+            if (auto* mortal = registry.try_get<C::MortalComponent>(e))
+                mortal->age_ticks = Later(mortal->age_ticks, step.elapsed);
+            if (auto* genome = registry.try_get<C::CreatureGenomeComponent>(e)) {
+                genome->age_ticks = Later(genome->age_ticks, step.elapsed);
+                genome->reproduce_cooldown =
+                    step.bred ? tuning.cooldown_ticks
+                              : genome->reproduce_cooldown -
+                                    std::min(genome->reproduce_cooldown, step.elapsed);
+            }
+        }
         if (step.dies) {
             registry.get<C::CreatureComponent>(e).eaten = true;
             if (auto* mortal = registry.try_get<C::MortalComponent>(e))

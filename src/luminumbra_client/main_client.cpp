@@ -477,11 +477,17 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 cr.is_predator = sp.predator;
                 cr.hunger = pend.init_hunger;
                 cr.move_speed = sp.predator ? pend.pred_speed : pend.prey_speed;
+                const auto life =
+                    luminumbra::ai::DrawStartingLife(gameSession->GetReproductionTuning(),
+                                                     luminumbra::core::DeterministicRng::mix(
+                                                         gameSession->GetMetadata().resolvedSeed) ^
+                                                         pend.wildlife_done);
                 auto& gn = reg.emplace<Luminumbra::Components::CreatureGenomeComponent>(e);
                 gn.move_speed = cr.move_speed;
                 gn.size_scale = c.size;
                 gn.female = c.female;
-                gn.age_ticks = 100u;
+                gn.age_ticks = life.age_ticks;
+                gn.reproduce_cooldown = life.cooldown_ticks;
                 // Survival: every creature thirsts (seeks the drinking spots
                 // above); predators also scavenge carrion. Activates the wired
                 // Thirst/Scavenging tick systems in the living world.
@@ -502,9 +508,6 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 // ALARM vigilance (collective flee), predators get PACK-HUNTER
                 // flank coordination; everyone claims a TERRITORY home range at
                 // its spawn point and carries the MIGRATORY seasonal-drive slot.
-                // Mortal/Decay lifecycle prep: a long seeded lifespan so ambient
-                // populations turn over slowly (the calm-demo's fast lifecycle
-                // stays demo-only).
                 if (sp.predator) {
                     reg.emplace<Luminumbra::Components::PackHunterComponent>(e);
                 } else {
@@ -518,9 +521,8 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     terr_home.established = 1;
                     reg.emplace<Luminumbra::Components::MigratoryComponent>(e);
                     auto& mort = reg.emplace<Luminumbra::Components::MortalComponent>(e);
-                    const std::uint32_t jit =
-                        static_cast<std::uint32_t>(entt::to_integral(e) * 2654435761u) % 36000u;
-                    mort.lifespan_ticks = 108000u + jit; // ~60-80 min @30Hz ambient turnover
+                    mort.age_ticks = life.age_ticks;
+                    mort.lifespan_ticks = life.lifespan_ticks;
                     reg.emplace<Luminumbra::Components::DecayComponent>(e).decay_duration = 900u;
                 }
                 if (phys) {
@@ -674,7 +676,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                         if (g_app.capture.timelapse_calm) {
                             cr.hunger = 0.05f;
                             cr.stamina = 1.0f;
-                            gn.age_ticks = 80u; // just under kReproMaturityTicks (90)
+                            gn.age_ticks = 80u; // just under the demo's own maturity
                         }
                     }
                     // Full LIFE CYCLE (calm demo): creatures age and die of old age
@@ -699,6 +701,13 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     }
                 };
                 if (g_app.capture.timelapse_calm) {
+                    // The demo shows generations within seconds, whatever the live game uses.
+                    auto fast = gameSession->GetReproductionTuning();
+                    fast.maturity_ticks = 90;
+                    fast.cooldown_ticks = 300;
+                    fast.lifespan_min_ticks = 0;
+                    fast.lifespan_max_ticks = 0;
+                    gameSession->SetReproductionTuning(fast);
                     // Calm grazing herd, NO predator: prey graze (hunger falls),
                     // stay healthy, and reproduce over generations -> a visible
                     // population-growth / trait-drift evolution demo.

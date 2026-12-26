@@ -1669,8 +1669,17 @@ void InstallFounderCreature(entt::registry& registry,
     creature.species_id = founder.species;
     creature.is_predator = founder.predator;
     InstallCreatureBehaviours(registry, entity, founder.predator, founder.nocturnal);
-    registry.emplace<C::CreatureGenomeComponent>(entity).female = founder.female;
-    registry.emplace<C::MortalComponent>(entity);
+    auto& genome = registry.emplace<C::CreatureGenomeComponent>(entity);
+    genome.female = founder.female;
+    auto& mortal = registry.emplace<C::MortalComponent>(entity);
+    if (founder.life) {
+        genome.age_ticks = founder.life->age_ticks;
+        genome.reproduce_cooldown = founder.life->cooldown_ticks;
+        mortal.age_ticks = founder.life->age_ticks;
+        mortal.lifespan_ticks = founder.life->lifespan_ticks;
+        // A mortal founder also has to make room again once its carcass is gone.
+        registry.emplace<ReproductionBorn>(entity);
+    }
     registry.emplace<C::DecayComponent>(entity);
     registry.emplace<C::ThirstComponent>(entity);
     registry.emplace<C::CreatureControllerComponent>(entity, true);
