@@ -759,7 +759,7 @@ constexpr float kLeafTexture = .337f; // side of the texture, as a share of the 
 // of their closed body shows between the leaves.
 struct BushDetail {
     std::size_t triangles; // the most the level may have
-    bool near, leaves;
+    bool is_near, leaves;
     float body; // closed inside, as a share of each crown part
     unsigned bodyAround;
     float bodyShade; // turns the light of the body from the sky to the ground
@@ -877,8 +877,8 @@ void AddBody(MeshPayload& mesh,
              unsigned around,
              float spin,
              float floor) {
-    const glm::vec2 upper = detail.near ? glm::vec2(.66f, .75f) : glm::vec2(.84f, .54f);
-    const glm::vec2 lower = detail.near ? glm::vec2(.88f, -.47f) : glm::vec2(.84f, -.66f);
+    const glm::vec2 upper = detail.is_near ? glm::vec2(.66f, .75f) : glm::vec2(.84f, .54f);
+    const glm::vec2 lower = detail.is_near ? glm::vec2(.88f, -.47f) : glm::vec2(.84f, -.66f);
     const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
     for (unsigned ring = 0; ring < 2; ++ring)
         for (unsigned k = 0; k < around; ++k) {
@@ -888,14 +888,14 @@ void AddBody(MeshPayload& mesh,
             const auto rim = ring == 0 ? upper : lower;
             const glm::vec3 out(dm::Cos(turn) * rim.x, rim.y, dm::Sin(turn) * rim.x);
             mesh.vertices.push_back({part.at(out, detail.body, floor + .01f),
-                                     detail.near ? glm::normalize(glm::vec3(out.x, .1f, out.z))
-                                                 : LeafNormal(out, out, detail.bodyShade),
+                                     detail.is_near ? glm::normalize(glm::vec3(out.x, .1f, out.z))
+                                                    : LeafNormal(out, out, detail.bodyShade),
                                      detail.bodyShade > 0 ? kLeaf : kShade});
         }
     const auto triangle = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
         mesh.indices.insert(mesh.indices.end(), {first + a, first + b, first + c});
     };
-    if (detail.near) {
+    if (detail.is_near) {
         for (unsigned k = 0; k + 2 < around; ++k)
             triangle(0, k + 2, k + 1);
     } else {
@@ -1028,10 +1028,10 @@ public:
                     m_detail.bodyAround,
                     m_rng.next_range(0.f, dm::kTwoPi),
                     m_foot.y);
-            if (m_detail.near)
+            if (m_detail.is_near)
                 AddShell(m_mesh, part, leaf() * 1.08f, m_foot.y, m_rng);
         }
-        if (m_detail.near) {
+        if (m_detail.is_near) {
             grow_wood();
             grow_twigs();
         }
@@ -1223,7 +1223,7 @@ private:
                     const glm::vec3& facing) {
         const float scale = leaf() * m_rng.next_range(.94f, 1.f);
         const bool mirrored = m_rng.next_unit() < .5f;
-        const auto& cut = m_detail.near ? kTwigCuts[m_cuts++ % kTwigCuts.size()] : kSprayCut;
+        const auto& cut = m_detail.is_near ? kTwigCuts[m_cuts++ % kTwigCuts.size()] : kSprayCut;
         AddCard(m_mesh,
                 {base,
                  along,
@@ -1234,7 +1234,7 @@ private:
                  mirrored},
                 cut,
                 m_foot.y);
-        m_leaves.push_back(base + along * (m_detail.near ? .2f * leaf() : 0));
+        m_leaves.push_back(base + along * (m_detail.is_near ? .2f * leaf() : 0));
     }
 
     // Single cards over the widest gaps left, until the level is as fine as it may be. Far cards
@@ -1243,10 +1243,10 @@ private:
     void fill() {
         const bool sparse = m_detail.triangles < 200; // too few cards to hide the body
         for (int card = 0; room(2); ++card) {
-            const bool stands = !m_detail.near && (sparse || card % 2);
-            const auto spot = m_detail.near ? widest_gap(m_leaves, .72f, .86f, 90)
-                              : sparse      ? widest_gap(m_leaves, .84f, .96f, 40)
-                                            : widest_gap(m_leaves, .80f, .92f, 40);
+            const bool stands = !m_detail.is_near && (sparse || card % 2);
+            const auto spot = m_detail.is_near ? widest_gap(m_leaves, .72f, .86f, 90)
+                              : sparse         ? widest_gap(m_leaves, .84f, .96f, 40)
+                                               : widest_gap(m_leaves, .80f, .92f, 40);
             const auto out = glm::normalize(spot.way / m_crown[spot.part].radius);
             const auto side = Level(out), over = glm::cross(side, out);
             const float turn = m_rng.next_range(0.f, dm::kTwoPi);
@@ -1254,7 +1254,8 @@ private:
             const auto along =
                 glm::normalize(side * dm::Cos(turn) + over * dm::Sin(turn) + out * open);
             const auto facing = out + jitter(.18f);
-            add_leaves(spot, spot.at - along * (m_detail.near ? .2f * leaf() : 0), along, facing);
+            add_leaves(
+                spot, spot.at - along * (m_detail.is_near ? .2f * leaf() : 0), along, facing);
         }
     }
 };

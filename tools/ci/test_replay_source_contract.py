@@ -2499,14 +2499,16 @@ class SessionUsabilitySourceContract(unittest.TestCase):
     def test_every_plant_reader_admits_and_reads_the_same_regular_file_handle(self):
         source = read_source("src/luminumbra_common/persistence/WorldSaveService.cpp")
         entry = self.function(source, "load_plant_entities", "WorldSaveService::")
-        self.assertIn("ReadPlantMember(out, save_dir, errors, stop, true)", entry)
+        self.assertIn("ReadPlantMember(plants, save_dir, errors, stop, true)", entry)
         reader = self.function(source, "ReadPlantMember", "bool ")
         self.assertIn("const SavedInputFile input(WorldSaveService::plant_entities_path(save_dir));",
                       reader)
         self.assertNotIn("std::filesystem::exists(", reader)
         self.assertNotIn("ifstream", reader)
         self.assertLess(reader.index("input.read(bytes, SavedInputLimits::kPlantFileBytes, stop)"),
-                        reader.index("DecodeSessionPlants(bytes, candidate, error)"))
+                        reader.index("ReadPlants(bytes, error)"))
+        shared = self.function(source, "ReadPlants", "std::shared_ptr<PlantSnapshot> ")
+        self.assertIn("DecodeSessionPlants(bytes, *", shared)
         seam = self.function(read_source("src/luminumbra_common/persistence/SessionAuthority.cpp"),
                              "DecodeSessionPlants", "bool ")
         self.assertIn("DecodePlantSnapshot(", seam)
@@ -2539,7 +2541,7 @@ class SessionUsabilitySourceContract(unittest.TestCase):
         self.assertIn("::ReadFile(m_handle, &trailing, 1, &received, nullptr) && received == 0",
                       admission)
         world = self.function(source, "load_world_impl", "WorldSaveService::")
-        self.assertIn("load_plant_entities(plants, save_dir, &errors, stop)", world)
+        self.assertIn("ReadPlantMember(decoded, save_dir, &errors, stop, true)", world)
         session = self.function(read_source("src/luminumbra_common/world/GameSession.cpp"),
                                 "ReadPreparedWorldState")
         self.assertRegex(session, r"WorldSaveService::load_plant_entities\(\s*state.plants, "
