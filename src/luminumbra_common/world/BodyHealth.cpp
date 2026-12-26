@@ -39,18 +39,18 @@ constexpr std::int64_t kDropMm = 2'000; // the ground is this near to a body tha
 constexpr std::size_t kSpareGroundObjects = 256;
 
 // Twelve places in a circle, for a radius of 1000 mm.
-constexpr std::array<std::array<std::int32_t, 2>, 12> kCircle{{{1000, 0},
-                                                               {-1000, 0},
-                                                               {0, 1000},
-                                                               {0, -1000},
-                                                               {866, 500},
-                                                               {-866, -500},
-                                                               {-500, 866},
-                                                               {500, -866},
-                                                               {500, 866},
-                                                               {-500, -866},
-                                                               {-866, 500},
-                                                               {866, -500}}};
+constexpr auto kCircle = std::to_array<std::array<std::int32_t, 2>>({{1000, 0},
+                                                                     {-1000, 0},
+                                                                     {0, 1000},
+                                                                     {0, -1000},
+                                                                     {866, 500},
+                                                                     {-866, -500},
+                                                                     {-500, 866},
+                                                                     {500, -866},
+                                                                     {500, 866},
+                                                                     {-500, -866},
+                                                                     {-866, 500},
+                                                                     {866, -500}});
 // Clear of the stones and the flames, and still within the light.
 constexpr std::array<std::int32_t, 2> kFireRings{1'900, 2'800};
 constexpr std::array<std::int32_t, 3> kStartRings{1'500, 3'000, 5'000};

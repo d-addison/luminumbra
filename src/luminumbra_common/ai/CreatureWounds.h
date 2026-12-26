@@ -6,6 +6,7 @@
 // hurt has no CreatureWoundComponent, so a world without fights is exactly as before.
 
 #include "../components/CreatureComponents.h"
+#include "DistantContentLimits.h"
 
 #include <array>
 #include <cstdint>
@@ -18,7 +19,6 @@ class CreatureSpeciesRegistry;
 inline constexpr std::uint32_t kFullCreatureHealth = 1'000'000;
 // Damage points that empty an animal whose species file names no number.
 inline constexpr std::uint32_t kDefaultCreatureHealthPoints = 100;
-inline constexpr std::uint32_t kMaxCreatureHealthPoints = 100'000;
 
 // Ticks at 30 per second.
 struct CreatureWoundRules {

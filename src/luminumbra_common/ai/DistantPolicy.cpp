@@ -1,5 +1,4 @@
 #include "DistantPolicy.h"
-#include "CreatureWounds.h"
 
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
