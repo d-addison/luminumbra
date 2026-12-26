@@ -151,7 +151,10 @@ protected:
         GLint minify = 0;
         GLfloat anisotropy = 1.0f;
         glGetTextureParameteriv(name, GL_TEXTURE_MIN_FILTER, &minify);
-        glGetTextureParameterfv(name, GL_TEXTURE_MAX_ANISOTROPY, &anisotropy);
+        // Asking a driver without the extension is an error that would fail every comparison.
+        if (glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+            glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE)
+            glGetTextureParameterfv(name, GL_TEXTURE_MAX_ANISOTROPY, &anisotropy);
         const bool single_layer = from.target == GL_TEXTURE_2D_ARRAY && from.depth <= 1 &&
                                   from.width == from.height && minify == GL_LINEAR_MIPMAP_LINEAR;
         if (from.format->blocks || single_layer) {
