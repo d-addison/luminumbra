@@ -1182,8 +1182,8 @@ void CheckMaterials(const WorldContentKit& kit, Findings& findings) {
                 collect(file);
             }
         }
-        if (part.prop && !part.prop->fractureGlb.empty())
-            collect(part.prop->fractureGlb);
+        if (const auto& prop = part.prop; prop && !prop->fractureGlb.empty())
+            collect(prop->fractureGlb);
         for (const auto& name : untinted)
             ++counts[name];
     }
