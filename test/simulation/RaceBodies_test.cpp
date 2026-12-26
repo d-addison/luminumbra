@@ -380,6 +380,29 @@ TEST(RaceBodies, TheHostGivesWhatWasAskedForOrTheFirstStartableRace) {
     EXPECT_EQ(none.Admit("lowhead"), "");
 }
 
+// Red: a villager's row is missing, can be begun as, changes the shared build, or makes the host
+// treat an id without a row differently.
+TEST(RaceBodies, TheVillagersHaveBodiesButNobodyBeginsAsThem) {
+    game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(SourceRoot(), errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_TRUE(errors.empty());
+    for (const std::string id : {"sen", "ilo"}) {
+        ASSERT_TRUE(table.Has(id)) << id;
+        EXPECT_FALSE(table.Find(id).selectable) << id;
+        EXPECT_EQ(table.Admit(id), "lowhead") << id << " was asked for as a starting race";
+        // Peers need no new rules for them: only the view and the figure's height are their own.
+        EXPECT_TRUE(game::SameBuild(table.Find(id), game::DefaultRaceBody())) << id;
+    }
+    EXPECT_EQ(table.Startable(), (std::vector<std::string>{"lowhead", "dipsnout"}));
+    // The eyes of the two figures in standing, crouching and crawling.
+    EXPECT_EQ(table.Find("sen").stance_eye_mm, (std::array<std::int32_t, 3>{1500, 1026, 397}));
+    EXPECT_EQ(table.Find("ilo").stance_eye_mm, (std::array<std::int32_t, 3>{1737, 1088, 417}));
+    EXPECT_FALSE(table.Has("nobody"));
+    EXPECT_EQ(table.Find("nobody").eye_height_mm, game::DefaultRaceBody().eye_height_mm);
+    EXPECT_EQ(table.Admit("nobody"), "lowhead");
+}
+
 // Red: a peer with another table cannot be told apart, or a harmless change of spacing or notes
 // does. Green: the digest follows every value in table order, and nothing else.
 TEST(RaceBodies, TheDigestFollowsEveryValueAndNothingElse) {

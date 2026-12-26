@@ -189,6 +189,16 @@ class CheckModelPack(unittest.TestCase):
         character(self.dir, speeds=[1.25])
         self.expect_error("must name a speed for each locomotion clip", "character", self.dir)
 
+    def test_a_villager_pack_is_checked_against_the_shipped_table(self) -> None:
+        races = ROOT / "data/common/game/races.json"
+        for race in ("sen", "ilo"):
+            character(self.dir)
+            pack = json.loads((self.dir / "character.json").read_text(encoding="utf-8"))
+            pack["race"] = race
+            (self.dir / "character.json").write_text(json.dumps(pack), encoding="utf-8")
+            code, out = run("character", self.dir, "--races", races)
+            self.assertEqual(code, 0, out)
+
     def test_an_unknown_race_is_refused(self) -> None:
         character(self.dir)
         pack = json.loads((self.dir / "character.json").read_text(encoding="utf-8"))

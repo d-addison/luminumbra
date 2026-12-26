@@ -1257,6 +1257,11 @@ TEST(PlayerRaceChoice, TheShippedTableLetsAPlayerBeginAsLowheadOrDipsnoutOnly) {
     auto startable = race.Startable();
     std::ranges::sort(startable);
     EXPECT_EQ(startable, (std::vector<std::string>{"dipsnout", "lowhead"}));
+    for (const std::string villager : {"sen", "ilo"}) {
+        EXPECT_FALSE(race.TryChoose(villager)) << villager << " has a body but nobody begins as it";
+        EXPECT_TRUE(race.id().empty());
+    }
+    EXPECT_FALSE(race.TryChoose("nobody"));
 }
 
 TEST(PlayerRaceChoice, ALockedOrUnknownRaceCannotBeChosen) {

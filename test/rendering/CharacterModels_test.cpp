@@ -449,8 +449,9 @@ constexpr const char* kTesterSpeeds = R"("clip_speeds_m_s":{"walk":1.25,"run":6.
 void InstallTester(const fs::path& root,
                    const std::string& fields = {},
                    const std::string& speeds = kTesterSpeeds,
-                   const std::vector<std::string>& clips = {"idle", "walk", "run"}) {
-    const auto pack = root / kCharacterPacksDirectory / "tester";
+                   const std::vector<std::string>& clips = {"idle", "walk", "run"},
+                   const std::string& race = "tester") {
+    const auto pack = root / kCharacterPacksDirectory / race;
     fs::create_directories(pack);
     Luminumbra::BodyKitFixture::WriteBipedSources(pack, clips);
     testing::internal::CaptureStderr();
@@ -459,7 +460,7 @@ void InstallTester(const fs::path& root,
     fs::remove(pack / "rig.gltf");
     fs::remove(pack / "rig.body_rig_source.json");
     Write(pack / kCharacterPackFile,
-          R"({"schema":"luminumbra.character_pack.v1","race":"tester",)" + speeds +
+          R"({"schema":"luminumbra.character_pack.v1","race":")" + race + R"(",)" + speeds +
               R"("roles":{"player":{"kit":"rig.body_rig.manifest.json")" + fields + "}}}");
 }
 
@@ -501,6 +502,30 @@ TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
     EXPECT_EQ(visitors.FigureFor(key), figure) << "the first installed race is the default";
     visitors.SetRace(key, "nobody");
     EXPECT_EQ(visitors.FigureFor(key), nullptr) << "an uninstalled race stays a box";
+}
+
+// The villagers' packs are found by the names their rows have in the shipped table. The figures
+// here are generated: the real files are not part of the repository.
+TEST(CharacterModelsTest, PacksNamedForTheVillagersLoadWithTheShippedTable) {
+    const TempDir temp;
+    luminumbra::game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(LUMINUMBRA_SOURCE_ROOT, errors));
+    for (const std::string race : {"sen", "ilo"}) {
+        ASSERT_TRUE(table.Has(race));
+        InstallTester(temp.path(), {}, kTesterSpeeds, {"idle", "walk", "run"}, race);
+    }
+    CharacterModels models;
+    ASSERT_EQ(models.Load(temp.path(), table, errors), 2u)
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_TRUE(errors.empty());
+    for (const std::string race : {"sen", "ilo"}) {
+        const auto* figure = models.Find(race, CharacterRole::Visitor);
+        ASSERT_NE(figure, nullptr) << race;
+        EXPECT_TRUE(figure->Has(Move::Walk)) << race;
+        EXPECT_FALSE(figure->mesh().empty()) << race;
+    }
+    EXPECT_EQ(models.Find("nobody", CharacterRole::Visitor), nullptr);
 }
 
 // A kit's clips play at the speed the pack says they were authored at, not at the body's gait

@@ -300,6 +300,7 @@ add_executable(client_body_kit_test
     ../src/luminumbra_common/mods/PackageIdentity.cpp
     ../src/luminumbra_common/net/SessionJoinProtocol.cpp)
 target_include_directories(client_body_kit_test PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_compile_definitions(client_body_kit_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json glm::glm entt asset_import_test_support)
 luminumbra_configure_first_party_target(client_body_kit_test)
 luminumbra_pin_fp_determinism(client_body_kit_test)
