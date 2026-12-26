@@ -3136,7 +3136,33 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
         return GetTerrainHeightAt(world_x, world_z);
     }
 
+    return CoarseHeightFromShaped(
+        world_x, world_z, sample_step, ComputeShapedHeightSample(world_x, world_z));
+}
+
+float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
+                                                   float world_z,
+                                                   int sample_step,
+                                                   ColumnHeights& column) const {
+    column = ColumnHeights{};
+    if (sample_step <= 1 || !m_params.rivers_enabled) {
+        return GetTerrainHeightAt(world_x, world_z);
+    }
     const ShapedHeightSample shaped = ComputeShapedHeightSample(world_x, world_z);
+    column.base_noise = shaped.base_noise;
+    column.pre_island_height = shaped.pre_island_height;
+    column.island_noise = shaped.island_noise;
+    column.island_mask = shaped.island_mask;
+    column.final_height = shaped.final_height;
+    column.island_applied = shaped.island_applied;
+    column.valid = true;
+    return CoarseHeightFromShaped(world_x, world_z, sample_step, shaped);
+}
+
+float SHIELD_WorldSystem::CoarseHeightFromShaped(float world_x,
+                                                 float world_z,
+                                                 int sample_step,
+                                                 const ShapedHeightSample& shaped) const {
     const float h = shaped.pre_carve_height;
     // Average the carve over a 3x3 stencil spanning the sample_step cell so a
     // channel narrower than the step contributes only its coverage fraction of
@@ -7024,13 +7050,33 @@ int SHIELD_WorldSystem::EditTerrainVoxel(const Vec3& world_pos,
 }
 
 WorldGenLayerSample SHIELD_WorldSystem::SampleWorldGenLayers(const Vec3& world_pos) const {
-    WorldGenLayerSample sample;
-    sample.world_pos = world_pos;
-
     // heights come from the one shared implementation so this sample
     // path stays exactly consistent with GetTerrainHeightAt and both
     // GenerateChunkData batch loops.
-    const ShapedHeightSample height = ComputeShapedHeightSample(world_pos.x, world_pos.z);
+    return SampleWorldGenLayersFromHeight(world_pos,
+                                          ComputeShapedHeightSample(world_pos.x, world_pos.z));
+}
+
+WorldGenLayerSample SHIELD_WorldSystem::SampleWorldGenLayers(const Vec3& world_pos,
+                                                             const ColumnHeights& column) const {
+    if (!column.valid)
+        return SampleWorldGenLayers(world_pos);
+    ShapedHeightSample height;
+    height.base_noise = column.base_noise;
+    height.pre_island_height = column.pre_island_height;
+    height.island_noise = column.island_noise;
+    height.island_mask = column.island_mask;
+    height.final_height = column.final_height;
+    height.island_applied = column.island_applied;
+    return SampleWorldGenLayersFromHeight(world_pos, height);
+}
+
+WorldGenLayerSample
+SHIELD_WorldSystem::SampleWorldGenLayersFromHeight(const Vec3& world_pos,
+                                                   const ShapedHeightSample& height) const {
+    WorldGenLayerSample sample;
+    sample.world_pos = world_pos;
+
     sample.base_noise = height.base_noise;
     sample.base_height = height.pre_island_height;
     sample.final_height = height.final_height;

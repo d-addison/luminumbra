@@ -725,7 +725,31 @@ public:
     // only the high-frequency carve needs this; the perimeter skirts mask the
     // residual full-res-ring vs coarse-tile seam, as documented in the mesher.
     float GetTerrainHeightAtCoarse(float world_x, float world_z, int sample_step) const;
+
+    // The shaped-height fields of one column. A caller that needs both the coarse height and the
+    // layer sample of the SAME column (the coarse mesher: height first, then the vertex material)
+    // evaluates the shaped height once and hands the result to both. `valid` is false when the
+    // coarse call took the full-resolution path, which keeps no such fields.
+    struct ColumnHeights {
+        float base_noise = 0.0f;
+        float pre_island_height = 0.0f;
+        float island_noise = 0.0f;
+        float island_mask = 1.0f;
+        float final_height = 0.0f;
+        bool island_applied = false;
+        bool valid = false;
+    };
+    // Same value as the three-argument form, and fills `column` with the shaped-height fields the
+    // call evaluated on the way (valid == false when it evaluated none).
+    float GetTerrainHeightAtCoarse(float world_x,
+                                   float world_z,
+                                   int sample_step,
+                                   ColumnHeights& column) const;
     WorldGenLayerSample SampleWorldGenLayers(const Vec3& world_pos) const;
+    // Same value as SampleWorldGenLayers(world_pos) when `column` came from the column at
+    // (world_pos.x, world_pos.z); an invalid `column` evaluates the height itself.
+    WorldGenLayerSample SampleWorldGenLayers(const Vec3& world_pos,
+                                             const ColumnHeights& column) const;
 
     // ---  biome selection ---
     // Whether biomes are active (preset opted in AND the table loaded).
@@ -2034,6 +2058,12 @@ private:
     };
     ShapedHeightSample ComputeShapedHeightSample(float world_x, float world_z) const;
     float ComputeShapedHeight(float world_x, float world_z) const;
+    float CoarseHeightFromShaped(float world_x,
+                                 float world_z,
+                                 int sample_step,
+                                 const ShapedHeightSample& shaped) const;
+    WorldGenLayerSample SampleWorldGenLayersFromHeight(const Vec3& world_pos,
+                                                       const ShapedHeightSample& height) const;
     struct SamplingCache;
     struct ChunkSdfScratch {
         std::vector<float> cave_noise;

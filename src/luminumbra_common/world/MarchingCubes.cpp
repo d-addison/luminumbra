@@ -285,9 +285,17 @@ Vec3 EdgeDensityGradient(const GridCell& gridcell, int edge, const Vec3& positio
 // Determines terrain material based on world position and height.
 // Meshable terrain must never carry the non-rendering Air material into the
 // G-buffer; isosurface interpolation can land just outside the solid side.
-MaterialType GetTerrainMaterialAt(const Systems::SHIELD_WorldSystem& world_system,
-                                  const Vec3& world_pos) {
-    const auto sample = world_system.SampleWorldGenLayers(world_pos - Vec3(0.0f, 0.25f, 0.0f));
+//
+// `column`, when given and valid, holds the shaped-height fields of the column at
+// (world_pos.x, world_pos.z) that the caller already evaluated; the layer sample then reuses them
+// instead of evaluating the same column again (same bytes, one evaluation less).
+MaterialType
+GetTerrainMaterialAt(const Systems::SHIELD_WorldSystem& world_system,
+                     const Vec3& world_pos,
+                     const Systems::SHIELD_WorldSystem::ColumnHeights* column = nullptr) {
+    const Vec3 sample_pos = world_pos - Vec3(0.0f, 0.25f, 0.0f);
+    const auto sample = column ? world_system.SampleWorldGenLayers(sample_pos, *column)
+                               : world_system.SampleWorldGenLayers(sample_pos);
     if (sample.material != MaterialType::Air && sample.material != MaterialType::Water) {
         return sample.material;
     }
@@ -976,12 +984,13 @@ void GenerateCoarseHeightfieldTerrain(const Systems::SHIELD_WorldSystem& world_s
             // coarse-LOD river-carve anti-alias
             // (matches the far tile sampler) so the live coarse ring does
             // not aliased-notch a narrow channel into a sliver triangle.
+            Systems::SHIELD_WorldSystem::ColumnHeights column;
             const float terrain_height =
                 use_cached_heightmap
                     ? chunk.heightmap_data[static_cast<std::size_t>(local_x) +
                                            static_cast<std::size_t>(local_z) *
                                                static_cast<std::size_t>(hm_size_x)]
-                    : world_system.GetTerrainHeightAtCoarse(world_x, world_z, sample_step);
+                    : world_system.GetTerrainHeightAtCoarse(world_x, world_z, sample_step, column);
             const float local_y = terrain_height - static_cast<float>(chunk_base_pos.y);
             // on the cached-heightmap (non-river) path
             // the surface height is already known, so classify the skin
@@ -993,8 +1002,8 @@ void GenerateCoarseHeightfieldTerrain(const Systems::SHIELD_WorldSystem& world_s
             const MaterialType material =
                 use_cached_heightmap
                     ? world_system.SurfaceVertexMaterial(world_x, world_z, terrain_height)
-                    : GetTerrainMaterialAt(world_system,
-                                           Vec3(world_x, terrain_height - 0.1f, world_z));
+                    : GetTerrainMaterialAt(
+                          world_system, Vec3(world_x, terrain_height - 0.1f, world_z), &column);
             vertices.push_back(
                 {Vec3(static_cast<float>(local_x), local_y, static_cast<float>(local_z)),
                  Vec3(0.0f),
