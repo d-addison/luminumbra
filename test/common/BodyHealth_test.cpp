@@ -311,7 +311,7 @@ protected:
                 for (const auto& stack : state->store.slots)
                     count += stack.count;
         for (const auto& held : game.BodyCustody())
-            count += held.retained ? 1 : 0;
+            count += held.retained ? 1u : 0u;
         return count + static_cast<std::uint32_t>(game.GetGroundObjects().size());
     }
 
@@ -499,7 +499,7 @@ TEST_F(BodyHealthTest, TheDeadLieStillAndReturnWhole) {
     EXPECT_EQ(melee.phase, body::MeleePhase::Ready);
     EXPECT_EQ(State(2).posture, 2) << "it lies";
     for (std::size_t i = 0; i < 3; ++i) // it settles by a hair on the ground
-        EXPECT_NEAR(State(2).position_mm[i], lies[i], 10);
+        EXPECT_LE(std::abs(State(2).position_mm[i] - lies[i]), 10);
 
     std::uint32_t waited = 0;
     ASSERT_TRUE(Until([&] { return ++waited, !Health(2).down(); }));
@@ -595,6 +595,20 @@ TEST_F(BodyHealthTest, DeathEndsAChargedThrow) {
     EXPECT_TRUE(Hands(2).object.valid()) << "kept, as its player chose";
 }
 
+TEST_F(BodyHealthTest, DeathEndsASwingUnderWay) {
+    const auto phase = [&] {
+        body::MeleeState melee;
+        EXPECT_TRUE(body::ReadMelee(*session->BodyPlan()->profile, State(2), melee));
+        return melee.phase;
+    };
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kMelee, 1))}}));
+    ASSERT_TRUE(Tick());
+    ASSERT_NE(phase(), body::MeleePhase::Ready);
+    ASSERT_NO_FATAL_FAILURE(Kill(2));
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(phase(), body::MeleePhase::Ready);
+}
+
 TEST_F(BodyHealthTest, DeathClosesTheChestThatThePlayerHeldOpen) {
     auto& boxes = *session->PlacedContainers();
     const float y = session->GetWorldSystem()->GetTerrainHeightAt(100.6f, 102.0f);
@@ -632,7 +646,7 @@ TEST_F(BodyHealthTest, TwoDeathsInOneTickAreTheSameEverywhere) {
     ASSERT_NO_FATAL_FAILURE(Together(300, [&](int i, GameSession& host, GameSession& guest) {
         if (i == 5) {
             for (auto* world : {&host, &guest})
-                for (const std::uint64_t player : {1, 2})
+                for (const std::uint64_t player : {1u, 2u})
                     EXPECT_TRUE(world->StrikeAvatar(Bite(player)));
         }
         if (i == 6 && Health(1).down() && Health(2).down())
