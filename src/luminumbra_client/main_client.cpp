@@ -5762,8 +5762,9 @@ int main(int argc, char* argv[]) {
         double nested_foliage = 0;
     } entry_presentation_work;
     const auto world_presentation_step = [&] {
-        const auto far = renderPipeline.far_land_preparation();
-        return Luminumbra::Client::DescribeWorldPresentation(far.active, far.planned, far.wanted);
+        const auto land = renderPipeline.far_land_preparation();
+        return Luminumbra::Client::DescribeWorldPresentation(
+            land.active, land.planned, land.wanted);
     };
     auto wait_for_world_presentation = [&]() {
         std::size_t entry_horizon_wanted = 0, entry_horizon_missing = 0;

@@ -116,8 +116,9 @@ TEST(GroundBakes, ReadyGroundNeedsNoBakeAndHasTheSameHeights) {
                         << x << ' ' << z << " with " << workers << " workers";
             EXPECT_EQ(world.hydro_cache_stats().built, built);
             // Asked for twice above, baked once.
-            if (!lakes)
+            if (!lakes) {
                 EXPECT_EQ(bakes, built);
+            }
         }
     }
 }

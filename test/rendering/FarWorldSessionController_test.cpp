@@ -524,8 +524,9 @@ TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {
         const auto work = controller.work().capture_work + controller.work().admission_work;
         const auto start = ticks;
         ASSERT_NE(controller.Pump(++frame, true, {}, /*loading=*/true), Controller::Phase::Refused);
-        if (planning || admission)
+        if (planning || admission) {
             ASSERT_GT(controller.work().capture_work + controller.work().admission_work, work);
+        }
         admission_pumps += admission;
         if (planning) {
             ++planning_pumps;

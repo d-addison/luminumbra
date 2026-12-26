@@ -13840,7 +13840,9 @@ TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
                   {"LUMINUMBRA_FAR_WORLD_LADDER 1"});
     ASSERT_TRUE(shader.IsValid()) << shader.Diagnostic();
     const GLuint program = RenderProbe::Program(shader.handle());
-    const auto at = [&](const char* name) { return glGetUniformLocation(program, name); };
+    const auto at = [&](const char* name) {
+        return glGetUniformLocation(program, name);
+    };
     std::array<GLuint, 2> images{};
     GLuint framebuffer = 0, vertices = 0, array = 0;
     glGenFramebuffers(1, &framebuffer);
@@ -13848,8 +13850,7 @@ TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
     glGenTextures(2, images.data());
     glBindTexture(GL_TEXTURE_2D, images[0]);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, size, size);
-    glFramebufferTexture2D(
-        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[0], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[0], 0);
     glBindTexture(GL_TEXTURE_2D, images[1]);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, size, size);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, images[1], 0);
@@ -13910,8 +13911,7 @@ TEST(RenderSmokeTest, FarWorldRasterDepthKeepsTheBiasInsideEveryTriangle) {
                              grid.data(),
                              GL_STATIC_DRAW);
                 const float aim = start + spacing * 4;
-                Camera camera(
-                    {0, 0, 0}, {0, 1, 0}, -90, -glm::degrees(std::atan2(height, aim)));
+                Camera camera({0, 0, 0}, {0, 1, 0}, -90, -glm::degrees(std::atan2(height, aim)));
                 camera.SelectFarWorldPlane(FarWorldMode::Ladder);
                 // About eight cells across, so that land seen edge-on still covers many pixels.
                 camera.Zoom = glm::degrees(std::atan2(8 * spacing, start));

@@ -165,12 +165,6 @@
     },
     {
       "rule": "uniform-prefix",
-      "path": "res/shaders/g_buffer.frag",
-      "name": "projection",
-      "count": 1
-    },
-    {
-      "rule": "uniform-prefix",
       "path": "res/shaders/g_buffer.vert",
       "name": "model",
       "count": 1
