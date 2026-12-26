@@ -359,7 +359,7 @@ windup/release/recovery. A server can choose any melee scheme independently.
 
 | Preset | Walk / sprint / crouch / prone | A/B | Yaw cap per tick, walk / sprint | Stance ticks | Queue and directional ticks |
 | --- | --- | --- | --- | --- | --- |
-| Balanced | 3.6 / 6.0 / 1.8 / 0.9 | 8 / 5 | 15° / 9° | 5 / 9 | 5 and 9/6/10 |
+| Balanced | 3.6 / 6.0 / 1.4 / 0.6 | 8 / 5 | 15° / 9° | 5 / 9 | 5 and 9/6/10 |
 | Agile | 4.2 / 7.2 / 2.1 / 1.2 | 6 / 4 | 18° / 12° | 4 / 7 | 4 and 7/5/8 |
 | Milsim | 3.0 / 5.4 / 1.5 / 0.6 | 10 / 7 | 12° / 6° | 6 / 12 | 6 and 11/7/12 |
 
@@ -410,9 +410,10 @@ stamina and fatigue. The optional `stamina` and `injury` features contribute
 only when authority enables them. The fixture rig has a 1.2 m stride. The
 shipped rig has 3.6 m, a full cycle of two steps at walking speed. Each preset
 scales the stride for its gaits and shortens it at lower speed, so Balanced
-walks at 2 steps per second and sprints at 3. The fixture uses a 65%
-injured stride and a dead zone of 1/32 of full travel. The step hooks stage
-the slice and clearance shapes until the entire roster can publish.
+walks at 2 steps per second and sprints at 3. Crouched it covers 1.2 m per
+cycle and prone 0.9 m, as the authored clips do, at 2.3 and 1.3 steps per
+second. The fixture uses a 65% injured stride and a dead zone of 1/32 of full
+travel. The step hooks stage the slice and clearance shapes until the entire roster can publish.
 
 The V1 stance edge has no direction payload. A second press reverses a
 transition. At crouch the fixture uses positive trim to rise and otherwise

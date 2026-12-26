@@ -55,7 +55,7 @@ struct RaceBody {
     // One left and one right foot contact per this much full-speed walking.
     std::int32_t stride_mm = 3600;
     // Top speed when walking, sprinting, crouching and crawling.
-    std::array<std::int32_t, 4> speeds_mm_s{3600, 6000, 1800, 900};
+    std::array<std::int32_t, 4> speeds_mm_s{3600, 6000, 1400, 600};
     // Whether a new player can pick this race at the start of a world.
     bool selectable = false;
 };
