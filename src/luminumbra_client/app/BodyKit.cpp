@@ -59,7 +59,9 @@ ListedFile Listed(const nlohmann::json& entry) {
 } // namespace
 
 BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
-                    std::string_view expectedManifestSha256) {
+                    std::string_view expectedManifestSha256,
+                    const std::filesystem::path& actionsPath,
+                    std::string_view expectedActionsSha256) {
     // The reviewed pin comes first: a stale or edited manifest is refused before any file it
     // names is opened.
     const auto manifest = ReadBytes(manifestPath, kMaxManifestBytes, "kit.manifest");
@@ -110,6 +112,30 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
         for (const auto name : kBipedCoreClips)
             if (!kit.coreClips.contains(std::string(name)))
                 kit.missingCoreClips.emplace_back(name);
+
+    if (!actionsPath.empty() || !expectedActionsSha256.empty()) {
+        const auto bytes = ReadBytes(actionsPath, kMaxManifestBytes, "kit.actions");
+        if (body::Sha256Hex(bytes) != expectedActionsSha256) {
+            Refuse("kit.actions", "action set digest mismatch");
+        }
+        std::vector<anim::NamedActionSource> sources;
+        for (const auto& [name, core] : kit.coreClips) {
+            sources.push_back({name, core.clip.get()});
+        }
+        for (const auto& extra : kit.clips) {
+            sources.push_back({extra.name, extra.clip.get()});
+        }
+        try {
+            kit.actions = std::make_shared<const anim::ActionSet>(anim::ReadActionSet(
+                bytes, kit.manifestSha256, generation.companion,
+                anim::BuildSkeleton(generation.mesh), sources));
+        } catch (const std::exception& e) {
+            Refuse("kit.actions", e.what());
+        }
+        if (ReadBytes(actionsPath, kMaxManifestBytes, "kit.actions") != bytes) {
+            Refuse("kit.stale", "action set changed during staging");
+        }
+    }
 
     // Immutable readback: the manifest and every listed file must still hold the verified bytes
     // after all of them were read, so nothing changed between verification and staging.

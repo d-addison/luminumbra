@@ -327,6 +327,7 @@ set(CLIENT_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/app/RuntimeStateRecorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/EnvironmentalAudioSystem.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/AntColony.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/CharacterActions.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/CharacterModels.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/CharacterMotion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/CharacterPack.cpp

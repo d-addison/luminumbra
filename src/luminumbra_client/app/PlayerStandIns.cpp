@@ -117,6 +117,11 @@ bool PlayerStandIns::Prepare(const std::filesystem::path& directory, std::string
     return true;
 }
 
+const ActionFrame* PlayerStandIns::Action(const body::BodyKey& key) const {
+    const auto found = std::ranges::find(m_players, key, &Player::key);
+    return found == m_players.end() ? nullptr : found->play.Action();
+}
+
 void PlayerStandIns::Gesture(const body::BodyKey& key, bool overhead) {
     const auto found = std::ranges::find(m_players, key, &Player::key);
     if (found == m_players.end())
@@ -160,6 +165,7 @@ void PlayerStandIns::Update(entt::registry& scene,
         return;
     for (auto& player : m_players)
         player.seen = false;
+    std::size_t remaining = kActionBodyBudget - 1;
     for (const auto& entry : roster.entries()) {
         const auto& state = entry.ledger.state();
         if (state.key.kind != body::BodyKind::Avatar || (own && state.key == *own))
@@ -179,7 +185,7 @@ void PlayerStandIns::Update(entt::registry& scene,
             scene.emplace<Components::SkinnedMeshComponent>(player.entity);
             scene.emplace<anim::AnimationPlayerComponent>(player.entity);
             Dress(scene, player, figure);
-            m_players.push_back(player);
+            m_players.push_back(std::move(player));
             found = std::prev(m_players.end());
         } else if (found->now.tick != state.tick) {
             found->before = found->now;
@@ -194,7 +200,24 @@ void PlayerStandIns::Update(entt::registry& scene,
             Dress(scene, *found, figure);
         }
         found->seen = true;
-        Draw(scene, *found, std::max(0.0f, seconds), tick_seconds);
+        const FigureAction* action = nullptr;
+        if (auto& playback = found->play.actions) {
+            found->play.actionSlot = remaining > 0;
+            if (remaining && m_actions) {
+                action = m_actions(state.key);
+            }
+            // A fading action still consumes a slot. On eviction discard the old
+            // pose but retain the sequence cursor so a return cannot replay hits.
+            if (!remaining) {
+                playback->history = false;
+                playback->duration = 0;
+                playback->output.clip = nullptr;
+                playback->queued = nullptr;
+            } else if (action || playback->output.clip || playback->duration > 0) {
+                --remaining;
+            }
+        }
+        Draw(scene, *found, std::max(0.0f, seconds), tick_seconds, action);
     }
     std::erase_if(m_players, [&](const Player& player) {
         if (!player.seen)
@@ -213,12 +236,16 @@ void PlayerStandIns::Dress(entt::registry& scene,
         figure ? &figure->skeleton() : &m_skeleton;
     player.figure = figure;
     player.play = {};
+    if (figure) {
+        figure->Prepare(player.play, scene.get<anim::AnimationPlayerComponent>(player.entity).pose);
+    }
 }
 
 void PlayerStandIns::Draw(entt::registry& scene,
                           Player& player,
                           float seconds,
-                          float tick_seconds) const {
+                          float tick_seconds,
+                          const FigureAction* action) const {
     const float share =
         tick_seconds > 0.0f ? std::min(player.since_tick / tick_seconds, 1.0f) : 1.0f;
     player.since_tick = std::min(player.since_tick + seconds, 2.0f * tick_seconds);
@@ -244,6 +271,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
     const bool moving = speed > 0.05f && player.since_tick < 2.0f * tick_seconds;
     if (figure) {
         FigureMotion motion;
+        motion.action = action;
         motion.speed = moving ? speed : 0.0f;
         motion.crouched = now.crouched;
         motion.lying = now.flat;

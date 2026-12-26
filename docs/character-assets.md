@@ -379,6 +379,47 @@ stand-ins and the own view has no body.
 - The manifest of an installed pack is its own digest; the files it lists are
   still checked. A pack that cannot be used is reported at start and skipped.
 
+### Optional held actions
+
+Put `<model>.actions_source.json` beside the GLB or glTF. Its two fields are
+`"schema": "luminumbra.actions.v1"` and `entries`, an array of up to 256 rows.
+For each item and action, supply both `realistic` and `animated` styles, each with an
+`upper` and a `full` variant. The character recipe's `action_style` selects one style
+for all roles and defaults to `realistic`. A single upper row looks like this.
+
+```json
+{
+  "item": "tool", "action": "chop", "style": "realistic", "variant": "upper",
+  "clip": "swing", "rate": 60, "first": 0, "last": 60,
+  "mask": {"spine": 0.25, "chest": 0.75, "upper_arm_r": 1, "forearm_r": 1, "hand_r": 1},
+  "grip": "grip_r", "contact": "grip_r",
+  "markers": [{"kind": "sound", "frame": 6}, {"kind": "hit", "frame": 30},
+              {"kind": "link", "frame": 51}],
+  "pivots": [{"id": "hinge", "parent": null, "axis": [0, 0, 1], "point_m": [0, 0.1, 0],
+              "keys": [[0, 0], [60, 20]]}],
+  "camera": [[0, 0, 0, 0], [30, 1, 0, 0], [60, 0, 0, 0]],
+  "response": [20, 4, 0.03]
+}
+```
+
+- Name the clip as exported. Frames are absolute in that clip, inclusive, at `rate` frames
+  per second. All four rows share timing, up to 32 ordered `hit`, `link`, `sound` or `flame`
+  markers, sockets and pivots. Different events can share a frame. At every hit, the two
+  styles of each variant must place the grip and contact frames identically.
+- Use the rig's bound socket IDs. The grip must match the role's `hand`. For `upper`, give
+  the rig's role IDs weights above zero through one. Give the grip role weight one and omit
+  the root, support chains and their ancestors. Unmapped children inherit their parent's
+  weight. For `full`, set `mask` to `"full"`. Movement keeps control of root translation.
+- Up to three pivots can rotate around unit axes through points in metres. List parents
+  first. A null parent means item space. Keys hold frame and angle in degrees. Camera keys
+  hold frame, pitch, yaw and roll in degrees. Curves interpolate linearly. Empty arrays
+  disable curves. Response holds stiffness, damping and the displacement limit in metres.
+- The processor checks decoded motion against imported motion at 480 Hz and at every
+  marker. It publishes `<model>.actions.json` with the generation's `manifest_sha256`.
+  The character compiler updates that digest after reordering head triangles and writes
+  the action file's relative `file` and `sha256` in each role's `actions` object. Omitting
+  that object leaves the role on its ordinary movement clips.
+
 ## Textures of moving models
 
 People, animals and the player's own body use the same three textures: `albedo` (sRGB),

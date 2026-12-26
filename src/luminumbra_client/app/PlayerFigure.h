@@ -3,10 +3,12 @@
 // What a model of a player has to offer, so that other players can be drawn with one instead of
 // boxes. The game supplies the models; this only says how they are asked for and posed.
 
+#include "FigureAction.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyState.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace Luminumbra::Client::App {
@@ -19,6 +21,7 @@ struct FigureMotion {
     bool holding = false;
     bool wall_ahead = false; // a wall is close ahead
     float pitch = 0.0f;      // radians, where the head looks, up is positive
+    const FigureAction* action = nullptr;
 };
 
 // The clips one player is blending between. The model reads and writes it; it keeps no
@@ -31,6 +34,11 @@ struct FigurePlay {
     float blend = 1.0f;
     std::uint8_t gait =
         0; // the walk, jog or run last shown (a Move), 0 when none: for the hysteresis
+    std::unique_ptr<ActionPlayback> actions;
+    bool actionSlot = true;
+    [[nodiscard]] const ActionFrame* Action() const {
+        return actionSlot && actions ? &actions->output : nullptr;
+    }
 };
 
 class PlayerFigure {
@@ -42,6 +50,7 @@ public:
     [[nodiscard]] virtual const luminumbra::animation::Skeleton& skeleton() const = 0;
     // The drawn size against the model's own.
     [[nodiscard]] virtual float scale() const = 0;
+    virtual void Prepare(FigurePlay&, luminumbra::animation::Pose&) const {}
     // The pose after `seconds` more of this motion.
     virtual void Pose(const FigureMotion& motion,
                       float seconds,

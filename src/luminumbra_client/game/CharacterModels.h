@@ -42,6 +42,7 @@ public:
     float scale() const override {
         return m_scale;
     }
+    void Prepare(App::FigurePlay& play, luminumbra::animation::Pose& out) const override;
     void Pose(const App::FigureMotion& motion,
               float seconds,
               App::FigurePlay& play,
@@ -51,6 +52,9 @@ public:
         return m_race;
     }
     [[nodiscard]] bool Has(Move move) const;
+    [[nodiscard]] const luminumbra::animation::ActionSet* Actions() const {
+        return m_actions.get();
+    }
     [[nodiscard]] std::size_t clips() const {
         return m_clips.size();
     }
@@ -76,6 +80,12 @@ public:
 
 private:
     friend class CharacterModels;
+    void LayerAction(const App::FigureMotion& motion, float seconds, App::ActionPlayback& state,
+                     luminumbra::animation::Pose& out) const;
+    void ApplyLookAndResponse(const App::FigureMotion& motion, App::ActionPlayback* state,
+                              luminumbra::animation::Pose& out) const;
+    std::shared_ptr<const luminumbra::animation::ActionSet> m_actions;
+    luminumbra::animation::ActionStyle m_style = luminumbra::animation::ActionStyle::Realistic;
     std::string m_race;
     std::string m_mesh;
     std::int32_t m_texture_set = 0;

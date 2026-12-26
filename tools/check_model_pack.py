@@ -24,6 +24,9 @@ import struct
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "assets"))
+import action_set  # noqa: E402
+
 CHARACTER_SCHEMA = "luminumbra.character_pack.v1"
 KIT_SCHEMA = "luminumbra.body_rig.manifest.v2"
 ROLES = ("player", "visitor", "villager")
@@ -218,6 +221,8 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
     if not isinstance(scale, (int, float)) or not 0.1 <= scale <= 10:
         report.error("character.json: scale must be between 0.1 and 10")
     speeds = check_clip_speeds(pack.get("clip_speeds_m_s"), report)
+    if pack.get("action_style", "realistic") not in action_set.STYLES:
+        report.error("character.json: action_style must be realistic or animated")
     roles = pack.get("roles", {})
     if not isinstance(roles, dict) or not roles:
         report.error("character.json: roles must name at least one role")
@@ -230,6 +235,23 @@ def check_character(root: Path, races: Path | None, report: Report) -> None:
         kit = inside(root, role.get("kit", ""), report, what + " kit")
         if kit is not None:
             clips = check_kit(kit, report, what)
+            if "actions" in role:
+                try:
+                    pin = role["actions"]
+                    action_set.require(isinstance(pin, dict) and set(pin) == {"file", "sha256"}
+                                       and isinstance(pin["file"], str)
+                                       and len(pin["file"]) <= 200
+                                       and not any(c in pin["file"] for c in ":\0")
+                                       and all(p not in ("", ".") for p in pin["file"].split("/")),
+                                       "invalid action pin")
+                    path = inside(root, pin["file"], report, what + " actions")
+                    if path is not None:
+                        action_set.require(path.stat().st_size <= 4 << 20 and
+                                           sha256(path) == pin["sha256"], "action hash mismatch")
+                        action_set.validate(action_set.read(path), kit,
+                                            role.get("hand", "grip_r"))
+                except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
+                    report.error(f"{what}: invalid actions: {error}")
             for clip in LOCOMOTION_CLIPS:
                 if clip in clips and clip not in speeds:
                     report.error(f"{what}: the kit has a {clip} clip but character.json gives no "

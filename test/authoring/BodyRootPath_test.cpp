@@ -684,6 +684,31 @@ TEST(BodyRootPathAndLod, SeamsImportRefusesBeforePublishing) {
 // header: one 10 degree hips yaw clip per name, plus the authored rig source.
 namespace Luminumbra::BodyKitFixture {
 
+void WriteActionSources(const std::filesystem::path& dir, bool helper) {
+    rigs::Options options;
+    options.extraHelper = helper;
+    const auto rig = rigs::GenerateBiped(options);
+    std::vector<GltfClip> clips;
+    for (const auto* name : {"idle", "walk", "jog", "run", "crouch", "crouch_walk"}) {
+        clips.push_back({name, {0, 1}, {}, Concat(Yaw(0), Yaw(10))});
+    }
+    for (const bool animated : {false, true}) {
+        GltfClip swing;
+        swing.name = animated ? "expressive" : "swing";
+        for (int i = 0; i <= 60; ++i) {
+            const float time = static_cast<float>(i) / 60.0f;
+            swing.times.push_back(time);
+            swing.translation.insert(swing.translation.end(), {time, 0.95f, 0.0f});
+            const auto rotation = Yaw(animated && i < 30 ? time * time * 240 : time * 120);
+            swing.rotation.insert(swing.rotation.end(), rotation.begin(), rotation.end());
+        }
+        clips.push_back(std::move(swing));
+    }
+    clips.push_back({"return", {0, 1}, {}, Concat(Yaw(-60), Yaw(0))});
+    WriteRig(dir / "rig.gltf", rig, clips);
+    WriteText(dir / "rig.body_rig_source.json", rig.authored);
+}
+
 void WriteBipedSources(const std::filesystem::path& dir, const std::vector<std::string>& clips) {
     const auto g = rigs::GenerateBiped();
     std::vector<GltfClip> written;

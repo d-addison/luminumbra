@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -72,7 +73,9 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
                            float seconds,
                            App::FigurePlay& play,
                            anim::Pose& out) const {
-    out = anim::MakeBindPose(m_skeleton);
+    if (m_actions && !play.actions) {
+        Prepare(play, out);
+    }
     const MoveInput input{.speed = motion.speed,
                           .crouched = motion.crouched,
                           .lying = motion.lying,
@@ -98,7 +101,8 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
             play.time = 0.0f;
             // Walk, jog and run are cycles of the same steps: carry the phase over, so that the
             // feet go on from where they were instead of starting the step again.
-            if (before && IsGait(*before) && IsGait(*move)) {
+            if (before && ((IsGait(*before) && IsGait(*move)) ||
+                           (m_actions && IsStepCycle(*before) && IsStepCycle(*move)))) {
                 const float left = m_clips[static_cast<std::size_t>(play.from)].duration;
                 const float right = m_clips[static_cast<std::size_t>(clip)].duration;
                 if (left > 0.0f && right > 0.0f)
@@ -109,7 +113,7 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
         const auto& current = m_clips[static_cast<std::size_t>(clip)];
         play.time =
             Wrap(play.time + ClipRate(*move, motion.speed, m_speeds) * seconds, current.duration);
-        out = anim::SamplePose(m_skeleton, current, play.time);
+        anim::SamplePoseInto(m_skeleton, current, play.time, out);
         if (play.blend < 1.0f && play.from >= 0 &&
             static_cast<std::size_t>(play.from) < m_clips.size()) {
             const auto& left = m_clips[static_cast<std::size_t>(play.from)];
@@ -117,26 +121,51 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
             const float rate = leaving ? ClipRate(*leaving, motion.speed, m_speeds) : 1.0f;
             play.blend = std::min(1.0f, play.blend + seconds / kBlendSeconds);
             play.from_time = Wrap(play.from_time + rate * seconds, left.duration);
-            out = anim::BlendPoses(
-                anim::SamplePose(m_skeleton, left, play.from_time), out, play.blend);
+            std::optional<anim::Pose> temporary;
+            auto& previous = play.actions ? play.actions->sample : temporary.emplace();
+            anim::SamplePoseInto(m_skeleton, left, play.from_time, previous);
+            anim::BlendPosesInto(previous, out, play.blend, out);
         } else {
             play.blend = 1.0f;
             play.from = -1;
         }
+    } else {
+        out = anim::MakeBindPose(m_skeleton);
     }
-    if (m_head >= 0 && static_cast<std::size_t>(m_head) < out.joints.size())
+    if (m_actions && play.actions && play.actionSlot) {
+        LayerAction(motion, seconds, *play.actions, out);
+    } else {
+        ApplyLookAndResponse(motion, nullptr, out);
+    }
+}
+
+void CharacterFigure::ApplyLookAndResponse(const App::FigureMotion& motion,
+                                           App::ActionPlayback* state, anim::Pose& out) const {
+    if (m_head >= 0 && static_cast<std::size_t>(m_head) < out.joints.size()) {
         Pitch(out.joints[static_cast<std::size_t>(m_head)], motion.lying ? 0.0f : -motion.pitch);
+    }
+    const auto* action = motion.action;
+    if (state && state->output.clip && action && action->response && action->reference) {
+        const auto& active = *state->output.clip;
+        const auto* upper = m_actions->Find(active.item, active.action, m_style, false);
+        if (upper) {
+            const auto layers = std::to_array<anim::BodyPoseLayer>(
+                {{anim::BodyLayerKind::Additive, action->response, action->reference,
+                  &upper->mask, action->responseWeight}});
+            anim::EvaluateBodyLayers(out, layers, out, nullptr, nullptr, &state->scratch);
+        }
+    }
 }
 
 std::optional<glm::mat4> CharacterFigure::HandFrame(const anim::Pose& pose) const {
     if (m_hand < 0 || pose.joints.size() != m_skeleton.joints.size())
         return std::nullopt;
-    std::vector<float> globals;
-    anim::ComputeGlobalMatrices(m_skeleton, pose, globals);
-    const auto at = static_cast<std::size_t>(m_hand) * 16;
-    if (globals.size() < at + 16)
+    std::array<float, 16> matrix{};
+    if (!anim::ComputeJointMatrix(m_skeleton, pose, static_cast<std::size_t>(m_hand),
+                                  matrix.data())) {
         return std::nullopt;
-    return glm::make_mat4(globals.data() + at) * m_hand_local;
+    }
+    return glm::make_mat4(matrix.data()) * m_hand_local;
 }
 
 const CharacterFigure* CharacterModels::Find(std::string_view race, CharacterRole role) const {
@@ -227,8 +256,17 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             const std::string text = ReadSmallFile(manifest);
             // The pack is the installer's own, so its manifest is its own reviewed digest: the
             // files are still checked against what the manifest lists.
-            const auto kit = App::LoadBodyKit(manifest, luminumbra::body::Sha256Hex(text));
+            const auto actions = files.actions.empty() ? fs::path{} : directory / files.actions;
+            const auto kit = App::LoadBodyKit(manifest, luminumbra::body::Sha256Hex(text),
+                                              actions, files.actions_sha256);
             auto figure = std::make_unique<CharacterFigure>();
+            figure->m_actions = kit.actions;
+            figure->m_style = pack.action_style;
+            if (kit.actions && std::ranges::any_of(kit.actions->clips, [&](const auto& row) {
+                    return row.grip.id != files.hand;
+                })) {
+                throw std::invalid_argument("action grip differs from the role hand socket");
+            }
             figure->m_race = pack.race;
             figure->m_mesh = MeshOf(manifest, text).string();
             figure->m_scale = pack.scale;
@@ -241,6 +279,9 @@ bool CharacterModels::LoadPack(const fs::path& directory,
                     figure->m_clip_of[static_cast<std::size_t>(move)] =
                         static_cast<int>(figure->m_clips.size());
                     figure->m_clips.push_back(anim::BuildClip(*listed.clip));
+                    if (kit.actions) {
+                        anim::BindClip(figure->m_skeleton, figure->m_clips.back());
+                    }
                 }
             };
             for (const auto& [clip_name, listed] : kit.coreClips)

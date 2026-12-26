@@ -42,6 +42,7 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "ActionCompression.h"
 #include "KitGlassImport.h"
 #include "kit/KitFinish.h"
 #include "kit/KitLibrary.h"
@@ -1311,12 +1312,54 @@ bool PrepareRootPaths(const std::string& output_path,
     return true;
 }
 
+std::string ActionClipName(const PreparedClip& clip, const std::string& stem) {
+    const auto file = std::filesystem::path(clip.path).filename().string();
+    return file.substr(stem.size() + 1, file.size() - stem.size() - 7);
+}
+
+anim::ActionSet StageActions(const std::string& text, const std::string& stem,
+                             const RigImport& rig, const anim::Skeleton& skeleton,
+                             std::vector<PreparedClip>& clips) {
+    std::vector<anim::NamedActionSource> sources;
+    for (const auto& clip : clips) {
+        sources.push_back({ActionClipName(clip, stem), &clip.asset});
+    }
+    auto actions = anim::ReadActionSet(text, {}, rig.companion, skeleton, sources);
+    for (auto& clip : clips) {
+        const auto name = ActionClipName(clip, stem);
+        // A baked root path already pins its stripped LANM bytes.
+        if (std::ranges::find(rig.rootPaths, name, &luminumbra::body::RootPathSourceEntry::clip) ==
+            rig.rootPaths.end()) {
+            Luminumbra::Authoring::ReduceActionKeys(skeleton, actions, name, clip.asset);
+        }
+    }
+    return actions;
+}
+
+void VerifyActions(const anim::ActionSet& actions, const std::filesystem::path& stage,
+                   const std::string& stem, const anim::Skeleton& skeleton) {
+    for (const auto& row : actions.clips) {
+        anim::AnimClipAsset readback;
+        const auto path = stage / (stem + "." + row.name + ".lanim");
+        if (!anim::LoadAnimClipAsset(path.string(), readback)) {
+            throw std::invalid_argument("cannot read staged action: " + row.name);
+        }
+        auto decoded = anim::BuildClip(readback);
+        anim::BindClip(skeleton, decoded);
+        if (!Luminumbra::Authoring::ActionAccuracy(skeleton, row, decoded)) {
+            throw std::invalid_argument("action readback exceeds tolerance: " + row.name);
+        }
+    }
+}
+
 template<typename WriteMesh>
 bool PublishRigGeneration(const std::string& input_path,
                           const std::string& output_path,
                           const RigImport& rig,
                           const std::vector<PreparedClip>& clips,
                           const std::vector<StagedRootPath>& rootPaths,
+                          const std::string& actionText,
+                          const std::vector<Lms2Joint>& joints,
                           const WriteMesh& writeMesh) {
     namespace fs = std::filesystem;
     using luminumbra::body::RigGenerationFile;
@@ -1349,6 +1392,18 @@ bool PublishRigGeneration(const std::string& input_path,
         return fail("generation.write", "Cannot stage the mesh.");
     names.push_back(meshName);
     std::vector<PreparedClip> staged = clips;
+    anim::ActionSet actions;
+    anim::Skeleton skeleton;
+    if (!actionText.empty()) {
+        anim::SkinnedMeshAsset binding;
+        binding.joints = joints;
+        skeleton = anim::BuildSkeleton(binding);
+        try {
+            actions = StageActions(actionText, stem, rig, skeleton, staged);
+        } catch (const std::exception& e) {
+            return fail("action.source", e.what());
+        }
+    }
     for (auto& clip : staged) {
         const std::string name = fs::path(clip.path).filename().string();
         clip.path = (stage / name).string();
@@ -1408,6 +1463,27 @@ bool PublishRigGeneration(const std::string& input_path,
         out.close();
         if (!out)
             return fail("generation.write", "Cannot stage the manifest.");
+    }
+    if (!actions.clips.empty()) {
+        try {
+            VerifyActions(actions, stage, stem, skeleton);
+            auto document = nlohmann::json::parse(actionText);
+            document["manifest_sha256"] = luminumbra::body::Sha256Hex(manifest);
+            const auto bytes = document.dump();
+            if (bytes.size() > kMaxRigSourceBytes) {
+                return fail("action.write", "Compiled action set exceeds 4 MiB.");
+            }
+            const auto name = stem + ".actions.json";
+            std::ofstream out(stage / name, std::ios::binary);
+            out << bytes;
+            out.close();
+            if (!out) {
+                return fail("action.write", "Cannot stage the action set.");
+            }
+            names.push_back(name);
+        } catch (const std::exception& e) {
+            return fail("action.readback", e.what());
+        }
     }
     names.push_back(manifestName);
 
@@ -1975,6 +2051,19 @@ bool process_skinned_gltf(cgltf_data* data,
     if (!PrepareRootPaths(output_path, rig, joints, clips, rootPaths)) {
         return false;
     }
+    const std::filesystem::path actionPath = OutputStem(input_path) + ".actions_source.json";
+    std::string actionText;
+    std::error_code actionError;
+    if (std::filesystem::exists(actionPath, actionError)) {
+        if (!rig.enabled ||
+            std::filesystem::file_size(actionPath, actionError) > kMaxRigSourceBytes ||
+            !ReadWholeFile(actionPath, actionText) || actionText.empty()) {
+            return ImportError("action.source", "Actions need a rig and a readable source.");
+        }
+    }
+    if (actionError) {
+        return ImportError("action.source", "Cannot inspect action source.");
+    }
 
     const auto writeMesh = [&](const std::string& path) {
         std::ofstream outFile(path, std::ios::binary);
@@ -2010,7 +2099,8 @@ bool process_skinned_gltf(cgltf_data* data,
     };
 
     if (rig.enabled) {
-        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh)) {
+        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths,
+                                  actionText, joints, writeMesh)) {
             return false;
         }
     } else {

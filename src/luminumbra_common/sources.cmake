@@ -40,6 +40,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/materials/PhysicalMaterial.cpp
 
     # Animation
+    ${CMAKE_CURRENT_LIST_DIR}/animation/ActionSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/AnimationRuntime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyPalette.cpp
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyRootPath.cpp

@@ -47,6 +47,12 @@ public:
     void UseWallProbe(WallProbe probe) {
         m_wall = std::move(probe);
     }
+    using ActionSource =
+        std::function<const FigureAction*(const luminumbra::body::BodyKey&)>;
+    void UseActions(ActionSource source) {
+        m_actions = std::move(source);
+    }
+    [[nodiscard]] const ActionFrame* Action(const luminumbra::body::BodyKey& key) const;
 
     // Shows every player in `roster` except `own`, between their last two committed ticks.
     // Call it once per frame after the ticks. With `arms`, the profile of the players, the right
@@ -95,12 +101,14 @@ private:
     [[nodiscard]] static float GestureOf(const Player& player);
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
-    void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
+    void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds,
+              const FigureAction* action) const;
 
     void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;
 
     const PlayerFigureSource* m_figures = nullptr;
     WallProbe m_wall;
+    ActionSource m_actions;
     std::string m_mesh;
     // The animation players of the figures point at it.
     luminumbra::animation::Skeleton m_skeleton;

@@ -23,6 +23,7 @@ OwnBody::Dress(const CharacterFigure* figure,
     if (figure != m_figure) {
         m_figure = figure;
         m_play = {};
+        figure->Prepare(m_play, m_pose);
     }
     figure->Pose(motion, seconds, m_play, m_pose);
     anim::ComputeJointPalette(figure->skeleton(), m_pose, m_palette);

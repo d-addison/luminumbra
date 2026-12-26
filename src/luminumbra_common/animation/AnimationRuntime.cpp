@@ -255,18 +255,34 @@ AnimationClip BuildClip(const AnimClipAsset& asset) {
     return clip;
 }
 
-Pose MakeBindPose(const Skeleton& skeleton) {
-    Pose pose;
+void BindClip(const Skeleton& skeleton, AnimationClip& clip) {
+    for (auto& track : clip.tracks) {
+        track.jointIndex = FindJointIndex(skeleton, track.jointNameHash);
+    }
+}
+
+static void ResetToBind(const Skeleton& skeleton, Pose& pose) {
     pose.morphWeights = skeleton.morph.defaults;
     pose.joints.resize(skeleton.joints.size());
     for (size_t j = 0; j < skeleton.joints.size(); ++j) {
         pose.joints[j] = skeleton.joints[j].bindPose;
     }
+}
+
+Pose MakeBindPose(const Skeleton& skeleton) {
+    Pose pose;
+    ResetToBind(skeleton, pose);
     return pose;
 }
 
 Pose SamplePose(const Skeleton& skeleton, const AnimationClip& clip, float time) {
-    Pose pose = MakeBindPose(skeleton);
+    Pose pose;
+    SamplePoseInto(skeleton, clip, time, pose);
+    return pose;
+}
+
+void SamplePoseInto(const Skeleton& skeleton, const AnimationClip& clip, float time, Pose& pose) {
+    ResetToBind(skeleton, pose);
 
     float clamped = std::isnan(time) ? 0.0f : time;
     if (clamped < 0.0f) {
@@ -286,7 +302,11 @@ Pose SamplePose(const Skeleton& skeleton, const AnimationClip& clip, float time)
             }
             continue;
         }
-        const int32_t jointIndex = FindJointIndex(skeleton, track.jointNameHash);
+        const auto cached = static_cast<size_t>(track.jointIndex);
+        const int32_t jointIndex = cached < skeleton.joints.size() &&
+                                           skeleton.joints[cached].nameHash == track.jointNameHash
+                                       ? track.jointIndex
+                                       : FindJointIndex(skeleton, track.jointNameHash);
         if (jointIndex < 0) {
             continue;
         }
@@ -306,11 +326,15 @@ Pose SamplePose(const Skeleton& skeleton, const AnimationClip& clip, float time)
                 break;
         }
     }
-    return pose;
 }
 
 Pose BlendPoses(const Pose& a, const Pose& b, float alpha) {
     Pose out;
+    BlendPosesInto(a, b, alpha, out);
+    return out;
+}
+
+void BlendPosesInto(const Pose& a, const Pose& b, float alpha, Pose& out) {
     const size_t count = (a.joints.size() < b.joints.size()) ? a.joints.size() : b.joints.size();
     out.joints.resize(count);
     for (size_t i = 0; i < out.morphWeights.size(); ++i) {
@@ -324,7 +348,6 @@ Pose BlendPoses(const Pose& a, const Pose& b, float alpha) {
         NlerpQuat(a.joints[j].rotation, b.joints[j].rotation, alpha, out.joints[j].rotation);
         LerpVec3(a.joints[j].scale, b.joints[j].scale, alpha, out.joints[j].scale);
     }
-    return out;
 }
 
 void NlerpRotation(const float a[4], const float b[4], float u, float out[4]) {
@@ -350,16 +373,41 @@ void ComputeGlobalMatrices(const Skeleton& skeleton,
     }
 }
 
+bool ComputeJointMatrix(const Skeleton& skeleton, const Pose& pose, size_t joint, float out[16]) {
+    if (joint >= pose.joints.size() || joint >= skeleton.joints.size() ||
+        joint >= kMaxJointsPerSkeleton) {
+        return false;
+    }
+    std::array<uint8_t, kMaxJointsPerSkeleton> chain{};
+    size_t count = 0;
+    while (true) {
+        const auto parent = static_cast<size_t>(skeleton.joints[joint].parentIndex);
+        if (parent >= joint) {
+            break;
+        }
+        chain[count++] = static_cast<uint8_t>(joint);
+        joint = parent;
+    }
+    MatrixFromJointPose(pose.joints[joint], out);
+    while (count > 0) {
+        float local[16];
+        float product[16];
+        MatrixFromJointPose(pose.joints[chain[--count]], local);
+        MatrixMultiply(out, local, product);
+        std::copy_n(product, 16, out);
+    }
+    return true;
+}
+
 void ComputeJointPalette(const Skeleton& skeleton,
                          const Pose& pose,
                          std::vector<float>& outPalette) {
-    const size_t jointCount = skeleton.joints.size();
-    outPalette.assign(jointCount * 16, 0.0f);
-
-    std::vector<float> globals;
-    ComputeGlobalMatrices(skeleton, pose, globals);
-    for (size_t j = 0; j < jointCount; ++j)
-        MatrixMultiply(&globals[j * 16], skeleton.joints[j].inverseBind, &outPalette[j * 16]);
+    ComputeGlobalMatrices(skeleton, pose, outPalette);
+    for (size_t j = 0; j < skeleton.joints.size(); ++j) {
+        float product[16];
+        MatrixMultiply(&outPalette[j * 16], skeleton.joints[j].inverseBind, product);
+        std::copy_n(product, 16, &outPalette[j * 16]);
+    }
 }
 
 uint64_t FloatSpanChecksum(const float* data, size_t count, uint64_t seed) {

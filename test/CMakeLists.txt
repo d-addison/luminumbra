@@ -207,6 +207,7 @@ set_source_files_properties("${ASSET_PROCESSOR_SOURCE}" PROPERTIES
 )
 
 add_executable(asset_processor_round_trip_test
+    ../tools/ActionCompression.cpp
     tools/asset_processor_round_trip_test.cpp
     tools/alpha_cutoff_qualification_test.cpp
     tools/skeletal_asset_round_trip_test.cpp
@@ -264,6 +265,10 @@ luminumbra_pin_fp_determinism(asset_processor_round_trip_test)
 
 # Import test support shared by the geometry and client staging tests.
 add_library(asset_import_test_support STATIC
+    ../tools/ActionCompression.cpp
+    ../src/luminumbra_common/animation/ActionSet.cpp
+    ../src/luminumbra_common/animation/AnimationRuntime.cpp
+    ../src/luminumbra_common/animation/BodyPose.cpp
     "${ASSET_PROCESSOR_SOURCE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tools/morph_asset_processor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/animation/BodyRootPath.cpp"
@@ -273,8 +278,8 @@ add_library(asset_import_test_support STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../src/luminumbra_common/core/FilesystemPath.cpp")
 target_include_directories(asset_import_test_support PRIVATE ../src)
 target_include_directories(asset_import_test_support SYSTEM PRIVATE ../vendor/cgltf)
-target_link_libraries(asset_import_test_support PRIVATE kit_lod kit_finish nlohmann_json meshoptimizer stb_headers
-    prefab_digest_test_support)
+target_link_libraries(asset_import_test_support PRIVATE entt kit_lod kit_finish nlohmann_json
+    meshoptimizer stb_headers prefab_digest_test_support)
 luminumbra_configure_first_party_target(asset_import_test_support)
 luminumbra_pin_fp_determinism(asset_import_test_support)
 
@@ -286,16 +291,18 @@ luminumbra_pin_fp_determinism(morph_asset_test)
 
 # Client admission of generated kits without the game, window system or a GPU.
 add_executable(client_body_kit_test
+    support/AllocationScope.cpp
     authoring/BodyRootPath_test.cpp
     rendering/BodyPalette_test.cpp
     rendering/CharacterModels_test.cpp
+    rendering/CharacterActions_test.cpp
+    ../src/luminumbra_client/game/CharacterActions.cpp
     ../src/luminumbra_client/app/BodyKit.cpp
     ../src/luminumbra_client/game/CharacterModels.cpp
     ../src/luminumbra_client/game/CharacterMotion.cpp
     ../src/luminumbra_client/game/CharacterPack.cpp
     ../src/luminumbra_client/game/CharacterPreview.cpp
     ../src/luminumbra_client/game/OwnBody.cpp
-    ../src/luminumbra_common/animation/AnimationRuntime.cpp
     ../src/luminumbra_common/game/RaceBodies.cpp
     ../src/luminumbra_common/mods/PackageIdentity.cpp
     ../src/luminumbra_common/net/SessionJoinProtocol.cpp)

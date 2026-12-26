@@ -901,12 +901,19 @@ public:
     float scale() const override {
         return m_scale;
     }
+    void Prepare(client::App::FigurePlay& play,
+                 luminumbra::animation::Pose&) const override {
+        play.actions = std::make_unique<client::App::ActionPlayback>();
+    }
     void Pose(const client::App::FigureMotion& motion,
               float,
               client::App::FigurePlay& play,
               luminumbra::animation::Pose& out) const override {
         last = motion;
         ++play.clip;
+        if (play.actions && motion.action) {
+            play.actions->output.frame = motion.action->progress;
+        }
         out = luminumbra::animation::MakeBindPose(m_skeleton);
         out.joints[0].translation[0] = motion.speed;
     }
@@ -928,6 +935,44 @@ public:
 };
 
 } // namespace
+
+TEST(PlayerStandInsTest, BudgetsVisitorActionsAndKeepsEachBodySeparate) {
+    entt::registry scene;
+    body::BodyRegistry roster;
+    RecordingFigure model("character.lmesh", 7, 1.0f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    constexpr auto budget = client::App::kActionBodyBudget;
+    for (std::uint64_t i = 1; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    client::App::FigureAction input;
+    std::size_t requests = 0;
+    players.UseActions([&](const body::BodyKey& key) {
+        ++requests;
+        input.progress = static_cast<float>(key.id) / 20;
+        return &input;
+    });
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(requests, budget - 1);
+    EXPECT_EQ(players.size(), budget);
+    EXPECT_EQ(players.Action(kPlayer), nullptr);
+    const body::BodyKey waiting{body::BodyKind::Avatar, budget + 1, 1};
+    EXPECT_EQ(players.Action(waiting), nullptr);
+    for (std::uint64_t i = 2; i <= budget; ++i) {
+        const auto* frame = players.Action({body::BodyKind::Avatar, i, 1});
+        ASSERT_NE(frame, nullptr);
+        EXPECT_FLOAT_EQ(frame->frame, static_cast<float>(i) / 20);
+    }
+    ASSERT_TRUE(roster.Remove({body::BodyKind::Avatar, 2, 1}));
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    ASSERT_NE(players.Action(waiting), nullptr);
+    EXPECT_FLOAT_EQ(players.Action(waiting)->frame, static_cast<float>(waiting.id) / 20);
+}
 
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told
 // nothing of how the other player moves. Green: the model is drawn with its mesh, its textures

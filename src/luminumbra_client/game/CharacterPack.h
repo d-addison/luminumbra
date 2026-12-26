@@ -5,6 +5,8 @@
 // character.json. The models themselves are not part of the game's files; a player who has
 // them installed sees them, anybody else keeps the stand-in figures.
 
+#include "luminumbra_common/animation/ActionSet.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +55,8 @@ struct CharacterRoleFiles {
     std::vector<IndexRange> head_hidden;
     // The socket of the kit that carries what the hand holds in the player's own view.
     std::string hand{kDefaultHandSocket};
+    std::string actions;
+    std::string actions_sha256;
 };
 
 // The roles a role may be drawn with, nearest first: a villager looks like a visitor, a visitor
@@ -87,6 +91,7 @@ struct CharacterPack {
     CharacterClipSpeeds clip_speeds;
     std::array<CharacterRoleFiles, 3> roles;
     float scale = 1.0f; // drawn size against the model's own
+    luminumbra::animation::ActionStyle action_style = luminumbra::animation::ActionStyle::Realistic;
 
     [[nodiscard]] const CharacterRoleFiles& Entry(CharacterRole role) const {
         return roles[static_cast<std::size_t>(role)];

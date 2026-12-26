@@ -113,19 +113,17 @@ void OwnBody::Present(entt::registry& scene,
                       const App::LocalBodySession& player,
                       float seconds,
                       bool wall_ahead,
-                      CharacterRole role) {
+                      CharacterRole role,
+                      const App::FigureAction* action) {
     const auto* figure = models.Find(race, role);
     const auto& view = player.View();
     if (!figure || !view) {
         Hide(scene, pipeline);
         return;
     }
-    Show(scene,
-         pipeline,
-         figure,
-         view,
-         MotionOf(player.State(), player.Profile(), wall_ahead),
-         seconds);
+    auto motion = MotionOf(player.State(), player.Profile(), wall_ahead);
+    motion.action = action;
+    Show(scene, pipeline, figure, view, motion, seconds);
 }
 
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {

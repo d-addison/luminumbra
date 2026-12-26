@@ -54,6 +54,9 @@ public:
     [[nodiscard]] const std::optional<glm::dvec3>& Hand() const {
         return m_hand;
     }
+    [[nodiscard]] const App::ActionFrame* Action() const {
+        return m_figure ? m_play.Action() : nullptr;
+    }
 
     // Draws it: makes the entity the renderer draws the body on and selects the dressed view.
     // With nothing to draw it takes the body away again.
@@ -89,7 +92,8 @@ public:
                  const App::LocalBodySession& player,
                  float seconds,
                  bool wall_ahead = false,
-                 CharacterRole role = CharacterRole::Player);
+                 CharacterRole role = CharacterRole::Player,
+                 const App::FigureAction* action = nullptr);
 
     [[nodiscard]] bool Shown() const {
         return m_entity != entt::null;
