@@ -6,6 +6,7 @@
 // world, so it is right for two players at one chest.
 
 #include "luminumbra_client/ui/ContainerPage.h"
+#include "luminumbra_common/core/CommandRegistry.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/WorldContainers.h"
 
@@ -56,9 +57,9 @@ struct ContainerHands {
 class PackSounds {
 public:
     void Expect(std::string command, world::SessionActionKind kind);
-    // Tells `heard` the kind of every waiting command that worked. Takes the results the
-    // session has kept since the last call.
-    void Settle(world::GameSession& session,
+    // Tells `heard` the kind of every waiting command that worked in `results`, the frame's
+    // batch (CommandResultFeed). It never takes results from the session itself.
+    void Settle(std::span<const Commands::HistoryEntry> results,
                 const std::function<void(world::SessionActionKind)>& heard);
     void Clear() {
         m_waiting.clear();

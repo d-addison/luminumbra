@@ -975,6 +975,64 @@ TEST(WorldSounds, NearestNamesExactlyTheFiresThatSound) {
         EXPECT_TRUE(sounded.contains(static_cast<std::uint64_t>(fires[index].position.x)));
 }
 
+TEST(WorldSounds, ChangingNamesTheFiresThatGiveAOneShotWhetherOrNotTheyAreLit) {
+    std::vector<FireSource> fires;
+    for (std::uint64_t i = 0; i < 20; ++i)
+        fires.push_back({.key = i + 1,
+                         .position = {2.0f * static_cast<float>(i), 0.0f, 0.0f},
+                         .phase = FirePhase::Burning,
+                         .fuel = 1.0f});
+    FireSounds fire;
+    EXPECT_TRUE(fire.Changing(fires, glm::vec3(0.0f)).empty()) << "nothing was seen before";
+    (void)fire.Frame(fires, glm::vec3(0.0f), 0.0f);
+    EXPECT_TRUE(fire.Changing(fires, glm::vec3(0.0f)).empty()) << "no phase differs";
+    fires[18].phase = FirePhase::Burnt; // a far fire collapses: unlit, so not among the nearest
+    fires[19].position.x = 1000.0f;     // out of range
+    fires[19].phase = FirePhase::Burnt;
+    fires.push_back({.key = 99, .position = {1.0f, 0.0f, 0.0f}, .phase = FirePhase::Burning});
+    EXPECT_EQ(fire.Changing(fires, glm::vec3(0.0f)), std::vector<std::size_t>{18})
+        << "a new fire, and one out of range, give none";
+    const auto nearest = FireSounds::Nearest(fires, glm::vec3(0.0f));
+    EXPECT_EQ(std::count(nearest.begin(), nearest.end(), std::size_t{18}), 0)
+        << "which is why the nearest alone would leave its one-shot dry";
+}
+
+TEST(WorldSounds, AFireShelterMeasuresEachFireAboutOnceASecondAndFewPerFrame) {
+    FireShelter shelter;
+    std::map<std::uint64_t, int> measured;
+    int rays_this_frame = 0;
+    int most_in_a_frame = 0;
+    const auto frame = [&](float dt, float fallback) {
+        shelter.BeginFrame(dt);
+        rays_this_frame = 0;
+        std::vector<float> got;
+        for (std::uint64_t key = 1; key <= 12; ++key)
+            got.push_back(shelter.At(key, fallback, [&] {
+                ++measured[key];
+                ++rays_this_frame;
+                return 0.25f;
+            }));
+        most_in_a_frame = std::max(most_in_a_frame, rays_this_frame);
+        return got;
+    };
+    const auto first = frame(0.016f, 0.9f);
+    EXPECT_EQ(rays_this_frame, static_cast<int>(FireShelter::kMeasuresPerFrame));
+    EXPECT_EQ(first[0], 0.25f);
+    EXPECT_EQ(first[11], 0.9f) << "a fire not measured yet takes the fallback";
+    (void)frame(0.016f, 0.9f);
+    const auto third = frame(0.016f, 0.9f);
+    EXPECT_EQ(third[11], 0.25f) << "every fire is measured within three frames";
+    for (int i = 0; i < 30; ++i)
+        (void)frame(0.016f, 0.9f);
+    for (const auto& [key, count] : measured)
+        EXPECT_EQ(count, 1) << "fire " << key << " is not measured again within a second";
+    for (int i = 0; i < 70; ++i)
+        (void)frame(0.016f, 0.9f);
+    for (const auto& [key, count] : measured)
+        EXPECT_EQ(count, 2) << "fire " << key << " is measured again after a second";
+    EXPECT_LE(most_in_a_frame, static_cast<int>(FireShelter::kMeasuresPerFrame));
+}
+
 TEST(WorldSounds, ListeningLeavesTheBodyUnchanged) {
     auto state = Standing();
     state.action_id = static_cast<std::uint32_t>(body::GroundAction::Slide);

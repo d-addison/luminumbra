@@ -277,12 +277,11 @@ void PackSounds::Expect(std::string command, world::SessionActionKind kind) {
     m_waiting.emplace_back(std::move(command), kind);
 }
 
-void PackSounds::Settle(world::GameSession& session,
+void PackSounds::Settle(std::span<const Commands::HistoryEntry> results,
                         const std::function<void(world::SessionActionKind)>& heard) {
-    // Another reader of the results, such as a host runner, keeps them while nothing waits.
-    if (m_waiting.empty())
-        return;
-    for (const auto& entry : session.TakeCommandResults()) {
+    for (const auto& entry : results) {
+        if (m_waiting.empty())
+            return;
         if (entry.name != "pack.use")
             continue;
         std::string line = entry.name;

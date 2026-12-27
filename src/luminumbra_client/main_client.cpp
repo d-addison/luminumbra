@@ -1931,7 +1931,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
     auto& pack_sounds = g_app.hud.game->packSounds;
-    pack_sounds.Settle(*gameSession, [&verbs](auto act) {
+    pack_sounds.Settle(g_app.hud.game->commandResults.Results(), [&verbs](auto act) {
         if (const auto* cue = Luminumbra::Client::Audio::ActionCue(act))
             verbs.Play(cue, glm::vec3(verbs.camera.Position));
     });
@@ -7454,6 +7454,7 @@ int main(int argc, char* argv[]) {
         // Preserve the historical frame-driven behavior outside benchmark capture.
         const bool advance_frame_simulation =
             !timelapse_held && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);
+        g_app.hud.game->commandResults.BeginFrame();
         switch (currentState) {
             case GameState::WORLD_LOADING: {
                 window_host.begin_frame();
@@ -7983,7 +7984,11 @@ int main(int argc, char* argv[]) {
                                     *g_localPlayer, *g_camera, g_app.hud.game->playerRace.Body());
                         }
                         present_own_body(deltaTime);
-                        developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
+                        // The one drain of the frame: every reader (the console here, the pack
+                        // sounds in HandlePlayerVerbs) reads this batch.
+                        g_app.hud.game->commandResults.Drain(*gameSession);
+                        developerConsole.ReportSessionResults(
+                            g_app.hud.game->commandResults.Results());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
                         Luminumbra::Client::SaveSessionWhenDue(gameSession.get(),

@@ -456,11 +456,19 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                                                              gameSession->GetSimulationTickCount()))
             Send(audio, *audioManager, sound);
         auto fires = FiresNear(gameSession->GetRegistry(), pc, std::move(reportedFires));
-        // Only the fires that will sound need weather, each as sheltered at the fire itself.
-        // Fires whose reporter already measured it keep that.
+        // Only the fires that make a sound this frame need weather, each as sheltered at the
+        // fire itself: the nearest that burn, and any whose one-shot (catch, douse, collapse)
+        // sounds now, however far down the order it is. Fires whose reporter already measured
+        // it keep that. The shelter is measured with world rays at most a few times a frame,
+        // each fire about once a second.
+        audio.world.fireShelter.BeginFrame(deltaTime);
         if (rain) {
             const auto* physics = gameSession->GetPhysicsSystem();
-            for (const auto index : Audio::FireSounds::Nearest(fires, pc)) {
+            auto sounding = Audio::FireSounds::Nearest(fires, pc);
+            for (const auto index : audio.world.fire.Changing(fires, pc))
+                if (std::ranges::find(sounding, index) == sounding.end())
+                    sounding.push_back(index);
+            for (const auto index : sounding) {
                 auto& fire = fires[index];
                 if (fire.weathered)
                     continue;
@@ -468,10 +476,16 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 fire.wind_mps = glm::length(local.wind);
                 if (local.category == Systems::WeatherCategory::Snow)
                     continue;
-                const float shelter = physics ? static_cast<float>(physics->sky_open_milli(
-                                                    fire.position + glm::vec3(0.0f, 0.5f, 0.0f))) /
-                                                    1000.0f
-                                              : openness;
+                const float shelter =
+                    physics ? audio.world.fireShelter.At(
+                                  fire.key,
+                                  openness,
+                                  [&] {
+                                      return static_cast<float>(physics->sky_open_milli(
+                                                 fire.position + glm::vec3(0.0f, 0.5f, 0.0f))) /
+                                             1000.0f;
+                                  })
+                            : openness;
                 fire.moisture = std::max(fire.moisture, local.precip_intensity * shelter);
             }
         }

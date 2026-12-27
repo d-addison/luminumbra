@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -229,6 +230,10 @@ public:
     // Callers that need weather for each fire ask for it of these only.
     [[nodiscard]] static std::vector<std::size_t> Nearest(std::span<const FireSource> sources,
                                                           const glm::vec3& listener);
+    // The indices of the sources in range whose phase differs from the last Frame: the ones
+    // that give a one-shot (catch, douse, collapse) this frame, lit or not. Call before Frame.
+    [[nodiscard]] std::vector<std::size_t> Changing(std::span<const FireSource> sources,
+                                                    const glm::vec3& listener) const;
     // All sources in range this frame; keeps the nearest fires.
     [[nodiscard]] std::vector<WorldSound>
     Frame(std::span<const FireSource> sources, const glm::vec3& listener, float precipitation);
@@ -246,6 +251,31 @@ private:
     std::map<std::uint64_t, FirePhase> m_seen;
     std::map<std::uint64_t, double> m_next_snap; // By fire, on m_clock.
     double m_clock = 0.0;
+};
+
+// How much of the sky is open above each fire, measured by the host with a few world rays. A
+// fire is measured again once a second and no more than kMeasuresPerFrame in one frame, so the
+// rays of many fires spread over frames and a fire does not cost rays every frame.
+class FireShelter {
+public:
+    static constexpr float kRefreshS = 1.0f;
+    static constexpr std::size_t kMeasuresPerFrame = 4;
+    // The frame's first call. Fires nobody asked about for a while are forgotten.
+    void BeginFrame(float dt);
+    // The shelter of a fire in 0..1. `measure` runs only when the fire has none or its value
+    // is old, and the frame has a measure left; otherwise the last value, or `fallback` for a
+    // fire never measured.
+    [[nodiscard]] float
+    At(std::uint64_t key, float fallback, const std::function<float()>& measure);
+
+private:
+    struct Entry {
+        float shelter = 0.0f;
+        float age_s = 0.0f;
+    };
+    static constexpr float kForgetS = 10.0f;
+    std::map<std::uint64_t, Entry> m_fires;
+    std::size_t m_measured = 0;
 };
 
 // --- Animals ----------------------------------------------------------------
@@ -358,6 +388,7 @@ struct WorldSoundState {
     BodyMotionSounds motion;
     ShelterGlide shelter;
     FireSounds fire;
+    FireShelter fireShelter;
     StructureSounds structures;
     AnimalSounds animals;
     ColonySounds colonies;

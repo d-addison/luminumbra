@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <utility>
 
 namespace Luminumbra::Client::Audio {
@@ -639,6 +640,38 @@ std::vector<std::size_t> FireSounds::Nearest(std::span<const FireSource> sources
     for (const auto& entry : lit)
         chosen.push_back(entry.second);
     return chosen;
+}
+
+std::vector<std::size_t> FireSounds::Changing(std::span<const FireSource> sources,
+                                              const glm::vec3& listener) const {
+    std::vector<std::size_t> changed;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (!(glm::distance(sources[i].position, listener) <= kRangeM))
+            continue;
+        const auto before = m_seen.find(sources[i].key);
+        if (before != m_seen.end() && before->second != sources[i].phase)
+            changed.push_back(i);
+    }
+    return changed;
+}
+
+void FireShelter::BeginFrame(float dt) {
+    m_measured = 0;
+    for (auto it = m_fires.begin(); it != m_fires.end();) {
+        it->second.age_s += dt;
+        it = it->second.age_s > kForgetS ? m_fires.erase(it) : std::next(it);
+    }
+}
+
+float FireShelter::At(std::uint64_t key, float fallback, const std::function<float()>& measure) {
+    const auto found = m_fires.find(key);
+    const bool known = found != m_fires.end();
+    if ((!known || found->second.age_s >= kRefreshS) && m_measured < kMeasuresPerFrame && measure) {
+        ++m_measured;
+        m_fires[key] = {std::clamp(measure(), 0.0f, 1.0f), 0.0f};
+        return m_fires[key].shelter;
+    }
+    return known ? found->second.shelter : fallback;
 }
 
 std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
