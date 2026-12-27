@@ -14,6 +14,7 @@
 #include "../support/SystemConfigVariants.h"
 #include "entt/entity/fwd.hpp"
 #include "luminumbra/core/Types.h"
+#include "luminumbra_common/components/AlarmComponents.h"
 #include "luminumbra_common/components/CircadianComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
@@ -22,6 +23,7 @@
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/core/DeterministicMath.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
 #include "luminumbra_common/world/WorldClock.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
@@ -2915,7 +2917,7 @@ std::string ReadClockTestTextRecord(const fs::path& path) {
 }
 
 entt::entity ClockTestCreature(entt::registry& registry) {
-    const auto creature = registry.create();
+    const auto creature = Luminumbra::simulation::CreateSimulationParticipant(registry);
     registry.emplace<C::CreatureComponent>(creature);
     registry.emplace<C::CircadianComponent>(creature);
     registry.emplace<C::MigratoryComponent>(creature);
@@ -13806,19 +13808,15 @@ void CheckConcreteScentAdmission(bool active_regions) {
     }
 }
 
-void CheckSpawnScentConsumers(GameSession& session) {
-    namespace C = Luminumbra::Components;
+void CheckSpawnScentConsumers(const GameSession& session) {
     const auto spawn = session.GetMetadata().spawnPoint;
     const int side = session.ScentFieldCells();
     EXPECT_EQ(session.ScentCellToWorldX(0), std::floor(spawn.x) - 64.0f);
     EXPECT_EQ(session.ScentCellToWorldZ(0), std::floor(spawn.z) - 64.0f);
-    const auto creature = ClockTestCreature(session.GetRegistry());
+    // Mapping a creature's position must leave the shared identity cursor untouched.
     const auto position = spawn + Luminumbra::Vec3(3, 0, -3);
-    session.GetRegistry().patch<C::TransformComponent>(
-        creature, [&](auto& transform) { transform.position = position; });
     EXPECT_TRUE(session.GetScentField()->in_bounds(session.ScentWorldToCellX(position.x),
                                                    session.ScentWorldToCellZ(position.z)));
-    session.GetRegistry().destroy(creature);
     // Same nest clamp and offsets as the client colony spawner.
     const int nest_x = std::clamp(session.ScentWorldToCellX(spawn.x), 0, side - 1);
     const int nest_z = std::clamp(session.ScentWorldToCellZ(spawn.z) + 6, 0, side - 1);
@@ -14673,6 +14671,27 @@ TEST(GameSessionHeadlessWorldTest, NewWorldScentUsesSpawnAndLegacyMovesKeepGridB
     for (const bool active_regions : {false, true}) {
         ASSERT_NO_FATAL_FAILURE(CheckNewWorldScentSpawnMapping(active_regions));
     }
+}
+
+TEST(GameSessionHeadlessWorldTest, SpawnScentChecksPreserveRestoredIdentityCursor) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    const auto saved = ScheduledFieldLedger(33, {{kFieldOwner, RegionState::Active}});
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_scent({1, 1}, {std::bit_cast<std::uint64_t>(1.0), 0, 0, 0}));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, saved, fields));
+    const auto& ledger = session.GetActiveRegionLedger();
+    ASSERT_EQ(ledger.next_persistent_id(), saved.next_persistent_id());
+    const auto bytes = ledger.encode();
+    const auto plants = session.ComputePlantSubHash();
+    ASSERT_NO_FATAL_FAILURE(CheckSpawnScentConsumers(session));
+    ASSERT_NO_FATAL_FAILURE(CheckSessionScentProjection(session));
+    EXPECT_EQ(ledger.next_persistent_id(), saved.next_persistent_id());
+    EXPECT_EQ(ledger.encode(), bytes);
+    EXPECT_EQ(session.ComputePlantSubHash(), plants);
+    EXPECT_EQ(session.GetFieldPages().serialize(), fields.serialize());
 }
 
 TEST(GameSessionHeadlessWorldTest, RegionalScentRecentersOnSpawnWithoutChangingHistoricalCells) {
@@ -17193,8 +17212,12 @@ TEST(GameSessionHeadlessWorldTest, CallbackWaterSettlesForEmptyPlantAndCreatureT
             if (participant == 1) {
                 ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f});
             } else if (participant == 2) {
-                session.GetRegistry().emplace<C::CreatureComponent>(
-                    StagedMortal(session.GetRegistry()));
+                auto& registry = session.GetRegistry();
+                const auto creature =
+                    Luminumbra::simulation::CreateSimulationParticipant(registry);
+                registry.emplace<C::TransformComponent>(creature);
+                registry.emplace<C::MortalComponent>(creature);
+                registry.emplace<C::CreatureComponent>(creature);
             }
             std::shared_ptr<Chunk> chunk;
             int callbacks = 0;
@@ -19400,6 +19423,38 @@ TEST(GameSessionHeadlessWorldTest, AbortedThawKeepsFirstPlantDeadline) {
     EXPECT_EQ(FoliageSnapshot(kept.GetRegistry()), FoliageSnapshot(rebuilt.GetRegistry()));
     EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
     EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
+}
+
+TEST(GameSessionHeadlessWorldTest, PausedFoliageIncludesAnOwnerPinnedAfterScheduling) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    auto ledger = ScheduledFieldLedger(33, {{kFieldOwner, RegionState::Frozen}});
+    auto& frozen =
+        const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(kFieldOwner);
+    frozen.first_active = 0;
+    frozen.frozen_at = 1;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, Foliage::kSoilBaseline - 1));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    session.PinActiveRegion(kFieldOwner, true);
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    ASSERT_EQ(session.GetFoliageHistorySize(), 1u);
+
+    // Preflight must include the new owner before the scheduler runs again.
+    const RegionKey added{5, 0};
+    session.PinActiveRegion(added, true);
+    const auto before = session.GetFoliageIndexWork().windows;
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 0u);
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetWorldClock().tick(), 34u);
+    EXPECT_EQ(session.GetFoliageIndexWork().windows, before + 2);
+    EXPECT_EQ(session.GetFoliageHistorySize(), 2u);
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetActiveRegionLedger().records().at(added).last_ticked, 35u);
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageIndexesMatchAtEachPausedReplayStep) {
@@ -22018,7 +22073,7 @@ TEST(GameSessionHeadlessWorldTest, SessionCollisionBarrierPrecedesTheFirstCreatu
         floor->mark_sdf_loaded_or_edited();
         ASSERT_TRUE(world->adopt_streamed_chunk(floor));
         auto& registry = session->GetRegistry();
-        const auto creature = registry.create();
+        const auto creature = Luminumbra::simulation::CreateSimulationParticipant(registry);
         // An inert creature still owns a physics controller, without brain movement.
         registry.emplace<C::CreatureComponent>(creature).eaten = true;
         registry.emplace<C::TransformComponent>(creature).position = feet;

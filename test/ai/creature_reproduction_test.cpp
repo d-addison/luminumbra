@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,7 @@
 #include "components/InstinctComponents.h" // PerceptionComponent
 #include "persistence/PlantPersistence.h"
 #include "replay/ReplayStream.h"
+#include "simulation/SimulationIdentity.h"
 
 namespace {
 
@@ -36,9 +38,17 @@ using luminumbra::ai::kCourtshipTicks;
 using luminumbra::ai::RunMateSeekingOnTick;
 using luminumbra::ai::RunMatingResolveOnTick;
 
+// Give checkpoint fixtures the same shared source for parents and offspring.
+void BindIdentitySource(entt::registry& registry) {
+    auto& ledger = registry.ctx().emplace<Luminumbra::world::ActiveRegionLedger>();
+    registry.ctx().emplace<Luminumbra::simulation::SimulationIdentitySource>(&ledger);
+}
+
 // Spawn a prey with a genome. `ready` => mature, well-fed, healthy, off cooldown.
 entt::entity spawnMate(entt::registry& r, float x, float z, bool female, bool ready = true) {
-    auto e = r.create();
+    const auto e = r.ctx().contains<Luminumbra::simulation::SimulationIdentitySource>()
+                       ? Luminumbra::simulation::CreateSimulationParticipant(r)
+                       : r.create();
     auto& tf = r.emplace<Comp::TransformComponent>(e);
     tf.position = Luminumbra::Vec3(x, 0.0f, z);
     auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -65,6 +75,22 @@ TEST(CreatureReproduction, EmptyRosterNoOp) {
     entt::registry r;
     RunMateSeekingOnTick(r);
     EXPECT_EQ(RunMatingResolveOnTick(r, 1).born, 0);
+}
+
+TEST(CreatureReproduction, SessionBirthExhaustionLeavesParentsUnchanged) {
+    entt::registry registry;
+    BindIdentitySource(registry);
+    spawnMate(registry, 0, 0, true);
+    spawnMate(registry, 0, 0, false);
+    using Ledger = Luminumbra::world::ActiveRegionLedger;
+    auto& ledger = registry.ctx().get<Ledger>();
+    ASSERT_TRUE(ledger.reserve_persistent_ids(Ledger::kPersistentIdLimit));
+    const auto before = luminumbra::ai::ComputeEcologySubHash(registry);
+    luminumbra::ai::ReproductionTuning tuning;
+    tuning.courtship_ticks = 1;
+    EXPECT_THROW(RunMatingResolveOnTick(registry, 1, 985, tuning), std::length_error);
+    EXPECT_EQ(creatureCount(registry), 2u);
+    EXPECT_EQ(luminumbra::ai::ComputeEcologySubHash(registry), before);
 }
 
 // A creature without a genome never mates.
@@ -678,8 +704,9 @@ TEST(CreatureReproduction, MissingCensusSpeciesStartsAtZeroAndReservesBirths) {
 
 TEST(CreatureReproduction, NoGenomesPreserveHashAndDoNoCandidateWork) {
     entt::registry registry;
+    BindIdentitySource(registry);
     EXPECT_TRUE(luminumbra::ai::ComputeEcologySubHash(registry).empty());
-    auto entity = registry.create();
+    const auto entity = Luminumbra::simulation::CreateSimulationParticipant(registry);
     registry.emplace<Comp::CreatureComponent>(entity);
     registry.emplace<Comp::TransformComponent>(entity);
     const auto before = luminumbra::ai::ComputeEcologySubHash(registry);
@@ -697,6 +724,7 @@ TEST(CreatureReproduction, NoGenomesPreserveHashAndDoNoCandidateWork) {
 TEST(CreatureReproduction, CleanupPreservesIneligibleEntitiesAndProjectionBytes) {
     namespace AI = luminumbra::ai;
     entt::registry registry;
+    BindIdentitySource(registry);
     EXPECT_EQ(AI::CleanupNewbornCarcasses(registry).visited, 0u);
     const auto historical = spawnMate(registry, 0, 0, false);
     registry.emplace<Comp::MortalComponent>(historical).dead = 1;
@@ -767,6 +795,7 @@ struct RetirementObserver {
 TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndIgnoresWorldSize) {
     namespace AI = luminumbra::ai;
     entt::registry registry;
+    BindIdentitySource(registry);
     // Unrelated entities never enter the cleanup traversal or scratch allocation.
     for (int index = 0; index < 4096; ++index) {
         registry.emplace<Comp::TransformComponent>(registry.create());
@@ -799,7 +828,7 @@ TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndI
     auto& hierarchy = registry.emplace<Comp::HierarchyComponent>(watcher);
     hierarchy.parent = children[0];
     hierarchy.children = children;
-    const auto unaffected = registry.create();
+    const auto unaffected = Luminumbra::simulation::CreateSimulationParticipant(registry);
     auto& other_senses = registry.emplace<Comp::SensesComponent>(unaffected);
     other_senses.nearest_food_source = watcher;
     other_senses.nearest_threat = watcher;
@@ -864,6 +893,7 @@ TEST(CreatureReproduction, CleanupEcologyHashesMatchTwoRunsAndRecordedInputRepla
     tuning.lifespan_ticks = 5;
     const auto run = [&](bool playback, std::uint64_t seed) {
         entt::registry registry;
+        BindIdentitySource(registry);
         spawnMate(registry, 0, 0, true);
         spawnMate(registry, 0, 0, false);
         std::vector<std::string> hashes;

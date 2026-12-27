@@ -231,15 +231,19 @@ def repository_edges(tree):
 ENGINE_HOSTS = {
     "luminumbra_engine_headless": {"luminumbra_engine"},
     "luminumbra_engine_host": {"luminumbra_engine"},
-    "luminumbra_engine_graphical": {"luminumbra_engine", "luminumbra_client_engine"},
+    "luminumbra_engine_graphical": {"luminumbra_engine", "luminumbra_client_engine",
+                                    "luminumbra_audio"},
 }
 # Engine parts of a composed executable. They link the engine and never the game library.
 ENGINE_PARTS = {
     "luminumbra_server_engine": {"luminumbra_engine", "luminumbra_profiler"},
+    "luminumbra_audio": {
+        "luminumbra_engine", "luminumbra_reverb", "luminumbra_steam_audio", "miniaudio",
+        "nlohmann_json", "glm", "spdlog", "${CMAKE_DL_LIBS}"},
     "luminumbra_client_engine": {
         "luminumbra_engine", "luminumbra_profiler", "luminumbra_matlib", "luminumbra_rhi_startup",
-        "luminumbra_audio", "luminumbra_reverb", "luminumbra_steam_audio", "luminumbra_gameinput", "kit_texture", "lod_deviation",
-        "meshoptimizer", "rmlui",
+        "luminumbra_audio", "luminumbra_reverb", "luminumbra_steam_audio", "luminumbra_gameinput",
+        "kit_texture", "lod_deviation", "meshoptimizer", "rmlui",
         "glfw", "miniaudio", "soil2", "glad", "Jolt::Jolt", "spdlog", "glm", "nlohmann_json", "imgui",
         "stb_headers", "winmm"},
 }
@@ -253,10 +257,12 @@ GAME_CONTENT = re.compile(r"\b(?:species|creatures|plants|crops|codex|aether|wor
 
 def verify_engine(tree):
     current, sources = repository_edges(tree)
+    targets = {target: details
+               for manifest in ("src/CMakeLists.txt", "src/luminumbra_common/CMakeLists.txt")
+               for target, details in CMAKE["targets_in"](tree.root, tree.root / manifest,
+                                                          strict_sources=True).items()}
     links = {target: details["links"] - {"PUBLIC", "PRIVATE", "INTERFACE"}
-             for manifest in ("src/CMakeLists.txt", "src/luminumbra_common/CMakeLists.txt")
-             for target, details in CMAKE["targets_in"](tree.root, tree.root / manifest,
-                                                        strict_sources=True).items()}
+             for target, details in targets.items()}
     problems = [f"game include: {source} -> {header}" for target, source, header in sorted(current)
                 if target in ENGINE_TARGETS]
     for target in ENGINE_TARGETS:
@@ -270,6 +276,13 @@ def verify_engine(tree):
                  if links[target] != allowed]
     problems += [f"engine part links: {target}: {sorted(links[target] - allowed)}"
                  for target, allowed in ENGINE_PARTS.items() if links[target] - allowed]
+    # An archive could hide game references in members the host never pulls in.
+    commands = CMAKE["cmake_commands"](tree.read("src/CMakeLists.txt"))
+    if not any(command == "add_library" and args.split()[:2] == ["luminumbra_audio", "OBJECT"]
+               for command, args in commands):
+        problems.append("luminumbra_audio must be an OBJECT library")
+    if targets["luminumbra_audio"].get("objects"):
+        problems.append("unexpected object dependency in luminumbra_audio")
     # Refusing definitions belong to the hosts only; in the library they would
     # replace the game's own definitions.
     for target, owned in sources.items():
@@ -400,20 +413,36 @@ class EngineGameBoundary(unittest.TestCase):
     def test_engine_targets_are_game_free(self):
         verify_engine(IO["Tree"](ROOT))
 
+    def test_audio_objects_and_legacy_client_share_the_manifest(self):
+        manifest = ROOT / "src/CMakeLists.txt"
+        text = manifest.read_text(encoding="utf-8") + """
+add_library(audio_sources OBJECT ${CLIENT_AUDIO_SOURCES})
+add_library(legacy_client OBJECT ${CLIENT_SOURCES})
+"""
+        targets = CMAKE["targets_in"](ROOT, manifest, strict_sources=True, cmake_text=text)
+        audio = targets["audio_sources"]["sources"]
+        self.assertTrue(audio)
+        self.assertEqual(audio, targets["luminumbra_audio"]["sources"])
+        self.assertFalse(audio - targets["legacy_client"]["sources"])
+        self.assertFalse(audio & targets["luminumbra_client_engine"]["sources"])
+
     def test_engine_targets_refuse_each_game_dependency(self):
         with tempfile.TemporaryDirectory(prefix="engine-target-") as directory:
             root = Path(directory).resolve()
             subprocess.run(["git", "init", "--quiet", str(root)], check=True)
             common, manifest = "src/luminumbra_common/", "src/luminumbra_common/CMakeLists.txt"
+            # Keep the fixture independent of the policy. Dropping audio from the policy
+            # must leave a real target and failing source and link mutations behind.
+            parts = ("luminumbra_client_engine", "luminumbra_server_engine", "luminumbra_audio")
             files = {
                 "src/CMakeLists.txt": "".join(f'add_library({part} OBJECT {part}/Part.cpp)\n'
                                               f'target_link_libraries({part} PUBLIC luminumbra_engine)\n'
-                                              for part in ENGINE_PARTS) +
+                                              for part in parts) +
                                       'add_executable(luminumbra_engine_graphical luminumbra_engine_host/GraphicalHost.cpp '
                                       'luminumbra_common/world/EngineOnlySession.cpp)\n'
                                       'target_link_libraries(luminumbra_engine_graphical PRIVATE '
-                                      'luminumbra_client_engine luminumbra_engine)\n',
-                **{f"src/{part}/Part.cpp": '#include "luminumbra_common/core/Service.h"\n' for part in ENGINE_PARTS},
+                                      'luminumbra_client_engine luminumbra_audio luminumbra_engine)\n',
+                **{f"src/{part}/Part.cpp": '#include "luminumbra_common/core/Service.h"\n' for part in parts},
                 manifest: 'add_library(luminumbra_engine OBJECT core/Service.cpp)\n'
                           'add_library(luminumbra_common STATIC game/PhotoMode.cpp)\n'
                           'target_link_libraries(luminumbra_common PUBLIC luminumbra_engine)\n'
@@ -454,6 +483,18 @@ class EngineGameBoundary(unittest.TestCase):
                 ("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace("PRIVATE luminumbra_client_engine",
                                                                             "PRIVATE luminumbra_client"),
                  "engine host links: luminumbra_engine_graphical"),
+                ("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace(
+                    "luminumbra_audio luminumbra_engine)", "luminumbra_engine)"),
+                 "engine host links: luminumbra_engine_graphical"),
+                ("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace(
+                    "luminumbra_audio OBJECT", "luminumbra_audio STATIC"),
+                 "luminumbra_audio must be an OBJECT library"),
+                ("src/CMakeLists.txt", files["src/CMakeLists.txt"] +
+                 "target_sources(luminumbra_audio PRIVATE $<TARGET_OBJECTS:luminumbra_common>)",
+                 "unexpected object dependency in luminumbra_audio"),
+                ("src/CMakeLists.txt", files["src/CMakeLists.txt"] +
+                 "target_link_libraries(luminumbra_audio PRIVATE luminumbra_common)",
+                 "engine part links: luminumbra_audio"),
                 (ENGINE_HOST + "GraphicalHost.cpp", '#include "../luminumbra_common/game/PhotoMode.h"', "game include"),
                 (ENGINE_HOST + "EngineHost.cpp", '#include "../luminumbra_common/game/PhotoMode.h"', "game include"),
                 (manifest, files[manifest].replace("core/Service.cpp", "core/Service.cpp world/EngineOnlySession.cpp", 1),
@@ -461,10 +502,13 @@ class EngineGameBoundary(unittest.TestCase):
                 (manifest, files[manifest].replace("luminumbra_engine_host SHARED", "renamed_host SHARED"),
                  "missing engine target"),
                 *((f"src/{part}/Part.cpp", '#include "luminumbra_common/game/PhotoMode.h"', "game include")
-                  for part in ENGINE_PARTS),
+                  for part in parts),
+                *(("src/CMakeLists.txt", files["src/CMakeLists.txt"] +
+                   f"target_sources({part} PRIVATE luminumbra_common/game/PhotoMode.cpp)",
+                   "game source in " + part) for part in parts),
                 *(("src/CMakeLists.txt", files["src/CMakeLists.txt"].replace(f"{part} PUBLIC luminumbra_engine",
                                                                             f"{part} PUBLIC luminumbra_common"),
-                   "engine part links: " + part) for part in ENGINE_PARTS),
+                   "engine part links: " + part) for part in parts),
                 (ENGINE_HOST + "content/presets/plain.json", '{"flora": "common/plants/fern.json"}', "game content"),
                 (BASELINE, f'{{"schema": 1, "edges": [["luminumbra_engine", "{common}core/Service.cpp", "{header}"]]}}',
                  "baseline allowance"),
@@ -476,6 +520,7 @@ class EngineGameBoundary(unittest.TestCase):
                             verify_engine(IO["Tree"](root))
                     finally:
                         (root / name).write_text(files[name], encoding="utf-8")
+            verify_engine(IO["Tree"](root))
 
     def test_new_source_and_target_are_checked_from_the_working_tree(self):
         with tempfile.TemporaryDirectory(prefix="engine-boundary-") as directory:

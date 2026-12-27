@@ -20,6 +20,28 @@ if(NOT TARGET luminumbra_hybrid_rt_gi)
     luminumbra_pin_fp_determinism(luminumbra_hybrid_rt_gi)
 endif()
 
+# Shared by the audio object library and the complete legacy source manifest.
+set(CLIENT_AUDIO_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticGrid.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticPaths.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticSpatializer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticTerrain.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioOutput.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioOutputDevice.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundClips.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundEvents.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundFileDecoder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundMixer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
+)
+
 # Rendering, audio, input and UI that need no game code. The boundary check refuses
 # a game include here; such a file belongs in CLIENT_GAME_SOURCES.
 set(CLIENT_ENGINE_SOURCES
@@ -496,6 +518,7 @@ set(CLIENT_ENGINE_OBJECTS
 # Complete executable source set for legacy consumers that include this file
 # directly.
 set(CLIENT_SOURCES
+    ${CLIENT_AUDIO_SOURCES}
     ${CLIENT_ENGINE_SOURCES}
     ${CLIENT_ENGINE_OBJECTS}
     ${CLIENT_GAME_SOURCES}

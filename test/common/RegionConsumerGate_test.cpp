@@ -28,6 +28,7 @@
 #include "luminumbra_common/persistence/SavedInputFile.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/CropLifecycleSystem.h"
 #include "luminumbra_common/systems/FireSpreadSystem.h"
 #include "luminumbra_common/systems/FoliageRegistryStage.h"
@@ -1810,7 +1811,9 @@ namespace {
 namespace AI = luminumbra::ai;
 
 entt::entity Creature(entt::registry& registry, float x, bool female = false) {
-    const auto entity = registry.create();
+    const auto entity = registry.ctx().contains<F::PlantIdentitySource>()
+                            ? Luminumbra::simulation::CreateSimulationParticipant(registry)
+                            : registry.create();
     registry.emplace<C::TransformComponent>(entity).position = {x, 0.0f, 10.0f};
     registry.emplace<C::CreatureComponent>(entity).hunger = 0.2f;
     auto& genome = registry.emplace<C::CreatureGenomeComponent>(entity);

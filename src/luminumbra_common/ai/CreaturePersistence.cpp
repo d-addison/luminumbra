@@ -25,6 +25,7 @@
 #include "components/ThirstComponents.h"
 #include "core/WaterComponents.h"
 #include "persistence/PlantPersistence.h"
+#include "simulation/SimulationParticipantOrder.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
 #include <luminumbra/core/Types.h>
@@ -52,6 +53,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -344,6 +346,7 @@ void Scalar(const Json& j, T& value) {
 struct Context {
     const entt::registry* registry = nullptr;
     const IdMap* ids = nullptr;
+    bool ecology = false;
 };
 Identity DurableReference(const entt::registry& registry, entt::entity e) {
     if (e == entt::null)
@@ -364,6 +367,21 @@ Identity DurableReference(const entt::registry& registry, entt::entity e) {
         return {"plant", identity->id};
     }
     throw std::invalid_argument("creature reference has no supported durable identity");
+}
+
+// Checkpoints also cover live, session-only targets. Save files continue to
+// require resolvable durable references and reject dangling ones.
+Identity EcologyReference(const entt::registry& registry, entt::entity entity) {
+    if (entity == entt::null)
+        return {"null", 0};
+    if (!registry.valid(entity))
+        return {"invalid", 0};
+    if (registry.any_of<C::CreatureRegionComponent, C::PlantTag>(entity))
+        return DurableReference(registry, entity);
+    const auto* identity = registry.try_get<C::SimulationIdentityComponent>(entity);
+    Require(identity && Luminumbra::simulation::IsValidSimulationId(identity->id),
+            "ecology reference without a simulation identity");
+    return {"participant", identity->id};
 }
 
 template<class T>
@@ -400,7 +418,9 @@ public:
     void ref(const char* name, entt::entity& value) {
         ++fields;
         if (!reading) {
-            const auto [kind, id] = DurableReference(*context.registry, value);
+            const auto [kind, id] = context.ecology
+                                        ? EcologyReference(*context.registry, value)
+                                        : DurableReference(*context.registry, value);
             data[name] = {{"kind", kind}, {"id", id}};
             return;
         }
@@ -1249,30 +1269,95 @@ IdMap ExistingIdentities(const entt::registry& registry) {
     }
     return ids;
 }
-} // namespace
 
-CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
-    return BuildCreatureSnapshot(registry, CreatureSnapshotOptions{});
+// Use one component inventory for participant discovery, live checkpoints and
+// creature saves. A transform alone does not make a presentation entity participate.
+template<class Visitor>
+void VisitEcologyComponents(Visitor&& visit) {
+    visit.template operator()<C::CreatureLocomotionStateComponent>("LocomotionState");
+    visit.template operator()<C::CreatureComponent>("Creature");
+    visit.template operator()<C::CreatureGenomeComponent>("Genome");
+    visit.template operator()<C::MortalComponent>("Mortal");
+    visit.template operator()<C::DecayComponent>("Decay");
+    visit.template operator()<C::ThirstComponent>("Thirst");
+    visit.template operator()<C::CircadianComponent>("Circadian");
+    visit.template operator()<C::CreatureFlightComponent>("Flight");
+    visit.template operator()<C::AlarmComponent>("Alarm");
+    visit.template operator()<C::PackHunterComponent>("PackHunter");
+    visit.template operator()<C::TerritoryComponent>("Territory");
+    visit.template operator()<C::TerritoryBiasComponent>("TerritoryBias");
+    visit.template operator()<C::MigratoryComponent>("Migratory");
+    visit.template operator()<C::ScavengerComponent>("Scavenger");
+    visit.template operator()<C::NeedsComponent>("Needs");
+    visit.template operator()<C::SensesComponent>("Senses");
+    visit.template operator()<C::OpportunityComponent>("Opportunity");
+    visit.template operator()<C::ActionPlanComponent>("ActionPlan");
+    visit.template operator()<C::InstinctAgent>("InstinctAgent");
+    visit.template operator()<C::LocomotionProfile>("LocomotionProfile");
+    visit.template operator()<C::SensableComponent>("Sensable");
+    visit.template operator()<C::PerceptionComponent>("Perception");
+    visit.template operator()<C::AwarenessComponent>("Awareness");
+    visit.template operator()<C::LocomotionIntentComponent>("LocomotionIntent");
+    visit.template operator()<C::ScentSenseComponent>("ScentSense");
+    visit.template operator()<C::LocomotionPathComponent>("LocomotionPath");
+    visit.template operator()<C::StimulusSubscriptionComponent>("StimulusSubscription");
+    visit.template operator()<C::InstinctAgentComponent>("InstinctAgentState");
+    visit.template operator()<C::ForagerComponent>("Forager");
+    visit.template operator()<C::FoodSourceComponent>("FoodSource");
+    visit.template operator()<C::FieldEmitterComponent>("FieldEmitter");
+    visit.template operator()<C::GrazeableComponent>("Grazeable");
+    visit.template operator()<C::WaterHoleComponent>("WaterHole");
+    visit.template operator()<C::CombustibleComponent>("Combustible");
+    visit.template operator()<C::IgnitionSourceComponent>("IgnitionSource");
+    visit.template operator()<C::WaterSourceComponent>("WaterSource");
+    visit.template operator()<C::FlowingWaterSourceComponent>("WaterFlowSource");
 }
 
-CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
-                                       const CreatureSnapshotOptions& options) {
+void EncodeEcologyComponents(const entt::registry& registry,
+                             entt::entity entity,
+                             Json& components,
+                             const Context& context) {
+    if (const auto* transform = registry.try_get<C::TransformComponent>(entity))
+        components["Transform"] = {{"version", 1}, {"data", Encode(*transform, context)}};
+    VisitEcologyComponents([&]<class T>(const char* name) {
+        if constexpr (std::is_empty_v<T>) {
+            if (registry.all_of<T>(entity))
+                components[name] = {{"version", 1}, {"data", Json::object()}};
+        } else if (const auto* state = registry.try_get<T>(entity)) {
+            components[name] = {{"version", 1}, {"data", Encode(*state, context)}};
+        }
+    });
+    if (registry.all_of<C::PendingDeletion>(entity))
+        components["PendingDeletion"] = {{"version", 1}, {"data", Json::object()}};
+}
+
+CreatureSnapshot CaptureRegionalCreatures(const Context& context,
+                                          const CreatureSnapshotOptions& options) {
+    const auto& registry = *context.registry;
     const auto bodies = registry.view<const CreatureBodyComponent>();
     Require(bodies.empty() || options.bodies, "creature body continuation is not enabled");
-    for (const auto e : bodies)
+    for (const auto e : bodies) {
         Require(registry.all_of<C::CreatureComponent>(e), "creature body without a creature");
-    if (!bodies.empty())
-        CheckBodies(registry, registry.view<const C::CreatureComponent>());
+        Require(registry.all_of<C::CreatureRegionComponent>(e), "creature body without an owner");
+    }
+    if (!bodies.empty()) {
+        if (context.ecology)
+            CheckBodies(registry, registry.view<const C::CreatureRegionComponent>());
+        else
+            CheckBodies(registry, registry.view<const C::CreatureComponent>());
+    }
     CreatureSnapshot snapshot;
-    const auto ids = ExistingIdentities(registry);
-    const Context context{&registry, &ids};
     for (auto e : registry.view<const C::CreatureComponent>()) {
+        if (context.ecology && !registry.all_of<C::CreatureRegionComponent>(e))
+            continue;
         Require(registry.all_of<C::TransformComponent,
                                 C::CreatureRegionComponent,
                                 C::CreatureCoarseComponent>(e),
                 "unadmitted persistent creature");
         CheckComponents(registry, e);
         CreatureRecord record{registry.get<C::CreatureRegionComponent>(e).persistent_id};
+        if (const auto* identity = registry.try_get<C::SimulationIdentityComponent>(e))
+            Require(identity->id == record.id, "conflicting creature simulation identity");
         const auto* saved_controller = registry.try_get<C::CreatureControllerComponent>(e);
         const C::CreatureControllerComponent controller{
             registry.all_of<C::CreaturePhysicsComponent>(e) ||
@@ -1281,93 +1366,13 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
                     registry.all_of<C::CreatureLocomotionStateComponent>(e),
                 "missing creature controller continuation state");
         record.components["Controller"] = {{"version", 1}, {"data", Encode(controller, context)}};
-        if (const auto* c = registry.try_get<C::TransformComponent>(e))
-            record.components["Transform"] = {{"version", 1}, {"data", Encode(*c, context)}};
+        EncodeEcologyComponents(registry, e, record.components, context);
         if (const auto* c = registry.try_get<C::CreatureRegionComponent>(e))
             record.components["Region"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<C::CreatureCoarseComponent>(e))
             record.components["Coarse"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureLocomotionStateComponent>(e))
-            record.components["LocomotionState"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureComponent>(e))
-            record.components["Creature"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureGenomeComponent>(e))
-            record.components["Genome"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::MortalComponent>(e))
-            record.components["Mortal"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::DecayComponent>(e))
-            record.components["Decay"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ThirstComponent>(e))
-            record.components["Thirst"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CircadianComponent>(e))
-            record.components["Circadian"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CreatureFlightComponent>(e))
-            record.components["Flight"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::AlarmComponent>(e))
-            record.components["Alarm"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::PackHunterComponent>(e))
-            record.components["PackHunter"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::TerritoryComponent>(e))
-            record.components["Territory"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::TerritoryBiasComponent>(e))
-            record.components["TerritoryBias"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::MigratoryComponent>(e))
-            record.components["Migratory"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ScavengerComponent>(e))
-            record.components["Scavenger"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::NeedsComponent>(e))
-            record.components["Needs"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::SensesComponent>(e))
-            record.components["Senses"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::OpportunityComponent>(e))
-            record.components["Opportunity"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ActionPlanComponent>(e))
-            record.components["ActionPlan"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (registry.all_of<C::InstinctAgent>(e))
-            record.components["InstinctAgent"] = {{"version", 1}, {"data", Json::object()}};
-        if (const auto* c = registry.try_get<C::LocomotionProfile>(e))
-            record.components["LocomotionProfile"] = {{"version", 1},
-                                                      {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::SensableComponent>(e))
-            record.components["Sensable"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::PerceptionComponent>(e))
-            record.components["Perception"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::AwarenessComponent>(e))
-            record.components["Awareness"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::LocomotionIntentComponent>(e))
-            record.components["LocomotionIntent"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ScentSenseComponent>(e))
-            record.components["ScentSense"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::LocomotionPathComponent>(e))
-            record.components["LocomotionPath"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::StimulusSubscriptionComponent>(e))
-            record.components["StimulusSubscription"] = {{"version", 1},
-                                                         {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::InstinctAgentComponent>(e))
-            record.components["InstinctAgentState"] = {{"version", 1},
-                                                       {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::ForagerComponent>(e))
-            record.components["Forager"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::FoodSourceComponent>(e))
-            record.components["FoodSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::FieldEmitterComponent>(e))
-            record.components["FieldEmitter"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (registry.all_of<ReproductionBorn>(e))
             record.components["ReproductionBorn"] = {{"version", 1}, {"data", Json::object()}};
-        if (registry.all_of<C::PendingDeletion>(e))
-            record.components["PendingDeletion"] = {{"version", 1}, {"data", Json::object()}};
-        if (const auto* c = registry.try_get<C::GrazeableComponent>(e))
-            record.components["Grazeable"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::WaterHoleComponent>(e))
-            record.components["WaterHole"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::CombustibleComponent>(e))
-            record.components["Combustible"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::IgnitionSourceComponent>(e))
-            record.components["IgnitionSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::WaterSourceComponent>(e))
-            record.components["WaterSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
-        if (const auto* c = registry.try_get<C::FlowingWaterSourceComponent>(e))
-            record.components["WaterFlowSource"] = {{"version", 1}, {"data", Encode(*c, context)}};
         if (const auto* c = registry.try_get<CreatureBodyComponent>(e))
             record.components["Body"] = {{"version", 1}, {"data", EncodeBody(*c)}};
         snapshot.entities.push_back(std::move(record));
@@ -1377,6 +1382,67 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
         return a.id < b.id;
     });
     return snapshot;
+}
+
+} // namespace
+
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
+    return BuildCreatureSnapshot(registry, CreatureSnapshotOptions{});
+}
+
+CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
+                                       const CreatureSnapshotOptions& options) {
+    const auto ids = ExistingIdentities(registry);
+    return CaptureRegionalCreatures({&registry, &ids}, options);
+}
+
+std::string BuildEcologyProjection(const entt::registry& registry) {
+    // A single participant can appear in several pools. Handles are local lookup
+    // keys only. Plants have their own checkpoint slot.
+    std::unordered_set<entt::entity> seen;
+    std::vector<entt::entity> participants;
+    const auto collect = [&]<class T>(const char*) {
+        for (const auto entity : registry.view<const T>()) {
+            if (!registry.any_of<C::PlantTag, C::CreatureRegionComponent>(entity) &&
+                seen.insert(entity).second)
+                participants.push_back(entity);
+        }
+    };
+    VisitEcologyComponents(collect);
+    // Durable records combine these roles into one controller continuation.
+    collect.template operator()<C::CreatureControllerComponent>("Controller");
+    collect.template operator()<C::CreaturePhysicsComponent>("Physics");
+    const bool regional = !registry.view<const C::CreatureRegionComponent>().empty();
+    Require(regional || registry.view<const CreatureBodyComponent>().empty(),
+            "creature body without an owner");
+    if (!regional && participants.empty())
+        return {};
+    Luminumbra::simulation::OrderSimulationParticipants(registry, participants);
+    const auto durable = ExistingIdentities(registry);
+    const Context context{&registry, &durable, true};
+    // Regional creatures retain the exact save encoding, including body
+    // continuation and newborn retirement markers.
+    std::string bytes;
+    if (regional) {
+        const auto snapshot = CaptureRegionalCreatures(context, {.bodies = true});
+        bytes = "ecology:v3:" + SerializeCreatureSnapshot(snapshot);
+    }
+    if (participants.empty())
+        return bytes;
+    bytes += "ecology:participants:v1:" + std::to_string(participants.size()) + ":";
+    for (const auto entity : participants) {
+        const auto id = registry.get<C::SimulationIdentityComponent>(entity).id;
+        Require(!durable.contains({"plant", id}) && !durable.contains({"creature", id}),
+                "duplicate ecology simulation identity");
+        Json components = Json::object();
+        EncodeEcologyComponents(registry, entity, components, context);
+        if (const auto* controller = registry.try_get<C::CreatureControllerComponent>(entity))
+            components["Controller"] = {{"version", 1}, {"data", Encode(*controller, context)}};
+        if (registry.all_of<C::CreaturePhysicsComponent>(entity))
+            components["Physics"] = {{"version", 1}, {"data", Json::object()}};
+        bytes += Json{{"id", id}, {"components", std::move(components)}}.dump() + "\n";
+    }
+    return bytes;
 }
 
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {

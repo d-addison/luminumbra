@@ -126,6 +126,7 @@ ActiveRegionLedger& ActiveRegionLedger::operator=(ActiveRegionLedger&& other) no
 void ActiveRegionLedger::swap(ActiveRegionLedger& other) noexcept {
     using std::swap;
     swap(m_scheduleScratch, other.m_scheduleScratch);
+    swap(m_ownersSinceSchedule, other.m_ownersSinceSchedule);
     swap(m_energyPublication, other.m_energyPublication);
     swap(m_completedWork, other.m_completedWork);
     swap(m_foliageCompletions, other.m_foliageCompletions);
@@ -177,17 +178,6 @@ bool ActiveRegionLedger::can_activate(RegionKey key) const {
                                                                      std::nullopt,
                                                                      false,
                                                                      m_records.size() + 1)));
-}
-ActiveRegionRecord& ActiveRegionLedger::activate(RegionKey key, const WorldClock& clock) {
-    if (!ValidKey(key) || clock.tick() < m_headerTick)
-        throw std::invalid_argument("Invalid region activation");
-    if (!can_activate(key))
-        throw std::length_error("Active-region ledger capacity reached");
-    auto [it, added] = m_records.try_emplace(key);
-    if (added)
-        it->second.first_active = clock.tick();
-    m_headerTick = std::max(m_headerTick, clock.tick());
-    return it->second;
 }
 void ActiveRegionLedger::activate_owned(RegionKey key, const WorldClock& clock) {
     activate(key, clock).wake_pending = true;
@@ -400,6 +390,37 @@ bool ActiveRegionLedger::prepare_water_patch(std::span<const WaterPatch> patches
     return true;
 }
 
+void ActiveRegionLedger::reserve_owner_additions(std::size_t count) {
+    // A key can enter the records only once between schedules. Leave publication
+    // allocation-free even when a callback activates an owner during adoption.
+    const auto required = m_ownersSinceSchedule.size() + count;
+    if (required > m_ownersSinceSchedule.capacity()) {
+        const auto growth = std::max(required, m_ownersSinceSchedule.capacity() * 2);
+        m_ownersSinceSchedule.reserve(std::min<std::size_t>(kMaxRegions, growth));
+    }
+}
+
+ActiveRegionRecord& ActiveRegionLedger::activate(RegionKey key, const WorldClock& clock) {
+    if (!ValidKey(key) || clock.tick() < m_headerTick)
+        throw std::invalid_argument("Invalid region activation");
+    auto it = m_records.find(key);
+    if (it == m_records.end()) {
+        if (!can_activate(key))
+            throw std::length_error("Active-region ledger capacity reached");
+        if (m_scheduleScratch) {
+            const auto pending =
+                m_energyPublication ? m_energyPublication->adopted_owners.size() : 0u;
+            reserve_owner_additions(pending + 1);
+        }
+        it = m_records.try_emplace(key).first;
+        it->second.first_active = clock.tick();
+        if (m_scheduleScratch)
+            m_ownersSinceSchedule.push_back(key);
+    }
+    m_headerTick = clock.tick();
+    return it->second;
+}
+
 bool ActiveRegionLedger::prepare_owner_adoption(std::span<const RegionKey> owners) {
     if (owners.size() > kMaxRegions)
         return false;
@@ -428,14 +449,19 @@ bool ActiveRegionLedger::prepare_owner_adoption(std::span<const RegionKey> owner
     }
     if (!m_energyPublication)
         m_energyPublication = std::make_shared<EnergyPublication>();
+    reserve_owner_additions(additions);
     m_energyPublication->adopted_owners.swap(staged);
     return true;
 }
 
 void ActiveRegionLedger::commit_owner_adoption() noexcept {
-    if (m_energyPublication) {
-        m_records.merge(m_energyPublication->adopted_owners);
-        m_energyPublication->adopted_owners.clear();
+    if (!m_energyPublication)
+        return;
+    auto& staged = m_energyPublication->adopted_owners;
+    while (!staged.empty()) {
+        const auto result = m_records.insert(staged.extract(staged.begin()));
+        if (m_scheduleScratch && result.inserted)
+            m_ownersSinceSchedule.push_back(result.position->first);
     }
 }
 
@@ -1080,6 +1106,7 @@ ActiveRegionLedger::schedule(const WorldClock& clock,
     });
     result.evicted.swap(scratch.evictions);
     result.ledger_records = m_records.size();
+    m_ownersSinceSchedule.clear();
     if (!same_visits) {
         scratch.previous_visits.assign(visits.begin(), visits.end());
         scratch.visit_epoch = visit_epoch;

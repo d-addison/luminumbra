@@ -50,6 +50,7 @@
 #include "../components/MortalComponents.h"
 #include "../core/DeterministicMath.h"
 #include "../core/DeterministicRng.h"
+#include "../simulation/SimulationIdentity.h"
 
 namespace luminumbra::ai {
 
@@ -489,20 +490,26 @@ RunMatingResolveOnTick(entt::registry& reg,
     DistantPopulation durable_counts;
     RegionHerds herds;
     bool census_taken = false;
-    // Stage only participating parents. Refused birth batches leave even age/cooldown
-    // untouched. The legacy lane continues writing directly to its existing components.
+    // Session-only births use the same cursor without changing how parents are paired.
+    // Stage parent updates whenever the allocator could refuse the birth batch.
+    if (!identity_ledger) {
+        using Source = ::Luminumbra::simulation::SimulationIdentitySource;
+        if (const auto* source = reg.ctx().find<Source>())
+            identity_ledger = source->ledger;
+    }
     std::vector<Comp::CreatureGenomeComponent> staged_genomes;
     if (identity_ledger) {
         staged_genomes.reserve(ents.size());
         for (const auto entity : ents) {
-            if (CreatureSeedIdentity(reg, entity, true) >= identity_ledger->next_persistent_id())
+            if (stable_identity &&
+                CreatureSeedIdentity(reg, entity, true) >= identity_ledger->next_persistent_id())
                 throw std::logic_error(
                     "Creature identity must precede the shared allocator cursor");
             staged_genomes.push_back(view.get<Comp::CreatureGenomeComponent>(entity));
         }
     }
     auto genome_at = [&](std::size_t index) -> Comp::CreatureGenomeComponent& {
-        return stable_identity ? staged_genomes[index]
+        return identity_ledger ? staged_genomes[index]
                                : view.get<Comp::CreatureGenomeComponent>(ents[index]);
     };
 
@@ -650,8 +657,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         CreatureGenome childG = BreedOffspring(fG, mG, rng, ranges);
         const bool childFemale = (rng.next_u64() & 1ull) == 0ull;
         // inherit the SENSORY genes from draws taken AFTER the core breed + sex draw, so the
-        // 4-gene core genome and the sex bit are byte-identical to before this slice (the ecology
-        // hash reads only move_speed/generation/age_ticks, so it is unchanged for genome rosters).
+        // 4-gene core genome and the sex bit keep their original random draws.
         childG = BreedSensoryInto(childG, fG, mG, rng, ranges);
 
         b.genome = childG;
@@ -678,7 +684,7 @@ RunMatingResolveOnTick(entt::registry& reg,
                 throw std::logic_error("Preflighted creature identity allocation failed");
         }
     }
-    if (stable_identity) {
+    if (identity_ledger) {
         for (std::size_t index = 0; index < ents.size(); ++index)
             view.get<Comp::CreatureGenomeComponent>(ents[index]) = staged_genomes[index];
     }

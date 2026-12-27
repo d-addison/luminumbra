@@ -3,6 +3,7 @@
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
 #include "luminumbra_common/fields/FieldPageState.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "rendering/ScentFieldRenderMirror.h"
 
@@ -47,7 +48,8 @@ void SpawnAntColony(entt::registry& registry,
     const int nest_x = inside(cell(spawn.x, ground.origin_x));
     const int nest_z = inside(cell(spawn.z, ground.origin_z) + 6);
     const auto place_food = [&](int x, int z) {
-        auto& food = registry.emplace<Components::FoodSourceComponent>(registry.create());
+        const auto entity = simulation::CreateSimulationParticipant(registry);
+        auto& food = registry.emplace<Components::FoodSourceComponent>(entity);
         food.cell_x = inside(x);
         food.cell_z = inside(z);
         food.amount = size.food;
@@ -56,7 +58,7 @@ void SpawnAntColony(entt::registry& registry,
     place_food(nest_x - 9, nest_z + 4); // a short one
     const Vec2 nest = ground.World(nest_x, nest_z);
     for (int i = 0; i < size.ants; ++i) {
-        const auto entity = registry.create();
+        const auto entity = simulation::CreateSimulationParticipant(registry);
         auto& ant = registry.emplace<Components::ForagerComponent>(entity);
         ant.cell_x = ant.home_x = nest_x;
         ant.cell_z = ant.home_z = nest_z;
@@ -103,6 +105,9 @@ void VisitedAnts::Follow(std::uint64_t tick,
                     .origin_x = std::floor(spawn.x) - static_cast<float>(kCells / 2),
                     .origin_z = std::floor(spawn.z) - static_cast<float>(kCells / 2)};
         m_field.emplace(kCells, kCells, kChannels);
+        // The private colony must never consume identities from the visited world.
+        auto& ledger = m_registry.ctx().emplace<world::ActiveRegionLedger>();
+        m_registry.ctx().emplace<simulation::SimulationIdentitySource>(&ledger);
         SpawnAntColony(m_registry, m_ground, spawn, size);
         m_tick = tick;
         return;

@@ -67,6 +67,9 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry);
 CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
                                        const CreatureSnapshotOptions& options);
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot);
+// Stable checkpoint bytes include session-only participants without admitting
+// them to the durable creature format. Empty ecology contributes no bytes.
+std::string BuildEcologyProjection(const entt::registry& registry);
 // Strict, bounded, transactional decode; out changes only on success.
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error);
 bool LoadCreatureSnapshot(std::string_view bytes,

@@ -1996,8 +1996,15 @@ struct GameSession::FoliageStep {
             }
             auto clock = session.m_worldClock;
             clock.set_tick(clock.tick() + 1);
+            const auto& ledger = session.m_activeRegionLedger;
             if (session.m_rebuildFoliageEachTick) {
-                step.RebuildReferenceSchedule(session.m_activeRegionLedger);
+                step.RebuildReferenceSchedule(ledger);
+            } else {
+                // Weather and other consumers can admit owners after scheduling.
+                // Preflight must see their cadence before the next due list exists.
+                for (const auto key : ledger.owners_since_schedule()) {
+                    step.IndexOwner(key, ledger.records().at(key));
+                }
             }
             std::set<RegionKey> selected(step.deferred);
             for (const auto& [shift, phases] : step.cadence_owners) {
@@ -2010,7 +2017,7 @@ struct GameSession::FoliageStep {
             }
             const std::vector<RegionKey> owners(selected.begin(), selected.end());
             step.windows = luminumbra::foliage::BuildRegionalFoliageWindows(
-                session.m_activeRegionLedger, owners, step.last_ticks, step.pending, clock);
+                ledger, owners, step.last_ticks, step.pending, clock);
             step.index_work.windows += step.windows.elapsed.size();
             step.Begin(session, true, clock, nullptr);
         }
