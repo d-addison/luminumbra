@@ -26,8 +26,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -822,7 +825,19 @@ struct Catalogue {
             anchor.emitter = file;
             anchors.offer(anchor);
         }
+        anchors.offer({.source = EffectSource::CaveDressing,
+                       .parent = 41,
+                       .emitter = "landmark_motes.json",
+                       .position = {0, 2, -6},
+                       .strength = 0.35f});
+        if (frame < 100) {
+            anchors.offer({.source = EffectSource::Wildlife,
+                           .parent = 42,
+                           .emitter = "ground_dust.json",
+                           .position = {-1.f + frame * 0.02f, 0.1f, -4.f}});
+        }
         rig.pass.bind_effect_anchors(ParticleFiles(), anchors.select(camera));
+        rig.pass.rebuild_emitter_descriptors(world_seed, static_cast<std::uint64_t>(frame));
         rig.pass.update(1.0f / 30.0f);
     }
 };
@@ -860,6 +875,19 @@ void SetNight(ParticleMotionRig& rig) {
 TEST(ParticleMotionGl, FullCatalogueRepeatsPixelForPixel) {
     luminumbra_shieldrt::HiddenGlContext context("particle-catalogue");
     ASSERT_TRUE(context.ready()) << context.error();
+    const std::string renderer(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+    const std::string version(reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    std::printf("Particle renderer %s / %s\n", renderer.c_str(), version.c_str());
+    if (std::getenv("LUM_REQUIRE_LLVMPIPE")) {
+        ASSERT_TRUE(renderer.starts_with("llvmpipe"));
+    }
+    if (const auto* pin = std::getenv("LUM_PARTICLE_RENDERER")) {
+        ASSERT_EQ(renderer + " / " + version, pin);
+    }
+    struct Frame {
+        std::uint64_t descriptors, instances, pixels;
+        bool operator==(const Frame&) const = default;
+    };
     const auto run = [](std::uint64_t world_seed) {
         ParticleMotionRig rig(160, 96);
         rig.camera.Position = {0.0f, 1.7f, 0.0f};
@@ -867,20 +895,124 @@ TEST(ParticleMotionGl, FullCatalogueRepeatsPixelForPixel) {
         rig.pass.add_waterfall_spray(
             ParticleFiles() / "waterfall_spray.json", {0.0f, 0.0f, -10.0f}, 6.0f, 3.0f);
         Catalogue catalogue(rig);
-        std::vector<std::uint64_t> frames;
+        std::vector<Frame> frames;
+        std::vector<ParticlePass::InstanceRecord> records;
         for (int frame = 0; frame < 120; ++frame) {
             const bool rain = frame < 80;
             catalogue.step(frame, world_seed, rain ? 1.0f : 0.0f, rain ? 0.0f : 1.0f);
             const auto pixels = DrawOver(rig, backdrop, 0.5f, 0.5f, 1);
-            frames.push_back(Luminumbra::Core::Fnv1a64(pixels.data(),
-                                                       pixels.size() * sizeof(glm::vec4),
-                                                       Luminumbra::Core::kFnv1a64StandardBasis));
+            records.resize(rig.pass.frame_instance_count());
+            EXPECT_FALSE(records.empty()) << frame;
+            const auto bytes = records.size() * sizeof(ParticlePass::InstanceRecord);
+            glGetNamedBufferSubData(rig.pass.instance_buffer(static_cast<std::size_t>(frame + 1)),
+                                    0,
+                                    static_cast<GLsizeiptr>(bytes),
+                                    records.data());
+            constexpr auto basis = Luminumbra::Core::kFnv1a64StandardBasis;
+            frames.push_back({rig.pass.emitter_descriptor_hash(),
+                              Luminumbra::Core::Fnv1a64(records.data(), bytes, basis),
+                              Luminumbra::Core::Fnv1a64(
+                                  pixels.data(), pixels.size() * sizeof(glm::vec4), basis)});
+            EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR)) << frame;
         }
         return frames;
     };
     const auto first = run(77u);
-    EXPECT_EQ(first, run(77u));
-    EXPECT_NE(first.back(), run(78u).back());
+    const auto second = run(77u);
+    const auto other = run(78u);
+    ASSERT_EQ(first.size(), 120u);
+    ASSERT_EQ(first.size(), second.size());
+    ASSERT_EQ(first.size(), other.size());
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(first.at(i), second.at(i));
+        if (std::getenv("LUM_REQUIRE_LLVMPIPE")) {
+            const auto& frame = first.at(i);
+            std::printf("Particle frame %zu %016llx %016llx %016llx\n",
+                        i,
+                        static_cast<unsigned long long>(frame.descriptors),
+                        static_cast<unsigned long long>(frame.instances),
+                        static_cast<unsigned long long>(frame.pixels));
+        }
+    }
+    EXPECT_NE(first.back().descriptors, other.back().descriptors);
+    EXPECT_NE(first.back().instances, other.back().instances);
+    EXPECT_NE(first.back().pixels, other.back().pixels);
+}
+
+TEST(ParticleMotionGl, PassingTheDustAndSprayKeepsTheRouteVisible) {
+    luminumbra_shieldrt::HiddenGlContext context("particle-route");
+    ASSERT_TRUE(context.ready()) << context.error();
+    ParticleMotionRig rig(160, 96);
+    const SunlitBackdrop backdrop(rig);
+    Catalogue catalogue(rig);
+    rig.pass.add_waterfall_spray(
+        ParticleFiles() / "waterfall_spray.json", {1.0f, 0.0f, -8.0f}, 6.0f, 3.0f);
+    std::size_t peak = 0;
+    std::size_t visible = 0;
+    for (int frame = 0; frame < 120; ++frame) {
+        rig.camera.Position = {0.f, 1.7f, 2.f - frame / 15.f};
+        if (frame == 60)
+            SetNight(rig);
+        catalogue.step(frame, 77u, 0, 0);
+        if (frame < 15 && rig.pass.frame_instance_count() == 0)
+            continue;
+        ASSERT_GT(rig.pass.frame_instance_count(), 0u) << frame;
+        const auto dark = DrawOver(rig, backdrop, 0, 0, 1);
+        const auto bright = DrawOver(rig, backdrop, 1, 1, 1);
+        std::size_t covered = 0;
+        for (std::size_t i = 0; i < dark.size(); ++i) {
+            covered += bright[i].g - dark[i].g <= 0.5f ? 1u : 0u;
+            visible += Luminance(dark[i]) > 1e-3f ? 1u : 0u;
+        }
+        EXPECT_LE(covered * 20u, dark.size()) << frame;
+        peak = std::max(peak, covered);
+    }
+    EXPECT_GT(visible, 0u);
+    std::printf("Particle route peak %zu of %d pixels\n", peak, rig.width * rig.height);
+}
+
+TEST(ParticleMotionGl, CatalogueTimingSamples) {
+    if (!std::getenv("LUM_PARTICLE_TIMING")) {
+        GTEST_SKIP() << "Opt in on the measurement GPU";
+    }
+    luminumbra_shieldrt::HiddenGlContext context("particle-timing");
+    ASSERT_TRUE(context.ready()) << context.error();
+    ParticleMotionRig rig(160, 96);
+    rig.camera.Position = {0.0f, 1.7f, 0.0f};
+    const SunlitBackdrop backdrop(rig);
+    Catalogue catalogue(rig);
+    rig.pass.add_waterfall_spray(
+        ParticleFiles() / "waterfall_spray.json", {0.0f, 0.0f, -10.0f}, 6.0f, 3.0f);
+    GLuint query = 0;
+    glGenQueries(1, &query);
+    std::vector<double> cpu, gpu;
+    using Clock = std::chrono::steady_clock;
+    for (int i = 0; i < 660; ++i) {
+        backdrop.Clear(rig);
+        const int frame = i % 120;
+        const auto start = Clock::now();
+        catalogue.step(frame, 77u, frame < 80 ? 1.f : 0.f, frame < 80 ? 0.f : 1.f);
+        const auto end = Clock::now();
+        glBeginQuery(GL_TIME_ELAPSED, query);
+        const auto count = rig.pass.execute(rig.ctx, rig.camera);
+        glEndQuery(GL_TIME_ELAPSED);
+        GLuint64 ns = 0;
+        glGetQueryObjectui64v(query, GL_QUERY_RESULT, &ns);
+        ASSERT_GT(count, 0u);
+        ASSERT_GT(ns, 0u);
+        if (i >= 60) {
+            cpu.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+            gpu.push_back(static_cast<double>(ns) / 1e6);
+        }
+    }
+    glDeleteQueries(1, &query);
+    ASSERT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+    std::ranges::sort(cpu);
+    std::ranges::sort(gpu);
+    std::printf("Particle p95 CPU %.6f ms, GPU %.6f ms\n", cpu.at(569), gpu.at(569));
+    EXPECT_LE(cpu.at(569), 0.2);
+    EXPECT_LE(gpu.at(569), 0.5);
 }
 
 // The dry catalogue at eye height hides at most 5% of the view. At night it

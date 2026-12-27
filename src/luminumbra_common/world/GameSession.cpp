@@ -3980,8 +3980,11 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                 move);
         } else if (id == "creatures.seek_mates") {
             if (has_creatures) {
-                luminumbra::ai::RunMateSeekingOnTick(
-                    m_registry, m_reproductionTuning, creature_admission, persistent_creatures);
+                luminumbra::ai::RunMateSeekingOnTick(m_registry,
+                                                     m_reproductionTuning,
+                                                     creature_admission,
+                                                     persistent_creatures,
+                                                     m_speciesTable.get());
             }
         } else if (id == "creatures.steering") {
             // Blend the preceding tick's pack, migration and territory biases.
@@ -4027,7 +4030,8 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                                                        m_speciesTable.get(),
                                                        creature_admission,
                                                        CreatureRegionLedger(persistent_creatures),
-                                                       CreatureDistantPolicy(persistent_creatures));
+                                                       CreatureDistantPolicy(persistent_creatures),
+                                                       CreatureBirthGround());
             if (repro.born > 0) {
                 LUMINUMBRA_CORE_INFO(
                     ": {} offspring born (sexual) at tick {}", repro.born, current_tick);

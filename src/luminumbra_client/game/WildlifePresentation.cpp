@@ -107,6 +107,11 @@ void TrackFlight(WildlifeMotion& motion, const C::CreatureFlightComponent* fligh
     motion.pitch += (pitch - motion.pitch) * ease;
 }
 
+Vec3 GrowthScale(const WildlifeMotion& motion) {
+    const float size = motion.build.size * 0.001f;
+    return Vec3(size, size, size * (motion.build.trunk * 0.001f));
+}
+
 void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
     const float speed = glm::length(motion.velocity);
     motion.walking =
@@ -118,8 +123,8 @@ void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
             std::atan2(motion.velocity.x, motion.velocity.y) - motion.yaw, glm::two_pi<float>());
         motion.yaw += std::clamp(turn, -kTurnRate * dt, kTurnRate * dt);
     }
-    const float rate =
-        std::clamp(speed / (motion.look->gait_speed * std::max(scale, 0.1f)), 0.6f, 2.5f);
+    const float stride = motion.look->gait_speed * std::max(scale, 0.1f);
+    const float rate = std::clamp(speed * (motion.build.gait * 0.001f) / stride, 0.6f, 2.5f);
     motion.idle_time = Wrapped(motion.idle_time + dt, motion.look->rig->idle.duration);
     motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.look->rig->walk.duration);
 }
@@ -140,6 +145,23 @@ void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) 
                                        sample(rig.walk, motion.walk_time),
                                        motion.walk_weight);
     ApplyProportions(*motion.look, player.pose);
+    // Change limb thickness about the joint axis so the sole stays on the walk plane.
+    if (motion.build.head != 1000 || motion.build.legs != 1000) {
+        for (std::size_t i = 0; i < rig.skeleton.joints.size(); ++i) {
+            const auto name = rig.skeleton.joints[i].nameHash;
+            auto& scale = player.pose.joints[i].scale;
+            if (name == anim::HashJointName("head")) {
+                for (int axis = 0; axis < 3; ++axis)
+                    scale[axis] *= motion.build.head * 0.001f;
+            } else if (name == anim::HashJointName("leg_fl") ||
+                       name == anim::HashJointName("leg_fr") ||
+                       name == anim::HashJointName("leg_bl") ||
+                       name == anim::HashJointName("leg_br")) {
+                scale[0] *= motion.build.legs * 0.001f;
+                scale[2] *= motion.build.legs * 0.001f;
+            }
+        }
+    }
     anim::ComputeJointPalette(rig.skeleton, player.pose, player.palette);
     motion.pose_age = 0;
 }
@@ -188,7 +210,8 @@ void AddContacts(entt::entity entity,
 // simulated rotation so the drawn pose replaces it without writing it.
 Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& transform, float sink) {
     const WildlifeLook& look = *motion.look;
-    const Vec3 scale = transform.scale * look.scale;
+    const Vec3 model_scale = look.scale * GrowthScale(motion);
+    const Vec3 scale = transform.scale * model_scale;
     const float roll = motion.fallen * glm::half_pi<float>();
     const float tipped = std::sin(roll);
     Mat4 drawn = glm::translate(Mat4(1.0f), motion.drawn_position - transform.position);
@@ -207,7 +230,7 @@ Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& trans
         drawn = glm::rotate(drawn, motion.bank, Vec3(0.0f, 0.0f, 1.0f));
         drawn = glm::translate(drawn, -middle);
     }
-    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale);
+    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, model_scale);
 }
 
 // --- Ants ---
@@ -249,6 +272,7 @@ bool LoadWildlife(const std::filesystem::path& root,
         WildlifeKind entry{kind.species_id(),
                            kind.id,
                            Vec3(kind.base_color[0], kind.base_color[1], kind.base_color[2])};
+        entry.growth = kind.growth;
         if (kind.flight) {
             entry.can_fly = true;
             entry.max_bank = kind.flight->max_bank_deg * kRadiansPerDegree;
@@ -346,6 +370,26 @@ void DressRegionalWildlife(entt::registry& registry,
     }
 }
 
+void OfferWildlifeDust(const entt::registry& scene,
+                       const Vec3& eye,
+                       Rendering::EffectAnchorSet& anchors) {
+    const auto view = scene.view<const WildlifeMotion, const C::CreatureRegionComponent>();
+    for (const auto entity : view) {
+        const auto& motion = view.get<const WildlifeMotion>(entity);
+        const auto id = view.get<const C::CreatureRegionComponent>(entity).persistent_id;
+        if (!id || !motion.walking || motion.airborne || !motion.look ||
+            motion.look->feet.empty() || IsDistant(scene, entity) ||
+            glm::distance(eye, motion.drawn_position) > Rendering::EffectAnchorSet::kReachM ||
+            luminumbra::ai::DecompIsDead(scene, entity))
+            continue;
+        anchors.offer({.source = Rendering::EffectSource::Wildlife,
+                       .parent = id,
+                       .emitter = "ground_dust.json",
+                       .position = motion.drawn_position,
+                       .strength = std::clamp(glm::length(motion.velocity) * 0.25f, 0.0f, 1.0f)});
+    }
+}
+
 std::vector<WildlifeFootfall>
 HeardFootfalls(std::span<const WildlifeContact> contacts,
                const Vec3& listener,
@@ -375,6 +419,16 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
         auto& motion = view.get<WildlifeMotion>(entity);
         const auto& transform = view.get<const C::TransformComponent>(entity);
         auto& player = view.get<anim::AnimationPlayerComponent>(entity);
+        const auto* life = registry.try_get<C::MortalComponent>(entity);
+        const auto& profile = motion.look->growth;
+        const bool grows =
+            profile && life && life->lifespan_ticks != luminumbra::ai::kEndlessLifespan;
+        motion.stage = grows ? profile->Stage(life->age_ticks, life->lifespan_ticks)
+                             : luminumbra::ai::LifeStage::Adult;
+        motion.build = grows ? profile->At(life->age_ticks, life->lifespan_ticks)
+                             : luminumbra::ai::GrowthPose{};
+        view.get<C::SkinnedMeshComponent>(entity).coatStrength =
+            std::clamp(motion.look->coat.strength * (motion.build.coat * 0.001f), 0.0f, 1.0f);
         TrackMovement(motion, transform, dt);
 
         float sink = 0.0f;
@@ -405,10 +459,11 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
             StepFlight(motion.flight,
                        motion.look->rig->flight,
                        flight ? flight->mode : C::CreatureFlightMode::Grounded,
-                       dt);
-            UpdateGait(motion, transform.scale.y, dt);
+                       dt * (motion.build.gait * 0.001f));
+            const Vec3 scale = transform.scale * GrowthScale(motion);
+            UpdateGait(motion, scale.y, dt);
             if (contacts && motion.walking && dt > 0.0f)
-                AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
+                AddContacts(entity, motion, scale, from, phase(), *contacts);
         }
         // The dead hold their last living pose, and so does everything while paused.
         const bool posed = !player.palette.empty();
@@ -452,13 +507,15 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
         const auto* motion = registry.try_get<WildlifeMotion>(entity);
         const auto* look = motion ? motion->look : library.Find(creature.species_id);
         const auto* kind = species.Find(creature.species_id);
+        const auto build = luminumbra::ai::GrowthOf(kind, mortal);
         Audio::AnimalHeard animal{
             .key = static_cast<std::uint64_t>(entt::to_integral(entity)) + 1,
             .species = kind ? std::string_view(kind->id) : std::string_view(),
             .position = transform.position,
             // The middle of the standing body is close to its hips.
-            .hip_height_m =
-                transform.scale.y * (look ? look->centre_height * look->scale.y : kUnmodelledHipM)};
+            .hip_height_m = transform.scale.y * (build.size * 0.001f) *
+                            (look ? look->centre_height * look->scale.y : kUnmodelledHipM),
+            .voice = build.voice * 0.001f};
         // Wings only while it is in the air: a flyer on the ground walks and hops like the rest.
         const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
         if (look && look->flies && (!flight || C::CreatureIsAirborne(flight)))

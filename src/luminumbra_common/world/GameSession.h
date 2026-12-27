@@ -1308,6 +1308,9 @@ public:
     [[nodiscard]] int SimulationSmokeWetRegionSeamPairs(const Vec3& anchor) const;
     // Opt a creature into durable simulation. Physics intent requires locomotion state.
     bool AdmitCreature(entt::entity entity);
+    [[nodiscard]] std::size_t WildlifeDistanceChecks() const {
+        return m_wildlifeDistanceChecks;
+    }
     void NotifyGroundObjectEdit(const Vec3& position);
     void PinActiveRegion(RegionKey key, bool pinned);
     void RecordActiveRegionWork(RegionWork work);
@@ -1636,6 +1639,7 @@ private:
     void PopulateActiveRegions();
     // Finds the generated water of a regional world. Empty in any other world.
     luminumbra::ai::FindWater GeneratedWaterFinder();
+    luminumbra::ai::BirthGround CreatureBirthGround() const;
     void EnterCoarseSimulation(entt::entity entity);
     void AdvanceCreatureRegions();
     std::vector<Vec3> CreatureCollisionCandidates() const;
@@ -1645,8 +1649,10 @@ private:
     struct CreatureCounts {
         std::map<RegionKey, std::size_t> regions;
         std::optional<luminumbra::ai::DistantPopulation> squares;
+        std::vector<std::optional<std::size_t>> near_player;
     };
-    std::set<entt::entity> CrowdedOutCreatures(std::span<const Vec3> anchors) const;
+    std::size_t m_wildlifeDistanceChecks = 0;
+    std::set<entt::entity> CrowdedOutCreatures(std::span<const Vec3> anchors);
     bool MayRoam(entt::entity entity, const Vec3& from, const Vec3& to, CreatureCounts& counts);
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);
@@ -1660,6 +1666,7 @@ private:
     bool CreatureIsDead(entt::entity entity) const;
     // Advances persistent creature regions when any are owned; returns whether they are.
     bool AdvancePersistentCreatureRegions() {
+        m_wildlifeDistanceChecks = 0;
         const bool persistent = m_activeRegionsEnabled && !m_creatureOwners.empty();
         if (persistent)
             AdvanceCreatureRegions();

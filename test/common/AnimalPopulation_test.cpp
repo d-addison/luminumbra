@@ -129,6 +129,12 @@ public:
         }
     }
 
+    [[nodiscard]] A::LifeStage Stage(entt::entity e, const A::ReproductionTuning& lives) const {
+        const auto* kind = Species().Find(registry.get<C::CreatureComponent>(e).species_id);
+        return A::LifeStageOf(
+            registry, e, A::LivesOf(lives, kind, registry.try_get<C::MortalComponent>(e)));
+    }
+
     [[nodiscard]] Census Count(const A::ReproductionTuning& lives) const {
         Census census;
         std::set<std::uint16_t> kinds;
@@ -138,7 +144,7 @@ public:
             const auto& creature = registry.get<C::CreatureComponent>(e);
             ++(creature.is_predator ? census.predators : census.prey);
             kinds.insert(creature.species_id);
-            switch (A::LifeStageOf(registry, e, lives)) {
+            switch (Stage(e, lives)) {
                 case A::LifeStage::Young:
                     ++census.young;
                     break;
@@ -154,34 +160,45 @@ public:
         return census;
     }
 
+    A::BirthGround BirthGround(const A::ReproductionTuning& lives) const {
+        return [this,
+                natural = lives.NaturalLifetimes()](std::uint16_t id, float x, float z, float& y) {
+            const std::array player{Vec3(256, 0, 256)};
+            const W::WildlifeGround ground(*m_terrain, Species(), *m_policy);
+            return ground.SettleBirth(id, x, z, y, player, natural);
+        };
+    }
+
     void StepDistant(const A::ReproductionTuning& lives) {
         Schedule(lives);
         const W::WildlifeGround ground(*m_terrain, Species(), *m_policy);
         A::CreatureTickAdmission admission;
         admission.Capture(registry, {}, &ledger);
         m_work.clear();
-        A::StepCoarseCreatures(registry,
-                               admission,
-                               *m_policy,
-                               Species(),
-                               lives,
-                               ledger,
-                               m_seed,
-                               nullptr,
-                               m_work,
-                               [&](std::uint16_t id,
-                                   std::int64_t from_x,
-                                   std::int64_t from_z,
-                                   std::int64_t to_x,
-                                   std::int64_t to_z) {
-                                   const auto metres = [](std::int64_t mm) {
-                                       return static_cast<float>(static_cast<double>(mm) / 1000);
-                                   };
-                                   const float fx = metres(from_x), fz = metres(from_z);
-                                   const float tx = metres(to_x), tz = metres(to_z);
-                                   return ground.MayWander(id, fx, fz, tx, tz) &&
-                                          (ground.Dry(tx, tz) || !ground.Dry(fx, fz));
-                               });
+        A::StepCoarseCreatures(
+            registry,
+            admission,
+            *m_policy,
+            Species(),
+            lives,
+            ledger,
+            m_seed,
+            nullptr,
+            m_work,
+            [&](std::uint16_t id,
+                std::int64_t from_x,
+                std::int64_t from_z,
+                std::int64_t to_x,
+                std::int64_t to_z) {
+                const auto metres = [](std::int64_t mm) {
+                    return static_cast<float>(static_cast<double>(mm) / 1000);
+                };
+                const float fx = metres(from_x), fz = metres(from_z);
+                const float tx = metres(to_x), tz = metres(to_z);
+                return ground.MayWander(id, fx, fz, tx, tz) &&
+                       (ground.Dry(tx, tz) || !ground.Dry(fx, fz));
+            },
+            BirthGround(lives));
         // A carcass lasts half a minute, which is no time at all in compressed time.
         if (m_compressed)
             for (const auto e : registry.view<C::DecayComponent>())
@@ -216,7 +233,7 @@ public:
         admission.Capture(registry, {}, &ledger);
         A::RunCreatureBrainSystemOnTick(
             registry, dt, ecology, nullptr, 0.0f, 0.0f, 0.0f, true, &Species(), &admission, true);
-        A::RunMateSeekingOnTick(registry, lives, &admission, true);
+        A::RunMateSeekingOnTick(registry, lives, &admission, true, &Species());
         for (const auto e : registry.view<C::CreaturePhysicsComponent>()) {
             const auto& creature = registry.get<C::CreatureComponent>(e);
             if (A::DecompIsDead(registry, e))
@@ -230,8 +247,15 @@ public:
             at.x = stay(at.x, creature.wish_x, owner.owner_x);
             at.z = stay(at.z, creature.wish_z, owner.owner_z);
         }
-        A::RunMatingResolveOnTick(
-            registry, tick, m_seed, lives, &Species(), &admission, &ledger, m_policy.get());
+        A::RunMatingResolveOnTick(registry,
+                                  tick,
+                                  m_seed,
+                                  lives,
+                                  &Species(),
+                                  &admission,
+                                  &ledger,
+                                  m_policy.get(),
+                                  BirthGround(lives));
         A::RunLifespanOnTick(registry, tick, {}, &admission);
         A::RunHerdAlarmOnTick(registry, dt, &admission);
         A::RunDecompositionOnTick(registry, tick, &admission);
@@ -259,7 +283,8 @@ private:
         std::optional<A::StartingLife> life;
         if (lives.NaturalLifetimes()) {
             const W::RegionRng rng(m_seed, key, W::RegionRngTag::Lifetimes, tick, id);
-            life = A::DrawStartingLife(lives, rng.draw(0));
+            life = A::DrawStartingLife(A::LivesOf(lives, Species().Find(founder.species)),
+                                       rng.draw(0));
         }
         const auto e = registry.create();
         A::InstallFounderCreature(registry,
@@ -395,7 +420,7 @@ TEST(AnimalPopulation, ALastAnimalStillLeavesYoung) {
         for (const auto e : wildlife.registry.view<C::CreatureRegionComponent>()) {
             const auto& genome = wildlife.registry.get<C::CreatureGenomeComponent>(e);
             if (last == entt::null && genome.female == female &&
-                A::LifeStageOf(wildlife.registry, e, lives) == A::LifeStage::Adult)
+                wildlife.Stage(e, lives) == A::LifeStage::Adult)
                 last = e;
             else
                 others.push_back(e);
@@ -414,6 +439,84 @@ TEST(AnimalPopulation, ALastAnimalStillLeavesYoung) {
         }
         EXPECT_EQ(born, 1u) << "one, and then the parent rests";
     }
+}
+
+TEST(AnimalPopulation, YoungFollowOnlyALivingParentUntilMaturity) {
+    Wildlife world("default", 1, 1);
+    const auto* kind = world.Species().FindByName("grovestrider");
+    ASSERT_NE(kind, nullptr);
+    ASSERT_TRUE(kind->growth);
+    ASSERT_GT(kind->growth->follow_m, 0u);
+    entt::registry r;
+    const auto parent = r.create(), child = r.create();
+    for (auto e : {parent, child}) {
+        r.emplace<C::CreatureComponent>(e).species_id = kind->species_id();
+        r.emplace<C::TransformComponent>(e).position = Vec3(0.0f);
+        r.emplace<C::MortalComponent>(e).lifespan_ticks = 10000;
+    }
+    auto& genes = r.emplace<C::CreatureGenomeComponent>(child);
+    const auto step = [&] {
+        r.get<C::CreatureComponent>(child) = {};
+        r.get<C::CreatureComponent>(child).species_id = kind->species_id();
+        r.get<C::TransformComponent>(child).position = Vec3(0.0f);
+        A::RunCreatureBrainSystemOnTick(r, 1.0f / 30, {}, nullptr, 0, 0, 0, true, &world.Species());
+        return r.get<C::TransformComponent>(child).position.x;
+    };
+    genes.parent = parent;
+    for (const float x : {-40.0f, 40.0f}) {
+        r.get<C::TransformComponent>(parent).position.x = x;
+        EXPECT_GT(step() * x, 0);
+    }
+    auto& life = r.get<C::MortalComponent>(child);
+    life.age_ticks = kind->growth->Maturity(life.lifespan_ticks);
+    const auto adult = step();
+    genes.parent = entt::null;
+    EXPECT_FLOAT_EQ(step(), adult);
+    life.age_ticks = 0;
+    r.get<C::CreatureComponent>(parent).eaten = true;
+    const auto alone = step();
+    genes.parent = parent;
+    EXPECT_FLOAT_EQ(step(), alone);
+}
+
+TEST(AnimalPopulation, DistantGrowthUsesElapsedAgeAndReservesPredatorSquares) {
+    const auto lives = ShippedLives();
+    Wildlife world("default", 1337, 1);
+    world.StepDistant(lives);
+    auto& r = world.registry;
+    std::map<entt::entity, std::uint32_t> ages;
+    for (const auto e : r.view<C::CreatureRegionComponent>()) {
+        auto& life = r.get<C::MortalComponent>(e);
+        const auto* kind = world.Species().Find(r.get<C::CreatureComponent>(e).species_id);
+        ASSERT_TRUE(kind && kind->growth);
+        const auto age = kind->growth->Maturity(life.lifespan_ticks) - 1;
+        life.age_ticks = r.get<C::CreatureGenomeComponent>(e).age_ticks = age;
+        ages.emplace(e, age);
+        EXPECT_EQ(world.Stage(e, lives), A::LifeStage::Young);
+    }
+    ASSERT_FALSE(ages.empty());
+    for (int i = 0; i < 32; ++i)
+        world.StepDistant(lives);
+    for (const auto& [e, age] : ages) {
+        const auto& life = r.get<C::MortalComponent>(e);
+        ASSERT_GT(life.age_ticks, age);
+        EXPECT_EQ(world.Stage(e, lives), A::LifeStage::Adult);
+        EXPECT_EQ(r.get<C::CreatureGenomeComponent>(e).age_ticks, life.age_ticks);
+    }
+    const auto& policy = world.Policy();
+    ASSERT_TRUE(policy.Bounds());
+    const auto id = C::CreatureSpeciesId16("gloomstalker");
+    ASSERT_NE(policy.Find(id), nullptr);
+    A::coarse_detail::Step mother{
+        entt::null, 1, {0, 0}, id, *policy.Find(id), {}, 0, true, true, true};
+    mother.elapsed = 1;
+    A::coarse_detail::Pair pair{&mother, &mother, 62000, 31000, 0};
+    A::DistantPopulation counts;
+    policy.Arrive(counts, {0, 0}, true);
+    EXPECT_FALSE(A::coarse_detail::PlaceBirth(
+        pair, policy, counts, [](auto, auto, auto, auto&) { return false; }));
+    ASSERT_TRUE(A::coarse_detail::PlaceBirth(pair, policy, counts, {}));
+    EXPECT_EQ(A::DistantPolicy::SquareAt(pair.x_mm, pair.z_mm), (A::SquareKey{1, 0}));
 }
 
 TEST(AnimalPopulation, BirthsStopWhenARegionIsFull) {

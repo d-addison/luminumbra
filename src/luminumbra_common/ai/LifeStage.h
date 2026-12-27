@@ -2,6 +2,7 @@
 
 #include "core/DeterministicRng.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace luminumbra::ai {
@@ -28,6 +29,75 @@ inline constexpr std::uint32_t kEndlessLifespan = 0xFFFFFFFFu;
     const auto old_from = static_cast<std::uint64_t>(lifespan_ticks) * old_age_percent / 100;
     return age_ticks >= old_from ? LifeStage::Old : LifeStage::Adult;
 }
+
+// Ratios are thousandths of the species' base model or behaviour. Physical dimensions
+// are in millimetres, including the full height of a capsule standing on its feet.
+struct GrowthPose {
+    int size = 1000;
+    int head = 1000;
+    int legs = 1000;
+    int trunk = 1000;
+    int coat = 1000;
+    int speed = 1000;
+    int gait = 1000;
+    int voice = 1000;
+    int eye_mm = 0;
+    int radius_mm = 400;
+    int height_mm = 2600;
+    bool operator==(const GrowthPose&) const = default;
+};
+
+struct GrowthProfile {
+    // Scale the world's lifetime interval, including in time-compressed simulations.
+    unsigned lifespan = 1000;
+    unsigned maturity_percent = 25;
+    unsigned old_percent = 75;
+    unsigned follow_m = 0;
+    GrowthPose young, adult, old;
+
+    [[nodiscard]] constexpr std::uint32_t Lifetime(std::uint32_t ticks) const {
+        return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+            std::uint64_t{ticks} * lifespan / 1000, 1, kEndlessLifespan - 1));
+    }
+
+    [[nodiscard]] constexpr std::uint32_t Maturity(std::uint32_t life) const {
+        return static_cast<std::uint32_t>(std::uint64_t{life} * maturity_percent / 100);
+    }
+
+    [[nodiscard]] constexpr LifeStage Stage(std::uint32_t age, std::uint32_t life) const {
+        if (life == kEndlessLifespan)
+            return LifeStage::Adult;
+        return LifeStageOf(age, Maturity(life), life, old_percent);
+    }
+
+    [[nodiscard]] constexpr GrowthPose At(std::uint32_t age, std::uint32_t life) const {
+        const auto stage = Stage(age, life);
+        if (stage == LifeStage::Adult)
+            return adult;
+        const bool growing = stage == LifeStage::Young;
+        const auto start = static_cast<std::uint32_t>(std::uint64_t{life} * old_percent / 100);
+        // Grow through childhood. The older build settles over the first half of old age.
+        const std::int64_t span = growing ? Maturity(life) : std::max(1u, (life - start) / 2);
+        const std::int64_t elapsed = growing ? age : std::min<std::int64_t>(age - start, span);
+        const auto& a = growing ? young : adult;
+        const auto& b = growing ? adult : old;
+        const auto blend = [&](int GrowthPose::*field) {
+            return static_cast<int>(
+                ((span - elapsed) * (a.*field) + elapsed * (b.*field) + span / 2) / span);
+        };
+        return {blend(&GrowthPose::size),
+                blend(&GrowthPose::head),
+                blend(&GrowthPose::legs),
+                blend(&GrowthPose::trunk),
+                blend(&GrowthPose::coat),
+                blend(&GrowthPose::speed),
+                blend(&GrowthPose::gait),
+                blend(&GrowthPose::voice),
+                blend(&GrowthPose::eye_mm),
+                blend(&GrowthPose::radius_mm),
+                blend(&GrowthPose::height_mm)};
+    }
+};
 
 // Every value from min to max is equally likely; a maximum below the minimum counts as the minimum.
 [[nodiscard]] constexpr std::uint32_t

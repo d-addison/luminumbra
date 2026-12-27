@@ -1,6 +1,9 @@
 #pragma once
 
 #include "luminumbra_common/world/CaveRoute.h"
+#include "rendering/EffectAnchors.h"
+
+#include <vector>
 
 #include <array>
 #include <cstdint>
@@ -48,6 +51,7 @@ struct CavePresentation {
     std::shared_ptr<const CaveDressing> fitted;
     std::array<std::uint64_t, 2> handles{};
     CaveBed playing;
+    std::vector<Rendering::EffectAnchor> motes;
     bool drawn = false; // The renderer accepted this frame's cave draws.
 
     template<class Audio>
@@ -65,6 +69,7 @@ struct CavePresentation {
     template<class Audio>
     void Retire(Audio& audio) {
         fitted.reset();
+        motes.clear();
         Silence(audio);
     }
 

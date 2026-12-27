@@ -1,5 +1,6 @@
 #include "DistantPolicy.h"
 
+#include "CreatureSpeciesRegistry.h"
 #include "DistantContentLimits.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
@@ -86,6 +87,7 @@ void ValidateSpecies(const Json& value) {
           "biomes",
           "brain",
           "genome_ranges",
+          "growth",
           "flight"});
     Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
             "Unknown creature species schema");
@@ -130,6 +132,10 @@ void ValidateSpecies(const Json& value) {
               "flee_logistic_c"});
         for (const auto& weight : brain)
             Number(weight, -limit, limit);
+    }
+    if (value.contains("growth")) {
+        GrowthProfile profile;
+        Require(ParseGrowth(value.at("growth"), profile), "Invalid creature growth");
     }
     if (value.contains("flight")) {
         // Names and finiteness only: CreatureSpeciesRegistry owns the exact ranges and

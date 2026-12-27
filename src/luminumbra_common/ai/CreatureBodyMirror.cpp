@@ -60,7 +60,10 @@ std::uint16_t Share(float value) {
 }
 } // namespace
 
-void MirrorCreatureBody(entt::registry& registry, entt::entity entity, bool region_runs) {
+void MirrorCreatureBody(entt::registry& registry,
+                        entt::entity entity,
+                        bool region_runs,
+                        const GrowthPose& pose) {
     const auto* controller = registry.try_get<C::CreatureControllerComponent>(entity);
     if (!controller || !controller->physics_controlled) {
         registry.remove<CreatureBodyComponent>(entity);
@@ -75,6 +78,19 @@ void MirrorCreatureBody(entt::registry& registry, entt::entity entity, bool regi
             throw std::invalid_argument(error);
     }
     auto& body = registry.get<CreatureBodyComponent>(entity);
+    if (pose.eye_mm) {
+        auto& shape = body.shapes.shapes.front();
+        const auto top = pose.height_mm - pose.radius_mm;
+        if (shape.radius != pose.radius_mm || shape.b.y != top) {
+            shape.a = {0, pose.radius_mm, 0};
+            shape.b = {0, top, 0};
+            shape.radius = pose.radius_mm;
+            const auto radius = std::to_string(pose.radius_mm);
+            body.profile_digest =
+                Luminumbra::Props::Digest("luminumbra.creature_avatar.v1:capsule:" + radius + ":" +
+                                          radius + ":" + std::to_string(top));
+        }
+    }
     const auto& coarse = registry.get<C::CreatureCoarseComponent>(entity);
     const auto& position = registry.get<C::TransformComponent>(entity).position;
     const auto& motion = registry.get<C::CreatureLocomotionStateComponent>(entity);

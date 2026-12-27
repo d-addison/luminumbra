@@ -12,5 +12,50 @@
   "biomes": [
     "wetland"
   ],
-  "nocturnal": true
+  "nocturnal": true,
+  "growth": {
+    "lifespan": 1020,
+    "maturity_percent": 24,
+    "old_percent": 78,
+    "follow_m": 0,
+    "young": {
+      "size": 650,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 468,
+      "radius_mm": 253,
+      "height_mm": 598
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 720,
+      "radius_mm": 390,
+      "height_mm": 920
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 694,
+      "radius_mm": 376,
+      "height_mm": 887
+    }
+  }
 }

@@ -11,11 +11,15 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -31,6 +35,59 @@ constexpr auto document = R"({
     "creature_species":{"deer":{"promote_distance_m":65535,"coarse_need_rate_ppm":1000000,
         "coarse_travel_m_per_cadence":512,"reproduce_cadences":0,"lifespan_cadences":4294967295}}
 })";
+
+TEST(DistantPolicyTest, GrowthIsContinuousAndRejectsUnknownOrUnsafeValues) {
+    namespace A = luminumbra::ai;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::size_t checked = 0;
+    for (const auto& path :
+         std::filesystem::directory_iterator(root / "data/common/creatures/species")) {
+        if (path.path().extension() != ".json")
+            continue;
+        SCOPED_TRACE(path.path().string());
+        std::ifstream file(path.path());
+        const auto row = Json::parse(file);
+        A::CreatureSpecies species;
+        std::string error;
+        ASSERT_TRUE(A::ParseCreatureSpecies(row, species, error)) << error;
+        ASSERT_TRUE(species.growth);
+        const auto& g = *species.growth;
+        const auto life = g.Lifetime(360000);
+        const auto adult = g.Maturity(life);
+        const auto old = life * g.old_percent / 100;
+        ASSERT_GT(adult, 0u);
+        ASSERT_LT(adult, old);
+        EXPECT_EQ(g.Stage(adult - 1, life), A::LifeStage::Young);
+        EXPECT_EQ(g.Stage(adult, life), A::LifeStage::Adult);
+        EXPECT_EQ(g.Stage(old, life), A::LifeStage::Old);
+        EXPECT_EQ(g.At(0, life), g.young);
+        EXPECT_EQ(g.At(adult - 1, life), g.adult);
+        EXPECT_EQ(g.At(adult, life), g.adult);
+        EXPECT_EQ(g.At(old - 1, life), g.At(old, life));
+        EXPECT_EQ(g.At(life, life), g.old);
+        EXPECT_NE(g.young.head, g.adult.head);
+        EXPECT_NE(g.young.gait, g.adult.gait);
+        EXPECT_NE(g.old.gait, g.adult.gait);
+        const auto refuse = [&](auto mutate) {
+            auto bad = row;
+            mutate(bad["growth"]);
+            EXPECT_FALSE(A::ParseCreatureSpecies(bad, species, error));
+        };
+        refuse([](auto& g) { g["unknown"] = 1u; });
+        refuse([](auto& g) { g["young"]["legs"] = 1.0; });
+        refuse([](auto& g) { g["old"]["speed"] = 1001u; });
+        refuse([](auto& g) { g["old"]["voice"] = -1; });
+        refuse([](auto& g) { g["adult"]["eye_mm"] = 4000u; });
+        refuse([](auto& g) {
+            g["adult"]["height_mm"] = 250u;
+            g["adult"]["radius_mm"] = 200u;
+        });
+        refuse([](auto& g) { g["young"].erase("head"); });
+        refuse([](auto& g) { g["maturity_percent"] = 0u; });
+        ++checked;
+    }
+    EXPECT_GE(checked, 10u);
+}
 
 TEST(DistantPolicyTest, CanonicalRoundTripAndAtomicRosterLimits) {
     SpeciesIdentityFixture fixture;
@@ -414,6 +471,10 @@ TEST(DistantPolicyTest, EverySpeciesReallyAppearsInEveryWorldPreset) {
                     kSeed, {x, z}, *policy, ground, around, terrain, counts);
                 for (const auto& founder : plan) {
                     const auto& at = founder.position;
+                    const auto biome =
+                        world.biome_table.name_for(terrain.SurfaceBiomeIdAt(at.x, at.z));
+                    SCOPED_TRACE(biome);
+                    EXPECT_TRUE(world.species_table->Find(founder.species)->lives_in(biome));
                     EXPECT_TRUE(ground.LivesAt(founder.species, at.x, at.z));
                     EXPECT_TRUE(ground.Dry(at.x, at.z));
                     EXPECT_TRUE(ground.HasPassingLane(at.x, at.z));
@@ -441,6 +502,66 @@ TEST(DistantPolicyTest, EverySpeciesReallyAppearsInEveryWorldPreset) {
         for (const auto id : listed)
             EXPECT_TRUE(seen.contains(id)) << world.species_table->Find(id)->id;
     }
+    for (const auto& biome : known) {
+        SCOPED_TRACE(biome);
+        EXPECT_TRUE(settled.contains(biome));
+    }
     EXPECT_EQ(settled, known) << "a biome without any animals";
+}
+
+TEST(DistantPolicyTest, ReversingAdjacentActivationsPreservesFoundersAndDryPassingLanes) {
+    namespace W = Luminumbra::world;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream file(root / "worlds/atlas/presets/default.json");
+    std::shared_ptr<const DistantPolicy> policy;
+    const auto preset =
+        DistantPolicy::LoadSessionPreset(Json::parse(file), root / "data", true, policy);
+    ASSERT_TRUE(preset.ok && policy && policy->Bounds());
+    const auto& table = *preset.params.worldgen_dependencies->species_table;
+    const Luminumbra::Systems::SHIELD_WorldSystem terrain(nullptr, nullptr, preset.params, 1337);
+    const W::WildlifeGround ground(terrain, table, *policy);
+    const std::array players{Luminumbra::Vec3(0, 0, 256)};
+    const W::RegionPopulator::Surroundings around{players, [&](std::uint16_t id) {
+                                                      return table.Find(id)->predator;
+                                                  }};
+    for (const bool hunts : {false, true}) {
+        const float limit = hunts ? 64.f : 12.f;
+        EXPECT_FALSE(W::WildlifeGround::ClearOfPlayers(
+            *policy->Bounds(), players, limit - 0.01f, 256.f, hunts));
+        EXPECT_TRUE(
+            W::WildlifeGround::ClearOfPlayers(*policy->Bounds(), players, limit, 256.f, hunts));
+    }
+    std::array<W::RegionKey, 4> order{{{-1, 0}, {0, 0}, {-1, -1}, {0, -1}}};
+    const auto settle = [&] {
+        DistantPopulation counts;
+        std::map<W::RegionKey, std::vector<std::tuple<float, float, std::uint16_t, bool>>> places;
+        for (const auto key : order) {
+            for (const auto& animal :
+                 W::RegionPopulator::Plan(1337, key, *policy, ground, around, terrain, counts)) {
+                const auto at = animal.position;
+                float y = 0;
+                EXPECT_TRUE(ground.SettleBirth(animal.species, at.x, at.z, y, players, true));
+                EXPECT_FLOAT_EQ(y, at.y);
+                const std::array blocked{at};
+                EXPECT_FALSE(ground.SettleBirth(animal.species, at.x, at.z, y, blocked, true));
+                const auto arm = [&](float x, float z) {
+                    const float h = terrain.GetTerrainHeightAt(x, z);
+                    return h > terrain.WaterLevelAt(x, z) &&
+                           std::abs(h - terrain.GetTerrainHeightAt(at.x, at.z)) <= 4;
+                };
+                EXPECT_TRUE((arm(at.x - 4, at.z) && arm(at.x + 4, at.z)) ||
+                            (arm(at.x, at.z - 4) && arm(at.x, at.z + 4)));
+                EXPECT_GE(std::hypot(at.x, at.z - 256), animal.predator ? 64 : 12);
+                EXPECT_LE(std::abs(at.x - (key.x * 512 + 256)), 223);
+                EXPECT_LE(std::abs(at.z - (key.z * 512 + 256)), 223);
+                places[key].emplace_back(at.x, at.z, animal.species, animal.female);
+            }
+        }
+        return places;
+    };
+    const auto first = settle();
+    ASSERT_GE(first.size(), 2u);
+    std::ranges::reverse(order);
+    EXPECT_EQ(first, settle());
 }
 } // namespace

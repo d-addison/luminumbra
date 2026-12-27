@@ -69,6 +69,18 @@ class EffectHostWiring(unittest.TestCase):
         self.assertIn('HasCommandLineFlag(argc, argv, "--effect-place-motes")', frame)
         self.assertIn('g_app.capture.place_motes = j["place_motes"].get<bool>();', frame)
 
+    def test_drawn_caves_and_walkers_reach_this_frames_selection(self):
+        frame = re.sub(r"\s+", "", code(CLIENT / "main_client.cpp"))
+        offered = (
+            "if(g_app.capture.place_motes){"
+            "if(caves.drawn){for(constauto&mote:caves.motes)g_app.effectAnchors.offer(mote);}"
+            "Luminumbra::Client::OfferWildlifeDust("
+            "gameSession.scene(),g_camera->Position,g_app.effectAnchors);}"
+        )
+        self.assertEqual(frame.count(offered), 1)
+        self.assertLess(frame.index("caves.drawn=shown&&caveInFrame;"), frame.index(offered))
+        self.assertLess(frame.index(offered), frame.index("UpdateEffectFrame(g_app,"))
+
     def test_authoritative_code_never_includes_effects(self):
         self.assertEqual(effect_includes('#include "rendering/EffectHost.h"\n'),
                          ["rendering/EffectHost.h"])

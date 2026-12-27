@@ -861,9 +861,9 @@ float WalkingVerticalSpeed(const JPH::CharacterVirtual& character,
     return grounded ? jump_speed : character.GetLinearVelocity().GetY() + gravity_step;
 }
 
-JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset) {
+JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset, float radius = 0.4f) {
     const JPH::Ref<JPH::Shape> capsule =
-        JPH::CapsuleShapeSettings(half_height, 0.4f).Create().Get();
+        JPH::CapsuleShapeSettings(half_height, radius).Create().Get();
     return JPH::RotatedTranslatedShapeSettings(
                JPH::Vec3(0.0f, offset, 0.0f), JPH::Quat::sIdentity(), capsule.GetPtr())
         .Create()
@@ -872,12 +872,13 @@ JPH::Ref<JPH::Shape> FeetCapsule(float half_height, float offset) {
 
 std::unique_ptr<JPH::CharacterVirtual> PrepareController(const JPH::Ref<JPH::Shape>& shape,
                                                          const glm::vec3& feet,
-                                                         JPH::PhysicsSystem* system) {
+                                                         JPH::PhysicsSystem* system,
+                                                         float radius = 0.4f) {
     JPH::CharacterVirtualSettings settings;
     settings.mShape = shape;
     settings.mMass = 80.0f;
     settings.mMaxSlopeAngle = glm::radians(World::kPlayerMaxSlopeDegrees);
-    settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -0.4f);
+    settings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -radius);
     return std::make_unique<JPH::CharacterVirtual>(
         &settings, JPH::RVec3(feet.x, feet.y, feet.z), JPH::Quat::sIdentity(), system);
 }
@@ -3167,14 +3168,22 @@ void PhysicsSystem::step_character(JPH::CharacterVirtual& character,
                              *m_temp_allocator);
 }
 
-std::size_t
-PhysicsSystem::create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded) {
+std::size_t PhysicsSystem::create_creature_avatar(
+    const Vec3& position, const Vec3& velocity, bool grounded, int radius_mm, int height_mm) {
+    if (radius_mm < 60 || radius_mm > 800 || height_mm < 250 || height_mm > 3000 ||
+        height_mm <= 2 * radius_mm)
+        throw std::invalid_argument("Invalid creature capsule");
     if (!m_jolt_system || m_nextCreatureHandle == kInvalidAvatar)
         throw std::runtime_error("Creature avatar unavailable");
     if (!m_avatar_shape)
         m_avatar_shape = FeetCapsule(0.9f, 1.3f);
     const auto handle = m_nextCreatureHandle++;
-    auto character = PrepareController(m_avatar_shape, position, m_jolt_system.get());
+    const float radius = radius_mm * 0.001f;
+    const float centre = height_mm * 0.0005f;
+    const auto shape = radius_mm == 400 && height_mm == 2600
+                           ? m_avatar_shape
+                           : FeetCapsule(centre - radius, centre, radius);
+    auto character = PrepareController(shape, position, m_jolt_system.get(), radius);
     character->SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
     m_creatureAvatars.emplace(handle, CreatureAvatar{std::move(character), grounded});
     return handle;

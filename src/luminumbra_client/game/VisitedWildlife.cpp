@@ -35,10 +35,12 @@ void CopyAnimals(VisitedAnimals& shown, entt::registry& scene, const entt::regis
         auto [found, added] = shown.copies.try_emplace(animal, entt::null);
         if (added) {
             found->second = scene.create();
-            // The dressing walks over animals with a region, and only asks whether there is one.
+            // Nonregional animals also need a dressing slot, but keep a zero identity.
             scene.emplace<C::CreatureRegionComponent>(found->second);
         }
         const auto copy = found->second;
+        if (const auto* owner = world.try_get<C::CreatureRegionComponent>(animal))
+            scene.get<C::CreatureRegionComponent>(copy) = *owner;
         Follow<C::TransformComponent>(scene, copy, world, animal);
         Follow<C::CreatureComponent>(scene, copy, world, animal);
         Follow<C::CreatureCoarseComponent>(scene, copy, world, animal);

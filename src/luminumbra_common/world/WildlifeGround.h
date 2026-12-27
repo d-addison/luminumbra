@@ -1,6 +1,9 @@
 #pragma once
 
+#include "luminumbra/core/Types.h"
+
 #include <cstdint>
+#include <span>
 
 namespace Luminumbra::Systems {
 class SHIELD_WorldSystem;
@@ -9,6 +12,7 @@ class SHIELD_WorldSystem;
 namespace luminumbra::ai {
 class CreatureSpeciesRegistry;
 class DistantPolicy;
+struct WildlifeBounds;
 } // namespace luminumbra::ai
 
 namespace Luminumbra::world {
@@ -30,6 +34,19 @@ public:
     [[nodiscard]] bool Dry(float x, float z) const;
     // Dry ground of a walkable slope leads through the place along at least one axis.
     [[nodiscard]] bool HasPassingLane(float x, float z) const;
+    [[nodiscard]] static bool ClearOfPlayers(const luminumbra::ai::WildlifeBounds& bounds,
+                                             std::span<const Luminumbra::Vec3> players,
+                                             float x,
+                                             float z,
+                                             bool hunts);
+
+    // Cadence-only births inherit height. Natural births settle on generated terrain.
+    [[nodiscard]] bool SettleBirth(std::uint16_t species,
+                                   float x,
+                                   float z,
+                                   float& y,
+                                   std::span<const Vec3> players,
+                                   bool natural) const;
     // Whether an animal may wander from one place to another. It keeps to its biomes, though
     // one that is outside them already may walk anywhere to get back.
     [[nodiscard]] bool

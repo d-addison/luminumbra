@@ -5,6 +5,7 @@
 #include "luminumbra_common/ai/ScentField.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 #include <entt/entity/registry.hpp>
@@ -32,6 +33,8 @@ struct AntGround {
 };
 [[nodiscard]] AntGround AntGroundOf(const world::GameSession& session);
 
+using DryNest = std::function<bool(float, float)>;
+
 struct AntColonySize {
     int ants = 24;
     std::int32_t food = 1000000;
@@ -41,7 +44,8 @@ struct AntColonySize {
 void SpawnAntColony(entt::registry& registry,
                     const AntGround& ground,
                     const Vec3& spawn,
-                    const AntColonySize& size);
+                    const AntColonySize& size,
+                    const DryNest& dry = {});
 
 // Copies the food and home trails for the ground decal. Returns the strongest trail.
 float ShowScentTrails(Rendering::ScentFieldRenderMirror& mirror,
@@ -62,7 +66,8 @@ public:
                 const Vec3& spawn,
                 const Vec3& eye,
                 const AntColonySize& size,
-                const luminumbra::ai::ForagingParams& rules);
+                const luminumbra::ai::ForagingParams& rules,
+                const DryNest& dry = {});
     void Leave() {
         *this = {};
     }

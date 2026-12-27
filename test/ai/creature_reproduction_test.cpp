@@ -787,6 +787,7 @@ TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndI
     ASSERT_EQ(children.size(), 2u);
     std::sort(children.begin(), children.end());
     const auto watcher = spawnMate(registry, 0, 0, false);
+    registry.get<Comp::CreatureGenomeComponent>(watcher).parent = children.front();
     registry.emplace<Comp::ScavengerComponent>(watcher);
     registry.get<Comp::CreatureComponent>(watcher).hunger = 0.8f;
     auto& senses = registry.emplace<Comp::SensesComponent>(watcher);
@@ -832,6 +833,8 @@ TEST(CreatureReproduction, CleanupReleasesReferencesBeforeOrderedDestructionAndI
         observer);
     EXPECT_EQ(result.visited, 2u);
     EXPECT_EQ(result.reference_visits, 13u);
+    EXPECT_EQ(result.genome_visits, 5u);
+    EXPECT_TRUE(registry.get<Comp::CreatureGenomeComponent>(watcher).parent == entt::null);
     EXPECT_EQ(result.removed, 2u);
     EXPECT_EQ(admission.owner_visits(), admitted_owners - 2u);
     EXPECT_EQ(observer.order, children);

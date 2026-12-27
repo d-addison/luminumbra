@@ -35,6 +35,33 @@ entt::entity Animal(entt::registry& r, std::uint64_t id, bool participating = tr
     return e;
 }
 
+TEST(CreatureBodyMirror, GrowingCapsuleStaysOnItsFeetInBothTiers) {
+    entt::registry registry;
+    const auto animal = Animal(registry, 1);
+    A::GrowthPose pose;
+    pose.eye_mm = 800;
+    pose.radius_mm = 220;
+    pose.height_mm = 1000;
+    A::MirrorCreatureBody(registry, animal, true, pose);
+    const auto& body = registry.get<A::CreatureBodyComponent>(animal);
+    const auto& shape = body.shapes.shapes.front();
+    EXPECT_EQ(shape.a.y, 220);
+    EXPECT_EQ(shape.b.y, 780);
+    EXPECT_EQ(shape.radius, 220);
+    const auto first = body.profile_digest;
+    auto& coarse = registry.get<C::CreatureCoarseComponent>(animal);
+    coarse.tier = C::CreatureTier::Coarse;
+    coarse.z_mm = -7750;
+    pose.height_mm = 1600;
+    pose.radius_mm = 300;
+    A::MirrorCreatureBody(registry, animal, true, pose);
+    EXPECT_EQ(shape.a.y, 300);
+    EXPECT_EQ(shape.b.y, 1300);
+    EXPECT_EQ(shape.radius, 300);
+    EXPECT_NE(body.profile_digest, first);
+    EXPECT_EQ(body.tier, Tier::Coarse);
+}
+
 TEST(CreatureBodyMirror, FollowsTheAvatarAndTheCoarseStep) {
     entt::registry r;
     const auto e = Animal(r, 5);

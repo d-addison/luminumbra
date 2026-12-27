@@ -6,6 +6,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "app/GaitRig.h"
+#include "luminumbra_common/ai/LifeStage.h"
 #include "rendering/kit/CreatureCoat.h"
 
 #include <array>
@@ -142,6 +143,7 @@ struct WildlifeLook {
     bool can_fly = false;
     float max_bank = 0.0f;  // radians
     float max_pitch = 0.0f; // radians
+    std::optional<luminumbra::ai::GrowthProfile> growth{};
 };
 
 // Reshapes a sampled pose to the species' build.
@@ -155,6 +157,7 @@ struct WildlifeKind {
     bool can_fly = false;
     float max_bank = 0.0f;  // radians
     float max_pitch = 0.0f; // radians
+    std::optional<luminumbra::ai::GrowthProfile> growth{};
 };
 
 // Animals keep pointers into the library, so it cannot be copied and must outlive them.

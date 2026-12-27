@@ -298,7 +298,11 @@ public:
 
     // Persistent creatures use separate runtime handles. They never consume a
     // network player slot or take part in the all-player step / owner snapshot.
-    std::size_t create_creature_avatar(const Vec3& position, const Vec3& velocity, bool grounded);
+    std::size_t create_creature_avatar(const Vec3& position,
+                                       const Vec3& velocity,
+                                       bool grounded,
+                                       int radius_mm = 400,
+                                       int height_mm = 2600);
     void reset_creature_avatar(std::size_t handle,
                                const Vec3& position,
                                const Vec3& velocity,

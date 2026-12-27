@@ -29,8 +29,23 @@ namespace Luminumbra::world {
 namespace {
 namespace C = Components;
 
+luminumbra::ai::GrowthPose BodyPose(const entt::registry& registry,
+                                    entt::entity entity,
+                                    const luminumbra::ai::CreatureSpeciesRegistry* species) {
+    const auto id = registry.get<C::CreatureComponent>(entity).species_id;
+    return luminumbra::ai::GrowthOf(species ? species->Find(id) : nullptr,
+                                    registry.try_get<C::MortalComponent>(entity));
+}
+
 std::int64_t Millimetres(float metres) {
     return static_cast<std::int64_t>(std::floor(static_cast<double>(metres) * 1000.0));
+}
+
+bool NearPlayer(const Vec3& at, const Vec3& player) {
+    constexpr double radius = luminumbra::ai::WildlifeBounds::kNearPlayerM;
+    const double dx = static_cast<double>(at.x) - player.x;
+    const double dz = static_cast<double>(at.z) - player.z;
+    return dx * dx + dz * dz <= radius * radius;
 }
 
 void Demote(C::CreatureCoarseComponent& coarse, const Vec3& position) {
@@ -48,6 +63,16 @@ luminumbra::ai::FindWater GameSession::GeneratedWaterFinder() {
         m_drinkingPlaces = std::make_unique<DrinkingPlaces>(*m_worldSystem);
     return [this](float x, float z) {
         return m_drinkingPlaces->Nearest(x, z);
+    };
+}
+
+luminumbra::ai::BirthGround GameSession::CreatureBirthGround() const {
+    if (!m_worldSystem || !m_speciesTable || !m_distantPolicy || !m_distantPolicy->Bounds())
+        return {};
+    return [this](std::uint16_t species, float x, float z, float& y) {
+        const WildlifeGround ground(*m_worldSystem, *m_speciesTable, *m_distantPolicy);
+        return ground.SettleBirth(
+            species, x, z, y, SimulationAnchors(), m_reproductionTuning.NaturalLifetimes());
     };
 }
 
@@ -115,7 +140,8 @@ void GameSession::PopulateActiveRegions() {
                 std::optional<luminumbra::ai::StartingLife> life;
                 if (m_reproductionTuning.NaturalLifetimes()) {
                     const RegionRng rng(m_numericSeed, key, RegionRngTag::Lifetimes, tick, next);
-                    life = luminumbra::ai::DrawStartingLife(m_reproductionTuning, rng.draw(0));
+                    life = luminumbra::ai::DrawStartingLife(
+                        luminumbra::ai::LivesOf(m_reproductionTuning, species), rng.draw(0));
                 }
                 luminumbra::ai::InstallFounderCreature(m_registry,
                                                        created.back(),
@@ -131,7 +157,11 @@ void GameSession::PopulateActiveRegions() {
                 // Use the promotion radius on first entry. The current owner stamp
                 // prevents a founder consuming a cadence before its first full tick.
                 EnterCoarseSimulation(created.back());
-                luminumbra::ai::MirrorCreatureBody(m_registry, created.back(), true);
+                luminumbra::ai::MirrorCreatureBody(
+                    m_registry,
+                    created.back(),
+                    true,
+                    BodyPose(m_registry, created.back(), m_speciesTable.get()));
             }
             ledger.commit_activation(key, next, [&] {
                 m_simulationEventBus.publish(tick, topic, std::move(*payload), -1);
@@ -218,6 +248,8 @@ void GameSession::SyncCreatureRegions() {
             m_registry.emplace<C::CreatureRegionComponent>(
                 entity, id, key.x, key.z, m_worldClock.tick());
             m_registry.emplace<C::CreatureCoarseComponent>(entity);
+            if (m_distantPolicy && m_distantPolicy->Bounds())
+                EnterCoarseSimulation(entity);
         }
     }
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
@@ -267,7 +299,8 @@ void GameSession::SyncCreatureRegions() {
         luminumbra::ai::MirrorCreatureBody(m_registry,
                                            entity,
                                            record != records.end() &&
-                                               record->second.state != RegionState::Frozen);
+                                               record->second.state != RegionState::Frozen,
+                                           BodyPose(m_registry, entity, m_speciesTable.get()));
     }
 }
 
@@ -386,13 +419,14 @@ void GameSession::AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& 
                                         m_numericSeed,
                                         m_jobSystem,
                                         m_regionCompletedWork,
-                                        may_go);
+                                        may_go,
+                                        CreatureBirthGround());
 }
 
 // The animals that must stay coarse because the players near them already have as many
 // active animals around them as the policy allows. Those already active keep their place, then
 // the nearest go first. An animal near several players must fit every one of them.
-std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> anchors) const {
+std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> anchors) {
     std::set<entt::entity> crowded;
     const auto& bounds = m_distantPolicy->Bounds();
     if (!bounds)
@@ -422,6 +456,7 @@ std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> an
         for (std::size_t i = 0; i < anchors.size(); ++i) {
             if (!ActiveRegionLedger::valid_anchor(anchors[i]))
                 continue;
+            ++m_wildlifeDistanceChecks;
             const double dx = static_cast<double>(position.x) - anchors[i].x;
             const double dz = static_cast<double>(position.z) - anchors[i].z;
             const double distance = dx * dx + dz * dz;
@@ -557,15 +592,19 @@ GameSession::PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmiss
     for (const auto entity : controllers) {
         const auto& position = m_registry.get<C::TransformComponent>(entity).position;
         const auto& state = m_registry.get<C::CreatureLocomotionStateComponent>(entity);
-        if (const auto* motor = m_registry.try_get<C::CreaturePhysicsComponent>(entity)) {
+        const auto pose = BodyPose(m_registry, entity, m_speciesTable.get());
+        if (const auto* motor = m_registry.try_get<C::CreaturePhysicsComponent>(entity);
+            motor && motor->radius_mm == pose.radius_mm && motor->height_mm == pose.height_mm) {
             m_physicsSystem->reset_creature_avatar(
                 motor->avatar_index, position, Velocity(state), state.grounded);
             continue;
         }
-        const auto handle =
-            m_physicsSystem->create_creature_avatar(position, Velocity(state), state.grounded);
+        m_registry.remove<C::CreaturePhysicsComponent>(entity);
+        const auto handle = m_physicsSystem->create_creature_avatar(
+            position, Velocity(state), state.grounded, pose.radius_mm, pose.height_mm);
         try {
-            m_registry.emplace<C::CreaturePhysicsComponent>(entity, handle);
+            m_registry.emplace<C::CreaturePhysicsComponent>(
+                entity, handle, pose.radius_mm, pose.height_mm);
         } catch (...) {
             m_physicsSystem->remove_avatar_character(handle);
             throw;
@@ -620,6 +659,35 @@ bool GameSession::MayRoam(entt::entity entity,
                           CreatureCounts& counts) {
     if (!m_distantPolicy->Bounds() || CreatureIsDead(entity))
         return true;
+    // Admission filled the players' places before movement. Take a census once per
+    // player on the first attempted entry and adjust it only on successful moves.
+    if (from.x != to.x || from.z != to.z) {
+        const auto players = SimulationAnchors();
+        for (std::size_t i = 0; i < players.size(); ++i) {
+            const auto& player = players[i];
+            if (!ActiveRegionLedger::valid_anchor(player) || !NearPlayer(to, player) ||
+                NearPlayer(from, player))
+                continue;
+            counts.near_player.resize(players.size());
+            auto& count = counts.near_player[i];
+            if (!count) {
+                count = 0;
+                for (const auto other :
+                     m_registry.view<C::CreatureCoarseComponent, C::CreatureRegionComponent>()) {
+                    const auto& owner = m_registry.get<C::CreatureRegionComponent>(other);
+                    const auto key = RegionKey{owner.owner_x, owner.owner_z};
+                    if (m_registry.get<C::CreatureCoarseComponent>(other).tier ==
+                            C::CreatureTier::Full &&
+                        m_activeRegionLedger.records().at(key).state == RegionState::Active &&
+                        !CreatureIsDead(other) &&
+                        NearPlayer(m_registry.get<C::TransformComponent>(other).position, player))
+                        ++*count;
+                }
+            }
+            if (*count >= m_distantPolicy->Bounds()->active_near_player)
+                return false;
+        }
+    }
     const auto& creature = m_registry.get<C::CreatureComponent>(entity);
     const auto square = luminumbra::ai::SquareOfPosition(to.x, to.z);
     if (square != luminumbra::ai::SquareOfPosition(from.x, from.z)) {
@@ -680,6 +748,21 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
             const bool hunts = m_registry.get<C::CreatureComponent>(entity).is_predator;
             m_distantPolicy->Leave(*counts.squares, left, hunts);
             m_distantPolicy->Arrive(*counts.squares, entered, hunts);
+        }
+    }
+    if (!counts.near_player.empty() && !CreatureIsDead(entity)) {
+        const auto players = SimulationAnchors();
+        for (std::size_t i = 0; i < counts.near_player.size(); ++i) {
+            auto& count = counts.near_player[i];
+            if (!count)
+                continue;
+            const bool inside = NearPlayer(proposed, players[i]);
+            if (inside != NearPlayer(position, players[i])) {
+                if (inside)
+                    ++*count;
+                else if (*count)
+                    --*count;
+            }
         }
     }
     if (position != proposed) {

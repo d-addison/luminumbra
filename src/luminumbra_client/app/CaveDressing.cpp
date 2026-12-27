@@ -4,6 +4,7 @@
 #include "audio/PropAudio.h"
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/body/BodySweep.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "rendering/AtlasEmission.h"
 #include "rendering/TerrainAnchor.h"
 #include "rendering/TreeLod.h"
@@ -27,6 +28,7 @@ using Rotation = glm::dmat3;
 
 struct Cluster {
     Vec3 anchor;
+    std::uint64_t id = 0;
     std::vector<CaveDraws> levels;
     std::optional<Rendering::AtlasEmission> light;
     CaveBed bed;
@@ -209,6 +211,7 @@ Cluster Bind(const World::CaveRoute& route,
 
     Cluster result;
     result.anchor = mount.point;
+    result.id = Core::Fnv1a64(instance.data(), instance.size(), Core::kFnv1a64StandardBasis);
     std::vector<std::shared_ptr<const Rendering::StaticMaterial>> materials;
     for (const auto& glb : item->second.lodGlbs) {
         const auto geometry = assets.models.find(glb);
@@ -299,6 +302,7 @@ CaveDraws CavePresentation::Snapshot(const Systems::SHIELD_WorldSystem* world,
                                      double seconds,
                                      std::size_t lod,
                                      CaveBed& bed) {
+    motes.clear();
     if (!fitted)
         return {};
     if (!world || !World::CaveRouteCurrent(*fitted->route, *world)) {
@@ -314,6 +318,13 @@ CaveDraws CavePresentation::Snapshot(const Systems::SHIELD_WorldSystem* world,
         if (Rendering::TerrainRemovesAnchor(*world, cluster.anchor))
             continue;
         const float distance = glm::distance(eye, cluster.anchor);
+        if (distance <= Rendering::EffectAnchorSet::kReachM) {
+            motes.push_back({.source = Rendering::EffectSource::CaveDressing,
+                             .parent = cluster.id,
+                             .emitter = cluster.light ? "landmark_motes.json" : "ground_dust.json",
+                             .position = cluster.anchor,
+                             .strength = 0.35f});
+        }
         const auto level = std::min(
             std::max(lod, static_cast<std::size_t>(Rendering::SelectStaticPropLod(distance))),
             cluster.levels.size() - 1);

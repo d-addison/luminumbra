@@ -236,6 +236,7 @@ struct AnimalHeard {
     float hip_height_m = 0.5f;
     AnimalMovement movement = AnimalMovement::Derived;
     AnimalDoing doing = AnimalDoing::Quiet;
+    float voice = 1.0f;
 };
 
 // The distance between two beats of a trot, in which diagonal feet land together, from

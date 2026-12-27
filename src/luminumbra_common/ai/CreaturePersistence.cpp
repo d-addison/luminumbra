@@ -552,6 +552,10 @@ void Fields(Archive& a, C::CreatureGenomeComponent& c) {
     a("generation", c.generation);
     a("female", c.female);
     a("courting_ticks", c.courting_ticks);
+    if (a.IsReading() ? a.Contains("parent") : c.parent != entt::null) {
+        a.ref("parent", c.parent);
+        Require(c.parent != entt::null, "empty creature parent");
+    }
 }
 
 void Fields(Archive& a, C::MortalComponent& c) {
@@ -911,6 +915,14 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(v <= 1, "invalid creature flag");
     };
     if (const auto* c = r.try_get<C::CreatureGenomeComponent>(e)) {
+        if (c->parent != entt::null) {
+            Require(r.valid(c->parent), "missing creature parent");
+            const auto* parent = r.try_get<C::CreatureRegionComponent>(c->parent);
+            const auto* kind = r.try_get<C::CreatureComponent>(c->parent);
+            Require(parent && kind && parent->persistent_id < owner.persistent_id &&
+                        kind->species_id == cr.species_id && c->generation > 0,
+                    "invalid creature parent");
+        }
         Nonnegative(c->move_speed);
         Normal(c->vigilance);
         Normal(c->hunger_threshold);
@@ -920,8 +932,10 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(c->vision_cos_half_fov >= -1 && c->vision_cos_half_fov <= 1,
                 "invalid creature FOV");
     }
-    if (const auto* c = r.try_get<C::MortalComponent>(e))
+    if (const auto* c = r.try_get<C::MortalComponent>(e)) {
         flag(c->dead);
+        Require(c->lifespan_ticks > 0, "empty creature lifespan");
+    }
     if (const auto* c = r.try_get<C::DecayComponent>(e)) {
         flag(c->fully_decomposed);
         Require(c->decay_ticks <= c->decay_duration && c->nutrient_released_milli <= 1000,
@@ -1547,7 +1561,9 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
                 registry.emplace<T>(destination);
         } else if (auto* value = scratch.try_get<T>(source)) {
             T component = std::move(*value);
-            if constexpr (std::is_same_v<T, C::SensesComponent>) {
+            if constexpr (std::is_same_v<T, C::CreatureGenomeComponent>) {
+                component.parent = reference(component.parent);
+            } else if constexpr (std::is_same_v<T, C::SensesComponent>) {
                 component.nearest_food_source = reference(component.nearest_food_source);
                 component.nearest_water_source = reference(component.nearest_water_source);
                 component.nearest_threat = reference(component.nearest_threat);

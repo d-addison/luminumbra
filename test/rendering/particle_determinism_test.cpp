@@ -1180,7 +1180,7 @@ using Luminumbra::Rendering::EffectAnchor;
 using Luminumbra::Rendering::EffectAnchorSet;
 using Luminumbra::Rendering::EffectSource;
 
-// Fixture anchors: cave dressing and wildlife have no producer yet.
+// Synthetic parents allow deliberate floods without a world or a camera.
 EffectAnchor FixtureAnchor(EffectSource source, uint64_t parent, float x) {
     EffectAnchor anchor;
     anchor.source = source;
@@ -1251,6 +1251,12 @@ TEST_F(ParticleLiveTest, BiomeMotesAreLitDustAndLandmarkMotesGlow) {
     for (const char* file : {"biome_dust.json", "biome_pollen.json", "biome_frost.json"}) {
         const auto [dust, count] = dust_records(EffectSource::Biome, file);
         EXPECT_EQ(dust, count) << file;
+    }
+    for (const auto source : {EffectSource::CaveDressing, EffectSource::Wildlife}) {
+        const auto [dust, count] = dust_records(source, "ground_dust.json");
+        EXPECT_EQ(dust, count);
+        pass.bind_effect_anchors(particle_root, {});
+        EXPECT_EQ(pass.live_particle_count(), 0u);
     }
     EXPECT_EQ(dust_records(EffectSource::Landmark, "landmark_motes.json").first, 0);
 }
@@ -1402,8 +1408,8 @@ TEST_F(ParticleLiveTest, FullCatalogueRepeatsFrameByFrame) {
                 camera, [](int x, int) { return 10.0f + 0.1f * static_cast<float>(x); });
             constexpr std::array kPlaces{
                 std::pair{EffectSource::Landmark, "landmark_motes.json"},
-                std::pair{EffectSource::CaveDressing, "fixture_sparkle.json"},
-                std::pair{EffectSource::Wildlife, "fixture_sparkle.json"},
+                std::pair{EffectSource::CaveDressing, "landmark_motes.json"},
+                std::pair{EffectSource::Wildlife, "ground_dust.json"},
                 std::pair{EffectSource::Biome, "biome_pollen.json"},
                 std::pair{EffectSource::Biome, "biome_dust.json"},
                 std::pair{EffectSource::Biome, "biome_frost.json"}};

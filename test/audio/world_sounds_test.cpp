@@ -401,6 +401,32 @@ TEST(WorldSounds, AnAnimalHasOneSourceOfMovement) {
         EXPECT_EQ(sound.event, "creature_wingbeat");
 }
 
+TEST(WorldSounds, ApproachingHunterCallsOnceAndItsStepsCarryIntoTheLane) {
+    AnimalSounds sounds;
+    const glm::vec3 listener(0.0f);
+    AnimalHeard hunter{.key = 9, .species = "mire_lurker", .position = {49, 0, 0}};
+    EXPECT_TRUE(sounds.Frame(std::array{hunter}, listener, 0.1f).sounds.empty());
+    hunter.doing = AnimalDoing::Hunting;
+    hunter.voice = 0.75f;
+    std::size_t calls = 0, steps = 0;
+    for (int i = 0; i < 80; ++i) {
+        hunter.position.x -= 0.5f;
+        const auto heard = sounds.Frame(std::array{hunter}, listener, 0.1f);
+        for (const auto& voice : heard.sounds) {
+            EXPECT_EQ(voice.event, "creature_mire_lurker_call");
+            EXPECT_FLOAT_EQ(Intensity(voice), 0.7f * hunter.voice);
+            EXPECT_GT(hunter.position.x, AnimalSounds::kStepRangeM);
+            ++calls;
+        }
+        if (!heard.steps.empty()) {
+            EXPECT_LE(hunter.position.x, AnimalSounds::kStepRangeM);
+        }
+        steps += heard.steps.size();
+    }
+    EXPECT_EQ(calls, 1u);
+    EXPECT_GT(steps, 0u);
+}
+
 TEST(WorldSounds, AnimalsAreHeardWhenTheyStartToDoSomething) {
     AnimalSounds sounds;
     AnimalHeard animal{.key = 1, .species = "mire_lurker", .position = {5.0f, 0.0f, 0.0f}};

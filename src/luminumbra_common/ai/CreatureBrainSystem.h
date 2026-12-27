@@ -230,14 +230,49 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         float hx, hz; // prior-tick heading (wish velocity) for the Reynolds alignment term
         bool predator;
         bool eaten;
+        int speed;
+        float eyes;
+        bool uses_height;
+        float parent_x, parent_z; // offset, zero inside the family radius
     };
     std::vector<Snap> snap;
     snap.reserve(ents.size());
     for (auto e : ents) {
         const auto& tf = view.get<Comp::TransformComponent>(e);
         const auto& c = view.get<Comp::CreatureComponent>(e);
-        snap.push_back(
-            {e, tf.position.x, tf.position.z, c.wish_x, c.wish_z, c.is_predator, c.eaten});
+        const auto* kind = species ? species->Find(c.species_id) : nullptr;
+        const auto* life = reg.try_get<Comp::MortalComponent>(e);
+        const auto pose = GrowthOf(kind, life);
+        float dx = 0, dz = 0;
+        if (kind && kind->growth && kind->growth->follow_m && life &&
+            kind->growth->Stage(life->age_ticks, life->lifespan_ticks) == LifeStage::Young) {
+            const auto* genes = reg.try_get<Comp::CreatureGenomeComponent>(e);
+            if (genes && reg.valid(genes->parent)) {
+                const auto* parent = reg.try_get<Comp::CreatureComponent>(genes->parent);
+                const auto* at = reg.try_get<Comp::TransformComponent>(genes->parent);
+                const auto* older = reg.try_get<Comp::MortalComponent>(genes->parent);
+                if (parent && at && !parent->eaten && (!older || !older->dead)) {
+                    const auto delta = at->position - tf.position;
+                    const float near = static_cast<float>(kind->growth->follow_m);
+                    if (delta.x * delta.x + delta.z * delta.z > near * near) {
+                        dx = delta.x;
+                        dz = delta.z;
+                    }
+                }
+            }
+        }
+        snap.push_back({e,
+                        tf.position.x,
+                        tf.position.z,
+                        c.wish_x,
+                        c.wish_z,
+                        c.is_predator,
+                        c.eaten,
+                        pose.speed,
+                        tf.position.y + pose.eye_mm * 0.001f,
+                        pose.eye_mm != 0,
+                        dx,
+                        dz});
     }
 
     // Herd-flocking acceleration: bucket the snapshot into a per-role uniform spatial grid
@@ -360,7 +395,10 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 // Perceivable? hearing (omnidirectional within range) OR vision (cone
                 // within range).: both ranges shrink under starvation.
                 bool sensed = (d <= sg->hearing_range * starve_degrade);
-                if (!sensed && d <= sg->vision_range * starve_degrade) {
+                const auto& self = snap[selfIdx];
+                const float dy = self.uses_height ? self.eyes - o.eyes : 0.0f;
+                const float sight = dy == 0 ? d : dm::Sqrt(d * d + dy * dy);
+                if (!sensed && sight <= sg->vision_range * starve_degrade) {
                     if (faceX == 0.0f && faceZ == 0.0f) {
                         sensed = true; // no prior heading (stationary) -> vision omnidirectional in
                                        // range
@@ -452,6 +490,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             reg.valid(te) && !reg.all_of<BodyWishSource>(te) &&
             !reg.get<Comp::CreatureComponent>(te).eaten) {
             reg.get<Comp::CreatureComponent>(te).eaten = true;
+            if (auto* mortal = reg.try_get<Comp::MortalComponent>(te))
+                mortal->dead = 1;
             cr.hunger = utility_clamp01(cr.hunger - tuning.catch_satiation);
         }
 
@@ -596,6 +636,13 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             adirz += fs.z * tuning.herd_weight;
         }
 
+        // Steer before either the direct integrator or the physics bridge consumes the wish.
+        const auto& family = snap[selfIdx];
+        if (act != CreatureAction::Flee && (family.parent_x != 0 || family.parent_z != 0)) {
+            adirx = family.parent_x;
+            adirz = family.parent_z;
+        }
+
         // Resolve the blended heading into a wish VELOCITY (m/s). Flee/hunt sprint at 1.5x.
         const float len = dm::Sqrt(adirx * adirx + adirz * adirz);
         cr.wish_x = 0.0f;
@@ -608,7 +655,7 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             const float speed =
                 ((act == CreatureAction::Flee || act == CreatureAction::Hunt) ? cr.move_speed * 1.5f
                                                                               : cr.move_speed) *
-                starve_degrade;
+                starve_degrade * (snap[selfIdx].speed * 0.001f);
             cr.wish_x = adirx * inv * speed;
             cr.wish_z = adirz * inv * speed;
             if (!body_input)

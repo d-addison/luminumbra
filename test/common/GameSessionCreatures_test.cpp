@@ -23,7 +23,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -717,6 +720,70 @@ TEST(GameSessionCreatures, ANewWorldHasAnimalsOfEveryAgeThatAgeWithRealTime) {
     }
 }
 
+TEST(GameSessionCreatures, SpeciesGrowthSurvivesDistantTicksAndReopen) {
+    CreatureWorld world;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    std::ifstream source(root / "data/common/creatures/species/grovestrider.json");
+    const auto growth = Json::parse(source).at("growth");
+    auto row = Json::parse(world.fixture.OriginalBytes());
+    row["growth"] = growth;
+    world.fixture.Write("deer.json", row.dump());
+    world.founders = Json::array();
+    world.travel = 2;
+    A::ReproductionTuning lives;
+    lives.lifespan_min_ticks = lives.lifespan_max_ticks = 10000;
+    auto& game = world.game;
+    game.SetReproductionTuning(lives);
+    ASSERT_NO_FATAL_FAILURE(world.Start(32));
+    game.PinActiveRegion(origin, true);
+    const auto parent = world.Add({400, 100, 120});
+    const auto child = world.Add({120, 100, 120}, true);
+    auto& registry = game.GetRegistry();
+    auto& older = registry.emplace<C::MortalComponent>(parent);
+    older.lifespan_ticks = 10000;
+    older.age_ticks = registry.emplace<C::CreatureGenomeComponent>(parent).age_ticks = 4000;
+    auto& life = registry.emplace<C::MortalComponent>(child);
+    life.lifespan_ticks = 10000;
+    auto& genome = registry.emplace<C::CreatureGenomeComponent>(child);
+    genome.parent = parent;
+    genome.generation = 1;
+    life.age_ticks = genome.age_ticks = 2000;
+    const auto* species = game.GetSpeciesTable()->FindByName("deer");
+    ASSERT_TRUE(species && species->growth);
+    EXPECT_EQ(species->growth->Stage(life.age_ticks, life.lifespan_ticks), A::LifeStage::Young);
+    for (int tick = 0; tick < 32; ++tick)
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+    const auto& distant = registry.get<C::CreatureCoarseComponent>(child);
+    ASSERT_EQ(distant.tier, C::CreatureTier::Coarse);
+    EXPECT_GT(distant.x_mm, 120000);
+    EXPECT_EQ(distant.z_mm, 120000);
+    life.age_ticks = genome.age_ticks = 2499;
+    for (int tick = 0; tick < 32; ++tick)
+        ASSERT_NO_FATAL_FAILURE(Tick(game));
+    EXPECT_EQ(species->growth->Stage(life.age_ticks, life.lifespan_ticks), A::LifeStage::Adult);
+    const auto pose = A::GrowthOf(species, &life);
+    ASSERT_TRUE(game.SaveWorldState());
+    GameSession reopened;
+    world.Configure(reopened);
+    reopened.SetReproductionTuning(lives);
+    ASSERT_TRUE(reopened.LoadWorld(game.GetMetadata().worldId)) << reopened.GetWorldOpenError();
+    const auto& loaded = reopened.GetRegistry();
+    ASSERT_EQ(loaded.view<const C::CreatureRegionComponent>().size(), 2u);
+    ASSERT_EQ(loaded.view<const A::CreatureBodyComponent>().size(), 1u);
+    const auto e = *loaded.view<const A::CreatureBodyComponent>().begin();
+    const auto restored_parent = loaded.get<C::CreatureGenomeComponent>(e).parent;
+    ASSERT_TRUE(loaded.valid(restored_parent));
+    EXPECT_EQ(loaded.get<C::CreatureRegionComponent>(restored_parent).persistent_id,
+              registry.get<C::CreatureRegionComponent>(parent).persistent_id);
+    const auto& after = loaded.get<C::MortalComponent>(e);
+    const auto* kind = reopened.GetSpeciesTable()->FindByName("deer");
+    ASSERT_TRUE(kind && kind->growth);
+    EXPECT_EQ(after.age_ticks, life.age_ticks);
+    EXPECT_EQ(kind->growth->Stage(after.age_ticks, after.lifespan_ticks), A::LifeStage::Adult);
+    EXPECT_EQ(A::GrowthOf(kind, &after), pose);
+    EXPECT_EQ(loaded.get<A::CreatureBodyComponent>(e).shapes.shapes.front().radius, pose.radius_mm);
+}
+
 TEST(GameSessionCreatures, RefusedActivationDoesNotConsumeIdsOrLeaveFounders) {
     CreatureWorld world;
     world.founders = Json::array({"deer", "deer"});
@@ -1187,6 +1254,72 @@ TEST(GameSessionCreatures, OnlySoManyAnimalsAreActiveNearAPlayerAndTheyKeepTheir
     game.SetReplicatedSimulationAnchors({{195, 100, 200}, {235, 100, 200}});
     ASSERT_NO_FATAL_FAILURE(Tick(game));
     EXPECT_EQ(active(), "FFcc");
+    EXPECT_EQ(game.WildlifeDistanceChecks(), animals.size() * 2);
+}
+
+// The queue can request paired samples. Keep timing out of the correctness decision.
+TEST(GameSessionCreatures, WildlifeWorkIsBoundedByRosterAndPlayers) {
+    CreatureWorld baseline, bounded;
+    bounded.bounds = Bounds(6, 24);
+    for (auto* world : {&baseline, &bounded}) {
+        world->founders = Json::array();
+        world->limit = 64;
+        ASSERT_NO_FATAL_FAILURE(world->Start());
+        world->game.PinActiveRegion(origin, true);
+        for (int x = 0; x < 8; ++x)
+            for (int z = 0; z < 8; ++z)
+                world->Add({32.f + 64.f * x, 100, 32.f + 64.f * z});
+        world->game.SetReplicatedSimulationAnchors({{140, 100, 140}, {372, 100, 372}});
+    }
+    const bool sample = std::getenv("LUM_WILDLIFE_SAMPLES") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto measure = [](GameSession& game) {
+        const auto start = Clock::now();
+        Tick(game);
+        return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+    };
+    for (int i = 0; i < (sample ? 1100 : 3); ++i) {
+        double before = 0;
+        if (i % 2 == 0)
+            before = measure(baseline.game);
+        const double after = measure(bounded.game);
+        if (i % 2 != 0)
+            before = measure(baseline.game);
+        ASSERT_EQ(baseline.game.WildlifeDistanceChecks(), 0u);
+        ASSERT_EQ(bounded.game.WildlifeDistanceChecks(), 64u * 2u);
+        if (sample && i >= 100)
+            std::printf("wildlife_us %.3f %.3f\n", before, after);
+    }
+}
+
+TEST(GameSessionCreatures, MovementCannotOverfillAPlayersRadiusAfterAdmission) {
+    for (const bool full : {false, true}) {
+        SCOPED_TRACE(full);
+        CreatureWorld world;
+        world.founders = Json::array();
+        world.bounds = Bounds(6, 1);
+        ASSERT_NO_FATAL_FAILURE(world.Start());
+        auto& game = world.game;
+        game.PinActiveRegion(origin, true);
+        game.SetReplicatedSimulationAnchors({{200, 100, 10}});
+        A::EcologyTuning tuning;
+        tuning.catch_radius = 0;
+        game.SetEcologyTuning(tuning);
+        auto& registry = game.GetRegistry();
+        const auto prey = world.Add({103.9f, 100, 10});
+        registry.get<C::CreatureComponent>(prey).move_speed = 2;
+        const auto hunter = world.Add({101, 100, 10});
+        registry.get<C::CreatureComponent>(hunter).is_predator = true;
+        if (full)
+            world.Add({200, 100, 10});
+        for (int i = 0; i < 10; ++i)
+            ASSERT_NO_FATAL_FAILURE(Tick(game));
+        const auto x = registry.get<C::TransformComponent>(prey).position.x;
+        if (full)
+            EXPECT_LT(x, 104.f);
+        else
+            EXPECT_GT(x, 104.f);
+    }
 }
 
 TEST(GameSessionCreatures, AFleeingAnimalDoesNotEnterAFullSquare) {

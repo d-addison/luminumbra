@@ -34,7 +34,8 @@ AntGround AntGroundOf(const world::GameSession& session) {
 void SpawnAntColony(entt::registry& registry,
                     const AntGround& ground,
                     const Vec3& spawn,
-                    const AntColonySize& size) {
+                    const AntColonySize& size,
+                    const DryNest& dry) {
     if (ground.cells <= 0)
         return;
     // A spawn near the edge of the grid must not put the nest or the food outside it.
@@ -46,6 +47,9 @@ void SpawnAntColony(entt::registry& registry,
     };
     const int nest_x = inside(cell(spawn.x, ground.origin_x));
     const int nest_z = inside(cell(spawn.z, ground.origin_z) + 6);
+    const Vec2 nest = ground.World(nest_x, nest_z);
+    if (dry && !dry(nest.x, nest.y))
+        return;
     const auto place_food = [&](int x, int z) {
         auto& food = registry.emplace<Components::FoodSourceComponent>(registry.create());
         food.cell_x = inside(x);
@@ -54,7 +58,6 @@ void SpawnAntColony(entt::registry& registry,
     };
     place_food(nest_x + 14, nest_z);    // a long way
     place_food(nest_x - 9, nest_z + 4); // a short one
-    const Vec2 nest = ground.World(nest_x, nest_z);
     for (int i = 0; i < size.ants; ++i) {
         const auto entity = registry.create();
         auto& ant = registry.emplace<Components::ForagerComponent>(entity);
@@ -96,14 +99,15 @@ void VisitedAnts::Follow(std::uint64_t tick,
                          const Vec3& spawn,
                          const Vec3& eye,
                          const AntColonySize& size,
-                         const luminumbra::ai::ForagingParams& rules) {
+                         const luminumbra::ai::ForagingParams& rules,
+                         const DryNest& dry) {
     if (!m_field) {
         m_ground = {.cells = kCells,
                     .cell_size = 1.0f,
                     .origin_x = std::floor(spawn.x) - static_cast<float>(kCells / 2),
                     .origin_z = std::floor(spawn.z) - static_cast<float>(kCells / 2)};
         m_field.emplace(kCells, kCells, kChannels);
-        SpawnAntColony(m_registry, m_ground, spawn, size);
+        SpawnAntColony(m_registry, m_ground, spawn, size, dry);
         m_tick = tick;
         return;
     }

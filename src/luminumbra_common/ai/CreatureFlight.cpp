@@ -504,7 +504,11 @@ CreatureFlightStats RunCreatureFlightOnTick(entt::registry& registry,
         }
         auto& tf = registry.get<Comp::TransformComponent>(entity);
         const auto* clock = registry.try_get<Comp::CircadianComponent>(entity);
-        Flyer a{*kind->flight,
+        auto flight = *kind->flight;
+        const float speed_scale = GrowthOf(kind, mortal).speed * 0.001f;
+        flight.cruise_speed_mps *= speed_scale;
+        flight.flee_speed_mps *= speed_scale;
+        Flyer a{flight,
                 terrain,
                 dt,
                 CreatureSeedIdentity(registry, entity, stable_identity),

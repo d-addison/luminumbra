@@ -1034,6 +1034,58 @@ TEST(CreaturePersistence, DurablePlantReferencesResolveAndUnsupportedOrWrongKind
     EXPECT_THROW(A::BuildCreatureSnapshot(r), std::invalid_argument);
 }
 
+TEST(CreaturePersistence, GrowthAndParentSurviveRemappingAndDeath) {
+    A::GrowthProfile profile;
+    profile.young.size = 500;
+    profile.old.size = 950;
+    for (const auto age : {50u, 300u, 900u}) {
+        entt::registry source;
+        const auto parent = Creature(source, 1);
+        const auto child = Creature(source, 2);
+        auto& genome = source.emplace<C::CreatureGenomeComponent>(child);
+        genome.generation = 1;
+        genome.parent = parent;
+        genome.age_ticks = age;
+        auto& life = source.emplace<C::MortalComponent>(child);
+        life.age_ticks = age;
+        life.lifespan_ticks = 1000;
+        life.dead = 1;
+        const auto bytes = A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(source));
+        A::CreatureSnapshot snapshot;
+        std::string error;
+        ASSERT_TRUE(A::LoadCreatureSnapshot(bytes, snapshot, error)) << error;
+        entt::registry restored;
+        (void)restored.create();
+        A::ApplyCreatureSnapshot(restored, snapshot);
+        ASSERT_EQ(restored.view<C::CreatureGenomeComponent>().size(), 1u);
+        const auto copy = *restored.view<C::CreatureGenomeComponent>().begin();
+        const auto link = restored.get<C::CreatureGenomeComponent>(copy).parent;
+        ASSERT_TRUE(restored.valid(link));
+        EXPECT_NE(link, parent);
+        EXPECT_EQ(restored.get<C::CreatureRegionComponent>(link).persistent_id, 1u);
+        A::RunLifespanOnTick(restored);
+        const auto& after = restored.get<C::MortalComponent>(copy);
+        EXPECT_EQ(after.age_ticks, age);
+        EXPECT_EQ(profile.Stage(after.age_ticks, after.lifespan_ticks), profile.Stage(age, 1000));
+        EXPECT_EQ(profile.At(after.age_ticks, after.lifespan_ticks), profile.At(age, 1000));
+        EXPECT_EQ(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(restored)), bytes);
+        auto invalid = snapshot;
+        invalid.entities.back().components.at("Mortal")["data"]["lifespan_ticks"] = 0;
+        EXPECT_FALSE(
+            A::LoadCreatureSnapshot(A::SerializeCreatureSnapshot(invalid), snapshot, error));
+        invalid = snapshot;
+        invalid.entities.back().components.at("Genome")["data"]["parent"]["kind"] = "plant";
+        EXPECT_FALSE(
+            A::LoadCreatureSnapshot(A::SerializeCreatureSnapshot(invalid), snapshot, error));
+        for (const auto id : {0u, 2u, 99u}) {
+            auto broken = snapshot;
+            broken.entities.back().components.at("Genome")["data"]["parent"]["id"] = id;
+            EXPECT_FALSE(
+                A::LoadCreatureSnapshot(A::SerializeCreatureSnapshot(broken), snapshot, error));
+        }
+    }
+}
+
 TEST(CreaturePersistence, ForwardAndCyclicReferencesUseTwoPassRestore) {
     entt::registry r;
     const auto a = Creature(r, 1), b = Creature(r, 2);

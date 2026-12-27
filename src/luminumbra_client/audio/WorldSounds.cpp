@@ -357,8 +357,8 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
             now.doing = animal.doing;
             if (!event.empty() && distance <= range && now.rest_s <= 0.0f) {
                 now.rest_s = kVoiceRestS;
-                voices.push_back(
-                    {distance, animal.key, Named(event, animal.position, kVoiceIntensity)});
+                const float intensity = kVoiceIntensity * animal.voice;
+                voices.push_back({distance, animal.key, Named(event, animal.position, intensity)});
             }
         }
         seen.emplace(animal.key, now);

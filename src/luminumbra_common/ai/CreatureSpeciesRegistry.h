@@ -34,12 +34,14 @@
 #include "nlohmann/json.hpp"
 
 #include "../components/CreatureComponents.h"
+#include "../components/MortalComponents.h"
 #include "../core/FilesystemPath.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "../world/WorldgenFileReader.h"
 #include "CreatureBrain.h" // CreatureBrainParams (per-species IAUS overrides)
 #include "CreatureFlightParams.h"
 #include "CreatureGenome.h" // SpeciesGenomeRanges (per-species gene bounds)
+#include "LifeStage.h"
 
 namespace luminumbra::ai {
 
@@ -68,6 +70,7 @@ struct CreatureSpecies {
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
     // Flight data. Empty = the species never leaves the ground (and gets no flight state).
     std::optional<CreatureFlightParams> flight;
+    std::optional<GrowthProfile> growth;
 
     // The spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
     // onto CreatureComponent::species_id.
@@ -84,6 +87,51 @@ struct CreatureSpecies {
         return false;
     }
 };
+
+[[nodiscard]] inline GrowthPose GrowthOf(const CreatureSpecies* species,
+                                         const Comp::MortalComponent* life) {
+    if (!species || !species->growth || !life || life->lifespan_ticks == kEndlessLifespan)
+        return {};
+    return species->growth->At(life->age_ticks, life->lifespan_ticks);
+}
+
+inline bool ParseGrowth(const nlohmann::json& row, GrowthProfile& output) {
+    using Json = nlohmann::json;
+    const auto read = [](const Json& object, const char* key, int lo, int hi, auto& field) {
+        const auto it = object.find(key);
+        if (it == object.end() || !it->is_number_unsigned())
+            return false;
+        const auto value = it->get<std::uint64_t>();
+        if (value < static_cast<unsigned>(lo) || value > static_cast<unsigned>(hi))
+            return false;
+        field = static_cast<int>(value);
+        return true;
+    };
+    const auto pose = [&](const char* key, GrowthPose& p) {
+        const auto it = row.find(key);
+        if (it == row.end() || !it->is_object() || it->size() != 11)
+            return false;
+        const auto& data = *it;
+        return read(data, "size", 200, 1500, p.size) && read(data, "head", 500, 1500, p.head) &&
+               read(data, "legs", 500, 1500, p.legs) && read(data, "trunk", 500, 1500, p.trunk) &&
+               read(data, "coat", 0, 1500, p.coat) && read(data, "speed", 100, 1000, p.speed) &&
+               read(data, "gait", 500, 1800, p.gait) && read(data, "voice", 100, 1400, p.voice) &&
+               read(data, "height_mm", 250, 3000, p.height_mm) &&
+               read(data, "eye_mm", 50, p.height_mm, p.eye_mm) &&
+               read(data, "radius_mm", 60, std::min(800, (p.height_mm - 2) / 2), p.radius_mm);
+    };
+    GrowthProfile profile;
+    if (!row.is_object() || row.size() != 7 ||
+        !read(row, "lifespan", 500, 2000, profile.lifespan) ||
+        !read(row, "maturity_percent", 5, 50, profile.maturity_percent) ||
+        !read(row, "old_percent", 55, 95, profile.old_percent) ||
+        !read(row, "follow_m", 0, 32, profile.follow_m) || !pose("young", profile.young) ||
+        !pose("adult", profile.adult) || !pose("old", profile.old) ||
+        profile.young.size >= profile.adult.size)
+        return false;
+    output = profile;
+    return true;
+}
 
 // Parse ONE species from JSON. Only a non-empty string `id` is required; everything else
 // defaults. `display_name` falls back to the id when absent.
@@ -159,6 +207,14 @@ ParseCreatureSpecies(const nlohmann::json& j, CreatureSpecies& out, std::string&
         out.genome_ranges.sensory[0] = bound("vision_cos_half_fov", out.genome_ranges.sensory[0]);
         out.genome_ranges.sensory[1] = bound("vision_range", out.genome_ranges.sensory[1]);
         out.genome_ranges.sensory[2] = bound("hearing_range", out.genome_ranges.sensory[2]);
+    }
+    if (j.contains("growth")) {
+        GrowthProfile profile;
+        if (!ParseGrowth(j.at("growth"), profile)) {
+            err = "invalid growth profile for " + out.id;
+            return false;
+        }
+        out.growth = profile;
     }
     // The `flight` block is strict, unlike the lenient blocks above: a malformed block would
     // otherwise silently ground the species, so the species is refused with the reason.

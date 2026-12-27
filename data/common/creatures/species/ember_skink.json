@@ -5,5 +5,50 @@
   "predator": false,
   "rarity": 0.7,
   "base_color": [0.72, 0.38, 0.18],
-  "biomes": ["desert", "alpine", "badlands"]
+  "biomes": ["desert", "alpine", "badlands"],
+  "growth": {
+    "lifespan": 900,
+    "maturity_percent": 21,
+    "old_percent": 75,
+    "follow_m": 0,
+    "young": {
+      "size": 650,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 204,
+      "radius_mm": 97,
+      "height_mm": 299
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 315,
+      "radius_mm": 150,
+      "height_mm": 460
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 303,
+      "radius_mm": 144,
+      "height_mm": 443
+    }
+  }
 }
