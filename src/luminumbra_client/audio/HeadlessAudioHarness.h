@@ -46,6 +46,7 @@ public:
     [[nodiscard]] bool Shutdown();
 
 private:
+    friend struct HeadlessAudioHarnessTestPeer;
     [[nodiscard]] bool Open(const std::string& bank, bool master);
     // The resource worker can open and close streams. Its callbacks and accounting
     // must survive the manager, including its implicit destructor shutdown.

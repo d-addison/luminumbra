@@ -138,12 +138,14 @@ bool HeadlessAudioHarness::DumpWav(const std::string& path, std::span<const floa
 
 AudioGraphResources HeadlessAudioHarness::Resources() const {
     const auto& graph = m_manager;
-    const auto voices = graph.m_activeSounds.size() + graph.m_oneShotSounds.size() +
-                        graph.m_propSounds.size() + (graph.m_currentMusic != nullptr) +
-                        graph.m_ambientBeds.size();
-    // Every voice is a node. Bed envelopes, spatial delays, room, groups and endpoint own
-    // separate nodes.
-    const auto nodes = voices + graph.m_ambientBeds.size() + graph.m_spatialVoices.size() +
+    const auto sound_nodes = graph.m_activeSounds.size() + graph.m_oneShotSounds.size() +
+                             graph.m_propSounds.size() + (graph.m_currentMusic != nullptr) +
+                             graph.m_ambientBeds.size() + graph.m_thunderSounds.size();
+    // Mixer voices share one master stage, which remains live even when idle.
+    const auto voices = sound_nodes + (graph.m_sounds ? graph.m_sounds->PlayingCount() : 0u);
+    // Each scheduled thunder sound also owns a low-pass filter.
+    const auto nodes = sound_nodes + graph.m_thunderSounds.size() + (graph.m_sounds != nullptr) +
+                       graph.m_ambientBeds.size() + graph.m_spatialVoices.size() +
                        (graph.m_engine != nullptr) + (graph.m_reverbNode != nullptr) +
                        (graph.m_sfxGroup != nullptr) + (graph.m_ambientGroup != nullptr) +
                        (graph.m_uiGroup != nullptr) + (graph.m_eventsGroup != nullptr);

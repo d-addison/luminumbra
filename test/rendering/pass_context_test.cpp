@@ -4392,6 +4392,17 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
     RenderPipeline pipeline;
     ASSERT_TRUE(pipeline.startup(64, 48, LUMINUMBRA_SOURCE_ROOT));
     pipeline.set_far_lod_enabled(false);
+    pipeline.set_auto_exposure_metered(true);
+    const auto preserves_exposure = [&](const auto& change) {
+        ASSERT_TRUE(pipeline.auto_exposure_metered());
+        const auto before = pipeline.history_state(HistoryResource::Exposure);
+        ASSERT_TRUE(before.key.has_value());
+        change();
+        EXPECT_TRUE(pipeline.auto_exposure_metered());
+        const auto after = pipeline.history_state(HistoryResource::Exposure);
+        EXPECT_EQ(after.key, before.key);
+        EXPECT_EQ(after.last_reset, before.last_reset);
+    };
     EXPECT_TRUE(pipeline.taau_enabled());
     EXPECT_EQ(pipeline.volumetric_quality(), 1);
     EXPECT_FALSE(pipeline.taau_history_valid());
@@ -4413,10 +4424,11 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
     EXPECT_NE(pipeline.taau_jitter_ndc(), first_jitter);
     pipeline.restart_taau();
     EXPECT_FALSE(pipeline.taau_history_valid());
+    glFinish(); // The next frame consumes the completed luminance readback.
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     EXPECT_TRUE(pipeline.taau_history_valid());
     EXPECT_EQ(pipeline.taau_jitter_ndc(), first_jitter);
-    pipeline.on_resize(80, 64);
+    ASSERT_NO_FATAL_FAILURE(preserves_exposure([&] { pipeline.on_resize(80, 64); }));
     EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::Resize);
     EXPECT_FALSE(pipeline.taau_history_valid());
     EXPECT_FALSE(pipeline.render_far_world_off_pair(camera));
@@ -4456,12 +4468,9 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
         ASSERT_TRUE(pipeline.apply_graphics(resolved));
         EXPECT_TRUE(pipeline.taau_history_valid()); // Unchanged application preserves history.
     }
-    const auto exposure = pipeline.history_state(HistoryResource::Exposure);
-    pipeline.on_window_mode_change();
+    ASSERT_NO_FATAL_FAILURE(preserves_exposure([&] { pipeline.on_window_mode_change(); }));
     EXPECT_FALSE(pipeline.taau_history_valid());
     EXPECT_FALSE(pipeline.history_state(HistoryResource::Motion).key);
-    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).key, exposure.key);
-    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).last_reset, exposure.last_reset);
     for (auto resource : {HistoryResource::Ao, HistoryResource::Volumetrics}) {
         EXPECT_FALSE(pipeline.history_state(resource).key);
         EXPECT_EQ(pipeline.history_state(resource).last_reset, HistoryReset::WindowModeChange);
@@ -4472,14 +4481,23 @@ TEST(PassContext, ShippingTemporalResolveBuildsHistoryJittersAndResets) {
     camera.Position.x += 32.0f;
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::Teleport);
+    EXPECT_FALSE(pipeline.history_state(HistoryResource::Exposure).key);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).last_reset, HistoryReset::Teleport);
+    glFinish(); // Make a readback slot available for the new view.
     camera.Front = -camera.Front;
     pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
     EXPECT_EQ(pipeline.history_state(HistoryResource::Color).last_reset, HistoryReset::CameraCut);
-    pipeline.set_render_scale(0.5f);
+    EXPECT_FALSE(pipeline.history_state(HistoryResource::Exposure).key);
+    EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).last_reset,
+              HistoryReset::CameraCut);
+    glFinish();
+    pipeline.render_frame(registry, world, camera, 1.0f / 30.0f);
+    ASSERT_NO_FATAL_FAILURE(preserves_exposure([&] { pipeline.set_render_scale(0.5f); }));
     EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset,
               HistoryReset::RenderScaleChange);
     pipeline.prepare_world_swap();
     EXPECT_EQ(pipeline.history_state(HistoryResource::Depth).last_reset, HistoryReset::WorldSwap);
+    EXPECT_FALSE(pipeline.history_state(HistoryResource::Exposure).key);
     EXPECT_EQ(pipeline.history_state(HistoryResource::Exposure).last_reset,
               HistoryReset::WorldSwap);
     EXPECT_FALSE(pipeline.taau_history_valid());
