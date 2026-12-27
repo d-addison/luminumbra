@@ -3239,6 +3239,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
     }
     m_far_world_advanced = false;
     ++m_far_world_frame;
+    if (m_offscreen_target_active && m_gbuffer_pass) {
+        m_gbuffer_pass->note_offscreen_bush_frame(m_far_world_frame);
+    }
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
     // prepare_frame resets the counters, including on a held upload frame.

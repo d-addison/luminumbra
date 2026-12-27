@@ -106,6 +106,9 @@ public:
                               const ShadowPassInput& input,
                               glm::vec2 splits = {15.f, 40.f},
                               std::span<const glm::mat4> matrices = {});
+    // Account for an offscreen frame attempt that advanced the shared frame counter
+    // (including held upload waits or terrain-isolated previews) without altering live state.
+    void note_offscreen_bush_frame(std::uint64_t frame);
     std::size_t bush_caster_visits() const;
     std::span<const BushCaster> bush_casters(std::size_t layer) const;
     std::uint64_t bush_caster_revision(std::size_t layer) const;

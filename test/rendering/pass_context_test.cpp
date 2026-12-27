@@ -2633,7 +2633,27 @@ TEST(PassContext, ShadowBushCaptureLeavesLiveStateClockAndSearchUntouched) {
         EXPECT_EQ(scene.coverage(0, challenger), 0.f);
     }
     {
+        using Luminumbra::Components::TransformComponent;
         BushSelectionScene scene;
+        const auto savedCamera = scene.camera.Position;
+        const auto savedMatrices = scene.input.light_space_matrices;
+        const auto distantMatrices = std::vector<glm::mat4>(
+            Luminumbra::Rendering::kTreeCasterCascades,
+            glm::translate(glm::scale(glm::mat4(1), glm::vec3(.02f)), glm::vec3(-640.f, 0.f, 0.f)));
+        // Pre-index a distant region with two bushes, then dirty one before starting
+        // the bounded live walk elsewhere so its later capture replaces an existing part.
+        const auto distant = scene.add({640, 0, 0});
+        const auto distantDirty = scene.add({642, 0, 0});
+        scene.camera.Position = {640.f, 0.f, 0.f};
+        scene.input.light_space_matrices = distantMatrices;
+        scene.input.force_full_refresh = true;
+        scene.prepare();
+        ASSERT_EQ(scene.coverage(0, distant), 1.f);
+        ASSERT_EQ(scene.coverage(0, distantDirty), 1.f);
+
+        scene.input.force_full_refresh = false;
+        scene.camera.Position = savedCamera;
+        scene.input.light_space_matrices = savedMatrices;
         for (std::size_t i = 0; i < Pass::kBushCasterBudget; ++i) {
             scene.add({12, 0, 0});
         }
@@ -2642,7 +2662,8 @@ TEST(PassContext, ShadowBushCaptureLeavesLiveStateClockAndSearchUntouched) {
             scene.add({1, 60, 0});
         }
         const auto challenger = scene.add({2, 0, 0});
-        const auto distant = scene.add({640, 0, 0});
+        scene.entities.patch<TransformComponent>(
+            distantDirty, [](auto& transform) { transform.position.x = 643.f; });
         ++scene.input.frame_index;
         scene.ctx.time_seconds += .05f;
         scene.prepare();
@@ -2654,19 +2675,57 @@ TEST(PassContext, ShadowBushCaptureLeavesLiveStateClockAndSearchUntouched) {
         };
         ASSERT_TRUE(allFull());
 
-        // Same-view, shifted-cell and distant-region captures must leave live's walk cursor intact.
+        const auto snapshot = [&](std::size_t layer) {
+            const auto casters = scene.pass.bush_casters(layer);
+            return std::vector<Pass::BushCaster>(casters.begin(), casters.end());
+        };
+        const auto sameSelection = [](const std::vector<Pass::BushCaster>& a,
+                                      const std::vector<Pass::BushCaster>& b) {
+            return a.size() == b.size() &&
+                   std::ranges::equal(a, b, [](const auto& lhs, const auto& rhs) {
+                       return lhs.entity == rhs.entity && lhs.coverage == rhs.coverage;
+                   });
+        };
+
+        // First capture must seed compatible live incumbents rather than losing all shadows.
         scene.input.force_full_refresh = true;
         scene.prepare();
-        const auto savedCamera = scene.camera.Position;
-        const auto savedMatrices = scene.input.light_space_matrices;
+        ASSERT_EQ(scene.pass.bush_caster_visits(), Pass::kBushCasterCandidateBudget);
+        const auto firstCapture0 = snapshot(0);
+        const auto firstCapture1 = snapshot(1);
+        const auto firstRevision0 = scene.pass.bush_caster_revision(0);
+        const auto firstRevision1 = scene.pass.bush_caster_revision(1);
+        ASSERT_EQ(firstCapture0.size(), Pass::kBushCasterBudget);
+        ASSERT_EQ(firstCapture1.size(), Pass::kBushCasterBudget);
+        EXPECT_TRUE(allFull());
+        EXPECT_EQ(scene.coverage(0, challenger), 0.f);
+
+        // Identical re-dispatch of one prepared frame must reuse the exact capture selection.
+        scene.prepare();
+        EXPECT_EQ(scene.pass.bush_caster_visits(), 0u);
+        EXPECT_TRUE(sameSelection(snapshot(0), firstCapture0));
+        EXPECT_TRUE(sameSelection(snapshot(1), firstCapture1));
+        EXPECT_EQ(scene.pass.bush_caster_revision(0), firstRevision0);
+        EXPECT_EQ(scene.pass.bush_caster_revision(1), firstRevision1);
+
+        // Advancing the preview frame progresses capture's own search and admits the challenger.
+        ++scene.input.frame_index;
+        scene.prepare();
+        EXPECT_LT(scene.pass.bush_caster_visits(), Pass::kBushCasterCandidateBudget);
+        EXPECT_EQ(scene.pass.bush_casters(0).size(), Pass::kBushCasterBudget);
+        EXPECT_EQ(scene.pass.bush_casters(1).size(), Pass::kBushCasterBudget);
+        EXPECT_EQ(scene.coverage(0, challenger), 1.f);
+        EXPECT_EQ(scene.coverage(1, challenger), 1.f);
+
+        // Shifted-cell and distant-region replacement captures must leave live's cursor intact.
         scene.camera.Position = {3.f, 0.f, 0.f};
         scene.prepare();
         scene.camera.Position = {640.f, 0.f, 0.f};
-        scene.input.light_space_matrices.assign(
-            Luminumbra::Rendering::kTreeCasterCascades,
-            glm::translate(glm::scale(glm::mat4(1), glm::vec3(.02f)), glm::vec3(-640.f, 0.f, 0.f)));
+        scene.input.light_space_matrices = distantMatrices;
         scene.prepare();
+        EXPECT_EQ(scene.pass.bush_casters(0).size(), 2u);
         EXPECT_EQ(scene.coverage(0, distant), 1.f);
+        EXPECT_EQ(scene.coverage(0, distantDirty), 1.f);
 
         scene.input.force_full_refresh = false;
         scene.camera.Position = savedCamera;
@@ -2699,9 +2758,14 @@ TEST(PassContext, ShadowBushLiveHistoryEvictsChangesMadeDuringCapture) {
         scene.prepare();
         scene.entities.remove<StaticMeshComponent>(pooled);
         scene.entities.emplace<StaticMeshComponent>(pooled).meshPath = "procgen://bush_0";
-        scene.prepare();
-        scene.input.force_full_refresh = false;
         scene.camera.Position.x = .2f;
+        scene.prepare();
+        for (std::size_t layer = 0; layer < Luminumbra::Rendering::kTreeCasterCascades; ++layer) {
+            EXPECT_EQ(scene.coverage(layer, kept), 1.f);
+            EXPECT_EQ(scene.coverage(layer, pooled), 0.f);
+            EXPECT_EQ(scene.coverage(layer, challenger), 1.f);
+        }
+        scene.input.force_full_refresh = false;
         ++scene.input.frame_index;
         scene.ctx.time_seconds += .05f;
         scene.prepare();
@@ -2766,6 +2830,30 @@ TEST(PassContext, ShadowBushFrameGapRestartsBothSettledFades) {
     ASSERT_EQ(scene.coverage(0, bush), 1.f);
     ASSERT_EQ(scene.coverage(1, bush), 1.f);
     scene.input.frame_index += 2;
+    scene.prepare();
+    EXPECT_EQ(scene.coverage(0, bush), .125f);
+    EXPECT_EQ(scene.coverage(1, bush), .125f);
+
+    // Consecutive skipped offscreen attempts bridge the frame counter without resetting live.
+    scene.settle();
+    ASSERT_EQ(scene.coverage(0, bush), 1.f);
+    ++scene.input.frame_index;
+    scene.pass.note_offscreen_bush_frame(scene.input.frame_index);
+    ++scene.input.frame_index;
+    scene.pass.note_offscreen_bush_frame(scene.input.frame_index);
+    ++scene.input.frame_index;
+    scene.prepare();
+    EXPECT_EQ(scene.coverage(0, bush), 1.f);
+    EXPECT_EQ(scene.coverage(1, bush), 1.f);
+
+    // An offscreen attempt after a genuine live gap must not bridge the missed live frame.
+    scene.input.frame_index += 2;
+    scene.pass.note_offscreen_bush_frame(scene.input.frame_index);
+    scene.input.force_full_refresh = true;
+    scene.prepare();
+    EXPECT_EQ(scene.coverage(0, bush), 1.f);
+    scene.input.force_full_refresh = false;
+    ++scene.input.frame_index;
     scene.prepare();
     EXPECT_EQ(scene.coverage(0, bush), .125f);
     EXPECT_EQ(scene.coverage(1, bush), .125f);
@@ -2963,7 +3051,8 @@ TEST(PassContext, ShadowBushPipelineRespectsTerrainIsolation) {
     const auto fading = render(SH::IsolationLayer::Terrain);
     EXPECT_EQ(fading.shadow_cascades[0], visible.shadow_cascades[0]);
 
-    // Redirect two frames (including a scrubbed clock) while the returning bush is fading in.
+    // Redirect frames (including a scrubbed clock, held upload wait and terrain-excluded
+    // preview) while the returning bush is fading in.
     const auto& scene = TerrainCullingTestPeer::GBuffer(pipeline);
     ASSERT_EQ(scene.bush_casters(0).size(), 1u);
     ASSERT_EQ(scene.bush_casters(0).front().coverage, .25f);
@@ -2982,12 +3071,47 @@ TEST(PassContext, ShadowBushPipelineRespectsTerrainIsolation) {
         ASSERT_EQ(scene.bush_casters(0).size(), 1u);
         EXPECT_EQ(scene.bush_casters(0).front().coverage, 1.f);
     }
+    // Hold at least one offscreen frame in upload preparation (5 missing LODs > 2 attempts/frame).
+    const auto pending = entities.create();
+    entities.emplace<Components::TransformComponent>(pending).position = {0, 0, 0};
+    entities.emplace<Components::StaticMeshComponent>(pending).meshPath =
+        "missing_preview_prop.lmesh";
+    int heldFrames = 0;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        const auto probe = render(SH::IsolationLayer::Terrain);
+        if (!pipeline.render_uploads_settled()) {
+            ++heldFrames;
+            EXPECT_TRUE(pipeline.frame_stage_trace().empty());
+            EXPECT_EQ(probe.shadow_cascades[0].submitted_triangles, 0u);
+            continue;
+        }
+        EXPECT_FALSE(pipeline.frame_stage_trace().empty());
+        break;
+    }
+    EXPECT_GT(heldFrames, 0);
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    entities.destroy(pending);
+    // An offscreen skinned-only preview advances the frame counter while excluding bushes.
+    const auto skippedPreview = render(SH::IsolationLayer::Skinned);
+    EXPECT_FALSE(pipeline.frame_stage_trace().empty());
+    for (const auto& layer : skippedPreview.shadow_cascades) {
+        EXPECT_EQ(layer.submitted_triangles, 0u);
+    }
     pipeline.clear_offscreen_target();
     Client::presentation_clock().set_capture_tick(0, 60);
     const auto resumed = render(SH::IsolationLayer::Terrain);
     EXPECT_EQ(resumed.shadow_cascades[0], visible.shadow_cascades[0]);
     ASSERT_EQ(scene.bush_casters(0).size(), 1u);
     EXPECT_EQ(scene.bush_casters(0).front().coverage, .375f);
+    // Genuine live gaps must still reset fades after offscreen bridging.
+    const auto liveGap = render(SH::IsolationLayer::Skinned);
+    for (const auto& layer : liveGap.shadow_cascades) {
+        EXPECT_EQ(layer.submitted_triangles, 0u);
+    }
+    const auto resetAfterGap = render(SH::IsolationLayer::Terrain);
+    EXPECT_EQ(resetAfterGap.shadow_cascades[0], visible.shadow_cascades[0]);
+    ASSERT_EQ(scene.bush_casters(0).size(), 1u);
+    EXPECT_EQ(scene.bush_casters(0).front().coverage, .125f);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 

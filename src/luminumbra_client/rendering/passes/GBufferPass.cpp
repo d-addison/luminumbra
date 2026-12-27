@@ -95,6 +95,7 @@ private:
     struct Part {
         std::vector<Item> items;
         std::vector<Node> nodes;
+        std::uint64_t generation = 0;
 
         std::size_t BuildNode(std::size_t begin, std::size_t end) {
             const auto index = nodes.size();
@@ -150,16 +151,30 @@ public:
         void Reset() {
             frontier.clear();
             offset = 0;
+            windowed = false;
+        }
+        bool References(StaticPropRegionKey key) const {
+            if (!windowed || frontier.empty()) {
+                return false;
+            }
+            const auto dx = std::int64_t{key.first} - std::int64_t{origin.first};
+            const auto dz = std::int64_t{key.second} - std::int64_t{origin.second};
+            return dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1;
         }
 
     private:
         friend class TreeShadowCasterIndex;
         std::vector<Entry> frontier;
         std::size_t offset = 0;
-        std::uint64_t generation = 0;
+        bool windowed = false;
+        StaticPropRegionKey origin{};
+        std::uint64_t clearGeneration = 0;
+        std::uint64_t indexGeneration = 0;
+        std::array<std::uint64_t, 9> regionGenerations{};
     };
 
     void Clear() {
+        ++m_clearGeneration;
         ++m_generation;
         m_search.Reset();
         m_parts.clear();
@@ -179,10 +194,10 @@ public:
             throw std::length_error("Tree caster index too large");
         replacement.items = std::move(items);
         replacement.BuildNode(0, replacement.items.size());
+        replacement.generation = ++m_generation;
         if (existing != m_parts.end()) {
-            // Replacing an existing part invalidates saved frontiers; inserting a new
-            // region preserves std::map node addresses for unrelated walks.
-            ++m_generation;
+            // std::map keeps unrelated node addresses stable; per-part generations let
+            // paused windowed walks invalidate only when their 3x3 neighborhood changes.
             m_search.Reset();
             existing->second = std::move(replacement);
         } else {
@@ -213,10 +228,6 @@ public:
         if (!std::isfinite(camera[0]) || !std::isfinite(camera[1]) || !std::isfinite(distance) ||
             distance < 0 || budget == 0)
             return 0;
-        if (search.generation != m_generation) {
-            search.Reset();
-            search.generation = m_generation;
-        }
         const double limit = double{distance} * distance;
         const auto enqueue = [&](const PartEntry& part, std::size_t node) {
             const auto& bounds = part.second.nodes[node];
@@ -233,6 +244,25 @@ public:
             }
         };
         if constexpr (!std::is_same_v<PrepareAdjacent, std::nullptr_t>) {
+            // A search within one region width touches at most nine roots, regardless
+            // of how much of the distant world is resident.
+            const auto origin = StaticPropRegionOf(camera[0], camera[1]);
+            if (origin.first == std::numeric_limits<int>::min()) {
+                search.Reset();
+                return 0;
+            }
+            if (!search.frontier.empty()) {
+                if (!search.windowed || search.clearGeneration != m_clearGeneration ||
+                    search.origin != origin) {
+                    search.Reset();
+                } else if (search.indexGeneration != m_generation) {
+                    if (RegionGenerations(origin) != search.regionGenerations) {
+                        search.Reset();
+                    } else {
+                        search.indexGeneration = m_generation;
+                    }
+                }
+            }
             // After a cutoff the queued subtrees partition all remaining leaves.
             // Scan their contiguous runs without growing the heap across frames.
             // A distance rejection here applies only to the individual leaf.
@@ -252,22 +282,20 @@ public:
                 }
                 return scanned;
             }
-            // A search within one region width touches at most nine roots, regardless
-            // of how much of the distant world is resident.
-            const auto [x, z] = StaticPropRegionOf(camera[0], camera[1]);
-            if (x == std::numeric_limits<int>::min()) {
-                return 0;
-            }
             // Finish any rebuilds before retaining pointers to the new parts.
             for (int dx = -1; dx <= 1; ++dx) {
                 for (int dz = -1; dz <= 1; ++dz) {
-                    prepareAdjacent(StaticPropRegionKey{x + dx, z + dz});
+                    prepareAdjacent(StaticPropRegionKey{origin.first + dx, origin.second + dz});
                 }
             }
-            search.generation = m_generation;
+            search.windowed = true;
+            search.origin = origin;
+            search.clearGeneration = m_clearGeneration;
+            search.indexGeneration = m_generation;
+            search.regionGenerations = RegionGenerations(origin);
             for (int dx = -1; dx <= 1; ++dx) {
                 for (int dz = -1; dz <= 1; ++dz) {
-                    const StaticPropRegionKey key{x + dx, z + dz};
+                    const StaticPropRegionKey key{origin.first + dx, origin.second + dz};
                     const auto part = m_parts.find(key);
                     if (part != m_parts.end()) {
                         enqueue(*part, 0);
@@ -302,8 +330,22 @@ public:
     }
 
 private:
+    std::array<std::uint64_t, 9> RegionGenerations(StaticPropRegionKey origin) const {
+        std::array<std::uint64_t, 9> result{};
+        std::size_t slot = 0;
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                const auto part =
+                    m_parts.find(StaticPropRegionKey{origin.first + dx, origin.second + dz});
+                result[slot++] = part == m_parts.end() ? 0 : part->second.generation;
+            }
+        }
+        return result;
+    }
+
     Parts m_parts;
     Search m_search;
+    std::uint64_t m_clearGeneration = 1;
     std::uint64_t m_generation = 1;
 };
 
@@ -337,34 +379,171 @@ struct GBufferPass::BushCasters {
         float handoff;
         bool retiring;
     };
-    struct State {
-        TreeShadowCasterIndex::Search search;
-        std::array<std::vector<Reservation>, kTreeCasterCascades> history;
-        std::array<glm::mat4, kTreeCasterCascades> matrices{{glm::mat4{1.f}, glm::mat4{1.f}}};
+    struct ViewKey {
         std::uint64_t frame = 0;
-        float time = 0;
-        glm::vec3 camera{0};
-        glm::vec3 forward{0};
-        glm::vec3 light{0};
-        glm::vec2 splits{0};
-        std::uint64_t regionRevision = 0;
+        float time = 0.f;
+        glm::vec3 camera{0.f};
+        glm::vec3 forward{0.f};
+        glm::vec3 light{0.f};
+        glm::vec2 splits{0.f};
+        std::array<glm::mat4, kTreeCasterCascades> matrices{{glm::mat4{1.f}, glm::mat4{1.f}}};
 
-        void clearHistory() {
-            for (auto& layer : history) {
+        bool operator==(const ViewKey&) const = default;
+
+        bool jumpedFrom(const ViewKey& previous) const {
+            return glm::distance(camera, previous.camera) > ShadowCascadeSchedule::kJumpDistanceM;
+        }
+        bool searchMovedFrom(const ViewKey& previous) const {
+            constexpr float bucket = ShadowCascadeSchedule::kLightDriftChord;
+            return glm::floor(camera) != glm::floor(previous.camera) || splits != previous.splits ||
+                   glm::floor(light / bucket) != glm::floor(previous.light / bucket) ||
+                   glm::dot(forward, previous.forward) < ShadowCascadeSchedule::kSnapTurnCosine;
+        }
+    };
+    struct CasterHistory {
+        std::array<std::vector<Reservation>, kTreeCasterCascades> layers;
+
+        void clear() {
+            for (auto& layer : layers) {
                 layer.clear();
             }
         }
+        void beginFrame() {
+            for (auto& layer : layers) {
+                for (auto& reservation : layer) {
+                    reservation.candidate = 0;
+                }
+            }
+        }
+        void erase(const std::unordered_set<entt::entity>& entities) {
+            const auto removed = [&](const Reservation& item) {
+                return entities.contains(item.entity);
+            };
+            for (auto& layer : layers) {
+                std::erase_if(layer, removed);
+            }
+        }
+    };
+    struct FadeClock {
+        struct Step {
+            bool reset = false;
+            bool resetSearch = false;
+            float elapsed = 0.f;
+            bool changed = false;
+
+            float fadeStep(bool regionChanged) const {
+                return elapsed == 0.f && (changed || regionChanged)
+                           ? .125f
+                           : std::clamp(elapsed / .16f, 0.f, .25f);
+            }
+        };
+
+        bool valid = false;
+        ViewKey last;
+        // Highest consecutive offscreen frame index observed after last.frame.
+        std::uint64_t offscreenEnd = 0;
+        std::uint64_t regionRevision = 0;
+
         void reset() {
+            *this = {};
+        }
+
+        void noteOffscreenFrame(std::uint64_t frame) {
+            if (valid && offscreenEnd != std::numeric_limits<std::uint64_t>::max() &&
+                frame == offscreenEnd + 1) {
+                offscreenEnd = frame;
+            }
+        }
+
+        bool continues(std::uint64_t frame) const {
+            if (!valid) {
+                return false;
+            }
+            constexpr auto maxFrame = std::numeric_limits<std::uint64_t>::max();
+            return frame == last.frame || (last.frame != maxFrame && frame == last.frame + 1) ||
+                   frame == offscreenEnd || (offscreenEnd != maxFrame && frame == offscreenEnd + 1);
+        }
+
+        bool compatibleWith(std::uint64_t frame, const glm::vec3& camera) const {
+            return valid && continues(frame) &&
+                   glm::distance(camera, last.camera) <= ShadowCascadeSchedule::kJumpDistanceM;
+        }
+
+        Step advance(const ViewKey& next) {
+            const bool gap = !continues(next.frame);
+            const bool resetHistory =
+                !valid || gap || next.time < last.time || next.jumpedFrom(last);
+            const bool resetSearch = resetHistory || next.searchMovedFrom(last);
+            const float elapsed = valid ? next.time - last.time : 0.f;
+            const bool changed = !valid || next != last;
+            valid = true;
+            last = next;
+            offscreenEnd = next.frame;
+            return {.reset = resetHistory,
+                    .resetSearch = resetSearch,
+                    .elapsed = elapsed,
+                    .changed = changed};
+        }
+    };
+    struct LiveState {
+        CasterHistory history;
+        TreeShadowCasterIndex::Search search;
+        FadeClock clock;
+
+        void clear() {
+            history.clear();
             search.Reset();
-            clearHistory();
-            matrices.fill(glm::mat4{1.f});
-            frame = 0;
-            time = 0;
-            camera = glm::vec3{0};
-            forward = glm::vec3{0};
-            light = glm::vec3{0};
-            splits = glm::vec2{0};
-            regionRevision = 0;
+            clock.reset();
+        }
+    };
+    struct CaptureDispatchKey {
+        ViewKey view;
+        std::uint64_t sceneRevision = 0;
+        Rhi::TextureHandle staticModelTextureArray{};
+        bool hasStaticModelTex = false;
+        const void* worldSystem = nullptr;
+
+        bool operator==(const CaptureDispatchKey&) const = default;
+    };
+    struct CaptureState {
+        bool active = false;
+        CasterHistory history;
+        TreeShadowCasterIndex::Search search;
+        ViewKey lastView;
+        std::optional<CaptureDispatchKey> prepared;
+
+        void clear() {
+            active = false;
+            history.clear();
+            search.Reset();
+            lastView = {};
+            prepared.reset();
+        }
+
+        bool canReuse(const CaptureDispatchKey& key) const {
+            return active && prepared && *prepared == key;
+        }
+
+        void enterOrAdvance(const ViewKey& next, const LiveState& live) {
+            constexpr auto maxFrame = std::numeric_limits<std::uint64_t>::max();
+            const bool entering = !active;
+            const bool gap = !entering && next.frame != lastView.frame &&
+                             (lastView.frame == maxFrame || next.frame != lastView.frame + 1);
+            const bool resetHistory =
+                entering || gap || next.time < lastView.time || next.jumpedFrom(lastView);
+            const bool resetSearch = resetHistory || next.searchMovedFrom(lastView);
+            if (resetSearch) {
+                search.Reset();
+            }
+            if (resetHistory) {
+                history.clear();
+                if (live.clock.compatibleWith(next.frame, next.camera)) {
+                    history = live.history;
+                }
+            }
+            active = true;
+            lastView = next;
+            prepared.reset();
         }
     };
     struct Layer {
@@ -435,26 +614,35 @@ struct GBufferPass::BushCasters {
     std::map<StaticPropRegionKey, Region> regions;
     std::uint64_t meshGeneration = 1;
     std::uint64_t regionRevision = 0;
+    std::uint64_t sceneRevision = 1;
     bool enabled = true;
     TreeShadowCasterIndex index;
     std::array<Layer, kTreeCasterCascades> layers;
-    State live;
-    State capture;
-    bool capturing = false;
-    std::uint64_t captureFrame = 0;
+    LiveState live;
+    CaptureState capture;
     std::size_t visits = 0;
 
     void resetSearches() {
         live.search.Reset();
         capture.search.Reset();
+        capture.prepared.reset();
+    }
+
+    void invalidateRegion(StaticPropRegionKey key) {
+        ++sceneRevision;
+        capture.prepared.reset();
+        if (live.search.References(key)) {
+            live.search.Reset();
+        }
+        if (capture.search.References(key)) {
+            capture.search.Reset();
+        }
     }
 
     void clearHistories() {
-        live.clearHistory();
-        live.search.Reset();
-        capture.reset();
-        capturing = false;
-        captureFrame = 0;
+        live.clear();
+        capture.clear();
+        ++sceneRevision;
     }
 
     bool tree_owns(const CachedStaticProp& prop) const {
@@ -713,6 +901,12 @@ float BushSplitClearance(const glm::vec4& sphere,
 }
 } // namespace
 
+void GBufferPass::note_offscreen_bush_frame(std::uint64_t frame) {
+    if (m_bushCasters && m_bushCasters->enabled) {
+        m_bushCasters->live.clock.noteOffscreenFrame(frame);
+    }
+}
+
 void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
                                        const ShadowPassInput& input,
                                        glm::vec2 splits,
@@ -721,53 +915,56 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
     if (!bushes.enabled) {
         return;
     }
-    // Captures use their own state and never mutate live history, view or search cursor.
-    const bool isCapture = input.force_full_refresh;
-    const bool fromCapture = !isCapture && bushes.capturing;
-    const std::uint64_t bridgedFrame = bushes.captureFrame;
-    if (isCapture != bushes.capturing) {
-        bushes.capture.reset();
-        bushes.captureFrame = isCapture ? bushes.live.frame : 0;
-        bushes.capturing = isCapture;
-    }
-    if (isCapture && bushes.captureFrame != std::numeric_limits<std::uint64_t>::max() &&
-        input.frame_index == bushes.captureFrame + 1) {
-        bushes.captureFrame = input.frame_index;
-    }
-    auto& state = isCapture ? bushes.capture : bushes.live;
     const auto& camera = input.camera_position;
-    const bool bridged = fromCapture && bridgedFrame != std::numeric_limits<std::uint64_t>::max() &&
-                         input.frame_index == bridgedFrame + 1;
-    const bool gap =
-        !bridged && input.frame_index != state.frame && input.frame_index != state.frame + 1;
-    const bool reset = gap || ctx.time_seconds < state.time ||
-                       glm::distance(camera, state.camera) > ShadowCascadeSchedule::kJumpDistanceM;
-    constexpr float bucket = ShadowCascadeSchedule::kLightDriftChord;
-    if (reset || glm::floor(camera) != glm::floor(state.camera) || splits != state.splits ||
-        glm::floor(input.light_direction / bucket) != glm::floor(state.light / bucket) ||
-        glm::dot(input.camera_forward, state.forward) < ShadowCascadeSchedule::kSnapTurnCosine) {
-        state.search.Reset();
-    }
-    const float elapsed = ctx.time_seconds - state.time;
-    bool changed = input.frame_index != state.frame || camera != state.camera ||
-                   input.camera_forward != state.forward || input.light_direction != state.light ||
-                   splits != state.splits;
-    state.frame = input.frame_index;
-    state.time = ctx.time_seconds;
-    state.camera = camera;
-    state.forward = input.camera_forward;
-    state.light = input.light_direction;
-    state.splits = splits;
+    BushCasters::ViewKey viewKey{
+        .frame = input.frame_index,
+        .time = ctx.time_seconds,
+        .camera = camera,
+        .forward = input.camera_forward,
+        .light = input.light_direction,
+        .splits = splits,
+        .matrices = {},
+    };
     for (std::size_t i = 0; i < bushes.layers.size(); ++i) {
-        const auto& matrix = i < matrices.size() ? matrices[i] : input.light_space_matrices.at(i);
-        changed = changed || matrix != state.matrices[i];
-        state.matrices[i] = matrix;
-        if (reset) {
-            state.history[i].clear();
+        viewKey.matrices[i] = i < matrices.size() ? matrices[i] : input.light_space_matrices.at(i);
+    }
+    // Captures use their own state, seed from compatible live incumbents, reuse
+    // identical dispatches of one prepared frame, and never mutate live state.
+    const bool isCapture = input.force_full_refresh;
+    BushCasters::CaptureDispatchKey dispatchKey;
+    BushCasters::FadeClock::Step liveTick;
+    if (isCapture) {
+        bushes.live.clock.noteOffscreenFrame(viewKey.frame);
+        dispatchKey = {.view = viewKey,
+                       .sceneRevision = bushes.sceneRevision,
+                       .staticModelTextureArray = input.static_model_texture_array,
+                       .hasStaticModelTex = static_cast<bool>(input.static_model_tex),
+                       .worldSystem = ctx.world_system};
+        if (bushes.capture.canReuse(dispatchKey)) {
+            bushes.visits = 0;
+            return;
         }
-        bushes.layers[i].begin(matrix);
+        bushes.capture.enterOrAdvance(viewKey, bushes.live);
+    } else {
+        bushes.capture.clear();
+        liveTick = bushes.live.clock.advance(viewKey);
+        if (liveTick.resetSearch) {
+            bushes.live.search.Reset();
+        }
+        if (liveTick.reset) {
+            bushes.live.history.clear();
+        }
     }
 
+    auto& history = isCapture ? bushes.capture.history : bushes.live.history;
+    auto& search = isCapture ? bushes.capture.search : bushes.live.search;
+    history.beginFrame();
+    for (std::size_t i = 0; i < bushes.layers.size(); ++i) {
+        bushes.layers[i].begin(viewKey.matrices[i]);
+    }
+
+    bool regionChanged = false;
+    std::uint64_t seenRegionRevision = bushes.live.clock.regionRevision;
     const auto prepareRegion = [&](StaticPropRegionKey key) {
         auto region = bushes.regions.find(key);
         if (region != bushes.regions.end()) {
@@ -776,8 +973,9 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
                 region->second.generation = bushes.meshGeneration;
                 region->second.revision = ++bushes.regionRevision;
             }
-            if (region->second.revision > state.regionRevision) {
-                changed = true;
+            if (!isCapture && region->second.revision > bushes.live.clock.regionRevision) {
+                regionChanged = true;
+                seenRegionRevision = std::max(seenRegionRevision, region->second.revision);
             }
         }
     };
@@ -817,7 +1015,7 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
         if ((inFirst || inSecond) && static_prop_supported(ctx, prop)) {
             const float distance = glm::length(offset);
             if (inFirst && (only < 0 || only == 0)) {
-                first.consider(state.history[0],
+                first.consider(history.layers[0],
                                slot,
                                prop.entity,
                                mesh,
@@ -827,7 +1025,7 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
                                inSecond);
             }
             if (inSecond && (only < 0 || only == 1)) {
-                second.consider(state.history[1],
+                second.consider(history.layers[1],
                                 slot,
                                 prop.entity,
                                 mesh,
@@ -845,16 +1043,16 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
         kBushCasterCandidateBudget,
         [&](std::size_t slot) { return consider(slot, -1); },
         prepareRegion,
-        state.search);
-    state.regionRevision = bushes.regionRevision;
+        search);
+    if (!isCapture) {
+        bushes.live.clock.regionRevision = seenRegionRevision;
+    }
     // Fade over 160 ms, or one eighth per changed view with a fixed clock.
     // A still must finish both retirement and admission in its only submission.
-    const float liveStep =
-        elapsed == 0.f && changed ? .125f : std::clamp(elapsed / .16f, 0.f, .25f);
-    const float step = isCapture ? 1.f : liveStep;
+    const float step = isCapture ? 1.f : liveTick.fadeStep(regionChanged);
     for (std::size_t i = 0; i < bushes.layers.size(); ++i) {
         // Recheck the incumbents and at most one waiting challenger per slot.
-        for (const auto& old : state.history[i]) {
+        for (const auto& old : history.layers[i]) {
             if (old.candidate != SIZE_MAX) {
                 const auto slot = m_staticPropSlots.find(old.entity);
                 if (slot != m_staticPropSlots.end()) {
@@ -862,7 +1060,7 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
                 }
             }
         }
-        bushes.layers[i].select(*this, state.history[i], step);
+        bushes.layers[i].select(*this, history.layers[i], step);
     }
     release_anchor_chunks();
     const ShadowCasterView view{.camera_position = camera,
@@ -871,8 +1069,11 @@ void GBufferPass::prepare_bush_casters(const RenderContext& ctx,
                                 .static_model_tex = input.static_model_tex};
     static_assert(kTreeCasterCascades == 2);
     auto& [first, second] = bushes.layers;
-    first.batch(*this, state.history[0], state.history[1], view, step);
-    second.batch(*this, state.history[1], state.history[0], view, step);
+    first.batch(*this, history.layers[0], history.layers[1], view, step);
+    second.batch(*this, history.layers[1], history.layers[0], view, step);
+    if (isCapture) {
+        bushes.capture.prepared = dispatchKey;
+    }
 }
 
 void GBufferPass::BushCasters::Layer::select(const GBufferPass& pass,
@@ -1482,6 +1683,7 @@ void GBufferPass::register_cached_mesh(const std::string& key, std::unique_ptr<M
         if (key.starts_with("procgen://bush_") &&
             (key.ends_with(".lod2") || key.ends_with(".lod2.lmesh"))) {
             ++m_bushCasters->meshGeneration;
+            ++m_bushCasters->sceneRevision;
             m_bushCasters->resetSearches();
         }
         if (const auto it = m_mesh_preparation->chains.find(key);
@@ -2355,6 +2557,7 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
         // A timing probe can switch ownership without any ECS changes. Only
         // names accepted by both classifiers affect the legacy tree index.
         bushes.enabled = enabled;
+        ++bushes.sceneRevision;
         if (!enabled) {
             bushes.clearHistories();
             bushes.visits = 0;
@@ -2408,11 +2611,13 @@ std::size_t GBufferPass::prepare_static_props(entt::registry& registry, bool fro
         const auto replaced = [&](const auto& item) {
             return changes.replaced.contains(item.entity);
         };
-        for (std::size_t i = 0; i < bushes.layers.size(); ++i) {
-            std::erase_if(bushes.live.history[i], replaced);
-            std::erase_if(bushes.capture.history[i], replaced);
-            std::erase_if(bushes.layers[i].selected, replaced);
+        bushes.live.history.erase(changes.replaced);
+        bushes.capture.history.erase(changes.replaced);
+        for (auto& layer : bushes.layers) {
+            std::erase_if(layer.selected, replaced);
         }
+        ++bushes.sceneRevision;
+        bushes.capture.prepared.reset();
     }
     changes.clear();
     preparation.staticProps = *events;
@@ -2445,6 +2650,7 @@ void GBufferPass::clear_static_prop_cache() {
     m_bushCasters->index.Clear();
     m_bushCasters->resetSearches();
     m_bushCasters->regions.clear();
+    ++m_bushCasters->sceneRevision;
     m_mesh_preparation->roots = {};
     m_mesh_preparation->regionRoots.clear();
     m_anchorChunks.clear();
@@ -2507,7 +2713,7 @@ void GBufferPass::build_static_prop_cache(entt::registry& registry,
         if (!cp.bush) {
             return;
         }
-        bushes.resetSearches();
+        bushes.invalidateRegion(cp.region);
         auto& region = bushes.regions[cp.region];
         region.generation = 0;
         if (adding) {
