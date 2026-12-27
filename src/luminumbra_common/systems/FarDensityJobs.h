@@ -17,6 +17,10 @@ namespace Luminumbra {
 class JobSystem;
 }
 
+namespace Luminumbra::World {
+class FarFrozenCaptureWork;
+}
+
 namespace Luminumbra::Systems {
 
 class SHIELD_WorldSystem;
@@ -86,13 +90,18 @@ public:
               JobSystem* jobs,
               std::size_t workers);
 
-    // Copies up to one x row from {x, y, z} if a worker has finished it. Otherwise
-    // the caller samples it: it is never made to wait, nor to give up a frame.
-    bool Take(FarDensityBlock& block,
-              std::size_t x,
-              std::size_t y,
-              std::size_t z,
-              std::span<World::FarVolumeSample> output) const;
+    enum class TakeResult {
+        NotReady,
+        Refused,
+        Copied
+    };
+    // Charge a finished batch before copying it. Only NotReady permits local sampling.
+    TakeResult Take(FarDensityBlock& block,
+                    std::size_t x,
+                    std::size_t y,
+                    std::size_t z,
+                    std::span<World::FarVolumeSample> output,
+                    World::FarFrozenCaptureWork& work) const;
 
     // Drops what has not started and waits for the slabs being sampled.
     void Drain();

@@ -681,24 +681,24 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t full_
         const auto max_sample = std::min(full_limit, available);
         std::array<FarVolumeSample, Systems::FarDensityRow::kBatch> row;
         auto batch = std::span(row).first(max_take);
-        const bool taken =
-            ahead_ &&
-            ahead_->grid() ==
-                Systems::FarDensityGrid{grid.origin, step, source_->pristine.caves, grid.side} &&
-            ahead_jobs_->Take(*ahead_, x, y, z, batch);
-        const auto count = taken ? max_take : max_sample;
-        batch = std::span(row).first(count);
-        // Charged alike, whoever sampled the row.
-        if (!work.ChargeDensity(count))
+        using TakeResult = Systems::FarDensityJobs::TakeResult;
+        auto taken = TakeResult::NotReady;
+        if (ahead_ && ahead_->grid() == Systems::FarDensityGrid{
+                                            grid.origin, step, source_->pristine.caves, grid.side})
+            taken = ahead_jobs_->Take(*ahead_, x, y, z, batch, work);
+        if (taken == TakeResult::Refused)
             return WorkError(work);
-        units = count;
-        if (taken) {
-            records = count;
+        if (taken == TakeResult::Copied) {
+            records = max_take;
         } else {
-            const auto heights = std::span(image_->heights_)
-                                     .subspan(grid.column_offset + z * grid.side[0] + x, count);
+            if (!work.ChargeDensity(max_sample))
+                return WorkError(work);
+            batch = std::span(row).first(max_sample);
+            const auto offset = grid.column_offset + z * grid.side[0] + x;
+            const auto heights = std::span(image_->heights_).subspan(offset, max_sample);
             pristine_row_->Sample(p, step, source_->pristine.caves, x, heights, batch);
         }
+        units = batch.size();
         if (!work.CheckDeadline())
             return WorkError(work);
         for (const auto& value : batch) {

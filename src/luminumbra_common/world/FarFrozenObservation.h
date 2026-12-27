@@ -262,8 +262,8 @@ public:
     std::uint64_t content_identity() const noexcept {
         return identity_;
     }
-    // Cheap exact match on fingerprint plus O(regions) structural, span/water
-    // bound, record-count and metadata facts; never scans sample payloads.
+    // 64-bit FNV-1a covers every height, density, material and water sample. For non-hostile
+    // inputs we accept an estimated collision risk of 2^-64 per pair without rescanning samples.
     bool SameReuseFacts(const FarFrozenObservation& other) const noexcept;
     FarEditedImageIdentity durable_identity() const noexcept {
         return durable_;

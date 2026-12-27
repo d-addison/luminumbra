@@ -237,12 +237,13 @@ class FarWorldReportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inconsistent admission_records'):
                 report.report_run(root, receipt, QUALIFIED)
 
-            # Invalid admission_records values fail validation.
+            # Only the final publication occurs once, so repeated work cannot mask the error.
             for bad in (-1, 2**64, True, 1.5, None, '16384'):
                 broken = copy.deepcopy(data)
-                broken[0]['far_world']['frames'][0]['refresh_work']['admission_records'] = bad
+                broken[0]['far_world']['frames'][-1]['refresh_work']['admission_records'] = bad
                 _, receipt = write_receipt(root, 'default', broken)
-                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                with self.subTest(bad=bad), self.assertRaisesRegex(
+                        ValueError, '^invalid far-world refresh work$'):
                     report.report_run(root, receipt, QUALIFIED)
 
 

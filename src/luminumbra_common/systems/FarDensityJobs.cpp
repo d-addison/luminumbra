@@ -3,6 +3,7 @@
 #include "core/Log.h"
 #include "systems/FarDensityRow.h"
 #include "systems/SHIELD_WorldSystem.h"
+#include "world/FarFrozenObservation.h"
 
 #include <algorithm>
 
@@ -167,21 +168,24 @@ void FarDensityJobs::SampleSlab(FarDensityBlock& block, std::size_t z) const {
     }
 }
 
-bool FarDensityJobs::Take(FarDensityBlock& block,
-                          std::size_t x,
-                          std::size_t y,
-                          std::size_t z,
-                          std::span<World::FarVolumeSample> output) const {
+FarDensityJobs::TakeResult FarDensityJobs::Take(FarDensityBlock& block,
+                                                std::size_t x,
+                                                std::size_t y,
+                                                std::size_t z,
+                                                std::span<World::FarVolumeSample> output,
+                                                World::FarFrozenCaptureWork& work) const {
     const auto [width, height, depth] = block.grid_.side;
     if (z >= depth || y >= height || x > width || output.size() > width - x ||
         block.world_generation_ != world_.water_seed_terrain_generation())
-        return false;
+        return TakeResult::NotReady;
     auto& slab = block.slabs_[z];
     if (y >= slab.rows.load(std::memory_order_acquire)) {
         // Workers leave a slab alone once the capture has begun it.
         slab.claimed = true;
-        return false;
+        return TakeResult::NotReady;
     }
+    if (!work.ChargeDensity(output.size()))
+        return TakeResult::Refused;
     std::ranges::copy(std::span(slab.samples).subspan(y * width + x, output.size()),
                       output.begin());
     // The worker is done with a slab once it has published the last row.
@@ -189,7 +193,7 @@ bool FarDensityJobs::Take(FarDensityBlock& block,
         slab.rows.store(0, std::memory_order_relaxed);
         std::vector<World::FarVolumeSample>().swap(slab.samples);
     }
-    return true;
+    return TakeResult::Copied;
 }
 
 void FarDensityJobs::Drain() {

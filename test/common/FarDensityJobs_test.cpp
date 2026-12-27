@@ -3,6 +3,7 @@
 #include "luminumbra_common/systems/FarDensityJobs.h"
 #include "luminumbra_common/systems/FarDensityRow.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/FarFrozenObservation.h"
 #include "luminumbra_common/world/FarVolumeMemory.h"
 #include <gtest/gtest.h>
 
@@ -25,6 +26,7 @@ using Systems::FarDensityGrid;
 using Systems::FarDensityJobs;
 using Systems::FarDensityRow;
 using Systems::SHIELD_WorldSystem;
+using TakeResult = FarDensityJobs::TakeResult;
 using Samples = std::vector<World::FarVolumeSample>;
 
 constexpr std::uint64_t kPool = 64u << 20;
@@ -74,13 +76,15 @@ struct Reader {
         const auto scope = world.acquire_worldgen_sample_scope();
         const auto [width, height, depth] = tile.grid.side;
         Samples all(tile.size());
+        World::FarFrozenCaptureWork work({0, tile.size(), 0});
         FarDensityRow row(world);
         for (std::size_t z = 0; z < depth; ++z)
             for (std::size_t y = 0; y < height; ++y)
                 for (std::size_t x = 0; x < width; x += FarDensityRow::kBatch) {
                     const auto count = std::min(FarDensityRow::kBatch, width - x);
                     const auto out = std::span(all).subspan((z * height + y) * width + x, count);
-                    if (block && world.far_density_jobs().Take(*block, x, y, z, out)) {
+                    if (block && world.far_density_jobs().Take(*block, x, y, z, out, work) ==
+                                     TakeResult::Copied) {
                         ++copied;
                         continue;
                     }
@@ -155,6 +159,39 @@ TEST(FarDensityJobs, WithoutWorkersTheCallerSamples) {
     EXPECT_TRUE(
         SameBits(reader.Read(world, tile, block.get()), Reader{}.Read(world, tile, nullptr)));
     EXPECT_EQ(reader.copied, 0u);
+}
+
+TEST(FarDensityJobs, ExpiredDeadlineLeavesReadyBatchUntouched) {
+    JobSystem jobs;
+    jobs.startup(1);
+    const SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
+    const auto tile = MakeTile(world, 0);
+    const auto pool = std::make_shared<World::FarVolumeMemoryPool>(kPool);
+    const auto block = Block(world, tile, pool);
+    ASSERT_TRUE(block);
+    world.PlanFarDensity({&block, 1});
+    jobs.shutdown();
+    ASSERT_GT(world.far_density_jobs().slabs_sampled(), 0u);
+
+    // Finishing the last row would release the slab, so the same batch must still be readable.
+    Samples out(FarDensityRow::kBatch, World::FarVolumeSample{0.0f, 255});
+    const auto before = out;
+    const auto x = tile.grid.side[0] - out.size();
+    const auto y = tile.grid.side[1] - 1;
+    const World::FarFrozenCaptureWork::Counts limits{0, out.size(), 0};
+    const World::FarFrozenCaptureDeadline deadline{
+        [](const void*) noexcept -> std::uint64_t { return 1; }, nullptr, 1};
+    World::FarFrozenCaptureWork expired(limits, nullptr, deadline);
+    const auto& ahead = world.far_density_jobs();
+    EXPECT_EQ(ahead.Take(*block, x, y, 0, out, expired), TakeResult::Refused);
+    EXPECT_TRUE(expired.deadline_exceeded());
+    EXPECT_EQ(expired.counts().density, 0u);
+    EXPECT_EQ(out, before);
+
+    World::FarFrozenCaptureWork allowed(limits);
+    EXPECT_EQ(ahead.Take(*block, x, y, 0, out, allowed), TakeResult::Copied);
+    EXPECT_EQ(allowed.counts().density, out.size());
+    EXPECT_NE(out, before);
 }
 
 TEST(FarDensityJobs, BusyWorkersDoNotHoldUpTheCaller) {
@@ -258,7 +295,9 @@ TEST(FarDensityJobs, ABlockFromAnotherWorldgenIsNotUsed) {
         Eventually([&] { return world.far_density_jobs().slabs_sampled() == tile.grid.side[2]; }));
     world.set_seed(7331);
     Samples out(4);
-    EXPECT_FALSE(world.far_density_jobs().Take(*block, 0, 0, 0, out));
+    World::FarFrozenCaptureWork work({0, out.size(), 0});
+    EXPECT_EQ(world.far_density_jobs().Take(*block, 0, 0, 0, out, work), TakeResult::NotReady);
+    EXPECT_EQ(work.counts().density, 0u);
 }
 
 TEST(FarDensityJobs, DroppingATileOrTheWorldDropsWhatIsWaiting) {
