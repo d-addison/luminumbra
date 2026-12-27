@@ -426,6 +426,10 @@ void ParseShapingBlock(const nlohmann::json& terrain,
         block.value("domain_warp_amplitude", shaping.domain_warp_amplitude);
     shaping.domain_warp_frequency =
         block.value("domain_warp_frequency", shaping.domain_warp_frequency);
+    shaping.crown_height_m = block.value("crown_height_m", shaping.crown_height_m);
+    shaping.crown_start = block.value("crown_start", shaping.crown_start);
+    shaping.crown_frequency = block.value("crown_frequency", shaping.crown_frequency);
+    shaping.crown_sharpness = block.value("crown_sharpness", shaping.crown_sharpness);
     shaping.continental_spline = ParseSplinePoints(block, "continental_spline");
     shaping.erosion_spline = ParseSplinePoints(block, "erosion_spline");
     shaping.peaks_spline = ParseSplinePoints(block, "peaks_spline");
@@ -439,7 +443,11 @@ void ParseShapingBlock(const nlohmann::json& terrain,
                      "domain_warp_frequency",
                      "continental_spline",
                      "erosion_spline",
-                     "peaks_spline"},
+                     "peaks_spline",
+                     "crown_height_m",
+                     "crown_start",
+                     "crown_frequency",
+                     "crown_sharpness"},
                     provenance,
                     warnings);
 }
@@ -554,12 +562,32 @@ nlohmann::json ResolveTerrainPresetDefaults(const nlohmann::json& preset) {
     return out;
 }
 
+namespace {
+// True when a preset carries any crown or river-terrace key, whatever its value.
+bool UsesLandforms(const nlohmann::json& preset) {
+    if (!JsonHasObject(preset, "generation_params"))
+        return false;
+    const auto& gen = preset["generation_params"];
+    auto any_key = [](const nlohmann::json& block, std::string_view prefix) {
+        if (!block.is_object())
+            return false;
+        for (const auto& item : block.items())
+            if (item.key().starts_with(prefix))
+                return true;
+        return false;
+    };
+    return (JsonHasObject(gen, "terrain") && gen["terrain"].contains("shaping") &&
+            any_key(gen["terrain"]["shaping"], "crown_")) ||
+           (gen.contains("features") && any_key(gen["features"], "river_terrace_"));
+}
+} // namespace
+
 nlohmann::json ResolveEffectivePreset(const nlohmann::json& preset, TerrainPresetUse use) {
     // Do not upgrade malformed, retired or future contracts into a valid one.
     if (const auto schema = preset.find("schema_rev");
         schema != preset.end() &&
         (!schema->is_number_integer() || *schema < kMinTerrainPresetSchemaRevision ||
-         *schema > kTerrainPresetSchemaRevision))
+         *schema > kLandformsPresetSchemaRevision))
         return preset;
     auto resolved = ResolveTerrainPresetDefaults(preset);
     if (!JsonHasObject(resolved, "generation_params") ||
@@ -573,7 +601,8 @@ nlohmann::json ResolveEffectivePreset(const nlohmann::json& preset, TerrainPrese
     if (revision != terrain.end() && revision->is_number_integer() &&
         (*revision == Systems::kClimateTerrainRevision ||
          *revision == Systems::kCaveRoofTerrainRevision))
-        resolved["schema_rev"] = kTerrainPresetSchemaRevision;
+        resolved["schema_rev"] =
+            UsesLandforms(resolved) ? kLandformsPresetSchemaRevision : kTerrainPresetSchemaRevision;
     else if (revision != terrain.end() && revision->is_number_integer() && *revision == 2)
         resolved["schema_rev"] = 8;
     else if (revision == terrain.end() || (revision->is_number_integer() && *revision == 1))
@@ -690,10 +719,10 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                                              ? source["schema_rev"].get<std::int64_t>()
                                              : kMinTerrainPresetSchemaRevision;
     if (schema_revision < kMinTerrainPresetSchemaRevision ||
-        schema_revision > kTerrainPresetSchemaRevision) {
+        schema_revision > kLandformsPresetSchemaRevision) {
         result.errors.push_back("world preset schema revision out of range: supported " +
                                 std::to_string(kMinTerrainPresetSchemaRevision) + ".." +
-                                std::to_string(kTerrainPresetSchemaRevision) + ", found " +
+                                std::to_string(kLandformsPresetSchemaRevision) + ", found " +
                                 std::to_string(schema_revision) + ": " + provenance);
         return result;
     }
@@ -816,6 +845,22 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                                 " requires preset schema revision 9: " + provenance);
         return result;
     }
+    if (UsesLandforms(source) && schema_revision < kLandformsPresetSchemaRevision) {
+        result.errors.push_back(
+            "crown_* and river_terrace_* settings require preset schema revision " +
+            std::to_string(kLandformsPresetSchemaRevision) + ": " + provenance);
+        return result;
+    }
+    if (features.value("river_terrace_step_m", 0.0) > 0.0 &&
+        !features.value("rivers_enabled", false)) {
+        result.errors.push_back("river_terrace_step_m needs rivers_enabled: " + provenance);
+        return result;
+    }
+    if (const double step = features.value("river_terrace_step_m", 0.0); step > 0.0 && step < 1.0) {
+        result.errors.push_back("river_terrace_step_m must be 0 (off) or at least 1: " +
+                                provenance);
+        return result;
+    }
     // Missing optional blocks retain historical off semantics in revision 6.
     const bool shipping_defaults = schema_revision >= 7;
     result.extras.hydro.enabled = shipping_defaults;
@@ -855,6 +900,10 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         params.continental_spline = shaping.continental_spline;
         params.erosion_spline = shaping.erosion_spline;
         params.peaks_spline = shaping.peaks_spline;
+        params.crown_height_m = shaping.crown_height_m;
+        params.crown_start = shaping.crown_start;
+        params.crown_frequency = shaping.crown_frequency;
+        params.crown_sharpness = shaping.crown_sharpness;
     }
 
     // Hydro block: versioned hydraulic/thermal relief, with explicit off preserved.
@@ -922,6 +971,12 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         params.river_pv_min = features.value("river_pv_min", params.river_pv_min);
         params.river_pv_max = features.value("river_pv_max", params.river_pv_max);
         params.river_max_carve = features.value("river_max_carve", params.river_max_carve);
+        params.river_terrace_step_m =
+            features.value("river_terrace_step_m", params.river_terrace_step_m);
+        params.river_terrace_min_influence =
+            features.value("river_terrace_min_influence", params.river_terrace_min_influence);
+        params.river_terrace_riser =
+            features.value("river_terrace_riser", params.river_terrace_riser);
     }
     // Lakes: the resolver supplies the versioned missing-field choice.
     params.lakes_enabled = features.value("lakes_enabled", false);
@@ -987,17 +1042,23 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                     result.warnings);
     WarnUnknownKeys(features,
                     "generation_params.features",
-                    {"caves_enabled",          "cave_frequency",        "cave_threshold",
-                     "cave_carve_value",       "rivers_enabled",        "structures_enabled",
-                     "river_frequency",        "river_depth",           "river_pv_min",
-                     "river_pv_max",           "river_max_carve",       "lakes_enabled",
-                     "lake_frequency",         "lake_threshold",        "lake_depth",
-                     "lake_max_carve",         "lake_bank_offset",      "cliffs_enabled",
-                     "cliff_frequency",        "cliff_threshold",       "cliff_step",
-                     "surface_breaks_enabled", "surface_break_density", "feature_cell_size",
-                     "max_feature_radius",     "carve_smoothness",      "entrance_min_cap",
-                     "spaghetti_frequency",    "spaghetti_thickness",   "worley_frequency",
-                     "worley_threshold"},
+                    {"caves_enabled",          "cave_frequency",
+                     "cave_threshold",         "cave_carve_value",
+                     "rivers_enabled",         "structures_enabled",
+                     "river_frequency",        "river_depth",
+                     "river_pv_min",           "river_pv_max",
+                     "river_max_carve",        "lakes_enabled",
+                     "river_terrace_step_m",   "river_terrace_min_influence",
+                     "river_terrace_riser",    "lake_frequency",
+                     "lake_threshold",         "lake_depth",
+                     "lake_max_carve",         "lake_bank_offset",
+                     "cliffs_enabled",         "cliff_frequency",
+                     "cliff_threshold",        "cliff_step",
+                     "surface_breaks_enabled", "surface_break_density",
+                     "feature_cell_size",      "max_feature_radius",
+                     "carve_smoothness",       "entrance_min_cap",
+                     "spaghetti_frequency",    "spaghetti_thickness",
+                     "worley_frequency",       "worley_threshold"},
                     provenance,
                     result.warnings);
 

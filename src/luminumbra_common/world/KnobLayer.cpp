@@ -396,6 +396,16 @@ nlohmann::json ApplyKnobLayer(const nlohmann::json& base, const KnobVector& knob
             out[jp] = inherited;
         }
     }
+    // River terraces require rivers; when wetness turns rivers off, turn them off too so
+    // the resulting preset stays valid, while leaving neutral presets and presets without
+    // river terraces untouched.
+    const auto rivers = GenPtr("features.rivers_enabled");
+    const auto river_terrace = GenPtr("features.river_terrace_step_m");
+    if (out.contains(rivers) && out.at(rivers).is_boolean() && !out.at(rivers).get<bool>() &&
+        out.contains(river_terrace) && out.at(river_terrace).is_number() &&
+        out.at(river_terrace).get<double>() > 0.0) {
+        out[river_terrace] = 0.0;
+    }
     return out;
 }
 

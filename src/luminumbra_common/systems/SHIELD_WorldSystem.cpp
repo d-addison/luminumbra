@@ -1856,6 +1856,8 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     const float erosion_01 = std::clamp((noise.erosion + 1.0f) * 0.5f, 0.0f, 1.0f);
     float ridge = EvaluateShapingSpline(m_params.peaks_spline, noise.peaks_valleys, 0.0f) *
                   m_params.peaks_amplitude * std::max(0.0f, 1.0f - erosion_01);
+    // Crown relief above the saturated peaks spline; 0 (no noise taken) unless a preset asks.
+    ridge += CrownHeight(world_x, world_z, noise.peaks_valleys, erosion_01);
 
     const bool climate_terrain = m_params.surface_sampling_revision >= kClimateTerrainRevision;
     float basin = 0.0f;
@@ -1926,6 +1928,9 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     if (m_params.rivers_enabled) {
         const float influence = RiverInfluenceFromNoise(world_x, world_z);
         sample.final_height -= RiverCarveAmount(sample.final_height, influence);
+        // River terraces come after the channel so they shape the bed itself; the water
+        // level is read from this height, so each tread holds one level pool.
+        sample.final_height = RiverTerracedBed(sample.final_height, influence);
     }
 
     // sinkhole/cave-mouth RIM depression. Dips the heightfield inside a
@@ -2373,6 +2378,54 @@ float SHIELD_WorldSystem::RiverCarveAmount(float final_height, float influence) 
         return 0.0f;
     }
     return std::min(final_height - channel_floor, m_params.river_max_carve * influence);
+}
+
+float SHIELD_WorldSystem::RiverTerracedBed(float carved_height, float influence) const {
+    const float step = m_params.river_terrace_step_m;
+    const float start = m_params.river_terrace_min_influence;
+    if (step <= 0.0f || influence <= start) {
+        return carved_height;
+    }
+    // Flat treads joined by risers, on the same bench grid as the cliff terraces, but the
+    // riser share of a step is the preset's own so rivers can fall in short cascades.
+    const float t = carved_height / step;
+    const float base = std::floor(t);
+    const float riser_end = 0.95f;
+    const float riser_start = riser_end - std::clamp(m_params.river_terrace_riser, 0.02f, 0.9f);
+    const float tread = (base + glm::smoothstep(riser_start, riser_end, t - base)) * step;
+    // The bed only drops, and never below the plain channel floor, so lowland channels at the
+    // sea plane keep their level and only the descending reaches turn into steps.
+    const float floor_level = std::min(carved_height, SEA_LEVEL - m_params.river_depth * influence);
+    const float bed = std::clamp(tread, floor_level, carved_height);
+    // Ramp over a narrow bank band (like CliffTerracedHeight) so the interior of the channel
+    // reaches weight 1 and sits on flat treads rather than staying sloped toward the thalweg.
+    const float band = std::min(0.15f, std::max(1e-3f, 1.0f - start));
+    const float weight = smoothstep01((influence - start) / band);
+    return carved_height + (bed - carved_height) * weight;
+}
+
+float SHIELD_WorldSystem::CrownHeight(float world_x,
+                                      float world_z,
+                                      float peaks_valleys,
+                                      float erosion_01) const {
+    if (m_params.crown_height_m <= 0.0f) {
+        return 0.0f;
+    }
+    const float span = std::max(1e-3f, 1.0f - m_params.crown_start);
+    const float rise = smoothstep01((peaks_valleys - m_params.crown_start) / span);
+    const float room = std::max(0.0f, 1.0f - erosion_01);
+    if (rise <= 0.0f || room <= 0.0f) {
+        return 0.0f;
+    }
+    // Seed +22 is free in the registry. Ridged noise: sharp spires and notched crowns, not a
+    // second plateau. Whole-number exponent by multiplication, so every platform agrees.
+    const float n = m_peaks_generator->GenSingle2D(
+        world_x * m_params.crown_frequency, world_z * m_params.crown_frequency, m_seed + 22);
+    const float ridge01 = std::clamp(0.5f + 0.5f * n, 0.0f, 1.0f);
+    float shaped = ridge01;
+    for (int power = 1; power < std::min(m_params.crown_sharpness, 4); ++power)
+        shaped *= ridge01;
+    return m_params.crown_height_m * rise * room * shaped;
 }
 
 std::unique_ptr<World::LakeField>
@@ -3196,14 +3249,18 @@ float SHIELD_WorldSystem::CoarseHeightFromShaped(float world_x,
     // with its neighbor (no new tile-boundary seam).
     const float r = static_cast<float>(sample_step) * 0.5f;
     float carve_sum = 0.0f;
+    float centre_influence = 0.0f;
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
             const float sx = world_x + static_cast<float>(dx) * r;
             const float sz = world_z + static_cast<float>(dz) * r;
-            carve_sum += RiverCarveAmount(h, RiverInfluenceFromNoise(sx, sz));
+            const float influence = RiverInfluenceFromNoise(sx, sz);
+            carve_sum += RiverCarveAmount(h, influence);
+            if (dx == 0 && dz == 0)
+                centre_influence = influence;
         }
     }
-    float result = h - carve_sum / 9.0f;
+    float result = RiverTerracedBed(h - carve_sum / 9.0f, centre_influence);
     //  rim depression — same single point-sample the near/grid paths apply, so
     // dolines dip the surface consistently into the far field.
     result -= SurfaceBreakRimDepression(world_x, world_z);

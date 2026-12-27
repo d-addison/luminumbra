@@ -180,6 +180,22 @@ Json Fixture(const TerrainSetting& spec) {
     }
     if (spec.path.starts_with("features.cliff"))
         f["cliff_threshold"] = 0;
+    if (spec.path.starts_with("terrain.shaping.crown")) {
+        base["schema_rev"] = 10;
+        auto& shaping = t["shaping"];
+        if (spec.path != "terrain.shaping.crown_height_m")
+            shaping["crown_height_m"] = 80;
+        if (spec.path != "terrain.shaping.crown_start")
+            shaping["crown_start"] = 0.1;
+    }
+    if (spec.path.starts_with("features.river_terrace")) {
+        base["schema_rev"] = 10;
+        f["rivers_enabled"] = true;
+        if (spec.path != "features.river_terrace_step_m")
+            f["river_terrace_step_m"] = 8;
+        if (spec.path != "features.river_terrace_min_influence")
+            f["river_terrace_min_influence"] = 0.05;
+    }
     if (spec.path.starts_with("terrain.hydro.")) {
         t["island_mask_enabled"] = false;
         t["hydro"]["talus_height"] = 0.5;

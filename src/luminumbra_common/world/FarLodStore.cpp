@@ -271,6 +271,20 @@ u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) 
         FnvMixValue(hash, params.cliff_threshold);
         FnvMixValue(hash, params.cliff_step);
     }
+    // crowns and river terraces: mixed ONLY when enabled, so every other world keeps its key.
+    if (params.crown_height_m > 0.0f) {
+        FnvMixValue(hash, static_cast<u8>(7));
+        FnvMixValue(hash, params.crown_height_m);
+        FnvMixValue(hash, params.crown_start);
+        FnvMixValue(hash, params.crown_frequency);
+        FnvMixValue(hash, params.crown_sharpness);
+    }
+    if (params.rivers_enabled && params.river_terrace_step_m > 0.0f) {
+        FnvMixValue(hash, static_cast<u8>(8));
+        FnvMixValue(hash, params.river_terrace_step_m);
+        FnvMixValue(hash, params.river_terrace_min_influence);
+        FnvMixValue(hash, params.river_terrace_riser);
+    }
     // mix the structure template content hash ONLY when structures are
     // enabled, so structure presets' pristine far tiles invalidate on a template
     // change while non-structure worlds keep byte-identical far-tile cache keys.

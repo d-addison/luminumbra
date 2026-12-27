@@ -16,6 +16,8 @@ FIXTURE = ROOT / "test/fixtures/saves/revision6-hills"
 NEW_PRESETS = {"mountains_band_limited.json", "green_karst.json", "stepped_rivers.json"}
 # Presets that sample climate terrain (surface sampling revision 4); every other one stays at 3.
 CLIMATE_PRESETS = {"default.json", "green_karst.json", "stepped_rivers.json"}
+# Presets that opt into revision-10 landforms (crowns or river terraces).
+LANDFORM_PRESETS = {"green_karst.json", "stepped_rivers.json"}
 
 
 def preset_checksum(preset):
@@ -94,7 +96,8 @@ class FrozenTerrainPresetsTests(unittest.TestCase):
     def test_historical_and_new_world_revisions_stay_separate(self):
         for path in SHIPPING.glob("*.json"):
             with self.subTest(preset=path.name):
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema_rev"], 9)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema_rev"],
+                                 10 if path.name in LANDFORM_PRESETS else 9)
                 self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["generation_params"]["terrain"]["surface_sampling_revision"],
                                  4 if path.name in CLIMATE_PRESETS else 3)
         manifest = json.loads((FROZEN / "sha256.json").read_text(encoding="utf-8"))

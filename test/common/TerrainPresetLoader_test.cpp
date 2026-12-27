@@ -252,7 +252,10 @@ TEST(TerrainPresetLoaderTest, EffectivePresetResolvesSelectorBeforeIdentityAndCo
                   loaded.preset_content_hash);
     }
     EXPECT_NE(hashes[0], hashes[1]);
-    for (const auto& schema : {nlohmann::json(5), nlohmann::json(10), nlohmann::json("8")}) {
+    for (const auto& schema :
+         {nlohmann::json(5),
+          nlohmann::json(Luminumbra::world::kLandformsPresetSchemaRevision + 1),
+          nlohmann::json("8")}) {
         auto invalid = current;
         invalid["schema_rev"] = schema;
         const auto resolved = ResolveEffectivePreset(invalid, TerrainPresetUse::NewWorld);
@@ -1211,7 +1214,9 @@ TEST(TerrainPresetLoaderTest, AllShippedPresetsLoadWithoutErrorsOrWarnings) {
                              "stepped_rivers"}) {
         std::ifstream input(PresetDir() / (std::string(name) + ".json"));
         ASSERT_TRUE(input.good()) << name;
-        EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), 9) << name;
+        const bool landforms =
+            std::string_view(name) == "green_karst" || std::string_view(name) == "stepped_rivers";
+        EXPECT_EQ(nlohmann::json::parse(input).at("schema_rev"), landforms ? 10 : 9) << name;
         const TerrainPresetLoadResult result =
             LoadTerrainPreset(PresetDir() / (std::string(name) + ".json"));
         EXPECT_TRUE(result.ok) << name;
