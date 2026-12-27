@@ -1548,6 +1548,10 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     if (seed) {
         m_seed = *seed;
     }
+    {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        m_chosen_start.reset();
+    }
 
     // Every bake holds the shared epoch, so none can publish offsets from the old
     // generators into the new cache. Samplers of the old world keep the old one.
@@ -8926,6 +8930,20 @@ void SHIELD_WorldSystem::process_completed_meshing_jobs(bool force) {
     // Drain publishable front batches in stable due order. Both job lanes must
     // finish before publication; explicit force drains ignore tick stamps.
     while (publish_front_meshing_batch(force)) {}
+}
+
+std::shared_ptr<const World::StartChoice> SHIELD_WorldSystem::CachedStart(
+    const std::function<std::shared_ptr<const World::StartChoice>()>& compute) const {
+    {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        if (m_chosen_start)
+            return m_chosen_start;
+    }
+    auto chosen = compute();
+    const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+    if (!m_chosen_start)
+        m_chosen_start = std::move(chosen);
+    return m_chosen_start;
 }
 
 void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {

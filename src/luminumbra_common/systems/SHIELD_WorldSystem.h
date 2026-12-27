@@ -59,6 +59,10 @@ namespace Luminumbra::world {
 class GameSession;
 }
 
+namespace Luminumbra::World {
+struct StartChoice;
+}
+
 namespace Luminumbra::Systems {
 
 class FarDensityBlock;
@@ -69,6 +73,19 @@ class WeatherSystem;                               // Weather-driven rain passth
 inline constexpr int kSurfaceSamplingRevision = 2; // Complete material and activation sampling.
 inline constexpr int kClimateTerrainRevision = 3;
 inline constexpr int kCaveRoofTerrainRevision = 4;
+// Opt-in rule for where a new world's player begins (generation_params.start). Absent, the start
+// is the ring search of World::TerrainSpawn, bit for bit. Present, the start is the first place
+// outward from the origin that has dry ground to walk away from and a landmark in sight a walk
+// of min_walk_s to max_walk_s away (see world/LandmarkStart.h). It does not shape terrain.
+struct StartLandmarkRule {
+    bool enabled = false;
+    float min_relief_m = 100.0f;
+    float min_walk_s = 300.0f;
+    float max_walk_s = 600.0f;
+    float search_radius_m = 1024.0f; // candidates lie within this distance of the origin
+    int max_candidates = 64;         // hard cap on candidates judged
+};
+
 struct TerrainGenParams {
     // The preset load result carries its immutable inputs through parameter
     // adoption (including GameSession create/open). Null retains direct loading.
@@ -259,6 +276,7 @@ struct TerrainGenParams {
     float hydro_evaporation = 0.20f;
     float hydro_sediment_capacity = 0.40f;
     float hydro_max_offset = 24.0f; // clamp |offset| (m)
+    StartLandmarkRule start;        // not terrain: where the player begins
 };
 
 // True when crease relief shapes the heights: from the climate-terrain revision on,
@@ -916,6 +934,12 @@ public:
     void debug_set_waterfall_crest_columns(std::vector<ChunkID> columns);
 
     // --- API for WorldGenViewer ---
+    // The start chosen for this seed and these params (World::ChooseStart), computed once.
+    // `compute` runs outside every world lock; two racing callers both compute and keep the first
+    // result, which is the same value. Cleared when the seed or params change.
+    std::shared_ptr<const World::StartChoice>
+    CachedStart(const std::function<std::shared_ptr<const World::StartChoice>()>& compute) const;
+
     const TerrainGenParams& get_params() const {
         return m_params;
     }
@@ -2209,6 +2233,8 @@ private:
 
     JobSystem* m_job_system;
     TerrainGenParams m_params;
+    mutable std::mutex m_chosen_start_mutex;
+    mutable std::shared_ptr<const World::StartChoice> m_chosen_start;
     int m_seed;
     std::shared_ptr<const World::LandmarkVolumes> m_landmarks;
 

@@ -115,6 +115,9 @@
       "cliff_threshold": -0.2,
       "cliff_step": 28.0,
       "cliff_frequency": 0.0011
+    },
+    "start": {
+      "landmark_in_sight": true
     }
   }
 }

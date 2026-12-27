@@ -1,11 +1,14 @@
 #include "diagnostics/MountainSurvey.h"
 #include "fixtures/TerrainFixtureParams.h"
+#include "world/LandmarkStart.h"
 #include "world/TerrainPresetLoader.h"
+#include "world/TerrainSpawn.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 #include <set>
@@ -15,6 +18,10 @@
 namespace {
 using namespace Luminumbra;
 using namespace Luminumbra::World::Mountains;
+
+// The geometry of these tests is a small flat map and a cone a few hundred metres off, which
+// is the 400 to 900 m window the survey used before it took the walking speed from the code.
+constexpr Window kShortWalk{100.0f, 400.0f, 900.0f};
 
 world::TerrainPresetLoadResult Candidate(const char* name) {
     const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
@@ -236,7 +243,7 @@ nlohmann::json LandmarkReport(std::size_t cells, float top, Between between = Be
     }
     JobSystem jobs;
     jobs.startup(kWorkers);
-    return Measure(grid, jobs).report.at("landmarks");
+    return Measure(grid, jobs, kShortWalk).report.at("landmarks");
 }
 
 TEST(MountainSurvey, LandmarkMustBeBigNearEnoughAndInSight) {
@@ -271,7 +278,7 @@ TEST(MountainSurvey, LandmarkSearchSeesEverySummitNotOnlyTheTallestThree) {
     AddCone(grid, 96, 58, 160);
     JobSystem jobs;
     jobs.startup(kWorkers);
-    const auto survey = Measure(grid, jobs);
+    const auto survey = Measure(grid, jobs, kShortWalk);
     ASSERT_EQ(survey.peaks.size(), 3u);
     for (const auto peak : survey.peaks) {
         EXPECT_GT(grid.cells[peak].height, 300.0f);
@@ -287,7 +294,7 @@ TEST(MountainSurvey, LandmarkSearchSeesEverySummitNotOnlyTheTallestThree) {
     AddCone(grid, 5, 5, 400);
     AddCone(grid, 115, 5, 390);
     AddCone(grid, 5, 115, 380);
-    EXPECT_EQ(Measure(grid, jobs).report.at("landmarks").at("with_landmark"), 0);
+    EXPECT_EQ(Measure(grid, jobs, kShortWalk).report.at("landmarks").at("with_landmark"), 0);
 }
 
 // Chunk-Y of the highest of the 17 x 17 one-metre samples over a 16 m column.
@@ -438,8 +445,8 @@ TEST(MountainSurvey, SpawnReachIsStraightLineNotTheLongestPathInAPocket) {
 nlohmann::json ReportFor(const Grid& grid, const Vec3& spawn) {
     JobSystem jobs;
     jobs.startup(kWorkers);
-    auto survey = Measure(grid, jobs);
-    survey.report["spawn"] = Spawn(spawn, grid, survey);
+    auto survey = Measure(grid, jobs, kShortWalk);
+    survey.report["spawn"] = Spawn(spawn, grid, survey, kShortWalk);
     return survey.report;
 }
 
@@ -507,6 +514,10 @@ TEST(MountainSurvey, TheRealStartIsJudgedApartFromTheLattice) {
     const auto hidden_report = ReportFor(grid, {0.0f, 10.0f, 0.0f});
     const auto& hidden = hidden_report.at("spawn").at("landmark");
     EXPECT_FALSE(hidden.at("found").get<bool>());
+    // The far cone is in the walking window and reached on foot; it is the hill in front
+    // of it that hides it, not a missing summit or a wall of water.
+    EXPECT_EQ(hidden.at("on_foot_in_window"), 1);
+    EXPECT_EQ(hidden.at("in_sight"), 0);
     EXPECT_NEAR(hidden.at("nearest_tall_summit_straight_m").get<float>(), 19 * 16.0f, 1.0f);
     const Requirements start{.start_landmark = true};
     EXPECT_TRUE(Failures(Judge(ReportFor(grid, {0.0f, 10.0f, 0.0f})), start).size() == 1u);
@@ -532,13 +543,14 @@ TEST(MountainSurvey, WalkableShareAndComponentsFollowTheSlopeLimit) {
     EXPECT_EQ(parts.at("largest_cells"), 19 * 41);
     EXPECT_NEAR(parts.at("largest_share_of_walkable").get<double>(), 0.5, 1e-9);
 }
+
 TEST(MountainSurvey, LandmarkExamplesSpanTheWalkLengthsNotTheFirstStartsScanned) {
     // The 36 starts of a 2.5 km map each walk a different distance to one hill.
     auto grid = FlatGrid(161);
     AddCone(grid, 125, 80, 400);
     JobSystem jobs;
     jobs.startup(kWorkers);
-    const auto landmarks = Measure(grid, jobs).report.at("landmarks");
+    const auto landmarks = Measure(grid, jobs, kShortWalk).report.at("landmarks");
     ASSERT_GT(landmarks.at("with_landmark").get<int>(), 4);
     const auto& examples = landmarks.at("examples");
     ASSERT_EQ(examples.size(), 4u);
@@ -549,5 +561,132 @@ TEST(MountainSurvey, LandmarkExamplesSpanTheWalkLengthsNotTheFirstStartsScanned)
     EXPECT_EQ(examples.back().at("path_m"), landmarks.at("path_m").at("max"));
     EXPECT_LT(examples.front().at("path_m").get<float>(),
               examples.back().at("path_m").get<float>());
+}
+// ---- The landmark start: one search, shared by every landscape that opts in.
+
+nlohmann::json CandidateJson(const char* name) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    std::ifstream file(root / "test/fixtures/worldgen/mountains" / name);
+    return nlohmann::json::parse(file);
+}
+
+world::TerrainPresetLoadResult Load(const nlohmann::json& preset) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    return world::LoadTerrainPresetFromJson(preset, root / "data", "mountain_survey_test");
+}
+
+TEST(MountainSurvey, AWalkDoesNotSqueezeThroughTheCornerOfTwoWalls) {
+    // A wall of blocked cells along x + z == 8 splits a 9 x 9 map. The one diagonal step across
+    // it passes between two blocked cells; with a cell of the wall open, the walk crosses.
+    constexpr std::size_t side = 9;
+    auto grid = FlatGrid(side);
+    std::vector<unsigned char> walkable(side * side, 1);
+    for (std::size_t i = 0; i < side; ++i) {
+        walkable[i * side + (side - 1 - i)] = 0;
+    }
+    const auto reaches = [&](const std::vector<unsigned char>& ground) {
+        std::vector<float> distance(grid.cells.size(), World::LandmarkSight::kUnreached);
+        std::vector<std::size_t> touched;
+        World::LandmarkSight::Walk(grid, ground, 0, 10000.0f, distance, touched);
+        return distance[side * side - 1] != World::LandmarkSight::kUnreached;
+    };
+    EXPECT_FALSE(reaches(walkable));
+    walkable[4 * side + 4] = 1;
+    EXPECT_TRUE(reaches(walkable));
+}
+
+TEST(MountainSurvey, TheDefaultWindowIsFiveToTenMinutesAtTheWalkingSpeed) {
+    // The survey and the start search must agree with the body step and with each other, or a
+    // start the search accepts could be refused by the survey that judges it.
+    const Window window;
+    EXPECT_FLOAT_EQ(window.near_m, ::luminumbra::body::kWalkSpeedMmS / 1000.0f * 300.0f);
+    EXPECT_FLOAT_EQ(window.far_m, ::luminumbra::body::kWalkSpeedMmS / 1000.0f * 600.0f);
+    const Systems::StartLandmarkRule rule;
+    EXPECT_FLOAT_EQ(rule.min_relief_m, window.min_relief_m);
+    EXPECT_FLOAT_EQ(rule.min_walk_s * World::LandmarkSight::kWalkSpeedMS, window.near_m);
+    EXPECT_FLOAT_EQ(rule.max_walk_s * World::LandmarkSight::kWalkSpeedMS, window.far_m);
+}
+
+TEST(MountainSurvey, APresetWithoutTheStartBlockKeepsTheRingSearchStart) {
+    auto preset = CandidateJson("ridgeline.json");
+    preset.at("generation_params").erase("start");
+    const auto loaded = Load(preset);
+    ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+    EXPECT_FALSE(loaded.params.start.enabled);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const Generator generator(&jobs, nullptr, loaded.params, 424242);
+    const auto start = World::TerrainSpawn(generator);
+    const auto legacy = World::LegacyTerrainSpawn(generator);
+    EXPECT_EQ(start, legacy);
+    // The same preset with the block is a different start rule, on the same terrain.
+    preset["generation_params"]["start"] = {{"landmark_in_sight", true}};
+    const auto opted = Load(preset);
+    ASSERT_TRUE(opted.ok) << testing::PrintToString(opted.errors);
+    EXPECT_TRUE(opted.params.start.enabled);
+    EXPECT_EQ(opted.params.peaks_amplitude, loaded.params.peaks_amplitude);
+}
+
+TEST(MountainSurvey, TheStartBlockRefusesValuesNoSearchCouldUse) {
+    auto preset = CandidateJson("ridgeline.json");
+    const auto refused = [&](const nlohmann::json& block) {
+        preset["generation_params"]["start"] = block;
+        return !Load(preset).ok;
+    };
+    EXPECT_FALSE(refused({{"landmark_in_sight", true}, {"max_candidates", 64}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"max_candidates", 0}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"max_candidates", 100000}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"min_walk_s", 600}, {"max_walk_s", 300}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"search_radius_m", 1.0e9}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"min_relief_m", -5}}));
+}
+
+TEST(MountainSurvey, TheChosenStartIsTheSameForEveryWorkerCountAndFreshWorld) {
+    auto preset = CandidateJson("massif.json");
+    preset["generation_params"]["start"] = {{"landmark_in_sight", true}, {"max_candidates", 24}};
+    const auto loaded = Load(preset);
+    ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const Generator host(&jobs, nullptr, loaded.params, 424243);
+    const Generator guest(&jobs, nullptr, loaded.params, 424243);
+    const auto one = World::SearchStart(host, 1);
+    const auto four = World::SearchStart(guest, 4);
+    EXPECT_EQ(one.position, four.position);
+    EXPECT_EQ(one.candidates, four.candidates);
+    EXPECT_EQ(one.rank, four.rank);
+    EXPECT_EQ(one.met, four.met);
+    EXPECT_EQ(one.summit, four.summit);
+    // World creation searches on a sampler with no job system; it must give the same start.
+    const Generator bare(nullptr, nullptr, loaded.params, 424243);
+    const auto alone = World::SearchStart(bare);
+    EXPECT_EQ(alone.position, one.position);
+    EXPECT_EQ(alone.rank, one.rank);
+    // The world's own answer is that same start, and it is ground a player can stand on.
+    EXPECT_EQ(World::TerrainSpawn(host), one.position);
+    EXPECT_EQ(World::TerrainSpawn(guest), one.position);
+    EXPECT_TRUE(World::ViableSpawn(host, one.position.x, one.position.z));
+    EXPECT_GT(one.position.y, host.GeneratedWaterAt(one.position.x, one.position.z).level);
+    EXPECT_FLOAT_EQ(one.position.y, host.GetTerrainHeightAt(one.position.x, one.position.z));
+}
+
+TEST(MountainSurvey, WhenTheCapEndsTheSearchTheBestStartIsKeptAndSaidToMissTheRule) {
+    // No summit is 5 km above any start, so the rule can never be met. The search must stop at
+    // its cap, and still give a start the player can stand on.
+    auto preset = CandidateJson("massif.json");
+    preset["generation_params"]["start"] = {
+        {"landmark_in_sight", true}, {"min_relief_m", 5000}, {"max_candidates", 3}};
+    const auto loaded = Load(preset);
+    ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const Generator generator(&jobs, nullptr, loaded.params, 424242);
+    const auto choice = World::SearchStart(generator);
+    EXPECT_FALSE(choice.met);
+    EXPECT_TRUE(choice.capped);
+    EXPECT_FALSE(choice.fallback);
+    EXPECT_EQ(choice.candidates, 3);
+    EXPECT_LT(choice.rank, World::kStartMaxRank);
+    EXPECT_TRUE(World::ViableSpawn(generator, choice.position.x, choice.position.z));
 }
 } // namespace

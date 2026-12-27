@@ -116,6 +116,9 @@
       "cliffs_enabled": false,
       "structures_enabled": true,
       "surface_breaks_enabled": true
+    },
+    "start": {
+      "landmark_in_sight": true
     }
   }
 }

@@ -4536,6 +4536,20 @@ GameSession::PrepareWorldCreation(const WorldPreparationOptions& options,
         prepared->error = "No dry walkable spawn within 1024 metres.";
         return prepared;
     }
+    if (params.start.enabled &&
+        params.surface_sampling_revision >= Systems::kClimateTerrainRevision) {
+        // The preset asked for a landmark in sight. World creation goes on with the best start
+        // the search found; say so, so a landscape that cannot give one is not silent.
+        const auto choice = World::ChooseStart(sampler);
+        if (!choice.met) {
+            LUMINUMBRA_CORE_WARN("Landmark start not met ({} of {} rules, {} candidates{}): "
+                                 "starting at the best candidate",
+                                 choice.rank,
+                                 World::kStartMaxRank,
+                                 choice.candidates,
+                                 choice.capped ? ", cap reached" : "");
+        }
+    }
     metadata.spawnPoint = Vec3(ground.x, ground.y + kSpawnEyeHeight, ground.z);
     prepared->metadata = std::move(metadata);
     prepared->preset = std::move(preset);

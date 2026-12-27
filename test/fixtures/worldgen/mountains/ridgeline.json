@@ -1,6 +1,6 @@
 {
   "name": "Mountainous (Ridgeline)",
-  "description": "Long sharp ridge lines with side valleys and low saddles",
+  "description": "Long sharp ridge lines with shallow side valleys and low saddles",
   "schema_rev": 9,
   "generation_params": {
     "terrain": {
@@ -68,9 +68,9 @@
             1
           ]
         ],
-        "ridge_amplitude": 170,
+        "ridge_amplitude": 140,
         "ridge_frequency": 0.0006,
-        "ridge_width": 0.24,
+        "ridge_width": 0.38,
         "ridge_variation": 0.55,
         "gorge_depth": 9,
         "gorge_frequency": 0.0012,
@@ -112,6 +112,9 @@
       "cliffs_enabled": true,
       "structures_enabled": true,
       "surface_breaks_enabled": true
+    },
+    "start": {
+      "landmark_in_sight": true
     }
   }
 }

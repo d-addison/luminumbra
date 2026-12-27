@@ -6,6 +6,12 @@ import unittest
 WORLD = Path(__file__).resolve().parents[1] / "src/luminumbra_common/world"
 
 
+# The start block says where the player begins; it is not a terrain response, so it is not in
+# the registry. Its vocabulary is pinned on its own below, and by the engine guide.
+START_KEYS = {"landmark_in_sight", "min_relief_m", "min_walk_s", "max_walk_s",
+              "search_radius_m", "max_candidates"}
+
+
 def recognized(source):
     """Use both the loader's unknown-key audit and direct typed reads."""
     keys = set()
@@ -23,7 +29,13 @@ def recognized(source):
         for name in re.findall(r'(?:block\s*(?:\.\s*(?:value|at|find|get)\(|\[)|ParseSplinePoints\(block,)\s*"(\w+)"', body):
             keys.add(scope + "." + name)
     keys -= {"terrain", "biomes", "features", "knob_layer", "terrain.shaping", "terrain.hydro"}
-    return keys
+    return {key for key in keys if key != "start" and not key.startswith("start.")}
+
+
+def start_vocabulary(source):
+    """The keys the loader audits inside generation_params.start."""
+    names = re.findall(r'WarnUnknownKeys\(\s*\w+,\s*"generation_params\.start",\s*\{([^}]+)\}', source)
+    return set(re.findall(r'"(\w+)"', names[0])) if names else set()
 
 
 def contract_rows():
@@ -54,6 +66,17 @@ class TerrainSettings(unittest.TestCase):
                          {"features.ghost"})
         extra = loader.replace('block.value("iterations",', 'block.at("unlisted"); block.value("iterations",')
         self.assertEqual(recognized(extra) - set(paths), {"terrain.hydro.unlisted"})
+
+    def test_start_block_vocabulary_is_audited_and_documented(self):
+        loader = (WORLD / "TerrainPresetLoader.cpp").read_text(encoding="utf-8")
+        guide = (WORLD.parents[2] / "docs/engine-guide.md").read_text(encoding="utf-8")
+        self.assertEqual(start_vocabulary(loader), START_KEYS)
+        section = guide.split("### Landmark start", 1)[1].split("### Settings contract", 1)[0]
+        for key in START_KEYS:
+            self.assertIn(f"`{key}`", section)
+        # A new key that nobody audited or documented must be caught.
+        self.assertEqual(start_vocabulary(loader.replace('"landmark_in_sight",', '"landmark_in_sight", "ghost",')) - START_KEYS,
+                         {"ghost"})
 
     def test_documented_responses(self):
         guide = (WORLD.parents[2] / "docs/engine-guide.md").read_text(encoding="utf-8")

@@ -62,7 +62,7 @@ struct TerrainShapingPreset {
 // 2.1 (gorge wall) times this index times the gradient of the belt noise, which is of
 // order one to three. Past the limit below the faces stand as walls over most of a
 // belt's width, so the loader warns; the cross-setting bound is measured on the
-// finished map by mountain_probe (--require-walkable). Candidates sit near 0.5.
+// finished map by mountain_probe (--require-walkable). The mountain candidates stay below 0.25.
 inline constexpr float kCreaseSlopeIndexWarn = 1.0f;
 inline float CreaseSlopeIndex(float size, float frequency, float width) {
     return size * frequency / std::max(width, 1e-3f);
