@@ -398,23 +398,28 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterWorkersFollowFundedInteriors) {
         ASSERT_EQ(water.sim_resolution(), 16);
         const auto crests = host->GetWorldSystem()->waterfall_crest_columns();
         ASSERT_FALSE(crests.empty());
+        ASSERT_TRUE(std::is_sorted(crests.begin(), crests.end()));
         EXPECT_EQ(host->GetWorldSystem()->waterfall_crest_scan_count(), 1u);
-        const auto check_crest_participation = [](const Systems::WaterSystem::RegionalWork& work,
-                                                  const Systems::RegionalWater::Columns& ring) {
-            if (work.visits.size() < work.global_windows) {
-                return true;
-            }
+        // Only an actual visited generated crest outside the anchor ring proves
+        // crest interiors ran (never treat visits.size() < global_windows as proof).
+        const auto visited_generated_crest = [&](const Systems::WaterSystem::RegionalWork& work,
+                                                 const Systems::RegionalWater::Columns& ring) {
             const auto ring_end = ring.ids.begin() + static_cast<std::ptrdiff_t>(ring.size);
             return std::any_of(work.visits.begin(), work.visits.end(), [&](Luminumbra::ChunkID id) {
-                return !std::binary_search(ring.ids.begin(), ring_end, id);
+                return !std::binary_search(ring.ids.begin(), ring_end, id) &&
+                       std::binary_search(crests.begin(), crests.end(), id);
             });
         };
         const auto initial_ring =
             Systems::RegionalWater::SelectColumns(anchors, {}, host->GetActiveRegionLedger());
         ASSERT_EQ(initial_ring.size, Systems::RegionalWater::kSimulationRingColumns);
         EXPECT_GT(water.regional_work().residents_visited, initial_ring.size);
-        bool crest_participated = check_crest_participation(water.regional_work(), initial_ring);
-        for (int step = 1; step < 5; ++step) {
+        bool crest_participated = visited_generated_crest(water.regional_work(), initial_ring);
+        constexpr int kMinObservationSteps = 4;
+        constexpr int kMaxObservationSteps = 64;
+        for (int step = 1;
+             step <= kMaxObservationSteps && (step <= kMinObservationSteps || !crest_participated);
+             ++step) {
             SCOPED_TRACE(step);
             const auto ring =
                 Systems::RegionalWater::SelectColumns(anchors, {}, host->GetActiveRegionLedger());
@@ -440,7 +445,7 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterWorkersFollowFundedInteriors) {
             EXPECT_EQ(gate.Checked(), parallel);
             EXPECT_EQ(gate.Claimed(), parallel);
             EXPECT_EQ(water.regional_worker_cells() > 0, parallel);
-            crest_participated = crest_participated || check_crest_participation(work, ring);
+            crest_participated = crest_participated || visited_generated_crest(work, ring);
         }
         EXPECT_TRUE(crest_participated);
     }
