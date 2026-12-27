@@ -182,7 +182,7 @@ class Measurements(unittest.TestCase):
         self.planes = {(row.split()[1], int(row.split()[2])):
                        (int(row.split()[3]), int(row.split()[4]), row.split()[5])
                        for row in self.reference_rows()}
-        rows = [(self.root / "reset.log").read_text(), "motion_gpu Hardware\n"]
+        rows = [(self.root / "reset.log").read_text(encoding="utf-8"), "motion_gpu Hardware\n"]
         for name in m.RESETS:
             for i in range(7):
                 w, h, ow, oh = m.extents(name, i)
@@ -204,7 +204,7 @@ class Measurements(unittest.TestCase):
 
     def test_missing_case_visible_window_software_and_storage(self):
         self.matrix()
-        output = (self.root / "reset.log").read_text()
+        output = (self.root / "reset.log").read_text(encoding="utf-8")
         for case in m.RESETS:
             with self.subTest(case=case), self.assertRaises(ValueError):
                 self.output("reset.log", output.replace("motion_hidden " + case, "visible"))
@@ -216,7 +216,7 @@ class Measurements(unittest.TestCase):
 
     def temporal_fixture(self):
         self.matrix()
-        with (self.root / "contract.log").open("a") as log:
+        with (self.root / "contract.log").open("a", encoding="utf-8") as log:
             log.writelines(self.reference_rows())
         self.output("inventory.log", "")
         self.output("inventory.err", "Ran 7 tests in 1s\nOK\n")
@@ -272,7 +272,7 @@ class Measurements(unittest.TestCase):
                         self.check()
                     first.write_bytes(first_data)
                     second.write_bytes(second_data)
-        rows = (self.root / "contract.log").read_text().splitlines(keepends=True)
+        rows = (self.root / "contract.log").read_text(encoding="utf-8").splitlines(keepends=True)
         for change, kept in (("missing", [r for r in rows if "motion_plane gait 3 " not in r]),
                              ("repeated", rows + [r for r in rows if "motion_plane gait 3 " in r]),
                              ("none", [r for r in rows if "motion_plane" not in r])):
@@ -307,7 +307,7 @@ class Measurements(unittest.TestCase):
         self.prepare("tsan")
         with self.assertRaisesRegex(ValueError, "instrumentation"):
             self.publish()
-        with (self.root / "wake.log").open("a") as log:
+        with (self.root / "wake.log").open("a", encoding="utf-8") as log:
             log.write("thread_sanitizer active\n")
         record = self.publish()
         self.assertEqual(self.check(), record)
@@ -320,12 +320,12 @@ class Measurements(unittest.TestCase):
         for phase, count, idle in (("busy", 1, 5), ("idle", 0, 95)):
             self.output(phase + ".steps.tsv", "step\t123\t456\tdispatch_probe\t0\t2\t102\t50\n")
             self.save(phase + "-load.json", dict(workers=count, first=[0, 0], last=[100, idle]))
-            with (self.root / (phase + ".log")).open("a") as log:
+            with (self.root / (phase + ".log")).open("a", encoding="utf-8") as log:
                 for i in range(4096):
                     log.write(f"dispatch_ns {i} 20000000 1 1 1\n")
         self.assertEqual(self.publish()["result"]["idle"]["condition"]["over_20ms"], 4096)
         # A run whose processor clock never advanced measured nothing about processor time.
-        original = (self.root / "busy.log").read_text()
+        original = (self.root / "busy.log").read_text(encoding="utf-8")
         self.output("busy.log", original.replace(" 20000000 1 1 1", " 20000000 0 1 0"))
         with self.assertRaisesRegex(ValueError, "no processor time"):
             self.check()
@@ -352,7 +352,7 @@ class Measurements(unittest.TestCase):
                 artifacts=artifacts))
         for mode in range(3):
             samples.extend(f"inspection_ns {mode} {i} 50 3 {i:016x}\n" for i in range(1, 31))
-        with (self.root / "inspection.log").open("a") as log:
+        with (self.root / "inspection.log").open("a", encoding="utf-8") as log:
             log.writelines(samples)
         self.assertGreater(self.publish()["result"]["recording"]["bytes"], 0)
         self.save("frame-1/modules.json", {"game": "2"})
@@ -381,7 +381,7 @@ class Measurements(unittest.TestCase):
             self.check()
         self.save("frame-1/manifest.json", doc)
         path = self.root / "inspection.log"
-        self.output(path, path.read_text().replace(samples[-1], "inspection_ns 2 30 50 3 abc\n"))
+        self.output(path, path.read_text(encoding="utf-8").replace(samples[-1], "inspection_ns 2 30 50 3 abc\n"))
         with self.assertRaisesRegex(ValueError, "simulation mismatch"):
             self.check()
 
@@ -419,10 +419,10 @@ class Measurements(unittest.TestCase):
                          ("\tserver_tick\t5\t", "\tsession_apply_tick\t5\t"),
                          ("\tserver_tick\t1\t", "\tserver_tick\t0\t")):
             with self.subTest(change=new):
-                path.write_text(text.replace(old, new, 1))
+                path.write_text(text.replace(old, new, 1), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "damaged step"):
                     self.check()
-        path.write_text(text + text.splitlines()[0].replace("\t1\t", "\t9\t", 1) + "\n")
+        path.write_text(text + text.splitlines()[0].replace("\t1\t", "\t9\t", 1) + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "damaged step"):
             self.check()
         path.write_bytes(original)

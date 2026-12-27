@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -17,7 +18,7 @@ from test_check_item import Evidence
 
 
 class Publisher(Evidence):
-    processor = shutil.which("asset_processor")
+    processor = os.environ.get("ASSET_PROCESSOR") or shutil.which("asset_processor")
 
     def test_real_publisher_generation(self):
         source = self.root/"source"

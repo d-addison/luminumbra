@@ -881,7 +881,7 @@ class PlantGrowthTests(unittest.TestCase):
         self.compare(reason)
         run = subprocess.run(command, text=True, capture_output=True)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertEqual(json.loads(run.stdout)["findings"][0]["rule_id"], reason)
+        self.assertEqual(json.loads(run.stdout)["findings"][0]["rule_id"], "plant.order_range")
 
     def test_zero_subset_and_finished_predecessor(self):
         # The finished quad spans both axes. Its two initial vertices form a flat line.

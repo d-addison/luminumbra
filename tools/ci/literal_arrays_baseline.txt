@@ -13,7 +13,6 @@ src/luminumbra_common/authoring/PrefabDigest.cpp state
 src/luminumbra_common/body/BodyIntent.h kVerbTable
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
 src/luminumbra_common/core/DeterministicScriptMath.cpp coefficients
-src/luminumbra_server/HeavyComparison.h fields
 test/ai/creature_identity_test.cpp expected
 test/audio/audio_physics_binding_test.cpp wave
 test/audio/audio_physics_binding_test.cpp wave
@@ -30,7 +29,6 @@ test/common/FieldPageState_test.cpp points
 test/common/GameSessionHeadlessWorld_test.cpp invalid
 test/common/GameSessionHeadlessWorld_test.cpp mutations
 test/common/HeavyComparison_test.cpp fields
-test/common/HeavyComparison_test.cpp mutations
 test/common/HeavyComparison_test.cpp table
 test/common/IntegerPrimitives_test.cpp edges
 test/common/IntegerPrimitives_test.cpp edges

@@ -176,7 +176,7 @@ class Mesh:
 
     def skin_weights(self) -> np.ndarray:
         """Each vertex's four weights as the renderer reads them: bytes over 255, in float32."""
-        return self.vertices["weights"].astype(F32) / F32(255)
+        return self.vertices["weights"].astype(np.float32) / np.float32(255)
 
 
 def all_finite(values: np.ndarray, chunk: int = 1 << 18) -> bool:
@@ -294,10 +294,10 @@ def sin_poly(x: np.ndarray) -> np.ndarray:
 
 def det_sin(x: np.ndarray) -> np.ndarray:
     """DeterministicMath::Sin: reduce to [-pi, pi], fold to [-pi/2, pi/2], minimax polynomial."""
-    k = np.trunc(x * INV_TWO_PI + np.where(x >= 0, HALF, -HALF)).astype(F32)
+    k = np.trunc(x * INV_TWO_PI + np.where(x >= 0, HALF, -HALF)).astype(np.float32)
     r = x - k * TWO_PI
     folded = np.where(r > HALF_PI, PI - r, np.where(r < -HALF_PI, -PI - r, r))
-    return sin_poly(folded.astype(F32))
+    return sin_poly(folded.astype(np.float32))
 
 
 def atan_unit(x: np.ndarray) -> np.ndarray:
@@ -322,7 +322,7 @@ def det_atan2(y: np.ndarray, x: np.ndarray) -> np.ndarray:
         [x > 0, (x < 0) & (y >= 0), x < 0, y > 0, y < 0],
         [ratio, ratio + PI, ratio - PI, HALF_PI, -HALF_PI],
         ZERO,
-    ).astype(F32)
+    ).astype(np.float32)
 
 
 def slerp_quat(a: np.ndarray, b: np.ndarray, u: np.ndarray) -> np.ndarray:
@@ -432,7 +432,7 @@ def multiply(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def frame_times(duration: F32, frames: int) -> np.ndarray:
     """Evenly spaced times around a clip as float32, the clock SamplePose reads."""
-    return (np.arange(frames) / frames * float(duration)).astype(F32)
+    return (np.arange(frames) / frames * float(duration)).astype(np.float32)
 
 
 def pose_palette(
@@ -486,7 +486,7 @@ def pose_palette(
 def morph_positions(base: np.ndarray, deltas: np.ndarray, weights: np.ndarray) -> np.ndarray:
     """The vertex shader's `position += weight * delta` for each target in turn: byte weights
     over 255, in float32. `deltas` is (targets, vertices, 3)."""
-    base = base.astype(F32)
+    base = base.astype(np.float32)
     for delta, weight in zip(deltas, weights, strict=True):
         if weight:
             base = base + (F32(weight) / F32(255)) * delta

@@ -39,6 +39,7 @@ def findings(source, filename="<source>"):
     path_classes = {"Path"}
     pathlib_modules = {"pathlib"}
     os_modules = {"os"}
+    binary_modules = {"wave"}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -54,6 +55,8 @@ def findings(source, filename="<source>"):
                     pathlib_modules.add(alias.asname or alias.name)
                 if alias.name == "os":
                     os_modules.add(alias.asname or alias.name)
+                if alias.name == "wave":
+                    binary_modules.add(alias.asname or alias.name)
 
     def path_class(node):
         return ((isinstance(node, ast.Name) and node.id in path_classes)
@@ -73,8 +76,8 @@ def findings(source, filename="<source>"):
             if method not in {"read_text", "write_text", "open"}:
                 continue
             owner = function.value
-            # os.open accepts descriptor flags, never a text encoding.
-            if isinstance(owner, ast.Name) and owner.id in os_modules:
+            # os.open and wave.open never take a text encoding.
+            if isinstance(owner, ast.Name) and (owner.id in os_modules or owner.id in binary_modules):
                 continue
             # self.open()/cls.open() are the class's own helpers (test fixtures
             # define them); adding encoding= there raises TypeError.

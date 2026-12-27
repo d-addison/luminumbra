@@ -2955,7 +2955,9 @@ class SessionUsabilitySourceContract(unittest.TestCase):
                             adoption.index("m_worldUsable = true;"))
             self.assertIn("ResetWorldSystems();", adoption)
         creation = self.function(source, "AdoptCreatedWorld")
-        metadata_failure = creation.split("if (!transient && !SaveWorldMetadataTo(GetWorldSaveDir(), artifacts))", 1)[1]
+        metadata_failure = re.split(
+            r"if \(!transient &&\s+!SaveWorldMetadataTo\(GetWorldSaveDir\(\), artifacts",
+            creation, maxsplit=1)[1]
         self.assertLess(metadata_failure.index("m_worldUsable = false;"),
                         metadata_failure.index("return false;"))
         prepare = self.function(source, "PrepareWorldLoad")

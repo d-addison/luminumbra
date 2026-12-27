@@ -66,8 +66,8 @@ class PatchIntegrationTests(unittest.TestCase):
         self.assertEqual(source.count("NAME JoltStartupPatchContract"), 1)
         # Execute the production registration alone: no native targets, compiler
         # probes, dependency configuration or CTest execution.
+        self.assertIn("find_package(Python3 COMPONENTS Interpreter REQUIRED)", source)
         registration = re.search(
-            r"find_package\(Python3 COMPONENTS Interpreter REQUIRED\)\s+"
             r"add_test\(NAME JoltStartupPatchContract[^)]*\)\s+"
             r"set_tests_properties\(JoltStartupPatchContract[^)]*\)", source)
         self.assertIsNotNone(registration)
@@ -77,6 +77,7 @@ class PatchIntegrationTests(unittest.TestCase):
             "cmake_minimum_required(VERSION 3.20)\n"
             "project(JoltStartupRegistration LANGUAGES NONE)\n"
             "enable_testing()\n"
+            "find_package(Python3 COMPONENTS Interpreter REQUIRED)\n"
             f'set(CMAKE_SOURCE_DIR "{ROOT.as_posix()}")\n'
             + registration.group(0) + "\n", encoding="utf-8")
         build = project / "build"

@@ -20,6 +20,7 @@ STARTUP_PARSERS = (
     "src/luminumbra_server/main_server.cpp",
     "src/luminumbra_client/main_client.cpp",
     "src/luminumbra_client/core/RuntimeScenarioConfig.cpp",
+    "src/luminumbra_client/app/ProfileFlight.h",
     "src/luminumbra_client/app/RenderMeasurement.h",
     "src/luminumbra_client/rendering/DiagnosticCapture.cpp",
     "src/luminumbra_client/app/HearthCapture.cpp",

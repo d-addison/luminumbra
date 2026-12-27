@@ -13,6 +13,7 @@ function(luminumbra_cli_value_options output)
     endif()
     list(APPEND _parsers
         src/luminumbra_client/core/RuntimeScenarioConfig.cpp
+        src/luminumbra_client/app/ProfileFlight.h
         src/luminumbra_client/app/RenderMeasurement.h
         src/luminumbra_client/rendering/DiagnosticCapture.cpp)
     foreach(_parser IN LISTS _parsers)

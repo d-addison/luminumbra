@@ -79,11 +79,11 @@ class ShaderInventoryTests(unittest.TestCase):
     def test_repository_inventory_and_every_runtime_permutation(self):
         manifest = shaders.MANIFEST
         sources = shaders.inventory(ROOT / "res/shaders")
-        self.assertEqual(len(sources), 82)
+        self.assertEqual(len(sources), 83)
         self.assertIn("glass_motion.glsl", shaders.INCLUDES)
         self.assertIn('#include "glass_motion.glsl"', sources["glass_oit.frag"])
         units = shaders.compile_units(sources)
-        self.assertEqual(len(units), 121)
+        self.assertEqual(len(units), 122)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
         self.assertEqual({(unit.name, unit.variant) for unit in units}, set(shaders.variant_keys(manifest)))
         self.assertEqual({unit.name for unit in units if unit.defines},
@@ -108,7 +108,7 @@ class ShaderInventoryTests(unittest.TestCase):
             else:
                 self.assertEqual(unit.defines, ())
         by_stage = {stage: sum(unit.stage == stage for unit in units) for stage in shaders.STAGES}
-        self.assertEqual(by_stage, {"vert": 55, "frag": 55, "comp": 10, "geom": 1})
+        self.assertEqual(by_stage, {"vert": 55, "frag": 55, "comp": 11, "geom": 1})
 
     def test_enumeration_is_sorted_and_refuses_growth_deletion_and_unknown_extensions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -605,7 +605,7 @@ class DualShaderTests(unittest.TestCase):
                     patch.object(shaders, "link_program", return_value="") as link_one, \
                     redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(shaders.main(), 0)
-                for call, desktop_count in ((compile_one, 121), (link_one, 79)):
+                for call, desktop_count in ((compile_one, 122), (link_one, 80)):
                     self.assertEqual([c.kwargs["target"] for c in call.call_args_list if "target" in c.kwargs], targets)
                     self.assertEqual(call.call_count, len(targets) + (desktop_count if target == "dual" else 0))
                 self.assertIn("dual_compute for vulkan1.3", output.getvalue())
@@ -824,14 +824,14 @@ class ShaderLinkTests(unittest.TestCase):
         names = {program.name for program in programs}
         self.assertEqual(names, {name for name, _ in shaders.registry_entries(registry)} |
                          {unit.name[:-5] for unit in units if unit.stage == "comp"})
-        self.assertEqual(len(programs), 79)
+        self.assertEqual(len(programs), 80)
         # Ladder (3 programs), IDs, surface and their combined forms; one IDs variant for each
         # forward/material program, plus the capture-only ID, shadow, lighting and view variants.
         self.assertEqual(sum(bool(program.variant) for program in programs), 32)
         # The live particle billboard program has no geometry stage; only the legacy program does.
         geometry = [program for program in programs if any(unit.stage == "geom" for unit in program.units)]
         self.assertEqual([(program.name, program.variant) for program in geometry], [("magical_particles", "")])
-        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 10)
+        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 11)
         for program in programs:
             for unit in program.units:
                 self.assertTrue(any(unit is compiled for compiled in units))
@@ -1091,7 +1091,7 @@ class ShaderManifestTests(unittest.TestCase):
 
     def test_repository_manifest_loads_and_mirrors_the_registry(self):
         manifest = shaders.load_manifest()
-        self.assertEqual(len(manifest.programs), 47)
+        self.assertEqual(len(manifest.programs), 48)
         registry = shaders.read_source(ROOT / "test/rendering/pipeline_program_specs.h")
         self.assertEqual({program.name: program.stages for program in manifest.programs if program.registered},
                          dict(shaders.registry_entries(registry)))

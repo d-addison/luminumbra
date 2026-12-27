@@ -97,7 +97,7 @@ def commit_time(repository: Path, revision: str) -> int:
     """Seconds since the epoch at which the commit was made. Refuses a revision not in the repo."""
     try:
         done = subprocess.run(
-            ["git", "-C", str(repository), "show", "-s", "--format=%ct", f"{revision}^{{commit}}"],
+            ["git", "-C", str(repository), "show", "-s", "--format=%ct", f"{revision}^0"],
             capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"{repository}: cannot ask git: {error}") from error
@@ -261,7 +261,7 @@ def collect(directory: Path, repositories: dict[str, Path] | None = None) -> dic
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--template", type=Path, help="create an empty private evidence directory")
+    mode.add_argument("--template", type=Path, help="create an empty local capture directory")
     mode.add_argument("--seal", type=Path,
                       help="write the digests of the real files into a finished capture directory")
     mode.add_argument("--collect", type=Path, help="directory with completed preview and receipts")

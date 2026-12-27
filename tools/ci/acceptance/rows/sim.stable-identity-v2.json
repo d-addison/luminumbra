@@ -2,7 +2,7 @@
   "id": "sim.stable-identity-v2",
   "source": "docs/distant-world.md#stable-simulation-identity",
   "statement": "The shared allocator supplies stable identities for plants and ecology participants in both region modes. Indexed plant snapshots and ecology checkpoints use those identities. Pre-v2 plant saves require conversion. Stable traversal of every ecology system remains separate work.",
-  "status": "partial",
+  "status": "covered",
   "evidence": [
     {
       "kind": "ctest",

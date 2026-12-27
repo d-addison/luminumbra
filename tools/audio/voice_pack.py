@@ -38,7 +38,7 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_CLIPS = 20000
 MAX_VOICES = 64
 MAX_MASKS = 16
-# The runtime filter a voice's mask may state (slice 9 of #3055): playback rate (pitch and speed
+# The runtime filter a voice's mask may state (#3055): playback rate (pitch and speed
 # together, like a slower tape), a low-pass cutoff and a gain offset. The engine applies exactly these.
 FILTER_PITCH_RATIO = (0.5, 2.0)
 FILTER_LOWPASS_HZ = (200.0, 20000.0)  # 20000 is "open": no filtering

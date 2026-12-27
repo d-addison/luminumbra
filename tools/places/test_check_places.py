@@ -208,20 +208,20 @@ class CheckPlacesTest(unittest.TestCase):
     def test_command_line_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             place, arrangement = Path(tmp) / "p.json", Path(tmp) / "a.json"
-            place.write_text(json.dumps(PLACE))
-            arrangement.write_text(json.dumps(good()))
+            place.write_text(json.dumps(PLACE), encoding="utf-8")
+            arrangement.write_text(json.dumps(good()), encoding="utf-8")
             tool = str(Path(cp.__file__))
             ok = subprocess.run([sys.executable, "-I", "-B", tool, str(place), str(arrangement)],
                                 capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             bad = good()
             bad["things"][0]["y_mm"] = 500
-            arrangement.write_text(json.dumps(bad))
+            arrangement.write_text(json.dumps(bad), encoding="utf-8")
             fail = subprocess.run([sys.executable, "-I", "-B", tool, str(place), str(arrangement)],
                                   capture_output=True, text=True)
             self.assertEqual(fail.returncode, 1)
             self.assertIn("floats", fail.stderr)
-            arrangement.write_text("{")
+            arrangement.write_text("{", encoding="utf-8")
             broken = subprocess.run([sys.executable, "-I", "-B", tool, str(place), str(arrangement)],
                                     capture_output=True, text=True)
             self.assertEqual(broken.returncode, 2)

@@ -143,7 +143,7 @@
     "res/shaders/config_constants.gen.glsl": "4632ff8bfe6c1e43ba0b6d8eb17d9e03904756bcbd33c23422a175bf90e55da0",
     "res/shaders/far_world_position.glsl": "23354aa38ddde84232b8249fc61c40a3783a0b463d58f3b635d5d96ddee13902",
     "res/shaders/foliage.frag": "404e4ab6f0e9ffcd5c9367d58d51123e944cbfbcde465cb9d25d6c5329b4a99e",
-    "res/shaders/foliage.vert": "fbfdfc850f2c034a87e368de61e1aca6998145921ffb63d6fbfa3a6c0012fa1b",
+    "res/shaders/foliage.vert": "8613a18bb0c0ef99ed4b35c4fc57f2f8c9e049f74e080b5d59210ab04f95e875",
     "res/shaders/g_buffer.frag": "2a15d119a6d9b0a4903741fe25c6fe3348e1d4016b22d1cd19863b62754c8dce",
     "res/shaders/g_buffer.vert": "68d5d61324c9415f8029dfcd0426e1f6f7236c4de8b5679604b62ba253e08840",
     "res/shaders/gbuffer_finish.glsl": "41d7ba2986452160e8294aa4136b42f2f4a7000a5b169ebb323d5caf46d32607",
@@ -170,7 +170,7 @@
     "res/shaders/tree_impostor.vert": "f9db118db56f4f18d87383472231e901b884402faf5e0af2bb45b1ad324d0028",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "6e623681547a049f25e56a57c6e36f5bb9aaa14579e7538405b6ff17619f53e6",
-    "test/rendering/shader_scene_render_test.cpp": "44dd5810581f3ffc10b0681421d4d3361b04c0c83d4ecf81648f8b436f2e2d31"
+    "test/rendering/shader_scene_render_test.cpp": "46c5ac3d9d055468ce7c482947a300786e767be02c03443c07650a0f26c90c00"
   },
   "reference_capture": {
     "material": {

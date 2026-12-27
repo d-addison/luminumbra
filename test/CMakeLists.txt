@@ -1207,11 +1207,11 @@ add_test(NAME VoicePackExport COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_export.py")
 set_tests_properties(VoicePerformanceFormat VoicePackValidator VoicePackExport PROPERTIES
     LABELS "audio;tools" TIMEOUT 180 ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
-# The guard that speech code knows no name of any pack (slice 8 of #3055); the pack is made by the test.
+# The guard that speech code knows no name of any pack (#3055); the pack is made by the test.
 add_test(NAME SpeechNoNamesGuard COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/test_check_speech_no_names.py")
 set_tests_properties(SpeechNoNamesGuard PROPERTIES LABELS "audio;tools" TIMEOUT 60)
-# The mask filter fit (slice 9 of #3055), on a pair made by a known transform.
+# The mask filter fit (#3055), on a pair made by a known transform.
 add_test(NAME VoiceMaskFit COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_mask_fit.py")
 set_tests_properties(VoiceMaskFit PROPERTIES LABELS "audio;tools" TIMEOUT 120
@@ -6281,6 +6281,8 @@ if(Python3_FOUND)
     endif()
     add_test(NAME GameAssetAcquisition COMMAND "${Python3_EXECUTABLE}" -m unittest discover
         -s "${CMAKE_SOURCE_DIR}/tools/assets" -v)
+    set_tests_properties(GameAssetAcquisition PROPERTIES
+        ENVIRONMENT "ASSET_PROCESSOR=$<TARGET_FILE:asset_processor>;OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
     add_test(NAME ReleaseSbomInventory
         COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/release/test_sbom.py)
     set_tests_properties(ReleaseSbomInventory PROPERTIES LABELS "release;tools" TIMEOUT 120)

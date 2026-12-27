@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    from PIL import Image
+    from PIL.Image import open as open_image
     import mountain_survey_map as survey_map
 except ImportError:  # the map is a diagnostic; hosts without Pillow skip it
     survey_map = None
@@ -24,9 +24,9 @@ class SurveyMap(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             write_ppm(folder / "m.ppm", 201, 201, (40, 90, 40))
-            (folder / "r.json").write_text(json.dumps(report))
+            (folder / "r.json").write_text(json.dumps(report), encoding="utf-8")
             survey_map.main([str(folder / "r.json"), str(folder / "out.png")])
-            return Image.open(folder / "out.png").convert("RGB")
+            return open_image(folder / "out.png").convert("RGB")
 
     def test_markers_land_on_the_reported_metres(self):
         image = self.render({

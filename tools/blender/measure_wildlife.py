@@ -16,7 +16,7 @@ CREATURES = ROOT / "data/common/creatures"
 
 
 def resident_kib():
-    status = Path("/proc/self/status").read_text().splitlines()
+    status = Path("/proc/self/status").read_text(encoding="utf-8").splitlines()
     return int(next(line for line in status if line.startswith("VmRSS:")).split()[1])
 
 
@@ -69,7 +69,7 @@ def instance(source, index, row, pose):
 
 def main(output):
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    table = json.loads((CREATURES / "presentation.json").read_text())
+    table = json.loads((CREATURES / "presentation.json").read_text(encoding="utf-8"))
     result = {"blender": bpy.app.version_string, "empty_rss_kib": resident_kib(), "models": {}}
     sources = {}
     for name, row in table["models"].items():
@@ -78,7 +78,7 @@ def main(output):
     result["loaded_rss_kib"] = resident_kib()
     herd = []
     for name, row in sorted(table["species"].items()):
-        growth = json.loads((CREATURES / "species" / (name + ".json")).read_text())["growth"]
+        growth = json.loads((CREATURES / "species" / (name + ".json")).read_text(encoding="utf-8"))["growth"]
         for stage in ("young", "adult", "old"):
             instance(sources[row["model"]], len(herd), row, growth[stage])
             herd.append([name, stage, row["model"]])
@@ -87,7 +87,7 @@ def main(output):
         bpy.context.view_layer.update()
     result.update(herd=herd, frames=30, herd_rss_kib=resident_kib(),
                   peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    output.write_text(json.dumps(result, indent=2) + "\n")
+    output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("animals", len(herd), {k: v for k, v in result.items() if k != "herd"})
 
 

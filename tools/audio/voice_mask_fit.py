@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fits a voice mask's runtime filter from pairs of renderings of the same words (slice 9 of #3055).
+"""Fits a voice mask's runtime filter from pairs of renderings of the same words (#3055).
 
 A mask can be played two ways (docs/audio-voice-packs.md): as its own rendered clips, or as the base
 rendering run through the engine's runtime filter. The filter has three numbers, stated per voice and

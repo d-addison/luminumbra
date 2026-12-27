@@ -1056,7 +1056,7 @@ class Workflow(unittest.TestCase):
         save(self.root / "data/reedx.json", {"id": "reedx"})
         self.commit("data/reedx.json")
         self.git("checkout", "-q", "-b", "work")
-        stranger = self.git("commit-tree", "-m", "elsewhere", self.git("rev-parse", "HEAD^{tree}"))
+        stranger = self.git("commit-tree", "-m", "elsewhere", self.git("rev-parse", "HEAD:"))
         for name, base in (("a branch name", "main"),):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "survey base"):
                 self.journal.gathered(("look", None), 1, self.journal.events[0]["entries"], WHEN, WHEN, base)
@@ -1369,7 +1369,7 @@ class Workflow(unittest.TestCase):
         data["record"]["tool_trace"] = {"calls": 3}
         data["record"]["maker"]["build"] = "b7"
         data["record"]["findings"] = [dict(id="spot", severity="low", place="the edge", state="open",
-                                           ticket="T-9")]
+                                           ticket="note-9")]
         self.journal = self.journal.record(self.file(data))
         stored = read(self.journal.file)
         first = next(event for event in stored["events"] if "node_attempt" in event)
@@ -1387,7 +1387,7 @@ class Workflow(unittest.TestCase):
         blocks = [event["node_attempt"] for event in rewritten["events"] if "node_attempt" in event]
         self.assertEqual(blocks[0]["tool_trace"], {"calls": 3})
         self.assertEqual(blocks[0]["maker"]["build"], "b7")
-        self.assertEqual(blocks[0]["findings"][0]["ticket"], "T-9")
+        self.assertEqual(blocks[0]["findings"][0]["ticket"], "note-9")
         self.assertEqual(blocks[0]["proofs"][0]["media"], "text")
         self.assertEqual([block["number"] for block in blocks if block["node"] == "look"], [1])
         self.assert_valid_schema(self.journal)

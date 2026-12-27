@@ -135,7 +135,8 @@ class Catalogue(unittest.TestCase):
         self.refused("mismatched checker result")
 
     def test_fallback_is_bound_to_original_content(self):
-        row = dict(id="berries", mass_g=120, volume_ml=200, despawn_after=18000, payload=0,
+        row = dict(id="berries", kind="food", food_state="raw", keep_ticks=162000,
+                   mass_g=120, volume_ml=200, despawn_after=18000, payload=0,
                    sound="gourd_shell", fallback="berries", food_milli=120, stack=20)
         self.delivery.rename(self.root / "removed")
         self.approve()

@@ -132,7 +132,7 @@ def main(argv=None):
     parser.add_argument("--passes", action="store_true",
                         help="also mark ridge lines over 1500 m and their saddles")
     args = parser.parse_args(argv)
-    report = json.loads(args.report.read_text())
+    report = json.loads(args.report.read_text(encoding="utf-8"))
     image = draw_map(read_ppm(args.report.parent / report["map"]), report, args.passes)
     args.png.parent.mkdir(parents=True, exist_ok=True)
     image.save(args.png)

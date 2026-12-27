@@ -29,17 +29,33 @@ ROLES = {"player", "visitor", "villager"}
 # its two tools are stand-ins: they have no drawn model yet and use the plain fallback look.
 # Adding a render, a delivery directory or an approval always requires full admission.
 FALLBACK_ONLY = {
-    "berries": "1ebc0558014cc0fa20a71c6a7778c72daef1cdac697bb9bff567269380c77a2b",
-    "cooked-fish": "cf47019b870a1ffd1b746cc2ebe8c4c7198c6629e28d7dae58b643fdfde8a18d",
+    "baked-root": "ea6b99f43aa920b67a3a3b813189b571ddbf779628e22a1fad3f1cfea3fe1a02",
+    "bark-strip": "f9dcd934c3bcc8433a20f1f603e556761692c06a4b1092dacf7ae89ba17ccac0",
+    "basket": "8c940a915f63a528848b18cdae5bd418d79ffbbca1947ea8d34de0c7592747cf",
+    "berries": "1deee5625844a439fa0b3e9e8ff4bf5dbe70506d61968e0f072f65fc04f8edc2",
+    "burnt-food": "f60556c02cacb6e1c6aa4774ee8dd59fc3a5c1bd7500e163257c27c58a5457f8",
+    "cooked-fish": "529eb64036755ae7bdef95f552ccfa18ec341e0dd2f743eea74e94804a70c370",
+    "digging-stick": "fe39acc79f1c22e35318fce84c13b995b4b97364897a19077dd1a255e481e08a",
+    "dried-berries": "5d3a65364c9232efcd6ef0018cce23a46b4fb21d3a3c73a4d8c0b1aa067ec04d",
+    "dried-fish": "b7073f61c8572ed274b270fa67e3f41c7cc0930b45aca2940d37a9fa53804bc2",
+    "dried-greens": "cb23c26e51e6cd7bcaea465e627b226c48fc42fffb9f6460170fd09f2633754a",
     "farming-seed": "da0044a5ffacdd9922c88cbedf0da6b210e11ca9aa7a7477b1b5ae7ba04a831c",
-    "garden-greens": "78758d9b87e8d2c28c4c653e52917bab82914e832849637bc8c4abb3046320fb",
+    "fibre": "24bd296b52feead05405f54ecdaab40f764fd080d84ce10ebebcdbeb384f04a1",
+    "fire-lighter": "ab8014c81ddd8112457248c80658e0395a577b764c5bc580b017489a0863698e",
+    "fish-stew": "fdab20414f4b2993fbbedecde03ba437aaed2b885fc613399991d4c50914d037",
+    "garden-greens": "0aa79d85731fb54260cb884ec00d737cb14928b1a304329efd0aa197941ed98c",
+    "hatchet": "1ae20a2651b91fb671a2cdb4f2411aa33b196ada0f5c2507fb57f070b3756cc0",
+    "knife": "ddc7731c3856d4f914ab40a060009da7a2e5ef0d53be074e177a6b507b971160",
     "log": "8992f5902474891dcb9cbf1e548a28041477acb848b16d4939cf01accaa39b59",
     "power-cell": "67d27c72b938afb269634e9aec709d6d439b1ba288c925d2e7eceb92f3055e5b",
-    "raw-fish": "dfef64cf498ac33e6f889596318ff740a7a2a7c185a03b0906459fb56b5adca5",
+    "raw-fish": "eb39e251330e00c543177a99124be2f02ffccf65f2175a7011908f4f0fe28394",
     "relic-spade": "b61f29615cafe5e1bca6098a46b8f73f1808f34d05aa3f6e776c4a97305350cd",
     "relic-tamper": "01bb3baca608e3da474587de7b19382cb49d06f0930341a7cc7f531d599a4402",
+    "spear": "f551883d74d25b843b34410d80e3dc08faeeb9a086b2e7b678f237635ccaec43",
+    "stick": "6f53d44a05a4202fbf1798d33893c31e77e1d2d6d0e3532844b163225b041640",
     "stone": "e0eee071db4788f0f6d6c6650fba40d50fdc096e83025051e291b8f8c6720002",
-    "wild-root": "c8966c77094158f948deac62b122164c74c72caedb25b693259fefac2287409d",
+    "torch": "130d1f6e21b1e49765d0819ed65918d84bf5750ef49b6a214542d336d7cddd2c",
+    "wild-root": "125d29f47e3e167052cbc0ce41bd209bde9ab33dbcc981261d65fbe9fa9bc5b5",
 }
 
 
