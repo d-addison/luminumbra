@@ -11,6 +11,8 @@
 //    CompileRaceBiped. Peers must compile the same values, so changing one of these in the
 //    shipped table is an authority change.
 
+#include "../body/BipedGaits.h"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -53,9 +55,9 @@ struct RaceBody {
     // Build: capsule height while standing, crouching and prone.
     std::array<std::int32_t, 3> stance_heights_mm{1800, 1200, 600};
     // One left and one right foot contact per this much full-speed walking.
-    std::int32_t stride_mm = 3600;
+    std::int32_t stride_mm = body::kDefaultStrideMm;
     // Top speed when walking, sprinting, crouching and crawling.
-    std::array<std::int32_t, 4> speeds_mm_s{3600, 6000, 1800, 900};
+    std::array<std::int32_t, 4> speeds_mm_s = body::kBalancedSpeedsMmS;
     // Whether a new player can pick this race at the start of a world.
     bool selectable = false;
 };

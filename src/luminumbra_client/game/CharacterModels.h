@@ -111,9 +111,14 @@ public:
         return m_figures.size();
     }
     [[nodiscard]] const CharacterFigure* Find(std::string_view race, CharacterRole role) const;
-    // The race of the first pack, by name, or empty.
+    // Residents name one installed directory and require its own villager role.
+    [[nodiscard]] const CharacterFigure* FindResident(std::string_view pack) const;
+    // The race of the first player or visitor pack, by name, or empty.
     [[nodiscard]] std::string FirstRace() const {
-        return m_figures.empty() ? std::string{} : m_figures.front().race;
+        for (const auto& entry : m_figures)
+            if (entry.role != CharacterRole::Villager)
+                return entry.race;
+        return {};
     }
     // The texture files of every figure, in the order of their sets, to append after the
     // sets already loaded: `first` is the index the first of them gets.
@@ -139,6 +144,7 @@ public:
 
 private:
     struct Entry {
+        std::string pack;
         std::string race;
         CharacterRole role;
         std::unique_ptr<CharacterFigure> figure;

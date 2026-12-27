@@ -203,7 +203,7 @@ TEST(RaceBodies, AMissingEntryOrFileIsTheBodyOfBefore) {
     EXPECT_EQ(body.view_forward_mm, 90);
     EXPECT_EQ(body.stance_heights_mm, (std::array<std::int32_t, 3>{1800, 1200, 600}));
     EXPECT_EQ(body.stride_mm, 3600);
-    EXPECT_EQ(body.speeds_mm_s, (std::array<std::int32_t, 4>{3600, 6000, 1800, 900}));
+    EXPECT_EQ(body.speeds_mm_s, body::Tuning(body::BipedPreset::Balanced).speeds);
 }
 
 TEST(RaceBodies, AnEntryKeepsTheDefaultForEveryFieldItLeavesOut) {

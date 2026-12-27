@@ -148,6 +148,13 @@ const CharacterFigure* CharacterModels::Find(std::string_view race, CharacterRol
     return nullptr;
 }
 
+const CharacterFigure* CharacterModels::FindResident(std::string_view pack) const {
+    for (const auto& entry : m_figures)
+        if (entry.pack == pack && entry.role == CharacterRole::Villager)
+            return entry.figure.get();
+    return nullptr;
+}
+
 void CharacterModels::AssignTextureSets(std::int32_t first) {
     for (auto& entry : m_figures)
         entry.figure->m_texture_set = first + static_cast<std::int32_t>(entry.texture);
@@ -211,9 +218,13 @@ bool CharacterModels::LoadPack(const fs::path& directory,
         errors.push_back("character pack " + name + ": " + e.what());
         return false;
     }
-    if (std::ranges::any_of(m_figures, [&](const Entry& e) { return e.race == pack.race; })) {
-        errors.push_back("character pack " + name + ": race " + pack.race + " is already loaded");
-        return false;
+    const bool playable = pack.Resolve(CharacterRole::Player) != nullptr;
+    for (const auto& existing : m_figures) {
+        if (existing.pack == name ||
+            (playable && existing.race == pack.race && existing.role != CharacterRole::Villager)) {
+            errors.push_back("character pack " + name + ": duplicate pack or playable race");
+            return false;
+        }
     }
     std::vector<Entry> made;
     std::vector<TextureFiles> textures = m_textures;
@@ -278,6 +289,8 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             }
             if (!figure->Has(Move::Idle))
                 throw std::invalid_argument(std::string(RoleName(role)) + " has no idle clip");
+            if (role == CharacterRole::Villager && !figure->Has(Move::Walk))
+                throw std::invalid_argument("villager has no walk clip");
             // A locomotion clip plays at ground speed / the speed it was authored at, so the pack
             // has to say it: a clip without one would slide its feet, and a role is refused.
             const std::array<std::pair<Move, float>, 5> authored{
@@ -322,7 +335,7 @@ bool CharacterModels::LoadPack(const fs::path& directory,
                                                           textures.begin());
             if (texture == textures.size())
                 textures.push_back(files_here);
-            made.push_back({pack.race, role, std::move(figure), texture});
+            made.push_back({name, pack.race, role, std::move(figure), texture});
         }
     } catch (const std::exception& e) {
         errors.push_back("character pack " + name + ": " + e.what());

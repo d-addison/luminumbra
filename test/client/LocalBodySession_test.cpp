@@ -24,6 +24,7 @@
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/world/Residents.h"
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
@@ -33,6 +34,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -929,6 +931,47 @@ public:
 
 } // namespace
 
+TEST(PlayerStandInsTest, ResidentsUseSeparateSkinsAndWalkBetweenCommittedPoses) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    using Luminumbra::world::Resident;
+    std::array people{Resident{.id = 1, .pack = "one", .position_mm = {1000, 2000, 0}},
+                      Resident{.id = 2, .pack = "two", .position_mm = {3000, 2000, 0}}};
+    RecordingFigure one("one.lmesh", 5, 1.0f), two("two.lmesh", 8, 1.1f);
+    const auto resolve = [&](std::string_view pack) {
+        return pack == "one" ? &one : &two;
+    };
+    client::App::PlayerStandIns figures;
+    entt::registry scene;
+    constexpr float dt = 1.0f / body::kTickDivisor;
+    figures.UpdateResidents(scene, people, 1, dt, dt, resolve);
+    ASSERT_EQ(figures.size(), 2u);
+    EXPECT_FLOAT_EQ(one.last.speed, 0.0f);
+    people.front().position_mm[2] += 100;
+    figures.UpdateResidents(scene, people, 3, dt, dt, resolve);
+    EXPECT_NEAR(one.last.speed, 1.5f, 0.001f);
+    EXPECT_FLOAT_EQ(two.last.speed, 0.0f);
+    figures.UpdateResidents(scene, people, 3, 0, dt, resolve);
+    auto view = scene.view<SkinnedMeshComponent, TransformComponent, AnimationPlayerComponent>();
+    int count = 0;
+    for (auto entity : view) {
+        ++count;
+        const auto& tf = view.get<TransformComponent>(entity);
+        const auto& model = tf.position.x == 1.0f ? one : two;
+        const auto& mesh = view.get<SkinnedMeshComponent>(entity);
+        EXPECT_EQ(mesh.meshPath, model.mesh());
+        EXPECT_EQ(mesh.textureSet, model.textureSet());
+        EXPECT_FLOAT_EQ(tf.position.z, &model == &one ? 0.1f : 0.0f);
+        EXPECT_EQ(view.get<AnimationPlayerComponent>(entity).palette.size(), 32u);
+        EXPECT_EQ(view.get<AnimationPlayerComponent>(entity).skeleton, &model.skeleton());
+    }
+    EXPECT_EQ(count, 2);
+    figures.UpdateResidents(scene, {}, 4, dt, dt, resolve);
+    EXPECT_EQ(figures.size(), 0u);
+    EXPECT_TRUE(scene.view<SkinnedMeshComponent>().empty());
+}
+
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told
 // nothing of how the other player moves. Green: the model is drawn with its mesh, its textures
 // and its size, is posed from the body's speed and stance, and a player it has no model for
@@ -1254,6 +1297,8 @@ TEST(PlayerRaceChoice, TheShippedTableLetsAPlayerBeginAsLowheadOrDipsnoutOnly) {
     Luminumbra::Client::PlayerRace race;
     std::vector<std::string> errors;
     ASSERT_TRUE(race.Load(LUMINUMBRA_SOURCE_ROOT, errors));
+    EXPECT_FALSE(race.TryChoose("villager_a"));
+    EXPECT_FALSE(race.TryChoose("villager_b"));
     auto startable = race.Startable();
     std::ranges::sort(startable);
     EXPECT_EQ(startable, (std::vector<std::string>{"dipsnout", "lowhead"}));
@@ -1473,7 +1518,7 @@ TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
 }
 
 TEST(BodyShotDriver, TheStickGivesTheSpeedAskedForInTheStanceAskedFor) {
-    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const auto& speeds = luminumbra::game::DefaultRaceBody().speeds_mm_s;
     const auto pace = [&](BodyShotOptions::Stance stance, float speed) {
         return BodyShotDriver(Shot(stance, speed), speeds).PaceFor();
     };
@@ -1484,13 +1529,13 @@ TEST(BodyShotDriver, TheStickGivesTheSpeedAskedForInTheStanceAskedFor) {
     EXPECT_FALSE(pace(Stance::Stand, 3.6f).sprint);
     EXPECT_NEAR(pace(Stance::Stand, 6.0f).stick, 1.0f, 1e-4f);
     EXPECT_TRUE(pace(Stance::Stand, 6.0f).sprint); // above the walk, sprint is held
-    EXPECT_NEAR(pace(Stance::Crouch, 0.9f).stick, 0.5f, 1e-4f);
-    EXPECT_NEAR(pace(Stance::Crawl, 0.45f).stick, 0.5f, 1e-4f);
+    EXPECT_NEAR(pace(Stance::Crouch, static_cast<float>(speeds[2]) / 2000.0f).stick, 0.5f, 1e-4f);
+    EXPECT_NEAR(pace(Stance::Crawl, static_cast<float>(speeds[3]) / 2000.0f).stick, 0.5f, 1e-4f);
     EXPECT_FLOAT_EQ(pace(Stance::Stand, 0.0f).stick, 0.0f);
 }
 
 TEST(BodyShotDriver, PressesOncePerStageAndWaitsForTheBodyToAnswer) {
-    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const auto& speeds = luminumbra::game::DefaultRaceBody().speeds_mm_s;
     BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crawl), speeds);
     const auto crouch = static_cast<std::size_t>(client::InputAction::Crouch);
     EXPECT_TRUE(driver.Step({0, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
@@ -1506,7 +1551,7 @@ TEST(BodyShotDriver, PressesOncePerStageAndWaitsForTheBodyToAnswer) {
 }
 
 TEST(BodyShotDriver, AStanceTheBodyNeverTakesIsGivenUpNotPressedBack) {
-    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const auto& speeds = luminumbra::game::DefaultRaceBody().speeds_mm_s;
     BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crouch), speeds);
     int presses = 0;
     for (int i = 0; i < 400; ++i)

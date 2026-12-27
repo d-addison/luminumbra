@@ -374,6 +374,8 @@ bool WalkableTerrain(const std::array<std::int16_t, 3>& normal) {
 }
 
 bool WalkableContact(const SweepTarget& target, const std::array<std::int16_t, 3>& normal) {
+    if (target.kind == CandidateKind::BodyShape && target.role == kObstacleRole)
+        return false;
     return LayerContact(target) ? WalkableTerrain(normal) : Walkable(normal);
 }
 

@@ -263,12 +263,12 @@ inline bool Enter(Step& step,
                   const DistantPolicy& policy,
                   const CoarseGround& ground,
                   DistantPopulation& counts) {
-    if (!policy.Bounds())
+    if (!policy.Bounds() && !ground)
         return true;
     auto& c = step.next;
     const auto from = DistantPolicy::SquareAt(from_x, from_z);
     const auto to = DistantPolicy::SquareAt(c.x_mm, c.z_mm);
-    if ((from != to && !policy.SquareOpen(counts, to, step.predator)) ||
+    if ((policy.Bounds() && from != to && !policy.SquareOpen(counts, to, step.predator)) ||
         (ground && !ground(step.species, from_x, from_z, c.x_mm, c.z_mm))) {
         c.x_mm = from_x;
         c.z_mm = from_z;
@@ -277,7 +277,7 @@ inline bool Enter(Step& step,
         c.destination_z = step.owner.z;
         return false;
     }
-    if (from != to) {
+    if (policy.Bounds() && from != to) {
         policy.Leave(counts, from, step.predator);
         policy.Arrive(counts, to, step.predator);
     }

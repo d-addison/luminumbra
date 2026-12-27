@@ -2,16 +2,22 @@
 #include "../support/SessionJoinLink.h"
 #include "../support/WaterSchedulerFixture.h"
 
+#include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CombustionComponents.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
 #include "luminumbra_common/components/SoilComponents.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/net/SessionJoin.h"
+#include "luminumbra_common/persistence/ComponentMember.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/PlantDiseaseSystem.h"
+#include "luminumbra_common/world/Residents.h"
+#include "luminumbra_common/world/TerrainSpawn.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -73,6 +79,314 @@ protected:
             directory.root_string(), jobs, players, {}, {}, /*persistent=*/true);
     }
 };
+
+namespace body = luminumbra::body;
+using Luminumbra::world::Resident;
+using Luminumbra::world::Residents;
+
+class ResidentWorldTest : public SessionJoinWorldTest {
+protected:
+    SessionPlayers players;
+    std::vector<PlayerAvatar> avatars;
+    std::unique_ptr<GameSession> session;
+    const std::filesystem::path table = root.path() / Residents::kPath;
+
+    void SetUp() override {
+        SessionJoinWorldTest::SetUp();
+        std::filesystem::create_directories(table.parent_path());
+        std::filesystem::copy_file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / Residents::kPath,
+                                   table,
+                                   std::filesystem::copy_options::overwrite_existing);
+        session = FoliageSource(root, players);
+        session->ConfigureOwnerContinuation(avatars, 0, false, false);
+    }
+
+    bool Tick(std::vector<SessionEvent> events = {}, std::vector<SessionInput> inputs = {}) {
+        SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        record.inputs = std::move(inputs);
+        return Support::AdvanceSession(*session, avatars, players, record);
+    }
+
+    void Enter() {
+        ASSERT_TRUE(session->PlacedResidents().empty());
+        ASSERT_TRUE(Tick({Support::Arrival(kOwn, Support::StandingEye(*session, 100, 100))}));
+        ASSERT_EQ(session->PlacedResidents().size(), 2u);
+    }
+
+    void BindOwners(GameSession& receiver, const std::filesystem::path& save) const {
+        const auto bytes = Support::ReadClockTestFile(save / "world_info.json");
+        const auto info = nlohmann::json::parse(bytes);
+        const auto owners = info.at("owner_continuation").get<std::string>();
+        std::string error;
+        ASSERT_TRUE(receiver.BindSavedBodies(owners, error)) << error;
+    }
+
+    std::vector<Resident> Snapshot() const {
+        const auto people = session->PlacedResidents();
+        return {people.begin(), people.end()};
+    }
+};
+
+TEST_F(ResidentWorldTest, FirstArrivalPlacesTwoPeopleAndTheirWalkNeverDrifts) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto home = Snapshot();
+    EXPECT_EQ(home.front().pack, "villager_a");
+    EXPECT_EQ(home.back().pack, "villager_b");
+    EXPECT_EQ(home.back().position_mm[0] - home.front().position_mm[0], 2200);
+    const auto& world = *session->GetWorldSystem();
+    const auto origin = Luminumbra::World::TerrainSpawn(world);
+    for (const auto& person : home) {
+        const auto& p = person.position_mm;
+        const auto x = static_cast<float>(p[0]) / 1000;
+        const auto z = static_cast<float>(p[2]) / 1000;
+        EXPECT_LE(std::abs(x - origin.x), 14);
+        EXPECT_LE(std::abs(z - origin.z - 6), 12);
+        EXPECT_GT(static_cast<float>(p[1]) / 1000, world.WaterLevelAt(x, z));
+        EXPECT_GT(person.idle_left, 0u);
+        EXPECT_EQ(person.progress, 0u);
+    }
+    const auto data = nlohmann::json::parse(Support::ReadClockTestFile(table));
+    std::array<int, 2> trips{};
+    for (int tick = 0; tick < 1080; ++tick) {
+        ASSERT_TRUE(Tick()) << tick;
+        const auto people = session->PlacedResidents();
+        ASSERT_EQ(people.size(), home.size());
+        for (std::size_t i = 0; i < people.size(); ++i) {
+            const auto& def = data.at("residents").at(i);
+            const auto& person = people[i];
+            ASSERT_LE(person.progress, def.at("walk_ticks").get<unsigned>());
+            const auto distance = body::RoundDiv(person.progress * def.at("speed_mm_s").get<int>(),
+                                                 body::kTickDivisor);
+            EXPECT_EQ(person.position_mm[2] - home[i].position_mm[2], distance);
+            EXPECT_EQ(person.position_mm[0], home[i].position_mm[0]);
+            EXPECT_EQ(person.yaw, person.returning ? body::kYawUnitsPerTurn / 2 : 0);
+            if (!person.progress && person.idle_left == home[i].idle_left)
+                ++trips[i];
+        }
+    }
+    EXPECT_GE(trips.front(), 3);
+    EXPECT_GE(trips.back(), 3);
+}
+
+TEST_F(ResidentWorldTest, WalkTurnsBackAtAnOccupiedSpotAndBlocksBothKindsOfMover) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto home = session->PlacedResidents().front();
+    const auto& p = home.position_mm;
+    const auto feet = Luminumbra::Vec3(p[0], p[1], p[2]) / 1000.0f;
+    std::string error;
+    EXPECT_FALSE(session->ProbeBodySpawn(Support::StandingEye(*session, feet.x, feet.z), error));
+    EXPECT_EQ(error, body::kBlockedClearance);
+    const auto across = Luminumbra::Vec3(1.5f, 0, 0);
+    const auto high = Luminumbra::Vec3(0, 3, 0);
+    const auto people = session->PlacedResidents();
+    EXPECT_TRUE(Residents::Blocks(people, feet - across, feet + across));
+    EXPECT_FALSE(Residents::Blocks(people, feet - across + high, feet + across + high));
+    EXPECT_TRUE(Residents::Blocks(people, feet - across + high, feet + across + high, true));
+    body::BodyState start;
+    start.position_mm = p;
+    start.position_mm[2] -= 1000;
+    const auto& shapes = session->BodyPlan()->standing;
+    body::CandidateSet set;
+    body::WorkBudget work;
+    ASSERT_EQ(Residents::Gather(people, body::PathBoxOf(start, shapes, 2000), set, work),
+              body::SweepFault::None);
+    body::CastResult cast;
+    body::SweepMotion motion{.start = {start.position_mm}, .delta_mm = {0, 0, 2000}};
+    ASSERT_EQ(body::RelativeCast(shapes, motion, set.view(), work, cast), body::SweepFault::None);
+    ASSERT_TRUE(cast.hit());
+    EXPECT_EQ(cast.hits.front().target.body, home.Key());
+    EXPECT_FALSE(body::WalkableContact(cast.hits.front().target, {0, 32767, 0}));
+    ASSERT_TRUE(Tick({Support::Arrival(2, Support::StandingEye(*session, feet.x, feet.z + 1))}));
+    for (unsigned tick = 0; tick < home.idle_left + 30; ++tick) {
+        ASSERT_TRUE(Tick());
+        const auto& person = session->PlacedResidents().front();
+        if (person.returning) {
+            EXPECT_GT(person.progress, 0u);
+            EXPECT_LT(person.position_mm[2], p[2] + 1000);
+            EXPECT_GT(person.idle_left, 0u);
+            return;
+        }
+    }
+    FAIL() << "The occupied walk did not turn back";
+}
+
+TEST_F(ResidentWorldTest, AnActualSwingCannotHarmAResident) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto home = session->PlacedResidents().front();
+    const auto& p = home.position_mm;
+    const auto feet = Luminumbra::Vec3(p[0], p[1], p[2]) / 1000.0f;
+    ASSERT_TRUE(Tick({Support::Arrival(2, Support::StandingEye(*session, feet.x, feet.z - 1))}));
+    const auto* entry = session->BodyRoster().Find(SessionBodyKey(2));
+    ASSERT_NE(entry, nullptr);
+    auto poll = Luminumbra::world::SessionWalkInput(entry->ledger.state(), 0, 0);
+    body::BodyEdge edge;
+    edge.verb_namespace = body::verbs::kHandling;
+    edge.verb = body::verbs::kMelee;
+    edge.sector = 1;
+    poll.edges.push_back(edge);
+    body::BodyIntentV1 command;
+    const auto& profile = *session->BodyPlan()->profile;
+    ASSERT_EQ(luminumbra::ai::SealLocalInput(profile, entry->ledger.state(), poll, command),
+              luminumbra::ai::WishStatus::Ready);
+    ASSERT_TRUE(Tick({}, {{2, Luminumbra::world::EncodeSessionIntents({&command, 1})}}));
+    body::MeleeState melee;
+    ASSERT_TRUE(body::ReadMelee(
+        profile, session->BodyRoster().Find(SessionBodyKey(2))->ledger.state(), melee));
+    ASSERT_NE(melee.phase, body::MeleePhase::Ready);
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_TRUE(Tick());
+        // The frozen standing capsule may stop a swing as scenery. It has no hurt volume.
+        for (const auto& impact : session->BodyCombat().impacts) {
+            EXPECT_EQ(impact.contact.layer, body::ContactLayer::World);
+            EXPECT_FALSE(impact.id.target.valid());
+        }
+        ASSERT_EQ(session->PlacedResidents().size(), 2u);
+        EXPECT_EQ(session->PlacedResidents().front().position_mm, p);
+        EXPECT_EQ(session->BodyRoster().Find(home.Key()), nullptr);
+    }
+}
+
+TEST_F(ResidentWorldTest, MidWalkSaveAndJoinResumeTheSameRoutine) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto pause = session->PlacedResidents().front().idle_left;
+    for (unsigned i = 0; i < pause + 5; ++i)
+        ASSERT_TRUE(Tick());
+    const auto walking = Snapshot();
+    ASSERT_GT(walking.front().progress, 0u);
+    const auto save = root.path() / "midwalk";
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true)) << session->GetWorldOpenError();
+    SessionPlayers reader;
+    auto loaded = Fresh(reader);
+    ASSERT_NO_FATAL_FAILURE(BindOwners(*loaded, save));
+    ASSERT_TRUE(loaded->LoadWorldStateFrom(save)) << loaded->GetWorldOpenError();
+    EXPECT_TRUE(std::ranges::equal(loaded->PlacedResidents(), walking));
+    RuntimeCheckpointReport report;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(captured->Encode(bytes, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(bytes, Fresh(joined), root.path(), report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    EXPECT_TRUE(std::ranges::equal(copy->session().PlacedResidents(), walking));
+    for (int tick = 0; tick < 40; ++tick) {
+        SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        ASSERT_TRUE(Tick());
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        EXPECT_TRUE(std::ranges::equal(copy->session().PlacedResidents(), Snapshot()));
+    }
+    EXPECT_EQ(WorldHash(*session, players), WorldHash(copy->session(), joined));
+
+    auto data = nlohmann::json::parse(Support::ReadClockTestFile(table));
+    data["residents"].front()["pack"] = "unknown";
+    std::ofstream(table) << data;
+    SessionPlayers other;
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(bytes, Fresh(other), root.path(), report));
+    SessionPlayers wrong;
+    auto mismatch = Fresh(wrong);
+    ASSERT_NO_FATAL_FAILURE(BindOwners(*mismatch, save));
+    EXPECT_FALSE(mismatch->LoadWorldStateFrom(save));
+    EXPECT_NE(mismatch->GetWorldOpenError().find(Residents::kComponent), std::string::npos);
+}
+
+TEST_F(ResidentWorldTest, AWorldSavedBeforeTheTablePopulatesWhenPlayed) {
+    const Support::HeadlessRoot old;
+    SessionPlayers original;
+    auto before = FoliageSource(old, original);
+    ASSERT_TRUE(session->PlacedResidents().empty());
+    EXPECT_EQ(WorldHash(*before, original), WorldHash(*session, players));
+    const auto save = old.path() / "old";
+    ASSERT_TRUE(before->SaveWorldStateTo(save, nullptr, true)) << before->GetWorldOpenError();
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    ASSERT_NO_FATAL_FAILURE(Enter());
+}
+
+TEST_F(ResidentWorldTest, IncompleteUnknownAndImpossibleRecordsAreRefusedBeforePublication) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto original = Snapshot();
+    const auto& codecs = session->RegisteredComponents();
+    std::string bytes, error;
+    ASSERT_TRUE(
+        codecs.Encode(session->GetRegistry(), Luminumbra::ComponentScope::Required, bytes, error))
+        << error;
+    std::vector<Luminumbra::ComponentBlock> blocks;
+    ASSERT_TRUE(Luminumbra::DecodeComponentBlocks(bytes, blocks, error)) << error;
+    const auto block =
+        std::ranges::find(blocks, Residents::kComponent, &Luminumbra::ComponentBlock::id);
+    ASSERT_NE(block, blocks.end());
+    ASSERT_TRUE(block->required);
+    ASSERT_EQ(block->records.size(), 2u);
+    // Only one resident's pause changes, at the same simulation tick.
+    const auto hash = WorldHash(*session, players);
+    const auto codec =
+        std::ranges::find(codecs.codecs(), Residents::kComponent, &Luminumbra::ComponentCodec::id);
+    ASSERT_NE(codec, codecs.codecs().end());
+    auto changed = block->records;
+    --changed.front().bytes.at(28);
+    ASSERT_NE(codec->validate_with_state, nullptr);
+    ASSERT_TRUE(codec->validate_with_state(codec->state, changed, error));
+    codec->decode(codec->state, session->GetRegistry(), changed);
+    EXPECT_NE(WorldHash(*session, players), hash);
+    codec->decode(codec->state, session->GetRegistry(), block->records);
+    EXPECT_EQ(WorldHash(*session, players), hash);
+
+    auto bad = *block;
+    const auto refused = [&](auto change) {
+        bad = *block;
+        change(bad);
+        std::vector<Luminumbra::ComponentBlock> input{bad};
+        EXPECT_FALSE(codecs.Admit(input, error));
+        EXPECT_EQ(Snapshot(), original);
+    };
+    refused([](auto& b) { ++b.version; });
+    refused([](auto& b) { b.records.pop_back(); });
+    refused([](auto& b) { ++b.records.back().entity; });
+    refused([](auto& b) { b.records.front().bytes.pop_back(); });
+    refused([](auto& b) { b.records.front().bytes.front() ^= 1; });
+    refused([](auto& b) { b.records.front().bytes.at(8) ^= 1; });
+    refused([](auto& b) { b.records.front().bytes.at(24) = static_cast<char>(255); });
+    refused([](auto& b) { b.records.front().bytes.back() = 2; });
+
+    const auto save = root.path() / "bad";
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+    *block = bad;
+    const auto member = save / Luminumbra::Persistence::kComponentStatePath;
+    std::ofstream(member, std::ios::binary) << Luminumbra::EncodeComponentBlocks(blocks);
+    SessionPlayers reader;
+    auto loaded = Fresh(reader);
+    ASSERT_NO_FATAL_FAILURE(BindOwners(*loaded, save));
+    EXPECT_FALSE(loaded->LoadWorldStateFrom(save));
+    EXPECT_NE(loaded->GetWorldOpenError().find(Residents::kComponent), std::string::npos)
+        << loaded->GetWorldOpenError();
+}
+
+TEST_F(ResidentWorldTest, UnknownFieldsUnsafePacksAndOversizeTablesFailRegistration) {
+    const auto data = nlohmann::json::parse(Support::ReadClockTestFile(table));
+    const auto refused = [&](auto change) {
+        auto changed = data;
+        change(changed);
+        std::ofstream(table) << changed;
+        GameSession game;
+        game.SetRootPath(root.root_string());
+        std::string error;
+        EXPECT_FALSE(game.RegisterPlayModules(error));
+        EXPECT_NE(error.find(Residents::kPath), std::string::npos);
+    };
+    refused([](auto& d) { d["unknown"] = true; });
+    refused([](auto& d) { d["residents"].front()["pack"] = "../player"; });
+    refused([](auto& d) { d["residents"].back()["id"] = 1; });
+    refused([](auto& d) { d["residents"].back()["walk_ticks"] = 0; });
+    refused([](auto& d) {
+        auto& rows = d["residents"];
+        while (rows.size() <= Residents::kMaxResidents)
+            rows.push_back(nlohmann::json(rows.front()));
+    });
+}
 
 struct Host {
     SessionPlayers players;

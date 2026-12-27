@@ -15,6 +15,7 @@ class SHIELD_WorldSystem;
 namespace Luminumbra::world {
 
 class WildlifeGround;
+struct Resident;
 
 // A pure founder plan, evaluated against the session's captured content and the
 // remaining capacity of this tick's roster. No registry, allocator or worker RNG.
@@ -32,6 +33,7 @@ public:
     struct Surroundings {
         std::span<const Luminumbra::Vec3> players;
         std::function<bool(std::uint16_t species)> hunts;
+        std::span<const Resident> residents = {};
     };
 
     // Under wildlife bounds a founder keeps this far from its region's border. No 64 m

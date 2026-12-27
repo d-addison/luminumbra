@@ -1,7 +1,7 @@
 #pragma once
 
-// Draws the other players of a visited world as plain figures. There is no player model yet, so
-// the figure is made of boxes, like the one of the body view stage. It only reads the bodies.
+// Interpolates committed poses into skinned characters, with a box figure for missing art.
+// Use a separate instance for each scene and roster.
 
 #include "PlayerFigure.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
@@ -13,7 +13,9 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +23,10 @@
 #include <glm/vec3.hpp>
 
 #include <entt/entity/registry.hpp>
+
+namespace Luminumbra::world {
+struct Resident;
+}
 
 namespace Luminumbra::Client::App {
 
@@ -57,6 +63,14 @@ public:
                 float seconds,
                 float tick_seconds,
                 const luminumbra::body::BodyProfile* arms = nullptr);
+    using ResidentFigure = std::function<const PlayerFigure*(std::string_view pack)>;
+    void UpdateResidents(entt::registry& scene,
+                         std::span<const world::Resident> people,
+                         std::uint64_t tick,
+                         float seconds,
+                         float tick_seconds,
+                         const ResidentFigure& resolve);
+
     // Moves an arm of the player's figure once: `overhead` for a throw or a blow, otherwise
     // for work in front of it.
     void Gesture(const luminumbra::body::BodyKey& key, bool overhead);
@@ -95,6 +109,13 @@ private:
     [[nodiscard]] static float GestureOf(const Player& player);
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
+    void Show(entt::registry& scene,
+              const luminumbra::body::BodyKey& key,
+              const Stand& stand,
+              const PlayerFigure* figure,
+              float seconds,
+              float tick_seconds);
+    void Retire(entt::registry& scene);
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
 
     void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;

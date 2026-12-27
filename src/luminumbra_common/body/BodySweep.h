@@ -233,6 +233,10 @@ enum class Obstruction : std::uint8_t {
     Body = 2,
 };
 
+// A kinematic obstacle has no rig or owner to carry a supported body across ticks.
+// This role is outside the range of compiled rig frames.
+inline constexpr std::uint16_t kObstacleRole = UINT16_MAX;
+
 // What a hit names. Comparison order: kind, geometry, body, role, shape.
 struct SweepTarget {
     CandidateKind kind = CandidateKind::Triangle;

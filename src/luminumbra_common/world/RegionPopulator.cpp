@@ -4,6 +4,7 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "ActiveRegionLedger.h"
 #include "RegionRng.h"
+#include "Residents.h"
 #include "TerrainSpawn.h"
 #include "WildlifeGround.h"
 
@@ -111,6 +112,8 @@ RegionPopulator::Plan(std::uint64_t seed,
             if (bounds &&
                 (!KeepsItsDistance(*bounds, around.players, plan, x, z, hunts) ||
                  !policy.SquareOpen(counts, square, hunts) || !ground.HasPassingLane(x, z)))
+                continue;
+            if (Residents::Blocks(around.residents, {x, 0, z}, {x, 0, z}, true))
                 continue;
             if (!policy.TryAdd(counts, id, key.x, key.z))
                 break;

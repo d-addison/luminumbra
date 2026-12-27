@@ -1,17 +1,26 @@
+#include "../components/CoreComponents.h"
+#include "../components/CreatureComponents.h"
+#include "../core/IntegerPrimitives.h"
 #include "../core/Log.h"
+#include "../core/StrictJson.h"
 #include "../game/ItemCatalogue.h"
 #include "../game/ItemContainers.h"
 #include "../game/ThrownItems.h"
+#include "../persistence/SavedInputFile.h"
+#include "../props/PropCodec.h"
 #include "BodyNeeds.h"
 #include "BodyPacks.h"
 #include "GameSession.h"
 #include "Hearths.h"
 #include "LivingDanger.h"
 #include "LooseProps.h"
+#include "Residents.h"
 #include "SessionAction.h"
+#include "TerrainSpawn.h"
 #include "WorldContainers.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -19,6 +28,7 @@
 namespace Luminumbra::world {
 
 struct GameSession::PlayModules {
+    Residents residents;
     Hearths hearths;
     LivingDanger danger;
     BodyNeedsModule needs{hearths, danger};
@@ -40,7 +50,8 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
     // Kept after a refusal: a part that joined still refers to it.
     m_playModules = std::make_shared<PlayModules>();
     m_playModules->props.SetKinds(std::move(prop_kinds));
-    return m_playModules->hearths.Register(*this, error) &&
+    return m_playModules->residents.Register(*this, m_rootPath, error) &&
+           m_playModules->hearths.Register(*this, error) &&
            m_playModules->danger.Register(*this, error) &&
            m_playModules->needs.Register(*this, error) &&
            m_playModules->thrown.Register(*this, error) &&
@@ -51,7 +62,7 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
 
 bool GameSession::IsPlayContent(std::string_view package) {
     return package == BodyPacks::kModule || package == LooseProps::kModule ||
-           package == WorldContainers::kModule;
+           package == WorldContainers::kModule || package == Residents::kModule;
 }
 
 void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
@@ -145,6 +156,461 @@ bool GameSession::PlaceLitHearth(const glm::vec3& position,
         return true;
     error = "The hearth does not light";
     (void)hearths.Remove(placed.id);
+    return false;
+}
+
+std::span<const Resident> GameSession::PlacedResidents() const {
+    return m_playModules ? m_playModules->residents.All() : std::span<const Resident>{};
+}
+
+namespace {
+
+constexpr std::int64_t kRadius = 300;
+constexpr std::int64_t kHeight = 1800;
+constexpr float kRadiusM = static_cast<float>(kRadius) / 1000.0f;
+constexpr float kHeightM = static_cast<float>(kHeight) / 1000.0f;
+constexpr std::int64_t kMaxY = 1'048'576'000;
+constexpr int kSiteRings = 4;
+constexpr int kSiteSpacing = 3;
+constexpr std::size_t kResidentBytes = 8 + 4 + 4 + 8 + 4 + 4 + 1;
+
+Vec3 Feet(const Resident& person) {
+    const auto& p = person.position_mm;
+    return Vec3(static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2])) /
+           1000.0f;
+}
+
+bool Overlap(const Resident& person, const Resident& other) {
+    const auto& a = person.position_mm;
+    const auto& b = other.position_mm;
+    const auto x = a[0] - b[0], z = a[2] - b[2];
+    return std::abs(a[1] - b[1]) < kHeight && x * x + z * z < 4 * kRadius * kRadius;
+}
+
+// Only owner-published edits and deterministic sites. Rendering and streaming may be at
+// different stages on different peers.
+bool Settle(GameSession& session, Resident& next, bool placing) {
+    const auto& world = *session.GetWorldSystem();
+    auto& p = next.position_mm;
+    auto start = p[1];
+    if (placing) {
+        const auto at = Feet(next);
+        const float base = world.GetTerrainHeightAt(at.x, at.z);
+        if (!std::isfinite(base) || std::abs(base) >= 1048576.0f)
+            return false;
+        start = std::llround(static_cast<double>(base) * 1000.0);
+    }
+    const auto ground = session.GroundBelowMm({p[0], start + kHeight, p[2]});
+    if (!ground || std::abs(*ground - start) > 200 || std::abs(*ground) >= kMaxY)
+        return false;
+    p[1] = *ground;
+    const auto feet = Feet(next);
+    if (feet.y <= world.WaterLevelAt(feet.x, feet.z) || World::RockBlocks(world, feet, kRadiusM))
+        return false;
+
+    const auto touches = [&](const Vec3& low, const Vec3& high) {
+        return feet.x + kRadiusM > low.x && feet.x - kRadiusM < high.x &&
+               feet.z + kRadiusM > low.z && feet.z - kRadiusM < high.z &&
+               feet.y + kHeightM > low.y && feet.y < high.y;
+    };
+    if (const auto* props = session.Props()) {
+        for (const auto& box : props->Boxes(feet, 4.0)) {
+            Vec3 low, high;
+            body::detail::SolidAabb(box.solid, low, high);
+            if (touches(low, high))
+                return false;
+        }
+    }
+    if (const auto* containers = session.PlacedContainers()) {
+        for (const auto& placed : containers->All()) {
+            const auto* shape = containers->BodyOf(placed);
+            if (!shape)
+                continue;
+            const auto& h = shape->half_mm;
+            Vec3 half = Vec3(h[0], h[1], h[2]) / 1000.0f;
+            if (placed.quarter_turns % 2)
+                std::swap(half.x, half.z);
+            const auto center = placed.Position() + Vec3(0.0f, half.y, 0.0f);
+            if (touches(center - half, center + half))
+                return false;
+        }
+    }
+    for (const auto& entry : session.BodyRoster().entries()) {
+        if (Residents::OverlapsBody({&next, 1}, entry.ledger.state(), entry.shapes))
+            return false;
+    }
+    const entt::registry& registry = session.GetRegistry();
+    const auto animals =
+        registry.view<Components::CreatureComponent, Components::TransformComponent>();
+    for (const auto entity : animals) {
+        const auto& pos = animals.get<Components::TransformComponent>(entity).position;
+        const auto* tier = registry.try_get<Components::CreatureCoarseComponent>(entity);
+        const bool distant = tier && tier->tier == Components::CreatureTier::Coarse;
+        if (!animals.get<Components::CreatureComponent>(entity).eaten &&
+            Residents::Blocks({&next, 1}, pos, pos, distant))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+void Residents::Read(std::string_view bytes) {
+    using namespace strict_json;
+    const auto data = ParseStrict(bytes, 5);
+    RequireKeys(data, {"schema", "place", "spawn_offset_m", "residents"});
+    if (Text(data, "schema") != "luminumbra.residents.v1" ||
+        !Props::Identifier(Text(data, "place")))
+        Refuse("unknown resident schema or invalid place");
+    const auto& offset = data.at("spawn_offset_m");
+    RequireKeys(offset, {"x", "z"});
+    m_offset = {static_cast<std::int32_t>(Number(offset, "x", -512, 512)),
+                static_cast<std::int32_t>(Number(offset, "z", -512, 512))};
+    const auto& rows = data.at("residents");
+    if (!rows.is_array() || rows.empty() || rows.size() > kMaxResidents)
+        Refuse("invalid resident count");
+    std::vector<Definition> table;
+    for (const auto& row : rows) {
+        RequireKeys(
+            row,
+            {"id", "pack", "home_mm", "yaw_degrees", "idle_ticks", "walk_ticks", "speed_mm_s"});
+        const auto& home = row.at("home_mm");
+        RequireKeys(home, {"x", "z"});
+        Definition def{.id = static_cast<std::uint32_t>(Number(row, "id", 1, 65535)),
+                       .pack = Text(row, "pack"),
+                       .x_mm = static_cast<std::int32_t>(Number(home, "x", -32000, 32000)),
+                       .z_mm = static_cast<std::int32_t>(Number(home, "z", -32000, 32000)),
+                       .yaw = static_cast<std::int32_t>(Number(row, "yaw_degrees", 0, 359)) * 256,
+                       .idle_ticks = static_cast<std::uint32_t>(Number(row, "idle_ticks", 1, 3600)),
+                       .walk_ticks = static_cast<std::uint32_t>(Number(row, "walk_ticks", 1, 600)),
+                       .speed_mm_s =
+                           static_cast<std::int32_t>(Number(row, "speed_mm_s", 200, 1800))};
+        if (!Props::Identifier(def.pack) || (!table.empty() && table.back().id >= def.id))
+            Refuse("invalid pack name or unordered resident ids");
+        for (const auto& previous : table) {
+            const std::int64_t x = previous.x_mm - def.x_mm, z = previous.z_mm - def.z_mm;
+            if (x * x + z * z < 4 * kRadius * kRadius)
+                Refuse("resident homes overlap");
+        }
+        table.push_back(std::move(def));
+    }
+    const auto canonical = data.dump();
+    m_digest = Core::Fnv1a64(canonical.data(), canonical.size(), Core::kFnv1a64StandardBasis);
+    if (!m_digest)
+        Refuse("invalid resident digest");
+    m_table = std::move(table);
+    m_people.reserve(m_table.size());
+}
+
+void Residents::Pose(const Definition& def, const Site& site, Resident& person) {
+    person.id = def.id;
+    person.pack = def.pack;
+    person.yaw =
+        (def.yaw + (person.returning ? body::kYawUnitsPerTurn / 2 : 0)) % body::kYawUnitsPerTurn;
+    // Absolute distance from home keeps a non-integral step from drifting on each circuit.
+    const auto distance =
+        body::RoundDiv(std::int64_t{person.progress} * def.speed_mm_s, body::kTickDivisor);
+    const auto offset = body::RotateYaw(body::RotationOf(def.yaw), {0, 0, distance});
+    person.position_mm[0] = 1000LL * site[0] + def.x_mm + offset.x;
+    person.position_mm[2] = 1000LL * site[1] + def.z_mm + offset.z;
+}
+
+bool Residents::Place(GameSession& session) {
+    const auto spawn = World::TerrainSpawn(*session.GetWorldSystem());
+    for (int r = 0; r <= kSiteRings; ++r) {
+        for (int z = -r; z <= r; ++z) {
+            for (int x = -r; x <= r; ++x) {
+                if (std::max(std::abs(x), std::abs(z)) != r)
+                    continue;
+                const Site site{static_cast<int>(spawn.x) + m_offset[0] + x * kSiteSpacing,
+                                static_cast<int>(spawn.z) + m_offset[1] + z * kSiteSpacing};
+                m_people.clear();
+                for (const auto& def : m_table) {
+                    Resident person;
+                    person.idle_left = def.idle_ticks;
+                    Pose(def, site, person);
+                    if (!Settle(session, person, true))
+                        break;
+                    // Keep at least the beginning of each walk open.
+                    Resident ahead = person;
+                    ahead.progress = std::min(def.walk_ticks, 15u);
+                    Pose(def, site, ahead);
+                    if (!Settle(session, ahead, false))
+                        break;
+                    m_people.push_back(person);
+                }
+                if (m_people.size() == m_table.size()) {
+                    m_site = site;
+                    return true;
+                }
+            }
+        }
+    }
+    m_people.clear();
+    return false;
+}
+
+void Residents::Advance(GameSession& session) {
+    if (!session.GetWorldSystem())
+        return;
+    if (m_people.empty()) {
+        const auto& entries = session.BodyRoster().entries();
+        if (std::ranges::any_of(entries, [](const auto& entry) {
+                return entry.ledger.state().key.kind == body::BodyKind::Avatar;
+            }))
+            (void)Place(session);
+        return;
+    }
+    for (std::size_t i = 0; i < m_people.size(); ++i) {
+        auto& person = m_people[i];
+        if (person.idle_left) {
+            --person.idle_left;
+            continue;
+        }
+        const auto& def = m_table[i];
+        Resident next = person;
+        next.progress = person.returning ? person.progress - 1 : person.progress + 1;
+        Pose(def, m_site, next);
+        if (Settle(session, next, false) &&
+            std::ranges::none_of(m_people, [&](const Resident& other) {
+                return next.id != other.id && Overlap(next, other);
+            })) {
+            person = next;
+            if (person.progress != 0 && person.progress != def.walk_ticks)
+                continue;
+        }
+        // At an obstacle, pause and retrace the part already walked. At an endpoint
+        // that is still blocked, keep waiting instead of leaving the route.
+        person.returning =
+            person.progress == def.walk_ticks || (person.progress != 0 && !person.returning);
+        person.idle_left = def.idle_ticks;
+        Pose(def, m_site, person);
+    }
+}
+
+bool Residents::Blocks(std::span<const Resident> people,
+                       const glm::vec3& from,
+                       const glm::vec3& to,
+                       bool horizontal_only) {
+    // Sweep the animal's feet through the standing volume expanded by its capsule.
+    // Include the entire segment, including a fast flyer crossing in one tick.
+    constexpr double kCombinedRadius = static_cast<double>(kRadius) / 1000.0 + 0.4;
+    constexpr double kTop = static_cast<double>(kHeight) / 1000.0;
+    constexpr double kAnimalHeight = 2.6;
+    for (const auto& person : people) {
+        const glm::dvec3 start = glm::dvec3(from) - glm::dvec3(Feet(person));
+        const glm::dvec3 delta = glm::dvec3(to) - glm::dvec3(from);
+        double first = 0.0, last = 1.0;
+        if (!horizontal_only) {
+            if (delta.y == 0.0) {
+                if (start.y >= kTop || start.y <= -kAnimalHeight)
+                    continue;
+            } else {
+                const double low = (-kAnimalHeight - start.y) / delta.y;
+                const double high = (kTop - start.y) / delta.y;
+                first = std::max(first, std::min(low, high));
+                last = std::min(last, std::max(low, high));
+                if (first > last)
+                    continue;
+            }
+        }
+        const double length = delta.x * delta.x + delta.z * delta.z;
+        const double dot = start.x * delta.x + start.z * delta.z;
+        const double t = length > 0 ? std::clamp(-dot / length, first, last) : first;
+        const double dx = start.x + t * delta.x, dz = start.z + t * delta.z;
+        if (dx * dx + dz * dz < kCombinedRadius * kCombinedRadius)
+            return true;
+    }
+    return false;
+}
+
+bool Residents::OverlapsBody(std::span<const Resident> people,
+                             const body::BodyState& state,
+                             const body::SweepShapeSet& shapes) {
+    if (people.empty())
+        return false;
+    const auto box = body::PathBoxOf(state, shapes, 10);
+    body::CandidateSet nearby;
+    body::WorkBudget budget;
+    auto fault = Gather(people, box, nearby, budget);
+    if (fault != body::SweepFault::None || !nearby.count)
+        return fault != body::SweepFault::None;
+    const auto gap = body::Separation(
+        shapes, {state.position_mm, state.yaw}, nearby.view(), body::kToiOne, fault);
+    return fault != body::SweepFault::None || gap < body::kDistanceSlackMm;
+}
+
+body::SweepFault Residents::Gather(std::span<const Resident> people,
+                                   const body::PathBox& box,
+                                   body::CandidateSet& scene,
+                                   body::WorkBudget& budget) {
+    const auto before = scene.count;
+    for (const auto& person : people) {
+        const auto& p = person.position_mm;
+        if (p[0] + kRadius < box.min_mm[0] || p[0] - kRadius > box.max_mm[0] ||
+            p[2] + kRadius < box.min_mm[2] || p[2] - kRadius > box.max_mm[2] ||
+            p[1] + kHeight < box.min_mm[1] || p[1] > box.max_mm[1])
+            continue;
+        body::SweepShapeSet standing;
+        standing.count = 1;
+        standing.shapes.front() = {.role = body::kObstacleRole,
+                                   .a = {0, kRadius, 0},
+                                   .b = {0, kHeight - kRadius, 0},
+                                   .radius = kRadius};
+        const auto fault =
+            body::BodyCandidates(person.Key(), standing, p, person.yaw, {}, 0, scene, budget);
+        if (fault != body::SweepFault::None)
+            return fault;
+    }
+    if (scene.count != before)
+        body::FinalizeCandidates(scene);
+    return scene.fault;
+}
+
+bool Residents::Decode(std::span<const ComponentRecord> records,
+                       std::span<Resident> people,
+                       Site& site) const {
+    if (records.size() != m_table.size() || people.size() < records.size())
+        return false;
+    try {
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            const auto& def = m_table[i];
+            Props::Codec::Reader in{records[i].bytes};
+            if (records[i].entity != def.id || in.get<std::uint64_t>() != m_digest)
+                return false;
+            const Site home{in.get<std::int32_t>(), in.get<std::int32_t>()};
+            if (i && site != home)
+                return false;
+            site = home;
+            // TerrainSpawn searches at most 64 rings of 16 metres about (8, 8).
+            for (std::size_t axis = 0; axis < site.size(); ++axis) {
+                const auto relative = std::int64_t{site[axis]} - m_offset[axis] - 8;
+                bool reachable = false;
+                for (int step = -kSiteRings; step <= kSiteRings; ++step) {
+                    const auto spawn = relative - step * kSiteSpacing;
+                    if (spawn % 16 == 0 && std::abs(spawn) <= 64 * 16) {
+                        reachable = true;
+                        break;
+                    }
+                }
+                if (!reachable)
+                    return false;
+            }
+            auto& p = people[i];
+            const auto y = in.get<std::int64_t>();
+            p.progress = in.get<std::uint32_t>();
+            p.idle_left = in.get<std::uint32_t>();
+            const auto direction = in.get<std::uint8_t>();
+            in.finish();
+            if (y <= -kMaxY || y >= kMaxY || p.progress > def.walk_ticks ||
+                p.idle_left > def.idle_ticks || direction > 1 || (p.progress == 0 && direction) ||
+                (p.progress == def.walk_ticks && !direction))
+                return false;
+            p.position_mm[1] = y;
+            p.returning = direction != 0;
+            Pose(def, site, p);
+            for (const auto& other : people.first(i))
+                if (Overlap(p, other))
+                    return false;
+        }
+    } catch (const Props::Codec::Invalid&) {
+        return false;
+    }
+    return true;
+}
+
+ComponentCodec Residents::Codec() {
+    ComponentCodec codec;
+    codec.id = kComponent;
+    codec.version = 1;
+    codec.state = this;
+    codec.max_record_bytes =
+        kMaxResidents * (kResidentBytes + ComponentCodec::kRecordOverheadBytes);
+    codec.encode = [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
+        const auto& own = *static_cast<const Residents*>(state);
+        for (const auto& person : own.m_people) {
+            Props::Codec::Writer writer;
+            writer.put(own.m_digest);
+            writer.put(own.m_site[0]);
+            writer.put(own.m_site[1]);
+            writer.put(person.position_mm[1]);
+            writer.put(person.progress);
+            writer.put(person.idle_left);
+            writer.put(static_cast<std::uint8_t>(person.returning));
+            out.push_back({person.id, std::move(writer.bytes)});
+        }
+        return true;
+    };
+    codec.validate_with_state =
+        [](const void* state, std::span<const ComponentRecord> records, std::string& error) {
+            std::array<Resident, kMaxResidents> people{};
+            Site site{};
+            if (static_cast<const Residents*>(state)->Decode(records, people, site))
+                return true;
+            error = "Invalid resident roster, place or routine";
+            return false;
+        };
+    codec.decode =
+        [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+            auto& own = *static_cast<Residents*>(state);
+            own.m_site = {};
+            own.m_people.resize(records.size()); // reserved on registration
+            if (!records.empty())
+                (void)own.Decode(records, own.m_people, own.m_site);
+        };
+    return codec;
+}
+
+bool Residents::Register(SessionModuleHost& host,
+                         const std::filesystem::path& root,
+                         std::string& error) {
+    Persistence::SavedInputFile file(root / kPath);
+    if (file.missing())
+        return true;
+    try {
+        std::string bytes;
+        if (!file.read(bytes, 16384))
+            strict_json::Refuse("cannot read bounded resident table");
+        Read(bytes);
+    } catch (const std::exception& e) {
+        error = std::string(kPath) + " " + e.what();
+        return false;
+    }
+    SessionModule module;
+    module.state = this;
+    module.content_digest = m_digest;
+    module.components = {Codec()};
+    module.tasks = {{.id = "residents.step",
+                     .phase = "Completion",
+                     .state = this,
+                     .run = [](void* state, const SessionTaskContext& context) {
+                         static_cast<Residents*>(state)->Advance(context.session);
+                     }}};
+    // Components restore first. Also bind an empty checkpoint to its exact definitions.
+    module.checkpoint =
+        SessionModuleState{.version = 1,
+                           .max_bytes = 9,
+                           .state = this,
+                           .capture =
+                               [](const void* state, std::string& bytes) {
+                                   const auto& own = *static_cast<const Residents*>(state);
+                                   Props::Codec::Writer writer;
+                                   writer.put(own.m_digest);
+                                   writer.put(static_cast<std::uint8_t>(own.m_people.size()));
+                                   bytes = std::move(writer.bytes);
+                                   return true;
+                               },
+                           .restore =
+                               [](void* state, std::string_view bytes) {
+                                   const auto& own = *static_cast<const Residents*>(state);
+                                   Props::Codec::Reader in{bytes};
+                                   return bytes.size() == 9 &&
+                                          in.get<std::uint64_t>() == own.m_digest &&
+                                          in.get<std::uint8_t>() == own.m_people.size();
+                               }};
+    if (host.RegisterModule(kModule, std::move(module)) == SessionModuleResult::Ok)
+        return true;
+    error = "Residents could not join the session";
     return false;
 }
 

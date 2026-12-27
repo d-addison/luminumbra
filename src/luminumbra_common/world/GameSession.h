@@ -206,6 +206,7 @@ struct Hearth;
 class LooseProps;
 class BodyNeedsModule;
 class BodyPacks;
+struct Resident;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
@@ -1411,6 +1412,7 @@ public:
     }
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
+    [[nodiscard]] std::span<const Resident> PlacedResidents() const;
     // What players have thrown and still flies. Null without the play modules.
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.

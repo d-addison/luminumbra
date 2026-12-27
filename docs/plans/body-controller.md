@@ -372,7 +372,7 @@ windup/release/recovery. A server can choose any melee scheme independently.
 
 | Preset | Walk / sprint / crouch / prone | A/B | Yaw cap per tick, walk / sprint | Stance ticks | Queue and directional ticks |
 | --- | --- | --- | --- | --- | --- |
-| Balanced | 3.6 / 6.0 / 1.8 / 0.9 | 8 / 5 | 15° / 9° | 5 / 9 | 5 and 9/6/10 |
+| Balanced | 3.6 / 6.0 / 1.4 / 0.6 | 8 / 5 | 15° / 9° | 5 / 9 | 5 and 9/6/10 |
 | Agile | 4.2 / 7.2 / 2.1 / 1.2 | 6 / 4 | 18° / 12° | 4 / 7 | 4 and 7/5/8 |
 | Milsim | 3.0 / 5.4 / 1.5 / 0.6 | 10 / 7 | 12° / 6° | 6 / 12 | 6 and 11/7/12 |
 
@@ -423,7 +423,11 @@ stamina and fatigue. The optional `stamina` and `injury` features contribute
 only when authority enables them. The fixture rig has a 1.2 m stride. The
 shipped rig has 3.6 m, a full cycle of two steps at walking speed. Each preset
 scales the stride for its gaits and shortens it at lower speed, so Balanced
-walks at 2 steps per second and sprints at 3. The fixture uses a 65%
+walks at 2 steps per second and sprints at 3. At full speed each two-contact cycle
+covers twice the preset speed divided by the contact rate. Crouch walk keeps 90
+contacts per minute and crawl keeps 45, for cycles of about 1.87 m and 1.60 m on
+the default rig. Footsteps follow half turns of the phase from actual supported
+travel. A blocked body takes no steps. The fixture uses a 65%
 injured stride and a dead zone of 1/32 of full travel. The step hooks stage
 the slice and clearance shapes until the entire roster can publish.
 

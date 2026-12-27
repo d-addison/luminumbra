@@ -22,7 +22,7 @@ struct Reference {
     int walk, sprint, crouch, prone, accel, brake, yaw, fast_yaw, lower, crawl;
 };
 constexpr auto kCases =
-    std::to_array<Reference>({{"balanced", 3600, 6000, 1800, 900, 8, 5, 15, 9, 5, 9},
+    std::to_array<Reference>({{"balanced", 3600, 6000, 1400, 600, 8, 5, 15, 9, 5, 9},
                               {"agile", 4200, 7200, 2100, 1200, 6, 4, 18, 12, 4, 7},
                               {"milsim", 3000, 5400, 1500, 600, 10, 7, 12, 6, 6, 12}});
 constexpr BodyKey kOwner{BodyKind::Avatar, 17, 1};
