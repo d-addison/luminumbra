@@ -278,7 +278,13 @@ bool LocalBodyHost::ReturnToFeet() {
 
 bool LocalBodyHost::ToggleNoclip() {
     // The console calls this while it owns input, so the gate does not decide.
-    if (m_sealed || !m_access.permitted || !m_access.permitted())
+    if (!m_access.permitted || !m_access.permitted())
+        return false;
+    return SwitchNoclip();
+}
+
+bool LocalBodyHost::SwitchNoclip() {
+    if (m_sealed)
         return false;
     if (m_detached && !ReturnToFeet())
         return false;
@@ -338,7 +344,9 @@ void LocalBodyHost::ProfileDriveNoclip(float seconds, const glm::vec3& wish) {
 }
 
 void LocalBodyHost::ProfileFly(float seconds, const glm::vec3& wish) {
-    if (!m_access.permitted || !m_access.permitted() || (!m_detached && !ToggleNoclip()))
+    // A profiling flight has its own gate, so it works without opening the player's free flight.
+    const auto& allowed = m_access.profile_flight ? m_access.profile_flight : m_access.permitted;
+    if (!allowed || !allowed() || (!m_detached && !SwitchNoclip()))
         return;
     if (seconds > 0 && std::isfinite(seconds))
         m_camera.Position += wish * (5.0f * m_multiplier * seconds);

@@ -14,6 +14,10 @@ inline std::atomic<bool>& DeveloperModeFlag() noexcept {
     static std::atomic<bool> declared{false};
     return declared;
 }
+inline std::atomic<bool>& ProfileFlightFlag() noexcept {
+    static std::atomic<bool> declared{false};
+    return declared;
+}
 } // namespace detail
 
 // Set once at start-up from the command line.
@@ -28,6 +32,19 @@ inline void DeclareDeveloperMode(bool on) noexcept {
 // joined game) does not ask this; its rule stands as it is.
 [[nodiscard]] inline bool LocalNoclipPermitted() noexcept {
     return DeveloperModeDeclared();
+}
+
+// A scripted profiling run (--profile-fly N) moves the camera along its own path. It needs the
+// detach but not the player's free-flight controls, so it has its own declaration and does not
+// open ToggleNoclip, the console command or the pad.
+inline void DeclareProfileFlight(bool on) noexcept {
+    detail::ProfileFlightFlag().store(on, std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool ProfileFlightDeclared() noexcept {
+    return detail::ProfileFlightFlag().load(std::memory_order_relaxed);
+}
+[[nodiscard]] inline bool LocalProfileFlightPermitted() noexcept {
+    return ProfileFlightDeclared() || LocalNoclipPermitted();
 }
 
 inline constexpr std::string_view kNoclipNeedsDeveloperMode =
@@ -45,6 +62,23 @@ public:
     }
     ScopedDeveloperMode(const ScopedDeveloperMode&) = delete;
     ScopedDeveloperMode& operator=(const ScopedDeveloperMode&) = delete;
+
+private:
+    bool m_before;
+};
+
+// For tests: declares a profiling flight for one scope and restores what was there.
+class ScopedProfileFlight {
+public:
+    explicit ScopedProfileFlight(bool on = true) noexcept
+        : m_before(ProfileFlightDeclared()) {
+        DeclareProfileFlight(on);
+    }
+    ~ScopedProfileFlight() {
+        DeclareProfileFlight(m_before);
+    }
+    ScopedProfileFlight(const ScopedProfileFlight&) = delete;
+    ScopedProfileFlight& operator=(const ScopedProfileFlight&) = delete;
 
 private:
     bool m_before;

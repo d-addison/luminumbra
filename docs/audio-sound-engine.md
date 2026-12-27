@@ -158,7 +158,7 @@ In the demo, cave reverb was between -24 and -27 LUFS and added 4 to 5 LU to the
 | Preset | Scene average | Loudest 5 seconds | True peak | Use |
 |---|---|---|---|---|
 | `stylised_readable` | -25.5 LUFS | -21 LUFS | -1.3 dB | The demo's balance (the default) |
-| `cinematic` | -29.5 LUFS | -25 LUFS | -1.5 dB | More music and ambience, less interface (target estimated, not yet measured) |
+| `cinematic` | -29.5 LUFS | -25 LUFS | -1.5 dB | More music and ambience, less interface (output gain -4.32 dB: -4 dB under the default, less the +0.32 dB its bus trims add on six equal stems; the scene value is not yet measured) |
 
 The names, labels and per-bus trims live in one list, `luminumbra_common/core/MixPresets.h`.
 The mixer, the voice policy, saved settings and the settings screen all read that list.

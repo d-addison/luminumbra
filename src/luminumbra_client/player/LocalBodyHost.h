@@ -20,6 +20,9 @@ struct NoclipAccess {
     std::function<bool(const luminumbra::body::SweepPose&)> relocate;
     // Moves feet that would stand inside a rock to clear ground. Optional.
     std::function<glm::vec3(const glm::vec3&)> clear = {};
+    // Whether a scripted profiling flight may detach and move the camera. Empty: `permitted`
+    // decides.
+    std::function<bool()> profile_flight = {};
 };
 
 // One local control grant. No frame step and no ownership of world physics.
@@ -109,6 +112,8 @@ private:
     void Observe(const luminumbra::body::BodyState& state);
     [[nodiscard]] bool ReturnToFeet();
     [[nodiscard]] bool CanFly() const;
+    // Leaves or re-enters the body. The caller has already decided that this is allowed.
+    [[nodiscard]] bool SwitchNoclip();
 
     Rendering::Camera& m_camera;
     NoclipAccess m_access;

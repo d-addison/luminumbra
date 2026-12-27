@@ -35,9 +35,9 @@ struct PendingThunder {
     float distance_m = 0.0f;
     float ground_y = 0.0f;
     glm::vec3 listener{};
-    // Filled when the strike is first dispatched to a sound engine: what reaches the listener,
-    // and which of those arrivals went out already (bit i is arrival i).
-    Audio::ThunderArrivals arrivals{};
+    // Filled once when the strike is first dispatched to a sound engine: the sounds that reach
+    // the listener (one per arrival), and which of them went out already (bit i is sound i).
+    std::vector<Audio::WorldSound> sounds{};
     std::uint32_t sent = 0;
     bool planned = false;
 
@@ -114,15 +114,15 @@ struct FrameAudioState {
                     if (!cue)
                         cue = Audio::ComputeStrikeThunder(
                             strike, pending.ground_y, pending.listener, {}, {});
-                    pending.arrivals = Audio::ArrivalsOf(*cue);
+                    pending.sounds = Audio::ThunderSounds({.tick = strike.strike_tick,
+                                                           .position = at,
+                                                           .magnitude = strike.magnitude,
+                                                           .distance_m = pending.distance_m},
+                                                          Audio::ArrivalsOf(*cue));
                     pending.planned = true;
                 }
                 const double elapsed = std::max(0.0, now_seconds - pending.fired_at_seconds);
-                const auto sounds = Audio::ThunderSounds({.tick = strike.strike_tick,
-                                                          .position = at,
-                                                          .magnitude = strike.magnitude,
-                                                          .distance_m = pending.distance_m},
-                                                         pending.arrivals);
+                const auto& sounds = pending.sounds;
                 for (std::size_t i = 0; i < sounds.size(); ++i) {
                     const std::uint32_t bit = 1u << i;
                     const double remaining = static_cast<double>(sounds[i].delay_s) - elapsed;

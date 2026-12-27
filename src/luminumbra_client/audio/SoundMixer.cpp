@@ -29,7 +29,16 @@ constexpr float kMaxNormaliseDb = 40.0f;
 
 // What the mixer adds to a preset's bus balance (the list is luminumbra_common/core/MixPresets.h).
 // Targets are integrated LUFS. The demo the owner accepted measures -25.5, inside the plan's -24
-// +/-2. The cinematic target is the readable one less the four decibels its mix policy gives it.
+// +/-2. The cinematic preset sits four decibels under it (its mix policy: -18 against -14 dBFS).
+//
+// The output gain must also take back what the cinematic bus trims add. On the six equal
+// reference stems of the mix policy (VoiceMixPolicy.h) the trims {+2, +2, -2, +1, -4, 0} dB give
+//   10 log10( (10^0.2 + 10^0.2 + 10^-0.2 + 10^0.1 + 10^-0.4 + 10^0) / 6 )
+//   = 10 log10( (1.5849 + 1.5849 + 0.6310 + 1.2589 + 0.3981 + 1.0) / 6 ) = +0.32 dB,
+// so output_gain_db = -4.00 - 0.32 = -4.32. The policy's master trim differs by the same 4.32 dB
+// (-6.10 against -1.78). The three buses of the demo scene are not weighted equally, so the
+// scene's own offset lies between -2 and +2 dB; default_mix_test prints the measured value.
+// Target 5 s window: -21 - 4 = -25. True peak: the limiter ceiling of the policy preset.
 struct PresetLevels {
     float output_gain_db;
     float target_lufs;
@@ -37,8 +46,8 @@ struct PresetLevels {
     float true_peak_db;
 };
 constexpr std::array<PresetLevels, kSoundPresetCount> kLevels{{
-    {0.0f, -25.5f, -21.0f, -1.3f},  // stylised_readable
-    {-4.0f, -29.5f, -25.0f, -1.5f}, // cinematic
+    {0.0f, -25.5f, -21.0f, -1.3f},   // stylised_readable
+    {-4.32f, -29.5f, -25.0f, -1.5f}, // cinematic
 }};
 
 constexpr std::array<SoundPresetMix, kSoundPresetCount> kPresets = [] {
@@ -299,6 +308,7 @@ struct Layer {
 
 struct Instance {
     bool live = false;
+    bool echo = false;  // A reflection: it does not count against its event's own limit.
     bool fresh = false; // Started since the last update.
     bool stopping = false;
     bool sustained = false;
@@ -455,7 +465,8 @@ struct SoundMixer::Impl {
 
     void Free(Instance& instance) {
         instance.live = false;
-        --starts[instance.event].live;
+        if (!instance.echo)
+            --starts[instance.event].live;
         if (instance.sustained)
             Forget(instance);
         instance.sustained = false;
@@ -580,6 +591,7 @@ struct SoundMixer::Impl {
             Free(instance);
         instance = {};
         instance.live = instance.fresh = true;
+        instance.echo = request.echo;
         instance.generation = ++generation;
         instance.event = request.event;
         instance.event_id = request.event_id;
@@ -589,9 +601,10 @@ struct SoundMixer::Impl {
             instance.fade = 0.0f;
             instance.fade_per_second = 1.0f / event.fade_in_s;
         }
-        ++history.live;
-        if (!request.echo)
+        if (!request.echo) {
+            ++history.live;
             history.last_start_s = now_s + delay;
+        }
         Count(&SoundMixerCounters::started);
         return HandleOf(static_cast<std::size_t>(place));
     }
@@ -606,7 +619,10 @@ struct SoundMixer::Impl {
 
     // Once per update, before the sounds advance: each moving spatial sound's pitch ratio.
     // A sound that has no earlier position, a listener that has none, or a jump gives 1.
+    // No time passed: nothing was measured, so the pitch and the remembered positions stay.
     void TrackMotion(float dt) {
+        if (!(dt > 0.0f))
+            return;
         const bool listener_known = last_listener_known;
         for (Instance& instance : instances) {
             if (!instance.live)

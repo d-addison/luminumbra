@@ -2391,6 +2391,7 @@ int main(int argc, char* argv[]) {
     g_app.capture.profile_fly_seconds = static_cast<double>(GetCommandLineIntOption(
         argc, argv, "--profile-fly", 0)); // runtime telemetry: constant-speed eye-level moving
                                           // profiler (normal-play, self-exits)
+    DeclareProfileFlight(g_app.capture.profile_fly_seconds > 0.0);
     try {
         if (!volumetric_option.empty()) {
             int quality = 0;

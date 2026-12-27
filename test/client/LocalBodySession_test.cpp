@@ -758,6 +758,29 @@ TEST(BodyHostCutover, FreeFlightIsForDeveloperModeOnly) {
     EXPECT_FALSE(host.ToggleNoclip());
 }
 
+// Fault: the developer gate stops --profile-fly from moving the camera, so the moving-hitch gate
+// measures a standing camera and still passes. A profiling flight must move without --developer,
+// and an ordinary run (no declaration) must not.
+TEST(BodyHostCutover, ProfileFlightMovesWithoutDeveloperMode) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(60);
+    auto& host = world.player()->Host();
+    ASSERT_FALSE(client::App::DeveloperModeDeclared());
+
+    host.ProfileFly(0.25f, {1, 0, 0});
+    EXPECT_FALSE(host.Detached()); // No declaration: nothing moves.
+
+    const client::App::ScopedProfileFlight flight;
+    const auto before = world.camera().Position;
+    host.ProfileFly(0.25f, {1, 0, 0});
+    EXPECT_TRUE(host.Detached());
+    EXPECT_GT(world.camera().Position.x, before.x + 1.0f);
+    // The profiling run does not hand the player's free flight over.
+    EXPECT_FALSE(client::App::DeveloperModeDeclared());
+    EXPECT_FALSE(host.ToggleNoclip());
+}
+
 TEST(BodyHostCutover, Callers) {
     PlayedWorld world;
     const client::App::ScopedDeveloperMode developer; // This test flies the camera.

@@ -123,6 +123,9 @@ LocalBodySession::Create(world::GameSession& session,
                      [self](const glm::vec3& feet) {
                          const auto* physics = self->m_session.GetPhysicsSystem();
                          return physics ? physics->feet_clear_of_rocks(feet) : feet;
+                     },
+                     [] {
+                         return LocalProfileFlightPermitted();
                      }},
         nullptr,
         LocalBindings());
