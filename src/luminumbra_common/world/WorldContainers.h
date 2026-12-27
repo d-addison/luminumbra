@@ -17,11 +17,13 @@
 #include "../body/CollisionView.h"
 #include "../containers/ContainerOps.h"
 #include "../game/ItemContainers.h"
+#include "SessionAction.h"
 #include "SessionModule.h"
 
 #include <array>
 #include <cstdint>
 #include <glm/vec3.hpp>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -29,9 +31,52 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+namespace Luminumbra::Systems {
+class SHIELD_WorldSystem;
+}
+
 namespace Luminumbra::world {
+
+// The place of a waterside cell. The cell's origin and the seed decide it and nothing else.
+enum class BankSearch : std::uint8_t {
+    Found,
+    None
+};
+struct BankPlace {
+    std::array<std::int32_t, 3> position_mm{}; // the middle of its underside
+    std::uint8_t quarter_turns = 0;            // about +Y, facing the water
+};
+[[nodiscard]] BankSearch FindRiverBank(const Systems::SHIELD_WorldSystem& world,
+                                       const luminumbra::game::ContainerBank& rule,
+                                       std::int32_t cell_x,
+                                       std::int32_t cell_z,
+                                       BankPlace& found);
+
+// Bounds how many waterside cells one placing pass decides. Only limits per-pass work; it never
+// changes which place a cell gets.
+class BankLookups {
+public:
+    static constexpr std::size_t kDecidedPerPass = 2;
+
+    void BeginPass() {
+        m_decided = 0;
+    }
+    [[nodiscard]] bool May() const {
+        return m_decided < kDecidedPerPass;
+    }
+    void Decided() {
+        ++m_decided;
+    }
+    void Clear() {
+        m_decided = 0;
+    }
+
+private:
+    std::size_t m_decided = 0;
+};
 
 struct PlacedContainer {
     std::uint32_t id = 0;       // 1..WorldContainers::kMaxContainers
@@ -65,6 +110,7 @@ enum class ContainerAnswer : std::uint8_t {
     HandsFull,
     NothingHeld,
     PackFull,
+    Stale, // a serialized item or a container is not the one that was chosen
     Unavailable,
 };
 [[nodiscard]] std::string_view ContainerAnswerText(ContainerAnswer answer);
@@ -85,7 +131,7 @@ struct ContainerRequest {
 // The authoritative command for a player alone in a world.
 [[nodiscard]] std::string ContainerCommand(const ContainerRequest& request);
 
-class WorldContainers {
+class WorldContainers : private Containers::StoreCharging {
 public:
     static constexpr std::string_view kModule = "containers";
     static constexpr std::string_view kComponent = "engine.container_place";
@@ -126,7 +172,15 @@ public:
 
     // Inside a tick, before the bodies step. What is taken lies at the feet until the hand
     // closes around it; what is stored leaves the hand in the same step.
-    ContainerAnswer Use(const luminumbra::body::BodyKey& body, const ContainerRequest& request);
+    // A guard names the exact item of a serialized stack, the held object, and the container by
+    // its persistent identity. A stack that is more than its kind is never moved without it, and
+    // a guard that disagrees with what lies there answers Stale and changes nothing.
+    // `tick` is the tick of the request. A cell put into a charger starts counting there and a
+    // cell taken out is settled to there; without it the tick of the last container step counts.
+    ContainerAnswer Use(const luminumbra::body::BodyKey& body,
+                        const ContainerRequest& request,
+                        const SessionGuard* guard = nullptr,
+                        std::optional<std::uint64_t> tick = std::nullopt);
 
     // Puts an empty container down. Returns its id, or 0.
     std::uint32_t Place(std::string_view definition,
@@ -143,6 +197,8 @@ public:
     [[nodiscard]] bool HasReservations() const {
         return !m_reserved.empty();
     }
+    // Whether a deposit of this hand waits for its destination.
+    [[nodiscard]] bool Reserves(const luminumbra::body::BodyKey& owner) const;
     void CancelReservation(const luminumbra::body::BodyKey& owner);
     // Resolve the pack deposits queued between this hand and the next one.
     void CommitPacksAfter(const luminumbra::body::BodyKey& owner);
@@ -162,6 +218,10 @@ private:
     [[nodiscard]] Containers::ContainerComponent* Mutable(const PlacedContainer& placed) const;
     [[nodiscard]] std::unordered_map<std::uint64_t, Containers::ContainerComponent*> States() const;
     [[nodiscard]] Containers::OpContext Context(Containers::ContainerEventStream* events) const;
+    [[nodiscard]] bool ChosenItemsAreThere(const luminumbra::body::BodyKey& key,
+                                           const ContainerRequest& request,
+                                           const Containers::ContainerComponent& state,
+                                           const SessionGuard* guard) const;
     ContainerAnswer Take(const luminumbra::body::BodyKey& body,
                          const PlacedContainer& placed,
                          Containers::ContainerComponent& state,
@@ -190,8 +250,24 @@ private:
     std::uint64_t m_digest = 0;
     GameSession* m_session = nullptr;
     std::vector<PlacedContainer> m_placed;
-    // Sites that have no place for a container. Every world finds the same ones.
-    std::set<std::array<std::int32_t, 2>> m_unfit;
+    // Sites that have no place for a container of that kind. Every world finds the same ones.
+    using SiteKey = std::pair<std::string, std::array<std::int32_t, 2>>;
+    std::set<SiteKey> m_unfit;
+    // Where a waterside cell has its place, once looked for; `found` false when it has none.
+    struct FoundBank {
+        bool found = false;
+        std::array<std::int32_t, 3> position_mm{};
+        std::uint8_t quarter_turns = 0;
+    };
+    std::map<SiteKey, FoundBank> m_banks;
+    BankLookups m_bankLookups;
+    // Whether this container kind already stands at this site.
+    [[nodiscard]] bool StandsAt(const SiteKey& key) const;
+    // The stacks that a place starts with. Every individual item (power cell, socketed tool)
+    // gets its serial here, from the world's allocator, and nowhere else. Null when the world
+    // cannot hand out all of them; nothing has been published then.
+    [[nodiscard]] std::optional<std::vector<Containers::ItemStack>>
+    StageLoot(const luminumbra::game::ContainerPlace& rule, std::uint64_t site_seed, int seed);
     int m_unfitSeed = 0;
     std::vector<luminumbra::body::SolidKey> m_solids;
     Containers::ContainerEventStream m_events;
@@ -209,6 +285,16 @@ private:
     bool Deposit(std::uint64_t identity, const Reservation& request);
     std::unordered_map<std::uint64_t, std::vector<Reservation>> m_reserved;
     std::uint64_t m_tick = 0;
+    // Set while a request of a player is decided; every other change counts at `m_tick`.
+    std::optional<std::uint64_t> m_action_tick;
+
+    // Containers::StoreCharging, from the rules of the catalogue and the saved calendar.
+    [[nodiscard]] bool Charges(const std::string& definition_id) const override;
+    [[nodiscard]] std::optional<Containers::CellState> At(const std::string& definition_id,
+                                                          const std::string& item_id,
+                                                          const Containers::CellState& base,
+                                                          std::uint64_t anchor,
+                                                          std::uint64_t now) const override;
 };
 
 } // namespace Luminumbra::world

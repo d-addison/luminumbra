@@ -34,6 +34,11 @@ constexpr double kClearOfBodies = 1.5; // metres
 constexpr double kNear = 16.0;         // metres, past the reach of any container
 constexpr float kLevelGround = 0.35f;  // metres between the corners of its place
 constexpr std::int64_t kStepMm = 300;
+// Two containers beside one structure keep this far apart (on both axes).
+constexpr std::int32_t kApartMm = 2000;
+// Wet probes that are searched in a waterside cell. This only bounds the work of one lookup; it
+// never changes which place a cell has. (The cells per pass are `BankLookups`.)
+constexpr std::size_t kBankProbesSearched = 3;
 constexpr std::uint32_t kTagMask = (1u << 14) - 1;
 
 void Put(std::string& bytes, std::uint64_t value, std::size_t size) {
@@ -83,6 +88,12 @@ const char* Decode(const ComponentRecord& record, PlacedContainer& placed) {
     placed.quarter_turns = static_cast<std::uint8_t>(Get(bytes, at, 1));
     return placed.quarter_turns < 4 ? nullptr : "container is turned too far";
 }
+
+// A save of the most containers the world places, each as large as a record can be, with its
+// header and checksum, still fits the persisted container state limit.
+static_assert(WorldContainers::kMaxContainers * Containers::kMaxPersistedRecordBytes + 4 + 2 + 4 +
+                  8 <=
+              Containers::kMaxPersistedBytes);
 
 std::int64_t Millimetres(float metres) {
     // Exact in double for every float, and rounded without the rounding mode.
@@ -162,11 +173,30 @@ struct Spot {
     std::uint8_t quarter_turns = 0;
 };
 
-// Level, dry ground beside the structure, as near to its middle as there is any. Only the seed
-// decides, so every world finds the same place whatever has been dug since.
+// The lowest corner of a one-metre place around (middle_x, middle_z) when its four corners are
+// above the sea and no further apart than kLevelGround; nothing otherwise.
+std::optional<float>
+LevelGround(const Systems::SHIELD_WorldSystem& world, float middle_x, float middle_z) {
+    float low = std::numeric_limits<float>::max(), high = -low;
+    for (const float dx : {-0.5f, 0.5f}) {
+        for (const float dz : {-0.5f, 0.5f}) {
+            const float ground = world.GetTerrainHeightAt(middle_x + dx, middle_z + dz);
+            low = (std::min)(low, ground);
+            high = (std::max)(high, ground);
+        }
+    }
+    if (!(low >= SEA_LEVEL) || !(high - low <= kLevelGround))
+        return std::nullopt;
+    return low;
+}
+
+// Level, dry ground beside the structure, as near to its middle as there is any, and not within
+// two metres of the places in `apart` (the spots of the containers of earlier rows). Only the
+// seed decides, so every world finds the same place whatever has been dug since.
 std::optional<Spot> SpotBeside(const Systems::SHIELD_WorldSystem& world,
                                const World::StructureTemplatePool& pool,
-                               const World::StructureSite& site) {
+                               const World::StructureSite& site,
+                               const std::vector<Spot>& apart = {}) {
     const auto key = [](std::int64_t x, std::int64_t z) {
         return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
                static_cast<std::uint32_t>(z);
@@ -198,29 +228,144 @@ std::optional<Spot> SpotBeside(const Systems::SHIELD_WorldSystem& world,
                 continue;
             const float middle_x = static_cast<float>(x) + 0.5f;
             const float middle_z = static_cast<float>(z) + 0.5f;
-            float low = std::numeric_limits<float>::max(), high = -low;
-            for (const float dx : {-0.5f, 0.5f}) {
-                for (const float dz : {-0.5f, 0.5f}) {
-                    const float ground = world.GetTerrainHeightAt(middle_x + dx, middle_z + dz);
-                    low = (std::min)(low, ground);
-                    high = (std::max)(high, ground);
-                }
-            }
-            if (!(low >= SEA_LEVEL) || !(high - low <= kLevelGround))
+            const auto low = LevelGround(world, middle_x, middle_z);
+            if (!low)
                 continue;
-            return Spot{{static_cast<std::int32_t>(Millimetres(middle_x)),
-                         static_cast<std::int32_t>(Millimetres(low)),
-                         static_cast<std::int32_t>(Millimetres(middle_z))},
-                        static_cast<std::uint8_t>(side)};
+            const Spot spot{{static_cast<std::int32_t>(Millimetres(middle_x)),
+                             static_cast<std::int32_t>(Millimetres(*low)),
+                             static_cast<std::int32_t>(Millimetres(middle_z))},
+                            static_cast<std::uint8_t>(side)};
+            if (std::ranges::any_of(apart, [&](const Spot& other) {
+                    return std::abs(other.position_mm[0] - spot.position_mm[0]) < kApartMm &&
+                           std::abs(other.position_mm[2] - spot.position_mm[2]) < kApartMm;
+                }))
+                continue;
+            return spot;
         }
     }
     return std::nullopt;
 }
 
+// The generated river water of the world. GeneratedWaterAt and GetTerrainHeightAt compute lakes
+// deterministically on demand, so the answer depends only on the seed and coordinates, never on
+// which cells a machine happens to have cached.
+struct RiverView {
+    const Systems::SHIELD_WorldSystem& world;
+
+    // Water of a river stands above the ground here.
+    bool Wet(float x, float z) const {
+        const auto water = world.GeneratedWaterAt(x, z);
+        return water.source == Systems::SHIELD_WorldSystem::WaterSource::River &&
+               water.level > world.GetTerrainHeightAt(x, z);
+    }
+    // No water of any kind stands above the ground here.
+    bool Dry(float x, float z) const {
+        return world.GeneratedWaterAt(x, z).level <= world.GetTerrainHeightAt(x, z);
+    }
+};
+
+// The one place of a waterside cell, or none. The seed and the cell decide and nothing else: not
+// which player came near first, from where, what is cached, or what has been dug or flooded since.
+BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
+                    const luminumbra::game::ContainerBank& rule,
+                    std::int32_t cell_x,
+                    std::int32_t cell_z,
+                    Spot& found) {
+    const RiverView water{world};
+    const std::int64_t per = rule.cell_m / rule.probe_m;
+    auto rng = luminumbra::core::DeterministicRng::for_module(
+        static_cast<std::uint64_t>(world.get_seed()),
+        "luminumbra",
+        "river_bank",
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_x)) << 32) |
+            static_cast<std::uint32_t>(cell_z),
+        0);
+    const auto first =
+        static_cast<std::int64_t>(rng.next_u64() % static_cast<std::uint64_t>(per * per));
+    const int reach = static_cast<int>(rule.reach_m);
+    std::size_t searched = 0;
+    for (std::int64_t n = 0; n < per * per && searched < kBankProbesSearched; ++n) {
+        const auto at = (first + n) % (per * per);
+        const int px = cell_x + static_cast<int>(at % per) * static_cast<int>(rule.probe_m);
+        const int pz = cell_z + static_cast<int>(at / per) * static_cast<int>(rule.probe_m);
+        if (!water.Wet(static_cast<float>(px) + 0.5f, static_cast<float>(pz) + 0.5f))
+            continue;
+        ++searched;
+        // Out from the water: the nearest dry, level place with river water within reach.
+        for (int ring = 1; ring <= static_cast<int>(rule.search_m); ++ring) {
+            for (int side = 0; side < 8; ++side) {
+                static constexpr std::array<std::array<int, 2>, 8> kAround{
+                    {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}}};
+                const float x =
+                    static_cast<float>(px + kAround[static_cast<std::size_t>(side)][0] * ring) +
+                    0.5f;
+                const float z =
+                    static_cast<float>(pz + kAround[static_cast<std::size_t>(side)][1] * ring) +
+                    0.5f;
+                // Each cell keeps its place inside of itself, so two cells never share a bank.
+                if (x < static_cast<float>(cell_x) ||
+                    x >= static_cast<float>(cell_x + static_cast<int>(rule.cell_m)) ||
+                    z < static_cast<float>(cell_z) ||
+                    z >= static_cast<float>(cell_z + static_cast<int>(rule.cell_m)))
+                    continue;
+                const auto low = LevelGround(world, x, z);
+                if (!low || !water.Dry(x, z))
+                    continue;
+                // Facing +Z, +X, -Z, -X: the first of them with the river in reach.
+                constexpr std::array<std::array<int, 2>, 4> kFacing{
+                    {{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
+                for (std::uint8_t turn = 0; turn < 4; ++turn) {
+                    if (water.Wet(x + static_cast<float>(kFacing[turn][0] * reach),
+                                  z + static_cast<float>(kFacing[turn][1] * reach))) {
+                        found = Spot{{static_cast<std::int32_t>(Millimetres(x)),
+                                      static_cast<std::int32_t>(Millimetres(*low)),
+                                      static_cast<std::int32_t>(Millimetres(z))},
+                                     turn};
+                        return BankSearch::Found;
+                    }
+                }
+            }
+        }
+    }
+    return BankSearch::None;
+}
+
 constexpr std::array<const char*, 7> kActNames{
     "open", "close", "take", "store", "pack", "unpack", "pack_all"};
 
+// The kind of session action that carries the guard of this act; none for acts that move nothing.
+std::optional<SessionActionKind> GuardedKindOf(ContainerAct act) {
+    switch (act) {
+        case ContainerAct::Take:
+            return SessionActionKind::TakeOut;
+        case ContainerAct::Store:
+            return SessionActionKind::PutIn;
+        case ContainerAct::TakeToPack:
+            return SessionActionKind::TakeToPack;
+        case ContainerAct::PutFromPack:
+            return SessionActionKind::PutFromPack;
+        case ContainerAct::TakeAll:
+            return SessionActionKind::TakeAll;
+        case ContainerAct::Open:
+        case ContainerAct::Close:
+            break;
+    }
+    return std::nullopt;
+}
+
 } // namespace
+
+BankSearch FindRiverBank(const Systems::SHIELD_WorldSystem& world,
+                         const luminumbra::game::ContainerBank& rule,
+                         std::int32_t cell_x,
+                         std::int32_t cell_z,
+                         BankPlace& found) {
+    Spot spot;
+    const auto result = FindBank(world, rule, cell_x, cell_z, spot);
+    if (result == BankSearch::Found)
+        found = {spot.position_mm, spot.quarter_turns};
+    return result;
+}
 
 glm::vec3 PlacedContainer::Position() const {
     return glm::vec3(static_cast<float>(position_mm[0]),
@@ -249,6 +394,8 @@ std::string_view ContainerAnswerText(ContainerAnswer answer) {
             return "You hold nothing to put in";
         case ContainerAnswer::PackFull:
             return "Your pack is full";
+        case ContainerAnswer::Stale:
+            return "That is no longer the one you chose";
         case ContainerAnswer::Unavailable:
             break;
     }
@@ -356,7 +503,39 @@ std::vector<WorldContainers::SolidBox> WorldContainers::SolidBoxesNear(const glm
 }
 
 Containers::OpContext WorldContainers::Context(Containers::ContainerEventStream* events) const {
-    return {m_catalogue->tables->items, m_catalogue->tables->definitions, events, m_tick};
+    return {m_catalogue->tables->items,
+            m_catalogue->tables->definitions,
+            events,
+            m_tick,
+            this,
+            m_action_tick.value_or(m_tick)};
+}
+
+bool WorldContainers::Charges(const std::string& definition_id) const {
+    return m_catalogue && m_catalogue->chargers.contains(definition_id);
+}
+
+std::optional<Containers::CellState> WorldContainers::At(const std::string& definition_id,
+                                                         const std::string& item_id,
+                                                         const Containers::CellState& base,
+                                                         std::uint64_t anchor,
+                                                         std::uint64_t now) const {
+    const auto* items = m_session ? m_session->Items() : nullptr;
+    if (!items || !m_catalogue)
+        return std::nullopt;
+    const auto charger = m_catalogue->chargers.find(definition_id);
+    if (charger == m_catalogue->chargers.end())
+        return std::nullopt;
+    const auto* item = items->FindByContainerId(item_id);
+    if (!item || !item->cell)
+        return std::nullopt;
+    return luminumbra::game::ChargeAt(*item->cell,
+                                      m_session->GetWorldClock().calendar(),
+                                      charger->second.source,
+                                      charger->second.rate,
+                                      base,
+                                      anchor,
+                                      now);
 }
 
 const PlacedContainer* WorldContainers::Within(const body::BodyKey& key) const {
@@ -394,13 +573,29 @@ WorldContainers::Choices(const body::BodyKey& key, const PlacedContainer& placed
     return Containers::ListContextActions(Context(nullptr), *state, actor);
 }
 
-ContainerAnswer WorldContainers::Use(const body::BodyKey& key, const ContainerRequest& request) {
+ContainerAnswer WorldContainers::Use(const body::BodyKey& key,
+                                     const ContainerRequest& request,
+                                     const SessionGuard* guard,
+                                     std::optional<std::uint64_t> tick) {
     if (!m_session || !m_catalogue)
         return ContainerAnswer::Unavailable;
+    // The tick of the request, and nothing after it, however the function is left.
+    struct ActionTick {
+        std::optional<std::uint64_t>& slot;
+        ~ActionTick() {
+            slot.reset();
+        }
+    } const scope{m_action_tick};
+    m_action_tick = tick;
     const auto* placed = Find(request.id);
     auto* state = placed ? Mutable(*placed) : nullptr;
     if (!state)
         return ContainerAnswer::NothingThere;
+    // The 12-bit number of a container can name another one by the time a request arrives.
+    if (guard && guard->container != placed->identity)
+        return ContainerAnswer::Stale;
+    if (!ChosenItemsAreThere(key, request, *state, guard))
+        return ContainerAnswer::Stale;
     const auto walker = WalkerOf(*m_session, key);
     if (!walker || m_session->BodyIsDown(key))
         return ContainerAnswer::Unavailable;
@@ -440,6 +635,44 @@ ContainerAnswer WorldContainers::Use(const body::BodyKey& key, const ContainerRe
     return ContainerAnswer::Unavailable;
 }
 
+// An item that is more than its kind (a cell, a socketed tool) is chosen by its serial. The stack
+// that the request names must hold exactly the one that the guard names; a request without a
+// guard may only move items that are their kind alone. Slots that hold nothing are left to the
+// ordinary answers.
+bool WorldContainers::ChosenItemsAreThere(const body::BodyKey& key,
+                                          const ContainerRequest& request,
+                                          const ContainerComponent& state,
+                                          const SessionGuard* guard) const {
+    const auto named = [&](const Containers::ItemStack& stack) {
+        return stack.empty() || GuardNames(guard, stack.state.Identity());
+    };
+    switch (request.act) {
+        case ContainerAct::Take:
+        case ContainerAct::TakeToPack:
+            return request.slot >= state.store.slots.size() ||
+                   named(state.store.slots[request.slot]);
+        case ContainerAct::PutFromPack: {
+            const auto* packs = m_session->Packs();
+            const auto pack = packs ? packs->Of(key.id) : Containers::ItemStore{};
+            return request.slot >= pack.slots.size() || named(pack.slots[request.slot]);
+        }
+        case ContainerAct::Store: {
+            const auto* held = m_session->HeldItemOf(key);
+            return !held || ((!guard || guard->held == held->id) &&
+                             GuardNames(guard, held->state.Identity()));
+        }
+        case ContainerAct::TakeAll:
+            // Without a guard (an old client, or a hand made input) the whole state of every
+            // item still moves with it, so nothing is lost or copied; only the promise "this
+            // serial, this container revision" is not asked of such an act.
+            return !guard || guard->container_revision == state.revision;
+        case ContainerAct::Open:
+        case ContainerAct::Close:
+            break;
+    }
+    return true;
+}
+
 ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
                                       const PlacedContainer& placed,
                                       ContainerComponent& state,
@@ -467,14 +700,11 @@ ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
     if (!take.ok()) {
         return AnswerOf(take.refusal);
     }
+    // What the hand got: a cell out of a charger has the charge of this tick.
+    const auto taken = hand.slots.front().state;
     // Publish the staged withdrawal only after the ground accepts the item.
-    const auto object = m_session->SpawnGroundObject(item->type,
-                                                     actor.x_mm,
-                                                     actor.y_mm,
-                                                     actor.z_mm,
-                                                     item->despawn_after,
-                                                     item->payload,
-                                                     stack.state);
+    const auto object = m_session->SpawnGroundObject(
+        item->type, actor.x_mm, actor.y_mm, actor.z_mm, item->despawn_after, item->payload, taken);
     if (object == 0)
         return ContainerAnswer::Unavailable;
     state = std::move(after);
@@ -484,6 +714,13 @@ ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
     // A hand that something else fills in this step leaves it at the feet.
     static_cast<void>(m_session->GiveGroundItem(key, object));
     return ContainerAnswer::Done;
+}
+
+bool WorldContainers::Reserves(const body::BodyKey& owner) const {
+    return std::ranges::any_of(m_reserved, [&](const auto& entry) {
+        return std::ranges::any_of(entry.second,
+                                   [&](const auto& request) { return request.owner == owner; });
+    });
 }
 
 void WorldContainers::CancelReservation(const body::BodyKey& owner) {
@@ -629,7 +866,8 @@ ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
     Containers::ContainerEventStream moves;
     const auto quiet = Context(nullptr), loud = Context(&moves);
     const auto move = [&](std::uint32_t slot) {
-        const auto count = Containers::RoomFor(quiet, into, from[slot].item_id, from[slot].count);
+        const auto count = Containers::RoomFor(
+            quiet, into, from[slot].item_id, from[slot].count, from[slot].state);
         // Without room this asks for one, to learn the reason.
         const auto wanted = (std::max)(count, 1u);
         const auto refusal = puts ? Containers::CheckPut(quiet, available, actor, slot, wanted)
@@ -801,15 +1039,141 @@ void WorldContainers::Step(std::uint64_t tick) {
     }
 }
 
+bool WorldContainers::StandsAt(const SiteKey& key) const {
+    return std::ranges::any_of(m_placed, [&](const PlacedContainer& placed) {
+        const auto* state = StateOf(placed);
+        return placed.site == key.second && state && state->definition_id == key.first;
+    });
+}
+
+std::optional<std::vector<Containers::ItemStack>> WorldContainers::StageLoot(
+    const luminumbra::game::ContainerPlace& rule, std::uint64_t site_seed, int seed) {
+    auto rng = luminumbra::core::DeterministicRng::for_module(
+        static_cast<std::uint64_t>(seed), "luminumbra", "container_loot", site_seed, 0);
+    const auto* source = m_session->GetRegistry().ctx().find<simulation::PlantIdentitySource>();
+    // The state of one recovered row for a given serial; empty when no item takes it.
+    const auto recovered_state = [&](const luminumbra::game::ItemDefinition& item,
+                                     const luminumbra::game::ContainerLoot& loot,
+                                     std::uint64_t serial) -> std::optional<Containers::ItemState> {
+        Containers::ItemState state;
+        if (item.cell) {
+            state.cell = {.serial = serial,
+                          .charge = static_cast<std::uint16_t>(loot.charge),
+                          .damaged = static_cast<std::uint8_t>(loot.damaged ? 1 : 0)};
+        } else {
+            state.tool_serial = serial;
+            state.condition = static_cast<std::uint8_t>(loot.condition);
+            state.made_tick = 0;
+        }
+        if (!item.Accepts(state, 0))
+            return std::nullopt;
+        return state;
+    };
+    // First every draw, in order, with nothing spent: whatever the world cannot give leaves it as
+    // it was. A refused site must not use up serials, for it is asked again by the next pass unless
+    // it is marked, and a failed attempt in the middle would have spent the serials before it.
+    struct Row {
+        const luminumbra::game::ItemDefinition* item = nullptr;
+        const luminumbra::game::ContainerLoot* loot = nullptr;
+        std::uint32_t count = 0;
+        bool individual = false;
+    };
+    std::vector<Row> rows;
+    std::uint64_t serials = 0;
+    for (const auto& loot : rule.loot) {
+        // Every entry draws, whatever becomes of it, so a later entry never shifts an earlier one.
+        const auto count =
+            loot.min + static_cast<std::uint32_t>(rng.next_u64() % (loot.max - loot.min + 1u));
+        const auto* item = m_session->Items()->FindByContainerId(loot.item);
+        const auto* traits = m_catalogue->tables->items.Find(loot.item);
+        Row row{item, &loot, count, false};
+        if (count == 0 || !item || !traits)
+            row.item = nullptr;
+        else if (loot.recovered) {
+            // Any serial shows whether the item takes this state at all.
+            if (!recovered_state(*item, loot, 1))
+                return std::nullopt;
+            row.individual = true;
+            ++serials;
+        }
+        rows.push_back(row);
+    }
+    // The serials of the items, and the identity of the container that holds them.
+    if (serials != 0 && (!source || source->ledger->next_persistent_id() >
+                                        ActiveRegionLedger::kPersistentIdLimit - (serials + 1)))
+        return std::nullopt;
+
+    std::vector<Containers::ItemStack> staged;
+    for (const auto& row : rows) {
+        if (!row.item) {
+            staged.emplace_back();
+        } else if (!row.individual) {
+            // A fresh state is never an individual item: only the recovered rows make one.
+            const auto* traits = m_catalogue->tables->items.Find(row.loot->item);
+            staged.push_back(
+                row.item->NewState(m_tick).Fits(traits->state_kind)
+                    ? Containers::ItemStack{row.loot->item, row.count, row.item->NewState(m_tick)}
+                    : Containers::ItemStack{});
+        } else {
+            const auto identity = simulation::AllocateSimulationIdentity(*source->ledger);
+            const auto state =
+                identity ? recovered_state(*row.item, *row.loot, identity->id) : std::nullopt;
+            if (!state)
+                return std::nullopt;
+            staged.push_back({row.loot->item, 1, *state});
+        }
+    }
+    return staged;
+}
+
 void WorldContainers::PlaceNearPlayers() {
     const auto world = m_session->WatchWorldSystem().lock();
     if (!world || !world->structures_enabled())
         return;
-    if (m_unfitSeed != world->get_seed())
+    if (m_unfitSeed != world->get_seed()) {
         m_unfit.clear();
+        m_banks.clear();
+        m_bankLookups.Clear();
+    }
     m_unfitSeed = world->get_seed();
     const auto walkers = Walkers(*m_session);
-    for (const auto& rule : m_catalogue->places) {
+    // Puts a container down and stocks it in one step: the stacks (and the serials of whatever
+    // is individual in them) exist before the container does, so a refusal leaves nothing behind.
+    // False when no more containers can be placed at all. A place that cannot take its container is
+    // left alone from then on: its serials are spent, so asking again would spend more each pass.
+    const auto publish = [&](const luminumbra::game::ContainerPlace* rule,
+                             const SiteKey& kind,
+                             std::string_view container,
+                             const Spot& spot,
+                             const std::array<std::int32_t, 2>& key,
+                             std::uint64_t site_seed) {
+        if (m_placed.size() >= kMaxContainers)
+            return false;
+        std::optional<std::vector<Containers::ItemStack>> staged{
+            std::vector<Containers::ItemStack>{}};
+        if (rule)
+            staged = StageLoot(*rule, site_seed, world->get_seed());
+        if (!staged) {
+            // This site cannot be stocked (the world has no identities left for it, or its rule
+            // names a state that no item takes). Nothing was spent, and it is left alone from
+            // then on; the places after it still get their turn.
+            m_unfit.insert(kind);
+            return m_placed.size() < kMaxContainers;
+        }
+        const auto id = Place(container, spot.position_mm, spot.quarter_turns, key);
+        auto* state = id == 0 ? nullptr : Mutable(*Find(id));
+        if (!state) {
+            m_unfit.insert(kind);
+            return m_placed.size() < kMaxContainers;
+        }
+        std::size_t slot = 0;
+        for (auto& stack : *staged)
+            if (!stack.empty())
+                state->store.slots.at(slot++) = std::move(stack);
+        return true;
+    };
+    for (std::size_t row = 0; row < m_catalogue->places.size(); ++row) {
+        const auto& rule = m_catalogue->places[row];
         const auto pool = std::ranges::find(
             world->structure_pools(), rule.pool, &World::StructureTemplatePool::type);
         if (pool == world->structure_pools().end() || !pool->ok())
@@ -825,17 +1189,28 @@ void WorldContainers::PlaceNearPlayers() {
             for (auto site :
                  World::SitesInArea(*pool, world->get_seed(), x - pad, z - pad, x + pad, z + pad)) {
                 const std::array<std::int32_t, 2> key{site.origin.x, site.origin.z};
+                const SiteKey kind{rule.container, key};
                 if (std::abs(key[0] - x) > kPlacingRange || std::abs(key[1] - z) > kPlacingRange ||
-                    m_unfit.contains(key) ||
-                    std::ranges::find(m_placed, key, &PlacedContainer::site) != m_placed.end())
+                    m_unfit.contains(kind) || StandsAt(kind))
                     continue;
                 const float ground = world->GetTerrainHeightAt(static_cast<float>(key[0]),
                                                                static_cast<float>(key[1]));
                 site.origin.y = static_cast<int>(std::floor(ground));
-                const auto spot =
-                    ground < SEA_LEVEL ? std::nullopt : SpotBeside(*world, *pool, site);
+                // The spots of the rows before this one in the same pool, wherever those
+                // containers are now: a row never takes the place of an earlier row.
+                std::optional<Spot> spot;
+                if (ground >= SEA_LEVEL) {
+                    std::vector<Spot> apart;
+                    for (std::size_t earlier = 0; earlier <= row; ++earlier) {
+                        if (m_catalogue->places[earlier].pool != rule.pool)
+                            continue;
+                        spot = SpotBeside(*world, *pool, site, apart);
+                        if (earlier != row && spot)
+                            apart.push_back(*spot);
+                    }
+                }
                 if (!spot) {
-                    m_unfit.insert(key);
+                    m_unfit.insert(kind);
                     continue;
                 }
                 PlacedContainer there;
@@ -844,27 +1219,76 @@ void WorldContainers::PlaceNearPlayers() {
                         return LevelDistance(other, there) < kClearOfBodies;
                     }))
                     continue;
-                const auto id = Place(rule.container, spot->position_mm, spot->quarter_turns, key);
-                auto* state = id == 0 ? nullptr : Mutable(*Find(id));
-                if (!state)
+                if (!publish(&rule, kind, rule.container, *spot, key, site.site_seed))
                     return;
-                auto rng = luminumbra::core::DeterministicRng::for_module(
-                    static_cast<std::uint64_t>(world->get_seed()),
-                    "luminumbra",
-                    "container_loot",
-                    site.site_seed,
-                    0);
-                std::size_t slot = 0;
-                for (const auto& loot : rule.loot) {
-                    const auto count = loot.min + static_cast<std::uint32_t>(
-                                                      rng.next_u64() % (loot.max - loot.min + 1u));
-                    const auto* item = m_session->Items()->FindByContainerId(loot.item);
-                    if (count != 0 && item) {
-                        state->store.slots.at(slot++) = {loot.item, count, item->NewState(m_tick)};
-                    }
-                }
             }
         }
+    }
+    // Waterside containers: the cells that reach around any player, once each and in order.
+    std::set<SiteKey> cells;
+    for (const auto& bank : m_catalogue->banks) {
+        const std::int64_t size = bank.cell_m;
+        const auto first = [&](std::int64_t metres) {
+            const auto low = metres - kPlacingRange;
+            return (low >= 0 ? low : low - (size - 1)) / size;
+        };
+        for (const auto& walker : walkers) {
+            const std::int64_t x = walker.feet_mm[0] / 1000, z = walker.feet_mm[2] / 1000;
+            constexpr std::int64_t kLimit = World::kMaxStructureCoordinate - 4096;
+            if (std::abs(x) > kLimit || std::abs(z) > kLimit)
+                continue;
+            const auto last = [&](std::int64_t metres) {
+                return first(metres + 2 * kPlacingRange);
+            };
+            for (auto cx = first(x); cx <= last(x); ++cx)
+                for (auto cz = first(z); cz <= last(z); ++cz)
+                    cells.insert({bank.container,
+                                  {static_cast<std::int32_t>(cx * size),
+                                   static_cast<std::int32_t>(cz * size)}});
+        }
+    }
+    m_bankLookups.BeginPass();
+    for (const auto& kind : cells) {
+        if (m_unfit.contains(kind) || StandsAt(kind))
+            continue;
+        const auto rule = std::ranges::find(
+            m_catalogue->banks, kind.first, &luminumbra::game::ContainerBank::container);
+        if (rule == m_catalogue->banks.end())
+            continue;
+        auto found = m_banks.find(kind);
+        if (found == m_banks.end()) {
+            if (!m_bankLookups.May())
+                continue;
+            Spot spot;
+            const auto result = FindBank(*world, *rule, kind.second[0], kind.second[1], spot);
+            m_bankLookups.Decided();
+            found =
+                m_banks
+                    .emplace(kind,
+                             FoundBank{
+                                 result == BankSearch::Found, spot.position_mm, spot.quarter_turns})
+                    .first;
+        }
+        if (!found->second.found)
+            continue;
+        PlacedContainer there;
+        there.position_mm = found->second.position_mm;
+        // Only a place that a player is near is put down; a body is never inside of it.
+        if (std::ranges::none_of(walkers,
+                                 [&](const Walker& other) {
+                                     return LevelDistance(other, there) <= kPlacingRange;
+                                 }) ||
+            std::ranges::any_of(walkers, [&](const Walker& other) {
+                return LevelDistance(other, there) < kClearOfBodies;
+            }))
+            continue;
+        if (!publish(nullptr,
+                     kind,
+                     kind.first,
+                     Spot{found->second.position_mm, found->second.quarter_turns},
+                     kind.second,
+                     0))
+            return;
     }
 }
 
@@ -936,6 +1360,8 @@ ComponentCodec WorldContainers::Codec() {
             own.ClearReservations();
             own.m_placed.clear();
             own.m_unfit.clear();
+            own.m_banks.clear();
+            own.m_bankLookups.Clear();
             static_cast<void>(own.m_events.Drain());
             for (const auto& record : records) {
                 PlacedContainer placed;
@@ -1003,6 +1429,13 @@ SessionModule WorldContainers::Module() {
                      number("id", static_cast<float>(kMaxContainers)),
                      number("slot", 63.0f),
                      number("item", static_cast<float>(kTagMask))};
+    // What the player saw, as canonical decimal text (see ParseSessionIdentity): the held object,
+    // the serial of the item chosen, the container and its revision. A serialized item is only
+    // moved with them.
+    for (const char* name : {"held", "serial", "container", "revision"}) {
+        use.arguments.push_back(
+            {.name = name, .type = Commands::ArgumentType::String, .optional = true});
+    }
     use.authority = Commands::Authority::Authoritative;
     use.state = this;
     use.execute = [](void* state, const Commands::Invocation& call) -> Commands::Result {
@@ -1010,16 +1443,37 @@ SessionModule WorldContainers::Module() {
         const auto walkers = own.m_session ? Walkers(*own.m_session) : std::vector<Walker>{};
         if (walkers.size() != 1)
             return {Commands::Status::Unavailable, "This works only for a player alone in a world"};
+        const auto text = [&](std::size_t i) {
+            return call.arguments.size() > i
+                       ? std::string_view(std::get<std::string>(call.arguments[i]))
+                       : std::string_view{};
+        };
+        SessionGuard guard;
+        const bool guarded = call.arguments.size() > 4;
+        SessionGuardText said;
+        said.held = text(4);
+        said.place_serial = text(5);
+        said.container = text(6);
+        said.container_revision = text(7);
+        if (guarded && !ParseSessionGuard(said, 0, guard)) {
+            return {Commands::Status::InvalidInput, "Not an identity"};
+        }
         const auto whole = [&](std::size_t i) {
             return static_cast<std::uint32_t>(std::get<float>(call.arguments[i]));
         };
         const auto act = std::ranges::find(kActNames, std::get<std::string>(call.arguments[0]));
+        const auto kind =
+            GuardedKindOf(static_cast<ContainerAct>(std::distance(kActNames.begin(), act)));
+        if (guarded && (!kind || !CanonicalSessionGuard(*kind, guard)))
+            return {Commands::Status::InvalidInput, "Not an identity of that"};
         const auto answer =
             own.Use(walkers.front().key,
                     {static_cast<ContainerAct>(std::distance(kActNames.begin(), act)),
                      whole(1),
                      whole(2),
-                     whole(3)});
+                     whole(3)},
+                    guarded ? &guard : nullptr,
+                    call.tick);
         if (answer != ContainerAnswer::Done)
             return {Commands::Status::Failed, std::string(ContainerAnswerText(answer))};
         return {Commands::Status::Ok, "Container " + std::to_string(whole(1))};

@@ -478,6 +478,10 @@ public:
     container_mirror() const {
         return m_container_mirror;
     }
+    // Container frames whose payload was refused (an earlier wire layout or damage).
+    [[nodiscard]] std::uint64_t container_refused_frames() const {
+        return m_container_refused_frames;
+    }
 
     // Client-side mirror of the server-authoritative simulated trace field.
     // Updated by PumpInbound; stale (older server tick) trace frames are ignored.
@@ -506,6 +510,7 @@ private:
     std::map<std::uint64_t, Containers::ContainerReplState> m_container_mirror;
     std::optional<Containers::ItemTraitsTable> m_containerItems;
     std::uint64_t m_container_last_tick = 0;
+    std::uint64_t m_container_refused_frames = 0;
     // Applied but not yet acknowledged to the server (merged, later wins).
     Containers::AckedRevisions m_container_ack_changed;
     std::set<std::uint64_t> m_container_ack_removed;

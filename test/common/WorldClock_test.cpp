@@ -7,6 +7,7 @@
 #include "luminumbra_common/ai/StimulusChannels.h"
 #include "luminumbra_common/core/SimulationClock.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/CellCharge.h"
 #include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/WorldClock.h"
 
@@ -621,4 +622,256 @@ TEST(WorldClockTest, BoundedWeatherRestorationMatchesStormMotionAndStrikes) {
     EXPECT_EQ(restored.ComputeWeatherSubHash(), fresh.ComputeWeatherSubHash());
     EXPECT_EQ(restored_wind.ComputeWindSubHash(), fresh_wind.ComputeWindSubHash());
 }
+
+namespace charge {
+using Luminumbra::Containers::CellState;
+using luminumbra::game::CellRules;
+using luminumbra::game::ChargeAt;
+using luminumbra::game::ChargeCell;
+using luminumbra::game::ChargeSource;
+using luminumbra::game::CrankResult;
+using luminumbra::game::DaylightOf;
+using luminumbra::game::EligibleTicks;
+using luminumbra::game::TurnCrank;
+
+constexpr CellRules kShipped{100, 1080, 30, 1};
+
+// Daylight written as the cross-multiplied inequality, independent of the closed form.
+bool IsDaylight(const WorldCalendar& calendar, std::uint64_t tick) {
+    const std::uint64_t within = tick % calendar.dayLengthTicks;
+    const std::uint64_t d = calendar.daylightDenominator;
+    const std::uint64_t n = calendar.daylightNumerator;
+    return within * 2 * d >= calendar.dayLengthTicks * (d - n) &&
+           within * 2 * d < calendar.dayLengthTicks * (d + n);
+}
+
+// One tick at a time, as a person would count it.
+CellState Slowly(const CellRules& rules, CellState cell, std::uint64_t ticks, std::uint32_t rate) {
+    for (std::uint64_t i = 0; i < ticks && cell.charge < rules.capacity; ++i) {
+        std::uint32_t progress = cell.progress + rate;
+        while (progress >= rules.progress_per_unit && cell.charge < rules.capacity) {
+            progress -= rules.progress_per_unit;
+            ++cell.charge;
+        }
+        cell.progress = cell.charge == rules.capacity ? 0 : static_cast<std::uint16_t>(progress);
+    }
+    return cell;
+}
+
+CellState Cell(std::uint16_t charge, std::uint16_t progress = 0) {
+    return {.serial = 7, .charge = charge, .progress = progress};
+}
+
+TEST(CellChargeTest, DaylightWindowsOfTheDefaultLegacyAndOddCalendars) {
+    const auto standard = DaylightOf(WorldCalendar{});
+    ASSERT_TRUE(standard);
+    EXPECT_EQ(standard->dawn, 27000u);
+    EXPECT_EQ(standard->dusk, 135000u);
+    const auto legacy = DaylightOf(WorldCalendar::Legacy());
+    ASSERT_TRUE(legacy);
+    EXPECT_EQ(legacy->dawn, 54000u);
+    EXPECT_EQ(legacy->dusk, 162000u);
+    // Rounded up: dawn is the first daylight tick, dusk the first dark one.
+    const WorldCalendar odd{7, 8, 1, 3, 8};
+    const auto window = DaylightOf(odd);
+    ASSERT_TRUE(window);
+    EXPECT_EQ(window->dawn, 3u);
+    EXPECT_EQ(window->dusk, 5u);
+    EXPECT_TRUE(IsDaylight(odd, 3));
+    EXPECT_FALSE(IsDaylight(odd, 2));
+    EXPECT_FALSE(IsDaylight(odd, 5));
+    // The first tick of daylight counts, the dusk tick does not.
+    EXPECT_EQ(EligibleTicks(WorldCalendar{}, ChargeSource::Sun, 26999, 27000), 0u);
+    EXPECT_EQ(EligibleTicks(WorldCalendar{}, ChargeSource::Sun, 27000, 27001), 1u);
+    EXPECT_EQ(EligibleTicks(WorldCalendar{}, ChargeSource::Sun, 134999, 135000), 1u);
+    EXPECT_EQ(EligibleTicks(WorldCalendar{}, ChargeSource::Sun, 135000, 162000 + 27000), 0u);
+    EXPECT_EQ(EligibleTicks(WorldCalendar{}, ChargeSource::Sun, 0, 162000), 108000u);
+    for (WorldCalendar bad : {WorldCalendar{0, 8, 2, 3, 8},
+                              WorldCalendar{162000, 8, 3, 3, 8},
+                              WorldCalendar{162000, 8, 0, 3, 8},
+                              WorldCalendar{162000, 8, 2, 65536, 8},
+                              WorldCalendar{1u << 31, 8, 2, 3, 8}}) {
+        EXPECT_FALSE(DaylightOf(bad));
+        EXPECT_FALSE(EligibleTicks(bad, ChargeSource::Sun, 0, 10));
+        EXPECT_EQ(EligibleTicks(bad, ChargeSource::Wheel, 0, 10), 10u) << "a wheel ignores the sky";
+    }
+}
+
+TEST(CellChargeTest, ClosedFormDaylightMatchesCountingEveryTick) {
+    const WorldCalendar calendars[] = {{7, 8, 1, 3, 8},
+                                       {12, 8, 1, 2, 8},
+                                       {10, 8, 2, 3, 8},
+                                       {13, 8, 3, 5, 8},
+                                       {1, 8, 1, 2, 8},
+                                       {9, 8, 1, 7, 8}};
+    for (const auto& calendar : calendars) {
+        SCOPED_TRACE(calendar.dayLengthTicks);
+        const std::uint64_t span = calendar.dayLengthTicks * 3 + 2;
+        for (std::uint64_t from = 0; from <= span; ++from) {
+            std::uint64_t counted = 0;
+            for (std::uint64_t to = from; to <= span; ++to) {
+                ASSERT_EQ(EligibleTicks(calendar, ChargeSource::Sun, from, to), counted)
+                    << from << ".." << to;
+                ASSERT_EQ(EligibleTicks(calendar, ChargeSource::Wheel, from, to), to - from);
+                counted += IsDaylight(calendar, to) ? 1u : 0u;
+            }
+        }
+    }
+}
+
+TEST(CellChargeTest, ChargeMatchesTickByTickIncludingFractionsAndTheExactFullTick) {
+    const CellRules rules{5, 7, 3, 1};
+    for (const std::uint32_t rate : {1u, 2u, 3u, 5u, 7u, 8u, 20u}) {
+        for (std::uint16_t charge = 0; charge <= 5; ++charge) {
+            for (std::uint16_t progress = 0; progress < (charge == 5 ? 1 : 7); ++progress) {
+                for (std::uint64_t ticks = 0; ticks <= 60; ++ticks) {
+                    const auto fast = ChargeCell(rules, Cell(charge, progress), ticks, rate);
+                    ASSERT_TRUE(fast);
+                    ASSERT_EQ(*fast, Slowly(rules, Cell(charge, progress), ticks, rate))
+                        << "rate " << rate << " from " << charge << "/" << progress << " after "
+                        << ticks;
+                }
+            }
+        }
+    }
+    // The tick that fills a cell exactly gives zero progress; one tick short does not.
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 26, 3), Cell(99, 1078));
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 27, 3), Cell(100, 0));
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 80, 1), Cell(100, 0));
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(99, 1000), 79, 1), Cell(99, 1079));
+}
+
+TEST(CellChargeTest, ChargeRefusesBrokenCellsAndNeverChargesDamagedOrFullOnes) {
+    EXPECT_FALSE(ChargeCell(kShipped, {}, 10, 1)) << "serial zero is no cell";
+    EXPECT_FALSE(ChargeCell(kShipped, Cell(100, 5), 10, 1));
+    EXPECT_FALSE(ChargeCell(kShipped, Cell(5, 1080), 10, 1));
+    EXPECT_FALSE(ChargeCell(kShipped, Cell(101), 10, 1));
+    auto damaged = Cell(10, 5);
+    damaged.damaged = 1;
+    EXPECT_EQ(*ChargeCell(kShipped, damaged, 100000, 3), damaged);
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(100), 100000, 3), Cell(100));
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(10, 5), 100000, 0), Cell(10, 5));
+    EXPECT_EQ(*ChargeCell(kShipped, Cell(10, 5), 0, 3), Cell(10, 5));
+    auto stamped = Cell(10, 5);
+    stamped.last_turn_plus_one = 99;
+    EXPECT_EQ(ChargeCell(kShipped, stamped, 1080, 1)->last_turn_plus_one, 99u)
+        << "charging keeps the crank stamp";
+}
+
+TEST(CellChargeTest, SplittingAnIntervalGivesTheSameCellAsOneStep) {
+    const WorldCalendar calendars[] = {WorldCalendar{}, WorldCalendar::Legacy(), {7, 8, 1, 3, 8}};
+    std::uint64_t seed = 0x9e3779b97f4a7c15ull;
+    const auto next = [&](std::uint64_t bound) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return (seed >> 33) % bound;
+    };
+    for (const auto& calendar : calendars) {
+        for (const auto source : {ChargeSource::Sun, ChargeSource::Wheel}) {
+            for (const std::uint32_t rate : {1u, 3u}) {
+                for (int round = 0; round < 400; ++round) {
+                    const auto start = Cell(static_cast<std::uint16_t>(next(100)),
+                                            static_cast<std::uint16_t>(next(1080)));
+                    // Odd rounds are short enough to count tick by tick as well.
+                    const std::uint64_t reach = round % 2 != 0 ? 10'000 : 3'000'000;
+                    const std::uint64_t a = next(2'000'000);
+                    const std::uint64_t b = a + next(reach);
+                    const std::uint64_t c = b + next(reach);
+                    const auto whole = ChargeAt(kShipped, calendar, source, rate, start, a, c);
+                    const auto first = ChargeAt(kShipped, calendar, source, rate, start, a, b);
+                    ASSERT_TRUE(whole && first);
+                    const auto second = ChargeAt(kShipped, calendar, source, rate, *first, b, c);
+                    ASSERT_TRUE(second);
+                    ASSERT_EQ(*whole, *second) << a << " " << b << " " << c;
+                    // And it matches counting the eligible ticks one by one.
+                    std::uint64_t eligible = 0;
+                    if (round % 2 != 0) {
+                        for (std::uint64_t t = a; t < c; ++t) {
+                            eligible += source == ChargeSource::Wheel || IsDaylight(calendar, t);
+                        }
+                        ASSERT_EQ(*whole, *ChargeCell(kShipped, start, eligible, rate));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(CellChargeTest, ChargeAtRefusesImpossibleTimesAndSurvivesTheLargestJump) {
+    const auto cell = Cell(20, 600);
+    const WorldCalendar calendar;
+    EXPECT_EQ(*ChargeAt(kShipped, calendar, ChargeSource::Wheel, 3, cell, 500, 500), cell);
+    EXPECT_FALSE(ChargeAt(kShipped, calendar, ChargeSource::Wheel, 3, cell, 501, 500))
+        << "an anchor in the future";
+    EXPECT_FALSE(
+        ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, cell, 0, WorldClock::kTickLimit + 1));
+    EXPECT_FALSE(
+        ChargeAt(kShipped, calendar, ChargeSource::Wheel, 3, cell, 0, WorldClock::kTickLimit + 1));
+    const WorldCalendar broken{0, 8, 2, 3, 8};
+    EXPECT_FALSE(ChargeAt(kShipped, broken, ChargeSource::Sun, 1, cell, 0, 10));
+    for (const auto source : {ChargeSource::Sun, ChargeSource::Wheel}) {
+        EXPECT_EQ(*ChargeAt(kShipped, calendar, source, 3, cell, 0, WorldClock::kTickLimit),
+                  Cell(100));
+        EXPECT_EQ(*ChargeAt(kShipped,
+                            calendar,
+                            source,
+                            3,
+                            cell,
+                            WorldClock::kTickLimit,
+                            WorldClock::kTickLimit),
+                  cell);
+    }
+    // A few ticks before the limit still add exactly what they should.
+    EXPECT_EQ(*ChargeAt(kShipped,
+                        calendar,
+                        ChargeSource::Wheel,
+                        3,
+                        cell,
+                        WorldClock::kTickLimit - 100,
+                        WorldClock::kTickLimit),
+              Cell(20, 900));
+    // Sixty minutes of daylight (108000 ticks) fill an empty cell at one progress per tick.
+    EXPECT_EQ(*ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, Cell(0), 27000, 27000 + 108000),
+              Cell(100));
+    EXPECT_EQ(*ChargeAt(kShipped, calendar, ChargeSource::Sun, 1, Cell(0), 27000, 27000 + 107999),
+              Cell(99, 1079));
+}
+
+TEST(CellChargeTest, ACrankTurnNeedsTheCooldownAndTheStampTravelsWithTheCell) {
+    auto cell = Cell(10, 5);
+    ASSERT_EQ(TurnCrank(kShipped, cell, 0), CrankResult::Turned);
+    EXPECT_EQ(cell.charge, 11);
+    EXPECT_EQ(cell.progress, 5) << "partial progress is kept";
+    EXPECT_EQ(cell.last_turn_plus_one, 1u) << "tick zero is a real turn";
+    const auto turned = cell;
+    EXPECT_EQ(TurnCrank(kShipped, cell, 0), CrankResult::Cooling);
+    EXPECT_EQ(TurnCrank(kShipped, cell, 29), CrankResult::Cooling);
+    EXPECT_EQ(cell, turned) << "a refused turn changes nothing";
+    ASSERT_EQ(TurnCrank(kShipped, cell, 30), CrankResult::Turned);
+    EXPECT_EQ(cell.charge, 12);
+    EXPECT_EQ(cell.last_turn_plus_one, 31u);
+    auto future = Cell(10);
+    future.last_turn_plus_one = 501;
+    EXPECT_EQ(TurnCrank(kShipped, future, 499), CrankResult::Cooling) << "a turn in the future";
+    // The last unit empties the progress, and a full cell refuses without using the stamp.
+    auto nearly = Cell(99, 500);
+    ASSERT_EQ(TurnCrank(kShipped, nearly, 100), CrankResult::Turned);
+    EXPECT_EQ(nearly.charge, 100);
+    EXPECT_EQ(nearly.progress, 0);
+    auto full = Cell(100);
+    EXPECT_EQ(TurnCrank(kShipped, full, 100), CrankResult::Full);
+    EXPECT_EQ(full.last_turn_plus_one, 0u);
+    auto damaged = Cell(1);
+    damaged.damaged = 1;
+    EXPECT_EQ(TurnCrank(kShipped, damaged, 100), CrankResult::Damaged);
+    CellState none;
+    EXPECT_EQ(TurnCrank(kShipped, none, 100), CrankResult::Invalid);
+    auto late = Cell(1);
+    EXPECT_EQ(TurnCrank(kShipped, late, WorldClock::kTickLimit), CrankResult::Invalid);
+    // A turn of several units is capped at the capacity.
+    const CellRules strong{10, 100, 5, 4};
+    auto big = Cell(8);
+    ASSERT_EQ(TurnCrank(strong, big, 7), CrankResult::Turned);
+    EXPECT_EQ(big.charge, 10);
+}
+} // namespace charge
 } // namespace

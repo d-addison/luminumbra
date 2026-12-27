@@ -25,7 +25,8 @@ MODELS = "data/models/items"
 SCHEMA = "luminumbra.item_contracts.v1"
 ROLES = {"player", "visitor", "villager"}
 
-# Only these unchanged, model-free catalogue rows predate item delivery.
+# Only these unchanged, model-free catalogue rows predate item delivery. The power cell and
+# its two tools are stand-ins: they have no drawn model yet and use the plain fallback look.
 # Adding a render, a delivery directory or an approval always requires full admission.
 FALLBACK_ONLY = {
     "berries": "1ebc0558014cc0fa20a71c6a7778c72daef1cdac697bb9bff567269380c77a2b",
@@ -33,7 +34,10 @@ FALLBACK_ONLY = {
     "farming-seed": "da0044a5ffacdd9922c88cbedf0da6b210e11ca9aa7a7477b1b5ae7ba04a831c",
     "garden-greens": "78758d9b87e8d2c28c4c653e52917bab82914e832849637bc8c4abb3046320fb",
     "log": "8992f5902474891dcb9cbf1e548a28041477acb848b16d4939cf01accaa39b59",
+    "power-cell": "67d27c72b938afb269634e9aec709d6d439b1ba288c925d2e7eceb92f3055e5b",
     "raw-fish": "dfef64cf498ac33e6f889596318ff740a7a2a7c185a03b0906459fb56b5adca5",
+    "relic-spade": "b61f29615cafe5e1bca6098a46b8f73f1808f34d05aa3f6e776c4a97305350cd",
+    "relic-tamper": "01bb3baca608e3da474587de7b19382cb49d06f0930341a7cc7f531d599a4402",
     "stone": "e0eee071db4788f0f6d6c6650fba40d50fdc096e83025051e291b8f8c6720002",
     "wild-root": "c8966c77094158f948deac62b122164c74c72caedb25b693259fefac2287409d",
 }

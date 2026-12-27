@@ -675,6 +675,8 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
         members.ledger = host.m_activeRegionLedger.encode();
         charge(members.ledger.size());
         CheckpointWriter frames(std::min(limits.bytes, kMaxInputs));
+        // A save refuses a world that holds one tool or cell serial in two places; so does a join.
+        RequireCheckpoint(host.OwnedSerialsUnique(), "Checkpoint item serial held twice");
         CaptureCheckpointEntities(host, members, frames);
         charge(members.plants.size() + members.creatures.size() + members.containers.size());
         if (!members.containers.empty()) {

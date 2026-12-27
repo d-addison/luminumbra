@@ -5,15 +5,18 @@
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/ItemContainers.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,9 +24,12 @@
 
 namespace {
 namespace C = Luminumbra::Containers;
+using luminumbra::game::ChargeSource;
+using luminumbra::game::ContainerPlace;
 using luminumbra::game::ItemCatalogue;
 using luminumbra::game::ItemContainers;
 using luminumbra::game::ItemTypeId;
+using luminumbra::game::kCellTag;
 using luminumbra::game::PinnedKitParts;
 using Json = nlohmann::json;
 Json CatalogueItem(std::string_view id) {
@@ -277,6 +283,240 @@ TEST(ItemCatalogueTest, RejectsBadKindsBoundsAndReferencesTransactionally) {
     refuse(2, "payload", 1);
     refuse(3, "food_milli", 1);
     refuse(3, "keep_ticks", 2);
+}
+
+Json PowerDocument() {
+    auto document = CatalogueDocument();
+    auto cell = CatalogueItem("power-cell");
+    cell.update({{"kind", "cell"},
+                 {"despawn_after", 0},
+                 {"repair_material", "stone"},
+                 {"cell",
+                  {{"capacity", 100},
+                   {"progress_per_unit", 1080},
+                   {"crank_cooldown_ticks", 30},
+                   {"crank_units", 1}}}});
+    auto spade = CatalogueItem("relic-spade");
+    spade.update(
+        {{"kind", "tool"},
+         {"tool_action", "dig"},
+         {"wear_per_use", 1},
+         {"despawn_after", 0},
+         {"repair_material", "stone"},
+         {"socket",
+          {{"hand_speed_milli", 1000}, {"powered_speed_milli", 2000}, {"charge_per_use", 1}}}});
+    auto& rows = document.at("items");
+    rows.push_back(cell);
+    rows.push_back(spade);
+    rows.push_back(CatalogueItem("stone"));
+    return document;
+}
+
+C::ItemState LooseCell(std::uint64_t serial, std::uint16_t charge, std::uint16_t progress = 0) {
+    return {.cell = {.serial = serial, .charge = charge, .progress = progress}};
+}
+C::ItemState Powered(std::uint8_t condition, std::uint16_t charge) {
+    return {.condition = condition, .tool_serial = 9, .cell = {.serial = 7, .charge = charge}};
+}
+
+TEST(ItemCatalogueTest, PoweredWorkTakesTheQuotedTicksAndSpendsExactlyTheDeclaredCharge) {
+    using luminumbra::game::AfterWork;
+    using luminumbra::game::QuoteWork;
+    ItemCatalogue catalogue;
+    std::string error;
+    auto document = PowerDocument();
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto* spade = catalogue.FindByName("relic-spade");
+    ASSERT_NE(spade, nullptr);
+    ASSERT_NE(catalogue.CellItem(), nullptr);
+    EXPECT_EQ(catalogue.CellItem()->id, "power-cell");
+    EXPECT_EQ(catalogue.ContainerTraits().Find("relic_spade")->socket_item, "power_cell");
+    const auto ticks = [&](C::ItemState state) {
+        return QuoteWork(*spade, state).ticks;
+    };
+    // No cell and an empty cell work at the hand speed, a charged one at twice that.
+    EXPECT_EQ(ticks({.tool_serial = 9}), 6u);
+    EXPECT_EQ(ticks(Powered(100, 0)), 6u);
+    EXPECT_EQ(ticks(Powered(100, 1)), 3u);
+    EXPECT_EQ(ticks(Powered(0, 0)), 12u);
+    EXPECT_EQ(ticks(Powered(0, 100)), 6u);
+    EXPECT_FALSE(QuoteWork(*spade, Powered(100, 0)).powered);
+    EXPECT_TRUE(QuoteWork(*spade, Powered(0, 100)).powered);
+
+    // The last unit powers the current action; the next one is at hand speed.
+    auto state = Powered(100, 1);
+    const auto quote = QuoteWork(*spade, state);
+    ASSERT_TRUE(quote.powered);
+    state = AfterWork(*spade, state, quote.powered);
+    EXPECT_EQ(state.condition, 99) << "wear is separate from charge";
+    EXPECT_EQ(state.cell.charge, 0);
+    EXPECT_EQ(state.cell.serial, 7u);
+    EXPECT_EQ(state.tool_serial, 9u);
+    EXPECT_FALSE(QuoteWork(*spade, state).powered);
+    // Work at hand speed wears the tool and keeps the charge.
+    auto idle = Powered(50, 0);
+    idle.cell.progress = 500;
+    EXPECT_EQ(AfterWork(*spade, idle, false).cell, idle.cell);
+    EXPECT_EQ(AfterWork(*spade, idle, false).condition, 49);
+    // Charge never goes below zero even when asked to spend again.
+    EXPECT_EQ(AfterWork(*spade, Powered(100, 0), true).cell.charge, 0);
+    // Wear stops at zero; charge still pays.
+    EXPECT_EQ(AfterWork(*spade, Powered(0, 5), true).condition, 0);
+    EXPECT_EQ(AfterWork(*spade, Powered(0, 5), true).cell.charge, 4);
+
+    // A cost above one unit is all or nothing.
+    document.at("items").at(2).at("socket").at("charge_per_use") = 2;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    spade = catalogue.FindByName("relic-spade");
+    EXPECT_FALSE(QuoteWork(*spade, Powered(100, 1)).powered);
+    EXPECT_EQ(AfterWork(*spade, Powered(100, 1), false).cell.charge, 1);
+    EXPECT_TRUE(QuoteWork(*spade, Powered(100, 2)).powered);
+    EXPECT_EQ(AfterWork(*spade, Powered(100, 2), true).cell.charge, 0);
+}
+
+TEST(ItemCatalogueTest, ShippedPowerItemsHaveTheAgreedWorkSpeeds) {
+    std::string error;
+    const auto items = ItemCatalogue::Installed(
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+    ASSERT_NE(items, nullptr) << error;
+    const auto* cell = items->CellItem();
+    ASSERT_NE(cell, nullptr);
+    EXPECT_EQ(cell->id, "power-cell");
+    EXPECT_EQ(cell->cell->capacity, 100u);
+    EXPECT_EQ(cell->cell->progress_per_unit, 1080u);
+    for (const auto* name : {"relic-spade", "relic-tamper"}) {
+        const auto* tool = items->FindByName(name);
+        ASSERT_NE(tool, nullptr) << name;
+        ASSERT_TRUE(tool->socket) << name;
+        EXPECT_EQ(tool->despawn_after, 0u) << name;
+        EXPECT_EQ(tool->socket->cell.capacity, cell->cell->capacity) << name;
+        EXPECT_EQ(luminumbra::game::QuoteWork(*tool, Powered(100, 1)).ticks, 3u) << name;
+        EXPECT_EQ(luminumbra::game::QuoteWork(*tool, Powered(100, 0)).ticks, 6u) << name;
+        EXPECT_EQ(luminumbra::game::QuoteWork(*tool, Powered(0, 1)).ticks, 6u) << name;
+        EXPECT_EQ(luminumbra::game::QuoteWork(*tool, Powered(0, 0)).ticks, 12u) << name;
+    }
+    EXPECT_EQ(items->FindByName("relic-spade")->tool_action, "dig");
+    EXPECT_EQ(items->FindByName("relic-tamper")->tool_action, "fill");
+}
+
+TEST(ItemCatalogueTest, ACellOrSocketedToolRefusesEveryImpossibleState) {
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(PowerDocument()), catalogue, error)) << error;
+    const auto& cell = *catalogue.CellItem();
+    const auto& spade = *catalogue.FindByName("relic-spade");
+    const auto& seed = *catalogue.FindByName("farming-seed");
+    EXPECT_TRUE(cell.Accepts(LooseCell(7, 0), 0));
+    EXPECT_TRUE(cell.Accepts(LooseCell(7, 99, 1079), 0));
+    EXPECT_TRUE(cell.Accepts(LooseCell(7, 100), 0));
+    auto damaged = LooseCell(7, 40, 3);
+    damaged.cell.damaged = 1;
+    damaged.cell.last_turn_plus_one = 501;
+    EXPECT_TRUE(cell.Accepts(damaged, 0));
+
+    EXPECT_FALSE(cell.Accepts({}, 0)) << "serial zero is no cell";
+    EXPECT_FALSE(cell.Accepts(LooseCell(7, 0), 900)) << "no despawn";
+    EXPECT_FALSE(cell.Accepts(LooseCell(7, 101), 0)) << "above capacity";
+    EXPECT_FALSE(cell.Accepts(LooseCell(7, 100, 1), 0)) << "full cell holds no progress";
+    EXPECT_FALSE(cell.Accepts(LooseCell(7, 5, 1080), 0)) << "progress is below one unit";
+    auto bad = LooseCell(7, 5);
+    bad.cell.damaged = 2;
+    EXPECT_FALSE(cell.Accepts(bad, 0));
+    bad = LooseCell(7, 5);
+    bad.cell.last_turn_plus_one = Luminumbra::world::WorldClock::kTickLimit + 1;
+    EXPECT_FALSE(cell.Accepts(bad, 0));
+    bad = LooseCell(7, 5);
+    bad.tool_serial = 9;
+    EXPECT_FALSE(cell.Accepts(bad, 0)) << "a loose cell has no tool serial";
+    bad = LooseCell(7, 5);
+    bad.condition = 50;
+    EXPECT_FALSE(cell.Accepts(bad, 0));
+    bad = LooseCell(7, 5);
+    bad.made_tick = 1;
+    EXPECT_FALSE(cell.Accepts(bad, 0));
+    // An absent cell carries no leftover fields.
+    EXPECT_FALSE(cell.Accepts(LooseCell(0, 5), 0));
+    EXPECT_FALSE(seed.Accepts({.cell = {.serial = 7}}, 900)) << "a cell state on plain food";
+    EXPECT_FALSE(seed.Accepts({.tool_serial = 3}, 900));
+
+    EXPECT_TRUE(spade.Accepts({.tool_serial = 9}, 0));
+    EXPECT_TRUE(spade.Accepts(Powered(37, 100), 0));
+    EXPECT_FALSE(spade.Accepts({}, 0)) << "a socketed tool has a serial";
+    EXPECT_FALSE(spade.Accepts({.tool_serial = 9}, 900));
+    EXPECT_FALSE(spade.Accepts({.tool_serial = 9, .cell = {.charge = 5}}, 0)) << "absent cell";
+    EXPECT_FALSE(spade.Accepts(Powered(100, 101), 0));
+    auto same = Powered(100, 5);
+    same.cell.serial = same.tool_serial;
+    EXPECT_FALSE(spade.Accepts(same, 0)) << "one serial is one item";
+    auto installed = Powered(100, 5);
+    installed.cell.damaged = 1;
+    EXPECT_FALSE(spade.Accepts(installed, 0)) << "a socket takes no damaged cell";
+    auto dated = Powered(100, 5);
+    dated.made_tick = 4;
+    EXPECT_FALSE(spade.Accepts(dated, 0));
+}
+
+TEST(ItemCatalogueTest, CellAndSocketDefinitionsAreStrictAndTransactional) {
+    ItemCatalogue catalogue;
+    std::string error;
+    const auto document = PowerDocument();
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto digest = catalogue.Digest();
+    const auto refuse = [&](const std::function<void(Json&)>& edit) {
+        auto bad = document;
+        edit(bad.at("items"));
+        EXPECT_FALSE(ItemCatalogue::parse(Bytes(bad), catalogue, error)) << bad.dump();
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(catalogue.Digest(), digest);
+    };
+    // Rows: 0 seed, 1 power-cell, 2 relic-spade, 3 stone.
+    refuse([](Json& rows) { rows[2].at("socket").erase("charge_per_use"); });
+    refuse([](Json& rows) { rows[2].at("socket")["extra"] = 1; });
+    refuse([](Json& rows) { rows[2].at("socket")["hand_speed_milli"] = 0; });
+    refuse([](Json& rows) { rows[2].at("socket")["powered_speed_milli"] = 0; });
+    refuse([](Json& rows) { rows[2].at("socket")["hand_speed_milli"] = 1000.5; });
+    refuse([](Json& rows) { rows[2].at("socket")["charge_per_use"] = 0; });
+    refuse([](Json& rows) { rows[2].at("socket")["charge_per_use"] = 101; });
+    // Equal and slower powered speeds, and one that does not shorten the rounded duration.
+    refuse([](Json& rows) { rows[2].at("socket")["powered_speed_milli"] = 1000; });
+    refuse([](Json& rows) { rows[2].at("socket")["powered_speed_milli"] = 900; });
+    refuse([](Json& rows) { rows[2].at("socket")["powered_speed_milli"] = 1100; });
+    refuse([](Json& rows) { rows[2].at("socket") = Json::array(); });
+    refuse([](Json& rows) { rows[2]["despawn_after"] = 5; });
+    refuse([](Json& rows) { rows[2]["stack"] = 2; });
+    refuse([](Json& rows) { rows[2]["kind"] = "plain"; });
+    refuse([](Json& rows) { rows[0]["socket"] = rows[2].at("socket"); });
+    refuse([](Json& rows) { rows[2]["repair_material"] = "power-cell"; });
+    refuse([](Json& rows) { rows[2]["repair_material"] = "relic-spade"; });
+    refuse([](Json& rows) { rows[1]["repair_material"] = "power-cell"; });
+    refuse([](Json& rows) { rows[1]["repair_material"] = "relic-spade"; });
+    // The cell definition itself.
+    refuse([](Json& rows) { rows[1].erase("cell"); });
+    refuse([](Json& rows) { rows[1].at("cell").erase("crank_units"); });
+    refuse([](Json& rows) { rows[1].at("cell")["extra"] = 1; });
+    refuse([](Json& rows) { rows[1].at("cell")["capacity"] = 0; });
+    refuse([](Json& rows) { rows[1].at("cell")["capacity"] = 65536; });
+    refuse([](Json& rows) { rows[1].at("cell")["progress_per_unit"] = 0; });
+    refuse([](Json& rows) { rows[1].at("cell")["crank_cooldown_ticks"] = 0; });
+    refuse([](Json& rows) { rows[1].at("cell")["crank_units"] = 101; });
+    refuse([](Json& rows) { rows[1]["stack"] = 3; });
+    refuse([](Json& rows) { rows[1]["despawn_after"] = 900; });
+    refuse([](Json& rows) { rows[1]["payload"] = 1; });
+    refuse([](Json& rows) { rows[1]["food_milli"] = 10; });
+    refuse([](Json& rows) { rows[0]["cell"] = rows[1].at("cell"); });
+    // A tool may not charge more than the cell can hold.
+    refuse([](Json& rows) {
+        rows[1].at("cell")["capacity"] = 1;
+        rows[1].at("cell")["crank_units"] = 1;
+        rows[2].at("socket")["charge_per_use"] = 2;
+    });
+    // A second cell definition, and a socket without any cell.
+    refuse([](Json& rows) {
+        auto second = rows[1];
+        second["id"] = "power-cell-two";
+        rows.insert(rows.begin() + 2, second);
+    });
+    refuse([](Json& rows) { rows.erase(rows.begin() + 1); });
 }
 
 TEST(ItemCatalogueTest, SoundFallbackAndFoodAreOptionalAndStrict) {
@@ -802,6 +1042,138 @@ TEST(ItemContainersTest, TheShippedContainersReadAndEveryBreakIsRefused) {
     refused([](Json& data) { data["places"][0]["loot"][0]["item"] = "no-such-item"; });
     refused([](Json& data) { data["places"][0]["loot"][0]["max"] = 100000; });
     refused([](Json& data) { data["places"][0]["loot"][0]["min"] = 9; });
+}
+
+TEST(ItemContainersTest, ChargersAndRecoveredLootReadFromDataAndEveryBreakIsRefused) {
+    std::string error;
+    const auto root = Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT);
+    const auto items = ItemCatalogue::Installed(root, error);
+    ASSERT_NE(items, nullptr) << error;
+    const auto& shipped_rules = *items->Containers();
+
+    // The rates and the sources are data: the code names none of them.
+    ASSERT_TRUE(shipped_rules.chargers.contains("sun_rack"));
+    ASSERT_TRUE(shipped_rules.chargers.contains("river_wheel"));
+    EXPECT_EQ(shipped_rules.chargers.at("sun_rack").source, ChargeSource::Sun);
+    EXPECT_EQ(shipped_rules.chargers.at("sun_rack").rate, 1u);
+    EXPECT_EQ(shipped_rules.chargers.at("river_wheel").source, ChargeSource::Wheel);
+    EXPECT_EQ(shipped_rules.chargers.at("river_wheel").rate, 3u);
+    EXPECT_FALSE(shipped_rules.chargers.contains("ruin_chest"));
+    ASSERT_EQ(shipped_rules.banks.size(), 1u);
+    EXPECT_EQ(shipped_rules.banks.front().container, "river_wheel");
+
+    // A charger lets in cells and nothing else: a tool that holds a cell is not a cell.
+    const auto* cell = items->FindByName("power-cell");
+    const auto* spade = items->FindByName("relic-spade");
+    ASSERT_NE(cell, nullptr);
+    ASSERT_NE(spade, nullptr);
+    const auto* cell_traits = items->ContainerTraits().Find(cell->container_id);
+    const auto* spade_traits = items->ContainerTraits().Find(spade->container_id);
+    ASSERT_NE(cell_traits, nullptr);
+    ASSERT_NE(spade_traits, nullptr);
+    EXPECT_EQ(cell_traits->tags, std::vector<std::string>{kCellTag});
+    EXPECT_TRUE(spade_traits->tags.empty());
+    const auto* rack = shipped_rules.tables->definitions.Find("sun_rack");
+    ASSERT_NE(rack, nullptr);
+    EXPECT_EQ(rack->slots, 1u);
+    EXPECT_EQ(rack->allowed_tags, std::vector<std::string>{kCellTag});
+
+    // The first four rows of the ruin chest keep their order, so the draws they got before
+    // recovered loot existed are the draws they get now; the new rows come after them.
+    const auto chest = std::ranges::find(
+        shipped_rules.places, std::string("ruin_chest"), &ContainerPlace::container);
+    ASSERT_NE(chest, shipped_rules.places.end());
+    ASSERT_GE(chest->loot.size(), 7u);
+    const std::array<const char*, 4> before{"log", "farming-seed", "wild-root", "stone"};
+    for (std::size_t row = 0; row < before.size(); ++row) {
+        EXPECT_EQ(chest->loot[row].item, items->FindByName(before[row])->container_id);
+        EXPECT_FALSE(chest->loot[row].recovered);
+    }
+    std::size_t usable = 0, damaged = 0, tools = 0;
+    for (std::size_t row = before.size(); row < chest->loot.size(); ++row) {
+        const auto& loot = chest->loot[row];
+        EXPECT_TRUE(loot.recovered) << "only recovered rows make individual items";
+        EXPECT_EQ(loot.max, 1u) << "one piece, one serial";
+        usable += loot.item == cell->container_id && !loot.damaged;
+        damaged += loot.item == cell->container_id && loot.damaged;
+        tools += loot.item == spade->container_id;
+    }
+    EXPECT_GE(usable, 1u);
+    EXPECT_GE(damaged, 1u);
+    EXPECT_GE(tools, 1u);
+    const auto rack_row = std::ranges::find(
+        shipped_rules.places, std::string("sun_rack"), &ContainerPlace::container);
+    ASSERT_NE(rack_row, shipped_rules.places.end());
+    EXPECT_EQ(rack_row->pool, chest->pool) << "beside the same ruins as the chest";
+    EXPECT_TRUE(rack_row->loot.empty());
+
+    std::ifstream input(root / ItemContainers::kRelativePath, std::ios::binary);
+    const auto shipped = Json::parse(input);
+    ItemContainers read;
+    ASSERT_TRUE(ItemContainers::parse(shipped.dump(), *items, read, error)) << error;
+    const auto charger_count = read.chargers.size();
+    const auto part = [](Json& data, const char* id) -> Json& {
+        for (auto& one : data["parts"])
+            if (one["id"] == id)
+                return one;
+        throw std::logic_error("no such part");
+    };
+    const auto refused = [&](const char* what, const auto& change) {
+        auto broken = shipped;
+        change(broken);
+        error.clear();
+        EXPECT_FALSE(ItemContainers::parse(broken.dump(), *items, read, error)) << what;
+        EXPECT_FALSE(error.empty()) << what;
+        EXPECT_EQ(read.chargers.size(), charger_count) << what << ": unchanged";
+    };
+    refused("two places in a charger",
+            [&](Json& data) { part(data, "sun_rack")["container"]["slots"] = 2; });
+    refused("a charger that takes any item",
+            [&](Json& data) { part(data, "sun_rack")["container"].erase("allowed_tags"); });
+    refused("a charger that takes a tool as well", [&](Json& data) {
+        part(data, "sun_rack")["container"]["allowed_tags"] = Json::array({"power_cell", "x"});
+    });
+    refused("a charger that locks",
+            [&](Json& data) { part(data, "sun_rack")["container"]["lockable"] = true; });
+    refused("no rate", [&](Json& data) { part(data, "sun_rack")["charger"]["rate"] = 0; });
+    refused("a rate that overflows", [&](Json& data) {
+        part(data, "sun_rack")["charger"]["rate"] = ItemContainers::kMaxChargeRate + 1;
+    });
+    refused("a source that does not exist",
+            [&](Json& data) { part(data, "sun_rack")["charger"]["source"] = "moon"; });
+    refused("a charger key that is not known",
+            [&](Json& data) { part(data, "sun_rack")["charger"]["boost"] = 2; });
+    refused("a charger that is stocked", [&](Json& data) {
+        for (auto& row : data["places"])
+            if (row["container"] == "sun_rack")
+                row["loot"] = Json::array({Json{{"item", "stone"}, {"min", 0}, {"max", 1}}});
+    });
+    refused("two rows for one container beside one structure",
+            [&](Json& data) { data["places"].push_back(data["places"][0]); });
+    refused("a stack of recovered cells",
+            [&](Json& data) { data["places"][0]["loot"][4]["max"] = 2; });
+    refused("a charge on something that has none",
+            [&](Json& data) { data["places"][0]["loot"][0]["charge"] = 1; });
+    refused("more charge than a cell holds",
+            [&](Json& data) { data["places"][0]["loot"][4]["charge"] = cell->cell->capacity + 1; });
+    refused("a condition on a cell",
+            [&](Json& data) { data["places"][0]["loot"][4]["condition"] = 50; });
+    refused("damage as a number", [&](Json& data) { data["places"][0]["loot"][5]["damaged"] = 1; });
+    refused("a key that is not known",
+            [&](Json& data) { data["places"][0]["loot"][4]["luck"] = 1; });
+    refused("a bank of something unknown",
+            [&](Json& data) { data["banks"][0]["container"] = "no_such_wheel"; });
+    refused("two banks for one container",
+            [&](Json& data) { data["banks"].push_back(data["banks"][0]); });
+    refused("a bank of a charger that needs the sun",
+            [&](Json& data) { data["banks"][0]["container"] = "sun_rack"; });
+    refused("a bank that searches further than its cell", [&](Json& data) {
+        data["banks"][0]["search_m"] = 32;
+        data["banks"][0]["cell_m"] = 64;
+    });
+    refused("probes further apart than the search",
+            [&](Json& data) { data["banks"][0]["probe_m"] = 30; });
+    refused("a bank key that is not known", [&](Json& data) { data["banks"][0]["depth_m"] = 1; });
 }
 
 } // namespace

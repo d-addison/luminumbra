@@ -24,6 +24,7 @@ namespace Luminumbra::world {
 enum class SessionActionKind : std::uint8_t;
 enum class SessionActionResult : std::uint8_t;
 struct SessionDeed;
+struct SessionGuard;
 struct SessionHands;
 } // namespace Luminumbra::world
 
@@ -75,6 +76,13 @@ public:
     // Asks the host for something beyond moving the body. The answer comes with a later tick,
     // through TakeAnswer. False while the player is not active or enough requests wait.
     bool Do(Luminumbra::world::SessionActionKind kind, const Vec3& aim, std::uint32_t subject = 0);
+    // The same for an action on the exact items the player selected: what it expected to find
+    // is captured now and sent again with every retry, never read again. False for a kind or
+    // guard that may not travel together, and once the action numbers have run out.
+    bool DoGuarded(Luminumbra::world::SessionActionKind kind,
+                   const Vec3& aim,
+                   std::uint32_t subject,
+                   const Luminumbra::world::SessionGuard& guard);
     struct Answer {
         Luminumbra::world::SessionActionKind kind{};
         Luminumbra::world::SessionActionResult result{};
@@ -191,7 +199,12 @@ private:
     std::vector<SentLook> m_looks;
     GuestForecast m_forecast;
     // The first one goes with every input until the world has decided about it.
+    struct Request;
     struct Requests;
+    bool Queue(Luminumbra::world::SessionActionKind kind,
+               const Vec3& aim,
+               std::uint32_t subject,
+               const std::optional<Luminumbra::world::SessionGuard>& guard);
     std::unique_ptr<Requests> m_requests;
     std::string m_error;
     std::uint32_t m_restores = 0;

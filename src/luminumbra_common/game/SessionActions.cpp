@@ -93,6 +93,8 @@ struct Actor {
     // At the departure limit a pickup can still move a waiting drop into a free slot.
     SessionActions* waiting;
     const luminumbra::game::RaceBody* race = nullptr;
+    // What the player expected to find; null for an ordinary action.
+    const SessionGuard* guard = nullptr;
     LooseProps* const props = session.Props();
 
     void Handled(const GroundObject& item) const {
@@ -394,6 +396,8 @@ struct Actor {
                 return Result::HandsFull;
             case ContainerAnswer::NothingHeld:
                 return Result::NothingHeld;
+            case ContainerAnswer::Stale:
+                return Result::Stale;
             case ContainerAnswer::Unavailable:
                 break;
         }
@@ -402,14 +406,27 @@ struct Actor {
 
     Result UseContainer(ContainerAct act) const {
         auto* const containers = session.PlacedContainers();
-        return containers
-                   ? Answer(containers->Use(self.body, ContainerRequestOf(act, action.subject)))
-                   : Result::Unsupported;
+        return containers ? Answer(containers->Use(
+                                self.body, ContainerRequestOf(act, action.subject), guard, tick))
+                          : Result::Unsupported;
+    }
+
+    // The socket operations are decided in one place for solo and shared worlds.
+    Result SocketOperation() const {
+        auto* const packs = session.Packs();
+        if (!packs || !guard) {
+            return Result::Unsupported;
+        }
+        const auto* before = session.HeldItemOf(self.body);
+        if (before) {
+            Handled(*before);
+        }
+        return packs->Socket(self.body, action.kind, *guard, tick);
     }
 
     Result UsePack(PackAct act) const {
         auto* const packs = session.Packs();
-        return packs ? packs->Use(self.body, PackRequestOf(act, action.subject), tick)
+        return packs ? packs->Use(self.body, PackRequestOf(act, action.subject), tick, guard)
                      : Result::Unsupported;
     }
 
@@ -544,6 +561,14 @@ struct Actor {
                 return ChooseDeathCost(health);
             case Kind::Watch:
                 return Watch();
+            case Kind::InstallCell:
+            case Kind::EjectCell:
+            case Kind::SwapCell:
+            case Kind::SwapToolCells:
+            case Kind::RepairCell:
+            case Kind::CrankCell:
+                // These only exist with a guard; a world that cannot do them says so.
+                return guard ? SocketOperation() : Result::Unsupported;
             case Kind::MakeItem:
                 return UseWork(PackAct::Make);
             case Kind::RepairItem:
@@ -591,7 +616,8 @@ void SessionActions::Apply(GameSession& session,
                            const World::SessionRoster& roster,
                            std::uint64_t player,
                            std::uint64_t tick,
-                           const SessionAction& action) {
+                           const SessionAction& action,
+                           const SessionGuard* guard) {
     const auto* self = roster.Find(player);
     if (!self || self->suspended || self->avatar >= avatars.size())
         return;
@@ -629,7 +655,8 @@ void SessionActions::Apply(GameSession& session,
               m_seeds->species,
               deed,
               at_limit ? this : nullptr,
-              m_races && m_races->Has(self->character) ? &m_races->Find(self->character) : nullptr}
+              m_races && m_races->Has(self->character) ? &m_races->Find(self->character) : nullptr,
+              guard}
             .Run();
     if (state.last_result != Result::Done) {
         return;
@@ -702,11 +729,15 @@ bool SessionActions::OwnersFit(const World::SessionRoster& roster) const {
 
 bool SessionActions::ItemsFit(const GameSession& session) const {
     const auto cursor = session.GetActiveRegionLedger().next_persistent_id();
+    const auto tick = session.GetSimulationTickCount();
     std::set<std::uint64_t> retained;
+    // Every tool and cell serial of every owner. One serial in two places is one item copied.
+    std::set<std::uint64_t> serials;
     const auto fits = [&](const GroundObject& item) {
         return item.id < cursor && retained.insert(item.id).second &&
-               GameSession::ValidItemAt(item, session.Items(), session.GetSimulationTickCount()) &&
-               !session.GetGroundObjects().find(item.id);
+               GameSession::ValidItemAt(item, session.Items(), tick) &&
+               !session.GetGroundObjects().find(item.id) &&
+               Containers::ClaimSerials(item.state, cursor, tick, serials);
     };
     if (!CheckItems(fits)) {
         return false;
@@ -726,13 +757,38 @@ bool SessionActions::ItemsFit(const GameSession& session) const {
             }
         }
     }
-    if (retained.empty()) {
-        return true;
+    for (const auto& [id, object] : session.GetGroundObjects().objects()) {
+        if (!Containers::ClaimSerials(object.state, cursor, tick, serials)) {
+            return false;
+        }
+    }
+    if (const auto* packs = session.Packs(); packs && !packs->ClaimSerials(cursor, tick, serials)) {
+        return false;
     }
     using Identity = Components::SimulationIdentityComponent;
-    const auto identities = session.GetRegistry().view<const Identity>();
+    const auto& registry = session.GetRegistry();
+    for (const auto entity : registry.view<const Containers::ContainerComponent>()) {
+        const auto& container = registry.get<const Containers::ContainerComponent>(entity);
+        const auto rules = session.Items() ? session.Items()->Containers() : nullptr;
+        if (container.charge_since_tick > tick ||
+            (container.charge_since_tick != 0 &&
+             !(rules && rules->chargers.contains(container.definition_id))) ||
+            !Containers::ClaimSerials(container.store, cursor, tick, serials)) {
+            return false;
+        }
+    }
+    if (retained.empty() && serials.empty()) {
+        return true;
+    }
+    if (std::ranges::any_of(serials,
+                            [&](std::uint64_t serial) { return retained.contains(serial); })) {
+        return false;
+    }
+    const auto identities = registry.view<const Identity>();
     for (const auto entity : identities) {
-        if (retained.contains(identities.get<const Identity>(entity).id)) {
+        const auto id = identities.get<const Identity>(entity).id;
+        // A serial is drawn from the identity space, so it can never equal an entity.
+        if (retained.contains(id) || serials.contains(id)) {
             return false;
         }
     }
@@ -893,6 +949,44 @@ bool SessionActions::Restore(std::string_view bytes) {
            RestoreSaved(bytes);
 }
 
+bool SessionActions::UpgradeSaved(std::string& bytes) {
+    if (bytes.size() < 12)
+        return false;
+    std::size_t at = 8;
+    const auto count = Get<std::uint32_t>(bytes, at);
+    if (count > Net::kMaxSessionPlayers)
+        return false;
+    const auto base = 12 + count * kPreviousPlayerBytes;
+    if (bytes.size() < base || (bytes.size() - base) % kPreviousItemBytes != 0 ||
+        (bytes.size() - base) / kPreviousItemBytes > kMaxOutstanding) {
+        return false;
+    }
+    // An old item and a new one with no serial and no cell differ only by the zeros that follow
+    // the condition and the made tick, which close every item record.
+    constexpr auto kExtension =
+        Containers::ItemState::kBytes - Containers::ItemState::kPreviousBytes;
+    const std::string zeros(kExtension, '\0');
+    std::string upgraded(bytes, 0, 12);
+    const auto item = [&](std::size_t from) {
+        upgraded.append(bytes, from, kPreviousItemBytes);
+        upgraded += zeros;
+    };
+    at = 12;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        upgraded.append(bytes, at, 28);
+        at += 28;
+        for (std::size_t slot = 0; slot < kSessionCarriedItems; ++slot) {
+            upgraded.push_back(bytes[at++]);
+            item(at);
+            at += kPreviousItemBytes;
+        }
+    }
+    for (; at < bytes.size(); at += kPreviousItemBytes)
+        item(at);
+    bytes = std::move(upgraded);
+    return true;
+}
+
 bool SessionActions::RestoreSaved(std::string_view bytes) {
     if (bytes.size() < 12)
         return false;
@@ -906,6 +1000,14 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
     }
     std::map<std::uint64_t, Player> players;
     std::vector<std::uint64_t> items;
+    // One serial, one place: a cell or tool named twice would be a copy.
+    std::vector<std::uint64_t> serials;
+    const auto note = [&](const GroundObject& item) {
+        for (const auto serial : {item.state.tool_serial, item.state.cell.serial}) {
+            if (serial != 0)
+                serials.push_back(serial);
+        }
+    };
     std::uint64_t previous = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto id = Get<std::uint64_t>(bytes, at);
@@ -934,6 +1036,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
             if (present == 0)
                 continue;
             items.push_back(item.id);
+            note(item);
             slot = item;
         }
         players.emplace(id, player);
@@ -945,10 +1048,13 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
             return false;
         }
         items.push_back(item.id);
+        note(item);
         waiting.push_back(item);
     }
     std::ranges::sort(items);
-    if (items.size() > kMaxOutstanding || std::ranges::adjacent_find(items) != items.end()) {
+    std::ranges::sort(serials);
+    if (items.size() > kMaxOutstanding || std::ranges::adjacent_find(items) != items.end() ||
+        std::ranges::adjacent_find(serials) != serials.end()) {
         return false;
     }
     m_pending.clear();

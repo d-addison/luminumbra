@@ -3,6 +3,7 @@
 #include "../support/GameSessionTestWorld.h"
 
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/game/SessionActions.h"
 #include "luminumbra_common/game/SessionRecord.h"
 #include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_server/HostSecret.h"
@@ -22,8 +23,11 @@ namespace {
 namespace fs = std::filesystem;
 namespace Net = Luminumbra::Net;
 using Luminumbra::Server::OpenHostSecret;
+using Luminumbra::world::DecodeSessionInventory;
 using Luminumbra::world::DecodeSessionRecord;
+using Luminumbra::world::EncodeSessionInventory;
 using Luminumbra::world::EncodeSessionRecord;
+using Luminumbra::world::SessionActions;
 using Luminumbra::world::SessionRecord;
 using Luminumbra::world::SessionRecordStatus;
 
@@ -170,6 +174,102 @@ TEST(SessionRecordTest, AnOlderFormatIsRefusedAsAWhole) {
     }
     SessionRecord read;
     EXPECT_EQ(DecodeSessionRecord(text, Secret(5), read), SessionRecordStatus::Damaged);
+}
+
+std::string FromHex(const std::string& text) {
+    std::string bytes;
+    for (std::size_t i = 0; i < text.size(); i += 2)
+        bytes.push_back(static_cast<char>(std::stoi(text.substr(i, 2), nullptr, 16)));
+    return bytes;
+}
+
+// The same record or inventory as an older host wrote it: one version lower, and the action
+// state that closes it in the layout of that version. The check at the end is made again.
+std::string AsOlder(const std::string& text,
+                    std::uint8_t version,
+                    std::size_t current_actions,
+                    const std::string& older_actions) {
+    auto bytes = FromHex(text);
+    bytes.resize(bytes.size() - 8 - 4 - current_actions);
+    bytes[0] = static_cast<char>(version);
+    for (std::size_t i = 0; i < 4; ++i)
+        bytes.push_back(static_cast<char>((older_actions.size() >> (8 * i)) & 255u));
+    bytes += older_actions;
+    const auto digest = Luminumbra::Core::Fnv1a64(
+        bytes.data(), bytes.size(), Luminumbra::Core::kFnv1a64StandardBasis);
+    for (std::size_t i = 0; i < 8; ++i)
+        bytes.push_back(static_cast<char>((digest >> (8 * i)) & 255u));
+    std::string out;
+    for (const char byte : bytes) {
+        out += "0123456789abcdef"[static_cast<std::uint8_t>(byte) >> 4];
+        out += "0123456789abcdef"[static_cast<std::uint8_t>(byte) & 15];
+    }
+    return out;
+}
+
+// One player who carries nothing and one item that waits, before items had a serial or a cell.
+std::string OlderActions() {
+    std::string bytes(
+        12 + SessionActions::kPreviousPlayerBytes + SessionActions::kPreviousItemBytes, '\0');
+    bytes[8] = 1;
+    return bytes;
+}
+
+TEST(SessionRecordTest, RecordsAndInventoriesFromBeforeCellsOpenWithNoCell) {
+    const auto older = OlderActions();
+    std::string expected(12 + SessionActions::kPlayerBytes + SessionActions::kItemBytes, '\0');
+    expected[8] = 1;
+    auto record = Example();
+    record.actions = expected;
+
+    const auto current = EncodeSessionRecord(record, Secret(5));
+    SessionRecord read;
+    ASSERT_EQ(DecodeSessionRecord(current, Secret(5), read), SessionRecordStatus::Ok);
+    EXPECT_EQ(read.actions, expected);
+    read = {};
+    const auto before = AsOlder(current, 2, expected.size(), older);
+    ASSERT_EQ(DecodeSessionRecord(before, Secret(5), read), SessionRecordStatus::Ok);
+    EXPECT_EQ(read.actions, expected) << "the layout that the version names is converted";
+    EXPECT_EQ(read.roster, record.roster);
+    EXPECT_EQ(read.members.members.size(), 2u);
+    // The current version names the current layout: older bytes under it are never guessed.
+    SessionRecord mislabelled;
+    ASSERT_EQ(
+        DecodeSessionRecord(AsOlder(current, 3, expected.size(), older), Secret(5), mislabelled),
+        SessionRecordStatus::Ok);
+    SessionActions restored;
+    EXPECT_FALSE(restored.RestoreSaved(mislabelled.actions));
+
+    for (const auto& damaged :
+         {older.substr(0, older.size() - 1), older + '\0', older.substr(0, 11), [&] {
+              auto forged = older;
+              forged[8] = 127;
+              return forged;
+          }()}) {
+        SessionRecord untouched;
+        untouched.own = 77;
+        EXPECT_EQ(DecodeSessionRecord(
+                      AsOlder(current, 2, expected.size(), damaged), Secret(5), untouched),
+                  SessionRecordStatus::Damaged);
+        EXPECT_EQ(untouched.own, 77u);
+    }
+
+    SessionRecord inventory;
+    inventory.roster = Example().roster;
+    inventory.actions = expected;
+    const auto text = EncodeSessionInventory(inventory);
+    ASSERT_FALSE(text.empty());
+    SessionRecord loaded;
+    ASSERT_TRUE(DecodeSessionInventory(AsOlder(text, 3, expected.size(), older), loaded));
+    EXPECT_EQ(loaded.actions, expected);
+    EXPECT_EQ(loaded.roster, inventory.roster);
+    loaded = {};
+    EXPECT_FALSE(DecodeSessionInventory(AsOlder(text, 2, expected.size(), older), loaded))
+        << "two layouts back is no layout at all";
+    EXPECT_FALSE(DecodeSessionInventory(
+        AsOlder(text, 3, expected.size(), older.substr(0, older.size() - 1)), loaded));
+    EXPECT_FALSE(DecodeSessionInventory(AsOlder(text, 3, expected.size(), older + '\0'), loaded));
+    EXPECT_TRUE(loaded.actions.empty()) << "a refused inventory changes nothing";
 }
 
 TEST(SessionRecordTest, TooManyPlayersAreNotWritten) {

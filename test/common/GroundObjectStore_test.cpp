@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 using namespace Luminumbra::world;
@@ -341,6 +342,102 @@ TEST(GroundObjectStoreTest, ItemStateIsSavedHashedAndChecked) {
     EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"made_tick\":0", "\"made_tick\":1")));
     const auto old = Replace(bytes, "\"condition\":100,\"made_tick\":0,", "");
     EXPECT_TRUE(RefusedUntouched(Replace(old, "objects.v2", "objects.v1")));
+}
+
+TEST(GroundObjectStoreTest, SerialsAndCellChargeSurviveSaveAndOnlyOrdinaryItemsKeepTheirBytes) {
+    auto tool = MakeObject(1);
+    tool.state.condition = 70;
+    tool.state.tool_serial = 11;
+    tool.state.cell = {
+        .serial = 12, .charge = 43, .progress = 7, .damaged = 0, .last_turn_plus_one = 900};
+    auto loose = MakeObject(2, kRegion);
+    loose.state.cell = {
+        .serial = 13, .charge = 0, .progress = 0, .damaged = 1, .last_turn_plus_one = 0};
+    const auto ordinary = MakeObject(3, 2 * kRegion);
+    GroundObjectStore store;
+    ASSERT_TRUE(store.insert(tool));
+    ASSERT_TRUE(store.insert(loose));
+    ASSERT_TRUE(store.insert(ordinary));
+
+    GroundObjectStore restored;
+    std::string error;
+    ASSERT_TRUE(GroundObjectStore::parse(store.serialize(), 4, restored, error)) << error;
+    EXPECT_EQ(restored.objects(), store.objects());
+    EXPECT_EQ(restored.serialize(), store.serialize());
+    EXPECT_EQ(restored.canonical_bytes(), store.canonical_bytes());
+
+    // The spelling of an ordinary object is the one it had before cells existed.
+    GroundObjectStore plain;
+    ASSERT_TRUE(plain.insert(ordinary));
+    EXPECT_NE(plain.serialize().find("\"flags\":0}"), std::string::npos);
+    EXPECT_EQ(plain.serialize().find("cell_"), std::string::npos);
+
+    // A one-unit charge change is a different world, in the file and in the hash text.
+    auto charged = tool;
+    ++charged.state.cell.charge;
+    GroundObjectStore other;
+    ASSERT_TRUE(other.insert(charged));
+    ASSERT_TRUE(other.insert(loose));
+    ASSERT_TRUE(other.insert(ordinary));
+    EXPECT_NE(other.canonical_bytes(), store.canonical_bytes());
+    EXPECT_NE(other.region_bytes({0, 0}), store.region_bytes({0, 0}));
+    EXPECT_EQ(other.region_bytes({1, 0}), store.region_bytes({1, 0}));
+    auto swapped = tool;
+    swapped.state.tool_serial = 14;
+    GroundObjectStore renumbered;
+    ASSERT_TRUE(renumbered.insert(swapped));
+    ASSERT_TRUE(renumbered.insert(loose));
+    ASSERT_TRUE(renumbered.insert(ordinary));
+    EXPECT_NE(renumbered.canonical_bytes(), store.canonical_bytes());
+}
+
+TEST(GroundObjectStoreTest, CorruptOrNonCanonicalItemStateIsRefusedWholeFile) {
+    auto object = MakeObject(1);
+    object.state.tool_serial = 11;
+    object.state.cell = {
+        .serial = 12, .charge = 43, .progress = 7, .damaged = 0, .last_turn_plus_one = 900};
+    GroundObjectStore store;
+    ASSERT_TRUE(store.insert(object));
+    const auto bytes = store.serialize();
+    GroundObjectStore good;
+    std::string error;
+    ASSERT_TRUE(GroundObjectStore::parse(bytes, 2, good, error)) << error;
+
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_charge\":43", "\"cell_charge\":65536")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_progress\":7", "\"cell_progress\":-1")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_damaged\":0", "\"cell_damaged\":2")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"cell_serial\":12", "\"cell_serial\":11")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"tool_serial\":11", "\"tool_serial\":\"11\"")));
+    // Any one of the six keys missing is refused, never read as zero.
+    for (const char* key : {"tool_serial",
+                            "cell_serial",
+                            "cell_charge",
+                            "cell_progress",
+                            "cell_damaged",
+                            "cell_last_turn_plus_one"}) {
+        auto renamed = bytes;
+        renamed.replace(renamed.find(key), std::string_view(key).size(), "x_unknown");
+        EXPECT_TRUE(RefusedUntouched(renamed)) << key;
+    }
+    // A cell with no serial may not carry charge, and an all-zero extension is a second
+    // spelling of an ordinary item.
+    EXPECT_TRUE(RefusedUntouched(Replace(Replace(bytes, "\"cell_serial\":12", "\"cell_serial\":0"),
+                                         "\"cell_last_turn_plus_one\":900",
+                                         "\"cell_last_turn_plus_one\":0")));
+    auto blank = bytes;
+    for (const auto& [from, to] :
+         {std::pair<const char*, const char*>{"\"tool_serial\":11", "\"tool_serial\":0"},
+          {"\"cell_serial\":12", "\"cell_serial\":0"},
+          {"\"cell_charge\":43", "\"cell_charge\":0"},
+          {"\"cell_progress\":7", "\"cell_progress\":0"},
+          {"\"cell_last_turn_plus_one\":900", "\"cell_last_turn_plus_one\":0"}})
+        blank = Replace(blank, from, to);
+    EXPECT_TRUE(RefusedUntouched(blank));
+    // A worn tool keeps made_tick at zero.
+    auto worn = object;
+    worn.state.condition = 50;
+    worn.state.made_tick = 1;
+    EXPECT_FALSE(GroundObjectStore::valid(worn));
 }
 
 TEST(GroundObjectStoreTest, WorstCaseRecordsRoundTripUnderFileCap) {

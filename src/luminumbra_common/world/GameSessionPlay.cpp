@@ -37,13 +37,15 @@ bool GameSession::ValidItemAt(const GroundObject& object,
                               std::uint64_t tick) {
     const auto* item = items ? items->FindByType(object.type) : nullptr;
     // Engine objects without a catalogue entry have no game-specific traits.
+    // Serialized state is game-specific: nothing without a catalogue entry may carry it.
     return GroundObjectStore::valid(object) && object.spawn_tick <= tick &&
-           (!item || item->Accepts(object.state, object.despawn_after));
+           (item ? item->Accepts(object.state, object.despawn_after) : !object.state.Serialized());
 }
 
 bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
                                    std::span<const body::HeldContinuation> custody,
                                    const GroundObjectStore& ground,
+                                   std::span<const Containers::ContainerRecord> containers,
                                    const luminumbra::game::ItemCatalogue* items,
                                    std::uint64_t tick,
                                    std::uint64_t next_id,
@@ -55,10 +57,17 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
             error = "Invalid ground item for the saved clock or catalogue.";
             return false;
         }
+        // Every owner below claims its serials in this same set, so one tool or cell can sit in
+        // exactly one place of the whole world.
+        if (!Containers::ClaimSerials(object.state, next_id, tick, identities)) {
+            error = "A ground item shares a serial with another item or entity.";
+            return false;
+        }
     }
     const auto admit = [&](const GroundObject& item) {
         return item.id < next_id && ValidItemAt(item, items, tick) &&
-               identities.insert(item.id).second;
+               identities.insert(item.id).second &&
+               Containers::ClaimSerials(item.state, next_id, tick, identities);
     };
     if (players && !players->actions().CheckItems(admit)) {
         error = "Invalid or duplicate visitor item.";
@@ -74,7 +83,7 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
         if (block.id == BodyPacks::kComponent) {
             const auto* traits = items ? &items->ContainerTraits() : nullptr;
             for (const auto& record : block.records) {
-                if (!BodyPacks::Admit(record, traits, tick, error)) {
+                if (!BodyPacks::Admit(record, traits, tick, error, next_id, &identities)) {
                     return false;
                 }
             }
@@ -94,7 +103,27 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
             }
         }
     }
+    for (const auto& container : containers) {
+        // An anchor can only name a moment that has already happened.
+        const auto rules = items ? items->Containers() : nullptr;
+        if (container.state.charge_since_tick > tick ||
+            (container.state.charge_since_tick != 0 &&
+             !(rules && rules->chargers.contains(container.state.definition_id))) ||
+            !Containers::ClaimSerials(container.state.store, next_id, tick, identities)) {
+            error =
+                "A container holds a serial that another owner has, or an impossible charge time.";
+            return false;
+        }
+    }
     return true;
+}
+
+bool GameSession::OwnedSerialsUnique() const {
+    // The same combined scan that admits a world: one serial in two places is one item copied.
+    if (m_sessionPlayers) {
+        return m_sessionPlayers->actions().ItemsFit(*this);
+    }
+    return SessionActions{}.ItemsFit(*this);
 }
 
 std::string GameSession::CarriedItems() const {

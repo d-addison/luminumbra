@@ -8,6 +8,7 @@
 #include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BipedGaits.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/game/BipedRoster.h"
@@ -182,6 +183,72 @@ inline std::string SessionState(GameSession& session, const world::SessionPlayer
     for (const auto& key : session.BodyPlan()->avatars)
         bytes += '/' + std::to_string(key.id) + ':' + std::to_string(key.generation);
     return bytes + actions + owners + std::to_string(session.BodyRoster().size());
+}
+
+// Locates one length-prefixed member (0 = metadata, 4 = ground; see RuntimeCheckpoint kMembers)
+// inside an encoded RuntimeCheckpoint.
+inline bool LocateCheckpointMember(std::string_view bytes,
+                                   std::size_t member_index,
+                                   std::size_t& length_offset,
+                                   std::size_t& member_length) {
+    constexpr std::size_t kHeader = 6 + 4 + 8; // "LUMRCP" + version + tick
+    constexpr std::size_t kPrefixFields = 3;   // config, hash, inputs
+    if (bytes.size() < kHeader + 8 || bytes.substr(0, 6) != "LUMRCP")
+        return false;
+    std::size_t at = kHeader;
+    const auto read_u32 = [&](std::size_t pos) {
+        std::uint32_t value = 0;
+        for (unsigned i = 0; i < 4; ++i)
+            value |= static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos + i]))
+                     << (8 * i);
+        return value;
+    };
+    for (std::size_t field = 0; field < kPrefixFields + member_index; ++field) {
+        if (bytes.size() - 8 - at < 4)
+            return false;
+        const auto len = read_u32(at);
+        at += 4;
+        if (bytes.size() - 8 - at < len)
+            return false;
+        at += len;
+    }
+    if (bytes.size() - 8 - at < 4)
+        return false;
+    const auto len = read_u32(at);
+    if (bytes.size() - 8 - (at + 4) < len)
+        return false;
+    length_offset = at;
+    member_length = len;
+    return true;
+}
+
+inline std::optional<std::string> ReadCheckpointMember(std::string_view bytes,
+                                                       std::size_t member_index) {
+    std::size_t at = 0, len = 0;
+    if (!LocateCheckpointMember(bytes, member_index, at, len))
+        return std::nullopt;
+    return std::string(bytes.substr(at + 4, len));
+}
+
+// Replaces one member in an encoded RuntimeCheckpoint and reseals its FNV-1a64 trailer so only
+// admission (not framing or transport integrity) judges the tampered member.
+inline bool ReplaceCheckpointMember(std::string& bytes,
+                                    std::size_t member_index,
+                                    std::string_view replacement) {
+    std::size_t at = 0, len = 0;
+    if (!LocateCheckpointMember(bytes, member_index, at, len))
+        return false;
+    std::string field(4, '\0');
+    const auto size = static_cast<std::uint32_t>(replacement.size());
+    for (unsigned i = 0; i < 4; ++i)
+        field[i] = static_cast<char>((size >> (8 * i)) & 255u);
+    field.append(replacement);
+    bytes.replace(at, 4 + len, field);
+    bytes.resize(bytes.size() - 8);
+    const auto digest = Core::Fnv1a64(bytes.data(), bytes.size(), Core::kFnv1a64StandardBasis);
+    for (unsigned i = 0; i < 8; ++i)
+        bytes.push_back(static_cast<char>((digest >> (8 * i)) & 255u));
+    return true;
 }
 
 } // namespace Luminumbra::TestSupport

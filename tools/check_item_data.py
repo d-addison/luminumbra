@@ -63,7 +63,7 @@ NO_SOURCE_YET = {
 
 OPTIONAL_ITEM_KEYS = ("render", "sound", "fallback", "food_milli", "stack", "kind", "tool_action",
                       "wear_per_use", "repair_material", "food_state", "keep_ticks",
-                      "spoils_into")
+                      "spoils_into", "cell", "socket")
 REQUIRED_ITEM_KEYS = ("id", "despawn_after", "payload", "mass_g", "volume_ml")
 
 
@@ -182,18 +182,58 @@ def positive(entry: dict, key: str, limit: int) -> int:
     return entry[key]
 
 
+def check_cell_rules(rules) -> dict:
+    require(isinstance(rules, dict) and set(rules) == {
+        "capacity", "progress_per_unit", "crank_cooldown_ticks", "crank_units"},
+            "cell rules need exactly capacity, progress_per_unit, crank_cooldown_ticks and crank_units")
+    cap = positive(rules, "capacity", 65535)
+    positive(rules, "progress_per_unit", 65535)
+    positive(rules, "crank_cooldown_ticks", 1 << 30)
+    crank = positive(rules, "crank_units", 65535)
+    require(crank <= cap, "crank_units exceeds the capacity")
+    return {"capacity": cap}
+
+
+def check_socket_rules(rules) -> dict:
+    require(isinstance(rules, dict) and set(rules) == {
+        "hand_speed_milli", "powered_speed_milli", "charge_per_use"},
+            "socket needs exactly hand_speed_milli, powered_speed_milli and charge_per_use")
+    return {
+        "hand_speed_milli": positive(rules, "hand_speed_milli", 1_000_000),
+        "powered_speed_milli": positive(rules, "powered_speed_milli", 1_000_000),
+        "charge_per_use": positive(rules, "charge_per_use", 65535),
+    }
+
+
+def work_ticks(speed_milli: int, condition: int) -> int:
+    divisor = speed_milli * (500 + 5 * min(condition, 100))
+    numerator = 6 * 1000 * 1000
+    return max(1, (numerator + divisor - 1) // divisor)
+
+
 def check_item_kind(entry: dict, item: dict) -> None:
     kind = item_name(entry, "kind") if "kind" in entry else "plain"
     item["kind"] = kind
     if kind != "tool":
-        require(not any(k in entry for k in ("tool_action", "wear_per_use", "repair_material")),
+        require(not any(k in entry for k in ("tool_action", "wear_per_use", "socket"))
+                and (kind == "cell" or "repair_material" not in entry),
                 "tool fields require kind tool")
+    if kind != "cell":
+        require("cell" not in entry, "cell rules require kind cell")
     if kind != "food":
         require(not any(k in entry for k in ("food_state", "keep_ticks", "spoils_into")),
                 "food fields require kind food")
     if kind == "plain":
         return
     require(item["payload"] == 0, "tools and food require zero payload for storage")
+    if kind == "cell":
+        require(entry.get("stack", 1) == 1 and "food_milli" not in entry
+                and entry["despawn_after"] == 0 and "cell" in entry,
+                "cells require stack 1, zero despawn_after, rules and no food_milli")
+        item["cell"] = check_cell_rules(entry["cell"])
+        item["repair_material"] = item_name(entry, "repair_material") \
+            if "repair_material" in entry else ""
+        return
     if kind == "tool":
         require(entry.get("stack", 1) == 1 and "food_milli" not in entry,
                 "tools require stack 1 and cannot have food_milli")
@@ -201,8 +241,11 @@ def check_item_kind(entry: dict, item: dict) -> None:
         positive(entry, "wear_per_use", 100)
         item["repair_material"] = item_name(entry, "repair_material") \
             if "repair_material" in entry else ""
+        if "socket" in entry:
+            require(entry["despawn_after"] == 0, "socketed tools require zero despawn_after")
+            item["socket"] = check_socket_rules(entry["socket"])
         return
-    require(kind == "food", "kind must be plain, tool or food")
+    require(kind == "food", "kind must be plain, tool, food or cell")
     state = item_name(entry, "food_state")
     require(state in FOOD_STATES, "food_state must be raw, cooked, dried, burnt or spoiled")
     item["food_state"] = state
@@ -266,6 +309,8 @@ def check_items(data: bytes) -> dict:
         except Refused as error:
             raise Refused(f"{identity}: {error}") from error
         items[identity] = item
+    cells = [item for item in items.values() if item["kind"] == "cell"]
+    require(len(cells) <= 1, "at most one cell definition is allowed")
     for identity, item in items.items():
         material = item.get("repair_material", "")
         require(not material or (material != identity and material in items),
@@ -274,6 +319,15 @@ def check_items(data: bytes) -> dict:
         require(not target or (target in items and items[target]["kind"] == "food"
                                and items[target]["food_state"] == "spoiled"),
                 f"spoils_into must name spoiled food for {identity}")
+        if "socket" in item:
+            require(len(cells) == 1, f"socket of {identity} requires a cell definition")
+            sock = item["socket"]
+            require(sock["charge_per_use"] <= cells[0]["cell"]["capacity"],
+                    f"socket of {identity} exceeds cell capacity")
+            for cond in range(101):
+                require(work_ticks(sock["powered_speed_milli"], cond)
+                        < work_ticks(sock["hand_speed_milli"], cond),
+                        f"socket of {identity} does not shorten the work")
     return items
 
 

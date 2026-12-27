@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,13 +70,24 @@ public:
     static constexpr std::size_t kMaxPacks = 256;
     static constexpr std::string_view kModule = "body_packs";
     static constexpr std::string_view kComponent = "game.body_pack";
-    static constexpr std::uint32_t kComponentVersion = 2;
+    // 3 stores the whole item state of each place (serial and cell). A saved world with
+    // version 2 is read, with no cell anywhere, and written as 3.
+    static constexpr std::uint32_t kComponentVersion = 3;
+    static constexpr std::uint32_t kPreviousComponentVersion = 2;
 
     [[nodiscard]] SessionModule Module();
+    // With `identities`, also claims the serials of the record's places in the world's shared
+    // identity set (see Containers::ClaimSerials); `cursor` is the allocator's next identity.
     [[nodiscard]] static bool Admit(const ComponentRecord& record,
                                     const Containers::ItemTraitsTable* items,
                                     std::uint64_t tick,
-                                    std::string& reason);
+                                    std::string& reason,
+                                    std::uint64_t cursor = 0,
+                                    std::set<std::uint64_t>* identities = nullptr);
+    // Claims the serials of every pack, those waiting for a container included.
+    [[nodiscard]] bool ClaimSerials(std::uint64_t cursor,
+                                    std::uint64_t tick,
+                                    std::set<std::uint64_t>& identities) const;
     // Register before a world opens. This object must outlive the registration.
     [[nodiscard]] bool Register(GameSession& session, std::string& error);
 
@@ -94,9 +106,22 @@ public:
 
     // Inside a tick, before the bodies step. What goes into the hand lies at the feet until the
     // hand closes around it; what is stowed leaves the hand in the same step.
+    // A guard (the kinds StowInPack, HoldFromPack, ArrangePack) names the exact held object or
+    // the exact serial in the place. An item that is more than its kind is never moved without
+    // one, and a guard that disagrees with what is there answers Stale and changes nothing.
     SessionActionResult Use(const luminumbra::body::BodyKey& body,
                             const PackRequest& request,
-                            std::optional<std::uint64_t> tick = std::nullopt);
+                            std::optional<std::uint64_t> tick = std::nullopt,
+                            const SessionGuard* guard = nullptr);
+    // The cell operations (InstallCell, EjectCell, SwapCell, SwapToolCells, RepairCell, CrankCell)
+    // on the item in the hand and a place of this pack, decided in one place for solo and shared
+    // worlds. All or nothing: the pack and the item in the hand change together, or neither does,
+    // and no cell is made, lost or copied. Not for a hand that has a spend, a gift or a deposit
+    // waiting (Contested). `tick` is the tick of the request.
+    SessionActionResult Socket(const luminumbra::body::BodyKey& body,
+                               SessionActionKind kind,
+                               const SessionGuard& guard,
+                               std::optional<std::uint64_t> tick = std::nullopt);
     // A departing owner can transfer an item directly to its pack. On refusal
     // the caller still owns the item and must place or queue it.
     // Ticks the player is busy after a Make or Repair that was answered Done.
@@ -120,7 +145,7 @@ public:
 private:
     SessionActionResult
     Work(const luminumbra::body::BodyKey& body, const PackRequest& request, std::uint64_t tick);
-    SessionActionResult Stow(const luminumbra::body::BodyKey& body);
+    SessionActionResult Stow(const luminumbra::body::BodyKey& body, const SessionGuard* guard);
     SessionActionResult Hold(const luminumbra::body::BodyKey& body,
                              const Containers::ItemStack& stack);
     bool Insert(std::uint64_t body, const std::string& item, const GroundObject& spent);

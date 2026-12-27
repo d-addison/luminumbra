@@ -43,9 +43,14 @@ LoadSessionSeeds(const std::filesystem::path& directory);
 
 class SessionActions {
 public:
-    static constexpr std::uint32_t kStateVersion = 5;
+    // 6 carries the whole item state (serial and cell) in every item record.
+    static constexpr std::uint32_t kStateVersion = 6;
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
+    // The saved layout of state version 5, before cells.
+    static constexpr std::size_t kPreviousItemBytes = SessionBytes::kPreviousItemBytes;
+    static constexpr std::size_t kPreviousPlayerBytes =
+        28 + kSessionCarriedItems * (1 + kPreviousItemBytes);
     static constexpr std::size_t kMaxWaiting = Net::kMaxSessionPlayers * (kSessionCarriedItems + 1);
     // Waiting drops, visitor slots and real grips share this departure capacity.
     static constexpr std::size_t kMaxOutstanding = kMaxWaiting * 2;
@@ -75,7 +80,8 @@ public:
                const World::SessionRoster& roster,
                std::uint64_t player,
                std::uint64_t tick,
-               const SessionAction& action);
+               const SessionAction& action,
+               const SessionGuard* guard = nullptr);
     // Check the candidate inventory against the incoming world before publishing it.
     [[nodiscard]] bool ItemsFit(const GameSession& session) const;
     [[nodiscard]] bool CheckItems(const std::function<bool(const GroundObject&)>& fits) const;
@@ -106,6 +112,11 @@ public:
     // From a saved world. The species may have changed since, because every world starts from
     // the host's state again.
     [[nodiscard]] bool RestoreSaved(std::string_view bytes);
+    // Rewrites bytes that a state of the previous version saved (before cells) into the
+    // current layout, with no serial and no cell anywhere. Refuses what that layout's own
+    // framing refuses: a wrong size, too many players, too many drops. The result is checked
+    // by RestoreSaved as any saved bytes are. `bytes` changes only on success.
+    [[nodiscard]] static bool UpgradeSaved(std::string& bytes);
 
 private:
     friend class SessionPlayers;

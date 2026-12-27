@@ -65,6 +65,15 @@ constexpr auto kObjectKeys = std::to_array<const char*>({"id",
                                                          "made_tick",
                                                          "flags"});
 
+// Present only for an individually identified item (a cell or a socketed tool): all six
+// together, so that a file of ordinary items is byte for byte what it always was.
+constexpr auto kStateKeys = std::to_array<const char*>({"tool_serial",
+                                                        "cell_serial",
+                                                        "cell_charge",
+                                                        "cell_progress",
+                                                        "cell_damaged",
+                                                        "cell_last_turn_plus_one"});
+
 std::int32_t FloorRegion(std::int64_t value) {
     std::int64_t quotient = value / kRegionMm;
     if (value % kRegionMm != 0 && value < 0) {
@@ -73,14 +82,24 @@ std::int32_t FloorRegion(std::int64_t value) {
     return static_cast<std::int32_t>(quotient);
 }
 
-// Per-object text used by the hash projections: "<id>,...,<flags>;".
+// Per-object text used by the hash projections: "<id>,...,<flags>;". An individual item adds
+// ",<tool serial>,<cell serial>,<charge>,<progress>,<damaged>,<last turn + 1>" before the ';',
+// so every ordinary object keeps its text, and with it every existing hash.
 std::string ObjectText(const GroundObject& object) {
-    return std::to_string(object.id) + ',' + std::to_string(object.type) + ',' +
-           std::to_string(object.x_mm) + ',' + std::to_string(object.y_mm) + ',' +
-           std::to_string(object.z_mm) + ',' + std::to_string(object.spawn_tick) + ',' +
-           std::to_string(object.active_age) + ',' + std::to_string(object.despawn_after) + ',' +
-           std::to_string(object.payload) + ',' + std::to_string(object.state.condition) + ',' +
-           std::to_string(object.state.made_tick) + ',' + std::to_string(object.flags) + ';';
+    std::string text = std::to_string(object.id) + ',' + std::to_string(object.type) + ',' +
+                       std::to_string(object.x_mm) + ',' + std::to_string(object.y_mm) + ',' +
+                       std::to_string(object.z_mm) + ',' + std::to_string(object.spawn_tick) + ',' +
+                       std::to_string(object.active_age) + ',' +
+                       std::to_string(object.despawn_after) + ',' + std::to_string(object.payload) +
+                       ',' + std::to_string(object.state.condition) + ',' +
+                       std::to_string(object.state.made_tick) + ',' + std::to_string(object.flags);
+    if (object.state.Serialized()) {
+        const auto& cell = object.state.cell;
+        text += ',' + std::to_string(object.state.tool_serial) + ',' + std::to_string(cell.serial) +
+                ',' + std::to_string(cell.charge) + ',' + std::to_string(cell.progress) + ',' +
+                std::to_string(cell.damaged) + ',' + std::to_string(cell.last_turn_plus_one);
+    }
+    return text + ';';
 }
 
 void AppendField(std::string& out, const char* name, const std::string& value) {
@@ -138,14 +157,17 @@ std::size_t GroundObjectStore::ReservedBytes(GroundObject object) {
     object.flags |= GroundObject::kSettled;
     // ObjectText already has one separator per field. Add braces, quoted keys and
     // colons. The final separator reserves the array comma.
-    constexpr auto overhead = [] {
-        std::size_t bytes = 2;
-        for (const auto* key : kObjectKeys) {
+    constexpr auto overhead = [](const auto& keys) {
+        std::size_t bytes = 0;
+        for (const auto* key : keys) {
             bytes += std::string_view(key).size() + 3;
         }
         return bytes;
-    }();
-    return ObjectText(object).size() + overhead;
+    };
+    // The state never changes while an object lies here (only settling does), so whether the
+    // item is individual is fixed for the whole stay.
+    return ObjectText(object).size() + 2 + overhead(kObjectKeys) +
+           (object.state.Serialized() ? overhead(kStateKeys) : 0);
 }
 
 // True when `after` differs from `before` only in y_mm and the kSettled bit, and is still valid.
@@ -330,6 +352,20 @@ std::string GroundObjectStore::serialize(const GroundNotifications& notification
         AppendField(out, "made_tick", std::to_string(object.state.made_tick));
         out += ',';
         AppendField(out, "flags", std::to_string(object.flags));
+        if (object.state.Serialized()) {
+            const auto& cell = object.state.cell;
+            const std::array<std::string, kStateKeys.size()> values{
+                std::to_string(object.state.tool_serial),
+                std::to_string(cell.serial),
+                std::to_string(cell.charge),
+                std::to_string(cell.progress),
+                std::to_string(cell.damaged),
+                std::to_string(cell.last_turn_plus_one)};
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                out += ',';
+                AppendField(out, kStateKeys[i], values[i]);
+            }
+        }
         out += '}';
     }
     out += ']';
@@ -406,12 +442,21 @@ bool GroundObjectStore::parse(std::string_view bytes,
         GroundObjectStore temporary;
         std::uint64_t previous = 0;
         for (const Json& entry : objects) {
-            if (!entry.is_object() || entry.size() != std::size(kObjectKeys)) {
+            // Either the ordinary keys, or those and all six of an individual item.
+            const bool individual =
+                entry.is_object() && entry.size() == std::size(kObjectKeys) + std::size(kStateKeys);
+            if (!entry.is_object() || (entry.size() != std::size(kObjectKeys) && !individual)) {
                 error = "ground objects: malformed object";
                 return false;
             }
             for (const char* key : kObjectKeys) {
                 if (!entry.contains(key)) {
+                    error = "ground objects: missing or unknown object key";
+                    return false;
+                }
+            }
+            for (const char* key : kStateKeys) {
+                if (individual && !entry.contains(key)) {
                     error = "ground objects: missing or unknown object key";
                     return false;
                 }
@@ -439,8 +484,30 @@ bool GroundObjectStore::parse(std::string_view bytes,
                 ReadUnsigned(entry, "condition", 100, condition) &&
                 ReadUnsigned(entry, "made_tick", object.spawn_tick, object.state.made_tick) &&
                 ReadUnsigned(entry, "flags", std::numeric_limits<std::uint16_t>::max(), flags);
-            if (!numbers) {
+            std::uint64_t charge = 0, progress = 0, damaged = 0;
+            auto& state = object.state;
+            const bool extension =
+                !individual ||
+                (ReadUnsigned(entry, "tool_serial", kU64Max, state.tool_serial) &&
+                 ReadUnsigned(entry, "cell_serial", kU64Max, state.cell.serial) &&
+                 ReadUnsigned(
+                     entry, "cell_charge", std::numeric_limits<std::uint16_t>::max(), charge) &&
+                 ReadUnsigned(
+                     entry, "cell_progress", std::numeric_limits<std::uint16_t>::max(), progress) &&
+                 ReadUnsigned(entry, "cell_damaged", 1, damaged) &&
+                 ReadUnsigned(
+                     entry, "cell_last_turn_plus_one", kU64Max, state.cell.last_turn_plus_one));
+            if (!numbers || !extension) {
                 error = "ground objects: non-integer or out-of-range field";
+                return false;
+            }
+            state.cell.charge = static_cast<std::uint16_t>(charge);
+            state.cell.progress = static_cast<std::uint16_t>(progress);
+            state.cell.damaged = static_cast<std::uint8_t>(damaged);
+            // The six keys mean an individual item. All zeros would be a second spelling of an
+            // ordinary one, and the canonical file has only one.
+            if (individual != state.Serialized()) {
+                error = "ground objects: non-canonical item state";
                 return false;
             }
             object.type = static_cast<std::uint32_t>(type);

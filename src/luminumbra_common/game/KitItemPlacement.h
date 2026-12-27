@@ -120,6 +120,12 @@ PlaceKitItems(std::function<KitItemJoin()> load, KitItemSpawn spawn, KitPlacemen
         try {
             const auto join = load();
             const auto& item = join.Resolve(request);
+            // A power cell or a socketed tool is one individual item with a serial from the
+            // world's allocator. A kit can only say "a thing of this kind", so it never makes one.
+            if (item.kind == ItemKind::Cell || item.socket) {
+                refused(item.id + " is an individual item and a kit cannot place it.");
+                return false;
+            }
             if (spawn(item, request.position))
                 return true;
             refused("The world refused to place " + item.id + ".");

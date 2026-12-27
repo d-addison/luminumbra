@@ -104,18 +104,25 @@ HeavyOwnerCapture CaptureOwners(Luminumbra::Server::ServerWorldRunner& runner, b
 nlohmann::json HeavyHashJson(const HeavyHashes& h) {
     auto ground_objects = nlohmann::json::array();
     for (const auto& object : h.ground_objects) {
-        ground_objects.push_back({{"id", object.id},
-                                  {"type", object.type},
-                                  {"x_mm", object.x_mm},
-                                  {"y_mm", object.y_mm},
-                                  {"z_mm", object.z_mm},
-                                  {"spawn_tick", object.spawn_tick},
-                                  {"active_age", object.active_age},
-                                  {"despawn_after", object.despawn_after},
-                                  {"payload", object.payload},
-                                  {"flags", object.flags},
-                                  {"condition", object.state.condition},
-                                  {"made_tick", object.state.made_tick}});
+        ground_objects.push_back(
+            {{"id", object.id},
+             {"type", object.type},
+             {"x_mm", object.x_mm},
+             {"y_mm", object.y_mm},
+             {"z_mm", object.z_mm},
+             {"spawn_tick", object.spawn_tick},
+             {"active_age", object.active_age},
+             {"despawn_after", object.despawn_after},
+             {"payload", object.payload},
+             {"flags", object.flags},
+             {"condition", object.state.condition},
+             {"made_tick", object.state.made_tick},
+             {"tool_serial", object.state.tool_serial},
+             {"cell_serial", object.state.cell.serial},
+             {"cell_charge", object.state.cell.charge},
+             {"cell_progress", object.state.cell.progress},
+             {"cell_damaged", object.state.cell.damaged},
+             {"cell_last_turn_plus_one", object.state.cell.last_turn_plus_one}});
     }
     nlohmann::json result{
         {"world_hash", h.world_hash},

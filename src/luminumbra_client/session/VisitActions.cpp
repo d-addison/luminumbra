@@ -90,6 +90,16 @@ const char* Refusal(Kind kind, Result result) {
             return "That is made at a fire.";
         case Result::Whole:
             return "It needs no repair.";
+        case Result::Stale:
+            return "That is no longer the one you chose.";
+        case Result::NotUsable:
+            return "That cannot be used for this.";
+        case Result::NoSocket:
+            return "That tool has no place for a cell.";
+        case Result::NoMaterial:
+            return "You carry nothing to repair it with.";
+        case Result::Contested:
+            return "Wait until your hands are done.";
     }
     return "The host refused that.";
 }
@@ -151,6 +161,12 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::EatFromPack:
         case Kind::MakeItem: // and the pack screen what to make
         case Kind::RepairItem:
+        case Kind::InstallCell:
+        case Kind::EjectCell:
+        case Kind::SwapCell:
+        case Kind::SwapToolCells:
+        case Kind::RepairCell:
+        case Kind::CrankCell:
             return std::nullopt;
         case Kind::Equip: {
             const std::size_t count = hands ? hands->items.size() : 0;

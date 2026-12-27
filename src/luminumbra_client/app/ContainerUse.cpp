@@ -190,8 +190,8 @@ std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands, 
     const auto& containers = items->Containers();
     const Containers::OpContext context{items->ContainerTraits(),
                                         containers ? containers->tables->definitions : kNone};
-    const auto fits = [&](const Containers::ItemStore& store, const std::string& item) {
-        return Containers::RoomFor(context, store, item, 1) > 0;
+    const auto fits = [&](const Containers::ItemStore& store, const Containers::ItemStack& stack) {
+        return Containers::RoomFor(context, store, stack.item_id, 1, stack.state) > 0;
     };
 
     UI::ContainerView view;
@@ -204,7 +204,7 @@ std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands, 
         view.title = ContainerLabel(chest->definition_id);
         for (const auto& stack : chest->store.slots) {
             view.rows.push_back(DescribeItem(*items, stack));
-            const bool moves = open && !stack.empty() && fits(pack, stack.item_id);
+            const bool moves = open && !stack.empty() && fits(pack, stack);
             view.rows.back().can_move = moves;
             view.can_take_all = view.can_take_all || moves;
         }
@@ -215,7 +215,7 @@ std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands, 
         auto row = DescribeItem(*items, stack);
         if (!stack.empty()) {
             const auto* item = items->FindByContainerId(stack.item_id);
-            row.can_move = chest ? open && fits(chest->store, stack.item_id) : !held && !prop;
+            row.can_move = chest ? open && fits(chest->store, stack) : !held && !prop;
             row.can_eat = item && item->food_milli > 0 &&
                           !item->Spoiled(stack.state, hands.session.GetSimulationTickCount());
         }
@@ -225,7 +225,7 @@ std::optional<UI::ContainerView> DescribeContainer(const ContainerHands& hands, 
     view.pack_full = std::ranges::none_of(pack.slots, &Containers::ItemStack::empty);
     if (const auto* item = held ? items->FindByType(held->type) : nullptr) {
         view.hand = DescribeItem(*items, {item->container_id, 1, held->state});
-        view.hand.can_move = fits(pack, item->container_id);
+        view.hand.can_move = fits(pack, {item->container_id, 1, held->state});
     } else if (held || prop) {
         view.hand = {
             .name = "Something", .count = 1, .picture = "item-shape-box", .shape = "item-box"};

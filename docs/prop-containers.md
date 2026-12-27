@@ -123,7 +123,14 @@ names; this slice plays nothing.
 `SerializeContainerSnapshot` writes the canonical binary form `CTN1`
 with format version 2 (little-endian, ascending identity id, trailing FNV-1a
 checksum). Each slot stores an unsigned byte of condition and an unsigned
-64-bit batch tick after the count. Older records are refused. Zero
+64-bit batch tick after the count. When any container holds a serialized item
+(a power cell, or a tool with a cell socket) or counts charge from an anchor
+tick, the whole file is written as version 3 instead: each record gains the
+64-bit charge anchor tick after the lock code, and each slot gains the tool
+serial, the cell serial, charge, progress, the damaged flag and the last turn
+stamp after the batch tick. Every other world keeps the version 2 bytes and
+hash. Version 2 reads back with no cells and a zero anchor; an unknown version
+is refused, and a build from before cells refuses version 3 whole. Zero
 containers serialize to zero bytes. The same bytes are the canonical state of
 `ContainerAuthorityContributor`, so registering the contributor changes no hash
 until a container exists.
@@ -174,13 +181,16 @@ the content digest, which includes the catalogue and its container definitions.
 
 ## Replication {#prop-containers-replication}
 
-`ContainerReplication.h` is a standalone delta codec (`CNR2`). Each container
+`ContainerReplication.h` is a standalone delta codec (`CNR3`). Each container
 carries a `u32` revision that bumps on every authoritative change.
 `BuildContainerDelta` sends records whose revision differs from the client's
 acknowledged revision, sorted by id, under a record budget (default 64) and a
 byte budget (default 16384, always admitting at least one record). Containers
 that leave the interest filter or the world are reported as removed. The lock
-code is never sent; clients see only `locked`. A dropped message strands
+code is never sent; clients see only `locked`. Every slot carries its whole
+item state, and every record its charge anchor tick; a message that names one
+serial twice, or a tick later than its own, is refused, and so is the earlier
+`CNR2` layout. A dropped message strands
 nothing, because unacknowledged revisions are re-sent. Budgets are counts and
 bytes, never milliseconds.
 
@@ -189,7 +199,7 @@ bytes, never milliseconds.
 Two frame kinds wrap the codec payloads in the usual envelope (type byte, `u32`
 length, payload), each bounded by `kMaxContainerFramePayloadBytes`:
 
-- `ContainerDelta` (server to client) holds the encoded `CNR2` delta, which
+- `ContainerDelta` (server to client) holds the encoded `CNR3` delta, which
   carries the server tick.
 - `ContainerAck` (client to server) holds `CNA1`, the revisions the client has
   applied.

@@ -61,6 +61,7 @@
 
 namespace Luminumbra::Containers {
 struct ContainerTables;
+struct ContainerRecord;
 class ItemTraitsTable;
 } // namespace Luminumbra::Containers
 
@@ -1362,6 +1363,20 @@ public:
     // impact then hurts it like any other one.
     bool StrikeAvatar(const luminumbra::game::CreatureStrike& strike);
     [[nodiscard]] const GroundObject* HeldItemOf(const body::BodyKey& owner) const;
+    // True while this hand has a spend, a gift, a meal or a deposit reservation that the next body
+    // step decides. A guarded change of what the hand holds must wait for it.
+    [[nodiscard]] bool HandRequestPending(const body::BodyKey& owner) const;
+    // The state, and only the state, of the one item that the hand of `owner` holds, when it is
+    // the object `object`. Null for any other hand, object or a second grip. For the guarded
+    // cell operations: the caller has checked the whole change first, edits in place without
+    // allocating, and nothing observes the hand in between. Valid until the custody changes.
+    [[nodiscard]] Containers::ItemState* HeldItemStateForEdit(const body::BodyKey& owner,
+                                                              std::uint64_t object);
+    // Whether the actions of a shared session decide for the players of this world. Then no
+    // solo command may change what they carry.
+    [[nodiscard]] bool HasSessionPlayers() const {
+        return m_sessionPlayers != nullptr;
+    }
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
     bool RestoreHeldItem(const luminumbra::game::BipedPolicy& policy, body::BodyState& state);
@@ -1663,6 +1678,7 @@ private:
     static bool AdmitItemRecords(std::span<const ComponentBlock> blocks,
                                  std::span<const body::HeldContinuation> custody,
                                  const GroundObjectStore& ground,
+                                 std::span<const Containers::ContainerRecord> containers,
                                  const luminumbra::game::ItemCatalogue* items,
                                  std::uint64_t tick,
                                  std::uint64_t next_id,
@@ -1673,6 +1689,10 @@ private:
                          std::vector<ComponentBlock> components,
                          std::uint64_t tick);
     [[nodiscard]] std::string CarriedItems() const;
+    // True when every tool and cell serial of the live world sits in exactly one place: the
+    // ground, grips, visitors' hands and waiting drops, flights, packs (waiting ones too) and
+    // placed containers. Checked before a save is published.
+    [[nodiscard]] bool OwnedSerialsUnique() const;
     std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;

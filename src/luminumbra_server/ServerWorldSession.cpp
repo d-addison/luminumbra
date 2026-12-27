@@ -354,8 +354,19 @@ ServerWorldRunner::EncodeSessionInput(const world::SessionAction& action,
                                       std::span<const luminumbra::body::BodyIntentV1> commands) {
     return world::JoinSessionInput(
         action,
-        world::EncodeSessionIntents(commands,
-                                    Net::kMaxSessionInputBytes - 1 - world::kSessionActionBytes));
+        world::EncodeSessionIntents(
+            commands, Net::kMaxSessionInputBytes - world::SessionActionInputBytes(false)));
+}
+
+std::vector<std::uint8_t>
+ServerWorldRunner::EncodeSessionInput(const world::SessionAction& action,
+                                      const world::SessionGuard& guard,
+                                      std::span<const luminumbra::body::BodyIntentV1> commands) {
+    return world::JoinSessionInput(
+        action,
+        guard,
+        world::EncodeSessionIntents(
+            commands, Net::kMaxSessionInputBytes - world::SessionActionInputBytes(true)));
 }
 
 const world::SessionHands* ServerWorldRunner::SessionActionState(std::uint64_t player) const {

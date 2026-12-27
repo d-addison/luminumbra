@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <limits>
+#include <optional>
 #include <utility>
 
 namespace Luminumbra::Server {
@@ -22,8 +24,14 @@ constexpr std::size_t kWaitingDeeds = 256;
 constexpr std::uint64_t kRecentTicks = 30;
 } // namespace
 
+// An action and what its player expected to find. A retry sends the same pair again.
+struct SessionGuest::Request {
+    world::SessionAction action;
+    std::optional<world::SessionGuard> guard;
+};
+
 struct SessionGuest::Requests {
-    std::deque<world::SessionAction> actions;
+    std::deque<Request> actions;
     std::deque<Answer> answers;
     std::vector<world::SessionDeed> deeds; // oldest first
     std::uint32_t sequence = 0;
@@ -307,10 +315,11 @@ void SessionGuest::SendInput() {
     if (m_looks.size() < kWaitingLooks && (command.look_yaw || command.look_pitch))
         m_looks.push_back({command.command_sequence, {command.look_yaw, command.look_pitch}});
     SettleActions();
+    const auto* front = m_requests->actions.empty() ? nullptr : &m_requests->actions.front();
     (void)m_join->SendInput(
-        m_requests->actions.empty()
-            ? ServerWorldRunner::EncodeSessionInput(m_sent)
-            : ServerWorldRunner::EncodeSessionInput(m_requests->actions.front(), m_sent));
+        !front         ? ServerWorldRunner::EncodeSessionInput(m_sent)
+        : front->guard ? ServerWorldRunner::EncodeSessionInput(front->action, *front->guard, m_sent)
+                       : ServerWorldRunner::EncodeSessionInput(front->action, m_sent));
     if (prediction)
         (void)prediction->RecordInput(m_sent.back());
     const auto& state = ledger.state();
@@ -321,21 +330,42 @@ void SessionGuest::SendInput() {
 }
 
 bool SessionGuest::Do(world::SessionActionKind kind, const Vec3& aim, std::uint32_t subject) {
+    // A kind that acts on selected items must say which ones, see DoGuarded.
+    if (world::GuardedSessionAction(kind))
+        return false;
+    return Queue(kind, aim, subject, std::nullopt);
+}
+
+bool SessionGuest::DoGuarded(world::SessionActionKind kind,
+                             const Vec3& aim,
+                             std::uint32_t subject,
+                             const world::SessionGuard& guard) {
+    return world::CanonicalSessionGuard(kind, guard) && Queue(kind, aim, subject, guard);
+}
+
+bool SessionGuest::Queue(world::SessionActionKind kind,
+                         const Vec3& aim,
+                         std::uint32_t subject,
+                         const std::optional<world::SessionGuard>& guard) {
     const auto at = world::SessionActionAim(aim);
     if (!at || !Input() || m_requests->actions.size() >= kWaitingActions)
         return false;
-    // The numbers go on from what the world has seen, also in a later process.
+    // The numbers go on from what the world has seen, also in a later process. They never wrap:
+    // after the last one, no action is accepted any more.
     const auto* state = hands();
-    m_requests->sequence = std::max(m_requests->sequence, state ? state->last_sequence : 0) + 1;
-    m_requests->actions.push_back({m_requests->sequence, kind, *at, subject});
+    const auto last = std::max(m_requests->sequence, state ? state->last_sequence : 0);
+    if (last == std::numeric_limits<std::uint32_t>::max())
+        return false;
+    m_requests->sequence = last + 1;
+    m_requests->actions.push_back({{m_requests->sequence, kind, *at, subject}, guard});
     return true;
 }
 
 void SessionGuest::SettleActions() {
     const auto* state = hands();
     while (state && !m_requests->actions.empty() &&
-           m_requests->actions.front().sequence <= state->last_sequence) {
-        const auto& action = m_requests->actions.front();
+           m_requests->actions.front().action.sequence <= state->last_sequence) {
+        const auto& action = m_requests->actions.front().action;
         if (action.sequence == state->last_sequence && m_requests->answers.size() < kWaitingActions)
             m_requests->answers.push_back({action.kind,
                                            state->last_result,
