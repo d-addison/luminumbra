@@ -1,11 +1,25 @@
 #!/usr/bin/env python3
-"""Index private multiplayer evidence for one release without copying the package or logs."""
+"""Index private multiplayer evidence for one release without copying the package or logs.
+
+What a tool can bind, and what it cannot:
+- `--seal` writes every digest (package, evidence files, process logs) from the real files, so
+  that nobody types one. Run it when the capture ends.
+- `--collect` hashes the files again and refuses a record that differs from them. With
+  `--engine-repo` and `--game-repo` it also requires both revisions to be commits of those
+  repositories, and every evidence file and the package to be no older than the newer commit,
+  because a file from before a commit cannot show a build of it.
+- Nothing here can tell that a file shows the flow it is linked to, that the observation is
+  true, or that the capture came from the named package. Those are statements of the person who
+  ran the preview; the acceptance record lists them in `stated_by_a_person`.
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import ipaddress
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -71,7 +85,62 @@ def recent_servers(entry, target):
                 "no recorded connection from the reopened recent list")
 
 
-def collect(directory: Path) -> dict:
+STATED_BY_A_PERSON = (
+    "each evidence file shows the flow it is linked to",
+    "each observation is true",
+    "the capture ran from the named package, on the named platform and transport",
+    "the launch steps are the ones that were used",
+)
+
+
+def commit_time(repository: Path, revision: str) -> int:
+    """Seconds since the epoch at which the commit was made. Refuses a revision not in the repo."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repository), "show", "-s", "--format=%ct", f"{revision}^{{commit}}"],
+            capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"{repository}: cannot ask git: {error}") from error
+    require(done.returncode == 0 and done.stdout.strip().isdecimal(),
+            f"{revision}: not a commit of {repository}")
+    return int(done.stdout.strip())
+
+
+def seal(directory: Path) -> None:
+    """Write the digests of the real files into the manifest and the process receipts."""
+    root = directory.resolve(strict=True)
+
+    def real(name):
+        require(text(name) and not Path(name).is_absolute() and ".." not in Path(name).parts,
+                "expected a relative evidence path")
+        path = (root / name).resolve(strict=True)
+        require(path.is_relative_to(root) and path.is_file() and path.stat().st_size > 0,
+                f"{name}: empty or outside evidence directory")
+        return digest(path)
+
+    manifest = root / "preview.json"
+    document = read_json(manifest)
+    document["package_sha256"] = real(document.get("package"))
+    entries = document.get("evidence")
+    require(isinstance(entries, dict), "no evidence to seal")
+    receipts = {}
+    for role in ROLES:
+        receipts[role] = (root / f"{role}.json", read_json(root / f"{role}.json"))
+    for flow, entry in entries.items():
+        require(isinstance(entry, dict), f"{flow}: expected an object")
+        entry["artifact_sha256"] = real(entry.get("artifact"))
+        if flow in receipts:
+            receipts[flow][1]["log_sha256"] = entry["artifact_sha256"]
+    # The receipts name the same package as the manifest.
+    for role, (path, receipt) in receipts.items():
+        receipt["package_sha256"] = document["package_sha256"]
+        path.write_text(json.dumps(receipt, allow_nan=False, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+    manifest.write_text(json.dumps(document, allow_nan=False, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+
+
+def collect(directory: Path, repositories: dict[str, Path] | None = None) -> dict:
     root = directory.resolve(strict=True)
     layout = template()
     files = {}
@@ -173,17 +242,37 @@ def collect(directory: Path) -> dict:
                 and rejoin["hashes"][0][0] > join["hashes"][-1][0],
                 "rejoin did not continue the same player at a later tick and epoch")
 
+    checked = bool(repositories)
+    if checked:
+        require(set(repositories) == {"engine", "game"}, "name both repositories")
+        newest = max(commit_time(repositories["engine"], document["engine_revision"]),
+                     commit_time(repositories["game"], document["game_revision"]))
+        for name in (package, *(entry["artifact"] for entry in entries.values())):
+            require(int((root / name).stat().st_mtime) >= newest,
+                    f"{name}: older than the commit it is said to show")
+
     return {"schema": "multiplayer-acceptance/1", "preview": document, "processes": peers,
-            "sha256": files, "accepted": not failed}
+            "sha256": files, "accepted": not failed,
+            "binding": {"digests_from_files": True, "revisions_are_commits": checked,
+                        "files_not_older_than_commits": checked},
+            "stated_by_a_person": list(STATED_BY_A_PERSON)}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--template", type=Path, help="create an empty private evidence directory")
+    mode.add_argument("--seal", type=Path,
+                      help="write the digests of the real files into a finished capture directory")
     mode.add_argument("--collect", type=Path, help="directory with completed preview and receipts")
     parser.add_argument("--out", type=Path, help="new acceptance JSON file")
+    parser.add_argument("--engine-repo", type=Path, help="engine repository, to check its revision")
+    parser.add_argument("--game-repo", type=Path, help="game repository, to check its revision")
     args = parser.parse_args()
+    if bool(args.engine_repo) != bool(args.game_repo):
+        parser.error("give both repositories or neither")
+    if args.engine_repo and not args.collect:
+        parser.error("the repositories are only used with --collect")
     if bool(args.out) != bool(args.collect):
         parser.error("--out is required only with --collect")
     try:
@@ -193,7 +282,13 @@ def main() -> int:
                 write_json(args.template / name, record)
             print(f"Created preview manifest and three empty process receipts in {args.template}")
             return 0
-        record = collect(args.collect)
+        if args.seal:
+            seal(args.seal)
+            print(f"Wrote the digests of the real files into {args.seal}")
+            return 0
+        repositories = ({"engine": args.engine_repo, "game": args.game_repo}
+                        if args.engine_repo else None)
+        record = collect(args.collect, repositories)
         write_json(args.out, record)
         print(f"{args.out}: {'accepted' if record['accepted'] else 'failed scenarios recorded'}")
         return 0 if record["accepted"] else 1

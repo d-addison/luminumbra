@@ -2,6 +2,8 @@
 
 import copy
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -224,12 +226,14 @@ class MatrixTest(unittest.TestCase):
             intervals[0][0][2] += pause_ms * 1_000_000
         host = dict(items=7, history_bytes=20, history_limit=40, guests=1, bots=1,
                     history_ticks=40, joining=1, connections=1, ignored_inputs=2,
+                    other_epoch_inputs=drops,
                     transfer_bytes=1024, hashes=hashes, hash_ns=host_ns, full=True,
                     malformed=False, players=[dict(id=9, sequence=40, travel_mm=800.0)],
                     bot_travel_mm=[500.0], departure=dict(carried=0, left=7))
         guest = dict(items=7, epochs=list(range(1, epochs + 1)), restores=1, active_ticks=40,
                      player=66, pause_ms=pause_ms, peak_ticks_per_poll=2, hashes=hashes,
-                     hash_epochs=intervals, body_id=9, stale_sent=2, stall_ms=30_000)
+                     hash_epochs=intervals, body_id=9, stale_sent=2, other_epoch_sent=drops,
+                     stall_ms=30_000)
         if pause_ms:
             guest["peak_ticks_per_poll"] = 8
             row["pause_ms"] = pause_ms
@@ -298,6 +302,9 @@ class MatrixTest(unittest.TestCase):
             # Ignored input.
             "stale input not counted": host_set(ignored_inputs=1),
             "no stale input sent": guest_set(stale_sent=0),
+            "earlier-epoch input accepted or lost": host_set(other_epoch_inputs=1),
+            "earlier-epoch input not sent": guest_set(other_epoch_sent=1),
+            "no earlier-epoch count": drop("host", "other_epoch_inputs"),
             "negative counter": host_set(ignored_inputs=-1),
             # No recovery.
             "no interval hashes": guest_set(hash_epochs=[]),
@@ -339,7 +346,7 @@ class MatrixTest(unittest.TestCase):
             row["probe"] = probe
             peer = dict(desync=True, section="entities", tick=60, agreed=62)
             return row, dict(peer), dict(peer), [stats]
-        points = [[tick, f"{tick:016x}", "t", "w", "5" * 16] for tick in (30, 60, 90, 120)]
+        points = [[tick, f"{tick:016x}", "t", "w", "5" * 16] for tick in (0, 30, 60, 90, 120)]
         peer = dict(ticks=120, confirmed=120, epochs=1, retained_bytes=10, retained_limit=100,
                     world_hash="5" * 16, items=7, travel_mm=[300.0, 450.0],
                     checkpoints=points)
@@ -357,6 +364,10 @@ class MatrixTest(unittest.TestCase):
             "blank entity hash": lambda h, g: [c.__setitem__(1, "") for c in g["checkpoints"]],
             "entities never changed": lambda h, g: [c.__setitem__(1, "a" * 16)
                                                     for p in (h, g) for c in p["checkpoints"]],
+            # The boot capture and then two places that come back, as a walk that repeats would.
+            "avatars come back to the same places": lambda h, g: [
+                p["checkpoints"][i].__setitem__(1, f"{i % 2 + 1:016x}")
+                for p in (h, g) for i in range(1, 5)],
             "no checkpoints": lambda h, g: g.update(checkpoints=[]),
             "last checkpoint missing": lambda h, g: g["checkpoints"].pop(),
             "avatar did not move": lambda h, g: [p.update(travel_mm=[0.0, 450.0]) for p in (h, g)],
@@ -432,10 +443,92 @@ class PreviewTest(unittest.TestCase):
         self.files["join.json"].update(player=2, epoch=1, hashes=[[10, "12"]])
         self.files["rejoin.json"].update(player=2, epoch=2, hashes=[[20, "34"]])
 
-    def collect(self):
+    def write(self):
         for name, data in self.files.items():
             (self.root / name).write_text(json.dumps(data), encoding="utf-8")
-        return preview.collect(self.root)
+
+    def collect(self, repositories=None):
+        self.write()
+        return preview.collect(self.root, repositories)
+
+    def test_sealing_writes_the_digests_of_the_real_files(self):
+        entries = self.document["evidence"]
+        # Digests that nobody computed: a typed value, a blank one and the one of another file.
+        entries["host"]["artifact_sha256"] = "0" * 64
+        entries["lan"]["artifact_sha256"] = ""
+        entries["public"]["artifact_sha256"] = digest(self.root / "lan.log")
+        self.document["package_sha256"] = "f" * 40 + "0" * 24
+        self.write()
+        with self.assertRaises(ValueError):
+            preview.collect(self.root)
+        preview.seal(self.root)
+        record = preview.collect(self.root)
+        self.assertTrue(record["accepted"])
+        self.assertEqual(record["preview"]["evidence"]["lan"]["artifact_sha256"],
+                         digest(self.root / "lan.log"))
+        self.assertEqual(record["processes"]["join"]["log_sha256"], digest(self.root / "join.log"))
+        self.assertEqual(record["preview"]["package_sha256"], digest(self.root / "release.bin"))
+        self.assertFalse(record["binding"]["revisions_are_commits"])
+        self.assertIn("each observation is true", record["stated_by_a_person"])
+
+    def test_sealing_refuses_a_missing_or_empty_file(self):
+        for label, damage in (("missing", lambda path: path.unlink()),
+                              ("empty", lambda path: path.write_bytes(b""))):
+            with self.subTest(file=label):
+                self.write()
+                damage(self.root / "lan.log")
+                with self.assertRaises((ValueError, OSError)):
+                    preview.seal(self.root)
+                (self.root / "lan.log").write_text("observed lan", encoding="utf-8")
+
+    def repositories(self):
+        """Two repositories with one commit each, made at the same time; their revisions."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        made = {}
+        for name in ("engine", "game"):
+            path = Path(directory.name) / name
+            path.mkdir()
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                   "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+0000",
+                   "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+0000"}
+            for command in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+                subprocess.run(["git", "-C", str(path), *command], env=env, check=True,
+                               capture_output=True)
+            revision = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], env=env,
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            made[name] = (path, revision)
+        for name, key in (("engine", "engine_revision"), ("game", "game_revision")):
+            for record in (self.document, *(self.files[f"{role}.json"] for role in preview.ROLES)):
+                record[key] = made[name][1]
+        return {name: path for name, (path, _) in made.items()}
+
+    def test_files_older_than_the_commits_cannot_show_them(self):
+        repositories = self.repositories()
+        commit_time = 1767225600
+        names = [self.document["package"],
+                 *(entry["artifact"] for entry in self.document["evidence"].values())]
+        for name in names:
+            os.utime(self.root / name, (commit_time + 10, commit_time + 10))
+        record = self.collect(repositories)
+        self.assertTrue(record["binding"]["revisions_are_commits"])
+        self.assertTrue(record["binding"]["files_not_older_than_commits"])
+        for name in (names[0], names[1], names[-1]):
+            with self.subTest(older=name):
+                os.utime(self.root / name, (commit_time - 10, commit_time - 10))
+                with self.assertRaises(ValueError):
+                    self.collect(repositories)
+                os.utime(self.root / name, (commit_time + 10, commit_time + 10))
+        with self.subTest(revision="not in the repository"):
+            self.document["engine_revision"] = "3" * 40
+            for role in preview.ROLES:
+                self.files[f"{role}.json"]["engine_revision"] = "3" * 40
+            with self.assertRaises(ValueError):
+                self.collect(repositories)
+        with self.subTest(repositories="only one"):
+            with self.assertRaises(ValueError):
+                self.collect({"engine": repositories["engine"]})
 
     def test_acceptance_links_processes_and_retains_negative_results(self):
         record = self.collect()

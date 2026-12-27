@@ -115,11 +115,6 @@ public:
     [[nodiscard]] std::uint32_t epoch() const {
         return m_join ? m_join->epoch() : 0;
     }
-    // The sealed link of the current join, null before Connect. For tests that send frames that a
-    // guest never would, such as input from an earlier epoch.
-    [[nodiscard]] Net::SessionLink* sealed_link() const {
-        return m_join ? &m_join->sealed_link() : nullptr;
-    }
     [[nodiscard]] std::uint64_t completed_tick() const {
         return m_join ? m_join->completed_tick() : 0;
     }
@@ -153,6 +148,8 @@ public:
     std::function<void()> before_replace;
 
 private:
+    // Reaches the join, for tests that send frames that a guest never would.
+    friend struct SessionGuestTestPeer;
     struct Restore {
         std::uint64_t tick;
         std::stop_source stop;

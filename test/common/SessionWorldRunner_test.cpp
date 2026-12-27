@@ -42,6 +42,24 @@
 #include <variant>
 #include <vector>
 
+namespace Luminumbra::Net {
+// Reaches the sealed link of a client, to send frames that a client never would.
+struct SessionJoinTestPeer {
+    static SessionLink& Link(SessionJoinClient& join) {
+        return *join.m_link;
+    }
+};
+} // namespace Luminumbra::Net
+
+namespace Luminumbra::Server {
+struct SessionGuestTestPeer {
+    // Null before Connect.
+    static Net::SessionLink* Link(SessionGuest& guest) {
+        return guest.m_join ? &Net::SessionJoinTestPeer::Link(*guest.m_join) : nullptr;
+    }
+};
+} // namespace Luminumbra::Server
+
 namespace {
 namespace Support = Luminumbra::TestSupport;
 namespace Commands = Luminumbra::Commands;
@@ -53,6 +71,16 @@ using Luminumbra::Server::SessionGuest;
 using Luminumbra::world::GameSession;
 using Luminumbra::World::SessionBodyKey;
 using Trace = std::map<std::uint64_t, std::uint64_t>;
+
+// The direction byte of an avatar at a tick: 0 is left, 1 stands still, 2 is right.
+std::uint8_t WalkCode(std::uint64_t tick, std::uint8_t id) {
+    constexpr std::array<std::uint64_t, 3> kStretch{26, 31, 5};
+    auto at = (tick == 0 ? 0 : tick - 1) % (kStretch[0] + kStretch[1] + kStretch[2]);
+    std::size_t stretch = 0;
+    while (at >= kStretch[stretch])
+        at -= kStretch[stretch++];
+    return static_cast<std::uint8_t>((stretch + id) % 3);
+}
 
 // Commands of the game that dig, and that leave an object, next to the world spawn.
 bool RegisterCommands(GameSession& session) {
@@ -351,13 +379,16 @@ protected:
     std::vector<Json> epoch_hashes;
     std::optional<std::uint64_t> recording_after;
     std::uint64_t stale_sent = 0;
+    // Those among them that name an epoch other than the current one.
+    std::uint64_t other_epoch_sent = 0;
 
     // Input that the host has to refuse: another epoch, or no newer than what it has.
     void SendStale(std::uint32_t epoch, std::uint32_t sequence) {
-        auto* const link = guest->sealed_link();
+        auto* const link = Luminumbra::Server::SessionGuestTestPeer::Link(*guest);
         ASSERT_NE(link, nullptr);
         ASSERT_TRUE(link->SendFrame(EncodeSessionInput({epoch, sequence, {9}})));
         ++stale_sent;
+        other_epoch_sent += epoch != guest->epoch();
     }
 
     void Listen() {
@@ -502,6 +533,7 @@ protected:
                          {"connections", peak_connections},
                          {"joining", peak_joining},
                          {"ignored_inputs", state.ignored_inputs},
+                         {"other_epoch_inputs", state.other_epoch_inputs},
                          {"guests", peak_players},
                          {"bots", host->SessionPopulation().bots},
                          {"transfer_bytes", checkpoint.transfer_bytes},
@@ -647,6 +679,7 @@ protected:
                  {"hash_epochs", epoch_hashes},
                  {"body_id", SessionBodyKey(player).id},
                  {"stale_sent", stale_sent},
+                 {"other_epoch_sent", other_epoch_sent},
                  {"stall_ms",
                   std::chrono::duration_cast<std::chrono::milliseconds>(JoinConfig().stall_polls *
                                                                         kPollSleep)
@@ -719,47 +752,45 @@ protected:
                   plan.at("diverge").get<bool>() && cfg.local_client_id == 1};
         LockstepHooks hooks;
         hooks.user = &peer;
-        // Every avatar walks to the left, stands still or walks to the right for 20 ticks, in a
-        // different order for each player.
+        // Every avatar walks to the left, stands still or walks to the right, in stretches of
+        // 26, 31 and 5 ticks, in a different order for each player. The stretches do not divide
+        // the hash interval, so the avatars are never at the same place at two checkpoints.
         hooks.collect_local_input = [](std::uint64_t tick, void* opaque) {
             const auto id = static_cast<Peer*>(opaque)->id;
-            return SessionFrame{id, static_cast<std::uint8_t>((tick / 20 + id) % 3)};
+            return SessionFrame{id, WalkCode(tick, id)};
         };
         hooks.apply_and_step = [](std::uint64_t tick, const SessionFrame& merged, void* opaque) {
-            auto& peer = *static_cast<Peer*>(opaque);
-            const auto code = [tick](std::uint8_t id) {
-                return static_cast<std::uint8_t>((tick / 20 + id) % 3);
-            };
-            if (merged != SessionFrame{0, code(0), 1, code(1)})
+            auto& self = *static_cast<Peer*>(opaque);
+            if (merged != SessionFrame{0, WalkCode(tick, 0), 1, WalkCode(tick, 1)})
                 return false;
             const auto direction = [](std::uint8_t byte) {
                 return static_cast<float>(byte) - 1.0f;
             };
             float first = direction(merged[1]);
-            if (peer.drift && tick >= kDriftTick)
+            if (self.drift && tick >= kDriftTick)
                 first = first > 0.0f ? -1.0f : 1.0f;
-            peer.world.SetAvatarMove(0, first * 0.25f, 0.0f);
-            peer.world.SetAvatarMove(1, direction(merged[3]) * 0.25f, 0.0f);
+            self.world.SetAvatarMove(0, first * 0.25f, 0.0f);
+            self.world.SetAvatarMove(1, direction(merged[3]) * 0.25f, 0.0f);
             // Region preparation can defer a tick. Retry without collecting fresh inputs.
             for (int retry = 0; retry < 60; ++retry) {
-                const auto step = peer.world.RunFixedTicks(1);
+                const auto step = self.world.RunFixedTicks(1);
                 if (step.region_fault)
                     return false;
                 if (step.ticks_executed == 1) {
-                    const auto& avatars = peer.world.Avatars();
-                    for (std::size_t i = 0; i < peer.walks.size() && i < avatars.size(); ++i)
-                        peer.walks[i].Note(avatars[i].position.x * 1000.0,
+                    const auto& avatars = self.world.Avatars();
+                    for (std::size_t i = 0; i < self.walks.size() && i < avatars.size(); ++i)
+                        self.walks[i].Note(avatars[i].position.x * 1000.0,
                                            avatars[i].position.z * 1000.0);
-                    return peer.world.TickCount() == tick;
+                    return self.world.TickCount() == tick;
                 }
             }
             return false;
         };
         // The same hashes that the shipped lockstep mode exchanges, with every section.
         hooks.capture_hashes = [](std::uint64_t tick, HashMsg& hash, void* opaque) {
-            auto& peer = *static_cast<Peer*>(opaque);
-            peer.world.CaptureLockstepHashes(tick, hash);
-            peer.checkpoints.push_back(
+            auto& self = *static_cast<Peer*>(opaque);
+            self.world.CaptureLockstepHashes(tick, hash);
+            self.checkpoints.push_back(
                 Json::array({tick, hash.entities, hash.terrain, hash.water, hash.world_hash}));
         };
         LockstepSession session(cfg, socket.get(), hooks);

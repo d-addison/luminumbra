@@ -229,7 +229,7 @@ def recovery(host, guest, epochs):
             require(lags[0] >= guest["pause_ms"] / 2000, "the pause left no backlog")
 
 
-def participation(host, guests, bots):
+def participation(host, guests, bots, links):
     """The host applied commands of every guest and every bot, and refused stale input."""
     require(isinstance(host["players"], list), "no host-side state of the players")
     known = {entry["id"]: entry for entry in host["players"]}
@@ -245,6 +245,14 @@ def participation(host, guests, bots):
             "a bot stood still")
     stale = [guest["stale_sent"] for guest in guests]
     require(all(type(n) is int and n > 0 for n in stale), "no stale input was sent")
+    # Every frame of an earlier epoch was counted as such, and no other frame was: that count is
+    # exact. The sequence-one frames are only a lower bound, because the host also ignores
+    # input that the network repeated or reordered.
+    # The first guest returns links - 1 times, and sends one such frame after each return.
+    other = [guest["other_epoch_sent"] for guest in guests]
+    require(other == [links - 1] + [0] * (len(guests) - 1), "wrong input of an earlier epoch")
+    require(host["other_epoch_inputs"] == sum(other),
+            "earlier-epoch input was not refused exactly once")
     require(type(host["ignored_inputs"]) is int and host["ignored_inputs"] >= sum(stale),
             "stale input was not refused")
 
@@ -286,7 +294,7 @@ def verify(row, host, guests, probe, relays):
                 "missing catch-up or exceeded guest tick budget")
         match_worlds(host, guest, 4 * expected)
         recovery(host, guest, expected)
-    participation(host, guests, row.get("bots", 1))
+    participation(host, guests, row.get("bots", 1), links)
     action = row.get("probe")
     # A guest that leaves puts its pack down. A resident keeps its own.
     resident = action == "interrupt"
