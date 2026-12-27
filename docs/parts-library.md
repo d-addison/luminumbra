@@ -130,17 +130,25 @@ at the start. Give every existing part zero, even where it has grown thicker
 or longer. Raise the values on new growth from the root towards each tip.
 Start each leaf after the point on the stem that supports it. Vertices
 with value 1 appear last. Withering follows the same values backwards.
-For a plant that changes stage without growing visibly, set `grows` to
-`false` and omit the stream.
+For a plant that has no authored order, set `grows` to `false` and omit the
+stream. It still grows on screen, in order of height above the root.
+
+A change of stage is growth and never a dissolve. The incoming model is the
+only one drawn. Every point leaves the place its nearest point on the outgoing
+model occupied and settles into its own, in the order of its value. The
+client works out those start places, so the files carry nothing extra. There
+is no dithered overlap and no cross-fade at a stage change. Distance
+switches between detail levels keep their dither.
 
 Preview each transition by hiding vertices above zero on the incoming
-model. Scale the remaining model uniformly about the root and compare it
-with the finished outgoing one from the front and side. Check branches,
-gaps, attachment points and silhouette at every LOD. A bounds warning
-means the two sizes cannot agree within 25% with a single scale, or the
+model, then compare what remains with the finished outgoing model from the
+front and side. Check branches, gaps, attachment points and silhouette at
+every LOD. A bounds warning means the part that exists at the start cannot
+match the finished outgoing model within 25% under a single scale, or the
 starting model is empty. Equal spans alone cannot establish the layout.
-Plan for a short dithered overlap while the incoming model scales from the
-previous size. Prefer a change out of view when possible.
+Prefer a change out of view when possible. The client plays a change only
+within `plant_visual.life_stages.animate_within_m` of the camera and settles
+farther ones at once.
 
 Run `python3 tools/assets/asset_kit.py manifest.json --glb-dir KIT` with the
 directory holding the pinned GLBs. Omitting `--glb-dir` checks the manifest
@@ -702,9 +710,12 @@ Add `"surface": {"directory": "cover/surface", "sha256": "<surface.json sha256>"
 The checker reads and checks the surface with
 `asset_kit.py --cover-surface <directory> <surface.json sha256>`. A surface that fails to
 transcode or upload at startup is logged and the cover keeps its drawn blades. The pages cost
-three more samples a pixel, and a dense patch costs more than blades; measure it with the opt-in
-test `CoverScene.TheCostOfADensePatch` of `shader_scene_render_test`
-(`LUMINUMBRA_MEASURE_COVER_PATCH=1`).
+three more samples a pixel, and a dense patch costs more than blades. Measure it on the graphics
+card with `python3 tools/perf/cover_patch_cost.py --binary <build>/shader_scene_render_test
+--output cover_patch_cost.json`. It runs the opt-in test `CoverScene.TheCostOfADensePatch` for
+each card count (stacked on one spot, the worst case for overdraw), writes the milliseconds of a
+frame of blades, of cards with a page and of the same cards lit from behind, and refuses a figure
+from software GL. The script sets no limit; the numbers are for the owner to judge.
 
 ## Meshopt release candidates {#parts-meshopt}
 

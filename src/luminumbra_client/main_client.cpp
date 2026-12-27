@@ -8934,7 +8934,8 @@ int main(int argc, char* argv[]) {
                                             g_procgen.season,
                                             g_camera ? &g_camera->Position : nullptr,
                                             g_camera ? renderPipeline.lod_view(*g_camera)
-                                                     : Luminumbra::Rendering::LodView{});
+                                                     : Luminumbra::Rendering::LodView{},
+                                            deltaTime);
                         rb_rebake_ms = std::chrono::duration<double, std::milli>(
                                            std::chrono::steady_clock::now() - _fb0)
                                            .count();

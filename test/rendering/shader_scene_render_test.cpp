@@ -67,6 +67,12 @@ protected:
                     std::vector<std::uint32_t>& expected);
     void GrassPrefixParity();
 
+    // The pixel scenes are references from software GL. A scene that only measures time may
+    // run on any renderer and say which one it ran on.
+    virtual bool RequiresSoftwareRenderer() const {
+        return true;
+    }
+
     void SetUp() override {
         initialized = glfwInit() == GLFW_TRUE;
         ASSERT_TRUE(initialized);
@@ -80,7 +86,8 @@ protected:
         ASSERT_NE(gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)), 0);
         ASSERT_NE(glGetString(GL_RENDERER), nullptr);
         const std::string renderer(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-        ASSERT_NE(renderer.find("llvmpipe"), std::string::npos) << renderer;
+        if (RequiresSoftwareRenderer())
+            ASSERT_NE(renderer.find("llvmpipe"), std::string::npos) << renderer;
         RecordProperty("renderer", renderer);
         glDisable(GL_DITHER);
         glDisable(GL_BLEND);
@@ -2698,6 +2705,12 @@ protected:
     std::array<GLuint, 3> maps{};
     std::array<float, PixelCount * 4> pixels{};
 
+    // Only a measuring run (tools/perf/cover_patch_cost.py) leaves software GL. The pixel scene
+    // of this fixture never runs with the variable set.
+    bool RequiresSoftwareRenderer() const override {
+        return std::getenv("LUMINUMBRA_MEASURE_COVER_PATCH") == nullptr;
+    }
+
     void TearDown() override {
         glDeleteTextures(static_cast<GLsizei>(maps.size()), maps.data());
         ShaderScene::TearDown();
@@ -2832,7 +2845,9 @@ TEST_F(CoverScene, ALeafIsLitFromBehindAndAPageNeverBoundKeepsTheBlade) {
 // for a few frames, so that the measurement itself stays working. For the real figure:
 //   LUMINUMBRA_MEASURE_COVER_PATCH=1 [LUMINUMBRA_COVER_PATCH_CARDS=65536] shader_scene_render_test
 //     --gtest_filter=CoverScene.TheCostOfADensePatch
-// It prints one COVER_PATCH_COST line with the mean milliseconds of each frame.
+// It prints one COVER_PATCH_DEVICE line (vendor, renderer and version, separated by '|') and one
+// COVER_PATCH_COST line with the mean milliseconds of each frame. Only a measuring run may leave
+// software GL; tools/perf/cover_patch_cost.py runs it and refuses software figures.
 TEST_F(CoverScene, TheCostOfADensePatch) {
     Prepare();
     ASSERT_FALSE(HasFailure());
@@ -2860,6 +2875,15 @@ TEST_F(CoverScene, TheCostOfADensePatch) {
     const double page = measure(1, -1, 0, 1);
     const double backlit = measure(1, 1, .8f, 1);
     ASSERT_FALSE(HasFailure());
+    // The device identity travels with the figure so that a script can refuse software timings.
+    const auto text = [](GLenum name) {
+        const auto* value = glGetString(name);
+        return std::string(value ? reinterpret_cast<const char*>(value) : "");
+    };
+    std::printf("COVER_PATCH_DEVICE vendor=%s|renderer=%s|version=%s\n",
+                text(GL_VENDOR).c_str(),
+                text(GL_RENDERER).c_str(),
+                text(GL_VERSION).c_str());
     std::printf("COVER_PATCH_COST cards=%d blade_ms=%.4f page_ms=%.4f backlit_ms=%.4f "
                 "page_over_blade=%.3f backlit_over_blade=%.3f\n",
                 static_cast<int>(cards),

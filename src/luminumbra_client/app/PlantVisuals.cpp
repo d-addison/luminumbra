@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <optional>
 #include <span>
 #include <stdexcept>
 
@@ -51,9 +52,19 @@ bool PlantVisuals::load(const std::filesystem::path& scatterSet) {
                 !candidate.emplace(luminumbra::foliage::SpeciesId16(name), profile).second)
                 throw std::invalid_argument("invalid plant visual binding " + name);
         }
+        // The whole table or nothing: a corrupt or unknown stage table keeps the
+        // previous state, as a corrupt species row does.
+        luminumbra::foliage::LifeStageRules rules;
+        std::string refusal;
+        if (!luminumbra::foliage::ParseLifeStageRules(visuals.at("life_stages"), rules, refusal))
+            throw std::invalid_argument("invalid life stages: " + refusal);
         enabled = visuals.value("enabled", true);
         profiles = std::move(candidate);
+        lifeStages = std::move(rules);
         variants.clear();
+        stageVariants.clear();
+        growing.clear();
+        growthStreamsStale = false;
         return true;
     } catch (const std::exception& error) {
         LUMINUMBRA_CORE_WARN("Plant visuals: {}", error.what());
@@ -64,41 +75,73 @@ bool PlantVisuals::load(const std::filesystem::path& scatterSet) {
 void PlantVisuals::bind_variants(const WorldContentKit& kit,
                                  const std::map<std::string, Rendering::MeshPayload>& meshes) {
     decltype(variants) candidate;
+    decltype(stageVariants) stageCandidate;
+    // One chain from GLBs that share a deviation list. `key` seeds the signature.
+    const auto build = [&](Chain& chain,
+                           const std::string& key,
+                           const std::vector<std::string>& glbs,
+                           const std::vector<std::optional<double>>& deviations) {
+        for (const auto& glb : glbs) {
+            const auto& source = meshes.at(glb);
+            if (source.vertices.empty() || source.indices.empty() ||
+                source.indices.size() % 3 != 0 ||
+                std::any_of(source.indices.begin(), source.indices.end(), [&](auto index) {
+                    return index >= source.vertices.size();
+                }))
+                throw std::invalid_argument("invalid plant mesh " + glb);
+            const auto level = chain.meshes.size();
+            chain.deviation.push_back(level < deviations.size()
+                                          ? static_cast<float>(deviations[level].value_or(0))
+                                          : 0.f);
+            auto& mesh = chain.meshes.emplace_back();
+            mesh.indices = source.indices;
+            mesh.vertices.reserve(source.vertices.size());
+            for (const auto& v : source.vertices)
+                mesh.vertices.push_back({v.pos, v.norm, v.uv, {}});
+            // Only an order that covers every vertex is used. Without one the
+            // client orders the points by height.
+            if (source.growthOrder.size() == source.vertices.size())
+                mesh.growthOrder = std::make_shared<const std::vector<float>>(source.growthOrder);
+            auto hash = Core::Fnv1a64(key.data(), key.size(), Core::kFnv1a64HistoricalBasis);
+            hash = Core::Fnv1a64(
+                source.vertices.data(), std::span(source.vertices).size_bytes(), hash);
+            mesh.signature =
+                Core::Fnv1a64(source.indices.data(), std::span(source.indices).size_bytes(), hash);
+        }
+    };
     for (const auto& [species, profile] : profiles) {
         const auto group = kit.speciesVariants.find(profile.part);
         if (group == kit.speciesVariants.end())
             continue;
         auto& choices = candidate[species];
+        auto& stages = stageCandidate[species];
         for (const auto& id : group->second) {
-            auto& chain = choices.emplace_back();
             const auto& part = kit.parts.at(id);
-            for (const auto& glb : part.lodGlbs) {
-                const auto& source = meshes.at(glb);
-                if (source.vertices.empty() || source.indices.empty() ||
-                    source.indices.size() % 3 != 0 ||
-                    std::any_of(source.indices.begin(), source.indices.end(), [&](auto index) {
-                        return index >= source.vertices.size();
-                    }))
-                    throw std::invalid_argument("invalid plant mesh " + glb);
-                const auto level = chain.meshes.size();
-                chain.deviation.push_back(
-                    level < part.maxDeviationM.size()
-                        ? static_cast<float>(part.maxDeviationM[level].value_or(0))
-                        : 0.f);
-                auto& mesh = chain.meshes.emplace_back();
-                mesh.indices = source.indices;
-                mesh.vertices.reserve(source.vertices.size());
-                for (const auto& v : source.vertices)
-                    mesh.vertices.push_back({v.pos, v.norm, v.uv, {}});
-                auto hash = Core::Fnv1a64(id.data(), id.size(), Core::kFnv1a64HistoricalBasis);
-                hash = Core::Fnv1a64(
-                    source.vertices.data(), std::span(source.vertices).size_bytes(), hash);
-                mesh.signature = Core::Fnv1a64(
-                    source.indices.data(), std::span(source.indices).size_bytes(), hash);
+            build(choices.emplace_back(), id, part.lodGlbs, part.maxDeviationM);
+            auto& staged = stages.emplace_back();
+            if (!part.plantGrowth)
+                continue;
+            // The manifest names every stage once, so each slot is filled once.
+            for (const auto& stage : part.plantGrowth->stages) {
+                luminumbra::foliage::LifeStage which;
+                if (!luminumbra::foliage::ParseLifeStageName(stage.stage, which))
+                    throw std::invalid_argument("unknown plant stage " + stage.stage);
+                auto& chain = staged.stage[static_cast<std::size_t>(which)];
+                if (!chain.meshes.empty())
+                    throw std::invalid_argument("repeated plant stage " + stage.stage);
+                build(chain, id + "#" + stage.stage, stage.lodGlbs, stage.maxDeviationM);
             }
+            staged.present = std::none_of(staged.stage.begin(),
+                                          staged.stage.end(),
+                                          [](const Chain& chain) { return chain.meshes.empty(); });
+            if (!staged.present)
+                throw std::invalid_argument("plant " + id + " lacks a life stage model");
         }
     }
     variants = std::move(candidate);
+    stageVariants = std::move(stageCandidate);
+    growing.clear();
+    growthStreamsStale = false;
     for (auto& [id, plant] : applied)
         plant.previousLod = -1;
 }
@@ -126,6 +169,12 @@ struct PlantSnapshot {
     float season;
     const PlantVisuals::Mesh* authored;
     int lodHistory;
+    F::LifeStage life;
+    bool staged; // the authored model is already the size of its life stage
+
+    std::uint16_t stageKey() const {
+        return static_cast<std::uint16_t>(stage | (static_cast<unsigned>(life) << 8));
+    }
 
     std::uint64_t shape() const {
         auto hash = Core::kFnv1a64HistoricalBasis;
@@ -141,6 +190,9 @@ struct PlantSnapshot {
         if (condition != world::PlantCondition::Living)
             mix(static_cast<std::uint64_t>(condition));
         mix(stage);
+        // Living and young plants add nothing and keep the key they had.
+        if (life == F::LifeStage::Old || life == F::LifeStage::Dead)
+            mix(0x100u + static_cast<std::uint64_t>(life));
         for (const auto value : {position, tint, sun}) {
             for (int i = 0; i < 3; ++i)
                 mix(std::bit_cast<std::uint32_t>(value[i]));
@@ -193,23 +245,40 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
         const auto stage =
             std::min(growth.stage, static_cast<std::uint8_t>(C::PlantStage::Fruiting));
         const float scale = useProfile ? profile.scale[static_cast<std::size_t>(band)] : 1.f;
+        const auto condition = world::PlantConditionOf(registry, entity);
+        const auto life = F::LifeStageOf(visuals.lifeStages,
+                                         {growth.species_id,
+                                          growth.stage,
+                                          registry.try_get<const C::MortalComponent>(entity),
+                                          registry.try_get<const C::CropLifecycleComponent>(entity),
+                                          condition});
         const PlantVisuals::Mesh* authored = nullptr;
+        bool staged = false;
         int history = -1;
         const auto choices = visuals.variants.find(growth.species_id);
         if (visuals.enabled && choices != visuals.variants.end()) {
             const auto& group = choices->second;
-            const auto& chain = group.at(SpeciesVariantIndex(id, group.size()));
+            const auto variant = SpeciesVariantIndex(id, group.size());
+            const auto& chain = [&]() -> const PlantVisuals::Chain& {
+                const auto stages = visuals.stageVariants.find(growth.species_id);
+                if (stages != visuals.stageVariants.end() && variant < stages->second.size() &&
+                    stages->second[variant].present) {
+                    staged = true;
+                    return stages->second[variant].stage[static_cast<std::size_t>(life)];
+                }
+                return group.at(variant);
+            }();
             const auto distance = camera ? glm::distance(*camera, position) : 0.f;
             const auto applied = visuals.applied.find(id);
             const auto previous =
                 applied == visuals.applied.end() ? -1 : applied->second.previousLod;
-            const auto choice = Rendering::SelectMeshLod(lodView,
-                                                         distance,
-                                                         scale * F::PlantGenomeScale(genome) *
-                                                             F::PlantGrowthScale(stage),
-                                                         chain.deviation,
-                                                         Rendering::SelectTreeLod(distance, {}),
-                                                         previous);
+            const auto choice = Rendering::SelectMeshLod(
+                lodView,
+                distance,
+                scale * F::PlantGenomeScale(genome) * (staged ? 1.f : F::PlantGrowthScale(stage)),
+                chain.deviation,
+                Rendering::SelectTreeLod(distance, {}),
+                previous);
             history = choice.history;
             authored = &chain.meshes.at(
                 std::min(static_cast<std::size_t>(choice.level), chain.meshes.size() - 1));
@@ -221,13 +290,15 @@ std::vector<PlantSnapshot> Snapshot(const entt::registry& registry,
                           stage,
                           band,
                           useProfile,
-                          world::PlantConditionOf(registry, entity),
+                          condition,
                           scale,
                           profile.tint,
                           sun,
                           season,
                           authored,
-                          history});
+                          history,
+                          life,
+                          staged});
     }
     std::sort(
         result.begin(), result.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
@@ -260,12 +331,15 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
                  float season,
                  const glm::vec3* profileTint = nullptr,
                  const PlantVisuals::Mesh* authored = nullptr,
-                 world::PlantCondition condition = world::PlantCondition::Living) {
+                 world::PlantCondition condition = world::PlantCondition::Living,
+                 bool staged = false,
+                 F::LifeStage life = F::LifeStage::Adult) {
     using G = C::PlantGene;
     constexpr auto fruiting = static_cast<float>(C::PlantStage::Fruiting);
     const float growth = std::clamp(stageF, 0.0f, fruiting);
     const auto stage = static_cast<std::uint8_t>(growth);
-    const float scale = plant.effScale * F::PlantGrowthScale(growth);
+    // A model made for its life stage already has that stage's size.
+    const float scale = plant.effScale * (staged ? 1.f : F::PlantGrowthScale(growth));
     const auto& genome = plant.genome;
     const auto rot = glm::mat3_cast(plant.rot);
     const float hue = genome.gene(G::LeafDensity);
@@ -273,7 +347,11 @@ void AppendPlant(PlantVisuals::Mesh& mesh,
     const glm::vec3 summer(0.11f + 0.06f * hue, 0.24f + 0.10f * value, 0.09f + 0.05f * hue);
     const glm::vec3 autumn(0.42f + 0.08f * hue, 0.19f + 0.08f * value, 0.085f);
     const auto color = profileTint ? glm::mix(summer, *profileTint, 0.35f) : summer;
-    const auto leaf = glm::mix(color, autumn, std::clamp(season, 0.0f, 1.0f));
+    // An old plant stands in autumn colours whatever the season.
+    const auto leaf =
+        glm::mix(color,
+                 autumn,
+                 std::max(std::clamp(season, 0.0f, 1.0f), life == F::LifeStage::Old ? 0.6f : 0.0f));
     const glm::vec3 bark(0.12f + 0.035f * value, 0.095f + 0.025f * value, 0.078f);
 
     const auto append = [&](const auto& local, std::size_t leafStart) {
@@ -321,6 +399,17 @@ PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
     result.signature = plant.signature(shape);
     result.scale = plant.scale;
     result.root = plant.position;
+    result.stageKey = plant.stageKey();
+    if (plant.authored)
+        result.growthOrder = plant.authored->growthOrder;
+    // A dead plant of the stage list stands withered. A dead authored model
+    // already is, so it keeps its own colours.
+    auto condition = plant.condition;
+    if (plant.life == F::LifeStage::Dead && !plant.staged &&
+        condition == world::PlantCondition::Living)
+        condition = world::PlantCondition::Withered;
+    if (plant.staged && condition == world::PlantCondition::Withered)
+        condition = world::PlantCondition::Living;
     AppendPlant(result,
                 {glm::vec3(0), glm::angleAxis(yaw, glm::vec3(0, 1, 0)), scale, plant.genome},
                 static_cast<float>(plant.stage),
@@ -328,7 +417,9 @@ PlantVisuals::LiveMesh Bake(const PlantSnapshot& plant, std::uint64_t shape) {
                 plant.season,
                 plant.useProfile ? &plant.tint : nullptr,
                 plant.authored,
-                plant.condition);
+                condition,
+                plant.staged,
+                plant.life);
     return result;
 }
 
@@ -338,12 +429,102 @@ struct Changes {
     bool rebuild = false;
 };
 
+// Whether a stage change may play this frame. A caller that passes no time,
+// a pass without the growth kernel or a plant beyond the distance snaps.
+struct GrowthContext {
+    float dt = -1.f;
+    const glm::vec3* camera = nullptr;
+    bool kernel = false;
+    // Points left to match this frame. The match costs about a millisecond for
+    // two thousand points, so a frame that changes many plants plays only some.
+    mutable std::size_t* budget = nullptr;
+};
+
+// Starts, keeps or ends the growth of one plant whose model is replaced. The
+// pose on screen (the old model, or its growth in progress) is where the new
+// model's points start, so a stage change never jumps.
+void BeginGrowth(PlantVisuals& visuals,
+                 const PlantSnapshot& plant,
+                 const PlantVisuals::LiveMesh& old,
+                 const PlantVisuals::LiveMesh& next,
+                 const GrowthContext& context) {
+    namespace M = GrowthMotion;
+    auto& growing = visuals.growing;
+    const auto current = growing.find(plant.id);
+    const bool had = current != growing.end();
+    const bool sameModel = had && current->second.order.size() == next.vertices.size();
+    if (old.stageKey == next.stageKey) {
+        // A rebake for another reason keeps the change going if the points still match.
+        if (had && !sameModel) {
+            growing.erase(current);
+            visuals.growthStreamsStale = true;
+        }
+        return;
+    }
+    const bool near = context.camera && glm::distance(*context.camera, plant.position) <=
+                                            visuals.lifeStages.animateWithinMetres;
+    const bool room = had || growing.size() < Rendering::Rhi::PlantDraw::kMaxChanges;
+    const bool affordable = context.budget && next.vertices.size() <= *context.budget;
+    const bool eligible = context.dt >= 0.f && context.kernel && near && room && affordable &&
+                          !old.vertices.empty() && !next.vertices.empty() &&
+                          (!had || current->second.order.size() == old.vertices.size());
+    if (!eligible) {
+        if (had) {
+            growing.erase(current);
+            visuals.growthStreamsStale = true;
+        }
+        return;
+    }
+    *context.budget -= next.vertices.size();
+    const auto* before = had ? &current->second : nullptr;
+    const auto count = old.vertices.size();
+    std::vector<glm::vec3> pose(count), local(count);
+    const glm::vec3 shift = old.root - next.root;
+    for (std::size_t i = 0; i < count; ++i) {
+        local[i] = old.vertices[i].pos;
+        pose[i] = (before ? M::Pose(local[i],
+                                    before->start.empty() ? M::CollapsedStart(local[i])
+                                                          : M::UnpackStart(before->start[i]),
+                                    before->order[i],
+                                    before->progress,
+                                    glm::vec3(0),
+                                    old.scale)
+                          : local[i] * old.scale) +
+                  shift;
+    }
+    std::vector<float> outgoingOrder;
+    if (before)
+        outgoingOrder = before->order;
+    else if (old.growthOrder && old.growthOrder->size() == count)
+        outgoingOrder = *old.growthOrder;
+    else
+        outgoingOrder = M::HeightOrder(local);
+    std::vector<glm::vec3> incoming(next.vertices.size());
+    for (std::size_t i = 0; i < incoming.size(); ++i)
+        incoming[i] = next.vertices[i].pos;
+    static const std::vector<float> none;
+    auto plan = M::PlanGrowth(pose,
+                              outgoingOrder,
+                              incoming,
+                              next.growthOrder ? *next.growthOrder : none,
+                              next.stageKey < old.stageKey,
+                              next.scale);
+    PlantVisuals::Growth growth;
+    growth.order = std::move(plan.order);
+    growth.start = std::move(plan.start);
+    const auto life = static_cast<std::size_t>(next.stageKey >> 8);
+    growth.seconds = visuals.lifeStages.growSeconds[life];
+    growing.insert_or_assign(plant.id, std::move(growth));
+    visuals.growthStreamsStale = true;
+}
+
 // Merge in stable order, resuming at the first deferred ID. Reconcile against
 // this tick even when resuming so a harvested plant or stale band cannot return.
 void ApplyChanges(PlantVisuals& visuals,
                   PlantProcgenPass& pass,
                   std::span<const PlantSnapshot> snapshot,
-                  Changes& changes) {
+                  Changes& changes,
+                  const GrowthContext& growth) {
     auto& applied = visuals.applied;
     const auto resume = visuals.nextId;
     const auto split = std::ranges::lower_bound(snapshot, resume, {}, &PlantSnapshot::id);
@@ -354,6 +535,8 @@ void ApplyChanges(PlantVisuals& visuals,
                     visuals.nextId = current->first;
                     return false;
                 }
+                if (visuals.growing.erase(current->first))
+                    visuals.growthStreamsStale = true;
                 current = applied.erase(current);
                 changes.rebuild = true;
                 continue;
@@ -377,7 +560,10 @@ void ApplyChanges(PlantVisuals& visuals,
                         mesh.root,
                         mesh.scale};
                 } else {
-                    applied.insert_or_assign(current, plant->id, Bake(*plant, shape));
+                    auto next = Bake(*plant, shape);
+                    if (exists)
+                        BeginGrowth(visuals, *plant, current->second, next, growth);
+                    applied.insert_or_assign(current, plant->id, std::move(next));
                     changes.rebuild = true;
                 }
             } else {
@@ -450,30 +636,93 @@ std::uint64_t CombinedPlantSignature(const ProcgenPlantState& state) {
     return sig;
 }
 
-std::size_t RebakeAllPlants(ProcgenPlantState& state,
-                            PlantProcgenPass* pp,
-                            const entt::registry& reg,
-                            const glm::vec3& sunDir,
-                            float season,
-                            const glm::vec3* camera,
-                            Rendering::LodView lodView) {
-    if (!pp)
-        return 0;
-    const auto snapshot = Snapshot(reg, state.live, sunDir, season, camera, lodView);
-    Changes changes;
-    ApplyChanges(state.live, *pp, snapshot, changes);
+namespace {
+// Plays the stage changes that are under way. A field at rest has none, so it
+// returns first and touches neither stream nor kernel.
+void StepGrowth(ProcgenPlantState& state, PlantProcgenPass& pass, float dt) {
+    namespace M = GrowthMotion;
+    auto& visuals = state.live;
+    auto& stats = visuals.growthStats;
+    stats.dispatchedPlants = 0;
+    if (visuals.growing.empty()) {
+        stats = {};
+        return;
+    }
+    // A failed upload or dispatch leaves the final pose that the batch already
+    // holds, so the plants simply stop moving.
+    const auto abandon = [&](const char* why) {
+        LUMINUMBRA_CORE_WARN("Plant growth stopped: {}", why);
+        visuals.growing.clear();
+        visuals.growthStreamsStale = false;
+        stats = {};
+    };
+    for (auto& [id, growth] : visuals.growing)
+        growth.progress = std::min(1.f, growth.progress + std::max(dt, 0.f) / growth.seconds);
+    if (visuals.growthStreamsStale) {
+        std::vector<float> order;
+        std::vector<std::uint32_t> words;
+        for (auto& [id, growth] : visuals.growing) {
+            growth.orderFirst = static_cast<std::uint32_t>(order.size());
+            order.insert(order.end(), growth.order.begin(), growth.order.end());
+            growth.startFirst = M::kNoStream;
+            if (growth.start.empty())
+                continue;
+            growth.startFirst = static_cast<std::uint32_t>(words.size() / 2);
+            for (const auto& point : growth.start) {
+                words.push_back(point.xy);
+                words.push_back(point.zw);
+            }
+        }
+        if (!pass.set_growth_streams(order, words))
+            return abandon("streams were refused");
+        stats.orderPoints = order.size();
+        stats.startPoints = words.size() / 2;
+        stats.streamBytes = pass.growth_stream_bytes();
+        visuals.growthStreamsStale = false;
+    }
+    std::vector<Rendering::Rhi::PlantGrow> records;
+    records.reserve(visuals.growing.size());
+    for (const auto& [id, growth] : visuals.growing) {
+        const auto mesh = visuals.applied.find(id);
+        if (mesh == visuals.applied.end() || mesh->second.vertices.size() != growth.order.size())
+            return abandon("a plant left the batch");
+        records.push_back({mesh->second.first,
+                           static_cast<std::uint32_t>(mesh->second.vertices.size()),
+                           mesh->second.root,
+                           mesh->second.scale,
+                           growth.progress,
+                           growth.orderFirst,
+                           growth.startFirst});
+    }
+    if (!pass.grow_plants(records))
+        return abandon("the kernel was refused");
+    stats.dispatchedPlants = records.size();
+    // A change that reached 1 was just written at its final pose. The batch
+    // keeps that pose from here on.
+    for (auto it = visuals.growing.begin(); it != visuals.growing.end();) {
+        if (it->second.progress >= 1.f) {
+            it = visuals.growing.erase(it);
+            visuals.growthStreamsStale = true;
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::size_t
+Compose(ProcgenPlantState& state, PlantProcgenPass* pp, std::size_t plants, Changes& changes) {
     const auto sig = CombinedPlantSignature(state);
     // Restore a cleared plant store, but leave an active creature or fire
     // capture in the shared pass until the plant batch itself changes.
     const bool empty = state.live.applied.empty() && state.scatter.indices.empty();
     if (sig == state.lastCombinedPlantSig && (empty || pp->index_count()))
-        return snapshot.size();
+        return plants;
     const bool sameBatch = pp->signature() == state.lastCombinedPlantSig &&
                            state.scatter.signature == state.live.uploadedScatter;
     if (sameBatch && !changes.rebuild && changes.count &&
         pp->scale_plants(std::span(changes.scales).first(changes.count), sig)) {
         state.lastCombinedPlantSig = sig;
-        return snapshot.size();
+        return plants;
     }
 
     // Structural edits, decoration changes and lost uploads need a fresh batch.
@@ -482,7 +731,7 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
     if (state.live.applied.empty()) {
         pp->set_plants(state.scatter.vertices, state.scatter.indices, sig);
         pp->set_enabled(!state.scatter.vertices.empty());
-        return snapshot.size();
+        return plants;
     }
     std::size_t vertexCount = state.scatter.vertices.size(),
                 indexCount = state.scatter.indices.size();
@@ -511,6 +760,30 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
     }
     pp->set_plants(vertices, indices, sig, offsets);
     pp->set_enabled(!vertices.empty());
-    return snapshot.size();
+    return plants;
+}
+} // namespace
+
+std::size_t RebakeAllPlants(ProcgenPlantState& state,
+                            PlantProcgenPass* pp,
+                            const entt::registry& reg,
+                            const glm::vec3& sunDir,
+                            float season,
+                            const glm::vec3* camera,
+                            Rendering::LodView lodView,
+                            float deltaSeconds) {
+    if (!pp)
+        return 0;
+    const auto snapshot = Snapshot(reg, state.live, sunDir, season, camera, lodView);
+    Changes changes;
+    std::size_t budget = PlantVisuals::kGrowthMatchBudget;
+    ApplyChanges(state.live,
+                 *pp,
+                 snapshot,
+                 changes,
+                 {deltaSeconds, camera, pp->has_growth_kernel(), &budget});
+    const auto plants = Compose(state, pp, snapshot.size(), changes);
+    StepGrowth(state, *pp, deltaSeconds);
+    return plants;
 }
 } // namespace Luminumbra::Client::App

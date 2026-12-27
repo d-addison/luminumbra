@@ -2291,6 +2291,8 @@ add_executable(pass_context_test
     rendering/atlas_layers_test.cpp
     rendering/plant_bake_test.cpp
     rendering/plant_visual_test.cpp
+    rendering/plant_growth_motion_test.cpp
+    rendering/plant_life_stage_test.cpp
     # Includes deterministic CPU/compute work budgets, idle zero and stale results.
     # Fresh-pass equivalence and moving horizons on both scatter backends.
     rendering/foliage_invalidation_test.cpp
@@ -6544,6 +6546,8 @@ set_tests_properties(RenderRunnerEvidencePython PROPERTIES TIMEOUT 60)
 add_test(NAME RenderSceneMatrixPython COMMAND "${Python3_EXECUTABLE}" -B ${CMAKE_SOURCE_DIR}/tools/rendering/acceptance/test_scene_matrix.py)
 add_test(NAME ReferenceWorkloadsPython COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/perf/test_reference_workloads.py)
 set_tests_properties(ReferenceWorkloadsPython PROPERTIES TIMEOUT 60)
+add_test(NAME CoverPatchCostPython COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/perf/test_cover_patch_cost.py)
+set_tests_properties(CoverPatchCostPython PROPERTIES TIMEOUT 60)
 add_test(NAME RenderLightingBaselinePython COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/rendering/acceptance/test_lighting_baseline.py)
 
 # Opt-in advisory scenes do not enter required native test plans.

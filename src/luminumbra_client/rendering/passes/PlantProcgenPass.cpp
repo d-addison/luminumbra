@@ -27,27 +27,40 @@ void PlantProcgenPass::init_shader(const std::filesystem::path& root_path) {
     m_shader = std::make_unique<Shader>(vert.c_str(), frag.c_str());
 
     m_scale_program.reset();
-    Filesystem::ContentInput input(root_path / "res/shaders/plant_scale.comp");
-    if (!input) {
-        LUMINUMBRA_CORE_WARN("Missing plant scale kernel, using CPU composition");
-        return;
-    }
-    std::ostringstream source;
-    source << input.rdbuf();
-    auto result = CreateCachedComputeProgram(source.str());
-    if (!result.program ||
-        !Rhi::prepare_compute(result.program.handle(),
-                              {.name = "plant_scale",
-                               .buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
+    m_grow_program.reset();
+    // Each kernel is optional: without it the plants are composed on the CPU.
+    const auto compile = [&](const char* file, const char* label, Rhi::ComputeLayout layout) {
+        Filesystem::ContentInput input(root_path / "res/shaders" / file);
+        if (!input) {
+            LUMINUMBRA_CORE_WARN("Missing {} kernel, using CPU composition", label);
+            return Rhi::Program{};
+        }
+        std::ostringstream source;
+        source << input.rdbuf();
+        auto result = CreateCachedComputeProgram(source.str());
+        layout.name = label;
+        if (!result.program || !Rhi::prepare_compute(result.program.handle(), std::move(layout))) {
+            LUMINUMBRA_CORE_WARN(
+                "{} kernel unavailable, using CPU composition: {}", label, result.log);
+            return Rhi::Program{};
+        }
+        result.program.label(std::string("shader.") + label);
+        return std::move(result.program);
+    };
+    m_scale_program = compile("plant_scale.comp",
+                              "plant_scale",
+                              {.buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
                                            {1, Rhi::Access::Read, sizeof(Rhi::PlantScale)},
                                            {2, Rhi::Access::Write, sizeof(Vertex)}},
-                               .constants = {{"u_liveBase", Rhi::ValueType::Uint}}})) {
-        LUMINUMBRA_CORE_WARN("Plant scale kernel unavailable, using CPU composition: {}",
-                             result.log);
-        return;
-    }
-    result.program.label("shader.plant_scale");
-    m_scale_program = std::move(result.program);
+                               .constants = {{"u_liveBase", Rhi::ValueType::Uint}}});
+    m_grow_program = compile("plant_grow.comp",
+                             "plant_grow",
+                             {.buffers = {{0, Rhi::Access::Read, sizeof(Vec3)},
+                                          {1, Rhi::Access::Read, sizeof(Rhi::PlantGrow)},
+                                          {2, Rhi::Access::Write, sizeof(Vertex)},
+                                          {3, Rhi::Access::Read, sizeof(float)},
+                                          {4, Rhi::Access::Read, 2 * sizeof(std::uint32_t)}},
+                              .constants = {{"u_liveBase", Rhi::ValueType::Uint}}});
 }
 
 void PlantProcgenPass::init_buffers() {
@@ -61,6 +74,7 @@ void PlantProcgenPass::destroy_buffers() {
 void PlantProcgenPass::reset_shader() {
     m_shader.reset();
     m_scale_program.reset();
+    m_grow_program.reset();
 }
 
 void PlantProcgenPass::set_plants(const std::vector<Vertex>& vertices,

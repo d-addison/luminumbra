@@ -79,7 +79,11 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
                             const glm::vec3& sunDir,
                             float season,
                             const glm::vec3* camera = nullptr,
-                            Rendering::LodView lodView = {});
+                            Rendering::LodView lodView = {},
+                            // Seconds since the last call. A stage change plays as growth
+                            // only when this is given (and the camera is near). Without it
+                            // a plant takes its new model at once.
+                            float deltaSeconds = -1.f);
 
 // Promote the decoration-tier scatter plant nearest `aim` (within `reach`) into
 // a sim-tier PlantTag entity. Returns the new entity, or entt::null.

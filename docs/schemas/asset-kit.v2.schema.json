@@ -199,7 +199,10 @@
         "root": {"const": [0, 0, 0]},
         "up": {"const": "+Y"},
         "texture_page": {"$ref": "#/$defs/id"},
-        "grows": {"type": "boolean"},
+        "grows": {
+          "type": "boolean",
+          "description": "True when every model carries _GROWTH_ORDER. A change of stage always plays as growth, parts appearing or withering in order and never a dissolve; without the stream the client orders points by height above the root."
+        },
         "stages": {
           "type": "array",
           "minItems": 5,
