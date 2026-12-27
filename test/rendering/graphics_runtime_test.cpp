@@ -453,8 +453,8 @@ TEST_F(GraphicsRuntime, UltraRendererSnapshotMatchesShippingConstants) {
     EXPECT_EQ(v,
               (GraphicsRuntimeConfig{.render_scale = 1.0f,
                                      .grass_density = 1.6f,
-                                     .grass_fade_start_m = 48.0f,
-                                     .grass_fade_end_m = 92.0f,
+                                     .grass_fade_start_m = 65.0f,
+                                     .grass_fade_end_m = 135.0f,
                                      .far_radius_m = 3000.0f,
                                      .far_outer_clip_m = 3050.0f,
                                      .shadow_resolution = 2048,
@@ -476,8 +476,8 @@ TEST_F(GraphicsRuntime, PreviewExitRestoresEveryPresetIncludingUltraWithUnchange
     const std::array presets{
         GraphicsPreset::Low, GraphicsPreset::Medium, GraphicsPreset::High, GraphicsPreset::Ultra};
     const std::array densities{.4f, .8f, 1.2f, 1.6f};
-    const std::array starts{24.f, 32.f, 40.f, 48.f};
-    const std::array ends{48.f, 64.f, 80.f, 92.f};
+    const std::array starts{24.f, 32.f, 55.f, 65.f};
+    const std::array ends{48.f, 64.f, 115.f, 135.f};
     for (std::size_t i = 0; i < presets.size(); ++i) {
         const auto resolved = Resolve(presets[i]);
         SCOPED_TRACE(i);
@@ -495,11 +495,28 @@ TEST_F(GraphicsRuntime, PreviewExitRestoresEveryPresetIncludingUltraWithUnchange
         EXPECT_FLOAT_EQ(foliage->density_scale(), densities[i]);
         EXPECT_FLOAT_EQ(foliage->fade_start_m(), starts[i]);
         EXPECT_FLOAT_EQ(foliage->fade_end_m(), ends[i]);
-        const std::array biases{1.3f, 1.f, 1.f, .8f};
+        const std::array biases{1.3f, 1.f, 1.f, 1.f};
         EXPECT_FLOAT_EQ(foliage->effective_fade_start_m(), starts[i] / biases[i]);
         EXPECT_FLOAT_EQ(foliage->effective_fade_end_m(), ends[i] / biases[i]);
         EXPECT_EQ(state().allocations, allocations);
     }
+}
+
+TEST_F(GraphicsRuntime, UltraReselectionExtendsGrassFromTheHistoricalBiasedRange) {
+    RenderPipeline pipeline;
+    GraphicsSettings settings;
+    settings.base_preset = GraphicsPreset::Ultra;
+    settings.preset_revision = 5;
+    ResolvedGraphics saved;
+    std::string error;
+    ASSERT_TRUE(ResolveGraphics(settings, {}, saved, error)) << error;
+    ASSERT_TRUE(pipeline.apply_graphics(saved));
+    const auto* foliage = pipeline.foliage();
+    EXPECT_FLOAT_EQ(foliage->effective_fade_start_m(), 60.f);
+    EXPECT_FLOAT_EQ(foliage->effective_fade_end_m(), 115.f);
+    ASSERT_TRUE(pipeline.apply_graphics(Resolve(GraphicsPreset::Ultra)));
+    EXPECT_FLOAT_EQ(foliage->effective_fade_start_m(), 65.f);
+    EXPECT_FLOAT_EQ(foliage->effective_fade_end_m(), 135.f);
 }
 
 TEST_F(GraphicsRuntime, FoliageAttributionRetainsHistoryAcrossGraphicsInvalidation) {
@@ -578,8 +595,8 @@ TEST_F(GraphicsRuntime, EveryPresetReachesPassesAndUnchangedApplicationDoesNotAl
                                                     .ui_blur = UiBlurQuality::Half},
                               GraphicsRuntimeConfig{.render_scale = 1,
                                                     .grass_density = 1.2f,
-                                                    .grass_fade_start_m = 40,
-                                                    .grass_fade_end_m = 80,
+                                                    .grass_fade_start_m = 55,
+                                                    .grass_fade_end_m = 115,
                                                     .far_radius_m = 3000,
                                                     .far_outer_clip_m = 3050,
                                                     .shadow_resolution = 2048,
@@ -587,7 +604,9 @@ TEST_F(GraphicsRuntime, EveryPresetReachesPassesAndUnchangedApplicationDoesNotAl
                                                     .bloom_quality = 2,
                                                     .grass_enabled = true,
                                                     .ui_blur = UiBlurQuality::Full},
-                              GraphicsRuntimeConfig{.bloom_quality = 2}};
+                              GraphicsRuntimeConfig{.grass_fade_start_m = 65,
+                                                    .grass_fade_end_m = 135,
+                                                    .bloom_quality = 2}};
     RenderPipeline pipeline;
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto resolved = Resolve(static_cast<GraphicsPreset>(i));
@@ -617,6 +636,13 @@ TEST_F(GraphicsRuntime, NewSelectionsApplyApprovedPassValues) {
         expected.values.bloom_quality = preset == GraphicsPreset::Low      ? 0
                                         : preset == GraphicsPreset::Medium ? 1
                                                                            : 2;
+        if (preset == GraphicsPreset::High) {
+            expected.values.grass_fade_start_m = 55.0;
+            expected.values.grass_fade_end_m = 115.0;
+        } else if (preset == GraphicsPreset::Ultra) {
+            expected.values.grass_fade_start_m = 65.0;
+            expected.values.grass_fade_end_m = 135.0;
+        }
         EXPECT_EQ(pipeline.graphics_runtime_config(), GraphicsRuntimeValues(expected));
     }
     EXPECT_EQ(state().allocations, 0);

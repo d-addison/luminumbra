@@ -2633,7 +2633,7 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
     glDisable(GL_CULL_FACE);
     glViewport(0, 0, Size, Size);
-    // Four fixed draws, each with 12 vertices and a 128-square RGBA readback.
+    // Five fixed draws, each with 12 vertices and a 128-square RGBA readback.
     std::array<float, PixelCount * 4> pixels{};
     const auto alpha = [&pixels](int x, int y) {
         return pixels[(static_cast<std::size_t>(y) * Size + static_cast<std::size_t>(x)) * 4 + 3];
@@ -2664,6 +2664,19 @@ TEST_F(ShaderScene, GrassHasSeparatedBladesAndClutterHasCutoutCorners) {
     EXPECT_GT(alpha(64, 40), .9f);
     EXPECT_EQ(alpha(50, 40), 0);
     EXPECT_EQ(alpha(78, 40), 0);
+    EXPECT_GT(alpha(70, 108), .2f);
+    const auto blade = (40 * Size + 64) * 4;
+    const float nearGreen = pixels[blade + 1];
+
+    // Halfway through the fade the lower blade still has half coverage.
+    // The high tip has settled and the green approaches the darker turf.
+    glUniform3f(Uniform("u_cameraPos"), 0, -.8f, 15);
+    draw(1);
+    ASSERT_FALSE(HasFailure());
+    EXPECT_NEAR(alpha(64, 40), .5f, .01f);
+    EXPECT_EQ(alpha(70, 108), 0);
+    EXPECT_LT(pixels[blade + 1], nearGreen * .9f);
+    glUniform3f(Uniform("u_cameraPos"), 0, 0, 3);
 
     draw(0);
     ASSERT_FALSE(HasFailure());

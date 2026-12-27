@@ -58,10 +58,11 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
     } else {
         column.density = .3f;
     }
-    column.sample_water([&](float x, float z) {
-        const auto level = world.WaterLevelAt(x, z);
-        return level > SEA_LEVEL ? std::max(0.0f, level - world.GetTerrainHeightAt(x, z)) : 0.0f;
-    });
+    const auto& params = world.get_params();
+    if (params.rivers_enabled || params.lakes_enabled) {
+        column.sample_water([&](float x, float z) { return world.WaterLevelAt(x, z); },
+                            world.debug_water_sim_resolution());
+    }
     return column;
 }
 
@@ -75,8 +76,7 @@ FoliagePass::SurfaceSample FoliageSurfaceQuery(void* ctx, float world_x, float w
     Luminumbra::Systems::SHIELD_WorldSystem* ws = fctx->world_system;
     const float h = ws->GetTerrainHeightAt(world_x, world_z);
     s.height = h;
-    // Underwater columns carry no ground-cover foliage.
-    if (h <= Luminumbra::SEA_LEVEL) {
+    if (h <= ws->WaterLevelAt(world_x, world_z) + FoliageWaterGrid::clearance) {
         s.valid = false;
         return s;
     }

@@ -5,6 +5,7 @@
 #include "GroundCover.h"
 #include "LandmarkVolumes.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/world/BiomeTable.h"
 
 #include <algorithm>
@@ -53,23 +54,21 @@ struct FoliageClimateGrid {
     }
 };
 
-// Depth of the generated water over one column, zero on dry ground.
+// Absolute elevations let the worker compare water with the actual triangle
+// under each root, even where it differs from the generated heightmap.
 struct FoliageWaterGrid {
-    static constexpr std::size_t cells = 8;
-    static constexpr std::size_t side = cells + 1;
-    std::array<float, side * side> depth{};
+    static constexpr float clearance = 0.18f;
+    static constexpr std::size_t max_side = HighWaterSeedInputs::kResolution;
+    std::size_t side = max_side;
+    std::array<float, max_side * max_side> levels{};
     std::uint64_t signature = Core::kFnv1a64HistoricalBasis;
 
     float at(float u, float v) const {
-        const float x = std::clamp(u, 0.0f, 1.0f) * cells;
-        const float z = std::clamp(v, 0.0f, 1.0f) * cells;
-        const auto ix = std::min(static_cast<std::size_t>(x), cells - 1);
-        const auto iz = std::min(static_cast<std::size_t>(z), cells - 1);
-        const auto line = [&](std::size_t start) {
-            return std::lerp(depth[start], depth[start + 1], x - static_cast<float>(ix));
+        const auto cell = [&](float t) {
+            const float p = std::clamp(t, 0.0f, 1.0f) * static_cast<float>(side);
+            return std::min(static_cast<std::size_t>(p), side - 1);
         };
-        const auto start = iz * side + ix;
-        return std::lerp(line(start), line(start + side), z - static_cast<float>(iz));
+        return levels[cell(v) * side + cell(u)];
     }
 };
 
@@ -84,24 +83,56 @@ struct FoliageScatterInput {
     float density = 0.0f;
     std::optional<glm::vec4> density_corners{};
     std::shared_ptr<const FoliageClimateGrid> climate{};
-    // Null where the column holds no water above its ground.
+    // Sea level is implicit, so inland dry columns need no grid.
     std::shared_ptr<const FoliageWaterGrid> water{};
 
-    template<class Depth>
-    void sample_water(Depth depth) {
-        auto grid = std::make_shared<FoliageWaterGrid>();
-        const float step = extent_m / FoliageWaterGrid::cells;
-        bool wet = false;
-        for (std::size_t i = 0; i < grid->depth.size(); ++i) {
-            grid->depth[i] =
-                depth(origin.x + step * static_cast<float>(i % FoliageWaterGrid::side),
-                      origin.z + step * static_cast<float>(i / FoliageWaterGrid::side));
-            wet = wet || grid->depth[i] > 0;
+    template<class Level>
+    void sample_water(Level level, int resolution = HighWaterSeedInputs::kResolution) {
+        // BankWaterAt continues the sheet one cell in all eight directions.
+        // Include the neighbouring cell centres even across chunk boundaries.
+        constexpr auto max_pitch = FoliageWaterGrid::max_side + 2;
+        const std::size_t side = resolution == 8 ? 8 : FoliageWaterGrid::max_side;
+        const auto pitch = side + 2;
+        const float step = extent_m / static_cast<float>(side);
+        const auto surface = [&](float x, float z) {
+            if (side == FoliageWaterGrid::max_side)
+                return level(x, z);
+            // Medium remaps river depths from four one-metre samples. Protect
+            // the highest of these and the cell centre used for lakes.
+            const float d = step * 0.25f;
+            return std::max({level(x, z),
+                             level(x - d, z - d),
+                             level(x + d, z - d),
+                             level(x - d, z + d),
+                             level(x + d, z + d)});
+        };
+        std::array<float, max_pitch * max_pitch> samples;
+        float highest = SEA_LEVEL;
+        for (std::size_t z = 0; z < pitch; ++z) {
+            for (std::size_t x = 0; x < pitch; ++x) {
+                const float h = surface(origin.x + (static_cast<float>(x) - 0.5f) * step,
+                                        origin.z + (static_cast<float>(z) - 0.5f) * step);
+                samples[z * pitch + x] = h;
+                highest = std::max(highest, h);
+            }
         }
         water.reset();
-        if (!wet)
+        if (highest <= SEA_LEVEL)
             return;
-        grid->signature = Core::Fnv1a64(grid->depth.data(), sizeof(grid->depth), grid->signature);
+        auto grid = std::make_shared<FoliageWaterGrid>();
+        grid->side = side;
+        for (std::size_t z = 0; z < side; ++z) {
+            for (std::size_t x = 0; x < side; ++x) {
+                float bank = SEA_LEVEL;
+                for (std::size_t dz = 0; dz < 3; ++dz) {
+                    const auto i = (z + dz) * pitch + x;
+                    bank = std::max({bank, samples[i], samples[i + 1], samples[i + 2]});
+                }
+                grid->levels[z * side + x] = bank;
+            }
+        }
+        grid->signature =
+            Core::Fnv1a64(grid->levels.data(), side * side * sizeof(float), grid->signature);
         water = std::move(grid);
     }
 
@@ -208,7 +239,7 @@ inline float foliage_size_jitter(std::uint64_t variant_hash) {
 
 // A footprint has one immutable set of candidate coordinates and choices.
 // The fourth word is zero for rejection. Positive values encode one plus
-// (local accepted ordinal * 256 + card index). At most 21 bits, exactly
+// (ordinal before bank and landmark masks * 256 + card index). At most 21 bits, exactly
 // representable in the existing 16-byte surface slot.
 struct FoliagePlacement {
     static constexpr std::uint32_t kCandidates = 8192;
@@ -253,15 +284,12 @@ struct FoliagePlacement {
     fill(std::vector<glm::vec4>& grid, const FoliageScatterInput& chunk, Query query) const {
         grid.resize(kCandidates);
         glm::vec4 first{0};
-        std::uint32_t accepted = 0;
+        std::uint32_t next_ordinal = 0;
         for (std::uint32_t i = 0; i < kCandidates; ++i) {
             auto& hit = grid[i];
-            hit = sample(chunk, i, query);
-            if (cover && hit.w > 0) {
-                if (accepted == 0)
-                    first = hit;
-                hit.w += static_cast<float>(256u * accepted++);
-            }
+            hit = sample(chunk, i, query, &next_ordinal);
+            if (cover && hit.w > 0 && first.w == 0)
+                first = hit;
         }
         return first;
     }
@@ -296,7 +324,10 @@ struct FoliagePlacement {
     }
 
     template<typename Query>
-    glm::vec4 sample(const FoliageScatterInput& chunk, std::uint32_t candidate, Query query) const {
+    glm::vec4 sample(const FoliageScatterInput& chunk,
+                     std::uint32_t candidate,
+                     Query query,
+                     std::uint32_t* next_ordinal = nullptr) const {
         if (cover && cover->keyed && candidate >= count) {
             return {};
         }
@@ -344,11 +375,6 @@ struct FoliagePlacement {
         if (!anchors && foliage_hash_unit(h2) > accept) {
             return {};
         }
-        // Ground cover on the bed of a river or lake would stick out of the water.
-        constexpr float kWadeDepth = 0.15f;
-        if (chunk.water && chunk.water->at((x - chunk.origin.x) / chunk.extent_m,
-                                           (z - chunk.origin.z) / chunk.extent_m) > kWadeDepth)
-            return {};
         const auto h3 = foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
         const auto index = anchors ? anchors->at(candidate).card : select(h3, *choices);
         const auto& card = cover->cards[index];
@@ -364,9 +390,18 @@ struct FoliagePlacement {
         if (hit.slope >= card.max_slope || hit.moisture < card.wetness.x ||
             hit.moisture > card.wetness.y)
             return {};
+        // Removing a tuft must not promote an unrelated root elsewhere in
+        // the column through the radial cutoff. Masks leave holes in the order.
+        const auto ordinal = next_ordinal ? (*next_ordinal)++ : 0u;
+        if (chunk.water) {
+            const float level = chunk.water->at((x - chunk.origin.x) / chunk.extent_m,
+                                                (z - chunk.origin.z) / chunk.extent_m);
+            if (hit.height <= level + FoliageWaterGrid::clearance)
+                return {};
+        }
         if (landmarks && !landmarks->allows({x, z}, card.height * foliage_size_jitter(h3), h0))
             return {};
-        return {x, hit.height, z, static_cast<float>(index + 1)};
+        return {x, hit.height, z, static_cast<float>(256u * ordinal + index + 1)};
     }
 };
 

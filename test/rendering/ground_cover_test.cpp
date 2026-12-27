@@ -479,8 +479,41 @@ TEST(GroundCoverTable, OneCandidateStreamMixesKitPartsWithoutAChunkDensityStep) 
     }
 }
 
-// #2960: a plain at exactly 32 m lost its grass in whole chunks, because its columns were given to
-// the empty chunk above the border.
+TEST(FoliageColumns, AnalyticQueryRejectsAShallowRiverAboveSeaLevel) {
+    using namespace Luminumbra::Rendering;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = false;
+    params.base_amplitude = params.peaks_amplitude = 0.0f;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.height_offset = 10.0f;
+    params.river_pv_min = -2.0f;
+    params.river_pv_max = 2.0f;
+    params.river_max_carve = 1.0f;
+    params.river_depth = 0.1f;
+    for (const bool wet : {false, true}) {
+        params.rivers_enabled = wet;
+        Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+        FoliageScatterContext context{&world};
+        const auto sample = FoliageSurfaceQuery(&context, 0.5f, 0.5f);
+        ASSERT_GT(sample.height, Luminumbra::SEA_LEVEL);
+        const auto column = FoliageScatterColumn(world, {0, 0, 0});
+        ASSERT_TRUE(column);
+        if (wet) {
+            const float depth = world.WaterLevelAt(0.5f, 0.5f) - sample.height;
+            ASSERT_GT(depth, 0.0f);
+            ASSERT_LE(depth, 0.15f);
+            ASSERT_TRUE(column->water);
+            EXPECT_GE(column->water->at(0.5f / kColumnExtent, 0.5f / kColumnExtent),
+                      world.WaterLevelAt(0.5f, 0.5f));
+        } else {
+            EXPECT_FALSE(column->water);
+        }
+        EXPECT_EQ(sample.valid, !wet);
+    }
+}
+
+// A plain at exactly 32 m lost its grass in whole chunks because its columns
+// were given to the empty chunk above the border.
 TEST(FoliageColumns, GroundOnAChunkBorderBelongsToTheChunkThatHoldsItsMesh) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.caves_enabled = false;
@@ -860,6 +893,113 @@ TEST_F(GroundCoverTest, CompletionOrderAndEvictionPreserveOtherSignedColumnsAndR
             Rebuild(pass, tiles, ++frame);
             ExpectSame(reference, Records(pass, gpu));
         }
+    }
+}
+
+TEST_F(GroundCoverTest, DenseHighRingFallsOffByRootDistanceWithoutClippingTheLastColumns) {
+    const glm::vec3 eye{8, 12, 8};
+    std::vector<Column> tiles;
+    for (int z = -7; z <= 7; ++z)
+        for (int x = -7; x <= 7; ++x)
+            tiles.push_back(Tile(x, z, 7, 0.84f));
+
+    std::vector<Record> reference;
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scope;
+        auto& pass = scope.pass();
+        ASSERT_NO_FATAL_FAILURE(Start(pass, gpu));
+        pass.set_density_scale(1.2f);
+        pass.set_fade_distances(55, 115);
+        for (const auto& tile : tiles)
+            Flat(pass, tile);
+        Rebuild(pass, tiles, 1, eye, FoliagePass::Preparation::Complete);
+        const auto counts = Observe(pass);
+        ASSERT_EQ(counts.gpu, gpu);
+        const auto records = Records(pass, gpu);
+        ASSERT_GT(records.size(), 100000u);
+        ASSERT_LE(records.size(), FoliagePass::kMaxInstances);
+        if (gpu) {
+            // Inspect every uploaded maximum, including partly visible columns.
+            const auto n = counts.candidate_slots / FoliagePass::kMaxCandidatesPerChunk;
+            ASSERT_GT(n, 0u);
+            ASSERT_LE(n, tiles.size());
+            std::vector<std::array<std::uint32_t, 8>> params(static_cast<std::size_t>(n));
+            glGetNamedBufferSubData(Binding(0),
+                                    0,
+                                    static_cast<GLsizeiptr>(params.size() * sizeof(params.front())),
+                                    params.data());
+            std::size_t reserved = 0;
+            for (const auto& words : params) {
+                const auto limit = words[3] & 0xffffu;
+                EXPECT_GE(limit, 320u);
+                EXPECT_LE(limit, FoliagePass::kMaxCandidatesPerChunk);
+                reserved += limit;
+            }
+            EXPECT_LE(reserved, FoliagePass::kMaxInstances);
+            // The prefix writes the uncapped sum before the indirect draw command.
+            std::uint32_t accepted = 0;
+            glGetNamedBufferSubData(Binding(3), 0, sizeof(accepted), &accepted);
+            EXPECT_EQ(accepted, records.size());
+            ExpectSame(reference, records);
+        } else {
+            reference = records;
+        }
+
+        const auto count = [&](int x, int z) {
+            const auto inside = [x, z](const Record& r) {
+                return std::floor(r.pos[0] / kColumnExtent) == static_cast<float>(x) &&
+                       std::floor(r.pos[2] / kColumnExtent) == static_cast<float>(z);
+            };
+            return static_cast<double>(std::count_if(records.begin(), records.end(), inside));
+        };
+        // Equal radii on an axis and a 3-4-5 diagonal used to differ twofold.
+        const double axial = count(5, 0);
+        ASSERT_GT(axial, 400);
+        EXPECT_NEAR(count(3, 4), axial, 0.1 * axial);
+        EXPECT_NEAR(count(-5, 0), axial, 0.1 * axial);
+        EXPECT_LT(count(4, 4), 0.7 * count(4, 0));
+        EXPECT_GT(count(-7, 0), 0);
+        EXPECT_GT(count(7, 0), 0);
+
+        // Pool four short strips either side of the same 16 m column edge.
+        // A uniform quota per column would still leave a visible jump here.
+        int inner = 0, outer = 0;
+        for (const auto& r : records) {
+            const float dx = std::abs(r.pos[0] - eye.x);
+            const float dz = std::abs(r.pos[2] - eye.z);
+            const float d = std::max(dx, dz);
+            if (std::min(dx, dz) < 8 && d >= 52 && d < 60)
+                ++(d < 56 ? inner : outer);
+        }
+        ASSERT_GT(outer, 500);
+        EXPECT_NEAR(static_cast<double>(inner) / outer, 1.09, 0.16);
+    }
+}
+
+TEST_F(GroundCoverTest, ClearingOneBankDoesNotReseedTheDryHalfOfAThinnedColumn) {
+    const glm::vec3 eye{8, 12, 8};
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scope;
+        auto& pass = scope.pass();
+        ASSERT_NO_FATAL_FAILURE(Start(pass, gpu));
+        pass.set_fade_distances(55, 115);
+        auto tile = Tile(5, 0, 7, 0.84f);
+        Flat(pass, tile);
+        Rebuild(pass, {tile}, 1, eye);
+        auto expected = Records(pass, gpu);
+        ASSERT_GT(expected.size(), 400u);
+        ASSERT_LT(expected.size(), FoliagePass::kMaxCandidatesPerChunk / 2);
+
+        // Ground is at 8 m. A sheet over the first eight metres extends
+        // through the ninth metre, leaving the other seven untouched.
+        tile.sample_water([](float x, float) { return x < 88 ? 8.05f : 0.0f; });
+        const auto removed = std::erase_if(expected, [](const Record& r) { return r.pos[0] < 89; });
+        ASSERT_GT(removed, 0u);
+        ASSERT_FALSE(expected.empty());
+        Rebuild(pass, {tile}, 2, eye);
+        ExpectSame(expected, Records(pass, gpu));
     }
 }
 

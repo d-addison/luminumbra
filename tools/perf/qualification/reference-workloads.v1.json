@@ -32,7 +32,7 @@
     "settings_schema_version": 2,
     "graphics": {
       "base_preset": "high",
-      "preset_revision": 5,
+      "preset_revision": 6,
       "overrides": {}
     },
     "perf_profile": "quality",

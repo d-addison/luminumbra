@@ -113,7 +113,7 @@ TEST(GraphicsCapabilitySettings, LowerPresetPreservesAValidCustomFadeRange) {
     }
     const auto& values = state.effective->graphics.values;
     EXPECT_DOUBLE_EQ(values.grass_fade_start_m, 60.0);
-    EXPECT_DOUBLE_EQ(values.grass_fade_end_m, 92.0);
+    EXPECT_DOUBLE_EQ(values.grass_fade_end_m, 135.0);
     EXPECT_DOUBLE_EQ(values.render_scale, 0.67);
     EXPECT_TRUE(HasReason(state, GraphicsSetting::RenderScale, UnavailableCode::InsufficientVram));
     EXPECT_TRUE(

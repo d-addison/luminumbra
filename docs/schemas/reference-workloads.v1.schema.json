@@ -102,7 +102,7 @@
           "required": ["base_preset", "preset_revision", "overrides"],
           "properties": {
             "base_preset": {"const": "high"},
-            "preset_revision": {"type": "integer", "const": 5},
+            "preset_revision": {"type": "integer", "const": 6},
             "overrides": {
               "type": "object",
               "maxProperties": 0

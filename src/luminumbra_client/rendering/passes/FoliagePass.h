@@ -123,23 +123,9 @@ public:
     // Double-buffer the persistent mapping (CPU writes frame N+1 while the GPU
     // may still read frame N).
     static constexpr std::size_t kRingFrames = Rhi::FoliageBuffers::rings;
-    // Per-chunk scatter cap (placement evaluates this many candidate slots per
-    // chunk; density + slope/moisture decide which actually emit).
-    //  (defect 2): raised 256 -> 2048 so daytime ground
-    // reads as real grass COVER rather than a few sparse tufts. The placement is
-    // still a pure per-chunk hash (idx in [0,candidates)), so determinism + the
-    //  contract are preserved; only the candidate count per chunk grows.
-    // 2048 -> 4096 candidate slots. The per-frame CPU rebuild that once capped this
-    // is removed by the scatter cache (#1, rebuild only on change). Density is then capped
-    // by the BIOME contract, not perf: the FoliageInstancing gate requires coverage to
-    // track the biome's vegetation density (within a band), so 8192 (coverage saturates to
-    // 1.0, ignoring biome) FAILS — desert would carpet too. 4096 -> ~0.73 coverage tracks
-    // the plains 0.3 density (in-band). "Continuous turf" in a scene is therefore the
-    // biome's vegetation density (data/common/biomes.json), not this raw cap.
-    static constexpr std::size_t kMaxCandidatesPerChunk =
-        8192; // grass overhaul: 2x denser per-chunk
-              // carpet (paired with the tighter near
-              // fade so the global cap still fits).
+    // Each immutable surface slot holds one column of candidate roots.
+    // Biome density and terrain choose viable roots before radial thinning.
+    static constexpr std::size_t kMaxCandidatesPerChunk = 8192;
     static_assert(kMaxCandidatesPerChunk == FoliageGroundBuild::kCandidates);
 
     using InstanceRecord = Rhi::FoliageInstance;
@@ -606,10 +592,15 @@ private:
     // Rebuild scratch retains its high-water capacity. GPU input scratch is
     // bounded by 512 columns, each with 8192 vec4 samples (64 MiB total).
     struct GpuChunk {
-        std::uint32_t hash_low, hash_high, count;
-        std::uint32_t quota;
-        float id_density[4];
+        std::uint32_t hash_low, hash_high;
+        // Low/high 16-bit pairs. Keep the column coordinates in their original
+        // words for slot ownership readback without widening each upload.
+        std::uint32_t count_step, quota_middle;
+        float column_x, column_z;
+        std::uint32_t biome_last;
+        float density;
     };
+    static_assert(kMaxCandidatesPerChunk <= 0xffffu);
     static_assert(sizeof(GpuChunk) == 8 * sizeof(float));
     std::vector<ChunkScatter> m_ordered_chunks;
     std::vector<const ChunkScatter*> m_admitted_chunks;
@@ -678,7 +669,6 @@ private:
     std::shared_ptr<const LandmarkVolumes> m_landmarks;
     RustleSource m_rustle;
     std::uint64_t m_rustle_column = 0;
-    std::uint32_t column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const;
     void consider_rustle(std::uint64_t column, const glm::vec4& sample, const glm::vec3& camera);
     void invalidate_placement() {
         m_rustle = {};
@@ -723,10 +713,14 @@ private:
     float m_density_scale = 1.35f; // #1b-lush: showcase density multiplier (1.0 = baseline)
 
     // Cleared on palette/scale changes. Remeshing drops only the affected column.
+    struct CachedRoot {
+        InstanceRecord blade;
+        std::uint32_t ordinal;
+    };
     struct CachedChunkRecords {
         glm::vec4 first_sample{0};
         std::uint64_t placement = 0;
-        std::vector<InstanceRecord> records;
+        std::vector<CachedRoot> records;
     };
     const CachedChunkRecords& build_chunk_records(std::uint64_t key,
                                                   const ChunkScatter& chunk,

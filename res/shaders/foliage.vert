@@ -78,7 +78,7 @@ vec3 foliageSway(vec3 base, float bend, float swayScale, float t) {
     vec2 windDisp = aSway * u_swayAmplitude * swayScale * bend * (0.6 + 0.4 * osc);
     // Wind is a field velocity, not a blade-size multiplier. Bound displacement
     // by this blade's height so short ground cover cannot stretch into long spikes.
-    float maxBend = max(aSize.y, 0.0) * 0.45;
+    float maxBend = max(aSize.y, 0.0) * 0.45 * bend;
     windDisp *= min(1.0, maxBend / max(length(windDisp), 0.0001));
     base.x += windDisp.x;
     base.z += windDisp.y;
@@ -100,6 +100,17 @@ void emitCulled(vec3 worldPos) {
 }
 
 void main() {
+    // All vertices share the root distance. Increasing edges keep smoothstep
+    // defined on both backends. Skip even the wind calculation outside the ring.
+    float dist = length(aPos - u_cameraPos);
+    float distT = (dist - u_fadeStart) / max(0.001, u_fadeEnd - u_fadeStart);
+    float fade = 1.0 - smoothstep(0.0, 1.0, distT);
+    // Even full silhouette coverage is discarded below this alpha in foliage.frag.
+    if (fade < 0.02) {
+        emitCulled(aPos);
+        return;
+    }
+
     // Two crossed quads, 6 verts each (two triangles): vertex within a quad is
     // gl_VertexID % 6, the quad index is gl_VertexID / 6 (0 or 1). The two quads
     // share the same base anchor but are rotated 90 degrees about world-up, so
@@ -128,8 +139,11 @@ void main() {
     vec3 cardRight = vec3(cf, 0.0, sf);
     vec3 cardUp    = vec3(0.0, 1.0, 0.0);
 
-    // The centre of each root edge is the exact terrain triangle hit.
-    float vy = cornerY * aSize.y;
+    // Settle the procedural blades into the turf as coverage falls. Preserve
+    // the proportions and palette of textured cover and rigid ground clutter.
+    float settle = aColor.a > 0.5 && aRampIndex < 1024.0 ? 1.0 - fade : 0.0;
+    float taper = 1.0 - 0.28 * settle;
+    float vy = cornerY * aSize.y * taper;
     vec3 local = cardRight * (cornerX * aSize.x) + cardUp * vy;
 
     // WIND SWAY: displace only the upper part of the card (quadratic in height
@@ -138,26 +152,11 @@ void main() {
     // previous times from the same undisplaced position for motion vectors.
     vec3 undisplaced = aPos + local;
     float swayScale = aColor.a;
-    float bend = cornerY * cornerY; // 0 at base, 1 at tip
+    float bend = cornerY * cornerY * taper;
     vec3 worldPos = foliageSway(undisplaced, bend, swayScale, u_time);
     vec3 prevWorldPos = u_swayMotionEnabled != 0
         ? foliageSway(undisplaced, bend, swayScale, u_prevTime)
         : worldPos;
-
-    // Distance fade against the far-LOD horizon: no foliage past u_fadeEnd. The
-    // fade is QUADRATIC in the normalized ring distance so the far half of the
-    // live ring is already nearly transparent -- distant cards never gather into
-    // a visible green band near the horizon (defect: GREEN_SKY_SPECKLE).
-    float dist = length(aPos - u_cameraPos);
-    float distT = clamp((dist - u_fadeStart) / max(1.0, u_fadeEnd - u_fadeStart), 0.0, 1.0);
-    float fade = 1.0 - distT;
-    fade = fade * fade;
-    // Collapse fully-faded instances to a degenerate point (zero pixels) so the
-    // live-ring boundary is hard (gate: no foliage beyond the live ring).
-    if (fade <= 0.001) {
-        emitCulled(worldPos);
-        return;
-    }
 
     vec4 clip = u_projection * (u_view * vec4(worldPos, 1.0));
     // Use the CPU-composed unjittered view-projection matrix when supplied so
@@ -172,6 +171,9 @@ void main() {
 
     vs_out.texCoord = vec2(cornerX * 0.5 + 0.5, cornerY);
     vs_out.color = aColor;
+    // Calibrated linear Grass albedo, before the seasonal palette and lighting.
+    const vec3 turf = vec3(0.062, 0.086, 0.024);
+    vs_out.color.rgb = mix(aColor.rgb, turf, 0.75 * settle);
     // A cover surface page rides above the ramp: rampIndex = ramp + 1024 * page.
     // Every value below 1024 (all kits without a surface) splits to page 0 and the
     // unchanged ramp, bit for bit.

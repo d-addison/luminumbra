@@ -154,6 +154,102 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     return hash;
 }
 
+// Budget the closest point of each footprint. The actual roots taper from
+// there, so even a completely flat, dense ring fits the instance pool.
+float nearest_distance(float x, float z, float extent) {
+    const float dx = std::max(std::abs(x) - extent * 0.5f, 0.0f);
+    const float dz = std::max(std::abs(z) - extent * 0.5f, 0.0f);
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+constexpr double kMinimumWeight = 320.0;
+
+double radial_weight(float metres) {
+    constexpr double peak = FoliagePass::kMaxCandidatesPerChunk;
+    return std::max(kMinimumWeight, std::round(peak * std::exp(-0.022 * metres)));
+}
+
+struct RadialBudget {
+    double minimum = kMinimumWeight;
+    double scale = 1.0;
+
+    std::uint32_t quota(float metres) const {
+        return static_cast<std::uint32_t>(minimum + scale * (radial_weight(metres) - minimum));
+    }
+};
+
+// Reserve against the full lattice, independent of streamed columns, density
+// and worker completion. Evicting a column must never repopulate its neighbours.
+RadialBudget radial_budget(const glm::vec3& camera, float horizon) {
+    static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
+    constexpr float side = CHUNK_SIZE_X;
+    constexpr double budget = FoliagePass::kMaxInstances;
+    const float radius = std::ceil(horizon / side) + 1.0f;
+    // Even the largest biased override fits inside 16 columns in each direction.
+    // Beyond that, reserve the flat tail over the remaining bounding square
+    // without walking an unbounded lattice for diagnostic cameras.
+    const int reach = static_cast<int>(std::min(radius, 16.0f));
+    const double width = 2.0 * radius + 1.0;
+    const double inner = 2.0 * reach + 1.0;
+    double columns = width * width - inner * inner;
+    double total = columns * kMinimumWeight;
+    const auto offset = [](float p) {
+        return (std::floor(p / side) + 0.5f) * side - p;
+    };
+    const float cx = offset(camera.x), cz = offset(camera.z);
+    for (int z = -reach; z <= reach; ++z) {
+        for (int x = -reach; x <= reach; ++x) {
+            const float d = nearest_distance(
+                cx + static_cast<float>(x) * side, cz + static_cast<float>(z) * side, side);
+            if (d <= horizon) {
+                total += radial_weight(d);
+                ++columns;
+            }
+        }
+    }
+    if (total <= budget)
+        return {};
+    // Scale only the excess so even the outermost columns keep their floor.
+    // Only diagnostic ranges can have too many columns for the floor itself.
+    const double reserved = columns * kMinimumWeight;
+    if (reserved >= budget)
+        return {0.0, budget / total};
+    return {kMinimumWeight, (budget - reserved) / (total - reserved)};
+}
+
+// Two 12 m segments span a 16 m column's diagonal. Interpolate in fixed
+// point as in grass_scatter.comp so the same accepted ordinals survive on
+// CPU and GPU, without evaluating an exponential per blade.
+struct ColumnQuota {
+    static constexpr float spacing = 12.0f;
+    std::uint32_t limit = FoliagePass::kMaxCandidatesPerChunk;
+    std::uint32_t first_step = 0;
+    std::uint32_t middle = 0;
+    std::uint32_t last = 0;
+
+    // Ordinals below the last sample survive anywhere in the column.
+    bool accepts(std::uint32_t ordinal, float distance) const {
+        if (middle == 0 || ordinal < last)
+            return true;
+        const auto step = static_cast<std::uint32_t>(distance * (256.0f / spacing));
+        const auto t = std::min(512u, std::max(step, first_step) - first_step);
+        const auto weighted =
+            t <= 256u ? limit * (256u - t) + middle * t : middle * (512u - t) + last * (t - 256u);
+        return ordinal < (weighted >> 8);
+    }
+};
+
+ColumnQuota
+column_quota(const FoliagePass::ChunkScatter& chunk, const glm::vec3& camera, RadialBudget budget) {
+    const float half = chunk.extent_m * 0.5f;
+    const float d = nearest_distance(
+        chunk.origin.x + half - camera.x, chunk.origin.z + half - camera.z, chunk.extent_m);
+    return {budget.quota(d),
+            static_cast<std::uint32_t>(d * (256.0f / ColumnQuota::spacing)),
+            budget.quota(d + ColumnQuota::spacing),
+            budget.quota(d + 2 * ColumnQuota::spacing)};
+}
+
 // 64 high bits of a splitmix64 word -> [0,1).
 float hash_unit(uint64_t h) {
     return foliage_hash_unit(h);
@@ -456,9 +552,13 @@ bool FoliagePass::contributes_to_scatter(const ChunkScatter& chunk,
                (!chunk.climate && m_cover->row(chunk.biome_id).keys.empty())) {
         return false;
     }
-    // Preserve the CPU/GPU admission arithmetic and conservative footprint.
     const glm::vec3 center =
         chunk.origin + glm::vec3(chunk.extent_m * 0.5f, 0.0f, chunk.extent_m * 0.5f);
+    if (m_cover->keyed) {
+        return nearest_distance(center.x - camera_pos.x, center.z - camera_pos.z, chunk.extent_m) <=
+               m_fade_end_m;
+    }
+    // Preserve the standalone palette's conservative admission and global truncation.
     const float distance = std::sqrt((center.x - camera_pos.x) * (center.x - camera_pos.x) +
                                      (center.z - camera_pos.z) * (center.z - camera_pos.z));
     return !(distance - chunk.extent_m > m_fade_end_m);
@@ -730,13 +830,17 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     // the camera chunk (the per-chunk fade cull), and the wind. It is independent of the
     // frame otherwise (the sway WAVING is animated shader-side by u_time; aSway is just
     // the wind vector). So fold those inputs into a signature and skip the rebuild when
-    // unchanged — most frames the camera has not crossed a ~16 m cell and no chunk
+    // unchanged — most frames the camera has not crossed a cell and no chunk
     // streamed, so this elides the per-frame CPU rebuild that capped density. On a skip
     // the ring buffer + m_draw_instance_limit from the last build are reused as-is.
     {
         LUMIN_PROFILE_ZONE_N("Foliage signature");
-        auto cell = [](float v) {
-            return static_cast<long long>(std::floor(v / 16.0f));
+        // Refresh long rings in smaller steps. Low and Medium retain their
+        // existing cache cadence, as does the standalone palette.
+        const bool long_ring = m_cover && m_cover->keyed && m_fade_end_m > 64.0f;
+        const float cell_size = long_ring ? 4.0f : 16.0f;
+        auto cell = [cell_size](float v) {
+            return static_cast<long long>(std::floor(v / cell_size));
         };
         std::uint64_t sig = Core::kFnv1a64HistoricalBasis;
         auto mix = [&sig](std::uint64_t v) {
@@ -948,6 +1052,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         preparation == Preparation::Complete ? std::numeric_limits<int>::max() : 4;
     int builds_left = kMaxChunkBuildsPerFrame;
     bool deferred_any = false;
+    const auto budget = m_cover->keyed ? radial_budget(camera_pos, m_fade_end_m) : RadialBudget{};
     for (const ChunkScatter& chunk : ordered_chunks) {
         // Distance cull whole chunks past the fade horizon (no per-instance work
         // for far tiles -- gate: no foliage beyond the live ring).
@@ -996,15 +1101,16 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         m_candidate_count += FoliagePlacement(chunk, m_cover.get(), m_density_scale).count;
         if (m_cover->keyed && !cached.empty() && !m_rustle.sound)
             consider_rustle(key, cachedp->first_sample, camera_pos);
-        const auto limit = std::min<std::size_t>(cached.size(), column_quota(chunk, camera_pos));
-        for (const InstanceRecord& src : std::span(cached).first(limit)) {
-            if (m_instances.size() >= kMaxInstances) {
+        const auto quota = m_cover->keyed ? column_quota(chunk, camera_pos, budget) : ColumnQuota{};
+        for (const auto& [src, ordinal] : cached) {
+            if (ordinal >= quota.limit || m_instances.size() >= kMaxInstances) {
                 break;
             }
             // Per-instance distance-fade hard cull (camera-dependent; cheap).
             const float dxc = src.pos[0] - camera_pos.x;
             const float dzc = src.pos[2] - camera_pos.z;
-            if (std::sqrt(dxc * dxc + dzc * dzc) > m_fade_end_m) {
+            const float distance = std::sqrt(dxc * dxc + dzc * dzc);
+            if (distance > m_fade_end_m || !quota.accepts(ordinal, distance)) {
                 continue;
             }
             InstanceRecord rec = src;
@@ -1071,22 +1177,6 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     }
 }
 
-// Reserve against the full lattice, independent of resident support, worker
-// completion or the occupancy of other columns. Square shell r has 8r columns
-// and sum(r / 2^r, r >= 1) = 2. Rounding down can only reduce the total.
-// Keep the standalone unkeyed palette's original global truncation.
-std::uint32_t FoliagePass::column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const {
-    if (!m_cover->keyed)
-        return kMaxCandidatesPerChunk;
-    const auto dx =
-        std::abs(std::floor(static_cast<double>(camera.x) / CHUNK_SIZE_X) - chunk.chunk_xz.x);
-    const auto dz =
-        std::abs(std::floor(static_cast<double>(camera.z) / CHUNK_SIZE_Z) - chunk.chunk_xz.y);
-    const auto radius = static_cast<unsigned>(std::min(31.0, std::max(dx, dz)));
-    constexpr std::uint32_t share = (kMaxInstances - kMaxCandidatesPerChunk) / 16;
-    return radius == 0 ? kMaxCandidatesPerChunk : share >> radius;
-}
-
 // One spatial loop for the nearest supported patch. The first accepted card
 // in candidate order represents its column across rebuilds, LODs and paths.
 // The backend reuses a site only when the sound binding is unchanged.
@@ -1123,14 +1213,15 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
     const bool collect_attribution = Attribution::foliage_frame_active();
     if (collect_attribution && !chunk.climate)
         m_rebuild_attribution.surface_samples += placement_data.count;
+    std::uint32_t next_ordinal = 0;
+    const auto probe = [&](float x, float z) {
+        if (collect_attribution && chunk.climate)
+            ++m_rebuild_attribution.surface_samples;
+        return sample_ground(chunk, query, query_ctx, x, z);
+    };
     for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
         const auto sample =
-            samples ? (*samples)[idx] : placement_data.sample(chunk, idx, [&](float x, float z) {
-                if (collect_attribution && chunk.climate) {
-                    ++m_rebuild_attribution.surface_samples;
-                }
-                return sample_ground(chunk, query, query_ctx, x, z);
-            });
+            samples ? (*samples)[idx] : placement_data.sample(chunk, idx, probe, &next_ordinal);
         if (sample.w == 0)
             continue;
         if (slot.records.empty())
@@ -1164,7 +1255,8 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
         rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
         rec.rampIndex = arch.rampIndex;
-        slot.records.push_back(rec);
+        const auto ordinal = (static_cast<std::uint32_t>(sample.w) - 1u) >> 8;
+        slot.records.push_back({rec, ordinal});
     }
 
     return slot;
@@ -1266,6 +1358,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
     int builds_left = kMaxSurfBuildsPerFrame;
     bool deferred_any = false;
     std::array<bool, kMaxGpuChunks> dirty_slots{};
+    const auto budget = m_cover->keyed ? radial_budget(camera_pos, m_fade_end_m) : RadialBudget{};
     for (const auto* admitted_chunk : admitted) {
         const auto& chunk = *admitted_chunk;
         const FoliagePlacement placement_data(
@@ -1326,14 +1419,15 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
         if (m_cover->keyed && !m_rustle.sound && surface.first_sample.w > 0)
             consider_rustle(key, surface.first_sample, camera_pos);
         GpuChunk gc{};
-        gc.quota = column_quota(chunk, camera_pos);
-        gc.id_density[0] = static_cast<float>(chunk.chunk_xz.x);
-        gc.id_density[1] = static_cast<float>(chunk.chunk_xz.y);
-        gc.id_density[2] = static_cast<float>(chunk.biome_id);
-        gc.id_density[3] = placement_data.anchors ? 1.0f : chunk.density;
+        const auto quota = m_cover->keyed ? column_quota(chunk, camera_pos, budget) : ColumnQuota{};
+        gc.count_step = placement_data.count | (quota.first_step << 16);
+        gc.quota_middle = quota.limit | (quota.middle << 16);
+        gc.column_x = static_cast<float>(chunk.chunk_xz.x);
+        gc.column_z = static_cast<float>(chunk.chunk_xz.y);
+        gc.biome_last = static_cast<std::uint32_t>(chunk.biome_id) | (quota.last << 16);
+        gc.density = placement_data.anchors ? 1.0f : chunk.density;
         gc.hash_low = static_cast<std::uint32_t>(placement_data.basis);
         gc.hash_high = static_cast<std::uint32_t>(placement_data.basis >> 32);
-        gc.count = placement_data.count;
         chunk_params.push_back(gc);
         candidate_count += placement_data.count;
         const auto slot = *m_surface_slots.find(key, placement);

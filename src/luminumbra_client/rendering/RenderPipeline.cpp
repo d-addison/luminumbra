@@ -5275,8 +5275,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         return false;
     // Preserve historical selections and any explicit non-default interval table.
     auto intervals = resolved.values.shadow_cascade_update_interval_frames;
-    if (resolved.preset_revision == luminumbra::core::kGraphicsPresetRevision &&
-        intervals == ShadowCascadeSchedule::kEveryFrame) {
+    if (resolved.preset_revision >= 5 && intervals == ShadowCascadeSchedule::kEveryFrame) {
         if (resolved.base_preset == luminumbra::core::GraphicsPreset::Low)
             intervals = {1, 2, 4, 4};
         else if (resolved.base_preset == luminumbra::core::GraphicsPreset::Medium)
@@ -5299,7 +5298,12 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto policy = legacy ? LodPolicy{} : LodPolicy::ForPreset(resolved.base_preset);
     const bool lodChanged = m_lod_policy.bias != policy.bias;
     m_lod_policy = policy;
-    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m, policy);
+    // Ultra now stores the final grass distances. Keep the historical 1.25x
+    // range for earlier selections and the usual mesh bias for every tier.
+    const bool final_range = resolved.preset_revision >= 6 &&
+                             resolved.base_preset == luminumbra::core::GraphicsPreset::Ultra;
+    m_foliage_pass->set_fade_distances(
+        config.grass_fade_start_m, config.grass_fade_end_m, final_range ? LodPolicy{} : policy);
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
     m_bloom_quality = config.bloom_quality;

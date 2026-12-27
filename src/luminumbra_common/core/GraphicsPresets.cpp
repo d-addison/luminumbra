@@ -109,6 +109,17 @@ constexpr auto kRevision5 = [] {
     return values;
 }();
 
+// Keep saved fade overrides paired with their original base distances.
+constexpr auto kRevision6 = [] {
+    auto values = kRevision5;
+    values[2].grass_fade_start_m = 55.0;
+    values[2].grass_fade_end_m = 115.0;
+    // Both upper tiers now specify the final grass distances in metres.
+    values[3].grass_fade_start_m = 65.0;
+    values[3].grass_fade_end_m = 135.0;
+    return values;
+}();
+
 // Compare every resolved field without serialization or allocation.
 auto GraphicsValueMembers(const GraphicsValues& values) {
     return std::tie(values.render_scale,
@@ -320,7 +331,7 @@ bool ResolveGraphics(const GraphicsSettings& settings,
                      FramePacing frame_pacing) {
     if ((settings.preset_revision != 1 && settings.preset_revision != 2 &&
          settings.preset_revision != 3 && settings.preset_revision != 4 &&
-         settings.preset_revision != kGraphicsPresetRevision) ||
+         settings.preset_revision != 5 && settings.preset_revision != kGraphicsPresetRevision) ||
         GraphicsPresetName(settings.base_preset).empty()) {
         error = "unsupported graphics preset or revision";
         return false;
@@ -330,7 +341,8 @@ bool ResolveGraphics(const GraphicsSettings& settings,
         return false;
     }
     const auto index = static_cast<std::size_t>(settings.base_preset);
-    const auto& base = settings.preset_revision == kGraphicsPresetRevision ? kRevision5[index]
+    const auto& base = settings.preset_revision == kGraphicsPresetRevision ? kRevision6[index]
+                       : settings.preset_revision == 5                     ? kRevision5[index]
                        : settings.preset_revision == 4                     ? kRevision4[index]
                        : settings.preset_revision == 2                     ? kRevision2[index]
                                                                            : kRevision1[index];
