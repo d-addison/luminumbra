@@ -1166,6 +1166,12 @@ public:
         std::uint64_t refused_steps = 0;
         std::uint64_t isolated_bodies =
             0; // bodies a published step ended alone after their own fault
+        std::uint64_t held_bodies = 0; // bodies a published step held in place (Held or Unproven)
+        std::uint32_t max_held_ticks = 0; // the longest run of held ticks any body has had
+        std::uint64_t step_restarts = 0;  // steps started over after a module fault
+        std::uint64_t contact_passes = 0; // contacts passes rerun after dropping an attacker
+        std::uint64_t refusal_logs = 0;   // distinct refusals written to the log
+        std::uint64_t isolation_logs = 0; // distinct body isolations written to the log
         std::uint64_t idle_steps = 0;
         std::uint64_t view_unavailable = 0;
         std::uint64_t biped_waits = 0;             // bodies held for terrain or water reads
@@ -1237,6 +1243,9 @@ public:
     // The current plan. ChangeBodyOwners and BindSavedBodies replace it.
     [[nodiscard]] const std::shared_ptr<const body::ContinuationPlan>& BodyPlan() const {
         return m_continuationOptions.body_plan;
+    }
+    [[nodiscard]] body::CommandLinks BodyCommandLinks() const {
+        return {BodyPlan().get(), m_bodyRoster, m_bodyCustody, m_groundObjects};
     }
     // The states of a composed body after each of `commands`, as if it were alone and the world
     // stood still. The first command is for the tick after the body's own, whatever tick it
@@ -1808,6 +1817,25 @@ private:
     std::unique_ptr<luminumbra::game::BipedRoster> m_bipeds; // one tick's stable module storage
     std::vector<body::BodyKey> m_bodyViewOwners;             // key order of the live reservation
     body::BodyStepResult m_lastBodyStep;
+    // The last refusal written to the log, so a fault that repeats every tick is
+    // named once. Cleared by any published step or roster reset. Never hashed or saved.
+    struct LoggedRefusal {
+        bool valid = false;
+        body::RefusalReason reason = body::RefusalReason::None;
+        body::SweepFault fault = body::SweepFault::None;
+        body::BodyKey faulted;
+    };
+    LoggedRefusal m_loggedRefusal;
+    // Distinct per-body isolations currently logged, so a permanent hold or
+    // isolation logs once with its reason instead of staying silent or spamming.
+    // Cleared per body on clean publish, removal or roster reset. Never hashed or saved.
+    struct LoggedIsolation {
+        body::BodyKey key;
+        body::RefusalReason cause = body::RefusalReason::None;
+        body::SweepFault fault = body::SweepFault::None;
+        body::Isolation isolation = body::Isolation::None;
+    };
+    std::vector<LoggedIsolation> m_loggedIsolations;
     BodyHostTrace m_bodyTrace;
     BodyTickHooks m_bodyTickHooks;
     luminumbra::game::CombatReport m_bodyCombat;
@@ -1833,7 +1861,8 @@ private:
     bool Release(GroundObject object, body::CustodyEvent& event);
     bool DropHeldItems(const body::BodyKey& owner);
     [[nodiscard]] bool GroundObjectsToSave(GroundObjectStore& store) const;
-    void HoldUnsteppedBipeds(std::uint64_t tick);
+    void HoldUnsteppedBodies(std::uint64_t tick);
+    void ValidateBodyCommands(std::uint64_t tick, body::BodyStepResult* step = nullptr);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
     // Steps every creature avatar that no shared body owns. A session without

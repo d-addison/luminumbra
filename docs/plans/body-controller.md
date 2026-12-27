@@ -174,13 +174,26 @@ Never turn a held button into repeated presses unless a repeat rate is profiled.
    legal actions and queue motion impulses for the next step. Commit state
    once, update transforms, ownership and anchors, then feed subsequent
    consumers, hash, save, record and replicate the same settled boundary.
-   A fault of shared state blocks publication: an unencodable settled state, a
-   refused settlement, a failed module or attachment hook. A fault of one body
-   never does. Its ledger advances once like everyone's, it keeps its velocity
+   A fault of shared state blocks publication: a fault after publication
+   began, a hook that changes shared state without staging, a step with no
+   checkpoint hook, a body whose begin state cannot be encoded or settled, a
+   step that keeps finding new module faults after four restarts. A fault of
+   one body never does, including a fault of its modules. Each module reports
+   one fault per body and the step answers it for that body only:
+   `decide_modules` holds the body (no turn, no motion, no cost; its modules
+   are put back as they were before the step), `attachments` drops the
+   attachment change (Rolled), an encoding or settlement that fails at the end
+   holds the body, and a melee pass whose `contacts` hook faults drops that
+   attacker's contacts for the tick (Rolled) and resolves the rest again from
+   the same snapshot, once per attacker at most. A held body counts its
+   consecutive held ticks in its outcome so a permanent fault shows (never
+   hashed or saved). Its ledger advances once like everyone's, it keeps its velocity
    only if it stopped (a held body has none), its support and remainders stay as
-   at the start of the tick, its decision still costs stamina once, and queued
-   impulses from earlier ticks are consumed. The next tick decides afresh from
-   the new pose, so the body walks out of a trap. Renderers interpolate
+   at the start of the tick, its decision still costs stamina once (a held body:
+   none), and queued impulses from earlier ticks are consumed. The next tick decides afresh from
+   the new pose, so the body walks out of a trap. A prediction that does not run
+   the host's modules may end a held tick elsewhere until the host's correction
+   arrives; the correction replays the inputs after it and converges. Renderers interpolate
    published data.
 
 Express positions in signed 64-bit millimetres, velocities in signed 32-bit
@@ -464,8 +477,19 @@ skips such a normal so the slide is not zeroed. A facet that leans against the
 travel by at least 90 degrees minus the approach angle stops the body, as it
 stops a straight-line walker.
 
-Known and not changed here: a turn is dropped at the first contact of the
-tick, so a body pressed into a wall does not turn until it leaves it.
+A contact no longer drops the turn (#3003). The sweep still turns only the
+part of the turn that came before the first contact, but it keeps the rest and,
+after the translation has ended, asks for it in a separate step. That step casts
+the pure rotation through the world and the peers' end paths, stops at the
+first closing contact, and then checks the end yaw with `Separation` against
+the pose the body already holds. It tries the whole remainder and then four halvings of it:
+the first yaw that does not close the gap (the body may already
+be touching, but may not get deeper) is granted, else none. It is integer math
+on the same inputs, so every host, guest and prediction agrees; it spends the
+body's cast budget and faults like any other cast. A body turning on the spot
+against a wall, in a corner, crouched or crawling therefore turns; a long
+crawling body whose end would swing into the wall turns only as far as it fits
+and finishes the turn once it has walked away.
 
 ### Isolated traversal fixture
 

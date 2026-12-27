@@ -1,6 +1,7 @@
 #include "body/BodyContinuation.h"
 
 #include "body/BodyAim.h"
+#include "body/BodyOwners.h"
 #include "body/BodyRecordFields.h"
 #include "body/GroundActions.h"
 #include "body/MeleeClock.h"
@@ -215,27 +216,12 @@ bool ValidateLinks(const ContinuationPlan& plan,
                 return false;
             }
         }
-        const auto valid_edge = [&](const BodyEdge& edge) {
-            if (edge.seat || !plan.profile->verbs.Supports(edge))
-                return false;
-            if (!edge.target)
-                return true;
-            const auto target = *edge.target;
-            return bodies.roster.Find(target) || graph.Find(target) ||
-                   (target.kind == BodyKind::Other && ground.find(target.id)) ||
-                   std::any_of(plan.descriptors.begin(),
-                               plan.descriptors.end(),
-                               [&](const auto& descriptor) {
-                                   return TraversalKey(descriptor.id) == target;
-                               });
-        };
-        error = "Unknown body command owner.";
-        for (const auto& queued : state.ledger.queue)
-            if (!valid_edge(queued.edge))
-                return false;
-        for (const auto& pair : entry.ledger.pending_commands())
-            if (!std::all_of(pair.second.edges.begin(), pair.second.edges.end(), valid_edge))
-                return false;
+        const CommandLinks links{&plan, bodies.roster, bodies.custody, ground};
+        if (!entry.ledger.ValidCommands(
+                [&](const BodyEdge& edge) { return links.Valid(entry, edge); })) {
+            error = "Unknown body command owner.";
+            return false;
+        }
         for (const auto& p : entry.pending)
             if (p.source.valid() && !bodies.roster.Find(p.source) && !graph.Find(p.source)) {
                 error = "Missing body impulse source.";
@@ -249,6 +235,33 @@ bool ValidateLinks(const ContinuationPlan& plan,
     return true;
 }
 } // namespace
+
+bool CommandLinks::Owns(const BodyKey& key) const {
+    return plan &&
+           (key == plan->player || std::ranges::find(plan->avatars, key) != plan->avatars.end());
+}
+
+bool CommandLinks::Valid(const BodyEntry& owner, const BodyEdge& edge) const {
+    const bool planned = Owns(owner.ledger.state().key);
+    if (!owner.ledger.verb_support().Supports(edge) ||
+        (planned && (!plan->profile || edge.seat || !plan->profile->verbs.Supports(edge))))
+        return false;
+    if (!edge.target)
+        return true;
+    const auto target = *edge.target;
+    if (roster.Find(target))
+        return true;
+    if (planned && plan->host_checks_scene &&
+        (target.kind != BodyKind::Other || edge.verb_namespace != verbs::kHandling ||
+         (edge.verb != verbs::kGrab && edge.verb != verbs::kThrow)))
+        return false;
+    return std::ranges::any_of(custody,
+                               [&](const auto& held) { return held.object.key == target; }) ||
+           (target.kind == BodyKind::Other && ground.find(target.id)) ||
+           (planned && std::ranges::any_of(plan->descriptors, [&](const auto& descriptor) {
+                return TraversalKey(descriptor.id) == target;
+            }));
+}
 
 bool ValidContinuationState(const BodyState& s,
                             const SweepShapeSet& shapes,
@@ -276,7 +289,7 @@ bool ValidContinuationState(const BodyState& s,
         if (v < -kAnchorLimitMm || v >= kAnchorLimitMm)
             return false;
     for (const auto& impulse : pending)
-        if (impulse.tick != s.tick || (impulse.source != BodyKey{} && !impulse.source.valid()))
+        if (impulse.tick != s.tick || !impulse.valid_source())
             return false;
     // The support digest is resolved against its actual face in ValidateLinks.
     const bool walkable = s.support.kind == SupportKind::Terrain ? WalkableTerrain(s.support.normal)
@@ -481,6 +494,7 @@ bool DecodeContinuation(std::span<const std::uint8_t> bytes,
 bool CaptureContinuation(const ContinuationPlan& plan,
                          const BodyRegistry& roster,
                          std::span<const HeldContinuation> custody,
+                         const GroundObjectStore& ground,
                          ControllerKind kind,
                          std::uint32_t player_id,
                          const std::string& identity,
@@ -494,9 +508,14 @@ bool CaptureContinuation(const ContinuationPlan& plan,
         entry->profile.snap_down_mm != plan.motion.snap_down_mm ||
         entry->profile.gravity_per_tick_mm_s != plan.motion.gravity_per_tick_mm_s)
         return false;
+    const CommandLinks links{&plan, roster, custody, ground};
+    if (!entry->ledger.ValidCommands(
+            [&](const BodyEdge& edge) { return links.Valid(*entry, edge); }))
+        return false;
     const auto verbs = entry->ledger.verb_support();
     if (verbs.core_handling_mask != plan.profile->verbs.core_handling_mask ||
-        verbs.modules != plan.profile->verbs.modules)
+        verbs.modules != plan.profile->verbs.modules ||
+        entry->ledger.state().ledger.queue.size() > plan.profile->limits.queued_edges)
         return false;
     const auto& state = entry->ledger.state();
     std::vector<std::uint8_t> bytes;
@@ -582,7 +601,8 @@ bool RestoreContinuations(const ContinuationPlan& plan,
         entry.pending = r.pending;
         entry.ledger = IntentLedger(r.state, plan.profile->verbs);
         for (const auto& command : r.commands)
-            if (entry.ledger.Admit(command).status != AdmitStatus::Accepted) {
+            if (entry.ledger.Admit(command).status != AdmitStatus::Accepted ||
+                entry.ledger.pending_commands().rbegin()->second != command) {
                 error = "Invalid offline body command.";
                 return false;
             }
@@ -599,15 +619,10 @@ bool RestoreContinuations(const ContinuationPlan& plan,
     // Only then discard the old connection's input on a fresh join.
     if (joining && plan.join_epoch) {
         for (auto& entry : scratch.roster.entries()) {
-            auto state = entry.ledger.state();
-            if (*plan.join_epoch <= state.session_epoch) {
+            if (!*plan.join_epoch || !ResetBodyInput(entry, *plan.profile, *plan.join_epoch)) {
                 error = "Stale body join epoch.";
                 return false;
             }
-            state.session_epoch = *plan.join_epoch;
-            state.control_epoch = 1;
-            state.ledger = {};
-            entry.ledger = IntentLedger(std::move(state), plan.profile->verbs);
         }
     }
     output = std::move(scratch);
@@ -684,15 +699,10 @@ bool CanSaveSpawn(const ContinuationPlan& plan, const BodyRegistry& roster) {
         (!ReadMelee(*plan.profile, state, melee) || melee.phase != MeleePhase::Ready ||
          melee.guard || melee.hit_count))
         return false;
-    for (const auto& [tick, command] : roster.entries().front().ledger.pending_commands()) {
-        for (const auto& edge : command.edges)
-            if (edge.target || edge.seat)
-                return false;
-    }
     return plan.avatars.empty() && roster.entries().front().pending.empty() &&
            state.support.kind != SupportKind::Body &&
-           std::none_of(state.ledger.queue.begin(), state.ledger.queue.end(), [](const auto& q) {
-               return q.edge.target || q.edge.seat;
+           roster.entries().front().ledger.ValidCommands([&](const BodyEdge& edge) {
+               return !edge.target && !edge.seat && plan.profile->verbs.Supports(edge);
            });
 }
 } // namespace luminumbra::body

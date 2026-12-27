@@ -3552,6 +3552,8 @@ void GameSession::ResetBodyRoster() {
     m_bodyCombat = {};
     m_combatLog.clear();
     m_lastBodyStep = {};
+    m_loggedRefusal = {};
+    m_loggedIsolations.clear();
     m_bodyTrace = {};
 }
 
@@ -7205,6 +7207,7 @@ bool GameSession::ComposeBiped(const body::BodyKey& key,
     if (!m_bipeds) {
         m_bipeds = std::make_unique<luminumbra::game::BipedRoster>();
     }
+    entry->ledger.BindSupport(policy->profile->verbs);
     it->biped = std::move(policy);
     return true;
 }
@@ -7222,8 +7225,11 @@ bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
     if (!DropHeldItems(key)) {
         return false;
     }
+    std::erase_if(m_loggedIsolations,
+                  [&](const LoggedIsolation& logged) { return logged.key == key; });
     m_bodyParticipants.erase(it);
     m_bodyRoster.Remove(key);
+    ValidateBodyCommands(GetSimulationTickCount());
     if (participant.slot != body::kNoHostSlot && m_physicsSystem) {
         m_physicsSystem->set_avatar_frozen(participant.slot, false, feet);
     }
@@ -7450,18 +7456,36 @@ bool GameSession::CheckRestoredBodies(std::string& error) {
     return true;
 }
 
-// A composed biped that did not step this tick keeps its place, consumes its
-// input and stays steppable. Without this one unreadable tick would leave its
-// ledger behind the session clock for good.
-void GameSession::HoldUnsteppedBipeds(std::uint64_t tick) {
+// A refused step advances the same participants that were due and covered.
+// Bipeds also keep pace when their view or admission was unavailable.
+void GameSession::HoldUnsteppedBodies(std::uint64_t tick) {
     for (const auto& participant : m_bodyParticipants) {
-        auto* entry = participant.biped ? m_bodyRoster.Find(participant.key) : nullptr;
+        if (!participant.biped) {
+            if (m_lastBodyStep.status != body::StepStatus::Refused)
+                continue;
+            const auto& outcomes = m_lastBodyStep.outcomes;
+            const auto at = std::ranges::find(outcomes, participant.key, &body::BodyOutcome::key);
+            if (at == outcomes.end() || at->disposition != body::BodyDisposition::Refused)
+                continue;
+        }
+        auto* entry = m_bodyRoster.Find(participant.key);
         if (!entry || entry->ledger.next_tick() != tick) {
             continue;
         }
         auto held = entry->ledger.Resolve(
             [](const body::LegalityQuery&) { return body::LegalityVerdict::Wait(); });
-        (void)entry->ledger.Commit(std::move(held));
+        held.next.velocity_mm_s = {};
+        if (participant.biped && !luminumbra::game::PrepareBipedHold(
+                                     *participant.biped->profile, entry->ledger.state(), held))
+            continue;
+        if (entry->ledger.Commit(std::move(held))) {
+            std::erase_if(entry->pending,
+                          [tick](const body::BodyImpulse& impulse) { return impulse.tick < tick; });
+            if (entry->held_ticks != std::numeric_limits<std::uint32_t>::max()) {
+                ++entry->held_ticks;
+            }
+            m_bodyTrace.max_held_ticks = std::max(m_bodyTrace.max_held_ticks, entry->held_ticks);
+        }
     }
 }
 
@@ -7511,6 +7535,10 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         return states;
     }
     auto& entry = alone.entries().front();
+    const auto links = BodyCommandLinks();
+    const auto valid = [&](const body::BodyEdge& edge) {
+        return links.Valid(entry, edge);
+    };
     luminumbra::game::BipedRoster bipeds;
     states.reserve(commands.size());
     for (auto command : commands) {
@@ -7519,7 +7547,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         medium.tick = label.tick = tick;
         medium.content_hash = body::HashMedium(medium);
         bipeds.Enter(CombatScene({}, {}));
-        if (entry.ledger.Admit(command).status != body::AdmitStatus::Accepted ||
+        if (entry.ledger.Admit(command, valid).status != body::AdmitStatus::Accepted ||
             !bipeds.Add(
                 entry, participant->biped, participant->load, medium, label, token, gather)) {
             break;
@@ -7528,12 +7556,31 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         bipeds.Bind(hooks);
         const auto step = body::StepBodies(alone, tick, hooks);
         bipeds.End();
-        if (step.status != body::StepStatus::Published) {
+        if (step.status != body::StepStatus::Published || step.isolated != 0) {
             break;
         }
         states.push_back(entry.ledger.state());
     }
     return states;
+}
+
+void GameSession::ValidateBodyCommands(std::uint64_t tick, body::BodyStepResult* step) {
+    const auto links = BodyCommandLinks();
+    for (auto& entry : m_bodyRoster.entries()) {
+        auto& ledger = entry.ledger;
+        const auto& state = ledger.state();
+        if (state.ledger.queue.empty() && state.ledger.releases.empty() &&
+            !ledger.buffered_commands())
+            continue;
+        const auto valid = [&](const body::BodyEdge& edge) {
+            return links.Valid(entry, edge);
+        };
+        if (!ledger.RefuseInvalid(valid, tick) || !step)
+            continue;
+        const auto at = std::ranges::find(step->published, state.key, &body::BodyPublication::key);
+        if (at != step->published.end())
+            at->UpdateLedger(state.ledger);
+    }
 }
 
 void GameSession::StepBodyRoster(std::uint64_t tick,
@@ -7549,7 +7596,14 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         m_sessionPlayers->m_actions.Settle(m_bodyCombat, PlacedContainers());
     }
     ClearHandRequests();
-    HoldUnsteppedBipeds(tick);
+    HoldUnsteppedBodies(tick);
+    // Both a failed launch and a failed placement change the set of valid
+    // targets. Observe the host outcome before publishing to hooks or peers.
+    ValidateBodyCommands(tick, &m_lastBodyStep);
+    if (m_lastBodyStep.status == body::StepStatus::Published)
+        m_bodyTrace.publication_hash =
+            (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
+            1099511628211ull;
     if (m_bodyTickHooks.after) {
         m_bodyTickHooks.after(tick);
     }
@@ -7672,9 +7726,11 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         return body::DefaultPoseDigest(key, state, boundary);
     };
 
+    // Include the final creature wishes and world edits since network admission.
+    ValidateBodyCommands(tick);
     std::optional<std::vector<body::BodyKey>> refused;
     if (m_bipeds) {
-        m_bipeds->Bind(hooks);
+        m_bipeds->Bind(hooks, /*host_validates_transfers=*/true);
         hooks.commit_attachments = [&](body::BodyState& state, body::SweepShapeSet& shapes) {
             if (!refused) {
                 refused = ApplyHands(m_bipeds->combat());
@@ -7694,17 +7750,72 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         case body::StepStatus::Idle:
             ++m_bodyTrace.idle_steps;
             return;
-        case body::StepStatus::Refused:
+        case body::StepStatus::Refused: {
             ++m_bodyTrace.refused_steps;
+            m_bodyTrace.step_restarts += m_lastBodyStep.restarts;
+            m_bodyTrace.contact_passes += m_lastBodyStep.contact_passes;
+            // A refusal that repeats every tick is named once, not once per tick.
+            const LoggedRefusal now{true, m_lastBodyStep.reason, m_lastBodyStep.fault,
+                                    m_lastBodyStep.faulted};
+            if (!m_loggedRefusal.valid || m_loggedRefusal.reason != now.reason ||
+                m_loggedRefusal.fault != now.fault || !(m_loggedRefusal.faulted == now.faulted)) {
+                m_loggedRefusal = now;
+                ++m_bodyTrace.refusal_logs;
+                LUMINUMBRA_CORE_WARN(
+                    "Body step {} refused: reason {}, fault {}, body kind {} id {} generation {}.",
+                    tick, static_cast<int>(now.reason), body::SweepFaultName(now.fault),
+                    static_cast<int>(now.faulted.kind), now.faulted.id, now.faulted.generation);
+            }
             return;
+        }
         case body::StepStatus::Published:
             break;
     }
+    m_loggedRefusal = {};
+    for (const body::BodyOutcome& outcome : m_lastBodyStep.outcomes) {
+        if (outcome.disposition != body::BodyDisposition::Published) {
+            continue;
+        }
+        const auto it = std::ranges::find(m_loggedIsolations, outcome.key, &LoggedIsolation::key);
+        if (outcome.isolation == body::Isolation::None) {
+            if (it != m_loggedIsolations.end()) {
+                m_loggedIsolations.erase(it);
+            }
+            continue;
+        }
+        const LoggedIsolation now{outcome.key, outcome.cause, outcome.fault, outcome.isolation};
+        if (it != m_loggedIsolations.end() && it->cause == now.cause && it->fault == now.fault &&
+            it->isolation == now.isolation) {
+            continue;
+        }
+        if (it != m_loggedIsolations.end()) {
+            *it = now;
+        } else {
+            if (m_loggedIsolations.size() >= body::kViewOwnerBudget) {
+                m_loggedIsolations.erase(m_loggedIsolations.begin());
+            }
+            m_loggedIsolations.push_back(now);
+        }
+        ++m_bodyTrace.isolation_logs;
+        LUMINUMBRA_CORE_WARN(
+            "Body step {} isolated body kind {} id {} generation {}: isolation {}, cause {}, "
+            "fault {}, held_ticks {}.",
+            tick,
+            static_cast<int>(outcome.key.kind),
+            outcome.key.id,
+            outcome.key.generation,
+            body::IsolationName(outcome.isolation),
+            static_cast<int>(outcome.cause),
+            body::SweepFaultName(outcome.fault),
+            outcome.held_ticks);
+    }
     ++m_bodyTrace.published_steps;
     m_bodyTrace.isolated_bodies += m_lastBodyStep.isolated;
-    m_bodyTrace.publication_hash =
-        (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
-        1099511628211ull;
+    m_bodyTrace.held_bodies += m_lastBodyStep.held;
+    m_bodyTrace.max_held_ticks =
+        std::max(m_bodyTrace.max_held_ticks, m_lastBodyStep.max_held_ticks);
+    m_bodyTrace.step_restarts += m_lastBodyStep.restarts;
+    m_bodyTrace.contact_passes += m_lastBodyStep.contact_passes;
     if (m_bipeds) {
         ApplyCombat(m_bodyCombat, tick);
     }
@@ -8012,6 +8123,8 @@ std::optional<GroundObject> GameSession::TakeGroundObject(std::uint64_t id) {
         return std::nullopt;
     const GroundObject object = *found;
     m_groundObjects.erase(id);
+    if (IsSimulationTickBoundary())
+        ValidateBodyCommands(GetSimulationTickCount());
     // Ground objects have an identity but no registry entity.
     m_simulationSchedule->components.Forget(id);
     m_simulationEventBus.publish(

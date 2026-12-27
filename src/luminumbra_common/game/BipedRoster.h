@@ -43,6 +43,11 @@ CompileRaceBiped(const RaceBody& race,
 // travel in any direction at the fastest action, stairs and standing headroom.
 [[nodiscard]] body::PathBox BipedReach(const body::BodyEntry& entry, const BipedPolicy& policy);
 
+// Prepare a held ledger result from canonical input, including an active grab Up.
+[[nodiscard]] bool PrepareBipedHold(const body::BodyProfile& profile,
+                                    const body::BodyState& begin,
+                                    body::ResolvedTick& held);
+
 // Composes gait, stance, ground actions, hands, strikes, stamina and buoyancy
 // for one tick.
 // The registry must not be resized between Begin and End. Bodies that were not
@@ -82,7 +87,8 @@ public:
                            body::OwnerToken token,
                            const Gather& gather);
     // Routes the added keys and forwards all others to the hooks already set.
-    void Bind(body::StepHooks& hooks);
+    // A host with fallible transfers validates commands against final destinations.
+    void Bind(body::StepHooks& hooks, bool host_validates_transfers = false);
     void End();
     [[nodiscard]] std::size_t size() const {
         return m_used;
@@ -98,6 +104,8 @@ private:
         LiveCombat::Fighter* fighter = nullptr;
     };
     [[nodiscard]] Seat* Find(const body::BodyKey& key);
+    // The seat's modules and the shapes the registry holds for it, as they are now.
+    [[nodiscard]] std::function<void()> Checkpoint(Seat& seat);
 
     std::vector<std::unique_ptr<Seat>> m_seats; // stable addresses, reused each tick
     std::size_t m_used = 0;

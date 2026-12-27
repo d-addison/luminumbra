@@ -209,6 +209,10 @@ EpochResult ProfileEpoch::Step(BodyRegistry& registry, std::uint64_t tick, const
                               "Invalid predecessor or buffered input at activation"};
             return result;
         }
+        auto support = entry.ledger.verb_support();
+        support.queued_edges =
+            std::min<std::size_t>(support.QueueLimit(), current().profile->limits.queued_edges);
+        entry.ledger.BindSupport(support);
     }
     if (activate)
         view.current = {offer_.value().epoch, pending_, current().modules};

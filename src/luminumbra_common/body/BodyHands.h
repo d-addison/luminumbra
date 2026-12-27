@@ -5,6 +5,7 @@
 #include "body/FeatureRegistry.h"
 
 #include <optional>
+#include <span>
 
 namespace luminumbra::body {
 
@@ -75,6 +76,9 @@ struct HandState {
     void AdvanceCharge();
     friend bool operator==(const HandState&, const HandState&) = default;
 };
+
+// Acknowledged releases belong to the grip even across an input epoch change.
+void RecordGrabRelease(HandState& hands, std::span<const BodyEdge> released);
 
 // The graph owns the passive clock and slice codec. The fixed-step adapter
 // uses the same clock once, after resolving addressed edges with the ledger.

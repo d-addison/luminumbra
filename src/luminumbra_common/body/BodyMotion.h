@@ -27,6 +27,13 @@
 // crease: two almost parallel facets of a lumpy wall would otherwise zero the
 // slide for good.
 //
+// A turn (MotionRequest::delta_yaw) is not dropped by a contact. The part that
+// came before the first contact is kept; the rest is granted after the
+// translation, by a pure-rotation cast and a clearance check at the end pose:
+// the body may keep or reduce its overlap with the world and with its peers'
+// end paths, never grow it. The granted yaw is the whole remainder or the
+// first of four halvings that passes, else none. Open-field turns are exact.
+//
 // Every failure (a budget, an overflowing sum, a refused candidate set) stops
 // the body at the last certified position and names the reason; nothing is
 // truncated silently. The last certified position is certified only at the

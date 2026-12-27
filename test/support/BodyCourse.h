@@ -221,6 +221,8 @@ struct Course {
     std::optional<float> water_level;
     bool reversed = false; // registration, admission and gather order
     BodyRegistry registry;
+    // Changes the hooks after the roster bound its modules (a test wraps one).
+    std::function<void(StepHooks&)> tune;
 
     Course(std::shared_ptr<const BipedPolicy> compiled,
            const BodyState& spawn,
@@ -265,7 +267,7 @@ struct Course {
     }
 
     // Player and NPC receive the bytes of their own command.
-    void step(const BodyIntentV1& player, const BodyIntentV1& npc) {
+    BodyStepResult step(const BodyIntentV1& player, const BodyIntentV1& npc) {
         const auto tick = state().tick + 1;
         for (auto& owner : registry.entries()) {
             const bool is_npc = owner.ledger.state().key == kNpc;
@@ -320,13 +322,16 @@ struct Course {
         }
         StepHooks hooks;
         roster.Bind(hooks);
-        const auto result = StepBodies(registry, tick, hooks);
+        if (tune)
+            tune(hooks);
+        auto result = StepBodies(registry, tick, hooks);
         roster.End();
         if (result.status != StepStatus::Published || result.published.size() != 2)
             throw std::runtime_error("tick " + std::to_string(tick) + " was not published");
+        return result;
     }
-    void step(const BodyIntentV1& command = {}) {
-        step(command, command);
+    BodyStepResult step(const BodyIntentV1& command = {}) {
+        return step(command, command);
     }
 
     // Reopen both owners from their encoded boundary, as a save does.

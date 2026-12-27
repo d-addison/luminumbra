@@ -127,6 +127,9 @@ struct LedgerCursor {
     std::vector<std::uint32_t> terminal_ahead; // sorted terminal sequences above the cursor
     IntentCarry carry;
     std::vector<QueuedEdge> queue; // sorted by (receipt_tick, sequence)
+    // Terminal Up edges accepted between ticks. Cursor handoffs must carry
+    // these until the next committed resolution delivers them to the modules.
+    std::vector<BodyEdge> releases;
 
     friend bool operator==(const LedgerCursor&, const LedgerCursor&) = default;
 };

@@ -24,7 +24,9 @@ using namespace luminumbra::body;
 
 constexpr BodyKey kOwner{BodyKind::Avatar, 17, 1};
 
-RigGeometry Rig() {
+// `long_prone`: the prone stance is a capsule lying along the body's heading,
+// 1.9 m from end to end, so a turn swings its ends through a wide circle.
+RigGeometry Rig(bool long_prone = false) {
     RigGeometry rig;
     rig.roles.resize(2);
     rig.roles[0].id = "base";
@@ -40,13 +42,26 @@ RigGeometry Rig() {
         RigShape capsule;
         capsule.local.position.y = height * 500;
         capsule.dimensions = {150000, height * 500 - 150000, 0};
-        rig.stances.push_back({std::to_string(height), {capsule}});
+        if (long_prone && height == 600) {
+            capsule.local.position.y = 150000;
+            capsule.local.rotation = {707107, 0, 0, 707107}; // axis y -> heading (z)
+            capsule.dimensions = {150000, 800000, 0};
+        }
+        std::vector<RigShape> shapes{capsule};
+        if (long_prone && height == 600) {
+            // A raised chest keeps the stance 550 mm tall, as the posture rules need.
+            RigShape chest;
+            chest.local.position.y = 300000;
+            chest.dimensions = {150000, 100000, 0};
+            shapes.push_back(chest);
+        }
+        rig.stances.push_back({std::to_string(height), shapes});
     }
     return rig;
 }
 
-std::shared_ptr<const BodyProfile> Profile() {
-    const auto rig = Rig();
+std::shared_ptr<const BodyProfile> Profile(bool long_prone = false) {
+    const auto rig = Rig(long_prone);
     const auto pin = Sha256Hex("base.view:1700,90/1800,1200,600/r150/stride1200");
     const std::string json =
         R"({"schema":"luminumbra.body_profile.v1","id":"fixture","revision":1,
@@ -237,34 +252,43 @@ enum class Gait {
 };
 
 struct Walker {
-    std::shared_ptr<const BodyProfile> profile = Profile();
+    std::shared_ptr<const BodyProfile> profile;
     BipedStances rig;
-    BipedModules modules{*profile, rig};
+    std::unique_ptr<BipedModules> modules_;
     BodyRegistry registry;
     StepHooks hooks;
     World world;
     Gait gait;
+    std::int16_t strafe = 0;   // the stick sideways
     bool forward = true;       // hold the stick forward
     bool backward = false;     // hold the stick back (wins over forward)
     std::int16_t look_yaw = 0; // yaw units asked each tick
     bool without_wish = false; // the controller reports no wish (the old behaviour)
     bool rewrite = false;      // a later module rewrites the velocity
 
-    Walker(
-        Wall wall, int amp, Gait g, std::int64_t yaw_units, std::vector<SweepCandidate> extra = {})
-        : world(wall, amp, std::move(extra))
+    Walker(Wall wall,
+           int amp,
+           Gait g,
+           std::int64_t yaw_units,
+           std::vector<SweepCandidate> extra = {},
+           int posture = 0,
+           bool long_prone = false)
+        : profile(Profile(long_prone))
+        , world(wall, amp, std::move(extra))
         , gait(g) {
-        if (CompileStances(Rig(), rig) != SweepFault::None)
+        if (CompileStances(Rig(long_prone), rig) != SweepFault::None)
             throw std::runtime_error("stance fixture");
+        modules_ = std::make_unique<BipedModules>(*profile, rig);
         BodyState state;
+        state.posture = static_cast<std::uint8_t>(posture);
         state.key = kOwner;
         state.position_mm = {0, 20, 4000};
         state.yaw = static_cast<std::int32_t>(yaw_units);
         state.stamina = 10000;
         state.support.kind = SupportKind::Rigid;
-        registry.Add(BodyEntry(state, rig.sets.at(0)));
+        registry.Add(BodyEntry(state, rig.sets.at(static_cast<std::size_t>(posture))));
         hooks.decide_modules = [this](const DecideInput& in, BodyState& s, Decision& d) {
-            const auto fault = modules.Decide(in, s, d);
+            const auto fault = modules().Decide(in, s, d);
             if (without_wish)
                 d.has_wish = false;
             if (rewrite)
@@ -276,12 +300,16 @@ struct Walker {
                                SweepShapeSet& shapes,
                                const CandidateSet& set,
                                WorkBudget& budget) {
-            return modules.Posture(in, s, shapes, set, budget);
+            return modules().Posture(in, s, shapes, set, budget);
         };
         hooks.candidates =
             [this](const BodyKey&, const BodyState& s, CandidateSet& set, WorkBudget& budget) {
                 return world.gather(s, set, budget);
             };
+    }
+
+    BipedModules& modules() {
+        return *modules_;
     }
 
     const BodyState& state() const {
@@ -290,6 +318,7 @@ struct Walker {
 
     BodyStepResult step() {
         BodyIntentV1 command;
+        command.axes[0] = strafe;
         command.axes[1] = backward ? -32767 : (forward ? 32767 : 0);
         command.look_yaw = look_yaw;
         command.pace = gait == Gait::Jog ? 52428 : 65535;
@@ -582,5 +611,288 @@ TEST(BodyWallSlide, AnInsideCornerStopsTheBodyAndLetsItWalkOut) {
     for (int t = 1; t <= 90; ++t)
         ASSERT_EQ(walker.step().status, StepStatus::Published);
     EXPECT_LT(walker.state().position_mm[2], 8500 - 1500);
+}
+
+// ----- turning in contact (#3003) -------------------------------------------------
+//
+// A turn used to be dropped at the first contact of the tick, so a body pressed
+// against a wall could not turn at all. The courses press a body into the wall
+// (and into a corner), then turn it on the spot.
+
+constexpr std::int64_t kCornerFace = -250; // the side wall's face, mm (the body is 150 wide)
+constexpr double kPi = 3.14159265358979;
+
+std::int64_t SignedYaw(std::int64_t delta) {
+    delta %= kYawUnitsPerTurn;
+    if (delta > kYawUnitsPerTurn / 2)
+        delta -= kYawUnitsPerTurn;
+    if (delta < -kYawUnitsPerTurn / 2)
+        delta += kYawUnitsPerTurn;
+    return delta;
+}
+
+struct TurnSetup {
+    int posture = 0;           // 0 standing, 1 crouched, 2 crawling
+    bool long_prone = false;   // the crawling body is 1.9 m long
+    bool corner = false;       // a second wall on the walker's side
+    bool hold_forward = false; // keep the stick into the wall while turning
+    int sign = 1;              // turn direction
+    int turn_ticks = 15;
+    int look = 12 * 256; // yaw units asked per tick
+};
+
+struct TurnRun {
+    std::int64_t turned = 0;          // yaw gained over the turning ticks
+    std::int64_t into_z = -1'000'000; // deepest past the wall's face, mm
+    std::int64_t into_x = -1'000'000; // deepest past the side wall's face, mm
+    std::int64_t pushed = 0;          // how far the turn moved the body into the wall, mm
+    std::int64_t gain_when_free = 0;  // the same turn with nothing near
+    bool refused = false;
+    std::vector<std::array<std::int64_t, 4>> track; // x, z, yaw per turning tick, status
+};
+
+void Extent(const BodyState& s, const TurnSetup& setup, TurnRun& run) {
+    const double half = setup.long_prone && setup.posture == 2 ? 800.0 : 0.0;
+    const double phi =
+        static_cast<double>(s.yaw) * 2.0 * kPi / static_cast<double>(kYawUnitsPerTurn);
+    const auto ext_z =
+        static_cast<std::int64_t>(std::llround(std::abs(std::cos(phi)) * half)) + 150;
+    const auto ext_x =
+        static_cast<std::int64_t>(std::llround(std::abs(std::sin(phi)) * half)) + 150;
+    run.into_z = std::max<std::int64_t>(run.into_z, s.position_mm[2] + ext_z - 8500);
+    if (setup.corner)
+        run.into_x = std::max<std::int64_t>(run.into_x, ext_x - s.position_mm[0] + kCornerFace);
+}
+
+std::vector<SweepCandidate> SideWall(const TurnSetup& setup) {
+    std::vector<SweepCandidate> out;
+    if (setup.corner)
+        out.push_back(Solid(21, {kCornerFace - 100, 2000, 5000}, {100, 2000, 6000}));
+    return out;
+}
+
+TurnRun TurnOnTheSpot(const TurnSetup& setup, bool free_field = false) {
+    TurnRun run;
+    Walker walker(Wall::Box,
+                  0,
+                  Gait::Walk,
+                  0,
+                  free_field ? std::vector<SweepCandidate>{} : SideWall(setup),
+                  setup.posture,
+                  setup.long_prone);
+    if (!free_field) {
+        // Press into the wall (and the corner).
+        walker.forward = true;
+        if (setup.corner)
+            walker.strafe = -32767;
+        for (int t = 0; t < 700; ++t) {
+            if (walker.step().status != StepStatus::Published) {
+                run.refused = true;
+                return run;
+            }
+        }
+    }
+    walker.forward = setup.hold_forward && !free_field;
+    walker.strafe = setup.hold_forward && setup.corner && !free_field ? -32767 : 0;
+    walker.look_yaw = static_cast<std::int16_t>(setup.look * setup.sign);
+    const auto start = walker.state();
+    for (int t = 0; t < setup.turn_ticks; ++t) {
+        const auto result = walker.step();
+        if (result.status != StepStatus::Published) {
+            run.refused = true;
+            return run;
+        }
+        const auto& s = walker.state();
+        Extent(s, setup, run);
+        run.track.push_back({s.position_mm[0], s.position_mm[2], s.yaw, 0});
+    }
+    run.turned = SignedYaw(walker.state().yaw - start.yaw);
+    run.pushed = walker.state().position_mm[2] - start.position_mm[2];
+    return run;
+}
+
+// The yaw a free turn gains in the same number of ticks.
+std::int64_t FreeTurn(const TurnSetup& setup) {
+    return TurnOnTheSpot(setup, true).turned;
+}
+
+// The turn is as good as in the open (the yaw rate is the controller's, not the
+// wall's), the body stays out of the walls, and the turn does not push it in.
+void ExpectTurnsFree(const TurnSetup& setup, const std::string& what) {
+    const auto free = FreeTurn(setup);
+    ASSERT_NE(free, 0) << what;
+    const auto run = TurnOnTheSpot(setup);
+    ASSERT_FALSE(run.refused) << what;
+    EXPECT_EQ(run.turned, free) << what << ": the turn is not shortened by the wall";
+    EXPECT_LE(run.into_z, 6) << what << ": into the wall";
+    if (setup.corner) {
+        EXPECT_LE(run.into_x, 6) << what << ": into the corner wall";
+    }
+    EXPECT_LE(run.pushed, 2) << what << ": the turn pushes the body into the wall";
+}
+
+TEST(BodyTurnInContact, AStandingBodyTurnsOnTheSpotAgainstAWall) {
+    for (const int sign : {1, -1}) {
+        TurnSetup setup;
+        setup.sign = sign;
+        ExpectTurnsFree(setup, "standing, no stick, sign " + std::to_string(sign));
+    }
+}
+
+TEST(BodyTurnInContact, AStandingBodyTurnsWhileThePushIntoTheWallContinues) {
+    for (const int sign : {1, -1}) {
+        TurnSetup setup;
+        setup.sign = sign;
+        setup.hold_forward = true;
+        const auto free = FreeTurn(setup);
+        const auto run = TurnOnTheSpot(setup);
+        ASSERT_FALSE(run.refused);
+        EXPECT_EQ(run.turned, free) << "sign " << sign;
+        EXPECT_LE(run.into_z, 6) << "sign " << sign;
+    }
+}
+
+TEST(BodyTurnInContact, ABodyTurnsOnTheSpotInACorner) {
+    for (const int sign : {1, -1}) {
+        for (const bool push : {false, true}) {
+            TurnSetup setup;
+            setup.corner = true;
+            setup.sign = sign;
+            setup.hold_forward = push;
+            ExpectTurnsFree(setup,
+                            std::string("corner, ") + (push ? "pushing" : "no stick") + ", sign " +
+                                std::to_string(sign));
+        }
+    }
+}
+
+TEST(BodyTurnInContact, ACrouchedBodyTurnsAgainstAWallAndInACorner) {
+    for (const bool corner : {false, true}) {
+        for (const bool push : {false, true}) {
+            for (const int sign : {1, -1}) {
+                TurnSetup setup;
+                setup.posture = 1;
+                setup.corner = corner;
+                setup.hold_forward = push;
+                setup.sign = sign;
+                ExpectTurnsFree(setup,
+                                std::string("crouched, ") + (corner ? "corner" : "wall") +
+                                    (push ? ", pushing" : ", no stick") + ", sign " +
+                                    std::to_string(sign));
+            }
+        }
+    }
+}
+
+TEST(BodyTurnInContact, ACrawlingBodyTurnsAgainstAWallAndInACorner) {
+    for (const bool corner : {false, true}) {
+        for (const bool push : {false, true}) {
+            for (const int sign : {1, -1}) {
+                TurnSetup setup;
+                setup.posture = 2;
+                setup.corner = corner;
+                setup.hold_forward = push;
+                setup.sign = sign;
+                ExpectTurnsFree(setup,
+                                std::string("crawling, ") + (corner ? "corner" : "wall") +
+                                    (push ? ", pushing" : ", no stick") + ", sign " +
+                                    std::to_string(sign));
+            }
+        }
+    }
+}
+
+// A crawling body that is long swings its ends through a circle. Head on to the
+// wall the ends swing away from it, so the whole turn is granted; the body is
+// not held at the wall by its own length.
+TEST(BodyTurnInContact, ALongCrawlingBodyHeadOnTurnsFullyWithoutEnteringTheWall) {
+    for (const int sign : {1, -1}) {
+        TurnSetup setup;
+        setup.posture = 2;
+        setup.long_prone = true;
+        setup.sign = sign;
+        ExpectTurnsFree(setup, "long crawl, no stick, sign " + std::to_string(sign));
+    }
+    // With the stick held into the wall the body may creep forward as its far
+    // end swings away, so only the wall and the turn itself are judged: it turns
+    // well past a quarter turn and never enters the wall.
+    for (const int sign : {1, -1}) {
+        TurnSetup setup;
+        setup.posture = 2;
+        setup.long_prone = true;
+        setup.hold_forward = true;
+        setup.sign = sign;
+        const auto run = TurnOnTheSpot(setup);
+        ASSERT_FALSE(run.refused);
+        EXPECT_LE(run.into_z, 6) << "long crawl, pushing, sign " << sign;
+        EXPECT_GT(std::abs(run.turned), kYawUnitsPerTurn / 4)
+            << "long crawl, pushing, sign " << sign;
+    }
+}
+
+// In a corner, a turn would swing one end into a wall whichever way it goes.
+// The turn is granted only as far as the pose it ends in is free: the body
+// never enters the wall.
+TEST(BodyTurnInContact, ALongCrawlingBodyAlongTheWallDoesNotSwingAnEndIntoIt) {
+    for (const int sign : {1, -1}) {
+        TurnSetup setup;
+        setup.posture = 2;
+        setup.long_prone = true;
+        setup.corner = true;
+        setup.sign = sign;
+        setup.turn_ticks = 30;
+        const auto run = TurnOnTheSpot(setup);
+        ASSERT_FALSE(run.refused);
+        std::string path;
+        for (const auto& row : run.track)
+            path += " (" + std::to_string(row[0]) + "," + std::to_string(row[1]) + "," +
+                    std::to_string(row[2]) + ")";
+        EXPECT_LE(run.into_x, 6) << "sign " << sign << path;
+        EXPECT_LE(run.into_z, 6) << "sign " << sign << path;
+        // Both ends are a few millimetres from a wall, so no turn fits: the body
+        // holds its heading. (It turns again once it has walked away, see
+        // ABodyThatTurnedAgainstAWallWalksAwayFromIt.)
+        EXPECT_EQ(run.turned, 0) << "sign " << sign << path;
+    }
+}
+
+// After the turn the body walks out of the wall: it faces away and goes.
+TEST(BodyTurnInContact, ABodyThatTurnedAgainstAWallWalksAwayFromIt) {
+    for (const int posture : {0, 1, 2}) {
+        Walker walker(Wall::Box, 0, Gait::Walk, 0, {}, posture, posture == 2);
+        walker.forward = true;
+        for (int t = 0; t < 700; ++t)
+            ASSERT_EQ(walker.step().status, StepStatus::Published);
+        const auto pressed = walker.state().position_mm[2];
+        walker.forward = false;
+        walker.look_yaw = 12 * 256;
+        for (int t = 0; t < 15; ++t)
+            ASSERT_EQ(walker.step().status, StepStatus::Published);
+        walker.look_yaw = 0;
+        // About-face at the controller's own rate: it is half a turn or more.
+        const auto turned = std::abs(SignedYaw(walker.state().yaw));
+        EXPECT_GE(turned, kYawUnitsPerTurn * 40 / 100) << "posture " << posture;
+        walker.forward = true;
+        for (int t = 0; t < 400; ++t)
+            ASSERT_EQ(walker.step().status, StepStatus::Published);
+        EXPECT_LT(walker.state().position_mm[2], pressed - 800) << "posture " << posture;
+    }
+}
+
+// The open field is unchanged: the same course away from any wall is identical
+// run to run.
+TEST(BodyTurnInContact, TwoRunsOfTheSameTurnAgreeOnEveryTick) {
+    TurnSetup setup;
+    setup.corner = true;
+    setup.hold_forward = true;
+    const auto a = TurnOnTheSpot(setup);
+    const auto b = TurnOnTheSpot(setup);
+    ASSERT_FALSE(a.refused);
+    EXPECT_EQ(a.track, b.track);
+    TurnSetup crawl;
+    crawl.posture = 2;
+    crawl.long_prone = true;
+    crawl.corner = true;
+    EXPECT_EQ(TurnOnTheSpot(crawl).track, TurnOnTheSpot(crawl).track);
 }
 } // namespace

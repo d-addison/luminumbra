@@ -10,15 +10,6 @@
 namespace luminumbra::body {
 namespace {
 
-// The edge keeps its sequence, so receipts and duplicate detection stay correct. Its verb
-// then finds no target and is refused when it resolves.
-bool ForgetTarget(BodyEdge& edge, const BodyKey& key) {
-    if (!edge.target || *edge.target != key)
-        return false;
-    edge.target.reset();
-    return true;
-}
-
 bool ForgetHits(const BodyProfile& profile, const BodyKey& key, BodyState& state) {
     MeleeState melee;
     if (!profile.find("melee"))
@@ -45,8 +36,6 @@ bool ForgetBody(const BodyProfile& profile,
         if (impulse.source == key)
             impulse.source = {};
     BodyState state = entry.ledger.state();
-    for (auto& queued : state.ledger.queue)
-        (void)ForgetTarget(queued.edge, key);
     if (!ForgetHits(profile, key, state) ||
         (drops_item && profile.find("hands") && !BodyHands::Write(profile, {}, state)))
         return false;
@@ -56,20 +45,16 @@ bool ForgetBody(const BodyProfile& profile,
                 state.support = {};
                 break;
             }
-    std::vector<BodyIntentV1> commands;
-    bool changed = !(state == entry.ledger.state());
-    for (const auto& pending : entry.ledger.pending_commands()) {
-        commands.push_back(pending.second);
-        for (auto& edge : commands.back().edges)
-            changed = ForgetTarget(edge, key) || changed;
+    if (state != entry.ledger.state()) {
+        auto previous = std::move(entry.ledger);
+        entry.ledger = IntentLedger(std::move(state), previous.verb_support());
+        for (const auto& [tick, command] : previous.pending_commands())
+            if (entry.ledger.Admit(command).status != AdmitStatus::Accepted)
+                return false;
     }
-    if (!changed)
-        return true;
-    const auto verbs = entry.ledger.verb_support();
-    entry.ledger = IntentLedger(std::move(state), verbs);
-    return std::ranges::all_of(commands, [&](const BodyIntentV1& command) {
-        return entry.ledger.Admit(command).status == AdmitStatus::Accepted;
-    });
+    entry.ledger.RefuseInvalid([&](const BodyEdge& edge) { return edge.target != key; },
+                               entry.ledger.state().tick);
+    return true;
 }
 
 } // namespace
@@ -86,20 +71,21 @@ bool ResetBodyInput(BodyEntry& entry, const BodyProfile& profile, std::uint32_t 
             return false;
         ++state.control_epoch;
     }
-    state.ledger = {};
     // Press numbers start again at 1, and the hands name theirs by number.
     if (BodyHands::Select(profile)) {
         HandState hands;
         if (!BodyHands::Read(profile, state, hands))
             return false;
         if (hands.object.valid()) {
+            RecordGrabRelease(hands, state.ledger.releases);
             hands.grab = kHeldBeforeFirstPress;
-            hands.charge = hands.pending_drop = 0;
+            hands.charge = 0;
             hands.ticks = 0;
             if (!BodyHands::Write(profile, hands, state))
                 return false;
         }
     }
+    state.ledger = {};
     entry.ledger = IntentLedger(std::move(state), profile.verbs);
     return true;
 }

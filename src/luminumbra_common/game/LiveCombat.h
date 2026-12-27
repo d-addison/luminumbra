@@ -140,6 +140,9 @@ public:
     [[nodiscard]] bool Evaluate(const EffectInput& input, body::BodyImpact& out) const override;
 };
 
+// An acknowledged Up must survive even if no hand writer runs this tick.
+using body::RecordGrabRelease;
+
 [[nodiscard]] body::BodyKey GroundItemKey(std::uint64_t object);
 [[nodiscard]] body::CarryObject HeldItem(const CombatKit& kit,
                                          const Luminumbra::world::GroundObject& object,
@@ -171,6 +174,8 @@ public:
         return m_report;
     }
 
+    // Pure reference check against the surviving items of this step.
+    [[nodiscard]] bool KnownItem(const body::BodyKey& target) const;
     [[nodiscard]] body::LegalityVerdict Legal(Fighter& fighter, const body::LegalityQuery& query);
     [[nodiscard]] body::SweepFault Decide(Fighter& fighter,
                                           const body::DecideInput& in,
@@ -186,6 +191,10 @@ public:
     Attachments(Fighter& fighter, body::BodyState& state, body::SweepShapeSet& shapes);
     void Contacts(std::span<body::ContactBody> roster);
     bool KeepHeld(body::BodyState& state, body::SweepShapeSet& shapes, CombatReport& out);
+    // Puts one fighter, and what the report holds, back as they are now. The
+    // closure copies the whole fighter, so a member added later is covered; the
+    // report is cut back to its current length. May be called any number of times.
+    [[nodiscard]] std::function<void()> Checkpoint(Fighter& fighter);
 
 private:
     [[nodiscard]] Fighter* Find(const body::BodyKey& key);

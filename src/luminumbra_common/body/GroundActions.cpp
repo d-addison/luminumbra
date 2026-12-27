@@ -31,30 +31,6 @@ void Fields(Memory& m, Visit field) {
     field(m.impact_mm_s);
 }
 
-bool WriteGround(const BodyProfile& profile, const GroundMemory& memory, BodyState& state) {
-    const auto* feature = Actions(profile);
-    if (!feature)
-        return false;
-    auto& slices = state.modules;
-    auto it = std::lower_bound(
-        slices.begin(), slices.end(), feature->module, [](const ModuleSlice& slice, auto id) {
-            return slice.module_id < id;
-        });
-    if (it == slices.end() || it->module_id != feature->module) {
-        if (slices.size() >= profile.limits.modules)
-            return false;
-        it = slices.insert(it, {feature->module, kGroundSchema, {}});
-    }
-    auto& bytes = it->bytes;
-    bytes.clear();
-    Fields(memory, [&](auto value) {
-        for (std::size_t i = 0; i < sizeof(value); ++i)
-            bytes.push_back(
-                static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> (8 * i)));
-    });
-    return bytes.size() == kGroundBytes;
-}
-
 bool IsJump(const BodyEdge& edge) {
     return edge.verb_namespace == verbs::kCore && edge.verb == verbs::kJump;
 }
@@ -206,6 +182,30 @@ bool SetStance(const BodyProfile& profile, BodyState& state, Stance stance) {
 }
 
 } // namespace
+
+bool WriteGround(const BodyProfile& profile, const GroundMemory& memory, BodyState& state) {
+    const auto* feature = Actions(profile);
+    if (!feature)
+        return false;
+    auto& slices = state.modules;
+    auto it = std::lower_bound(
+        slices.begin(), slices.end(), feature->module, [](const ModuleSlice& slice, auto id) {
+            return slice.module_id < id;
+        });
+    if (it == slices.end() || it->module_id != feature->module) {
+        if (slices.size() >= profile.limits.modules)
+            return false;
+        it = slices.insert(it, {feature->module, kGroundSchema, {}});
+    }
+    auto& bytes = it->bytes;
+    bytes.clear();
+    Fields(memory, [&](auto value) {
+        for (std::size_t i = 0; i < sizeof(value); ++i)
+            bytes.push_back(
+                static_cast<std::uint8_t>(static_cast<std::uint32_t>(value) >> (8 * i)));
+    });
+    return bytes.size() == kGroundBytes;
+}
 
 bool ReadGround(const BodyProfile& profile, const BodyState& state, GroundMemory& out) {
     const auto* feature = Actions(profile);
@@ -443,6 +443,11 @@ GroundActions::Candidates(const BodyState& proposed, CandidateSet& set, WorkBudg
     return set.fault;
 }
 
+bool GroundActions::Interrupt(BodyState& proposed) {
+    Finish(proposed, memory);
+    return WriteGround(biped.profile, memory, proposed);
+}
+
 SweepFault GroundActions::Posture(const DecideInput& in,
                                   BodyState& proposed,
                                   SweepShapeSet& shapes,
@@ -509,6 +514,27 @@ SweepFault GroundActions::Posture(const DecideInput& in,
     if (!WriteGround(profile, memory, proposed))
         return SweepFault::BadShape;
     return SweepFault::None;
+}
+
+GroundActions::Snapshot GroundActions::Save() const {
+    const auto& [b, e, f, w, m, wa, mod, tr, flt, inc] = *this;
+    const auto& [p, st, inp] = b;
+    (void)e;
+    (void)f;
+    (void)p;
+    (void)st;
+    return {inp, w, m, wa, mod, tr, flt, inc};
+}
+
+void GroundActions::Restore(const Snapshot& saved) {
+    biped.input = saved.input;
+    work = saved.work;
+    memory = saved.memory;
+    water = saved.water;
+    modifiers = saved.modifiers;
+    travel = saved.travel;
+    fault = saved.fault;
+    incident_y_mm_s = saved.incident_y_mm_s;
 }
 
 } // namespace luminumbra::body

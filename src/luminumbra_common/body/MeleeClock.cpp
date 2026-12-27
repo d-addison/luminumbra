@@ -261,7 +261,8 @@ void MeleeState::React(Reaction kind, std::uint8_t duration, bool leg, bool guar
 bool MeleeClock::Begin(const BodyProfile& profile,
                        const BodyState& previous,
                        const MeleeRules& rules,
-                       BodyLoad load) {
+                       BodyLoad load,
+                       MeleeState* initial) {
     *this = {};
     BodyModifiers modifiers;
     const auto preset = MotionPreset(profile);
@@ -273,6 +274,8 @@ bool MeleeClock::Begin(const BodyProfile& profile,
             rules.opposing.begin(), rules.opposing.end(), [](auto v) { return v < 1 || v > 5; }) ||
         !ResolveResources(profile, load, previous, modifiers))
         return false;
+    if (initial)
+        *initial = state;
     module_ = profile.find("melee")->module;
     rules_ = rules;
     tick_ = previous.tick + 1;

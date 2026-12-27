@@ -213,9 +213,13 @@ bool GameSession::ChangeBodyOwners(
         !m_ownerWaterSmoke) {
         m_ownerAnchor = m_ownerOrigin;
     }
+    std::erase_if(m_loggedIsolations, [&](const LoggedIsolation& logged) {
+        return std::ranges::find(change.removed, logged.key) != change.removed.end();
+    });
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();
+    ValidateBodyCommands(GetSimulationTickCount());
     error.clear();
     return true;
 }

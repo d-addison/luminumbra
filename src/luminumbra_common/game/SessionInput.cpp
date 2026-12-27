@@ -11,28 +11,7 @@
 #include <utility>
 
 namespace Luminumbra::world {
-namespace {
 namespace body = luminumbra::body;
-
-// Every field that the ledger itself does not check.
-bool Fits(const body::BodyIntentV1& command,
-          const body::BodyProfile& profile,
-          const body::BodyRegistry& roster) {
-    if (command.command_sequence == 0 || command.edges.size() > profile.limits.edges_per_command ||
-        body::EncodedIntentSize(command) > profile.limits.command_bytes)
-        return false;
-    return std::ranges::all_of(command.edges, [&](const body::BodyEdge& edge) {
-        // Session worlds have no seats. Only bodies of this session and items can be a
-        // target. An item that is already gone is refused by the hands, not here, so a
-        // late command still moves its body.
-        const bool item = edge.target && edge.target->kind == body::BodyKind::Other &&
-                          edge.target->valid() && edge.verb_namespace == body::verbs::kHandling &&
-                          (edge.verb == body::verbs::kGrab || edge.verb == body::verbs::kThrow);
-        return profile.verbs.Supports(edge) && !edge.seat &&
-               (!edge.target || item || roster.Find(*edge.target) != nullptr);
-    });
-}
-} // namespace
 
 std::vector<std::uint8_t> EncodeSessionIntents(std::span<const body::BodyIntentV1> commands,
                                                std::size_t room) {
@@ -107,10 +86,17 @@ SessionInputResult AdmitSessionInput(GameSession& session,
         result.refused = 1;
         return result;
     }
+    const auto links = session.BodyCommandLinks();
+    if (!links.Owns(key)) {
+        result.refused = 1;
+        return result;
+    }
+    const auto& limits = plan->profile->limits;
     auto& ledger = entry->ledger;
     for (std::size_t i = 0; i < commands.size(); ++i) {
         auto& command = commands[i];
-        if (!Fits(command, *plan->profile, session.BodyRoster())) {
+        if (!command.command_sequence || command.edges.size() > limits.edges_per_command ||
+            body::EncodedIntentSize(command) > limits.command_bytes) {
             ++result.refused;
             continue;
         }
@@ -126,7 +112,8 @@ SessionInputResult AdmitSessionInput(GameSession& session,
             ++result.refused;
             continue;
         }
-        const auto admitted = ledger.Admit(command);
+        const auto admitted = ledger.Admit(
+            command, [&](const body::BodyEdge& edge) { return links.Valid(*entry, edge); });
         switch (admitted.status) {
             case body::AdmitStatus::Accepted:
                 // A late repeat without a new edge changes nothing.

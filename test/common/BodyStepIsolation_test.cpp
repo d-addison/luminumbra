@@ -311,15 +311,17 @@ TEST(BodyStepIsolation, OneFaultingBodyNeverBlocksTheOthers) {
             }
             if (!faulty)
                 continue;
-            // The victim kept the stamina it was charged once, and its pose is
-            // either where it began or on its own path: never somewhere else.
             const body::BodyState& after = StateOf(registry, plan.victim);
-            EXPECT_EQ(after.stamina, before.stamina - 3U) << "the cost is debited exactly once";
             const auto* outcome = OutcomeOf(result, plan.victim);
             if (outcome->isolation == body::Isolation::Held ||
                 outcome->isolation == body::Isolation::Unproven) {
+                EXPECT_EQ(after.stamina, before.stamina);
+                EXPECT_EQ(PublicationOf(result, plan.victim)->stamina_cost, 0U);
                 EXPECT_EQ(after.position_mm, before.position_mm);
                 EXPECT_EQ(after.velocity_mm_s, (std::array<std::int32_t, 3>{0, 0, 0}));
+            } else {
+                EXPECT_EQ(after.stamina, before.stamina - 3U);
+                EXPECT_EQ(PublicationOf(result, plan.victim)->stamina_cost, 3U);
             }
         }
     }
@@ -402,6 +404,45 @@ TEST(BodyStepIsolation, AFaultBeforeAnyPassHoldsTheBodyWhereItBegan) {
     // No pass ran: the pose is the start pose, proven free on the slab.
     EXPECT_EQ(outcome->isolation, body::Isolation::Held);
     EXPECT_EQ(StateOf(registry, plan.victim).position_mm, (std::array<std::int64_t, 3>{0, 0, 0}));
+}
+
+// A host that owns module state but supplies no checkpoint cannot start the step
+// over, so a motion fault holds or rolls back only that body in place and the
+// step still publishes.
+TEST(BodyStepIsolation, AMotionFaultWithModulesButNoCheckpointStillIsolatesTheBody) {
+    for (const bool posture_fault : {false, true}) {
+        SCOPED_TRACE(posture_fault ? "posture" : "passes");
+        Plan plan;
+        plan.from = plan.until = 2;
+        if (posture_fault)
+            plan.posture = body::SweepFault::CastBudget;
+        else
+            plan.kind = Injected::PassBudget;
+        body::BodyRegistry registry = Build(Roster(plan.kind), 3);
+        std::uint64_t tick = 1;
+        const auto arm = [&] {
+            auto hooks = HooksFor(plan, tick);
+            hooks.decide_modules =
+                [](const body::DecideInput& input, body::BodyState&, body::Decision& decision) {
+                    decision = body::DefaultDecision(input);
+                    return body::SweepFault::None;
+                };
+            return hooks;
+        };
+        ASSERT_EQ(body::StepBodies(registry, tick, arm()).status, body::StepStatus::Published);
+        const auto begin = StateOf(registry, plan.victim).position_mm;
+        tick = 2;
+        const auto result = body::StepBodies(registry, tick, arm());
+        ASSERT_EQ(result.status, body::StepStatus::Published);
+        EXPECT_EQ(result.isolated, 1U);
+        const auto* outcome = OutcomeOf(result, plan.victim);
+        ASSERT_NE(outcome, nullptr);
+        EXPECT_EQ(outcome->isolation,
+                  posture_fault ? body::Isolation::Rolled : body::Isolation::Held);
+        EXPECT_EQ(StateOf(registry, plan.victim).tick, 2U);
+        if (!posture_fault)
+            EXPECT_EQ(StateOf(registry, plan.victim).position_mm, begin);
+    }
 }
 
 // ----- a crowd that exhausts the pair budget -------------------------------------
@@ -827,6 +868,48 @@ net::BodyPredictionProxy FullProxy(std::uint64_t) {
         proxy.candidates.push_back(far);
     }
     return proxy;
+}
+
+TEST(BodyStepIsolation, PeerOverflowNamesPairsUnlessAnEarlierAttachmentFaultWon) {
+    for (const bool attachment : {false, true}) {
+        SCOPED_TRACE(attachment);
+        auto roster = PredGroup({0, 0, 0}, {0, 0, 700});
+        const auto command = Command(kPredOwner, 1, body::kAxisMax);
+        ASSERT_EQ(roster.Find(kPredOwner)->ledger.Admit(command).status,
+                  body::AdmitStatus::Accepted);
+        body::StepHooks hooks;
+        hooks.checkpoint = [](const body::BodyKey&) {
+            return [] {
+            };
+        };
+        bool overflow = !attachment;
+        hooks.decide = [&](const body::DecideInput& in) {
+            if (in.key == kPredOwner)
+                overflow = !attachment || in.drop_attachments;
+            return body::DefaultDecision(in);
+        };
+        hooks.candidates = [&](const body::BodyKey& key,
+                               const body::BodyState&,
+                               body::CandidateSet& candidates,
+                               body::WorkBudget& budget) {
+            const auto result = body::AddCandidate(candidates, Slab(), budget);
+            if (overflow && key == kPredOwner)
+                budget.candidates.accepted = body::kSweepCandidateBudget;
+            return result;
+        };
+        hooks.attachments = [attachment](body::BodyState& state, body::SweepShapeSet&) {
+            return attachment && state.key == kPredOwner ? body::SweepFault::BadShape
+                                                         : body::SweepFault::None;
+        };
+        const auto step = body::StepBodies(roster, 1, hooks);
+        ASSERT_EQ(step.status, body::StepStatus::Published);
+        const auto at = std::ranges::find(step.outcomes, kPredOwner, &body::BodyOutcome::key);
+        ASSERT_NE(at, step.outcomes.end());
+        EXPECT_EQ(step.restarts, attachment ? 1U : 0U);
+        EXPECT_EQ(at->fault,
+                  attachment ? body::SweepFault::BadShape : body::SweepFault::CandidateOverflow);
+        EXPECT_EQ(at->cause, attachment ? body::RefusalReason::Sweep : body::RefusalReason::Pairs);
+    }
 }
 
 TEST(BodyStepIsolation, TheHostAndThePredictionEndAFaultedTickTheSameWay) {
