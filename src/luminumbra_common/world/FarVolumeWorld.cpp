@@ -268,6 +268,21 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
                 MixScalar(hash, params.cliff_threshold);
                 MixScalar(hash, params.cliff_step);
             }
+            // crowns and river terraces: mixed ONLY when enabled, so every other world keeps its
+            // key.
+            if (params.crown_height_m > 0.0f) {
+                MixScalar(hash, static_cast<u8>(7));
+                MixScalar(hash, params.crown_height_m);
+                MixScalar(hash, params.crown_start);
+                MixScalar(hash, params.crown_frequency);
+                MixScalar(hash, params.crown_sharpness);
+            }
+            if (params.rivers_enabled && params.river_terrace_step_m > 0.0f) {
+                MixScalar(hash, static_cast<u8>(8));
+                MixScalar(hash, params.river_terrace_step_m);
+                MixScalar(hash, params.river_terrace_min_influence);
+                MixScalar(hash, params.river_terrace_riser);
+            }
             if (params.structures_enabled && params.structures_content_hash != 0) {
                 MixScalar(hash, static_cast<u8>(3));
                 MixScalar(hash, params.structures_content_hash);

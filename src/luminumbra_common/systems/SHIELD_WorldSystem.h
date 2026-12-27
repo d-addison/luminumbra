@@ -159,6 +159,15 @@ struct TerrainGenParams {
     std::vector<std::array<float, 2>> continental_spline;
     std::vector<std::array<float, 2>> erosion_spline;
     std::vector<std::array<float, 2>> peaks_spline;
+    // Crowns: relief above the peaks spline. The spline output is capped at 1 so every
+    // column past its last rising point is one flat shelf; a crown adds a ridged
+    // second layer over the columns whose peaks/valleys value passes crown_start, so
+    // towers end in spires and notches. Off when crown_height_m is 0, which takes no
+    // extra noise sample and changes nothing (byte-zero drift).
+    float crown_height_m = 0.0f;    // metres at full peaks/valleys, no erosion
+    float crown_start = 0.62f;      // peaks/valleys value where the crown begins
+    float crown_frequency = 0.006f; // crown feature scale, per metre
+    int crown_sharpness = 2; // whole exponent on the ridged value: higher is sparser, sharper
 
     // ---  biome selection (enabled by default) ---
     // Biomes are opt-in via the preset block "biomes": {"table": "..."}. When
@@ -210,6 +219,14 @@ struct TerrainGenParams {
     float river_pv_max = -0.85f;   // valleys band upper edge (folded PV)
     float river_depth = 8.0f;      // metres of generated depth at full river influence
     float river_max_carve = 60.0f; // clamp on terrain lowered into the channel
+    // River terraces: after the channel is carved, the bed is lowered onto flat treads
+    // joined by short falls, spaced river_terrace_step_m apart in height. The generated
+    // water level follows the bed, so every tread holds a level pool. Weighted by river
+    // influence above river_terrace_min_influence so the banks blend into the plain
+    // channel. Off when the step is 0 or rivers are off (byte-zero drift).
+    float river_terrace_step_m = 0.0f;
+    float river_terrace_min_influence = 0.1f;
+    float river_terrace_riser = 0.4f; // share of each step spent falling (rest is tread)
     // Lakes: World::LakeField lays one flat lake inside a closed contour of the lake
     // noise (smooth FBM, seed +11) above lake_threshold. Its level stands lake_bank_offset
     // below the lowest finished ground along its shore, so the ground always holds it.
@@ -2218,6 +2235,13 @@ private:
     // influence [0, 1] (pure; 0 outside the band). Factored out so the coarse
     // anti-aliased sampler can re-evaluate the carve over a footprint stencil.
     float RiverCarveAmount(float final_height, float influence) const;
+    // Lowers a carved river bed onto flat treads; identity when river terraces are off or the
+    // influence is under river_terrace_min_influence. Pure. Called by the shared height helper
+    // and by the coarse sampler so near, far and batched ground agree.
+    float RiverTerracedBed(float carved_height, float influence) const;
+    // Crown relief for one column (metres, never negative). Zero without sampling noise when
+    // crowns are off or the column is below crown_start. Pure.
+    float CrownHeight(float world_x, float world_z, float peaks_valleys, float erosion_01) const;
     // Water depth over a river bed, from the ground before its carve.
     float RiverDepth(float pre_carve_height, float influence) const;
     // Lakes that the finished ground holds (LakeField). Null when lakes are disabled.

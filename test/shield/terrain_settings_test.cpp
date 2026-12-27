@@ -138,7 +138,7 @@ TEST(TerrainSettings, EveryPresetPreservesItsOwnNeutralControls) {
             for (float t : {0.f, .25f, .49f, .51f, .75f, 1.f}) {
                 auto vector = NeutralKnobVector();
                 vector[i] = t;
-                auto applied = ApplyKnobLayer(baseline, vector);
+                auto applied = ResolveKnobLayer(baseline, vector, {});
                 if (!baseline.at(Key("features.caves_enabled")).get<bool>()) {
                     EXPECT_EQ(applied.at(Key("features.cave_frequency")),
                               baseline.at(Key("features.cave_frequency")));
@@ -149,6 +149,33 @@ TEST(TerrainSettings, EveryPresetPreservesItsOwnNeutralControls) {
             }
         }
     }
+}
+
+TEST(TerrainSettings, RiverTerraceReconciliationRunsAfterOverrides) {
+    const auto data = root / "data";
+    const Json stepped =
+        Json::parse(std::ifstream(root / "worlds/atlas/presets/stepped_rivers.json"));
+    // Forward: a Rivers-off advanced override after the knob layer must clear the
+    // terraces so the result still loads instead of refusing on
+    // "river_terrace_step_m needs rivers_enabled".
+    const auto rivers_off = ResolveKnobLayer(
+        stepped, NeutralKnobVector(), {{"features.rivers_enabled", "false", "bool"}});
+    EXPECT_FALSE(rivers_off.at(Key("features.rivers_enabled")).get<bool>());
+    EXPECT_EQ(rivers_off.at(Key("features.river_terrace_step_m")).get<double>(), 0.0);
+    const auto off_result = LoadTerrainPresetFromJson(rivers_off, data);
+    ASSERT_TRUE(off_result.ok) << off_result.errors.front();
+
+    // Reverse: a wetness knob that turns rivers off, followed by a Rivers-on
+    // override, must keep the terraces (reconcile runs after the overlay, so the
+    // terrace step is never zeroed on this path).
+    auto knobs = NeutralKnobVector();
+    knobs[static_cast<std::size_t>(Knob::Wetness)] = 0.2f;
+    const auto rivers_on =
+        ResolveKnobLayer(stepped, knobs, {{"features.rivers_enabled", "true", "bool"}});
+    EXPECT_TRUE(rivers_on.at(Key("features.rivers_enabled")).get<bool>());
+    EXPECT_GT(rivers_on.at(Key("features.river_terrace_step_m")).get<double>(), 0.0);
+    const auto on_result = LoadTerrainPresetFromJson(rivers_on, data);
+    ASSERT_TRUE(on_result.ok) << on_result.errors.front();
 }
 
 // Fixed fixtures isolate the response from downstream clipping, saturated
@@ -201,6 +228,22 @@ Json Fixture(const TerrainSetting& spec) {
     }
     if (spec.path.starts_with("features.cliff"))
         f["cliff_threshold"] = 0;
+    if (spec.path.starts_with("terrain.shaping.crown")) {
+        base["schema_rev"] = 10;
+        auto& shaping = t["shaping"];
+        if (spec.path != "terrain.shaping.crown_height_m")
+            shaping["crown_height_m"] = 80;
+        if (spec.path != "terrain.shaping.crown_start")
+            shaping["crown_start"] = 0.1;
+    }
+    if (spec.path.starts_with("features.river_terrace")) {
+        base["schema_rev"] = 10;
+        f["rivers_enabled"] = true;
+        if (spec.path != "features.river_terrace_step_m")
+            f["river_terrace_step_m"] = 8;
+        if (spec.path != "features.river_terrace_min_influence")
+            f["river_terrace_min_influence"] = 0.05;
+    }
     if (spec.path.starts_with("terrain.hydro.")) {
         t["island_mask_enabled"] = false;
         t["hydro"]["talus_height"] = 0.5;

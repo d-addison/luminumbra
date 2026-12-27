@@ -1390,7 +1390,7 @@
       "bytes": 10843,
       "license": "MIT",
       "path": "test/fixtures/extraction/presets.json",
-      "sha256": "52d317df5323221700fd22d73afb0cb1d932f5f28c534987a67a11a19bf0c381",
+      "sha256": "dfd29d397dc2a6536818399c981ea0b86ca2f7490af37ef0f7c0580149868158",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1901,21 +1901,21 @@
       "bytes": 1372,
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
-      "sha256": "2b9fb0b783ef49c5707fa754f29fa21a80b7f1f76d5fc3e7cc41e76afe595eb4",
+      "sha256": "6f18624ba270a61ea216809733c12f7c3895051b1d7e713847fdf3dc61c0e6ca",
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 3135,
+      "bytes": 2671,
       "license": "MIT",
       "path": "test/fixtures/worldgen/experimental_ledger.json",
-      "sha256": "8b48287e115db162e8e219d2c1369c47993fdcea9c9d6437bea042afee81431a",
+      "sha256": "48199b3ccc26409a7b7af131614be5e1d85d84928ada601d1f1ffa4a1e12b857",
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1395,
+      "bytes": 732,
       "license": "MIT",
       "path": "test/fixtures/worldgen/look_ledger.json",
-      "sha256": "7d1341d12880e163b4f758476fcf2c8173fd0b54835334a1d19da12530056a47",
+      "sha256": "671bb460ecd26446d9f45c9dedcb1a6554170fedc2f2bf2e87ad27bf352829a4",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -2136,10 +2136,10 @@
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 3121,
+      "bytes": 3252,
       "license": "MIT",
       "path": "worlds/atlas/presets/green_karst.json",
-      "sha256": "064042436e739e12a98ca85c20bbafc3a4fbd2fefcca46cbe35d6557dfaf10d3",
+      "sha256": "7cee9246776734021679d4ca579120ef42885b7483fd0933569c0f9adf059fe0",
       "source": "Luminumbra authored worlds"
     },
     {
@@ -2157,10 +2157,10 @@
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 3101,
+      "bytes": 3215,
       "license": "MIT",
       "path": "worlds/atlas/presets/stepped_rivers.json",
-      "sha256": "381382ce6f8228c9eede274496266324a71339b8df12c9a8d5341bdadebe6649",
+      "sha256": "e654d4c00132e73bdd3a09ec421ca99234a10698db0101567581f1596fa77793",
       "source": "Luminumbra authored worlds"
     },
     {

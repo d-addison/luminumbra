@@ -171,12 +171,13 @@ luminumbra_configure_first_party_target(land_look_report)
 add_executable(terrain_contract_test
     shield/terrain_contract_test.cpp
     shield/terrain_settings_test.cpp
+    shield/landforms_test.cpp
     shield/land_look_test.cpp
     shield/land_look_world_test.cpp
 )
 target_link_libraries(terrain_contract_test PRIVATE terrain_analysis gtest_main)
 luminumbra_configure_first_party_target(terrain_contract_test)
-foreach(suite IN ITEMS TerrainSettings TerrainPlayability TerrainDeterminism TerrainLook)
+foreach(suite IN ITEMS TerrainSettings TerrainPlayability TerrainDeterminism TerrainLook TerrainLandforms)
     add_test(NAME ${suite} COMMAND terrain_contract_test --gtest_filter=${suite}.*)
 endforeach()
 add_test(NAME TerrainSettingsCompleteness

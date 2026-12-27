@@ -2237,6 +2237,10 @@ Non-finite samples fail.
 | `terrain.shaping.continental_spline` | Spline | -200…200 | Height | Up |
 | `terrain.shaping.erosion_spline` | Spline | 0…2 | Spread | Up |
 | `terrain.shaping.peaks_spline` | Spline | 0…1 | Height | Up |
+| `terrain.shaping.crown_height_m` | Real | 0…120 | Height | Up |
+| `terrain.shaping.crown_start` | Real | 0…0.95 | Height | Down |
+| `terrain.shaping.crown_frequency` | Real | 0.0005…0.05 | Height | Distribution |
+| `terrain.shaping.crown_sharpness` | Integer | 1…4 | Height | Down |
 | `terrain.hydro.enabled` | Flag | false / true | Erosion | Up |
 | `terrain.hydro.iterations` | Integer | 0…32 | Erosion | Up |
 | `terrain.hydro.cell_size_m` | Real | 2…32 | Height | Distribution |
@@ -2268,6 +2272,9 @@ Non-finite samples fail.
 | `features.river_pv_min` | Real | -1…1 | River | Down |
 | `features.river_pv_max` | Real | -1…1 | River | Up |
 | `features.river_max_carve` | Real | 0…60 | Height | Down |
+| `features.river_terrace_step_m` | Real | 0…40 | Height | Distribution |
+| `features.river_terrace_min_influence` | Real | 0…0.9 | Height | Distribution |
+| `features.river_terrace_riser` | Real | 0.05…0.6 | Height | Distribution |
 | `features.lakes_enabled` | Flag | false / true | Water | Up |
 | `features.lake_frequency` | Real | 0.0001…0.01 | Water | Distribution |
 | `features.lake_threshold` | Real | -1…1 | Water | Down |

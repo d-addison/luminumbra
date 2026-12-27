@@ -1,34 +1,21 @@
 {
  "green_karst": {
-  "far start sight_open": 0.291667,
-  "far start tower_share": 0.166667,
-  "spawn seed 1337: sight_open min 0.3": 0.0555556,
-  "spawn seed 1337: tower_share min 0.01": 0.0079389,
-  "spawn seed 31337: sight_open min 0.3": 0.277778,
-  "spawn seed 31337: tower_share min 0.01": 0.00879248,
-  "spawn seed 424242: sight_open min 0.3": 0.166667,
-  "spawn seed 424242: tower_share min 0.01": 0.00778554,
-  "spawn seed 7: sight_open min 0.3": 0.0277778,
-  "spawn seed 8675309: sight_open min 0.3": 0.0833333,
-  "spawn seed 8675309: tower_share min 0.01": 0.00835145,
-  "spawn seed 90210: sight_open min 0.3": 0.25,
-  "spawn seed 90210: tower_share min 0.01": 0.00644215
+  "far start sight_open": 0.75,
+  "spawn seed 1337: sight_open min 0.3": 0.194444,
+  "spawn seed 7: sight_open min 0.3": 0.194444
  },
  "stepped_rivers": {
   "far start has_source": 0.0,
-  "far start landmark_in_reach": 0.75,
-  "far start reach_share": 0.833333,
-  "far start river_continuity": 0.5,
+  "far start landmark_in_reach": 0.833333,
+  "far start river_continuity": 0.541667,
   "spawn seed 1337: has_source min 1": 0.0,
-  "spawn seed 31337: course_m min 600": 577.994,
   "spawn seed 31337: has_source min 1": 0.0,
-  "spawn seed 31337: river_continuity min 0.6": 0.338714,
+  "spawn seed 31337: river_continuity min 0.6": 0.495503,
   "spawn seed 424242: has_source min 1": 0.0,
   "spawn seed 7: has_source min 1": 0.0,
-  "spawn seed 7: river_continuity min 0.6": 0.480856,
+  "spawn seed 7: river_continuity min 0.6": 0.484079,
   "spawn seed 8675309: has_source min 1": 0.0,
-  "spawn seed 8675309: landmark_in_reach min 1": 0.0,
   "spawn seed 90210: has_source min 1": 0.0,
-  "spawn seed 90210: river_continuity min 0.6": 0.498049
+  "spawn seed 90210: river_continuity min 0.6": 0.473221
  }
 }
