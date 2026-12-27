@@ -232,6 +232,24 @@ TEST(ActiveRegionLedgerTest, OnlyCommittedOwnersEnterNextTickPreflight) {
     EXPECT_TRUE(ledger.owners_since_schedule().empty());
 }
 
+// Preflight for the next tick reads only this list, so a thawed owner must be in it.
+TEST(ActiveRegionLedgerTest, AMaterializedEditThatThawsAnOwnerEntersNextTickPreflight) {
+    auto ledger = FrozenLedger();
+    ASSERT_EQ(ledger.records().at(kFar).state, RegionState::Frozen);
+    ASSERT_TRUE(ledger.owners_since_schedule().empty());
+
+    ledger.mark_materialized_edit(kFar, WorldClock(4));
+    EXPECT_EQ(ledger.records().at(kFar).state, RegionState::Active);
+    const std::array thawed{kFar};
+    EXPECT_TRUE(std::ranges::equal(ledger.owners_since_schedule(), thawed));
+
+    // An owner that is already active is not listed twice.
+    ledger.mark_materialized_edit(kFar, WorldClock(4));
+    EXPECT_TRUE(std::ranges::equal(ledger.owners_since_schedule(), thawed));
+    ledger.schedule(WorldClock(5));
+    EXPECT_TRUE(ledger.owners_since_schedule().empty());
+}
+
 TEST(ActiveRegionLedgerTest, SharedActivationRegionsPreserveClosedDiscAndPackedEdges) {
     const std::vector<std::pair<Vec3, std::vector<RegionKey>>> cases{
         {Vec3(256, 0, 256),

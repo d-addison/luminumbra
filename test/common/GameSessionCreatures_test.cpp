@@ -2,6 +2,7 @@
 #include "../support/SystemConfigVariants.h"
 #include "ai/CreatureBodyCodec.h"
 #include "ai/CreaturePersistence.h"
+#include "ai/CreatureReproductionSystem.h"
 #include "ai/ThirstSystem.h"
 #include "components/AlarmComponents.h"
 #include "components/CircadianComponents.h"
@@ -14,6 +15,7 @@
 #include "core/JobSystem.h"
 #include "foliage/SpeciesRegistry.h"
 #include "simulation/RegionObservation.h"
+#include "simulation/SimulationIdentity.h"
 #include "systems/CropLifecycleSystem.h"
 #include "systems/PhysicsSystem.h"
 #include "systems/RegionalFoliage.h"
@@ -235,6 +237,34 @@ TEST(GameSessionCreatures, ExactTieRequiresBothSidesAndEndpoint) {
     for (bool physics : {false, true})
         for (const auto key : {RegionKey{0, 1}, RegionKey{1, 0}, RegionKey{1, 1}})
             ASSERT_NO_FATAL_FAILURE(CheckCorner(physics, key, false, true, true));
+}
+
+// A session-only newborn shares the identity cursor, but only a regional birth may become
+// a durable creature. Nothing may promote it or throw while it sits next to owned ones.
+TEST(GameSessionCreatures, SessionOnlyNewbornsAreNeverPromotedToDurableCreatures) {
+    CreatureWorld world;
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    auto& r = game.GetRegistry();
+    world.Add({10, 150, 10});
+    auto newborn = [&](bool regional) {
+        const auto e = Luminumbra::simulation::CreateSimulationParticipant(r);
+        r.emplace<C::TransformComponent>(e).position = {12, 150, 12};
+        auto& creature = r.emplace<C::CreatureComponent>(e);
+        creature.species_id = C::CreatureSpeciesId16("deer");
+        creature.move_speed = 0;
+        r.emplace<A::ReproductionBorn>(e);
+        if (regional)
+            r.emplace<A::RegionalBirth>(e);
+        return e;
+    };
+    const auto session_only = newborn(false);
+    const auto regional = newborn(true);
+    // Admitting another creature runs the ownership sweep.
+    EXPECT_NO_THROW(world.Add({14, 150, 14}));
+    EXPECT_TRUE(r.all_of<C::CreatureRegionComponent>(regional));
+    EXPECT_FALSE(r.all_of<C::CreatureRegionComponent>(session_only));
+    EXPECT_FALSE(r.all_of<C::CreatureCoarseComponent>(session_only));
 }
 
 TEST(GameSessionCreatures, ControllerNeedsValidStateBeforeAllocatingIdentity) {

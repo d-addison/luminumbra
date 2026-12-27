@@ -2002,8 +2002,14 @@ struct GameSession::FoliageStep {
             } else {
                 // Weather and other consumers can admit owners after scheduling.
                 // Preflight must see their cadence before the next due list exists.
+                // A thawed owner takes the same path as a scheduled transition.
                 for (const auto key : ledger.owners_since_schedule()) {
-                    step.IndexOwner(key, ledger.records().at(key));
+                    const auto& record = ledger.records().at(key);
+                    step.RemoveCadence(key);
+                    step.IndexOwner(key, record);
+                    if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
+                        step.pending.insert(key);
+                    }
                 }
             }
             std::set<RegionKey> selected(step.deferred);

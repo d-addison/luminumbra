@@ -45,4 +45,11 @@ AllocateSimulationIdentity(world::ActiveRegionLedger& ledger) {
     return entity;
 }
 
+// Client-only decoration: no identity, no cursor use, excluded from authoritative hashes.
+[[nodiscard]] inline entt::entity CreateClientDressing(entt::registry& registry) {
+    const auto entity = registry.create();
+    registry.emplace<Components::ClientDressingTag>(entity);
+    return entity;
+}
+
 } // namespace Luminumbra::simulation

@@ -282,6 +282,32 @@ TEST(CompleteEcologyProjection, ParticipantAdmissionUsesTheSharedCursorAndRefuse
     EXPECT_EQ(ledger.next_persistent_id(), Ledger::kPersistentIdLimit);
 }
 
+// Decoration in the session registry takes no identity and never reaches the hash.
+TEST(CompleteEcologyProjection, ClientDressingIsNeitherIdentifiedNorHashed) {
+    using Luminumbra::simulation::CreateClientDressing;
+    entt::registry registry;
+    PopulateRoster(registry);
+    const auto roster_hash = ComputeEcologySubHash(registry);
+    ASSERT_FALSE(roster_hash.empty());
+    Luminumbra::world::ActiveRegionLedger ledger;
+    registry.ctx().emplace<Luminumbra::simulation::SimulationIdentitySource>(&ledger);
+    const auto cursor = ledger.next_persistent_id();
+
+    const auto animal = CreateClientDressing(registry);
+    registry.emplace<Comp::TransformComponent>(animal);
+    registry.emplace<Comp::CreatureComponent>(animal).hunger = 0.4f;
+    registry.emplace<Comp::WaterHoleComponent>(CreateClientDressing(registry)).radius = 6.0f;
+    registry.emplace<Comp::ForagerComponent>(CreateClientDressing(registry));
+    registry.emplace<Comp::FoodSourceComponent>(CreateClientDressing(registry));
+
+    EXPECT_EQ(ledger.next_persistent_id(), cursor);
+    EXPECT_FALSE(registry.all_of<Comp::SimulationIdentityComponent>(animal));
+    EXPECT_EQ(ComputeEcologySubHash(registry), roster_hash);
+    // The same entity without the tag is a participant and is refused without an identity.
+    registry.remove<Comp::ClientDressingTag>(animal);
+    EXPECT_THROW(ComputeEcologySubHash(registry), std::logic_error);
+}
+
 TEST(CompleteEcologyProjection, RegionalSnapshotKeepsItsBytesAndIncludesSessionPeers) {
     entt::registry registry;
     const auto creature = Participant(registry, 1);

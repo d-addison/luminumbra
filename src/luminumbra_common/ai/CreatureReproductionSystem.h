@@ -64,6 +64,10 @@ inline constexpr std::uint64_t kReproSeedOffset = 16ull;
 // Legacy replay recreates it by re-simulating births.
 struct ReproductionBorn {};
 
+// Marks a birth made under the durable regional roster. Only these newborns join it;
+// a session-only newborn keeps its shared-cursor identity and never gains an owner.
+struct RegionalBirth {};
+
 struct NewbornCarcassCleanupStats {
     std::size_t visited = 0;
     std::size_t reference_visits = 0;
@@ -343,6 +347,8 @@ struct CreatureBirth {
     bool female;
     std::uint16_t species_id;
     std::uint64_t identity = 0;
+    bool regional = false; // born under the durable regional roster
+    bool dressing = false; // a parent is client-only decoration: no identity, not hashed
     bool herd = false; // the mother has the herd behaviours
     bool nocturnal = false;
     bool predator = false;
@@ -366,6 +372,10 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
                                             const ReproductionTuning& tuning) {
     const auto child = reg.create();
     reg.emplace<ReproductionBorn>(child);
+    if (b.regional)
+        reg.emplace<RegionalBirth>(child);
+    if (b.dressing)
+        reg.emplace<Comp::ClientDressingTag>(child);
     if (b.identity)
         reg.emplace<Comp::SimulationIdentityComponent>(child, b.identity);
     auto& tf = reg.emplace<Comp::TransformComponent>(child);
@@ -501,8 +511,11 @@ RunMatingResolveOnTick(entt::registry& reg,
     if (identity_ledger) {
         staged_genomes.reserve(ents.size());
         for (const auto entity : ents) {
-            if (stable_identity &&
-                CreatureSeedIdentity(reg, entity, true) >= identity_ledger->next_persistent_id())
+            // Session-only parents are checked too when they already carry an identity.
+            const auto* held = reg.try_get<Comp::SimulationIdentityComponent>(entity);
+            const auto parent_id = stable_identity ? CreatureSeedIdentity(reg, entity, true)
+                                                   : (held ? held->id : std::uint64_t{0});
+            if (parent_id >= identity_ledger->next_persistent_id())
                 throw std::logic_error(
                     "Creature identity must precede the shared allocator cursor");
             staged_genomes.push_back(view.get<Comp::CreatureGenomeComponent>(entity));
@@ -624,6 +637,9 @@ RunMatingResolveOnTick(entt::registry& reg,
         b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
         b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
         b.species_id = cr.species_id; // offspring inherit the mother's species identity
+        b.dressing =
+            reg.all_of<Comp::ClientDressingTag>(e) || reg.all_of<Comp::ClientDressingTag>(maleE);
+        b.regional = stable_identity && !b.dressing;
         b.herd = reg.all_of<Comp::AlarmComponent>(e);
         if (const auto* clock = reg.try_get<Comp::CircadianComponent>(e))
             b.nocturnal = clock->nocturnal != 0;
@@ -674,12 +690,17 @@ RunMatingResolveOnTick(entt::registry& reg,
 
     if (identity_ledger && !births.empty()) {
         const auto first_id = identity_ledger->next_persistent_id();
+        // Decoration offspring take no identity from the shared cursor.
+        const auto identified = static_cast<std::size_t>(std::count_if(
+            births.begin(), births.end(), [](const auto& birth) { return !birth.dressing; }));
         // Subtract before adding: even a batch at the exhausted cursor cannot wrap.
-        if (births.size() > ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - first_id)
+        if (identified > ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - first_id)
             throw std::length_error("Creature offspring simulation identity allocation refused");
         // Capacity can refuse only the first allocation: the allocator extension has
         // constant size thereafter, and the complete batch fits the admitted ID range.
         for (auto& birth : births) {
+            if (birth.dressing)
+                continue;
             if (!identity_ledger->allocate_persistent_id(birth.identity))
                 throw std::logic_error("Preflighted creature identity allocation failed");
         }

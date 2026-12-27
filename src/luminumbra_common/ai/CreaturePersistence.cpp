@@ -1398,12 +1398,13 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
 
 std::string BuildEcologyProjection(const entt::registry& registry) {
     // A single participant can appear in several pools. Handles are local lookup
-    // keys only. Plants have their own checkpoint slot.
+    // keys only. Plants have their own checkpoint slot; client dressing has no identity.
     std::unordered_set<entt::entity> seen;
     std::vector<entt::entity> participants;
     const auto collect = [&]<class T>(const char*) {
         for (const auto entity : registry.view<const T>()) {
-            if (!registry.any_of<C::PlantTag, C::CreatureRegionComponent>(entity) &&
+            if (!registry.any_of<C::PlantTag, C::CreatureRegionComponent, C::ClientDressingTag>(
+                    entity) &&
                 seen.insert(entity).second)
                 participants.push_back(entity);
         }
