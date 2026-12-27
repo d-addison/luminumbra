@@ -10,6 +10,7 @@
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/GnsTransport.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
@@ -265,6 +266,418 @@ protected:
         ASSERT_EQ(Carried(*guest->world()->Session(), kGuest), 7u);
     }
 };
+
+#ifdef LUMINUMBRA_ENABLE_GNS
+// Each invocation has its own working directory. The driver owns the case deadline and
+// relays the datagrams. Files coordinate process lifetime only, never simulation progress.
+class GnsProcessTest : public SessionPackTest {
+protected:
+    using Json = nlohmann::json;
+    using Clock = std::chrono::steady_clock;
+    using Socket = std::shared_ptr<GnsTransport>;
+
+    Json plan;
+    std::vector<std::uint16_t> ports;
+    std::vector<Socket> listeners;
+
+    void SetUp() override {
+        std::ifstream file("peer.json");
+        ASSERT_TRUE(file);
+        file >> plan;
+        ports = plan.at("ports").get<std::vector<std::uint16_t>>();
+        ASSERT_FALSE(ports.empty());
+        ASSERT_LE(ports.size(), SessionJoinLimits{}.connections);
+        ASSERT_TRUE(GnsLink::Init());
+    }
+
+    void TearDown() override {
+        guest.reset();
+        host.reset();
+        listeners.clear();
+        GnsLink::Shutdown();
+    }
+
+    static void Publish(const Json& data, const char* path = "result.json") {
+        std::ofstream out("publishing.tmp");
+        out << data << '\n';
+        out.close();
+        ASSERT_TRUE(out);
+        std::filesystem::rename("publishing.tmp", path);
+    }
+
+    static void Poll() {
+        GnsLink::RunCallbacks();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    void Listen() {
+        for (const auto port : ports) {
+            auto socket = std::make_shared<GnsTransport>();
+            ASSERT_TRUE(socket->Listen(port, "127.0.0.1"));
+            listeners.push_back(std::move(socket));
+        }
+        Publish(true, "listening");
+    }
+
+    Socket Open(std::size_t index) const {
+        auto socket = listeners.empty() ? std::make_shared<GnsTransport>() : listeners.at(index);
+        if (listeners.empty() && !socket->Connect("127.0.0.1", ports.at(index)))
+            return {};
+        const auto end = Clock::now() + std::chrono::seconds(30);
+        while (!socket->IsPeerConnected() && Clock::now() < end)
+            Poll();
+        return socket->IsPeerConnected() ? socket : nullptr;
+    }
+
+    static Json Hashes(const Trace& trace) {
+        auto result = Json::array();
+        for (const auto& [tick, hash] : trace)
+            result.push_back({tick, std::to_string(hash)});
+        return result;
+    }
+
+    // The first successful guest carries the pack through every return. An aborted
+    // transfer can consume an id, so in that case give it to the resident instead.
+    std::uint64_t Owner() const {
+        return plan.at("interrupt").get<bool>() ? 1 : kGuest;
+    }
+
+    void CheckPack(const GameSession& game) const {
+        ASSERT_NE(game.Packs(), nullptr);
+        ASSERT_EQ(Carried(game, Owner()), 7u);
+        ASSERT_EQ(Left(game), 0u);
+        ASSERT_EQ(game.Packs()->All().size(), 1u);
+    }
+
+    void Serve() {
+        const auto guests = plan.at("guests").get<std::size_t>();
+        SessionJoinLimits limits;
+        const auto bots = plan.at("bots").get<std::uint32_t>();
+        ASSERT_GE(bots, 1u);
+        ASSERT_LE(bots, 4u);
+        limits.players = guests + bots;
+        auto config = PackConfig();
+        config.avatar_count = static_cast<int>(bots);
+        ASSERT_NO_FATAL_FAILURE(Host(std::move(config), limits.players, limits.reserve_ticks));
+        ASSERT_NO_FATAL_FAILURE(Give(Owner(), 7));
+        ASSERT_NO_FATAL_FAILURE(Steps(10));
+        ASSERT_NO_FATAL_FAILURE(Listen());
+        std::size_t peak_bytes = 0;
+        std::size_t peak_ticks = 0;
+        std::size_t peak_connections = 0;
+        std::size_t peak_joining = 0;
+        std::size_t peak_players = 0;
+        bool published = false;
+        bool full = false;
+        bool malformed = false;
+        while (host->TickCount() < 12000) {
+            const auto start = Clock::now();
+            GnsLink::RunCallbacks();
+            for (auto& socket : listeners) {
+                if (socket && socket->IsPeerConnected()) {
+                    ASSERT_TRUE(host->AddPlayer(socket));
+                    socket.reset();
+                }
+            }
+            const float direction = (host->TickCount() / 30) % 2 == 0 ? 0.25f : -0.25f;
+            for (std::uint32_t bot = 0; bot < bots; ++bot)
+                host->SetAvatarMove(bot, 0.0f, direction);
+            const auto step = host->RunFixedTicks(1);
+            ASSERT_FALSE(step.region_fault) << step.region_fault_message;
+            const auto state = host->SessionStatus();
+            ASSERT_LE(state.history_bytes, limits.history_bytes);
+            ASSERT_LE(state.history_ticks, limits.history_ticks);
+            ASSERT_LE(state.connections, limits.connections);
+            ASSERT_LE(state.joining, limits.joining);
+            ASSERT_LE(state.in_world, guests);
+            peak_bytes = std::max(peak_bytes, state.history_bytes);
+            peak_ticks = std::max(peak_ticks, state.history_ticks);
+            peak_connections = std::max(peak_connections, state.connections);
+            peak_joining = std::max(peak_joining, state.joining);
+            peak_players = std::max(peak_players, state.in_world);
+            full = full || state.last_refusal == SessionJoinRefusal::Full;
+            malformed = malformed || state.last_refusal == SessionJoinRefusal::Protocol;
+            if (!published && std::filesystem::exists("snapshot")) {
+                ASSERT_EQ(state.in_world, guests);
+                ASSERT_EQ(state.suspended, 0u);
+                ASSERT_EQ(state.joining, 0u);
+                ASSERT_FALSE(state.accepting_new);
+                ASSERT_NO_FATAL_FAILURE(CheckPack(*host->Session()));
+                const auto checkpoint = host->SessionCheckpointReport();
+                ASSERT_TRUE(checkpoint.error.empty()) << checkpoint.error;
+                ASSERT_GT(checkpoint.transfer_bytes, 0u);
+                ASSERT_LE(checkpoint.transfer_bytes, limits.checkpoint_bytes);
+                Publish({{"hashes", Hashes(host_trace)},
+                         {"history_bytes", peak_bytes},
+                         {"history_limit", limits.history_bytes},
+                         {"history_ticks", peak_ticks},
+                         {"connections", peak_connections},
+                         {"joining", peak_joining},
+                         {"ignored_inputs", state.ignored_inputs},
+                         {"guests", peak_players},
+                         {"bots", host->SessionPopulation().bots},
+                         {"transfer_bytes", checkpoint.transfer_bytes},
+                         {"full", full},
+                         {"malformed", malformed},
+                         {"items", Carried(*host->Session(), Owner())}});
+                published = true;
+            }
+            if (published && state.in_world == 0) {
+                ASSERT_EQ(host->Avatars().size(), bots);
+                const auto& game = *host->Session();
+                ASSERT_EQ(Carried(game, Owner()) + Left(game), 7u);
+                return;
+            }
+            const auto ended = Clock::now();
+            const auto due = start + std::chrono::nanoseconds(1'000'000'000 / 30);
+            std::this_thread::sleep_until(due);
+            std::this_thread::sleep_for(
+                SessionJoinPause(state.joining, ended - due, ended - start));
+        }
+        FAIL() << "Host exhausted its tick budget";
+    }
+
+    void Malformed() {
+        auto socket = Open(0);
+        ASSERT_TRUE(socket);
+        ASSERT_TRUE(socket->SendFrame({static_cast<std::uint8_t>(SessionJoinTag::Hello)}));
+        SessionFrame answer;
+        while (!socket->TryReceiveFrame(answer)) {
+            ASSERT_TRUE(socket->IsPeerConnected());
+            Poll();
+        }
+        SessionJoinRefusal reason{};
+        ASSERT_TRUE(DecodeSessionJoinRefuse(answer, reason));
+        ASSERT_EQ(reason, SessionJoinRefusal::Protocol);
+        Publish({{"refusal", "protocol"}});
+    }
+
+    void Visit(const std::string& role) {
+        guest = std::make_unique<SessionGuest>(PackConfig(), root.path());
+        ASSERT_TRUE(guest->Prepare()) << guest->error();
+        guest->on_hash = [this](std::uint64_t tick, std::uint64_t hash) {
+            guest_trace[tick] = hash;
+        };
+        std::uint64_t player = 0;
+        std::vector<std::uint32_t> epochs;
+        const auto pause_ms = plan.at("pause_ms").get<int>();
+        std::uint64_t caught_up = 0;
+        std::uint64_t peak_step = 0;
+        for (std::size_t index = 0; index < ports.size(); ++index) {
+            auto socket = Open(index);
+            ASSERT_TRUE(socket);
+            ASSERT_TRUE(guest->Connect(socket)) << guest->error();
+            while (guest->phase() != SessionJoinPhase::Active) {
+                Poll();
+                guest->Poll();
+                if (role == "interrupt" && guest->staged_bytes() > 0) {
+                    ASSERT_LT(guest->staged_bytes(), guest->transfer_bytes());
+                    const auto partial = guest->staged_bytes();
+                    const auto total = guest->transfer_bytes();
+                    socket->Close();
+                    while (guest->phase() != SessionJoinPhase::Failed) {
+                        Poll();
+                        guest->Poll();
+                    }
+                    ASSERT_EQ(guest->refusal(), SessionJoinRefusal::Closed);
+                    ASSERT_EQ(guest->staged_bytes(), 0u);
+                    ASSERT_EQ(guest->restores(), 0u);
+                    ASSERT_EQ(guest->world(), nullptr);
+                    Publish({{"partial", partial}, {"total", total}, {"discarded", true}});
+                    return;
+                }
+                if (guest->phase() == SessionJoinPhase::Failed) {
+                    ASSERT_EQ(role, "overflow")
+                        << guest->error() << DescribeSessionJoinRefusal(guest->refusal());
+                    ASSERT_EQ(guest->refusal(), SessionJoinRefusal::Full);
+                    Publish({{"refusal", "full"}});
+                    return;
+                }
+            }
+            ASSERT_EQ(role, "guest");
+            if (!player)
+                player = guest->player();
+            ASSERT_EQ(guest->player(), player);
+            ASSERT_EQ(guest->epoch(), index + 1);
+            epochs.push_back(guest->epoch());
+            ASSERT_NO_FATAL_FAILURE(CheckPack(*guest->world()->Session()));
+            if (index + 1 == ports.size()) {
+                Publish(true, "active");
+                while (!std::filesystem::exists("sample")) {
+                    Poll();
+                    guest->Poll();
+                    ASSERT_EQ(guest->phase(), SessionJoinPhase::Active);
+                }
+            }
+            const auto active = guest->completed_tick();
+            if (pause_ms > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+            while (guest->completed_tick() < active + 40) {
+                const auto before = guest->completed_tick();
+                Poll();
+                guest->Poll();
+                ASSERT_GE(guest->completed_tick(), before);
+                peak_step = std::max(peak_step, guest->completed_tick() - before);
+                ASSERT_LE(peak_step, SessionJoinClientConfig{}.ticks_per_poll);
+                ASSERT_TRUE(guest->Move(0.25f, 0.0f));
+                ASSERT_EQ(guest->phase(), SessionJoinPhase::Active);
+            }
+            caught_up = guest->completed_tick() - active;
+            if (index + 1 < ports.size()) {
+                socket->Close();
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        }
+        ASSERT_NO_FATAL_FAILURE(CheckPack(*guest->world()->Session()));
+        Publish({{"hashes", Hashes(guest_trace)},
+                 {"player", player},
+                 {"epochs", epochs},
+                 {"restores", guest->restores()},
+                 {"pause_ms", pause_ms},
+                 {"active_ticks", caught_up},
+                 {"peak_ticks_per_poll", peak_step},
+                 {"items", Carried(*guest->world()->Session(), Owner())}});
+        const bool loss = plan.at("server_loss").get<bool>();
+        while (!std::filesystem::exists("finish")) {
+            Poll();
+            guest->Poll();
+            if (loss && guest->phase() == SessionJoinPhase::Failed) {
+                ASSERT_TRUE(guest->refusal() == SessionJoinRefusal::Closed ||
+                            guest->refusal() == SessionJoinRefusal::Timeout);
+                Publish({{"reason", DescribeSessionJoinRefusal(guest->refusal())}}, "lost.json");
+                return;
+            }
+            ASSERT_EQ(guest->phase(), SessionJoinPhase::Active);
+        }
+        ASSERT_FALSE(loss);
+        guest->Leave();
+        while (guest->phase() != SessionJoinPhase::Failed) {
+            Poll();
+            guest->Poll();
+        }
+        ASSERT_EQ(guest->refusal(), SessionJoinRefusal::Closed);
+    }
+
+    void Lockstep(bool serving) {
+        auto config = PackConfig();
+        config.avatar_count = 2;
+        ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(config));
+        host = std::make_unique<ServerWorldRunner>(
+            std::move(config),
+            Luminumbra::world::OwnerContinuationOptions{.owner_continuation = true});
+        ASSERT_TRUE(host->Boot()) << host->GetBootError();
+        ASSERT_EQ(host->Avatars().size(), 2u);
+        ASSERT_NO_FATAL_FAILURE(Give(1, 7));
+        if (serving) {
+            ASSERT_NO_FATAL_FAILURE(Listen());
+        }
+        auto socket = Open(0);
+        ASSERT_TRUE(socket);
+        LockstepConfig cfg;
+        cfg.local_client_id = serving ? 0 : 1;
+        cfg.peer_client_id = 1 - cfg.local_client_id;
+        cfg.seed = host->Session()->GetMetadata().resolvedSeed;
+        cfg.system_config_identity = host->Session()->SystemConfigIdentity();
+        cfg.preset_content_hash = host->Session()->PresetContentHash();
+        cfg.protocol.rock_kit = host->Session()->RockKitDigest();
+        cfg.protocol.packages = host->Session()->PackageIdentities();
+        cfg.reconnect = ports.size() > 1;
+        struct Peer {
+            ServerWorldRunner& world;
+            std::uint8_t id;
+        };
+        Peer peer{*host, static_cast<std::uint8_t>(cfg.local_client_id)};
+        LockstepHooks hooks;
+        hooks.user = &peer;
+        hooks.collect_local_input = [](std::uint64_t tick, void* opaque) {
+            return SessionFrame{static_cast<Peer*>(opaque)->id, static_cast<std::uint8_t>(tick)};
+        };
+        hooks.apply_and_step = [](std::uint64_t tick, const SessionFrame& merged, void* opaque) {
+            auto& world = static_cast<Peer*>(opaque)->world;
+            const auto step_id = static_cast<std::uint8_t>(tick);
+            if (merged != SessionFrame{0, step_id, 1, step_id})
+                return false;
+            // Region preparation can defer a tick. Retry without collecting fresh inputs.
+            for (int retry = 0; retry < 60; ++retry) {
+                const auto step = world.RunFixedTicks(1);
+                if (step.region_fault)
+                    return false;
+                if (step.ticks_executed == 1)
+                    return world.TickCount() == tick;
+            }
+            return false;
+        };
+        hooks.capture_hashes = [](std::uint64_t tick, HashMsg& hash, void* opaque) {
+            hash.tick = tick;
+            hash.world_hash = static_cast<Peer*>(opaque)->world.ComputeWorldHash();
+        };
+        LockstepSession session(cfg, socket.get(), hooks);
+        session.SetDumpPath("desync.lrec1");
+        while (!session.Handshake()) {
+            const auto status = session.Status();
+            ASSERT_TRUE(status.handshake_error.empty()) << status.handshake_error;
+            Poll();
+        }
+        constexpr std::uint64_t ticks = 120;
+        std::size_t index = 0;
+        std::size_t peak = 0;
+        while (true) {
+            Poll();
+            if (!serving && index + 1 < ports.size() &&
+                session.AgreedTick() >= ticks * (index + 1) / ports.size()) {
+                ASSERT_TRUE(session.Status().resumable);
+                socket->Close();
+            }
+            const auto result = session.PumpTick(ticks);
+            ASSERT_NE(result.outcome, TickOutcome::Desync);
+            ASSERT_NE(result.outcome, TickOutcome::PeerDisconnected);
+            const auto usage = session.AdmissionStatus();
+            ASSERT_LE(usage.retained_bytes, usage.byte_limit);
+            ASSERT_LE(usage.peer_inputs + usage.peer_hashes, usage.message_limit);
+            ASSERT_LE(usage.replay_bytes, usage.replay_byte_limit);
+            peak = std::max(peak, usage.retained_bytes);
+            if (result.outcome == TickOutcome::Suspended && !session.Status().reconnecting) {
+                ASSERT_LT(++index, ports.size());
+                socket = Open(index);
+                ASSERT_TRUE(socket);
+                ASSERT_TRUE(session.Reconnect(socket.get()));
+            }
+            if (result.outcome == TickOutcome::Finished && usage.confirmed_hash_tick == ticks)
+                break;
+        }
+        ASSERT_EQ(session.Status().epoch, ports.size());
+        ASSERT_EQ(session.AgreedTick(), ticks);
+        ASSERT_EQ(Carried(*host->Session(), 1), 7u);
+        ASSERT_EQ(Left(*host->Session()), 0u);
+        Publish({{"ticks", session.AgreedTick()},
+                 {"confirmed", session.AdmissionStatus().confirmed_hash_tick},
+                 {"epochs", session.Status().epoch},
+                 {"world_hash", host->ComputeWorldHash()},
+                 {"retained_bytes", peak},
+                 {"retained_limit", session.AdmissionStatus().byte_limit},
+                 {"items", Carried(*host->Session(), 1)}});
+        // The other side still needs our last hash, possibly after a retransmission.
+        while (!std::filesystem::exists("finish"))
+            Poll();
+    }
+};
+
+TEST_F(GnsProcessTest, DISABLED_Peer) {
+    const auto role = plan.at("role").get<std::string>();
+    if (plan.at("model") == "lockstep") {
+        ASSERT_TRUE(role == "host" || role == "guest");
+        Lockstep(role == "host");
+    } else {
+        ASSERT_EQ(plan.at("model"), "session");
+        if (role == "host")
+            Serve();
+        else if (role == "malformed")
+            Malformed();
+        else
+            Visit(role);
+    }
+}
+#endif
 
 TEST_F(SessionPackTest, APlayerWhoReturnsHasThePackAlsoAfterASaveMeanwhile) {
     auto config = PackConfig();

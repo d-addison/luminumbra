@@ -1,0 +1,52 @@
+{
+  "schema": "gns-cases/1",
+  "cases": [
+    {
+      "name": "session-wire", "model": "session", "ci": true, "seconds": 240,
+      "faults": {"loss_every": 101, "delay_ms": 3, "jitter_ms": 2,
+                 "reorder_every": 23, "duplicate_every": 37},
+      "expect": ["same_hash", "bounded_queues", "same_items"]
+    },
+    {
+      "name": "lockstep-return", "model": "lockstep", "ci": true, "seconds": 180,
+      "drops": 2, "faults": {"loss_every": 11, "reorder_every": 7},
+      "expect": ["same_hash", "bounded_queues", "same_items", "rejoined"]
+    },
+    {
+      "name": "session-return", "model": "session", "ci": false, "seconds": 300,
+      "drops": 2, "faults": {"loss_every": 97, "reorder_every": 31},
+      "expect": ["same_hash", "bounded_queues", "same_items", "rejoined"]
+    },
+    {
+      "name": "slow-guest", "model": "session", "ci": false, "seconds": 360,
+      "guests": 2, "pause_ms": 1200, "faults": {"delay_ms": 5},
+      "expect": ["same_hash", "bounded_queues", "same_items", "caught_up"]
+    },
+    {
+      "name": "full-session", "model": "session", "ci": false, "seconds": 420,
+      "guests": 4, "bots": 4, "probe": "overflow", "faults": {},
+      "expect": ["same_hash", "bounded_queues", "same_items", "refused_full"]
+    },
+    {
+      "name": "malformed-hello", "model": "session", "ci": false, "seconds": 240,
+      "probe": "malformed", "faults": {},
+      "expect": ["same_hash", "bounded_queues", "same_items", "refused_protocol"]
+    },
+    {
+      "name": "interrupted-transfer", "model": "session", "ci": false, "seconds": 300,
+      "probe": "interrupt", "faults": {"delay_ms": 4},
+      "expect": ["same_hash", "bounded_queues", "same_items", "partial_discarded"]
+    },
+    {
+      "name": "server-loss", "model": "session", "ci": false, "seconds": 240,
+      "probe": "server_loss", "faults": {},
+      "expect": ["same_hash", "bounded_queues", "same_items", "loss_observed"]
+    },
+    {
+      "name": "lockstep-wire", "model": "lockstep", "ci": false, "seconds": 180,
+      "faults": {"loss_every": 29, "delay_ms": 5, "jitter_ms": 4,
+                 "reorder_every": 11, "duplicate_every": 17},
+      "expect": ["same_hash", "bounded_queues", "same_items"]
+    }
+  ]
+}
