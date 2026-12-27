@@ -116,6 +116,7 @@ bool ThrownItems::Register(SessionModuleHost& session, std::string& error) {
     module.stop = [](void* state, GameSession&) noexcept {
         static_cast<ThrownItems*>(state)->m_session = nullptr;
     };
+    module.reports_plant_edits = true;
     module.components = {Codec()};
     // A sweep takes the collision view of the bodies, so everything that reads that view comes
     // first: this follows the last core task, and ready tasks run in the order of their ids.

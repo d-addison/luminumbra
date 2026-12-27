@@ -561,7 +561,7 @@ TEST_F(HudPadTest, SeedsPlantAndTendARipeCropAndTheHudFollowsTheLastDevice) {
         player->ApplyGamepadFrame(Poll(), 0.016);
         // Another use prompt owns F, which is also the player's planting key.
         game_state->usePrompt = busy ? "F to open" : "";
-        App::HandleFarmingVerbs(verbs, plants, busy, {});
+        static_cast<void>(App::HandleFarmingVerbs(verbs, plants, busy, {}));
     };
     const auto press = [&](Button button, bool down) {
         backend.state.buttons.set(static_cast<std::size_t>(button), down);

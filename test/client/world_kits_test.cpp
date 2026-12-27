@@ -530,7 +530,8 @@ TEST(WorldKits, RocksBlockWhereTheyAreDrawn) {
         drawn.emplace(draw.key.instance_id, draw.model);
     ASSERT_EQ(drawn.size(), column->poses.size());
     for (const auto& pose : column->poses) {
-        const auto& world = drawn.at("world:rock:" + std::to_string(pose.id));
+        EXPECT_EQ(pose.id.source, luminumbra::body::RockPoseId::Source::Scenery);
+        const auto& world = drawn.at("world:rock:" + std::to_string(pose.id.value));
         EXPECT_NEAR(world[0], std::cos(pose.yaw) * pose.scale, 1e-5);
         EXPECT_NEAR(world[8], std::sin(pose.yaw) * pose.scale, 1e-5);
         EXPECT_NEAR(world[12], pose.origin.x, 1e-5);

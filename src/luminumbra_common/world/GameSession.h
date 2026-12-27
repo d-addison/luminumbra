@@ -33,6 +33,7 @@
 #include "ActiveRegionLedger.h"
 #include "ExploredAreaRecord.h"
 #include "GroundObjectStore.h"
+#include "GrownTrunks.h"
 #include "PlaceDiscovery.h"
 #include "SessionModule.h"
 #include "TerrainPresetLoader.h"
@@ -53,6 +54,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -484,6 +486,7 @@ public:
     // Full snapshots and persistent active-region save-as exports include every streamed chunk
     // and commit metadata last. Pass full_snapshot=true for a complete regions-disabled export.
     // Save-as exports retain canonical dirty flags and active-region save stamps.
+    // Saves and autosaves refuse pending trunk changes until the next tick admission.
     bool SaveWorldState(WorldStateSaveReport* report = nullptr);
     bool SaveWorldStateTo(const std::filesystem::path& save_dir,
                           WorldStateSaveReport* report = nullptr,
@@ -530,6 +533,13 @@ public:
     bool LoadWorldStateFrom(const std::filesystem::path& save_dir);
     std::size_t GetLastLoadedChunkCount() const {
         return m_lastLoadedChunkCount;
+    }
+    // What keeping the solid trunks of planted plants up to date cost so far.
+    const World::GrownTrunkTracker::Work& grown_trunk_work() const {
+        return m_grownTrunks.work();
+    }
+    [[nodiscard]] std::size_t grown_trunk_storage_bytes() const {
+        return m_grownTrunks.retained_bytes();
     }
     // Nonempty admitted snapshot state, including durable records outside initial
     // resident retention. Empty initial snapshots leave fresh-world boot enabled.
@@ -600,7 +610,8 @@ public:
         return m_metadata;
     }
 
-    // Moves the spawn point. A place inside a kit rock becomes the nearest free ground.
+    // Moves the spawn point once plant collisions are settled. A place inside a rock
+    // or trunk becomes the nearest free ground.
     void SetSpawnPoint(const Vec3& new_spawn);
 
     // Get the world system for chunk generation
@@ -716,6 +727,9 @@ public:
         return m_registry;
     }
     SessionRegistry& GetRegistry() {
+        // A caller can keep this reference and write again after any successful barrier.
+        m_registryExposed = true;
+        m_plantScanShared = false;
         return m_registry;
     }
 
@@ -1092,7 +1106,7 @@ public:
     [[nodiscard]] GroundNotifications CaptureGroundNotifications() const;
     // A fatal scheduler/obligation fault. Once latched the session is fail-stop: the
     // simulation clock is rewound to the faulting tick, no further ticks run, and hosts
-    // are expected to save and stop. Saving a faulted session is allowed.
+    // are expected to stop. Saving requires a consistent collision publication.
     struct RegionSchedulerFault {
         std::uint64_t tick = 0;
         std::string message;
@@ -1122,8 +1136,29 @@ public:
     }
     // Bounded host input publication. Refusal leaves the previous inputs intact.
     bool SetHostSimulationAnchors(std::span<const Vec3> anchors);
-    // Called before host physics and again before session consumers; R2 reuses a
-    // successful publication for the same tick. Never accepts render anchors.
+    // Hosts can share the entry scan across adjacent admission calls. Within this scope
+    // writers must borrow GetRegistry() anew or signal their edits through EnTT. Outside
+    // it, even an old reference can be used between any two calls.
+    class PlantCollisionScope {
+    public:
+        explicit PlantCollisionScope(GameSession& session)
+            : m_session(session) {
+            ++m_session.m_plantScopeDepth;
+        }
+        ~PlantCollisionScope() {
+            if (--m_session.m_plantScopeDepth == 0)
+                m_session.m_plantScanShared = false;
+        }
+        PlantCollisionScope(const PlantCollisionScope&) = delete;
+        PlantCollisionScope& operator=(const PlantCollisionScope&) = delete;
+
+    private:
+        GameSession& m_session;
+    };
+    // Publish between-tick edits before the first roster, spawn or physics read.
+    [[nodiscard]] bool PreparePlantCollisions();
+    // Called before host physics and again before session consumers. A fixed-tick host's
+    // uncounted frame (max tick) reads the last publication. Never accepts render anchors.
     bool PrepareSimulationCollisions(std::uint64_t tick);
     // Body collision and field views. Reserving builds one bounded
     // collision view from the requested owners plus the host anchors that no
@@ -1162,6 +1197,8 @@ public:
             nullptr; // null: default motion
         // Applied by the composed modules on top of `load`. Never saved.
         body::BodyCondition condition{};
+        // Frozen for the body step. Consumers may outlive the collision lease.
+        std::optional<float> water_level = std::nullopt;
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -1214,6 +1251,7 @@ public:
     struct BodyTickHooks {
         std::function<void(std::uint64_t)> before;
         std::function<void(std::uint64_t)> after;
+        bool reads_plants_only = false; // Both callbacks leave all plant components alone.
     };
     void SetBodyTickHooks(BodyTickHooks hooks);
     // Collision near `box` for a caller outside the roster step. The live tick
@@ -1231,7 +1269,7 @@ public:
                         body::RestoredBodies& out,
                         std::string& error);
     // Whether a new body could stand at `anchor` now, free of the ground and of every other
-    // body. It creates no collision, so only one host of a session may ask.
+    // body. After the shared plant publication, probing creates no collision or body.
     bool ProbeBodySpawn(const Vec3& anchor, std::string& error);
     // Adds, removes and resets bodies of a headless plan between two ticks, and replaces the
     // plan's avatar order. Everything changes or nothing does. The outcome depends only on the
@@ -1618,6 +1656,10 @@ private:
     std::filesystem::path m_restoredFrom;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     Systems::DestructionSystem m_destruction;
+    World::GrownTrunkTracker m_grownTrunks; // outlives its registry listeners
+    bool m_registryExposed = false;
+    std::size_t m_plantScopeDepth = 0;
+    bool m_plantScanShared = false;
     SessionRegistry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
@@ -1702,7 +1744,8 @@ private:
                                   std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
-    void RefreshGrownTrunks();
+    [[nodiscard]] bool PlantCollisionsSettled() const;
+    [[nodiscard]] bool PublishGrownTrunks(std::optional<std::uint64_t> completed_tick = {});
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
@@ -1906,7 +1949,7 @@ private:
                          const luminumbra::ai::CreatureTickAdmission* admission);
     [[nodiscard]] const BodyParticipant* FindBodyParticipant(const body::BodyKey& key) const;
     RegionInputRejections m_regionInputRejections;
-    void LatchRegionFault(std::uint64_t tick, const std::string& message);
+    void LatchRegionFault(std::uint64_t tick, std::string_view message) noexcept;
     // Publishes the water ownership a completed tick established, unless the host defers it.
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);

@@ -279,6 +279,9 @@ int RunLockstepLoopback(const ServerCliOptions& options,
     for (; pumps < max_pumps; ++pumps) {
         // Prepare both peers before either PumpTick schedules or consumes input.
         // A retry leaves both input sets and agreed ticks available for replay.
+        using Luminumbra::world::GameSession;
+        const GameSession::PlantCollisionScope host_entry(*host_runner->Session());
+        const GameSession::PlantCollisionScope peer_entry(*peer_runner->Session());
         bool retry = false;
         bool terminal = false;
         for (auto* runner : {host_runner.get(), peer_runner.get()}) {

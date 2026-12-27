@@ -10239,6 +10239,7 @@ Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
         bool heights_are_generated = false;
         bool layers_ok = true;
         JPH::ShapeSettings::ShapeResult shape_result;
+        JPH::RefConst<JPH::Shape> ground;
     };
 
     bool all_ok = true;
@@ -10364,7 +10365,7 @@ Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
                     if (!item.layers_ok)
                         return;
                 }
-                item.shape_result = PhysicsSystem::build_terrain_shape(item.column);
+                item.shape_result = PhysicsSystem::build_terrain_shape(item.column, &item.ground);
             });
         }
 
@@ -10423,8 +10424,11 @@ Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
                 all_ok = false;
                 continue;
             }
-            if (physics_system.publish_chunk_collision(
-                    *item.chunk, item.shape_result.Get(), true)) {
+            if (physics_system.publish_chunk_collision(*item.chunk,
+                                                       item.shape_result.Get(),
+                                                       true,
+                                                       std::move(item.ground),
+                                                       std::move(item.column.rocks))) {
                 item.chunk->has_collision.store(true, std::memory_order_release);
                 if (succeeded_count)
                     ++(*succeeded_count);

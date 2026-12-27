@@ -23,6 +23,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -61,6 +62,9 @@ JoltRuntimeLeaseHandle acquire_jolt_runtime_lease();
 
 struct ChunkCollisionData {
     JPH::BodyID body_id;
+    // Keep the exact ground from streaming, including custom heightmaps and restored edits.
+    JPH::RefConst<JPH::Shape> ground;
+    ::luminumbra::body::ColumnRocksPtr rocks;
 };
 
 class PhysicsSystem {
@@ -108,11 +112,15 @@ public:
     // Prepare replacement geometry before removing an existing legacy collider.
     bool refresh_chunk_collision(Chunk& chunk);
     // Pure thread-safe helper to build a terrain collider shape from a prepared column.
-    static JPH::ShapeSettings::ShapeResult build_terrain_shape(const body::ViewColumn& column);
+    static JPH::ShapeSettings::ShapeResult
+    build_terrain_shape(const body::ViewColumn& column,
+                        JPH::RefConst<JPH::Shape>* ground = nullptr);
     // Main-thread publication of a prebuilt terrain shape for a legacy chunk collider.
     bool publish_chunk_collision(Chunk& chunk,
                                  const JPH::RefConst<JPH::Shape>& shape,
-                                 bool replace_existing);
+                                 bool replace_existing,
+                                 JPH::RefConst<JPH::Shape> ground = {},
+                                 body::ColumnRocksPtr rocks = {});
     bool has_body_interface() const {
         return m_body_interface != nullptr;
     }
@@ -162,6 +170,12 @@ public:
     // Owner-thread collision mode/readiness queries used by terrain refresh.
     bool simulation_collisions_enabled() const;
     bool simulation_collisions_ready() const;
+    // Refit only the rocks of the published terrain, preserving body IDs and coverage.
+    [[nodiscard]] bool refresh_grown_collisions();
+    // Published columns or streamed slabs visited by plant refits since construction.
+    [[nodiscard]] std::uint64_t grown_collision_visits() const {
+        return m_grown_collision_visits;
+    }
     void clear_simulation_collisions();
     // Const diagnostics, never session hash/save inputs. Counts actual sampled columns.
     std::size_t simulation_collision_sample_count() const;
@@ -187,7 +201,7 @@ public:
     // waits with its blocked ring edges while covered neighbours advance.
     // Regional hosts publish through the private terrain slots; nonregional hosts
     // sample the same grid directly and create no Jolt body.
-    // The same tick, edit revision and owner set returns the same lease.
+    // The same tick, terrain and trunk revisions and owner set return the same lease.
     body::PrepareOutcome prepare_collision_view(std::span<const body::OwnerRequest> owners,
                                                 std::span<const body::OwnerGroupSpan> groups,
                                                 std::uint64_t tick);
@@ -581,8 +595,14 @@ private:
     std::size_t m_live_avatar_count = 0;
     JPH::Ref<JPH::Shape> m_avatar_shape;
 
-    // Track collision bodies for loaded chunks
-    std::unordered_map<ChunkID, ChunkCollisionData> m_chunk_bodies;
+    // Keep every vertical slab of a streamed column together for sparse refits.
+    struct ColumnOrder {
+        bool operator()(ChunkID left, ChunkID right) const;
+    };
+    std::map<ChunkID, ChunkCollisionData, ColumnOrder> m_chunk_bodies;
+    std::uint64_t m_chunk_grown_revision = 0;
+    std::uint64_t m_grown_collision_visits = 0;
+    void wake_overlaps(std::span<const body::RockBox> bounds, float margin);
 
     // Batched physics queries
     BatchedPhysicsQueries m_batched_queries;

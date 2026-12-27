@@ -65,10 +65,10 @@ struct FoodUse {
 void CycleFarmSpecies(const PlayerVerbs& verbs);
 [[nodiscard]] std::optional<PlantVerb>
 UsePlantOrFood(const PlayerVerbs& verbs, const Vec3* aim, bool busy, const FoodUse& food);
-void HandleFarmingVerbs(const PlayerVerbs& verbs,
-                        ProcgenPlantState& plants,
-                        bool busy,
-                        const FoodUse& food);
+[[nodiscard]] bool HandleFarmingVerbs(const PlayerVerbs& verbs,
+                                      ProcgenPlantState& plants,
+                                      bool busy,
+                                      const FoodUse& food);
 [[nodiscard]] bool
 HandleContainerVerbs(const PlayerVerbs& verbs, const ContainerHands& hands, bool busy, double now);
 } // namespace Luminumbra::Client::App

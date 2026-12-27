@@ -544,6 +544,7 @@ ComponentCodec Hearths::Codec() {
 SessionModule Hearths::Module() {
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.components = {Codec()};
     // After the weather, the wind and the world of this tick are final.
     module.tasks = {{.id = "hearths.burn",

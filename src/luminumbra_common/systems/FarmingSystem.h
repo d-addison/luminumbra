@@ -360,6 +360,7 @@ struct FarmingController {
             auto& g = reg.get<Comp::PlantGrowthComponent>(e);
             g.stage = static_cast<std::uint8_t>(Comp::PlantStage::Sprout);
             g.growth_points = 0u;
+            reg.patch<Comp::PlantGrowthComponent>(e);
             ++cl->generations;
             cl->ripe_ticks = 0u;
         } else {

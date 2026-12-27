@@ -425,6 +425,8 @@ bool NetworkedSessionDriver::StepAgreedTick() {
     // apply_and_step(false) is terminal in lockstep. Preflight both worlds before
     // either peer consumes inputs, so resource refusal waits for the next frame.
     // The hook reuses this tick's publication and cannot spend the budget twice.
+    const world::GameSession::PlantCollisionScope host_entry(*m_impl->host_ctx.session);
+    const world::GameSession::PlantCollisionScope client_entry(*m_impl->client_ctx.session);
     bool retry = false;
     for (auto* ctx : {&m_impl->host_ctx, &m_impl->client_ctx}) {
         const bool prepared =

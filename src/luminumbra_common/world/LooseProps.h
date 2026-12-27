@@ -294,6 +294,7 @@ private:
     // Whether the island must close.
     [[nodiscard]] bool StepIsland(Island& island, const PropWorld& world, std::vector<Hit>& hits);
     void AddObstacles(Island& island, const PropWorld& world) const;
+    void TrunksChanged(const World::GrownChange& change) noexcept;
     // Empty when it is dry.
     [[nodiscard]] std::optional<PropFloat> FloatOf(const LooseProp& prop,
                                                    const PropWorld& world) const;

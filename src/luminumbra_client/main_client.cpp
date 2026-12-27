@@ -1718,11 +1718,18 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         else
             LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
     };
-    HandleFarmingVerbs(
-        verbs,
-        g_procgen,
-        at_hearth || at_prop || at_container,
-        {.body = Luminumbra::Client::App::LoneAvatar(*gameSession), .hands = nullptr, .eat = eat});
+    // A plant verb edits the registry now, not at the next tick. Publish the trunks on this
+    // frame whether or not anything is saved, so that every later save, spawn update and quit
+    // finds them settled and none of them has any effect on the simulation.
+    if (HandleFarmingVerbs(verbs,
+                           g_procgen,
+                           at_hearth || at_prop || at_container,
+                           {.body = Luminumbra::Client::App::LoneAvatar(*gameSession),
+                            .hands = nullptr,
+                            .eat = eat})) {
+        if (!gameSession->PreparePlantCollisions())
+            LUMINUMBRA_CORE_WARN("Farm: plant collisions wait for the next tick");
+    }
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -6354,12 +6361,16 @@ int main(int argc, char* argv[]) {
         gameSession.Visit(*together->world());
         // Every tick, because several can arrive in one frame and none may be missed.
         gameSession->SetBodyTickHooks(
-            {.before = {}, .after = [&, visited = together->world()](std::uint64_t) {
-                 const auto* own = together->body()->Body();
-                 if (gameSession.visiting() && own)
-                     Luminumbra::Client::HearOtherPlayers(
-                         visited->BodyRoster(), own->ledger.state().key, g_app.audio.remoteBodies);
-             }});
+            {.before = {},
+             .after =
+                 [&, visited = together->world()](std::uint64_t) {
+                     const auto* own = together->body()->Body();
+                     if (gameSession.visiting() && own)
+                         Luminumbra::Client::HearOtherPlayers(visited->BodyRoster(),
+                                                            own->ledger.state().key,
+                                                            g_app.audio.remoteBodies);
+                 },
+             .reads_plants_only = true});
         finish_world_entry(true);
         entry_water_prepared = true; // The host's water arrived with the world.
         SetGameState(window, gameStateManager, GameState::WORLD_LOADING);
@@ -7355,7 +7366,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
 
-            case GameState::IN_GAME:
+            case GameState::IN_GAME: {
                 if (gameSession.visiting()) {
                     // The visit steps this world. Only send input and look at the result.
                     if (g_localPlayer) {
@@ -7419,6 +7430,7 @@ int main(int argc, char* argv[]) {
                 }
                 // Prepare before the local character driver as well as the rigid-body
                 // step below. Render camera/streaming inputs never enter this horizon.
+                const Luminumbra::world::GameSession::PlantCollisionScope admission(*gameSession);
                 if (!scenario_config.temporal_audit && advance_frame_simulation &&
                     !scenario_config.networked_session_smoke()) {
                     if (gameSession->SimulationHostIntegrationEnabled() && g_localPlayer) {
@@ -7858,6 +7870,7 @@ int main(int argc, char* argv[]) {
                     } // end !networked_session_smoke default-tick guard
                 }
                 break;
+            }
             case GameState::MAIN_MENU:
                 break;
             case GameState::EXITING:

@@ -14,6 +14,10 @@
 #include <string_view>
 #include <vector>
 
+namespace Luminumbra::World {
+struct GrownChange;
+}
+
 namespace Luminumbra::world {
 
 class GameSession;
@@ -115,6 +119,11 @@ struct SessionModule {
     // Set this if every peer needs the same content, as for a package that players install.
     // It covers that content, and joins compare it. Zero for a module that the build fixes.
     std::uint64_t content_digest = 0;
+    // By default a task may write plant components directly. Opt in only if every plant
+    // edit uses registry signals (including patch for in-place writes), or there are none.
+    bool reports_plant_edits = false;
+    // Discard derived collision state before the next consumer or checkpoint. Owner thread.
+    void (*grown_changed)(void*, const World::GrownChange&) noexcept = nullptr;
 };
 
 enum class SessionModuleResult {

@@ -127,6 +127,7 @@
 #include "luminumbra_common/world/FarWantedSet.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/SceneSolids.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/TerrainSpawn.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -17089,15 +17090,27 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedCallbackAllocatorStopsTheFrameAfterF
     JobSystem jobs;
     jobs.startup(1);
     GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    session.SetSceneSolidSource([](const auto&) {
+        return std::make_shared<Luminumbra::World::SceneSolids>(
+            Luminumbra::World::SolidShapes{},
+            [](int, int) { return std::vector<luminumbra::body::RockPose>{}; });
+    });
     auto ledger = ScheduledFieldLedger(std::uint64_t{31}, {{kFieldOwner, RegionState::Active}});
     std::uint64_t identity = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(identity));
     ASSERT_NO_FATAL_FAILURE(ExhaustPersistentAllocator(ledger));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, identity);
+    auto& genome = session.GetRegistry().get<C::PlantGenomeComponent>(plant);
+    genome.genes[static_cast<std::size_t>(C::PlantGene::MaxScale)] = 1;
+    ASSERT_FALSE(session.GetWorldSystem()->collision_rocks(2, 2));
     int later_callbacks = 0;
     session.GetSimulationEventBus().subscribe([&](const auto&) {
         EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
+        auto& raw = static_cast<entt::registry&>(session.GetRegistry());
+        auto& growth = raw.get<C::PlantGrowthComponent>(plant);
+        growth.species_id = 77;
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
         EXPECT_EQ(session.SpawnGroundObject(1, 32000, 0, 32000, 0, 0), 0u);
     });
     session.GetSimulationEventBus().subscribe([&](const auto&) { ++later_callbacks; });
@@ -17110,6 +17123,7 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedCallbackAllocatorStopsTheFrameAfterF
     }
     EXPECT_EQ(session.GetSimulationTickCount(), 32u);
     EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
+    EXPECT_TRUE(session.GetWorldSystem()->collision_rocks(2, 2));
     EXPECT_EQ(session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick, 32u);
     EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(),
               ActiveRegionLedger::kPersistentIdLimit);
@@ -23191,6 +23205,160 @@ TEST(SurfaceQuery, SuspendedSphereContinuationRetainsMotionAndActivity) {
             ExpectPositionBits(target.get_body_position(ids[0]), start);
         }
     }
+}
+
+TEST(SurfaceQuery, SuspendedSleeperLosesTrunkSupportBeforeContinuationAndReadmission) {
+    namespace W = Luminumbra::World;
+    auto world = MakeSimulationCollisionWorld();
+    auto solids = std::make_shared<W::SceneSolids>(
+        W::SolidShapes{}, [](int, int) { return std::vector<luminumbra::body::RockPose>{}; });
+    world->set_scene_solids(solids);
+    const W::GrownTrunk support{1, {4, 8, 4}, 0.5f, 3};
+    const W::GrownTrunk untouched{2, {12, 8, 4}, 0.5f, 3};
+    solids->SetGrown({support, untouched});
+    PhysicsSystem source, restored;
+    source.startup();
+    source.set_world_system(world.get());
+    const auto sphere = source.create_dynamic_sphere({4, 11.3f, 4}, {}, 0.2f);
+    const auto other = source.create_dynamic_sphere({12, 11.3f, 4}, {}, 0.2f);
+    ASSERT_FALSE(sphere.IsInvalid());
+    ASSERT_FALSE(other.IsInvalid());
+    constexpr float dt = 1.0f / 60;
+    ASSERT_TRUE(source.prepare_simulation_collisions({}, 1));
+    for (int step = 0; step < 180; ++step)
+        source.update(dt);
+    ASSERT_FALSE(source.body_is_active(sphere));
+    ASSERT_FALSE(source.body_is_active(other));
+    const auto asleep = source.get_body_position(sphere);
+    ASSERT_NEAR(asleep.y, 11.2f, 0.1f);
+
+    // Fourteen disjoint rings leave no room for either sphere's column.
+    std::array<glm::vec3, 14> anchors{};
+    for (std::size_t i = 0; i < anchors.size(); ++i)
+        anchors[i] = {160.0f * static_cast<float>(i + 1), 8, 8};
+    ASSERT_TRUE(source.prepare_simulation_collisions(anchors, 2));
+    source.update(dt);
+    PhysicsSystem::BodyOwnerState waiting;
+    ASSERT_TRUE(source.capture_body_owner(sphere, waiting));
+    ASSERT_TRUE(waiting.suspended);
+    ASSERT_FALSE(waiting.was_active);
+    const auto visits = source.grown_collision_visits();
+    solids->SetGrown({untouched});
+    ASSERT_TRUE(source.refresh_grown_collisions());
+    EXPECT_EQ(source.grown_collision_visits(), visits);
+    source.update(dt);
+    ExpectPositionBits(source.get_body_position(sphere), asleep);
+    PhysicsSystem::BodySetState owners;
+    PhysicsSystem::SimulationTerrainState terrain;
+    ASSERT_TRUE(source.capture_body_owners(owners));
+    ASSERT_TRUE(source.capture_simulation_terrain(terrain));
+    ASSERT_EQ(owners.owners.size(), 2u);
+    EXPECT_TRUE(owners.owners[0].suspended);
+    EXPECT_TRUE(owners.owners[0].was_active);
+    EXPECT_TRUE(owners.owners[1].suspended);
+    EXPECT_FALSE(owners.owners[1].was_active);
+
+    restored.startup();
+    restored.set_world_system(world.get());
+    ASSERT_TRUE(restored.restore_simulation_terrain(terrain));
+    std::array<JPH::BodyID, 2> ids{};
+    ASSERT_TRUE(restored.restore_body_owners(owners, ids));
+    ASSERT_EQ(ids[0], sphere);
+    ASSERT_EQ(ids[1], other);
+    for (auto* physics : {&source, &restored}) {
+        ASSERT_TRUE(physics->prepare_simulation_collisions({}, 3));
+        physics->update(dt);
+        EXPECT_TRUE(physics->body_is_active(sphere));
+        EXPECT_FALSE(physics->body_is_active(other));
+        for (int step = 0; step < 60; ++step)
+            physics->update(dt);
+        EXPECT_LT(physics->get_body_position(sphere).y, 9);
+        EXPECT_NEAR(physics->get_body_position(other).y, 11.2f, 0.1f);
+    }
+}
+
+namespace {
+// Two sleeping spheres wait outside every published column; the trunk under the first one is
+// removed, then `later` unrelated publications follow before physics reads any of them.
+struct MissedPublications {
+    bool first_woken = false;
+    bool second_woken = false;
+    bool first_falls = false;
+    bool second_stays = false;
+};
+
+MissedPublications RunMissedPublications(int later) {
+    namespace W = Luminumbra::World;
+    auto world = MakeSimulationCollisionWorld();
+    auto solids = std::make_shared<W::SceneSolids>(
+        W::SolidShapes{}, [](int, int) { return std::vector<luminumbra::body::RockPose>{}; });
+    world->set_scene_solids(solids);
+    const W::GrownTrunk support{1, {4, 8, 4}, 0.5f, 3};
+    const W::GrownTrunk untouched{2, {12, 8, 4}, 0.5f, 3};
+    const W::GrownTrunk distant{3, {40, 8, 40}, 0.5f, 3};
+    solids->SetGrown({support, untouched});
+    PhysicsSystem physics;
+    physics.startup();
+    physics.set_world_system(world.get());
+    const auto first = physics.create_dynamic_sphere({4, 11.3f, 4}, {}, 0.2f);
+    const auto second = physics.create_dynamic_sphere({12, 11.3f, 4}, {}, 0.2f);
+    constexpr float dt = 1.0f / 60;
+    EXPECT_TRUE(physics.prepare_simulation_collisions({}, 1));
+    for (int step = 0; step < 180; ++step)
+        physics.update(dt);
+    std::array<glm::vec3, 14> anchors{};
+    for (std::size_t i = 0; i < anchors.size(); ++i)
+        anchors[i] = {160.0f * static_cast<float>(i + 1), 8, 8};
+    EXPECT_TRUE(physics.prepare_simulation_collisions(anchors, 2));
+    physics.update(dt);
+    PhysicsSystem::BodyOwnerState waiting;
+    EXPECT_TRUE(physics.capture_body_owner(first, waiting));
+    EXPECT_TRUE(waiting.suspended);
+    EXPECT_FALSE(waiting.was_active);
+
+    solids->SetGrown({untouched});
+    for (int i = 0; i < later; ++i) {
+        std::vector<W::GrownTrunk> trunks{untouched};
+        if (i % 2 == 0)
+            trunks.push_back(distant);
+        solids->SetGrown(trunks);
+    }
+    EXPECT_TRUE(physics.refresh_grown_collisions());
+
+    MissedPublications result;
+    PhysicsSystem::BodyOwnerState owner;
+    EXPECT_TRUE(physics.capture_body_owner(first, owner));
+    result.first_woken = owner.was_active;
+    EXPECT_TRUE(physics.capture_body_owner(second, owner));
+    result.second_woken = owner.was_active;
+    EXPECT_TRUE(physics.prepare_simulation_collisions({}, 3));
+    for (int step = 0; step < 61; ++step)
+        physics.update(dt);
+    result.first_falls = physics.get_body_position(first).y < 9;
+    result.second_stays = std::abs(physics.get_body_position(second).y - 11.2f) < 0.1f;
+    physics.shutdown();
+    return result;
+}
+} // namespace
+
+// The reader missed a publication, so the last change alone no longer names what it missed.
+TEST(SurfaceQuery, SuspendedSleeperLosesTrunkRemovedBeforeALaterPublicationItMissed) {
+    const auto result = RunMissedPublications(2);
+    EXPECT_TRUE(result.first_woken);
+    EXPECT_TRUE(result.first_falls);
+    // Only the sphere over the removed trunk wakes; the other keeps sleeping on its own.
+    EXPECT_FALSE(result.second_woken);
+    EXPECT_TRUE(result.second_stays);
+}
+
+// When the history no longer reaches back to the reader, every waiting body wakes.
+TEST(SurfaceQuery, SuspendedSleeperWakesWhenTheMissedHistoryIsGone) {
+    const auto result = RunMissedPublications(40);
+    EXPECT_TRUE(result.first_woken);
+    EXPECT_TRUE(result.first_falls);
+    EXPECT_TRUE(result.second_woken);
+    // Awake over a trunk that is still there, it comes to rest on it again.
+    EXPECT_TRUE(result.second_stays);
 }
 
 namespace {

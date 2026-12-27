@@ -150,8 +150,9 @@ UsePlantOrFood(const PlayerVerbs& verbs, const Vec3* aim, bool busy, const FoodU
 }
 
 // Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
-// via the deterministic FarmingSystem verbs (FarmingController).
-void HandleFarmingVerbs(const PlayerVerbs& verbs,
+// via the deterministic FarmingSystem verbs (FarmingController). These write the registry
+// between ticks. Returns whether a plant verb ran, so that the caller can publish its trunks.
+bool HandleFarmingVerbs(const PlayerVerbs& verbs,
                         ProcgenPlantState& plants,
                         bool busy,
                         const FoodUse& food) {
@@ -168,7 +169,9 @@ void HandleFarmingVerbs(const PlayerVerbs& verbs,
     auto& farming = verbs.app.hud.game->farming;
     auto& held = verbs.app.interactions;
     const auto used = UsePlantOrFood(verbs, &aim, busy, food);
+    bool tended = false;
     if (verbs.PlantPressed()) {
+        tended = true;
         PlantAtAim(verbs, aim);
     }
     // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
@@ -193,14 +196,18 @@ void HandleFarmingVerbs(const PlayerVerbs& verbs,
     const auto asked = [&](IA key, bool& previous, PlantVerb verb) {
         return verbs.Pressed(key, previous) || used == verb;
     };
-    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water) && farming.Water(registry, pick())) {
-        verbs.Play(VerbEvent::kWater, aimSnd);
+    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water)) {
+        tended = true;
+        if (farming.Water(registry, pick()))
+            verbs.Play(VerbEvent::kWater, aimSnd);
     }
-    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed) &&
-        farming.Fertilize(registry, pick())) {
-        verbs.Play(VerbEvent::kFertilize, aimSnd);
+    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed)) {
+        tended = true;
+        if (farming.Fertilize(registry, pick()))
+            verbs.Play(VerbEvent::kFertilize, aimSnd);
     }
     if (asked(IA::FarmHarvest, held.farmHarvest, PlantVerb::Harvest)) {
+        tended = true;
         const auto hr = luminumbra::game::HarvestIntoWorld(verbs.session, farming, pick());
         if (hr.harvestable) {
             verbs.Play(VerbEvent::kHarvest, aimSnd);
@@ -215,6 +222,7 @@ void HandleFarmingVerbs(const PlayerVerbs& verbs,
     if (promoted) {
         BakeProcgenPlants(plants);
     }
+    return tended;
 }
 
 // Open the container in front of the player with the use key, open the pack anywhere, and put the

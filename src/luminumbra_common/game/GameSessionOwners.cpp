@@ -47,6 +47,10 @@ bool GameSession::ProbeBodySpawn(const Vec3& anchor, std::string& error) {
         error = "Missing body plan.";
         return false;
     }
+    if (!PreparePlantCollisions()) {
+        error = "Plant collisions unavailable.";
+        return false;
+    }
     body::BodyOwnerChange::Added spawn;
     spawn.anchor = anchor;
     spawn.key.kind = body::BodyKind::Avatar;
@@ -146,6 +150,8 @@ bool GameSession::ChangeBodyOwners(
         return refuse("Body owners change only between ticks of a headless body session.");
     if (change.order.size() > body::kViewOwnerBudget)
         return refuse("Too many bodies.");
+    if (!PreparePlantCollisions())
+        return refuse("Plant collisions unavailable.");
 
     auto roster = m_bodyRoster;
     auto custody = m_bodyCustody;
