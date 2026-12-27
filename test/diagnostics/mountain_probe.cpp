@@ -1,6 +1,7 @@
 // Standalone mountain survey. Only test data and diagnostic outputs live here.
 #include "MountainSurvey.h"
 #include "world/TerrainPresetLoader.h"
+#include "world/TerrainSpawn.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,13 @@ struct Options {
     int seed = 424242;
     int size_m = 8000;
     int step_m = 16;
+    int seeds = 1;            // consecutive seeds from --seed; maps only for the first
+    double require_share = 0; // each seed must put a landmark in reach of this share of starts
+    double require_walkable = 0; // each seed must keep this share of its land walkable
+    bool require_passes = false; // every long ridge line needs two walkable passes
+    bool require_spawn = false;  // the player start must not be walled in
+    bool require_start_landmark = false; // the real start sees a landmark, not only the lattice
+    bool maps = true;
 };
 
 int Number(std::string_view input) {
@@ -47,6 +55,12 @@ Options ParseArgs(int argc, char** argv) {
         const std::string arg = argv[i];
         if (!arg.starts_with("-")) {
             options.presets.emplace_back(arg);
+        } else if (arg == "--require-passes") {
+            options.require_passes = true;
+        } else if (arg == "--require-spawn") {
+            options.require_spawn = true;
+        } else if (arg == "--require-start-landmark") {
+            options.require_start_landmark = true;
         } else if (i + 1 == argc) {
             throw std::invalid_argument("missing value for " + arg);
         } else if (arg == "--out") {
@@ -57,9 +71,20 @@ Options ParseArgs(int argc, char** argv) {
             options.size_m = Number(argv[++i]);
         } else if (arg == "--step-m") {
             options.step_m = Number(argv[++i]);
+        } else if (arg == "--seeds") {
+            options.seeds = Number(argv[++i]);
+        } else if (arg == "--require-landmarks") {
+            options.require_share = std::stod(argv[++i]);
+        } else if (arg == "--require-walkable") {
+            options.require_walkable = std::stod(argv[++i]);
         } else {
             throw std::invalid_argument("unknown argument " + arg);
         }
+    }
+    if (options.seeds < 1 || options.require_share < 0 || options.require_share > 1 ||
+        options.require_walkable < 0 || options.require_walkable > 1) {
+        throw std::invalid_argument(
+            "--seeds needs 1 or more and --require-landmarks/--require-walkable 0 to 1");
     }
     if (options.presets.empty() || options.output.empty()) {
         throw std::invalid_argument("supply at least one preset and a nonempty output directory");
@@ -173,7 +198,7 @@ void WriteProfile(const fs::path& path, const Grid& grid, std::size_t peak) {
     });
 }
 
-void Run(const Options& options, std::size_t index, JobSystem& jobs) {
+Verdict Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const auto start = std::chrono::steady_clock::now();
     const auto& path = options.presets[index];
     const auto loaded = world::LoadTerrainPreset(path, fs::path(LUMINUMBRA_SOURCE_ROOT) / "data");
@@ -203,10 +228,13 @@ void Run(const Options& options, std::size_t index, JobSystem& jobs) {
     report["size_m"] = options.size_m;
     report["requested_step_m"] = options.step_m;
     report["activation"] = Activation(generator, jobs, grid, survey);
+    report["spawn"] = Spawn(World::TerrainSpawn(generator), grid, survey);
     report["map"] = map;
     report["profile"] = profile;
-    WriteMap(options.output / map, grid);
-    WriteProfile(options.output / profile, grid, survey.peaks.front());
+    if (options.maps) {
+        WriteMap(options.output / map, grid);
+        WriteProfile(options.output / profile, grid, survey.peaks.front());
+    }
     const auto json = options.output / (prefix + ".json");
     std::ofstream output(json.string());
     output << report.dump(2) << '\n';
@@ -217,6 +245,30 @@ void Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     std::cout << json.string() << "  " << grid.cells.size() << " samples at " << grid.step << " m  "
               << elapsed.count() << " s\n";
+    const auto& spawn = report.at("spawn");
+    if (spawn.contains("landmark")) {
+        const auto& landmark = spawn.at("landmark");
+        std::cout << "  start landmark: " << (landmark.at("found").get<bool>() ? "yes" : "no");
+        if (landmark.at("found").get<bool>()) {
+            std::cout << "  path " << landmark.at("path_m").get<float>() << " m  relief "
+                      << landmark.at("relief_m").get<float>() << " m";
+        }
+        std::cout << '\n';
+    }
+    return Judge(report);
+}
+
+void Report(
+    const Options& options, const fs::path& preset, int seed, const Verdict& verdict, int& status) {
+    const Requirements required{options.require_share,
+                                options.require_walkable,
+                                options.require_passes,
+                                options.require_spawn,
+                                options.require_start_landmark};
+    for (const auto& what : Failures(verdict, required)) {
+        std::cerr << preset.string() << " seed " << seed << ": " << what << '\n';
+        status = 3;
+    }
 }
 } // namespace
 
@@ -228,7 +280,12 @@ int main(int argc, char** argv) try {
     int status = 0;
     for (std::size_t index = 0; index < options.presets.size(); ++index) {
         try {
-            Run(options, index, jobs);
+            for (int k = 0; k < options.seeds; ++k) {
+                auto each = options;
+                each.seed += k;
+                each.maps = k == 0;
+                Report(options, options.presets[index], each.seed, Run(each, index, jobs), status);
+            }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             status = 1;
@@ -238,6 +295,8 @@ int main(int argc, char** argv) try {
 } catch (const std::exception& error) {
     std::cerr << error.what()
               << "\nusage: mountain_probe [--out DIR] [--seed N] "
-                 "[--size-m N] [--step-m N] PRESET.json ...\n";
+                 "[--size-m N] [--step-m N] [--seeds N] [--require-landmarks SHARE] "
+                 "[--require-walkable SHARE] [--require-passes] "
+                 "[--require-spawn] [--require-start-landmark] PRESET.json ...\n";
     return 2;
 }

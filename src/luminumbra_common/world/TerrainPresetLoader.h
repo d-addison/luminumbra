@@ -10,6 +10,7 @@
 // Biome and feature blocks retain their content controls. Unknown keys warn;
 // retired algorithm selectors are errors.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -42,10 +43,30 @@ struct TerrainShapingPreset {
     float peaks_amplitude = 90.0f;
     float domain_warp_amplitude = 30.0f;
     float domain_warp_frequency = 0.006f;
+    float ridge_amplitude = 0.0f;
+    float ridge_frequency = 0.0012f;
+    float ridge_width = 0.5f;
+    float ridge_variation = 0.0f;
+    float gorge_depth = 0.0f;
+    float gorge_frequency = 0.0010f;
+    float gorge_width = 0.4f;
+    float gorge_variation = 0.0f;
+    float crease_onset = -0.2f;
     std::vector<std::array<float, 2>> continental_spline;
     std::vector<std::array<float, 2>> erosion_spline;
     std::vector<std::array<float, 2>> peaks_spline;
 };
+
+// Steepness index of one crease term: size (crest rise or floor depth, metres) times
+// noise frequency over belt width. The steepest face of a belt is about 2 (crest) or
+// 2.1 (gorge wall) times this index times the gradient of the belt noise, which is of
+// order one to three. Past the limit below the faces stand as walls over most of a
+// belt's width, so the loader warns; the cross-setting bound is measured on the
+// finished map by mountain_probe (--require-walkable). Candidates sit near 0.5.
+inline constexpr float kCreaseSlopeIndexWarn = 1.0f;
+inline float CreaseSlopeIndex(float size, float frequency, float width) {
+    return size * frequency / std::max(width, 1e-3f);
+}
 
 // generation_params.biomes. A preset opts INTO biomes by naming a
 // table: "biomes": {"table": "common/biomes.json"}. The table path is relative

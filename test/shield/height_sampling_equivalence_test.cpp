@@ -60,8 +60,10 @@ TEST(HeightSamplingCatalog, CoversEveryShippingPreset) {
     EXPECT_EQ(actual, expected);
 }
 
-TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBoundaries) {
-    const auto loaded = Luminumbra::world::LoadTerrainPreset(PresetPath(GetParam()));
+// One preset, every sampling route: generated grids (steps 1 and 2), the position-array
+// batch, and the scalar query agree to the bit across chunk, hydro, and lake boundaries.
+void ExpectRoutesAgree(const Luminumbra::world::TerrainPresetLoadResult& loaded,
+                       const char* label) {
     ASSERT_TRUE(loaded.ok);
     // Footprints cross chunk, doline (110/128 m), hydro (512 m), and lake (768 m)
     // boundaries, including negative floor-division and shared corner samples.
@@ -77,7 +79,7 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
         for (const int seed : {1337, 8675309}) {
             for (const bool hydro : {false, loaded.params.hydro_enabled}) {
                 SCOPED_TRACE(::testing::Message()
-                             << GetParam() << " seed=" << seed << " hydro=" << hydro);
+                             << label << " seed=" << seed << " hydro=" << hydro);
                 auto params = loaded.params;
                 params.surface_sampling_revision = revision;
                 params.hydro_enabled = hydro;
@@ -176,9 +178,59 @@ TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBounda
     }
 }
 
+TEST_P(HeightSamplingEquivalence, MatchesGeneratedGridsAndScalarBitsAcrossBoundaries) {
+    ExpectRoutesAgree(Luminumbra::world::LoadTerrainPreset(PresetPath(GetParam())), GetParam());
+}
+
 INSTANTIATE_TEST_SUITE_P(ShippingPresets,
                          HeightSamplingEquivalence,
                          ::testing::ValuesIn(kShippingPresets));
+
+// Crease relief on: the same routes, plus the coarse sampler, with the control proven to
+// be moving heights where they are compared.
+constexpr std::array<const char*, 3> kCreasePresets{"ridgeline", "massif", "stepped"};
+
+class CreaseHeightSamplingEquivalence : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(CreaseHeightSamplingEquivalence, GridBatchScalarAndCoarseRoutesAgreeWithTheControlOn) {
+    const std::filesystem::path root = LUMINUMBRA_SOURCE_ROOT;
+    const auto loaded = Luminumbra::world::LoadTerrainPreset(
+        root / "test/fixtures/worldgen/mountains" / (std::string(GetParam()) + ".json"),
+        root / "data");
+    ASSERT_TRUE(loaded.ok);
+    ASSERT_TRUE(Luminumbra::Systems::CreaseReliefActive(loaded.params));
+    ExpectRoutesAgree(loaded, GetParam());
+
+    auto without = loaded.params;
+    without.ridge_amplitude = 0.0f;
+    without.gorge_depth = 0.0f;
+    ASSERT_FALSE(Luminumbra::Systems::CreaseReliefActive(without));
+    auto flat_rivers = loaded.params;
+    flat_rivers.rivers_enabled = false;
+    for (const int seed : {1337, 8675309}) {
+        const SHIELD_WorldSystem on(nullptr, nullptr, loaded.params, seed);
+        const SHIELD_WorldSystem off(nullptr, nullptr, without, seed);
+        const SHIELD_WorldSystem no_rivers(nullptr, nullptr, flat_rivers, seed);
+        std::size_t moved = 0;
+        for (int i = 0; i < 48; ++i) {
+            for (int j = 0; j < 48; ++j) {
+                const float x = static_cast<float>(i * 211 - 5000);
+                const float z = static_cast<float>(j * 197 - 4700);
+                const float height = on.GetTerrainHeightAt(x, z);
+                moved += Bits(height) != Bits(off.GetTerrainHeightAt(x, z));
+                // Sample step one is the scalar height; with rivers off every step is.
+                EXPECT_EQ(Bits(on.GetTerrainHeightAtCoarse(x, z, 1)), Bits(height));
+                EXPECT_EQ(Bits(no_rivers.GetTerrainHeightAtCoarse(x, z, 8)),
+                          Bits(no_rivers.GetTerrainHeightAt(x, z)));
+            }
+        }
+        EXPECT_GT(moved, 0u) << GetParam() << " seed " << seed;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(CreaseCandidates,
+                         CreaseHeightSamplingEquivalence,
+                         ::testing::ValuesIn(kCreasePresets));
 
 TEST(HeightSamplingEquivalenceStages, EachPreviouslyMissingStageChangesSampledHeights) {
     const auto loaded = Luminumbra::world::LoadTerrainPreset(PresetPath("default"));

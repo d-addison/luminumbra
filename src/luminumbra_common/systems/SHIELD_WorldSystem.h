@@ -143,6 +143,19 @@ struct TerrainGenParams {
     float peaks_amplitude = 90.0f;
     float domain_warp_amplitude = 30.0f;
     float domain_warp_frequency = 0.006f;
+    // Crease relief: long crest belts and gorges cut from zero-lines of two
+    // noise fields (seeds +13 / +15). Metres of crest rise / floor depth; zero
+    // disables the term, which then costs nothing and leaves every height
+    // bit-identical. Honoured only from the climate-terrain revision on.
+    float ridge_amplitude = 0.0f;
+    float ridge_frequency = 0.0012f;
+    float ridge_width = 0.5f;     // |noise| at which a belt flank reaches the ground
+    float ridge_variation = 0.0f; // 0..1, share of crest rise lost at saddles
+    float gorge_depth = 0.0f;
+    float gorge_frequency = 0.0010f;
+    float gorge_width = 0.4f;     // |noise| at which a gorge wall meets the plateau
+    float gorge_variation = 0.0f; // 0..1, share of depth lost at fords
+    float crease_onset = -0.2f;   // continentalness above which creases fade in
     std::vector<std::array<float, 2>> continental_spline;
     std::vector<std::array<float, 2>> erosion_spline;
     std::vector<std::array<float, 2>> peaks_spline;
@@ -249,6 +262,17 @@ struct TerrainGenParams {
     float hydro_sediment_capacity = 0.40f;
     float hydro_max_offset = 24.0f; // clamp |offset| (m)
 };
+
+// True when crease relief shapes the heights: from the climate-terrain revision on,
+// with a ridge or gorge term set. Crest tops can then fall between the five column
+// samples, so activation spans read a finer lattice (see compute_column_surface_span).
+// Every other world keeps the five-point policy bit for bit.
+inline bool CreaseReliefActive(const TerrainGenParams& params) {
+    return params.surface_sampling_revision >= kClimateTerrainRevision &&
+           (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f);
+}
+// Samples per axis of that finer lattice: four metre pitch across a 16 m column.
+inline constexpr std::size_t kCreaseSpanLattice = 5;
 
 // Immutable value data handed to far-LOD workers.  The capture owns these
 // payloads and never exposes a mutable streamed Chunk beyond the owner thread.
@@ -1977,6 +2001,12 @@ private:
     ColumnSurfaceSpan column_surface_span_from_heights(int chunk_x,
                                                        int chunk_z,
                                                        const std::array<float, 5>& heights) const;
+    // Crease-relief worlds only: the same span over a 5 x 5 lattice that contains
+    // the five-point samples (row-major, x fastest), so it never reports less.
+    ColumnSurfaceSpan column_surface_span_from_lattice(
+        int chunk_x,
+        int chunk_z,
+        const std::array<float, kCreaseSpanLattice * kCreaseSpanLattice>& heights) const;
     ColumnSurfaceSpan column_surface_span(int chunk_x, int chunk_z);
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
     void propagate_column_water_mesh_invalidations();
@@ -2204,6 +2234,10 @@ private:
     // mask, seed +12). Pure; returns `height` unchanged when cliffs disabled or
     // outside a cliff zone. Shared by the scalar + batched paths (byte-identical).
     float CliffTerracedHeight(float world_x, float world_z, float height) const;
+    // Signed metres added to the shaped height by the crease relief (ridge
+    // belts up, gorges down). Exactly 0 when both amplitudes are 0. Shared by
+    // the scalar, batched and grid paths.
+    float CreaseHeightOffset(float world_x, float world_z, float continentalness) const;
     // 2D rim depression (metres to LOWER the surface) from the nearest
     // surface-break feature, so dolines DIP the heightfield even on the
     // SDF-ignoring coarse/far path. Pure fn of (world_x, world_z, seed); returns 0

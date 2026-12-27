@@ -2225,6 +2225,15 @@ Non-finite samples fail.
 | `terrain.shaping.peaks_amplitude` | Real | 0…150 | Height | Up |
 | `terrain.shaping.domain_warp_amplitude` | Real | 0…60 | Height | Distribution |
 | `terrain.shaping.domain_warp_frequency` | Real | 0.0001…0.02 | Height | Distribution |
+| `terrain.shaping.ridge_amplitude` | Real | 0…400 | Height | Up |
+| `terrain.shaping.ridge_frequency` | Real | 0.0001…0.01 | Height | Distribution |
+| `terrain.shaping.ridge_width` | Real | 0.05…1 | Height | Up |
+| `terrain.shaping.ridge_variation` | Real | 0…1 | Height | Down |
+| `terrain.shaping.gorge_depth` | Real | 0…200 | Height | Down |
+| `terrain.shaping.gorge_frequency` | Real | 0.0001…0.01 | Height | Distribution |
+| `terrain.shaping.gorge_width` | Real | 0.05…1 | Height | Down |
+| `terrain.shaping.gorge_variation` | Real | 0…1 | Height | Up |
+| `terrain.shaping.crease_onset` | Real | -1…1 | Height | Distribution |
 | `terrain.shaping.continental_spline` | Spline | -200…200 | Height | Up |
 | `terrain.shaping.erosion_spline` | Spline | 0…2 | Spread | Up |
 | `terrain.shaping.peaks_spline` | Spline | 0…1 | Height | Up |

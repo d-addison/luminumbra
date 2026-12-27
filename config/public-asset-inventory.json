@@ -1912,6 +1912,27 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 2655,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/mountains/massif.json",
+      "sha256": "7306a1d546cd5bbc2c386589c59e1993c647b5ac51fec7ba90c240531c24909a",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2601,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/mountains/ridgeline.json",
+      "sha256": "8bc92b3481a9a8db976ecfd647c2082e6fa48f6c74dc61d79aea6b914ea88bfa",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2679,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/mountains/stepped.json",
+      "sha256": "29dac74c34054906c4eedae15352d7254d4b8d097719fe033d0904ad332a7ff2",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 49167,
       "license": "MIT",
       "path": "test/rendering/shader_scenes/references/material.ppm",

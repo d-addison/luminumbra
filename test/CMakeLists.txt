@@ -3078,6 +3078,15 @@ add_test(NAME MountainProbeSmoke
             --seed 424242 --size-m 640 --step-m 16
             "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/worldgen/mountains/bold.json")
 set_tests_properties(MountainProbeSmoke PROPERTIES LABELS "perf" TIMEOUT 120)
+add_test(NAME MountainProbeCreaseSmoke
+    COMMAND mountain_probe --out "${CMAKE_CURRENT_BINARY_DIR}/mountain-crease-smoke"
+            --seed 424242 --size-m 640 --step-m 16
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/worldgen/mountains/ridgeline.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/worldgen/mountains/massif.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/worldgen/mountains/stepped.json")
+set_tests_properties(MountainProbeCreaseSmoke PROPERTIES LABELS "perf" TIMEOUT 120)
+add_test(NAME MountainCapturePlan
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_mountain_capture_plan.py")
 
 # Manual cold-load latency diagnostic. It exercises twenty interactive loads at
 # radius 12/4 with the watchdog armed, but deliberately makes no machine-speed

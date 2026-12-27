@@ -42,12 +42,31 @@ Frequencies are in inverse metres. Spline outputs and amplitudes are in metres.
 | balanced.json | .005 | .0005 | .0009 | .0012 | 130 | 165 | off |
 | bold.json | .004 | .0004 | .0007 | .001 | 150 | 200 | off |
 
+Three further inputs switch on the crease relief terms in `terrain.shaping.*`
+(`ridge_*`, `gorge_*`, `crease_onset`). The terms are off while `ridge_amplitude` and
+`gorge_depth` are 0, so no other preset changes. They need `surface_sampling_revision`
+3 or later. A ridge belt follows a zero contour of its own noise field, rises to
+`ridge_amplitude` metres on the line and falls to nothing at `ridge_width` of the
+field. Saddles along the belt come from `ridge_variation`. A gorge is the same contour
+cut down by `gorge_depth`, with fords left by `gorge_variation`. Both are weighted by
+continentalness above `crease_onset`, so they appear on uplands only.
+
+| File | Shape | Ridge (m, 1/m, width, saddles) | Gorge (m, 1/m, width, fords) |
+| --- | --- | --- | --- |
+| ridgeline.json | long sharp ridges with side valleys | 170, .0006, .2, .55 | 45, .0012, .25, .5 |
+| massif.json | broad massifs cut by deep gorges | 60, .0004, .4, .3 | 100, .0005, .12, .7 |
+| stepped.json | terraced cliffs with hanging valleys | 60, .0005, .5, 0 | 80, .0006, .25, .8 |
+
 Source review found no value outside `world/TerrainSettings.h`. The loader's
 `ValidateSettings` rejects peak amplitudes above 150, continental outputs outside
 [-200, 200], peak outputs outside [0, 1] and non-increasing spline inputs. The bold
 candidate reaches two inclusive ceilings. The other shaping terms also affect the
 final elevation. The probe and loader test supply the repository data root
 explicitly so biome and structure dependencies resolve outside the preset catalogue.
+The loader warns when a crease term is steep enough to make walls
+(`size * frequency / width` above 1, see `CreaseSlopeIndex`); the candidates sit near
+0.5. A world with a crease term on also samples a 5-by-5 lattice at 4 m per column for
+the loaded vertical span, because the crest apex can stand above the 5-point samples.
 The loader test checks all three inputs and rejects any warning. Actual acceptance
 still needs execution.
 
@@ -64,6 +83,32 @@ mountain_probe --out survey --seed 424242 --size-m 8000 --step-m 16 \
 python3 tools/ppm_to_png.py survey/4-bold-424242-map.ppm
 python3 tools/ppm_to_png.py survey/4-bold-424242-profile.ppm
 ```
+
+`--seeds N` repeats each input over N consecutive seeds (the pictures come from the
+first). `--require-landmarks SHARE` exits with status 3 when any seed's share of starts
+with a landmark falls below SHARE, so a script can gate on it. The landmark search
+looks at every summit of the map (any local maximum above the relief minimum), not only
+the three the pictures use. `--require-walkable SHARE` gates `walkable_share_of_land`
+(dry cells under the slope limit, over all dry cells), `--require-passes` gates every
+ridge line over 1500 m having two walkable passes, and `--require-spawn` gates the
+player start (`TerrainSpawn`) carrying the player a kilometre (in a straight line) over
+connected walkable ground, or half the map on a smaller one. A gate that was asked for
+but could not measure fails, never passes: `--require-spawn` and `--require-start-landmark`
+fail when the spawn lies outside the map (`spawn.measured` is false; enlarge `--size-m`),
+and `--require-passes` fails when the map holds no ridge line over 1500 m.
+`--require-start-landmark` gates the real start: `spawn.landmark.found` must be true for
+every seed. This is the owner's rule (one great landmark in sight of every start). The
+`--require-landmarks` share is over the 128 m lattice of starts, a different and broader
+population, and does not stand in for it. `spawn.landmark` also lists, for a start without
+a landmark, how many tall summits were in range, reached on foot, at a path length of 400
+to 900 m, and in sight, so the blocking step shows. The report holds all of these under `walkable_share_of_land`,
+`walkable_components`, `passes` and `spawn`. None of the gates is wired into a CTest
+until a native run has set the floor; the crease candidates are expected to stay near
+0.9 of land walkable with every ridge line passable.
+
+The landmark `examples` run from the shortest walk to the longest, four evenly spread
+by walk length; the capture plan takes its valley view from the lower half and its
+distant view from the longest.
 
 Each input produces indexed JSON and two binary P6 pictures. The map runs west to east
 and negative to positive Z down the page. Water is blue. All maps share the same
@@ -103,6 +148,32 @@ Larger areas can cost more cold hydro and lake work even at a coarser pitch.
   opposite edges, using cardinal steps. It includes detours but excludes loops.
   The 8 × 8 evenly spaced starts count as reachable only in the winning component.
   Smaller grids use at most one start per cell. No crossing gives zero reachable.
+
+## Slope histogram, passes and landmarks
+
+- `slope_histogram` is the share of samples in each 5° bin (18 bins), same slope as
+  above, so bins at 50° and over are not walkable.
+- A pass is a saddle: the cell where two separate regions of land above 80 m first
+  join when heights are taken from the top down. Its prominence is the lower region's
+  top minus the saddle height; only saddles with at least 40 m prominence count. A
+  saddle is walkable when a walkable path joins its two sides. `passes` reports all
+  saddles, walkable ones, counts per range and how many ranges longer than 1.5 km
+  have at least two walkable passes.
+- A landmark for a start is a summit at least 100 m above the start, with a walkable
+  path of 400 to 900 m to it and a clear line of sight from eye height (terrain read by
+  bilinear interpolation along the line, so a start on a slope is not blocked by the
+  rounding of the cell it looks over). Starts are a
+  128 m lattice of walkable cells at least 900 m from the map edge. `landmarks`
+  reports the share of starts with one, the share with 100 m of relief within 300 m,
+  the path length distribution and the first start that lacks one. No upper height
+  limit applies, so taller landmarks later pass the same check. `examples` lists the
+  first starts that have one, with the summit and walking distance.
+
+`python3 tools/mountain_capture_plan.py survey/1-ridgeline-424242.json
+test/fixtures/worldgen/mountains/ridgeline.json --out shots/ridgeline` writes six
+matched scene files (valley floor, pass, summit, distant, dusk, mist) and a
+`commands.txt` of native capture commands for one report. Each camera stands on ground
+the survey sampled. It runs nothing. The commands pass `--hidden-window`.
 
 ## Vertical chunk cost
 

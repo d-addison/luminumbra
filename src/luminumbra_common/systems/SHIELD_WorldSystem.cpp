@@ -1900,6 +1900,14 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     //  cliffs: terrace the shaped height inside cliff zones (byte-identical
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
     if (complete_shaping) {
+        // Crease relief first, so terracing and carving act on the final crest and floor.
+        // Adding zero would turn a -0.0 height into +0.0, so a world with the control off
+        // (or outside its gate) keeps the exact bits it had before the control existed.
+        if (climate_terrain) {
+            const float crease = CreaseHeightOffset(world_x, world_z, noise.continentalness);
+            if (crease != 0.0f)
+                terrain_height += crease;
+        }
         terrain_height = CliffTerracedHeight(world_x, world_z, terrain_height);
     }
     sample.pre_island_height = terrain_height;
@@ -2569,6 +2577,57 @@ bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
         return false;
     const float bed = GetTerrainHeightAt(world_pos.x, world_pos.z);
     return world_pos.y >= bed && surface > bed + margin;
+}
+
+float SHIELD_WorldSystem::CreaseHeightOffset(float world_x,
+                                             float world_z,
+                                             float continentalness) const {
+    const bool ridges = m_params.ridge_amplitude > 0.0f;
+    const bool gorges = m_params.gorge_depth > 0.0f;
+    if (!ridges && !gorges) {
+        return 0.0f;
+    }
+    const float gate =
+        glm::smoothstep(m_params.crease_onset, m_params.crease_onset + 0.3f, continentalness);
+    if (gate <= 0.0f) {
+        return 0.0f;
+    }
+    float offset = 0.0f;
+    if (ridges) {
+        // Crest belts follow the zero-line of one noise field: a sharp crest with
+        // concave flanks. A slower field lowers stretches of the crest into saddles.
+        const float f = m_params.ridge_frequency;
+        const float line =
+            m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 13);
+        const float t =
+            std::clamp(std::abs(line) / std::max(m_params.ridge_width, 1e-3f), 0.0f, 1.0f);
+        float crest = (1.0f - t) * (1.0f - t);
+        if (m_params.ridge_variation > 0.0f && crest > 0.0f) {
+            const float slow = m_continentalness_generator->GenSingle2D(
+                world_x * f * 0.3f, world_z * f * 0.3f, m_seed + 14);
+            const float high = glm::smoothstep(-0.25f, 0.25f, slow);
+            crest *= 1.0f - m_params.ridge_variation * (1.0f - high);
+        }
+        offset += m_params.ridge_amplitude * crest * gate;
+    }
+    if (gorges) {
+        // Gorges follow the zero-line of a second field: flat floor, steep walls.
+        // A slower field raises stretches of the floor into fords.
+        const float f = m_params.gorge_frequency;
+        const float line =
+            m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 15);
+        const float t =
+            std::clamp(std::abs(line) / std::max(m_params.gorge_width, 1e-3f), 0.0f, 1.0f);
+        float cut = 1.0f - glm::smoothstep(0.3f, 1.0f, t);
+        if (m_params.gorge_variation > 0.0f && cut > 0.0f) {
+            const float slow = m_continentalness_generator->GenSingle2D(
+                world_x * f * 0.3f, world_z * f * 0.3f, m_seed + 16);
+            const float ford = glm::smoothstep(0.25f, 0.55f, slow);
+            cut *= 1.0f - m_params.gorge_variation * ford;
+        }
+        offset -= m_params.gorge_depth * cut * gate;
+    }
+    return offset;
 }
 
 float SHIELD_WorldSystem::CliffTerracedHeight(float world_x, float world_z, float height) const {
@@ -3887,6 +3946,24 @@ SHIELD_WorldSystem::compute_column_surface_span(int chunk_x, int chunk_z) const 
     const float center_x = base_x + CHUNK_SIZE_X * 0.5f;
     const float center_z = base_z + CHUNK_SIZE_Z * 0.5f;
 
+    // A crest line can pass between the five samples and stand more than a chunk
+    // above all of them. Read the finer lattice there; other worlds keep five points.
+    if (CreaseReliefActive(m_params)) {
+        constexpr std::size_t n = kCreaseSpanLattice;
+        constexpr float pitch = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(n - 1);
+        static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z && n % 2 == 1);
+        std::array<float, n * n> lattice_xs{}, lattice_zs{}, lattice_heights{};
+        for (std::size_t j = 0; j < n; ++j) {
+            for (std::size_t i = 0; i < n; ++i) {
+                lattice_xs[j * n + i] = base_x + pitch * static_cast<float>(i);
+                lattice_zs[j * n + i] = base_z + pitch * static_cast<float>(j);
+            }
+        }
+        ComputeShapedHeightsAtPositionsImpl<true>(
+            lattice_xs.data(), lattice_zs.data(), lattice_xs.size(), lattice_heights.data(), true);
+        return column_surface_span_from_lattice(chunk_x, chunk_z, lattice_heights);
+    }
+
     // batch the 5 footprint height samples (center + 4
     // corners) through the SIMD position-array path instead of 5 scalar
     // GenSingle2D sweeps. Revision 2 uses the complete shared shaping; revision 1
@@ -3927,6 +4004,27 @@ SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_fr
     return span;
 }
 
+SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_from_lattice(
+    int chunk_x,
+    int chunk_z,
+    const std::array<float, kCreaseSpanLattice * kCreaseSpanLattice>& heights) const {
+    constexpr std::size_t n = kCreaseSpanLattice;
+    // Centre and corners keep the five-point meaning for center_y and the biome.
+    ColumnSurfaceSpan span = column_surface_span_from_heights(chunk_x,
+                                                              chunk_z,
+                                                              {heights[(n / 2) * n + n / 2],
+                                                               heights[0],
+                                                               heights[n - 1],
+                                                               heights[(n - 1) * n],
+                                                               heights[n * n - 1]});
+    const float center_x = static_cast<float>(chunk_x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f;
+    const float center_z = static_cast<float>(chunk_z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f;
+    const auto [lowest, highest] = std::minmax_element(heights.begin(), heights.end());
+    span.min_y = world_to_chunk_coords(Vec3(center_x, *lowest, center_z)).y;
+    span.max_y = world_to_chunk_coords(Vec3(center_x, *highest, center_z)).y;
+    return span;
+}
+
 void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& chunk) {
     const auto coords = chunk.get_coords();
     m_activation_index.content_changed(coords);
@@ -3949,6 +4047,20 @@ void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& 
     // noise again on the next activation. Loaded/edited maps never take this path.
     (void)m_activation_index.surface_span(coords.x, coords.z, [&](int x, int z) {
         const auto& heights = chunk.heightmap_data;
+        if (CreaseReliefActive(m_params)) {
+            // The same lattice compute_column_surface_span reads, taken from the
+            // one-metre heightmap: pitch four, so every fourth row and column.
+            constexpr std::size_t n = kCreaseSpanLattice;
+            constexpr std::size_t pitch = CHUNK_SIZE_X / (n - 1);
+            static_assert(CHUNK_SIZE_X % (n - 1) == 0 && CHUNK_SIZE_X == CHUNK_SIZE_Z);
+            std::array<float, n * n> lattice{};
+            for (std::size_t j = 0; j < n; ++j) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    lattice[j * n + i] = heights[j * pitch * kWidth + i * pitch];
+                }
+            }
+            return column_surface_span_from_lattice(x, z, lattice);
+        }
         const std::array<float, 5> samples{heights[(CHUNK_SIZE_Z / 2) * kWidth + CHUNK_SIZE_X / 2],
                                            heights[0],
                                            heights[kWidth - 1],
