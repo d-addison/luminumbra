@@ -36,9 +36,8 @@ constexpr float kLevelGround = 0.35f;  // metres between the corners of its plac
 constexpr std::int64_t kStepMm = 300;
 // Two containers beside one structure keep this far apart (on both axes).
 constexpr std::int32_t kApartMm = 2000;
-// Waterside cells that are looked at in one pass, and wet probes that are searched in a cell.
-// Both only bound the work of one pass; neither changes which place a cell has.
-constexpr std::size_t kBankCellsPerPass = 2;
+// Wet probes that are searched in a waterside cell. This only bounds the work of one lookup; it
+// never changes which place a cell has. (The cells per pass are `BankLookups`.)
 constexpr std::size_t kBankProbesSearched = 3;
 constexpr std::uint32_t kTagMask = (1u << 14) - 1;
 
@@ -1046,43 +1045,77 @@ std::optional<std::vector<Containers::ItemStack>> WorldContainers::StageLoot(
     auto rng = luminumbra::core::DeterministicRng::for_module(
         static_cast<std::uint64_t>(seed), "luminumbra", "container_loot", site_seed, 0);
     const auto* source = m_session->GetRegistry().ctx().find<simulation::PlantIdentitySource>();
-    std::vector<Containers::ItemStack> staged;
+    // The state of one recovered row for a given serial; empty when no item takes it.
+    const auto recovered_state = [&](const luminumbra::game::ItemDefinition& item,
+                                     const luminumbra::game::ContainerLoot& loot,
+                                     std::uint64_t serial) -> std::optional<Containers::ItemState> {
+        Containers::ItemState state;
+        if (item.cell) {
+            state.cell = {.serial = serial,
+                          .charge = static_cast<std::uint16_t>(loot.charge),
+                          .damaged = static_cast<std::uint8_t>(loot.damaged ? 1 : 0)};
+        } else {
+            state.tool_serial = serial;
+            state.condition = static_cast<std::uint8_t>(loot.condition);
+            state.made_tick = 0;
+        }
+        if (!item.Accepts(state, 0))
+            return std::nullopt;
+        return state;
+    };
+    // First every draw, in order, with nothing spent: whatever the world cannot give leaves it as
+    // it was. A refused site must not use up serials, for it is asked again by the next pass unless
+    // it is marked, and a failed attempt in the middle would have spent the serials before it.
+    struct Row {
+        const luminumbra::game::ItemDefinition* item = nullptr;
+        const luminumbra::game::ContainerLoot* loot = nullptr;
+        std::uint32_t count = 0;
+        bool individual = false;
+    };
+    std::vector<Row> rows;
+    std::uint64_t serials = 0;
     for (const auto& loot : rule.loot) {
         // Every entry draws, whatever becomes of it, so a later entry never shifts an earlier one.
         const auto count =
             loot.min + static_cast<std::uint32_t>(rng.next_u64() % (loot.max - loot.min + 1u));
         const auto* item = m_session->Items()->FindByContainerId(loot.item);
         const auto* traits = m_catalogue->tables->items.Find(loot.item);
-        if (count == 0 || !item || !traits) {
+        Row row{item, &loot, count, false};
+        if (count == 0 || !item || !traits)
+            row.item = nullptr;
+        else if (loot.recovered) {
+            // Any serial shows whether the item takes this state at all.
+            if (!recovered_state(*item, loot, 1))
+                return std::nullopt;
+            row.individual = true;
+            ++serials;
+        }
+        rows.push_back(row);
+    }
+    // The serials of the items, and the identity of the container that holds them.
+    if (serials != 0 && (!source || source->ledger->next_persistent_id() >
+                                        ActiveRegionLedger::kPersistentIdLimit - (serials + 1)))
+        return std::nullopt;
+
+    std::vector<Containers::ItemStack> staged;
+    for (const auto& row : rows) {
+        if (!row.item) {
             staged.emplace_back();
-            continue;
-        }
-        if (!loot.recovered) {
-            // A fresh state is never an individual item: only the recovered rows below make one.
-            staged.push_back(item->NewState(m_tick).Fits(traits->state_kind)
-                                 ? Containers::ItemStack{loot.item, count, item->NewState(m_tick)}
-                                 : Containers::ItemStack{});
-            continue;
-        }
-        const auto identity =
-            source ? simulation::AllocateSimulationIdentity(*source->ledger) : std::nullopt;
-        if (!identity)
-            return std::nullopt;
-        Containers::ItemState state;
-        if (item->cell) {
-            state.cell = {.serial = identity->id,
-                          .charge = static_cast<std::uint16_t>(loot.charge),
-                          .damaged = static_cast<std::uint8_t>(loot.damaged ? 1 : 0)};
-            if (!item->Accepts(state, 0))
-                return std::nullopt;
+        } else if (!row.individual) {
+            // A fresh state is never an individual item: only the recovered rows make one.
+            const auto* traits = m_catalogue->tables->items.Find(row.loot->item);
+            staged.push_back(
+                row.item->NewState(m_tick).Fits(traits->state_kind)
+                    ? Containers::ItemStack{row.loot->item, row.count, row.item->NewState(m_tick)}
+                    : Containers::ItemStack{});
         } else {
-            state.tool_serial = identity->id;
-            state.condition = static_cast<std::uint8_t>(loot.condition);
-            state.made_tick = 0;
-            if (!item->Accepts(state, 0))
+            const auto identity = simulation::AllocateSimulationIdentity(*source->ledger);
+            const auto state =
+                identity ? recovered_state(*row.item, *row.loot, identity->id) : std::nullopt;
+            if (!state)
                 return std::nullopt;
+            staged.push_back({row.loot->item, 1, *state});
         }
-        staged.push_back({loot.item, 1, state});
     }
     return staged;
 }
@@ -1094,6 +1127,7 @@ void WorldContainers::PlaceNearPlayers() {
     if (m_unfitSeed != world->get_seed()) {
         m_unfit.clear();
         m_banks.clear();
+        m_bankLookups.Clear();
     }
     m_unfitSeed = world->get_seed();
     const auto walkers = Walkers(*m_session);
@@ -1113,8 +1147,13 @@ void WorldContainers::PlaceNearPlayers() {
             std::vector<Containers::ItemStack>{}};
         if (rule)
             staged = StageLoot(*rule, site_seed, world->get_seed());
-        if (!staged)
-            return false;
+        if (!staged) {
+            // This site cannot be stocked (the world has no identities left for it, or its rule
+            // names a state that no item takes). Nothing was spent, and it is left alone from
+            // then on; the places after it still get their turn.
+            m_unfit.insert(kind);
+            return m_placed.size() < kMaxContainers;
+        }
         const auto id = Place(container, spot.position_mm, spot.quarter_turns, key);
         auto* state = id == 0 ? nullptr : Mutable(*Find(id));
         if (!state) {
@@ -1202,7 +1241,7 @@ void WorldContainers::PlaceNearPlayers() {
                                    static_cast<std::int32_t>(cz * size)}});
         }
     }
-    std::size_t looked = 0;
+    m_bankLookups.BeginPass(m_tick);
     for (const auto& kind : cells) {
         if (m_unfit.contains(kind) || StandsAt(kind))
             continue;
@@ -1212,12 +1251,15 @@ void WorldContainers::PlaceNearPlayers() {
             continue;
         auto found = m_banks.find(kind);
         if (found == m_banks.end()) {
-            if (looked++ >= kBankCellsPerPass)
+            if (!m_bankLookups.May(kind))
                 continue;
             Spot spot;
             const auto result = FindBank(*world, *rule, kind.second[0], kind.second[1], spot);
-            if (result == BankSearch::NotReady)
+            if (result == BankSearch::NotReady) {
+                m_bankLookups.NotReady(kind);
                 continue;
+            }
+            m_bankLookups.Decided(kind);
             found =
                 m_banks
                     .emplace(kind,
@@ -1317,6 +1359,7 @@ ComponentCodec WorldContainers::Codec() {
             own.m_placed.clear();
             own.m_unfit.clear();
             own.m_banks.clear();
+            own.m_bankLookups.Clear();
             static_cast<void>(own.m_events.Drain());
             for (const auto& record : records) {
                 PlacedContainer placed;

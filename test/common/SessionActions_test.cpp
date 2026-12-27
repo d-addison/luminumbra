@@ -1292,17 +1292,26 @@ TEST_F(SessionActionsTest, ACheckpointCannotGiveAGroundItemToAVisitorToo) {
     Drop(at);
     ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
     const auto held = Support::Value(Hands(1).items.front());
-    ASSERT_TRUE(session->ReturnGroundObject(held));
+    // Capture the clean checkpoint before tampering with the live ground store.
     RuntimeCheckpointReport report;
     std::string checkpoint;
     const auto captured = RuntimeCheckpoint::Capture(*session, report);
     ASSERT_TRUE(captured) << report.error;
     ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+
+    // A live world that holds the same item both on the ground and in a visitor's hand is
+    // refused at capture time, and a forged checkpoint carrying both is refused at restore time.
+    ASSERT_TRUE(session->ReturnGroundObject(held));
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(*session, report));
+    const auto ground = session->GetGroundObjects().serialize();
+    ASSERT_FALSE(ground.empty());
+    ASSERT_TRUE(Support::ReplaceCheckpointMember(checkpoint, 4, ground));
     SessionPlayers joined;
     auto receiver = Support::SessionBodyWorld(root.root_string(), jobs, joined, Species());
     const auto copy =
         RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report);
     EXPECT_FALSE(copy);
+    EXPECT_NE(report.error.find("visitor item"), std::string::npos) << report.error;
     EXPECT_TRUE(joined.roster().entries().empty());
     EXPECT_EQ(joined.actions().Find(1), nullptr);
 }
@@ -1339,7 +1348,8 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, static_cast<char>(FirstUnknownKind()))))
         << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::Spoiled) + 1)))
+    EXPECT_FALSE(
+        hands.Restore(damaged(kFirst + 13, static_cast<char>(kLastSessionActionResult) + 1)))
         << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
@@ -1626,15 +1636,25 @@ TEST_F(SessionActionsTest, HandsSavedBeforeCellsOpenWithNoCellAndNothingElseChan
 }
 
 TEST_F(SessionActionsTest, FlightsKeepACellAndFlightsFromBeforeCellsOpenWithNone) {
-    ThrownItems flights;
+    std::string error;
+    const auto items = luminumbra::game::ItemCatalogue::Installed(
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+    ASSERT_TRUE(items) << error;
+    const auto* cell = items->CellItem();
+    ASSERT_NE(cell, nullptr);
+    session->SetItems(items);
+    auto& flights = *session->Thrown();
     GroundObject item;
     item.id = 5;
-    item.type = 7;
+    item.type = cell->type;
     item.x_mm = 100000;
     item.y_mm = 90000;
     item.z_mm = 100000;
     item.state.cell = {
         .serial = 77, .charge = 55, .progress = 3, .damaged = 0, .last_turn_plus_one = 0};
+    ThrownItems bare;
+    EXPECT_FALSE(bare.Throw(1, item, {101000, 90000, 103000}))
+        << "a serialized cell cannot fly without a catalogue to check it";
     ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
     const auto codec = flights.Codec();
     const entt::registry nobody;
@@ -1655,6 +1675,7 @@ TEST_F(SessionActionsTest, FlightsKeepACellAndFlightsFromBeforeCellsOpenWithNone
 
     ThrownItems plain;
     item.id = 5;
+    item.type = 7;
     item.state = {};
     ASSERT_TRUE(plain.Throw(1, item, {101000, 90000, 103000}));
     std::vector<ComponentRecord> now;

@@ -56,6 +56,45 @@ struct BankPlace {
                                        std::int32_t cell_z,
                                        BankPlace& found);
 
+// Which waterside cells one pass looks at. The work of a pass is bounded by the cells that were
+// decided (found a place or found none). A cell whose lakes are not known yet is no decision: it
+// uses nothing of that budget and is asked again only after a short wait, so cells that are
+// waiting never keep the cells behind them from their turn.
+class BankLookups {
+public:
+    using Key = std::pair<std::string, std::array<std::int32_t, 2>>;
+    // Decided cells per pass, and ticks until a cell that was not ready is asked again. Both only
+    // bound the work; neither changes which place a cell has.
+    static constexpr std::size_t kDecidedPerPass = 2;
+    static constexpr std::uint64_t kRetryTicks = 20;
+
+    void BeginPass(std::uint64_t tick) {
+        m_tick = tick;
+        m_decided = 0;
+    }
+    [[nodiscard]] bool May(const Key& cell) const {
+        const auto waiting = m_waiting.find(cell);
+        return m_decided < kDecidedPerPass &&
+               (waiting == m_waiting.end() || m_tick >= waiting->second);
+    }
+    void Decided(const Key& cell) {
+        ++m_decided;
+        m_waiting.erase(cell);
+    }
+    void NotReady(const Key& cell) {
+        m_waiting[cell] = m_tick + kRetryTicks;
+    }
+    void Clear() {
+        m_waiting.clear();
+        m_decided = 0;
+    }
+
+private:
+    std::uint64_t m_tick = 0;
+    std::size_t m_decided = 0;
+    std::map<Key, std::uint64_t> m_waiting; // cell -> first tick at which it may be asked again
+};
+
 struct PlacedContainer {
     std::uint32_t id = 0;       // 1..WorldContainers::kMaxContainers
     std::uint64_t identity = 0; // of the entity that holds the items
@@ -232,6 +271,7 @@ private:
         std::uint8_t quarter_turns = 0;
     };
     std::map<SiteKey, FoundBank> m_banks;
+    BankLookups m_bankLookups;
     // Whether this container kind already stands at this site.
     [[nodiscard]] bool StandsAt(const SiteKey& key) const;
     // The stacks that a place starts with. Every individual item (power cell, socketed tool)

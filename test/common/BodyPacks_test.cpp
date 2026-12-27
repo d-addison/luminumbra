@@ -800,10 +800,13 @@ TEST_F(BodyPacksTest, AFullPackCanBeLeft) {
             // Cells and socketed tools are individual items: each leaves with its own serial,
             // charge and installed cell.
             Box::ItemState state;
-            if (item->cell)
+            if (item->cell) {
                 state = CellState(++serial, 37, 11);
-            else if (item->socket)
-                state = {.tool_serial = ++serial, .cell = CellState(++serial, 64).cell};
+            } else if (item->socket) {
+                const auto tool_serial = ++serial;
+                const auto cell_serial = ++serial;
+                state = {.tool_serial = tool_serial, .cell = CellState(cell_serial, 64).cell};
+            }
             ASSERT_NO_FATAL_FAILURE(
                 Give(1, slot++, item->container_id.c_str(), item->stack, state));
         }
