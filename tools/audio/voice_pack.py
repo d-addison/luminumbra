@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import flac_codec  # noqa: E402
 import voice_loudness  # noqa: E402
@@ -36,12 +38,32 @@ MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_CLIPS = 20000
 MAX_VOICES = 64
 MAX_MASKS = 16
+# The runtime filter a voice's mask may state (slice 9 of #3055): playback rate (pitch and speed
+# together, like a slower tape), a low-pass cutoff and a gain offset. The engine applies exactly these.
+FILTER_PITCH_RATIO = (0.5, 2.0)
+FILTER_LOWPASS_HZ = (200.0, 20000.0)  # 20000 is "open": no filtering
+FILTER_GAIN_DB = (-24.0, 12.0)
 MAX_CAPTION_BYTES = 240  # SubtitleQueue text limit (ui/AccessibilityModel.h)
 BYTES_PER_MS = SAMPLE_RATE * 4 // 1000  # decoded 32 bit float mono, as the engine holds a clip
 MAX_RESIDENT_LIMIT_BYTES = 256 * 1024 * 1024
+# Room the client keeps for the object that carries a line (kVoiceClipObjectMaxBytes).
+CLIP_OBJECT_BYTES = 4096
 LOUDNESS_RECHECK_LU = 0.05
 
+# Caption timing, measured against the last audible sample of the clip (the last sample at or
+# above LAST_AUDIBLE_DB re the clip's peak). A file end is not the anchor: a clip carries
+# deliberate padding. The limits come from the 156 clips of the first real language (see
+# docs/audio-voice-packs.md, "Caption timing"): they stand a little outside what was seen
+# among well-aligned clips and flag the clips whose words are clearly out of step with the voice.
+LAST_AUDIBLE_DB = -40.0
+WORD_LATE_MS = 200  # the last word may end this long after the voice stopped
+CAPTION_EARLY_MS = 100  # the caption may end this long before the voice stopped
+DEAD_TAIL_MS = 600  # silence after the last audible sample, at most
+
 CLIP_ID = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# File names Windows keeps for devices, with or without an extension: no clip may be called one.
+RESERVED_CLIP_IDS = frozenset(
+    {"con", "prn", "aux", "nul"} | {f"{device}{number}" for device in ("com", "lpt") for number in range(1, 10)})
 SHA256 = re.compile(r"[0-9a-f]{64}")
 LOCALE_ID = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 
@@ -60,6 +82,11 @@ class Finding:
 
     def __str__(self) -> str:
         return f"{self.code}: {self.where}: {self.message}"
+
+
+def valid_clip_id(value: Any) -> bool:
+    """A clip or line id: lower-case letters, digits and _, 1..64 long, not a Windows device name."""
+    return isinstance(value, str) and CLIP_ID.fullmatch(value) is not None and value not in RESERVED_CLIP_IDS
 
 
 def _is_int(value: Any) -> bool:
@@ -100,15 +127,16 @@ def load_json(path: Path) -> Any:
                       parse_constant=_refuse_constant)
 
 
-def _keys(owner: Any, keys: set[str], where: str, findings: list[Finding]) -> bool:
+def _keys(owner: Any, keys: set[str], where: str, findings: list[Finding],
+          optional: frozenset[str] = frozenset()) -> bool:
     if not isinstance(owner, dict):
         findings.append(Finding("bad-field", where, "must be an object"))
         return False
     for name in sorted(keys - owner.keys()):
         findings.append(Finding("bad-field", where, f"missing field '{name}'"))
-    for name in sorted(owner.keys() - keys):
+    for name in sorted(owner.keys() - keys - optional):
         findings.append(Finding("bad-field", where, f"unknown field '{name}'"))
-    return owner.keys() == keys
+    return keys <= owner.keys() and owner.keys() <= keys | optional
 
 
 def validate_voice_set(doc: Any) -> list[Finding]:
@@ -125,7 +153,7 @@ def validate_voice_set(doc: Any) -> list[Finding]:
     seen: set[str] = set()
     for number, voice in enumerate(voices):
         where = f"voices[{number}]"
-        if not _keys(voice, {"id", "channels", "masks"}, where, findings):
+        if not _keys(voice, {"id", "channels", "masks"}, where, findings, frozenset({"mask_filters"})):
             continue
         if not _identifier(voice["id"]):
             findings.append(Finding("bad-field", where, "id must be an identifier"))
@@ -135,7 +163,28 @@ def validate_voice_set(doc: Any) -> list[Finding]:
             seen.add(voice["id"])
         _names(voice["channels"], 1, voice_perf.MAX_CHANNELS, "channels", "duplicate-channel", where, findings)
         _names(voice["masks"], 0, MAX_MASKS, "masks", "duplicate-mask", where, findings)
+        if "mask_filters" in voice:
+            _check_mask_filters(voice["mask_filters"], voice["masks"], where, findings)
     return findings
+
+
+def _check_mask_filters(filters: Any, masks: Any, where: str, findings: list[Finding]) -> None:
+    """`mask_filters`: for some of the voice's masks, the runtime filter that stands in for a rendered variant."""
+    where = f"{where}.mask_filters"
+    if not isinstance(filters, dict):
+        findings.append(Finding("bad-field", where, "must be an object"))
+        return
+    declared = set(masks) if isinstance(masks, list) and all(isinstance(m, str) for m in masks) else set()
+    for mask, entry in filters.items():
+        here = f"{where}[{mask!r}]"
+        if mask not in declared:
+            findings.append(Finding("unknown-mask", here, "filter for a mask the voice does not declare"))
+        if not _keys(entry, {"pitch_ratio", "lowpass_hz", "gain_db"}, here, findings):
+            continue
+        for name, (low, high) in (("pitch_ratio", FILTER_PITCH_RATIO), ("lowpass_hz", FILTER_LOWPASS_HZ),
+                                  ("gain_db", FILTER_GAIN_DB)):
+            if not _is_number(entry[name]) or not low <= entry[name] <= high:
+                findings.append(Finding("bad-field", here, f"{name} must be a number in {low}..{high}"))
 
 
 def _names(items: Any, low: int, high: int, what: str, duplicate: str, where: str,
@@ -179,10 +228,12 @@ def validate_pack_document(doc: Any, voices_doc: Any) -> list[Finding]:
     if not _is_int(limit) or not 1 <= limit <= MAX_RESIDENT_LIMIT_BYTES:
         findings.append(Finding("bad-field", "pack.json",
                                 f"resident_limit_bytes must be 1..{MAX_RESIDENT_LIMIT_BYTES}"))
-    elif max_ms and limit < max_ms * BYTES_PER_MS + voice_perf.MAX_RESIDENT_BYTES:
+    elif max_ms and limit < max_ms * BYTES_PER_MS + voice_perf.MAX_RESIDENT_BYTES + CLIP_OBJECT_BYTES:
+        least = max_ms * BYTES_PER_MS + voice_perf.MAX_RESIDENT_BYTES + CLIP_OBJECT_BYTES
         findings.append(Finding("limit-too-small", "pack.json",
                                 f"resident_limit_bytes {limit} cannot hold one clip of max_clip_ms "
-                                f"({max_ms * BYTES_PER_MS + voice_perf.MAX_RESIDENT_BYTES} bytes: decoded samples plus the most memory a performance can hold)"))
+                                f"({least} bytes: decoded samples, the most memory a performance "
+                                f"can hold, and the object that carries them)"))
     locales = doc["locales"]
     if not isinstance(locales, list) or not 1 <= len(locales) <= 32 \
             or not all(isinstance(item, str) and LOCALE_ID.fullmatch(item) for item in locales) \
@@ -194,7 +245,7 @@ def validate_pack_document(doc: Any, voices_doc: Any) -> list[Finding]:
         findings.append(Finding("bad-field", "pack.json", f"clips must be a list of 1..{MAX_CLIPS}"))
         return findings
     ids: set[str] = set()
-    takes: set[tuple[str, int]] = set()
+    takes: set[tuple[str, Any, int]] = set()
     for number, clip in enumerate(clips):
         where = f"clips[{number}]"
         if not _keys(clip, _CLIP_KEYS, where, findings):
@@ -215,23 +266,25 @@ def _voice_table(voices_doc: Any) -> dict[str, dict[str, Any]]:
 
 
 def _check_clip(clip: dict[str, Any], where: str, doc: dict[str, Any],
-                voices: dict[str, dict[str, Any]], ids: set[str], takes: set[tuple[str, int]],
+                voices: dict[str, dict[str, Any]], ids: set[str], takes: set[tuple[str, Any, int]],
                 findings: list[Finding]) -> None:
     clip_id = clip["id"]
-    if not isinstance(clip_id, str) or not CLIP_ID.fullmatch(clip_id):
-        findings.append(Finding("bad-field", where, "id must be lower-case letters, digits and _"))
+    if not isinstance(clip_id, str) or not valid_clip_id(clip_id):
+        findings.append(Finding("bad-field", where, "id must be lower-case letters, digits and _, and not a Windows device name"))
         return
     where = f"clip '{clip_id}'"
     if clip_id in ids:
         findings.append(Finding("duplicate-id", where, "id is used by an earlier clip"))
     ids.add(clip_id)
-    if not isinstance(clip["line"], str) or not CLIP_ID.fullmatch(clip["line"]) \
+    mask_key = clip["mask"] if isinstance(clip["mask"], str) else None
+    if not isinstance(clip["line"], str) or not valid_clip_id(clip["line"]) \
             or not _is_int(clip["take"]) or not 0 <= clip["take"] <= 255:
         findings.append(Finding("bad-field", where, "line must be an id and take 0..255"))
-    elif (clip["line"], clip["take"]) in takes:
-        findings.append(Finding("duplicate-take", where, f"line '{clip['line']}' take {clip['take']} is listed twice"))
+    elif (clip["line"], mask_key, clip["take"]) in takes:
+        findings.append(Finding("duplicate-take", where,
+                                f"line '{clip['line']}' take {clip['take']} is listed twice in one mask"))
     else:
-        takes.add((clip["line"], clip["take"]))
+        takes.add((clip["line"], mask_key, clip["take"]))
     for name in ("kind", "feeling"):
         if not _identifier(clip[name]):
             findings.append(Finding("bad-field", where, f"{name} must be an identifier"))
@@ -285,10 +338,10 @@ def validate_pack_dir(root: Path, decode: bool = False) -> list[Finding]:
     locales = pack.get("locales") if isinstance(pack.get("locales"), list) else []
     captions = _load_captions(root, [item for item in locales if isinstance(item, str)], findings)
     expected_files = {"lines/" + name for clip in pack["clips"] if isinstance(clip, dict)
-                      and isinstance(clip.get("id"), str) and CLIP_ID.fullmatch(clip["id"])
+                      and isinstance(clip.get("id"), str) and valid_clip_id(clip["id"])
                       for name in (f"{clip['id']}.flac", f"{clip['id']}.perf")}
     for clip in pack["clips"]:
-        if isinstance(clip, dict) and isinstance(clip.get("id"), str) and CLIP_ID.fullmatch(clip["id"]):
+        if isinstance(clip, dict) and isinstance(clip.get("id"), str) and valid_clip_id(clip["id"]):
             _check_clip_files(root, pack, clip, voice_table, captions, decode, findings)
     lines = root / "lines"
     if lines.is_dir():
@@ -341,31 +394,67 @@ def _check_clip_files(root: Path, pack: dict[str, Any], clip: dict[str, Any],
         if isinstance(clip.get(field), str) and sha256_hex(blobs[rel]) != clip[field]:
             findings.append(Finding("hash-mismatch", rel, f"sha256 differs from {field} in pack.json"))
     frames = clip.get("frames") if _is_int(clip.get("frames")) else None
+    pcm = None
     if audio_rel in blobs:
-        _check_audio(blobs[audio_rel], where, clip, pack, frames, decode, findings)
+        pcm = _check_audio(blobs[audio_rel], where, clip, pack, frames, decode, findings)
     if perf_rel in blobs:
-        _check_performance(blobs[perf_rel], where, clip, voices, captions, frames, findings)
+        perf = _check_performance(blobs[perf_rel], where, clip, voices, captions, frames, findings)
+        if perf is not None and pcm is not None:
+            findings += caption_timing_findings(perf, pcm, where)
+
+
+def last_audible_ms(pcm: np.ndarray) -> float | None:
+    """When the last sample at or above LAST_AUDIBLE_DB re the peak ends, in ms; None for silence."""
+    magnitude = np.abs(pcm.astype(np.int32))
+    peak = int(magnitude.max()) if magnitude.size else 0
+    if peak == 0:
+        return None
+    loud = np.nonzero(magnitude >= peak * 10 ** (LAST_AUDIBLE_DB / 20))[0]
+    return (int(loud[-1]) + 1) * 1000.0 / SAMPLE_RATE
+
+
+def caption_timing_findings(perf: dict[str, Any], pcm: np.ndarray, where: str) -> list[Finding]:
+    """The caption and word rules that need the audio: the words end when the voice does."""
+    audible = last_audible_ms(pcm)
+    if audible is None or not perf["words"]:
+        return []
+    findings = []
+    word_end = perf["words"][-1]["end_ms"]
+    if word_end - audible > WORD_LATE_MS:
+        findings.append(Finding("word-after-voice", where,
+                                f"the last word ends at {word_end} ms, {word_end - audible:.0f} ms after the voice stops "
+                                f"(at most {WORD_LATE_MS})"))
+    caption_end = perf["subtitle"]["end_ms"]
+    if audible - caption_end > CAPTION_EARLY_MS:
+        findings.append(Finding("caption-ends-early", where,
+                                f"the caption ends at {caption_end} ms, {audible - caption_end:.0f} ms before the voice "
+                                f"stops (at most {CAPTION_EARLY_MS})"))
+    if perf["duration_ms"] - audible > DEAD_TAIL_MS:
+        findings.append(Finding("dead-tail", where,
+                                f"{perf['duration_ms'] - audible:.0f} ms of silence after the voice (at most {DEAD_TAIL_MS})"))
+    return findings
 
 
 def _check_audio(data: bytes, where: str, clip: dict[str, Any], pack: dict[str, Any],
-                 frames: int | None, decode: bool, findings: list[Finding]) -> None:
+                 frames: int | None, decode: bool, findings: list[Finding]) -> np.ndarray | None:
+    """Checks the audio file; returns the decoded samples when `decode` is set and they decoded."""
     try:
         info = flac_codec.read_streaminfo(data)
     except flac_codec.FlacError as error:
         findings.append(Finding("bad-audio", where, str(error)))
-        return
+        return None
     if (info.sample_rate, info.channels, info.bits) != (SAMPLE_RATE, 1, 16):
         findings.append(Finding("bad-audio", where, "audio must be mono, 16 bit, 48 kHz"))
     if frames is not None and info.samples != frames:
         findings.append(Finding("frames-mismatch", where,
                                 f"FLAC header holds {info.samples} frames, pack.json says {frames}"))
     if not decode:
-        return
+        return None
     try:
         pcm, _ = flac_codec.decode(data)
     except flac_codec.FlacError as error:
         findings.append(Finding("decode-failed", where, str(error)))
-        return
+        return None
     measured = voice_loudness.integrated_lufs(pcm)
     if _is_number(clip.get("loudness_lufs")) and abs(measured - clip["loudness_lufs"]) > LOUDNESS_RECHECK_LU:
         findings.append(Finding("loudness-measure", where,
@@ -375,16 +464,21 @@ def _check_audio(data: bytes, where: str, clip: dict[str, Any], pack: dict[str, 
         findings.append(Finding("loudness-off", where, f"decoded clip measures {measured:.2f} LUFS, reference {ref}"))
     if int(abs(pcm.astype("int32")).max()) >= 32767:
         findings.append(Finding("clipped", where, "a sample reaches full scale"))
+    return pcm
 
 
 def _check_performance(data: bytes, where: str, clip: dict[str, Any], voices: dict[str, dict[str, Any]],
                        captions: dict[str, dict[str, str]], frames: int | None,
-                       findings: list[Finding]) -> None:
+                       findings: list[Finding]) -> dict[str, Any] | None:
     try:
         perf = voice_perf.from_bytes(data)
     except voice_perf.PerfError as error:
         findings.append(Finding("bad-performance", where, str(error)))
-        return
+        return None
+    if perf["words"] and perf["subtitle"]["end_ms"] < perf["words"][-1]["end_ms"]:
+        findings.append(Finding("caption-before-words", where,
+                                f"the caption ends at {perf['subtitle']['end_ms']} ms, before the last word "
+                                f"({perf['words'][-1]['end_ms']} ms)"))
     if frames is not None and perf["duration_ms"] != (frames * 1000 + SAMPLE_RATE // 2) // SAMPLE_RATE:
         findings.append(Finding("duration-mismatch", where,
                                 f"performance says {perf['duration_ms']} ms, the audio is {frames} frames"))
@@ -404,6 +498,7 @@ def _check_performance(data: bytes, where: str, clip: dict[str, Any], voices: di
     for locale, table in captions.items():
         if perf["text_key"] not in table:
             findings.append(Finding("missing-text", where, f"caption '{perf['text_key']}' is missing in {locale}"))
+    return perf
 
 
 def main(argv: Sequence[str] | None = None) -> int:

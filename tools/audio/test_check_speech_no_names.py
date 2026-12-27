@@ -79,7 +79,38 @@ class Findings(GuardCase):
 
     def test_a_name_is_matched_whole_and_without_regard_to_case(self):
         self.assertEqual(self.run_guard(str(self.source(f"{VOICE}s and x{VOICE} and {VOICE}9\n")))[0], 0)
+        self.assertEqual(self.run_guard(str(self.source(f"call {VOICE.upper()} now\n")))[0], 1)
         self.assertEqual(self.run_guard(str(self.source(f"call_{VOICE.upper()}_now\n")))[0], 1)
+
+    def test_a_name_hidden_in_an_identifier_or_split_over_pieces_is_found(self):
+        camel = VOICE.capitalize()
+        for label, text in (
+            ("camel", f"int k{camel}Slot = 0;\n"),
+            ("lower camel", f"int {VOICE}Slot = 0;\n"),
+            ("snake", f"int slot_{VOICE}_x;\n"),
+            ("all caps", f"#define SLOT_{VOICE.upper()}\n"),
+            ("two strings", f"const char* s = \"{VOICE[:2]}\" \"{VOICE[2:]}\";\n"),
+            ("plus", f"s = \"{VOICE[:3]}\" + \"{VOICE[3:]}\";\n"),
+            ("two lines", f"s = \"{VOICE[:2]}\"\n  \"{VOICE[2:]}\";\n"),
+        ):
+            with self.subTest(label):
+                code, out, _ = self.run_guard(str(self.source(text)))
+                self.assertEqual(code, 1, out)
+        # The two-line split is reported where the name starts.
+        self.assertIn("speech.cpp:1:", self.run_guard(str(self.source(f"s = \"{VOICE[:2]}\"\n  \"{VOICE[2:]}\";\n")))[1])
+
+    def test_words_that_only_contain_a_name_or_sit_far_from_its_pieces_are_not_found(self):
+        for label, text in (
+            ("plural", f"{VOICE}s\n"),
+            ("prefix", f"x{VOICE}\n"),
+            ("digit", f"{VOICE}9 k{VOICE}9\n"),
+            ("camel prefix", f"int k{VOICE}Slot = 0;\n"),
+            ("pieces apart", f"{VOICE[:2]} then, much later, {VOICE[2:]}\n"),
+            ("pieces in prose", f"{VOICE[:2]}, {VOICE[2:]}\n"),
+        ):
+            with self.subTest(label):
+                code, out, _ = self.run_guard(str(self.source(text)))
+                self.assertEqual(code, 0, out)
 
     def test_the_report_hides_the_name_unless_asked(self):
         path = self.source(f"{VOICE}\n")
@@ -95,21 +126,45 @@ class Options(GuardCase):
         base = ("--kinds", "voice,mask")
         code, out, _ = self.run_guard(*base, "--allow", VOICE.upper(), str(path))
         self.assertEqual(code, 1)  # The mask is still there.
-        self.assertEqual(self.run_guard(*base, "--allow", VOICE, "--allow", MASK, str(path))[0], 0)
-        code, out, _ = self.run_guard(*base, "--min-length", "20", str(path))
-        self.assertEqual(code, 0)
-        self.assertIn("skipped", out)
+        self.assertEqual(
+            self.run_guard("--kinds", "voice,mask,channel", "--allow", VOICE, "--allow", MASK, str(path))[0], 0)
+        code, out, _ = self.run_guard(*base, "--min-length", str(len(MASK)), str(self.source(f"{VOICE}\n")))
+        self.assertEqual(code, 0)  # The voice is too short to count, the mask is not in the file.
+        self.assertIn("1 shorter", out)
 
     def test_without_files_it_scans_the_speech_files_of_the_repository_and_no_others(self):
         (self.root / "src/luminumbra_client/audio").mkdir(parents=True)
         (self.root / "src/luminumbra_client/other").mkdir(parents=True)
         (self.root / "src/luminumbra_client/other/Other.cpp").write_text(f"{VOICE}\n", encoding="utf-8")
+        (self.root / "src/luminumbra_client/audio/SpeechClean.cpp").write_text("int a;\n", encoding="utf-8")
         self.assertEqual(self.run_guard("--root", str(self.root))[0], 0)
         (self.root / "src/luminumbra_client/audio/SpeechX.cpp").write_text(f"{VOICE}\n", encoding="utf-8")
         code, out, _ = self.run_guard("--root", str(self.root))
         self.assertEqual(code, 1)
         self.assertIn("SpeechX.cpp:1", out)
         self.assertNotIn("Other.cpp", out)
+
+    def test_a_guard_that_looked_at_nothing_is_an_error_not_a_pass(self):
+        path = self.source("int a;\n")
+        # No file: a wrong --root, or the speech files were renamed.
+        code, _, err = self.run_guard("--root", str(self.root / "nowhere"))
+        self.assertEqual(code, 2)
+        self.assertIn("no file to scan", err)
+        # Files without any text.
+        self.assertEqual(self.run_guard(str(self.source("", "empty.cpp")))[0], 2)
+        # Every name too short or allowed: nothing to look for.
+        code, _, err = self.run_guard("--min-length", "50", str(path))
+        self.assertEqual(code, 2)
+        self.assertIn("nothing to look for", err)
+        self.assertEqual(self.run_guard("--allow", VOICE, "--allow", KEY, str(path))[0], 2)
+        # A kind the pack has no name of.
+        for kind in ("voice", "text-key"):
+            with self.subTest(kind=kind):
+                (self.pack / "voices.json").write_text(json.dumps({"voices": []}), encoding="utf-8")
+                (self.pack / "text" / "xx.json").write_text(json.dumps({"strings": {}}), encoding="utf-8")
+                code, _, err = self.run_guard("--kinds", kind, str(path))
+                self.assertEqual(code, 2)
+                self.assertIn("lists no " + kind, err)
 
     def test_a_pack_that_cannot_be_read_is_an_error_not_a_pass(self):
         (self.pack / "voices.json").write_text("{not json", encoding="utf-8")

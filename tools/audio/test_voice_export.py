@@ -49,6 +49,26 @@ class FlacCodec(unittest.TestCase):
                 pcm = sine(1.0, 300, -10)[:count]
                 np.testing.assert_array_equal(flac_codec.decode(flac_codec.encode(pcm))[0], pcm)
 
+    def test_each_frame_is_read_from_its_own_bytes_so_a_long_stream_is_not_read_quadratically(self):
+        noise = np.random.default_rng(3).integers(-3000, 3000, RATE).astype("<i2")
+        pcm = (sine(1.0, 300, -10) // 2 + noise).astype("<i2")  # Several frames, each of a few KB.
+        data = flac_codec.encode(pcm)
+        given = []
+        real = flac_codec._BitReader
+
+        class Spy(real):
+            def __init__(self, chunk, position):
+                given.append(len(chunk))
+                super().__init__(chunk, position)
+
+        flac_codec._BitReader = Spy
+        try:
+            np.testing.assert_array_equal(flac_codec.decode(data)[0], pcm)
+        finally:
+            flac_codec._BitReader = real
+        self.assertGreater(len(given), 3)
+        self.assertLessEqual(max(given), flac_codec.BLOCK_SIZE * 4 + 1024)
+
     def test_a_smooth_signal_is_smaller_than_the_wav(self):
         pcm = sine(1.0, 300, -20)
         self.assertLess(len(flac_codec.encode(pcm)), pcm.nbytes // 2)
@@ -187,6 +207,55 @@ class Export(unittest.TestCase):
         report = self.export()
         self.assertEqual(len(report["rejected"]), 1)
         self.assertIn("lower-cased", report["rejected"][0]["reason"])
+
+    def edit_source(self, clip_id, change):
+        path = self.source / f"{clip_id}.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(change(document)), encoding="utf-8")
+
+    def test_a_source_of_an_odd_shape_is_a_rejected_line_not_a_crash(self):
+        voice_pack_fixture.write_sources(self.source)
+        self.edit_source("line_a", lambda d: {**d, "events": None})
+        self.edit_source("line_b", lambda d: {**d, "subtitle": [1, 2]})
+        self.edit_source("line_c", lambda d: [d])
+        report = self.export()
+        self.assertEqual(sorted(item["id"] for item in report["rejected"]), ["line_a", "line_b", "line_c"])
+        self.assertEqual(report["clips_written"], 0)
+
+    def test_a_source_missing_a_field_is_rejected_by_name_and_the_others_are_written(self):
+        voice_pack_fixture.write_sources(self.source)
+        self.edit_source("line_a", lambda d: {key: value for key, value in d.items() if key != "kind"})
+        report = self.export()
+        self.assertEqual([item["id"] for item in report["rejected"]], ["line_a"])
+        self.assertIn("kind", report["rejected"][0]["reason"])
+        self.assertEqual(report["clips_written"], 2)
+
+    def test_when_every_line_is_rejected_no_manifest_is_written(self):
+        voice_pack_fixture.write_sources(self.source)
+        for clip_id in ("line_a", "line_b", "line_c"):
+            self.edit_source(clip_id, lambda d: {**d, "kind": 3})
+        report = self.export()
+        self.assertEqual(report["clips_written"], 0)
+        self.assertNotEqual(report["problems"], [])
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_a_run_that_stops_with_an_error_leaves_no_half_pack(self):
+        voice_pack_fixture.write_sources(self.source)
+        real = voice_pack.validate_pack_dir
+        voice_pack.validate_pack_dir = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("stop"))
+        try:
+            with self.assertRaises(RuntimeError):
+                self.export()
+        finally:
+            voice_pack.validate_pack_dir = real
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_a_source_named_like_a_windows_device_is_rejected(self):
+        voice_pack_fixture.write_sources(self.source)
+        self.rename_source("line_a", "NUL", keep=False)
+        report = self.export()
+        self.assertEqual([item["id"] for item in report["rejected"]], ["NUL"])
+        self.assertEqual(report["clips_written"], 2)
 
     def test_an_output_folder_that_has_files_is_not_overwritten(self):
         voice_pack_fixture.write_sources(self.source)

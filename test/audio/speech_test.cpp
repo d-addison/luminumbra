@@ -4,6 +4,7 @@
 #include "audio/SpeechClock.h"
 #include "audio/SpeechPlayback.h"
 #include "audio/SpeechSound.h"
+#include "audio/VoiceMaskFilter.h"
 
 #include "audio/LoudnessMeter.h"
 #include "audio/OfflineSoundRender.h"
@@ -37,13 +38,13 @@ bool DecodeBase(const std::string& path, SoundClip& clip) {
     return true;
 }
 
-SoundClip Tone(std::size_t frames, float amplitude) {
+SoundClip Tone(std::size_t frames, float amplitude, double hz = 400.0) {
     SoundClip clip;
     clip.channels = 1;
     clip.samples.resize(frames);
     for (std::size_t i = 0; i < frames; ++i)
         clip.samples[i] =
-            amplitude * static_cast<float>(std::sin(2.0 * std::numbers::pi * 400.0 *
+            amplitude * static_cast<float>(std::sin(2.0 * std::numbers::pi * hz *
                                                     static_cast<double>(i) / kMixSampleRate));
     MeasureWholeLine(clip);
     return clip;
@@ -74,6 +75,20 @@ Rig MakeRig() {
     if (slots)
         rig.slots = *slots;
     return rig;
+}
+
+// Loudness of a rendering that holds one line and silence, as the line's own mean power:
+// the K-weighted energy of everything rendered divided by the line's frames. By hand, a line
+// at level L (LUFS) renders at L. Not the integrated loudness: its 400 ms windows would
+// average in the part-silent windows at the edges of a short line.
+double LineLoudness(const std::vector<float>& stereo, std::size_t line_frames) {
+    const std::size_t frames = stereo.size() / 2;
+    const auto whole = WindowLoudness(stereo, 2, frames, frames); // Energy / all frames.
+    EXPECT_EQ(whole.size(), 1u);
+    if (whole.empty())
+        return kSilenceLufs;
+    return whole.front() +
+           10.0 * std::log10(static_cast<double>(frames) / static_cast<double>(line_frames));
 }
 
 SoundRequest Request(const SpeechSlot& slot, float gain_db = 0.0f) {
@@ -131,7 +146,7 @@ TEST(SpeechSound, ALineRendersAtTheDialogueLevelPlusItsGain) {
                 EXPECT_TRUE(rig.mixer->Play(Request(rig.slots[0], gain_db)));
             }
         });
-        EXPECT_NEAR(IntegratedLoudness(out, 2), level + gain_db, 0.5) << "gain " << gain_db;
+        EXPECT_NEAR(LineLoudness(out, 48'000), level + gain_db, 0.5) << "gain " << gain_db;
     }
 }
 
@@ -181,6 +196,39 @@ TEST(SoundMixer, PlayClockFollowsTheAudioPositionNotTheFrameTime) {
     });
     EXPECT_TRUE(saw_audio_clock);
     EXPECT_TRUE(ended);
+}
+
+TEST(SoundMixer, ARecalledRecordingIsFreedByAudioBlocksNotByTimeOrUpdates) {
+    Rig rig = MakeRig();
+    auto line = std::make_shared<SoundClip>(Tone(48'000, 0.3f));
+    const std::weak_ptr<const SoundClip> watcher = line;
+    rig.mixer->LendClip(rig.slots[0].clip, std::move(line));
+    ASSERT_TRUE(rig.mixer->Play(Request(rig.slots[0])));
+    std::vector<float> block(2 * kMixBlockFrames);
+    rig.mixer->Update(0.01f);
+    rig.mixer->Update(0.01f);
+    rig.mixer->MixInto(block); // The audio thread now holds a pointer to the clip.
+    ASSERT_EQ(rig.mixer->AudioBlocks(), 1u);
+
+    rig.mixer->RecallClip(rig.slots[0].clip);
+    EXPECT_EQ(rig.mixer->RetiredClips(), 1u);
+    // The device stands still while the game goes on for ten seconds of updates.
+    for (int i = 0; i < 100; ++i)
+        rig.mixer->Update(0.1f);
+    EXPECT_FALSE(watcher.expired());
+    EXPECT_EQ(rig.mixer->RetiredClips(), 1u);
+
+    // Blocks, but fewer than the audio thread needs to be past the clip.
+    for (std::uint64_t i = 1; i < SoundMixer::kRetireBlocks; ++i)
+        rig.mixer->MixInto(block);
+    rig.mixer->Update(0.01f);
+    EXPECT_FALSE(watcher.expired());
+
+    rig.mixer->MixInto(block);
+    rig.mixer->MixInto(block);
+    rig.mixer->Update(0.01f);
+    EXPECT_TRUE(watcher.expired());
+    EXPECT_EQ(rig.mixer->RetiredClips(), 0u);
 }
 
 TEST(SpeechClock, EveryValueAtEveryTwentyMsStepMatchesTheFile) {
@@ -264,7 +312,7 @@ class SpeechPlaybackTest : public ::testing::Test {
 protected:
     SpeechPlaybackTest()
         : pack(MakePack())
-        , store(pack.Manifest(), MakeSpeechDecoder(pack.Decoder()), pack.Reader())
+        , store(pack.Manifest(), pack.Decoder(), pack.Reader())
         , rig(MakeRig())
         , playback(*rig.mixer, store, rig.slots, Captions(), SpeechConfig{.worker = false}) {}
 
@@ -298,7 +346,7 @@ TEST_F(SpeechPlaybackTest, ASaidLineIsHeardAtItsLevelCaptionedAndEndsOnceAtItsEn
         }
     });
     const double level = DefaultRoleMix(SoundRole::Voice).level_lufs - 6.0; // The file's gain.
-    EXPECT_NEAR(IntegratedLoudness(heard.audio, 2), level, 0.5);
+    EXPECT_NEAR(LineLoudness(heard.audio, 24'000), level, 0.5);
 
     ASSERT_EQ(heard.captions.size(), 1u);
     EXPECT_EQ(heard.captions[0].text, "aa bb");
@@ -353,29 +401,77 @@ TEST_F(SpeechPlaybackTest, ANewLineOfTheSameSpeakerEndsTheEarlierOneWhereItWas) 
     }
 }
 
-TEST_F(SpeechPlaybackTest, ARecordingStaysLentUntilAfterTheAudioThreadCannotHoldIt) {
-    double finished_at = -1.0;
-    std::size_t lent_before_delay = 0;
-    std::size_t checks_before_delay = 0;
-    bool recalled = false;
-    (void)Run(2.0, [&](double t) {
+TEST_F(SpeechPlaybackTest, ALineTakenAwayMidwayEndsInterruptedAndFiresNothingMore) {
+    const Heard heard = Run(1.0, [&](double t) {
+        if (t == 0.0) {
+            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1, .event_id = 77}));
+        }
+        if (std::abs(t - 0.04) < 1e-9)
+            rig.mixer->Reject(77); // The mixer fades it out in 80 ms; the file runs to 500 ms.
+    });
+    std::size_t finished = 0;
+    for (const SpeechLineFrame& line : heard.frames) {
+        if (!line.frame.finished)
+            continue;
+        ++finished;
+        EXPECT_TRUE(line.interrupted);
+        EXPECT_LT(line.frame.position_s, 0.2);
+        EXPECT_LT(line.frame.words_revealed, 2u); // The second word starts at 220 ms.
+        EXPECT_LT(line.frame.channels[0], 0.5);   // Not the file's last value.
+        EXPECT_TRUE(line.frame.events_started.empty());
+    }
+    EXPECT_EQ(finished, 1u);
+    EXPECT_EQ(playback.Counters().interrupted, 1u);
+}
+
+TEST_F(SpeechPlaybackTest, ACaptionWhoseFirstCrossingIsInTheLastFrameIsNotLost) {
+    // One update starts the line, then none while it plays out: the next one is a long hitch.
+    (void)RenderOffline(*rig.mixer, 1.5, [&](double t) {
         if (t == 0.0) {
             EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1}));
+            (void)playback.Update(static_cast<float>(kBlockSeconds));
         }
-        if (finished_at < 0.0 && playback.Counters().finished > 0)
-            finished_at = t;
-        const bool lent = rig.mixer->Clips().Get(rig.slots[0].clip) != nullptr;
-        if (finished_at >= 0.0 && t < finished_at + 0.45) {
-            ++checks_before_delay;
-            lent_before_delay += lent ? 1 : 0;
-        }
-        if (finished_at >= 0.0 && t > finished_at + 0.7)
-            recalled = recalled || !lent;
     });
-    ASSERT_GE(finished_at, 0.0);
-    EXPECT_GT(checks_before_delay, 0u);
-    EXPECT_EQ(lent_before_delay, checks_before_delay);
-    EXPECT_TRUE(recalled);
+    const SpeechUpdate update = playback.Update(1.5f);
+    ASSERT_EQ(update.lines.size(), 1u);
+    EXPECT_TRUE(update.lines[0].frame.finished);
+    EXPECT_FALSE(update.lines[0].interrupted); // A hitch as long as the line is not a cut.
+    ASSERT_EQ(update.captions.size(), 1u);
+    EXPECT_EQ(update.captions[0].text, "aa bb");
+}
+
+TEST(SpeechLifetime,
+     AStalledDeviceKeepsEveryLineTheAudioThreadCouldReadAlsoAfterThePlaybackIsGone) {
+    SyntheticPack pack = MakePack();
+    VoicePackStore store(pack.Manifest(), pack.Decoder(), pack.Reader());
+    Rig rig = MakeRig();
+    {
+        SpeechPlayback playback(
+            *rig.mixer, store, rig.slots, Captions(), SpeechConfig{.worker = false});
+        ASSERT_TRUE(playback.Say({.clip = *store.Find("l0"), .speaker = 1}));
+        ASSERT_TRUE(playback.Say({.clip = *store.Find("l1"), .speaker = 2}));
+        for (int i = 0; i < 3; ++i) {
+            (void)playback.Update(0.01f);
+            rig.mixer->Update(0.01f);
+        }
+        ASSERT_EQ(playback.PlayingCount(), 2u);
+    } // Gone with two lines playing, and not one block was ever rendered.
+    EXPECT_EQ(rig.mixer->AudioBlocks(), 0u);
+    EXPECT_EQ(rig.mixer->RetiredClips(), 2u);
+    EXPECT_EQ(store.EvictUnused(), 0u); // Both lines are still held.
+    EXPECT_EQ(store.Stats().resident_clips, 2u);
+
+    for (int i = 0; i < 100; ++i) // Ten seconds of game with a device that does not run.
+        rig.mixer->Update(0.1f);
+    EXPECT_EQ(rig.mixer->RetiredClips(), 2u);
+    EXPECT_EQ(store.EvictUnused(), 0u);
+
+    std::vector<float> blocks(2 * kMixBlockFrames * (SoundMixer::kRetireBlocks + 2));
+    rig.mixer->MixInto(blocks); // The device wakes up.
+    rig.mixer->Update(0.01f);
+    EXPECT_EQ(rig.mixer->RetiredClips(), 0u);
+    EXPECT_GT(store.EvictUnused(), 0u); // Nobody holds them now.
+    EXPECT_EQ(store.Stats().resident_clips, 0u);
 }
 
 TEST_F(SpeechPlaybackTest, AFullQueueRefusesAndCountsAndAnUnknownLineNeverPlays) {
@@ -407,4 +503,135 @@ TEST(SpeechCaptions, OnlyTheRightLocaleWithinTheLimitsIsAccepted) {
     EXPECT_FALSE(ParseVoiceCaptions(
         text("luminumbra.locale.v1", "xx", {{"k", std::string(241, 'a')}}), "xx"));
     EXPECT_FALSE(ParseVoiceCaptions("not json", "xx"));
+}
+
+// ---- Mask runtime filter (slice 9): the numbers of a VoiceMaskFilter reach the audio as stated.
+
+namespace {
+
+// Renders one line on slot 0 with `filter` (none: as it is) and returns the stereo output.
+std::vector<float>
+RenderFiltered(std::size_t frames, double tone_hz, const VoiceMaskFilter* filter, double seconds) {
+    Rig rig = MakeRig();
+    SoundClip line = Tone(frames, 0.3f, tone_hz);
+    rig.mixer->Clips().Lend(rig.slots[0].clip, &line);
+    return RenderOffline(*rig.mixer, seconds, [&](double t) {
+        if (t == 0.0) {
+            SoundRequest request = Request(rig.slots[0]);
+            if (filter)
+                ApplyVoiceMaskFilter(*filter, request.state);
+            EXPECT_TRUE(rig.mixer->Play(request));
+        }
+    });
+}
+
+// Root mean square of both channels between two times.
+double RmsBetween(const std::vector<float>& stereo, double from_s, double to_s) {
+    const auto first = static_cast<std::size_t>(from_s * kMixSampleRate) * 2;
+    const auto last = std::min(stereo.size(), static_cast<std::size_t>(to_s * kMixSampleRate) * 2);
+    double sum = 0.0;
+    for (std::size_t i = first; i < last; ++i)
+        sum += static_cast<double>(stereo[i]) * stereo[i];
+    return std::sqrt(sum / static_cast<double>(last - first));
+}
+
+double Db(double ratio) {
+    return 20.0 * std::log10(ratio);
+}
+
+} // namespace
+
+TEST(VoiceMaskFilterAudio, ARatioBelowOnePlaysTheLineSlowerAndOnePlaysItAsRecorded) {
+    // A 0.5 s line; between 0.7 s and 0.9 s only a line played at half speed is still sounding.
+    const auto as_recorded = RenderFiltered(24'000, 400.0, nullptr, 1.2);
+    const VoiceMaskFilter slow{0.5f, kOpenLowpassHz, 0.0f};
+    const auto slowed = RenderFiltered(24'000, 400.0, &slow, 1.2);
+    EXPECT_LT(RmsBetween(as_recorded, 0.7, 0.9), 1e-4);
+    EXPECT_GT(RmsBetween(slowed, 0.7, 0.9), 1e-2);
+}
+
+TEST(VoiceMaskFilterAudio, TheGainOffsetMovesTheLevelByExactlyThatMuch) {
+    const auto plain = RenderFiltered(48'000, 400.0, nullptr, 1.0);
+    const VoiceMaskFilter quieter{1.0f, kOpenLowpassHz, -6.0f};
+    const auto filtered = RenderFiltered(48'000, 400.0, &quieter, 1.0);
+    EXPECT_NEAR(Db(RmsBetween(filtered, 0.2, 0.8) / RmsBetween(plain, 0.2, 0.8)), -6.0, 0.2);
+}
+
+TEST(VoiceMaskFilterAudio, TheCutoffIsTheEnginesOnePoleLowPassAtThatFrequency) {
+    constexpr double kToneHz = 4'000.0;
+    constexpr double kCutoffHz = 1'000.0;
+    const auto plain = RenderFiltered(48'000, kToneHz, nullptr, 1.0);
+    const VoiceMaskFilter dark{1.0f, static_cast<float>(kCutoffHz), 0.0f};
+    const auto filtered = RenderFiltered(48'000, kToneHz, &dark, 1.0);
+    // |H|^2 of y += a (x - y), a = 1 - exp(-2 pi fc / fs), by hand.
+    const double keep = std::exp(-2.0 * std::numbers::pi * kCutoffHz / kMixSampleRate);
+    const double omega = 2.0 * std::numbers::pi * kToneHz / kMixSampleRate;
+    const double power =
+        (1.0 - keep) * (1.0 - keep) / (1.0 - 2.0 * keep * std::cos(omega) + keep * keep);
+    EXPECT_NEAR(Db(RmsBetween(filtered, 0.2, 0.8) / RmsBetween(plain, 0.2, 0.8)),
+                10.0 * std::log10(power),
+                0.5);
+}
+
+TEST(VoiceMaskFilterAudio, CoverChoosesTheCutoffOfTheSlotsLowPassCurveExactlyAndZeroIsOpen) {
+    const SoundLibrary library = WithSpeechSlots(BaseLibrary());
+    const auto slots = FindSpeechSlots(library);
+    ASSERT_TRUE(slots.has_value());
+    const SoundCurve& curve = library.Events()[(*slots)[0].event]
+                                  .layers[0]
+                                  .modulation[static_cast<std::size_t>(SoundParameter::Cover)]
+                                  .lowpass_hz;
+    EXPECT_EQ(curve.At(0.0f, 0.0f), kOpenLowpassHz);
+    for (const float hz : {200.0f, 1'000.0f, 2'500.0f, 8'000.0f, 19'999.0f})
+        EXPECT_NEAR(curve.At(CoverForLowpassHz(hz), 0.0f), hz, 0.5f) << hz;
+    EXPECT_EQ(CoverForLowpassHz(kOpenLowpassHz), 0.0f);
+    EXPECT_EQ(CoverForLowpassHz(1.0f), 0.0f); // Clamped: never a negative cover.
+}
+
+TEST(VoiceMaskFilterAudio, TheFilterMultipliesPitchAndAddsGainOnTheRequestAndLeavesTheRestAlone) {
+    SoundState state;
+    state.position = {1.0f, 2.0f, 3.0f};
+    state.gain_db = -2.0f;
+    state.pitch = 1.1f;
+    ApplyVoiceMaskFilter({0.9f, 3'000.0f, -4.0f}, state);
+    EXPECT_NEAR(state.pitch, 0.99f, 1e-6f);
+    EXPECT_NEAR(state.gain_db, -6.0f, 1e-6f);
+    EXPECT_GT(state.parameters[static_cast<std::size_t>(SoundParameter::Cover)], 0.0f);
+    EXPECT_EQ(state.parameters[static_cast<std::size_t>(SoundParameter::Intensity)], 1.0f);
+    EXPECT_EQ(state.position.z, 3.0f);
+}
+
+TEST_F(SpeechPlaybackTest, ARequestsMaskFilterIsAppliedToTheLineItStarts) {
+    const Heard heard = Run(1.5, [&](double t) {
+        if (t == 0.0) {
+            EXPECT_TRUE(
+                playback.Say({.clip = *store.Find("l0"),
+                              .speaker = 1,
+                              .mask_filter = VoiceMaskFilter{1.0f, kOpenLowpassHz, -6.0f}}));
+        }
+    });
+    const double level = DefaultRoleMix(SoundRole::Voice).level_lufs - 6.0 -
+                         6.0; // The file's gain, then the filter's.
+    EXPECT_NEAR(LineLoudness(heard.audio, 24'000), level, 0.5);
+}
+
+TEST_F(SpeechPlaybackTest, ALineSlowedByItsMaskStillEndsOnceAtItsOwnEndInLineTime) {
+    const Heard heard = Run(1.8, [&](double t) {
+        if (t == 0.0) {
+            EXPECT_TRUE(playback.Say({.clip = *store.Find("l0"),
+                                      .speaker = 1,
+                                      .mask_filter = VoiceMaskFilter{0.5f, kOpenLowpassHz, 0.0f}}));
+        }
+    });
+    EXPECT_GT(RmsBetween(heard.audio, 0.7, 0.9), 1e-2); // Still sounding: half speed.
+    std::size_t finished = 0;
+    for (const SpeechLineFrame& line : heard.frames) {
+        if (line.frame.finished) {
+            ++finished;
+            EXPECT_NEAR(line.frame.position_s, 0.5, 0.001);
+            EXPECT_EQ(line.frame.words_revealed, 2u);
+        }
+    }
+    EXPECT_EQ(finished, 1u);
+    EXPECT_EQ(heard.captions.size(), 1u);
 }

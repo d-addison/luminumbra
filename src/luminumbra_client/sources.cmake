@@ -96,6 +96,8 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/VoicePackStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoiceMaskFilter.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/audio/VoiceTakeChooser.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/VoicePerformance.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/WorldSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/WildSounds.cpp

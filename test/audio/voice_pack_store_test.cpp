@@ -2,6 +2,7 @@
 // test builds itself. The decoder and the "folder" are in memory.
 #include "audio/VoicePackStore.h"
 
+#include "audio/LoudnessMeter.h"
 #include "audio/SoundFileDecoder.h"
 
 #include "VoicePackTestSupport.h"
@@ -10,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -26,7 +28,8 @@ namespace {
 
 constexpr std::uint32_t kFrames = 40000; // 0.83 s: about 160 kB decoded.
 // The longest clip the manifest allows (1000 ms) plus the most a performance can hold.
-constexpr std::uint64_t kLeastLimit = 1000 * 48 * sizeof(float) + kVoicePerfMaxResidentBytes;
+constexpr std::uint64_t kLeastLimit =
+    1000 * 48 * sizeof(float) + kVoicePerfMaxResidentBytes + sizeof(VoiceClipData);
 
 SyntheticPack Uniform(std::size_t count, std::uint64_t limit) {
     return SyntheticPack(count, limit, [](std::size_t) { return kFrames; });
@@ -74,9 +77,12 @@ TEST(VoiceManifest, EachBrokenRuleIsRefused) {
     } faults[] = {
         {"luminumbra.voice_pack.v1", "luminumbra.voice_pack.v2", "schema"},
         {"\"sample_rate\":48000", "\"sample_rate\":44100", "sample_rate"},
+        {"bs1770-4-dual-mono", "bs1770-4-mono", "loudness_meter"},
         {"\"revision\":1", "\"revision\":0", "revision"},
         {"\"id\":\"l1\"", "\"id\":\"l0\"", "twice"},
         {"\"id\":\"l1\"", "\"id\":\"L1\"", "lower-case id"},
+        {"\"id\":\"l1\"", "\"id\":\"com3\"", "lower-case id"},
+        {"\"id\":\"l1\"", "\"id\":\"nul\"", "lower-case id"},
         {"\"take\":0,\"kind\":\"line\",\"voice\":\"vb\"",
          "\"take\":256,\"kind\":\"line\",\"voice\":\"vb\"",
          "take"},
@@ -94,6 +100,20 @@ TEST(VoiceManifest, EachBrokenRuleIsRefused) {
         EXPECT_FALSE(parsed.manifest.has_value());
         EXPECT_NE(parsed.error.find(fault.expected), std::string::npos) << parsed.error;
     }
+}
+
+TEST(VoiceLoudnessConvention, ThePackLoudnessConventionIsTheEngineMonoMeterPlusThreeDecibel) {
+    // A 997 Hz sine of amplitude 0.1 has a mean power of 0.005, so the mono meter reads
+    // 10 * log10(0.005) - 0.691 + 0.691 (the K-weighting at that frequency) = -23.01 LUFS, and the
+    // same samples on two channels (the pack's meter) read -20.00.
+    constexpr std::size_t kFrames = 48000;
+    std::vector<float> sine(kFrames);
+    for (std::size_t i = 0; i < kFrames; ++i)
+        sine[i] = 0.1f * std::sin(2.0f * 3.14159265f * 997.0f * static_cast<float>(i) / 48000.0f);
+    const auto mono = WindowLoudness(sine, 1, kFrames, kFrames);
+    ASSERT_EQ(mono.size(), 1u);
+    EXPECT_NEAR(mono.front(), -23.01, 0.05);
+    EXPECT_NEAR(PackLufsToEngineMonoLufs(-20.0), mono.front(), 0.05);
 }
 
 TEST(VoiceManifest, APackWithoutLinesIsRefused) {
@@ -365,18 +385,21 @@ constexpr const char* kPythonFlacHex =
     "ff0fffe1fffc3fff87fffa004cb004cc8010020040080100200400801002004008001fff"
     "c3fff87fff0fffe1fffc3fff87fff0c31b";
 
-TEST(VoiceFlac, TheEnginesOwnDecoderReadsAStreamWrittenByTheExportTool) {
+std::filesystem::path WriteExportedFlac(const char* name) {
     std::vector<std::uint8_t> bytes;
     const std::string hex = kPythonFlacHex;
     for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
         bytes.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
-    const auto folder = std::filesystem::temp_directory_path() / "voice_flac_decoder_test";
+    const auto folder = std::filesystem::temp_directory_path() / name;
     std::filesystem::create_directories(folder);
-    {
-        std::ofstream file(folder / "line.flac", std::ios::binary);
-        file.write(reinterpret_cast<const char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
-    }
+    std::ofstream file(folder / "line.flac", std::ios::binary);
+    file.write(reinterpret_cast<const char*>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+    return folder;
+}
+
+TEST(VoiceFlac, TheEnginesOwnDecoderReadsAStreamWrittenByTheExportTool) {
+    const auto folder = WriteExportedFlac("voice_flac_decoder_test");
     SoundClip clip;
     const bool decoded = MakeSoundFileDecoder((folder / "").string())("line.flac", clip);
     std::filesystem::remove_all(folder);
@@ -387,4 +410,19 @@ TEST(VoiceFlac, TheEnginesOwnDecoderReadsAStreamWrittenByTheExportTool) {
         const int expected = static_cast<int>((k % 120) * 40 + (k / 120) * 90) - 2400;
         ASSERT_FLOAT_EQ(clip.samples[k], static_cast<float>(expected) / 32768.0f) << "sample " << k;
     }
+}
+
+TEST(VoiceFlac, ADecoderGivenALimitRefusesAFileOneFrameOverItAndNeverGrowsPastIt) {
+    const auto folder = WriteExportedFlac("voice_flac_limit_test");
+    SoundClip too_long;
+    SoundClip exact;
+    const bool refused =
+        MakeSoundFileDecoder((folder / "").string(), nullptr, 479)("line.flac", too_long);
+    const bool read =
+        MakeSoundFileDecoder((folder / "").string(), nullptr, 480)("line.flac", exact);
+    std::filesystem::remove_all(folder);
+    EXPECT_FALSE(refused);
+    EXPECT_LE(too_long.samples.size(), 480u); // At most the limit plus the one frame that told it.
+    EXPECT_TRUE(read);
+    EXPECT_EQ(exact.samples.size(), 480u);
 }

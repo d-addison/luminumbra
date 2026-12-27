@@ -355,7 +355,9 @@ def decode(data: bytes) -> tuple[np.ndarray, int]:
         if _crc8(data[start:position]) != data[position]:
             raise FlacError("frame header CRC mismatch")
         position += 1
-        reader = _BitReader(data[position:], 0)
+        # The reader gets this frame's room only (a frame of this format is at most 2 bytes a
+        # sample plus a few bytes of headers), so a stream of many frames is read in linear time.
+        reader = _BitReader(data[position:position + block * 4 + 1024], 0)
         samples = _decode_subframe(reader, block)
         end = position + reader.align()
         if _crc16(data[start:end]) != int.from_bytes(data[end:end + 2], "big"):

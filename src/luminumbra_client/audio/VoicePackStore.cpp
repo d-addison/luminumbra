@@ -1,5 +1,7 @@
 #include "audio/VoicePackStore.h"
 
+#include "audio/SpeechSound.h"
+
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -20,8 +22,17 @@ constexpr std::uint64_t kBytesPerSample = sizeof(float); // A decoded mono clip 
 constexpr std::size_t kMaxIdBytes = 64;
 constexpr std::size_t kMaxNameBytes = 64;
 
+// File names Windows keeps for devices (with or without an extension): a clip file may not use one.
+bool IsDeviceName(const std::string& text) noexcept {
+    if (text == "con" || text == "prn" || text == "aux" || text == "nul")
+        return true;
+    return text.size() == 4 && (text.starts_with("com") || text.starts_with("lpt")) &&
+           text[3] >= '1' && text[3] <= '9';
+}
+
 bool IsClipId(const std::string& text) noexcept {
-    if (text.empty() || text.size() > kMaxIdBytes || !(text[0] >= 'a' && text[0] <= 'z'))
+    if (text.empty() || text.size() > kMaxIdBytes || !(text[0] >= 'a' && text[0] <= 'z') ||
+        IsDeviceName(text))
         return false;
     return std::ranges::all_of(
         text, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
@@ -79,13 +90,15 @@ VoicePackManifest ParseManifest(std::string_view json_text) {
     manifest.revision = static_cast<std::uint32_t>(Whole(document, "revision", 1, 0xFFFFFFFFu));
     if (Whole(document, "sample_rate", 0, 1u << 24) != kVoicePackSampleRate)
         throw Refusal{"sample_rate must be 48000"};
+    if (Text(document, "loudness_meter") != kVoicePackLoudnessMeter)
+        throw Refusal{"loudness_meter is not a meter this engine reads"};
     manifest.max_clip_ms =
         static_cast<std::uint32_t>(Whole(document, "max_clip_ms", 1, kVoiceManifestMaxClipMs));
     manifest.resident_limit_bytes =
         Whole(document, "resident_limit_bytes", 1, kVoiceManifestMaxResidentBytes);
     const std::uint64_t one_longest =
         std::uint64_t{manifest.max_clip_ms} * (kVoicePackSampleRate / 1000) * kBytesPerSample +
-        kVoicePerfMaxResidentBytes;
+        kVoicePerfMaxResidentBytes + sizeof(VoiceClipData);
     if (manifest.resident_limit_bytes < one_longest)
         throw Refusal{"resident_limit_bytes cannot hold one longest clip"};
 
@@ -269,7 +282,7 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     // decoder runs, not only afterwards. It is what the line will hold: the samples, the
     // parsed performance with its vectors and strings, and the object that carries them.
     const std::uint64_t fixed = ResidentBytes(*parsed.performance) + sizeof(VoiceClipData);
-    std::uint64_t reserved = std::uint64_t{info.frames} * sizeof(float) + fixed;
+    const std::uint64_t reserved = std::uint64_t{info.frames} * sizeof(float) + fixed;
     {
         const std::lock_guard lock(m_mutex);
         if (!MakeRoom(reserved))
@@ -277,6 +290,16 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
         m_stats.resident_bytes += reserved;
         m_stats.peak_resident_bytes = std::max(m_stats.peak_resident_bytes, m_stats.resident_bytes);
     }
+    // Whatever leaves this function before the line is in the table, including a throw from
+    // the allocator, gives back what was reserved.
+    struct Reservation {
+        VoicePackStore& store;
+        std::uint64_t bytes;
+        ~Reservation() {
+            if (bytes > 0)
+                store.Release(bytes);
+        }
+    } reservation{*this, reserved};
 
     auto data = std::make_shared<VoiceClipData>();
     bool decoded = false;
@@ -287,25 +310,27 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     }
     decoded = decoded && data->clip.channels == 1 && data->clip.samples.size() == info.frames &&
               std::ranges::all_of(data->clip.samples, [](float s) { return std::isfinite(s); });
-    if (!decoded) {
-        Release(reserved);
+    if (!decoded)
         return {VoiceLoadStatus::DecodeFailed, nullptr};
-    }
     // A decoder grows its vector in steps and may leave room it does not use. The line is
     // kept at its real size, and what it really holds is what counts.
     data->clip.samples.shrink_to_fit();
     const std::uint64_t held = data->clip.samples.capacity() * sizeof(float) + fixed;
-    if (held > reserved) {
+    if (held > reservation.bytes) {
         const std::lock_guard lock(m_mutex);
-        if (!MakeRoom(held - reserved)) {
-            m_stats.resident_bytes -= reserved;
+        if (!MakeRoom(held - reservation.bytes))
             return {VoiceLoadStatus::OverLimit, nullptr};
-        }
-        m_stats.resident_bytes += held - reserved;
+        m_stats.resident_bytes += held - reservation.bytes;
         m_stats.peak_resident_bytes = std::max(m_stats.peak_resident_bytes, m_stats.resident_bytes);
-    } else if (held < reserved) {
-        Release(reserved - held);
+        reservation.bytes = held;
+    } else if (held < reservation.bytes) {
+        Release(reservation.bytes - held);
+        reservation.bytes = held;
     }
+    // The mixer brings a one-shot recording to its event's level by the recording's loudest
+    // 400 ms. A spoken line is leveled as a whole, or a line with one loud word would play
+    // quieter than an even one. The store does it, so no caller can forget it.
+    MeasureWholeLine(data->clip);
     data->performance = std::move(*parsed.performance);
     data->resident_bytes = static_cast<std::size_t>(held);
 
@@ -314,6 +339,7 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     Entry& entry = m_entries[index];
     entry.data = std::move(data);
     entry.last_use = ++m_clock;
+    reservation.bytes = 0; // The entry owns the bytes now.
     return {VoiceLoadStatus::Loaded, entry.data};
 }
 

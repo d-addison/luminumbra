@@ -68,9 +68,15 @@ SpeechPlayback::~SpeechPlayback() {
     m_wake.notify_all();
     if (m_worker.joinable())
         m_worker.join();
-    for (std::size_t i = 0; i < m_state.size(); ++i)
-        if (m_state[i].state != SlotState::Free)
-            m_mixer.Clips().Recall(m_slots[i].clip);
+    // Stop the voices and hand the recordings back. The mixer keeps them alive until the audio
+    // thread has moved past them, so this never waits and a stopped device cannot hang it.
+    for (std::size_t i = 0; i < m_state.size(); ++i) {
+        if (m_state[i].state == SlotState::Free)
+            continue;
+        if (m_state[i].state == SlotState::Playing)
+            m_mixer.Stop(m_state[i].handle, 0.05f);
+        m_mixer.RecallClip(m_slots[i].clip);
+    }
 }
 
 void SpeechPlayback::Count(std::uint64_t SpeechCounters::*field) {
@@ -133,27 +139,53 @@ void SpeechPlayback::MoveSpeaker(std::uint64_t speaker, const glm::vec3& positio
 
 void SpeechPlayback::Retire(Slot& slot) {
     slot.state = SlotState::Retiring;
-    slot.retired_for_s = 0.0f;
-    slot.retired_updates = 0;
     slot.clock.reset();
 }
 
-void SpeechPlayback::Finish(Slot& slot, SpeechUpdate& out, bool stop) {
-    if (stop)
+void SpeechPlayback::EmitCaption(const Slot& slot,
+                                 const SpeechFrame& frame,
+                                 SpeechUpdate& out) const {
+    if (!frame.caption_started)
+        return;
+    const VoicePerformance& perf = slot.data->performance;
+    const auto text = m_captions.strings.find(perf.text_key);
+    if (text == m_captions.strings.end())
+        return;
+    SpeechCaption caption;
+    caption.line = slot.line;
+    caption.speaker = slot.speaker;
+    caption.text = text->second;
+    caption.start_ms = perf.caption_start_ms;
+    caption.end_ms = perf.caption_end_ms;
+    for (const VoicePerfWord& word : perf.words)
+        caption.word_ms.push_back(
+            word.start_ms > perf.caption_start_ms ? word.start_ms - perf.caption_start_ms : 0u);
+    out.captions.push_back(std::move(caption));
+}
+
+void SpeechPlayback::Finish(Slot& slot, SpeechUpdate& out, End how, bool stop_sound) {
+    if (stop_sound)
         m_mixer.Stop(slot.handle, 0.05f);
-    // The last frame of a line is at its end, so the words and the mouth do not stop short
-    // of what the file says; a line cut short ends where it was.
+    // A line that played out has its last frame at its end, so the words and the mouth do not
+    // stop short of what the file says. A line that was cut ends where it was: the events,
+    // words and caption after that point never happen.
+    const bool cut = how == End::Cut;
     const double end_s =
-        stop ? slot.clock->Advance(0.0).position_s : slot.data->performance.duration_ms / 1000.0;
+        cut ? slot.clock->Advance(0.0).position_s : slot.data->performance.duration_ms / 1000.0;
     SpeechLineFrame line;
     line.line = slot.line;
     line.speaker = slot.speaker;
     line.clip = slot.clip;
+    line.interrupted = cut;
     line.frame = slot.clock->Advance(end_s);
     line.frame.finished = true;
     line.performance = &slot.data->performance;
+    // A hitch can put the first crossing of the caption start into this very frame.
+    EmitCaption(slot, line.frame, out);
     out.lines.push_back(std::move(line));
     Count(&SpeechCounters::finished);
+    if (cut)
+        Count(&SpeechCounters::interrupted);
     Retire(slot);
 }
 
@@ -162,10 +194,7 @@ void SpeechPlayback::Begin(Loaded loaded, SpeechUpdate& out) {
         Count(&SpeechCounters::load_failed);
         return;
     }
-    // One voice per speaker: a new line ends that speaker's earlier one.
-    for (Slot& other : m_state)
-        if (other.state == SlotState::Playing && other.speaker == loaded.request.speaker)
-            Finish(other, out, true);
+    // A free slot first: with none, the speaker's earlier line is left as it is.
     std::size_t index = m_state.size();
     for (std::size_t i = 0; i < m_state.size(); ++i) {
         if (m_state[i].state == SlotState::Free) {
@@ -177,16 +206,28 @@ void SpeechPlayback::Begin(Loaded loaded, SpeechUpdate& out) {
         Count(&SpeechCounters::no_free_slot);
         return;
     }
+    if (m_mixer.RetiredClips() >= kMaxRetiredClips) {
+        Count(&SpeechCounters::audio_behind);
+        return;
+    }
+    // One voice per speaker: a new line ends that speaker's earlier one.
+    for (Slot& other : m_state)
+        if (other.state == SlotState::Playing && other.speaker == loaded.request.speaker)
+            Finish(other, out, End::Cut, true);
     Slot& slot = m_state[index];
-    m_mixer.Clips().Lend(m_slots[index].clip, &loaded.data->clip);
+    // The mixer holds a share of the whole line until the audio thread is past it.
+    m_mixer.LendClip(m_slots[index].clip,
+                     std::shared_ptr<const SoundClip>(loaded.data, &loaded.data->clip));
     SoundRequest request;
     request.event = m_slots[index].event;
     request.state.position = loaded.request.position;
     request.state.gain_db = static_cast<float>(loaded.data->performance.gain_cdb) / 100.0f;
     request.event_id = loaded.request.event_id;
+    if (loaded.request.mask_filter)
+        ApplyVoiceMaskFilter(*loaded.request.mask_filter, request.state);
     const SoundHandle handle = m_mixer.Play(request);
     if (!handle) {
-        m_mixer.Clips().Recall(m_slots[index].clip);
+        m_mixer.RecallClip(m_slots[index].clip);
         Count(&SpeechCounters::mixer_refused);
         return;
     }
@@ -198,6 +239,7 @@ void SpeechPlayback::Begin(Loaded loaded, SpeechUpdate& out) {
     slot.data = std::move(loaded.data);
     slot.clock = std::make_unique<SpeechClock>(slot.data->performance);
     slot.sound_state = request.state;
+    slot.last_position_s = 0.0;
     Count(&SpeechCounters::started);
 }
 
@@ -220,28 +262,33 @@ SpeechUpdate SpeechPlayback::Update(float dt_s) {
         const std::lock_guard lock(m_mutex);
         ready.swap(m_ready);
     }
+    // A line whose sound is gone gives its recording back; the slot is free from here on.
+    for (Slot& slot : m_state) {
+        // IsPlaying is false for a sound that fades out; the clock exists until it is gone.
+        if (slot.state != SlotState::Retiring || m_mixer.PlayClock(slot.handle))
+            continue;
+        const auto index = static_cast<std::size_t>(&slot - m_state.data());
+        m_mixer.RecallClip(m_slots[index].clip);
+        slot.data.reset();
+        slot.state = SlotState::Free;
+    }
     for (Loaded& loaded : ready)
         Begin(std::move(loaded), out);
 
     for (Slot& slot : m_state) {
-        if (slot.state == SlotState::Retiring) {
-            slot.retired_for_s += dt_s;
-            ++slot.retired_updates;
-            if (slot.retired_for_s >= kRetireSeconds && slot.retired_updates >= kRetireUpdates) {
-                const auto index = static_cast<std::size_t>(&slot - m_state.data());
-                m_mixer.Clips().Recall(m_slots[index].clip);
-                slot.data.reset();
-                slot.state = SlotState::Free;
-            }
-            continue;
-        }
         if (slot.state != SlotState::Playing)
             continue;
         const auto clock = m_mixer.PlayClock(slot.handle);
         if (!clock) {
-            Finish(slot, out, false); // The mixer let it go: the recording has played out.
+            // The mixer let it go. Played out when the last position seen was within this
+            // update's time of the end; anything earlier was a cut (a stolen voice, a stop).
+            const double end_s = slot.data->performance.duration_ms / 1000.0;
+            const bool played_out =
+                slot.last_position_s + static_cast<double>(dt_s) + kEndSlackS >= end_s;
+            Finish(slot, out, played_out ? End::Natural : End::Cut, false);
             continue;
         }
+        slot.last_position_s = std::max(slot.last_position_s, clock->seconds);
         SpeechLineFrame line;
         line.line = slot.line;
         line.speaker = slot.speaker;
@@ -249,23 +296,7 @@ SpeechUpdate SpeechPlayback::Update(float dt_s) {
         line.from_audio = clock->from_audio;
         line.frame = slot.clock->Advance(clock->seconds);
         line.performance = &slot.data->performance;
-        if (line.frame.caption_started) {
-            const auto text = m_captions.strings.find(slot.data->performance.text_key);
-            if (text != m_captions.strings.end()) {
-                const VoicePerformance& perf = slot.data->performance;
-                SpeechCaption caption;
-                caption.line = slot.line;
-                caption.speaker = slot.speaker;
-                caption.text = text->second;
-                caption.start_ms = perf.caption_start_ms;
-                caption.end_ms = perf.caption_end_ms;
-                for (const VoicePerfWord& word : perf.words)
-                    caption.word_ms.push_back(word.start_ms > perf.caption_start_ms
-                                                  ? word.start_ms - perf.caption_start_ms
-                                                  : 0u);
-                out.captions.push_back(std::move(caption));
-            }
-        }
+        EmitCaption(slot, line.frame, out);
         out.lines.push_back(std::move(line));
     }
     return out;

@@ -910,6 +910,8 @@ struct SoundMixer::Impl {
         guard_db.store(guard.ReductionDb(), std::memory_order_relaxed);
         limiter_gain.store(lowest_gain, std::memory_order_relaxed);
         lowest_gain = 1.0f;
+        // After the last read of a clip: the control thread frees recordings by this count.
+        blocks.fetch_add(1, std::memory_order_release);
     }
 
     void RenderVoice(Voice& voice, std::size_t slot, bool leaving) noexcept {
@@ -933,6 +935,29 @@ struct SoundMixer::Impl {
     }
 
     // Control thread.
+    // Recordings lent to the store, and recalled ones the audio thread may still read.
+    // `free_at` is set by the first update after the recall, once its target no longer names them.
+    struct Retired {
+        std::shared_ptr<const SoundClip> clip;
+        bool stamped = false;
+        std::uint64_t free_at = 0;
+    };
+    std::unordered_map<std::size_t, std::shared_ptr<const SoundClip>> lent;
+    std::vector<Retired> retired;
+    void ReleaseRetired() {
+        const std::uint64_t now = blocks.load(std::memory_order_acquire);
+        std::erase_if(retired, [now](const Retired& r) { return r.stamped && r.free_at <= now; });
+    }
+    void StampRetired() {
+        const std::uint64_t now = blocks.load(std::memory_order_acquire);
+        for (Retired& r : retired) {
+            if (!r.stamped) {
+                r.stamped = true;
+                r.free_at = now + SoundMixer::kRetireBlocks;
+            }
+        }
+    }
+
     SoundLibrary library;
     SoundClipStore clips;
     std::unique_ptr<ISpatializer> spatializer;
@@ -972,6 +997,9 @@ struct SoundMixer::Impl {
     [[nodiscard]] static std::uint64_t PackPosition(std::uint64_t sound, double frames) noexcept {
         return (sound << 24u) | std::min(static_cast<std::uint64_t>(frames), kPositionFrames);
     }
+    // Blocks the audio thread has finished: the only thing the control thread may use to
+    // tell how far the audio thread has really come.
+    std::atomic<std::uint64_t> blocks{0};
     std::atomic<float> guard_db{0.0f};
     std::atomic<float> limiter_gain{1.0f};
 
@@ -1134,6 +1162,7 @@ bool SoundMixer::HasHeadphoneMode() const noexcept {
 void SoundMixer::Update(float dt_s) {
     Impl& impl = *m_impl;
     const float dt = std::isfinite(dt_s) ? std::max(dt_s, 0.0f) : 0.0f;
+    impl.ReleaseRetired();
     impl.now_s += dt;
     for (Instance& instance : impl.instances)
         if (instance.live)
@@ -1142,6 +1171,9 @@ void SoundMixer::Update(float dt_s) {
     impl.CollectCandidates();
     impl.AssignSlots();
     impl.Publish();
+    // This target has no sound of a clip recalled before this update (its slot is failed, so
+    // the sound ended above); the audio thread is behind it by the blocks it has yet to render.
+    impl.StampRetired();
 }
 
 void SoundMixer::MixInto(std::span<float> interleaved_stereo) noexcept {
@@ -1179,6 +1211,37 @@ float SoundMixer::LimiterGain() const noexcept {
 }
 float SoundMixer::GuardReductionDb() const noexcept {
     return m_impl->guard_db.load(std::memory_order_relaxed);
+}
+
+void SoundMixer::LendClip(std::size_t index, std::shared_ptr<const SoundClip> clip) {
+    Impl& impl = *m_impl;
+    if (!clip || !SoundClipStore::IsLentPath(index < impl.library.ClipPaths().size()
+                                                 ? impl.library.ClipPaths()[index]
+                                                 : std::string_view{}))
+        return;
+    auto& held = impl.lent[index];
+    if (held) // Replaced while lent: the old one may be playing.
+        impl.retired.push_back({std::move(held), false, 0});
+    held = clip;
+    impl.clips.Lend(index, clip.get());
+}
+
+void SoundMixer::RecallClip(std::size_t index) {
+    Impl& impl = *m_impl;
+    impl.clips.Recall(index);
+    const auto found = impl.lent.find(index);
+    if (found == impl.lent.end())
+        return;
+    impl.retired.push_back({std::move(found->second), false, 0});
+    impl.lent.erase(found);
+}
+
+std::size_t SoundMixer::RetiredClips() const noexcept {
+    return m_impl->retired.size();
+}
+
+std::uint64_t SoundMixer::AudioBlocks() const noexcept {
+    return m_impl->blocks.load(std::memory_order_acquire);
 }
 
 std::optional<SoundClock> SoundMixer::PlayClock(SoundHandle handle) const noexcept {

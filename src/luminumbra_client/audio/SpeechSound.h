@@ -24,6 +24,9 @@ namespace Luminumbra::Client::Audio {
 // refused by the mixer anyway.
 inline constexpr std::size_t kSpeechSlots = 8;
 
+// The lowest cutoff a speech slot's Cover curve reaches (Cover 1); VoiceMaskFilter.h maps to it.
+inline constexpr float kSpeechMaskLowpassFloorHz = 200.0f;
+
 struct SpeechSlot {
     std::uint32_t event = 0; // Index in the library the mixer was built from.
     std::uint32_t clip = 0;  // Index of the lent clip, for SoundClipStore::Lend and Recall.
@@ -38,14 +41,11 @@ using SpeechSlots = std::array<SpeechSlot, kSpeechSlots>;
 // The slots of a library made by WithSpeechSlots; empty for any other library.
 [[nodiscard]] std::optional<SpeechSlots> FindSpeechSlots(const SoundLibrary& library);
 
-// Wraps a file decoder so that every clip it returns is leveled as one whole line. The mixer
-// brings a one-shot recording to its event's level by the recording's loudest 400 ms; for
-// speech the loudness of the whole line must land at the event's level, or a line with one
-// loud word would be played quieter than a line that is even. So the wrapped decoder sets
-// the clip's peak level to the level of the whole clip.
-[[nodiscard]] SoundClipDecoder MakeSpeechDecoder(SoundClipDecoder inner);
-
-// The same for a clip that is already decoded.
+// Levels a clip as one whole line. The mixer brings a one-shot recording to its event's level
+// by the recording's loudest 400 ms; for speech the loudness of the whole line must land at
+// the event's level, or a line with one loud word would play quieter than an even one. So the
+// clip's peak level is set to the level of the whole clip. VoicePackStore does this for every
+// line it loads.
 void MeasureWholeLine(SoundClip& clip);
 
 } // namespace Luminumbra::Client::Audio

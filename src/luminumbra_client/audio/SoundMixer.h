@@ -166,6 +166,21 @@ public:
     [[nodiscard]] std::size_t PlayingCount() const noexcept;
     // Control thread. Empty once the handle no longer names a sound. Looks at the first layer.
     [[nodiscard]] std::optional<SoundClock> PlayClock(SoundHandle handle) const noexcept;
+
+    // Lent recordings (see SoundClipStore::Lend), kept alive until the audio thread cannot
+    // read them. The audio thread keeps a plain pointer to a clip until it has taken a newer
+    // target in which the sound is gone, and renders one more block with the old one. So
+    // RecallClip does not free: the recording goes to a list that Update empties once
+    // the audio thread has rendered kRetireBlocks blocks past an update that no longer names
+    // it, counted in blocks the audio thread really rendered, never in time. A stalled or
+    // stopped device keeps them until the mixer is destroyed. Control thread.
+    static constexpr std::uint64_t kRetireBlocks = 3;
+    void LendClip(std::size_t index, std::shared_ptr<const SoundClip> clip);
+    void RecallClip(std::size_t index);
+    // Recalled recordings the audio thread may still read.
+    [[nodiscard]] std::size_t RetiredClips() const noexcept;
+    // Blocks the audio thread has rendered, from the start of the mixer.
+    [[nodiscard]] std::uint64_t AudioBlocks() const noexcept;
     [[nodiscard]] const SoundMixerCounters& Counters() const noexcept;
     [[nodiscard]] float DuckDb() const noexcept;
     // Lowest gain the limiter used in the last block, and the guard's reduction.

@@ -17,6 +17,7 @@
 #include "audio/SoundMixer.h"
 #include "audio/SpeechClock.h"
 #include "audio/SpeechSound.h"
+#include "audio/VoiceMaskFilter.h"
 #include "audio/VoicePackStore.h"
 
 #include <glm/vec3.hpp>
@@ -50,6 +51,9 @@ struct SpeechRequest {
     std::uint64_t speaker = 0; // A new line stops the same speaker's earlier one.
     glm::vec3 position{0.0f};
     std::uint64_t event_id = 0; // As SoundRequest::event_id.
+    // Set when the clip is the base rendering of a line asked for in a mask the pack has no clip of
+    // (VoiceTakeChoice::needs_runtime_mask): the filter that makes it sound masked.
+    std::optional<VoiceMaskFilter> mask_filter = std::nullopt;
 };
 
 struct SpeechConfig {
@@ -73,6 +77,9 @@ struct SpeechLineFrame {
     std::uint64_t speaker = 0;
     std::size_t clip = 0;
     bool from_audio = false; // The position is the audio thread's, not the control estimate.
+    // The line was cut short (a newer line of the speaker, a stolen voice, a stopped mixer):
+    // `frame.finished` is set, but no event, word or caption beyond where it was fires.
+    bool interrupted = false;
     SpeechFrame frame;
     // The line's performance, valid until the next Update (names of channels and events).
     const VoicePerformance* performance = nullptr;
@@ -91,6 +98,8 @@ struct SpeechCounters {
     std::uint64_t load_failed = 0;
     std::uint64_t no_free_slot = 0;
     std::uint64_t mixer_refused = 0; // The mixer returned no handle (limits, same event id).
+    std::uint64_t interrupted = 0;   // Lines that ended before their end (also counted finished).
+    std::uint64_t audio_behind = 0;  // Not started: too many recordings still in the audio thread.
 };
 
 class SpeechPlayback {
@@ -118,10 +127,14 @@ public:
     [[nodiscard]] SpeechCounters Counters() const;
     [[nodiscard]] std::size_t PlayingCount() const noexcept;
 
-    // A recording lent to the mixer stays alive at least this long after its sound ended,
-    // and for this many updates: the audio thread may still hold the pointer for a block.
-    static constexpr float kRetireSeconds = 0.5f;
-    static constexpr std::uint32_t kRetireUpdates = 4;
+    // A recording is lent to the mixer as a shared pointer; once the sound is gone it is
+    // recalled and the mixer frees it by audio-block progress (SoundMixer::RecallClip), so no
+    // wall time and no update count decides. If the audio thread stands still the recordings
+    // pile up in the mixer; a line is not started while this many wait there.
+    static constexpr std::size_t kMaxRetiredClips = 2 * kSpeechSlots;
+    // A line whose sound is gone counts as played out when the last position seen, plus the
+    // update's time and this slack (three audio blocks), reaches its end.
+    static constexpr double kEndSlackS = 0.03;
 
 private:
     struct Loaded {
@@ -142,15 +155,19 @@ private:
         std::shared_ptr<const VoiceClipData> data;
         std::unique_ptr<SpeechClock> clock;
         SoundState sound_state{};
-        float retired_for_s = 0.0f;
-        std::uint32_t retired_updates = 0;
+        double last_position_s = 0.0; // The last clock value seen, to tell a cut from an end.
+    };
+    enum class End : std::uint8_t {
+        Natural, // Played to its end: everything left in the file fires at once.
+        Cut      // Stopped here: nothing beyond the position it had.
     };
 
     void WorkerLoop();
     [[nodiscard]] Loaded Load(const SpeechRequest& request);
     void Begin(Loaded loaded, SpeechUpdate& out);
-    void Finish(Slot& slot, SpeechUpdate& out, bool stop);
+    void Finish(Slot& slot, SpeechUpdate& out, End how, bool stop_sound);
     void Retire(Slot& slot);
+    void EmitCaption(const Slot& slot, const SpeechFrame& frame, SpeechUpdate& out) const;
     void Count(std::uint64_t SpeechCounters::*field);
 
     SoundMixer& m_mixer;

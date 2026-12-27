@@ -11,8 +11,12 @@ written here, so the guard can live in a public repository.
     check_speech_no_names.py --pack PACK_DIR [--root REPO] [--kinds KINDS] [--allow NAME ...] [FILE ...]
 
 Without FILE it scans the speech code, tests, tools and docs of the repository at --root
-(DEFAULT_PATTERNS). A name matches when it stands alone: not touching a letter or digit on
-either side, case ignored, so `Name`, `name_x` and `"name"` match and `Names` does not.
+(DEFAULT_PATTERNS). A name is found as a run of words: the text is cut into words at every
+non-letter/digit and at every camelCase step (`kNameSlot` is k, Name, Slot; `NAME_X` is NAME, X),
+and a name matches when one or more neighbouring words, joined, spell it, case ignored. So
+`Name`, `name_x`, `kName`, `"name"` and a name split over two string pieces or lines match, and
+`Names`, `xname` and `name9` do not (a word that merely contains the name is another word).
+Between the pieces only spaces, quotes, `+`, `_`, `-`, `.` and a backslash may stand.
 
 --kinds picks what is checked: "voice,text-key" by default (the names of speakers, and the
 whole keys of captions), or any comma list of voice, mask, channel, feeling, line, text-key, or
@@ -26,7 +30,9 @@ that is not an id.
 The report says where and in which kind of name, and hides the name itself (first letter and
 length) unless --show is given, so a public CI log does not carry the names of a private pack.
 
-Exit status: 0 clean, 1 a name was found, 2 the pack or a file could not be read.
+Exit status: 0 clean, 1 a name was found, 2 the check could not be done: the pack or a file
+could not be read, a chosen kind has no name in the pack, no file was scanned (a wrong --root or
+renamed paths) or the files held no text. A guard that looked at nothing must not pass.
 """
 from __future__ import annotations
 
@@ -91,34 +97,66 @@ def pack_names(pack: Path) -> dict[str, set[str]]:
     return names
 
 
+_WORD = re.compile(r"[^\W_]+")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_GAP = re.compile(r"[\s\"'+_.\-\\]*")
+MAX_PIECES = 8  # The most words one name may be spread over.
+MAX_GAP = 8  # The most characters between two pieces.
+
+
+def _key(text: str) -> str:
+    """The letters and digits of `text`, lower case: what a name looks like once cut into words."""
+    return "".join(_WORD.findall(text)).lower()
+
+
 def _compile(names: dict[str, set[str]], kinds: tuple[str, ...], allow: set[str], min_length: int):
-    """One pattern per name: (kind, name, regex). Returns them and how many were skipped."""
-    allowed = {item.lower() for item in allow}
-    seen: set[str] = set()
-    patterns = []
+    """The names to look for as {key: (kind, name)}. Returns them and how many were skipped."""
+    allowed = {_key(item) for item in allow}
+    keys: dict[str, tuple[str, str]] = {}
     skipped = 0
     for kind in kinds:
         for name in sorted(names[kind]):
-            key = name.lower()
-            if key in seen or key in allowed:
+            key = _key(name)
+            if not key or key in keys or key in allowed:
                 continue
-            seen.add(key)
-            if len(name) < min_length:
+            if len(key) < min_length:
                 skipped += 1
                 continue
-            patterns.append(
-                (kind, name, re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE))
-            )
-    return patterns, skipped
+            keys[key] = (kind, name)
+    return keys, skipped
 
 
-def scan_text(text: str, patterns) -> list[tuple[int, str, str]]:
-    """(line number, kind, name) for every name found in `text`."""
+def _words(text: str) -> list[tuple[str, int, int]]:
+    """(lower-case word, start, end) for every word of `text`, camelCase cut apart."""
+    words = []
+    for found in _WORD.finditer(text):
+        cuts = [0] + [m.start() for m in _CAMEL.finditer(found.group())] + [len(found.group())]
+        for begin, finish in zip(cuts, cuts[1:]):
+            if finish > begin:
+                words.append((found.group()[begin:finish].lower(), found.start() + begin, found.start() + finish))
+    return words
+
+
+def scan_text(text: str, keys: dict[str, tuple[str, str]]) -> list[tuple[int, str, str]]:
+    """(line number, kind, name) for every name found in `text`, at the line of its first word."""
+    if not keys:
+        return []
+    longest = max(len(key) for key in keys)
+    words = _words(text)
     found = []
-    for number, line in enumerate(text.splitlines(), start=1):
-        for kind, name, pattern in patterns:
-            if pattern.search(line):
-                found.append((number, kind, name))
+    for first in range(len(words)):
+        joined = ""
+        for last in range(first, min(len(words), first + MAX_PIECES)):
+            if last > first:
+                gap = text[words[last - 1][2]:words[last][1]]
+                if len(gap) > MAX_GAP or not _GAP.fullmatch(gap):
+                    break
+            joined += words[last][0]
+            if len(joined) > longest:
+                break
+            if joined in keys:
+                kind, name = keys[joined]
+                found.append((text.count("\n", 0, words[first][1]) + 1, kind, name))
     return found
 
 
@@ -154,14 +192,27 @@ def main(argv: list[str] | None = None) -> int:
     if unknown or not kinds:
         print(f"error: --kinds takes {', '.join(KINDS)} or all", file=sys.stderr)
         return 2
+    empty = [] if args.kinds == "all" else [kind for kind in kinds if not names[kind]]
+    if empty:
+        print(f"error: the pack lists no {', '.join(empty)}: nothing to look for", file=sys.stderr)
+        return 2
     patterns, skipped = _compile(names, kinds, set(args.allow), args.min_length)
+    if not patterns:
+        print(f"error: every name is shorter than --min-length {args.min_length} or allowed: nothing to look for",
+              file=sys.stderr)
+        return 2
     files = args.files if args.files else default_files(args.root)
+    if not files:
+        print(f"error: no file to scan under {args.root}: wrong --root, or the speech files moved", file=sys.stderr)
+        return 2
     problems = 0
+    scanned_bytes = 0
     for path in files:
         try:
             if path.stat().st_size > MAX_FILE_BYTES:
                 raise ReadError(f"{path} is larger than {MAX_FILE_BYTES} bytes")
             text = path.read_text(encoding="utf-8", errors="replace")
+            scanned_bytes += len(text)
         except (OSError, ReadError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -169,6 +220,9 @@ def main(argv: list[str] | None = None) -> int:
             problems += 1
             shown = name if args.show else _masked(name)
             print(f"{path}:{number}: a {kind} of the pack is written in speech code: {shown}")
+    if scanned_bytes == 0:
+        print("error: the files held no text: nothing was scanned", file=sys.stderr)
+        return 2
     print(
         f"checked {len(files)} files against {len(patterns)} names "
         f"({skipped} shorter than {args.min_length} skipped): {problems} found"

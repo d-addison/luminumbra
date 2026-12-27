@@ -25,7 +25,8 @@ Status of the pieces (see issue #3055 for the slice list):
   text/<locale>.json   luminumbra.locale.v1, captions keyed by text_key
 ```
 
-File names come from the clip id (`^[a-z][a-z0-9_]{0,63}$`). A pack never names a path, so
+File names come from the clip id (`^[a-z][a-z0-9_]{0,63}$`, and not a Windows device name:
+`con`, `prn`, `aux`, `nul`, `com1`-`com9`, `lpt1`-`lpt9`). A pack never names a path, so
 a hostile manifest cannot point outside its folder. Any file in `lines/` that no clip
 lists is refused (`stray-file`).
 
@@ -35,8 +36,11 @@ lists is refused (`stray-file`).
 `kind`, `voice`, `mask`, `feeling`, `frames`, `audio_sha256`, `perf_sha256`,
 `loudness_lufs`, `peak_dbfs`. Fields are closed: an unknown field is refused.
 
-`voices.json` lists each voice with the mouth `channels` and `masks` it uses. A clip's
-performance must carry exactly its voice's channels (`missing-channel`, `extra-channel`).
+`voices.json` lists each voice with the mouth `channels` and `masks` it uses, and optionally
+`mask_filters` (see "Mask filters"). A clip's performance must carry exactly its voice's
+channels (`missing-channel`, `extra-channel`). A take slot is a line, a mask and a take number:
+a masked variant of a line may reuse the take numbers of the base rendering, and two clips in
+one slot are `duplicate-take`.
 
 Run the validator with `python3 tools/audio/voice_pack.py PACK_DIR [--decode] [--json]`.
 Without `--decode` it checks structure, hashes and the performance files. With `--decode`
@@ -47,7 +51,7 @@ that no sample is full scale. Finding codes: `bad-schema`, `bad-field`, `duplica
 `peak-too-high`, `missing-file`, `hash-mismatch`, `stray-file`, `bad-audio`,
 `frames-mismatch`, `decode-failed`, `loudness-measure`, `clipped`, `bad-performance`,
 `duration-mismatch`, `performance-mismatch`, `missing-channel`, `extra-channel`,
-`missing-text`, `bad-text`, `unreadable-json`.
+`missing-text`, `bad-text`, `unreadable-json`, and the caption timing codes below.
 
 ## Loudness
 
@@ -60,7 +64,10 @@ The pack states `loudness_meter: "bs1770-4-dual-mono"`: the value is what the me
 when the mono clip is fed to both channels, which is how a mono clip is heard on stereo
 speakers. `LoudnessMeter` fed the mono clip as one channel reads **3.0103 LU lower**. A
 consumer that re-measures with the engine meter must account for that or feed two
-channels.
+channels. The engine states the offset once (`kVoiceDualMonoOffsetDb`,
+`PackLufsToEngineMonoLufs`), `ParseVoicePackManifest` refuses a pack whose `loudness_meter`
+is another meter, and the engine tests check the convention against `LoudnessMeter` on a
+tone.
 
 ## Performance file (`.perf`), version 1
 
@@ -117,6 +124,37 @@ string, a string index outside the table, and bytes left over after the contour.
 The Python reader/writer is `tools/audio/voice_perf.py`; the C++ reader is
 `VoicePerformance.cpp`. Both read the same golden bytes in their tests.
 
+## Caption timing
+
+A caption window and its word times are checked against the sound, not only against each
+other. The validator (and the exporter, which reports it per clip) anchors on the **last
+audible sample**: the last sample whose absolute value is within 40 dB of the clip's peak
+(`LAST_AUDIBLE_DB` in `voice_pack.py`). Without decoding it checks one rule that needs no audio;
+with `--decode` it checks three more:
+
+| code | rule | limit |
+| --- | --- | --- |
+| `caption-before-words` | the caption ends before its last word ends | none (any overrun) |
+| `word-after-voice` | the last word ends after the last audible sample | 200 ms (`WORD_LATE_MS`) |
+| `caption-ends-early` | the caption ends before the last audible sample | 100 ms (`CAPTION_EARLY_MS`) |
+| `dead-tail` | the clip runs on after the last audible sample | 600 ms (`DEAD_TAIL_MS`) |
+
+The rules are one-sided on purpose. A voice often ends with a breath or a decay that is quieter
+than the anchor, so a last word that ends well *before* the last audible sample is normal; a
+word that ends well *after* the voice has stopped is a timing defect (the words are not where
+the sound is, and the mouth and the reveal would run past it).
+
+The limits were chosen from the 156 clips of the first real pack (a synthetic pack cannot say
+what real speech does). Measured with the anchor above: last word end minus last audible
+sample, from -392 ms to +1108 ms with a median of +23 ms, 95th percentile +93 ms, 99th
+percentile +433 ms; clip end minus last audible sample, from 101 ms to 1208 ms, median 154 ms,
+95th percentile 303 ms, 99th percentile 533 ms; caption end minus last word end, 100 ms to 350 ms
+(median 100 ms); caption end minus last audible sample, from -42 ms upward. So the 200 ms word limit
+passes all but four of the 156 clips (+420, +424, +445 and +1108 ms), the 100 ms caption limit
+leaves room for the earliest caption seen (-42 ms), and the 600 ms dead-tail limit flags one clip.
+Those findings (five, on four clips) are real alignment defects in that pack's source, to be fixed there, not
+limits to widen.
+
 ## Export
 
 ```
@@ -127,7 +165,13 @@ python3 tools/audio/voice_export.py SOURCE_DIR OUT_DIR --pack-id ID [--locale en
 per line. The audio is not changed; it is encoded to FLAC, decoded again and compared
 sample for sample, measured, and written with its `.perf` file. The report gives clip
 count, byte sizes, the loudness error against the reference and, with `--clamp`, what was
-cut. The exit code is 1 when any clip breaks a rule.
+cut. The exit code is 1 when any clip breaks a rule (including the caption timing rules above,
+listed per clip in the report).
+
+A source in an odd shape (a missing field, a wrong type, null where a list belongs) is a
+rejected line with the reason, not a crash. If the export fails part way, or nothing could be
+exported, the files and folders it created are removed and no manifest is written, so a
+half-pack never stays behind.
 
 - **Ids**: a source id may have capitals; the pack id is the lower-cased id. Two sources that
   differ only by case are refused.
@@ -178,6 +222,12 @@ count at 48 kHz rounded to milliseconds, same voice, mask and feeling). It does 
 the files. Pack hashes are checked by `voice_pack.py` only; the client trusts the bytes it
 reads, and no installed-pack check of the hashes exists yet.
 
+The decoder is bounded too: the FLAC reader (`MakeSoundFileDecoder`) takes a frame limit
+(default 300 s of audio; the pack passes `max_clip_ms` at 48 kHz), reads at most one frame past
+it and refuses the file, so a hostile file cannot grow the buffer beyond the limit. The
+resident limit must hold one longest clip, its largest performance **and** the object that
+carries them (`kVoiceClipObjectMaxBytes`, 4096; `limit-too-small` in the validator).
+
 ## Hearing a line (`SpeechSound`, `SpeechPlayback`)
 
 A spoken line is a sound of the sound mixer, not a second player. `WithSpeechSlots(library)`
@@ -186,15 +236,19 @@ adds eight events, `speech.slot.0` to `speech.slot.7`, to a `SoundLibrary` (thro
 its level of -24 LUFS and the ducking of beds are the engine's defaults, spatial, one
 instance per slot. Each slot's one recording is a *lent* path (`lent:speech/<n>`): the clip
 store never decodes it. The player lends the decoded line with `SoundClipStore::Lend` before
-`Play` and takes it back with `Recall`. The audio thread may hold the pointer for the block
-it is rendering, so a slot is recalled only 0.5 s and four updates after its sound ended
-(`SpeechPlayback::kRetireSeconds`, `kRetireUpdates`); that delay is an assumption about the
-audio thread and is not enforced by the store.
+`Play` and takes it back with `Recall`. The lent clip is a shared pointer. When the sound is gone the player recalls it and the mixer
+keeps it in a graveyard until the **audio thread has rendered `kRetireBlocks` (3) more blocks**,
+counted by an atomic the audio thread advances at the end of each block, never by wall time or
+by update count: a stalled or stopped device keeps every recording until the mixer is
+destroyed, and the audio thread never locks, allocates or frees. `~SpeechPlayback` stops its
+voices and recalls its clips without waiting. A line is not started while
+`SpeechPlayback::kMaxRetiredClips` (16) recordings still wait in the graveyard (counted as
+`audio_behind`).
 
 Loudness: the mixer levels a one-shot by `level_lufs - peak_lufs` of its recording, and the
 store measures `peak_lufs` as the loudest 400 ms. For speech the whole line has to land at the
-level, so the pack store's decoder is wrapped in `MakeSpeechDecoder`, which sets the clip's
-levels to the loudness of the whole line (`MeasureWholeLine`). The performance's `gain_cdb`
+level, so `VoicePackStore::Acquire` sets the clip's levels to the loudness of the whole line
+(`MeasureWholeLine`) before it hands the line out. The performance's `gain_cdb`
 is the sound's `gain_db`. An offline render of a line is within 0.5 LU of
 `level_lufs + gain_db`.
 
@@ -208,6 +262,20 @@ reaches `caption_start_ms`. `SpeechCounters` counts lines said, started, finishe
 classes knows a speaker, a word or a language: a speaker is a number the caller chooses, and
 the caption text is looked up by the `text_key` in the performance in the table read from
 `text/<locale>.json` (`ParseVoiceCaptions`).
+
+A line ends one of two ways. When the sound is gone and the last position seen, plus the update's
+time and `kEndSlackS` (30 ms), reaches the line's duration, it **ended naturally**: its last frame
+is at the duration, so the last events, words and mouth values fire, and a caption whose first
+crossing is in that last frame is still sent. Otherwise it was **interrupted** (a newer line of the
+speaker, a stolen voice, a stopped mixer): the frame has `interrupted` set, `finished` is set, and
+nothing fires beyond where the line was (`SpeechCounters::interrupted`). A caption is sent at
+most once per line.
+
+Words are revealed by their order in the performance. The receiver splits the caption text into
+words itself and the player assumes the two counts are equal; it does not check (a text with a
+double space, a no-break space or a script without spaces would show its words early or late),
+and the validator does not check the text against the words either. `word_ms` is counted from
+the caption start, so a caption that starts late after a game hitch still gets its whole window.
 
 ## The playback clock
 
@@ -245,8 +313,57 @@ that supplies them. The report hides the names (first letter and length) unless 
 It cannot see a name that the pack does not list, and the vocabulary kinds are opt-in because
 a pack may use ordinary words, which cannot be told from code words.
 
+Matching is on words, not on characters: text is split into words at case changes (`CamelCase`,
+also after a digit) and at anything that is not a letter or digit, and a name is found when one to
+eight neighbouring words, joined, equal it. Neighbours may be separated by up to eight characters
+of whitespace, quotes, `+`, `_`, `.`, `-` or backslash. So `Name`, `name_x`, `NAME`, `na me` and
+`na-me` all find `name`, while `names`, `name2` and pieces far apart do not. The guard exits 2, not 0, when it could not look: the chosen kind has
+no name in the pack, every name was too short or allowed, there were no files to scan, or the scanned
+text was empty. A guard that scanned nothing must not read as clean.
+
 ## No names in the engine
 
 Pack, voice, channel, mask, feeling and event names are data. Engine code, tests and this
 document contain none of a real pack's names, words or text; the tests build a small
 synthetic pack of tones themselves (`tools/audio/voice_pack_fixture.py`).
+
+## Choosing a take (`VoiceTakeChooser`)
+
+A line can have several takes: clips with the same `line` and mask. `VoiceTakeChooser(manifest,
+seed, base_mask)` indexes them once and `Choose(line, mask, speaker, feeling)` returns one: never
+the take that speaker played last for that line and mask (when the line has another), one whose
+`feeling` matches the one asked for when there is one, otherwise a random one from a seeded
+generator (SplitMix64), so the same seed and requests give the same takes in a replay. Mask
+variants are separate sets, not takes of the base line. When the pack has no clip of the line in
+the asked mask the base rendering is chosen and `needs_runtime_mask` is set, so the caller puts
+the runtime filter on it. `base_mask` is the pack's unmasked rendering (empty when clips without a
+mask); a request with no mask asks for it. The last-played table holds 4096 entries and is
+cleared when full: the worst result is one repeated take, never a refused line. The chooser is not
+thread safe and not wired into the game yet; the caller (not this class) decides the speaker,
+mask and feeling.
+
+## Mask filters (`VoiceMaskFilter`, `voice_mask_fit.py`)
+
+A mask is played as its own rendered clips or, when the pack has none for a line, as the base
+rendering through a runtime filter: `voices.json` gives a voice, per mask, `mask_filters`:
+
+```
+"mask_filters": { "<mask id>": { "pitch_ratio": 0.9, "lowpass_hz": 2500, "gain_db": -4 } }
+```
+
+with `pitch_ratio` 0.5..2 (playback rate: slower and darker together, like a slower tape),
+`lowpass_hz` 200..20000 (20000 is open) and `gain_db` -24..12; all three are required, the mask
+must be one the voice declares, and `voice_pack.py` and `ParseVoiceMaskFilters` refuse anything
+else. In the engine the speech slots carry a low-pass curve on the Cover parameter (open at 0,
+200 Hz at 1; `CoverForLowpassHz` gives the exact inverse), `ApplyVoiceMaskFilter` multiplies the
+request's pitch, adds the gain and sets Cover, and `SpeechRequest::mask_filter` does this when the
+line starts. Clock and captions run in line time, so a slowed line still ends where its file
+ends.
+
+The numbers are fitted, not typed: `tools/audio/voice_mask_fit.py --voice ID --mask ID --pair
+BASE.wav MASKED.wav [--pair ...] [--into voices.json]` takes pairs of renderings of the same
+words with the same acting (mono, 16 bit, 48 kHz) and sets `pitch_ratio` to the ratio of their
+lengths, then the cutoff and gain that bring the resampled base's third-octave spectrum closest to
+the masked one (least squares in dB, with the engine's one-pole magnitude). It then checks the
+emulation on every pair: duration within 5 % and spectral centroid within 15 %. Exit 0 fitted and
+verified, 1 when the filter cannot reproduce the pair (nothing is written), 2 bad input.

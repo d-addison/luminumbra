@@ -174,19 +174,44 @@ def export_pack(source_dir: Path, out_dir: Path, pack_id: str, locale: str = "en
                 tolerance_lu: float = DEFAULT_TOLERANCE_LU,
                 peak_ceiling_dbfs: float = DEFAULT_PEAK_CEILING_DBFS,
                 resident_limit_bytes: int = DEFAULT_RESIDENT_LIMIT_BYTES) -> dict[str, Any]:
-    """Writes the pack and returns the report. The caller reads report['problems']."""
+    """Writes the pack and returns the report. The caller reads report['problems'].
+
+    A run that stops with an error removes the files it wrote, so no half pack is left behind.
+    """
+    written: list[Path] = []
+    try:
+        return _export(source_dir, out_dir, pack_id, locale, revision, clamp, ref_lufs, tolerance_lu,
+                       peak_ceiling_dbfs, resident_limit_bytes, written)
+    except BaseException:
+        for path in reversed(written):
+            try:
+                path.rmdir() if path.is_dir() else path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _export(source_dir: Path, out_dir: Path, pack_id: str, locale: str, revision: int, clamp: bool,
+            ref_lufs: float, tolerance_lu: float, peak_ceiling_dbfs: float, resident_limit_bytes: int,
+            written: list[Path]) -> dict[str, Any]:
+    """The export; every file or folder it makes is added to `written` first."""
     sources = sorted(source_dir.glob("*.json"))
     if not sources:
         raise ExportError(f"no source lines in {source_dir}")
     if out_dir.exists() and any(out_dir.iterdir()):
         raise ExportError(f"{out_dir} is not empty")
-    (out_dir / "lines").mkdir(parents=True, exist_ok=True)
-    (out_dir / "text").mkdir(exist_ok=True)
+    if not out_dir.exists():
+        written.append(out_dir)
+    for folder in (out_dir / "lines", out_dir / "text"):
+        if not folder.exists():
+            written.append(folder)
+            folder.mkdir(parents=True)
     stats = Stats()
     clips: list[dict[str, Any]] = []
     captions: dict[str, str] = {}
     voices: dict[str, dict[str, list[str]]] = {}
     rejected: list[dict[str, str]] = []
+    timing: list[voice_pack.Finding] = []
     taken: dict[str, str] = {}
     totals = {"wav_bytes": 0, "flac_bytes": 0, "perf_bytes": 0, "seconds": 0.0}
     errors: list[float] = []
@@ -195,8 +220,12 @@ def export_pack(source_dir: Path, out_dir: Path, pack_id: str, locale: str = "en
         clip_id = source_id.lower()  # pack ids are lower case; files stay unambiguous on any file system
         try:
             source = voice_pack.load_json(path)
+            if not isinstance(source, dict):
+                raise ExportError("source is not a JSON object")
             if source.get("id") != source_id:
                 raise ExportError("source id does not match its file name")
+            if not voice_pack.valid_clip_id(clip_id):
+                raise ExportError("not a usable clip id (lower-case letters, digits and _, not a Windows device name)")
             if clip_id in taken:
                 raise ExportError(f"id collides with '{taken[clip_id]}' once lower-cased")
             pcm = read_wav(path.with_suffix(".wav"))
@@ -204,19 +233,28 @@ def export_pack(source_dir: Path, out_dir: Path, pack_id: str, locale: str = "en
             perf = voice_perf.to_bytes(model)
             if voice_perf.from_bytes(perf) != model:
                 raise ExportError("performance did not read back identically")
+            kind, caption_text = source["kind"], source["subtitle"]["text"]
+            if not isinstance(kind, str) or not isinstance(caption_text, str):
+                raise ExportError("kind and caption text must be strings")
             flac = flac_codec.encode(pcm)
             decoded, rate = flac_codec.decode(flac)
             if rate != voice_pack.SAMPLE_RATE or not np.array_equal(decoded, pcm):
                 raise ExportError("FLAC did not decode to the same samples")
-        except (ExportError, voice_perf.PerfError, flac_codec.FlacError, KeyError, OSError, ValueError,
-                wave.Error) as error:
-            rejected.append({"id": source_id, "reason": str(error)})
+        except (ExportError, voice_perf.PerfError, flac_codec.FlacError, KeyError, TypeError, AttributeError,
+                IndexError, OSError, EOFError, ValueError, wave.Error) as error:
+            # A source of an odd shape (a null list, a number for a time, a missing key) is a rejected
+            # line, not a crash that loses the run.
+            reason = f"source has no {error}" if isinstance(error, KeyError) else \
+                f"{type(error).__name__}: {error}" if isinstance(error, (TypeError, AttributeError, IndexError)) else str(error)
+            rejected.append({"id": source_id, "reason": reason})
             continue
+        timing += voice_pack.caption_timing_findings(model, decoded, f"clip '{clip_id}'")
         loudness = voice_loudness.integrated_lufs(decoded)
         peak = voice_loudness.sample_peak_dbfs(decoded)
         errors.append(loudness - ref_lufs)
         taken[clip_id] = source_id
         audio_path, perf_path = voice_pack.clip_paths(clip_id)
+        written += [out_dir / audio_path, out_dir / perf_path]
         (out_dir / audio_path).write_bytes(flac)
         (out_dir / perf_path).write_bytes(perf)
         totals["wav_bytes"] += int(pcm.nbytes) + 44
@@ -229,26 +267,33 @@ def export_pack(source_dir: Path, out_dir: Path, pack_id: str, locale: str = "en
                 voice["channels"].append(channel["name"])
         if model["mask"] is not None and model["mask"] not in voice["masks"]:
             voice["masks"].append(model["mask"])
-        captions[model["text_key"]] = source["subtitle"]["text"]
+        captions[model["text_key"]] = caption_text
         clips.append({
-            "id": clip_id, "line": clip_id, "take": 0, "kind": source["kind"], "voice": model["voice"],
+            "id": clip_id, "line": clip_id, "take": 0, "kind": kind, "voice": model["voice"],
             "mask": model["mask"], "feeling": model["feeling"], "frames": int(pcm.size),
             "audio_sha256": voice_pack.sha256_hex(flac), "perf_sha256": voice_pack.sha256_hex(perf),
             "loudness_lufs": round(loudness, 3), "peak_dbfs": round(peak, 3)})
-    _write_json(out_dir / "voices.json", {
-        "schema": voice_pack.VOICES_SCHEMA,
-        "voices": [{"id": name, "channels": voices[name]["channels"], "masks": sorted(voices[name]["masks"])}
-                   for name in sorted(voices)]})
-    _write_json(out_dir / "text" / f"{locale}.json", {
-        "schema": voice_pack.LOCALE_SCHEMA, "locale": locale, "display_name": locale, "direction": "ltr",
-        "fallback": None, "strings": dict(sorted(captions.items()))})
-    _write_json(out_dir / "pack.json", {
-        "schema": voice_pack.PACK_SCHEMA, "pack_id": pack_id, "revision": revision,
-        "sample_rate": voice_pack.SAMPLE_RATE, "loudness_meter": voice_pack.LOUDNESS_METER,
-        "loudness_ref_lufs": ref_lufs, "loudness_tolerance_lu": tolerance_lu,
-        "peak_ceiling_dbfs": peak_ceiling_dbfs, "max_clip_ms": DEFAULT_MAX_CLIP_MS,
-        "resident_limit_bytes": resident_limit_bytes, "locales": [locale], "clips": clips})
+    if clips:  # Nothing exported means no manifests: an empty pack must not look like a pack.
+        written += [out_dir / "voices.json", out_dir / "text" / f"{locale}.json", out_dir / "pack.json"]
+        _write_json(out_dir / "voices.json", {
+            "schema": voice_pack.VOICES_SCHEMA,
+            "voices": [{"id": name, "channels": voices[name]["channels"], "masks": sorted(voices[name]["masks"])}
+                       for name in sorted(voices)]})
+        _write_json(out_dir / "text" / f"{locale}.json", {
+            "schema": voice_pack.LOCALE_SCHEMA, "locale": locale, "display_name": locale, "direction": "ltr",
+            "fallback": None, "strings": dict(sorted(captions.items()))})
+        _write_json(out_dir / "pack.json", {
+            "schema": voice_pack.PACK_SCHEMA, "pack_id": pack_id, "revision": revision,
+            "sample_rate": voice_pack.SAMPLE_RATE, "loudness_meter": voice_pack.LOUDNESS_METER,
+            "loudness_ref_lufs": ref_lufs, "loudness_tolerance_lu": tolerance_lu,
+            "peak_ceiling_dbfs": peak_ceiling_dbfs, "max_clip_ms": DEFAULT_MAX_CLIP_MS,
+            "resident_limit_bytes": resident_limit_bytes, "locales": [locale], "clips": clips})
+    else:  # The folders this run made are empty.
+        for path in reversed(written):
+            path.rmdir()
+        written.clear()
     problems = [f"rejected {item['id']}: {item['reason']}" for item in rejected]
+    problems += [str(finding) for finding in timing]
     if clips:
         problems += [str(finding) for finding in voice_pack.validate_pack_dir(out_dir)]
     absolute = [abs(value) for value in errors]

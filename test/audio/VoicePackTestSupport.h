@@ -148,6 +148,9 @@ public:
         }
         manifest_json = std::string("{\"schema\":\"") + kVoicePackSchema +
                         "\",\"pack_id\":\"synthetic\",\"revision\":1,\"sample_rate\":48000,"
+                        "\"loudness_meter\":\"" +
+                        std::string(kVoicePackLoudnessMeter) +
+                        "\","
                         "\"max_clip_ms\":1000,\"resident_limit_bytes\":" +
                         std::to_string(limit_bytes) + ",\"clips\":[" + clips + "]}";
     }

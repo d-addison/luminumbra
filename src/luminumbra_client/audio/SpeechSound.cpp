@@ -43,6 +43,13 @@ SoundLibrary WithSpeechSlots(SoundLibrary base) {
         event.duck_beds_db = kSpeechDuckBedsDb;
         SoundLayer layer;
         layer.clips.push_back(static_cast<std::uint32_t>(slot));
+        // A mask's runtime filter (VoiceMaskFilter.h) chooses its cutoff through Cover: open at 0,
+        // the lowest cutoff at 1. A line with no mask leaves Cover at 0, so nothing is filtered.
+        SoundCurve& cutoff =
+            layer.modulation[static_cast<std::size_t>(SoundParameter::Cover)].lowpass_hz;
+        cutoff.points[0] = {0.0f, kOpenLowpassHz};
+        cutoff.points[1] = {1.0f, kSpeechMaskLowpassFloorHz};
+        cutoff.count = 2;
         event.layers.push_back(std::move(layer));
         events.push_back(std::move(event));
         paths.push_back(SlotClipPath(slot));
@@ -76,15 +83,6 @@ void MeasureWholeLine(SoundClip& clip) {
     const auto lufs = whole.empty() ? -120.0f : static_cast<float>(whole.front());
     clip.mean_lufs = std::isfinite(lufs) ? lufs : -120.0f;
     clip.peak_lufs = clip.mean_lufs;
-}
-
-SoundClipDecoder MakeSpeechDecoder(SoundClipDecoder inner) {
-    return [inner = std::move(inner)](const std::string& path, SoundClip& clip) {
-        if (!inner || !inner(path, clip))
-            return false;
-        MeasureWholeLine(clip);
-        return true;
-    };
 }
 
 } // namespace Luminumbra::Client::Audio

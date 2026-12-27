@@ -32,6 +32,17 @@ inline constexpr std::uint32_t kVoiceManifestMaxClipMs = kVoicePerfMaxDurationMs
 inline constexpr std::uint64_t kVoiceManifestMaxResidentBytes = 256ull << 20;
 inline constexpr std::uint32_t kVoicePackSampleRate = 48'000;
 inline constexpr const char* kVoicePackSchema = "luminumbra.voice_pack.v1";
+// The meter a pack's loudness values are read with (tools/audio/voice_loudness.py): BS.1770-4
+// with the mono clip on both channels, as a mono clip is heard on stereo speakers. The engine's
+// LoudnessMeter fed the clip as one channel reads this much lower.
+inline constexpr const char* kVoicePackLoudnessMeter = "bs1770-4-dual-mono";
+inline constexpr double kVoiceDualMonoOffsetDb = 3.0102999566398120; // 10 * log10(2)
+
+// A loudness stated by a pack (loudness_lufs, loudness_ref_lufs) as the engine's mono meter reads
+// it.
+[[nodiscard]] constexpr double PackLufsToEngineMonoLufs(double pack_lufs) noexcept {
+    return pack_lufs - kVoiceDualMonoOffsetDb;
+}
 
 struct VoiceClipInfo {
     std::string id;
@@ -75,6 +86,11 @@ struct VoiceClipData {
     VoicePerformance performance;
     std::size_t resident_bytes = 0; // Counted against the limit.
 };
+
+// The pack tool asks for this much room beyond a longest clip and its largest performance
+// file; the object itself must not be larger (tools/audio/voice_pack.py CLIP_OBJECT_BYTES).
+inline constexpr std::size_t kVoiceClipObjectMaxBytes = 4096;
+static_assert(sizeof(VoiceClipData) <= kVoiceClipObjectMaxBytes);
 
 enum class VoiceLoadStatus : std::uint8_t {
     Loaded,
