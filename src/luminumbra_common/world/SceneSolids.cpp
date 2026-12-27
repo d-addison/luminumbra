@@ -411,9 +411,38 @@ std::size_t SceneSolids::PublishGrown(Columns& staged) {
             m_grown_columns.insert(std::move(node));
         }
     }
+    if (m_grown_change.previous != 0) {
+        m_grown_history[m_grown_history_next] = std::move(m_grown_change);
+        m_grown_history_next = (m_grown_history_next + 1) % kGrownHistory;
+        m_grown_history_count = std::min(m_grown_history_count + 1, kGrownHistory);
+    }
     m_grown_change = std::move(change);
     m_grown_revision = NextRevision();
     return count;
+}
+
+bool SceneSolids::GrownBoundsSince(std::uint64_t revision,
+                                   std::vector<body::RockBox>& bounds) const {
+    if (revision == 0)
+        return false; // never published
+    if (revision == m_grown_revision)
+        return true;
+    // Oldest first: the retained history, then the latest change.
+    const auto at = [this](std::size_t i) -> const GrownChange& {
+        if (i == m_grown_history_count)
+            return m_grown_change;
+        const auto first =
+            (m_grown_history_next + kGrownHistory - m_grown_history_count) % kGrownHistory;
+        return m_grown_history[(first + i) % kGrownHistory];
+    };
+    for (std::size_t first = 0; first <= m_grown_history_count; ++first) {
+        if (at(first).previous != revision)
+            continue;
+        for (auto i = first; i <= m_grown_history_count; ++i)
+            bounds.insert(bounds.end(), at(i).bounds.begin(), at(i).bounds.end());
+        return true;
+    }
+    return false;
 }
 
 SceneSolidSource WorldSceneSolids(SolidShapes kit) {

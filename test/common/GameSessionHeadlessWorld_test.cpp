@@ -22443,6 +22443,90 @@ TEST(SurfaceQuery, SuspendedSleeperLosesTrunkSupportBeforeContinuationAndReadmis
 }
 
 namespace {
+// Two sleeping spheres wait outside every published column; the trunk under the first one is
+// removed, then `later` unrelated publications follow before physics reads any of them.
+struct MissedPublications {
+    bool first_woken = false;
+    bool second_woken = false;
+    bool first_falls = false;
+    bool second_stays = false;
+};
+
+MissedPublications RunMissedPublications(int later) {
+    namespace W = Luminumbra::World;
+    auto world = MakeSimulationCollisionWorld();
+    auto solids = std::make_shared<W::SceneSolids>(
+        W::SolidShapes{}, [](int, int) { return std::vector<luminumbra::body::RockPose>{}; });
+    world->set_scene_solids(solids);
+    const W::GrownTrunk support{1, {4, 8, 4}, 0.5f, 3};
+    const W::GrownTrunk untouched{2, {12, 8, 4}, 0.5f, 3};
+    const W::GrownTrunk far{3, {40, 8, 40}, 0.5f, 3};
+    solids->SetGrown({support, untouched});
+    PhysicsSystem physics;
+    physics.startup();
+    physics.set_world_system(world.get());
+    const auto first = physics.create_dynamic_sphere({4, 11.3f, 4}, {}, 0.2f);
+    const auto second = physics.create_dynamic_sphere({12, 11.3f, 4}, {}, 0.2f);
+    constexpr float dt = 1.0f / 60;
+    EXPECT_TRUE(physics.prepare_simulation_collisions({}, 1));
+    for (int step = 0; step < 180; ++step)
+        physics.update(dt);
+    std::array<glm::vec3, 14> anchors{};
+    for (std::size_t i = 0; i < anchors.size(); ++i)
+        anchors[i] = {160.0f * static_cast<float>(i + 1), 8, 8};
+    EXPECT_TRUE(physics.prepare_simulation_collisions(anchors, 2));
+    physics.update(dt);
+    PhysicsSystem::BodyOwnerState waiting;
+    EXPECT_TRUE(physics.capture_body_owner(first, waiting));
+    EXPECT_TRUE(waiting.suspended);
+    EXPECT_FALSE(waiting.was_active);
+
+    solids->SetGrown({untouched});
+    for (int i = 0; i < later; ++i) {
+        std::vector<W::GrownTrunk> trunks{untouched};
+        if (i % 2 == 0)
+            trunks.push_back(far);
+        solids->SetGrown(trunks);
+    }
+    EXPECT_TRUE(physics.refresh_grown_collisions());
+
+    MissedPublications result;
+    PhysicsSystem::BodyOwnerState owner;
+    EXPECT_TRUE(physics.capture_body_owner(first, owner));
+    result.first_woken = owner.was_active;
+    EXPECT_TRUE(physics.capture_body_owner(second, owner));
+    result.second_woken = owner.was_active;
+    EXPECT_TRUE(physics.prepare_simulation_collisions({}, 3));
+    for (int step = 0; step < 61; ++step)
+        physics.update(dt);
+    result.first_falls = physics.get_body_position(first).y < 9;
+    result.second_stays = std::abs(physics.get_body_position(second).y - 11.2f) < 0.1f;
+    physics.shutdown();
+    return result;
+}
+} // namespace
+
+// The reader missed a publication, so the last change alone no longer names what it missed.
+TEST(SurfaceQuery, SuspendedSleeperLosesTrunkRemovedBeforeALaterPublicationItMissed) {
+    const auto result = RunMissedPublications(2);
+    EXPECT_TRUE(result.first_woken);
+    EXPECT_TRUE(result.first_falls);
+    // Only the sphere over the removed trunk wakes; the other keeps sleeping on its own.
+    EXPECT_FALSE(result.second_woken);
+    EXPECT_TRUE(result.second_stays);
+}
+
+// When the history no longer reaches back to the reader, every waiting body wakes.
+TEST(SurfaceQuery, SuspendedSleeperWakesWhenTheMissedHistoryIsGone) {
+    const auto result = RunMissedPublications(40);
+    EXPECT_TRUE(result.first_woken);
+    EXPECT_TRUE(result.first_falls);
+    EXPECT_TRUE(result.second_woken);
+    // Awake over a trunk that is still there, it comes to rest on it again.
+    EXPECT_TRUE(result.second_stays);
+}
+
+namespace {
 // Keep the bounded C2 scratch records off the Windows test thread's stack.
 struct ContinuationOwnerBuffers {
     Luminumbra::Systems::PhysicsSystem::BodyOwnerState expected_body, actual_body;

@@ -44,6 +44,8 @@ void SaveSessionOnExit(world::GameSession* session,
         update_spawn();
         if (session->SaveWorld())
             mark_saved();
+        else
+            LUMINUMBRA_CORE_ERROR("The world could not be saved on exit; its last save stands");
     }
 }
 

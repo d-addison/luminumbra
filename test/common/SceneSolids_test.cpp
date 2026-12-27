@@ -211,6 +211,41 @@ TEST(SceneSolidsTest, FellingAPlantChangesOnlyItsColumn) {
     EXPECT_EQ(solids.column(0, 0, nullptr)->digest, grown->digest);
 }
 
+// A reader that missed publications gets the bounds of each of them, while they are kept.
+TEST(SceneSolidsTest, AReaderThatMissedPublicationsGetsTheBoundsOfEachOne) {
+    SceneSolids solids({}, Grove);
+    constexpr int kPublications = 24;
+    std::vector<GrownTrunk> trunks;
+    std::vector<std::uint64_t> revisions;
+    for (int i = 0; i < kPublications; ++i) {
+        trunks.push_back({static_cast<std::uint64_t>(i + 1), {4 + 20.0f * i, 8, 4}, 0.2f, 3});
+        solids.SetGrown(trunks);
+        revisions.push_back(solids.grown_revision());
+    }
+    std::vector<body::RockBox> none;
+    EXPECT_FALSE(solids.GrownBoundsSince(0, none));
+    EXPECT_TRUE(solids.GrownBoundsSince(revisions.back(), none));
+    EXPECT_TRUE(none.empty());
+    std::size_t retained = 0;
+    std::size_t later = 0;
+    for (int i = kPublications - 2; i >= 0; --i) {
+        std::vector<body::RockBox> bounds;
+        if (!solids.GrownBoundsSince(revisions[i], bounds)) {
+            // Older ones are gone, and none newer than a gone one is missing.
+            for (int j = i; j >= 0; --j)
+                EXPECT_FALSE(solids.GrownBoundsSince(revisions[j], bounds)) << j;
+            break;
+        }
+        ++retained;
+        // Every publication after the reader's adds a trunk, so every one adds bounds.
+        EXPECT_GT(bounds.size(), later) << i;
+        later = bounds.size();
+    }
+    // The history is bounded, and holds more than the latest change alone.
+    EXPECT_GE(retained, 2u);
+    EXPECT_LT(retained, static_cast<std::size_t>(kPublications - 1));
+}
+
 // ---- places ----------------------------------------------------------------
 
 std::vector<body::RockPose> Bare(int, int) {
@@ -961,6 +996,20 @@ protected:
         if (owner) // not the target of a checkpoint
             peer->session->ConfigureOwnerContinuation(peer->avatars, 0, false, false);
         return peer;
+    }
+    // A single-player world that can be saved, as the client plays it.
+    std::unique_ptr<GameSession> OpenSavable(const char* name) {
+        auto game = std::make_unique<GameSession>();
+        game->SetRootPath(root.root_string());
+        game->SetJobSystem(&jobs);
+        game->SetActiveRegionsEnabled(true);
+        game->SetSceneSolidSource(WorldSceneSolids({}));
+        std::string error;
+        if (!game->RegisterPlayModules(error))
+            throw std::runtime_error(error);
+        if (!game->CreateWorld(name, "1337", "default"))
+            throw std::runtime_error(game->GetWorldOpenError());
+        return game;
     }
     static bool Tick(Peer& peer,
                      std::vector<Luminumbra::Net::SessionEvent> events = {},
@@ -1868,6 +1917,64 @@ TEST_F(SolidSessionTest, ASaveGivesTheSameTrunksAfterALoad) {
     for (int i = 0; i < 5; ++i) {
         ASSERT_TRUE(tick(*session));
         ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*session));
+    }
+}
+
+// The client edits plants between ticks, and quits, saves or moves the spawn before the next one.
+// Publishing the trunks at the edit leaves nothing for those to wait on, and a save taken
+// afterwards leaves the world exactly as one that was never saved.
+TEST_F(SolidSessionTest, ATrunkEditPublishedAtTheEditNeverBlocksASaveOrChangesTheWorld) {
+    auto saved = OpenSavable("PlantsSaved");
+    auto twin = OpenSavable("PlantsTwin");
+    std::vector<entt::entity> plants[2];
+    const auto tick = [](GameSession& game) {
+        return game.TickSimulation(game.GetSimulationClock().fixed_dt()) == 1u;
+    };
+    int which = 0;
+    for (auto* game : {saved.get(), twin.get()}) {
+        ASSERT_TRUE(tick(*game));
+        for (int i = 0; i < 3; ++i) {
+            const float x = 3 + 20 * static_cast<float>(i), z = 5;
+            plants[which].push_back(Plant(game->GetRegistry(),
+                                          {x, game->GetWorldSystem()->GetTerrainHeightAt(x, z), z},
+                                          C::PlantStage::Fruiting));
+        }
+        ASSERT_TRUE(tick(*game));
+        ASSERT_EQ(GrownTrunks(game->GetRegistry()).size(), 3u);
+        ++which;
+    }
+    ASSERT_EQ(Hash(*saved), Hash(*twin));
+
+    // The harvest of a plant, as the player's verb performs it, between two ticks.
+    which = 0;
+    for (auto* game : {saved.get(), twin.get()}) {
+        F::FarmingController farm;
+        ASSERT_TRUE(farm.Harvest(game->GetRegistry(), plants[which++][1]).harvestable);
+        ASSERT_EQ(GrownTrunks(game->GetRegistry()).size(), 2u);
+    }
+    const auto save = root.path() / "plants-saved";
+    std::filesystem::create_directories(save);
+    const auto spawn = saved->GetMetadata().spawnPoint;
+    const Vec3 elsewhere = spawn + Vec3(5, 0, 0);
+    // Until the edit is published a save would be of other trunks than the world has.
+    saved->SetSpawnPoint(elsewhere);
+    EXPECT_EQ(saved->GetMetadata().spawnPoint, spawn);
+    EXPECT_FALSE(saved->SaveWorldStateTo(save, nullptr, true));
+
+    ASSERT_TRUE(saved->PreparePlantCollisions());
+    ASSERT_TRUE(twin->PreparePlantCollisions());
+    saved->SetSpawnPoint(elsewhere);
+    twin->SetSpawnPoint(elsewhere);
+    EXPECT_EQ(saved->GetMetadata().spawnPoint, elsewhere);
+    ASSERT_TRUE(saved->SaveWorldStateTo(save, nullptr, true));
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(tick(*saved));
+        ASSERT_TRUE(tick(*twin));
+        ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*saved));
+        ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(*twin));
+        ASSERT_EQ(Hash(*saved), Hash(*twin)) << "tick " << i;
+        for (int x = 0; x <= 3; ++x)
+            ExpectSameColumn(Column(*saved, x, 0), Column(*twin, x, 0));
     }
 }
 

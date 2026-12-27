@@ -113,6 +113,10 @@ public:
     [[nodiscard]] const GrownChange& grown_change() const {
         return m_grown_change;
     }
+    // The bounds of every change after `revision`, appended to `bounds`, for a reader that
+    // missed publications. False when the recent history no longer reaches back to it.
+    [[nodiscard]] bool GrownBoundsSince(std::uint64_t revision,
+                                        std::vector<::luminumbra::body::RockBox>& bounds) const;
 
     [[nodiscard]] bool has_grown(int x, int z) const {
         return m_grown_columns.contains({x, z});
@@ -138,6 +142,11 @@ private:
     Stands m_stands;
     std::uint64_t m_grown_revision = 0;
     GrownChange m_grown_change;
+    // The changes before m_grown_change, oldest overwritten first. Moves never throw.
+    static constexpr std::size_t kGrownHistory = 16;
+    std::array<GrownChange, kGrownHistory> m_grown_history;
+    std::size_t m_grown_history_next = 0;
+    std::size_t m_grown_history_count = 0;
     // Ascending ID in each column, with pose values breaking ties.
     Columns m_grown_columns;
     mutable std::map<Key, std::vector<::luminumbra::body::RockPose>> m_scenery;

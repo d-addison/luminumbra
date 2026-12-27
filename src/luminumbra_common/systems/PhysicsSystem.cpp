@@ -1640,6 +1640,14 @@ bool PhysicsSystem::refresh_grown_collisions() try {
     const auto* delta = solids ? &solids->grown_change() : nullptr;
     const bool sparse = delta && previous && delta->previous == previous;
     World::GrownChange recovery;
+    // Publications were missed. Only the retained history knows the changes beyond the staged
+    // columns; without it any waiting owner may have lost its support. A cold start has
+    // nothing waiting, and a restored owner already matches the scene. Allocate before any
+    // shape is replaced, so a refusal leaves everything to retry.
+    bool wake_all_waiting = false;
+    if (!sparse && previous != 0)
+        wake_all_waiting =
+            !(solids && solids->GrownBoundsSince(previous, recovery.bounds)) && regional;
     const auto grown = [](const body::ColumnRocksPtr& rocks) -> std::span<const body::RockPose> {
         if (!rocks)
             return {};
@@ -1745,7 +1753,16 @@ bool PhysicsSystem::refresh_grown_collisions() try {
     }
     // The edit covers both ends of a move, even if neither has a terrain slot.
     // An owner waiting outside this horizon can still lose its support there.
-    wake_overlaps(sparse ? delta->bounds : recovery.bounds, 0.05f);
+    if (sparse) {
+        wake_overlaps(delta->bounds, 0.05f);
+    } else {
+        if (wake_all_waiting) {
+            for (std::size_t i = 0; i < terrain->dynamic_count; ++i)
+                if (terrain->dynamic_owners[i].suspended)
+                    terrain->dynamic_owners[i].was_active = true;
+        }
+        wake_overlaps(recovery.bounds, 0.05f);
+    }
     if (regional)
         terrain->grown_revision = revision;
     else

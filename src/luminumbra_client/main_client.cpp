@@ -1519,11 +1519,12 @@ static std::optional<Luminumbra::Client::App::PlantVerb> UsePlantOrFood(const Pl
 }
 
 // Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
-// via the deterministic FarmingSystem verbs (FarmingController).
-static void HandleFarmingVerbs(const PlayerVerbs& verbs,
-                               ProcgenPlantState& g_procgen,
-                               bool busy,
-                               const FoodUse& food) {
+// via the deterministic FarmingSystem verbs (FarmingController). These write the registry
+// between ticks. Returns whether a plant verb ran, so that the caller can publish its trunks.
+[[nodiscard]] static bool HandleFarmingVerbs(const PlayerVerbs& verbs,
+                                             ProcgenPlantState& g_procgen,
+                                             bool busy,
+                                             const FoodUse& food) {
     using IA = Luminumbra::Client::InputAction;
     CycleFarmSpecies(verbs);
     const auto& camera = verbs.camera;
@@ -1542,8 +1543,11 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs,
     const bool plant_key_is_busy =
         !verbs.app.hud.game->usePrompt.empty() &&
         verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
+    bool tended = false;
+    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy) {
+        tended = true;
         PlantAtAim(verbs, aim);
+    }
     // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
     // PROMOTE it to a sim plant first (unification: one continuum).
     bool promoted = false;
@@ -1565,12 +1569,18 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs,
     const auto asked = [&](IA key, bool& previous, PlantVerb verb) {
         return verbs.Pressed(key, previous) || used == verb;
     };
-    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water) && farming.Water(registry, pick()))
-        verbs.Play(VerbEvent::kWater, aimSnd);
-    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed) &&
-        farming.Fertilize(registry, pick()))
-        verbs.Play(VerbEvent::kFertilize, aimSnd);
+    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water)) {
+        tended = true;
+        if (farming.Water(registry, pick()))
+            verbs.Play(VerbEvent::kWater, aimSnd);
+    }
+    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed)) {
+        tended = true;
+        if (farming.Fertilize(registry, pick()))
+            verbs.Play(VerbEvent::kFertilize, aimSnd);
+    }
     if (asked(IA::FarmHarvest, held.farmHarvest, PlantVerb::Harvest)) {
+        tended = true;
         const auto hr = luminumbra::game::HarvestIntoWorld(verbs.session, farming, pick());
         if (hr.harvestable) {
             verbs.Play(VerbEvent::kHarvest, aimSnd);
@@ -1584,6 +1594,7 @@ static void HandleFarmingVerbs(const PlayerVerbs& verbs,
     // the next composite re-bake (RebakeAllPlants) drops the now-promoted dup.
     if (promoted)
         BakeProcgenPlants(g_procgen);
+    return tended;
 }
 
 // Digging picks its sample from the material we're cutting into.
@@ -1985,11 +1996,18 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         else
             LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
     };
-    HandleFarmingVerbs(
-        verbs,
-        g_procgen,
-        at_hearth || at_prop || at_container,
-        {.body = Luminumbra::Client::App::LoneAvatar(*gameSession), .hands = nullptr, .eat = eat});
+    // A plant verb edits the registry now, not at the next tick. Publish the trunks on this
+    // frame whether or not anything is saved, so that every later save, spawn update and quit
+    // finds them settled and none of them has any effect on the simulation.
+    if (HandleFarmingVerbs(verbs,
+                           g_procgen,
+                           at_hearth || at_prop || at_container,
+                           {.body = Luminumbra::Client::App::LoneAvatar(*gameSession),
+                            .hands = nullptr,
+                            .eat = eat})) {
+        if (!gameSession->PreparePlantCollisions())
+            LUMINUMBRA_CORE_WARN("Farm: plant collisions wait for the next tick");
+    }
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
