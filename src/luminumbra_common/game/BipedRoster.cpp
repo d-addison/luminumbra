@@ -210,6 +210,33 @@ body::PathBox BipedReach(const body::BodyEntry& entry, const BipedPolicy& policy
     return box;
 }
 
+bool PrepareBipedHold(const body::BodyProfile& profile,
+                      const body::BodyState& begin,
+                      body::ResolvedTick& held) {
+    // The normal writers can be skipped on the very first tick. Read at the
+    // original boundary so an authored initial posture or grip is preserved.
+    if (begin.tick == 0) {
+        body::BipedMemory motion;
+        body::GroundMemory ground;
+        body::MeleeState melee;
+        if (!body::ReadBiped(profile, begin, motion) ||
+            !body::WriteBiped(profile, motion, held.next) ||
+            !body::ReadGround(profile, begin, ground) ||
+            !body::WriteGround(profile, ground, held.next) ||
+            (profile.find("melee") && (!body::ReadMelee(profile, begin, melee) ||
+                                       !body::WriteMelee(profile, melee, held.next))))
+            return false;
+    }
+    if ((begin.tick == 0 || !held.released.empty()) && profile.find("hands")) {
+        body::HandState hands;
+        if (!body::BodyHands::Read(profile, begin, hands))
+            return false;
+        RecordGrabRelease(hands, held.released);
+        return body::BodyHands::Write(profile, hands, held.next);
+    }
+    return true;
+}
+
 bool BipedRoster::Add(body::BodyEntry& entry,
                       std::shared_ptr<const BipedPolicy> policy,
                       const body::BodyLoad& load,
@@ -219,7 +246,8 @@ bool BipedRoster::Add(body::BodyEntry& entry,
                       const Gather& gather) {
     const auto& key = entry.ledger.state().key;
     // A second registration or a foreign legality callback would be a second writer.
-    if (!policy || !policy->profile || !gather || entry.legality || Find(key))
+    if (!policy || !policy->profile || !gather || entry.legality || Find(key) ||
+        entry.shapes.count > entry.shapes.shapes.size())
         return false;
     if (m_used == m_seats.size())
         m_seats.push_back(std::make_unique<Seat>());
@@ -244,8 +272,6 @@ bool BipedRoster::Add(body::BodyEntry& entry,
         seat.actions.reset();
         return false;
     }
-    if (actions.modifiers.mass_g != 0)
-        entry.mass_g = actions.modifiers.mass_g;
     seat.key = key;
     seat.entry = &entry;
     entry.legality = [this, &seat](const body::LegalityQuery& query) {
@@ -284,13 +310,70 @@ void BipedRoster::Bind(body::StepHooks& hooks) {
         return;
     const bool other_modules = bool(hooks.decide_modules) || bool(hooks.posture) ||
                                bool(hooks.attachments) || bool(hooks.contacts);
-    hooks.checkpoint = [this, other = hooks.checkpoint, other_modules](
-                           const body::BodyKey& key) -> std::function<void()> {
-        if (auto* seat = Find(key))
-            return Checkpoint(*seat);
-        if (other)
-            return other(key);
-        return other_modules ? std::function<void()>{} : std::function<void()>([] {});
+    hooks.checkpoint = [this,
+                        other = hooks.checkpoint,
+                        other_modules,
+                        shared = bool(hooks.contacts)](const body::BodyKey& key) {
+        auto* seat = Find(key);
+        // Host contacts see the whole roster, even when a biped owns motion.
+        auto host = other ? other(key) : body::StepCheckpoint{};
+        if (!seat) {
+            if (!other && !other_modules)
+                return body::StepCheckpoint([] {});
+            return host;
+        }
+        const bool covered = !shared || host.complete;
+        body::StepCheckpoint saved([local = Checkpoint(*seat), restore = std::move(host.restore)] {
+            local();
+            if (restore)
+                restore();
+        });
+        saved.complete = covered;
+        return saved;
+    };
+    hooks.nominal_mass = [this, other = hooks.nominal_mass](const body::BodyState& begin) {
+        if (auto* seat = Find(begin.key))
+            return seat->actions->modifiers.mass_g;
+        return other ? other(begin) : 0U;
+    };
+    hooks.attachment_module = [this, other = hooks.attachment_module](const body::BodyKey& key,
+                                                                      std::uint16_t module) {
+        if (auto* seat = Find(key)) {
+            const auto* hands = body::BodyHands::Select(*seat->policy->profile);
+            return hands && module == hands->module;
+        }
+        return !other || other(key, module);
+    };
+    hooks.defer_hands = [this, other = hooks.defer_hands](const body::BodyState& begin,
+                                                          body::ResolvedTick& held) {
+        if (auto* seat = Find(begin.key))
+            return PrepareBipedHold(*seat->policy->profile, begin, held);
+        return !other || other(begin, held);
+    };
+    hooks.valid_deferred = [this, other = hooks.valid_deferred](const body::BodyKey& key,
+                                                                const body::BodyEdge& edge) {
+        if (auto* seat = Find(key)) {
+            if (edge.seat || !seat->policy->profile->verbs.Supports(edge))
+                return false;
+            if (edge.target) {
+                const auto& report = m_combat.report();
+                // A pickup replaces the ground id with a specific custody key.
+                const auto target = *edge.target;
+                if (target.kind == body::BodyKind::Other && target != GroundItemKey(target.id) &&
+                    std::ranges::find(report.taken, target.id, &CombatTake::object) !=
+                        report.taken.end())
+                    return false;
+                if (std::ranges::any_of(
+                        report.spent, [&](const auto& spent) { return spent.object == target; }) ||
+                    std::ranges::any_of(report.custody.transfers, [&](const auto& transfer) {
+                        return transfer.object == target && transfer.thrown;
+                    }))
+                    return false;
+                if (!other)
+                    return m_combat.KnownItem(target) || Find(target) != nullptr;
+            }
+        }
+        return !other || other(key, edge);
     };
     hooks.decide_modules =
         [this, decide = hooks.decide, other = hooks.decide_modules](

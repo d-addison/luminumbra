@@ -43,6 +43,11 @@ CompileRaceBiped(const RaceBody& race,
 // travel in any direction at the fastest action, stairs and standing headroom.
 [[nodiscard]] body::PathBox BipedReach(const body::BodyEntry& entry, const BipedPolicy& policy);
 
+// Prepare a held ledger result from canonical input, including an active grab Up.
+[[nodiscard]] bool PrepareBipedHold(const body::BodyProfile& profile,
+                                    const body::BodyState& begin,
+                                    body::ResolvedTick& held);
+
 // Composes gait, stance, ground actions, hands, strikes, stamina and buoyancy
 // for one tick.
 // The registry must not be resized between Begin and End. Bodies that were not

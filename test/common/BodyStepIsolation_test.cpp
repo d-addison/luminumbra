@@ -829,6 +829,48 @@ net::BodyPredictionProxy FullProxy(std::uint64_t) {
     return proxy;
 }
 
+TEST(BodyStepIsolation, PeerOverflowNamesPairsUnlessAnEarlierAttachmentFaultWon) {
+    for (const bool attachment : {false, true}) {
+        SCOPED_TRACE(attachment);
+        auto roster = PredGroup({0, 0, 0}, {0, 0, 700});
+        const auto command = Command(kPredOwner, 1, body::kAxisMax);
+        ASSERT_EQ(roster.Find(kPredOwner)->ledger.Admit(command).status,
+                  body::AdmitStatus::Accepted);
+        body::StepHooks hooks;
+        hooks.checkpoint = [](const body::BodyKey&) {
+            return [] {
+            };
+        };
+        bool overflow = !attachment;
+        hooks.decide = [&](const body::DecideInput& in) {
+            if (in.key == kPredOwner)
+                overflow = !attachment || in.drop_attachments;
+            return body::DefaultDecision(in);
+        };
+        hooks.candidates = [&](const body::BodyKey& key,
+                               const body::BodyState&,
+                               body::CandidateSet& candidates,
+                               body::WorkBudget& budget) {
+            const auto result = body::AddCandidate(candidates, Slab(), budget);
+            if (overflow && key == kPredOwner)
+                budget.candidates.accepted = body::kSweepCandidateBudget;
+            return result;
+        };
+        hooks.attachments = [attachment](body::BodyState& state, body::SweepShapeSet&) {
+            return attachment && state.key == kPredOwner ? body::SweepFault::BadShape
+                                                         : body::SweepFault::None;
+        };
+        const auto step = body::StepBodies(roster, 1, hooks);
+        ASSERT_EQ(step.status, body::StepStatus::Published);
+        const auto at = std::ranges::find(step.outcomes, kPredOwner, &body::BodyOutcome::key);
+        ASSERT_NE(at, step.outcomes.end());
+        EXPECT_EQ(step.restarts, attachment ? 1U : 0U);
+        EXPECT_EQ(at->fault,
+                  attachment ? body::SweepFault::BadShape : body::SweepFault::CandidateOverflow);
+        EXPECT_EQ(at->cause, attachment ? body::RefusalReason::Sweep : body::RefusalReason::Pairs);
+    }
+}
+
 TEST(BodyStepIsolation, TheHostAndThePredictionEndAFaultedTickTheSameWay) {
     // The owner walks +z at the other body, 700 mm ahead, on a full proxy.
     const auto owner_at = std::array<std::int64_t, 3>{0, 0, 0};

@@ -123,7 +123,8 @@ public:
     [[nodiscard]] bool Begin(const BodyProfile& profile,
                              const BodyState& previous,
                              const MeleeRules& rules,
-                             BodyLoad load = {});
+                             BodyLoad load = {},
+                             MeleeState* initial = nullptr);
     [[nodiscard]] bool Owns(const BodyEdge& edge) const;
     [[nodiscard]] LegalityVerdict Legal(const LegalityQuery& query) const;
     [[nodiscard]] bool Decide(const ResolvedTick& input);

@@ -1702,7 +1702,7 @@ private:
     bool Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
     void DropHeldItems(const body::BodyKey& owner);
     [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
-    void HoldUnsteppedBipeds(std::uint64_t tick);
+    void HoldUnsteppedBodies(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
     // Steps every creature avatar that no shared body owns. A session without

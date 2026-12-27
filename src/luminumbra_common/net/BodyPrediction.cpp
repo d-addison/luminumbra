@@ -92,10 +92,12 @@ bool ReadMember(std::span<const std::uint8_t>& bytes,
         body::BodyImpulse impulse;
         impulse.tick = tick;
         std::uint8_t kind = 0;
-        if (!Get(bytes, kind) || !body::IsValidKind(kind) || !Get(bytes, impulse.source.id) ||
+        if (!Get(bytes, kind) || !Get(bytes, impulse.source.id) ||
             !Get(bytes, impulse.source.generation))
             return false;
         impulse.source.kind = static_cast<body::BodyKind>(kind);
+        if (!impulse.valid_source())
+            return false;
         for (auto& component : impulse.delta_mm_s) {
             if (!Get(bytes, component))
                 return false;
@@ -190,7 +192,7 @@ std::vector<std::uint8_t> EncodeGroup(const body::BodyRegistry& group,
         bytes.insert(bytes.end(), record.begin(), record.end());
         Put(bytes, static_cast<std::uint8_t>(entry.pending.size()));
         for (const auto& impulse : entry.pending) {
-            if (impulse.tick != tick || !impulse.source.valid())
+            if (impulse.tick != tick || !impulse.valid_source())
                 return {};
             Put(bytes, static_cast<std::uint8_t>(impulse.source.kind));
             Put(bytes, impulse.source.id);

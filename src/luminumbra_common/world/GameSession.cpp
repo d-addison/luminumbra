@@ -6783,18 +6783,34 @@ bool GameSession::CheckRestoredBodies(std::string& error) {
     return true;
 }
 
-// A composed biped that did not step this tick keeps its place, consumes its
-// input and stays steppable. Without this one unreadable tick would leave its
-// ledger behind the session clock for good.
-void GameSession::HoldUnsteppedBipeds(std::uint64_t tick) {
+// A refused step advances the same participants that were due and covered.
+// Bipeds also keep pace when their view or admission was unavailable.
+void GameSession::HoldUnsteppedBodies(std::uint64_t tick) {
     for (const auto& participant : m_bodyParticipants) {
-        auto* entry = participant.biped ? m_bodyRoster.Find(participant.key) : nullptr;
+        if (!participant.biped) {
+            if (m_lastBodyStep.status != body::StepStatus::Refused)
+                continue;
+            const auto& outcomes = m_lastBodyStep.outcomes;
+            const auto at = std::ranges::find(outcomes, participant.key, &body::BodyOutcome::key);
+            if (at == outcomes.end() || at->disposition != body::BodyDisposition::Refused)
+                continue;
+        }
+        auto* entry = m_bodyRoster.Find(participant.key);
         if (!entry || entry->ledger.next_tick() != tick) {
             continue;
         }
         auto held = entry->ledger.Resolve(
             [](const body::LegalityQuery&) { return body::LegalityVerdict::Wait(); });
         held.next.velocity_mm_s = {};
+        if (participant.biped && !luminumbra::game::PrepareBipedHold(
+                                     *participant.biped->profile, entry->ledger.state(), held))
+            continue;
+        if (const auto& plan = BodyPlan(); plan && !held.next.ledger.queue.empty()) {
+            held.RefuseInvalid([&](const body::BodyEdge& edge) {
+                return body::ValidCommandLink(
+                    *plan, m_bodyRoster, m_bodyCustody, m_groundObjects, edge);
+            });
+        }
         if (entry->ledger.Commit(std::move(held))) {
             std::erase_if(entry->pending,
                           [tick](const body::BodyImpulse& impulse) { return impulse.tick < tick; });
@@ -6889,7 +6905,7 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
     m_handSpends.clear();
     m_handSpendFollowUps.clear();
     m_handGifts.clear();
-    HoldUnsteppedBipeds(tick);
+    HoldUnsteppedBodies(tick);
     if (m_bodyTickHooks.after) {
         m_bodyTickHooks.after(tick);
     }
@@ -7013,6 +7029,12 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
     };
 
     if (m_bipeds) {
+        if (const auto& plan = BodyPlan()) {
+            hooks.valid_deferred = [this, plan](const body::BodyKey&, const body::BodyEdge& edge) {
+                return body::ValidCommandLink(
+                    *plan, m_bodyRoster, m_bodyCustody, m_groundObjects, edge);
+            };
+        }
         m_bipeds->Bind(hooks);
     }
     m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);

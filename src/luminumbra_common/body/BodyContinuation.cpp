@@ -214,18 +214,7 @@ bool ValidateLinks(const ContinuationPlan& plan,
             }
         }
         const auto valid_edge = [&](const BodyEdge& edge) {
-            if (edge.seat || !plan.profile->verbs.Supports(edge))
-                return false;
-            if (!edge.target)
-                return true;
-            const auto target = *edge.target;
-            return bodies.roster.Find(target) || graph.Find(target) ||
-                   (target.kind == BodyKind::Other && ground.find(target.id)) ||
-                   std::any_of(plan.descriptors.begin(),
-                               plan.descriptors.end(),
-                               [&](const auto& descriptor) {
-                                   return TraversalKey(descriptor.id) == target;
-                               });
+            return ValidCommandLink(plan, bodies.roster, bodies.custody, ground, edge);
         };
         error = "Unknown body command owner.";
         for (const auto& queued : state.ledger.queue)
@@ -247,6 +236,25 @@ bool ValidateLinks(const ContinuationPlan& plan,
     return true;
 }
 } // namespace
+
+bool ValidCommandLink(const ContinuationPlan& plan,
+                      const BodyRegistry& roster,
+                      std::span<const HeldContinuation> custody,
+                      const Luminumbra::world::GroundObjectStore& ground,
+                      const BodyEdge& edge) {
+    if (!plan.profile || edge.seat || !plan.profile->verbs.Supports(edge))
+        return false;
+    if (!edge.target)
+        return true;
+    const auto target = *edge.target;
+    return roster.Find(target) ||
+           std::ranges::any_of(custody,
+                               [&](const auto& held) { return held.object.key == target; }) ||
+           (target.kind == BodyKind::Other && ground.find(target.id)) ||
+           std::ranges::any_of(plan.descriptors, [&](const auto& descriptor) {
+               return TraversalKey(descriptor.id) == target;
+           });
+}
 
 bool ValidContinuationState(const BodyState& s,
                             const SweepShapeSet& shapes,
@@ -274,7 +282,7 @@ bool ValidContinuationState(const BodyState& s,
         if (v < -kAnchorLimitMm || v >= kAnchorLimitMm)
             return false;
     for (const auto& impulse : pending)
-        if (impulse.tick != s.tick || (impulse.source != BodyKey{} && !impulse.source.valid()))
+        if (impulse.tick != s.tick || !impulse.valid_source())
             return false;
     // The support digest is resolved against its actual face in ValidateLinks.
     const bool walkable = s.support.kind == SupportKind::Terrain ? WalkableTerrain(s.support.normal)

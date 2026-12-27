@@ -211,6 +211,9 @@ struct ResolvedTick {
     std::optional<SequenceRange> overflow_range; // edges refused for queue overflow
     bool resync_requested = false;
     BodyState next; // the state to commit; the host may add its own simulation fields
+
+    // Validate every waiting edge, including those behind a channel head.
+    void RefuseInvalid(const std::function<bool(const BodyEdge&)>& valid);
 };
 
 class IntentLedger {

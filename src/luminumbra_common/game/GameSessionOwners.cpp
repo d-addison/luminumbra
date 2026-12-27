@@ -197,6 +197,9 @@ bool GameSession::ChangeBodyOwners(
     m_bodyRoster = std::move(roster);
     m_bodyCustody = std::move(custody);
     m_bodyParticipants = std::move(participants);
+    std::erase_if(m_loggedIsolations, [&](const LoggedIsolation& logged) {
+        return std::ranges::find(change.removed, logged.key) != change.removed.end();
+    });
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();

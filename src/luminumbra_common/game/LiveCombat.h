@@ -133,6 +133,9 @@ public:
     [[nodiscard]] bool Evaluate(const EffectInput& input, body::BodyImpact& out) const override;
 };
 
+// An acknowledged Up must survive even if no hand writer runs this tick.
+void RecordGrabRelease(body::HandState& hands, std::span<const body::BodyEdge> released);
+
 [[nodiscard]] body::BodyKey GroundItemKey(std::uint64_t object);
 [[nodiscard]] body::CarryObject HeldItem(const CombatKit& kit,
                                          const Luminumbra::world::GroundObject& object,
@@ -164,6 +167,8 @@ public:
         return m_report;
     }
 
+    // Pure reference check against the surviving items of this step.
+    [[nodiscard]] bool KnownItem(const body::BodyKey& target) const;
     [[nodiscard]] body::LegalityVerdict Legal(Fighter& fighter, const body::LegalityQuery& query);
     [[nodiscard]] body::SweepFault Decide(Fighter& fighter,
                                           const body::DecideInput& in,

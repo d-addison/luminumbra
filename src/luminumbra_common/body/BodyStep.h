@@ -85,6 +85,8 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace luminumbra::body {
@@ -243,6 +245,20 @@ struct ContactBody {
     bool dropped = false;
 };
 
+// A composed checkpoint can restore some participants even when another
+// participant failed to supply coverage. Such a step cannot be retried.
+struct StepCheckpoint {
+    std::function<void()> restore;
+    bool complete = false;
+
+    StepCheckpoint() = default;
+    template<class Restore>
+        requires std::is_invocable_v<Restore&>
+    StepCheckpoint(Restore action)
+        : restore(std::move(action))
+        , complete(bool(restore)) {}
+};
+
 struct StepHooks {
     // Frozen-view coverage. Unset: every body is eligible.
     std::function<bool(const BodyKey&)> eligible;
@@ -256,6 +272,14 @@ struct StepHooks {
     std::function<std::uint64_t(const BodyKey&, const BodyState&, PoseBoundary)> pose;
     // Last gate before anything commits. false refuses the whole step.
     std::function<bool(const BodyKey&, const BodyState&)> settle;
+    // Pure inputs for isolation. Mass comes from the pre-decision load.
+    std::function<std::uint32_t(const BodyState&)> nominal_mass;
+    // Unclassified module verbs conservatively wait with grab and throw.
+    std::function<bool(const BodyKey&, std::uint16_t)> attachment_module;
+    // Preserve initial module slices and matching releases when hands cannot run.
+    std::function<bool(const BodyState&, ResolvedTick&)> defer_hands;
+    // Check remaining references after all transfers and spends, without legality.
+    std::function<bool(const BodyKey&, const BodyEdge&)> valid_deferred;
     // Optional stateful alternative to decide. Both hooks write only scratch.
     // Posture uses the motion gather and its remaining budget at the end pose.
     std::function<SweepFault(const DecideInput&, BodyState&, Decision&)> decide_modules;
@@ -277,7 +301,7 @@ struct StepHooks {
     // its whole state, so a member added later is covered without touching
     // this. Unset, or returning an empty closure for any due eligible body:
     // module faults refuse the step.
-    std::function<std::function<void()>(const BodyKey&)> checkpoint;
+    std::function<StepCheckpoint(const BodyKey&)> checkpoint;
 };
 
 // The most times one step starts over after module faults (BodyStep.h header).

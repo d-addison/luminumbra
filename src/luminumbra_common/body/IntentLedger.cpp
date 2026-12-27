@@ -500,6 +500,21 @@ ResolvedTick IntentLedger::Resolve(const LegalityFn& legality) const {
     return out;
 }
 
+void ResolvedTick::RefuseInvalid(const std::function<bool(const BodyEdge&)>& valid) {
+    std::erase_if(next.ledger.queue, [&](const QueuedEdge& queued) {
+        if (valid(queued.edge))
+            return false;
+        MarkTerminal(next.ledger, queued.edge.sequence);
+        receipts.push_back({queued.edge.sequence,
+                            EdgeStatus::Refused,
+                            EdgeReason::HostRefused,
+                            0,
+                            tick,
+                            queued.deadline()});
+        return true;
+    });
+}
+
 bool IntentLedger::Commit(ResolvedTick&& resolved) {
     if (resolved.tick != state_.tick + 1 || resolved.next.tick != resolved.tick) {
         return false;

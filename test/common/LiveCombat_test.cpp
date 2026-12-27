@@ -556,9 +556,14 @@ TEST_F(LiveCombatTest, AJoiningWorldSeesAThrowComeDownAtTheSamePlace) {
 
 class LogCapture final : public spdlog::sinks::base_sink<std::mutex> {
 public:
+    std::vector<std::string> Snapshot() {
+        const std::lock_guard lock(mutex_);
+        return messages;
+    }
+
+private:
     std::vector<std::string> messages;
 
-protected:
     void sink_it_(const spdlog::details::log_msg& message) override {
         messages.emplace_back(message.payload.data(), message.payload.size());
     }
@@ -607,7 +612,8 @@ TEST_F(LiveCombatTest, APermanentHoldLogsOnceWithItsReasonAndClearsOnRecovery) {
     EXPECT_EQ(session->BodyTrace().isolation_logs, logs_before + 1u)
         << "a permanent hold must log once, not zero times and not every tick";
     EXPECT_GE(session->BodyTrace().max_held_ticks, 5u);
-    const bool found_reason = std::ranges::any_of(capture->messages, [&](const std::string& line) {
+    const auto messages = capture->Snapshot();
+    const bool found_reason = std::ranges::any_of(messages, [&](const std::string& line) {
         return line.find("bad_shape") != std::string::npos &&
                line.find(body::IsolationName(seen)) != std::string::npos;
     });
@@ -626,10 +632,122 @@ TEST_F(LiveCombatTest, APermanentHoldLogsOnceWithItsReasonAndClearsOnRecovery) {
     EXPECT_EQ(session->BodyTrace().isolation_logs, logs_before + 2u);
 }
 
-// Finding 6b: HoldUnsteppedBipeds after a refused or missed step must clear stale
+TEST_F(LiveCombatTest, DepartingWhileHeldClearsSuppressionBeforeTheKeyReturns) {
+    const auto key = SessionBodyKey(1);
+    const auto before = session->BodyTrace().isolation_logs;
+    const auto fail = [&] {
+        auto* entry = session->BodyRoster().Find(key);
+        ASSERT_NE(entry, nullptr);
+        const auto shapes = entry->shapes;
+        entry->shapes.shapes[0].half_mm = {100, 100, 100};
+        entry->shapes.shapes[0].orientation = {0, 0, 0, body::kRigUnit};
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        EXPECT_EQ(entry->held_ticks, 1U);
+        entry->shapes = shapes;
+    };
+    ASSERT_NO_FATAL_FAILURE(fail());
+    ASSERT_EQ(session->BodyTrace().isolation_logs, before + 1);
+    body::BodyOwnerChange change;
+    change.removed = {key};
+    change.added.push_back({key, Support::StandingEye(*session, 100.0f, 100.0f), 2});
+    change.order = {key, SessionBodyKey(2)};
+    std::string error;
+    ASSERT_TRUE(session->ChangeBodyOwners(change, Support::SessionPolicy(), error)) << error;
+    ASSERT_EQ(session->BodyRoster().Find(key)->held_ticks, 0U);
+    ASSERT_NO_FATAL_FAILURE(fail());
+    EXPECT_EQ(session->BodyTrace().isolation_logs, before + 2);
+}
+
+TEST_F(LiveCombatTest, RefusedSessionPreservesGrabReleaseAndRejectsMissingTarget) {
+    const auto item = Item(100.4f, 100.4f);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(item))}}));
+    ASSERT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(item));
+    auto* owner = session->BodyRoster().Find(SessionBodyKey(1));
+    auto* peer = session->BodyRoster().Find(SessionBodyKey(2));
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(peer, nullptr);
+    const auto& state = owner->ledger.state();
+    ASSERT_NE(state.ledger.carry.active_holds, 0U);
+    body::BodyIntentV1 command;
+    command.key = state.key;
+    command.tick = state.tick + 1;
+    command.session_epoch = state.session_epoch;
+    command.control_epoch = state.control_epoch;
+    command.command_sequence = state.ledger.last_command_sequence + 1;
+    auto up = Verb(body::verbs::kGrab);
+    up.direction = body::EdgeDirection::Up;
+    up.sequence = state.ledger.receipt_cursor + 1;
+    auto missing = Grab(item + 1000);
+    missing.sequence = up.sequence + 1;
+    command.edges = {up, missing};
+    ASSERT_EQ(owner->ledger.Admit(command).status, body::AdmitStatus::Accepted);
+
+    auto broken = peer->ledger.state();
+    broken.ledger.terminal_ahead = {1, 1};
+    peer->ledger = body::IntentLedger(broken, Profile().verbs);
+    const auto dt = session->GetSimulationClock().fixed_dt();
+    ASSERT_EQ(session->TickSimulation(dt), 1U);
+    ASSERT_EQ(session->LastBodyStep().status, body::StepStatus::Refused);
+    EXPECT_TRUE(State(1).ledger.queue.empty());
+    EXPECT_EQ(State(1).ledger.receipt_cursor, missing.sequence);
+    EXPECT_EQ(Hands(1).pending_drop, up.sequence);
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(item));
+    auto fixed = peer->ledger.state();
+    fixed.ledger.terminal_ahead.clear();
+    peer->ledger = body::IntentLedger(fixed, Profile().verbs);
+    ASSERT_EQ(session->TickSimulation(dt), 1U);
+    ASSERT_EQ(session->LastBodyStep().status, body::StepStatus::Published);
+    ASSERT_EQ(session->BodyCombat().custody.transfers.size(), 1U);
+    EXPECT_EQ(session->BodyCombat().custody.transfers.front().sequence, up.sequence);
+    EXPECT_FALSE(Hands(1).object.valid());
+    ASSERT_EQ(session->TickSimulation(dt), 1U);
+    EXPECT_TRUE(session->BodyCombat().custody.transfers.empty());
+}
+
+TEST_F(LiveCombatTest, WholeStepRefusalHoldsAndReleasesADueCreature) {
+    const auto tick = session->GetSimulationTickCount();
+    body::BodyState creature;
+    creature.key = {body::BodyKind::Creature, 50, 1};
+    creature.session_epoch = creature.control_epoch = 1;
+    creature.tick = tick;
+    creature.position_mm = State(1).position_mm;
+    creature.position_mm[0] += 3000;
+    creature.position_mm[1] += 1000;
+    creature.velocity_mm_s[2] = 500;
+    ASSERT_TRUE(session->AddBodyParticipant(
+        body::BodyEntry(creature, Support::SessionPolicy()->stances.sets[0])));
+    ASSERT_TRUE(session->QueueBodyImpulse(creature.key, {100, 0, 0}, tick));
+    auto* other = session->BodyRoster().Find(SessionBodyKey(2));
+    ASSERT_NE(other, nullptr);
+    auto broken = other->ledger.state();
+    broken.ledger.terminal_ahead = {1, 1};
+    other->ledger = body::IntentLedger(broken, Profile().verbs);
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    const auto& refused = session->LastBodyStep();
+    ASSERT_EQ(refused.status, body::StepStatus::Refused);
+    const auto at = std::ranges::find(refused.outcomes, creature.key, &body::BodyOutcome::key);
+    ASSERT_NE(at, refused.outcomes.end());
+    ASSERT_EQ(at->disposition, body::BodyDisposition::Refused);
+    const auto* entry = session->BodyRoster().Find(creature.key);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->ledger.state().tick, tick + 1);
+    EXPECT_EQ(entry->ledger.state().velocity_mm_s, (std::array<std::int32_t, 3>{}));
+    EXPECT_EQ(entry->held_ticks, 1U);
+    EXPECT_TRUE(entry->pending.empty());
+    auto fixed = other->ledger.state();
+    fixed.ledger.terminal_ahead.clear();
+    other->ledger = body::IntentLedger(fixed, Profile().verbs);
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_EQ(session->LastBodyStep().status, body::StepStatus::Published);
+    EXPECT_EQ(entry->ledger.state().tick, tick + 2);
+    EXPECT_EQ(entry->held_ticks, 0U);
+    EXPECT_EQ(entry->ledger.state().position_mm[0], creature.position_mm[0]);
+}
+
+// Holding participants after a refused or missed step must clear stale
 // pending impulses, zero velocity and increment held_ticks so saves stay valid.
 TEST_F(LiveCombatTest, HoldUnsteppedBipedsCleansPendingImpulsesAndStaysSaveable) {
-    // Part 1: Refused step -> HoldUnsteppedBipeds cleans stale pending impulse on Player 1.
+    // A refused step consumes the pending impulse on Player 1.
     const auto tick_before = session->GetSimulationTickCount();
     ASSERT_TRUE(session->QueueBodyImpulse(SessionBodyKey(1), {400, 0, 0}, tick_before));
     auto* p2 = session->BodyRoster().Find(SessionBodyKey(2));

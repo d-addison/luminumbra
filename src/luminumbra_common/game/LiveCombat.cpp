@@ -270,12 +270,13 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
                                       BodyEntry& entry,
                                       GroundActions& actions) {
     const auto& state = entry.ledger.state();
-    if (!profile.find("hands") || !profile.find("melee"))
+    if (entry.shapes.count > entry.shapes.shapes.size() || !profile.find("hands") ||
+        !profile.find("melee"))
         return nullptr;
     auto fighter = std::make_unique<Fighter>(profile, kit, entry, actions);
     if (!BodyHands::Read(profile, state, fighter->hands) ||
-        !ReadMelee(profile, state, fighter->initial_melee) ||
-        !fighter->clock.Begin(profile, state, m_effects.Rules(), actions.biped.input.load))
+        !fighter->clock.Begin(
+            profile, state, m_effects.Rules(), actions.biped.input.load, &fighter->initial_melee))
         return nullptr;
     if (profile.physical.mass_g > 0)
         fighter->mass_g = static_cast<std::uint32_t>(profile.physical.mass_g);
@@ -298,6 +299,29 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
 
 void LiveCombat::Leave(const Fighter& fighter) {
     std::erase_if(m_fighters, [&](const auto& one) { return one.get() == &fighter; });
+}
+
+bool LiveCombat::KnownItem(const BodyKey& target) const {
+    if (target.kind != BodyKind::Other)
+        return false;
+    return (m_world.ground && m_world.ground(target.id)) ||
+           std::ranges::any_of(
+               m_fighters, [&](const auto& fighter) { return fighter->hands.object == target; }) ||
+           std::ranges::any_of(m_report.custody.transfers, [&](const auto& transfer) {
+               return transfer.object == target && !transfer.thrown;
+           });
+}
+
+void RecordGrabRelease(HandState& hands, std::span<const BodyEdge> released) {
+    if (!hands.object.valid())
+        return;
+    for (const auto& up : released) {
+        if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
+            up.sequence > hands.grab) {
+            hands.pending_drop = up.sequence;
+            hands.charge = hands.ticks = 0;
+        }
+    }
 }
 
 LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
@@ -427,13 +451,8 @@ LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision
                 return SweepFault::ShapeBudget;
         }
         if (a.holding()) {
-            for (const auto& up : in.resolved.released) {
-                if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
-                    up.sequence > a.hands.grab && !a.release) {
-                    a.hands.pending_drop = up.sequence;
-                    a.hands.charge = a.hands.ticks = 0;
-                }
-            }
+            if (!a.release)
+                RecordGrabRelease(a.hands, in.resolved.released);
             a.hands.AdvanceCharge();
             a.hands.obstruction = 0;
         }
@@ -851,16 +870,22 @@ std::function<void()> LiveCombat::Checkpoint(Fighter& fighter) {
 }
 
 void LiveCombat::Contacts(std::span<ContactBody> roster) {
+    std::vector<Fighter*> bound;
+    bound.reserve(m_fighters.size());
     for (auto& participant : roster) {
         if (auto* fighter = Find(participant.end.key)) {
+            bound.push_back(fighter);
             fighter->body = &participant;
-            if (!fighter->decided)
+            if (!fighter->decided) {
                 fighter->clock.state = fighter->initial_melee;
+                if (fighter->actions->modifiers.mass_g)
+                    fighter->mass_g = fighter->actions->modifiers.mass_g;
+            }
         }
     }
     std::vector<RoleContact> hits;
-    for (auto& participant : roster)
-        if (auto* fighter = Find(participant.end.key); fighter && !participant.dropped)
+    for (auto* fighter : bound)
+        if (!fighter->body->dropped)
             Trace(*fighter, hits);
     std::sort(hits.begin(), hits.end(), ContactBefore);
     for (auto first = hits.begin(); first != hits.end();) {
@@ -869,22 +894,20 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
         Resolve({first, end});
         first = end;
     }
-    for (auto& participant : roster) {
-        auto* fighter = Find(participant.end.key);
-        if (!fighter || !fighter->body)
-            continue;
+    for (auto* fighter : bound) {
         if (fighter->decided && !fighter->attached && fighter->holding())
             m_report.carried.push_back(
                 {fighter->key,
                  fighter->hands.object,
                  GripPose(fighter->kit->carry, fighter->after, fighter->body->end),
                  fighter->body->end.velocity_mm_s});
-        if (!fighter->decided && fighter->clock.state == fighter->initial_melee)
-            continue;
-        if (fighter->glancing)
-            fighter->clock.state.Stop();
-        // An unwritable strike keeps the last one. It cannot stop the neighbours.
-        (void)WriteMelee(*fighter->profile, fighter->clock.state, fighter->body->end);
+        if (fighter->decided || fighter->clock.state != fighter->initial_melee) {
+            if (fighter->glancing)
+                fighter->clock.state.Stop();
+            // An unwritable strike keeps the last one.
+            (void)WriteMelee(*fighter->profile, fighter->clock.state, fighter->body->end);
+        }
+        fighter->body = nullptr;
     }
 }
 

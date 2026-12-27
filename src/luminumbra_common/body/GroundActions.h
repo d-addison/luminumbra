@@ -37,6 +37,8 @@ struct GroundMemory {
 
 [[nodiscard]] bool
 ReadGround(const BodyProfile& profile, const BodyState& state, GroundMemory& out);
+[[nodiscard]] bool
+WriteGround(const BodyProfile& profile, const GroundMemory& memory, BodyState& state);
 
 // One instance per due body and attempt. The caller supplies a complete
 // frozen gather (including standing clearance) and its charged work. Bind

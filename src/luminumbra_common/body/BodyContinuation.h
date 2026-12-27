@@ -57,6 +57,13 @@ struct HeldContinuation {
     friend bool operator==(const HeldContinuation&, const HeldContinuation&) = default;
 };
 
+// The same link check applies to deferred input and restored commands.
+[[nodiscard]] bool ValidCommandLink(const ContinuationPlan& plan,
+                                    const BodyRegistry& roster,
+                                    std::span<const HeldContinuation> custody,
+                                    const Luminumbra::world::GroundObjectStore& ground,
+                                    const BodyEdge& edge);
+
 enum class ControllerKind : std::uint8_t {
     Avatar = 1,
     Player = 2
