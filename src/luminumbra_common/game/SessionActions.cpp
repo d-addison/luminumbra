@@ -46,7 +46,7 @@ constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kBodyHeight = 1.8f;
 constexpr float kBodyRadius = 0.5f;
-constexpr std::uint64_t kActionTicks = 6;
+constexpr std::uint64_t kActionTicks = kSessionActionTicks;
 constexpr std::uint16_t kMaxCount = 999;
 
 using SessionBytes::Get;
@@ -410,6 +410,27 @@ struct Actor {
                      : Result::Unsupported;
     }
 
+    // Making and repairing keep the player busy for as long as the table says.
+    Result UseWork(PackAct act) const {
+        auto* const packs = session.Packs();
+        if (!packs)
+            return Result::Unsupported;
+        const auto request = PackRequestOf(act, action.subject);
+        const auto result = packs->Use(self.body, request, tick);
+        if (result == Result::Done)
+            player.ready_tick = packs->WorkEnd(request, tick);
+        return result;
+    }
+
+    // A tool of the pack that does this job wears, and a new one is quick: see game/PackMaking.h.
+    // With bare hands the job takes kActionTicks, as it always did.
+    void UseGroundTool(std::string_view job) const {
+        if (auto* const packs = session.Packs())
+            if (const auto ticks =
+                    packs->WearTool(self.body, job, static_cast<std::uint32_t>(kActionTicks)))
+                player.ready_tick = tick + *ticks;
+    }
+
     // The ray of the player starts at the eye of its body after the stance and the pitch have
     // settled, see SettledEye.h. That is the point the player aimed from, and it is worked out
     // from the committed body, so the host and every guest have it alike.
@@ -470,8 +491,12 @@ struct Actor {
             return Result::TooFar;
         switch (action.kind) {
             case Kind::Dig:
-            case Kind::Fill:
-                return EditGround(action.kind == Kind::Fill);
+            case Kind::Fill: {
+                const auto edited = EditGround(action.kind == Kind::Fill);
+                if (edited == Result::Done)
+                    UseGroundTool(action.kind == Kind::Fill ? "fill" : "dig");
+                return edited;
+            }
             case Kind::Plant:
                 return Plant();
             case Kind::Water:
@@ -516,6 +541,10 @@ struct Actor {
                 return ChooseDeathCost(health);
             case Kind::Watch:
                 return Watch();
+            case Kind::MakeItem:
+                return UseWork(PackAct::Make);
+            case Kind::RepairItem:
+                return UseWork(PackAct::Repair);
         }
         return Result::Unsupported;
     }
@@ -878,7 +907,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
         player.harvests = Get<std::uint16_t>(bytes, at);
         player.in_hand = Get<std::uint8_t>(bytes, at);
         if (id <= previous || player.last_sequence == 0 || !KnownSessionAction(kind) ||
-            result > static_cast<std::uint8_t>(Result::Down) || player.seeds > kMaxCount ||
+            !KnownSessionResult(result) || player.seeds > kMaxCount ||
             player.harvests > kMaxCount || player.in_hand >= kSessionCarriedItems ||
             Get<std::uint8_t>(bytes, at) != 0)
             return false;

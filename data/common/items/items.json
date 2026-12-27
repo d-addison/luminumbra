@@ -16,6 +16,26 @@
       "stack": 10
     },
     {
+      "id": "bark-strip",
+      "mass_g": 25,
+      "volume_ml": 150,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log",
+      "stack": 20
+    },
+    {
+      "id": "basket",
+      "mass_g": 400,
+      "volume_ml": 3000,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log",
+      "stack": 1
+    },
+    {
       "id": "berries",
       "kind": "food",
       "food_state": "raw",
@@ -57,6 +77,61 @@
       "stack": 5
     },
     {
+      "id": "digging-stick",
+      "kind": "tool",
+      "tool_action": "dig",
+      "wear_per_use": 3,
+      "repair_material": "stick",
+      "mass_g": 700,
+      "volume_ml": 1200,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log"
+    },
+    {
+      "id": "dried-berries",
+      "kind": "food",
+      "food_state": "dried",
+      "keep_ticks": 1296000,
+      "mass_g": 40,
+      "volume_ml": 80,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "gourd_shell",
+      "fallback": "berries",
+      "food_milli": 100,
+      "stack": 20
+    },
+    {
+      "id": "dried-fish",
+      "kind": "food",
+      "food_state": "dried",
+      "keep_ticks": 1620000,
+      "mass_g": 150,
+      "volume_ml": 200,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "leather",
+      "fallback": "fish",
+      "food_milli": 300,
+      "stack": 10
+    },
+    {
+      "id": "dried-greens",
+      "kind": "food",
+      "food_state": "dried",
+      "keep_ticks": 1296000,
+      "mass_g": 60,
+      "volume_ml": 300,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "grass",
+      "fallback": "greens",
+      "food_milli": 180,
+      "stack": 10
+    },
+    {
       "id": "farming-seed",
       "mass_g": 1,
       "volume_ml": 1,
@@ -65,6 +140,29 @@
       "sound": "wood_dry",
       "fallback": "seeds",
       "stack": 50
+    },
+    {
+      "id": "fibre",
+      "mass_g": 40,
+      "volume_ml": 120,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "grass",
+      "fallback": "greens",
+      "stack": 20
+    },
+    {
+      "id": "fire-lighter",
+      "kind": "tool",
+      "tool_action": "light",
+      "wear_per_use": 6,
+      "repair_material": "fibre",
+      "mass_g": 150,
+      "volume_ml": 200,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log"
     },
     {
       "id": "fish-stew",
@@ -95,6 +193,32 @@
       "stack": 10
     },
     {
+      "id": "hatchet",
+      "kind": "tool",
+      "tool_action": "chop",
+      "wear_per_use": 5,
+      "repair_material": "stone",
+      "mass_g": 900,
+      "volume_ml": 900,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "stone",
+      "fallback": "stone"
+    },
+    {
+      "id": "knife",
+      "kind": "tool",
+      "tool_action": "cut",
+      "wear_per_use": 4,
+      "repair_material": "stone",
+      "mass_g": 250,
+      "volume_ml": 200,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "stone",
+      "fallback": "stone"
+    },
+    {
       "id": "log",
       "mass_g": 2500,
       "volume_ml": 4000,
@@ -119,6 +243,29 @@
       "stack": 5
     },
     {
+      "id": "spear",
+      "kind": "tool",
+      "tool_action": "stab",
+      "wear_per_use": 5,
+      "repair_material": "stone",
+      "mass_g": 1100,
+      "volume_ml": 2500,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log"
+    },
+    {
+      "id": "stick",
+      "mass_g": 300,
+      "volume_ml": 500,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log",
+      "stack": 10
+    },
+    {
       "id": "stone",
       "mass_g": 900,
       "volume_ml": 350,
@@ -127,6 +274,19 @@
       "sound": "stone",
       "fallback": "stone",
       "stack": 10
+    },
+    {
+      "id": "torch",
+      "kind": "tool",
+      "tool_action": "torch",
+      "wear_per_use": 1,
+      "repair_material": "fibre",
+      "mass_g": 500,
+      "volume_ml": 1500,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "log"
     },
     {
       "id": "wild-root",

@@ -1,0 +1,224 @@
+{
+  "schema": "luminumbra.game.making.v1",
+  "repair": {
+    "gain": 40,
+    "ticks": 60
+  },
+  "recipes": [
+    {
+      "id": "break-log",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "log",
+          "count": 1
+        }
+      ],
+      "output": {
+        "item": "stick",
+        "count": 3
+      },
+      "ticks": 120
+    },
+    {
+      "id": "twist-fibre",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "bark-strip",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "fibre",
+        "count": 3
+      },
+      "ticks": 90
+    },
+    {
+      "id": "make-knife",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stone",
+          "count": 1
+        },
+        {
+          "item": "stick",
+          "count": 1
+        },
+        {
+          "item": "fibre",
+          "count": 1
+        }
+      ],
+      "output": {
+        "item": "knife",
+        "count": 1
+      },
+      "ticks": 90
+    },
+    {
+      "id": "make-hatchet",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stone",
+          "count": 1
+        },
+        {
+          "item": "stick",
+          "count": 2
+        },
+        {
+          "item": "fibre",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "hatchet",
+        "count": 1
+      },
+      "ticks": 120
+    },
+    {
+      "id": "make-digging-stick",
+      "place": "fire",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "digging-stick",
+        "count": 1
+      },
+      "ticks": 90,
+      "tool": "cut"
+    },
+    {
+      "id": "make-spear",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 2
+        },
+        {
+          "item": "stone",
+          "count": 1
+        },
+        {
+          "item": "fibre",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "spear",
+        "count": 1
+      },
+      "ticks": 120,
+      "tool": "cut"
+    },
+    {
+      "id": "make-fire-lighter",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 2
+        },
+        {
+          "item": "fibre",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "fire-lighter",
+        "count": 1
+      },
+      "ticks": 90
+    },
+    {
+      "id": "make-torch",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 1
+        },
+        {
+          "item": "fibre",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "torch",
+        "count": 1
+      },
+      "ticks": 60
+    },
+    {
+      "id": "make-basket",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "fibre",
+          "count": 6
+        },
+        {
+          "item": "stick",
+          "count": 2
+        }
+      ],
+      "output": {
+        "item": "basket",
+        "count": 1
+      },
+      "ticks": 150
+    },
+    {
+      "id": "peel-stick",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 1
+        }
+      ],
+      "output": {
+        "item": "bark-strip",
+        "count": 2
+      },
+      "ticks": 150
+    },
+    {
+      "id": "peel-stick-with-knife",
+      "place": "hand",
+      "level": 1,
+      "inputs": [
+        {
+          "item": "stick",
+          "count": 1
+        }
+      ],
+      "output": {
+        "item": "bark-strip",
+        "count": 2
+      },
+      "ticks": 60,
+      "tool": "cut"
+    }
+  ]
+}

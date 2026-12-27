@@ -57,6 +57,39 @@
       "burnt": "burnt-food",
       "cook_seconds": 180,
       "burn_seconds": 120
+    },
+    {
+      "id": "fish-dried-in-embers",
+      "holder": "embers",
+      "inputs": [
+        "raw-fish"
+      ],
+      "output": "dried-fish",
+      "burnt": "burnt-food",
+      "cook_seconds": 150,
+      "burn_seconds": 120
+    },
+    {
+      "id": "berries-dried-in-embers",
+      "holder": "embers",
+      "inputs": [
+        "berries"
+      ],
+      "output": "dried-berries",
+      "burnt": "burnt-food",
+      "cook_seconds": 150,
+      "burn_seconds": 120
+    },
+    {
+      "id": "greens-dried-in-embers",
+      "holder": "embers",
+      "inputs": [
+        "garden-greens"
+      ],
+      "output": "dried-greens",
+      "burnt": "burnt-food",
+      "cook_seconds": 150,
+      "burn_seconds": 120
     }
   ]
 }

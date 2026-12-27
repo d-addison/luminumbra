@@ -66,9 +66,9 @@ public:
     static constexpr std::size_t kMaxFuels = 16;
     static constexpr std::size_t kMaxRecipes = 64;
 
-    // Strict: refuses an unknown item, a food that is not raw, a dish that is not cooked, a
-    // burnt thing that is not burnt, a fuel that is food or a tool, a place without room for
-    // its recipe, two recipes for the same things on one place and a fuel that no log of the
+    // Strict: refuses an unknown item, a food that is not raw, a dish that is neither cooked nor
+    // dried, a burnt thing that is not burnt, a fuel that is food or a tool, a place without room
+    // for its recipe, two recipes for the same things on one place and a fuel that no log of the
     // fuel bed can be. A failure leaves `out` unchanged.
     static bool parse(std::string_view bytes,
                       const ItemCatalogue& items,

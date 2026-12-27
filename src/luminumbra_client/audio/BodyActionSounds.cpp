@@ -53,6 +53,8 @@ constexpr Binding kActions[]{
     {SessionActionKind::EatFromPack, "creature_feed"},
     {SessionActionKind::ChooseDeathCost, nullptr, "A settings choice makes no world sound"},
     {SessionActionKind::Watch, nullptr, "A region watch is a server view, not a body action"},
+    {SessionActionKind::MakeItem, nullptr, "Pack making has no world sound cue yet"},
+    {SessionActionKind::RepairItem, nullptr, "Pack repair has no world sound cue yet"},
     {PropHandling::PickedUp, "item_pick_up"},
     {PropHandling::SetDown, "item_put_down"},
     {PropHandling::Thrown, "item_throw"},

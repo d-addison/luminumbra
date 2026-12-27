@@ -39,6 +39,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/items/containers.json"
     "common/items/cooking.json"
     "common/items/items.json"
+    "common/items/making.json"
     "common/materials.json"
     "common/particles/ambient_motes.json"
     "common/particles/biome_dust.json"

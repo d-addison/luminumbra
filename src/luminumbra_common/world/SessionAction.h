@@ -16,6 +16,9 @@
 
 namespace Luminumbra::world {
 
+// The pause after any action of a player, answered or refused. Making and mending take longer.
+inline constexpr std::uint64_t kSessionActionTicks = 6;
+
 enum class SessionActionKind : std::uint8_t {
     Dig = 1,
     Fill = 2,
@@ -48,6 +51,9 @@ enum class SessionActionKind : std::uint8_t {
     ChooseDeathCost = 24,
     // Subject: 1 while the player looks through a free camera, 0 after it.
     Watch = 25,
+    // Subject: PackSubject of world/BodyPacks.h. No aim; the player works with what the pack holds.
+    MakeItem = 32,   // item: the recipe of the making table, counted from 0
+    RepairItem = 33, // slot: the worn tool
 };
 
 struct SessionAction {
@@ -79,7 +85,18 @@ enum class SessionActionResult : std::uint8_t {
     NotHungry = 17,
     Spoiled = 18,
     Down = 19, // the player is dead for now
+    // Making and repairing, see game/PackMaking.h. Far from the numbers that other work uses.
+    Missing = 30,   // a thing that the recipe or the repair needs is not in the pack
+    NeedsTool = 31, // no tool of the kind that the recipe names
+    NeedsFire = 32, // the recipe is made at a fire and none burns within reach
+    Whole = 33,     // the tool needs no repair
 };
+
+[[nodiscard]] constexpr bool KnownSessionResult(std::uint8_t result) {
+    return result <= static_cast<std::uint8_t>(SessionActionResult::Down) ||
+           (result >= static_cast<std::uint8_t>(SessionActionResult::Missing) &&
+            result <= static_cast<std::uint8_t>(SessionActionResult::Whole));
+}
 
 inline constexpr std::size_t kSessionActionBytes = 21;
 inline constexpr std::size_t kSessionCarriedItems = 4;

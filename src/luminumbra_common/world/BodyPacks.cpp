@@ -3,7 +3,10 @@
 #include "../containers/ContainerOps.h"
 #include "../game/GroundObjectBytes.h"
 #include "../game/ItemCatalogue.h"
+#include "../game/MakingTable.h"
+#include "../game/PackMaking.h"
 #include "GameSession.h"
+#include "Hearths.h"
 #include "LooseProps.h"
 #include "WorldContainers.h"
 
@@ -23,7 +26,7 @@ using Containers::ItemStack;
 using Containers::ItemStore;
 using Result = SessionActionResult;
 
-constexpr std::array<const char*, 4> kActNames{"stow", "hold", "arrange", "eat"};
+constexpr std::array<const char*, 6> kActNames{"stow", "hold", "arrange", "eat", "make", "repair"};
 constexpr std::uint32_t kPlaceMask = 15;
 constexpr std::uint32_t kTagMask = (1u << 14) - 1;
 // A count and name length, followed by the name and item state of each place.
@@ -189,6 +192,14 @@ std::string_view PackRefusalText(Result result) {
             return "You are not hungry";
         case Result::Down:
             return "You cannot do that now";
+        case Result::Missing:
+            return "You do not carry what that needs";
+        case Result::NeedsTool:
+            return "You need a tool for that";
+        case Result::NeedsFire:
+            return "That is made at a fire";
+        case Result::Whole:
+            return "That needs no repair";
         default:
             return "That does not work here";
     }
@@ -244,6 +255,9 @@ Result BodyPacks::Use(const body::BodyKey& key,
     if (request.act == PackAct::Stow) {
         return Stow(key);
     }
+    if (request.act == PackAct::Make || request.act == PackAct::Repair) {
+        return Work(key, request, tick.value_or(m_session->GetSimulationTickCount()));
+    }
     if (request.slot >= kPlaces || request.to >= kPlaces) {
         return Result::Unsupported;
     }
@@ -294,6 +308,118 @@ Result BodyPacks::Use(const body::BodyKey& key,
         }
     }
     return result;
+}
+
+namespace {
+// Whether a fire that makes heat burns within reach of these feet.
+bool FireNear(std::span<const Hearth> fires, const Feet& feet) {
+    constexpr std::int64_t kReachMm = static_cast<std::int64_t>(kSessionFireReach * 1000.0f);
+    return std::ranges::any_of(fires, [&](const Hearth& fire) {
+        const auto state = Hearths::Rules().StateOf(fire.bed);
+        if (state != Components::FuelBedState::Burning && state != Components::FuelBedState::Embers)
+            return false;
+        std::int64_t squared = 0;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const auto delta = feet[axis] - fire.position_mm[axis];
+            squared += delta * delta;
+        }
+        return squared <= kReachMm * kReachMm;
+    });
+}
+} // namespace
+
+Result BodyPacks::Work(const body::BodyKey& key, const PackRequest& request, std::uint64_t tick) {
+    const auto* items = m_session->Items();
+    const auto* table = items->Making().get();
+    if (!table) {
+        return Result::Unsupported;
+    }
+    // The pack is copied, changed whole and put back, so a refusal leaves it as it was.
+    // Food made now is dated no later than the world clock, which the pack check demands.
+    auto store = Of(key.id);
+    const auto dated = (std::min)(tick, m_session->GetSimulationTickCount());
+    if (!FitsPack(store, &items->ContainerTraits(), dated)) {
+        return Result::Unavailable;
+    }
+    if (request.act == PackAct::Make) {
+        const auto* recipe = table->Find(request.item);
+        if (!recipe) {
+            return Result::NothingThere;
+        }
+        bool fire = false;
+        if (recipe->place == luminumbra::game::MakePlace::Fire) {
+            const auto feet = FeetOf(*m_session, key);
+            fire = feet && FireNear(m_session->PlacedHearths(), *feet);
+        }
+        switch (luminumbra::game::Make(*items, *recipe, fire, dated, store)) {
+            case luminumbra::game::MakeRefusal::None:
+                break;
+            case luminumbra::game::MakeRefusal::Missing:
+                return Result::Missing;
+            case luminumbra::game::MakeRefusal::NeedsTool:
+                return Result::NeedsTool;
+            case luminumbra::game::MakeRefusal::NeedsFire:
+                return Result::NeedsFire;
+            case luminumbra::game::MakeRefusal::NoRoom:
+                return Result::NoRoom;
+        }
+    } else {
+        if (request.slot >= kPlaces) {
+            return Result::Unsupported;
+        }
+        const auto& place = store.slots[request.slot];
+        if (place.empty() || ContainerItemTag(place.item_id) != request.item) {
+            return Result::NothingThere;
+        }
+        switch (luminumbra::game::Repair(*items, table->RepairGain(), request.slot, store)) {
+            case luminumbra::game::RepairRefusal::None:
+                break;
+            case luminumbra::game::RepairRefusal::NothingThere:
+                return Result::NothingThere;
+            case luminumbra::game::RepairRefusal::NotATool:
+                return Result::NotAccepted;
+            case luminumbra::game::RepairRefusal::Whole:
+                return Result::Whole;
+            case luminumbra::game::RepairRefusal::Missing:
+                return Result::Missing;
+        }
+    }
+    return Set(key.id, store) ? Result::Done : Result::Unavailable;
+}
+
+std::uint32_t BodyPacks::WorkTicks(const PackRequest& request) const {
+    const auto* table =
+        m_session && m_session->Items() ? m_session->Items()->Making().get() : nullptr;
+    if (!table) {
+        return 0;
+    }
+    if (request.act == PackAct::Repair) {
+        return table->RepairTicks();
+    }
+    const auto* recipe = table->Find(request.item);
+    return request.act == PackAct::Make && recipe ? recipe->ticks : 0;
+}
+
+std::uint64_t BodyPacks::WorkEnd(const PackRequest& request, std::uint64_t tick) const {
+    return tick + (std::max)(std::uint64_t{WorkTicks(request)}, kSessionActionTicks);
+}
+
+std::optional<std::uint32_t>
+BodyPacks::WearTool(const body::BodyKey& key, std::string_view action, std::uint32_t hand_ticks) {
+    const auto* items = m_session ? m_session->Items() : nullptr;
+    const auto found = std::ranges::lower_bound(m_packs, key.id, {}, &BodyPack::body);
+    if (!items || found == m_packs.end() || found->body != key.id) {
+        return std::nullopt;
+    }
+    const auto place = luminumbra::game::FindTool(*items, found->store, action);
+    if (!place) {
+        return std::nullopt;
+    }
+    auto& tool = found->store.slots[*place];
+    const auto ticks = luminumbra::game::WorkTicksWithTool(hand_ticks, tool.state.condition);
+    tool.state =
+        luminumbra::game::AfterUse(*items->FindByContainerId(tool.item_id), tool.state, true);
+    return ticks;
 }
 
 Result BodyPacks::Stow(const body::BodyKey& key) {
@@ -515,6 +641,8 @@ SessionModule BodyPacks::Module() {
             return static_cast<std::uint32_t>(std::get<float>(call.arguments[i]));
         };
         const auto act = std::ranges::find(kActNames, std::get<std::string>(call.arguments[0]));
+        // A player alone in a world has no saved state to keep a busy tick in, so making and
+        // mending are not timed here; a shared world times them (WorkEnd, SessionActions).
         const auto result = own.Use(people.front(),
                                     {static_cast<PackAct>(std::distance(kActNames.begin(), act)),
                                      whole(1),

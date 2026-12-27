@@ -790,6 +790,7 @@ add_executable(runtime_join_test
     common/SessionJoinProtocol_test.cpp
     common/SessionJoin_test.cpp
     common/BodyPacks_test.cpp
+    common/PackMaking_test.cpp
     common/WorldContainers_test.cpp
     common/PlaceItems_test.cpp
     common/SessionDigest_test.cpp
@@ -6229,6 +6230,9 @@ if(Python3_FOUND)
     add_test(NAME RuntimeDataManifestDrift
         COMMAND "${Python3_EXECUTABLE}" ${CMAKE_SOURCE_DIR}/tools/check_runtime_data_manifest.py)
     set_tests_properties(RuntimeDataManifestDrift PROPERTIES LABELS "build;ops" TIMEOUT 30)
+    add_test(NAME ItemDataContract
+        COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_check_item_data.py)
+    set_tests_properties(ItemDataContract PROPERTIES LABELS "build;ops;tools" TIMEOUT 60)
 endif()
 foreach(_pyname python python3 py)
     find_program(_vc_${_pyname} ${_pyname})

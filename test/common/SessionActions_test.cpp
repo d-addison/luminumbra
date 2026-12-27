@@ -9,6 +9,7 @@
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/LiveCombat.h"
+#include "luminumbra_common/game/MakingTable.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
@@ -18,12 +19,19 @@
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/world/BodyNeeds.h"
+#include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/Hearths.h"
+#include "luminumbra_common/world/WorldContainers.h"
 
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <initializer_list>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -626,10 +634,25 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
 
 // The numbers are sent and saved, so each deed keeps its own.
 TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
-    EXPECT_FALSE(KnownSessionAction(0));
-    for (std::uint8_t kind = 1; kind <= static_cast<std::uint8_t>(Kind::Watch); ++kind)
-        EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
-    EXPECT_FALSE(KnownSessionAction(26));
+    // Each number of the wire, by the table. A branch that adds a deed adds its numbers here.
+    const auto in = [](int number, std::initializer_list<std::pair<int, int>> spans) {
+        return std::ranges::any_of(
+            spans, [&](const auto& span) { return number >= span.first && number <= span.second; });
+    };
+    for (int number = 0; number <= 255; ++number)
+        EXPECT_EQ(KnownSessionAction(static_cast<std::uint8_t>(number)),
+                  in(number, {{1, 25}, {32, 33}}))
+            << number;
+    EXPECT_EQ(static_cast<int>(Kind::MakeItem), 32);
+    EXPECT_EQ(static_cast<int>(Kind::RepairItem), 33);
+    EXPECT_EQ(static_cast<int>(Result::Missing), 30);
+    EXPECT_EQ(static_cast<int>(Result::NeedsTool), 31);
+    EXPECT_EQ(static_cast<int>(Result::NeedsFire), 32);
+    EXPECT_EQ(static_cast<int>(Result::Whole), 33);
+    for (int number = 0; number <= 255; ++number)
+        EXPECT_EQ(KnownSessionResult(static_cast<std::uint8_t>(number)),
+                  in(number, {{0, 19}, {30, 33}}))
+            << number;
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
     EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
     EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
@@ -643,6 +666,265 @@ TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);
     EXPECT_EQ(static_cast<int>(Result::Spoiled), 18);
     EXPECT_EQ(static_cast<int>(Result::Down), 19);
+}
+
+// Making, mending and a tool in the pack, asked by a player who is a guest of the host.
+class SessionToolsTest : public SessionActionsTest {
+protected:
+    void BeforeOpen(GameSession& world) override {
+        std::string error;
+        static const auto items = [] {
+            std::string read_error;
+            auto read = luminumbra::game::ItemCatalogue::Installed(
+                Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), read_error);
+            if (!read)
+                throw std::runtime_error("Items: " + read_error);
+            return read;
+        }();
+        world.SetItems(items);
+        if (!world.RegisterPlayModules(error))
+            throw std::runtime_error(error);
+    }
+    BodyPacks& Packs() const {
+        return *session->Packs();
+    }
+    void Put(std::uint64_t player,
+             std::size_t slot,
+             const char* item,
+             std::uint32_t count,
+             std::uint8_t condition = 100) {
+        auto pack = Packs().Of(SessionBodyKey(player).id);
+        pack.slots[slot] = {item, count, {}};
+        pack.slots[slot].state.condition = condition;
+        ASSERT_TRUE(Packs().Set(SessionBodyKey(player).id, pack));
+    }
+    std::uint32_t Recipe(std::string_view id) const {
+        const auto recipes = session->Items()->Making()->Recipes();
+        for (std::size_t i = 0; i < recipes.size(); ++i)
+            if (recipes[i].id == id)
+                return static_cast<std::uint32_t>(i);
+        throw std::runtime_error("No recipe");
+    }
+    std::uint64_t Wait(std::uint64_t player) const {
+        return Hands(player).ready_tick;
+    }
+};
+
+TEST_F(SessionToolsTest, EveryPlayerMakesAndMendsInThePack) {
+    const auto aim = Ground(100.0f, 104.0f);
+    for (const std::uint64_t player : {std::uint64_t{1}, std::uint64_t{2}}) {
+        ASSERT_NO_FATAL_FAILURE(Put(player, 0, "stone", 1));
+        ASSERT_NO_FATAL_FAILURE(Put(player, 1, "stick", 1));
+        ASSERT_NO_FATAL_FAILURE(Put(player, 2, "fibre", 1));
+        EXPECT_EQ(Do(player,
+                     Kind::MakeItem,
+                     aim,
+                     PackSubject({PackAct::Make, 0, 0, Recipe("make-hatchet")})),
+                  Result::Missing)
+            << "a hatchet takes two sticks and two lengths of fibre";
+        ASSERT_EQ(Do(player,
+                     Kind::MakeItem,
+                     aim,
+                     PackSubject({PackAct::Make, 0, 0, Recipe("make-knife")})),
+                  Result::Done)
+            << player;
+        const auto busy = Wait(player) - session->GetSimulationTickCount();
+        EXPECT_GE(busy, 80u) << "making takes its time";
+        const auto pack = Packs().Of(SessionBodyKey(player).id);
+        std::uint32_t knives = 0, others = 0;
+        for (const auto& stack : pack.slots) {
+            knives += stack.item_id == "knife" ? stack.count : 0u;
+            others += !stack.empty() && stack.item_id != "knife" ? stack.count : 0u;
+        }
+        EXPECT_EQ(knives, 1u);
+        EXPECT_EQ(others, 0u) << "exactly the inputs are gone";
+
+        ASSERT_NO_FATAL_FAILURE(Put(player, 0, "knife", 1, 30));
+        ASSERT_NO_FATAL_FAILURE(Put(player, 1, "stone", 1));
+        ASSERT_EQ(Do(player,
+                     Kind::RepairItem,
+                     aim,
+                     PackSubject({PackAct::Repair, 0, 0, ContainerItemTag("knife")})),
+                  Result::Done);
+        EXPECT_GT(Packs().Of(SessionBodyKey(player).id).slots[0].state.condition, 30);
+        EXPECT_TRUE(Packs().Of(SessionBodyKey(player).id).slots[1].empty());
+    }
+}
+
+TEST_F(SessionToolsTest, ADiggingToolIsQuickerWearsAndStaysWhenWornOut) {
+    const auto ready = [&](std::uint64_t player) {
+        return Wait(player) - session->GetSimulationTickCount();
+    };
+    for (const std::uint64_t player : {std::uint64_t{1}, std::uint64_t{2}}) {
+        const auto row = 104.0f;
+        ASSERT_EQ(Do(player, Kind::Dig, Ground(100.0f + 2.0f * float(player), row)), Result::Done);
+        const auto bare = ready(player);
+        ASSERT_NO_FATAL_FAILURE(Put(player, 0, "digging_stick", 1));
+        ASSERT_EQ(Do(player, Kind::Dig, Ground(100.0f + 2.0f * float(player), row + 1.0f)),
+                  Result::Done);
+        const auto quick = ready(player);
+        EXPECT_LT(quick, bare) << "a new digging stick is quicker than hands";
+        const auto worn = Packs().Of(SessionBodyKey(player).id).slots[0];
+        EXPECT_LT(worn.state.condition, 100) << "the stick wore";
+
+        ASSERT_NO_FATAL_FAILURE(Put(player, 0, "digging_stick", 1, 0));
+        ASSERT_EQ(Do(player, Kind::Dig, Ground(100.0f + 2.0f * float(player), row + 2.0f)),
+                  Result::Done);
+        EXPECT_EQ(ready(player), bare) << "worn out, no better than hands";
+        EXPECT_EQ(Packs().Of(SessionBodyKey(player).id).slots[0].item_id, "digging_stick")
+            << "and still there";
+    }
+}
+
+// The busy tick is the player's ready tick: saved with the players, hashed with them. A world
+// that goes on from a checkpoint in the middle of a make is as busy as the one that made it.
+TEST_F(SessionToolsTest, ACheckpointInTheMiddleOfAMakeKeepsThePlayerBusy) {
+    const auto aim = Ground(100.0f, 104.0f);
+    const auto make = PackSubject({PackAct::Make, 0, 0, Recipe("make-knife")});
+    ASSERT_NO_FATAL_FAILURE(Put(1, 0, "stone", 2));
+    ASSERT_NO_FATAL_FAILURE(Put(1, 1, "stick", 2));
+    ASSERT_NO_FATAL_FAILURE(Put(1, 2, "fibre", 2));
+    ASSERT_EQ(Do(1, Kind::MakeItem, aim, make), Result::Done);
+    const auto free_at = Wait(1);
+    ASSERT_GT(free_at, session->GetSimulationTickCount() + 60);
+    for (int i = 0; i < 20; ++i)
+        ASSERT_TRUE(Tick());
+
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(
+        checkpoint,
+        Support::SessionBodyWorld(root.root_string(),
+                                  jobs,
+                                  joined,
+                                  Species(),
+                                  [this](GameSession& world) { BeforeOpen(world); }),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session));
+    ASSERT_EQ(joined.actions().Find(1)->ready_tick, free_at) << "the busy tick is in the save";
+
+    const auto knives = [](GameSession& world) {
+        std::uint32_t count = 0;
+        for (const auto& stack : world.Packs()->Of(SessionBodyKey(1).id).slots)
+            count += stack.item_id == "knife" ? stack.count : 0u;
+        return count;
+    };
+    const auto both = [&](std::vector<SessionInput> inputs) {
+        const auto record = Next({}, std::move(inputs));
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+        ASSERT_EQ(copy->session().Packs()->Of(SessionBodyKey(1).id),
+                  session->Packs()->Of(SessionBodyKey(1).id))
+            << record.tick;
+    };
+    // Asked again too soon, both answer with the pause and use up nothing.
+    ASSERT_NO_FATAL_FAILURE(both({{1, Input(1, Kind::MakeItem, aim, make)}}));
+    EXPECT_EQ(Hands(1).last_result, Result::TooSoon);
+    EXPECT_EQ(joined.actions().Find(1)->last_result, Result::TooSoon);
+    EXPECT_EQ(knives(*session), 1u);
+    EXPECT_EQ(knives(copy->session()), 1u);
+    while (session->GetSimulationTickCount() + 1 < free_at)
+        ASSERT_NO_FATAL_FAILURE(both({}));
+    ASSERT_NO_FATAL_FAILURE(both({{1, Input(1, Kind::MakeItem, aim, make)}}));
+    EXPECT_EQ(Hands(1).last_result, Result::Done);
+    EXPECT_EQ(joined.actions().Find(1)->last_result, Result::Done);
+    EXPECT_EQ(knives(*session), 2u);
+    EXPECT_EQ(knives(copy->session()), 2u);
+}
+
+// The way to a first tool, only through what a player can ask for: a chest of a ruin holds a
+// log and a stone, the player has empty hands, and every step is an action of the session.
+// The chest holds the least that its loot gives and still lets a tool be made (one log,
+// one stone).
+class SessionFirstToolTest : public SessionToolsTest {
+protected:
+    using Counts = std::map<std::string, std::uint32_t>;
+    Vec3 chest_at{};
+    std::uint32_t chest = 0;
+
+    void FillTheChest() {
+        chest_at = Ground(100.0f, 101.5f);
+        auto& boxes = *session->PlacedContainers();
+        chest = boxes.Place("ruin_chest", Support::Value(SessionActionAim(chest_at)), 0);
+        ASSERT_NE(chest, 0u);
+        auto& state = const_cast<Luminumbra::Containers::ContainerComponent&>(
+            *boxes.StateOf(*boxes.Find(chest)));
+        state.store.slots[0] = {"log", 1, {}};
+        state.store.slots[1] = {"stone", 1, {}};
+    }
+    Counts InPack(std::uint64_t player) const {
+        Counts counts;
+        for (const auto& stack : Packs().Of(SessionBodyKey(player).id).slots)
+            if (!stack.empty())
+                counts[stack.item_id] += stack.count;
+        return counts;
+    }
+    Result Ask(std::string_view recipe) {
+        return Do(1, Kind::MakeItem, chest_at, PackSubject({PackAct::Make, 0, 0, Recipe(recipe)}));
+    }
+    void TakeEverythingFromTheChest() {
+        ASSERT_EQ(session->HeldItemOf(SessionBodyKey(1)), nullptr) << "empty hands";
+        ASSERT_TRUE(InPack(1).empty());
+        ASSERT_EQ(
+            Do(1, Kind::OpenContainer, chest_at, ContainerSubject({ContainerAct::Open, chest})),
+            Result::Done);
+        for (int i = 0; i < 12; ++i)
+            ASSERT_TRUE(Tick());
+        ASSERT_EQ(Do(1, Kind::TakeAll, chest_at, ContainerSubject({ContainerAct::TakeAll, chest})),
+                  Result::Done);
+        ASSERT_EQ(InPack(1), (Counts{{"log", 1}, {"stone", 1}}));
+    }
+    // One log is broken into three sticks, one of them is peeled into two strips of bark and
+    // the strips are twisted into three lengths of fibre: two sticks and the fibre are left.
+    void FromTheLogToFibre() {
+        ASSERT_EQ(Ask("break-log"), Result::Done);
+        ASSERT_EQ(InPack(1), (Counts{{"stick", 3}, {"stone", 1}}));
+        ASSERT_EQ(Ask("peel-stick"), Result::Done);
+        ASSERT_EQ(InPack(1), (Counts{{"bark-strip", 2}, {"stick", 2}, {"stone", 1}}));
+        ASSERT_EQ(Ask("twist-fibre"), Result::Done);
+        ASSERT_EQ(InPack(1), (Counts{{"fibre", 3}, {"stick", 2}, {"stone", 1}}));
+    }
+};
+
+TEST_F(SessionFirstToolTest, OneLogFromAChestIsEnoughForAKnifeAndPeelingWithItIsQuicker) {
+    ASSERT_NO_FATAL_FAILURE(FillTheChest());
+    ASSERT_NO_FATAL_FAILURE(TakeEverythingFromTheChest());
+    ASSERT_NO_FATAL_FAILURE(FromTheLogToFibre());
+    ASSERT_EQ(Ask("make-knife"), Result::Done);
+    EXPECT_EQ(InPack(1), (Counts{{"fibre", 2}, {"knife", 1}, {"stick", 1}}));
+
+    // The knife is a tool that the quicker way needs, and it wears.
+    const auto before = Packs().Of(SessionBodyKey(1).id);
+    ASSERT_EQ(Ask("peel-stick-with-knife"), Result::Done);
+    const auto quick = Wait(1) - session->GetSimulationTickCount();
+    EXPECT_EQ(InPack(1), (Counts{{"bark-strip", 2}, {"fibre", 2}, {"knife", 1}}));
+    std::uint32_t before_condition = 0, after_condition = 0;
+    for (const auto& stack : before.slots)
+        before_condition += stack.item_id == "knife" ? stack.state.condition : 0u;
+    for (const auto& stack : Packs().Of(SessionBodyKey(1).id).slots)
+        after_condition += stack.item_id == "knife" ? stack.state.condition : 0u;
+    EXPECT_LT(after_condition, before_condition);
+    ASSERT_NO_FATAL_FAILURE(Put(1, 5, "stick", 1));
+    ASSERT_EQ(Ask("peel-stick"), Result::Done);
+    const auto by_hand = Wait(1) - session->GetSimulationTickCount();
+    EXPECT_LT(quick, by_hand);
+}
+
+TEST_F(SessionFirstToolTest, OneLogFromAChestIsEnoughForAHatchet) {
+    ASSERT_NO_FATAL_FAILURE(FillTheChest());
+    ASSERT_NO_FATAL_FAILURE(TakeEverythingFromTheChest());
+    ASSERT_NO_FATAL_FAILURE(FromTheLogToFibre());
+    ASSERT_EQ(Ask("make-hatchet"), Result::Done);
+    EXPECT_EQ(InPack(1), (Counts{{"fibre", 1}, {"hatchet", 1}}));
 }
 
 // A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.

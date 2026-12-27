@@ -135,7 +135,13 @@ bool CookingTable::parse(std::string_view bytes,
             for (const auto& name : inputs)
                 recipe.inputs.push_back(FoodIn(items, name, FoodState::Raw, "input").type);
             std::ranges::sort(recipe.inputs);
-            const auto& output = FoodIn(items, Member(row, "output"), FoodState::Cooked, "output");
+            // A dish is cooked, or dried when the heat takes the water out and keeps the food.
+            const auto& dish = Item(items, Member(row, "output"), "output");
+            const auto& output =
+                FoodIn(items,
+                       Member(row, "output"),
+                       dish.food_state == FoodState::Dried ? FoodState::Dried : FoodState::Cooked,
+                       "output");
             const auto& burnt = FoodIn(items, Member(row, "burnt"), FoodState::Burnt, "burnt");
             recipe.output = output.type;
             recipe.burnt = burnt.type;
