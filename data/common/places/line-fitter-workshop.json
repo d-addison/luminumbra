@@ -1,0 +1,49 @@
+{
+  "schema": "luminumbra.place.v1",
+  "id": "line-fitter-workshop",
+  "region": "highlands",
+  "kind": "workshop",
+  "users": ["line-fitter"],
+  "making_level": 3,
+  "extent_mm": [11000, 5500],
+  "spots": [
+    {"id": "door", "kind": "door", "x_mm": -6000, "z_mm": 0, "yaw_deg": 270, "radius_mm": 900, "groups": []},
+    {"id": "work-bench", "kind": "bench", "x_mm": 0, "z_mm": 3500, "yaw_deg": 180, "radius_mm": 1800, "surface_mm": 900, "groups": [{"id": "bench-top", "tags": ["bench_work"], "min": 7, "max": 8, "ring_min_mm": 0, "ring_max_mm": 800, "on": "surface"}, {"id": "bench-floor", "tags": ["scrap_floor"], "min": 2, "max": 3, "ring_min_mm": 1000, "ring_max_mm": 2000}]},
+    {"id": "tool-wall", "kind": "store", "x_mm": -3500, "z_mm": -4200, "yaw_deg": 0, "radius_mm": 1500, "groups": [{"id": "wall-things", "tags": ["tool_wall"], "min": 5, "max": 6, "ring_min_mm": 300, "ring_max_mm": 1500}, {"id": "wall-old", "tags": ["tool_wall"], "min": 1, "max": 2, "ring_min_mm": 300, "ring_max_mm": 1500, "layers": ["past"]}]},
+    {"id": "lamp-corner", "kind": "fire", "x_mm": 4500, "z_mm": -3000, "yaw_deg": 0, "radius_mm": 1200, "groups": [{"id": "lamp-things", "tags": ["lamp_corner"], "min": 5, "max": 6, "ring_min_mm": 250, "ring_max_mm": 1300}, {"id": "lamp-old", "tags": ["lamp_corner"], "min": 1, "max": 2, "ring_min_mm": 250, "ring_max_mm": 1300, "layers": ["past"]}]},
+    {"id": "old-line-box", "kind": "ruin_machine", "x_mm": 5500, "z_mm": 0, "yaw_deg": 90, "radius_mm": 1300, "groups": [{"id": "box-things", "tags": ["scrap_floor"], "min": 5, "max": 6, "ring_min_mm": 400, "ring_max_mm": 1500}]},
+    {"id": "yard", "kind": "path", "x_mm": -8500, "z_mm": 0, "yaw_deg": 270, "radius_mm": 2000, "groups": [{"id": "yard-scrap", "tags": ["scrap_floor"], "min": 7, "max": 9, "ring_min_mm": 500, "ring_max_mm": 2200}, {"id": "yard-tools", "tags": ["tool_wall"], "min": 4, "max": 5, "ring_min_mm": 500, "ring_max_mm": 2200}]}
+  ],
+  "lines": [
+    {"id": "yard-path", "width_mm": 900, "points": [[-10500, 0], [-6000, 0]]},
+    {"id": "door-to-bench", "width_mm": 900, "points": [[-6000, 0], [-2500, 0], [0, 1600]]},
+    {"id": "to-tool-wall", "width_mm": 900, "points": [[-2500, 0], [-3500, -2800]]},
+    {"id": "to-lamp", "width_mm": 900, "points": [[-2500, 0], [2000, -1500], [4000, -2000]]},
+    {"id": "to-line-box", "width_mm": 900, "points": [[2000, -1500], [4300, -200]]}
+  ],
+  "calm": [
+    {"id": "calm-south", "x_mm": 500, "z_mm": -3800, "radius_mm": 1200},
+    {"id": "calm-east", "x_mm": 3600, "z_mm": 3900, "radius_mm": 1100}
+  ],
+  "hidden": [
+    {"id": "behind-the-rack", "x_mm": -6000, "z_mm": 4200, "radius_mm": 600, "tags": ["hidden_find"], "min": 1, "max": 2},
+    {"id": "under-the-box", "x_mm": 6200, "z_mm": -4200, "radius_mm": 500, "tags": ["hidden_find"], "min": 1, "max": 1}
+  ],
+  "plant_groups": [
+    {"id": "yard-north", "x_mm": -9000, "z_mm": -2500, "radius_mm": 1800, "kinds": ["cupwort", "hollow-reed", "wind-cushions", "glass-sedge", "shelf-growth", "tile-back", "ground-cover", "wild-root"], "min": 8, "max": 10, "reactions": [{"kind": "climbing", "near": "door", "radius_mm": 4500, "permille": 500}, {"kind": "trampled", "near": "yard-path", "radius_mm": 2800, "permille": 700}]},
+    {"id": "yard-south", "x_mm": -9000, "z_mm": 2800, "radius_mm": 1800, "kinds": ["ground-cover", "wind-cushions", "cupwort", "shelf-growth", "hollow-reed", "glass-sedge", "wild-root"], "min": 7, "max": 9, "reactions": [{"kind": "cut", "near": "yard", "radius_mm": 4500, "permille": 450}, {"kind": "trampled", "near": "yard-path", "radius_mm": 2800, "permille": 600}]}
+  ],
+  "wear": [
+    {"id": "soot-lamp", "kind": "soot", "at": "lamp-corner", "radius_mm": 1300, "strength": 190, "count": 3},
+    {"id": "stain-bench", "kind": "stain", "at": "work-bench", "radius_mm": 1200, "strength": 170, "count": 3},
+    {"id": "trodden-door", "kind": "trodden", "at": "door-to-bench", "radius_mm": 450, "strength": 200, "count": 6},
+    {"id": "trodden-yard", "kind": "trodden", "at": "yard-path", "radius_mm": 450, "strength": 170, "count": 4},
+    {"id": "dust-south", "kind": "dust", "at": "calm-south", "radius_mm": 1000, "strength": 150, "count": 3},
+    {"id": "dust-east", "kind": "dust", "at": "calm-east", "radius_mm": 900, "strength": 130, "count": 2}
+  ],
+  "views": [
+    {"id": "from-door", "x_mm": -5200, "z_mm": 0, "yaw_deg": 90, "fov_deg": 150, "range_mm": 14000, "plants": "none"},
+    {"id": "from-lamp-side", "x_mm": 5500, "z_mm": 2500, "yaw_deg": 270, "fov_deg": 150, "range_mm": 14000, "plants": "none"},
+    {"id": "yard-from-door", "x_mm": -3500, "z_mm": 0, "yaw_deg": 270, "fov_deg": 150, "range_mm": 9000, "plants": "required"}
+  ]
+}

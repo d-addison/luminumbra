@@ -1,0 +1,53 @@
+{
+  "schema": "luminumbra.place.v1",
+  "id": "tide-mill-ruin",
+  "region": "strand",
+  "kind": "ruin",
+  "users": ["tide-sleeper"],
+  "making_level": 3,
+  "extent_mm": [11000, 8500],
+  "spots": [
+    {"id": "broken-gate", "kind": "door", "x_mm": -7500, "z_mm": 0, "yaw_deg": 90, "radius_mm": 900, "groups": []},
+    {"id": "pump-machine", "kind": "ruin_machine", "x_mm": 2000, "z_mm": -2500, "yaw_deg": 0, "radius_mm": 1800, "groups": [{"id": "machine-things", "tags": ["machine_base"], "min": 6, "max": 7, "ring_min_mm": 500, "ring_max_mm": 2000}, {"id": "machine-new", "tags": ["machine_base"], "min": 1, "max": 2, "ring_min_mm": 500, "ring_max_mm": 2000, "layers": ["recent", "now"]}]},
+    {"id": "sleeping-nook", "kind": "bed", "x_mm": 4500, "z_mm": 3500, "yaw_deg": 90, "radius_mm": 1500, "groups": [{"id": "nook-things", "tags": ["sleeper_nook"], "min": 6, "max": 7, "ring_min_mm": 400, "ring_max_mm": 1700}, {"id": "nook-old", "tags": ["sleeper_nook"], "min": 1, "max": 2, "ring_min_mm": 400, "ring_max_mm": 1700, "layers": ["past"]}]},
+    {"id": "tide-line", "kind": "path", "x_mm": -4000, "z_mm": 3500, "yaw_deg": 0, "radius_mm": 2200, "groups": [{"id": "tide-things", "tags": ["tide_wrack"], "min": 8, "max": 9, "ring_min_mm": 600, "ring_max_mm": 2400}]},
+    {"id": "ladder-foot", "kind": "store", "x_mm": 7000, "z_mm": -1500, "yaw_deg": 0, "radius_mm": 1200, "groups": [{"id": "ladder-things", "tags": ["ladder_foot"], "min": 5, "max": 6, "ring_min_mm": 300, "ring_max_mm": 1400}]},
+    {"id": "shore-wrack", "kind": "path", "x_mm": -7000, "z_mm": -3200, "yaw_deg": 0, "radius_mm": 1500, "groups": [{"id": "wrack-things", "tags": ["tide_wrack"], "min": 8, "max": 9, "ring_min_mm": 500, "ring_max_mm": 1700}, {"id": "wrack-ladder", "tags": ["ladder_foot"], "min": 4, "max": 5, "ring_min_mm": 500, "ring_max_mm": 1700}]}
+  ],
+  "lines": [
+    {"id": "to-gate", "width_mm": 900, "points": [[-10000, 0], [-7500, 0], [-3000, 0], [500, -1500]]},
+    {"id": "to-tide-line", "width_mm": 900, "points": [[-3000, 0], [-4000, 1800]]},
+    {"id": "to-nook", "width_mm": 900, "points": [[500, -1500], [3500, 0], [4500, 2200]]},
+    {"id": "to-ladder", "width_mm": 900, "points": [[3500, 0], [6500, -1000]]},
+    {"id": "to-shore", "width_mm": 900, "points": [[-7500, 0], [-7000, -1700]]}
+  ],
+  "calm": [
+    {"id": "calm-low", "x_mm": -3000, "z_mm": -4500, "radius_mm": 1500},
+    {"id": "calm-far", "x_mm": 7500, "z_mm": 4500, "radius_mm": 1200},
+    {"id": "calm-sand", "x_mm": 0, "z_mm": 5000, "radius_mm": 1300}
+  ],
+  "hidden": [
+    {"id": "under-the-wrack", "x_mm": -8500, "z_mm": -6000, "radius_mm": 700, "tags": ["hidden_find"], "min": 1, "max": 2},
+    {"id": "behind-the-wall", "x_mm": 8500, "z_mm": 6500, "radius_mm": 600, "tags": ["hidden_find"], "min": 1, "max": 1},
+    {"id": "in-the-silt", "x_mm": 0, "z_mm": -6500, "radius_mm": 700, "tags": ["hidden_find"], "min": 1, "max": 1}
+  ],
+  "plant_groups": [
+    {"id": "shore-bank", "x_mm": -6000, "z_mm": -5200, "radius_mm": 2200, "kinds": ["ribbon-weed", "tide-moss", "hollow-reed", "stilt-tree", "glass-sedge", "fibre-plant", "ground-cover"], "min": 10, "max": 12, "reactions": [{"kind": "trampled", "near": "to-shore", "radius_mm": 2500, "permille": 600}, {"kind": "cut", "near": "shore-wrack", "radius_mm": 3000, "permille": 350}]},
+    {"id": "wall-foot", "x_mm": 6000, "z_mm": -5500, "radius_mm": 2000, "kinds": ["tide-moss", "ribbon-weed", "glass-sedge", "hollow-reed", "ground-cover", "fibre-plant", "stilt-tree"], "min": 8, "max": 10, "reactions": [{"kind": "climbing", "near": "pump-machine", "radius_mm": 6500, "permille": 450}, {"kind": "harvested", "near": "ladder-foot", "radius_mm": 4500, "permille": 300}]},
+    {"id": "tide-pool", "x_mm": -1000, "z_mm": 6500, "radius_mm": 1800, "kinds": ["ribbon-weed", "tide-moss", "glass-sedge", "hollow-reed", "fibre-plant", "ground-cover", "stilt-tree"], "min": 7, "max": 8, "reactions": [{"kind": "drying", "near": "tide-line", "radius_mm": 5000, "permille": 300}]}
+  ],
+  "wear": [
+    {"id": "rust-machine", "kind": "stain", "at": "pump-machine", "radius_mm": 1800, "strength": 200, "count": 3},
+    {"id": "soot-nook", "kind": "soot", "at": "sleeping-nook", "radius_mm": 800, "strength": 120, "count": 2},
+    {"id": "trodden-gate", "kind": "trodden", "at": "to-gate", "radius_mm": 450, "strength": 190, "count": 6},
+    {"id": "trodden-nook", "kind": "trodden", "at": "to-nook", "radius_mm": 450, "strength": 170, "count": 4},
+    {"id": "mud-tide", "kind": "mud", "at": "tide-line", "radius_mm": 1500, "strength": 210, "count": 3},
+    {"id": "dust-low", "kind": "dust", "at": "calm-low", "radius_mm": 1300, "strength": 170, "count": 3},
+    {"id": "dust-far", "kind": "dust", "at": "calm-far", "radius_mm": 1000, "strength": 150, "count": 2}
+  ],
+  "views": [
+    {"id": "from-the-gate", "x_mm": -6500, "z_mm": 0, "yaw_deg": 90, "fov_deg": 160, "range_mm": 14000, "plants": "none"},
+    {"id": "shore-view", "x_mm": -3000, "z_mm": -1000, "yaw_deg": 217, "fov_deg": 140, "range_mm": 9000, "plants": "required"},
+    {"id": "from-the-nook", "x_mm": 5500, "z_mm": 1500, "yaw_deg": 270, "fov_deg": 160, "range_mm": 14000, "plants": "none"}
+  ]
+}

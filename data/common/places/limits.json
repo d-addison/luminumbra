@@ -1,0 +1,70 @@
+{
+  "schema": "luminumbra.place-limits.v1",
+  "view": {
+    "small_things_min": 10,
+    "plant_kinds_min": 6,
+    "small_thing_max_radius_mm": 400
+  },
+  "layers_required": [
+    "past",
+    "recent",
+    "now"
+  ],
+  "signature": {
+    "age_bucket": 16,
+    "scale_bucket_permille": 50,
+    "lean_bucket_deg": 3
+  },
+  "clearance": {
+    "door_mm": 1200,
+    "line_edge_mm": 100,
+    "thing_gap_mm": 40
+  },
+  "ground": {
+    "float_tolerance_mm": 20,
+    "sink_default_mm": 60
+  },
+  "start_landmark": {
+    "path_min_m": 400,
+    "path_max_m": 900,
+    "relief_min_m": 100
+  },
+  "accepted_plants": [
+    "bell-pod-plant",
+    "bell-tree",
+    "berry-bush",
+    "cupwort",
+    "fibre-plant",
+    "frost-berry",
+    "garden-greens",
+    "glass-sedge",
+    "ground-cover",
+    "hollow-reed",
+    "honey-chime",
+    "moon-petal",
+    "night-plant",
+    "peg-pod-tree",
+    "raincomb",
+    "ribbon-weed",
+    "shelf-growth",
+    "silver-grain",
+    "stilt-tree",
+    "sun-gourd",
+    "sweet-pod-plant",
+    "tide-moss",
+    "tile-back",
+    "wild-root",
+    "wind-cushions"
+  ],
+  "regions": [
+    "alpine",
+    "desert",
+    "wetland",
+    "tundra",
+    "plains",
+    "badlands",
+    "highlands",
+    "woodland",
+    "strand"
+  ]
+}
