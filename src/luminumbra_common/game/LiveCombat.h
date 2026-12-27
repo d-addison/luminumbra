@@ -134,7 +134,7 @@ public:
 };
 
 // An acknowledged Up must survive even if no hand writer runs this tick.
-void RecordGrabRelease(body::HandState& hands, std::span<const body::BodyEdge> released);
+using body::RecordGrabRelease;
 
 [[nodiscard]] body::BodyKey GroundItemKey(std::uint64_t object);
 [[nodiscard]] body::CarryObject HeldItem(const CombatKit& kit,

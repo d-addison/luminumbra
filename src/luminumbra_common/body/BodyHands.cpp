@@ -1,5 +1,7 @@
 #include "body/BodyHands.h"
 
+#include "body/BodyIntent.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -234,6 +236,19 @@ bool SolveGripPose(const GripBinding& grip,
     };
     return add(grip.primary) && (!grip.support || add(*grip.support)) &&
            animation::ApplyBodyConstraints(skeleton, goals, pose, &results);
+}
+
+void RecordGrabRelease(HandState& hands, std::span<const BodyEdge> released) {
+    if (!hands.object.valid() || hands.pending_drop)
+        return;
+    for (const auto& up : released) {
+        if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
+            up.sequence > hands.grab) {
+            hands.pending_drop = up.sequence;
+            hands.charge = hands.ticks = 0;
+            return;
+        }
+    }
 }
 
 void HandState::AdvanceCharge() {

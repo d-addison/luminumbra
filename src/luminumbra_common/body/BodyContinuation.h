@@ -57,12 +57,17 @@ struct HeldContinuation {
     friend bool operator==(const HeldContinuation&, const HeldContinuation&) = default;
 };
 
-// The same link check applies to deferred input and restored commands.
-[[nodiscard]] bool ValidCommandLink(const ContinuationPlan& plan,
-                                    const BodyRegistry& roster,
-                                    std::span<const HeldContinuation> custody,
-                                    const Luminumbra::world::GroundObjectStore& ground,
-                                    const BodyEdge& edge);
+// The plan owns only its declared players. Other participants keep their own
+// verb support and may refer to peers, held objects and ground in this world.
+struct CommandLinks {
+    const ContinuationPlan* plan;
+    const BodyRegistry& roster;
+    std::span<const HeldContinuation> custody;
+    const Luminumbra::world::GroundObjectStore& ground;
+
+    [[nodiscard]] bool Owns(const BodyKey& key) const;
+    [[nodiscard]] bool Valid(const BodyEntry& owner, const BodyEdge& edge) const;
+};
 
 enum class ControllerKind : std::uint8_t {
     Avatar = 1,
@@ -116,6 +121,7 @@ enum class BodyClearance : std::uint8_t {
 [[nodiscard]] bool CaptureContinuation(const ContinuationPlan& plan,
                                        const BodyRegistry& roster,
                                        std::span<const HeldContinuation> custody,
+                                       const Luminumbra::world::GroundObjectStore& ground,
                                        ControllerKind kind,
                                        std::uint32_t player_id,
                                        const std::string& identity,

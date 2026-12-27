@@ -515,7 +515,7 @@ bool RunReplicate(Luminumbra::Net::NetworkSim& network,
     committed.resync_requested = owner->ledger.resync_requested();
     if (!server.CommitBodyTick(id, std::move(committed)))
         return false;
-    owner->ledger = body::IntentLedger(owner->ledger.state());
+    owner->ledger = body::IntentLedger(owner->ledger.state(), owner->ledger.verb_support());
     group = std::move(scratch);
     if (server.SendBodyState(id, bytes, tick) != net::ReplicationServer::BodySend::Sent ||
         server.BroadcastBodySnapshots(tick, visible, 48000).sent == 0)

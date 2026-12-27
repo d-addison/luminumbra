@@ -376,9 +376,6 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
         if (const auto* policy = Permission(profile, edge); policy && modifiers.stamina_enabled)
             cost = static_cast<std::uint16_t>(policy->cost);
     }
-    // An isolated sweep can skip the first posture write.
-    if (in.previous.tick == 0 && !WriteGround(profile, memory, proposed))
-        return SweepFault::BadShape;
     const auto active = ActiveGroundAction(proposed);
     // Apply wade pace to the target, never repeatedly to achieved velocity.
     // During a commitment the action owns propulsion and its start debit.
@@ -444,6 +441,11 @@ GroundActions::Candidates(const BodyState& proposed, CandidateSet& set, WorkBudg
     budget = work;
     set = frozen;
     return set.fault;
+}
+
+bool GroundActions::Interrupt(BodyState& proposed) {
+    Finish(proposed, memory);
+    return WriteGround(biped.profile, memory, proposed);
 }
 
 SweepFault GroundActions::Posture(const DecideInput& in,

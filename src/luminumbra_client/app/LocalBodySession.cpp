@@ -30,8 +30,9 @@ constexpr std::int64_t kCoverHeightMm = 2300;
 // How fast the eye follows a stance change, in metres per second.
 constexpr float kStanceEyeSpeed = 4.0f;
 
-BodyBindingConfig LocalBindings() {
+BodyBindingConfig LocalBindings(const body::BodyProfile& profile) {
     BodyBindingConfig config;
+    config.queued_edges = profile.limits.queued_edges;
     config.toggle.set(static_cast<std::size_t>(InputAction::Crouch));
     config.tap_hands = true;
     return config;
@@ -124,7 +125,7 @@ LocalBodySession::Create(world::GameSession& session,
                          return physics ? physics->feet_clear_of_rocks(feet) : feet;
                      }},
         nullptr,
-        LocalBindings());
+        LocalBindings(player->Profile()));
     if (self->m_live)
         session.SetBodyTickHooks({[self](std::uint64_t tick) { self->BeforeTick(tick); },
                                   [self](std::uint64_t tick) {
@@ -154,7 +155,7 @@ LocalBodySession::CreateRemote(world::GameSession& session,
     player->m_previous = player->m_current = entry->ledger.state();
     // Free flight would only move the view. The host decides where the body is.
     player->m_host = std::make_unique<LocalBodyHost>(
-        camera, player->m_current, NoclipAccess{}, nullptr, LocalBindings());
+        camera, player->m_current, NoclipAccess{}, nullptr, LocalBindings(player->Profile()));
     player->GatherCover();
     return player;
 }
@@ -320,8 +321,12 @@ void LocalBodySession::BeforeTick(std::uint64_t tick) {
     auto* entry = m_session.BodyRoster().Find(kLocalPlayer);
     if (!entry || entry->ledger.next_tick() != tick)
         return;
+    const auto links = m_session.BodyCommandLinks();
+    const auto valid = [&](const body::BodyEdge& edge) {
+        return links.Valid(*entry, edge);
+    };
     const auto submit = [&](const body::BodyIntentV1& intent) {
-        const auto status = entry->ledger.Admit(intent).status;
+        const auto status = entry->ledger.Admit(intent, valid).status;
         return status == body::AdmitStatus::Accepted || status == body::AdmitStatus::Duplicate;
     };
     Reach(entry->ledger.state());

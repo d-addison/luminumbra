@@ -77,7 +77,8 @@ struct Work {
 void ProcessEdge(Work& w,
                  const BodyEdge& edge,
                  std::uint64_t receipt_tick,
-                 const VerbSupport& support) {
+                 const VerbSupport& support,
+                 const EdgeCheck& valid = {}) {
     LedgerCursor& ledger = w.s.ledger;
     if (HasTerminalResult(ledger, edge.sequence) || FindQueued(ledger.queue, edge.sequence)) {
         return; // duplicate: idempotent
@@ -90,6 +91,12 @@ void ProcessEdge(Work& w,
         w.Terminal(edge.sequence, EdgeStatus::Refused, EdgeReason::UnsupportedVerb);
         return;
     }
+    // Late edges go straight to the queue. A stale target must not consume
+    // the last slot ahead of a valid press in the same command.
+    if (valid && !valid(edge)) {
+        w.Terminal(edge.sequence, EdgeStatus::Refused, EdgeReason::HostRefused);
+        return;
+    }
     const VerbSpec* spec = FindVerbSpec(edge.verb_namespace, edge.verb);
 
     if (edge.direction == EdgeDirection::Up) {
@@ -97,7 +104,7 @@ void ProcessEdge(Work& w,
         // with an active hold.
         for (std::size_t i = ledger.queue.size(); i-- > 0;) {
             QueuedEdge& q = ledger.queue[i];
-            if (!SameVerb(q.edge, edge)) {
+            if (q.edge.sequence >= edge.sequence || !SameVerb(q.edge, edge)) {
                 continue;
             }
             if (q.receipt_tick == receipt_tick) {
@@ -148,7 +155,7 @@ void ProcessEdge(Work& w,
         w.Terminal(edge.sequence, EdgeStatus::Expired, EdgeReason::None, 0, deadline);
         return;
     }
-    if (ledger.queue.size() >= kMaxQueuedEdges) {
+    if (ledger.queue.size() >= support.QueueLimit()) {
         // Never evict an accepted edge: refuse the newcomer and say which range.
         w.Terminal(edge.sequence, EdgeStatus::Refused, EdgeReason::Overflow, 0, deadline);
         if (w.overflow) {
@@ -207,6 +214,8 @@ CaptureResult IntentCapture::Capture(const PollInput& poll) {
     look_yaw_ += poll.look_yaw;
     look_pitch_ += poll.look_pitch;
 
+    auto presses = static_cast<std::size_t>(
+        std::ranges::count_if(live_, [](const auto& pending) { return pending.second; }));
     for (std::size_t i = 0; i < poll.edges.size(); ++i) {
         BodyEdge edge = poll.edges[i];
         auto refuse = [&](EdgeReason reason) {
@@ -225,12 +234,15 @@ CaptureResult IntentCapture::Capture(const PollInput& poll) {
             refuse(EdgeReason::UnsupportedVerb);
             continue;
         }
-        if (live_.size() >= kMaxQueuedEdges) {
+        const bool press = UsesQueueSlot(edge);
+        if (live_.size() >= kMaxQueuedEdges || (press && presses >= support_.QueueLimit())) {
             refuse(EdgeReason::Overflow); // no sequence consumed
             continue;
         }
         ++next_edge_sequence_;
-        live_.insert(edge.sequence);
+        live_.emplace(edge.sequence, press);
+        if (press)
+            ++presses;
         waiting_.push_back(edge);
         ++result.accepted;
     }
@@ -295,7 +307,7 @@ IntentLedger::IntentLedger(BodyState initial, VerbSupport support)
     : state_(std::move(initial))
     , support_(support) {}
 
-AdmitResult IntentLedger::Admit(const BodyIntentV1& command) {
+AdmitResult IntentLedger::Admit(const BodyIntentV1& command, const EdgeCheck& valid) {
     AdmitResult result;
     auto refuse = [&result](AdmitStatus status) {
         result.status = status;
@@ -334,8 +346,14 @@ AdmitResult IntentLedger::Admit(const BodyIntentV1& command) {
     const bool late = command.tick <= state_.tick;
     if (!late) {
         if (const auto held = commands_.find(command.tick); held != commands_.end()) {
-            return refuse(held->second == command ? AdmitStatus::Duplicate
-                                                  : AdmitStatus::ConflictingDuplicate);
+            // A terminal edge may have been removed since the original
+            // admission. Compare the remaining payload, including movement.
+            auto retry = command;
+            std::erase_if(retry.edges, [&](const BodyEdge& edge) {
+                return HasTerminalResult(cursor, edge.sequence);
+            });
+            return refuse(held->second == retry ? AdmitStatus::Duplicate
+                                                : AdmitStatus::ConflictingDuplicate);
         }
     }
     for (std::size_t i = 0; i < command.edges.size(); ++i) {
@@ -358,8 +376,21 @@ AdmitResult IntentLedger::Admit(const BodyIntentV1& command) {
         }
     }
 
+    const auto check = [&] {
+        if (!valid)
+            return;
+        const auto start = history_.size();
+        RefuseInvalid(valid, next_tick());
+        result.receipts.insert(result.receipts.end(),
+                               history_.begin() + static_cast<std::ptrdiff_t>(start),
+                               history_.end());
+    };
     if (!late) {
-        commands_.emplace(command.tick, command);
+        auto& stored = commands_.emplace(command.tick, command).first->second;
+        std::erase_if(stored.edges, [&](const BodyEdge& edge) {
+            return HasTerminalResult(cursor, edge.sequence);
+        });
+        check();
         return result;
     }
 
@@ -369,8 +400,12 @@ AdmitResult IntentLedger::Admit(const BodyIntentV1& command) {
     w.s = state_;
     w.tick = state_.tick + 1;
     for (const BodyEdge& edge : command.edges) {
-        ProcessEdge(w, edge, command.tick, support_);
+        ProcessEdge(w, edge, command.tick, support_, valid);
     }
+    auto& releases = w.s.ledger.releases;
+    if (releases.size() + w.released.size() > kEdgeSequenceWindow)
+        return refuse(AdmitStatus::TooManyEdges);
+    releases.insert(releases.end(), w.released.begin(), w.released.end());
     result.late = true;
     result.receipts = w.receipts;
     result.overflow_range = w.overflow;
@@ -380,6 +415,8 @@ AdmitResult IntentLedger::Admit(const BodyIntentV1& command) {
     }
     state_ = std::move(w.s);
     history_.insert(history_.end(), w.receipts.begin(), w.receipts.end());
+    DiscardTerminalEdges();
+    check();
     return result;
 }
 
@@ -389,6 +426,9 @@ ResolvedTick IntentLedger::Resolve(const LegalityFn& legality) const {
     w.tick = state_.tick + 1;
     w.s.tick = w.tick;
     LedgerCursor& ledger = w.s.ledger;
+    // Only the committed copy consumes late releases. A new command appends
+    // its own releases and a retry starts from the original cursor again.
+    w.released.swap(ledger.releases);
 
     // 1. Expire only after the previous tick had its chance: deadline < tick.
     for (std::size_t i = 0; i < ledger.queue.size();) {
@@ -500,19 +540,77 @@ ResolvedTick IntentLedger::Resolve(const LegalityFn& legality) const {
     return out;
 }
 
-void ResolvedTick::RefuseInvalid(const std::function<bool(const BodyEdge&)>& valid) {
-    std::erase_if(next.ledger.queue, [&](const QueuedEdge& queued) {
-        if (valid(queued.edge))
-            return false;
-        MarkTerminal(next.ledger, queued.edge.sequence);
-        receipts.push_back({queued.edge.sequence,
-                            EdgeStatus::Refused,
-                            EdgeReason::HostRefused,
-                            0,
-                            tick,
-                            queued.deadline()});
-        return true;
+namespace {
+// The command at the resolved boundary has already been folded into the
+// cursor. A repeated edge may also appear in several later envelopes.
+template<class Reject>
+bool CheckCommands(const IntentLedger& ledger,
+                   const LedgerCursor& cursor,
+                   std::uint64_t through,
+                   const EdgeCheck& valid,
+                   Reject reject) {
+    bool ok = true;
+    const auto check = [&](const BodyEdge& edge, std::uint64_t deadline) {
+        if (!valid(edge)) {
+            ok = false;
+            reject(edge.sequence, deadline);
+        }
+    };
+    for (const auto& queued : cursor.queue)
+        check(queued.edge, queued.deadline());
+    for (const auto& [tick, command] : ledger.pending_commands()) {
+        if (tick <= through)
+            continue;
+        for (const auto& edge : command.edges)
+            check(edge, 0);
+    }
+    for (const auto& release : cursor.releases)
+        check(release, 0);
+    return ok;
+}
+
+bool RefuseCommands(const IntentLedger& ledger,
+                    BodyState& state,
+                    const EdgeCheck& valid,
+                    std::uint64_t tick,
+                    std::vector<EdgeReceipt>& receipts) {
+    auto& cursor = state.ledger;
+    const auto reject = [&](std::uint32_t sequence, std::uint64_t deadline) {
+        if (HasTerminalResult(cursor, sequence))
+            return;
+        MarkTerminal(cursor, sequence);
+        receipts.push_back(
+            {sequence, EdgeStatus::Refused, EdgeReason::HostRefused, 0, tick, deadline});
+    };
+    if (CheckCommands(ledger, cursor, state.tick, valid, reject))
+        return false;
+    std::erase_if(cursor.queue, [&](const QueuedEdge& queued) {
+        return HasTerminalResult(cursor, queued.edge.sequence);
     });
+    return true;
+}
+} // namespace
+
+bool IntentLedger::ValidCommands(const EdgeCheck& valid) const {
+    return CheckCommands(*this, state_.ledger, state_.tick, valid, [](auto, auto) {});
+}
+
+void IntentLedger::RefuseInvalid(const EdgeCheck& valid, ResolvedTick& resolved) const {
+    RefuseCommands(*this, resolved.next, valid, resolved.tick, resolved.receipts);
+}
+
+bool IntentLedger::RefuseInvalid(const EdgeCheck& valid, std::uint64_t receipt_tick) {
+    if (!RefuseCommands(*this, state_, valid, receipt_tick, history_))
+        return false;
+    DiscardTerminalEdges();
+    return true;
+}
+
+void IntentLedger::DiscardTerminalEdges() {
+    for (auto& [tick, command] : commands_)
+        std::erase_if(command.edges, [&](const BodyEdge& edge) {
+            return HasTerminalResult(state_.ledger, edge.sequence);
+        });
 }
 
 bool IntentLedger::Commit(ResolvedTick&& resolved) {
@@ -521,6 +619,7 @@ bool IntentLedger::Commit(ResolvedTick&& resolved) {
     }
     state_ = std::move(resolved.next);
     commands_.erase(commands_.begin(), commands_.upper_bound(state_.tick));
+    DiscardTerminalEdges();
     history_.insert(history_.end(), resolved.receipts.begin(), resolved.receipts.end());
     if (resolved.resync_requested) {
         resync_requested_ = true;

@@ -152,6 +152,7 @@ private:
     [[nodiscard]] BodyActionSet MouseHeld() const;
     [[nodiscard]] BodyMotion Motion(const BodyActionSet& active) const;
     void Update(const BodyActionSet& pressed);
+    [[nodiscard]] bool PressQueueFull(InputAction action);
     void EmitDown(InputAction action, const BodyMotion& motion);
     void EmitUp(InputAction action, const BodyMotion& motion);
     void PressGrab(const BodyMotion& motion);

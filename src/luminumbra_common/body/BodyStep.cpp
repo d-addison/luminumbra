@@ -119,8 +119,7 @@ struct Forced {
     RefusalReason cause = RefusalReason::Sweep;
 };
 
-// The state a held body publishes: the tick it was due, with the pose, velocity,
-// support and remainders it began in. The caller debits no stamina for it.
+// Only the waiting resolution and its release bookkeeping advance on a hold.
 BodyState HeldStateOf(const BodyState& begin, const BodyState& next) {
     BodyState state = next;
     state.position_mm = begin.position_mm;
@@ -776,9 +775,26 @@ static BodyStepResult RunStep(BodyRegistry& registry,
         const bool kept =
             item.isolation == Isolation::Held || item.isolation == Isolation::Unproven;
         if (kept) {
-            // Nothing changed shape: the posture and gait stay as they were.
-            item.proposed.posture = item.begin.posture;
-            item.proposed.gait = item.begin.gait;
+            if (!item.forced_hold && hooks.decide_modules && may_restart) {
+                // The decision wrote module members and legality can already
+                // have claimed items. Rebuild the whole pass from the
+                // checkpoint so even peers sweep against the original shapes.
+                // Without one (or past the restart cap) the body is held in
+                // place below: a motion fault never refuses the step.
+                if (!restart(item, Forcing::Hold, item.fault, item.cause))
+                    return refuse(item.cause, item.fault, item.key);
+                continue;
+            }
+            if (!item.forced_hold) {
+                item.resolved = entries[item.index].ledger.Resolve(wait);
+                if (hooks.defer_hands && !hooks.defer_hands(item.begin, item.resolved))
+                    return refuse(RefusalReason::Encode, SweepFault::None, item.key);
+                item.proposed = HeldStateOf(item.begin, item.resolved.next);
+                item.decision.stamina_cost = 0;
+                item.impulse = {};
+                item.dropped = true;
+                item.forced_hold = true;
+            }
             if (hooks.posture)
                 item.end_shapes = entries[item.index].shapes;
             continue;
@@ -791,6 +807,11 @@ static BodyStepResult RunStep(BodyRegistry& registry,
             const auto pose_fault =
                 hooks.posture(input, item.proposed, item.end_shapes, *item.candidates, item.budget);
             if (pose_fault != SweepFault::None) {
+                if (hooks.decide_modules && may_restart) {
+                    if (!restart(item, Forcing::Hold, pose_fault, RefusalReason::Sweep))
+                        return refuse(RefusalReason::Sweep, pose_fault, item.key);
+                    continue;
+                }
                 // The change is dropped; the swept pose and the earlier shapes stay.
                 item.proposed = before;
                 item.end_shapes = entries[item.index].shapes;
@@ -801,6 +822,9 @@ static BodyStepResult RunStep(BodyRegistry& registry,
             }
         }
     }
+
+    if (!late.empty())
+        return result;
 
     // ---- Pose at both boundaries ------------------------------------------
     const auto pose_of = [&](const Work& item, const BodyState& state, PoseBoundary boundary) {
@@ -928,10 +952,13 @@ static BodyStepResult RunStep(BodyRegistry& registry,
     for (Work& item : work) {
         visit(StepStage::Settle, item.key);
         BodyState& state = item.proposed;
-        if (hooks.valid_deferred && !state.ledger.queue.empty()) {
+        const auto& ledger = entries[item.index].ledger;
+        if (hooks.valid_deferred &&
+            (!state.ledger.queue.empty() || ledger.buffered_commands() != 0)) {
             item.resolved.next.ledger = std::move(state.ledger);
-            item.resolved.RefuseInvalid(
-                [&](const BodyEdge& edge) { return hooks.valid_deferred(item.key, edge); });
+            ledger.RefuseInvalid(
+                [&](const BodyEdge& edge) { return hooks.valid_deferred(item.key, edge); },
+                item.resolved);
             state.ledger = std::move(item.resolved.next.ledger);
         }
         const std::uint16_t cost = item.decision.stamina_cost;
@@ -1121,6 +1148,11 @@ std::uint64_t HashVisits(std::span<const StageVisit> visits) {
         h.Key(v.key);
     }
     return h.value;
+}
+
+void BodyPublication::UpdateLedger(const LedgerCursor& cursor) {
+    state.ledger = cursor;
+    state_hash = StateHashOf(state);
 }
 
 std::uint64_t HashPublication(const BodyPublication& p) {

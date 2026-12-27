@@ -54,6 +54,8 @@ struct GroundActions {
     Prepare(const MediumView& view, const CollisionLease& lease, OwnerToken owner);
     [[nodiscard]] LegalityVerdict Legal(const LegalityQuery& query);
     [[nodiscard]] SweepFault Decide(const DecideInput& in, BodyState& proposed, Decision& out);
+    // A forced posture replaces both the action and its saved heading.
+    [[nodiscard]] bool Interrupt(BodyState& proposed);
     [[nodiscard]] SweepFault
     Candidates(const BodyState& proposed, CandidateSet& set, WorkBudget& budget);
     [[nodiscard]] SweepFault Posture(const DecideInput& in,

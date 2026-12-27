@@ -6538,6 +6538,7 @@ bool GameSession::ComposeBiped(const body::BodyKey& key,
     if (!m_bipeds) {
         m_bipeds = std::make_unique<luminumbra::game::BipedRoster>();
     }
+    entry->ledger.BindSupport(policy->profile->verbs);
     it->biped = std::move(policy);
     return true;
 }
@@ -6557,6 +6558,7 @@ bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
                   [&](const LoggedIsolation& logged) { return logged.key == key; });
     m_bodyParticipants.erase(it);
     m_bodyRoster.Remove(key);
+    ValidateBodyCommands(GetSimulationTickCount());
     if (participant.slot != body::kNoHostSlot && m_physicsSystem) {
         m_physicsSystem->set_avatar_frozen(participant.slot, false, feet);
     }
@@ -6805,12 +6807,6 @@ void GameSession::HoldUnsteppedBodies(std::uint64_t tick) {
         if (participant.biped && !luminumbra::game::PrepareBipedHold(
                                      *participant.biped->profile, entry->ledger.state(), held))
             continue;
-        if (const auto& plan = BodyPlan(); plan && !held.next.ledger.queue.empty()) {
-            held.RefuseInvalid([&](const body::BodyEdge& edge) {
-                return body::ValidCommandLink(
-                    *plan, m_bodyRoster, m_bodyCustody, m_groundObjects, edge);
-            });
-        }
         if (entry->ledger.Commit(std::move(held))) {
             std::erase_if(entry->pending,
                           [tick](const body::BodyImpulse& impulse) { return impulse.tick < tick; });
@@ -6868,6 +6864,10 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         return states;
     }
     auto& entry = alone.entries().front();
+    const auto links = BodyCommandLinks();
+    const auto valid = [&](const body::BodyEdge& edge) {
+        return links.Valid(entry, edge);
+    };
     luminumbra::game::BipedRoster bipeds;
     states.reserve(commands.size());
     for (auto command : commands) {
@@ -6876,7 +6876,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         medium.tick = label.tick = tick;
         medium.content_hash = body::HashMedium(medium);
         bipeds.Enter(CombatScene({}, {}));
-        if (entry.ledger.Admit(command).status != body::AdmitStatus::Accepted ||
+        if (entry.ledger.Admit(command, valid).status != body::AdmitStatus::Accepted ||
             !bipeds.Add(
                 entry, participant->biped, participant->load, medium, label, token, gather)) {
             break;
@@ -6893,6 +6893,25 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
     return states;
 }
 
+void GameSession::ValidateBodyCommands(std::uint64_t tick, body::BodyStepResult* step) {
+    const auto links = BodyCommandLinks();
+    for (auto& entry : m_bodyRoster.entries()) {
+        auto& ledger = entry.ledger;
+        const auto& state = ledger.state();
+        if (state.ledger.queue.empty() && state.ledger.releases.empty() &&
+            !ledger.buffered_commands())
+            continue;
+        const auto valid = [&](const body::BodyEdge& edge) {
+            return links.Valid(entry, edge);
+        };
+        if (!ledger.RefuseInvalid(valid, tick) || !step)
+            continue;
+        const auto at = std::ranges::find(step->published, state.key, &body::BodyPublication::key);
+        if (at != step->published.end())
+            at->UpdateLedger(state.ledger);
+    }
+}
+
 void GameSession::StepBodyRoster(std::uint64_t tick,
                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     if (m_bodyRoster.empty()) {
@@ -6906,6 +6925,13 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
     m_handSpendFollowUps.clear();
     m_handGifts.clear();
     HoldUnsteppedBodies(tick);
+    // Both a failed launch and a failed placement change the set of valid
+    // targets. Observe the host outcome before publishing to hooks or peers.
+    ValidateBodyCommands(tick, &m_lastBodyStep);
+    if (m_lastBodyStep.status == body::StepStatus::Published)
+        m_bodyTrace.publication_hash =
+            (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
+            1099511628211ull;
     if (m_bodyTickHooks.after) {
         m_bodyTickHooks.after(tick);
     }
@@ -7028,15 +7054,10 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         return body::DefaultPoseDigest(key, state, boundary);
     };
 
-    if (m_bipeds) {
-        if (const auto& plan = BodyPlan()) {
-            hooks.valid_deferred = [this, plan](const body::BodyKey&, const body::BodyEdge& edge) {
-                return body::ValidCommandLink(
-                    *plan, m_bodyRoster, m_bodyCustody, m_groundObjects, edge);
-            };
-        }
-        m_bipeds->Bind(hooks);
-    }
+    // Include the final creature wishes and world edits since network admission.
+    ValidateBodyCommands(tick);
+    if (m_bipeds)
+        m_bipeds->Bind(hooks, /*host_validates_transfers=*/true);
     m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
     if (m_bipeds) {
         m_bipeds->End();
@@ -7111,9 +7132,6 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         std::max(m_bodyTrace.max_held_ticks, m_lastBodyStep.max_held_ticks);
     m_bodyTrace.step_restarts += m_lastBodyStep.restarts;
     m_bodyTrace.contact_passes += m_lastBodyStep.contact_passes;
-    m_bodyTrace.publication_hash =
-        (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
-        1099511628211ull;
     if (m_bipeds) {
         ApplyCombat(m_bipeds->combat(), tick);
     }
@@ -7410,6 +7428,8 @@ std::optional<GroundObject> GameSession::TakeGroundObject(std::uint64_t id) {
         return std::nullopt;
     const GroundObject object = *found;
     m_groundObjects.erase(id);
+    if (IsSimulationTickBoundary())
+        ValidateBodyCommands(GetSimulationTickCount());
     // Ground objects have an identity but no registry entity.
     m_simulationSchedule->components.Forget(id);
     m_simulationEventBus.publish(

@@ -1,6 +1,7 @@
 #include "player/BodyCapture.h"
 
 #include "luminumbra_common/body/BodyCodec.h"
+#include "luminumbra_common/body/IntentLedger.h"
 
 #include <algorithm>
 #include <utility>
@@ -75,6 +76,11 @@ void BodyCapture::SetHands(const BodyHandsView& hands) {
 }
 
 void BodyCapture::EmitHand(InputAction action, body::HandVerb verb, std::uint32_t addressed) {
+    if (PressQueueFull(action)) {
+        if (action == InputAction::Throw)
+            m_endedCharge = 0; // retry the release after the next seal
+        return;
+    }
     body::BodyEdge edge;
     edge.verb_namespace = body::verbs::kModule;
     edge.verb = static_cast<std::uint8_t>(verb);
@@ -247,16 +253,25 @@ void BodyCapture::Update(const BodyActionSet& pressed) {
     m_active = next;
 }
 
+bool BodyCapture::PressQueueFull(InputAction action) {
+    std::size_t downs = 0;
+    std::size_t presses = 0;
+    for (const auto& queued : m_queue) {
+        downs += queued.edge.direction == body::EdgeDirection::Down;
+        presses += body::UsesQueueSlot(queued.edge);
+    }
+    const auto* spec = BodyVerbSpec(action);
+    const bool control = spec && spec->channel == body::VerbChannel::Control;
+    if (downs < body::kMaxQueuedEdges && (control || presses < m_config.queued_edges))
+        return false;
+    Feedback(BodyCaptureFeedbackKind::Refused, action, 0, body::EdgeReason::Overflow);
+    return true;
+}
+
 void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion) {
     const body::VerbSpec* spec = BodyVerbSpec(action);
-    const auto downs = static_cast<std::size_t>(
-        std::count_if(m_queue.begin(), m_queue.end(), [](const Queued& queued) {
-            return queued.edge.direction == body::EdgeDirection::Down;
-        }));
-    if (downs >= body::kMaxQueuedEdges) {
-        Feedback(BodyCaptureFeedbackKind::Refused, action, 0, body::EdgeReason::Overflow);
+    if (PressQueueFull(action))
         return;
-    }
     BodyEdgeContext context;
     context.target = m_target;
     context.seat = m_seat;

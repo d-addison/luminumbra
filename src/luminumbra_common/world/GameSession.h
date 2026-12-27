@@ -1144,6 +1144,9 @@ public:
     [[nodiscard]] const std::shared_ptr<const body::ContinuationPlan>& BodyPlan() const {
         return m_continuationOptions.body_plan;
     }
+    [[nodiscard]] body::CommandLinks BodyCommandLinks() const {
+        return {BodyPlan().get(), m_bodyRoster, m_bodyCustody, m_groundObjects};
+    }
     // The states of a composed body after each of `commands`, as if it were alone and the world
     // stood still. The first command is for the tick after the body's own, whatever tick it
     // names. Changes no simulation state. Shorter than `commands`, or empty, where the ground
@@ -1703,6 +1706,7 @@ private:
     void DropHeldItems(const body::BodyKey& owner);
     [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
     void HoldUnsteppedBodies(std::uint64_t tick);
+    void ValidateBodyCommands(std::uint64_t tick, body::BodyStepResult* step = nullptr);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);
     // Steps every creature avatar that no shared body owns. A session without

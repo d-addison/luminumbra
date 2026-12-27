@@ -33,8 +33,10 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -934,8 +936,8 @@ struct TwoBipedWorld {
     std::uint32_t next_seq_a = 1;
     std::uint32_t next_seq_b = 1;
 
-    TwoBipedWorld()
-        : policy(body_course::CompilePolicy("balanced")) {
+    explicit TwoBipedWorld(std::string_view restriction = {})
+        : policy(body_course::CompilePolicy("balanced", restriction)) {
         const std::array<std::pair<body::BodyKey, std::int64_t>, 2> spawns{
             {{kBipedA, -700}, {kBipedB, 700}}};
         for (const auto& [key, x] : spawns) {
@@ -1047,9 +1049,14 @@ struct TwoBipedWorld {
                               const body::BodyIntentV1& cmd_b,
                               std::span<const luminumbra::game::CombatGift> gifts = {},
                               const std::function<void(body::StepHooks&)>& tune = {}) {
-        const auto tick = registry.Find(kBipedA)->ledger.next_tick();
         EXPECT_EQ(registry.Find(kBipedA)->ledger.Admit(cmd_a).status, body::AdmitStatus::Accepted);
         EXPECT_EQ(registry.Find(kBipedB)->ledger.Admit(cmd_b).status, body::AdmitStatus::Accepted);
+        return StepAdmitted(gifts, tune);
+    }
+
+    body::BodyStepResult StepAdmitted(std::span<const luminumbra::game::CombatGift> gifts = {},
+                                      const std::function<void(body::StepHooks&)>& tune = {}) {
+        const auto tick = registry.Find(kBipedA)->ledger.next_tick();
         const body::CollisionLease lease{tick + 100, tick, 7, 44};
         body::MediumView medium;
         medium.valid = true;
@@ -1155,7 +1162,7 @@ struct TwoBipedWorld {
                                        std::pair{body::ControllerKind::Avatar, 0u}}) {
             body::BodyContinuation record;
             ASSERT_TRUE(body::CaptureContinuation(
-                plan, registry, custody, kind, id, kSaveIdentity, record));
+                plan, registry, custody, ground, kind, id, kSaveIdentity, record));
             std::vector<std::uint8_t> bytes(16384);
             std::uint32_t size = 0;
             ASSERT_TRUE(body::EncodeContinuation(record, kVersion, bytes, size));
@@ -1167,8 +1174,9 @@ struct TwoBipedWorld {
         const std::string ground_bytes = ground.serialize();
         std::string error;
         if (!ground_bytes.empty()) {
+            const auto next_id = ground.objects().rbegin()->first + 1;
             ASSERT_TRUE(Luminumbra::world::GroundObjectStore::parse(
-                ground_bytes, 1000, reloaded_ground, error))
+                ground_bytes, next_id, reloaded_ground, error))
                 << error;
         }
         const auto tick = registry.Find(kBipedA)->ledger.state().tick;
@@ -1187,6 +1195,16 @@ struct TwoBipedWorld {
         EXPECT_EQ(restored.custody, custody);
         for (const auto& key : {kBipedA, kBipedB}) {
             EXPECT_EQ(restored.roster.Find(key)->shapes, registry.Find(key)->shapes);
+            EXPECT_EQ(restored.roster.Find(key)->ledger.pending_commands(),
+                      registry.Find(key)->ledger.pending_commands());
+            const auto* fresh = joined.roster.Find(key);
+            ASSERT_NE(fresh, nullptr);
+            EXPECT_TRUE(fresh->ledger.pending_commands().empty());
+            auto expected = Hands(key);
+            body::RecordGrabRelease(expected, registry.Find(key)->ledger.state().ledger.releases);
+            body::HandState hands;
+            ASSERT_TRUE(body::BodyHands::Read(*policy->profile, fresh->ledger.state(), hands));
+            EXPECT_EQ(hands.pending_drop, expected.pending_drop);
         }
     }
 };
@@ -1245,11 +1263,30 @@ TEST(BodyModuleIsolation, GrabUpSurvivesRollbackSaveAndCorrectionUntilHandsRun) 
         const auto bytes = net::EncodeBodyCorrection(
             world.registry, kPredProfileEpoch, proxy(command.tick).revision);
         ASSERT_FALSE(bytes.empty());
+        const auto next = world.MakeCommand(kBipedA, {}, body::kAxisMax);
+        ASSERT_EQ(predicted.RecordInput(next), net::PredictionStatus::Predicted);
         const auto correction = predicted.Reconcile(command.tick, bytes, true);
         ASSERT_EQ(correction.status, net::PredictionStatus::Replayed);
         EXPECT_EQ(correction.reinserted, 0U);
-        EXPECT_EQ(body::HashRegistry(predicted.group()), body::HashRegistry(world.registry));
+        ASSERT_EQ(correction.replayed, 1U);
+        // Prediction steps motion and recoil. Only the host runs the hands.
+        auto reference = world.registry;
+        ASSERT_EQ(reference.Find(kBipedA)->ledger.Admit(next).status, body::AdmitStatus::Accepted);
+        body::StepHooks motion;
+        motion.candidates =
+            [scene = proxy(next.tick)](const auto&, const auto& state, auto& set, auto& work) {
+                return scene.Gather(state, set, work);
+            };
+        ASSERT_EQ(body::StepBodies(reference, next.tick, motion).status,
+                  body::StepStatus::Published);
+        EXPECT_EQ(body::HashRegistry(predicted.group()), body::HashRegistry(reference));
+        EXPECT_EQ(predicted.owner(), StateOf(reference, kBipedA));
+        EXPECT_TRUE(predicted.group().Find(kBipedA)->pending.empty());
+        EXPECT_EQ(predicted.owner().tick, next.tick);
 
+        TwoBipedWorld replay;
+        replay.registry = world.registry;
+        replay.custody = world.custody;
         body::RestoredBodies restored;
         Luminumbra::world::GroundObjectStore ground;
         ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, ground));
@@ -1257,10 +1294,6 @@ TEST(BodyModuleIsolation, GrabUpSurvivesRollbackSaveAndCorrectionUntilHandsRun) 
         world.custody = std::move(restored.custody);
         world.ground = std::move(ground);
         // Replay the same next input through real biped modules at both boundaries.
-        TwoBipedWorld replay;
-        replay.registry = predicted.group();
-        replay.custody = world.custody;
-        const auto next = world.MakeCommand(kBipedA);
         const auto peer = world.MakeCommand(kBipedB);
         const auto actual = world.Step(next, peer);
         const auto repeated = replay.Step(next, peer);
@@ -1281,6 +1314,61 @@ TEST(BodyModuleIsolation, GrabUpSurvivesRollbackSaveAndCorrectionUntilHandsRun) 
     }
 }
 
+TEST(BodyModuleIsolation, LateGrabReleaseSurvivesCursorHandoffHoldAndReload) {
+    for (const bool newer_first : {true, false}) {
+        SCOPED_TRACE(newer_first);
+        TwoBipedWorld world;
+        constexpr std::uint64_t item = 87;
+        world.SpawnItem(item, -700, 400);
+        const auto grab = world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(item)});
+        ASSERT_EQ(world.Step(grab, world.MakeCommand(kBipedB)).status, body::StepStatus::Published);
+        ASSERT_TRUE(world.Hands(kBipedA).object.valid());
+        auto up = TwoBipedWorld::GrabEdge(item);
+        up.direction = body::EdgeDirection::Up;
+        up.target.reset();
+        const auto delayed = world.MakeCommand(kBipedA, {up});
+        const auto sequence = delayed.edges.front().sequence;
+        ASSERT_EQ(world.StepAdmitted().status, body::StepStatus::Published);
+        const auto newer = world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(item)});
+        auto& ledger = world.registry.Find(kBipedA)->ledger;
+        auto state = ledger.state();
+        if (newer_first) {
+            ASSERT_EQ(ledger.Admit(newer).status, body::AdmitStatus::Accepted);
+        }
+        const auto admitted = ledger.Admit(delayed);
+        ASSERT_TRUE(admitted.late);
+        ASSERT_EQ(admitted.receipts.size(), 1U);
+        ASSERT_EQ(admitted.receipts.front().status, body::EdgeStatus::Started);
+        ASSERT_TRUE(ledger.Admit(delayed).receipts.empty());
+        if (!newer_first) {
+            ASSERT_EQ(ledger.Admit(newer).status, body::AdmitStatus::Accepted);
+        }
+        body::RestoredBodies before;
+        Luminumbra::world::GroundObjectStore ground;
+        ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(before, ground));
+        world.registry = std::move(before.roster);
+        auto& owner = world.registry.Find(kBipedA)->ledger;
+        state.ledger = owner.state().ledger;
+        body::IntentLedger staged(std::move(state), owner.verb_support());
+        ASSERT_EQ(staged.Admit(newer).status, body::AdmitStatus::Accepted);
+        owner = std::move(staged);
+        const auto held = world.StepAdmitted({}, FailDecision);
+        ASSERT_EQ(held.held, 1U);
+        EXPECT_EQ(world.Hands(kBipedA).pending_drop, sequence);
+        EXPECT_TRUE(owner.state().ledger.releases.empty());
+        ASSERT_TRUE(world.last_combat.custody.transfers.empty());
+        body::RestoredBodies after;
+        ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(after, ground));
+        world.registry = std::move(after.roster);
+        ASSERT_EQ(world.StepAdmitted().status, body::StepStatus::Published);
+        ASSERT_EQ(world.last_combat.custody.transfers.size(), 1U);
+        EXPECT_EQ(world.last_combat.custody.transfers.front().sequence, sequence);
+        EXPECT_NE(world.ground.find(item), nullptr);
+        ASSERT_EQ(world.StepAdmitted().status, body::StepStatus::Published);
+        EXPECT_TRUE(world.last_combat.custody.transfers.empty());
+    }
+}
+
 TEST(BodyModuleIsolation, DeferredTargetsMustStillExistAfterSpends) {
     TwoBipedWorld world;
     constexpr std::uint64_t item = 84;
@@ -1289,8 +1377,22 @@ TEST(BodyModuleIsolation, DeferredTargetsMustStillExistAfterSpends) {
     ASSERT_EQ(world.Step(world.MakeCommand(kBipedA), take).status, body::StepStatus::Published);
     ASSERT_EQ(world.custody.size(), 1U);
     world.spenders.push_back({kBipedB, world.Hands(kBipedB).object});
+    const auto plan = world.Plan();
+    const body::CommandLinks links{&plan, world.registry, world.custody, world.ground};
+    world.host_hooks = [&](body::StepHooks& hooks) {
+        hooks.valid_deferred = [&](const auto& key, const auto& edge) {
+            return links.Valid(*world.registry.Find(key), edge);
+        };
+    };
+    ASSERT_TRUE(links.Valid(*world.registry.Find(kBipedA), TwoBipedWorld::GrabEdge(item)));
     auto absent = TwoBipedWorld::GrabEdge(item + 1);
     const auto press = world.MakeCommand(kBipedA, {absent, TwoBipedWorld::GrabEdge(item)});
+    auto repeat = press;
+    ++repeat.tick;
+    ++repeat.command_sequence;
+    repeat.pace = 2000;
+    ASSERT_EQ(world.registry.Find(kBipedA)->ledger.Admit(repeat).status,
+              body::AdmitStatus::Accepted);
     const auto step = world.Step(press, world.MakeCommand(kBipedB), {}, FailDecision);
     ASSERT_EQ(step.status, body::StepStatus::Published);
     ASSERT_EQ(step.held, 1U);
@@ -1299,6 +1401,8 @@ TEST(BodyModuleIsolation, DeferredTargetsMustStillExistAfterSpends) {
     const auto& ledger = world.registry.Find(kBipedA)->ledger;
     EXPECT_TRUE(ledger.state().ledger.queue.empty());
     EXPECT_EQ(ledger.state().ledger.receipt_cursor, press.edges.back().sequence);
+    repeat.edges.clear();
+    ASSERT_EQ(ledger.pending_commands().at(repeat.tick), repeat);
     EXPECT_EQ(
         std::ranges::count(ledger.history(), body::EdgeStatus::Refused, &body::EdgeReceipt::status),
         2);
@@ -1368,18 +1472,324 @@ TEST(BodyModuleIsolation, FirstTickHoldRecoversAndAttachmentRollbackAllowsLastTi
     EXPECT_FALSE(guard.Hands(kBipedA).object.valid());
 }
 
-TEST(BodyModuleIsolation, FirstSweepFailureStillInitializesGroundForRecovery) {
+void FailSweep(body::StepHooks& hooks) {
+    hooks.candidates = [inner = hooks.candidates](const body::BodyKey& key,
+                                                  const body::BodyState& state,
+                                                  body::CandidateSet& set,
+                                                  body::WorkBudget& work) {
+        return key == kBipedA ? body::SweepFault::UnknownGeometry : inner(key, state, set, work);
+    };
+}
+
+body::BodyEdge DiveEdge() {
+    body::BodyEdge dive;
+    dive.verb_namespace = body::verbs::kModule;
+    dive.module = 5;
+    dive.verb = static_cast<std::uint8_t>(body::GroundVerb::Dive);
+    dive.sector = 1;
+    return dive;
+}
+
+TEST(BodyModuleIsolation, RestrictedHeldQueueRefusesOnlyExcessPresses) {
+    TwoBipedWorld world(R"({"schema":"luminumbra.body_restriction.v1","id":"small",
+                           "limits":{"queued_edges":1}})");
+    const auto& initial = StateOf(world.registry, kBipedA);
+    body::IntentCapture capture(
+        kBipedA, initial.session_epoch, initial.control_epoch, world.policy->profile->verbs);
+    auto up = TwoBipedWorld::GuardEdge();
+    up.direction = body::EdgeDirection::Up;
+    body::PollInput poll;
+    poll.edges = {DiveEdge(), up, DiveEdge()};
+    const auto captured = capture.Capture(poll);
+    ASSERT_EQ(captured.accepted, 2U);
+    ASSERT_EQ(captured.refused.size(), 1U);
+    EXPECT_EQ(captured.refused.front().poll_index, 2U);
+    EXPECT_EQ(captured.refused.front().reason, body::EdgeReason::Overflow);
+    const auto first = world.MakeCommand(kBipedA, {DiveEdge(), DiveEdge()});
+    const auto result = world.Step(first, world.MakeCommand(kBipedB), {}, FailSweep);
+    ASSERT_EQ(result.held, 1U);
+    auto& ledger = world.registry.Find(kBipedA)->ledger;
+    ASSERT_EQ(ledger.state().ledger.queue.size(), 1U);
+    EXPECT_EQ(ledger.state().ledger.queue.front().edge, first.edges.front());
+    ASSERT_TRUE(ledger.resync_requested());
+    const auto overflow = std::ranges::find(
+        ledger.history(), first.edges.back().sequence, &body::EdgeReceipt::sequence);
+    ASSERT_NE(overflow, ledger.history().end());
+    EXPECT_EQ(overflow->status, body::EdgeStatus::Refused);
+    EXPECT_EQ(overflow->reason, body::EdgeReason::Overflow);
+    auto late = world.MakeCommand(kBipedA, {DiveEdge()});
+    late.tick = first.tick;
+    const auto admitted = ledger.Admit(late);
+    ASSERT_TRUE(admitted.late);
+    ASSERT_TRUE(admitted.overflow_range);
+    EXPECT_EQ(admitted.overflow_range->first, late.edges.front().sequence);
+    EXPECT_EQ(admitted.overflow_range->last, late.edges.front().sequence);
+    ASSERT_EQ(ledger.state().ledger.queue.size(), 1U);
+    EXPECT_EQ(ledger.state().ledger.queue.front().edge, first.edges.front());
+    body::RestoredBodies restored;
+    Luminumbra::world::GroundObjectStore ground;
+    ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, ground));
+    world.registry = std::move(restored.roster);
+    ASSERT_EQ(world.StepAdmitted().isolated, 0U);
+    const auto& resumed = StateOf(world.registry, kBipedA);
+    EXPECT_EQ(body::ActiveGroundAction(resumed), body::GroundAction::Dive);
+    EXPECT_EQ(resumed.ledger.receipt_cursor, late.edges.front().sequence);
+
+    auto mixed = world.MakeCommand(kBipedA, {TwoBipedWorld::GrabEdge(99), DiveEdge()});
+    mixed.tick = resumed.tick;
+    const auto plan = world.Plan();
+    const body::CommandLinks links{&plan, world.registry, world.custody, world.ground};
+    auto& owner = *world.registry.Find(kBipedA);
+    const auto replay =
+        owner.ledger.Admit(mixed, [&](const auto& edge) { return links.Valid(owner, edge); });
+    ASSERT_TRUE(replay.late);
+    ASSERT_EQ(replay.receipts.size(), 2U);
+    EXPECT_EQ(replay.receipts.front().reason, body::EdgeReason::HostRefused);
+    EXPECT_EQ(replay.receipts.back().status, body::EdgeStatus::Pending);
+    ASSERT_EQ(owner.ledger.state().ledger.queue.size(), 1U);
+    EXPECT_EQ(owner.ledger.state().ledger.queue.front().edge, mixed.edges.back());
+    ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, ground));
+}
+
+TEST(BodyModuleIsolation, ASweepHoldDuringAttachmentRetryLeavesTheDiveCancellable) {
     TwoBipedWorld world;
-    const auto fail = [](body::StepHooks& hooks) {
-        hooks.candidates = [inner = hooks.candidates](const body::BodyKey& key,
-                                                      const body::BodyState& state,
-                                                      body::CandidateSet& set,
-                                                      body::WorkBudget& work) {
-            return key == kBipedA ? body::SweepFault::UnknownGeometry
-                                  : inner(key, state, set, work);
+    const auto dive = world.MakeCommand(kBipedA, {DiveEdge()});
+    const auto original = world.registry.Find(kBipedA)->shapes;
+    const auto stamina = StateOf(world.registry, kBipedA).stamina;
+    int sweeps = 0;
+    const auto retry = [&](body::StepHooks& hooks) {
+        FailAttachments(hooks);
+        hooks.candidates = [&, inner = hooks.candidates](
+                               const auto& key, const auto& state, auto& set, auto& work) {
+            if (key == kBipedA && ++sweeps == 2)
+                return body::SweepFault::UnknownGeometry;
+            return inner(key, state, set, work);
         };
     };
-    const auto held = world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB), {}, fail);
+    const auto result = world.Step(dive, world.MakeCommand(kBipedB), {}, retry);
+    ASSERT_EQ(result.status, body::StepStatus::Published);
+    ASSERT_EQ(result.restarts, 2U);
+    ASSERT_EQ(result.held, 1U);
+    ASSERT_EQ(StateOf(world.registry, kBipedA).ledger.queue.size(), 1U);
+    EXPECT_EQ(StateOf(world.registry, kBipedA).action_id, 0U);
+    EXPECT_EQ(StateOf(world.registry, kBipedA).stamina, stamina);
+    EXPECT_EQ(world.registry.Find(kBipedA)->shapes, original);
+    body::RestoredBodies restored;
+    Luminumbra::world::GroundObjectStore ground;
+    ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, ground));
+    world.registry = std::move(restored.roster);
+    body::BodyEdge cancel;
+    cancel.verb_namespace = body::verbs::kCore;
+    cancel.verb = body::verbs::kCancel;
+    cancel.addressed = dive.edges.front().sequence;
+    const auto next = world.MakeCommand(kBipedA, {cancel});
+    const auto recovered = world.Step(next, world.MakeCommand(kBipedB));
+    ASSERT_EQ(recovered.status, body::StepStatus::Published);
+    EXPECT_EQ(recovered.isolated, 0U);
+    const auto& ledger = world.registry.Find(kBipedA)->ledger;
+    EXPECT_EQ(ledger.state().action_id, 0U);
+    EXPECT_TRUE(ledger.state().ledger.queue.empty());
+    ASSERT_EQ(ledger.history().size(), 2U);
+    EXPECT_EQ(ledger.history().front().status, body::EdgeStatus::Cancelled);
+    EXPECT_EQ(ledger.history().back().status, body::EdgeStatus::Started);
+    ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, ground));
+}
+
+TEST(BodyModuleIsolation, DiveStartsAndResumesOnlyAfterPostureCommits) {
+    for (const bool initial : {true, false}) {
+        SCOPED_TRACE(initial);
+        TwoBipedWorld world;
+        const auto next = [&] {
+            return world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB));
+        };
+        const auto reload = [&] {
+            body::RestoredBodies restored;
+            Luminumbra::world::GroundObjectStore ground;
+            ASSERT_NO_FATAL_FAILURE(world.SaveAndReload(restored, ground));
+            world.registry = std::move(restored.roster);
+        };
+        if (!initial) {
+            ASSERT_EQ(next().isolated, 0U);
+        }
+        const auto before = StateOf(world.registry, kBipedA);
+        const auto shapes = world.registry.Find(kBipedA)->shapes;
+        const auto command = world.MakeCommand(kBipedA, {DiveEdge()});
+        const auto held = world.Step(command, world.MakeCommand(kBipedB), {}, FailSweep);
+        ASSERT_EQ(held.status, body::StepStatus::Published);
+        ASSERT_EQ(held.held, 1U);
+        const auto& state = StateOf(world.registry, kBipedA);
+        EXPECT_EQ(state.action_id, 0U);
+        EXPECT_EQ(state.action_phase, 0U);
+        EXPECT_EQ(state.stamina, before.stamina);
+        EXPECT_EQ(state.posture, before.posture);
+        EXPECT_EQ(world.registry.Find(kBipedA)->shapes, shapes);
+        ASSERT_EQ(state.ledger.queue.size(), 1U);
+        EXPECT_EQ(state.ledger.queue.front().edge, command.edges.front());
+        ASSERT_NO_FATAL_FAILURE(reload());
+        ASSERT_EQ(next().status, body::StepStatus::Published);
+        const auto started = StateOf(world.registry, kBipedA);
+        ASSERT_EQ(body::ActiveGroundAction(started), body::GroundAction::Dive);
+        ASSERT_EQ(started.action_phase, 1U);
+        EXPECT_EQ(started.stamina, before.stamina - 200U);
+        const auto prone = world.registry.Find(kBipedA)->shapes;
+        EXPECT_NE(prone, shapes);
+        const auto interrupt = [](body::StepHooks& hooks) {
+            hooks.posture = [inner = hooks.posture](const auto& input, auto&... args) {
+                const auto fault = inner(input, args...);
+                return input.key == kBipedA ? body::SweepFault::CastBudget : fault;
+            };
+        };
+        const auto paused =
+            world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB), {}, interrupt);
+        ASSERT_EQ(paused.held, 1U);
+        const auto& frozen = StateOf(world.registry, kBipedA);
+        EXPECT_EQ(frozen.action_phase, started.action_phase);
+        EXPECT_EQ(frozen.modules, started.modules);
+        EXPECT_EQ(frozen.stamina, started.stamina);
+        EXPECT_EQ(world.registry.Find(kBipedA)->shapes, prone);
+        ASSERT_NO_FATAL_FAILURE(reload());
+        for (int i = 1; i < body::ActionDuration(body::GroundAction::Dive); ++i) {
+            const auto resumed = next();
+            ASSERT_EQ(resumed.status, body::StepStatus::Published);
+            ASSERT_EQ(resumed.isolated, 0U);
+        }
+        EXPECT_EQ(StateOf(world.registry, kBipedA).action_id, 0U);
+        ASSERT_NO_FATAL_FAILURE(reload());
+    }
+}
+
+TEST(BodyModuleIsolation, DelayedCommandsAndSweepFaultsStayEqualAcrossEveryReloadAndJoin) {
+    TwoBipedWorld live;
+    TwoBipedWorld peer;
+    constexpr std::uint64_t item = 88;
+    for (auto* world : {&live, &peer}) {
+        world->SpawnItem(item, 700, 400);
+    }
+    std::mt19937 random(0x48554c44U);
+    std::map<int, std::vector<body::BodyIntentV1>> arrivals;
+    int held = 0;
+    int late = 0;
+    int early = 0;
+    int active = 0;
+    constexpr int inputs = 64;
+    for (int frame = 1; frame <= inputs + 32; ++frame) {
+        SCOPED_TRACE(frame);
+        if (frame == 3) {
+            // Hit the byte or count bound on the first attempted dive.
+            Luminumbra::world::GroundObject filler;
+            filler.id = 1000;
+            filler.type = 7;
+            filler.spawn_tick = 1;
+            filler.x_mm = 15000;
+            while (live.ground.insert(filler)) {
+                ASSERT_TRUE(peer.ground.insert(filler));
+                ++filler.id;
+            }
+            ASSERT_TRUE(Luminumbra::world::GroundObjectStore::valid(filler));
+            ASSERT_FALSE(peer.ground.insert(filler));
+            ASSERT_GT(filler.id, 1000U);
+        }
+        if (frame <= inputs) {
+            // Each command is made two ticks ahead. Reorder both delayed and
+            // future input, including new presses beside older releases.
+            for (const auto key : {kBipedA, kBipedB}) {
+                std::vector<body::BodyEdge> edges;
+                std::int16_t forward = 0;
+                if (key == kBipedA) {
+                    forward = static_cast<std::int16_t>(static_cast<int>(random() % 6001) - 3000);
+                    if (frame == 1 || random() % 6 == 0)
+                        edges.push_back(DiveEdge());
+                } else if (random() % 3 == 0) {
+                    auto grab = TwoBipedWorld::GrabEdge(item);
+                    if (random() % 2 == 0) {
+                        grab.direction = body::EdgeDirection::Up;
+                        grab.target.reset();
+                    }
+                    edges.push_back(grab);
+                }
+                if (random() % 7 == 0)
+                    edges.push_back(TwoBipedWorld::GrabEdge(item + 1));
+                auto command = live.MakeCommand(key, std::move(edges), forward);
+                command.tick += 2;
+                command.command_sequence += 2;
+                const int delay = frame == 1 ? 0 : static_cast<int>(random() % 5);
+                arrivals[frame + delay].push_back(std::move(command));
+            }
+        }
+        auto& due = arrivals[frame];
+        if (random() % 2 != 0)
+            std::ranges::reverse(due);
+        for (const auto& command : due) {
+            const auto tick = static_cast<std::uint64_t>(frame);
+            early += command.tick > tick;
+            late += command.tick < tick;
+            for (auto* world : {&live, &peer}) {
+                const auto plan = world->Plan();
+                const body::CommandLinks links{
+                    &plan, world->registry, world->custody, world->ground};
+                auto& owner = *world->registry.Find(command.key);
+                const auto admission = owner.ledger.Admit(
+                    command, [&](const auto& edge) { return links.Valid(owner, edge); });
+                ASSERT_EQ(admission.status, body::AdmitStatus::Accepted);
+            }
+        }
+        const bool fault = frame == 3 || (frame <= inputs && random() % 4 == 0);
+        const auto inject = [fault](body::StepHooks& hooks) {
+            if (fault)
+                FailSweep(hooks);
+        };
+        const auto left = live.StepAdmitted({}, inject);
+        const auto right = peer.StepAdmitted({}, inject);
+        ASSERT_EQ(left.status, body::StepStatus::Published);
+        ASSERT_EQ(right.status, body::StepStatus::Published);
+        ASSERT_EQ(left.held, fault ? 1U : 0U);
+        held += left.held != 0;
+        active += StateOf(live.registry, kBipedA).action_id != 0;
+        ASSERT_EQ(body::HashPublications(left.published), body::HashPublications(right.published));
+        ASSERT_EQ(body::HashRegistry(live.registry), body::HashRegistry(peer.registry));
+        ASSERT_EQ(live.custody, peer.custody);
+        ASSERT_EQ(live.ground.objects(), peer.ground.objects());
+        for (const auto key : {kBipedA, kBipedB}) {
+            const auto& a = *live.registry.Find(key);
+            const auto& b = *peer.registry.Find(key);
+            ASSERT_EQ(a.ledger.state(), b.ledger.state());
+            ASSERT_EQ(a.ledger.pending_commands(), b.ledger.pending_commands());
+            ASSERT_EQ(a.shapes, b.shapes);
+        }
+        body::RestoredBodies restored;
+        Luminumbra::world::GroundObjectStore ground;
+        ASSERT_NO_FATAL_FAILURE(peer.SaveAndReload(restored, ground));
+        peer.registry = std::move(restored.roster);
+        peer.custody = std::move(restored.custody);
+        peer.ground = std::move(ground);
+        ASSERT_EQ(live.ground.objects(), peer.ground.objects());
+        if (frame == 3) {
+            // Retire the capacity fixture only after the full store round-trips.
+            for (std::uint64_t id = 1000; live.ground.erase(id); ++id) {
+                ASSERT_TRUE(peer.ground.erase(id));
+            }
+        }
+    }
+    EXPECT_GT(held, 0);
+    EXPECT_GT(late, 0);
+    EXPECT_GT(early, 0);
+    EXPECT_GT(active, 0);
+    for (const auto key : {kBipedA, kBipedB}) {
+        const auto& ledger = live.registry.Find(key)->ledger;
+        EXPECT_EQ(ledger.state().action_id, 0U);
+        EXPECT_EQ(ledger.state().action_phase, 0U);
+        EXPECT_TRUE(ledger.state().ledger.queue.empty());
+        EXPECT_TRUE(ledger.state().ledger.releases.empty());
+        EXPECT_TRUE(ledger.pending_commands().empty());
+        EXPECT_EQ(ledger.state().ledger.receipt_cursor + 1,
+                  key == kBipedA ? live.next_seq_a : live.next_seq_b);
+    }
+}
+
+TEST(BodyModuleIsolation, FirstSweepFailureStillInitializesGroundForRecovery) {
+    TwoBipedWorld world;
+    const auto held =
+        world.Step(world.MakeCommand(kBipedA), world.MakeCommand(kBipedB), {}, FailSweep);
     ASSERT_EQ(held.status, body::StepStatus::Published);
     ASSERT_EQ(held.held, 1U);
     body::GroundMemory ground;
@@ -2381,6 +2791,46 @@ TEST(BodyModuleIsolation, TurnFaultSkipsPostureExpansion) {
     EXPECT_FALSE(motion.expanded);
     EXPECT_FALSE(motion.expansion_refused);
     EXPECT_EQ(budget.casts.rejected, 1U);
+}
+
+TEST(BodyModuleIsolation, CorrectionChecksEachParticipantsOwnQueueLimit) {
+    const auto policy = body_course::CompilePolicy(
+        "balanced", R"({"schema":"luminumbra.body_restriction.v1","id":"small",
+                        "limits":{"queued_edges":1}})");
+    for (const auto key : {kPredOther, kPredOwner}) {
+        SCOPED_TRACE(key.id);
+        auto group = PredGroup();
+        group.Find(kPredOther)->legality = [](const body::LegalityQuery&) {
+            return body::LegalityVerdict::Wait();
+        };
+        net::BodyPrediction prediction(
+            group, kPredOwner, kPredProfileEpoch, Proxy, policy->profile);
+        ASSERT_EQ(prediction.RecordInput(Command(kPredOwner, 1)), net::PredictionStatus::Predicted);
+        auto host = prediction.group();
+        auto& ledger = host.Find(key)->ledger;
+        // Encode a well-formed correction under the unrestricted host profile.
+        // Only a receiver whose local limit is one must reject these two presses.
+        ledger = body::IntentLedger(ledger.state());
+        auto command = Command(key, 1);
+        command.edges = {DiveEdge(), DiveEdge()};
+        command.edges.front().sequence = 1;
+        command.edges.back().sequence = 2;
+        ASSERT_TRUE(ledger.Admit(command).late);
+        ASSERT_EQ(ledger.state().ledger.queue.size(), 2U);
+        const auto bytes = net::EncodeBodyCorrection(host, kPredProfileEpoch, Proxy(1).revision);
+        ASSERT_FALSE(bytes.empty());
+        ASSERT_EQ(prediction.RecordInput(Command(kPredOwner, 2)), net::PredictionStatus::Predicted);
+        const auto result = prediction.Reconcile(1, bytes, true);
+        if (key == kPredOwner) {
+            EXPECT_EQ(result.status, net::PredictionStatus::Invalid);
+            EXPECT_TRUE(prediction.owner().ledger.queue.empty());
+        } else {
+            ASSERT_EQ(result.status, net::PredictionStatus::Replayed);
+            EXPECT_EQ(result.replayed, 1U);
+            EXPECT_EQ(StateOf(prediction.group(), key).ledger.queue, ledger.state().ledger.queue);
+            EXPECT_EQ(prediction.group().Find(kPredOwner)->ledger.verb_support().QueueLimit(), 1U);
+        }
+    }
 }
 
 } // namespace

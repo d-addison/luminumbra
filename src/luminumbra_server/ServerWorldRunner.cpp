@@ -22,6 +22,7 @@
 #include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/ai/EcologyHash.h"
 #include "luminumbra_common/body/BipedMotion.h"
+#include "luminumbra_common/body/BodyOwners.h"
 #include "luminumbra_common/components/AlarmComponents.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/components/CreatureComponents.h"
@@ -1095,6 +1096,9 @@ bool ServerWorldRunner::SetAvatarMove(std::uint32_t client_id) {
         if (staged.Admit(command).status != body::AdmitStatus::Accepted)
             return false;
     }
+    const auto links = m_session->BodyCommandLinks();
+    staged.RefuseInvalid([&](const body::BodyEdge& edge) { return links.Valid(*entry, edge); },
+                         staged.next_tick());
     entry->ledger = std::move(staged);
     return true;
 }
@@ -1109,10 +1113,8 @@ void ServerWorldRunner::StopAvatarMove(std::uint32_t client_id) {
         return;
     m_replication.RemoveClient(client_id);
     if (auto* entry = m_session->BodyRoster().Find(owner->key)) {
-        auto state = entry->ledger.state();
-        ++state.control_epoch;
-        state.ledger = {};
-        entry->ledger = body::IntentLedger(std::move(state), entry->ledger.verb_support());
+        if (const auto& profile = m_config.body_plan->spawn.profile)
+            (void)body::ResetBodyInput(*entry, *profile, 0);
     }
 }
 

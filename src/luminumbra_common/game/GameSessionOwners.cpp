@@ -206,6 +206,7 @@ bool GameSession::ChangeBodyOwners(
     for (const auto& item : dropped)
         if (m_groundObjects.insert(item) && !ActivateGroundRegion(item))
             m_groundObjects.erase(item.id);
+    ValidateBodyCommands(GetSimulationTickCount());
     error.clear();
     return true;
 }

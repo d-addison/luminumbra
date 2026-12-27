@@ -34,11 +34,13 @@
 //   Rolled    a posture change the budget could not check was dropped; the
 //             body keeps its swept pose and its previous shapes.
 //
-// An isolated body's decision still applies: its stamina cost is debited once,
-// the queued impulses it consumed are consumed, and the module state written
-// before the sweep stays, because the combat report was already produced from
-// it. Neighbours see its shortened path as an ordinary frozen path, within the
-// shared pair budget and in key order, whatever the storage order.
+// Stopped motion still pays its cost. Held and Unproven bodies wait on presses,
+// record releases and discard the decision and its cost. Stateful decisions
+// restart fully held if the sweep or posture cannot commit, provided the host
+// supplies `StepHooks::checkpoint`; without one (or past kMaxStepRestarts) the
+// body is held in place and the module members stay as the decision wrote them,
+// so a motion fault never refuses the step. Neighbours see the original shapes
+// and a frozen path.
 //
 // A fault in one body's MODULE hooks is isolated the same way, provided the
 // host supplies `StepHooks::checkpoint` (without it nothing proves the module's
@@ -310,6 +312,9 @@ struct StepHooks {
 inline constexpr std::uint32_t kMaxStepRestarts = 4;
 
 struct BodyPublication {
+    // The host can settle deferred references only after custody is final.
+    void UpdateLedger(const LedgerCursor& cursor);
+
     std::uint64_t tick = 0;
     BodyKey key;
     BodyState state;

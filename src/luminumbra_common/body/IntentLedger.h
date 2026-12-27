@@ -21,7 +21,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <vector>
 
@@ -32,9 +31,20 @@ namespace luminumbra::body {
 struct VerbSupport {
     std::uint64_t core_handling_mask = ~0ull; // by VerbIndex
     bool modules = true;
+    std::size_t queued_edges = kMaxQueuedEdges;
+
+    [[nodiscard]] std::size_t QueueLimit() const noexcept {
+        return queued_edges < kMaxQueuedEdges ? queued_edges : kMaxQueuedEdges;
+    }
 
     [[nodiscard]] bool Supports(const BodyEdge& edge) const noexcept;
 };
+
+// A release or cancellation must still get through a full press queue.
+[[nodiscard]] inline bool UsesQueueSlot(const BodyEdge& edge) noexcept {
+    const auto* spec = FindVerbSpec(edge.verb_namespace, edge.verb);
+    return edge.direction == EdgeDirection::Down && spec && spec->channel != VerbChannel::Control;
+}
 
 // ---- Producer side ----------------------------------------------------------
 
@@ -127,7 +137,8 @@ private:
     std::int64_t look_yaw_ = 0;
     std::int64_t look_pitch_ = 0;
     std::vector<BodyEdge> waiting_; // accepted, not yet in a sealed command
-    std::set<std::uint32_t> live_;  // accepted, no terminal receipt yet
+    // Unacknowledged edges and whether each consumes a press slot.
+    std::map<std::uint32_t, bool> live_;
     std::map<std::uint64_t, BodyIntentV1> sealed_;
 };
 
@@ -189,6 +200,7 @@ struct LegalityQuery {
 // Called once per channel head per tick, in priority order. Must not mutate the
 // ledger. Legality is always asked before expiry on the last legal tick.
 using LegalityFn = std::function<LegalityVerdict(const LegalityQuery&)>;
+using EdgeCheck = std::function<bool(const BodyEdge&)>;
 
 struct TickInput {
     bool from_command = false;
@@ -211,9 +223,6 @@ struct ResolvedTick {
     std::optional<SequenceRange> overflow_range; // edges refused for queue overflow
     bool resync_requested = false;
     BodyState next; // the state to commit; the host may add its own simulation fields
-
-    // Validate every waiting edge, including those behind a channel head.
-    void RefuseInvalid(const std::function<bool(const BodyEdge&)>& valid);
 };
 
 class IntentLedger {
@@ -230,7 +239,13 @@ public:
     // Validates and records one command. Duplicates are idempotent; conflicting
     // duplicates are refused with no change. Edges gain their Pending receipt
     // here, or one terminal refusal.
-    AdmitResult Admit(const BodyIntentV1& command);
+    AdmitResult Admit(const BodyIntentV1& command, const EdgeCheck& valid = {});
+
+    // One traversal covers every waiting press and every future command.
+    // A staged refusal changes only the resolution until Commit succeeds.
+    [[nodiscard]] bool ValidCommands(const EdgeCheck& valid) const;
+    void RefuseInvalid(const EdgeCheck& valid, ResolvedTick& resolved) const;
+    bool RefuseInvalid(const EdgeCheck& valid, std::uint64_t receipt_tick);
 
     // Computes the next tick without changing anything.
     [[nodiscard]] ResolvedTick Resolve(const LegalityFn& legality) const;
@@ -253,6 +268,9 @@ public:
     [[nodiscard]] const auto& pending_commands() const noexcept {
         return commands_;
     }
+    void BindSupport(VerbSupport support) noexcept {
+        support_ = support;
+    }
     [[nodiscard]] VerbSupport verb_support() const noexcept {
         return support_;
     }
@@ -261,6 +279,7 @@ public:
     }
 
 private:
+    void DiscardTerminalEdges();
     BodyState state_;
     VerbSupport support_;
     std::map<std::uint64_t, BodyIntentV1> commands_; // transport buffer, not authority

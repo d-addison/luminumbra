@@ -274,6 +274,7 @@ bool BipedRoster::Add(body::BodyEntry& entry,
     }
     seat.key = key;
     seat.entry = &entry;
+    entry.ledger.BindSupport(seat.policy->profile->verbs);
     entry.legality = [this, &seat](const body::LegalityQuery& query) {
         return seat.fighter ? m_combat.Legal(*seat.fighter, query) : seat.actions->Legal(query);
     };
@@ -305,7 +306,7 @@ std::function<void()> BipedRoster::Checkpoint(Seat& seat) {
     };
 }
 
-void BipedRoster::Bind(body::StepHooks& hooks) {
+void BipedRoster::Bind(body::StepHooks& hooks, bool host_validates_transfers) {
     if (m_used == 0)
         return;
     const bool other_modules = bool(hooks.decide_modules) || bool(hooks.posture) ||
@@ -323,11 +324,13 @@ void BipedRoster::Bind(body::StepHooks& hooks) {
             return host;
         }
         const bool covered = !shared || host.complete;
-        body::StepCheckpoint saved([local = Checkpoint(*seat), restore = std::move(host.restore)] {
-            local();
-            if (restore)
+        body::StepCheckpoint saved(Checkpoint(*seat));
+        if (host.restore) {
+            saved.restore = [local = std::move(saved.restore), restore = std::move(host.restore)] {
+                local();
                 restore();
-        });
+            };
+        }
         saved.complete = covered;
         return saved;
     };
@@ -350,31 +353,34 @@ void BipedRoster::Bind(body::StepHooks& hooks) {
             return PrepareBipedHold(*seat->policy->profile, begin, held);
         return !other || other(begin, held);
     };
-    hooks.valid_deferred = [this, other = hooks.valid_deferred](const body::BodyKey& key,
-                                                                const body::BodyEdge& edge) {
-        if (auto* seat = Find(key)) {
-            if (edge.seat || !seat->policy->profile->verbs.Supports(edge))
-                return false;
-            if (edge.target) {
-                const auto& report = m_combat.report();
-                // A pickup replaces the ground id with a specific custody key.
-                const auto target = *edge.target;
-                if (target.kind == body::BodyKind::Other && target != GroundItemKey(target.id) &&
-                    std::ranges::find(report.taken, target.id, &CombatTake::object) !=
-                        report.taken.end())
+    if (!host_validates_transfers) {
+        hooks.valid_deferred = [this, other = hooks.valid_deferred](const body::BodyKey& key,
+                                                                    const body::BodyEdge& edge) {
+            if (auto* seat = Find(key)) {
+                if (edge.seat || !seat->policy->profile->verbs.Supports(edge))
                     return false;
-                if (std::ranges::any_of(
-                        report.spent, [&](const auto& spent) { return spent.object == target; }) ||
-                    std::ranges::any_of(report.custody.transfers, [&](const auto& transfer) {
-                        return transfer.object == target && transfer.thrown;
-                    }))
-                    return false;
-                if (!other)
-                    return m_combat.KnownItem(target) || Find(target) != nullptr;
+                if (edge.target) {
+                    const auto& report = m_combat.report();
+                    // A pickup replaces the ground id with a specific custody key.
+                    const auto target = *edge.target;
+                    if (target.kind == body::BodyKind::Other &&
+                        target != GroundItemKey(target.id) &&
+                        std::ranges::find(report.taken, target.id, &CombatTake::object) !=
+                            report.taken.end())
+                        return false;
+                    if (std::ranges::find(report.spent, target, &CombatSpent::object) !=
+                            report.spent.end() ||
+                        std::ranges::any_of(report.custody.transfers, [&](const auto& transfer) {
+                            return transfer.object == target && transfer.thrown;
+                        }))
+                        return false;
+                    if (!other)
+                        return m_combat.KnownItem(target) || Find(target) != nullptr;
+                }
             }
-        }
-        return !other || other(key, edge);
-    };
+            return !other || other(key, edge);
+        };
+    }
     hooks.decide_modules =
         [this, decide = hooks.decide, other = hooks.decide_modules](
             const body::DecideInput& in, body::BodyState& state, body::Decision& out) {

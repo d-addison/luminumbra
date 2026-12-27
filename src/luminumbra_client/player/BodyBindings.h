@@ -91,6 +91,7 @@ struct BodyBindingConfig {
     // down. The host must then report the hands (BodyCapture::SetHands) before every seal.
     // Without this, grab is a plain hold and a throw never releases.
     bool tap_hands = false;
+    std::size_t queued_edges = luminumbra::body::kMaxQueuedEdges;
 };
 
 // One sample of device state. `active` holds the digital actions currently held or latched.

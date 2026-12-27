@@ -278,6 +278,8 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
         !fighter->clock.Begin(
             profile, state, m_effects.Rules(), actions.biped.input.load, &fighter->initial_melee))
         return nullptr;
+    // A late Up already owns this grip when the next command reaches legality.
+    RecordGrabRelease(fighter->hands, state.ledger.releases);
     if (profile.physical.mass_g > 0)
         fighter->mass_g = static_cast<std::uint32_t>(profile.physical.mass_g);
     fighter->reacting = fighter->clock.state.reaction;
@@ -310,18 +312,6 @@ bool LiveCombat::KnownItem(const BodyKey& target) const {
            std::ranges::any_of(m_report.custody.transfers, [&](const auto& transfer) {
                return transfer.object == target && !transfer.thrown;
            });
-}
-
-void RecordGrabRelease(HandState& hands, std::span<const BodyEdge> released) {
-    if (!hands.object.valid())
-        return;
-    for (const auto& up : released) {
-        if (up.verb_namespace == verbs::kHandling && up.verb == verbs::kGrab &&
-            up.sequence > hands.grab) {
-            hands.pending_drop = up.sequence;
-            hands.charge = hands.ticks = 0;
-        }
-    }
 }
 
 LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
@@ -488,6 +478,8 @@ SweepFault LiveCombat::Posture(Fighter& a,
     };
     if (a.reacting != Reaction::Knockdown)
         return settle(a.actions->Posture(in, state, shapes, candidates, budget));
+    if (!a.actions->Interrupt(state))
+        return SweepFault::BadShape;
     const auto preset = MotionPreset(*a.profile);
     BipedMemory memory;
     if (!preset || !ReadBiped(*a.profile, state, memory))

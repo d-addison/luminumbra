@@ -83,7 +83,8 @@ public:
                            body::OwnerToken token,
                            const Gather& gather);
     // Routes the added keys and forwards all others to the hooks already set.
-    void Bind(body::StepHooks& hooks);
+    // A host with fallible transfers validates commands against final destinations.
+    void Bind(body::StepHooks& hooks, bool host_validates_transfers = false);
     void End();
     [[nodiscard]] std::size_t size() const {
         return m_used;

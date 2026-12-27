@@ -13,6 +13,10 @@ constexpr std::uint8_t kEdgeFlagSeat = 2;
 constexpr std::uint8_t kEdgeFlagAddressed = 4;
 constexpr std::uint8_t kEdgeFlagMask = kEdgeFlagTarget | kEdgeFlagSeat | kEdgeFlagAddressed;
 constexpr std::uint8_t kQueueFlagTap = 1;
+// Only a boundary captured between late admission and resolution has this
+// block. Ordinary cursors retain their original canonical bytes.
+constexpr std::uint8_t kHasReleases = 0x80;
+static_assert(kEdgeSequenceWindow < kHasReleases);
 
 constexpr std::size_t kEdgeFixedBytes = 11;
 constexpr std::size_t kIntentFixedBytes = 63;
@@ -469,6 +473,17 @@ CodecResult ValidateState(const BodyState& s) {
     if (l.queue.size() > kMaxQueuedEdges) {
         return Fail(CodecStatus::TooManyEdges, "ledger.queue");
     }
+    if (l.releases.size() > kEdgeSequenceWindow)
+        return Fail(CodecStatus::TooManyEdges, "ledger.releases");
+    for (auto it = l.releases.begin(); it != l.releases.end(); ++it) {
+        if (it->direction != EdgeDirection::Up || !ValidateEdge(*it).ok() ||
+            (it->sequence > l.receipt_cursor &&
+             !std::binary_search(l.terminal_ahead.begin(), l.terminal_ahead.end(), it->sequence)) ||
+            std::find_if(l.releases.begin(), it, [&](const auto& prior) {
+                return prior.sequence == it->sequence;
+            }) != it)
+            return Fail(CodecStatus::BadEdge, "ledger.releases");
+    }
     for (std::size_t i = 0; i < l.queue.size(); ++i) {
         const QueuedEdge& q = l.queue[i];
         if (const auto checked = ValidateEdge(q.edge); !checked.ok()) {
@@ -557,9 +572,15 @@ CodecResult EncodeState(const BodyState& s, std::vector<std::uint8_t>& out) {
     w.U64(l.carry.held);
     w.U8(l.carry.gap_run);
     w.U64(l.carry.active_holds);
-    w.U8(static_cast<std::uint8_t>(l.terminal_ahead.size()));
+    w.U8(static_cast<std::uint8_t>(l.terminal_ahead.size() |
+                                   (l.releases.empty() ? 0U : kHasReleases)));
     for (const std::uint32_t seq : l.terminal_ahead) {
         w.U32(seq);
+    }
+    if (!l.releases.empty()) {
+        w.U8(static_cast<std::uint8_t>(l.releases.size()));
+        for (const auto& release : l.releases)
+            WriteEdge(w, release);
     }
     w.U8(static_cast<std::uint8_t>(l.queue.size()));
     for (const QueuedEdge& q : l.queue) {
@@ -643,7 +664,8 @@ CodecResult DecodeState(std::span<const std::uint8_t> bytes, BodyState& out) {
     l.carry.held = r.U64();
     l.carry.gap_run = r.U8();
     l.carry.active_holds = r.U64();
-    const std::uint8_t ahead_count = r.U8();
+    const auto cursor_flags = r.U8();
+    const auto ahead_count = static_cast<std::uint8_t>(cursor_flags & ~kHasReleases);
     if (r.failed()) {
         return Fail(CodecStatus::Truncated, "state");
     }
@@ -659,6 +681,14 @@ CodecResult DecodeState(std::span<const std::uint8_t> bytes, BodyState& out) {
     l.terminal_ahead.reserve(ahead_count);
     for (std::uint8_t i = 0; i < ahead_count; ++i) {
         l.terminal_ahead.push_back(r.U32());
+    }
+    if (cursor_flags & kHasReleases) {
+        const auto count = r.U8();
+        if (!count || count > kEdgeSequenceWindow)
+            return Fail(CodecStatus::BadRange, "ledger.releases");
+        for (std::uint8_t i = 0; i < count; ++i)
+            if (const auto read = ReadEdge(r, l.releases.emplace_back()); !read.ok())
+                return read;
     }
     const std::uint8_t queue_count = r.U8();
     if (r.failed()) {
