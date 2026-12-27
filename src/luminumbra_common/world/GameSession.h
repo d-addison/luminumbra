@@ -205,12 +205,15 @@ class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
 class LooseProps;
+class BodyHealthModule;
+class HunterAttacks;
 class BodyNeedsModule;
 class BodyPacks;
 class SessionPlayers;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
+struct ThrownItem;
 
 struct OwnerContinuationOptions {
     bool owner_continuation = false;
@@ -384,6 +387,7 @@ public:
         bool aether_state = false;
         bool job_system_available = false;
         bool transient_creation = false;
+        bool hunters_attack = true;
         bool owner_continuation = false;
         std::shared_ptr<const body::ContinuationPlan> body_plan{};
         std::string body_identity{};
@@ -1310,6 +1314,11 @@ public:
     // from any distance. The same rules as for SpendHeldItem. The item keeps lying
     // where it is when the hand cannot take it.
     bool GiveGroundItem(const body::BodyKey& owner, std::uint64_t object);
+    // A creature's strike reaches an avatar in this tick's body step. Call it before that
+    // step. False for a strike without force, for a body that has no arms, is down or is not
+    // here, and for the second strike of the same creature on it in one tick. The published
+    // impact then hurts it like any other one.
+    bool StrikeAvatar(const luminumbra::game::CreatureStrike& strike);
     [[nodiscard]] const GroundObject* HeldItemOf(const body::BodyKey& owner) const;
     // Gives a new body the item its player held in the save. Call it before the body
     // joins. False leaves the state unchanged.
@@ -1367,6 +1376,10 @@ public:
     // Puts a taken object back at its new position under its own id. It may lie down where a
     // new one of its type could not be placed.
     bool ReturnGroundObject(GroundObject object);
+    // Whether something let go of here could come to rest and stay.
+    [[nodiscard]] bool GroundTakesObjects(const std::array<std::int64_t, 3>& at_mm) const;
+    // Stands a body up at rest at the first of these places that is free. False when none is.
+    bool ReturnBody(const body::BodyKey& key, std::span<const std::array<std::int32_t, 3>> feet_mm);
     // The terrain that something let go of here comes to rest on. None without any below.
     [[nodiscard]] std::optional<std::int64_t>
     GroundBelowMm(const std::array<std::int64_t, 3>& position_mm);
@@ -1385,6 +1398,14 @@ public:
     [[nodiscard]] std::optional<BallSweep> SweepBall(const std::array<std::int64_t, 3>& from_mm,
                                                      const std::array<std::int32_t, 3>& delta_mm,
                                                      std::int64_t radius_mm);
+
+    // One tick of a thrown item, from where it is to `to_mm`, against the animals in its way.
+    // The first one it meets is hurt and runs from the thrower, `to_mm` becomes the place where
+    // they met, and the answer is true.
+    [[nodiscard]] bool ThrowAtCreatures(const ThrownItem& thrown,
+                                        std::array<std::int64_t, 3>& to_mm,
+                                        std::int64_t radius_mm,
+                                        std::uint64_t tick);
 
     // Fold only when enabled, inside the existing ecology hash slot.
     [[nodiscard]] std::string FoldClockIntoEcologyHash(const std::string& ecology_hash) const;
@@ -1461,6 +1482,10 @@ public:
     [[nodiscard]] LooseProps* Props() const;
     // Warmth, wetness and food of everybody, and the rule of this world for them.
     [[nodiscard]] const BodyNeedsModule* Needs() const;
+    // The health of everybody, and what a death costs. Null without the play modules.
+    [[nodiscard]] BodyHealthModule* Health() const;
+    // The hunting animals that attack players. Null without the play modules.
+    [[nodiscard]] HunterAttacks* Hunters() const;
     // What the players carry beside the hand. Null without the play modules.
     [[nodiscard]] BodyPacks* Packs() const;
     // The containers that stand in the world. Null without the play modules.
@@ -1616,7 +1641,8 @@ private:
     void RestoreAmbientFieldsAtTick(std::uint64_t tick);
     bool SaveWorldMetadataTo(const std::filesystem::path& save_dir,
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
-                             const std::string* owner_bytes = nullptr) const;
+                             const std::string* owner_bytes = nullptr,
+                             const std::string& initial_components = {}) const;
     struct SaveMetadata;
     std::function<std::string()> m_sessionRecord;
     struct SaveSnapshot;
@@ -1844,9 +1870,16 @@ private:
     std::vector<ItemDestination> m_handSpendFollowUps;
     std::vector<body::BodyKey> m_meals;
     std::vector<luminumbra::game::CombatGift> m_handGifts;
+    std::vector<luminumbra::game::CreatureStrike> m_strikes;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
     [[nodiscard]] std::vector<luminumbra::game::CombatTarget> CombatTargets() const;
+    [[nodiscard]] std::vector<luminumbra::game::CombatTarget>
+    CreaturesNear(std::span<const Vec3> around, double range_m) const;
+    void LogCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
+    void HurtCreatureTarget(std::uint64_t id,
+                            const body::BodyImpact& impact,
+                            const std::array<std::int64_t, 3>& from_mm);
     [[nodiscard]] luminumbra::game::CombatProps PropsForCombat() const;
     // Both must outlive the result.
     [[nodiscard]] luminumbra::game::CombatWorld

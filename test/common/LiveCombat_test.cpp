@@ -5,6 +5,7 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_client/session/ItemInSight.h"
+#include "luminumbra_common/ai/CreatureWounds.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
@@ -34,6 +35,7 @@
 
 namespace {
 namespace body = luminumbra::body;
+namespace Comp = Luminumbra::Components;
 namespace Support = Luminumbra::TestSupport;
 using namespace Luminumbra::Net;
 using namespace Luminumbra::world;
@@ -131,6 +133,17 @@ protected:
         return session->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0);
     }
 
+    // An animal that stands still until it is hurt.
+    entt::entity Deer(float x, float z) {
+        auto& registry = session->GetRegistry();
+        const auto deer = registry.create();
+        const auto ground = session->GetWorldSystem()->GetTerrainHeightAt(x, z);
+        registry.emplace<Comp::TransformComponent>(deer).position = Vec3{x, ground, z};
+        auto& creature = registry.emplace<Comp::CreatureComponent>(deer);
+        creature.species_id = Comp::CreatureSpeciesId16("deer");
+        creature.move_speed = 0;
+        return deer;
+    }
     // Player 1 takes an item that lies beside it.
     std::uint64_t Take() {
         const auto id = Item(100.4f, 100.4f);
@@ -769,15 +782,9 @@ TEST_F(LiveCombatTest, ASwingHitsAndPushesTheOtherPlayerOnly) {
 
 // A creature is much lower than a player, and the swing must still come down to it.
 TEST_F(LiveCombatTest, ASwingHitsACreatureOnTheSameGroundOnce) {
-    namespace Comp = Luminumbra::Components;
     ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    const auto deer = Deer(100.0f, 101.0f);
     auto& registry = session->GetRegistry();
-    const auto deer = registry.create();
-    const auto ground = session->GetWorldSystem()->GetTerrainHeightAt(100.0f, 101.0f);
-    registry.emplace<Comp::TransformComponent>(deer).position = Vec3{100.0f, ground, 101.0f};
-    auto& creature = registry.emplace<Comp::CreatureComponent>(deer);
-    creature.species_id = Comp::CreatureSpeciesId16("deer");
-    creature.move_speed = 0;
 
     std::vector<body::BodyImpact> hits;
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
@@ -792,9 +799,87 @@ TEST_F(LiveCombatTest, ASwingHitsACreatureOnTheSameGroundOnce) {
     for (const auto& deed : session->CombatLog())
         logged += deed.report.impacts.size();
     EXPECT_EQ(logged, 1u) << "it is seen and heard once";
-    // Until the owner decides otherwise, a hit does a creature no harm.
+    // The one hit took health, and the animal runs from the player.
     ASSERT_TRUE(registry.valid(deer));
     EXPECT_FALSE(registry.get<Comp::CreatureComponent>(deer).eaten);
+    const auto* wound = registry.try_get<Comp::CreatureWoundComponent>(deer);
+    ASSERT_NE(wound, nullptr);
+    EXPECT_EQ(wound->health,
+              luminumbra::ai::kFullCreatureHealth -
+                  luminumbra::ai::CreatureHealthLoss(hits[0].damage, 100, 1.0f));
+    EXPECT_NEAR(wound->from_z, 100.0f, 0.5f);
+}
+
+TEST_F(LiveCombatTest, SwingsKillAnAnimalAndItsCarcassTakesNoMoreHits) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    const auto deer = Deer(100.0f, 101.0f);
+    auto& registry = session->GetRegistry();
+    std::size_t hits = 0;
+    int swings = 0;
+    for (; swings < 12 && !registry.get<Comp::CreatureComponent>(deer).eaten; ++swings) {
+        ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+        for (int i = 0; i < 40; ++i) {
+            ASSERT_TRUE(Tick());
+            hits += session->BodyCombat().impacts.size();
+        }
+    }
+    ASSERT_TRUE(registry.get<Comp::CreatureComponent>(deer).eaten);
+    EXPECT_GT(hits, 1u) << "one blow of the hand does not kill it";
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    EXPECT_FALSE(Hit());
+}
+
+TEST_F(LiveCombatTest, AThrownItemHurtsAnAnimalOnceAndItRunsFromTheThrower) {
+    const auto deer = Deer(100.0f, 110.0f);
+    auto& registry = session->GetRegistry();
+    const auto ground = registry.get<Comp::TransformComponent>(deer).position.y;
+    GroundObject item;
+    item.id = Item(100.0f, 108.5f);
+    const auto taken = session->TakeGroundObject(item.id);
+    if (!taken)
+        FAIL() << "the item is not there";
+    item = *taken;
+    item.y_mm = std::max<std::int64_t>(item.y_mm, std::llround(ground * 1000.0f)) + 600;
+    ASSERT_TRUE(session->Thrown()->Launch(1, item, {0, 500, 12'000}));
+    const auto logged = session->CombatLog().size();
+    std::uint32_t after = 0;
+    for (int i = 0; i < 60; ++i) {
+        ASSERT_TRUE(Tick());
+        const auto* wound = registry.try_get<Comp::CreatureWoundComponent>(deer);
+        if (!wound)
+            continue;
+        if (after == 0) {
+            after = wound->health;
+            EXPECT_NEAR(wound->from_z, 100.0f, 0.5f) << "the place of the thrower";
+        }
+        EXPECT_EQ(wound->health, after) << "one throw hurts once";
+    }
+    EXPECT_GT(after, 0u);
+    EXPECT_LT(after, 500'000u);
+    ASSERT_EQ(session->CombatLog().size(), logged + 1) << "it is seen and heard once";
+    EXPECT_EQ(session->CombatLog().back().report.impacts.front().id.action.key, SessionBodyKey(1));
+    EXPECT_NE(session->GetGroundObjects().find(item.id), nullptr) << "it fell down beside it";
+}
+
+TEST_F(LiveCombatTest, AnAnimalRunsFromTheContactWhenTheThrowerLeft) {
+    const auto deer = Deer(100.0f, 110.0f);
+    auto& registry = session->GetRegistry();
+    const auto ground = registry.get<Comp::TransformComponent>(deer).position.y;
+    const auto taken = session->TakeGroundObject(Item(100.0f, 108.5f));
+    if (!taken)
+        FAIL() << "the item is not there";
+    auto item = *taken;
+    item.y_mm = std::max<std::int64_t>(item.y_mm, std::llround(ground * 1000.0f)) + 600;
+    ASSERT_TRUE(session->Thrown()->Launch(1, item, {0, 500, 12'000}));
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    const Comp::CreatureWoundComponent* wound = nullptr;
+    for (int i = 0; i < 30 && !wound; ++i) {
+        ASSERT_TRUE(Tick());
+        wound = registry.try_get<Comp::CreatureWoundComponent>(deer);
+    }
+    ASSERT_NE(wound, nullptr);
+    EXPECT_GT(wound->from_z, 109.0f);
+    EXPECT_LT(wound->from_z, 110.0f);
 }
 
 TEST_F(LiveCombatTest, ASwingInTheEmptyAirHitsNobody) {

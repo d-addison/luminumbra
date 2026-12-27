@@ -83,6 +83,23 @@
                             <p class="text-secondary">Hunger, cold and rain slow you down. In survival they come sooner and slow you more. Nobody dies of them.</p>
                         </div>
                         <div class="form-group">
+                            <label for="world_players_hurt">Players hurt each other</label>
+                            <select id="world_players_hurt" name="world_players_hurt" class="form-control">
+                                <option value="on" selected>On</option>
+                                <option value="off">Off</option>
+                            </select>
+                            <p class="text-secondary">When off, a strike still pushes another
+                                player but takes no health. Hard falls still hurt.</p>
+                        </div>
+                        <div class="form-group">
+                            <label for="world_hunters_attack">Hunters attack players</label>
+                            <select id="world_hunters_attack" name="world_hunters_attack" class="form-control">
+                                <option value="on" selected>On</option>
+                                <option value="off">Off</option>
+                            </select>
+                            <p class="text-secondary">When on, a hunting animal may warn you off and then attack, mostly if you are close or hurt. When off, it ignores you.</p>
+                        </div>
+                        <div class="form-group">
                             <label for="world_wildfire">Wildfire</label>
                             <select id="world_wildfire" name="world_wildfire" class="form-control">
                                 <option value="off" selected>Off</option>

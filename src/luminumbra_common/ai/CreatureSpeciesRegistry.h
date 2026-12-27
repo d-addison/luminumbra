@@ -37,9 +37,11 @@
 #include "../core/FilesystemPath.h"
 #include "../world/WorldgenDependencySnapshot.h"
 #include "../world/WorldgenFileReader.h"
+#include "CreatureAttackParams.h"
 #include "CreatureBrain.h" // CreatureBrainParams (per-species IAUS overrides)
 #include "CreatureFlightParams.h"
 #include "CreatureGenome.h" // SpeciesGenomeRanges (per-species gene bounds)
+#include "CreatureWounds.h"
 
 namespace luminumbra::ai {
 
@@ -68,6 +70,10 @@ struct CreatureSpecies {
     SpeciesGenomeRanges genome_ranges; // mutation/crossover clamp bands per gene
     // Flight data. Empty = the species never leaves the ground (and gets no flight state).
     std::optional<CreatureFlightParams> flight;
+    // How it attacks players. Empty = it never does.
+    std::optional<CreatureAttackParams> attack;
+    // Damage points an animal of ordinary size takes before it dies (ai/CreatureWounds.h).
+    std::uint32_t health_points = kDefaultCreatureHealthPoints;
 
     // The spawn key — FNV-1a of `id`, identical to the value spawn sites stamp
     // onto CreatureComponent::species_id.
@@ -171,16 +177,45 @@ ParseCreatureSpecies(const nlohmann::json& j, CreatureSpecies& out, std::string&
         }
         out.flight = params;
     }
+    if (j.contains("attack")) {
+        CreatureAttackParams params;
+        std::string reason;
+        if (!ParseCreatureAttack(j.at("attack"), params, reason)) {
+            err = "creature species '" + out.id + "': " + reason;
+            return false;
+        }
+        if (!out.predator || out.flight) {
+            err = "creature species '" + out.id + "': attack requires a predator without flight";
+            return false;
+        }
+        out.attack = params;
+    }
+    // Strict as well: a wrong number would silently change how hard the animal is to kill.
+    if (j.contains("health")) {
+        const auto& health = j.at("health");
+        if (!health.is_number_unsigned() || health.get<std::uint64_t>() == 0 ||
+            health.get<std::uint64_t>() > kMaxCreatureHealthPoints) {
+            err = "creature species '" + out.id + "': 'health' must be a whole number from 1 to " +
+                  std::to_string(kMaxCreatureHealthPoints);
+            return false;
+        }
+        out.health_points = health.get<std::uint32_t>();
+    }
     return true;
 }
 
 class CreatureSpeciesRegistry {
 public:
     // Add a species from raw JSON text (the unit-testable path; no filesystem).
-    bool AddFromJsonText(const std::string& text, std::string& err) {
+    bool AddFromJsonText(const std::string& text, std::string& err, bool* has_attack = nullptr) {
+        if (has_attack)
+            *has_attack = false;
         try {
             CreatureSpecies s;
-            if (!ParseCreatureSpecies(nlohmann::json::parse(text), s, err))
+            const auto document = nlohmann::json::parse(text);
+            if (has_attack)
+                *has_attack = document.contains("attack");
+            if (!ParseCreatureSpecies(document, s, err))
                 return false;
             m_species.push_back(std::move(s));
             return true;
@@ -191,7 +226,8 @@ public:
     }
 
     // Load every immediate regular *.json under `dir` in UTF-8 filename order.
-    // Parse failures warn and skip. I/O failures append diagnostics and set io_failed;
+    // Parse failures warn and skip. A session can also ask whether it lost a hunter.
+    // I/O failures append diagnostics and set io_failed;
     // invalid UTF-8 filenames also fail the scan before any reads or registry changes.
     // A failed scan reads no files and leaves the registry unchanged. Reader/iterator
     // exceptions are contained here, including for callers that omit io_failed.
@@ -204,9 +240,12 @@ public:
                                       ::Luminumbra::World::ReadWorldgenFile,
                                   bool* io_failed = nullptr,
                                   const ::Luminumbra::World::WorldgenFileStatusReader& read_status =
-                                      ::Luminumbra::World::ReadWorldgenSymlinkStatus) {
+                                      ::Luminumbra::World::ReadWorldgenSymlinkStatus,
+                                  bool* rejected_attack = nullptr) {
         if (io_failed != nullptr)
             *io_failed = false;
+        if (rejected_attack)
+            *rejected_attack = false;
         const std::size_t original_size = m_species.size();
         const auto report_io_failure = [&](const std::string& message) {
             if (io_failed != nullptr)
@@ -290,11 +329,15 @@ public:
                     continue;
                 }
                 std::string err;
-                if (AddFromJsonText(bytes, err))
+                bool has_attack = false;
+                if (AddFromJsonText(bytes, err, &has_attack)) {
                     ++loaded;
-                else
+                } else {
+                    if (rejected_attack && has_attack)
+                        *rejected_attack = true;
                     errors.push_back(::Luminumbra::Filesystem::GenericUtf8PathString(f.filename()) +
                                      ": " + err);
+                }
             }
             return loaded;
         } catch (const std::exception& error) {

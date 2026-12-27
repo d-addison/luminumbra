@@ -82,11 +82,13 @@ void ValidateSpecies(const Json& value) {
           "predator",
           "nocturnal",
           "rarity",
+          "health",
           "base_color",
           "biomes",
           "brain",
           "genome_ranges",
-          "flight"});
+          "flight",
+          "attack"});
     Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
             "Unknown creature species schema");
     const auto name = [](const Json& text) {
@@ -101,6 +103,8 @@ void ValidateSpecies(const Json& value) {
         Require(!value.contains(key) || value.at(key).is_boolean(), "Invalid species flag");
     if (value.contains("rarity"))
         Number(value.at("rarity"), 0, 1);
+    if (value.contains("health"))
+        Number(value.at("health"), 1, kMaxCreatureHealthPoints);
     if (value.contains("base_color")) {
         const auto& color = value.at("base_color");
         Require(color.is_array() && color.size() == 3, "Invalid species color");
@@ -144,6 +148,14 @@ void ValidateSpecies(const Json& value) {
               "max_precipitation", "ground_urge_seconds"});
         for (const auto& item : flight)
             Number(item, 0, 3600);
+    }
+    if (value.contains("attack")) {
+        // The species registry checks the names and the range of each field.
+        const auto& attack = value.at("attack");
+        Require(attack.is_object(), "Invalid creature attack");
+        for (const auto& item : attack)
+            if (!item.is_string())
+                Number(item, 0, 1'000'000);
     }
     if (value.contains("genome_ranges")) {
         const auto& genes = value.at("genome_ranges");
@@ -445,24 +457,26 @@ DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
                                  const std::stop_token& stop,
                                  const Luminumbra::world::WorldgenContentRoots& roots) {
     using namespace Luminumbra;
-    if (!active_regions) {
-        policy.reset();
-        return world::LoadTerrainPresetFromJson(source,
-                                                data_root,
-                                                roots,
-                                                "<memory>",
-                                                World::ReadWorldgenSymlinkStatus,
-                                                World::ReadWorldgenFile,
-                                                stop);
-    }
-
-    const auto common = data_root / "common";
-    // The loader reports normalized folders; a trailing separator names the same one.
+    // The loader reports normalized folders. A trailing separator names the same one.
     auto species_folder = Filesystem::LexicallyNormalPath(Filesystem::PathFromUtf8(roots.species));
     if (!species_folder.empty() && !species_folder.has_filename())
         species_folder = species_folder.parent_path();
     const auto species_root = Filesystem::GenericUtf8PathString(species_folder);
     const auto species_dir = data_root / species_folder;
+    if (!active_regions) {
+        policy.reset();
+        // Syntax errors can hide a mandatory behaviour before the species parser
+        // even sees its key. Reject ambiguous files when opening a session. The
+        // standalone preset inspector can still report skipped definitions.
+        const auto read = [&](const fs::path& path, std::string& bytes) {
+            return World::ReadWorldgenFile(path, bytes) &&
+                   (path.parent_path() != species_dir || Json::accept(bytes));
+        };
+        return world::LoadTerrainPresetFromJson(
+            source, data_root, roots, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
+    }
+
+    const auto common = data_root / "common";
     const auto& inputs = Filesystem::capture_content_paths();
     std::size_t remaining = kMaxInventoryBytes;
     std::size_t count = 0;

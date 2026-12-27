@@ -197,6 +197,31 @@ void EveryComponent(entt::registry& r, entt::entity e, entt::entity target) {
         Nondefault(c.activity);
     }
     {
+        auto& c = r.get_or_emplace<C::CreatureWoundComponent>(e);
+        Nondefault(c.health);
+        Nondefault(c.from_x);
+        Nondefault(c.from_z);
+        Nondefault(c.hit_tick);
+    }
+    {
+        auto& c = r.get_or_emplace<C::CreatureThreatComponent>(e);
+        c.stage = C::CreatureThreatStage::WindUp;
+        c.since = 90;
+        c.until = 105;
+        c.seen_tick = 100; // the latest of the ticks behind it
+        c.target = 7;
+        c.target_generation = 2;
+        c.aim_x_mm = -900;
+        c.aim_z_mm = 1200;
+        c.chase_tick = 80;
+        c.start_x_mm = -11;
+        c.start_z_mm = 12;
+        c.mark_tick = 85;
+        c.mark_x_mm = -13;
+        c.mark_z_mm = 14;
+        c.strike_tick = 40;
+    }
+    {
         auto& c = r.get_or_emplace<C::CreatureFlightComponent>(e);
         Nondefault(c.mode);
         Nondefault(c.agl);
@@ -564,6 +589,35 @@ void ExpectEveryField(const entt::registry& original,
         ExpectValue(actual.activity, expected.activity);
     }
     {
+        SCOPED_TRACE("CreatureWoundComponent");
+        const auto& expected = original.get<C::CreatureWoundComponent>(source);
+        const auto& actual = restored.get<C::CreatureWoundComponent>(destination);
+        ExpectValue(actual.health, expected.health);
+        ExpectValue(actual.from_x, expected.from_x);
+        ExpectValue(actual.from_z, expected.from_z);
+        ExpectValue(actual.hit_tick, expected.hit_tick);
+    }
+    {
+        SCOPED_TRACE("CreatureThreatComponent");
+        const auto& expected = original.get<C::CreatureThreatComponent>(source);
+        const auto& actual = restored.get<C::CreatureThreatComponent>(destination);
+        ExpectValue(actual.stage, expected.stage);
+        ExpectValue(actual.since, expected.since);
+        ExpectValue(actual.until, expected.until);
+        ExpectValue(actual.seen_tick, expected.seen_tick);
+        ExpectValue(actual.target, expected.target);
+        ExpectValue(actual.target_generation, expected.target_generation);
+        ExpectValue(actual.aim_x_mm, expected.aim_x_mm);
+        ExpectValue(actual.aim_z_mm, expected.aim_z_mm);
+        ExpectValue(actual.chase_tick, expected.chase_tick);
+        ExpectValue(actual.start_x_mm, expected.start_x_mm);
+        ExpectValue(actual.start_z_mm, expected.start_z_mm);
+        ExpectValue(actual.mark_tick, expected.mark_tick);
+        ExpectValue(actual.mark_x_mm, expected.mark_x_mm);
+        ExpectValue(actual.mark_z_mm, expected.mark_z_mm);
+        ExpectValue(actual.strike_tick, expected.strike_tick);
+    }
+    {
         SCOPED_TRACE("CreatureFlightComponent");
         const auto& expected = original.get<C::CreatureFlightComponent>(source);
         const auto& actual = restored.get<C::CreatureFlightComponent>(destination);
@@ -906,6 +960,8 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("Thirst").at("data").size(), 5u) << "Thirst";
     ASSERT_EQ(components.at("Circadian").at("data").size(), 2u) << "Circadian";
     ASSERT_EQ(components.at("Flight").at("data").size(), 11u) << "Flight";
+    ASSERT_EQ(components.at("Wound").at("data").size(), 4u) << "Wound";
+    ASSERT_EQ(components.at("Threat").at("data").size(), 15u) << "Threat";
     ASSERT_EQ(components.at("Alarm").at("data").size(), 2u) << "Alarm";
     ASSERT_EQ(components.at("PackHunter").at("data").size(), 3u) << "PackHunter";
     ASSERT_EQ(components.at("Territory").at("data").size(), 4u) << "Territory";
@@ -938,7 +994,7 @@ TEST(CreaturePersistence, EveryComponentAndEveryFieldRoundTripsBitExactly) {
     ASSERT_EQ(components.at("WaterSource").at("data").size(), 1u) << "WaterSource";
     ASSERT_EQ(components.at("WaterFlowSource").at("data").size(), 1u) << "WaterFlowSource";
     ASSERT_EQ(components.at("Controller").at("data").size(), 1u);
-    ASSERT_EQ(components.size(), 42u); // Flight is the newest
+    ASSERT_EQ(components.size(), 44u); // Threat is the newest
     EXPECT_FALSE(components.contains("CreaturePhysics"));
     EXPECT_EQ(components.at("Creature").at("data").at("wish_z_bits"), 0x80000000u);
     const auto bytes = A::SerializeCreatureSnapshot(snapshot);
@@ -1182,6 +1238,63 @@ TEST(CreaturePersistence, SaveWithoutFlightLoadsGroundedAndBadFlightRefuses) {
         j["entities"][0]["components"]["Flight"]["data"]["heading_z_bits"] = 0;
     }));
     EXPECT_TRUE(refuses([](auto& j) { j["entities"][0]["components"]["Flight"]["version"] = 2; }));
+}
+
+TEST(CreaturePersistence, SaveWithoutWoundLoadsUnhurtAndImpossibleWoundRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto unhurt =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_FALSE(unhurt["entities"][0]["components"].contains("Wound"));
+    r.emplace<C::CreatureWoundComponent>(e).health = 1;
+    const auto hurt =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    const auto refuses = [&](const char* key, const nlohmann::json& value) {
+        auto j = hurt;
+        j["entities"][0]["components"]["Wound"]["data"][key] = value;
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses("health", 1'000'000));
+    EXPECT_TRUE(refuses("health", 0));
+    EXPECT_TRUE(refuses("health", 1'000'001));
+    EXPECT_TRUE(refuses("from_x_bits", 0x7FC00000u)) << "no place";
+    EXPECT_TRUE(refuses("flees", true)) << "worked out, not saved";
+}
+
+TEST(CreaturePersistence, SaveWithoutThreatLoadsCalmAndImpossibleThreatRefuses) {
+    entt::registry r;
+    const auto e = Creature(r, 1);
+    const auto calm =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_FALSE(calm["entities"][0]["components"].contains("Threat"));
+    auto& threat = r.emplace<C::CreatureThreatComponent>(e);
+    threat.stage = C::CreatureThreatStage::WindUp;
+    threat.target = 1;
+    threat.since = threat.seen_tick = 100;
+    threat.until = 115;
+    threat.chase_tick = threat.mark_tick = 90;
+    threat.aim_x_mm = 1500;
+    const auto attacks =
+        nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    const auto refuses = [&](const char* key, const nlohmann::json& value) {
+        auto j = attacks;
+        j["entities"][0]["components"]["Threat"]["data"][key] = value;
+        A::CreatureSnapshot out;
+        std::string why;
+        return !A::LoadCreatureSnapshot(j.dump(), out, why);
+    };
+    EXPECT_FALSE(refuses("target", 2));
+    EXPECT_TRUE(refuses("target", 0)) << "somebody";
+    EXPECT_TRUE(refuses("stage", 5));
+    for (const char* tick : {"since", "chase_tick", "mark_tick", "strike_tick"})
+        EXPECT_TRUE(refuses(tick, 101)) << tick << " is not in the future";
+    EXPECT_TRUE(refuses("chase_tick", 0)) << "a strike follows a chase";
+    EXPECT_TRUE(refuses("aim_x_mm", 0)) << "a strike has a direction";
+    EXPECT_TRUE(refuses("aim_x_mm", 10'001)) << "a strike is short";
+    EXPECT_TRUE(refuses("mark_z_mm", 1'000'000'001));
+    EXPECT_TRUE(refuses("steers", true)) << "worked out, not saved";
 }
 
 TEST(CreaturePersistence, CompleteProjectionDetectsFieldsMissingFromLegacyEcologyHash) {

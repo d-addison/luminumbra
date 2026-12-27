@@ -156,8 +156,9 @@ std::vector<AmbientShot> Soundscape::Advance(SoundscapeState& state,
         if (rng.next_unit() >= density * local.weights.at(profile.channel) / 255.)
             continue;
         const auto& pool = pools.at(profile.pool);
-        shots.push_back(
-            {state.attempt, sx, sz, pool.Pick(rng.next_u64(), state.recent[profile.pool])});
+        auto event = pool.Pick(rng.next_u64(), state.recent[profile.pool]);
+        if (std::ranges::find(state.silenced, event) == state.silenced.end())
+            shots.push_back({state.attempt, sx, sz, std::move(event)});
     }
     return shots;
 }

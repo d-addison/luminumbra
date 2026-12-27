@@ -105,7 +105,7 @@ std::optional<Walker> WalkerOf(const GameSession& session, const body::BodyKey& 
 std::vector<Walker> Walkers(const GameSession& session) {
     std::vector<Walker> walkers;
     for (const auto& participant : session.BodyParticipants())
-        if (participant.key.kind == body::BodyKind::Avatar)
+        if (participant.key.kind == body::BodyKind::Avatar && !participant.condition.down)
             if (const auto walker = WalkerOf(session, participant.key))
                 walkers.push_back(*walker);
     return walkers;

@@ -102,6 +102,48 @@ struct CreatureFlightComponent {
     return flight != nullptr && flight->mode != CreatureFlightMode::Grounded;
 }
 
+// Only on an animal that was hit and has not healed yet (ai/CreatureWounds.h).
+struct CreatureWoundComponent {
+    std::uint32_t health = 1'000'000; // millionths of its own full health, at hit_tick
+    float from_x = 0.0f;              // where the last hit came from, in metres
+    float from_z = 0.0f;
+    std::uint64_t hit_tick = 0;
+    bool flees = false; // follows from hit_tick; set again before each brain step
+};
+
+enum class CreatureThreatStage : std::uint8_t {
+    Warn = 0,   // stands and faces the player
+    Close = 1,  // runs at the player
+    WindUp = 2, // stands, the direction of the strike is fixed
+    Recover = 3,
+    Leave = 4, // walks off, then ignores players until `until`
+};
+inline constexpr std::uint8_t kCreatureThreatStageCount = 5;
+
+// Only on a hunting animal that deals with a player, or recently did (world/HunterAttacks.h).
+struct CreatureThreatComponent {
+    CreatureThreatStage stage = CreatureThreatStage::Warn;
+    std::uint64_t since = 0;     // tick in which the stage began
+    std::uint64_t until = 0;     // end of Recover and of Leave
+    std::uint64_t seen_tick = 0; // last tick it was simulated, so a gap ends the attack
+    std::uint64_t target = 0;
+    std::uint32_t target_generation = 0;
+    std::int32_t aim_x_mm = 0; // WindUp: towards the player. Leave: the way it walks.
+    std::int32_t aim_z_mm = 0;
+    std::uint64_t chase_tick = 0; // when it first closed in, 0 before that
+    std::int32_t start_x_mm = 0;  // where it stood then
+    std::int32_t start_z_mm = 0;
+    std::uint64_t mark_tick = 0; // when it last got nearer to the player by a real step
+    std::int32_t mark_x_mm = 0;
+    std::int32_t mark_z_mm = 0;
+    std::uint64_t strike_tick = 0; // the last strike, 0: none yet
+
+    // Not saved. World::HunterAttacks sets them again before each brain step.
+    bool steers = false;
+    float go_x = 0.0f; // unit heading, or zero to stand still
+    float go_z = 0.0f;
+};
+
 // Stable 16-bit creature SPECIES id derived from a species name string (FNV-1a folded
 // to 16 bits) — the same scheme foliage uses (foliage::SpeciesId16), kept here as a
 // dependency-light free function so the spawn sites and the species registry agree on the key.

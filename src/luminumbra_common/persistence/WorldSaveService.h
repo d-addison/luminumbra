@@ -493,7 +493,8 @@ public:
     static bool save_metadata(const std::string& bytes,
                               const std::filesystem::path& save_dir,
                               std::vector<std::string>* errors = nullptr,
-                              CreatedWorldArtifacts* artifacts = nullptr);
+                              CreatedWorldArtifacts* artifacts = nullptr,
+                              const std::string& initial_components = {});
     // Prevalidate the incoming pair and keep the installed ledger tick <= clock tick
     // between replacements, including when an explicit snapshot rewinds the clock.
     // Writes are serialized within the process, including nested pair saves and
@@ -511,7 +512,8 @@ public:
                                                     const world::GroundNotifications& notifications,
                                                     const std::filesystem::path& save_dir,
                                                     std::vector<std::string>* errors = nullptr,
-                                                    CreatedWorldArtifacts* artifacts = nullptr);
+                                                    CreatedWorldArtifacts* artifacts = nullptr,
+                                                    const std::string& initial_components = {});
 
     // Shared read-only clock validation for catalog, explicit snapshots and writers.
     // Missing metadata is a legacy snapshot with a pinned legacy clock and zero water cursor.

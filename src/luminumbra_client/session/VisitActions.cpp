@@ -79,6 +79,8 @@ const char* Refusal(Kind kind, Result result) {
             return "That does not go in there.";
         case Result::Unsupported:
             return "This world does not allow that.";
+        case Result::Down:
+            return "You cannot do that now.";
     }
     return "The host refused that.";
 }
@@ -123,9 +125,11 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::Eat: // from the own hand
             break;
         case Kind::Strike:
-            return std::nullopt;  // the body swings
-        case Kind::TendFire:      // VisitClient::TendFire knows the hearth
-        case Kind::OpenContainer: // VisitClient::UseContainer knows the container
+            return std::nullopt;    // the body swings
+        case Kind::ChooseDeathCost: // VisitClient::ChooseDeathCost
+        case Kind::Watch:           // VisitClient::Watch
+        case Kind::TendFire:        // VisitClient::TendFire knows the hearth
+        case Kind::OpenContainer:   // VisitClient::UseContainer knows the container
         case Kind::CloseContainer:
         case Kind::TakeOut:
         case Kind::PutIn:

@@ -3,6 +3,7 @@
   "id": "ember_skink",
   "display_name": "Kilnling",
   "predator": false,
+  "health": 15,
   "rarity": 0.7,
   "base_color": [0.72, 0.38, 0.18],
   "biomes": ["desert", "alpine", "badlands"]

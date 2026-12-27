@@ -236,6 +236,8 @@ TEST_F(PlayerChoicesTest, FieldsSaveAndApplyAtOnce) {
         .write("setting_color_vision", std::string("tritanopia"));
     EXPECT_EQ(config_.user().color_vision, "tritanopia");
     EXPECT_EQ(vision_, "tritanopia");
+    bridge_.fields.at("setting_death_cost").write("setting_death_cost", std::string("keep"));
+    EXPECT_EQ(config_.user().death_cost, "keep");
     bridge_.fields.at("setting_language").write("setting_language", std::string("en-US"));
     EXPECT_EQ(config_.user().language, "en-US");
     EXPECT_EQ(language_, "en-US");
@@ -289,6 +291,7 @@ TEST(PlayerChoicesRules, ChoicesSurviveARestart) {
     config.user().invert_look = true;
     config.user().color_vision = "deuteranopia";
     config.user().language = "en-US";
+    config.user().death_cost = "lose";
     const auto file = root / "settings.json";
     ASSERT_TRUE(config.SaveUserOverlay(file));
     const auto loaded = SystemConfig::LoadFromRuntimeRoot(root, file);
@@ -298,6 +301,7 @@ TEST(PlayerChoicesRules, ChoicesSurviveARestart) {
     EXPECT_TRUE(loaded.user().invert_look);
     EXPECT_EQ(loaded.user().color_vision, "deuteranopia");
     EXPECT_EQ(loaded.user().language, "en-US");
+    EXPECT_EQ(loaded.user().death_cost, "lose");
     fs::remove_all(root);
 }
 

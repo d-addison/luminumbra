@@ -103,6 +103,8 @@ private:
                               std::vector<World::PlayerAvatar>& avatars,
                               const Net::SessionTickRecord& record,
                               bool retry_drops);
+    // Lays down what the bodies that just died carried beside the hand.
+    void LayDownGear(GameSession& session, std::span<const World::PlayerAvatar> avatars);
 
     friend class RuntimeCheckpoint;
     friend class GameSession;

@@ -187,6 +187,8 @@ std::string_view PackRefusalText(Result result) {
             return "That food has spoiled";
         case Result::NotHungry:
             return "You are not hungry";
+        case Result::Down:
+            return "You cannot do that now";
         default:
             return "That does not work here";
     }

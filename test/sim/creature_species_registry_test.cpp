@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,71 @@ TEST(CreatureSpeciesRegistry, DisplayNameFallsBackForUnregisteredId) {
     EXPECT_FALSE(name.empty());
     EXPECT_NE(name.find("Species #"), std::string::npos);
     EXPECT_EQ(reg.Find(unknown), nullptr);
+}
+
+TEST(CreatureSpeciesRegistry, HealthIsAWholeNumberOfDamagePoints) {
+    CreatureSpeciesRegistry reg;
+    std::string err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"plain"})", err)) << err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"tough","health":220})", err)) << err;
+    const auto points = [&](const char* id) {
+        const auto* species = reg.Find(Components::CreatureSpeciesId16(id));
+        return species ? species->health_points : 0u;
+    };
+    EXPECT_EQ(points("plain"), 100u);
+    EXPECT_EQ(points("tough"), 220u);
+    for (const char* wrong : {"0", "-1", "1.5", "100001", "\"many\"", "null"}) {
+        const auto json = std::string(R"({"id":"wrong","health":)") + wrong + "}";
+        EXPECT_FALSE(reg.AddFromJsonText(json, err)) << wrong;
+    }
+    EXPECT_EQ(points("wrong"), 0u);
+}
+
+TEST(CreatureSpeciesRegistry, OnlyTheHuntersAttackPeople) {
+    CreatureSpeciesRegistry reg;
+    std::vector<std::string> errors;
+    reg.LoadFromDirectory(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data" / "common" /
+                              "creatures" / "species",
+                          errors);
+    ASSERT_TRUE(errors.empty()) << errors.front();
+    std::set<std::string> hunters;
+    for (const auto& species : reg.all()) {
+        if (!species.attack)
+            continue;
+        hunters.insert(species.id);
+        EXPECT_GE(species.attack->warn_ticks, 45u) << species.id << " warns for too short a time";
+        EXPECT_GE(species.attack->windup_ticks, 10u) << species.id;
+    }
+    EXPECT_EQ(hunters, (std::set<std::string>{"gloomstalker", "mire_lurker", "ridgeback_stalker"}));
+}
+
+TEST(CreatureSpeciesRegistry, AnAttackWithAWrongValueIsRefused) {
+    CreatureSpeciesRegistry reg;
+    std::string err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"biter","predator":true,"attack":{}})", err)) << err;
+    const auto refused = [&](const std::string& attack) {
+        err.clear();
+        return reg.AddFromJsonText(R"({"id":"wrong","predator":true,"attack":)" + attack + "}", err)
+                   ? std::string("accepted")
+                   : err;
+    };
+    const auto names = [&](const std::string& attack, const char* problem) {
+        const auto error = refused(attack);
+        EXPECT_NE(error.find(problem), std::string::npos) << attack << ": " << error;
+    };
+    names("7", "attack must be an object");
+    names(R"({"warn_tick":60})", "attack has unknown key 'warn_tick'");
+    names(R"({"warn_ticks":0})", "attack.warn_ticks must be a whole number");
+    names(R"({"warn_ticks":60.5})", "attack.warn_ticks must be a whole number");
+    names(R"({"strike_region":"claw"})", "attack.strike_region must be");
+    names(R"({"notice_mm":2000,"reach_mm":2000})", "reach_mm must be less than notice_mm");
+    names(R"({"chase_mm":1000,"reach_mm":2000})", "chase_mm must cover reach_mm");
+    names(R"({"chase_mm":13999})", "chase_mm must cover notice_mm");
+    EXPECT_FALSE(reg.AddFromJsonText(R"({"id":"grazer","attack":{}})", err));
+    EXPECT_FALSE(reg.AddFromJsonText(R"({"id":"prey","predator":false,"attack":{}})", err));
+    EXPECT_FALSE(
+        reg.AddFromJsonText(R"({"id":"bird","predator":true,"flight":{},"attack":{}})", err));
+    EXPECT_EQ(reg.size(), 1u);
 }
 
 TEST(CreatureSpeciesRegistry, RejectsSpeciesWithoutId) {

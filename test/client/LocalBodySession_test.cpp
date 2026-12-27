@@ -1558,7 +1558,7 @@ TEST(BodyShotOptions, ReadsTheFlagsAndRefusesWhatItCannotDo) {
 }
 
 TEST(BodyShotDriver, TheStickGivesTheSpeedAskedForInTheStanceAskedFor) {
-    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const std::array<std::int32_t, 4> speeds{3600, 6000, 1400, 600};
     const auto pace = [&](BodyShotOptions::Stance stance, float speed) {
         return BodyShotDriver(Shot(stance, speed), speeds).PaceFor();
     };
@@ -1569,13 +1569,13 @@ TEST(BodyShotDriver, TheStickGivesTheSpeedAskedForInTheStanceAskedFor) {
     EXPECT_FALSE(pace(Stance::Stand, 3.6f).sprint);
     EXPECT_NEAR(pace(Stance::Stand, 6.0f).stick, 1.0f, 1e-4f);
     EXPECT_TRUE(pace(Stance::Stand, 6.0f).sprint); // above the walk, sprint is held
-    EXPECT_NEAR(pace(Stance::Crouch, 0.9f).stick, 0.5f, 1e-4f);
-    EXPECT_NEAR(pace(Stance::Crawl, 0.45f).stick, 0.5f, 1e-4f);
+    EXPECT_NEAR(pace(Stance::Crouch, 0.7f).stick, 0.5f, 1e-4f);
+    EXPECT_NEAR(pace(Stance::Crawl, 0.3f).stick, 0.5f, 1e-4f);
     EXPECT_FLOAT_EQ(pace(Stance::Stand, 0.0f).stick, 0.0f);
 }
 
 TEST(BodyShotDriver, PressesOncePerStageAndWaitsForTheBodyToAnswer) {
-    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const std::array<std::int32_t, 4> speeds{3600, 6000, 1400, 600};
     BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crawl), speeds);
     const auto crouch = static_cast<std::size_t>(client::InputAction::Crouch);
     EXPECT_TRUE(driver.Step({0, 0.0f, 0.0f}, true).frame.pressed.test(crouch));
@@ -1591,7 +1591,7 @@ TEST(BodyShotDriver, PressesOncePerStageAndWaitsForTheBodyToAnswer) {
 }
 
 TEST(BodyShotDriver, AStanceTheBodyNeverTakesIsGivenUpNotPressedBack) {
-    const std::array<std::int32_t, 4> speeds{3600, 6000, 1800, 900};
+    const std::array<std::int32_t, 4> speeds{3600, 6000, 1400, 600};
     BodyShotDriver driver(Shot(BodyShotOptions::Stance::Crouch), speeds);
     int presses = 0;
     for (int i = 0; i < 400; ++i)

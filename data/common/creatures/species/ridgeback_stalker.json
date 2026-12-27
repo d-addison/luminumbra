@@ -3,6 +3,7 @@
   "id": "ridgeback_stalker",
   "display_name": "Ridgeback Stalker",
   "predator": true,
+  "health": 220,
   "rarity": 0.7,
   "base_color": [
     0.3,
@@ -10,5 +11,24 @@
     0.24
   ],
   "biomes": ["alpine", "tundra", "highlands"],
-  "nocturnal": true
+  "nocturnal": true,
+  "attack": {
+    "notice_mm": 16000,
+    "boldness": 400,
+    "close": 900,
+    "injured": 400,
+    "hungry": 300,
+    "company": 250,
+    "warn_ticks": 90,
+    "windup_ticks": 21,
+    "recover_ticks": 60,
+    "reach_mm": 2100,
+    "chase_ticks": 360,
+    "chase_mm": 30000,
+    "calm_ticks": 1800,
+    "min_health_ppm": 500000,
+    "strike_speed_mm_s": 4200,
+    "strike_mass_g": 3000,
+    "strike_region": "blunt"
+  }
 }

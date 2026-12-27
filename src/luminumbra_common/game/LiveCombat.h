@@ -79,6 +79,35 @@ struct CombatGift {
     std::uint64_t object = 0;
 };
 
+struct CreatureContact {
+    std::array<std::int64_t, 3> from_mm{};
+    std::array<std::int64_t, 3> at_mm{};
+    bool missed = false; // A completed swing. An interruption returns no contact at all.
+};
+
+struct CreatureAttempt {
+    std::uint64_t creature = 0;
+    body::BodyKey target;
+    std::uint64_t tick = 0;
+};
+
+// A creature may supply a fixed contact or decide where it lands after movement and
+// hand strikes. Guards and damage follow the same rules as for a strike by hand.
+struct CreatureStrike {
+    std::uint64_t creature = 0; // the id of its CombatTarget
+    body::BodyKey target;       // an avatar
+    std::array<std::int64_t, 3> from_mm{};
+    std::array<std::int64_t, 3> at_mm{}; // the point of contact
+    std::uint32_t mass_g = 0;            // that moves with the jaw or the claw
+    std::int32_t closing_mm_s = 0;
+    std::uint16_t region = 0; // of the target: 0 body, 1 head, 2 legs
+    body::ItemRegion item = body::ItemRegion::Blunt;
+    std::uint8_t sector = 1; // the side it comes from, like that of a strike by hand
+    std::function<std::optional<CreatureContact>(const body::BodyState&,
+                                                 std::span<const body::BodyImpact>)>
+        resolve{};
+};
+
 // What the arms may read from the world during one tick. Nothing here is
 // written: the host applies the report after the step was published.
 struct CombatWorld {
@@ -93,6 +122,10 @@ struct CombatWorld {
     // Ground claims and gifts spend the same budget. Waiting drops already have a slot.
     const std::deque<Luminumbra::world::GroundObject>* waiting = nullptr;
     std::size_t take_limit = (std::numeric_limits<std::size_t>::max)();
+    std::span<const CreatureStrike> strikes;
+    std::function<bool(
+        const body::BodyProfile&, const body::BodyState&, std::span<const body::BodyImpact>)>
+        lethal{};
 };
 
 struct CombatTake {
@@ -129,16 +162,14 @@ struct CombatReport {
     std::vector<CombatCarry> carried;
     // A creature target has BodyKind::Creature, a loose prop BodyKind::Other.
     std::vector<body::BodyImpact> impacts;
+    std::vector<CreatureAttempt> attempts;
     std::vector<CombatPropRelease> prop_releases;
     std::vector<CombatSpent> spent;
 };
 
-// The strike policy of the live game. A player has no health yet, so nothing
-// could heal a leg: the injury stays out until survival brings one.
-class LiveEffects final : public BodyEffects {
-public:
-    [[nodiscard]] bool Evaluate(const EffectInput& input, body::BodyImpact& out) const override;
-};
+// The strike policy of the live game. An injured leg is part of the published impact:
+// world/BodyHealth.h keeps it and heals it, so the clock of the arms does not store it too.
+class LiveEffects final : public BodyEffects {};
 
 // An acknowledged Up must survive even if no hand writer runs this tick.
 using body::RecordGrabRelease;
@@ -206,6 +237,9 @@ private:
     void Receive(Fighter& fighter);
     void Trace(Fighter& fighter, std::vector<body::RoleContact>& hits) const;
     void Resolve(std::span<const body::RoleContact> group);
+    [[nodiscard]] body::BodyKey BodySource(const body::BodyKey& key) const;
+    void Hurt(Fighter& target, const body::BodyImpact& impact, std::uint8_t sector) const;
+    void StruckByCreatures();
 
     CombatWorld m_world;
     LiveEffects m_effects;

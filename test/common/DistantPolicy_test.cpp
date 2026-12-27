@@ -289,6 +289,59 @@ TEST(DistantPolicyTest, RegisteredSpeciesFolderIsCheckedAndBoundLikeTheDefaultOn
     EXPECT_FALSE(resolve("mygame/animals", second).ok);
 }
 
+TEST(DistantPolicyTest, AnInvalidAttackRefusesTheSessionEvenWithoutAnAuthoredPolicy) {
+    SpeciesIdentityFixture fixture;
+    std::shared_ptr<const DistantPolicy> policy;
+    const auto resolve = [&](const std::string& attack) {
+        fixture.Write("wolf.json", R"({"id":"wolf","predator":true,"attack":)" + attack + "}");
+        return DistantPolicy::LoadSessionPreset(
+            fixture.Preset(), fixture.Root() / "data", true, policy);
+    };
+    ASSERT_TRUE(resolve(R"({"warn_ticks":60})").ok);
+    const auto original = policy;
+    for (const auto* invalid : {R"({"warn_tick":60})",
+                                R"({"warn_ticks":"fast"})",
+                                R"({"warn_ticks":60.5})",
+                                R"({"warn_ticks":0})",
+                                R"({"strike_region":"claw"})",
+                                R"({"chase_mm":1000})",
+                                R"({"chase_mm":13999})"}) {
+        SCOPED_TRACE(invalid);
+        const auto rejected = resolve(invalid);
+        EXPECT_FALSE(rejected.ok);
+        EXPECT_TRUE(rejected.preset_content_hash.empty());
+        EXPECT_EQ(policy, original);
+        std::shared_ptr<const DistantPolicy> legacy;
+        EXPECT_FALSE(DistantPolicy::LoadSessionPreset(
+                         fixture.Preset(), fixture.Root() / "data", false, legacy)
+                         .ok);
+    }
+}
+
+TEST(DistantPolicyTest, BothSessionModesRefuseInvalidHunterDefinitions) {
+    SpeciesIdentityFixture fixture;
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        std::shared_ptr<const DistantPolicy> policy;
+        const auto resolve = [&](const char* document) {
+            fixture.Write("wolf.json", document);
+            return DistantPolicy::LoadSessionPreset(
+                fixture.Preset(), fixture.Root() / "data", regional, policy);
+        };
+        ASSERT_TRUE(resolve(R"({"id":"wolf","predator":true,"attack":{}})").ok);
+        for (const auto* invalid : {R"({"id":"wolf","predator":false,"attack":{}})",
+                                    R"({"id":"wolf","predator":true,"flight":{},"attack":{}})",
+                                    R"({"id":"wolf","predator":true,"attack":{"warn_ticks":})",
+                                    R"({"id":"wolf",,"predator":true,"attack":{}})"}) {
+            SCOPED_TRACE(invalid);
+            const auto refused = resolve(invalid);
+            EXPECT_FALSE(refused.ok);
+            EXPECT_TRUE(refused.preset_content_hash.empty());
+            EXPECT_FALSE(refused.errors.empty());
+        }
+    }
+}
+
 TEST(DistantPolicyTest, RegionalResolutionRejectsLenientSpeciesFallbackAndBadOptionalFile) {
     SpeciesIdentityFixture fixture;
     std::shared_ptr<const DistantPolicy> policy;

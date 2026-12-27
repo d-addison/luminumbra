@@ -3,6 +3,7 @@
   "id": "mire_lurker",
   "display_name": "Mire Lurker",
   "predator": true,
+  "health": 180,
   "rarity": 0.78,
   "base_color": [
     0.24,
@@ -12,5 +13,24 @@
   "biomes": [
     "wetland"
   ],
-  "nocturnal": true
+  "nocturnal": true,
+  "attack": {
+    "notice_mm": 8000,
+    "boldness": 500,
+    "close": 900,
+    "injured": 300,
+    "hungry": 200,
+    "company": 200,
+    "warn_ticks": 75,
+    "windup_ticks": 24,
+    "recover_ticks": 60,
+    "reach_mm": 1700,
+    "chase_ticks": 120,
+    "chase_mm": 8000,
+    "calm_ticks": 1800,
+    "min_health_ppm": 500000,
+    "strike_speed_mm_s": 2800,
+    "strike_mass_g": 3500,
+    "strike_region": "edge"
+  }
 }

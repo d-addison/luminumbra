@@ -492,14 +492,29 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
 
         const CreatureSpecies* species_definition =
             species ? species->Find(cr.species_id) : nullptr;
-        const CreatureAction act = DecideCreatureAction(
-            s, species_definition ? species_definition->brain : CreatureBrainParams{});
+        // An animal that was just hit runs from the place the hit came from, whatever else it
+        // wanted, and a predator does too.
+        const auto* wound = reg.try_get<Comp::CreatureWoundComponent>(e);
+        const bool hurt = wound && wound->flees;
+        // A hunter that deals with a player goes where world/HunterAttacks.h sends it.
+        const auto* threat = reg.try_get<Comp::CreatureThreatComponent>(e);
+        const bool steered = !hurt && threat && threat->steers;
+        const CreatureAction act =
+            hurt ? CreatureAction::Flee
+            : steered
+                ? (threat->stage == Comp::CreatureThreatStage::Leave ? CreatureAction::Wander
+                                                                     : CreatureAction::Hunt)
+                : DecideCreatureAction(
+                      s, species_definition ? species_definition->brain : CreatureBrainParams{});
         cr.last_action = static_cast<int>(act);
 
         float dirx = 0.0f, dirz = 0.0f;
         switch (act) {
             case CreatureAction::Flee:
-                if (found) {
+                if (hurt) {
+                    dirx = sx - wound->from_x;
+                    dirz = sz - wound->from_z;
+                } else if (found) {
                     dirx = sx - tx;
                     dirz = sz - tz;
                 }
@@ -548,6 +563,11 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
                 break;
         }
 
+        if (steered) {
+            dirx = threat->go_x;
+            dirz = threat->go_z;
+        }
+
         // Normalize the action heading to a unit direction so herd flocking (a unit-scale
         // steer) blends in at a comparable weight.
         float adirx = 0.0f, adirz = 0.0f;
@@ -561,8 +581,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         // SAME-ROLE neighbours (from the pre-tick snapshot) so prey flee as a coherent herd
         // (and predators can pack) instead of each moving alone. A lone creature has no
         // same-role neighbour -> zero steer -> behaviour unchanged (keeps the 1v1 tests exact).
-        if (!instinct && (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
-                          act == CreatureAction::Wander)) {
+        if (!instinct && !steered &&
+            (act == CreatureAction::Flee || act == CreatureAction::Hunt ||
+             act == CreatureAction::Wander)) {
             // Radius-query the SAME-ROLE grid for the 3x3 cell block around self (cell size ==
             // neighbour radius, so this is a superset of every neighbour within the cohesion
             // radius; ComputeFlockSteer distance-filters internally exactly as the old full

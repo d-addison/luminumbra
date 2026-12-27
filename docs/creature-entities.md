@@ -238,6 +238,8 @@ underscores in JSON keys; the float-bit suffix rule above applies afterward.
 | `Creature` | `is_predator`, `species_id`, `hunger`, `stamina`, `energy`, `move_speed`, `last_action`, `wish_x`, `wish_z`, `eaten` |
 | `Genome` | `move_speed`, `vigilance`, `hunger_threshold`, `size_scale`, `vision_cos_half_fov`, `vision_range`, `hearing_range`, `age_ticks`, `reproduce_cooldown`, `generation`, `female`, `courting_ticks` |
 | `Mortal` | `age_ticks`, `lifespan_ticks`, `dead` |
+| `Wound` | `health`, `from_x`, `from_z`, `hit_tick` (present only on a hurt creature; `health` is the share left in millionths at `hit_tick`, and it heals with time from there. The species file's `health`, 1 to 100,000 damage points, says how much a hit takes. See [Damage and death](damage-and-death.md)) |
+| `Threat` | `stage`, `since`, `until`, `seen_tick`, `target`, `target_generation`, `aim_x_mm`, `aim_z_mm`, `chase_tick`, `start_x_mm`, `start_z_mm`, `mark_tick`, `mark_x_mm`, `mark_z_mm`, `strike_tick` (present only on a hunter that deals with a player or just left one alone; a save without it loads calm. See [Hunters that attack players](hunter-attacks.md)) |
 | `Decay` | `decay_ticks`, `decay_duration`, `nutrient_released_milli`, `fully_decomposed` |
 | `Thirst` | `thirst`, `wish_x`, `wish_z`, `drinking`, `water_proximity` |
 | `Circadian` | `nocturnal`, `activity` |

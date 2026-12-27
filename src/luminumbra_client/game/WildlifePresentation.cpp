@@ -1,5 +1,6 @@
 #include "game/WildlifePresentation.h"
 
+#include "game/WildlifeState.h"
 #include "luminumbra_common/ai/CreatureBrain.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -37,6 +38,9 @@ constexpr float kPositionSmoothing = 0.05f;
 constexpr float kTeleportDistance = 3.0f;
 constexpr float kTurnRate = 6.0f; // radians per second
 constexpr float kFallSeconds = 0.6f;
+constexpr float kThreatRate = 4.0f;         // per second, from at ease to ready to strike
+constexpr float kThreatHead = 0.7f;         // radians that the head goes down
+constexpr float kThreatLow = 0.2f;          // of the height that the body goes down
 constexpr float kFlightYawRate = 4.0f;      // radians per second a flyer turns to its heading
 constexpr float kAttitudeSmoothing = 0.25f; // seconds to ease banking and pitch
 constexpr float kGravity = 9.81f;           // m/s^2, for the bank of a coordinated turn
@@ -44,7 +48,7 @@ constexpr float kMinPitchSpeed = 0.5f;      // m/s, keeps a hover from pitching 
 
 // Distant animals advance by whole steps with no body, so they are not drawn.
 bool IsDistant(const entt::registry& registry, entt::entity entity) {
-    const auto* coarse = registry.try_get<C::CreatureCoarseComponent>(entity);
+    const auto* coarse = WildlifeState::Read<C::CreatureCoarseComponent>(registry, entity);
     return coarse && coarse->tier != C::CreatureTier::Full;
 }
 
@@ -124,6 +128,42 @@ void UpdateGait(WildlifeMotion& motion, float scale, float dt) {
     motion.walk_time = Wrapped(motion.walk_time + dt * rate, motion.look->rig->walk.duration);
 }
 
+// Shows what a hunter is about to do: it faces the player, lower and lower until it strikes.
+void TrackThreat(WildlifeMotion& motion, const C::CreatureThreatComponent* threat, float dt) {
+    using Stage = C::CreatureThreatStage;
+    float want = 0.0f;
+    if (threat && threat->stage == Stage::Warn)
+        want = 0.6f;
+    else if (threat && threat->stage == Stage::Close)
+        want = 0.4f;
+    else if (threat && threat->stage == Stage::WindUp)
+        want = 1.0f;
+    motion.threat = Approach(motion.threat, want, dt * kThreatRate);
+    if (!threat || threat->stage == Stage::Leave || motion.walking ||
+        (threat->aim_x_mm == 0 && threat->aim_z_mm == 0))
+        return;
+    const float turn = std::remainder(
+        std::atan2(static_cast<float>(threat->aim_x_mm), static_cast<float>(threat->aim_z_mm)) -
+            motion.yaw,
+        glm::two_pi<float>());
+    motion.yaw += std::clamp(turn, -kTurnRate * dt, kTurnRate * dt);
+}
+
+void LowerHead(const anim::Skeleton& skeleton, float angle, anim::Pose& pose) {
+    const auto head = std::ranges::find(
+        skeleton.joints, anim::HashJointName("head"), &anim::SkeletonJoint::nameHash);
+    const auto index = static_cast<std::size_t>(head - skeleton.joints.begin());
+    if (index >= pose.joints.size())
+        return;
+    auto& rotation = pose.joints[index].rotation;
+    const Quat turned = glm::angleAxis(angle, Vec3(1.0f, 0.0f, 0.0f)) *
+                        Quat(rotation[3], rotation[0], rotation[1], rotation[2]);
+    rotation[0] = turned.x;
+    rotation[1] = turned.y;
+    rotation[2] = turned.z;
+    rotation[3] = turned.w;
+}
+
 void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) {
     const auto& rig = *motion.look->rig;
     const auto sample = [&](const anim::AnimationClip& clip, double time) {
@@ -140,6 +180,8 @@ void SampleGait(WildlifeMotion& motion, anim::AnimationPlayerComponent& player) 
                                        sample(rig.walk, motion.walk_time),
                                        motion.walk_weight);
     ApplyProportions(*motion.look, player.pose);
+    if (motion.threat > 0.0f)
+        LowerHead(rig.skeleton, motion.threat * kThreatHead, player.pose);
     anim::ComputeJointPalette(rig.skeleton, player.pose, player.palette);
     motion.pose_age = 0;
 }
@@ -207,7 +249,8 @@ Mat4 DrawOffset(const WildlifeMotion& motion, const C::TransformComponent& trans
         drawn = glm::rotate(drawn, motion.bank, Vec3(0.0f, 0.0f, 1.0f));
         drawn = glm::translate(drawn, -middle);
     }
-    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale);
+    const Vec3 low(1.0f, 1.0f - kThreatLow * motion.threat, 1.0f); // the feet stay on the ground
+    return glm::mat4_cast(glm::inverse(transform.rotation)) * glm::scale(drawn, look.scale * low);
 }
 
 // --- Ants ---
@@ -333,7 +376,7 @@ void DressRegionalWildlife(entt::registry& registry,
             continue;
         }
         // UpdateWildlifePresentation stops drawing a finished carcass; keep it so.
-        const auto* decay = registry.try_get<C::DecayComponent>(entity);
+        const auto* decay = WildlifeState::Read<C::DecayComponent>(registry, entity);
         if ((decay && decay->fully_decomposed) ||
             registry.any_of<C::SkinnedMeshComponent, anim::AnimationPlayerComponent>(entity) ||
             !registry.all_of<C::CreatureComponent, C::TransformComponent>(entity))
@@ -379,14 +422,14 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
 
         float sink = 0.0f;
         if (luminumbra::ai::DecompIsDead(registry, entity)) {
-            const auto* decay = registry.try_get<C::DecayComponent>(entity);
+            const auto* decay = WildlifeState::Read<C::DecayComponent>(registry, entity);
             if (decay && decay->fully_decomposed) {
                 gone.push_back(entity);
                 continue;
             }
             motion.fallen = Approach(motion.fallen, 1.0f, dt / kFallSeconds);
             motion.airborne = false; // a carcass lies where it fell
-            motion.bank = motion.pitch = 0.0f;
+            motion.bank = motion.pitch = motion.threat = 0.0f;
             if (decay && decay->decay_duration > 0) {
                 // Sink into the ground over the second half of decomposition.
                 const float progress = static_cast<float>(decay->decay_ticks) /
@@ -400,13 +443,15 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                 return static_cast<float>(motion.walk_time) / walk;
             };
             const float from = phase();
-            const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
+            const auto* flight = WildlifeState::Read<C::CreatureFlightComponent>(registry, entity);
             TrackFlight(motion, flight, dt);
             StepFlight(motion.flight,
                        motion.look->rig->flight,
                        flight ? flight->mode : C::CreatureFlightMode::Grounded,
                        dt);
             UpdateGait(motion, transform.scale.y, dt);
+            TrackThreat(
+                motion, WildlifeState::Read<C::CreatureThreatComponent>(registry, entity), dt);
             if (contacts && motion.walking && dt > 0.0f)
                 AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
         }
@@ -445,7 +490,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
     for (const auto entity : view) {
         const auto& creature = view.get<const C::CreatureComponent>(entity);
         const auto& transform = view.get<const C::TransformComponent>(entity);
-        const auto* mortal = registry.try_get<C::MortalComponent>(entity);
+        const auto* mortal = WildlifeState::Read<C::MortalComponent>(registry, entity);
         if (creature.eaten || (mortal && mortal->dead != 0) ||
             glm::distance(transform.position, listener) > Audio::AnimalSounds::kCallRangeM)
             continue;
@@ -460,7 +505,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             .hip_height_m =
                 transform.scale.y * (look ? look->centre_height * look->scale.y : kUnmodelledHipM)};
         // Wings only while it is in the air: a flyer on the ground walks and hops like the rest.
-        const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
+        const auto* flight = WildlifeState::Read<C::CreatureFlightComponent>(registry, entity);
         if (look && look->flies && (!flight || C::CreatureIsAirborne(flight)))
             animal.movement = Movement::Wings;
         else if (look && look->can_fly && C::CreatureIsAirborne(flight))
@@ -473,7 +518,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
                 break;
             case Action::Drink: {
                 // The action begins far from the water. Only the drinking itself is heard.
-                const auto* thirst = registry.try_get<C::ThirstComponent>(entity);
+                const auto* thirst = WildlifeState::Read<C::ThirstComponent>(registry, entity);
                 if (thirst && thirst->drinking != 0)
                     animal.doing = Doing::Drinking;
                 break;
@@ -489,6 +534,13 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
                 break;
             default:
                 break;
+        }
+        // Whatever it was doing before.
+        const auto* threat = WildlifeState::Read<C::CreatureThreatComponent>(registry, entity);
+        if (threat && threat->stage != C::CreatureThreatStage::Leave) {
+            animal.doing = Doing::Threatening;
+            if (threat->stage == C::CreatureThreatStage::Warn)
+                animal.warning_tick = threat->since;
         }
         heard.push_back(animal);
     }

@@ -89,6 +89,9 @@ struct WildlifeMotion {
     // The take-off, flight and landing clips of a species that has them; `None` plays the
     // idle and walk clips.
     FlightPlayback flight;
+    // 0 = at ease, 1 = about to strike: head down and body low. A stopgap until the models have
+    // clips for it, see docs/hunter-attacks.md.
+    float threat = 0.0f;
     std::uint32_t pose_age = std::numeric_limits<std::uint32_t>::max(); // frames; max = never
 };
 

@@ -165,6 +165,8 @@ public:
     void clear_simulation_collisions();
     // Const diagnostics, never session hash/save inputs. Counts actual sampled columns.
     std::size_t simulation_collision_sample_count() const;
+    // Const diagnostic, never session hash/save input. Counts Jolt terrain shapes constructed.
+    std::size_t terrain_shape_build_count() const;
     // Host anchors skipped by the last uncached preparation attempt, at most
     // kSimulationOwnerBudget. Reset on clear; tick reuse retains this diagnostic.
     std::size_t simulation_collision_uncovered_owner_count() const;
@@ -207,6 +209,14 @@ public:
     // a key again replaces it. These are engine values, not Jolt bodies, so they
     // add no allocator history and no save content.
     bool register_collision_solid(const body::SolidDescriptor& solid);
+    // First fraction along a segment through static geometry and registered body solids.
+    // Empty means clear. Unpublished simulation columns block at the start.
+    [[nodiscard]] std::optional<float> simulation_hit(const glm::vec3& from,
+                                                      const glm::vec3& to) const;
+    // Owner-thread queries against the canonical terrain and explicit simulation solids.
+    // Independent of both the streamed bodies and the current solver horizon.
+    [[nodiscard]] std::optional<float> authority_hit(const glm::vec3& from,
+                                                     const glm::vec3& to) const;
     bool move_collision_solid(const body::SolidKey& key,
                               const glm::vec3& center,
                               float yaw,
@@ -295,6 +305,14 @@ public:
     glm::vec3 get_avatar_position(std::size_t index) const;
     glm::vec3 get_avatar_velocity(std::size_t index) const;
     bool is_avatar_grounded(std::size_t index) const;
+
+    // Creature capsule from feet up: cylinder half-height + hemispherical caps at both ends.
+    static constexpr float kCreatureCapsuleRadiusM = 0.4f;
+    static constexpr float kCreatureCapsuleHalfHeightM = 0.9f;
+    static constexpr float kCreatureCapsuleOffsetM = 1.3f;
+    static constexpr float kCreatureCapsuleHeightM =
+        kCreatureCapsuleOffsetM + kCreatureCapsuleHalfHeightM + kCreatureCapsuleRadiusM;
+    static constexpr float kCreatureCapsulePaddingM = 0.02f;
 
     // Persistent creatures use separate runtime handles. They never consume a
     // network player slot or take part in the all-player step / owner snapshot.
@@ -478,6 +496,7 @@ public:
 
 private:
     bool capture_player_owner(World::PhysicsOwnerState& output) const;
+    [[nodiscard]] std::optional<float> static_hit(const glm::vec3& from, const glm::vec3& to) const;
     friend class PropIsland;
     void startup_with_workers(unsigned workers);
     [[nodiscard]] bool step_solver(float delta_time);
@@ -496,6 +515,9 @@ private:
                               std::span<const World::PhysicsOwnerState> remaining_frozen = {});
     struct SimulationCollisions;
     std::unique_ptr<SimulationCollisions> m_simulation_collisions;
+    struct RayColumns;
+    mutable std::unique_ptr<RayColumns> m_ray_columns;
+    mutable std::size_t m_terrain_shape_builds = 0;
     // Body collision view state; engine values only, never Jolt bodies.
     struct BodyViewState;
     std::unique_ptr<BodyViewState> m_body_view;

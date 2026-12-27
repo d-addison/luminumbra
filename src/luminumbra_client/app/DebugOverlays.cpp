@@ -216,6 +216,14 @@ void UpdateNeeds(ClientAppContext& app,
     const auto values = app.hud.freeCamera.active()
                             ? std::nullopt
                             : Luminumbra::Client::App::ReadNeeds(*gameSession, game.needsBody);
+    if (auto* const element = uiManager->HostedElement("down_notice")) {
+        auto notice = Luminumbra::Client::App::DownNotice(*gameSession, game.needsBody);
+        if (notice != game.downNotice) {
+            element->SetClass("hidden", notice.empty());
+            element->SetInnerRML(notice);
+            game.downNotice = std::move(notice);
+        }
+    }
     const auto cue =
         Luminumbra::Client::App::UpdateNeedsPanel(*panel, game.needs, values, world, glfwGetTime());
     if (audioManager && !cue.empty())

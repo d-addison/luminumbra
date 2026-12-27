@@ -9,6 +9,7 @@
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyHealth.h"
 #include "luminumbra_common/world/LooseProps.h"
 
 #include <entt/entt.hpp>
@@ -600,6 +601,31 @@ TEST_F(SharedPropTest, EveryPlayerOfASessionSeesTheSameProps) {
     ASSERT_NO_FATAL_FAILURE(Act(1, SessionActionKind::Throw, at + glm::dvec3(0, 1.5, 6)));
     EXPECT_EQ(Answer(1), SessionActionResult::Done);
     EXPECT_FALSE(host->props().HeldBy(Luminumbra::World::SessionBodyKey(1).id));
+    EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
+}
+
+TEST_F(SharedPropTest, ADeadPlayerLetsGoOfItsPropInEveryWorld) {
+    ASSERT_NO_FATAL_FAILURE(Meet(Kinds(), true));
+    ASSERT_NO_FATAL_FAILURE(Act(1, SessionActionKind::PickUp, at));
+    const auto key = Luminumbra::World::SessionBodyKey(1);
+    ASSERT_TRUE(host->props().HeldBy(key.id));
+    const auto feet = host->session->BodyRoster().Find(key)->ledger.state().position_mm;
+    for (auto* world : {host.get(), guest.get()}) {
+        ASSERT_NE(world->session->Health(), nullptr);
+        ASSERT_TRUE(world->session->Health()->Set(key.id, {.health = 1}));
+        ASSERT_TRUE(
+            world->session->StrikeAvatar({.creature = 9,
+                                          .target = key,
+                                          .from_mm = {feet[0], feet[1] + 800, feet[2] + 1200},
+                                          .at_mm = {feet[0], feet[1] + 1000, feet[2] + 200},
+                                          .mass_g = 2'000,
+                                          .closing_mm_s = 5'000}));
+    }
+    ASSERT_NO_FATAL_FAILURE(Both());
+    ASSERT_TRUE(host->session->Health()->Find(key.id)->health.down());
+    EXPECT_FALSE(host->props().HeldBy(key.id));
+    for (int i = 0; i < 40; ++i)
+        ASSERT_NO_FATAL_FAILURE(Both());
     EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
 }
 

@@ -268,6 +268,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyCodec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureBodyMirror.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureFlight.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureWounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreaturePersistence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ai/CreatureTierTransfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
@@ -285,6 +286,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/RuntimeCheckpoint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/LivingDanger.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionActions.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ThrownHits.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ThrownItems.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/SessionRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/SessionAction.cpp
@@ -296,11 +298,14 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPhysics.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionCombat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionPlay.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/GameSessionReturn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/Hearths.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/GrownTrunks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/WorldContainers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LooseProps.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/LoosePropsStep.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/BodyHealth.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/HunterAttacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyNeeds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/BodyPacks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/ScriptModule.cpp

@@ -266,6 +266,110 @@ TEST_F(WildlifePresentation, AVisitedWorldKeepsItsAnimalsAndShowsCopies) {
     EXPECT_FALSE(scene.valid(copy));
 }
 
+TEST_F(WildlifePresentation, AVisitedHunterShowsAndSoundsItsWarningUntilItLetsGo) {
+    entt::registry scene;
+    VisitedAnimals visited;
+    const auto hunter = AddCreature();
+    registry.get<C::CreatureComponent>(hunter).species_id =
+        species.FindByName("gloomstalker")->species_id();
+    registry.emplace<C::CreatureThreatComponent>(hunter).aim_x_mm = 1000;
+    const auto draw = [&] {
+        UpdateVisitedWildlife(visited, scene, registry, &species, library, kFrame, Vec3(0.0f));
+        return AnimalsHeard(scene, species, library, Vec3(0.0f));
+    };
+    const auto heard = draw();
+    ASSERT_EQ(heard.size(), 1u);
+    EXPECT_EQ(heard.front().doing, Audio::AnimalDoing::Threatening);
+    const auto copy = visited.copies.at(hunter);
+    ASSERT_TRUE(scene.all_of<WildlifeMotion>(copy));
+    EXPECT_GT(scene.get<WildlifeMotion>(copy).threat, 0.0f);
+    registry.get<C::CreatureThreatComponent>(hunter).stage = C::CreatureThreatStage::WindUp;
+    draw();
+    ASSERT_TRUE(scene.all_of<C::CreatureThreatComponent>(copy));
+    EXPECT_EQ(scene.get<C::CreatureThreatComponent>(copy).stage, C::CreatureThreatStage::WindUp);
+    registry.remove<C::CreatureThreatComponent>(hunter);
+    const auto quiet = draw();
+    ASSERT_EQ(quiet.size(), 1u);
+    EXPECT_NE(quiet.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_FALSE(scene.all_of<C::CreatureThreatComponent>(copy));
+}
+
+TEST_F(WildlifePresentation, ARepeatWarningAfterRecoveryGrowlsAgain) {
+    entt::registry scene;
+    VisitedAnimals visited;
+    Audio::AnimalSounds sounds;
+    const auto hunter = AddCreature();
+    registry.get<C::CreatureComponent>(hunter).species_id =
+        species.FindByName("gloomstalker")->species_id();
+    const std::string call = "creature_gloomstalker_call";
+    const auto step = [&] {
+        UpdateVisitedWildlife(visited, scene, registry, &species, library, kFrame, Vec3(0.0f));
+        const auto heard = AnimalsHeard(scene, species, library, Vec3(0.0f));
+        return std::pair{heard, sounds.Frame(heard, Vec3(0.0f), kFrame)};
+    };
+
+    // Baseline calm frame.
+    const auto [calm_heard, calm_audio] = step();
+    ASSERT_EQ(calm_heard.size(), 1u);
+    EXPECT_FALSE(calm_heard.front().warning_tick.has_value());
+    EXPECT_TRUE(calm_audio.sounds.empty());
+
+    // First warning at tick 10: growls once.
+    auto& threat = registry.emplace<C::CreatureThreatComponent>(hunter);
+    threat.stage = C::CreatureThreatStage::Warn;
+    threat.since = 10;
+    threat.aim_x_mm = 1000;
+    const auto [warn1_heard, warn1_audio] = step();
+    ASSERT_EQ(warn1_heard.size(), 1u);
+    EXPECT_EQ(warn1_heard.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_EQ(warn1_heard.front().warning_tick, std::optional<std::uint64_t>{10});
+    ASSERT_EQ(warn1_audio.sounds.size(), 1u);
+    EXPECT_EQ(warn1_audio.sounds.front().event, call);
+    EXPECT_EQ(warn1_audio.silenced, std::vector<std::string>{call});
+
+    // Repeated frame in the same warning: no duplicate growl.
+    EXPECT_TRUE(step().second.sounds.empty());
+
+    // Close, wind-up and recover keep Threatening without a new warning tick or extra growl.
+    for (const auto [stage, since] :
+         std::array<std::pair<C::CreatureThreatStage, std::uint64_t>, 3>{
+             {{C::CreatureThreatStage::Close, 70},
+              {C::CreatureThreatStage::WindUp, 85},
+              {C::CreatureThreatStage::Recover, 100}}}) {
+        threat.stage = stage;
+        threat.since = since;
+        const auto [heard, audio] = step();
+        ASSERT_EQ(heard.size(), 1u);
+        EXPECT_EQ(heard.front().doing, Audio::AnimalDoing::Threatening);
+        EXPECT_FALSE(heard.front().warning_tick.has_value());
+        EXPECT_TRUE(audio.sounds.empty());
+        EXPECT_EQ(audio.silenced, std::vector<std::string>{call});
+    }
+
+    // Second warning after recovery at tick 145: growls once again.
+    threat.stage = C::CreatureThreatStage::Warn;
+    threat.since = 145;
+    const auto [warn2_heard, warn2_audio] = step();
+    ASSERT_EQ(warn2_heard.size(), 1u);
+    EXPECT_EQ(warn2_heard.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_EQ(warn2_heard.front().warning_tick, std::optional<std::uint64_t>{145});
+    ASSERT_EQ(warn2_audio.sounds.size(), 1u);
+    EXPECT_EQ(warn2_audio.sounds.front().event, call);
+    EXPECT_EQ(warn2_audio.silenced, std::vector<std::string>{call});
+
+    EXPECT_TRUE(step().second.sounds.empty());
+
+    // Leaving ends Threatening and clears ambient suppression.
+    threat.stage = C::CreatureThreatStage::Leave;
+    threat.since = 205;
+    const auto [leave_heard, leave_audio] = step();
+    ASSERT_EQ(leave_heard.size(), 1u);
+    EXPECT_NE(leave_heard.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_FALSE(leave_heard.front().warning_tick.has_value());
+    EXPECT_TRUE(leave_audio.sounds.empty());
+    EXPECT_TRUE(leave_audio.silenced.empty());
+}
+
 TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) {
     entt::registry scene;
     VisitedAnimals visited;
@@ -680,6 +784,52 @@ TEST_F(WildlifePresentation, AnAnimalSoundsLikeDrinkingOnlyAtTheWater) {
     EXPECT_EQ(doing(), Doing::Quiet) << "still walking to the water";
     thirst.drinking = 1;
     EXPECT_EQ(doing(), Doing::Drinking);
+}
+
+TEST_F(WildlifePresentation, AnAnimalThatWarnsCrouchesTurnsToThePersonAndSoundsLikeIt) {
+    using Doing = Luminumbra::Client::Audio::AnimalDoing;
+    using Stage = C::CreatureThreatStage;
+    const auto entity = AddDressed();
+    Walk(entity, Vec2(0.0f), 30);
+    const auto height = [&] {
+        return registry.get<C::SkinnedMeshComponent>(entity).drawOffset[1][1];
+    };
+    const auto& motion = registry.get<WildlifeMotion>(entity);
+    const float stands = height();
+    registry.emplace<C::CreatureThreatComponent>(entity).aim_x_mm = 5000;
+    Walk(entity, Vec2(0.0f), 120);
+    EXPECT_GT(motion.threat, 0.4f);
+    EXPECT_LT(height(), stands * 0.95f);
+    // To +x, where the person is.
+    const auto& offset = registry.get<C::SkinnedMeshComponent>(entity).drawOffset;
+    const Vec3 forward = glm::normalize(Vec3(offset[2]));
+    EXPECT_GT(std::abs(forward.x), 0.95f);
+    const float warns = motion.threat;
+    registry.get<C::CreatureThreatComponent>(entity).stage = Stage::WindUp;
+    Walk(entity, Vec2(0.0f), 60);
+    EXPECT_GE(motion.threat, warns);
+    registry.remove<C::CreatureThreatComponent>(entity);
+    Walk(entity, Vec2(0.0f), 120);
+    EXPECT_EQ(motion.threat, 0.0f);
+    EXPECT_NEAR(height(), stands, 1e-4f);
+
+    const TableRoot root(TableText());
+    WildlifeLibrary shown;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(LoadWildlife(root.Path(), species, shown, errors));
+    const auto hunter = AddCreature();
+    registry.get<C::CreatureComponent>(hunter).species_id =
+        species.FindByName("tide_grazer")->species_id();
+    registry.get<C::TransformComponent>(hunter).position = Vec3(400.0f, 0.0f, 400.0f);
+    const auto doing = [&] {
+        const auto heard = AnimalsHeard(registry, species, shown, Vec3(400.0f, 0.0f, 400.0f));
+        return heard.size() == 1 ? heard[0].doing : Doing::Sleeping;
+    };
+    EXPECT_EQ(doing(), Doing::Quiet);
+    auto& threat = registry.emplace<C::CreatureThreatComponent>(hunter);
+    EXPECT_EQ(doing(), Doing::Threatening);
+    threat.stage = Stage::Leave;
+    EXPECT_NE(doing(), Doing::Threatening);
 }
 
 TEST(WildlifeFootfalls, NameTheSoundAndDropTheDistant) {

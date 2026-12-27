@@ -65,6 +65,9 @@ struct HudGameState {
     // The body whose needs are shown: the player's own, alone or visiting. 0 for none.
     std::uint64_t needsBody = 0;
     NeedsDisplay needs;
+    DeathCostChoice deathCost;
+    WatchingNotice watching;
+    std::string downNotice;
     Luminumbra::Client::WildlifeCapture wildlifeCapture;
 };
 

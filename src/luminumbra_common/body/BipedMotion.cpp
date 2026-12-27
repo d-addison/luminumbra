@@ -6,7 +6,7 @@
 namespace luminumbra::body {
 namespace {
 constexpr BipedTuning kBalanced{
-    {3600, 6000, 1800, 900}, {1'000'000, 1'111'111, 666'667, 666'667}, 8, 5, {15, 9}, {5, 9}};
+    {3600, 6000, 1400, 600}, {1'000'000, 1'111'111, 333'333, 250'000}, 8, 5, {15, 9}, {5, 9}};
 constexpr BipedTuning kAgile{
     {4200, 7200, 2100, 1200}, {1'166'667, 1'333'333, 777'778, 888'889}, 6, 4, {18, 12}, {4, 7}};
 constexpr BipedTuning kMilsim{

@@ -420,12 +420,88 @@ TEST(WorldSounds, AnimalsAreHeardWhenTheyStartToDoSomething) {
     EXPECT_EQ(run(AnimalDoing::Drinking, 10.0f), Events{"creature_drink"});
     EXPECT_EQ(run(AnimalDoing::Eating, 1.0f), Events{"creature_feed"});
     EXPECT_EQ(run(AnimalDoing::Hunting, 1.0f), Events{}) << "it wavers";
+    EXPECT_EQ(run(AnimalDoing::Threatening, 1.0f), Events{"creature_mire_lurker_call"})
+        << "a warning never waits";
     EXPECT_EQ(run(AnimalDoing::Quiet, 5.0f), Events{});
     animal.species = {};
     EXPECT_EQ(run(AnimalDoing::Hunting, 1.0f), Events{"creature_unknown_call"});
     EXPECT_EQ(run(AnimalDoing::Quiet, 5.0f), Events{});
     animal.position.x = AnimalSounds::kSleepRangeM + 1.0f;
     EXPECT_EQ(run(AnimalDoing::Sleeping, 5.0f), Events{});
+}
+
+TEST(WorldSounds, AWarningSilencesThisFramesAmbientChoiceAndPlaysAgainAfterExit) {
+    AnimalSounds voices;
+    std::vector<std::string> silenced{"previous_call"};
+    const std::array heard{
+        AnimalHeard{.key = 7, .species = "mire_lurker", .doing = AnimalDoing::Threatening}};
+    const std::string call = "creature_mire_lurker_call";
+    int selections = 0;
+    const auto play = [&] {
+        AnimalSoundFrame frame(voices, silenced, true);
+        EXPECT_TRUE(silenced.empty());
+        return frame.Update(heard, glm::vec3(0), 0.016f, [&] {
+            ++selections;
+            EXPECT_EQ(silenced, std::vector<std::string>{call});
+        });
+    };
+    const auto first = play();
+    ASSERT_EQ(first.sounds.size(), 1u);
+    EXPECT_EQ(first.sounds.front().event, call);
+    EXPECT_TRUE(play().sounds.empty());
+    AnimalSoundFrame exit(voices, silenced, false);
+    EXPECT_TRUE(silenced.empty());
+    const auto again = play();
+    ASSERT_EQ(again.sounds.size(), 1u);
+    EXPECT_EQ(again.sounds.front().event, call);
+    EXPECT_EQ(selections, 3);
+}
+
+TEST(WorldSounds, EveryNewWarningGrowlsOnceAcrossRepeatWarnings) {
+    AnimalSounds sounds;
+    AnimalHeard animal{.key = 9, .species = "gloomstalker", .position = {5.0f, 0.0f, 0.0f}};
+    const std::string call = "creature_gloomstalker_call";
+    const auto step = [&](AnimalDoing doing, std::optional<std::uint64_t> warning_tick) {
+        animal.doing = doing;
+        animal.warning_tick = warning_tick;
+        return sounds.Frame(std::array{animal}, glm::vec3(0.0f), 1.0f / 60.0f);
+    };
+
+    // Start calm, then go through warn -> close/wind-up/recover -> second warn -> leave.
+    EXPECT_TRUE(step(AnimalDoing::Quiet, std::nullopt).sounds.empty());
+
+    const auto first_warn = step(AnimalDoing::Threatening, std::uint64_t{100});
+    ASSERT_EQ(first_warn.sounds.size(), 1u);
+    EXPECT_EQ(first_warn.sounds.front().event, call);
+    EXPECT_FLOAT_EQ(Intensity(first_warn.sounds.front()), 1.0f);
+    EXPECT_EQ(first_warn.silenced, std::vector<std::string>{call});
+
+    const auto same_warn = step(AnimalDoing::Threatening, std::uint64_t{100});
+    EXPECT_TRUE(same_warn.sounds.empty());
+    EXPECT_EQ(same_warn.silenced, std::vector<std::string>{call});
+
+    // Close in, wind up and recover stay Threatening with ambient calls silenced and no extra
+    // growl.
+    for (int stage = 0; stage < 3; ++stage) {
+        const auto ongoing = step(AnimalDoing::Threatening, std::nullopt);
+        EXPECT_TRUE(ongoing.sounds.empty()) << stage;
+        EXPECT_EQ(ongoing.silenced, std::vector<std::string>{call}) << stage;
+    }
+
+    // Recovery transitions directly into a new warning with a fresh start tick.
+    const auto second_warn = step(AnimalDoing::Threatening, std::uint64_t{240});
+    ASSERT_EQ(second_warn.sounds.size(), 1u);
+    EXPECT_EQ(second_warn.sounds.front().event, call);
+    EXPECT_FLOAT_EQ(Intensity(second_warn.sounds.front()), 1.0f);
+    EXPECT_EQ(second_warn.silenced, std::vector<std::string>{call});
+
+    const auto same_second_warn = step(AnimalDoing::Threatening, std::uint64_t{240});
+    EXPECT_TRUE(same_second_warn.sounds.empty());
+    EXPECT_EQ(same_second_warn.silenced, std::vector<std::string>{call});
+
+    const auto leaving = step(AnimalDoing::Quiet, std::nullopt);
+    EXPECT_TRUE(leaving.sounds.empty());
+    EXPECT_TRUE(leaving.silenced.empty());
 }
 
 TEST(WorldSounds, ASpeciesWithoutAVoiceOfItsOwnUsesTheUnknownCall) {
@@ -446,6 +522,31 @@ TEST(WorldSounds, ASpeciesWithoutAVoiceOfItsOwnUsesTheUnknownCall) {
             events.insert(sound.event);
     EXPECT_EQ(events, std::set<std::string>{"creature_unknown_call"});
     EXPECT_TRUE(library.Find("creature_unknown_call"));
+}
+
+TEST(WorldSounds, AFirstSightWarningPrecedesEvenAFullChorusOfNearerCalls) {
+    AnimalSounds sounds;
+    std::vector<AnimalHeard> herd;
+    for (std::uint64_t key = 1; key <= AnimalSounds::kMaxVoices; ++key)
+        herd.push_back({.key = key, .species = "tide_grazer", .position = {1.0f, 0.0f, 0.0f}});
+    const glm::vec3 listener(0.0f);
+    (void)sounds.Frame(herd, listener, 0.1f);
+    for (auto& animal : herd)
+        animal.doing = AnimalDoing::Fleeing;
+    herd.push_back({.key = 100,
+                    .species = "mire_lurker",
+                    .position = {12.0f, 0.0f, 0.0f},
+                    .doing = AnimalDoing::Threatening});
+    const auto frame = sounds.Frame(herd, listener, 0.1f);
+    ASSERT_EQ(frame.sounds.size(), AnimalSounds::kMaxVoices);
+    EXPECT_EQ(frame.sounds.front().event, "creature_mire_lurker_call");
+    EXPECT_FLOAT_EQ(Intensity(frame.sounds.front()), 1.0f);
+    EXPECT_EQ(frame.silenced, std::vector<std::string>{"creature_mire_lurker_call"});
+    const auto continuing = sounds.Frame(herd, listener, 0.1f);
+    EXPECT_TRUE(continuing.sounds.empty());
+    EXPECT_EQ(continuing.silenced, frame.silenced);
+    herd.pop_back();
+    EXPECT_TRUE(sounds.Frame(herd, listener, 0.1f).silenced.empty());
 }
 
 TEST(WorldSounds, AStartledHerdIsHeardThroughItsNearest) {

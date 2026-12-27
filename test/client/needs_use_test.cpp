@@ -5,6 +5,7 @@
 #include "luminumbra_client/app/NeedsUse.h"
 
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/world/BodyHealth.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 
 #include <gtest/gtest.h>
@@ -56,6 +57,17 @@ TEST(NeedsDisplayTest, AMealShowsForAMoment) {
     EXPECT_TRUE(display.Update(kRows, {85, 100, 100, 100}, "a", 5)[0].shown);
     EXPECT_FALSE(
         display.Update(kRows, {85, 100, 100, 100}, "a", 1.1 + NeedsDisplay::kShowSeconds)[0].shown);
+}
+
+TEST(NeedsDisplayTest, OnlyARowThatAsksForItShowsAFall) {
+    NeedsDisplay display;
+    const std::vector<NeedRow> rows{{Need::Energy, 25, 10}, {Need::Health, 60, 30, 1}};
+    display.Update(rows, {100, 100, 100, 100, 100}, "a", 0.0);
+    const auto hit = display.Update(rows, {100, 100, 100, 80, 90}, "a", 1.0);
+    EXPECT_FALSE(hit[0].shown);
+    EXPECT_TRUE(hit[1].shown);
+    EXPECT_FALSE(display.Update(rows, {100, 100, 100, 80, 91}, "a", 6.0)[1].shown)
+        << "slow healing stays out of the way";
 }
 
 TEST(NeedsDisplayTest, AValueAtItsLimitDoesNotFlicker) {
@@ -149,7 +161,68 @@ TEST(FoodAtHandTest, OnlyAHungryPlayerWithFoodIsAsked) {
     EXPECT_NEAR(values[1], 60, 1);
     EXPECT_NEAR(values[2], 75, 1) << "dryness, not wetness";
     EXPECT_GT(values[3], 50);
+    EXPECT_EQ(values[4], 100) << "nobody hurt this one";
     EXPECT_FALSE(ReadNeeds(*session, id + 77));
+
+    // The world learns the saved choice, and is asked again only after a while.
+    auto& health = *session->Health();
+    DeathCostChoice choice;
+    EXPECT_FALSE(choice.Update(*session, id, "drop", 1.0)) << "it is so already";
+    EXPECT_EQ(choice.Update(*session, id, "keep", 1.0), 1u);
+    EXPECT_FALSE(choice.Update(*session, id, "keep", 1.1));
+    EXPECT_EQ(choice.Update(*session, id, "keep", 1.1 + DeathCostChoice::kAskSeconds), 1u);
+    ASSERT_EQ(session
+                  ->SubmitCommand("health.death_cost " + std::to_string(id) + " 1",
+                                  {Luminumbra::Commands::EntryPoint::Shortcut,
+                                   Luminumbra::Commands::Authority::Authoritative})
+                  .status,
+              Luminumbra::Commands::Status::Queued);
+    ASSERT_TRUE(tick({}));
+    EXPECT_FALSE(choice.Update(*session, id, "keep", 100.0));
+    EXPECT_FALSE(choice.Update(*session, id + 77, "lose", 100.0));
+
+    // So does the free camera, both ways.
+    WatchingNotice free_camera;
+    EXPECT_FALSE(free_camera.Update(*session, id, false, 1.0)) << "it is so already";
+    EXPECT_FALSE(free_camera.Update(*session, 0, true, 1.0)) << "nobody is there";
+    EXPECT_EQ(free_camera.Update(*session, id, true, 1.0), true);
+    EXPECT_FALSE(free_camera.Update(*session, id, true, 1.1));
+    ASSERT_EQ(session
+                  ->SubmitCommand("hunters.watching " + std::to_string(id) + " 1",
+                                  {Luminumbra::Commands::EntryPoint::Shortcut,
+                                   Luminumbra::Commands::Authority::Authoritative})
+                  .status,
+              Luminumbra::Commands::Status::Queued);
+    ASSERT_TRUE(tick({}));
+    EXPECT_FALSE(free_camera.Update(*session, id, true, 100.0));
+    EXPECT_EQ(free_camera.Update(*session, id, false, 100.0), false);
+
+    // A death is told until the body gets up.
+    EXPECT_EQ(DownNotice(*session, id), "");
+    auto own =
+        Support::Value(health.Find(id) ? std::optional(health.Find(id)->health) : std::nullopt);
+    own.health = 1;
+    ASSERT_TRUE(health.Set(id, own));
+    EXPECT_EQ(Support::Value(ReadNeeds(*session, id))[4], 1) << "not dead yet";
+    ASSERT_TRUE(session->StrikeAvatar({.creature = 9,
+                                       .target = Luminumbra::World::SessionBodyKey(1),
+                                       .from_mm = {100'000, 0, 101'000},
+                                       .at_mm = {100'000, 0, 100'200},
+                                       .mass_g = 2'000,
+                                       .closing_mm_s = 5'000}));
+    ASSERT_TRUE(tick({}));
+    const auto notice = DownNotice(*session, id);
+    EXPECT_NE(notice.find("An animal"), std::string::npos) << notice;
+    EXPECT_NE(notice.find("You keep"), std::string::npos) << notice;
+    EXPECT_NE(notice.find("in 8 s"), std::string::npos) << notice;
+    EXPECT_EQ(Support::Value(ReadNeeds(*session, id))[4], 0);
+}
+
+TEST(DeathCostNamesTest, AnUnknownNameDropsTheGear) {
+    EXPECT_EQ(DeathCostOf("drop"), 0u);
+    EXPECT_EQ(DeathCostOf("keep"), 1u);
+    EXPECT_EQ(DeathCostOf("lose"), 2u);
+    EXPECT_EQ(DeathCostOf("?"), 0u);
 }
 
 } // namespace

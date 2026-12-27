@@ -26,6 +26,7 @@
 #include "DrinkingPlaces.h"
 #include "FarWorldAuthorityProducer.h"
 #include "GrownTrunks.h"
+#include "HunterAttacks.h"
 #include "MarchingCubes.h"
 #include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
@@ -4052,6 +4053,7 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                     MoveCreature(entity, proposed, counts);
                 };
             }
+            luminumbra::ai::AdvanceCreatureWounds(m_registry, current_tick, m_speciesTable.get());
             luminumbra::ai::RunCreatureBrainSystemOnTick(
                 m_registry,
                 static_cast<float>(m_simulationClock.fixed_dt()),
@@ -5192,6 +5194,10 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     auto& preset = prepared.preset;
     auto& saved_preset_json = prepared.preset_json;
     const bool transient = prepared.transient;
+    if (!prepared.options.hunters_attack && !Hunters()) {
+        m_worldOpenError = "Cannot set the hunter rule without the hunters module.";
+        return false;
+    }
     const auto worldPath = prepared.options.save_root / "worlds/saves" / metadata.worldId;
     if (!transient) {
         if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(worldPath)) {
@@ -5233,6 +5239,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     ResetWorldSystems();
     // Modules outlive the world, so their values from the previous one must go.
     RegisteredComponents().Restore(m_registry, {});
+    if (auto* hunters = Hunters())
+        hunters->SetAttackPlayers(prepared.options.hunters_attack);
     if (!m_activeRegionsEnabled)
         m_renderCalendar = WorldCalendar{};
     m_presetContentHash = preset.preset_content_hash;
@@ -5328,9 +5336,17 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // Save world metadata
     if (m_activeRegionsEnabled)
         RestoreWorldClock(m_worldClock);
+    // A player can leave before the first command tick. Publish the chosen rule
+    // with the first metadata, using the same components as a later snapshot.
+    std::string initial_components;
+    if (!transient && !prepared.options.hunters_attack &&
+        !RegisteredComponents().Encode(
+            m_registry, ComponentScope::All, initial_components, m_worldOpenError))
+        return false;
     // Systems, clock and identity are coherent; allow the initial metadata save.
     m_worldUsable = true;
-    if (!transient && !SaveWorldMetadataTo(GetWorldSaveDir(), artifacts)) {
+    if (!transient &&
+        !SaveWorldMetadataTo(GetWorldSaveDir(), artifacts, nullptr, initial_components)) {
         m_worldUsable = false;
         m_worldOpenError = "Could not save the new world's metadata.";
         LUMINUMBRA_CORE_ERROR("{}", m_worldOpenError);
@@ -7540,6 +7556,8 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         return links.Valid(entry, edge);
     };
     luminumbra::game::BipedRoster bipeds;
+    auto load = participant->load;
+    load.condition = participant->condition;
     states.reserve(commands.size());
     for (auto command : commands) {
         const auto tick = entry.ledger.next_tick();
@@ -7548,8 +7566,7 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
         medium.content_hash = body::HashMedium(medium);
         bipeds.Enter(CombatScene({}, {}));
         if (entry.ledger.Admit(command, valid).status != body::AdmitStatus::Accepted ||
-            !bipeds.Add(
-                entry, participant->biped, participant->load, medium, label, token, gather)) {
+            !bipeds.Add(entry, participant->biped, load, medium, label, token, gather)) {
             break;
         }
         body::StepHooks hooks;
@@ -7596,6 +7613,7 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         m_sessionPlayers->m_actions.Settle(m_bodyCombat, PlacedContainers());
     }
     ClearHandRequests();
+    m_strikes.clear();
     HoldUnsteppedBodies(tick);
     // Both a failed launch and a failed placement change the set of valid
     // targets. Observe the host outcome before publishing to hooks or peers.
@@ -9075,7 +9093,8 @@ bool PersistSavedPreset(const fs::path& save_dir,
 
 bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
                                       Persistence::CreatedWorldArtifacts* artifacts,
-                                      const std::string* owner_bytes) const {
+                                      const std::string* owner_bytes,
+                                      const std::string& initial_components) const {
     if (!m_worldUsable || save_dir.empty())
         return RefuseWorldSave("world or metadata destination unavailable");
     if (!HandsSettled())
@@ -9113,9 +9132,17 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
     if (m_activeRegionsEnabled) {
         const auto notifications = CaptureGroundNotifications();
         return Persistence::WorldSaveService::save_metadata_active_regions_and_ground_objects(
-            bytes, m_activeRegionLedger, ground, notifications, save_dir, nullptr, artifacts);
+            bytes,
+            m_activeRegionLedger,
+            ground,
+            notifications,
+            save_dir,
+            nullptr,
+            artifacts,
+            initial_components);
     }
-    return Persistence::WorldSaveService::save_metadata(bytes, save_dir, nullptr, artifacts);
+    return Persistence::WorldSaveService::save_metadata(
+        bytes, save_dir, nullptr, artifacts, initial_components);
 }
 
 // Destination identity, extensions and recovery are resolved by the writer. Only

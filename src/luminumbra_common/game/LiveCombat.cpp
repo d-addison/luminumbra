@@ -133,13 +133,6 @@ bool Attach(SweepShapeSet& shapes, const GripBinding& grip, Vec3i offset) {
 }
 } // namespace
 
-bool LiveEffects::Evaluate(const EffectInput& input, BodyImpact& out) const {
-    if (!BodyEffects::Evaluate(input, out))
-        return false;
-    out.leg_injury = false;
-    return true;
-}
-
 std::optional<CombatKit> CompileCombatKit(const RigGeometry& rig) {
     const int carry = SocketIndex(rig, "grip");
     const int swing = SocketIndex(rig, "swing");
@@ -225,6 +218,9 @@ public:
     [[nodiscard]] bool holding() const {
         return hands.object.valid();
     }
+    [[nodiscard]] bool down() const {
+        return actions->biped.input.load.condition.down;
+    }
     [[nodiscard]] std::uint32_t strike_mass() const {
         return kArmMassG + (holding() ? kItemMassG / 2 : 0);
     }
@@ -293,6 +289,11 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
     RecordGrabRelease(fighter->hands, state.ledger.releases);
     if (profile.physical.mass_g > 0)
         fighter->mass_g = static_cast<std::uint32_t>(profile.physical.mass_g);
+    // The melee clock has already ended the swing. Cancel any throw as well.
+    if (fighter->down()) {
+        fighter->hands.charge = fighter->hands.pending_drop = 0;
+        fighter->hands.ticks = 0;
+    }
     fighter->reacting = fighter->clock.state.reaction;
     // A joined or forecast body has the host's hands on its own older shapes.
     const bool attached = Carries(entry.shapes, kit.carry);
@@ -386,7 +387,7 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
 }
 
 void LiveCombat::Receive(Fighter& a) {
-    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground) {
+    if (a.down() || a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground) {
         return;
     }
     const auto gift = std::ranges::find(m_world.gifts, a.key, &CombatGift::owner);
@@ -439,6 +440,8 @@ LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {
 }
 
 LegalityVerdict LiveCombat::Legal(Fighter& a, const LegalityQuery& query) {
+    if (a.down())
+        return a.Refuse(CustodyReason::InvalidAction);
     const auto& edge = query.queued.edge;
     const auto& melee = a.clock.state;
     const bool strike = a.clock.Owns(edge);
@@ -470,7 +473,7 @@ LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision
             if (!Attach(a.travel_shapes, a.kit->carry, a.before))
                 return SweepFault::ShapeBudget;
         }
-        if (a.holding()) {
+        if (a.holding() && !a.down()) {
             if (!a.release)
                 RecordGrabRelease(a.hands, in.resolved.released);
             a.hands.AdvanceCharge();
@@ -839,23 +842,87 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
                 source.glancing = true;
             else
                 source.clock.state.Stop();
-            source.body->pending.push_back({event.tick, event.id.target, event.recoil_mm_s});
+            source.body->pending.push_back(
+                {event.tick, BodySource(event.id.target), event.recoil_mm_s});
         } else if (!target) {
             // A creature or a prop has no slot in the strike's own hit list. The first
             // contact ends the swing, so one swing never hits it twice.
             source.clock.state.Stop();
         }
-        if (target) {
-            auto& melee = target->clock.state;
-            if (event.defense == Defense::Perfect || event.defense == Defense::Parry)
-                melee.Parried(sector);
-            melee.React(
-                event.reaction, event.duration, event.leg_injury, event.defense == Defense::Broken);
-            auto& cost = target->body->cost;
-            cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + event.guard_cost));
-            if (event.impulse_mm_s != std::array<std::int32_t, 3>{})
-                target->body->pending.push_back({event.tick, c.owner, event.impulse_mm_s});
+        if (target)
+            Hurt(*target, event, sector);
+        m_report.impacts.push_back(event);
+    }
+}
+
+// An impulse names its source only when that is a body in the step. A creature or a prop is none,
+// and a saved session could not resolve the name.
+BodyKey LiveCombat::BodySource(const BodyKey& key) const {
+    const bool known =
+        std::ranges::any_of(m_fighters, [&](const auto& fighter) { return fighter->key == key; });
+    return known ? key : BodyKey{};
+}
+
+void LiveCombat::Hurt(Fighter& target, const BodyImpact& impact, std::uint8_t sector) const {
+    auto& melee = target.clock.state;
+    if (impact.defense == Defense::Perfect || impact.defense == Defense::Parry)
+        melee.Parried(sector);
+    melee.React(impact.reaction, impact.duration, false, impact.defense == Defense::Broken);
+    auto& cost = target.body->cost;
+    cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + impact.guard_cost));
+    if (impact.impulse_mm_s != std::array<std::int32_t, 3>{})
+        target.body->pending.push_back(
+            {impact.tick, BodySource(impact.contact.owner), impact.impulse_mm_s});
+}
+
+// A creature has no arms to sweep, so its strike arrives as one contact. After that it goes
+// through the same rules as a strike by hand.
+void LiveCombat::StruckByCreatures() {
+    for (const auto& strike : m_world.strikes) {
+        auto* target = Find(strike.target);
+        if (!target || !target->body)
+            continue;
+        const auto& state = target->body->end;
+        const auto hit = strike.resolve
+                             ? strike.resolve(state, m_report.impacts)
+                             : std::optional(CreatureContact{strike.from_mm, strike.at_mm});
+        if (!hit)
+            continue;
+        if (hit->missed) {
+            m_report.attempts.push_back({strike.creature, strike.target, state.tick});
+            continue;
         }
+        const Vec3i back{hit->from_mm[0] - hit->at_mm[0], 0, hit->from_mm[2] - hit->at_mm[2]};
+        if (std::abs(back.x) > kSweepLocalRangeMm || std::abs(back.z) > kSweepLocalRangeMm)
+            continue;
+        // A guard only covers the side the body faces.
+        const auto ahead = RotateYaw(RotationOf(state.yaw), target->kit->carry.forward_q15);
+        const bool faced = ahead.x * back.x + ahead.z * back.z > 0;
+        const auto defense = faced ? target->clock.state.Defend(strike.sector) : Defense::Open;
+        RoleContact c;
+        c.owner = {BodyKind::Creature, strike.creature, 1};
+        c.layer = defense == Defense::Open ? ContactLayer::Hurt : ContactLayer::Guard;
+        c.item = strike.item;
+        c.region = strike.region;
+        c.closing_mm_s = strike.closing_mm_s;
+        c.hit.target.kind = CandidateKind::BodyShape;
+        c.hit.target.body = strike.target;
+        c.hit.point_mm = hit->at_mm;
+        if (const auto length = Length(back); length > 0)
+            c.hit.normal = {static_cast<std::int16_t>(RoundDiv(back.x * kQ15One, length)),
+                            0,
+                            static_cast<std::int16_t>(RoundDiv(back.z * kQ15One, length))};
+        const auto stamina = std::max(0, state.stamina - target->body->cost);
+        BodyImpact event;
+        if (!m_effects.Evaluate(
+                {c, defense, strike.mass_g, target->mass_g, static_cast<std::uint16_t>(stamina)},
+                event))
+            continue;
+        event.id = {{c.owner, 0, 0, 0}, strike.target, {}, 0};
+        event.tick = state.tick;
+        if (strike.resolve)
+            m_report.attempts.push_back({strike.creature, strike.target, state.tick});
+        Hurt(*target, event, strike.sector);
         m_report.impacts.push_back(event);
     }
 }
@@ -869,18 +936,20 @@ struct ReportMark {
     std::size_t taken = 0;
     std::size_t carried = 0;
     std::size_t impacts = 0;
+    std::size_t attempts = 0;
     std::size_t prop_releases = 0;
     std::size_t spent = 0;
 };
 
 ReportMark MarkOf(CombatReport& report) {
-    auto& [custody, taken, carried, impacts, prop_releases, spent] = report;
+    auto& [custody, taken, carried, impacts, attempts, prop_releases, spent] = report;
     auto& [traces, transfers] = custody;
     return {traces.size(),
             transfers.size(),
             taken.size(),
             carried.size(),
             impacts.size(),
+            attempts.size(),
             prop_releases.size(),
             spent.size()};
 }
@@ -892,13 +961,14 @@ void CutBack(std::vector<T>& list, std::size_t size) {
 }
 
 void Rewind(CombatReport& report, const ReportMark& mark) {
-    auto& [custody, taken, carried, impacts, prop_releases, spent] = report;
+    auto& [custody, taken, carried, impacts, attempts, prop_releases, spent] = report;
     auto& [traces, transfers] = custody;
     CutBack(traces, mark.traces);
     CutBack(transfers, mark.transfers);
     CutBack(taken, mark.taken);
     CutBack(carried, mark.carried);
     CutBack(impacts, mark.impacts);
+    CutBack(attempts, mark.attempts);
     CutBack(prop_releases, mark.prop_releases);
     CutBack(spent, mark.spent);
 }
@@ -944,6 +1014,7 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
         Resolve({first, end});
         first = end;
     }
+    StruckByCreatures();
     for (auto* fighter : bound) {
         if (fighter->decided && !fighter->attached && fighter->holding())
             m_report.carried.push_back(
@@ -951,11 +1022,17 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
                  fighter->hands.object,
                  GripPose(fighter->kit->carry, fighter->after, fighter->body->end),
                  fighter->body->end.velocity_mm_s});
-        if (fighter->decided || fighter->clock.state != fighter->initial_melee) {
+        auto& melee = fighter->clock.state;
+        auto& end = fighter->body->end;
+        // Health commits after the step. End a lethal tick with no swing in its publication.
+        if (melee.phase != MeleePhase::Ready && m_world.lethal &&
+            m_world.lethal(*fighter->profile, end, m_report.impacts))
+            melee.GoDown();
+        if (fighter->decided || melee != fighter->initial_melee) {
             if (fighter->glancing)
-                fighter->clock.state.Stop();
+                melee.Stop();
             // An unwritable strike keeps the last one.
-            (void)WriteMelee(*fighter->profile, fighter->clock.state, fighter->body->end);
+            (void)WriteMelee(*fighter->profile, melee, end);
         }
         fighter->body = nullptr;
     }

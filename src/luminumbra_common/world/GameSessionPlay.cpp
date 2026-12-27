@@ -2,10 +2,12 @@
 #include "../game/ItemContainers.h"
 #include "../game/SessionWorld.h"
 #include "../game/ThrownItems.h"
+#include "BodyHealth.h"
 #include "BodyNeeds.h"
 #include "BodyPacks.h"
 #include "GameSession.h"
 #include "Hearths.h"
+#include "HunterAttacks.h"
 #include "LivingDanger.h"
 #include "LooseProps.h"
 #include "SessionAction.h"
@@ -107,6 +109,8 @@ struct GameSession::PlayModules {
     Hearths hearths;
     LivingDanger danger;
     BodyNeedsModule needs{hearths, danger};
+    BodyHealthModule health{hearths, needs};
+    HunterAttacks hunters{hearths, health};
     ThrownItems thrown;
     LooseProps props;
     BodyPacks packs;
@@ -128,6 +132,8 @@ bool GameSession::RegisterPlayModules(std::string& error, World::PropKinds prop_
     return m_playModules->hearths.Register(*this, error) &&
            m_playModules->danger.Register(*this, error) &&
            m_playModules->needs.Register(*this, error) &&
+           m_playModules->health.Register(*this, error) &&
+           m_playModules->hunters.Register(*this, error) &&
            m_playModules->thrown.Register(*this, error) &&
            m_playModules->props.Register(*this, error) &&
            m_playModules->packs.Register(*this, error) &&
@@ -170,6 +176,14 @@ ThrownItems* GameSession::Thrown() const {
 
 const BodyNeedsModule* GameSession::Needs() const {
     return m_playModules ? &m_playModules->needs : nullptr;
+}
+
+BodyHealthModule* GameSession::Health() const {
+    return m_playModules ? &m_playModules->health : nullptr;
+}
+
+HunterAttacks* GameSession::Hunters() const {
+    return m_playModules ? &m_playModules->hunters : nullptr;
 }
 
 SessionActionResult GameSession::MayEat(const body::BodyKey& owner,

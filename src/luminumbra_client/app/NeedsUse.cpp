@@ -1,8 +1,11 @@
 #include "NeedsUse.h"
 
+#include "luminumbra_common/body/BodyState.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/world/BodyHealth.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/HunterAttacks.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <algorithm>
@@ -77,11 +80,79 @@ std::optional<NeedValues> ReadNeeds(const world::GameSession& session, std::uint
     const auto* person = own && session.Needs() ? session.Needs()->Find(id) : nullptr;
     if (!person || !entry)
         return std::nullopt;
+    // A living body never shows an empty bar. One without a record is not hurt.
+    const auto* health = session.Health() ? session.Health()->Find(id) : nullptr;
+    const int whole = !health ? 100
+                              : static_cast<int>((std::uint64_t{health->health.health} * 100 +
+                                                  world::kFullHealth - 1) /
+                                                 world::kFullHealth);
     // Stamina is in hundredths of a percent.
     return NeedValues{Percent(person->needs.food),
                       Percent(person->needs.warmth),
                       100 - Percent(person->needs.wetness),
-                      entry->ledger.state().stamina / 100};
+                      entry->ledger.state().stamina / 100,
+                      whole};
+}
+
+std::string DownNotice(const world::GameSession& session, std::uint64_t id) {
+    const auto* person = session.Health() ? session.Health()->Find(id) : nullptr;
+    if (!person || !person->health.down())
+        return {};
+    std::string_view cause = "You died.";
+    switch (person->health.last) {
+        case world::HurtBy::Fall:
+            cause = "You fell too far.";
+            break;
+        case world::HurtBy::Player:
+            cause = "Another player struck you down.";
+            break;
+        case world::HurtBy::Creature:
+            cause = "An animal struck you down.";
+            break;
+        case world::HurtBy::Nothing:
+            break;
+    }
+    std::string_view gear = "What you carried lies where you fell.";
+    if (person->health.cost == world::DeathCost::Keep)
+        gear = "You keep what you carried.";
+    else if (person->health.cost == world::DeathCost::Lose)
+        gear = "What you carried is gone.";
+    constexpr std::uint32_t kSecond = body::kTickDivisor;
+    const auto seconds = (person->health.down_ticks + kSecond - 1) / kSecond;
+    return "<div><strong>" + std::string(cause) + "</strong></div><div>" + std::string(gear) +
+           "</div><div class=\"hud-use-reason\">You return in " + std::to_string(seconds) +
+           " s</div>";
+}
+
+std::uint32_t DeathCostOf(std::string_view name) {
+    const auto found = std::ranges::find(kDeathCostNames, name);
+    return found == kDeathCostNames.end()
+               ? 0
+               : static_cast<std::uint32_t>(found - kDeathCostNames.begin());
+}
+
+std::optional<std::uint32_t> DeathCostChoice::Update(const world::GameSession& session,
+                                                     std::uint64_t body,
+                                                     std::string_view chosen,
+                                                     double now) {
+    const auto* person = session.Health() ? session.Health()->Find(body) : nullptr;
+    const auto cost = DeathCostOf(chosen);
+    if (!person || person->health.down() || now < m_next ||
+        static_cast<std::uint32_t>(person->health.cost) == cost)
+        return std::nullopt;
+    m_next = now + kAskSeconds;
+    return cost;
+}
+
+std::optional<bool> WatchingNotice::Update(const world::GameSession& session,
+                                           std::uint64_t body,
+                                           bool watching,
+                                           double now) {
+    const auto* hunters = session.Hunters();
+    if (body == 0 || !hunters || now < m_next || hunters->watching(body) == watching)
+        return std::nullopt;
+    m_next = now + kAskSeconds;
+    return watching;
 }
 
 const std::vector<NeedsDisplay::Row>& NeedsDisplay::Update(const std::vector<NeedRow>& rows,
@@ -102,7 +173,8 @@ const std::vector<NeedsDisplay::Row>& NeedsDisplay::Update(const std::vector<Nee
         if (!first && level < row.level)
             level = std::min(row.level, LevelOf(rows[i], percent - kRecovered));
         row.worsened = !first && level > row.level;
-        if (!first && (level != row.level || percent >= row.percent + kJump))
+        const bool dropped = rows[i].drop > 0 && percent <= row.percent - rows[i].drop;
+        if (!first && (level != row.level || percent >= row.percent + kJump || dropped))
             m_until[i] = now + kShowSeconds;
         row.level = level;
         row.percent = percent;

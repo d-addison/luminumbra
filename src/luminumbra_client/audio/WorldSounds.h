@@ -220,6 +220,7 @@ enum class AnimalDoing : std::uint8_t {
     Sleeping,
     Fleeing,
     Hunting,
+    Threatening, // a hunter that warns a player: always heard, before any other voice
 };
 
 // Where the sounds of an animal's movement come from. Exactly one source.
@@ -236,6 +237,7 @@ struct AnimalHeard {
     float hip_height_m = 0.5f;
     AnimalMovement movement = AnimalMovement::Derived;
     AnimalDoing doing = AnimalDoing::Quiet;
+    std::optional<std::uint64_t> warning_tick{}; // Start tick of an active Warn stage.
 };
 
 // The distance between two beats of a trot, in which diagonal feet land together, from
@@ -243,12 +245,13 @@ struct AnimalHeard {
 [[nodiscard]] float AnimalStepLength(float hip_height_m, float speed_mps) noexcept;
 
 struct AnimalFrame {
-    std::vector<glm::vec3> steps;   // Derived steps only; the ground names the sound.
-    std::vector<WorldSound> sounds; // Voices and wingbeats.
+    std::vector<glm::vec3> steps;      // Derived steps only; the ground names the sound.
+    std::vector<WorldSound> sounds;    // Voices and wingbeats.
+    std::vector<std::string> silenced; // Ambient calls withheld throughout each warning.
 };
 
-// A voice when an animal starts to flee, hunt, eat, drink or sleep. First sight of an
-// animal is not a change.
+// A voice when an animal starts to flee, hunt, eat, drink, sleep or threaten. First sight of an
+// animal is not a change, unless it threatens.
 class AnimalSounds {
 public:
     static constexpr float kCallRangeM = 50.0f;
@@ -270,9 +273,37 @@ private:
         float phase = 0.0f; // Of the current step or wingbeat.
         float rest_s = 0.0f;
         AnimalDoing doing = AnimalDoing::Quiet;
+        std::optional<std::uint64_t> warning_tick{};
         bool walking = false;
     };
     std::map<std::uint64_t, Seen> m_seen;
+};
+
+// One frame of the living world. Even a paused or scripted frame clears yesterday's
+// suppression. Leaving the world also forgets which animals have already called.
+class AnimalSoundFrame {
+public:
+    AnimalSoundFrame(AnimalSounds& animals, std::vector<std::string>& silenced, bool in_game)
+        : m_animals(animals)
+        , m_silenced(silenced) {
+        m_silenced.clear();
+        if (!in_game)
+            m_animals = {};
+    }
+
+    [[nodiscard]] AnimalFrame Update(std::span<const AnimalHeard> heard,
+                                     const glm::vec3& listener,
+                                     float dt,
+                                     const auto& select_ambient) {
+        auto frame = m_animals.Frame(heard, listener, dt);
+        m_silenced = std::move(frame.silenced);
+        select_ambient();
+        return frame;
+    }
+
+private:
+    AnimalSounds& m_animals;
+    std::vector<std::string>& m_silenced;
 };
 
 // A colony is heard when food reaches the nest.

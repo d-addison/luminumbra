@@ -74,6 +74,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | Document | Description |
 |---|---|
 | [Creature Entities](creature-entities.md) | Creature simulation, perception, rosters, and persistence |
+| [Hunters that attack players](hunter-attacks.md) | When hunting animals warn, attack and leave a player alone |
 | [Destruction](@ref destructible-props) | Fracture sets, sidecars, and structural breakup |
 | [Surface Weather](@ref surface-weather) | Wetness, snow, and weather surface state |
 | [Deterministic Work Budgets](deterministic-work-budgets.md) | Bounded per-tick work and payload profiles ([Telemetry](sim-budget-telemetry.md)) |

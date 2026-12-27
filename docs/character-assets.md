@@ -352,8 +352,8 @@ stand-ins and the own view has no body.
   | `walk` | 1.25 / 1.25 | none of its own, shown below 2 | |
   | `jog` | 3.62 / 3.6 | 3.6 | 1.0 |
   | `run` | 6.04 / 6.0 | 6.0 | 1.0 |
-  | `crouch_walk` | 1.42 / 1.4 | 1.8 | 1.3 |
-  | `crawl` | 0.6 / 0.6 | 0.9 | 1.5 |
+  | `crouch_walk` | 1.42 / 1.4 | 1.4 | 1.0 |
+  | `crawl` | 0.6 / 0.6 | 0.6 | 1.0 |
 
   `tools/assets/character_kit.py` copies
   them from `clip_speeds_m_s` in `<name>.body_rig_source.json`, the character lane's source,

@@ -243,6 +243,11 @@ void MeleeState::Stop() {
     follow = 0;
 }
 
+void MeleeState::GoDown() {
+    Ready(*this);
+    React(Reaction::Knockdown, 2, false, false);
+}
+
 void MeleeState::React(Reaction kind, std::uint8_t duration, bool leg, bool guard_break) {
     if (leg)
         injured = 1;
@@ -284,6 +289,9 @@ bool MeleeClock::Begin(const BodyProfile& profile,
     stamina_ = previous.stamina;
     resources_ = modifiers.stamina_enabled;
     extra_ = static_cast<std::uint8_t>(modifiers.recovery_ticks);
+    // Clear any saved follow-up before advancing recovery can start and charge it.
+    if (load.condition.down)
+        state.GoDown();
     busy_ = Busy(profile, previous) || state.remaining;
     if (state.guard && state.guard_age < 3)
         ++state.guard_age;
