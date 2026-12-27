@@ -367,6 +367,7 @@ TEST_F(RhiVulkanShadow, HeldCastersDrawBeforeTheNextPageReplacesTheirImport) {
     compare_held_runs(
         std::to_array<std::uint32_t>({3, 3}), {{-6.f}, {-3.f}}, std::to_array<unsigned>({1, 3}));
     EXPECT_EQ(lookups, 2u * 2u * ShadowMap::CASCADE_COUNT * pages.size());
+}
 
 TEST_F(RhiVulkanPass, BushShadowBackgroundLifetime) {
     // Use each device's own registry. Lockstep imports images for individual commands.

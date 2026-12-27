@@ -72,6 +72,10 @@ SessionActionKind KindOf(PackAct act) {
             return SessionActionKind::HoldFromPack;
         case PackAct::Eat:
             return SessionActionKind::EatFromPack;
+        case PackAct::Make:
+            return SessionActionKind::MakeItem;
+        case PackAct::Repair:
+            return SessionActionKind::RepairItem;
         case PackAct::Arrange:
             break;
     }

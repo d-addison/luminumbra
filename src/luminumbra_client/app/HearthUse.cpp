@@ -122,12 +122,9 @@ void OfferHeld(const Hearth& hearth, const HearthHands& hands, HearthOffer& offe
 } // namespace
 
 HearthOffer OfferAt(const Hearth& hearth, const HearthHands& hands) {
-    HearthOffer offer{.id = hearth.id,
-                      .state = Hearths::Rules().StateOf(hearth.bed),
-                      .tap = {},
-                      .hold = {},
-                      .other = {},
-                      .reason = {}};
+    HearthOffer offer;
+    offer.id = hearth.id;
+    offer.state = Hearths::Rules().StateOf(hearth.bed);
     const auto possible = [&](HearthAction action) -> std::optional<HearthAction> {
         return Try(hearth, action).ok() ? std::optional(action) : std::nullopt;
     };

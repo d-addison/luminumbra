@@ -685,7 +685,12 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
                                   payload,
                                   flags,
                                   state] = object;
-    [[maybe_unused]] const auto& [condition, made_tick] = state;
+    [[maybe_unused]] const auto& [condition, made_tick, tool_serial, cell] = state;
+    [[maybe_unused]] const auto& [cell_serial,
+                                  cell_charge,
+                                  cell_progress,
+                                  cell_damaged,
+                                  cell_last_turn_plus_one] = cell;
     struct Mutation {
         const char* field;
         void (*mutate)(GroundObject&);
@@ -738,6 +743,34 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
         {"made_tick",
          [](GroundObject& o) {
              o.state.made_tick = 9;
+         }},
+        {"tool_serial",
+         [](GroundObject& o) {
+             o.state.tool_serial = 11;
+         }},
+        {"cell.serial",
+         [](GroundObject& o) {
+             o.state.cell.serial = 13;
+         }},
+        {"cell.charge",
+         [](GroundObject& o) {
+             o.state.cell.serial = 13;
+             o.state.cell.charge = 4;
+         }},
+        {"cell.progress",
+         [](GroundObject& o) {
+             o.state.cell.serial = 13;
+             o.state.cell.progress = 7;
+         }},
+        {"cell.damaged",
+         [](GroundObject& o) {
+             o.state.cell.serial = 13;
+             o.state.cell.damaged = 1;
+         }},
+        {"cell.last_turn_plus_one",
+         [](GroundObject& o) {
+             o.state.cell.serial = 13;
+             o.state.cell.last_turn_plus_one = 5;
          }},
     });
     // Pure store fixtures: no world boot, terrain generation, persistence IO or resim ticks.
