@@ -99,9 +99,15 @@ public:
         : m_cat(catalogue)
         , m_place(place)
         , m_seed(seed)
-        , m_site(site)
+        , m_site(Normalised(site))
         , m_ground(ground)
         , m_place_key(HashName(place.id)) {}
+
+    // Turns of 1 and 5, or -3, are one turn: the same positions, yaws and ids.
+    [[nodiscard]] static PlaceSite Normalised(PlaceSite site) {
+        site.quarter_turns = ((site.quarter_turns % 4) + 4) % 4;
+        return site;
+    }
 
     Arrangement Run(const std::set<std::uint64_t>& taken) {
         m_out.place = m_place.id;
@@ -229,13 +235,20 @@ private:
         return true;
     }
 
-    // Lowest and highest ground under a footprint: the centre and four edge points.
+    // Lowest and highest ground under a footprint: the centre and eight points on its edge, on
+    // the axes and on the diagonals (707 / 1000 is the cosine of 45 degrees). A slope that runs
+    // across a diagonal is seen, and a quarter turn maps the probes onto themselves.
     void GroundSpan(Local at, int radius, std::int64_t& low, std::int64_t& high) const {
+        const std::int64_t d = (static_cast<std::int64_t>(radius) * 707) / 1000;
         const Local probes[] = {at,
                                 {at.x + radius, at.z},
                                 {at.x - radius, at.z},
                                 {at.x, at.z + radius},
-                                {at.x, at.z - radius}};
+                                {at.x, at.z - radius},
+                                {at.x + d, at.z + d},
+                                {at.x + d, at.z - d},
+                                {at.x - d, at.z + d},
+                                {at.x - d, at.z - d}};
         low = high = GroundAt(at);
         for (const auto& p : probes) {
             const std::int64_t g = GroundAt(p);
@@ -421,8 +434,8 @@ private:
                 if (line.id == reaction.near)
                     d2 = DistSqToLine(at, line);
             }
-            // The draw is taken for every reaction so a change of position never shifts later
-            // draws.
+            // Each reaction draws once until one applies; the first that reaches the plant wins
+            // and later ones draw nothing.
             const bool lucky = Draw(rng, 1, 1000) <= reaction.permille;
             if (d2 >= 0 && d2 <= Sq(reaction.radius_mm) && lucky)
                 return reaction.kind;

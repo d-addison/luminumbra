@@ -13,6 +13,9 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <filesystem>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace {
@@ -156,6 +159,121 @@ TEST_F(PlaceItemsTest, AnItemTheCatalogueDoesNotKnowIsCountedAndNotRecorded) {
     const auto result = SpawnPlaceItems(*session, arranged, ledger);
     EXPECT_EQ(result.unknown, 1);
     EXPECT_FALSE(ledger.spawned.contains(unknown_id));
+}
+
+// The ground objects that came from the arranged item things, matched by position.
+struct Spawned {
+    std::int64_t x_mm, y_mm, z_mm;
+    auto operator<=>(const Spawned&) const = default;
+};
+
+TEST_F(PlaceItemsTest, EveryItemRestsWhereTheArrangementPutIt) {
+    const auto arranged = Arranged();
+    const auto ground = Ground();
+    std::multiset<Spawned> wanted;
+    int above = 0;
+    for (const auto& arrangement : arranged) {
+        for (const auto& thing : arrangement.things) {
+            if (thing.kind != places::ThingKind::Item)
+                continue;
+            wanted.insert({thing.x_mm, thing.y_mm, thing.z_mm});
+            above += thing.y_mm > ground(thing.x_mm, thing.z_mm) + 100 ? 1 : 0;
+        }
+    }
+    ASSERT_GT(above, 0) << "the home has items on tables and shelves, well above the ground";
+
+    const std::set<std::uint64_t> old_ids = [&] {
+        std::set<std::uint64_t> ids;
+        for (const auto& [id, object] : session->GetGroundObjects().objects())
+            ids.insert(id);
+        return ids;
+    }();
+    PlaceItemLedger ledger;
+    ASSERT_EQ(SpawnPlaceItems(*session, arranged, ledger).refused, 0);
+
+    std::multiset<Spawned> got;
+    for (const auto& [id, object] : session->GetGroundObjects().objects()) {
+        if (old_ids.contains(id))
+            continue;
+        got.insert({object.x_mm, object.y_mm, object.z_mm});
+        EXPECT_TRUE(object.settled()) << "a placed thing never settles onto the terrain again";
+        EXPECT_EQ(object.despawn_after, 0u) << "a placed thing never ages out";
+    }
+    EXPECT_TRUE(got == wanted) << "the spawned positions are the arranged positions";
+}
+
+TEST_F(PlaceItemsTest, APlacedItemStaysWhileAnOrdinaryDropAgesOut) {
+    auto arranged = Arranged();
+    // A seed item has the shortest despawn time of the catalogue (900 ticks).
+    const auto* seed_item = Items()->FindByName("farming-seed");
+    ASSERT_NE(seed_item, nullptr);
+    std::uint64_t placed_id = 0;
+    for (auto& arrangement : arranged) {
+        for (auto& thing : arrangement.things) {
+            if (thing.kind == places::ThingKind::Item && placed_id == 0) {
+                thing.ref = "farming-seed";
+                placed_id = thing.id;
+            }
+        }
+    }
+    ASSERT_NE(placed_id, 0u);
+    const auto before = session->GetGroundObjects().objects().size();
+    PlaceItemLedger ledger;
+    ASSERT_GE(SpawnPlaceItems(*session, arranged, ledger).spawned, 1);
+    const auto placed_count = session->GetGroundObjects().objects().size();
+    ASSERT_GT(placed_count, before);
+
+    // The control: an ordinary drop of the same item ages out on the same clock.
+    const std::uint64_t dropped = session->SpawnGroundObject(
+        seed_item->type, 1000, 0, 1000, seed_item->despawn_after, seed_item->payload);
+    ASSERT_NE(dropped, 0u);
+    ASSERT_GT(seed_item->despawn_after, 0u);
+    ASSERT_LE(seed_item->despawn_after, 2000u);
+    for (std::uint32_t tick = 0; tick <= seed_item->despawn_after + 5; ++tick)
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    EXPECT_EQ(session->GetGroundObjects().objects().count(dropped), 0u)
+        << "an ordinary drop still ages out";
+    EXPECT_EQ(session->GetGroundObjects().objects().size(), placed_count)
+        << "every placed item is still there";
+    // And the ledger still holds them, so a placed item is never put in twice or lost.
+    EXPECT_EQ(SpawnPlaceItems(*session, arranged, ledger).spawned, 0);
+}
+
+TEST_F(PlaceItemsTest, PlacedItemsKeepHeightAndFlagsThroughASaveAndAJoin) {
+    PlaceItemLedger ledger;
+    const auto arranged = Arranged();
+    ASSERT_GT(SpawnPlaceItems(*session, arranged, ledger).spawned, 0);
+    const auto& store = session->GetGroundObjects();
+    ASSERT_FALSE(store.objects().empty());
+    const std::string bytes = store.serialize();
+    Luminumbra::world::GroundObjectStore read;
+    std::string error;
+    const std::uint64_t next_id = store.objects().rbegin()->first + 1;
+    ASSERT_TRUE(Luminumbra::world::GroundObjectStore::parse(bytes, next_id, read, error)) << error;
+    EXPECT_EQ(read.objects(), store.objects()) << "heights, flags and ages all survive";
+    EXPECT_EQ(read.canonical_bytes(), store.canonical_bytes())
+        << "a joining player's hash sees the same bytes";
+}
+
+TEST_F(PlaceItemsTest, ARefusedSpawnIsCountedAndNotRecorded) {
+    auto arranged = Arranged();
+    std::size_t item_things = 0;
+    for (auto& arrangement : arranged) {
+        for (auto& thing : arrangement.things) {
+            if (thing.kind == places::ThingKind::Item) {
+                thing.x_mm = Luminumbra::world::GroundObjectStore::kMaxCoordinateMm + 1;
+                ++item_things;
+            }
+        }
+    }
+    ASSERT_GT(item_things, 0u);
+    const auto before = session->GetGroundObjects().objects().size();
+    PlaceItemLedger ledger;
+    const auto result = SpawnPlaceItems(*session, arranged, ledger);
+    EXPECT_EQ(result.spawned, 0);
+    EXPECT_EQ(result.refused, static_cast<int>(item_things));
+    EXPECT_TRUE(ledger.spawned.empty()) << "a refused thing may be tried again later";
+    EXPECT_EQ(session->GetGroundObjects().objects().size(), before);
 }
 
 TEST_F(PlaceItemsTest, AWorldWithoutAnItemCatalogueIsLeftAlone) {

@@ -1,7 +1,8 @@
 #pragma once
 
 // Things in a place that a player can pick up are real items: they go into the world through
-// the same ground-object path as harvested food and are picked up like it. Everything else in a
+// the same ground-object path as harvested food and are picked up like it. They stay where they
+// were put, at the arranged height, until a player takes them. Everything else in a
 // place (kit parts, plants, wear) is drawn, never stored.
 //
 // The arrangement itself is never saved. What is saved is the ledger: the ids of the items

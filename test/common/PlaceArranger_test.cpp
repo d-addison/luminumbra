@@ -14,7 +14,9 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -185,6 +187,280 @@ TEST(PlaceData, TheLoaderIsStrict) {
     EXPECT_FALSE(ParseTable(table_json.dump(), table, errors));
 }
 
+bool Refused(const Json& place, const Limits& limits = {}) {
+    Place out;
+    std::vector<std::string> errors;
+    const bool ok = ParsePlace(place.dump(), out, errors, limits);
+    return !ok && !errors.empty();
+}
+
+Json ShippedPlaceJson() {
+    return Json::parse(ReadText(PlacesDir() / "net-mender-home.json"));
+}
+
+TEST(PlaceData, AnIdIsUsedOnceInAPlace) {
+    const Json base = ShippedPlaceJson();
+    Place out;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(ParsePlace(base.dump(), out, errors)) << (errors.empty() ? "" : errors[0]);
+
+    // One repeated id of every kind the place holds.
+    const std::vector<std::pair<const char*, std::function<void(Json&)>>> repeats = {
+        {"spot",
+         [](Json& j) {
+             j["spots"][2]["id"] = j["spots"][1]["id"];
+         }},
+        {"group in one spot",
+         [](Json& j) {
+             j["spots"][1]["groups"][1]["id"] = j["spots"][1]["groups"][0]["id"];
+         }},
+        {"group in two spots",
+         [](Json& j) {
+             j["spots"][2]["groups"][0]["id"] = j["spots"][1]["groups"][0]["id"];
+         }},
+        {"group named like a spot",
+         [](Json& j) {
+             j["spots"][1]["groups"][0]["id"] = "door";
+         }},
+        {"line",
+         [](Json& j) {
+             j["lines"][1]["id"] = j["lines"][0]["id"];
+         }},
+        {"calm area",
+         [](Json& j) {
+             j["calm"][1]["id"] = j["calm"][0]["id"];
+         }},
+        {"hidden spot",
+         [](Json& j) {
+             j["hidden"][1]["id"] = j["hidden"][0]["id"];
+         }},
+        {"plant group",
+         [](Json& j) {
+             j["plant_groups"][1]["id"] = j["plant_groups"][0]["id"];
+         }},
+        {"wear",
+         [](Json& j) {
+             j["wear"][1]["id"] = j["wear"][0]["id"];
+         }},
+        {"view",
+         [](Json& j) {
+             j["views"][1]["id"] = j["views"][0]["id"];
+         }},
+        {"hidden spot named like a group",
+         [](Json& j) {
+             j["hidden"][0]["id"] = j["spots"][1]["groups"][0]["id"];
+         }},
+        {"plant group named like a wear entry",
+         [](Json& j) {
+             j["plant_groups"][0]["id"] = j["wear"][0]["id"];
+         }},
+        {"view named like a line",
+         [](Json& j) {
+             j["views"][0]["id"] = j["lines"][0]["id"];
+         }},
+    };
+    for (const auto& [name, repeat] : repeats) {
+        Json json = base;
+        repeat(json);
+        EXPECT_TRUE(Refused(json)) << name << " repeated";
+    }
+}
+
+TEST(PlaceData, TooManyThingsInOneFileAreRefused) {
+    const Json base = ShippedPlaceJson();
+    // For each cap: the number the file holds, then a limit one below it must refuse the file
+    // and the exact number must still load.
+    struct Cap {
+        const char* name;
+        int Limits::*field;
+        int held;
+    };
+    int groups_in_place = 0, groups_in_spot = 0;
+    for (const auto& spot : base["spots"]) {
+        groups_in_place += static_cast<int>(spot["groups"].size());
+        groups_in_spot = std::max(groups_in_spot, static_cast<int>(spot["groups"].size()));
+    }
+    int reactions = 0;
+    for (const auto& group : base["plant_groups"])
+        reactions = std::max(reactions, static_cast<int>(group["reactions"].size()));
+    const Cap caps[] = {
+        {"spots", &Limits::max_spots, static_cast<int>(base["spots"].size())},
+        {"groups per spot", &Limits::max_groups_per_spot, groups_in_spot},
+        {"groups per place", &Limits::max_groups_per_place, groups_in_place},
+        {"lines", &Limits::max_lines, static_cast<int>(base["lines"].size())},
+        {"calm areas", &Limits::max_calm, static_cast<int>(base["calm"].size())},
+        {"hidden spots", &Limits::max_hidden, static_cast<int>(base["hidden"].size())},
+        {"plant groups", &Limits::max_plant_groups, static_cast<int>(base["plant_groups"].size())},
+        {"reactions", &Limits::max_reactions, reactions},
+        {"wear", &Limits::max_wear, static_cast<int>(base["wear"].size())},
+        {"views", &Limits::max_views, static_cast<int>(base["views"].size())},
+    };
+    for (const auto& cap : caps) {
+        ASSERT_GT(cap.held, 0) << cap.name;
+        Limits fits;
+        fits.*cap.field = cap.held;
+        Place out;
+        std::vector<std::string> errors;
+        EXPECT_TRUE(ParsePlace(base.dump(), out, errors, fits)) << cap.name;
+        Limits one_less;
+        one_less.*cap.field = cap.held - 1;
+        EXPECT_TRUE(Refused(base, one_less)) << cap.name;
+    }
+
+    // A walking line of too many points, and a name list that is too long.
+    Json long_line = base;
+    for (int i = 0; i < 40; ++i)
+        long_line["lines"][0]["points"].push_back(Json::array({1000 + i, 1000}));
+    EXPECT_TRUE(Refused(long_line));
+    Json many_users = base;
+    for (int i = 0; i < 80; ++i)
+        many_users["users"].push_back("user-" + std::to_string(i));
+    EXPECT_TRUE(Refused(many_users));
+
+    const Json table = Json::parse(ReadText(PlacesDir() / "tables" / "home.json"));
+    Table out;
+    std::vector<std::string> errors;
+    Limits small;
+    small.max_entries_per_table = static_cast<int>(table["entries"].size());
+    EXPECT_TRUE(ParseTable(table.dump(), out, errors, small));
+    small.max_entries_per_table -= 1;
+    errors.clear();
+    EXPECT_FALSE(ParseTable(table.dump(), out, errors, small));
+    EXPECT_FALSE(errors.empty());
+}
+
+TEST(PlaceData, WholeNumbersOutsideTheRangeAreRefusedNotWrapped) {
+    // 2^64 - 1 is -1 once it is read as a signed number, which would pass a lower bound.
+    const Json wide = std::uint64_t{18446744073709551615ull};
+    Json place = ShippedPlaceJson();
+    place["making_level"] = wide;
+    EXPECT_TRUE(Refused(place));
+    place = ShippedPlaceJson();
+    place["spots"][0]["x_mm"] = wide;
+    EXPECT_TRUE(Refused(place));
+    place = ShippedPlaceJson();
+    place["extent_mm"][0] = wide;
+    EXPECT_TRUE(Refused(place));
+    place = ShippedPlaceJson();
+    place["lines"][0]["points"][0][0] = wide;
+    EXPECT_TRUE(Refused(place));
+
+    Json table = Json::parse(ReadText(PlacesDir() / "tables" / "home.json"));
+    table["entries"][0]["weight"] = wide;
+    Table out;
+    std::vector<std::string> errors;
+    EXPECT_FALSE(ParseTable(table.dump(), out, errors));
+    EXPECT_FALSE(errors.empty());
+}
+
+// A copy of the shipped data in a folder of its own, for the loader's cross-file rules.
+class PlacesCopy {
+public:
+    PlacesCopy() {
+        static int counter = 0;
+        std::random_device entropy;
+        m_dir = fs::temp_directory_path() /
+                ("places-copy-" + std::to_string(entropy()) + "-" + std::to_string(counter++));
+        fs::remove_all(m_dir);
+        fs::create_directories(m_dir);
+        fs::copy(PlacesDir(), m_dir, fs::copy_options::recursive);
+    }
+    ~PlacesCopy() {
+        std::error_code ignored;
+        fs::remove_all(m_dir, ignored);
+    }
+    PlacesCopy(const PlacesCopy&) = delete;
+    PlacesCopy& operator=(const PlacesCopy&) = delete;
+    const fs::path& dir() const {
+        return m_dir;
+    }
+    bool Loads(std::vector<std::string>& errors) const {
+        Catalogue out;
+        return LoadCatalogue(m_dir, out, errors);
+    }
+    void Write(const fs::path& relative, const Json& json) const {
+        std::ofstream(m_dir / relative, std::ios::binary) << json.dump(2) << "\n";
+    }
+
+private:
+    fs::path m_dir;
+};
+
+TEST(PlaceData, TablesEntriesAndPlacesAreUniqueOverTheFiles) {
+    {
+        PlacesCopy copy;
+        std::vector<std::string> errors;
+        ASSERT_TRUE(copy.Loads(errors)) << (errors.empty() ? "" : errors[0]);
+    }
+    {
+        // A second file with the id of a table that exists.
+        PlacesCopy copy;
+        copy.Write("tables/z-again.json",
+                   Json::parse(ReadText(PlacesDir() / "tables" / "home.json")));
+        std::vector<std::string> errors;
+        EXPECT_FALSE(copy.Loads(errors));
+        EXPECT_FALSE(errors.empty());
+    }
+    {
+        // A new table that reuses one entry id of another table: it would count twice in a draw.
+        PlacesCopy copy;
+        Json home = Json::parse(ReadText(PlacesDir() / "tables" / "home.json"));
+        Json other = Json::parse(ReadText(PlacesDir() / "tables" / "camp.json"));
+        other["id"] = "z-other";
+        other["entries"] = Json::array({home["entries"][0]});
+        copy.Write("tables/z-other.json", other);
+        std::vector<std::string> errors;
+        EXPECT_FALSE(copy.Loads(errors));
+        EXPECT_FALSE(errors.empty());
+    }
+    {
+        // The same place id in two files.
+        PlacesCopy copy;
+        copy.Write("z-again.json", ShippedPlaceJson());
+        std::vector<std::string> errors;
+        EXPECT_FALSE(copy.Loads(errors));
+        EXPECT_FALSE(errors.empty());
+    }
+    {
+        // More files than the shared limits allow.
+        PlacesCopy copy;
+        Json limits = Json::parse(ReadText(PlacesDir() / "limits.json"));
+        limits["counts"]["tables"] = 2;
+        copy.Write("limits.json", limits);
+        std::vector<std::string> errors;
+        EXPECT_FALSE(copy.Loads(errors));
+        EXPECT_FALSE(errors.empty());
+    }
+    {
+        PlacesCopy copy;
+        Json limits = Json::parse(ReadText(PlacesDir() / "limits.json"));
+        limits["counts"]["places"] = 3;
+        copy.Write("limits.json", limits);
+        std::vector<std::string> errors;
+        EXPECT_FALSE(copy.Loads(errors));
+        EXPECT_FALSE(errors.empty());
+    }
+}
+
+TEST(PlaceData, TheSharedFileDecidesTheCaps) {
+    const Json file = Json::parse(ReadText(PlacesDir() / "limits.json"));
+    const auto& counts = file.at("counts");
+    const auto& limits = Shipped().limits;
+    EXPECT_EQ(limits.max_spots, counts.at("spots").get<int>());
+    EXPECT_EQ(limits.max_groups_per_spot, counts.at("groups_per_spot").get<int>());
+    EXPECT_EQ(limits.max_groups_per_place, counts.at("groups_per_place").get<int>());
+    EXPECT_EQ(limits.max_lines, counts.at("lines").get<int>());
+    EXPECT_EQ(limits.max_calm, counts.at("calm").get<int>());
+    EXPECT_EQ(limits.max_hidden, counts.at("hidden").get<int>());
+    EXPECT_EQ(limits.max_plant_groups, counts.at("plant_groups").get<int>());
+    EXPECT_EQ(limits.max_reactions, counts.at("reactions").get<int>());
+    EXPECT_EQ(limits.max_wear, counts.at("wear").get<int>());
+    EXPECT_EQ(limits.max_views, counts.at("views").get<int>());
+    EXPECT_EQ(limits.max_entries_per_table, counts.at("entries_per_table").get<int>());
+    EXPECT_EQ(limits.max_tables, counts.at("tables").get<int>());
+    EXPECT_EQ(limits.max_places, counts.at("places").get<int>());
+}
+
 TEST(PlaceData, ItemEntriesNameCatalogueItemsOnly) {
     const auto names = ItemNames();
     for (const auto& table : Shipped().tables) {
@@ -202,6 +478,27 @@ TEST(PlaceArranger, TheSameInputsGiveTheSameBytes) {
     for (const auto& id : kPlaceIds) {
         EXPECT_EQ(ToJson(At(id, 77)), ToJson(At(id, 77))) << id;
         EXPECT_EQ(ToJson(At(id, 77, Slope)), ToJson(At(id, 77, Slope))) << id;
+    }
+}
+
+// The arrangements are pinned: a saved world arranges its places again from the seed on every
+// load, so a change of the data, of the arranger or of a random stream that moves one thing
+// changes what a player finds in an existing world. When that is meant, move the digests here
+// in the same change and say why. The digest is the name hash of the arrangement JSON for seed 7,
+// the sloped ground and a site that moves and turns the place.
+TEST(PlaceArranger, TheArrangementsAreAPinnedFunctionOfTheirInputs) {
+    const std::map<std::string, std::uint64_t> pinned = {
+        {"net-mender-home", 0x34baf56f2bc94d5aull},
+        {"sifter-camp", 0xdbcb8caffe93da88ull},
+        {"line-fitter-workshop", 0x588f5fb75e38ddd3ull},
+        {"tide-mill-ruin", 0xb4445c86ead7a798ull},
+    };
+    ASSERT_EQ(pinned.size(), kPlaceIds.size());
+    for (const auto& [id, digest] : pinned) {
+        const Place* place = Shipped().FindPlace(id);
+        ASSERT_NE(place, nullptr) << id;
+        const auto arrangement = Arrange(Shipped(), *place, 7, PlaceSite{1000, -2000, 1}, Slope);
+        EXPECT_EQ(HashName(ToJson(arrangement)), digest) << id;
     }
 }
 
@@ -328,26 +625,86 @@ TEST(PlaceArranger, DoorsLinesAndCalmAreasStayClear) {
     }
 }
 
+// Steep grounds that fall in one direction only, 250 mm per metre: a footprint of 150 mm radius
+// spans 75 mm and is over the default sink of 60 mm. The arranger probes the axes, so these are
+// exact for it; a slope along a diagonal is not (reported as open).
+std::int64_t SteepEast(std::int64_t x, std::int64_t) {
+    return x / 4;
+}
+std::int64_t SteepWest(std::int64_t x, std::int64_t) {
+    return -x / 4;
+}
+std::int64_t SteepNorth(std::int64_t, std::int64_t z) {
+    return z / 4;
+}
+std::int64_t SteepSouth(std::int64_t, std::int64_t z) {
+    return -z / 4;
+}
+// The lowest and highest ground under a round footprint, from the ground function alone:
+// the centre, three rings (full, three quarters and half the radius) of sixteen points.
+void SpanOf(const GroundQuery& ground,
+            std::int64_t cx,
+            std::int64_t cz,
+            int radius,
+            std::int64_t& low,
+            std::int64_t& high) {
+    low = high = ground(cx, cz);
+    for (const double scale : {1.0, 0.75, 0.5}) {
+        for (int step = 0; step < 16; ++step) {
+            const double angle = step * 3.14159265358979323846 / 8.0;
+            const auto g = ground(cx + std::llround(std::cos(angle) * radius * scale),
+                                  cz + std::llround(std::sin(angle) * radius * scale));
+            low = std::min(low, g);
+            high = std::max(high, g);
+        }
+    }
+}
+
 TEST(PlaceArranger, NothingFloatsOrSinksOnUnevenGround) {
     const auto& limits = Shipped().limits;
+    // The span a thing sits on is measured here from the ground function, not read back from
+    // what the arranger reports; so a footprint with fewer probes gets caught.
+    int placed_on_steep = 0, placed_on_flat = 0, lifted_things = 0;
     for (const auto& id : kPlaceIds) {
-        for (std::uint64_t seed = 1; seed <= 15; ++seed) {
-            for (const GroundQuery& ground : {GroundQuery(Slope), GroundQuery(Bowl)}) {
+        for (std::uint64_t seed = 1; seed <= 12; ++seed) {
+            placed_on_flat += static_cast<int>(At(id, seed, Flat).things.size());
+            placed_on_steep += static_cast<int>(At(id, seed, SteepEast).things.size());
+        }
+        for (std::uint64_t seed = 1; seed <= 12; ++seed) {
+            for (const GroundQuery& ground : {GroundQuery(Slope),
+                                              GroundQuery(Bowl),
+                                              GroundQuery(SteepEast),
+                                              GroundQuery(SteepWest),
+                                              GroundQuery(SteepNorth),
+                                              GroundQuery(SteepSouth)}) {
                 const auto arrangement = At(id, seed, ground);
                 for (const auto& thing : arrangement.things) {
                     if (thing.on_surface)
                         continue;
-                    EXPECT_LE(thing.y_mm, thing.ground_min_mm + limits.float_tolerance_mm)
-                        << id << " " << thing.ref << " floats";
-                    EXPECT_GE(thing.y_mm, thing.ground_max_mm - thing.sink_mm)
-                        << id << " " << thing.ref << " sinks";
+                    std::int64_t low = 0, high = 0;
+                    SpanOf(ground, thing.x_mm, thing.z_mm, thing.radius_mm, low, high);
+                    EXPECT_LE(thing.y_mm, low + limits.float_tolerance_mm)
+                        << id << " seed " << seed << " " << thing.ref << " floats";
+                    // The arranger samples nine points; a ring point between two of its probes
+                    // can lie a few millimetres further out, which the tolerance allows for.
+                    EXPECT_GE(thing.y_mm, high - thing.sink_mm - limits.float_tolerance_mm)
+                        << id << " seed " << seed << " " << thing.ref << " sinks";
+                    EXPECT_LE(high - low, thing.sink_mm + limits.float_tolerance_mm)
+                        << id << " seed " << seed << " " << thing.ref
+                        << " stands on ground that is too steep for it";
                     const auto centre = ground(thing.x_mm, thing.z_mm);
-                    EXPECT_GE(centre, thing.ground_min_mm);
-                    EXPECT_LE(centre, thing.ground_max_mm);
+                    EXPECT_GE(centre, low);
+                    EXPECT_LE(centre, high);
+                    lifted_things += high - low > limits.float_tolerance_mm ? 1 : 0;
                 }
             }
         }
     }
+    // The check above must have had something to measure: things stand on ground that falls by
+    // more than the float tolerance under their feet ...
+    EXPECT_GT(lifted_things, 20);
+    // ... and ground that is too steep for a thing refuses it instead of sinking or floating it.
+    EXPECT_LT(placed_on_steep, placed_on_flat) << "steep ground leaves fewer things than flat";
 }
 
 TEST(PlaceArranger, ThingsOnAWorkTopRestOnIt) {
@@ -406,6 +763,67 @@ TEST(PlaceArranger, PlantsFormVariedGroupsThatReact) {
                                  << ": no plant shows the use of the place";
         }
     }
+}
+
+TEST(PlaceArranger, QuarterTurnsCountAsTheirRemainder) {
+    const Place& place = *Shipped().FindPlace("sifter-camp");
+    for (int turns = -8; turns <= 8; ++turns) {
+        const int same = ((turns % 4) + 4) % 4;
+        const auto a = Arrange(Shipped(), place, 13, PlaceSite{700, -300, turns}, Slope);
+        const auto b = Arrange(Shipped(), place, 13, PlaceSite{700, -300, same}, Slope);
+        EXPECT_EQ(ToJson(a), ToJson(b)) << turns << " turns are " << same;
+        ASSERT_EQ(a.things.size(), b.things.size());
+        for (const auto& thing : a.things) {
+            EXPECT_GE(thing.yaw_deg, 0);
+            EXPECT_LT(thing.yaw_deg, 360);
+        }
+    }
+}
+
+// Plants on a small catalogue, with buckets so coarse that a group of twelve almost cannot avoid
+// a repeated look unless the arranger looks for another one.
+TEST(PlaceArranger, APlantLookIsNeverRepeatedEvenWhenTheChoicesAreFew) {
+    Catalogue small;
+    small.limits = Shipped().limits;
+    small.limits.age_bucket = 128;            // 2 buckets
+    small.limits.scale_bucket_permille = 300; // 3 buckets over 700..1300
+    small.limits.lean_bucket_deg = 12;        // 2 buckets over -12..12 (plus the edge)
+    Table table;
+    table.id = "few";
+    TableEntry plant;
+    plant.id = "plant-a";
+    plant.kind = ThingKind::Plant;
+    plant.plant = "cupwort";
+    plant.radius_mm = 40;
+    plant.height_mm = 100;
+    table.entries.push_back(plant);
+    small.tables.push_back(table);
+
+    Place place;
+    place.id = "few-plants";
+    place.region = "plains";
+    place.kind = "camp";
+    place.extent_x_mm = place.extent_z_mm = 6000;
+    PlantGroup group;
+    group.id = "patch";
+    group.radius_mm = 5000;
+    group.kinds = {"cupwort"};
+    group.min = group.max = 8;
+    place.plant_groups.push_back(group);
+
+    int placed_total = 0;
+    for (std::uint64_t seed = 1; seed <= 20; ++seed) {
+        const auto arrangement = Arrange(small, place, seed, PlaceSite{}, Flat);
+        std::set<PlantSignature> seen;
+        for (const auto& thing : arrangement.things) {
+            ASSERT_EQ(thing.kind, ThingKind::Plant);
+            EXPECT_TRUE(seen.insert(SignatureOf(thing, small.limits)).second)
+                << "seed " << seed << " repeats a look";
+        }
+        placed_total += static_cast<int>(arrangement.things.size());
+    }
+    // Most of the 160 plants find a place: a repeated look is sent away, not given up on.
+    EXPECT_GT(placed_total, 140);
 }
 
 TEST(PlaceArranger, ThePlantSignatureUsesFloorDivisionForNegativeLean) {
@@ -576,6 +994,48 @@ TEST(PlaceSettings, ThePlacesBlockNamesSitesStrictly) {
     std::vector<std::string> unknown_errors;
     EXPECT_FALSE(CheckSites(unknown, Shipped(), unknown_errors));
     EXPECT_EQ(unknown_errors.size(), 1u);
+}
+
+TEST(PlaceSettings, AnUnsignedNumberBeyondTheRangeIsRefusedNotWrapped) {
+    for (const char* bad : {R"({"sites": [{"place": "p", "x_mm": 18446744073709551615}]})",
+                            R"({"sites": [{"place": "p", "z_mm": 18446744073709551615}]})",
+                            R"({"sites": [{"place": "p", "quarter_turns": 18446744073709551615}]})",
+                            R"({"sites": [{"place": "p", "x_mm": 9223372036854775808}]})"}) {
+        PlaceSettings refused;
+        std::vector<std::string> errors;
+        EXPECT_FALSE(ParsePlaceSettings(bad, refused, errors)) << bad;
+        EXPECT_FALSE(errors.empty()) << bad;
+    }
+}
+
+TEST(PlaceSettings, OnePlaceStandsOnceAtOneSpotAndSitesAreFewEnough) {
+    PlaceSettings settings;
+    std::vector<std::string> errors;
+    // Two sites of one place at different spots are fine; the same spot twice is not.
+    EXPECT_TRUE(ParsePlaceSettings(
+        R"({"sites": [{"place": "sifter-camp", "x_mm": 0, "z_mm": 0},
+                      {"place": "sifter-camp", "x_mm": 40000, "z_mm": 0}]})",
+        settings,
+        errors));
+    PlaceSettings twice;
+    errors.clear();
+    EXPECT_FALSE(ParsePlaceSettings(
+        R"({"sites": [{"place": "sifter-camp", "x_mm": 5, "z_mm": 6, "quarter_turns": 0},
+                      {"place": "sifter-camp", "x_mm": 5, "z_mm": 6, "quarter_turns": 2}]})",
+        twice,
+        errors));
+    EXPECT_FALSE(errors.empty());
+
+    // A place that stands at hundreds of sites is refused, not arranged.
+    std::string many = R"({"sites": [)";
+    for (int i = 0; i < 300; ++i)
+        many += std::string(i ? "," : "") + R"({"place": "sifter-camp", "x_mm": )" +
+                std::to_string(i * 1000) + "}";
+    many += "]}";
+    PlaceSettings flood;
+    errors.clear();
+    EXPECT_FALSE(ParsePlaceSettings(many, flood, errors));
+    EXPECT_FALSE(errors.empty());
 }
 
 } // namespace

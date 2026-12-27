@@ -73,6 +73,21 @@ struct Limits {
     int thing_gap_mm = 40;
     int float_tolerance_mm = 20;
     int sink_default_mm = 60;
+    // Most things one file may hold. Each placement tests every spot, line, calm area and
+    // placed thing, so the arranging cost grows with these numbers.
+    int max_spots = 32;
+    int max_groups_per_spot = 8;
+    int max_groups_per_place = 64;
+    int max_lines = 32;
+    int max_calm = 16;
+    int max_hidden = 16;
+    int max_plant_groups = 16;
+    int max_reactions = 8;
+    int max_wear = 64;
+    int max_views = 16;
+    int max_entries_per_table = 256;
+    int max_tables = 16;
+    int max_places = 64;
 };
 
 struct TableEntry {
@@ -187,12 +202,21 @@ struct Catalogue {
 };
 
 // Each parser appends one message per fault to `errors` and returns false when it found any.
+// ParseTable and ParsePlace refuse more things than `limits` allows. Every id inside one place
+// (spots, groups, lines, calm areas, hidden spots, plant groups, wear, views) is unique.
 bool ParseLimits(std::string_view json, Limits& out, std::vector<std::string>& errors);
-bool ParseTable(std::string_view json, Table& out, std::vector<std::string>& errors);
-bool ParsePlace(std::string_view json, Place& out, std::vector<std::string>& errors);
+bool ParseTable(std::string_view json,
+                Table& out,
+                std::vector<std::string>& errors,
+                const Limits& limits = {});
+bool ParsePlace(std::string_view json,
+                Place& out,
+                std::vector<std::string>& errors,
+                const Limits& limits = {});
 
 // Reads `<dir>/limits.json`, `<dir>/tables/*.json` and `<dir>/*.json`, each in
-// ascending file-name order so the result never depends on directory order.
+// ascending file-name order so the result never depends on directory order. Table ids, entry
+// ids (over all tables) and place ids must be unique over the files.
 bool LoadCatalogue(const std::filesystem::path& places_dir,
                    Catalogue& out,
                    std::vector<std::string>& errors);

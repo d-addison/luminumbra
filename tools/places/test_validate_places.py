@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import copy
+import json
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -211,6 +214,153 @@ class TableFaults(unittest.TestCase):
         table = copy.deepcopy(TABLES["plants"])
         table["entries"][0]["plant"] = "ring-tree"
         self.assertTrue(any("accepted plant" in e for e in table_errors(table)))
+
+
+def place_errors_with(place, limits):
+    report = vp.Report()
+    vp.validate_place(place, TABLES, limits, "p", report)
+    return report.errors
+
+
+class IdsAndCaps(unittest.TestCase):
+    """The rules the C++ loader holds too: one id once in a place, and bounded counts."""
+
+    def setUp(self):
+        self.place = copy.deepcopy(PLACES["net-mender-home"])
+
+    def assertFault(self, text, mutate):
+        mutate(self.place)
+        errors = place_errors(self.place)
+        self.assertTrue(any(text in e for e in errors), f"expected {text!r} in {errors}")
+
+    def test_every_kind_of_id_is_used_once(self):
+        cases = {
+            "group in one spot": lambda p: p["spots"][1]["groups"][1].update(id=p["spots"][1]["groups"][0]["id"]),
+            "group in two spots": lambda p: p["spots"][2]["groups"][0].update(id=p["spots"][1]["groups"][0]["id"]),
+            "group like a spot": lambda p: p["spots"][1]["groups"][0].update(id="door"),
+            "line": lambda p: p["lines"][1].update(id=p["lines"][0]["id"]),
+            "calm": lambda p: p["calm"][1].update(id=p["calm"][0]["id"]),
+            "hidden": lambda p: p["hidden"][1].update(id=p["hidden"][0]["id"]),
+            "plant group": lambda p: p["plant_groups"][1].update(id=p["plant_groups"][0]["id"]),
+            "wear": lambda p: p["wear"][1].update(id=p["wear"][0]["id"]),
+            "view": lambda p: p["views"][1].update(id=p["views"][0]["id"]),
+            "hidden like a group": lambda p: p["hidden"][0].update(id=p["spots"][1]["groups"][0]["id"]),
+            "view like a line": lambda p: p["views"][0].update(id=p["lines"][0]["id"]),
+        }
+        for name, mutate in cases.items():
+            place = copy.deepcopy(PLACES["net-mender-home"])
+            mutate(place)
+            errors = place_errors(place)
+            self.assertTrue(any("already used" in e for e in errors), f"{name}: {errors}")
+
+    def test_the_shipped_counts_are_the_shared_caps(self):
+        self.assertEqual(sorted(LIMITS["counts"]), sorted(vp.COUNT_KEYS))
+        self.assertEqual(vp._caps(LIMITS)["spots"], LIMITS["counts"]["spots"])
+
+    def test_each_cap_refuses_one_more_than_it_allows(self):
+        place = PLACES["net-mender-home"]
+        held = {
+            "spots": len(place["spots"]),
+            "groups_per_spot": max(len(s.get("groups", [])) for s in place["spots"]),
+            "groups_per_place": sum(len(s.get("groups", [])) for s in place["spots"]),
+            "lines": len(place["lines"]),
+            "calm": len(place["calm"]),
+            "hidden": len(place["hidden"]),
+            "plant_groups": len(place["plant_groups"]),
+            "reactions": max(len(g.get("reactions", [])) for g in place["plant_groups"]),
+            "wear": len(place["wear"]),
+            "views": len(place["views"]),
+        }
+        for key, count in held.items():
+            self.assertGreater(count, 0, key)
+            fits = copy.deepcopy(LIMITS)
+            fits["counts"][key] = count
+            self.assertEqual(place_errors_with(copy.deepcopy(place), fits), [], key)
+            tight = copy.deepcopy(LIMITS)
+            tight["counts"][key] = count - 1
+            errors = place_errors_with(copy.deepcopy(place), tight)
+            self.assertTrue(any("at most" in e for e in errors), f"{key}: {errors}")
+
+    def test_a_table_with_too_many_entries_is_refused(self):
+        tight = copy.deepcopy(LIMITS)
+        tight["counts"]["entries_per_table"] = len(TABLES["home"]["entries"]) - 1
+        report = vp.Report()
+        vp.validate_table(copy.deepcopy(TABLES["home"]), tight, ITEMS, "t", report)
+        self.assertTrue(any("at most" in e for e in report.errors), report.errors)
+
+    def test_the_limits_file_must_name_every_cap(self):
+        report = vp.Report()
+        broken = copy.deepcopy(LIMITS)
+        del broken["counts"]["views"]
+        vp.validate_limits(broken, report)
+        self.assertTrue(report.errors)
+        report = vp.Report()
+        broken = copy.deepcopy(LIMITS)
+        broken["counts"]["views"] = 0
+        vp.validate_limits(broken, report)
+        self.assertTrue(report.errors)
+        report = vp.Report()
+        vp.validate_limits(LIMITS, report)
+        self.assertEqual(report.errors, [])
+
+    def test_the_schemas_hold_the_same_caps(self):
+        counts = LIMITS["counts"]
+        place = pc.load_json(pc.ROOT / "docs" / "schemas" / "place.v1.schema.json")
+        table = pc.load_json(pc.ROOT / "docs" / "schemas" / "place-table.v1.schema.json")
+        props = place["properties"]
+        for key, cap in (("spots", "spots"), ("lines", "lines"), ("calm", "calm"),
+                         ("hidden", "hidden"), ("plant_groups", "plant_groups"),
+                         ("wear", "wear"), ("views", "views")):
+            self.assertEqual(props[key]["maxItems"], counts[cap], key)
+        self.assertEqual(place["$defs"]["spot"]["properties"]["groups"]["maxItems"],
+                         counts["groups_per_spot"])
+        self.assertEqual(place["$defs"]["plant_group"]["properties"]["reactions"]["maxItems"],
+                         counts["reactions"])
+        self.assertEqual(table["properties"]["entries"]["maxItems"], counts["entries_per_table"])
+
+
+class AcrossFiles(unittest.TestCase):
+    """Table ids, entry ids and place ids are unique over all the files, as in the loader."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="places-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        shutil.copytree(pc.PLACES_DIR, self.root / "places")
+
+    def errors(self):
+        places = self.root / "places"
+        return vp.validate_all(places, places / "tables", places / "limits.json")
+
+    def write(self, relative, doc):
+        (self.root / "places" / relative).write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_the_copy_is_clean(self):
+        self.assertEqual(self.errors(), [])
+
+    def test_a_table_id_twice(self):
+        self.write("tables/z-again.json", TABLES["home"])
+        self.assertTrue(any("table id" in e for e in self.errors()), self.errors())
+
+    def test_an_entry_id_in_two_tables(self):
+        other = copy.deepcopy(TABLES["camp"])
+        other["id"] = "z-other"
+        other["entries"] = [copy.deepcopy(TABLES["home"]["entries"][0])]
+        self.write("tables/z-other.json", other)
+        self.assertTrue(any("entry id" in e for e in self.errors()), self.errors())
+
+    def test_a_place_id_twice(self):
+        self.write("z-again.json", PLACES["net-mender-home"])
+        self.assertTrue(any("place id" in e for e in self.errors()), self.errors())
+
+    def test_more_files_than_the_caps_allow(self):
+        limits = copy.deepcopy(LIMITS)
+        limits["counts"]["tables"] = 2
+        self.write("limits.json", limits)
+        self.assertTrue(any("table files" in e for e in self.errors()), self.errors())
+        limits["counts"]["tables"] = LIMITS["counts"]["tables"]
+        limits["counts"]["places"] = 3
+        self.write("limits.json", limits)
+        self.assertTrue(any("place files" in e for e in self.errors()), self.errors())
 
 
 if __name__ == "__main__":

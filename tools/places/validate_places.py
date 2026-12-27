@@ -43,6 +43,12 @@ ENTRY_OPTIONAL = ("item", "bundle", "part", "plant", "sink_mm")
 
 MAX_COORD = 200_000
 
+# The caps of data/common/places/limits.json "counts"; the C++ loader reads the same file.
+COUNT_KEYS = ("spots", "groups_per_spot", "groups_per_place", "lines", "calm", "hidden",
+              "plant_groups", "reactions", "wear", "views", "entries_per_table", "tables",
+              "places")
+MAX_NAMES = 64  # most names in one list (users, tags, regions, plant kinds)
+
 
 class Report:
     def __init__(self) -> None:
@@ -79,6 +85,36 @@ def _name(value, pattern, where, report) -> bool:
     return True
 
 
+def _caps(limits) -> dict:
+    """The caps of the shared limits file; a missing or bad file leaves no cap (it is reported
+    once by validate_limits)."""
+    counts = limits.get("counts")
+    out = {key: 1 << 30 for key in COUNT_KEYS}
+    if isinstance(counts, dict):
+        for key in COUNT_KEYS:
+            if pc.is_int(counts.get(key)) and 1 <= counts[key] <= 4096:
+                out[key] = counts[key]
+    return out
+
+
+def validate_limits(limits, report) -> None:
+    counts = limits.get("counts")
+    if not isinstance(counts, dict) or set(counts) != set(COUNT_KEYS):
+        report.add("limits.json", f"counts must hold exactly {COUNT_KEYS}")
+        return
+    for key in COUNT_KEYS:
+        if not pc.is_int(counts[key]) or not 1 <= counts[key] <= 4096:
+            report.add("limits.json", f"counts.{key} must be an integer in 1..4096")
+
+
+def _cap(value, limit, what, where, report) -> bool:
+    """False (and an error) when an array holds more than `limit`; the file is refused whole."""
+    if isinstance(value, list) and len(value) > limit:
+        report.add(where, f"{what} holds {len(value)}, at most {limit} are allowed")
+        return False
+    return True
+
+
 def _tags(value, where, report) -> list:
     if (not isinstance(value, list) or not value or len(value) > 8
             or not all(isinstance(t, str) and TAG.fullmatch(t) for t in value)
@@ -98,6 +134,9 @@ def validate_table(table, limits, items, where, report) -> None:
     _name(table["id"], ID, f"{where}.id", report)
     if not isinstance(table["entries"], list) or not table["entries"]:
         report.add(where, "entries must be a non-empty array")
+        return
+    if not _cap(table["entries"], _caps(limits)["entries_per_table"], "entries",
+                where, report):
         return
     seen = set()
     for index, entry in enumerate(table["entries"]):
@@ -201,6 +240,7 @@ def validate_place(place, tables, limits, where, report) -> None:
         report.add(where, "extent_mm must be [half_x, half_z] in 1000..200000")
         return
     hx, hz = extent
+    caps = _caps(limits)
 
     def inside(x, z, margin=0):
         return abs(x) + margin <= hx and abs(z) + margin <= hz
@@ -218,6 +258,11 @@ def validate_place(place, tables, limits, where, report) -> None:
     if not isinstance(spots, list) or not spots:
         report.add(where, "spots must be a non-empty array")
         return
+    if not _cap(spots, caps["spots"], "spots", where, report):
+        return
+    if not _cap(place["users"], MAX_NAMES, "users", where, report):
+        return
+    group_total = 0
     for index, spot in enumerate(spots):
         at = f"{where}.spots[{index}]"
         if not _keys(spot, SPOT_KEYS[:-2], ("surface_mm", "groups"), at, report):
@@ -230,7 +275,11 @@ def validate_place(place, tables, limits, where, report) -> None:
         _int(spot["yaw_deg"], 0, 359, f"{at}.yaw_deg", report)
         _int(spot["radius_mm"], 300, 6000, f"{at}.radius_mm", report)
         _int(spot.get("surface_mm", 0), 0, 2500, f"{at}.surface_mm", report)
-        for gi, group in enumerate(spot.get("groups", [])):
+        spot_groups = spot.get("groups", [])
+        if not _cap(spot_groups, caps["groups_per_spot"], "groups", at, report):
+            continue
+        group_total += len(spot_groups) if isinstance(spot_groups, list) else 0
+        for gi, group in enumerate(spot_groups):
             gat = f"{at}.groups[{gi}]"
             if not _keys(group, GROUP_KEYS[:-2], ("on", "layers"), gat, report):
                 continue
@@ -258,10 +307,15 @@ def validate_place(place, tables, limits, where, report) -> None:
                 if group["min"] > 0 and len({e["id"] for e in found}) < 3:
                     report.add(gat, f"fewer than 3 table entries match tags {tags} here")
 
+    if group_total > caps["groups_per_place"]:
+        report.add(where, f"groups hold {group_total}, at most {caps['groups_per_place']} "
+                          "are allowed in a place")
     lines = place["lines"]
     if not isinstance(lines, list) or not lines:
         report.add(where, "lines must be a non-empty array")
         lines = []
+    if not _cap(lines, caps["lines"], "lines", where, report):
+        return
     for index, line in enumerate(lines):
         at = f"{where}.lines[{index}]"
         if not _keys(line, LINE_KEYS, (), at, report):
@@ -274,6 +328,10 @@ def validate_place(place, tables, limits, where, report) -> None:
                            and inside(p[0], p[1]) for p in pts)):
             report.add(at, "points must be 2..16 integer [x, z] pairs inside the extent")
 
+    for key, what in (("calm", "calm"), ("hidden", "hidden"), ("plant_groups", "plant_groups"),
+                      ("wear", "wear"), ("views", "views")):
+        if not _cap(place[key], caps[what], key, where, report):
+            return
     for index, calm in enumerate(place["calm"]):
         at = f"{where}.calm[{index}]"
         if _keys(calm, CALM_KEYS, (), at, report):
@@ -323,7 +381,10 @@ def validate_place(place, tables, limits, where, report) -> None:
                 report.add(at, "min must not exceed max")
             if isinstance(kinds, list) and pg["min"] < min(len(kinds), limits["view"]["plant_kinds_min"]):
                 report.add(at, "min must be at least the smaller of the kind count and the plant kinds limit")
-        for ri, reaction in enumerate(pg.get("reactions", [])):
+        pg_reactions = pg.get("reactions", [])
+        if not _cap(pg_reactions, caps["reactions"], "reactions", at, report):
+            continue
+        for ri, reaction in enumerate(pg_reactions):
             rat = f"{at}.reactions[{ri}]"
             if _keys(reaction, REACTION_KEYS, (), rat, report):
                 if reaction["kind"] not in pc.REACTIONS:
@@ -462,17 +523,48 @@ def _validate_geometry(place, tables, limits, where, report) -> None:
 def validate_all(places_dir: Path, tables_dir: Path, limits_path: Path) -> list[str]:
     report = Report()
     limits = pc.load_limits(limits_path)
+    validate_limits(limits, report)
+    caps = _caps(limits)
     items = pc.item_names()
     tables = {}
-    for path in sorted(tables_dir.glob("*.json")):
+    table_ids: dict[str, str] = {}
+    entry_ids: dict[str, str] = {}
+    table_files = sorted(tables_dir.glob("*.json"))
+    if len(table_files) > caps["tables"]:
+        report.add(str(tables_dir), f"{len(table_files)} table files, at most {caps['tables']}")
+    for path in table_files:
         table = pc.load_json(path)
         validate_table(table, limits, items, path.name, report)
-        if isinstance(table, dict) and "entries" in table:
-            tables[path.stem] = table
-    for path in sorted(places_dir.glob("*.json")):
-        if path.name == "limits.json":
+        if not isinstance(table, dict) or not isinstance(table.get("entries"), list):
             continue
-        validate_place(pc.load_json(path), tables, limits, path.name, report)
+        tables[path.stem] = table
+        # A table id, and an entry id over all tables, is used once: a repeated entry would
+        # count twice in every draw.
+        if isinstance(table.get("id"), str):
+            if table["id"] in table_ids:
+                report.add(path.name, f"table id {table['id']!r} is already used by "
+                                      f"{table_ids[table['id']]}")
+            table_ids.setdefault(table["id"], path.name)
+        for index, entry in enumerate(table["entries"]):
+            ident = entry.get("id") if isinstance(entry, dict) else None
+            if not isinstance(ident, str):
+                continue
+            if ident in entry_ids and entry_ids[ident] != path.name:
+                report.add(f"{path.name}.entries[{index}]",
+                           f"entry id {ident!r} is already used in {entry_ids[ident]}")
+            entry_ids.setdefault(ident, path.name)
+    place_ids: dict[str, str] = {}
+    place_files = [p for p in sorted(places_dir.glob("*.json")) if p.name != "limits.json"]
+    if len(place_files) > caps["places"]:
+        report.add(str(places_dir), f"{len(place_files)} place files, at most {caps['places']}")
+    for path in place_files:
+        place = pc.load_json(path)
+        validate_place(place, tables, limits, path.name, report)
+        if isinstance(place, dict) and isinstance(place.get("id"), str):
+            if place["id"] in place_ids:
+                report.add(path.name, f"place id {place['id']!r} is already used by "
+                                      f"{place_ids[place['id']]}")
+            place_ids.setdefault(place["id"], path.name)
     return report.errors
 
 

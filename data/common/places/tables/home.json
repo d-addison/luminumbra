@@ -54,7 +54,6 @@
     {"id": "sealed-jar", "kind": "kit", "tags": ["hidden_find"], "weight": 10, "radius_mm": 120, "height_mm": 120, "layer": "past", "small": true, "support": "any", "level": 0, "regions": ["wetland"], "placeholder": true, "bundle": "places-pending-v1", "part": "sealed_jar"},
     {"id": "carved-token", "kind": "kit", "tags": ["hidden_find"], "weight": 10, "radius_mm": 60, "height_mm": 60, "layer": "past", "small": true, "support": "any", "level": 0, "regions": ["wetland"], "placeholder": true, "bundle": "places-pending-v1", "part": "carved_token"},
     {"id": "bundle-under-board", "kind": "kit", "tags": ["hidden_find"], "weight": 10, "radius_mm": 140, "height_mm": 140, "layer": "past", "small": true, "support": "any", "level": 0, "regions": ["wetland"], "placeholder": true, "bundle": "places-pending-v1", "part": "bundle_under_board"},
-    {"id": "item-hidden-find-farming-seed", "kind": "item", "tags": ["hidden_find"], "weight": 6, "radius_mm": 120, "height_mm": 120, "layer": "past", "small": true, "support": "any", "level": 0, "regions": [], "placeholder": false, "item": "farming-seed"},
     {"id": "item-hidden-find-berries", "kind": "item", "tags": ["hidden_find"], "weight": 6, "radius_mm": 120, "height_mm": 120, "layer": "past", "small": true, "support": "any", "level": 0, "regions": [], "placeholder": false, "item": "berries"}
   ]
 }

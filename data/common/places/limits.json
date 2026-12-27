@@ -24,6 +24,21 @@
     "float_tolerance_mm": 20,
     "sink_default_mm": 60
   },
+  "counts": {
+    "spots": 32,
+    "groups_per_spot": 8,
+    "groups_per_place": 64,
+    "lines": 32,
+    "calm": 16,
+    "hidden": 16,
+    "plant_groups": 16,
+    "reactions": 8,
+    "wear": 64,
+    "views": 16,
+    "entries_per_table": 256,
+    "tables": 16,
+    "places": 64
+  },
   "start_landmark": {
     "path_min_m": 400,
     "path_max_m": 900,

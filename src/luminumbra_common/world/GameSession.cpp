@@ -7865,6 +7865,24 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
                                              std::int64_t z_mm,
                                              std::uint64_t despawn_after,
                                              std::uint32_t payload) {
+    return SpawnGroundObjectWithFlags(type, x_mm, y_mm, z_mm, despawn_after, payload, 0);
+}
+
+std::uint64_t GameSession::SpawnPlacedGroundObject(std::uint32_t type,
+                                                   std::int64_t x_mm,
+                                                   std::int64_t y_mm,
+                                                   std::int64_t z_mm,
+                                                   std::uint32_t payload) {
+    return SpawnGroundObjectWithFlags(type, x_mm, y_mm, z_mm, 0, payload, GroundObject::kSettled);
+}
+
+std::uint64_t GameSession::SpawnGroundObjectWithFlags(std::uint32_t type,
+                                                      std::int64_t x_mm,
+                                                      std::int64_t y_mm,
+                                                      std::int64_t z_mm,
+                                                      std::uint64_t despawn_after,
+                                                      std::uint32_t payload,
+                                                      std::uint16_t flags) {
     if (!m_activeRegionsEnabled)
         return 0;
     if (despawn_after > std::numeric_limits<std::uint32_t>::max()) {
@@ -7882,6 +7900,7 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     candidate.spawn_tick = tick;
     candidate.despawn_after = static_cast<std::uint32_t>(despawn_after);
     candidate.payload = payload;
+    candidate.flags = flags; // kSettled keeps the given height (see SettleGroundObjectOnTerrain)
     if (!m_worldSystem || m_regionFault.has_value() ||
         m_groundObjects.size() >= GroundObjectStore::kMaxObjects ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
@@ -7901,7 +7920,9 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
             return 0;
         }
     }
-    const auto height = GroundHeightMm(candidate);
+    // A resting object keeps its height, so there is nothing to look up.
+    const auto height =
+        candidate.settled() ? std::optional<std::int64_t>{} : GroundHeightMm(candidate);
     if (m_regionFault.has_value())
         return 0;
     std::uint64_t id = 0;

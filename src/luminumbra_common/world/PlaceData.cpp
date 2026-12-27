@@ -17,6 +17,23 @@ using Errors = std::vector<std::string>;
 
 constexpr int kMaxCoord = 200000;
 
+// An integer JSON value in [low, high]. A value above INT64_MAX is read as unsigned, never
+// wrapped into a negative number.
+bool ReadInt(const Json& value, std::int64_t low, std::int64_t high, std::int64_t& out) {
+    if (!value.is_number_integer())
+        return false;
+    if (value.is_number_unsigned()) {
+        const auto number = value.get<std::uint64_t>();
+        if (high < 0 || number > static_cast<std::uint64_t>(high) ||
+            (low > 0 && number < static_cast<std::uint64_t>(low)))
+            return false;
+        out = static_cast<std::int64_t>(number);
+        return true;
+    }
+    out = value.get<std::int64_t>();
+    return out >= low && out <= high;
+}
+
 // Strict reader for one JSON object: every key must be asked for, so an unknown one is an error.
 class Reader {
 public:
@@ -52,13 +69,13 @@ public:
         const Json* value = Find(key, required);
         if (!value)
             return false;
-        if (!value->is_number_integer() || value->get<std::int64_t>() < low ||
-            value->get<std::int64_t>() > high) {
+        std::int64_t number = 0;
+        if (!ReadInt(*value, low, high, number)) {
             Fail(std::string(key) + " must be an integer in " + std::to_string(low) + ".." +
                  std::to_string(high));
             return false;
         }
-        out = static_cast<int>(value->get<std::int64_t>());
+        out = static_cast<int>(number);
         return true;
     }
 
@@ -95,8 +112,8 @@ public:
         if (!value)
             return false;
         out.clear();
-        if (!value->is_array() || (non_empty && value->empty())) {
-            Fail(std::string(key) + " must be an array of names");
+        if (!value->is_array() || (non_empty && value->empty()) || value->size() > 64) {
+            Fail(std::string(key) + " must be an array of at most 64 names");
             return false;
         }
         for (const auto& item : *value) {
@@ -109,14 +126,19 @@ public:
         return true;
     }
 
-    // Returns the array under `key`, or null when absent and optional or wrong.
-    const Json* Array(const char* key, bool required, bool non_empty) {
+    // Returns the array under `key`, or null when absent and optional or wrong or longer than
+    // `max` (an oversized array is refused whole, never walked).
+    const Json* Array(const char* key, bool required, bool non_empty, int max = 1 << 30) {
         m_asked.insert(key);
         const Json* value = Find(key, required);
         if (!value)
             return nullptr;
         if (!value->is_array() || (non_empty && value->empty())) {
             Fail(std::string(key) + " must be " + (non_empty ? "a non-empty " : "an ") + "array");
+            return nullptr;
+        }
+        if (value->size() > static_cast<std::size_t>(max)) {
+            Fail(std::string(key) + " holds more than " + std::to_string(max) + " entries");
             return nullptr;
         }
         return value;
@@ -291,6 +313,23 @@ bool ParseLimits(std::string_view text, Limits& out, Errors& errors) {
         reader.Int("sink_default_mm", 0, 500, out.sink_default_mm);
         reader.Finish();
     }
+    if (const Json* counts = section("counts")) {
+        Reader reader(*counts, "limits.counts", errors);
+        reader.Int("spots", 1, 256, out.max_spots);
+        reader.Int("groups_per_spot", 1, 64, out.max_groups_per_spot);
+        reader.Int("groups_per_place", 1, 512, out.max_groups_per_place);
+        reader.Int("lines", 1, 256, out.max_lines);
+        reader.Int("calm", 1, 256, out.max_calm);
+        reader.Int("hidden", 1, 256, out.max_hidden);
+        reader.Int("plant_groups", 1, 256, out.max_plant_groups);
+        reader.Int("reactions", 1, 64, out.max_reactions);
+        reader.Int("wear", 1, 512, out.max_wear);
+        reader.Int("views", 1, 256, out.max_views);
+        reader.Int("entries_per_table", 1, 4096, out.max_entries_per_table);
+        reader.Int("tables", 1, 256, out.max_tables);
+        reader.Int("places", 1, 1024, out.max_places);
+        reader.Finish();
+    }
     // Used by the offline tools only.
     top.Ask("start_landmark");
     top.Ask("accepted_plants");
@@ -299,7 +338,7 @@ bool ParseLimits(std::string_view text, Limits& out, Errors& errors) {
     return errors.size() == before;
 }
 
-bool ParseTable(std::string_view text, Table& out, Errors& errors) {
+bool ParseTable(std::string_view text, Table& out, Errors& errors, const Limits& limits) {
     const auto before = errors.size();
     Json json;
     if (!Parse(text, json, errors))
@@ -313,7 +352,7 @@ bool ParseTable(std::string_view text, Table& out, Errors& errors) {
         top.Fail("schema must be luminumbra.place-table.v1");
     top.String("id", out.id);
     top.Ask("note");
-    const Json* entries = top.Array("entries", true, true);
+    const Json* entries = top.Array("entries", true, true, limits.max_entries_per_table);
     top.Finish();
     if (!entries)
         return false;
@@ -357,7 +396,7 @@ bool ParseTable(std::string_view text, Table& out, Errors& errors) {
     return errors.size() == before;
 }
 
-bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
+bool ParsePlace(std::string_view text, Place& out, Errors& errors, const Limits& limits) {
     const auto before = errors.size();
     Json json;
     if (!Parse(text, json, errors))
@@ -375,19 +414,17 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
     top.Strings("users", out.users, true, true);
     top.Int("making_level", 1, 3, out.making_level);
     if (const Json* extent = top.Array("extent_mm", true, true)) {
-        if (extent->size() != 2 || !(*extent)[0].is_number_integer() ||
-            !(*extent)[1].is_number_integer() || (*extent)[0].get<std::int64_t>() < 1000 ||
-            (*extent)[0].get<std::int64_t>() > kMaxCoord ||
-            (*extent)[1].get<std::int64_t>() < 1000 ||
-            (*extent)[1].get<std::int64_t>() > kMaxCoord) {
+        std::int64_t half_x = 0, half_z = 0;
+        if (extent->size() != 2 || !ReadInt((*extent)[0], 1000, kMaxCoord, half_x) ||
+            !ReadInt((*extent)[1], 1000, kMaxCoord, half_z)) {
             top.Fail("extent_mm must be [half_x, half_z] in 1000..200000");
         } else {
-            out.extent_x_mm = (*extent)[0].get<int>();
-            out.extent_z_mm = (*extent)[1].get<int>();
+            out.extent_x_mm = static_cast<int>(half_x);
+            out.extent_z_mm = static_cast<int>(half_z);
         }
     }
 
-    if (const Json* spots = top.Array("spots", true, true)) {
+    if (const Json* spots = top.Array("spots", true, true, limits.max_spots)) {
         for (std::size_t i = 0; i < spots->size(); ++i) {
             Reader reader((*spots)[i], "place.spots[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -400,7 +437,8 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
             reader.Int("yaw_deg", 0, 359, spot.yaw_deg);
             reader.Int("radius_mm", 300, 6000, spot.radius_mm);
             reader.Int("surface_mm", 0, 2500, spot.surface_mm, false);
-            if (const Json* groups = reader.Array("groups", false, false)) {
+            if (const Json* groups =
+                    reader.Array("groups", false, false, limits.max_groups_per_spot)) {
                 for (std::size_t g = 0; g < groups->size(); ++g) {
                     Group group;
                     ParseGroup((*groups)[g],
@@ -417,7 +455,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
 
-    if (const Json* lines = top.Array("lines", true, true)) {
+    if (const Json* lines = top.Array("lines", true, true, limits.max_lines)) {
         for (std::size_t i = 0; i < lines->size(); ++i) {
             Reader reader((*lines)[i], "place.lines[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -425,18 +463,19 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
             Line line;
             reader.String("id", line.id);
             reader.Int("width_mm", 400, 4000, line.width_mm);
-            if (const Json* points = reader.Array("points", true, true)) {
+            if (const Json* points = reader.Array("points", true, true, 16)) {
                 if (points->size() < 2 || points->size() > 16)
                     reader.Fail("points must hold 2..16 pairs");
                 for (const auto& p : *points) {
-                    if (!p.is_array() || p.size() != 2 || !p[0].is_number_integer() ||
-                        !p[1].is_number_integer() ||
-                        std::abs(p[0].get<std::int64_t>()) > kMaxCoord ||
-                        std::abs(p[1].get<std::int64_t>()) > kMaxCoord) {
+                    std::int64_t x = 0, z = 0;
+                    if (!p.is_array() || p.size() != 2 ||
+                        !ReadInt(p[0], -kMaxCoord, kMaxCoord, x) ||
+                        !ReadInt(p[1], -kMaxCoord, kMaxCoord, z)) {
                         reader.Fail("points must be integer [x, z] pairs");
                         break;
                     }
-                    line.points.push_back({p[0].get<std::int32_t>(), p[1].get<std::int32_t>()});
+                    line.points.push_back(
+                        {static_cast<std::int32_t>(x), static_cast<std::int32_t>(z)});
                 }
             }
             reader.Finish();
@@ -444,7 +483,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
 
-    if (const Json* calm = top.Array("calm", true, true)) {
+    if (const Json* calm = top.Array("calm", true, true, limits.max_calm)) {
         for (std::size_t i = 0; i < calm->size(); ++i) {
             Reader reader((*calm)[i], "place.calm[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -459,7 +498,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
 
-    if (const Json* hidden = top.Array("hidden", true, true)) {
+    if (const Json* hidden = top.Array("hidden", true, true, limits.max_hidden)) {
         for (std::size_t i = 0; i < hidden->size(); ++i) {
             Reader reader((*hidden)[i], "place.hidden[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -479,7 +518,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
 
-    if (const Json* groups = top.Array("plant_groups", true, false)) {
+    if (const Json* groups = top.Array("plant_groups", true, false, limits.max_plant_groups)) {
         for (std::size_t i = 0; i < groups->size(); ++i) {
             Reader reader((*groups)[i], "place.plant_groups[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -494,7 +533,8 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
             reader.Int("max", 1, 40, group.max);
             if (group.min > group.max)
                 reader.Fail("min exceeds max");
-            if (const Json* reactions = reader.Array("reactions", false, false)) {
+            if (const Json* reactions =
+                    reader.Array("reactions", false, false, limits.max_reactions)) {
                 for (std::size_t r = 0; r < reactions->size(); ++r) {
                     Reader inner((*reactions)[r],
                                  reader.Path(".reactions[" + std::to_string(r) + "]"),
@@ -517,7 +557,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
 
-    if (const Json* wear = top.Array("wear", true, false)) {
+    if (const Json* wear = top.Array("wear", true, false, limits.max_wear)) {
         for (std::size_t i = 0; i < wear->size(); ++i) {
             Reader reader((*wear)[i], "place.wear[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -534,7 +574,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
 
-    if (const Json* views = top.Array("views", true, true)) {
+    if (const Json* views = top.Array("views", true, true, limits.max_views)) {
         for (std::size_t i = 0; i < views->size(); ++i) {
             Reader reader((*views)[i], "place.views[" + std::to_string(i) + "]", errors);
             if (!reader.ok())
@@ -557,18 +597,42 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
     }
     top.Finish();
 
-    // Names that other parts refer to must be unique and must exist.
+    // Every id in a place is unique over all kinds: two things with one id would share one
+    // random stream and one thing id. Names that other parts refer to must also exist.
     std::set<std::string> ids;
+    std::set<std::string> anchors; // spots, lines and calm areas: what wear and reactions name
     const auto claim = [&](const std::string& id) {
         if (!ids.insert(id).second)
             top.Fail("id '" + id + "' is used twice");
     };
-    for (const auto& s : out.spots)
+    for (const auto& s : out.spots) {
         claim(s.id);
-    for (const auto& l : out.lines)
+        anchors.insert(s.id);
+        for (const auto& g : s.groups)
+            claim(g.id);
+    }
+    for (const auto& l : out.lines) {
         claim(l.id);
-    for (const auto& c : out.calm)
+        anchors.insert(l.id);
+    }
+    for (const auto& c : out.calm) {
         claim(c.id);
+        anchors.insert(c.id);
+    }
+    for (const auto& h : out.hidden)
+        claim(h.id);
+    for (const auto& pg : out.plant_groups)
+        claim(pg.id);
+    for (const auto& w : out.wear)
+        claim(w.id);
+    for (const auto& v : out.views)
+        claim(v.id);
+    std::size_t groups = 0;
+    for (const auto& s : out.spots)
+        groups += s.groups.size();
+    if (groups > static_cast<std::size_t>(limits.max_groups_per_place))
+        top.Fail("more than " + std::to_string(limits.max_groups_per_place) +
+                 " groups in one place");
     for (const auto& pg : out.plant_groups) {
         for (const auto& r : pg.reactions) {
             const bool spot = std::any_of(
@@ -580,7 +644,7 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors) {
         }
     }
     for (const auto& w : out.wear) {
-        if (!ids.contains(w.at))
+        if (!anchors.contains(w.at))
             top.Fail("wear at '" + w.at + "' is not a spot, line or calm area");
     }
     return errors.size() == before;
@@ -612,17 +676,52 @@ bool LoadCatalogue(const std::filesystem::path& dir, Catalogue& out, Errors& err
     std::string text;
     if (read(dir / "limits.json", text))
         ParseLimits(text, out.limits, errors);
-    for (const auto& path : listing(dir / "tables")) {
+    // Ids that the arranger tells apart must be unique over all files: a table's id, every
+    // entry id (a repeated entry would be drawn with the weight of each copy) and a place's id
+    // (`FindPlace` would return the first and hide the others).
+    std::set<std::string> table_ids, entry_ids, place_ids;
+    auto tables = listing(dir / "tables");
+    if (tables.size() > static_cast<std::size_t>(out.limits.max_tables)) {
+        errors.push_back("tables: more than " + std::to_string(out.limits.max_tables) + " files");
+        tables.clear();
+    }
+    for (const auto& path : tables) {
         Table table;
-        if (read(path, text) && ParseTable(text, table, errors))
+        if (!read(path, text) || !ParseTable(text, table, errors, out.limits))
+            continue;
+        bool unique = true;
+        if (!table_ids.insert(table.id).second) {
+            errors.push_back(path.string() + ": table id '" + table.id + "' is used twice");
+            unique = false;
+        }
+        for (const auto& entry : table.entries) {
+            if (!entry_ids.insert(entry.id).second) {
+                errors.push_back(path.string() + ": entry id '" + entry.id +
+                                 "' is used twice over the tables");
+                unique = false;
+            }
+        }
+        if (unique)
             out.tables.push_back(std::move(table));
     }
+    std::vector<std::filesystem::path> place_files;
     for (const auto& path : listing(dir)) {
-        if (path.filename() == "limits.json")
-            continue;
+        if (path.filename() != "limits.json")
+            place_files.push_back(path);
+    }
+    if (place_files.size() > static_cast<std::size_t>(out.limits.max_places)) {
+        errors.push_back("places: more than " + std::to_string(out.limits.max_places) + " files");
+        place_files.clear();
+    }
+    for (const auto& path : place_files) {
         Place place;
-        if (read(path, text) && ParsePlace(text, place, errors))
-            out.places.push_back(std::move(place));
+        if (!read(path, text) || !ParsePlace(text, place, errors, out.limits))
+            continue;
+        if (!place_ids.insert(place.id).second) {
+            errors.push_back(path.string() + ": place id '" + place.id + "' is used twice");
+            continue;
+        }
+        out.places.push_back(std::move(place));
     }
     return errors.size() == before;
 }

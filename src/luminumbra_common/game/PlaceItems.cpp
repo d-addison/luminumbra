@@ -53,12 +53,9 @@ SpawnPlaceItems(::Luminumbra::world::GameSession& session,
                 ++result.unknown;
                 continue;
             }
-            if (session.SpawnGroundObject(item->type,
-                                          thing.x_mm,
-                                          thing.y_mm,
-                                          thing.z_mm,
-                                          item->despawn_after,
-                                          item->payload) == 0) {
+            // Placed on purpose: never ages out, and keeps the arranged height (a bench top).
+            if (session.SpawnPlacedGroundObject(
+                    item->type, thing.x_mm, thing.y_mm, thing.z_mm, item->payload) == 0) {
                 ++result.refused;
                 continue;
             }

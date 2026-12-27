@@ -1,5 +1,8 @@
 #include "PlaceSettings.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "nlohmann/json.hpp"
 
 namespace luminumbra::world::places {
@@ -9,6 +12,7 @@ using Json = nlohmann::json;
 using Errors = std::vector<std::string>;
 
 constexpr std::int64_t kMaxCoordMm = 100'000'000; // 100 km from the origin
+constexpr std::size_t kMaxSites = 256;
 
 bool ParseBlock(const Json& block, PlaceSettings& out, Errors& errors) {
     const auto before = errors.size();
@@ -30,6 +34,10 @@ bool ParseBlock(const Json& block, PlaceSettings& out, Errors& errors) {
         errors.emplace_back("places.sites: must be an array");
         return false;
     }
+    if (sites->size() > kMaxSites) {
+        errors.push_back("places.sites: more than " + std::to_string(kMaxSites) + " sites");
+        return false;
+    }
     int index = 0;
     for (const auto& item : *sites) {
         const std::string where = "places.sites[" + std::to_string(index++) + "]";
@@ -43,12 +51,18 @@ bool ParseBlock(const Json& block, PlaceSettings& out, Errors& errors) {
                 setting.place = value.get<std::string>();
             } else if ((key == "x_mm" || key == "z_mm" || key == "quarter_turns") &&
                        value.is_number_integer()) {
-                const std::int64_t v = value.get<std::int64_t>();
+                // A number above INT64_MAX would wrap to a small negative one: it is out of range.
+                const bool wide =
+                    value.is_number_unsigned() &&
+                    value.get<std::uint64_t>() >
+                        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+                const std::int64_t v =
+                    wide ? std::numeric_limits<std::int64_t>::max() : value.get<std::int64_t>();
                 if (key == "quarter_turns") {
-                    if (v < 0 || v > 3)
+                    if (wide || v < 0 || v > 3)
                         errors.push_back(where + ": quarter_turns must be 0..3");
                     setting.site.quarter_turns = static_cast<int>(v);
-                } else if (v < -kMaxCoordMm || v > kMaxCoordMm) {
+                } else if (wide || v < -kMaxCoordMm || v > kMaxCoordMm) {
                     errors.push_back(where + ": " + key + " is out of range");
                 } else {
                     (key == "x_mm" ? setting.site.x_mm : setting.site.z_mm) = v;
@@ -59,6 +73,15 @@ bool ParseBlock(const Json& block, PlaceSettings& out, Errors& errors) {
         }
         if (setting.place.empty())
             errors.push_back(where + ": place is required");
+        // The same place twice at one spot would give both arrangements the same ids and
+        // positions; the ledger would then drop the second one without a word.
+        const bool repeated =
+            std::any_of(out.sites.begin(), out.sites.end(), [&](const SiteSetting& other) {
+                return other.place == setting.place && other.site.x_mm == setting.site.x_mm &&
+                       other.site.z_mm == setting.site.z_mm;
+            });
+        if (repeated)
+            errors.push_back(where + ": place '" + setting.place + "' already stands at this spot");
         out.sites.push_back(std::move(setting));
     }
     return errors.size() == before;

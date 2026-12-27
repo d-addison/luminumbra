@@ -27,7 +27,7 @@ namespace luminumbra::world::places {
 
 struct PlaceSite {
     std::int64_t x_mm = 0, z_mm = 0;
-    int quarter_turns = 0; // clockwise seen from above; 0..3
+    int quarter_turns = 0; // clockwise seen from above; any value counts as its remainder 0..3
 };
 
 // Ground height in millimetres at a world position.
