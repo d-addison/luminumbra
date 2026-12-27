@@ -4811,7 +4811,10 @@ class TerrainMaterialWiring(unittest.TestCase):
         self.assertIn("dot(fs_in.GroundWeights, vec4(1.0)) + fs_in.DeepslateWeight", main)
         self.assertIn("for (int lane = 0; lane < 5; ++lane)", blend)
         lane = block(blend, "if (weight > 0.0)")
-        self.assertIn("weight / coverage", lane)
+        self.assertIn("float w = weight / coverage;", lane)
+        self.assertIn("w = max(w + min(w, 0.35 * nearFade * relief), 0.0);", lane)
+        self.assertIn("total += w;", lane)
+        self.assertIn("float inverseTotal = 1.0 / max(total, 1e-5);", blend)
         self.assertIn("terrainSurface(uint(lane + 1)", lane)
         self.assertIn("vec3 laneN = geomN;", lane)
         for output, sampled in (("albedo", "laneAlbedo"), ("worldN", "laneN"),
@@ -4819,7 +4822,12 @@ class TerrainMaterialWiring(unittest.TestCase):
                                 ("metallic", "laneMetallic"), ("ao", "laneAO")):
             with self.subTest(channel=output):
                 self.assertRegex(blend, rf"{output} = (vec3\()?0\.0")
-                self.assertIn(f"{output} += {sampled} * normalizedWeight;", lane)
+                self.assertIn(f"{output} += {sampled} * w;", lane)
+                if output != "worldN":
+                    self.assertIn(f"{output} *= inverseTotal;", blend)
+        self.assertIn("groundMix[lane % 4] += w;", lane)
+        self.assertIn("groundMix *= inverseTotal;", blend)
+        self.assertIn("u_surfaceGround * groundMix", main)
         self.assertIn("worldN = normalize(worldN);", blend)
         surface = block(self.fragment, "void terrainSurface(")
         self.assertIn("float matIndex = float(materialId) / 255.0;", surface)
@@ -4876,7 +4884,7 @@ class TerrainMaterialWiring(unittest.TestCase):
         self.assertIn("vnoise(worldPos * 0.13)", sand)
         for name in ("albedo", "normal", "roughness"):
             self.assertIn("triplanar_" + name + "(detailPos,", sand)
-        self.assertEqual(sand.count("detailDx, detailDy)"), 3)
+        self.assertEqual(sand.count("detailDx, detailDy"), 3)
         self.assertIn("if (u_terrainRoughnessValid == 1)", sand)
         self.assertNotIn("gl_FragCoord", sand)
         self.assertNotIn("u_time", sand)
@@ -6777,7 +6785,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
                          0xe3a7e780d081650d)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xc86279b404d1ee22)
+                         0xde49c39dd79be05c)
 
     def test_ground_contact_runs_on_solid_props_only(self):
         pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")

@@ -5,6 +5,7 @@
 
 #include "luminumbra_client/rendering/Camera.h"
 #include "luminumbra_client/rendering/ExposureModel.h"
+#include "luminumbra_client/rendering/GroundPatch.h"
 #include "luminumbra_client/rendering/LocalPrecipitation.h"
 #include "luminumbra_client/rendering/SunLightModel.h"
 #include "luminumbra_client/rendering/TimeOfDayModel.h"
@@ -66,6 +67,7 @@ protected:
                     std::vector<std::uint32_t>& actual,
                     std::vector<std::uint32_t>& expected);
     void GrassPrefixParity();
+    void TerrainDetail();
 
     void SetUp() override {
         initialized = glfwInit() == GLFW_TRUE;
@@ -1408,6 +1410,130 @@ TEST_F(ShaderScene, TreeImpostorAtlasCutout) {
     ASSERT_FALSE(HasFailure());
     Save("tree-cutout", pixels);
 }
+
+// Continue the Soil/Grass draw with a known water surface and synthetic mip
+// levels. The saved reference stays independent of contact and texture detail.
+void ShaderScene::TerrainDetail() {
+    using Luminumbra::Rendering::GroundPatch;
+    const auto read = [](int x, int y) {
+        glm::vec4 sample;
+        glReadPixels(x, y, 1, 1, GL_RGBA, GL_FLOAT, &sample);
+        return sample;
+    };
+    const auto dry = read(64, 64);
+    constexpr float grass = 64.5f / Size;
+    EXPECT_NEAR(dry.a, .9f - .1f * grass, 1e-5f);
+    constexpr int side = GroundPatch::side;
+    const float packed = GroundPatch::BankHeight(.25f, .25f);
+    std::vector<glm::vec4> ground(side * side, glm::vec4(0, 0, 0, packed));
+    glActiveTexture(GL_TEXTURE14);
+    glBindTexture(GL_TEXTURE_2D, textures[2]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, side, side, 0, GL_RGBA, GL_FLOAT, ground.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    for (int y : {16, 64, 80, 104, 127}) {
+        SCOPED_TRACE(y);
+        const float height = (static_cast<float>(y) + .5f) * 2 / Size - 1;
+        const float wet = std::clamp(.25f - height + .65f, 0.f, 1.f);
+        const auto bank = read(64, y);
+        const glm::vec3 expected = glm::vec3(dry) * (1.f - .42f * wet);
+        EXPECT_LT(glm::distance(glm::vec3(bank), expected), 1e-5f);
+        EXPECT_NEAR(bank.a, dry.a * (1.f - .48f * wet), 1e-5f);
+    }
+    // Only the positive-X half of the footprint stays wet across the wrap.
+    const glm::vec4 absent(0, 0, 0, GroundPatch::unknown);
+    std::fill(ground.begin(), ground.end(), absent);
+    ground[0].a = packed;
+    ground[(side - 1) * side].a = packed;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, ground.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_NEAR(read(64, 16).a, dry.a * (1.f - .48f * (.5f + 1.f / Size)), 1e-5f);
+    // A wet riverbed four metres overhead must leave this cave dry.
+    const glm::vec4 overhead(0, 0, 0, GroundPatch::BankHeight(4, 4.5f));
+    std::fill(ground.begin(), ground.end(), overhead);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, side, side, GL_RGBA, GL_FLOAT, ground.data());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_LT(glm::distance(read(64, 64), dry), 1e-5f);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    // The sharp Soil sample lies in a hollow, while Grass matches its local
+    // mean. Test normalization via roughness, independent of the albedo tint.
+    glActiveTexture(GL_TEXTURE1);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    for (int mip = 0, width = 8; width > 0; ++mip, width /= 2) {
+        const auto count = static_cast<std::size_t>(width * width);
+        std::vector<glm::vec4> image(3 * count, glm::vec4(.25f));
+        std::fill_n(image.begin(), count, glm::vec4(.5f, .5f, 1, 1));
+        if (mip == 0)
+            std::fill_n(image.data() + count, count, glm::vec4(.125f));
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,
+                     mip,
+                     GL_RGBA32F,
+                     width,
+                     width,
+                     3,
+                     0,
+                     GL_RGBA,
+                     GL_FLOAT,
+                     image.data());
+    }
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_NEAR(read(64, 64).a, .9f - .1f * grass / (1.f - .175f), 1e-5f);
+    glUniform1f(Uniform("u_lodBias"), -.5f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    EXPECT_NEAR(read(64, 64).a, dry.a, 1e-5f);
+    glUniform1f(Uniform("u_lodBias"), 0);
+
+    // One-metre stripes repeat at the two pixels below. Only the rotated
+    // projection crosses the stripe edge. Sand's existing finer layer samples
+    // the same half at both positions.
+    std::array<glm::vec4, 64> stripes{};
+    for (std::size_t i = 0; i < stripes.size(); ++i)
+        stripes[i] = glm::vec4(i % 8 < 4 ? .125f : .375f);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 8, 8, 1, GL_RGBA, GL_FLOAT, stripes.data());
+    glActiveTexture(GL_TEXTURE0);
+    constexpr auto column = std::to_array<glm::vec4>(
+        {{0, .8f, 1, 0}, {1 / 255.f, 0, 1 / 64.f, 1}, {0, 1, 0, 0}, {1, 1, 1, 1}});
+    glDisableVertexAttribArray(2);
+    glm::mat4 projection(1);
+    projection[2][2] = .001f;
+    glUniformMatrix4fv(Uniform("projection"), 1, GL_FALSE, &projection[0][0]);
+    const auto difference = [&](float distance, bool flat) {
+        glm::mat4 model(1);
+        if (flat) {
+            // Lay the quad in XZ and look straight down at it.
+            model[1] = glm::vec4(0, 0, -1, 0);
+            model[2] = glm::vec4(0, 1, 0, 0);
+            glVertexAttrib3f(1, 0, 0, 1);
+        } else {
+            // Keep the bank's up normal to isolate XY detail from slope substitution.
+            glVertexAttrib3f(1, 0, 1, 0);
+        }
+        glm::mat4 view = glm::transpose(model);
+        view[3][2] = -distance;
+        const glm::mat3 normalView(view);
+        glUniformMatrix4fv(Uniform("model"), 1, GL_FALSE, &model[0][0]);
+        glUniformMatrix4fv(Uniform("view"), 1, GL_FALSE, &view[0][0]);
+        glUniformMatrix3fv(Uniform("u_normalViewMatrix"), 1, GL_FALSE, &normalView[0][0]);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        return std::abs(read(86, 64).r - read(22, 64).r);
+    };
+    for (int id = 1; id <= 5; ++id) {
+        SCOPED_TRACE(id);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, id, 0, 1, 4, GL_RGBA, GL_FLOAT, column.data());
+        glVertexAttribI1ui(2, static_cast<GLuint>(id));
+        for (const bool flat : {false, true}) {
+            SCOPED_TRACE(flat);
+            EXPECT_LT(difference(90, flat), 1e-5f);
+            EXPECT_GT(difference(2, flat), .01f);
+        }
+    }
+    glUniform1i(Uniform("u_macroRockOverlay"), 0);
+    EXPECT_LT(difference(2, true), 1e-5f);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 TEST_F(ShaderScene, TerrainMaterialTransition) {
     const GLuint vertex = Compile(GL_VERTEX_SHADER, "g_buffer.vert");
     const GLuint fragment = Compile(GL_FRAGMENT_SHADER, "g_buffer.frag");
@@ -1571,15 +1697,15 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
         {2 / 255.f, 0, 3 / 64.f, 1}, // texture layers
         {0, 1, 0, 0},
         {0, 1, 0, 0}, // scale
-        {1, .95f, .9f, 1},
-        {1, .96f, .9f, 1}, // tint
+        {.92f, .88f, .82f, 1},
+        {.86f, 1, .82f, 1}, // tint
     });
     glActiveTexture(GL_TEXTURE0);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 2, 0, 2, 4, GL_RGBA, GL_FLOAT, columns.data());
     constexpr auto layers = std::to_array<glm::vec4>({
         {.5f, .5f, 1, 1}, // flat normal
-        {.114f, .061f, .041f, 1},
-        {.056f, .071f, .014f, 1},
+        {.110f, .063f, .039f, 1},
+        {.062f, .086f, .024f, 1},
     });
     glActiveTexture(GL_TEXTURE1);
     glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32F, 1, 1, 3, 0, GL_RGBA, GL_FLOAT, layers.data());
@@ -1590,6 +1716,8 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
         const auto i = 3 * (y * Size + x);
         return glm::vec3(pixels[i], pixels[i + 1], pixels[i + 2]);
     };
+    TerrainDetail();
+    ASSERT_FALSE(HasFatalFailure());
     ReleaseDraw();
 
     // The high ecology camera starts at TOD .05 in midwinter. Read the full
@@ -1630,8 +1758,8 @@ TEST_F(ShaderScene, TerrainMaterialTransition) {
     const auto key =
         R::SunBaseHue() * R::SunIrradiance(glm::vec3(1), glm::vec3(1), sun.upFactor) * tint;
     const auto light = R::SurfaceSkyAmbient(ambient, sun.elevationRad) + .2f * key;
-    const glm::vec3 drySoil(.114f, .061f * .95f, .041f * .90f);
-    const glm::vec3 grass(.056f, .071f * .96f, .014f * .90f);
+    const glm::vec3 drySoil(.110f * .92f, .063f * .88f, .039f * .82f);
+    const glm::vec3 grass(.062f * .86f, .086f, .024f * .82f);
     for (const auto y : {16u, 56u, 64u, 72u, 127u}) {
         SCOPED_TRACE(y); // submerged, waterline and dry control
         const glm::vec3 soil = albedo(0, y);

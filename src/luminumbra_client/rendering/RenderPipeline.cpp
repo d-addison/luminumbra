@@ -4111,25 +4111,36 @@ void RenderPipeline::prepare_ground_contact(const Camera& camera) {
         m_ground_patch.Invalidate();
         m_ground_patch_world = world;
     }
+    const bool detailed = m_near_terrain_refinement.enabled();
+    // The patch is metre-spaced but a water cell can span 0.5 to 4 metres.
+    const int resolution = detailed ? world->debug_water_sim_resolution() : 0;
+    const auto grid = resolution > 0 ? glm::vec2(static_cast<float>(resolution))
+                                     : glm::vec2(WATER_SIM_RESOLUTION_X, WATER_SIM_RESOLUTION_Z);
+    const glm::vec2 water_cell = glm::vec2(CHUNK_SIZE_X, CHUNK_SIZE_Z) / grid;
+    const auto sample = [&](float x, float z) {
+        const float height = world->GetTerrainHeightAt(x, z);
+        const auto id = static_cast<std::size_t>(
+            World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
+        const auto& lut = m_material_texture_lut;
+        const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
+        if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
+            return glm::vec4(0, 0, 0, GroundPatch::unknown);
+        const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
+        const float level = detailed ? GroundPatch::BankLevel(*world, {x, z}, height, water_cell)
+                                     : GroundPatch::unknown;
+        return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id],
+                         GroundPatch::BankHeight(height, level));
+    };
     // A paired replay must see exactly the ground of the frame it repeats.
     const bool changed =
         !m_far_world_paired &&
-        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, [&](float x, float z) {
-            const float height = world->GetTerrainHeightAt(x, z);
-            const auto id = static_cast<std::size_t>(
-                World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
-            const auto& lut = m_material_texture_lut;
-            const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
-            if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
-                return glm::vec4(0, 0, 0, GroundPatch::unknown);
-            const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
-            return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id], height);
-        });
+        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, sample, detailed);
     if ((changed || !m_scene_textures.has_ground_patch()) &&
         !m_scene_textures.upload_ground_patch(m_ground_patch.Texels(), GroundPatch::side))
         return;
     m_scene_textures.bind_ground_patch();
-    contact = {camera.Position.x, camera.Position.z, GroundPatch::reach, 1.0f};
+    const float reach = detailed ? GroundPatch::reach : GroundPatch::basic_reach;
+    contact = {camera.Position.x, camera.Position.z, reach, 1.0f};
 }
 
 void RenderPipeline::prepare_surface_weather(const Camera& camera) {

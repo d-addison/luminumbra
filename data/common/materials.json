@@ -16,7 +16,7 @@
       "albedo_map": "data/textures/ground/rock/rock_albedo_1024.ltex",
       "texture_layer": 0,
       "normal_layer": 0,
-      "tiling": 4.0
+      "tiling": 6.5
     },
     {
       "id": 2,
@@ -28,8 +28,8 @@
       "texture_layer": 1,
       "normal_layer": 1,
       "tiling": 3.0,
-      "_albedo_tint_note": " dusty- palette: render-only warm albedo tint toward ochre. Small + luminance-preserving, capped within ~10% (let lighting/atmosphere carry most of the warmth). LUT row 3; no world_hash impact.",
-      "albedo_tint": [1.00, 0.95, 0.90]
+      "_albedo_tint_note": "Slightly darker earth under the turf. The measured plate mean stays in base_color.",
+      "albedo_tint": [0.92, 0.88, 0.82]
     },
     {
       "id": 3,
@@ -41,8 +41,8 @@
       "texture_layer": 2,
       "normal_layer": 2,
       "tiling": 3.0,
-      "_albedo_tint_note": " dusty- palette: render-only warm-desaturate albedo tint (khaki). Small + luminance-preserving. LUT row 3; no world_hash impact.",
-      "albedo_tint": [1.00, 0.96, 0.90]
+      "_albedo_tint_note": "Keep the green of the moss and mute the red and blue in the render LUT.",
+      "albedo_tint": [0.86, 1.00, 0.82]
     },
     {
       "id": 4,

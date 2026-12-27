@@ -1183,9 +1183,9 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation, story finishes, distant
-    // leaf cards and the transmitted light of kit tree leaves.
+    // leaf cards, transmitted leaf light, terrain relief and wet banks.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0xc86279b404d1ee22ULL);
+              0xde49c39dd79be05cULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {
@@ -2608,6 +2608,10 @@ TEST(DiagnosticContributions, SurfaceLodUsesTheProductionSamplerGradientsAndBias
           "diagnosticRecordMip(diagnosticTerrainMips[materialId >= 1u && materialId <= 5u ? "
           "int(materialId) : 0]);",
           "diagnosticRecordMip(diagnosticSandMip);",
+          "vec3 mips = diagnosticGrainMips[materialId];",
+          "if (w.x > 0.0) diagnosticRecordMip(mips.x);",
+          "if (w.y > 0.0) diagnosticRecordMip(mips.y);",
+          "if (w.z > 0.0) diagnosticRecordMip(mips.z);",
           "diagnosticRecordMip(diagnosticUvMips.x);",
           "diagnosticRecordMip(diagnosticUvMips.z);",
           "diagnosticDensity = max(diagnosticDensity, lambda);"}) {
@@ -2648,6 +2652,7 @@ TEST(DiagnosticContributions, SurfaceFiniteChecksPrecedeStorageAndCoverEveryMate
           "diagnosticCheck(texInfo);",
           "diagnosticCheck(rockProps);",
           "diagnosticCheck(rockInfo);",
+          "diagnosticCheck(heights);",
           "diagnosticCheck(vec4(albedoScale, albedoTint));",
           "diagnosticCheck(vec4(rockAlbedoScale, rockAlbedoTint));",
           "diagnosticCheck(vec4(bx, 0.0));",

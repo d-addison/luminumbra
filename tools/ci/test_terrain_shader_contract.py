@@ -206,7 +206,7 @@ class TerrainShaderContract(unittest.TestCase):
         # face-based selector then defeats the interpolated material coverage.
         selector = re.search(r"float geomSlope = (worldN|surfaceN)\.y;", self.terrain)
         self.assertIsNotNone(selector)
-        blend = re.search(r"float rockW = 1.0 - smoothstep\(([\d.]+) \+ jitter, "
+        blend = re.search(r"rockW = 1.0 - smoothstep\(([\d.]+) \+ jitter, "
                           r"([\d.]+) \+ jitter, geomSlope\);", self.terrain)
         self.assertIsNotNone(blend)
         low, high = float(blend[1]), float(blend[2])
@@ -326,8 +326,10 @@ class TerrainShaderContract(unittest.TestCase):
                           self.terrain)
         self.assertIsNotNone(guard)
         cutoff, first, last = float(guard[1]), int(guard[2]), int(guard[3])
-        self.assertEqual((first, last), (1, 4))
-        blend = re.search(r"float rockW = 1.0 - smoothstep\(([\d.]+) \+ jitter, "
+        # Stone already has its own projection. Only Soil, Grass and Sand
+        # need a second material evaluation on a slope.
+        self.assertEqual((first, last), (2, 4))
+        blend = re.search(r"rockW = 1.0 - smoothstep\(([\d.]+) \+ jitter, "
                           r"([\d.]+) \+ jitter, geomSlope\);", self.terrain)
         self.assertIsNotNone(blend, "GLSL smoothstep requires ascending edges")
         low, high = float(blend[1]), float(blend[2])
@@ -344,13 +346,19 @@ class TerrainShaderContract(unittest.TestCase):
                     self.assertAlmostEqual(1 - t * t * (3 - 2 * t), expected)
 
     def test_rock_uses_its_own_calibration_and_scalar_roughness_fallback(self):
-        self.assertIn("vec3 baseAlbedo = triplanar_albedo(worldPos, weights, texLayer, scale, dx, dy);",
+        self.assertIn("vec3 baseAlbedo = triplanar_albedo(worldPos, weights, texLayer, scale, "
+                      "dx, dy, grain, coverage * (1.0 - rockW), materialId, relief);", self.terrain)
+        self.assertIn("vec3 rockAlbedo = triplanar_albedo(worldPos, weights, rockTex, rockScale, "
+                      "dx, dy, grain, coverage * rockW, 1u, rockRelief);",
                       self.terrain)
+        self.assertIn("relief = mix(relief, rockRelief, rockW);", self.terrain)
         calibration = "baseAlbedo *= albedoScale * albedoTint;"
         self.assertEqual(self.terrain.count(calibration), 1)
         self.assertLess(self.terrain.index("baseAlbedo = mix(baseAlbedo, triplanar_albedo(detailPos,"),
                         self.terrain.index(calibration))
-        self.assertLess(self.terrain.index(calibration), self.terrain.index("float rockW"))
+        self.assertLess(self.terrain.index(calibration), self.terrain.index("if (rockW > 0.002)"))
+        self.assertIn("if (rockW == 1.0 && texInfo.a > 0.5) { materialId = 1u; "
+                      "matIndex = 1.0 / 255.0;", self.terrain)
         self.assertIn("rockAlbedo *= rockAlbedoScale * rockAlbedoTint;", self.terrain)
         for row in (2, 3):
             self.assertRegex(self.terrain, rf"vec2\(1.0\s*/\s*255.0, lutRowV\({row}\)\)")
@@ -375,6 +383,35 @@ class TerrainShaderContract(unittest.TestCase):
         self.assertNotIn("textureQueryLod(", albedo)
         for axis in "xyz":
             self.assertIn(f"vec3(uv_{axis}, layer), blurLod.{axis})", albedo)
+
+    def test_rotated_grain_budget_includes_material_and_projection_splits(self):
+        albedo = self.shader.split("vec3 triplanar_albedo(", 1)[1].split(
+            "vec3 triplanar_normal(", 1)[0]
+        limits = re.search(r"float cutoff = mix\(([\d.]+), ([\d.]+), "
+                           r"smoothstep\(([\d.]+), ([\d.]+), weights.y\)\);", albedo)
+        self.assertIsNotNone(limits)
+        steep, flat, low, high = map(float, limits.groups())
+        self.assertLess(low, high)
+        self.assertGreaterEqual(steep, 1 / 3)
+        self.assertGreaterEqual(flat, 1 / 2)
+        self.assertIn("weights * share", albedo)
+        self.assertEqual(albedo.count("grainSample("), 3)
+        for axis, uv in zip("xyz", ("zy", "xz", "xy")):
+            self.assertIn(f"if (w.{axis} > 0.0) delta += w.{axis} * "
+                          f"(grainSample(worldPos.{uv}, dx.{uv}, dy.{uv},", albedo)
+        self.assertIn("grain, w, relief, laneRock", self.main)
+        self.assertIn("grain, coverage * (1.0 - rockW)", self.terrain)
+        self.assertIn("grain, coverage * rockW", self.terrain)
+        for weights in ((0, 1, 0), (.5, 0, .5), (0, 0, 1), (.05, .9, .05)):
+            t = min(1, max(0, (weights[1] - low) / (high - low)))
+            cutoff = steep + (flat - steep) * t * t * (3 - 2 * t)
+            # A single layer should still get detail on a diagonal cliff.
+            self.assertGreater(sum(axis > cutoff for axis in weights), 0)
+            for lanes in ((1,), (.5, .5), (.34, .33, .33), (.6, .2, .1, .1)):
+                for rock in (0, .4, .5, .9, 1):
+                    taps = sum(axis * lane * source > cutoff for axis in weights
+                               for lane in lanes for source in (rock, 1 - rock))
+                    self.assertLessEqual(taps, 1 if weights[1] == 1 else 2)
 
     def test_all_surface_evaluations_receive_the_shared_face_normal(self):
         self.assertIn("vec3 dx, vec3 dy, vec3 surfaceN, inout vec3 worldN", self.terrain)
