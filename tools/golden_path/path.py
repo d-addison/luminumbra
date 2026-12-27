@@ -1,10 +1,10 @@
 """Resolve small overrides into an ordered path. No JSON Schema dependency."""
 
-from .common import HERE, digest, identifier, note, read, require
+from .common import HERE, digest, identifier, note, read, require, save
 
 MEDIA = {"image/png", "audio/wav", "application/json", "application/octet-stream", "receipt"}
 ROLES = {"tool", "independent", "owner"}
-CONTRACT = "tools/assets/item_contract.schema.json"
+PART_STEPS = {"target", "build", "judge"}
 
 
 def definition(folder, name):
@@ -19,7 +19,27 @@ def definition(folder, name):
     return data
 
 
-def load(kind, folder=HERE / "paths"):
+def freeze(kind, folder=HERE / "paths"):
+    """Keep both sources, so inherited checks can be replayed after an edit."""
+    version = load(kind, folder)["hash"]
+    archive = folder / "versions" / version
+    for name in {"base", kind}:
+        dest = archive / f"{name}.json"
+        source = definition(folder, name)
+        if dest.exists():
+            require(read(dest) == source, "immutable path version")
+        else:
+            save(dest, source)
+    return version
+
+
+def load(kind, folder=HERE / "paths", version=None):
+    if version is not None:
+        require(isinstance(version, str) and len(version) == 64 and version.isalnum(),
+                "invalid version")
+        archive = folder / "versions" / version
+        if archive.exists():
+            folder = archive
     base = definition(folder, "base")
     if kind != "base":
         variant = definition(folder, kind)
@@ -38,7 +58,9 @@ def load(kind, folder=HERE / "paths"):
         key = step["id"]
         required = {"id", "inputs", "outputs", "depends_on", "feedback", "approve", "check"}
         require(required <= set(step) <= required | {"scope", "skip"}, f"invalid step {key}")
-        require(step.get("scope", "part") == "part" and step["approve"] in ROLES
+        require(step.get("scope") == ("part" if key in PART_STEPS else None)
+                and ("scope" not in step or key in PART_STEPS), f"invalid scope for {key}")
+        require(step["approve"] in ROLES
                 and isinstance(step["check"], str) and step["check"].strip(), "bad check")
         require(step["feedback"] in seen or key == step["feedback"] == "gather",
                 f"invalid feedback for {key}")
@@ -77,4 +99,5 @@ def load(kind, folder=HERE / "paths"):
         if step["id"] in {"judge", "judge_assembly"}:
             require(step["approve"] == "independent", "independent review required")
     base["hash"] = digest(base)
+    require(version is None or version == base["hash"], f"missing path version {version}")
     return base

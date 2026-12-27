@@ -2,7 +2,7 @@
 
 import json
 
-from .common import HERE, atomic, digest, save
+from .common import HERE, atomic, digest, read, save
 
 
 def template(name):
@@ -22,7 +22,7 @@ def status(journal):
     if journal.due():
         step, part = journal.due()
         return f"{label(step['id'], part)} ({step['approve']})"
-    return "complete"
+    return "complete" if journal.complete() else "incomplete"
 
 
 def form(task):
@@ -35,6 +35,10 @@ def form(task):
         data["method"] = ""
         if task["flat"] >= 3:
             data["trials"] = {}
+    if task["step"] == "look":
+        data["max_bytes"] = None
+    if task["step"] == "integrate":
+        data["capture_of"] = {"assembly": "", "binding": "", "capture": "", "dependencies": {}}
     if task["step"] in {"judge", "judge_assembly"}:
         data["scores"] = dict.fromkeys(task["criteria"])
     return data
@@ -43,7 +47,7 @@ def form(task):
 def guidance(task):
     step = task["step"]
     if step == "look":
-        return ("Record the agreed limits and the features to preserve in the owner's notes. "
+        return ("Approve max_bytes for the assembly. Record limits and features to preserve. "
                 "Keep the approved reference available for the final comparison.")
     if step == "split":
         return ("Supply parts in dependency order, 3 to 24. Each needs id, what, joins, "
@@ -61,22 +65,58 @@ def guidance(task):
         return ("Read the last review if present. Fix causes in shared construction. "
                 "Sample the delivered result without retouching it.")
     if step == "integrate":
-        text = "Use the actual game data file as binding. Record a sample from the game."
+        text = ("Use the actual game data file as binding. Record a sample from the game. "
+                "Supply capture_of with assembly, binding, capture and dependencies hashes, "
+                "plus conversion when delivery uses compiled or procedural game files.")
         if "contract" in task["outputs"]:
             text += (" Include the shared validator report with passed, contract_sha256 "
                      "and schema_sha256 for these files.")
         return text
     if any(role.endswith("_report") for role in task["outputs"]):
-        return ("Include item, step and input_hash from the draft in the report. "
-                "Supply observations and the boolean passed result.")
+        check = ("bytes" if step == "budgets" else "frames"
+                 if step == "sound" or task["sample"] == "audio/wav" else "pixels")
+        return ("Include item, step, input_hash, assembly_sha256, observations and passed. "
+                f"Supply measurement with path, sha256, checker {check} and integer value.")
     return ""
 
 
+def _notes(journal, task):
+    lines = []
+    for (step_id, scope), result in journal.done.items():
+        if task["part"] and scope not in (None, task["part"]):
+            continue
+        receipt = read(journal.root / result["receipt"]["path"])
+        extra = f" (max_bytes={result['max_bytes']})" if "max_bytes" in result else ""
+        lines.append(f"- {label(step_id, scope)} ({result['approval']['role']}){extra}: "
+                     f"{receipt['notes']}")
+    rounds = journal.rounds.get((task["step"], task["part"]), [])
+    if rounds:
+        last = rounds[-1]
+        receipt = read(journal.root / last["receipt"]["path"])
+        scores = ", ".join(f"{k}={v}" for k, v in last["scores"].items())
+        lines.append(f"- latest review ({scores}): {receipt['notes']}")
+    for finding, decision in journal.decisions:
+        if task["part"] and finding["part"] not in (None, task["part"]):
+            continue
+        target = label(finding["affects"], finding["part"])
+        lines.append(f"- finding {finding['id']} [{decision['state']}] on {target}: "
+                     f"proposal '{finding['proposed_change']}' — {decision['reason']}")
+    return "\n".join(lines) or "No prior approved notes or finding dispositions yet."
+
+
 def describe(journal, task, draft):
-    first = journal.events[journal.active[0]]
-    rows = [row for row in first["entries"] if first != journal.pending
-            and row["source"] == "reviewed" and row["path"]]
-    rows.extend(journal.pending["entries"])
+    rows = []
+    seen = set()
+    for row in journal.reviewed:
+        key = (row["decision"], row["path"], row["reason"])
+        if key not in seen:
+            seen.add(key)
+            rows.append(dict(row, source="reviewed"))
+    for row in journal.pending["entries"]:
+        key = (row["decision"], row["path"], row["reason"])
+        if key not in seen:
+            seen.add(key)
+            rows.append(row)
     context = "\n".join(" ".join(filter(None, ["-", row["decision"], row["path"], row["reason"]]))
                         for row in rows if row["source"] != "path")
     inputs = "\n".join(f"- {row['role']}  {row['path']}  {row['sha256']}"
@@ -85,12 +125,13 @@ def describe(journal, task, draft):
     return template("task").format(
         item=journal.item, label=label(task["step"], task["part"]), attempt=task["attempt"],
         role=task["role"], focus=journal.path["focus"], check=task["check"],
-        guidance=guidance(task), context=context, inputs=inputs or "Use the gathered context.",
+        guidance=guidance(task), context=context, notes=_notes(journal, task),
+        inputs=inputs or "Use the gathered context.",
         outputs=deliver, form=json.dumps(draft, indent=2))
 
 
 def write(journal):
-    folder = journal.root / "build/golden_path" / journal.item
+    folder = journal.work / journal.item
     if journal.open:
         row = next(iter(journal.open.values()))
         draft = dict(finding_hash=digest(row), actor="", role="", when="", state="", reason="")

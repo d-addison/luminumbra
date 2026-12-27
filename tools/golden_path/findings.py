@@ -1,6 +1,6 @@
 """A finding has its own history, even if the work which raised it is superseded."""
 
-from .common import digest, fields, identifier, local, note, read, require
+from .common import digest, fields, identifier, local, note, read, require, sha
 from .evidence import artifact
 
 
@@ -19,7 +19,11 @@ def opened(root, task, receipt, source):
                    evidence=[proof], source=digest(source))
 
 
-def decision(root, finding, name):
+def decision(root, finding, name, *, verify_proof=False):
+    if verify_proof:
+        for ref in finding["evidence"]:
+            require(sha(local(root, ref["path"])) == ref["sha256"],
+                    "finding proof changed, reopen before deciding")
     proof = artifact(root, "decision", name, "application/json")
     data = read(local(root, name))
     fields(data, "finding_hash actor role state reason when")

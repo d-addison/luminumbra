@@ -1,11 +1,14 @@
 """Start, inspect and advance a golden path from the repository root."""
 
 import argparse
+from pathlib import Path
 import subprocess
 import sys
 
 from . import brief, gate, runner
-from .common import ROOT, read, require
+from .common import read, require
+from .game import ROOT
+from .path import freeze
 from .record import Journal, start
 
 
@@ -13,8 +16,12 @@ def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(prog="python3 -m tools.golden_path")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status")
-    commands.add_parser("check").add_argument("--parent", action="store_true")
-    for name in ("start", "next", "record", "run"):
+    check = commands.add_parser("check")
+    check.add_argument("--parent", action="store_true")
+    check.add_argument("--base")
+    check.add_argument("--root")
+    commands.add_parser("freeze").add_argument("kind")
+    for name in ("start", "next", "record", "run", "migrate"):
         command = commands.add_parser(name)
         command.add_argument("item")
         if name == "start":
@@ -26,8 +33,12 @@ def main(argv=None, root=ROOT):
             command.add_argument("--command", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.action == "check":
-            gate.check(root, gate.parent_history(root) if args.parent else None)
+        if args.action == "freeze":
+            print(freeze(args.kind))
+        elif args.action == "check":
+            target = Path(args.root).resolve() if args.root else root
+            ref = args.base or ("HEAD^" if args.parent else None)
+            gate.check(target, gate.history(target, ref) if ref else None)
         elif args.action == "status":
             print(f"{'ITEM':18} {'KIND':12} DONE OPEN  NEXT")
             for file in sorted((root / gate.HOME / "records").glob("*.json")):
@@ -46,6 +57,8 @@ def main(argv=None, root=ROOT):
                 journal = Journal(root, args.item)
             if args.action == "record":
                 journal = journal.record(args.receipt)
+            elif args.action == "migrate":
+                journal = journal.migrate()
             elif args.action == "run":
                 journal = runner.run(journal, args.command)
             if args.action in ("next", "run"):

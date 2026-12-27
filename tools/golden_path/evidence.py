@@ -1,14 +1,15 @@
 """Evidence is external. Reopen the files both on submission and on replay."""
 
+import json
 import struct
 import wave
 import zlib
 
 from .common import fields, identifier, local, note, read, require, sha
-from .media import png, wav
+from .media import glb, png, wav
 
 
-def artifact(root, role, name, medium):
+def artifact(root, role, name, medium, *, measurement=None, checker=None):
     path = local(root, name)
     require(path.stat().st_size, f"empty {role}")
     try:
@@ -16,13 +17,19 @@ def artifact(root, role, name, medium):
             obj = read(path)
             require(isinstance(obj, dict) and obj, f"empty {role} document")
         elif medium == "image/png":
-            png(path.read_bytes())
+            value = png(path.read_bytes())
         elif medium == "audio/wav":
-            wav(path)
-        elif medium == "application/octet-stream" and role != "proof":
-            require(path.stat().st_size > 1 and path.suffix.lower() not in {".txt", ".md"},
-                    "supply the delivered asset")
-    except (struct.error, zlib.error, wave.Error, EOFError) as exc:
+            value = wav(path)
+        elif medium == "model/gltf-binary":
+            value = glb(path.read_bytes())
+        else:
+            require(role in {"proof", "dependency"}, f"unsupported format for {role}")
+        if checker is not None:
+            checker(path, role, medium)
+        if measurement is not None:
+            require(type(measurement) is int and value == measurement, "wrong measurement")
+    except (struct.error, zlib.error, wave.Error, EOFError, UnicodeDecodeError,
+            json.JSONDecodeError) as exc:
         raise ValueError(f"malformed {role}") from exc
     return {"role": role, "path": name, "sha256": sha(path), "media_type": medium}
 
@@ -44,7 +51,30 @@ def parts(data):
     return names
 
 
-def outputs(root, task, submission, receipt):
+def measurement(root, task, report, used, checker=None):
+    assembly = next(row for row in task["inputs"] if row["role"] == "assembly")
+    require(report.get("assembly_sha256") == assembly["sha256"], "wrong measurement subject")
+    sample = report.get("measurement")
+    fields(sample, "path sha256 checker value")
+    if task["step"] == "budgets":
+        size = local(root, assembly["path"]).stat().st_size
+        require(sample == dict(path=assembly["path"], sha256=assembly["sha256"],
+                               checker="bytes", value=size)
+                and size <= task["max_bytes"], "assembly exceeds budget or wrong measurement")
+        return []
+    audio = task["step"] == "sound" or task["sample"] == "audio/wav"
+    require(sample["checker"] == ("frames" if audio else "pixels")
+            and type(sample["value"]) is int, "wrong measurement checker")
+    ref = artifact(root, task["step"] + "_evidence", sample["path"],
+                   "audio/wav" if audio else "image/png", measurement=sample["value"],
+                   checker=checker)
+    require(ref["sha256"] == sample["sha256"] and ref["sha256"] not in used,
+            "wrong or repeated measurement evidence")
+    used.add(ref["sha256"])
+    return [ref]
+
+
+def outputs(root, task, submission, receipt, checker=None):
     results = []
     expected = task["outputs"]
     provided = submission["outputs"]
@@ -58,7 +88,7 @@ def outputs(root, task, submission, receipt):
             continue
         entry = provided[role]
         fields(entry, "path sha256")
-        item = artifact(root, role, entry["path"], medium)
+        item = artifact(root, role, entry["path"], medium, checker=checker)
         require(item["sha256"] == entry["sha256"], f"wrong digest for {role}")
         require(item["sha256"] not in used, f"repeated evidence for {role}")
         used.add(item["sha256"])
@@ -68,12 +98,6 @@ def outputs(root, task, submission, receipt):
                     and report["input_hash"] == task["input_hash"]
                     and report["step"] == task["step"] and note(report["observations"]),
                     "missing or failed measurement report")
+            results.extend(measurement(root, task, report, used, checker=checker))
         results.append(item)
-    if "contract" in expected:
-        contract = read(root / provided["contract"]["path"])
-        report = read(root / provided["validation"]["path"])
-        require(contract["id"] == task["item"] and report["passed"] is True
-                and report["schema_sha256"] == task["inputs"][-1]["sha256"]
-                and report["contract_sha256"] == provided["contract"]["sha256"],
-                "validation must cover this schema and contract")
     return results

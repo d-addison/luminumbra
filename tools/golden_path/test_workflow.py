@@ -3,7 +3,10 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,14 +15,28 @@ from unittest.mock import patch
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.golden_path import brief, gate, runner
+from tools.ci.ci_shell import bash_executable
+from tools.golden_path import brief, delivery, gate, runner
 from tools.golden_path.__main__ import main
 from tools.golden_path.common import HERE, digest, read, save, sha
-from tools.golden_path.path import CONTRACT, load
+from tools.golden_path.game import CONTRACT, ROOT, Game
+from tools.golden_path.path import freeze, load
 from tools.golden_path.record import Journal, start
-from tools.golden_path.test_evidence import sample
+from tools.golden_path.test_evidence import glb_mesh, png_image
 
 WHEN = "2025-01-01T00:00:00+00:00"
+
+
+def workflow_golden_path_script():
+    text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    section = text.split("      - name: Check golden path records\n", 1)[1]
+    lines = section.split("        run: |\n", 1)[1].splitlines()
+    body = []
+    for line in lines:
+        if line and not line.startswith("          "):
+            break
+        body.append(line[10:])
+    return "\n".join(body) + "\n"
 
 
 class Workflow(unittest.TestCase):
@@ -32,7 +49,7 @@ class Workflow(unittest.TestCase):
         save(self.root / self.binding, self.data)
         save(self.root / gate.CATALOGUE, {"items": [{"id": "old", "fallback": "box"}]})
         save(self.root / gate.LEGACY, ["old"])
-        save(self.root / gate.HOME / "final.json", {})
+        save(self.root / gate.FINALS, {})
         self.journal = start(self.root, "ivy", "plant").prepare()
         self.serial = 0
 
@@ -43,10 +60,11 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result, code, stream.getvalue())
         return stream.getvalue()
 
-    def file(self, data):
+    def file(self, data, suffix=None):
         self.serial += 1
         if isinstance(data, bytes):
-            name = f"proof-{self.serial}.bin"
+            ext = suffix or ".bin"
+            name = f"proof-{self.serial}{ext}"
             (self.root / name).write_bytes(data)
         else:
             name = f"proof-{self.serial}.json"
@@ -54,14 +72,19 @@ class Workflow(unittest.TestCase):
         return name
 
     def image(self):
-        return self.file(sample(bytes([0]) + self.serial.to_bytes(3, "big")))
+        return self.file(png_image(self.serial + 1), ".png")
+
+    def mesh(self):
+        return self.file(glb_mesh(self.serial + 1), ".glb")
 
     def audio(self):
         self.serial += 1
         name = f"clip-{self.serial}.wav"
+        n = 480
+        samples = (b"\x00\x00" + (self.serial % 30000 + 1).to_bytes(2, "little")) * (n // 2)
         with wave.open(str(self.root / name), mode="wb") as stream:
             stream.setparams((1, 2, 48000, 0, "NONE", ""))
-            stream.writeframes(b"\0\0" + self.serial.to_bytes(2, "little"))
+            stream.writeframes(samples)
         return name
 
     def receipt(self, **changes):
@@ -71,6 +94,8 @@ class Workflow(unittest.TestCase):
         actor = {"owner": "owner", "tool": "maker", "independent": "reviewer"}[task["role"]]
         data.update(actor=actor, tool="studio", version="1", settings="default",
                     when=WHEN, notes="Observed at matching scale.", passed=True)
+        if task["step"] == "look":
+            data["max_bytes"] = 8192
         if "method" in data:
             data["method"] = "sculpt"
         if "scores" in data:
@@ -87,16 +112,49 @@ class Workflow(unittest.TestCase):
                 name = self.file(dict(passed=True, schema_sha256=sha(self.root / CONTRACT),
                                       contract_sha256=data["outputs"]["contract"]["sha256"]))
             elif role.endswith("_report"):
+                assembly = next(row for row in task["inputs"] if row["role"] == "assembly")
+                if task["step"] == "budgets":
+                    size = (self.root / assembly["path"]).stat().st_size
+                    meas = dict(path=assembly["path"], sha256=assembly["sha256"],
+                                checker="bytes", value=size)
+                elif task["step"] == "sound" or task["sample"] == "audio/wav":
+                    ev = self.audio()
+                    meas = dict(path=ev, sha256=sha(self.root / ev), checker="frames", value=480)
+                else:
+                    ev = self.image()
+                    meas = dict(path=ev, sha256=sha(self.root / ev), checker="pixels", value=256)
                 name = self.file(dict(item=task["item"], step=task["step"], passed=True,
                                       input_hash=task["input_hash"],
+                                      assembly_sha256=assembly["sha256"],
+                                      measurement=meas,
                                       observations="Within the agreed limit."))
             elif task["outputs"][role] == "image/png":
                 name = self.image()
             elif task["outputs"][role] == "audio/wav":
                 name = self.audio()
+            elif task["outputs"][role] == "model/gltf-binary":
+                name = self.mesh()
             else:
                 name = self.file(f"{role} {self.serial}".encode())
             data["outputs"][role] = dict(path=name, sha256=sha(self.root / name))
+        if task["step"] == "integrate" and "binding" in data["outputs"]:
+            assembly = next(row for row in task["inputs"] if row["role"] == "assembly")
+            binding_ref = data["outputs"]["binding"]
+            capture_ref = data["outputs"]["capture"]
+            try:
+                refs = delivery.dependencies(self.root, task["item"], binding_ref["path"], assembly)
+            except (OSError, ValueError, KeyError):
+                refs = []
+            pins = {row["path"]: row["sha256"] for row in refs}
+            data["capture_of"] = dict(assembly=assembly["sha256"], binding=binding_ref["sha256"],
+                                      capture=capture_ref["sha256"], dependencies=pins)
+            suffix = {"model/gltf-binary": ".glb", "image/png": ".png", "audio/wav": ".wav"}
+            direct = [v for k, v in pins.items() if k.endswith(suffix[assembly["media_type"]])]
+            if not direct and "parts-library/pins.json" not in pins:
+                compiled = {k: v for k, v in pins.items()
+                            if k.endswith((".lmesh", ".lanim", ".ltex", ".ogg", ".gltf"))}
+                data["conversion"] = dict(source=assembly["sha256"],
+                                          outputs=compiled or {binding_ref["path"]: binding_ref["sha256"]})
         return dict(data, **changes)
 
     def advance(self, **changes):
@@ -104,12 +162,19 @@ class Workflow(unittest.TestCase):
         self.journal = self.journal.record(path)
 
     def until(self, step):
-        for _ in range(40):
+        for _ in range(45):
             due = self.journal.due()
             if (due[0]["id"] if due else None) == step:
                 return
             self.advance()
         self.fail(f"never reached {step}")
+
+    def assert_valid_schema(self, journal):
+        import jsonschema
+
+        schema = read(HERE / "record.schema.json")
+        validator = jsonschema.validators.validator_for(schema)
+        validator(schema).validate(read(journal.file))
 
     def test_complete_record_binds_final_game_row_and_owner(self):
         self.assertIn("incomplete", self.command("check", code=1))
@@ -117,47 +182,156 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "role"):
             self.advance(role="tool")
         self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assert_valid_schema(self.journal)
         self.assertIn("complete", self.command("status"))
         self.assertIn("legacy  old", self.command("check"))
         self.assertIn("complete", self.command("next", "ivy"))
+        # Admission explicitly requires an owner-approved accept even if due() were empty.
+        with patch.object(Journal, "due", return_value=None):
+            del self.journal.done["accept", None]
+            self.assertFalse(self.journal.complete())
+        self.journal = Journal(self.root, "ivy")
         row = self.journal.done["accept", None]
         (self.root / row["receipt"]["path"]).write_bytes(b"{}")
         self.assertIn("outdated", self.command("check", code=1))
 
     def test_catalogue_and_sidecar_cannot_hide_missing_evidence(self):
-        save(self.root / gate.CATALOGUE, {"items": [
-            {"id": "old", "fallback": "box"}, {"id": "new", "final": True}]})
-        self.assertIn("new has no record", self.command("check", code=1))
-        save(self.root / gate.HOME / "final.json", {"absent": self.binding})
+        # Fallback-only AND bare catalogue items outside legacy.json both require records.
+        for extra in ({"id": "new", "final": True},
+                      {"id": "new-fb", "fallback": "box"},
+                      {"id": "bare-item"}):
+            with self.subTest(item=extra["id"]):
+                save(self.root / gate.CATALOGUE, {"items": [
+                    {"id": "old", "fallback": "box"}, extra]})
+                self.assertIn(f"{extra['id']} has no record", self.command("check", code=1))
+        save(self.root / gate.CATALOGUE, {"items": [{"id": "old", "fallback": "box"}]})
+        save(self.root / gate.FINALS, {"absent": self.binding})
         self.assertIn("no matching game data", self.command("check", code=1))
         with self.assertRaisesRegex(ValueError, "grew"):
             gate.check(self.root, previous=[])
-        save(self.root / gate.HOME / "final.json", {"ivy": self.binding})
+        save(self.root / gate.FINALS, {"ivy": self.binding})
         save(self.root / self.binding, {"id": "ivy"})
-        self.assertIn("incomplete", self.command("check", code=1))
+        self.assertIn("outdated", self.command("check", code=1))
         save(self.root / gate.CATALOGUE, {"items": []})
         self.assertIn("leave the legacy list", self.command("check", code=1))
 
+    def test_marker_removal_and_non_catalogue_additions_and_legacy_kind_binding(self):
+        # Removing a sidecar marker fails if the asset remains, and passes only when removed too.
+        save(self.root / self.binding, {"id": "ivy"})
+        save(self.root / gate.FINALS, {"ivy": self.binding})
+        self.journal = Journal(self.root, "ivy").prepare()
+        self.until(None)
+        prev = dict(legacy=["old"], finals={"ivy": self.binding}, catalogues=set())
+        gate.check(self.root, previous=prev)
+        save(self.root / gate.FINALS, {})
+        with self.assertRaisesRegex(ValueError, "final marker removed for retained asset ivy"):
+            gate.check(self.root, previous=prev)
+        save(self.root / self.binding, {"id": "other"})
+        gate.check(self.root, previous=prev)
+        # Adding a non-catalogue creature without any final marker fails against prior catalogues.
+        save(self.root / gate.CREATURES, {"species": {"wolf": {"model": "wolf"}}})
+        with self.assertRaisesRegex(ValueError, "wolf has no record"):
+            gate.check(self.root, previous=prev)
+        (self.root / gate.CREATURES).unlink()
+        # Removing a legacy item cannot be satisfied by a complete record of the wrong kind/binding.
+        save(self.root / "data/old_plant.json", {"id": "old"})
+        self.binding = "data/old_plant.json"
+        self.journal = start(self.root, "old", "plant").prepare()
+        self.until(None)
+        save(self.root / gate.LEGACY, [])
+        with self.assertRaisesRegex(ValueError, "no evidence for data/common/items/items.json"):
+            gate.check(self.root, previous=prev)
+
     def test_catalogue_promotion_and_legacy_deletion(self):
         save(self.root / gate.LEGACY, [])
-        with self.assertRaisesRegex(ValueError, "unfinished fallback"):
+        with self.assertRaisesRegex(ValueError, "old has no record"):
             gate.check(self.root, previous=["old"])
+        save(self.root / gate.LEGACY, ["old"])
         save(self.root / gate.CATALOGUE, {"items": [{"id": "old", "render": {"model_id": "gear"}}]})
-        self.assertIn("old has no record", self.command("check", code=1))
+        self.assertIn("old must leave the legacy list", self.command("check", code=1))
 
-    def test_parent_history_preserves_each_event(self):
-        name = self.journal.file.relative_to(self.root).as_posix()
-        old = read(self.journal.file)
-        self.advance()
-        replies = [name, json.dumps(old), gate.LEGACY, '["old"]']
-        with patch.object(subprocess, "check_output", side_effect=replies):
-            self.assertEqual(gate.parent_history(self.root), ["old"])
-        old["events"][0]["entries"][0]["reason"] = "Other decision"
-        with patch.object(subprocess, "check_output", side_effect=[name, json.dumps(old)]):
-            with self.assertRaisesRegex(ValueError, "history rewritten"):
-                gate.parent_history(self.root)
+    def test_measurements_and_binary_evidence_are_enforced(self):
+        self.until("build")
+        # Arbitrary non-GLB bytes cannot pass as a component.
+        data = self.receipt()
+        fake = self.file(b"not a glb file", ".glb")
+        data["outputs"]["component"] = dict(path=fake, sha256=sha(self.root / fake))
+        with self.assertRaisesRegex(ValueError, "GLB"):
+            self.journal.record(self.file(data))
+        self.until("budgets")
+        # Budget report cannot exceed owner max_bytes or report wrong byte count.
+        data = self.receipt()
+        report_path = self.root / data["outputs"]["budgets_report"]["path"]
+        report = read(report_path)
+        bad_report = dict(report, measurement=dict(report["measurement"], value=1))
+        save(report_path, bad_report)
+        data["outputs"]["budgets_report"]["sha256"] = sha(report_path)
+        with self.assertRaisesRegex(ValueError, "budget or wrong measurement"):
+            self.journal.record(self.file(data))
+        # Exceeding max_bytes fails even with accurate size measurement.
+        self.journal.done["look", None]["max_bytes"] = 10
+        with self.assertRaisesRegex(ValueError, "budget or wrong measurement"):
+            self.advance()
+        self.journal = Journal(self.root, "ivy")
+        self.advance()  # budgets passes
+        # Visual measurement cannot reuse an input image or report wrong pixel count.
+        data = self.receipt()
+        report_path = self.root / data["outputs"]["motion_report"]["path"]
+        report = read(report_path)
+        save(report_path, dict(report, assembly_sha256="0" * 64))
+        data["outputs"]["motion_report"]["sha256"] = sha(report_path)
+        with self.assertRaisesRegex(ValueError, "wrong measurement subject"):
+            self.journal.record(self.file(data))
+        save(report_path, dict(report, measurement=dict(report["measurement"], value=999)))
+        data["outputs"]["motion_report"]["sha256"] = sha(report_path)
+        with self.assertRaisesRegex(ValueError, "wrong measurement"):
+            self.journal.record(self.file(data))
+        self.advance()  # motion passes
+        # Modifying pinned measurement evidence invalidates on replay.
+        ev = next(out for out in self.journal.done["motion", None]["outputs"]
+                  if out["role"] == "motion_evidence")
+        (self.root / ev["path"]).write_bytes(png_image(999))
+        self.assertEqual(Journal(self.root, "ivy").outdated[0], ("look", None))
+
+    def test_delivered_dependencies_including_ltex_reopen_approval(self):
+        (self.root / "data/models/creatures/lynx").mkdir(parents=True)
+        (self.root / "data/textures/creatures/lynx").mkdir(parents=True)
+        lmesh = "data/models/creatures/lynx/lynx.lmesh"
+        ltex = "data/textures/creatures/lynx/lynx_albedo.ltex"
+        (self.root / lmesh).write_bytes(b"LMESH\x01\x02")
+        (self.root / ltex).write_bytes(b"LTEX\x01\x02")
+        self.binding = "data/common/creatures/presentation.json"
+        save(self.root / self.binding, {
+            "models": {"lynx": {"mesh": lmesh, "albedo": ltex}},
+            "species": {"lynx": {"model": "lynx", "status": "final"}},
+        })
+        self.journal = start(self.root, "lynx", "animal").prepare()
+        # Discovery itself now includes .ltex textures.
+        gathered = {e["path"] for e in self.journal.events[0]["entries"] if e["path"]}
+        self.assertIn(ltex, gathered)
+        self.until("integrate")
+        # Missing capture_of fails.
+        bad = self.receipt()
+        bad["capture_of"] = {}
+        with self.assertRaisesRegex(ValueError, "capture must cover"):
+            self.journal.record(self.file(bad))
+        # Missing conversion fails for compiled assets.
+        bad2 = self.receipt()
+        bad2.pop("conversion", None)
+        with self.assertRaisesRegex(ValueError, "conversion"):
+            self.journal.record(self.file(bad2))
+        self.until(None)
+        self.assertTrue(self.journal.complete())
+        # Changing an unmentioned .ltex dependency reopens look approval.
+        (self.root / ltex).write_bytes(b"LTEX\x99\x88")
+        reloaded = Journal(self.root, "lynx")
+        self.assertEqual(reloaded.outdated[0], ("look", None))
+        self.assertIn("dependency changed", reloaded.outdated[1])
 
     def test_sound_uses_recordings_and_listening_criteria(self):
+        self.binding = "data/audio_clip.json"
+        save(self.root / self.binding, {"id": "clip", "status": "final"})
         self.journal = start(self.root, "clip", "sound")
         self.until(None)
         judgment = self.journal.done["judge_assembly", None]
@@ -256,7 +430,16 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(journal.outdated[0], ("target", "leaf"))
                 self.assertIn("target/leaf", self.command("status"))
             file.write_bytes(original)
-        file.write_bytes(original + b"change")
+        # Simultaneous receipt and component changes must still reopen target, not only build.
+        build_row = self.journal.done["build", "leaf"]
+        receipt_file = self.root / build_row["receipt"]["path"]
+        comp_file = self.root / build_row["outputs"][0]["path"]
+        orig_receipt, orig_comp = receipt_file.read_bytes(), comp_file.read_bytes()
+        receipt_file.write_bytes(b"{}")
+        comp_file.write_bytes(orig_comp + b"change")
+        both = Journal(self.root, "ivy")
+        self.assertEqual(both.outdated[0], ("target", "leaf"))
+        receipt_file.write_bytes(orig_receipt)
         self.command("next", "ivy")
         journal = Journal(self.root, "ivy")
         self.assertEqual(journal.events[:len(before)], before)
@@ -264,9 +447,33 @@ class Workflow(unittest.TestCase):
         self.assertNotIn(("judge", "bud"), journal.done)
         self.assertIn(("judge", "stem"), journal.done)
 
-    def finding(self):
+    def test_restart_cannot_discard_failed_judgment_or_reset_flat_rounds(self):
+        self.until("build")
+        for _ in range(2):
+            self.advance()
+            self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
+        # Append an unverified restart targeting the last judge gather: must be rejected.
+        judge_gather = next(i for i in range(len(self.journal.events) - 1, -1, -1)
+                            if self.journal.events[i]["event"] == "gather"
+                            and self.journal.events[i]["for_step"] == "judge")
+        raw = read(self.journal.file)
+        bad = dict(raw, events=raw["events"] + [self.journal.event(event="restart", before=judge_gather)])
+        save(self.journal.file, bad)
+        with self.assertRaisesRegex(ValueError, "unverified restart"):
+            Journal(self.root, "ivy")
+        save(self.journal.file, raw)
+        # Even if the judge receipt file is tampered with and restarted, the failed judgment
+        # remains bound to the unchanged build and flat-round history is not reset.
+        last_judge = next(e for e in reversed(self.journal.events) if e["event"] == "judge")
+        (self.root / last_judge["receipt"]["path"]).write_bytes(b"{}")
+        restarted = Journal(self.root, "ivy").prepare()
+        self.assertEqual(restarted.due()[0]["id"], "build")
+        self.assertEqual(len(restarted.rounds["build", "stem"]), 2)
+        self.assertEqual(restarted.task()["flat"], 1)
+
+    def finding(self, affects="target"):
         return dict(id="travel", what="Contact clips.", proof=self.file(b"contact trace"),
-                    proposed_change="Move the join.", affects="target")
+                    proposed_change="Move the join.", affects=affects)
 
     def resolve(self, state, actor="owner", role="owner", reason="Clearance measured."):
         finding = self.journal.open["travel"]
@@ -288,6 +495,16 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.journal.open)
         self.assertEqual(self.journal.due()[0]["id"], "build")
 
+    def test_completed_path_with_unresolved_finding_is_rejected(self):
+        self.until("accept")
+        self.advance(findings=[self.finding(affects="look")])
+        # Every step is done (due() is None, outdated is None), yet the open finding blocks CI.
+        self.assertIsNone(self.journal.due())
+        self.assertIsNone(self.journal.outdated)
+        self.assertIn("travel", self.journal.open)
+        self.assertFalse(self.journal.complete())
+        self.assertIn("unresolved finding", self.command("check", code=1))
+
     def test_accepted_change_reopens_approved_target(self):
         self.until("build")
         self.advance(findings=[self.finding()])
@@ -296,6 +513,37 @@ class Workflow(unittest.TestCase):
         self.resolve("accepted")
         self.assertEqual(self.journal.due()[0]["id"], "target")
         self.assertEqual(self.journal.prepare().task()["attempt"], 2)
+
+    def test_changed_finding_proof_reopens_decision(self):
+        self.until("build")
+        self.advance(findings=[self.finding()])
+        proof_path = self.journal.open["travel"]["evidence"][0]["path"]
+        self.resolve("accepted")
+        # Immediately after acceptance (originating build cut, no new gather yet), changing
+        # the proof must still be detected independently of active attempts and reopen it.
+        (self.root / proof_path).write_bytes(b"replaced before next gather")
+        stale0 = Journal(self.root, "ivy")
+        self.assertTrue(stale0.outdated)
+        self.assertIn("finding proof changed", stale0.outdated[1])
+        self.journal = stale0.prepare()
+        self.assertIn("travel", self.journal.open)
+        self.resolve("accepted", reason="Re-evaluated updated proof.")
+        # Advance target so active replay continues after the new decision, then change proof again.
+        self.advance()
+        self.assertEqual(self.journal.due()[0]["id"], "build")
+        (self.root / proof_path).write_bytes(b"different contact trace")
+        stale = Journal(self.root, "ivy")
+        self.assertTrue(stale.outdated)
+        self.assertIn("finding proof changed", stale.outdated[1])
+        self.assertIn("outdated", self.command("check", code=1))
+        reopened = stale.prepare()
+        self.assertIn("travel", reopened.open)
+        self.assertEqual(reopened.open["travel"]["evidence"][0]["sha256"],
+                         sha(self.root / proof_path))
+        self.journal = reopened
+        self.resolve("rejected", reason="New proof shows clearance holds.")
+        self.assertFalse(self.journal.open)
+        self.assert_valid_schema(self.journal)
 
     def test_owner_decision_after_a_second_earlier_change(self):
         self.until("build")
@@ -306,6 +554,148 @@ class Workflow(unittest.TestCase):
         self.assertIn("travel", self.journal.open)
         self.resolve("owner")
         self.assertEqual(self.journal.due()[0]["id"], "look")
+
+    def test_brief_carries_approved_notes_finding_dispositions_and_persisted_survey(self):
+        survey = [
+            {"path": self.binding, "decision": "keep", "reason": "Preserve ivy scale."},
+            {"path": None, "decision": "missing", "reason": "Need close frond photo."},
+        ]
+        self.journal = start(self.root, "fern-test", "plant").prepare(survey)
+        self.advance(notes="Keep height at 280 mm and thin ribs.")
+        self.until("build")
+        self.advance(passed=False, outputs={}, findings=[self.finding()])
+        self.resolve("rejected", actor="reviewer", role="independent", reason="Clearance measured.")
+        self.journal = self.journal.prepare()
+        path = brief.write(self.journal)
+        text = (self.root / path).read_text(encoding="utf-8")
+        self.assertIn("Keep height at 280 mm and thin ribs.", text)
+        self.assertIn("max_bytes=8192", text)
+        self.assertIn("finding travel [rejected] on target/stem", text)
+        self.assertIn("Rejected proposal for travel (target part stem)", text)
+        self.assertIn("Preserve ivy scale.", text)
+        # Restarting the initial survey preserves the reviewed source decisions.
+        save(self.root / self.binding, {"id": "ivy", "status": "final", "height": 290})
+        restarted = Journal(self.root, "fern-test").prepare()
+        self.assertTrue(any(e["source"] == "reviewed" and e["path"] == self.binding
+                            for e in restarted.pending["entries"]))
+        text2 = (self.root / brief.write(restarted)).read_text(encoding="utf-8")
+        self.assertIn("Preserve ivy scale.", text2)
+
+    def test_reviewed_missing_does_not_suppress_discovery_and_rejects_empty_gather(self):
+        reviewed = [{"path": None, "decision": "missing", "reason": "No reference yet."}]
+        journal = start(self.root, "ivy-check", "plant").prepare(reviewed)
+        # Add matching file for ivy-check and start a fresh item to prove discovery supplements reviewed.
+        save(self.root / "data/ivy_check.json", {"id": "ivy-check"})
+        journal2 = start(self.root, "ivy-check2", "plant")
+        save(self.root / "data/ivy_check2.json", {"id": "ivy-check2"})
+        journal2 = journal2.prepare(reviewed)
+        self.assertEqual(journal2.events[0]["settings"], "reviewed+search")
+        self.assertTrue(any(e["path"] == "data/ivy_check2.json"
+                            for e in journal2.events[0]["entries"]))
+        # Hand-crafting an evidence-free gather while a matching file exists is rejected.
+        empty = digest([])
+        fake_entries = [
+            dict(item="ivy", source="search", decision="keep", reason="Verified empty search.",
+                 path=None, sha256=empty),
+            dict(item="ivy", source="search", decision="reuse", reason="Verified empty search.",
+                 path=None, sha256=empty),
+            dict(item="ivy", source="search", decision="change", reason="No revision requested yet.",
+                 path=None, sha256=empty),
+            dict(item="ivy", source="path", decision="missing", reason="Still due for look: look",
+                 path=None, sha256=empty),
+        ]
+        raw = read(self.journal.file)
+        raw["events"] = [self.journal.gathered(("look", None), 1, fake_entries, WHEN, WHEN)]
+        save(self.journal.file, raw)
+        with self.assertRaisesRegex(ValueError, "evidence-free gather"):
+            Journal(self.root, "ivy")
+
+    def test_git_history_and_trusted_base_ci_enforcement(self):
+        script = workflow_golden_path_script()
+        repo = self.root / "git-repo"
+        repo.mkdir()
+
+        def git(*args, cwd=repo):
+            return subprocess.check_output(["git", *args], cwd=cwd, encoding="utf-8")
+
+        git("init", "-q")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        shutil.copytree(ROOT / "tools/golden_path", repo / "tools/golden_path",
+                        ignore=shutil.ignore_patterns("__pycache__", "records"))
+        (repo / "tools/blender").mkdir(parents=True)
+        shutil.copy2(ROOT / "tools/blender/validate_glb.py", repo / "tools/blender/validate_glb.py")
+        save(repo / gate.CATALOGUE, {"items": [{"id": "old", "fallback": "box"}]})
+        save(repo / gate.LEGACY, ["old"])
+        save(repo / gate.FINALS, {})
+        start(repo, "ivy", "plant").prepare()
+        git("add", ".")
+        git("commit", "-q", "-m", "base")
+        base_sha = git("rev-parse", "HEAD").strip()
+
+        bash = bash_executable()
+        py = shlex.quote(Path(sys.executable).as_posix())
+        portable_script = script.replace("python3 ", f"{py} ")
+
+        def run_step(cwd, event, base_env):
+            temp_dir = self.root / f"runner-temp-{self.serial}"
+            self.serial += 1
+            temp_dir.mkdir(exist_ok=True)
+            script_file = temp_dir / "check.sh"
+            script_file.write_bytes(portable_script.encode("utf-8"))
+            env = {**os.environ, "CI_EVENT": event, "CI_BASE_SHA": base_env,
+                   "GITHUB_WORKSPACE": str(cwd), "RUNNER_TEMP": str(temp_dir)}
+            return subprocess.run([bash, "--noprofile", "--norc", "-e", script_file.as_posix()],
+                                  cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8")
+
+        # 1. Fork/PR weakening candidate gate.py cannot bypass trusted base enforcement.
+        (repo / "tools/golden_path/gate.py").write_text(
+            "def history(*a, **k): return None\ndef check(*a, **k): pass\n", encoding="utf-8")
+        save(repo / gate.CATALOGUE, {"items": [
+            {"id": "old", "fallback": "box"}, {"id": "sneak", "fallback": "box"}]})
+        git("add", ".")
+        git("commit", "-q", "-m", "weaken checker and skip item")
+        pr_res = run_step(repo, "pull_request", base_sha)
+        self.assertNotEqual(pr_res.returncode, 0, pr_res.stdout + pr_res.stderr)
+        self.assertIn("sneak has no record", pr_res.stderr)
+
+        # 2. Multi-commit push deleting a record in commit 1 of 2 is caught against before SHA.
+        repo2 = self.root / "git-push"
+        shutil.copytree(repo, repo2)
+        git("-c", "advice.detachedHead=false", "checkout", "-q", base_sha, cwd=repo2)
+        (repo2 / "tools/golden_path/records/ivy.json").unlink()
+        git("add", "-A", cwd=repo2)
+        git("commit", "-q", "-m", "delete record", cwd=repo2)
+        (repo2 / "README.txt").write_text("unrelated\n", encoding="utf-8")
+        git("add", "README.txt", cwd=repo2)
+        git("commit", "-q", "-m", "second commit", cwd=repo2)
+        push_res = run_step(repo2, "push", base_sha)
+        self.assertNotEqual(push_res.returncode, 0, push_res.stdout + push_res.stderr)
+        self.assertIn("missing or linked file", push_res.stderr)
+
+        # 3. Depth-1 shallow clone fails closed.
+        shallow = self.root / "git-shallow"
+        subprocess.check_output(["git", "clone", "-q", "--depth=1", repo2.as_uri(), str(shallow)],
+                                encoding="utf-8")
+        shallow_res = run_step(shallow, "workflow_dispatch", "")
+        self.assertNotEqual(shallow_res.returncode, 0)
+        self.assertIn("full history", shallow_res.stderr)
+        with self.assertRaisesRegex(ValueError, "full git history required"):
+            gate.history(shallow, "HEAD^")
+
+        # 4. Missing/unavailable comparison base fails closed.
+        missing_res = run_step(repo2, "pull_request", "deadbeef" * 5)
+        self.assertNotEqual(missing_res.returncode, 0)
+
+        # 5. Clean commit passes under push event.
+        repo3 = self.root / "git-clean"
+        shutil.copytree(repo, repo3)
+        git("-c", "advice.detachedHead=false", "checkout", "-q", base_sha, cwd=repo3)
+        (repo3 / "README.txt").write_text("clean\n", encoding="utf-8")
+        git("add", "README.txt", cwd=repo3)
+        git("commit", "-q", "-m", "clean change", cwd=repo3)
+        ok_res = run_step(repo3, "push", base_sha)
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
 
     def test_runner_does_not_publish_bad_output(self):
         self.advance()
@@ -339,6 +729,51 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "journal changed"):
             self.journal.record(self.file(data))
 
+    def test_runner_reserves_before_launch_and_replaces_stale_cache(self):
+        self.advance()
+        data = self.receipt()
+        command = "worker {brief} {receipt}"
+
+        def produce(argv, **kwargs):
+            if invoke.call_count == 1:
+                with self.assertRaises(OSError):
+                    runner.run(self.journal, command)
+            save(self.root / argv[-1], data)
+
+        with patch.object(subprocess, "run", side_effect=produce) as invoke:
+            with patch.object(Journal, "record", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    runner.run(self.journal, command)
+            self.assertEqual(invoke.call_count, 1)
+            (self.root / data["outputs"]["parts"]["path"]).unlink()
+            data = self.receipt()
+            resumed = runner.run(self.journal, command)
+            self.assertEqual(invoke.call_count, 2)
+            self.assertEqual(resumed.task()["step"], "target")
+
+    def test_path_upgrade_preserves_old_check_and_appends_migration(self):
+        game = Game(paths=self.root / "flows", records="history", work="work",
+                    receipts="reviews", sources=(("data", "keep"),), glb_check=None)
+        for kind in ("plant", "base"):
+            save(game.paths / f"{kind}.json", read(HERE / "paths" / f"{kind}.json"))
+        self.journal = start(self.root, "ivy", "plant", game).prepare()
+        self.advance()
+        old = read(self.root / "history/ivy.json")
+        self.assertEqual(freeze("plant", game.paths), old["path_version"])
+        base = read(game.paths / "base.json")
+        base["steps"][1]["check"] += " Record scale."
+        save(game.paths / "base.json", base)
+        previous = Journal(self.root, "ivy", game)
+        self.assertEqual(previous.due()[0]["id"], "split")
+        current = previous.migrate().prepare()
+        self.assertEqual(current.events[:len(old["events"])], old["events"])
+        self.assertEqual(current.events[-2]["event"], "migrate")
+        self.assertEqual(current.task()["step"], "look")
+        self.assertIn("Record scale.", current.task()["check"])
+        self.assertEqual(read(current.file)["path_version"], old["path_version"])
+        self.assertEqual(brief.write(current), "work/ivy/brief.md")
+        self.assert_valid_schema(current)
+
     def test_interrupted_atomic_replace_keeps_previous_journal(self):
         path = self.file(self.receipt())
         before = self.journal.file.read_bytes()
@@ -356,11 +791,16 @@ class Workflow(unittest.TestCase):
                 if step["id"].startswith("judge"):
                     self.assertEqual(step["approve"], "independent")
         self.assertEqual(load("sound")["sample"], "audio/wav")
+        self.binding = "data/case.json"
+        save(self.root / self.binding, {"id": "case", "status": "final"})
         self.journal = start(self.root, "case", "hand-item")
         self.until("integrate")
         self.journal = self.journal.prepare()
         with self.assertRaisesRegex(ValueError, "missing"):
             self.journal.task()
+        save(self.root / CONTRACT, {"type": "object", "required": ["mechanism"]})
+        with self.assertRaisesRegex(ValueError, "schema validation failed"):
+            self.advance()
         save(self.root / CONTRACT, {"type": "object"})
         data = self.receipt()
         report = data["outputs"]["validation"]

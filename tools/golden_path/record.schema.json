@@ -76,10 +76,18 @@
         "exit_result": {"type": "integer"},
         "approval": {"$ref": "#/$defs/approval"}, "receipt": {"$ref": "#/$defs/artifact"},
         "method": {"$ref": "#/$defs/id"}, "trials": {"$ref": "#/$defs/refs"},
+        "max_bytes": {"type": "integer", "minimum": 1},
         "parts": {"type": "array", "uniqueItems": true, "minItems": 3, "maxItems": 24,
                   "items": {"$ref": "#/$defs/id"}}
       },
       "oneOf": [
+        {
+          "required": ["to", "skips"],
+          "properties": {
+            "event": {"const": "migrate"}, "to": {"$ref": "#/$defs/hash"},
+            "skips": {"$ref": "#/properties/skips"}
+          }
+        },
         {
           "required": ["step", "for_step", "part", "attempt", "entries",
                        "inputs", "outputs", "settings",
@@ -130,6 +138,14 @@
             "role": {"enum": ["owner", "independent"]}, "decided_by": {"$ref": "#/$defs/id"},
             "reason": {"$ref": "#/$defs/text"}, "when": {"$ref": "#/$defs/time"},
             "evidence": {"$ref": "#/$defs/artifact"}
+          }
+        },
+        {
+          "required": ["id", "evidence", "reason"],
+          "properties": {
+            "event": {"const": "reopen"}, "id": {"$ref": "#/$defs/id"},
+            "evidence": {"$ref": "#/$defs/refs", "minItems": 1},
+            "reason": {"$ref": "#/$defs/text"}
           }
         },
         {

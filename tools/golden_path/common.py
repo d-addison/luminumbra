@@ -9,7 +9,6 @@ import re
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
 
 
 def require(condition, message):
@@ -55,9 +54,11 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=pairs)
 
 
+_COMPACT = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False).encode
+
+
 def digest(value):
-    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(data.encode()).hexdigest()
+    return hashlib.sha256(_COMPACT(value).encode()).hexdigest()
 
 
 def sha(path):
@@ -83,9 +84,9 @@ def save(path, value):
 
 
 @contextmanager
-def exclusive(root, item):
+def exclusive(folder, item, name="lock"):
     """Serialize competing writers. The OS releases the lock after a crash."""
-    path = root / "build/golden_path" / identifier(item) / "lock"
+    path = folder / identifier(item) / name
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
         if os.name == "nt":

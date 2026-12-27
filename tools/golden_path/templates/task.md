@@ -18,6 +18,10 @@ with proof, the affected design step and a proposed change.
 
 {context}
 
+## Approved notes and decisions
+
+{notes}
+
 ## Required inputs
 
 {inputs}

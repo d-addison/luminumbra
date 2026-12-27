@@ -3,51 +3,31 @@
 import json
 import subprocess
 
-from .common import identifier, local, read, require
+from .common import identifier, local, pairs, read, require
+from .delivery import rows
 from .record import Journal
 
 HOME = "tools/golden_path"
 CATALOGUE = "data/common/items/items.json"
 LEGACY = f"{HOME}/legacy.json"
+FINALS = f"{HOME}/final.json"
+CREATURES = "data/common/creatures/presentation.json"
+FOLIAGE = "data/common/foliage/scatter_set.json"
 
 
-def parent_history(root):
-    """Verify append-only history and return the previous ceiling for legacy items."""
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=root, encoding="utf-8")
-
-    for name in git("ls-tree", "-r", "--name-only", "HEAD^", "--", f"{HOME}/records").splitlines():
-        if name.endswith(".json"):
-            prior = json.loads(git("show", f"HEAD^:{name}"))
-            events = prior.pop("events")
-            current = read(local(root, name))
-            prefix = current.pop("events")[:len(events)]
-            require(current == prior and prefix == events, f"history rewritten in {name}")
-    if git("ls-tree", "--name-only", "HEAD^", "--", LEGACY).strip():
-        return json.loads(git("show", f"HEAD^:{LEGACY}"))
-    return [item["id"] for item in json.loads(git("show", f"HEAD^:{CATALOGUE}"))["items"]
-            if "fallback" in item and "render" not in item]
+def _parse_data(text):
+    return json.loads(text.lstrip("\ufeff"), object_pairs_hook=pairs)
 
 
-def rows(data, key=None):
-    if isinstance(data, list):
-        for row in data:
-            yield from rows(row)
-    elif isinstance(data, dict):
-        yield data.get("id", data.get("name", key)), data
-        for name, value in data.items():
-            yield from rows(value, name)
+def _read_data(path):
+    return _parse_data(path.read_text(encoding="utf-8-sig"))
 
 
-def finals(root):
-    # Strict game readers cannot accept additional metadata. A sidecar can mark a
-    # row final, but cannot override a final declaration in game data.
-    markers = read(root / HOME / "final.json")
+def _finals_from(documents, markers):
     require(isinstance(markers, dict), "expected item to data file mapping")
     result = {}
-    for file in sorted((root / "data").rglob("*.json")):
-        path = file.relative_to(root).as_posix()
-        for name, row in rows(read(local(root, path))):
+    for path, document in documents:
+        for name, row in rows(document):
             if (row.get("final") is True or row.get("status") == "final"
                     or (path == CATALOGUE and "render" in row)
                     or row.get("stage") == "final" or row.get("quality") == "final"
@@ -58,42 +38,165 @@ def finals(root):
     return result
 
 
+def _catalogues_from(documents):
+    entries = set()
+    for path, document in documents:
+        if path == CREATURES and isinstance(document.get("species"), dict):
+            for name in document["species"]:
+                entries.add((name, path))
+        elif path == FOLIAGE:
+            cover = document.get("cover")
+            if isinstance(cover, dict) and isinstance(cover.get("profiles"), dict):
+                for name in cover["profiles"]:
+                    entries.add((name, path))
+            if isinstance(document.get("archetypes"), list):
+                for row in document["archetypes"]:
+                    if isinstance(row, dict) and isinstance(row.get("name"), str):
+                        entries.add((row["name"], path))
+        elif path.startswith("parts-library/manifests/") and isinstance(document.get("parts"), list):
+            for row in document["parts"]:
+                if isinstance(row, dict) and isinstance(row.get("id"), str):
+                    entries.add((row["id"], path))
+    return entries
+
+
+def _root_catalogues(root):
+    docs = []
+    for path in (CREATURES, FOLIAGE):
+        file = root / path
+        if file.is_file():
+            docs.append((path, _read_data(local(root, path))))
+    manifests = root / "parts-library/manifests"
+    if manifests.is_dir():
+        for file in sorted(manifests.glob("*.json")):
+            rel = file.relative_to(root).as_posix()
+            docs.append((rel, _read_data(local(root, rel))))
+    return _catalogues_from(docs)
+
+
+def _item_present(root, name, path):
+    target = root / path
+    if not target.is_file():
+        return False
+    document = _read_data(local(root, path))
+    return any(row_name == name for row_name, _ in rows(document))
+
+
+def history(root, base="HEAD^"):
+    """Verify append-only history against a verified base commit and snapshot prior policy."""
+    require(isinstance(base, str) and base.strip(), "missing comparison base")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, encoding="utf-8")
+
+    require(git("rev-parse", "--is-shallow-repository").strip() == "false",
+            "full git history required")
+    rev = git("rev-parse", "--verify", f"{base}^0").strip()
+    for name in git("ls-tree", "-r", "--name-only", rev, "--", f"{HOME}/records").splitlines():
+        if name.endswith(".json"):
+            prior = json.loads(git("show", f"{rev}:{name}"))
+            events = prior.pop("events")
+            current = read(local(root, name))
+            prefix = current.pop("events")[:len(events)]
+            require(current == prior and prefix == events, f"history rewritten in {name}")
+    if git("ls-tree", "--name-only", rev, "--", LEGACY).strip():
+        prior_legacy = json.loads(git("show", f"{rev}:{LEGACY}"))
+    elif git("ls-tree", "--name-only", rev, "--", CATALOGUE).strip():
+        prior_legacy = [item["id"] for item in json.loads(git("show", f"{rev}:{CATALOGUE}"))["items"]]
+    else:
+        prior_legacy = []
+    prior_markers = (json.loads(git("show", f"{rev}:{FINALS}"))
+                     if git("ls-tree", "--name-only", rev, "--", FINALS).strip() else {})
+    data_docs = []
+    for name in sorted(git("ls-tree", "-r", "--name-only", rev, "--", "data").splitlines()):
+        if name.endswith(".json"):
+            data_docs.append((name, _parse_data(git("show", f"{rev}:{name}"))))
+    prior_finals = _finals_from(data_docs, prior_markers)
+    cat_docs = [pair for pair in data_docs if pair[0] in {CREATURES, FOLIAGE}]
+    for name in sorted(git("ls-tree", "-r", "--name-only", rev, "--",
+                           "parts-library/manifests").splitlines()):
+        if name.endswith(".json"):
+            cat_docs.append((name, _parse_data(git("show", f"{rev}:{name}"))))
+    return dict(base=rev, legacy=prior_legacy, finals=prior_finals,
+                catalogues=_catalogues_from(cat_docs))
+
+
+def parent_history(root):
+    return history(root, "HEAD^")
+
+
+def finals(root):
+    # Strict game readers cannot accept additional metadata. A sidecar can mark a
+    # row final, but cannot override a final declaration in game data.
+    markers = read(root / FINALS)
+    docs = []
+    data_dir = root / "data"
+    if data_dir.is_dir():
+        for file in sorted(data_dir.rglob("*.json")):
+            path = file.relative_to(root).as_posix()
+            docs.append((path, _read_data(local(root, path))))
+    return _finals_from(docs, markers)
+
+
 def check(root, previous=None):
-    catalogue = read(local(root, CATALOGUE))["items"]
-    fallback = {item["id"] for item in catalogue if "fallback" in item and "render" not in item}
+    if isinstance(previous, dict):
+        prev_legacy = previous.get("legacy")
+        prev_finals = previous.get("finals", {})
+        prev_catalogues = previous.get("catalogues")
+    elif previous is not None:
+        prev_legacy = list(previous)
+        prev_finals = {}
+        prev_catalogues = None
+    else:
+        prev_legacy = None
+        prev_finals = {}
+        prev_catalogues = None
+
+    catalogue = {item["id"]: item for item in read(local(root, CATALOGUE))["items"]}
     legacy = read(root / LEGACY)
     require(isinstance(legacy, list) and legacy == sorted(set(legacy)), "invalid legacy list")
-    if previous is not None:
-        require(set(legacy) <= set(previous), "legacy list grew")
+    if prev_legacy is not None:
+        require(set(legacy) <= set(prev_legacy), "legacy list grew")
     marked = finals(root)
+    required = dict(marked)
+    for name in catalogue:
+        if name not in legacy:
+            require(required.setdefault(name, CATALOGUE) == CATALOGUE, f"ambiguous item {name}")
+    if prev_catalogues is not None:
+        for name, path in sorted(_root_catalogues(root) - prev_catalogues):
+            require(required.setdefault(name, path) == path, f"ambiguous item {name}")
+
     failures = []
+    for name, path in sorted(prev_finals.items()):
+        if marked.get(name) != path and _item_present(root, name, path):
+            failures.append(f"final marker removed for retained asset {name} in {path}")
     for name in legacy:
         print(f"legacy  {name}")
-        if name not in fallback or name in marked:
+        if name not in catalogue or "render" in catalogue[name] or name in marked:
             failures.append(f"{name} must leave the legacy list")
     journals = {}
-    for path in sorted((root / HOME / "records").glob("*.json")):
+    records_dir = root / HOME / "records"
+    for path in sorted(records_dir.glob("*.json")) if records_dir.is_dir() else ():
         journal = Journal(root, path.stem)
         journals[path.stem] = journal
-        if path.stem in legacy and not (journal.due() or journal.outdated or journal.open):
+        if path.stem in legacy and journal.complete():
             failures.append(f"remove migrated item {path.stem} from legacy")
-    for name, path in marked.items():
+    for name, path in sorted(required.items()):
         if name not in journals:
             failures.append(f"{name} has no record")
             continue
         journal = journals[name]
-        if journal.outdated or journal.open or journal.due():
-            failures.append(f"{name} has incomplete or outdated evidence")
+        if not journal.complete():
+            reason = ("unresolved finding" if journal.open else
+                      "outdated evidence" if journal.outdated else
+                      "missing owner acceptance" if not journal.due() else
+                      "incomplete evidence")
+            failures.append(f"{name} has {reason}")
             continue
         outputs = journal.done["integrate", None]["outputs"]
         if not any(out["role"] == "binding" and out["path"] == path for out in outputs):
             failures.append(f"{name} has no evidence for {path}")
         if path == CATALOGUE and journal.path["id"] != "hand-item":
             failures.append(f"{name} requires a hand-item contract")
-    if previous is not None:
-        for name in (set(previous) - set(legacy)) & fallback:
-            journal = journals.get(name)
-            if not journal or journal.outdated or journal.open or journal.due():
-                failures.append(f"unfinished fallback {name} left the legacy list")
-    print(f"{len(marked)} final, {len(legacy)} legacy, {len(journals)} records")
+    print(f"{len(required)} required, {len(legacy)} legacy, {len(journals)} records")
     require(not failures, "\n".join(failures))

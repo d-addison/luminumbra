@@ -19,6 +19,7 @@ def expand(path, parts):
                     yield stage, part
             group.clear()
         yield step, None
+    require(not group, "trailing part-scoped step")
 
 
 def review(task, receipt, maker):

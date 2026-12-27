@@ -1,10 +1,37 @@
-"""Check review media before pinning it. The reviewer assesses the actual content."""
+"""Check review media and binary assets before pinning them."""
 
+import json
 import struct
 import wave
 import zlib
 
-from .common import require
+from .common import pairs, require
+
+
+def glb(data):
+    """Validate a GLB v2 container (header, JSON chunk, optional BIN chunk)."""
+    require(len(data) >= 20, "truncated GLB")
+    magic, version, total = struct.unpack_from("<4sII", data, 0)
+    require(magic == b"glTF" and version == 2 and total == len(data), "not a valid GLB v2 file")
+    pos = 12
+    length, kind = struct.unpack_from("<II", data, pos)
+    end = pos + 8 + length
+    require(kind == 0x4E4F534A and length > 0 and length % 4 == 0 and end <= total,
+            "missing or malformed GLB JSON chunk")
+    doc = json.loads(data[pos + 8:end].decode("utf-8"), object_pairs_hook=pairs)
+    asset = doc.get("asset") if isinstance(doc, dict) else None
+    require(isinstance(asset, dict) and str(asset.get("version", "")).startswith("2."),
+            "GLB asset version must be 2.x")
+    pos = end
+    if pos < total:
+        require(pos + 8 <= total, "truncated GLB binary chunk")
+        blen, bkind = struct.unpack_from("<II", data, pos)
+        bend = pos + 8 + blen
+        require(bkind == 0x004E4942 and blen > 0 and blen % 4 == 0 and bend == total,
+                "malformed GLB binary chunk")
+        pos = bend
+    require(pos == total, "trailing bytes in GLB")
+    return total
 
 
 def png(data):
@@ -34,7 +61,8 @@ def png(data):
             require(not size and pos == len(data) and stream.eof and not stream.unused_data
                     and len(raw) == h * stride and max(raw[::stride]) <= 4,
                     "invalid scanlines or truncated image")
-            return
+            require(min(w, h) >= 16, "supply a review image at least 16 pixels on each side")
+            return w * h
     raise ValueError("incomplete PNG")
 
 
@@ -52,3 +80,5 @@ def wav(path):
             changed |= block != first * n
             count -= n
         require(changed, "no variation in WAV")
+        require(sound.getnframes() * 100 >= sound.getframerate(), "supply at least 10 ms of WAV")
+        return sound.getnframes()
