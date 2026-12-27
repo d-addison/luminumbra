@@ -1,0 +1,172 @@
+{
+  "states": {
+    "closed": [],
+    "open": []
+  },
+  "carry": {
+    "mode": "mounted",
+    "places": [
+      "bench"
+    ],
+    "mount": "Seat",
+    "orientation": "Base down, hinge at back."
+  },
+  "controls": {
+    "slide": {
+      "part": "latch",
+      "probe": "finger",
+      "travel": 12,
+      "force_n": 3,
+      "spring": false,
+      "max_mm": 4
+    }
+  },
+  "conditions": {},
+  "families": {
+    "standard": [
+      "whole"
+    ]
+  },
+  "effects": {},
+  "failures": {},
+  "schema": "item_bindings.v1",
+  "item": "case",
+  "contract_sha256": "0eccbe33a9409ceba639dfa0861f9e9767d1a373930f8547625b013f81f8ed1b",
+  "assets": {
+    "model": "95495d50179abd0b71ac822a9ad4594025695c87eaf8a622afd653da69f5116a",
+    "actor": "0243e3bec192b613cc561b886435d6a772e976a35024d1db2038fc484995f80f",
+    "manifest": "917d4bdcf1755fd9cf208cb5506c4ec351e970fd020649fa057186b7b31ea861",
+    "actions": "10cbfa0afeeb4e540e0e2b6e4447983c93bf123ee1c7bbc9a54dd3c25f5d8727"
+  },
+  "bindings": {
+    "unseal": {
+      "initial": "closed",
+      "final": "open",
+      "interrupt": {
+        "before": "closed",
+        "after": "open",
+        "commit": "let_go"
+      },
+      "clips": {
+        "standard": {
+          "whole": "open_case"
+        }
+      },
+      "rate": 60,
+      "grip": "bench",
+      "contact": "Finger",
+      "required_hands": [
+        "right"
+      ],
+      "forbidden_hands": [],
+      "required_props": [],
+      "forbidden_props": [],
+      "holds": [],
+      "steps": [
+        {
+          "id": "find",
+          "kind": "contact",
+          "window": [
+            0,
+            6
+          ],
+          "uses": [
+            "latch"
+          ],
+          "control": "slide"
+        },
+        {
+          "id": "undo",
+          "kind": "travel",
+          "window": [
+            6,
+            12
+          ],
+          "uses": [
+            "latch"
+          ],
+          "control": "slide",
+          "moves": {
+            "latch": [
+              0,
+              12
+            ]
+          }
+        },
+        {
+          "id": "leave",
+          "kind": "release",
+          "window": [
+            12,
+            18
+          ],
+          "uses": [
+            "latch"
+          ],
+          "control": "slide"
+        },
+        {
+          "id": "edge",
+          "kind": "contact",
+          "window": [
+            18,
+            24
+          ],
+          "uses": [
+            "lid"
+          ],
+          "touch": {
+            "probe": "finger",
+            "part": "lid",
+            "max_mm": 4
+          }
+        },
+        {
+          "id": "lift",
+          "kind": "travel",
+          "window": [
+            24,
+            48
+          ],
+          "uses": [
+            "lid"
+          ],
+          "touch": {
+            "probe": "finger",
+            "part": "lid",
+            "max_mm": 4
+          },
+          "moves": {
+            "lid": [
+              0,
+              90
+            ]
+          }
+        },
+        {
+          "id": "let_go",
+          "kind": "release",
+          "window": [
+            48,
+            54
+          ],
+          "uses": [
+            "lid"
+          ],
+          "touch": {
+            "probe": "finger",
+            "part": "lid",
+            "max_mm": 4
+          },
+          "state": "open"
+        }
+      ],
+      "action": "open",
+      "pose": {}
+    }
+  },
+  "ignition": {},
+  "cues": {
+    "open": []
+  }
+}

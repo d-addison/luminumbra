@@ -1158,6 +1158,25 @@ add_test(NAME CreatureModelGate COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_validate_creature.py")
 set_tests_properties(CreatureModelAdmission CreatureModelGate PROPERTIES
     LABELS "tools" TIMEOUT 120)
+# The isolated reader relies on Linux descriptor traversal, alarms and address-space limits.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME ItemContractAdmission COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/check_item_index.py" --repository "${CMAKE_SOURCE_DIR}")
+    add_test(NAME ItemContractIndex COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/test_check_item_index.py")
+    add_test(NAME ItemContractRules COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/test_check_item.py")
+    add_test(NAME ItemContractEvidence COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/test_item_admission.py")
+    add_test(NAME ItemContractPublication COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/test_item_submission.py")
+    add_test(NAME ItemContractPublisher COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/test_item_publisher.py"
+        --processor "$<TARGET_FILE:asset_processor>")
+    set_tests_properties(ItemContractAdmission ItemContractIndex ItemContractRules
+        ItemContractEvidence ItemContractPublication ItemContractPublisher PROPERTIES
+        LABELS "tools" TIMEOUT 120 ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
+endif()
 add_test(NAME AudioDependencyRecord COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/check_audio_dependencies.py" --repository "${CMAKE_SOURCE_DIR}")
 add_test(NAME AudioDependencyGate COMMAND "${Python3_EXECUTABLE}" -I -B

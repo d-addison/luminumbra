@@ -63,6 +63,7 @@ can jump directly to the relevant architecture contract, authoring workflow, or 
 | [Persistent Viewport Host](persistent-viewport.md) | Authenticated complete-state viewport updates and Blender integration |
 | [Authoring Recipes](authoring-recipes.md) | Reviewed Blender ID repairs and authoring workflows |
 | [Game Assets](game-assets.md) | Acquiring the versioned asset packs, provenance records, offline staging, and repair |
+| [Held Item Contracts](item-contracts.md) | Model, rig, animation, action and effect evidence for catalogue items |
 | [Lua Scripting](scripting.md) | Supported scripting API surface and sandbox boundaries |
 | [Static Mesh & Texture Import](static-mesh-import.md) | Mesh conversion ([Texture import](texture-import.md) · [Static morphs](static-morph-assets.md)) |
 

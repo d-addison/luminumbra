@@ -1,0 +1,564 @@
+{
+  "controls": {
+    "press": {
+      "part": "press",
+      "probe": "thumb_r",
+      "travel": 3,
+      "force_n": 5,
+      "spring": true,
+      "max_mm": 8
+    }
+  },
+  "ignition": {
+    "internal": {
+      "part": "wick",
+      "control": "press",
+      "circuit": [
+        "cell",
+        "lead",
+        "coil",
+        "gap",
+        "guard"
+      ],
+      "heat": "glow"
+    },
+    "spread": {
+      "part": "wick",
+      "transfer": "catch_low"
+    }
+  },
+  "states": {
+    "cold": [],
+    "lit": [
+      "flame",
+      "firelight"
+    ],
+    "heating": [
+      "glow"
+    ],
+    "catching": [
+      "catch_low"
+    ],
+    "stored": []
+  },
+  "features": {
+    "flat": {
+      "description": "Palm stop.",
+      "part": "wrap"
+    },
+    "grip": {
+      "description": "Hold the base.",
+      "part": "wrap"
+    },
+    "ignition": {
+      "description": "Press the switch.",
+      "control": "press"
+    },
+    "coil": {
+      "description": "Heat the coil.",
+      "effect": "glow"
+    },
+    "cell": {
+      "description": "Supply power.",
+      "part": "cell"
+    },
+    "lead": {
+      "description": "Carry current.",
+      "part": "lead"
+    },
+    "guards": {
+      "description": "Cover the coil.",
+      "part": "guard"
+    },
+    "wick": {
+      "description": "Light the wick.",
+      "effect": "catch_low"
+    }
+  },
+  "parts": {
+    "cell": {
+      "node": "Cell"
+    },
+    "coil": {
+      "node": "Igniter coil"
+    },
+    "lead": {
+      "node": "Igniter lead"
+    },
+    "guard": {
+      "node": "Coil guard"
+    },
+    "gap": {
+      "node": "Spark gap"
+    },
+    "wick": {
+      "node": "Wick"
+    }
+  },
+  "effects": {
+    "tick": {
+      "kind": "sound",
+      "socket": "Spark gap",
+      "oneshot": true
+    },
+    "glow": {
+      "kind": "light",
+      "socket": "Igniter coil"
+    },
+    "miss": {
+      "kind": "particle",
+      "socket": "Spark gap"
+    },
+    "smoke": {
+      "kind": "particle",
+      "socket": "Wick tip"
+    },
+    "catch_low": {
+      "kind": "particle",
+      "socket": "Wick side",
+      "flame": true,
+      "part": "wick"
+    },
+    "catch": {
+      "kind": "sound",
+      "socket": "Wick tip",
+      "oneshot": true
+    },
+    "flame": {
+      "kind": "particle",
+      "socket": "Wick tip",
+      "flame": true,
+      "part": "wick",
+      "profile": "lamp"
+    },
+    "firelight": {
+      "kind": "light",
+      "socket": "Wick tip",
+      "flame": true,
+      "part": "wick"
+    }
+  },
+  "actions": {
+    "light": {
+      "game_action": "lamp_light",
+      "cell": "powered",
+      "initial": "cold",
+      "final": "lit",
+      "interrupt": {
+        "before": "cold",
+        "after": "lit",
+        "commit": "catch"
+      },
+      "clips": {
+        "realistic": {
+          "upper": "lamp_light_moving",
+          "full": "lamp_light"
+        },
+        "animated": {
+          "upper": "lamp_light_S_moving",
+          "full": "lamp_light_S"
+        }
+      },
+      "rate": 60,
+      "grip": "grip_r",
+      "contact": "grip_r",
+      "required_hands": [
+        "right"
+      ],
+      "forbidden_hands": [
+        "left"
+      ],
+      "required_props": [],
+      "forbidden_props": [
+        "Match"
+      ],
+      "holds": [
+        {
+          "window": [
+            0,
+            132
+          ],
+          "probe": "palm_r",
+          "part": "wrap",
+          "socket": "grip_r",
+          "max_mm": 38
+        }
+      ],
+      "steps": [
+        {
+          "id": "find",
+          "kind": "contact",
+          "window": [
+            0,
+            14
+          ],
+          "uses": [
+            "flat",
+            "grip"
+          ],
+          "control": "press"
+        },
+        {
+          "id": "press",
+          "kind": "travel",
+          "window": [
+            14,
+            23
+          ],
+          "uses": [
+            "ignition"
+          ],
+          "control": "press",
+          "moves": {
+            "press": [
+              0,
+              3
+            ]
+          }
+        },
+        {
+          "id": "first_tick",
+          "kind": "hold",
+          "window": [
+            23,
+            29
+          ],
+          "uses": [
+            "coil"
+          ],
+          "control": "press",
+          "state": "heating",
+          "start": [
+            "tick",
+            "glow"
+          ],
+          "markers": [
+            "sound"
+          ],
+          "references": [
+            "cell",
+            "lead",
+            "guards"
+          ]
+        },
+        {
+          "id": "pause",
+          "kind": "hold",
+          "window": [
+            29,
+            33
+          ],
+          "uses": [],
+          "control": "press",
+          "references": [
+            "coil"
+          ]
+        },
+        {
+          "id": "second_tick",
+          "kind": "hold",
+          "window": [
+            33,
+            39
+          ],
+          "uses": [],
+          "control": "press",
+          "start": [
+            "tick"
+          ],
+          "markers": [
+            "sound"
+          ],
+          "references": [
+            "coil"
+          ]
+        },
+        {
+          "id": "miss",
+          "kind": "hold",
+          "window": [
+            39,
+            52
+          ],
+          "uses": [],
+          "control": "press",
+          "start": [
+            "miss"
+          ],
+          "references": [
+            "coil"
+          ]
+        },
+        {
+          "id": "smoke",
+          "kind": "hold",
+          "window": [
+            52,
+            72
+          ],
+          "uses": [],
+          "control": "press",
+          "stop": [
+            "miss"
+          ],
+          "start": [
+            "smoke"
+          ],
+          "references": [
+            "wick"
+          ]
+        },
+        {
+          "id": "catch",
+          "kind": "state",
+          "window": [
+            72,
+            84
+          ],
+          "uses": [
+            "wick",
+            "cell",
+            "lead",
+            "guards"
+          ],
+          "control": "press",
+          "start": [
+            "catch_low",
+            "catch"
+          ],
+          "stop": [
+            "smoke"
+          ],
+          "markers": [
+            "flame",
+            "sound"
+          ],
+          "state": "catching",
+          "ignite": "internal"
+        },
+        {
+          "id": "climb",
+          "kind": "hold",
+          "window": [
+            84,
+            102
+          ],
+          "uses": [],
+          "control": "press",
+          "stop": [
+            "catch_low"
+          ],
+          "start": [
+            "flame",
+            "firelight"
+          ],
+          "state": "lit",
+          "ignite": "spread",
+          "markers": [
+            "flame"
+          ],
+          "references": [
+            "wick",
+            "guards"
+          ]
+        },
+        {
+          "id": "lift",
+          "kind": "hold",
+          "window": [
+            102,
+            118
+          ],
+          "uses": [],
+          "control": "press",
+          "references": [
+            "grip",
+            "guards"
+          ]
+        },
+        {
+          "id": "release",
+          "kind": "release",
+          "window": [
+            118,
+            132
+          ],
+          "uses": [
+            "ignition"
+          ],
+          "control": "press",
+          "stop": [
+            "glow"
+          ],
+          "moves": {
+            "press": [
+              3,
+              0
+            ]
+          }
+        }
+      ],
+      "pose": {
+        "cap": 112
+      },
+      "grip_slide_mm": 12,
+      "effect_controls": {
+        "tick": "press",
+        "glow": "press",
+        "miss": "press",
+        "smoke": "press",
+        "catch_low": "press",
+        "catch": "press",
+        "flame": "press",
+        "firelight": "press"
+      }
+    },
+    "snuff": {
+      "game_action": "lamp_snuff",
+      "cell": "either",
+      "initial": "lit",
+      "final": "cold",
+      "interrupt": {
+        "before": "lit",
+        "after": "cold",
+        "commit": "quench"
+      },
+      "clips": {
+        "realistic": {
+          "upper": "lamp_snuff_moving",
+          "full": "lamp_snuff"
+        },
+        "animated": {
+          "upper": "lamp_snuff_S_moving",
+          "full": "lamp_snuff_S"
+        }
+      },
+      "rate": 60,
+      "grip": "grip_r",
+      "contact": "grip_r",
+      "required_hands": [
+        "right",
+        "left"
+      ],
+      "forbidden_hands": [],
+      "required_props": [],
+      "forbidden_props": [
+        "Match"
+      ],
+      "holds": [
+        {
+          "window": [
+            0,
+            100
+          ],
+          "probe": "palm_r",
+          "part": "wrap",
+          "socket": "grip_r",
+          "max_mm": 38
+        }
+      ],
+      "steps": [
+        {
+          "id": "find_cap",
+          "kind": "contact",
+          "window": [
+            0,
+            16
+          ],
+          "uses": [],
+          "touch": {
+            "probe": "palm_l",
+            "part": "cap",
+            "max_mm": 28
+          }
+        },
+        {
+          "id": "cover",
+          "kind": "travel",
+          "window": [
+            16,
+            34
+          ],
+          "uses": [
+            "snuffer"
+          ],
+          "moves": {
+            "cap": [
+              112,
+              0
+            ]
+          },
+          "touch": {
+            "probe": "palm_l",
+            "part": "cap",
+            "max_mm": 28
+          }
+        },
+        {
+          "id": "quench",
+          "kind": "state",
+          "window": [
+            34,
+            54
+          ],
+          "uses": [
+            "snuffer"
+          ],
+          "state": "cold",
+          "stop": [
+            "flame",
+            "firelight"
+          ],
+          "markers": [
+            "flame"
+          ],
+          "touch": {
+            "probe": "palm_l",
+            "part": "cap",
+            "max_mm": 28
+          }
+        },
+        {
+          "id": "cool",
+          "kind": "travel",
+          "window": [
+            54,
+            86
+          ],
+          "uses": [],
+          "moves": {
+            "cap": [
+              0,
+              112
+            ]
+          },
+          "touch": {
+            "probe": "palm_l",
+            "part": "cap",
+            "max_mm": 28
+          },
+          "references": [
+            "guards"
+          ]
+        },
+        {
+          "id": "release_cap",
+          "kind": "release",
+          "window": [
+            86,
+            100
+          ],
+          "uses": [],
+          "touch": {
+            "probe": "palm_l",
+            "part": "cap",
+            "max_mm": 28
+          }
+        }
+      ],
+      "pose": {
+        "cap": 112
+      }
+    }
+  }
+}

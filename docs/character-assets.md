@@ -459,6 +459,10 @@ so does one whose files cannot be loaded (that is reported at start).
 
 ## What a model maker delivers
 
+For a held item, follow the [item contract workflow](item-contracts.md). Keep the
+attachment in the assembled actor export so its surfaces and motion can be checked
+against the item model, hand contacts and published actions.
+
 Run the checker on the output before handing it over. It prints one line per problem
 and fails (exit 1) on errors only; a missing optional clip is a warning.
 

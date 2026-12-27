@@ -105,3 +105,6 @@ __pycache__/
 # order of magnitude, and neither is something a clone needs to build or run.
 res/audio
 assets/audio
+
+# Local authoring evidence and private review material
+/logs/

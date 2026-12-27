@@ -2878,8 +2878,9 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
             # Runs in the pinned image and follows the base-loaded native route (11 shards).
             "tidy-shard": "dbd881fb8ffedff2a58b428337a1c74d7f0b541dac067cd337f7bcfbc1f36ebf",
             "tidy": "7dd58d7be29debd66dcc051f71544fed6155e3b97ac7b6d14653484997f9a19b",
-            # Includes the sound event test, and literal array and public API checks against the integration base.
-            "public-tree": "f7959ab511fd9f1356b470b6e3703b78ae553c22f7a7bae6779570ac2facfa7c",
+            # Includes the sound event test, item contract admission with fallback Python dependencies,
+            # and literal array and public API checks against the integration base.
+            "public-tree": "d2ddbfe1098b20036751d4cd6e00a9f240e872f7bd0d371119a30b510cdc8b33",
         }
         actual = jobs(self.workflows["ci.yml"])
         self.assertTrue(all(not key.startswith("windows-") for key in actual))
@@ -4562,6 +4563,23 @@ class WorkflowDraftPolicyTests(WorkflowPolicyFixture, unittest.TestCase):
     def test_policy_suite_is_part_of_cheap_inventory_check(self):
         inventory = jobs(self.workflows["ci.yml"])["public-tree"]
         self.assertIn("python3 tools/ci/test_workflow_policy.py", inventory)
+
+    def test_public_tree_provisions_python_dependencies_for_item_admission(self):
+        inventory = jobs(self.workflows["ci.yml"])["public-tree"]
+        self.assertIn("python3 -I -B tools/assets/check_item_index.py --repository .", inventory)
+        job_steps = steps(inventory)
+        named = {value(step, "- name", 6): step for step in job_steps}
+        self.assertIn("Install Python dependencies", named)
+        install = named["Install Python dependencies"]
+        self.assertEqual(value(install, "if", 8), "env.CI_TOOLCHAIN_IMAGE == ''")
+        self.assertEqual(value(install, "uses", 8), "./tools/ci/packages")
+        self.assertEqual(value(install, "list", 10), "apt/python.txt")
+        self.assertLess(job_steps.index(named["Select pinned Linux toolchain"]),
+                        job_steps.index(install))
+        self.assertLess(job_steps.index(install),
+                        job_steps.index(named["Validate publishable tree"]))
+        packages = (ROOT / "tools/ci/packages/apt/python.txt").read_text(encoding="utf-8").split()
+        self.assertIn("python3-numpy", packages)
 
     def test_docs_job_lints_client_command_lines_for_hidden_window(self):
         # Docs-only pull requests skip the Python lane; the required doxygen job runs on all of them.

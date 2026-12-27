@@ -1,0 +1,291 @@
+{
+    "schema": "luminumbra.particle_system.v1",
+    "checker": "1.0.0",
+    "id": "lamp",
+    "units": {
+        "length": "m",
+        "time": "s",
+        "velocity": "m/s",
+        "acceleration": "m/s2",
+        "angle": "rad",
+        "color": "linear_rgb",
+        "up": "+Y"
+    },
+    "simulation_hz": 60,
+    "seed": 731905,
+    "anchor": "wick",
+    "category": "ambient",
+    "priority": 100,
+    "bounds_radius_m": 4.0,
+    "max_particles": 128,
+    "parameters": {
+        "fuel": {"type": "float", "range": [0, 1], "default": 1},
+        "heat": {"type": "float", "range": [0, 1], "default": 1},
+        "wetness": {"type": "float", "range": [0, 1], "default": 0},
+        "rain": {"type": "float", "range": [0, 1], "default": 0},
+        "size": {"type": "float", "range": [0.1, 2], "default": 1},
+        "wind": {"type": "vec3", "default": [0, 0, 0]},
+        "velocity": {"type": "vec3", "default": [0, 0, 0]},
+        "phase": {
+            "type": "enum",
+            "values": ["burning", "embers", "wet", "out"],
+            "default": "burning"
+        }
+    },
+    "textures": [
+        {
+            "id": "flame",
+            "path": "textures/lamp_flame.ktx2",
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "format": "rgba8_linear",
+            "channels": "emission_rgb_opacity_a",
+            "size": [256, 256],
+            "layers": 48
+        },
+        {
+            "id": "flow",
+            "path": "textures/lamp_flow.ktx2",
+            "sha256": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+            "format": "rgba8_linear",
+            "channels": "forward_rg_backward_ba",
+            "size": [256, 256],
+            "layers": 48
+        },
+        {
+            "id": "smoke",
+            "path": "textures/smoke.ktx2",
+            "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "format": "rgba8_linear",
+            "channels": "density_rgb_opacity_a",
+            "size": [128, 128],
+            "layers": 48
+        }
+    ],
+    "flipbooks": [
+        {
+            "id": "lamp_body",
+            "texture": "flame",
+            "flow_texture": "flow",
+            "frames": 48,
+            "fps": 24,
+            "loop": true,
+            "flow_scale_uv": 0.125,
+            "interpolation": "bidirectional_flow"
+        },
+        {
+            "id": "smoke_rise",
+            "texture": "smoke",
+            "frames": 48,
+            "fps": 16,
+            "loop": false,
+            "interpolation": "linear"
+        }
+    ],
+    "emitters": [
+        {
+            "id": "body",
+            "space": "local",
+            "max_particles": 2,
+            "enabled_phases": ["burning"],
+            "modules": [
+                {"op": "spawn", "mode": "persistent", "count": 2},
+                {"op": "shape", "kind": "disc", "radius_m": 0.018},
+                {
+                    "op": "bend",
+                    "wind": "$wind",
+                    "velocity": "$velocity",
+                    "response": 0.12,
+                    "max_offset_m": 0.16,
+                    "root_lock": 1.0
+                },
+                {
+                    "op": "render",
+                    "kind": "flame_sheet",
+                    "flipbook": "lamp_body",
+                    "size_m": [0.13, 0.32],
+                    "scale": "$size",
+                    "heat": "$heat",
+                    "fuel": "$fuel",
+                    "wetness": "$wetness",
+                    "emission_gain": 6.0,
+                    "phase_jitter": 1.0,
+                    "blend": "emission_extinction",
+                    "depth_fade_m": 0.018
+                }
+            ]
+        },
+        {
+            "id": "sparks",
+            "space": "world",
+            "max_particles": 40,
+            "enabled_phases": ["burning", "embers"],
+            "modules": [
+                {
+                    "op": "spawn",
+                    "mode": "rate",
+                    "per_second": 12,
+                    "scale": "$heat",
+                    "lifetime_s": [0.45, 1.6]
+                },
+                {"op": "shape", "kind": "sphere", "radius_m": 0.025},
+                {
+                    "op": "velocity",
+                    "direction": [0, 1, 0],
+                    "speed_mps": [0.8, 2.2],
+                    "cone_rad": 0.35,
+                    "inherit": 0.35
+                },
+                {"op": "force", "acceleration": [0, -1.8, 0]},
+                {"op": "wind", "value": "$wind", "response": 0.45},
+                {"op": "drag", "per_second": 0.8},
+                {"op": "curl", "frequency_per_m": 4, "strength_mps2": 1.4},
+                {
+                    "op": "collision",
+                    "surface": "ground_water",
+                    "response": "die"
+                },
+                {
+                    "op": "event",
+                    "on": "ground_impact",
+                    "emit": "cinder",
+                    "count": 1
+                },
+                {
+                    "op": "life",
+                    "size_m": [[0, 0.006], [0.6, 0.004], [1, 0]],
+                    "opacity": [[0, 1], [0.7, 0.8], [1, 0]],
+                    "color": [[0, [1, 0.8, 0.3]], [1, [0.6, 0.06, 0.01]]]
+                },
+                {
+                    "op": "render",
+                    "kind": "streak",
+                    "aspect": 3,
+                    "blend": "additive",
+                    "emission_gain": 4,
+                    "depth_fade_m": 0.025
+                }
+            ]
+        },
+        {
+            "id": "cinder",
+            "space": "world",
+            "max_particles": 16,
+            "modules": [
+                {"op": "spawn", "mode": "event", "lifetime_s": [0.2, 0.6]},
+                {"op": "shape", "kind": "point"},
+                {
+                    "op": "life",
+                    "size_m": [[0, 0.005], [1, 0]],
+                    "opacity": [[0, 0.8], [1, 0]],
+                    "color": [[0, [1, 0.22, 0.02]], [1, [0.2, 0.01, 0]]]
+                },
+                {
+                    "op": "render",
+                    "kind": "billboard",
+                    "blend": "additive",
+                    "emission_gain": 2,
+                    "depth_fade_m": 0.005
+                }
+            ]
+        },
+        {
+            "id": "smoke",
+            "space": "world",
+            "max_particles": 40,
+            "enabled_phases": ["burning", "embers"],
+            "modules": [
+                {
+                    "op": "spawn",
+                    "mode": "rate",
+                    "per_second": 7,
+                    "lifetime_s": [1.5, 3.0]
+                },
+                {
+                    "op": "shape",
+                    "kind": "disc",
+                    "radius_m": 0.03,
+                    "offset_m": [0, 0.22, 0]
+                },
+                {"op": "velocity", "direction": [0, 1, 0], "speed_mps": [0.4, 0.8]},
+                {"op": "force", "acceleration": [0, 0.35, 0]},
+                {"op": "wind", "value": "$wind", "response": 0.7},
+                {"op": "drag", "per_second": 0.6},
+                {"op": "curl", "frequency_per_m": 2, "strength_mps2": 0.6},
+                {
+                    "op": "life",
+                    "size_m": [[0, 0.03], [0.5, 0.14], [1, 0.32]],
+                    "opacity": [[0, 0], [0.2, 0.24], [1, 0]]
+                },
+                {
+                    "op": "render",
+                    "kind": "billboard",
+                    "flipbook": "smoke_rise",
+                    "lighting": "sun_fire",
+                    "blend": "premultiplied",
+                    "depth_fade_m": 0.12
+                }
+            ]
+        },
+        {
+            "id": "steam",
+            "space": "world",
+            "max_particles": 24,
+            "modules": [
+                {"op": "spawn", "mode": "event", "lifetime_s": [0.5, 1.2]},
+                {"op": "shape", "kind": "sphere", "radius_m": 0.04},
+                {"op": "velocity", "direction": [0, 1, 0], "speed_mps": [0.5, 1.2]},
+                {"op": "wind", "value": "$wind", "response": 0.6},
+                {
+                    "op": "life",
+                    "size_m": [[0, 0.04], [1, 0.24]],
+                    "opacity": [[0, 0.35], [1, 0]]
+                },
+                {
+                    "op": "render",
+                    "kind": "billboard",
+                    "flipbook": "smoke_rise",
+                    "lighting": "steam",
+                    "blend": "premultiplied",
+                    "depth_fade_m": 0.08
+                }
+            ]
+        }
+    ],
+    "events": [
+        {
+            "on": "phase_change",
+            "from": "burning",
+            "to": "wet",
+            "emit": "steam",
+            "count": 16
+        }
+    ],
+    "attachments": [
+        {
+            "kind": "point_light",
+            "anchor": "wick",
+            "offset_m": [0, 0.14, 0],
+            "color": [1, 0.49, 0.17],
+            "radius_m": 4.0,
+            "intensity": 2.2,
+            "scale": "$heat",
+            "flicker": "fire",
+            "casts_shadow": false
+        },
+        {
+            "kind": "sound",
+            "event": "fire_burn",
+            "anchor": "wick",
+            "group_by": "source",
+            "enabled_phases": ["burning"],
+            "gain": "$heat"
+        },
+        {
+            "kind": "distortion",
+            "anchor": "wick",
+            "scale": "$heat",
+            "max_displacement_px": 2,
+            "minimum_quality": "high"
+        }
+    ]
+}
