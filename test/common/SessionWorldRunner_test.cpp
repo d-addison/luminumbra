@@ -7,6 +7,9 @@
 #include "../support/SessionJoinLink.h"
 
 #include "luminumbra_common/ai/DistantPolicy.h"
+#include "luminumbra_common/components/CropLifecycleComponents.h"
+#include "luminumbra_common/components/PlantComponents.h"
+#include "luminumbra_common/foliage/SpeciesId.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
@@ -761,6 +764,60 @@ TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
     EXPECT_EQ(guest->hands()->items, carried.items);
     ASSERT_NO_FATAL_FAILURE(Steps(60));
     ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, SavedWheatSurvivesHostRestartWithoutItsProfile) {
+    namespace C = Luminumbra::Components;
+    using Kind = Luminumbra::world::SessionActionKind;
+    const auto profile = root.path() / "data/common/foliage/species/wheat.json";
+    std::filesystem::create_directories(profile.parent_path());
+    {
+        std::ofstream file(profile);
+        file << R"({"id":"wheat","lifespan_ticks":2400})";
+        file.close();
+        ASSERT_TRUE(file);
+    }
+
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_EQ(host->Avatars().size(), 2u);
+    const auto player = guest->player();
+    const auto wheat = luminumbra::foliage::SpeciesId16("wheat");
+    ASSERT_TRUE(guest->Do(Kind::Plant, host->Avatars().back().position, wheat));
+    ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
+        return host->SessionActionState(player) != nullptr;
+    }));
+    ASSERT_NE(host->SessionActionState(player), nullptr);
+    const auto hands = *host->SessionActionState(player);
+    ASSERT_EQ(hands.last_kind, Kind::Plant);
+    ASSERT_EQ(hands.last_result, Luminumbra::world::SessionActionResult::Done);
+    ASSERT_EQ(host->Session()->GetRegistry().view<C::PlantTag>().size(), 1u);
+    const auto before = host->Session()->ComputePlantSubHash();
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(config.world_id.empty());
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    guest.reset();
+    ASSERT_TRUE(std::filesystem::remove(profile));
+
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    // A fresh player roster would lose the planting action even if the plant loaded.
+    ASSERT_NE(host->SessionActionState(player), nullptr);
+    EXPECT_EQ(*host->SessionActionState(player), hands);
+    const auto& registry = host->Session()->GetRegistry();
+    const auto plants = registry.view<const C::PlantTag>();
+    ASSERT_EQ(plants.size(), 1u);
+    const auto entity = plants.front();
+    ASSERT_TRUE(registry.all_of<C::PlantGrowthComponent>(entity));
+    ASSERT_TRUE(registry.all_of<C::CropLifecycleComponent>(entity));
+    EXPECT_EQ(registry.get<C::PlantGrowthComponent>(entity).species_id, wheat);
+    const auto& life = registry.get<C::CropLifecycleComponent>(entity);
+    EXPECT_EQ(life.species_id, wheat);
+    EXPECT_EQ(life.lifespan_ticks, 2400u);
+    EXPECT_EQ(host->Session()->ComputePlantSubHash(), before);
 }
 
 TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {

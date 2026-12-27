@@ -69,8 +69,8 @@ exporter 5.2.42, with 126 Python source files and exporter source digest
 This digest was measured from the official Linux x64 5.2.5 tarball, not on the
 Windows install. Blender 5.2.4 is not qualified. On Linux 5.2.5 the native
 basis, evaluated-asset, viewport presentation (software GL only), recipe and
-object-slot probes passed (issue #2661); Windows install identity, Windows
-probes and the installed-viewport engine probe remain pending.
+object-slot probes passed. Windows install identity, Windows probes and the
+installed-viewport engine probe remain pending.
 The digest is SHA-256 of UTF-8 canonical JSON (`sort_keys=True`,
 `separators=(",", ":")`, `ensure_ascii=False`) over the array of `{path, sha256}`
 records for every exporter `*.py` file, sorted by relative POSIX path, with no

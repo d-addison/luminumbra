@@ -568,9 +568,12 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(rc, 1, output)
                 self.assertEqual(output.count("missing or non-regular required package member"),
                                  len(sounds))
-                self.make_archive(path, base | sounds)
+                complete = base | sounds
+                self.make_archive(path, complete)
                 self.assertEqual(self.run_main("--release", path)[0], 0)
                 self.assertEqual(self.run_main(path)[0], 0)
+                self.assert_plant_and_mesh_required(path, complete, packs["foliage-profiles"],
+                                                    "--release")
                 # One missing recording is enough to fail the release check.
                 missing = sorted(sounds)[len(sounds) // 2]
                 self.make_archive(path, base | {name: data for name, data in sounds.items()
@@ -700,6 +703,18 @@ class PackageTests(unittest.TestCase):
                          r'COMMAND "\$\{Python3_EXECUTABLE\}" -I -B '
                          r"\$\{CMAKE_SOURCE_DIR\}/tools/release/test_validate_package.py\)")
 
+    def assert_plant_and_mesh_required(self, path, members, foliage, *flags):
+        species = "pkg/" + foliage["install_dir"] + "/data/common/foliage/species/"
+        for missing in ("pkg/data/models/creatures/grovestrider/grovestrider.lmesh",
+                        species + "oak.json", species + "wheat.json"):
+            with self.subTest(archive=path.name, flags=flags, missing=missing):
+                incomplete = members.copy()
+                del incomplete[missing]
+                self.make_archive(path, incomplete)
+                rc, output = self.run_main(*flags, path)
+                self.assertEqual(rc, 1, output)
+                self.assertIn(missing + ": missing or non-regular required package member", output)
+
     def test_packaged_file_list_carries_six_plants_and_animal_meshes(self):
         root = Path(__file__).resolve().parents[2]
         cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -747,16 +762,7 @@ class PackageTests(unittest.TestCase):
                 self.make_archive(path, members)
                 rc, output = self.run_main(path)
                 self.assertEqual(rc, 0, output)
-                for critical in (
-                    "pkg/data/models/creatures/grovestrider/grovestrider.lmesh",
-                    "pkg/" + foliage["install_dir"] + "/data/common/foliage/species/oak.json",
-                    "pkg/" + foliage["install_dir"] + "/data/common/foliage/species/wheat.json",
-                ):
-                    with self.subTest(suffix=suffix, missing=critical):
-                        self.make_archive(path, {k: v for k, v in members.items() if k != critical})
-                        rc, output = self.run_main(path)
-                        self.assertEqual(rc, 1, output)
-                        self.assertIn(critical + ": missing", output)
+                self.assert_plant_and_mesh_required(path, members, foliage)
 
     def test_empty_source_and_truncated_archives(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -765,7 +765,11 @@ TEST_F(PlantVisualTest, SavedPlantWithMissingProfileRendersWithFallbackProfile) 
     ASSERT_TRUE(F::DecodePlantSnapshot(bytes, saved, error)) << error;
     entt::registry restored;
     ASSERT_TRUE(F::ApplyPlantEntitySnapshot(restored, saved));
-    const auto entity = restored.view<C::PlantTag>().front();
+    const auto plants = restored.view<C::PlantTag>();
+    ASSERT_EQ(plants.size(), 1u);
+    const auto entity = plants.front();
+    ASSERT_TRUE(restored.all_of<C::PlantGrowthComponent>(entity));
+    ASSERT_TRUE(restored.all_of<C::GrazeableComponent>(entity));
     ASSERT_EQ(restored.get<C::PlantGrowthComponent>(entity).species_id, wheat_id);
 
     const Luminumbra::Client::App::PlantProfile fallback;

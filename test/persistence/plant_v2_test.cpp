@@ -62,6 +62,8 @@ TEST(PlantV2, StableIdentityAndGrazingSurviveEvictionAndReplacement) {
         ASSERT_EQ(plants.size(), 1u);
         const auto restored = *plants.begin();
         EXPECT_NE(restored, plant);
+        ASSERT_TRUE(registry.all_of<C::SimulationIdentityComponent>(restored));
+        ASSERT_TRUE(registry.all_of<C::GrazeableComponent>(restored));
         EXPECT_EQ(registry.get<C::SimulationIdentityComponent>(restored).id, original);
         const auto& graze = registry.get<C::GrazeableComponent>(restored);
         EXPECT_EQ(graze.biomass, 0.375f);
@@ -69,7 +71,7 @@ TEST(PlantV2, StableIdentityAndGrazingSurviveEvictionAndReplacement) {
         const auto extra = T::ClockTestPlant(registry, {3, 0, 3});
         ASSERT_TRUE(session.LoadWorldStateFrom(save));
         EXPECT_FALSE(registry.valid(extra));
-        EXPECT_EQ(plants.size(), 1u);
+        ASSERT_EQ(plants.size(), 1u);
         EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(), 4u);
         registry.destroy(*plants.begin());
         ASSERT_TRUE(session.SaveWorldStateTo(save));
@@ -591,7 +593,12 @@ TEST(PlantV2, SavedPlantWithMissingProfileLoadsGrowsAndResavesIntact) {
 
     bool saw_wheat_child = false;
     bool saw_oak = false;
-    for (const auto entity : registry.view<C::PlantTag>()) {
+    const auto plants = registry.view<C::PlantTag>();
+    ASSERT_EQ(plants.size(), 2u);
+    for (const auto entity : plants) {
+        ASSERT_TRUE(registry.all_of<C::PlantGrowthComponent>(entity));
+        ASSERT_TRUE(registry.all_of<C::CropLifecycleComponent>(entity));
+        ASSERT_TRUE(registry.all_of<C::SimulationIdentityComponent>(entity));
         const auto& growth = registry.get<C::PlantGrowthComponent>(entity);
         const auto& life = registry.get<C::CropLifecycleComponent>(entity);
         const auto id = registry.get<C::SimulationIdentityComponent>(entity).id;
