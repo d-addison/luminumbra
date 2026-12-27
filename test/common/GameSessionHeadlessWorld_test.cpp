@@ -129,6 +129,7 @@
 #include "luminumbra_common/world/FarWantedSet.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/LandmarkStart.h"
 #include "luminumbra_common/world/SceneSolids.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/TerrainSpawn.h"
@@ -24910,4 +24911,66 @@ TEST(GameSessionHeadlessWorldTest, AuthorityCaptureRequiresACompletedWorldBounda
         EXPECT_NO_THROW(captured_world = SchedulerSessionCapture(session).composite);
         EXPECT_FALSE(captured_world.empty());
     }
+}
+
+// A world whose preset derives its start by search keeps the start it was saved with. The saved
+// spawn point is edited to a place the search would not pick, as a later retune of the search
+// would leave it; the rocks, plants and props read the start through TerrainSpawn, so it must
+// still answer with the saved one.
+TEST(GameSessionHeadlessWorldTest, ASavedWorldKeepsItsStartWhenTheSearchWouldPickAnother) {
+    const HeadlessRoot assets;
+    const HeadlessRoot storage;
+    JobSystem jobs;
+    jobs.startup(1);
+    std::ifstream fixture(fs::path(LUMINUMBRA_SOURCE_ROOT) /
+                          "test/fixtures/worldgen/mountains/massif.json");
+    const std::string preset((std::istreambuf_iterator<char>(fixture)),
+                             std::istreambuf_iterator<char>());
+    ASSERT_FALSE(preset.empty());
+    constexpr float kMoved = 64.0f;
+    std::string world_id;
+    Luminumbra::Vec3 created_start{};
+    {
+        GameSession session;
+        session.SetJobSystem(&jobs);
+        session.SetRootPath(assets.root_string());
+        session.SetSaveRootPath(storage.path());
+        ASSERT_TRUE(session.CreateWorld("Landmark start", "424242", "default", &preset))
+            << session.GetWorldOpenError();
+        const auto* world = session.GetWorldSystem();
+        ASSERT_TRUE(world->get_params().start.enabled);
+        const auto spawn = session.GetMetadata().spawnPoint;
+        // Creation found the start once; the live world answers with it and does not search.
+        const auto start = Luminumbra::World::TerrainSpawn(*world);
+        EXPECT_FLOAT_EQ(start.x, spawn.x);
+        EXPECT_FLOAT_EQ(start.z, spawn.z);
+        EXPECT_TRUE(Luminumbra::World::ChooseStart(*world).recorded);
+        // And it is what a fresh search on the same seed and settings finds.
+        const Luminumbra::Systems::SHIELD_WorldSystem fresh(
+            nullptr, nullptr, world->get_params(), world->get_seed());
+        EXPECT_EQ(Luminumbra::World::SearchStart(fresh).position.x, spawn.x);
+        created_start = spawn;
+        world_id = session.GetMetadata().worldId;
+        // Move the saved spawn away from the search answer (as a later retune of the search
+        // would leave an older save) and persist it through the normal snapshot path.
+        session.SetSpawnPoint(
+            Luminumbra::Vec3(created_start.x + kMoved, created_start.y, created_start.z));
+        ASSERT_TRUE(session.SaveWorld());
+        ASSERT_TRUE(session.SaveWorldState());
+    }
+    GameSession session;
+    session.SetJobSystem(&jobs);
+    session.SetRootPath(assets.root_string());
+    session.SetSaveRootPath(storage.path());
+    ASSERT_TRUE(session.LoadWorld(world_id)) << session.GetWorldOpenError();
+    const auto* world = session.GetWorldSystem();
+    EXPECT_FLOAT_EQ(session.GetMetadata().spawnPoint.x, created_start.x + kMoved);
+    EXPECT_FLOAT_EQ(Luminumbra::World::TerrainSpawn(*world).x, created_start.x + kMoved);
+    EXPECT_FLOAT_EQ(Luminumbra::World::TerrainSpawn(*world).z, created_start.z);
+    EXPECT_TRUE(Luminumbra::World::ChooseStart(*world).recorded);
+    // The search itself still says the old place; only the record moved the start.
+    const Luminumbra::Systems::SHIELD_WorldSystem fresh(
+        nullptr, nullptr, world->get_params(), world->get_seed());
+    EXPECT_FLOAT_EQ(Luminumbra::World::SearchStart(fresh).position.x, created_start.x);
+    jobs.shutdown();
 }

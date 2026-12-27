@@ -400,6 +400,10 @@ public:
         std::string saved_preset_checksum{};
         std::uint32_t owner_world_seed = 0;
         std::shared_ptr<const Systems::TerrainGenParams> owner_terrain;
+        // The world's recorded spawn point (eye position), when it has one. A start the preset
+        // derives by search is read from here, so these samplers see the start the world was
+        // saved with and not a fresh search.
+        std::optional<Vec3> owner_spawn_point;
         std::string owner_preset_identity;
         std::optional<std::uint32_t> owner_roster_count;
         bool owner_moving_anchor = false;

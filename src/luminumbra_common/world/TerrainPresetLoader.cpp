@@ -470,6 +470,72 @@ void ParseShapingBlock(const nlohmann::json& terrain,
                     warnings);
 }
 
+// generation_params.start: opt-in rule for where a new world's player begins. It never shapes
+// terrain, so a preset without it is untouched. Out-of-range values are refused, never clamped.
+void ParseStartBlock(const nlohmann::json& gen,
+                     Systems::StartLandmarkRule& rule,
+                     const std::string& provenance,
+                     TerrainPresetLoadResult& result) {
+    if (!gen.contains("start"))
+        return;
+    const auto& block = gen.at("start");
+    if (!block.is_object()) {
+        result.errors.emplace_back("generation_params.start must be an object");
+        return;
+    }
+    const auto number = [&](const char* key, double low, double high, auto& out) {
+        if (!block.contains(key))
+            return;
+        const auto& v = block.at(key);
+        if (!v.is_number() || !std::isfinite(v.get<double>()) || v.get<double>() < low ||
+            v.get<double>() > high) {
+            result.errors.push_back("failed to resolve world preset: generation_params.start." +
+                                    std::string(key) + " must be a number in [" +
+                                    std::to_string(low) + ", " + std::to_string(high) + "]");
+            return;
+        }
+        out = static_cast<std::remove_reference_t<decltype(out)>>(v.get<double>());
+    };
+    if (block.contains("landmark_in_sight")) {
+        if (!block.at("landmark_in_sight").is_boolean())
+            result.errors.emplace_back(
+                "failed to resolve world preset: generation_params.start.landmark_in_sight must be "
+                "boolean");
+        else
+            rule.enabled = block.at("landmark_in_sight").get<bool>();
+    }
+    number("min_relief_m", 10.0, 5000.0, rule.min_relief_m);
+    number("min_walk_s", 0.0, 3600.0, rule.min_walk_s);
+    number("max_walk_s", 1.0, 7200.0, rule.max_walk_s);
+    number("search_radius_m", 0.0, 4096.0, rule.search_radius_m);
+    number("max_candidates", 1.0, 256.0, rule.max_candidates);
+    // A count is a whole number: 2.5 candidates is a typo, not 2.
+    if (block.contains("max_candidates") && block.at("max_candidates").is_number() &&
+        block.at("max_candidates").get<double>() !=
+            std::floor(block.at("max_candidates").get<double>()))
+        result.errors.emplace_back(
+            "failed to resolve world preset: generation_params.start.max_candidates must be a "
+            "whole number");
+    if (!block.contains("landmark_in_sight"))
+        result.warnings.push_back("generation_params.start has no landmark_in_sight, so the start "
+                                  "rule is off: " +
+                                  provenance);
+    if (rule.max_walk_s <= rule.min_walk_s)
+        result.errors.emplace_back(
+            "failed to resolve world preset: generation_params.start.max_walk_s must exceed "
+            "min_walk_s");
+    WarnUnknownKeys(block,
+                    "generation_params.start",
+                    {"landmark_in_sight",
+                     "min_relief_m",
+                     "min_walk_s",
+                     "max_walk_s",
+                     "search_radius_m",
+                     "max_candidates"},
+                    provenance,
+                    result.warnings);
+}
+
 void ParseHydroBlock(const nlohmann::json& terrain,
                      TerrainHydroPreset& hydro,
                      const std::string& provenance,
@@ -834,6 +900,9 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
     ValidateSettings(gen_params, result);
     if (!result.errors.empty())
         return result;
+    ParseStartBlock(gen_params, result.params.start, provenance, result);
+    if (!result.errors.empty())
+        return result;
 
     // Consume the versioned, materialized generation parameters.
     Systems::TerrainGenParams& params = result.params;
@@ -850,6 +919,11 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         }
         params.surface_sampling_revision = revision->get<int>();
     }
+    if (params.start.enabled && params.surface_sampling_revision < Systems::kClimateTerrainRevision)
+        result.warnings.push_back(
+            "generation_params.start is ignored at surface_sampling_revision " +
+            std::to_string(params.surface_sampling_revision) + " (the landmark start needs " +
+            std::to_string(Systems::kClimateTerrainRevision) + " or later): " + provenance);
     if (params.surface_sampling_revision == Systems::kSurfaceSamplingRevision &&
         schema_revision < 8) {
         result.errors.push_back("surface_sampling_revision 2 requires preset schema revision 8: " +
@@ -1082,7 +1156,7 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
     // whitelist it to avoid a spurious unknown-key warning on every saved/knob-adjusted preset.
     WarnUnknownKeys(gen_params,
                     "generation_params",
-                    {"terrain", "biomes", "features", "knob_layer"},
+                    {"terrain", "biomes", "features", "knob_layer", "start"},
                     provenance,
                     result.warnings);
     WarnUnknownKeys(terrain,

@@ -3147,6 +3147,8 @@ add_test(NAME MountainProbeCreaseSmoke
 set_tests_properties(MountainProbeCreaseSmoke PROPERTIES LABELS "perf" TIMEOUT 120)
 add_test(NAME MountainCapturePlan
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_mountain_capture_plan.py")
+add_test(NAME MountainSurveyMap
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/test_mountain_survey_map.py")
 
 # Manual cold-load latency diagnostic. It exercises twenty interactive loads at
 # radius 12/4 with the watchdog armed, but deliberately makes no machine-speed

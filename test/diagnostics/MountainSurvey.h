@@ -1,6 +1,7 @@
 #pragma once
 
 #include "systems/SHIELD_WorldSystem.h"
+#include "world/LandmarkSight.h"
 
 #include <cstddef>
 #include <nlohmann/json.hpp>
@@ -12,29 +13,9 @@ namespace Luminumbra::World::Mountains {
 using Generator = Systems::SHIELD_WorldSystem;
 inline constexpr std::size_t kWorkers = 4;
 
-struct Cell {
-    float height = 0;
-    float water = SEA_LEVEL;
-    Generator::WaterSource source = Generator::WaterSource::Sea;
-
-    bool dry() const {
-        return height > water;
-    }
-    bool operator==(const Cell&) const = default;
-};
-
-struct Grid {
-    std::size_t side = 0;
-    float step = 0;
-    std::vector<Cell> cells;
-
-    float coordinate(std::size_t axis) const {
-        return (static_cast<float>(axis) - 0.5f * static_cast<float>(side - 1)) * step;
-    }
-    Vec3 point(std::size_t i) const {
-        return {coordinate(i % side), cells[i].height, coordinate(i / side)};
-    }
-};
+using LandmarkSight::Cell;
+using LandmarkSight::Grid;
+using LandmarkSight::Window;
 
 struct Survey {
     nlohmann::json report;
@@ -43,19 +24,21 @@ struct Survey {
 };
 
 Grid Sample(const Generator& generator, JobSystem& jobs, int size_m, int step_m);
-Survey Measure(const Grid& grid, JobSystem& jobs);
+Survey Measure(const Grid& grid, JobSystem& jobs, const Window& window = {});
 // Saddles between summits that stand at least 40 m above them, counted on all dry
 // land and on walkable ground only, per mountain range.
 nlohmann::json Passes(const Grid& grid, const std::vector<unsigned char>& walkable);
 // For every walkable start on a fixed lattice: is a summit at least 100 m above the
-// start in line of sight and 400 to 900 m away along walkable ground?
-nlohmann::json Landmarks(const Grid& grid, const Survey& survey);
+// start in line of sight and a five to ten minute walk away along walkable ground (the
+// default Window: the body step's walking speed times 300 and 600 s, 1200 to 2400 m)?
+nlohmann::json Landmarks(const Grid& grid, const Survey& survey, const Window& window = {});
 // Where the player starts: nearest walkable ground to `spawn`, how far in a straight line
 // the walkable component around it carries the player (`reach_m`; `path_reach_m` is the
 // longest path inside it), and whether `reach_m` is under a kilometre (or half the map when
 // it is smaller). `measured` is false and `trapped` null when the map does not hold the
 // spawn. `landmark` is the landmark rule of Landmarks() applied to the real start.
-nlohmann::json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey);
+nlohmann::json
+Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey, const Window& window = {});
 
 // What one survey measured that a --require flag can judge, and the limits it is judged by.
 // Judging lives here so a test can drive it with maps that fail on purpose.

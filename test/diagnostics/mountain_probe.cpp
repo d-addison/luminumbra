@@ -1,5 +1,6 @@
 // Standalone mountain survey. Only test data and diagnostic outputs live here.
 #include "MountainSurvey.h"
+#include "world/LandmarkStart.h"
 #include "world/TerrainPresetLoader.h"
 #include "world/TerrainSpawn.h"
 
@@ -228,7 +229,36 @@ Verdict Run(const Options& options, std::size_t index, JobSystem& jobs) {
     report["size_m"] = options.size_m;
     report["requested_step_m"] = options.step_m;
     report["activation"] = Activation(generator, jobs, grid, survey);
-    report["spawn"] = Spawn(World::TerrainSpawn(generator), grid, survey);
+    // World creation does this once; time it on its own so the cost of a landmark start shows.
+    const auto begun = std::chrono::steady_clock::now();
+    const auto spawn_position = World::TerrainSpawn(generator);
+    const std::chrono::duration<double, std::milli> search_ms =
+        std::chrono::steady_clock::now() - begun;
+    // Judge the real start with the preset's own landmark window when the rule is on, so the
+    // report and map show the landmark the start search asked for.
+    Window spawn_window{};
+    if (loaded.params.start.enabled) {
+        const auto& rule = loaded.params.start;
+        spawn_window = {std::max(rule.min_relief_m, 1.0f),
+                        World::LandmarkSight::kWalkSpeedMS * std::max(rule.min_walk_s, 0.0f),
+                        World::LandmarkSight::kWalkSpeedMS *
+                            std::max(rule.max_walk_s, rule.min_walk_s + 1.0f)};
+    }
+    report["spawn"] = Spawn(spawn_position, grid, survey, spawn_window);
+    report["start_search"] = {{"landmark_rule", loaded.params.start.enabled},
+                              {"milliseconds", search_ms.count()}};
+    if (loaded.params.start.enabled) {
+        const auto choice = World::ChooseStart(generator);
+        auto& search = report["start_search"];
+        search["met"] = choice.met;
+        search["fallback"] = choice.fallback;
+        search["capped"] = choice.capped;
+        search["candidates"] = choice.candidates;
+        search["rank"] = choice.rank;
+        search["reach_m"] = choice.reach_m;
+        search["path_m"] = choice.path_m;
+        search["relief_m"] = choice.relief_m;
+    }
     report["map"] = map;
     report["profile"] = profile;
     if (options.maps) {
@@ -246,6 +276,12 @@ Verdict Run(const Options& options, std::size_t index, JobSystem& jobs) {
     std::cout << json.string() << "  " << grid.cells.size() << " samples at " << grid.step << " m  "
               << elapsed.count() << " s\n";
     const auto& spawn = report.at("spawn");
+    if (report.at("start_search").at("landmark_rule").get<bool>()) {
+        const auto& search = report.at("start_search");
+        std::cout << "  start search: " << search.at("milliseconds").get<double>() << " ms, "
+                  << search.at("candidates").get<int>() << " candidates, "
+                  << (search.at("met").get<bool>() ? "met" : "NOT met") << '\n';
+    }
     if (spawn.contains("landmark")) {
         const auto& landmark = spawn.at("landmark");
         std::cout << "  start landmark: " << (landmark.at("found").get<bool>() ? "yes" : "no");

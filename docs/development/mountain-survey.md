@@ -53,9 +53,9 @@ continentalness above `crease_onset`, so they appear on uplands only.
 
 | File | Shape | Ridge (m, 1/m, width, saddles) | Gorge (m, 1/m, width, fords) |
 | --- | --- | --- | --- |
-| ridgeline.json | long sharp ridges with side valleys | 170, .0006, .2, .55 | 45, .0012, .25, .5 |
-| massif.json | broad massifs cut by deep gorges | 60, .0004, .4, .3 | 100, .0005, .12, .7 |
-| stepped.json | terraced cliffs with hanging valleys | 60, .0005, .5, 0 | 80, .0006, .25, .8 |
+| ridgeline.json | long sharp ridges with shallow side valleys | 140, .00075, .65, .72 | 9, .0012, .25, .5 |
+| massif.json | broad massifs cut by deep gorges | 105, .00075, .78, .78 | 40, .00085, .52, .6 |
+| stepped.json | terraced cliffs with hanging valleys | 130, .00075, .64, .72 | 26, .0008, .34, .75 |
 
 Source review found no value outside `world/TerrainSettings.h`. The loader's
 `ValidateSettings` rejects peak amplitudes above 150, continental outputs outside
@@ -64,9 +64,10 @@ candidate reaches two inclusive ceilings. The other shaping terms also affect th
 final elevation. The probe and loader test supply the repository data root
 explicitly so biome and structure dependencies resolve outside the preset catalogue.
 The loader warns when a crease term is steep enough to make walls
-(`size * frequency / width` above 1, see `CreaseSlopeIndex`); the candidates sit near
-0.5. A world with a crease term on also samples a 5-by-5 lattice at 4 m per column for
-the loaded vertical span, because the crest apex can stand above the 5-point samples.
+(`size * frequency / width` above 1, see `CreaseSlopeIndex`); the largest term of
+the candidates is about 0.16 (ridgeline), 0.10 (massif) and 0.15 (stepped). A world
+with a crease term on also samples a 5-by-5 lattice at 4 m per column for the loaded
+vertical span, because the crest apex can stand above the 5-point samples.
 The loader test checks all three inputs and rejects any warning. Actual acceptance
 still needs execution.
 
@@ -100,8 +101,8 @@ and `--require-passes` fails when the map holds no ridge line over 1500 m.
 every seed. This is the owner's rule (one great landmark in sight of every start). The
 `--require-landmarks` share is over the 128 m lattice of starts, a different and broader
 population, and does not stand in for it. `spawn.landmark` also lists, for a start without
-a landmark, how many tall summits were in range, reached on foot, at a path length of 400
-to 900 m, and in sight, so the blocking step shows. The report holds all of these under `walkable_share_of_land`,
+a landmark, how many tall summits were in range, reached on foot, at a walk within the
+window (`on_foot_in_window`), and in sight, so the blocking step shows. The report holds all of these under `walkable_share_of_land`,
 `walkable_components`, `passes` and `spawn`. None of the gates is wired into a CTest
 until a native run has set the floor; the crease candidates are expected to stay near
 0.9 of land walkable with every ridge line passable.
@@ -160,14 +161,32 @@ Larger areas can cost more cold hydro and lake work even at a coarser pitch.
   saddles, walkable ones, counts per range and how many ranges longer than 1.5 km
   have at least two walkable passes.
 - A landmark for a start is a summit at least 100 m above the start, with a walkable
-  path of 400 to 900 m to it and a clear line of sight from eye height (terrain read by
+  path to it of 5 to 10 minutes at the walking speed of the body step (4 m/s: 1200 to
+  2400 m; the earlier survey used 400 to 900 m, so shares measured then are not
+  comparable) and a clear line of sight from eye height (terrain read by
   bilinear interpolation along the line, so a start on a slope is not blocked by the
   rounding of the cell it looks over). Starts are a
-  128 m lattice of walkable cells at least 900 m from the map edge. `landmarks`
+  128 m lattice of walkable cells at least 2400 m from the map edge. `landmarks`
   reports the share of starts with one, the share with 100 m of relief within 300 m,
   the path length distribution and the first start that lacks one. No upper height
   limit applies, so taller landmarks later pass the same check. `examples` lists the
   first starts that have one, with the summit and walking distance.
+
+The sight and walking rules live in `src/luminumbra_common/world/LandmarkSight.h`. The
+survey and the start search of a preset with `generation_params.start` (see the engine
+guide, "Landmark start") call the same functions. With that block the probe reports the
+search under `start_search` (time, candidates judged, whether every rule was met, whether
+the cap ended it) and judges the start it chose, on its own 16 m grid. The lattice share
+and the start are different populations: the lattice counts every walkable cell, the
+start is one place per seed.
+
+`python3 tools/mountain_survey_map.py survey/1-ridgeline-424242.json maps/ridgeline.png`
+draws the probe's top-down map with the start (ring) and its landmark (triangle).
+
+Add `--passes` to box every range longer than 1.5 km (green when it has two walkable
+passes, red when not, numbered as in `passes.ranges`) and to mark each saddle in those
+ranges (green walkable, red steep). The report carries what it needs: `bounds_m` per
+range and `saddles_listed` (position, prominence, walkable, range index; at most 96).
 
 `python3 tools/mountain_capture_plan.py survey/1-ridgeline-424242.json
 test/fixtures/worldgen/mountains/ridgeline.json --out shots/ridgeline` writes six

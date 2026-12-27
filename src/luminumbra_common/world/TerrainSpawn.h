@@ -2,6 +2,7 @@
 
 #include "../body/RockSolids.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "LandmarkStart.h"
 #include "TerrainCollision.h"
 
 #include <algorithm>
@@ -161,8 +162,9 @@ AnimalPlaceOnPromotion(const Systems::SHIELD_WorldSystem& world,
     return feet;
 }
 
-inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {
-    // Keep old world coordinates, including the legacy missing-spawn fallback.
+// The ring search every preset without a start rule uses. Keep old world coordinates, including the
+// legacy missing-spawn fallback.
+inline Vec3 LegacyTerrainSpawn(const Systems::SHIELD_WorldSystem& world) {
     if (world.get_params().surface_sampling_revision >= Systems::kClimateTerrainRevision) {
         // Walk square rings in fixed order. Even ocean starts have a bounded search.
         for (int r = 0; r <= 64; ++r) {
@@ -179,6 +181,17 @@ inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {
         }
     }
     return {8.0f, world.GetTerrainHeightAt(8.0f, 8.0f), 8.0f};
+}
+
+// Where the player begins. A preset that opts in (generation_params.start) gets the landmark-aware
+// start of LandmarkStart.h, computed once per world; every other preset gets LegacyTerrainSpawn,
+// bit for bit. A saved world keeps the start it recorded; this is read only at creation and by the
+// site rules that keep ground around the start clear.
+inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {
+    if (world.get_params().start.enabled &&
+        world.get_params().surface_sampling_revision >= Systems::kClimateTerrainRevision)
+        return ChooseStart(world).position;
+    return LegacyTerrainSpawn(world);
 }
 
 } // namespace Luminumbra::World

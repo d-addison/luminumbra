@@ -2155,6 +2155,51 @@ a dry surface and structures, with climate palettes enabled and relief shaping
 by biome disabled. Cave Dense retains its 0.54 threshold, 0.55 break density
 and 52 m maximum radius.
 
+### Landmark start
+
+A preset can ask that the player begins where a great landmark is in sight:
+
+```json
+"generation_params": { "start": { "landmark_in_sight": true } }
+```
+
+Without the block (or with `landmark_in_sight` false) the start is the ring search of
+`TerrainSpawn`, bit for bit. The block is not terrain identity: it does not change any
+height, the content hash of a preset without it, or a saved world's recorded start.
+Optional keys: `min_relief_m` (default 100; the summit stands this far above the start),
+`min_walk_s` and `max_walk_s` (default 300 and 600; the walk to the landmark at the
+body step's walking speed), `search_radius_m` (default 1024) and `max_candidates`
+(default 64, at most 256).
+
+At world creation the search tries candidates on a 64 m lattice outward from the origin.
+A candidate must pass `ViableSpawn`, stand on walkable ground that carries the player a
+kilometre away, and have a summit in line of sight whose walk falls in the time window.
+The first candidate that meets all of it is the start. If the cap ends the search first,
+the best-scoring candidate is the start and `StartChoice::met` is false; world creation
+never fails because of it. The sight and walking rules are `world/LandmarkSight.h`, the
+same code `mountain_probe` measures with. The result is a pure function of seed and
+settings. Every reader of the start (`TerrainSpawn`) reaches the same value through
+`World::ChooseStart`, computed once per world.
+
+Ranking when no candidate meets every rule: a start that is not trapped (room to walk
+at least `kStartReachM` from it) always outranks a trapped one, whatever else it scores;
+between two trapped starts the one with more room wins. When the window holds no dry
+ground at all the start is the legacy ring-search position and `StartChoice::trapped`
+says whether it is closed in. The search also stops after `kStartMaxWalkedCells` cells
+walked in total, so the worst legal setting (long walk, wide radius, 256 candidates)
+costs a bounded amount; that stop sets `capped` like the candidate cap does.
+
+A saved world keeps its start. At creation the search result is recorded as the world's
+spawn point; at open, and when a continuation of an owner's world is admitted, the saved
+spawn point is placed in the world's start memo (`SHIELD_WorldSystem::RecordStart`), so
+the site rules that clear a circle around the start read the saved value and never the
+current search. Retuning the search rules affects new worlds only. Worlds that predate
+the recorded spawn point recompute their start.
+
+The loader refuses a `max_candidates` that is not a whole number, and warns when the
+block cannot apply: no `landmark_in_sight` key, or a `surface_sampling_revision` below 3
+(the rule needs the climate terrain revision).
+
 ### Settings contract
 
 `src/luminumbra_common/world/TerrainSettings.h` supplies inclusive loader bounds
