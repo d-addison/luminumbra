@@ -398,6 +398,13 @@ TEST_F(BodyPacksTest, AFullPackCanBeLeft) {
 TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
     ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 3));
     ASSERT_NO_FATAL_FAILURE(Give(2, 11, "berries", 7));
+    // The host can provision the next player before the join reaches the roster.
+    ASSERT_NO_FATAL_FAILURE(Give(3, 3, "log", 4));
+    ASSERT_NO_FATAL_FAILURE(Give(3, 4, "log", 3));
+    ASSERT_TRUE(Wait(2));
+    ASSERT_EQ(Place(3, 3).count, 4u);
+    ASSERT_EQ(Place(3, 4).count, 3u);
+    ASSERT_TRUE(Left(*session).empty());
     RuntimeCheckpointReport report;
     std::string checkpoint;
     const auto captured = RuntimeCheckpoint::Capture(*session, report);
@@ -414,6 +421,17 @@ TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
     EXPECT_EQ(Everything(copy->session()), Everything(*session));
     EXPECT_EQ(copy->session().Packs()->Of(SessionBodyKey(2).id).slots[11].count, 7u);
+    EXPECT_EQ(joined.Hash(copy->session()), players.Hash(*session));
+
+    SessionTickRecord arrival;
+    arrival.tick = session->GetSimulationTickCount() + 1;
+    arrival.events = {Support::Arrival(3, Support::StandingEye(*session, 108.0f, 100.0f))};
+    ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, arrival));
+    ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, arrival));
+    const auto provisioned = copy->session().Packs()->Of(SessionBodyKey(3).id);
+    EXPECT_EQ(provisioned.slots[3].count, 4u);
+    EXPECT_EQ(provisioned.slots[4].count, 3u);
+    EXPECT_TRUE(Left(copy->session()).empty());
     EXPECT_EQ(joined.Hash(copy->session()), players.Hash(*session));
 }
 

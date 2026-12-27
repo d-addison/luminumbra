@@ -1,5 +1,7 @@
 #include "game/LiveCombat.h"
 
+#include "ai/CreatureAttackParams.h"
+#include "body/BodyContinuation.h"
 #include "body/FallRecovery.h"
 
 #include <algorithm>
@@ -101,14 +103,6 @@ int SocketIndex(const RigGeometry& rig, std::string_view id) {
     return -1;
 }
 
-// The biped appends its upper volumes, then the carried ones, with one shared
-// stance, trim and lean offset. It is read back from the resolved set.
-Vec3i OffsetOf(const BipedStances& rig, const SweepShapeSet& shapes, std::size_t carried) {
-    if (shapes.count < rig.upper.count + carried)
-        return {}; // the first standing capsule
-    return shapes.shapes[shapes.count - rig.upper.count - carried].a - rig.upper.shapes[0].a;
-}
-
 bool Carries(const SweepShapeSet& shapes, const GripBinding& grip) {
     return shapes.count > grip.solids.count &&
            shapes.shapes[shapes.count - 1].role == grip.solids.shapes[grip.solids.count - 1].role;
@@ -120,6 +114,7 @@ void Detach(SweepShapeSet& shapes, const GripBinding& grip) {
 }
 
 bool Attach(SweepShapeSet& shapes, const GripBinding& grip, Vec3i offset) {
+    offset = GripOffset(grip, offset);
     if (shapes.count + grip.solids.count > kSweepShapeBudget)
         return false;
     for (std::size_t i = 0; i < grip.solids.count; ++i) {
@@ -215,11 +210,18 @@ public:
     bool decided = false;
     bool attached = false;
 
+    // Reserve the block immediately, even while equal-time swing interruptions wait.
+    void GuardCost(const BodyImpact& impact) {
+        auto& cost = body->cost;
+        cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + impact.guard_cost));
+        if (impact.defense == Defense::Broken)
+            clock.state.broken = 1;
+    }
     [[nodiscard]] bool holding() const {
         return hands.object.valid();
     }
     [[nodiscard]] bool down() const {
-        return actions->biped.input.load.condition.down;
+        return actions->biped.input.load.condition.inactive();
     }
     [[nodiscard]] std::uint32_t strike_mass() const {
         return kArmMassG + (holding() ? kItemMassG / 2 : 0);
@@ -289,8 +291,10 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
     RecordGrabRelease(fighter->hands, state.ledger.releases);
     if (profile.physical.mass_g > 0)
         fighter->mass_g = static_cast<std::uint32_t>(profile.physical.mass_g);
-    // The melee clock has already ended the swing. Cancel any throw as well.
+    // A body that is down or suspended drops any swing, guard or charged throw.
     if (fighter->down()) {
+        fighter->clock.state.Stop();
+        fighter->clock.state.guard = fighter->clock.state.guard_age = 0;
         fighter->hands.charge = fighter->hands.pending_drop = 0;
         fighter->hands.ticks = 0;
     }
@@ -299,13 +303,13 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
     const bool attached = Carries(entry.shapes, kit.carry);
     if (attached && !fighter->holding())
         Detach(entry.shapes, kit.carry);
-    fighter->before = OffsetOf(actions.biped.stances,
-                               entry.shapes,
-                               attached && fighter->holding() ? kit.carry.solids.count : 0);
+    fighter->before = TorsoOffset(actions.biped.stances,
+                                  entry.shapes,
+                                  attached && fighter->holding() ? kit.carry.solids.count : 0);
     if (!attached && fighter->holding() && !Attach(entry.shapes, kit.carry, fighter->before))
         return nullptr;
     fighter->after = fighter->before;
-    fighter->swing = GripPose(kit.swing, fighter->before, state);
+    fighter->swing = GripPose(kit.swing, GripOffset(kit.swing, fighter->before), state);
     fighter->Load();
     m_fighters.push_back(std::move(fighter));
     return m_fighters.back().get();
@@ -374,7 +378,7 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
         return a.Refuse(CustodyReason::Overload);
     const SweepPose from{{object->x_mm, object->y_mm + kPickUpLiftMm, object->z_mm}, state.yaw};
     HeldPath path;
-    path.pose = GripPose(a.kit->carry, a.before, state);
+    path.pose = GripPose(a.kit->carry, GripOffset(a.kit->carry, a.before), state);
     HeldWork held;
     WorkBudget budget;
     const auto scene = Near(a.actions->frozen, path.pose.position_mm, kPickUpReachMm, kLiftVolumes);
@@ -481,7 +485,9 @@ LiveCombat::Decide(Fighter& a, const DecideInput& in, BodyState& state, Decision
         }
     }
     a.Load();
-    if (!a.clock.Decide(in.resolved))
+    ResolvedTick idle;
+    idle.tick = in.resolved.tick;
+    if (!a.clock.Decide(a.down() ? idle : in.resolved))
         return SweepFault::BadShape;
     if (a.clock.state.phase == MeleePhase::Release)
         a.actions->biped.input.turn_cap = std::min(a.actions->biped.input.turn_cap, kReleaseTurn);
@@ -506,7 +512,7 @@ SweepFault LiveCombat::Posture(Fighter& a,
                                WorkBudget& budget) {
     const auto settle = [&](SweepFault fault) {
         if (fault == SweepFault::None)
-            a.after = OffsetOf(a.stances(), shapes, a.holding() ? a.kit->carry.solids.count : 0);
+            a.after = TorsoOffset(a.stances(), shapes, a.holding() ? a.kit->carry.solids.count : 0);
         return fault;
     };
     if (a.reacting != Reaction::Knockdown)
@@ -551,7 +557,7 @@ SweepFault LiveCombat::Posture(Fighter& a,
 void LiveCombat::Release(Fighter& a, const BodyState& state, SweepShapeSet& shapes) {
     const bool thrown = a.release != 0;
     HeldPath path;
-    path.pose = GripPose(a.kit->carry, a.after, state);
+    path.pose = GripPose(a.kit->carry, GripOffset(a.kit->carry, a.after), state);
     path.velocity_mm_s = state.velocity_mm_s;
     const auto socket = path.pose;
     const auto scene =
@@ -605,7 +611,10 @@ SweepFault LiveCombat::Attachments(Fighter& a, BodyState& state, SweepShapeSet& 
         if (!Carries(shapes, a.kit->carry) && !Attach(shapes, a.kit->carry, a.after))
             return SweepFault::ShapeBudget;
         m_report.carried.push_back(
-            {a.key, a.hands.object, GripPose(a.kit->carry, a.after, state), state.velocity_mm_s});
+            {a.key,
+             a.hands.object,
+             GripPose(a.kit->carry, GripOffset(a.kit->carry, a.after), state),
+             state.velocity_mm_s});
     }
     CustodyTrace trace;
     trace.owner = a.key;
@@ -628,10 +637,11 @@ bool LiveCombat::KeepHeld(BodyState& state, SweepShapeSet& shapes, CombatReport&
         !Attach(shapes, fighter->kit->carry, fighter->after)) {
         return false;
     }
-    out.carried.push_back({state.key,
-                           kept.object,
-                           GripPose(fighter->kit->carry, fighter->after, state),
-                           state.velocity_mm_s});
+    out.carried.push_back(
+        {state.key,
+         kept.object,
+         GripPose(fighter->kit->carry, GripOffset(fighter->kit->carry, fighter->after), state),
+         state.velocity_mm_s});
     return true;
 }
 
@@ -724,7 +734,7 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
     ReleasePath path;
     path.owner = a.key;
     path.labels.fill(ItemRegion::Blunt);
-    const auto end = GripPose(a.kit->swing, a.after, a.body->end);
+    const auto end = GripPose(a.kit->swing, GripOffset(a.kit->swing, a.after), a.body->end);
     const auto arc = kSwingArc * (melee.sector % 2 ? 1 : -1);
     if (BuildReleasePath(a.clock, a.kit->swing, a.swing, end, arc, path) != SweepFault::None) {
         a.clock.state.Stop();
@@ -739,7 +749,8 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
         if (Solid(obstacle) && !BelongsToProp(obstacle))
             add({obstacle});
     for (const auto& other : m_fighters) {
-        if (other.get() == &a || !other->body)
+        if (other.get() == &a || !other->body ||
+            std::ranges::find(m_world.sheltered, other->key) != m_world.sheltered.end())
             continue;
         const auto& from = other->body->begin;
         const auto& to = other->body->end;
@@ -752,8 +763,10 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
         if (!other->clock.state.guard)
             continue;
         const auto& guard = other->kit->guard.solids;
+        const auto guard_before = GripOffset(other->kit->guard, other->before);
+        const auto guard_after = GripOffset(other->kit->guard, other->after);
         for (std::size_t i = 0; i < guard.count; ++i) {
-            auto volume = Moving(from, to, other->before, other->after, guard.shapes[i]);
+            auto volume = Moving(from, to, guard_before, guard_after, guard.shapes[i]);
             volume.layer = ContactLayer::Guard;
             add(volume);
         }
@@ -789,7 +802,7 @@ void LiveCombat::Trace(Fighter& a, std::vector<RoleContact>& all) const {
 // The whole equal-time group is judged before one of its hits interrupts another.
 void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
     std::vector<BodyImpact> group;
-    for (const auto& c : contacts) {
+    for (auto c : contacts) {
         auto* source = Find(c.owner);
         if (!source || source->clock.state.phase != MeleePhase::Release)
             continue;
@@ -798,6 +811,11 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
         const auto key = world ? BodyKey{} : c.hit.target.body;
         auto* target = world ? nullptr : Find(key);
         if (target) {
+            // The sweep ends at the guarding arm. Once the guard breaks a later
+            // contact there hits the exposed arm, even at the same time of impact.
+            if (c.layer == ContactLayer::Guard &&
+                (!target->clock.state.guard || target->clock.state.broken))
+                c.layer = ContactLayer::Hurt;
             const MeleeHit hit{key, 0};
             if (melee.Contains(hit) || !melee.Record(hit))
                 continue;
@@ -830,6 +848,8 @@ void LiveCombat::Resolve(std::span<const RoleContact> contacts) {
                     world ? c.hit.target.geometry : GeometryId{},
                     0};
         event.tick = source->body->end.tick;
+        if (target)
+            target->GuardCost(event);
         group.push_back(event);
     }
     for (const auto& event : group) {
@@ -868,19 +888,92 @@ void LiveCombat::Hurt(Fighter& target, const BodyImpact& impact, std::uint8_t se
     if (impact.defense == Defense::Perfect || impact.defense == Defense::Parry)
         melee.Parried(sector);
     melee.React(impact.reaction, impact.duration, false, impact.defense == Defense::Broken);
-    auto& cost = target.body->cost;
-    cost = static_cast<std::uint16_t>(std::min<int>(UINT16_MAX, cost + impact.guard_cost));
     if (impact.impulse_mm_s != std::array<std::int32_t, 3>{})
         target.body->pending.push_back(
             {impact.tick, BodySource(impact.contact.owner), impact.impulse_mm_s});
 }
 
-// A creature has no arms to sweep, so its strike arrives as one contact. After that it goes
-// through the same rules as a strike by hand.
+bool ValidCreatureStrikeForce(const CreatureStrike& s, const BodyState& target) {
+    if (!s.creature || s.target != target.key || s.target.kind != BodyKind::Avatar || !s.mass_g ||
+        s.mass_g > luminumbra::ai::kMaxCreatureStrikeMassG || s.closing_mm_s <= 0 ||
+        s.closing_mm_s > static_cast<std::int32_t>(luminumbra::ai::kMaxCreatureStrikeSpeedMmS) ||
+        s.region > 2 || s.sector < 1 || s.sector > 5 || s.item > ItemRegion::Tip)
+        return false;
+    const auto bounded = [](std::int64_t x) {
+        return x >= -kAnchorLimitMm && x <= kAnchorLimitMm;
+    };
+    return std::ranges::all_of(target.position_mm, bounded);
+}
+
+bool ValidCreatureContact(const CreatureStrike& s,
+                          const CreatureContact& c,
+                          const BodyState& target,
+                          std::optional<std::array<std::int64_t, 3>> hunter_mm) {
+    const auto bounded = [](std::int64_t x) {
+        return x >= -kAnchorLimitMm && x <= kAnchorLimitMm;
+    };
+    if (!std::ranges::all_of(c.from_mm, bounded) || !std::ranges::all_of(c.at_mm, bounded) ||
+        !std::ranges::all_of(target.position_mm, bounded))
+        return false;
+    const auto within = [](const auto& a, const auto& b, std::int64_t reach) {
+        std::int64_t square = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto delta = a[i] - b[i];
+            if (std::abs(delta) > reach)
+                return false;
+            square += delta * delta;
+        }
+        return square <= reach * reach;
+    };
+    const auto& feet = target.position_mm;
+    const auto height = c.at_mm[1] - feet[1];
+    // The occupied height falls with stance. Allow for leaning and the contact
+    // radius, while keeping the reported region consistent with the hit.
+    const auto top = target.posture == 2 ? 600 : target.posture == 1 ? 1200 : 1800;
+    const auto level = std::array{feet[0], c.at_mm[1], feet[2]};
+    if ((s.region == 1 && height < top - 350) || (s.region == 2 && height > 800) ||
+        (s.region == 0 && height > top - 150))
+        return false;
+    // Covers maximum data reach_mm (4000) plus hunter head height and vertical strike tolerance.
+    constexpr std::int64_t kMaxContactReachMm = luminumbra::ai::kMaxCreatureReachMm + 1'500;
+    const bool same_column = hunter_mm && (*hunter_mm)[0] == feet[0] && (*hunter_mm)[2] == feet[2];
+    const bool has_direction = c.from_mm[0] != c.at_mm[0] || c.from_mm[2] != c.at_mm[2] ||
+                               (s.resolve && same_column && c.from_mm[1] != c.at_mm[1]);
+    if (!(height >= 0 && height <= top + 250 && within(c.at_mm, level, 650) &&
+          within(c.from_mm, feet, kMaxContactReachMm) &&
+          within(c.from_mm, c.at_mm, kMaxContactReachMm) && has_direction))
+        return false;
+    if (hunter_mm) {
+        if (!std::ranges::all_of(*hunter_mm, bounded))
+            return false;
+        const std::int64_t hx = (*hunter_mm)[0] - feet[0];
+        const std::int64_t hz = (*hunter_mm)[2] - feet[2];
+        const std::int64_t bx = c.from_mm[0] - c.at_mm[0];
+        const std::int64_t bz = c.from_mm[2] - c.at_mm[2];
+        const std::int64_t h2 = hx * hx + hz * hz;
+        if (h2 != 0) {
+            const std::int64_t dot = hx * bx + hz * bz;
+            const std::int64_t b2 = bx * bx + bz * bz;
+            if (dot <= 0)
+                return false;
+            if (h2 >= 400 * 400 && 2 * dot * dot < h2 * b2)
+                return false;
+        }
+    }
+    return true;
+}
+
+bool ValidCreatureStrike(const CreatureStrike& s, const BodyState& target) {
+    return ValidCreatureStrikeForce(s, target) &&
+           ValidCreatureContact(s, {s.from_mm, s.at_mm}, target);
+}
+
+// Submission has already ordered the contacts by creature number.
 void LiveCombat::StruckByCreatures() {
     for (const auto& strike : m_world.strikes) {
         auto* target = Find(strike.target);
-        if (!target || !target->body)
+        if (!target || !target->body || !ValidCreatureStrikeForce(strike, target->body->end) ||
+            std::ranges::find(m_world.sheltered, strike.target) != m_world.sheltered.end())
             continue;
         const auto& state = target->body->end;
         const auto hit = strike.resolve
@@ -892,13 +985,29 @@ void LiveCombat::StruckByCreatures() {
             m_report.attempts.push_back({strike.creature, strike.target, state.tick});
             continue;
         }
-        const Vec3i back{hit->from_mm[0] - hit->at_mm[0], 0, hit->from_mm[2] - hit->at_mm[2]};
+        std::optional<std::array<std::int64_t, 3>> hunter_mm;
+        if (const auto creature =
+                std::ranges::find(m_world.creatures, strike.creature, &CombatTarget::id);
+            creature != m_world.creatures.end())
+            hunter_mm = creature->feet_mm;
+        const auto& pose = strike.resolve ? state : target->body->begin;
+        if (!ValidCreatureContact(strike, *hit, pose, hunter_mm))
+            continue;
+        Vec3i back{hit->from_mm[0] - hit->at_mm[0], 0, hit->from_mm[2] - hit->at_mm[2]};
+        if (!strike.resolve && hunter_mm) {
+            const Vec3i from_hunter{
+                (*hunter_mm)[0] - pose.position_mm[0], 0, (*hunter_mm)[2] - pose.position_mm[2]};
+            if (from_hunter.x != 0 || from_hunter.z != 0)
+                back = from_hunter;
+        }
         if (std::abs(back.x) > kSweepLocalRangeMm || std::abs(back.z) > kSweepLocalRangeMm)
             continue;
-        // A guard only covers the side the body faces.
+        // A guard only covers the side the body faces, and a broken one nothing.
         const auto ahead = RotateYaw(RotationOf(state.yaw), target->kit->carry.forward_q15);
         const bool faced = ahead.x * back.x + ahead.z * back.z > 0;
-        const auto defense = faced ? target->clock.state.Defend(strike.sector) : Defense::Open;
+        const auto& melee = target->clock.state;
+        const auto defense =
+            faced && melee.guard && !melee.broken ? melee.Defend(strike.sector) : Defense::Open;
         RoleContact c;
         c.owner = {BodyKind::Creature, strike.creature, 1};
         c.layer = defense == Defense::Open ? ContactLayer::Hurt : ContactLayer::Guard;
@@ -922,6 +1031,7 @@ void LiveCombat::StruckByCreatures() {
         event.tick = state.tick;
         if (strike.resolve)
             m_report.attempts.push_back({strike.creature, strike.target, state.tick});
+        target->GuardCost(event);
         Hurt(*target, event, strike.sector);
         m_report.impacts.push_back(event);
     }
@@ -1017,11 +1127,12 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
     StruckByCreatures();
     for (auto* fighter : bound) {
         if (fighter->decided && !fighter->attached && fighter->holding())
-            m_report.carried.push_back(
-                {fighter->key,
-                 fighter->hands.object,
-                 GripPose(fighter->kit->carry, fighter->after, fighter->body->end),
-                 fighter->body->end.velocity_mm_s});
+            m_report.carried.push_back({fighter->key,
+                                        fighter->hands.object,
+                                        GripPose(fighter->kit->carry,
+                                                 GripOffset(fighter->kit->carry, fighter->after),
+                                                 fighter->body->end),
+                                        fighter->body->end.velocity_mm_s});
         auto& melee = fighter->clock.state;
         auto& end = fighter->body->end;
         // Health commits after the step. End a lethal tick with no swing in its publication.

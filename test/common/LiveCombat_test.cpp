@@ -15,13 +15,16 @@
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/ThrownHits.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <gtest/gtest.h>
 #include <spdlog/sinks/base_sink.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -861,6 +864,22 @@ TEST_F(LiveCombatTest, AThrownItemHurtsAnAnimalOnceAndItRunsFromTheThrower) {
     EXPECT_NE(session->GetGroundObjects().find(item.id), nullptr) << "it fell down beside it";
 }
 
+// Both are reached within the same 5 cm of the way.
+TEST(ThrownHits, TheNearerTargetIsStruckAndNotTheLowerNumber) {
+    using namespace luminumbra::game;
+    const auto target = [](std::uint64_t id, std::int64_t x, std::int64_t z) {
+        return CombatTarget{id, {x, 0, z}, 1'800, 350, 70'000};
+    };
+    const std::array near_last{target(1, 230, -360), target(2, 210, 360)};
+    const auto struck = FirstStruck(near_last, {0, 900, 0}, {400, 900, 0}, 60);
+    ASSERT_TRUE(struck);
+    EXPECT_EQ(struck->target.id, 2u);
+    const std::array tie{target(8, 210, 360), target(5, 210, -360)};
+    const auto first = FirstStruck(tie, {0, 900, 0}, {400, 900, 0}, 60);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->target.id, 5u) << "an exact tie goes by the number";
+}
+
 TEST_F(LiveCombatTest, AnAnimalRunsFromTheContactWhenTheThrowerLeft) {
     const auto deer = Deer(100.0f, 110.0f);
     auto& registry = session->GetRegistry();
@@ -908,6 +927,80 @@ TEST_F(LiveCombatTest, AnEarlyGuardBlocks) {
     const auto hit = Hit(2);
     if (!hit)
         FAIL() << "nobody was hit";
+    EXPECT_EQ(hit->defense, body::Defense::Block);
+}
+
+TEST_F(LiveCombatTest, ProneSwingUsesTuckedHandHeightAndClearsLowObstacle) {
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    (void)Take();
+    body::BodyEdge lower;
+    lower.verb_namespace = body::verbs::kCore;
+    lower.verb = body::verbs::kStanceStep;
+    for (unsigned posture = 1; posture <= 2; ++posture) {
+        ASSERT_TRUE(Tick({}, {{1, Input(1, lower)}}));
+        ASSERT_TRUE(Wait(35));
+        ASSERT_EQ(State(1).posture, posture);
+    }
+    const auto feet = State(1).position_mm;
+    const float fx = static_cast<float>(feet[0]) / 1000.0f;
+    const float fy = static_cast<float>(feet[1]) / 1000.0f;
+    const float fz = static_cast<float>(feet[2]) / 1000.0f;
+
+    // A low obstacle at [0, 180] mm sits below the tucked 240 mm carried bottom
+    // but would collide with an untucked prone swing at 100 +/- 60 mm.
+    body::SolidDescriptor low;
+    low.key = {42, 1, 0};
+    low.center = {fx, fy + 0.09f, fz + 0.65f};
+    low.half_extents = {0.5f, 0.09f, 0.05f};
+    ASSERT_TRUE(session->GetPhysicsSystem()->register_collision_solid(low));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    EXPECT_FALSE(Hit()) << "tucked prone swing must clear low obstacle below 240 mm";
+    EXPECT_EQ(Melee(1).phase, body::MeleePhase::Ready);
+
+    // Raising the obstacle to the tucked carry height [250, 350] mm intercepts the swing.
+    session->GetPhysicsSystem()->remove_collision_solid(low.key);
+    body::SolidDescriptor tucked;
+    tucked.key = {42, 2, 0};
+    tucked.center = {fx, fy + 0.30f, fz + 0.65f};
+    tucked.half_extents = {0.5f, 0.05f, 0.05f};
+    ASSERT_TRUE(session->GetPhysicsSystem()->register_collision_solid(tucked));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}}));
+    const auto hit = Hit();
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->contact.layer, body::ContactLayer::World);
+}
+
+TEST_F(LiveCombatTest, ProneGuardUsesTuckedHandHeightAboveGround) {
+    // Player 2 turns round to face player 1, lies prone, and raises its guard.
+    for (int i = 0; i < 90; ++i) {
+        auto poll = SessionWalkInput(State(2), 0.0f, 0.0f);
+        const int left = 180 * 256 - std::abs(static_cast<int>(State(2).yaw));
+        poll.look_yaw = std::min(left, 6 * 256);
+        body::BodyIntentV1 command;
+        ASSERT_EQ(luminumbra::ai::SealLocalInput(Profile(), State(2), poll, command),
+                  luminumbra::ai::WishStatus::Ready);
+        ASSERT_TRUE(Tick({}, {{2, EncodeSessionIntents({&command, 1})}}));
+    }
+    body::BodyEdge lower;
+    lower.verb_namespace = body::verbs::kCore;
+    lower.verb = body::verbs::kStanceStep;
+    ASSERT_TRUE(Tick({}, {{1, Input(1, lower)}, {2, Input(2, lower)}}));
+    ASSERT_TRUE(Wait(35));
+    ASSERT_EQ(State(1).posture, 1u);
+    ASSERT_EQ(State(2).posture, 1u);
+    ASSERT_TRUE(Tick({}, {{2, Input(2, lower)}}));
+    ASSERT_TRUE(Wait(35));
+    ASSERT_EQ(State(2).posture, 2u);
+
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kGuard))}}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Tick({}, {Holding(2)}));
+    ASSERT_NE(Melee(2).guard, 0u);
+    // Crouched swing sweeps at ~700 mm: hits the tucked prone guard [240, 840] mm,
+    // whereas an untucked underground guard [-250, 350] mm misses completely.
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kMelee, 1))}, Holding(2)}));
+    const auto hit = Hit(2);
+    ASSERT_TRUE(hit.has_value());
     EXPECT_EQ(hit->defense, body::Defense::Block);
 }
 

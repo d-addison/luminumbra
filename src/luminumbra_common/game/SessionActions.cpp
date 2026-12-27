@@ -346,7 +346,10 @@ struct Actor {
         }
         const auto sent = session.SubmitCommand(
             HearthTendCommand(id, static_cast<HearthAction>(act), action.aim_mm),
-            {Commands::EntryPoint::Headless, Commands::Authority::Authoritative});
+            {Commands::EntryPoint::Headless,
+             Commands::Authority::Authoritative,
+             Commands::Permission::Modify,
+             session.BodyRoster().Find(self.body) ? self.body.id : 0});
         return sent.status == Commands::Status::Queued || sent.status == Commands::Status::Ok
                    ? Result::Done
                    : Result::Unavailable;
@@ -464,7 +467,7 @@ struct Actor {
     Result Run() const {
         auto* const health = session.Health();
         const auto* person = health ? health->Find(self.body.id) : nullptr;
-        if (person && person->key == self.body && person->health.down())
+        if (person && person->key == self.body && (person->suspended || person->health.down()))
             return Result::Down;
         if (!InReach())
             return Result::TooFar;
@@ -767,14 +770,18 @@ void SessionActions::QueueDrop(GroundObject item, const Vec3& position) {
 void SessionActions::Depart(GameSession& session,
                             const World::SessionRoster::Entry& entry,
                             const Vec3& position,
-                            const GroundObject* grip) {
+                            const GroundObject* grip,
+                            bool lose) {
     auto* packs = session.Packs();
     const auto dispose = [&](const GroundObject& item) {
+        if (lose) {
+            return;
+        }
         if ((entry.suspended || entry.epoch == 0) && packs && packs->Collect(entry.body.id, item)) {
             return;
         }
         QueueDrop(item, position);
-        if (session.ReturnGroundObject(m_waiting.back())) {
+        if (session.GroundAcceptsAnyObject() && session.ReturnGroundObject(m_waiting.back())) {
             m_waiting.pop_back();
         }
     };
@@ -793,7 +800,11 @@ void SessionActions::Depart(GameSession& session,
         props->Drop(entry.body.id);
     }
     if (packs) {
-        packs->PutDown(entry.body.id, position);
+        if (lose) {
+            (void)packs->Set(entry.body.id, Containers::MakeStore(BodyPacks::kPlaces, 0, 0));
+        } else {
+            packs->PutDown(entry.body.id, position);
+        }
     }
 }
 

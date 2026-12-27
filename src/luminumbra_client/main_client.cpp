@@ -1697,6 +1697,16 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         }
         return;
     }
+    const auto own = visit ? visit->body_id() : Luminumbra::Client::App::LoneAvatar(*gameSession);
+    const bool down = own && Luminumbra::Client::App::AvatarIsDown(*gameSession, own);
+    if (down) {
+        g_app.hud.game->containerScreen = {};
+        if (g_app.hud.containerOpen != 0) {
+            g_app.hud.containerOpen = 0;
+            Luminumbra::Client::App::RefreshInputOwnership(window);
+        }
+        return;
+    }
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
     const auto container_hands =

@@ -4230,7 +4230,10 @@ target_compile_definitions(body_needs_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(body_needs_test)
 
-add_executable(body_health_test common/BodyHealth_test.cpp)
+add_executable(body_health_test
+    common/BodyHealth_test.cpp
+    common/BodyHealthEdges_test.cpp
+    common/BodyHealthReturn_test.cpp)
 target_include_directories(body_health_test PRIVATE ../src ../src/luminumbra_common ../include)
 target_link_libraries(body_health_test PRIVATE gtest_main luminumbra_common)
 target_compile_definitions(body_health_test PRIVATE

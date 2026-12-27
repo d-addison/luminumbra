@@ -59,6 +59,8 @@ PropThrowAim(const PropGroundHeight& ground, const glm::dvec3& eye, const glm::d
 
 // The avatar body of a player who is alone in a world. 0 when nobody or somebody else is.
 [[nodiscard]] std::uint64_t LoneAvatar(const world::GameSession& session);
+// True when the avatar body with this id is dead or waiting for its absent player.
+[[nodiscard]] bool AvatarIsDown(const world::GameSession& session, std::uint64_t body);
 
 // The labels of the keys. An empty one is not offered.
 struct PropKeys {

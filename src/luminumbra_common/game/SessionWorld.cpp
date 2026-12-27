@@ -188,7 +188,8 @@ bool SessionPlayers::AdoptHost(GameSession& session,
     }
     m_actions = std::move(staged.m_actions);
     m_roster = std::move(staged.m_roster);
-    // Players that join get the next numbers. None may find the pack of somebody from before.
+    // Players that join get the next numbers. None may find the pack or wounds of somebody from
+    // before.
     if (auto* const packs = session.Packs()) {
         const auto position =
             avatars.empty() ? session.GetMetadata().spawnPoint : avatars.front().position;
@@ -200,6 +201,17 @@ bool SessionPlayers::AdoptHost(GameSession& session,
         }
         for (const auto body : strangers) {
             packs->PutDown(body, position);
+        }
+    }
+    if (auto* const health = session.Health()) {
+        std::vector<std::uint64_t> strangers;
+        for (const auto& person : health->All()) {
+            if (!m_roster.Find(person.key.id)) {
+                strangers.push_back(person.key.id);
+            }
+        }
+        for (const auto body : strangers) {
+            health->Forget(body);
         }
     }
     return true;
@@ -329,6 +341,7 @@ bool SessionPlayers::Change(GameSession& session,
         projected.push_back(
             World::ProjectBodyAvatar(static_cast<std::uint32_t>(projected.size()),
                                      session.BodyRoster().Find(key)->ledger.state()));
+    auto* const health = session.Health();
     for (const auto& event : record.events) {
         if (event.kind != Net::SessionEventKind::Depart) {
             continue;
@@ -336,16 +349,36 @@ bool SessionPlayers::Change(GameSession& session,
         // Plan verified each departing owner. The old avatar order is still intact.
         const auto& entry = *m_roster.Find(event.player);
         const auto grip = released.find(entry.body.id);
+        const bool lose = health && health->Leave(entry.body);
         m_actions.Depart(session,
                          entry,
                          avatars.at(entry.avatar).position,
-                         grip == released.end() ? nullptr : &grip->second);
+                         grip == released.end() ? nullptr : &grip->second,
+                         lose);
+        if (health) {
+            health->Forget(entry.body.id);
+        }
     }
     avatars = std::move(projected);
     m_roster = std::move(next);
+    WaitForTheAbsent(session);
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;
+}
+
+void SessionPlayers::WaitForTheAbsent(GameSession& session) const {
+    if (auto* const health = session.Health()) {
+        for (const auto& entry : m_roster.entries()) {
+            health->Suspend(session, entry.body, entry.suspended);
+            if (entry.suspended) {
+                session.CancelHandRequests(entry.body);
+                if (auto* const props = session.Props()) {
+                    props->Drop(entry.body.id);
+                }
+            }
+        }
+    }
 }
 
 bool SessionPlayers::Apply(GameSession& session,
@@ -401,6 +434,7 @@ bool SessionPlayers::Apply(GameSession& session,
                 absent.push_back(entry.body);
         hunters->SetAbsent(std::move(absent));
     }
+    WaitForTheAbsent(session);
     LayDownGear(session, avatars);
     return true;
 }
@@ -413,8 +447,8 @@ void SessionPlayers::LayDownGear(GameSession& session,
         return;
     for (const auto& entry : m_roster.entries()) {
         const auto* person = health->Find(entry.body.id);
-        if (person && person->key == entry.body && person->health.gear == DeathGear::Landing &&
-            entry.avatar < avatars.size())
+        if (!entry.suspended && person && person->key == entry.body &&
+            person->health.gear == DeathGear::Landing && entry.avatar < avatars.size())
             m_actions.LayDown(session,
                               entry.player,
                               avatars[entry.avatar].position,

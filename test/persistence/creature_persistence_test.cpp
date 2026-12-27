@@ -1298,9 +1298,24 @@ TEST(CreaturePersistence, SaveWithoutWoundLoadsUnhurtAndImpossibleWoundRefuses) 
     const auto unhurt =
         nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
     EXPECT_FALSE(unhurt["entities"][0]["components"].contains("Wound"));
+    // An older save has no Wound entry: the creature loads without the component, so unhurt.
+    const auto load = [](const nlohmann::json& saved) {
+        entt::registry restored;
+        A::CreatureSnapshot loaded;
+        std::string error;
+        EXPECT_TRUE(A::LoadCreatureSnapshot(saved.dump(), loaded, error)) << error;
+        A::ApplyCreatureSnapshot(restored, loaded);
+        EXPECT_EQ(restored.view<C::CreatureComponent>().size(), 1u);
+        std::vector<std::uint32_t> wounds;
+        for (const auto [entity, wound] : restored.view<C::CreatureWoundComponent>().each())
+            wounds.push_back(wound.health);
+        return wounds;
+    };
+    EXPECT_TRUE(load(unhurt).empty());
     r.emplace<C::CreatureWoundComponent>(e).health = 1;
     const auto hurt =
         nlohmann::json::parse(A::SerializeCreatureSnapshot(A::BuildCreatureSnapshot(r)));
+    EXPECT_EQ(load(hurt), std::vector<std::uint32_t>{1});
     const auto refuses = [&](const char* key, const nlohmann::json& value) {
         auto j = hurt;
         j["entities"][0]["components"]["Wound"]["data"][key] = value;

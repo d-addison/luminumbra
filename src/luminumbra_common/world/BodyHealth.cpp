@@ -1,6 +1,7 @@
 #include "BodyHealth.h"
 
 #include "../body/GroundActions.h"
+#include "../body/MeleeClock.h"
 #include "../core/Log.h"
 #include "../game/BipedRoster.h"
 #include "../systems/PhysicsSystem.h"
@@ -28,6 +29,13 @@ constexpr std::size_t kRecordWords = 16;
 constexpr std::size_t kRecordBytes = 4 * kRecordWords;
 // The record of the rule about players. It comes last, and no body has this id.
 constexpr std::uint64_t kRuleEntity = std::numeric_limits<std::uint64_t>::max();
+// The top byte of the word with the choices.
+constexpr std::uint32_t kStarted = 1u << 24;
+constexpr std::uint32_t kPushed = 1u << 25;
+constexpr std::uint32_t kSuspended = 1u << 26;
+constexpr std::uint32_t kKnownFlags = kStarted | kPushed | kSuspended;
+// Places stay this far from the edge of 32 bits, so that a ring round one never wraps.
+constexpr std::int64_t kFarthestMm = 2'000'000'000;
 constexpr std::string_view kPlayersDoNotHurt = "\1";
 // Command arguments are floats, which hold every whole number up to here.
 constexpr float kMaxCommandId = 16'777'216.0f;
@@ -57,6 +65,8 @@ constexpr std::array<std::int32_t, 2> kFireRings{1'900, 2'800};
 constexpr std::array<std::int32_t, 3> kStartRings{1'500, 3'000, 5'000};
 // Nobody returns nearer than this to any hearth.
 constexpr std::int64_t kBurningMm = 1'500;
+// A place this far above or below a hearth still counts as beside it: a body could fall in.
+constexpr std::int64_t kFireHeightMm = 2'500;
 // A place follows the ground only this far up or down. A fire in a cave stays in its cave.
 constexpr std::int32_t kStepMm = 1'500;
 
@@ -84,7 +94,8 @@ std::string Encode(const BodyHealthRecord& person) {
           own.down_ticks,
           own.safe_ticks,
           static_cast<std::uint32_t>(own.last) | static_cast<std::uint32_t>(own.gear) << 8 |
-              static_cast<std::uint32_t>(own.cost) << 16,
+              static_cast<std::uint32_t>(own.cost) << 16 | (person.started ? kStarted : 0) |
+              (own.pushed ? kPushed : 0) | (person.suspended ? kSuspended : 0),
           static_cast<std::uint32_t>(person.start_mm[0]),
           static_cast<std::uint32_t>(person.start_mm[1]),
           static_cast<std::uint32_t>(person.start_mm[2]),
@@ -93,9 +104,14 @@ std::string Encode(const BodyHealthRecord& person) {
           static_cast<std::uint32_t>(person.fire_mm[1]),
           static_cast<std::uint32_t>(person.fire_mm[2]),
           person.rest_ticks,
-          0u})
+          person.rest_fire})
         Put32(bytes, value);
     return bytes;
+}
+
+bool InReach(const Millimetres3& place) {
+    return std::ranges::all_of(
+        place, [](std::int64_t axis) { return axis >= -kFarthestMm && axis <= kFarthestMm; });
 }
 
 const char* Decode(const ComponentRecord& record, BodyHealthRecord& person) {
@@ -113,7 +129,7 @@ const char* Decode(const ComponentRecord& record, BodyHealthRecord& person) {
     };
     person.key = {body::BodyKind::Avatar, record.entity, word(0)};
     const std::uint32_t choices = word(6);
-    if (choices >> 24 != 0 || word(15) != 0)
+    if ((choices >> 24 << 24 & ~kKnownFlags) != 0)
         return "unknown body health flags";
     person.health = {.health = word(1),
                      .leg_ticks = word(2),
@@ -122,14 +138,21 @@ const char* Decode(const ComponentRecord& record, BodyHealthRecord& person) {
                      .safe_ticks = word(5),
                      .last = static_cast<HurtBy>(choices & 255u),
                      .gear = static_cast<DeathGear>(choices >> 8 & 255u),
-                     .cost = static_cast<DeathCost>(choices >> 16 & 255u)};
+                     .cost = static_cast<DeathCost>(choices >> 16 & 255u),
+                     .pushed = (choices & kPushed) != 0};
+    person.started = (choices & kStarted) != 0;
+    person.suspended = (choices & kSuspended) != 0;
     person.start_mm = place(7);
     person.fire = word(10);
     person.fire_mm = place(11);
     person.rest_ticks = word(14);
+    person.rest_fire = word(15);
     if (!BodyHealthRules::Valid(person.health) || person.fire > Hearths::kMaxHearths ||
         (person.fire == 0 && person.fire_mm != Millimetres3{}) ||
-        person.rest_ticks > BodyHealthRules::kTuning.rest_ticks)
+        person.rest_ticks > BodyHealthRules::kTuning.rest_ticks ||
+        person.rest_fire > Hearths::kMaxHearths ||
+        (person.rest_ticks == 0) != (person.rest_fire == 0) || !InReach(person.start_mm) ||
+        !InReach(person.fire_mm))
         return "body health out of range";
     return nullptr;
 }
@@ -137,8 +160,7 @@ const char* Decode(const ComponentRecord& record, BodyHealthRecord& person) {
 std::optional<Millimetres3> Whole(const std::array<std::int64_t, 3>& position) {
     Millimetres3 out{};
     for (std::size_t axis = 0; axis < 3; ++axis) {
-        if (position[axis] < std::numeric_limits<std::int32_t>::min() ||
-            position[axis] > std::numeric_limits<std::int32_t>::max())
+        if (position[axis] < -kFarthestMm || position[axis] > kFarthestMm)
             return std::nullopt;
         out[axis] = static_cast<std::int32_t>(position[axis]);
     }
@@ -177,8 +199,12 @@ BodyHealthTick Events(std::span<const body::BodyImpact> impacts,
             (target.kind == body::BodyKind::Avatar || target.kind == body::BodyKind::Creature))
             out.struck_out = true;
         const bool player = by.kind == body::BodyKind::Avatar;
-        if (target != key || (player && !players_hurt))
+        if (target != key)
             continue;
+        if (player && !players_hurt) {
+            out.pushed = true;
+            continue;
+        }
         (player ? out.player_points : out.creature_points) += impact.damage;
         out.leg_hit = out.leg_hit || impact.leg_injury;
     }
@@ -198,9 +224,25 @@ bool Stepped(const GameSession& session, const body::BodyKey& key) {
     return std::ranges::find(published, key, &body::BodyPublication::key) != published.end();
 }
 
+// A body held at its old place has lost its speed, so it did not land with it.
+bool Held(const GameSession& session, const body::BodyKey& key) {
+    const auto& outcomes = session.LastBodyStep().outcomes;
+    const auto found = std::ranges::find(outcomes, key, &body::BodyOutcome::key);
+    return found != outcomes.end() && (found->isolation == body::Isolation::Held ||
+                                       found->isolation == body::Isolation::Unproven);
+}
+
 std::int32_t Landing(const body::BodyProfile& profile, const body::BodyState& state) {
     body::GroundMemory ground;
     return body::ReadGround(profile, state, ground) ? ground.impact_mm_s : 0;
+}
+
+// On the ground, and no longer thrown about by a hit.
+bool Steady(const body::BodyProfile& profile, const body::BodyState& state) {
+    body::MeleeState melee;
+    const bool readable = body::ReadMelee(profile, state, melee);
+    return state.support.kind != body::SupportKind::None &&
+           (!readable || melee.reaction == body::Reaction::None);
 }
 
 // Ground that holds what a body lets go of: under its feet, and not under water.
@@ -317,7 +359,8 @@ bool BodyHealthRules::Valid(const BodyHealth& own) {
            own.quiet_ticks <= t.quiet_ticks && own.down_ticks <= t.down_ticks &&
            own.safe_ticks <= t.safe_ticks && (own.health == 0) == own.down() &&
            own.last <= HurtBy::Creature && own.gear <= DeathGear::Landing &&
-           (own.gear == DeathGear::Settled || own.down()) && own.cost <= DeathCost::Lose;
+           (own.gear == DeathGear::Settled || own.down()) && own.cost <= DeathCost::Lose &&
+           !(own.pushed && own.down());
 }
 
 std::uint32_t BodyHealthRules::FallLoss(std::int32_t landing_mm_s) {
@@ -336,6 +379,9 @@ bool BodyHealthRules::Advance(BodyHealth& own, const BodyHealthTick& tick) {
         own.down_ticks = (std::max)(own.down_ticks - 1, 1u);
         return false;
     }
+    const bool pushed = own.pushed || tick.pushed;
+    const std::int32_t landing = pushed ? 0 : tick.landing_mm_s;
+    own.pushed = tick.pushed || (pushed && !tick.steady);
     const std::uint32_t rest = tick.resting ? t.rest_factor : 1;
     own.leg_ticks -= (std::min)(own.leg_ticks, rest);
     if (own.safe_ticks != 0) {
@@ -345,18 +391,19 @@ bool BodyHealthRules::Advance(BodyHealth& own, const BodyHealthTick& tick) {
     }
     const std::uint64_t player = std::uint64_t{tick.player_points} * t.per_point;
     const std::uint64_t creature = std::uint64_t{tick.creature_points} * t.per_point;
-    const std::uint64_t fall = FallLoss(tick.landing_mm_s);
+    const std::uint64_t fall = FallLoss(landing);
     if (const std::uint64_t loss = player + creature + fall) {
         own.quiet_ticks = 0;
         own.last = creature >= (std::max)(player, fall) ? HurtBy::Creature
                    : player >= fall                     ? HurtBy::Player
                                                         : HurtBy::Fall;
-        if (tick.leg_hit || tick.landing_mm_s >= t.fall_leg_mm_s)
+        if (tick.leg_hit || landing >= t.fall_leg_mm_s)
             own.leg_ticks = t.leg_ticks;
         own.health -= static_cast<std::uint32_t>((std::min)(loss, std::uint64_t{own.health}));
         if (own.health != 0)
             return false;
         own.leg_ticks = 0;
+        own.pushed = false;
         own.down_ticks = t.down_ticks;
         own.gear = DeathGear::Waiting;
         return true;
@@ -411,9 +458,12 @@ bool BodyHealthModule::WouldDie(const body::BodyProfile& profile,
     if (state.key.kind != body::BodyKind::Avatar)
         return false;
     const auto* person = Find(state.key.id);
+    if (person && person->key == state.key && person->suspended)
+        return false;
     auto health = person && person->key == state.key ? person->health : BodyHealth{};
     auto events = Events(impacts, state.key, m_players_hurt, state.tick);
     events.landing_mm_s = Landing(profile, state);
+    events.steady = Steady(profile, state);
     return BodyHealthRules::Advance(health, events);
 }
 
@@ -421,9 +471,14 @@ BodyHealthRecord* BodyHealthModule::Mutable(std::uint64_t body_id) {
     return const_cast<BodyHealthRecord*>(std::as_const(*this).Find(body_id));
 }
 
+BodyHealthRecord* BodyHealthModule::Mutable(const body::BodyKey& key) {
+    auto* const person = Mutable(key.id);
+    return person && person->key == key ? person : nullptr;
+}
+
 bool BodyHealthModule::Choose(std::uint64_t body_id, DeathCost cost) {
     auto* person = Mutable(body_id);
-    if (!person || person->health.down() || cost > DeathCost::Lose)
+    if (!person || person->suspended || person->health.down() || cost > DeathCost::Lose)
         return false;
     person->health.cost = cost;
     return true;
@@ -435,6 +490,38 @@ bool BodyHealthModule::Set(std::uint64_t body_id, const BodyHealth& health) {
         return false;
     person->health = health;
     return true;
+}
+
+void BodyHealthModule::Suspend(const GameSession& session, const body::BodyKey& key, bool away) {
+    if (auto* const person = away ? Admit(key, session) : Mutable(key))
+        person->suspended = away;
+}
+
+void BodyHealthModule::StruckOut(const body::BodyKey& key) {
+    if (auto* const person = Mutable(key))
+        person->health.safe_ticks = 0;
+}
+
+bool BodyHealthModule::Leave(const body::BodyKey& key) {
+    auto* const person = Mutable(key);
+    if (!person || person->health.gear == DeathGear::Settled)
+        return false;
+    person->health.gear = DeathGear::Settled;
+    return person->health.cost == DeathCost::Lose;
+}
+
+void BodyHealthModule::Forget(std::uint64_t body_id) {
+    std::erase_if(m_people,
+                  [&](const BodyHealthRecord& person) { return person.key.id == body_id; });
+    // The warmth and hunger under this id belonged to the same earlier player.
+    if (m_needs.Find(body_id))
+        (void)m_needs.Set(body_id, BodyNeeds{});
+}
+
+bool BodyHealthModule::Sheltered(const body::BodyKey& key) const {
+    const auto* const person = Find(key.id);
+    return person && person->key == key &&
+           (person->suspended || person->health.down() || person->health.safe_ticks != 0);
 }
 
 BodyHealthRecord* BodyHealthModule::Admit(const body::BodyKey& key, const GameSession& session) {
@@ -484,8 +571,14 @@ bool BodyHealthModule::Rest(BodyHealthRecord& person, GameSession& session) cons
                 nearest = &hearth;
             }
         }
-    person.rest_ticks = nearest ? (std::min)(person.rest_ticks + 1, t.rest_ticks) : 0;
-    if (person.rest_ticks < t.rest_ticks)
+    // A rest belongs to one fire. Another one starts the count again.
+    const std::uint32_t fire = nearest ? nearest->id : 0;
+    if (fire != person.rest_fire)
+        person.rest_ticks = 0;
+    person.rest_fire = fire;
+    if (nearest)
+        person.rest_ticks = (std::min)(person.rest_ticks + 1, t.rest_ticks);
+    if (!nearest || person.rest_ticks < t.rest_ticks)
         return false;
     person.fire = nearest->id;
     person.fire_mm = nearest->position_mm;
@@ -499,8 +592,10 @@ void BodyHealthModule::Apply(GameSession& session) {
                               ? BodyNeedsRules::Condition(
                                     needs->needs, BodyNeedsRules::Tuning(m_needs.survival()))
                               : body::BodyCondition{};
-        if (session.SetBodyCondition(person.key, BodyHealthRules::Condition(person.health, base)) &&
-            person.health.gear == DeathGear::Landing)
+        auto condition = BodyHealthRules::Condition(person.health, base);
+        condition.suspended = person.suspended;
+        if (session.SetBodyCondition(person.key, condition) &&
+            person.health.gear == DeathGear::Landing && !person.suspended)
             SettleGear(person, session);
     }
 }
@@ -512,26 +607,31 @@ void BodyHealthModule::SettleGear(BodyHealthRecord& person, GameSession& session
         return;
     const bool lose = person.health.cost == DeathCost::Lose;
     const auto at = entry->ledger.state().position_mm;
-    const bool room =
-        session.GetGroundObjects().size() + kSpareGroundObjects < GroundObjectStore::kMaxObjects &&
-        session.GroundTakesObjects(at);
-    if (session.HeldItemOf(person.key) && (lose || room)) {
-        GameSession::SpentItem then;
-        if (!lose)
-            then = [&session, at, id = person.key.id](const GroundObject& item) {
-                auto object = item;
-                object.x_mm = at[0];
-                object.y_mm = at[1];
-                object.z_mm = at[2];
-                if (!session.ReturnGroundObject(object) &&
-                    !(session.Packs() && session.Packs()->Collect(id, item)))
-                    LUMINUMBRA_CORE_ERROR(
-                        "The item {} of body {} fits neither the ground nor its pack.",
-                        item.id,
-                        id);
-            };
-        (void)session.SpendHeldItem(person.key, std::move(then));
-        return;
+    if (const auto* held = session.HeldItemOf(person.key)) {
+        if (lose) {
+            (void)session.SettleHeldItem(person.key, [](const GroundObject&) { return true; });
+            return;
+        }
+        auto candidate = *held;
+        candidate.x_mm = at[0];
+        candidate.y_mm = at[1];
+        candidate.z_mm = at[2];
+        candidate.flags = 0;
+        const bool room = session.GetGroundObjects().size() + kSpareGroundObjects <
+                              GroundObjectStore::kMaxObjects &&
+                          session.GroundTakesObjects(at) && session.GroundAcceptsAnyObject() &&
+                          session.GroundAcceptsObject(candidate);
+        if (room && session.SettleHeldItem(
+                        person.key, [&session, at, id = person.key.id](const GroundObject& item) {
+                            auto object = item;
+                            object.x_mm = at[0];
+                            object.y_mm = at[1];
+                            object.z_mm = at[2];
+                            return session.ReturnGroundObject(object) ||
+                                   (session.Packs() && session.Packs()->Collect(id, item));
+                        })) {
+            return;
+        }
     }
     if (auto* const packs = session.Packs()) {
         if (lose)
@@ -549,12 +649,17 @@ void BodyHealthModule::BringBack(BodyHealthRecord& person, GameSession& session)
         AddRings(person.fire_mm, kFireRings, terrain, places);
     places.push_back(person.start_mm);
     AddRings(person.start_mm, kStartRings, terrain, places);
-    std::erase_if(places, [&](const Millimetres3& place) {
-        return std::ranges::any_of(m_hearths.All(), [&](const Hearth& hearth) {
-            return DistanceSquared(hearth.position_mm, place) < kBurningMm * kBurningMm;
+    // Asked of the place where the body really stands, because clear ground can be a little
+    // beside or above the one that was named.
+    const auto clear_of_fire = [&](const std::array<std::int64_t, 3>& feet) {
+        return std::ranges::none_of(m_hearths.All(), [&](const Hearth& hearth) {
+            auto level = feet;
+            if (std::abs(level[1] - hearth.position_mm[1]) <= kFireHeightMm)
+                level[1] = hearth.position_mm[1];
+            return DistanceSquared(hearth.position_mm, level) < kBurningMm * kBurningMm;
         });
-    });
-    if (!session.ReturnBody(person.key, places)) {
+    };
+    if (!session.ReturnBody(person.key, places, clear_of_fire)) {
         person.health.down_ticks = BodyHealthRules::kTuning.retry_ticks;
         return;
     }
@@ -575,18 +680,28 @@ void BodyHealthModule::Advance(GameSession& session, std::uint64_t tick) {
                                 ? session.BodyRoster().Find(participant.key)
                                 : nullptr;
         auto* person = entry ? Admit(participant.key, session) : nullptr;
-        if (!person)
+        if (!person || person->suspended)
             continue;
         const auto& state = entry->ledger.state();
         const bool stepped = Stepped(session, person->key);
+        if (const auto place = Whole(state.position_mm);
+            !person->started && stepped && place && state.support.kind != body::SupportKind::None) {
+            person->started = true;
+            person->start_mm = *place;
+        }
         auto events = Events(session.BodyCombat().impacts, person->key, m_players_hurt, tick);
-        if (stepped && participant.biped)
+        const bool landed = stepped && !Held(session, person->key);
+        if (landed && participant.biped)
             events.landing_mm_s = Landing(*participant.biped->profile, state);
+        events.steady = participant.biped ? Steady(*participant.biped->profile, state)
+                                          : state.support.kind != body::SupportKind::None;
         events.resting = Rest(*person, session);
         if (const auto* needs = m_needs.Find(person->key.id))
             events.needy =
                 BodyNeedsRules::Condition(needs->needs, BodyNeedsRules::Tuning(m_needs.survival()))
                     .recovery_ppm < body::kRigUnit;
+        // It lies through its last tick too.
+        const bool due = person->health.down_ticks == 1;
         if (BodyHealthRules::Advance(person->health, events)) {
             if (auto* const props = session.Props())
                 props->Drop(person->key.id);
@@ -596,7 +711,9 @@ void BodyHealthModule::Advance(GameSession& session, std::uint64_t tick) {
         if (person->health.gear == DeathGear::Waiting &&
             (person->health.cost == DeathCost::Lose || (stepped && GearLands(session, state))))
             person->health.gear = DeathGear::Landing;
-        if (person->health.down_ticks == 1)
+        // A landing queues a hand transfer in Apply, and may need another step for
+        // the pack. Keep the last tick until those transfers are complete.
+        if (due && person->health.gear != DeathGear::Landing)
             returning.push_back(person->key.id);
     }
     // Last, because looking for a place replaces the view of the ground that the rest reads.
@@ -620,7 +737,15 @@ ComponentCodec BodyHealthModule::Codec() {
             out.push_back({kRuleEntity, std::string(kPlayersDoNotHurt)});
         return true;
     };
+    static constexpr auto ordered = [](std::span<const ComponentRecord> records) {
+        return std::ranges::adjacent_find(
+                   records, std::greater_equal<>{}, &ComponentRecord::entity) == records.end();
+    };
     codec.validate = [](std::span<const ComponentRecord> records, std::string& reason) {
+        if (!ordered(records)) {
+            reason = "component identities must be strictly increasing";
+            return false;
+        }
         if (!records.empty() && records.back().entity == kRuleEntity) {
             if (records.back().bytes != kPlayersDoNotHurt) {
                 reason = "unknown rule for body health";
@@ -643,6 +768,8 @@ ComponentCodec BodyHealthModule::Codec() {
     };
     codec.decode =
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+            if (!ordered(records))
+                return;
             auto& own = *static_cast<BodyHealthModule*>(state);
             own.m_people.clear();
             // A world from before this rule has no record, and gets the default.

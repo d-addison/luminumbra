@@ -222,6 +222,9 @@ SessionActionResult GameSession::MayEat(const body::BodyKey& owner,
     if (item && item->Spoiled(state, tick)) {
         return Result::Spoiled;
     }
+    if (BodyIsDown(owner)) {
+        return Result::Down;
+    }
     if (!item || item->food_milli == 0) {
         return Result::NotFood;
     }
@@ -253,7 +256,7 @@ SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner,
     using Result = SessionActionResult;
     const auto* held = HeldItemOf(owner);
     if (!held) {
-        return Result::NothingHeld;
+        return BodyIsDown(owner) ? Result::Down : Result::NothingHeld;
     }
     const auto may = MayEat(owner, held->type, held->state, tick);
     if (may != Result::Done) {

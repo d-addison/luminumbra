@@ -1,6 +1,7 @@
 // Loose props: hands, pushes, blows, breaks and rest on plain ground, and the same props in
 // sessions that share their players.
 
+#include "../support/CreatureStrike.h"
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
@@ -604,6 +605,18 @@ TEST_F(SharedPropTest, EveryPlayerOfASessionSeesTheSameProps) {
     EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
 }
 
+TEST_F(SharedPropTest, SuspensionReleasesThePropInEveryWorld) {
+    ASSERT_NO_FATAL_FAILURE(Meet(Kinds(), true));
+    ASSERT_NO_FATAL_FAILURE(Act(1, SessionActionKind::PickUp, at));
+    const auto key = Luminumbra::World::SessionBodyKey(1);
+    ASSERT_TRUE(host->props().HeldBy(key.id));
+    ASSERT_NO_FATAL_FAILURE(Both({{Luminumbra::Net::SessionEventKind::Suspend, 1, 1, {}}}));
+    EXPECT_TRUE(host->session->BodyIsDown(key));
+    EXPECT_FALSE(host->props().HeldBy(key.id));
+    EXPECT_FALSE(guest->props().HeldBy(key.id));
+    EXPECT_EQ(Hash(*guest->session), Hash(*host->session));
+}
+
 TEST_F(SharedPropTest, ADeadPlayerLetsGoOfItsPropInEveryWorld) {
     ASSERT_NO_FATAL_FAILURE(Meet(Kinds(), true));
     ASSERT_NO_FATAL_FAILURE(Act(1, SessionActionKind::PickUp, at));
@@ -613,13 +626,14 @@ TEST_F(SharedPropTest, ADeadPlayerLetsGoOfItsPropInEveryWorld) {
     for (auto* world : {host.get(), guest.get()}) {
         ASSERT_NE(world->session->Health(), nullptr);
         ASSERT_TRUE(world->session->Health()->Set(key.id, {.health = 1}));
-        ASSERT_TRUE(
-            world->session->StrikeAvatar({.creature = 9,
-                                          .target = key,
-                                          .from_mm = {feet[0], feet[1] + 800, feet[2] + 1200},
-                                          .at_mm = {feet[0], feet[1] + 1000, feet[2] + 200},
-                                          .mass_g = 2'000,
-                                          .closing_mm_s = 5'000}));
+        ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(
+            *world->session,
+            {.creature = 9,
+             .target = key,
+             .from_mm = {feet[0], feet[1] + 800, feet[2] + 1200},
+             .at_mm = {feet[0], feet[1] + 1000, feet[2] + 200},
+             .mass_g = 2'000,
+             .closing_mm_s = 5'000}));
     }
     ASSERT_NO_FATAL_FAILURE(Both());
     ASSERT_TRUE(host->session->Health()->Find(key.id)->health.down());

@@ -143,7 +143,8 @@ bool AtRest(LoosePropState state) {
 std::vector<PropWalker> Walkers(const GameSession& session) {
     std::vector<PropWalker> walkers;
     for (const auto& participant : session.BodyParticipants()) {
-        if (participant.key.kind != luminumbra::body::BodyKind::Avatar)
+        if (participant.key.kind != luminumbra::body::BodyKind::Avatar ||
+            session.BodyIsDown(participant.key))
             continue;
         const auto motion = session.BodyParticipantMotion(participant.key);
         const auto* entry = session.BodyRoster().Find(participant.key);

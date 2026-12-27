@@ -263,6 +263,8 @@ public:
     void ClearResync() noexcept {
         resync_requested_ = false;
     }
+    // A new life keeps the receipt sequence but consumes queued and future input.
+    [[nodiscard]] LedgerCursor DiscardInput() const;
     // Offline continuation preserves admitted commands in intended-tick order.
     // Transport receipts, retries and resync requests are connection-local.
     [[nodiscard]] const auto& pending_commands() const noexcept {

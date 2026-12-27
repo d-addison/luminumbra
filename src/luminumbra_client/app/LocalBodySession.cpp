@@ -129,7 +129,7 @@ LocalBodySession::Create(world::GameSession& session,
     player->m_host = std::make_unique<LocalBodyHost>(
         camera,
         self->m_current,
-        NoclipAccess{[] { return true; },
+        NoclipAccess{[self] { return !self->m_session.BodyIsDown(kLocalPlayer); },
                      self->m_policy->stances.sets[0],
                      [self](const auto& pose, auto& scene, auto& work) {
                          return self->Gather(pose, scene, work);
@@ -249,10 +249,33 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     body::ContinuationPlan plan;
     plan.player = kLocalPlayer;
     plan.profile = m_policy->profile;
+    const bool down = m_live && m_session.BodyIsDown(kLocalPlayer);
     plan.standing = m_policy->stances.sets[0];
+    if (down) {
+        body::BodyState prone;
+        prone.posture = 2;
+        body::BodyPosture pose;
+        pose.phase = pose.goal = 2;
+        body::PostureRequest request{.target = body::Stance::Prone};
+        if (m_policy->arms &&
+            std::ranges::any_of(m_session.GetGroundObjects().objects(), [](const auto& item) {
+                return (item.second.flags & world::GroundObject::kHeld) != 0;
+            })) {
+            const auto& solids = m_policy->arms->carry.solids;
+            request.carried = {solids.shapes.data(), solids.count};
+        }
+        body::WorkBudget work;
+        if (body::AdvancePosture(
+                m_policy->stances, {1, 1}, {}, request, pose, prone, plan.standing, {}, work) !=
+            body::SweepFault::None) {
+            error = "Cannot fit the prone player and held item.";
+            return false;
+        }
+    }
     plan.motion = m_policy->motion;
     plan.policy_epoch = 1;
     plan.join_epoch = 1;
+    plan.spawn_yaw = like.yaw;
     plan.item_digest = body::Sha256Hex("none");
     plan.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     body::RestoredBodies spawned;
@@ -269,6 +292,22 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     state.fatigue = like.fatigue;
     state.energy = like.energy;
     state.ledger = like.ledger;
+    if (down) {
+        const auto preset = body::MotionPreset(*m_policy->profile);
+        if (!preset) {
+            error = "Missing motion preset for the prone player.";
+            return false;
+        }
+        const auto& durations = body::Tuning(*preset).stance_ticks;
+        body::BipedMemory memory;
+        state.stamina = 0;
+        state.posture = memory.pose.goal = 2;
+        memory.pose.phase = static_cast<std::uint8_t>(durations[0] + durations[1]);
+        if (!body::WriteBiped(*m_policy->profile, memory, state)) {
+            error = "Cannot restore the player prone.";
+            return false;
+        }
+    }
     if (m_live && !m_joined)
         (void)m_session.RestoreHeldItem(*m_policy, state);
     entry.ledger = body::IntentLedger(state, m_policy->profile->verbs);
@@ -285,6 +324,8 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
             return false;
         }
     }
+    if (down)
+        (void)m_session.SetBodyCondition(kLocalPlayer, {.down = true});
     m_previous = state;
     m_current = std::move(state);
     m_cover.count = 0;

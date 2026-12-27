@@ -207,6 +207,28 @@ bool GroundObjectStore::insert(const GroundObject& object, std::size_t notificat
     return true;
 }
 
+bool GroundObjectStore::can_fit(const GroundObject& object, std::size_t notification_bytes) const {
+    return valid(object) && m_objects.size() < kMaxObjects &&
+           m_objects.find(object.id) == m_objects.end() &&
+           FitsFileBudget(m_reserved_bytes + ReservedBytes(object), notification_bytes);
+}
+
+bool GroundObjectStore::can_fit_any(std::size_t notification_bytes) const {
+    static const std::size_t kMinObjectBytes =
+        ReservedBytes(GroundObject{.id = 1, .type = 1, .state = {.condition = 0, .made_tick = 0}});
+    return m_objects.size() < kMaxObjects &&
+           FitsFileBudget(m_reserved_bytes + kMinObjectBytes, notification_bytes);
+}
+
+bool GroundObjectStore::has_room(std::size_t count, std::size_t notification_bytes) const {
+    // More than any object and its spawn event can take.
+    constexpr std::size_t kObjectBytes = 512;
+    constexpr std::size_t kEventBytes = 1024;
+    return count <= kMaxObjects - (std::min)(m_objects.size(), kMaxObjects) &&
+           FitsFileBudget(m_reserved_bytes + count * kObjectBytes,
+                          notification_bytes + count * kEventBytes);
+}
+
 bool GroundObjectStore::erase(std::uint64_t id) {
     const auto it = m_objects.find(id);
     if (it == m_objects.end()) {

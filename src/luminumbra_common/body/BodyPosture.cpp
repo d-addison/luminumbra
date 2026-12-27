@@ -34,17 +34,12 @@ void Append(SweepShapeSet& set, SweepShape shape, Vec3i offset) {
     set.shapes[set.count++] = shape;
 }
 
-SweepShapeSet Upper(const BipedStances& rig, const PostureRequest& request) {
-    auto upper = rig.upper;
-    for (const auto& socket : request.carried)
-        Append(upper, socket, {});
-    return upper;
-}
-
 // A transition keeps the supporting foot. The upper end follows the
 // interpolated ceiling and the moving volumes persist into the next sweep.
-SweepShapeSet
-Shapes(const BipedStances& rig, Durations ticks, const BodyPosture& p, const SweepShapeSet& upper) {
+SweepShapeSet Shapes(const BipedStances& rig,
+                     Durations ticks,
+                     const BodyPosture& p,
+                     std::span<const SweepShape> carried) {
     const std::size_t i = p.phase == 0 ? 0 : p.phase <= ticks[0] ? 1 : 2;
     auto set = rig.sets[i];
     const auto height = Height(rig, ticks, p);
@@ -59,8 +54,11 @@ Shapes(const BipedStances& rig, Durations ticks, const BodyPosture& p, const Swe
         }
     }
     const auto offset = Offset(rig, ticks, p);
-    for (std::size_t n = 0; n < upper.count; ++n)
-        Append(set, upper.shapes[n], offset);
+    for (std::size_t n = 0; n < rig.upper.count; ++n)
+        Append(set, rig.upper.shapes[n], offset);
+    const auto grip = CarryOffset(carried, offset);
+    for (const auto& shape : carried)
+        Append(set, shape, grip);
     return set;
 }
 
@@ -95,7 +93,7 @@ SweepFault Fits(const SweepShapeSet& before,
     return SweepFault::None;
 }
 
-SweepFault SweepUpper(const SweepShapeSet& upper,
+SweepFault SweepUpper(std::span<const SweepShape> upper,
                       Vec3i from,
                       Vec3i to,
                       const BodyState& state,
@@ -106,8 +104,8 @@ SweepFault SweepUpper(const SweepShapeSet& upper,
     if (from == to)
         return SweepFault::None;
     SweepShapeSet moving;
-    for (std::size_t i = 0; i < upper.count; ++i)
-        Append(moving, upper.shapes[i], from);
+    for (const auto& shape : upper)
+        Append(moving, shape, from);
     const auto delta = RotateYaw(RotationOf(state.yaw), to - from);
     SweepMotion motion;
     motion.start = {state.position_mm, state.yaw};
@@ -140,6 +138,21 @@ void SelectGoal(const ResolvedTick& tick,
     }
 }
 } // namespace
+
+Vec3i TorsoOffset(const BipedStances& rig, const SweepShapeSet& shapes, std::size_t carried) {
+    if (shapes.count < rig.upper.count + carried)
+        return {}; // initial standing capsule
+    return shapes.shapes[shapes.count - rig.upper.count - carried].a - rig.upper.shapes[0].a;
+}
+
+Vec3i CarryOffset(std::span<const SweepShape> carried, Vec3i offset) {
+    // Tuck the grip up as the torso lowers, leaving room above the feet on a slope.
+    constexpr std::int64_t kClearanceMm = 240;
+    for (const auto& shape : carried)
+        offset.y = std::max(offset.y,
+                            kClearanceMm + ShapeExtent(shape).y - std::min(shape.a.y, shape.b.y));
+    return offset;
+}
 
 std::int32_t BodyPosture::lean_mm() const {
     return static_cast<int>(RoundDiv(lean_quarters, 4));
@@ -236,12 +249,32 @@ SweepFault AdvancePosture(const BipedStances& rig,
     for (const auto& set : rig.sets)
         if (!set.count || set.count + rig.upper.count + request.carried.size() > kSweepShapeBudget)
             return SweepFault::ShapeBudget;
-    const auto upper = Upper(rig, request);
+    const auto sweep = [&](Vec3i from, Vec3i to, std::uint32_t& fraction) {
+        const auto fault = SweepUpper({rig.upper.shapes.data(), rig.upper.count},
+                                      from,
+                                      to,
+                                      state,
+                                      candidates,
+                                      budget,
+                                      fraction);
+        if (fault != SweepFault::None || request.carried.empty())
+            return fault;
+        std::uint32_t held = 0;
+        const auto result = SweepUpper(request.carried,
+                                       CarryOffset(request.carried, from),
+                                       CarryOffset(request.carried, to),
+                                       state,
+                                       candidates,
+                                       budget,
+                                       held);
+        fraction = std::min(fraction, held);
+        return result;
+    };
     const auto offset = [&](const BodyPosture& pose) {
         return Offset(rig, ticks, pose);
     };
     const auto build = [&](const BodyPosture& pose) {
-        return Shapes(rig, ticks, pose, upper);
+        return Shapes(rig, ticks, pose, request.carried);
     };
     p.blocked = 0;
     SelectGoal(tick, request, ticks, p);
@@ -253,8 +286,7 @@ SweepFault AdvancePosture(const BipedStances& rig,
             return fault;
         std::uint32_t fraction = 0;
         if (clear) {
-            const auto swept =
-                SweepUpper(upper, offset(p), offset(trial), state, candidates, budget, fraction);
+            const auto swept = sweep(offset(p), offset(trial), fraction);
             if (swept != SweepFault::None)
                 return swept;
         }
@@ -298,8 +330,7 @@ SweepFault AdvancePosture(const BipedStances& rig,
     const int step = std::clamp(desired - p.lean_quarters, -250, 250);
     next.lean_quarters = static_cast<std::int16_t>(p.lean_quarters + step);
     std::uint32_t fraction = 0;
-    if (auto f = SweepUpper(upper, offset(p), offset(next), state, candidates, budget, fraction);
-        f != SweepFault::None)
+    if (auto f = sweep(offset(p), offset(next), fraction); f != SweepFault::None)
         return f;
     if (fraction < kToiOne) {
         p.blocked |= kBlockedLean;

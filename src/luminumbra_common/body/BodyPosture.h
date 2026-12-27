@@ -51,6 +51,13 @@ struct PostureRequest {
     std::span<const SweepShape> carried;
 };
 
+// The upper volumes follow the torso. The carried volumes after them may sit higher.
+[[nodiscard]] Vec3i
+TorsoOffset(const BipedStances& rig, const SweepShapeSet& shapes, std::size_t carried);
+
+// Low stances tuck the grip up against the torso, clear of the supporting slope.
+[[nodiscard]] Vec3i CarryOffset(std::span<const SweepShape> carried, Vec3i offset);
+
 [[nodiscard]] SweepFault CompileStances(const RigGeometry& rig, BipedStances& out);
 void AdvanceFreeLook(BodyPosture& pose, const TickInput& input, bool allowed);
 

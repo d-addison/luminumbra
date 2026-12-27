@@ -55,6 +55,11 @@ struct BodyPack {
     Containers::ItemStore store;
 };
 
+struct PendingPack {
+    Containers::ItemStore store;
+    std::array<std::int64_t, 3> feet;
+};
+
 class BodyPacks {
 public:
     static constexpr std::size_t kPlaces = 12;
@@ -74,6 +79,10 @@ public:
     // Those with something in them, ascending by body id.
     [[nodiscard]] std::span<const BodyPack> All() const {
         return m_packs;
+    }
+    // Owner-less departed packs waiting for a free container slot.
+    [[nodiscard]] const std::deque<PendingPack>& Pending() const {
+        return m_pending;
     }
     // A copy, empty for a body that carries nothing.
     [[nodiscard]] Containers::ItemStore Of(std::uint64_t body) const;
@@ -101,10 +110,6 @@ private:
 
     // Fixed at registration. Save validation can run on a worker while the world changes.
     std::optional<Containers::ItemTraitsTable> m_traits;
-    struct PendingPack {
-        Containers::ItemStore store;
-        std::array<std::int64_t, 3> feet;
-    };
     std::deque<PendingPack> m_pending;
     std::vector<BodyPack> m_packs;
     GameSession* m_session = nullptr; // while its world is open

@@ -103,6 +103,8 @@ private:
                               std::vector<World::PlayerAvatar>& avatars,
                               const Net::SessionTickRecord& record,
                               bool retry_drops);
+    // Everything about a body waits while its player is away.
+    void WaitForTheAbsent(GameSession& session) const;
     // Lays down what the bodies that just died carried beside the hand.
     void LayDownGear(GameSession& session, std::span<const World::PlayerAvatar> avatars);
 

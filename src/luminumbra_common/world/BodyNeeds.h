@@ -165,6 +165,7 @@ public:
         luminumbra::body::BodyKey key;
         glm::vec3 feet{0.0f};
         std::uint32_t water_mm = 0;
+        bool suspended = false;
     };
     // How a tick sees the world. The session supplies physics and weather, tests their own.
     struct Probe {

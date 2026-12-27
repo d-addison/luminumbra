@@ -122,7 +122,8 @@ private:
     void Depart(GameSession& session,
                 const World::SessionRoster::Entry& entry,
                 const Vec3& position,
-                const GroundObject* grip);
+                const GroundObject* grip,
+                bool lose = false);
     std::vector<PendingDeed> m_pending;
     std::deque<GroundObject> m_waiting;
     std::shared_ptr<const SessionSeeds> m_seeds;

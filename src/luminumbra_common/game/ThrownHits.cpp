@@ -14,16 +14,47 @@ constexpr std::uint32_t kItemMassG = 1000;
 constexpr std::int64_t kStepMm = 50;
 constexpr std::int64_t kHarmlessMmS = 3000; // a drop from the hand is slower at the ground
 
-bool Touches(const CombatTarget& target, const Point& at, std::int64_t radius_mm) {
+// `at` counts in parts of a millimetre, `scale` of them for each.
+bool Touches(const CombatTarget& target,
+             const Point& at,
+             std::int64_t radius_mm,
+             std::int64_t scale = 1) {
     const std::int64_t round = std::max<std::int64_t>(target.radius_mm, 1);
     const auto low = target.feet_mm[1] + round;
     const auto high = std::max(low, target.feet_mm[1] + target.height_mm - round);
-    const auto reach = round + radius_mm;
-    const Point gap{
-        at[0] - target.feet_mm[0], at[1] - std::clamp(at[1], low, high), at[2] - target.feet_mm[2]};
+    const auto reach = (round + radius_mm) * scale;
+    const Point gap{at[0] - target.feet_mm[0] * scale,
+                    at[1] - std::clamp(at[1], low * scale, high * scale),
+                    at[2] - target.feet_mm[2] * scale};
     if (std::ranges::any_of(gap, [&](auto part) { return std::abs(part) > reach; }))
         return false;
     return gap[0] * gap[0] + gap[1] * gap[1] + gap[2] * gap[2] <= reach * reach;
+}
+
+// The part of the last step after which the item touched the target. A capsule is convex, so
+// there is one such place between a point outside and a point inside.
+constexpr std::int64_t kParts = 1024;
+constexpr std::int64_t kFine = 256;
+
+std::int64_t EntryPart(const CombatTarget& target,
+                       const Point& from_mm,
+                       const Point& to_mm,
+                       std::int64_t step,
+                       std::int64_t steps,
+                       std::int64_t radius_mm) {
+    std::int64_t outside = -1;
+    std::int64_t inside = kParts;
+    while (inside - outside > 1) {
+        const auto part = outside + (inside - outside) / 2;
+        Point at{};
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            at[axis] =
+                from_mm[axis] * kFine +
+                body::RoundDiv((to_mm[axis] - from_mm[axis]) * kFine * ((step - 1) * kParts + part),
+                               steps * kParts);
+        (Touches(target, at, radius_mm, kFine) ? inside : outside) = part;
+    }
+    return inside;
 }
 } // namespace
 
@@ -42,9 +73,17 @@ std::optional<StruckTarget> FirstStruck(std::span<const CombatTarget> targets,
         for (std::size_t axis = 0; axis < 3; ++axis)
             at[axis] = from_mm[axis] + body::RoundDiv((to_mm[axis] - from_mm[axis]) * step, steps);
         const CombatTarget* first = nullptr;
-        for (const auto& target : targets)
-            if (Touches(target, at, radius_mm) && (!first || target.id < first->id))
+        std::int64_t entry = 0;
+        for (const auto& target : targets) {
+            if (!Touches(target, at, radius_mm))
+                continue;
+            const auto part = EntryPart(target, from_mm, to_mm, step, steps, radius_mm);
+            // Only an exact tie goes by the number.
+            if (!first || part < entry || (part == entry && target.id < first->id)) {
                 first = &target;
+                entry = part;
+            }
+        }
         if (first)
             return StruckTarget{*first, at};
     }

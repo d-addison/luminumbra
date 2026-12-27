@@ -7,7 +7,10 @@ Hits hurt animals and players for real. This page says which rules decide that, 
 - Every world of a session computes the same result from the same tick. Nothing is decided by a client, and every number is a whole number.
 - Health runs from 0 to 1,000,000. One point of `BodyImpact::damage` takes 10,000, so 100 points empty a person.
 - `BodyEffects::Evaluate` stays the only place that turns a contact into damage. It already weighs speed, mass, body region, guard and protection.
-- One hit counts once. A swing that meets an animal ends there, a swing that meets a person is recorded in its hit list, and a thrown item loses its flight on the first body it meets.
+- One hit counts once. A swing that meets an animal ends there, a swing that meets a person is recorded in its hit list, and a thrown item loses its flight on the first body it meets, by the distance it flew. Only an exact tie goes by the lower number.
+- Resolve hand strikes by time of contact, with ties in the simulation's fixed contact order. Tied swings can interrupt each other. Then resolve animal strikes in creature number order, regardless of reporting order.
+- Each block spends guard immediately. The blow that breaks a guard is blocked. Every later blow that reaches the body gets through, including another blow in the same tick.
+- Hunter attacks validate contact direction, region, and shared force limits against the final pose (`CreatureAttackParams`), and hunters persist their own strike wait through `HunterAttacks::StrikeWaitCodec`.
 - Cold, wet and hunger slow a player and slow healing. They never take health.
 
 ## Animals
@@ -37,9 +40,11 @@ A session module, `BodyHealthModule`, follows `BodyNeedsModule`: one record for 
 | `leg_ticks` | time left on a leg injury |
 | `down_ticks` | time until a dead player returns, 0 while alive |
 | `safe_ticks` | time left in which nothing hurts a returned player |
-| `start_mm` | where the body first stood in this world |
+| `start_mm` | where the body first had ground under its feet in this world |
 | last fire | the hearth the player last rested at: its id and its position |
-| `gear_due` | the gear of this death has not been settled yet |
+| rest | the hearth at which the player rests now, and for how long |
+| `gear` | whether the gear of this death still has to be settled |
+| `suspended`, `pushed` | the body waits for its owner; a push that may not hurt is still going on |
 | `death_cost` | the choice of this player |
 
 **Injury.** A leg injury walks at 70 % speed, and health below 30 % walks at 85 %. The worst of needs and health decides, through the existing `BodyCondition`. A guest's forecast must use the same condition as the step. The body profile and its authority hash do not change.
@@ -48,7 +53,7 @@ A session module, `BodyHealthModule`, follows `BodyNeedsModule`: one record for 
 
 **Death.** The body lies down for 8 s and ignores all input. `BodyCondition` gains a `down` flag for this, so a guest predicts it too. Then the player returns.
 
-Death also releases everything the body was doing. A swing or charged throw ends, a carried prop is let go, and an open container closes because nobody alive stands at it.
+Death or suspension ends a swing or charged throw, releases any carried prop and closes a container when no active player remains at it. The body ignores movement and turning until the player can act again. A queued interaction also requires an active player when it runs.
 
 **What death costs.** Each player chooses, and the choice is saved with the player:
 
@@ -56,13 +61,13 @@ Death also releases everything the body was doing. A swing or charged throw ends
 2. *Keep your gear.*
 3. *Lose your gear.* The pack and the held item are gone.
 
-Gear is never lost by accident. Dropping waits, while the body is down, until the body rests on ground and is not under water. If that never happens, or the container cannot be placed, the player keeps the gear. Gear is settled once for each death, and a saved world remembers whether that has happened.
+Gear is never lost by accident. Dropping waits, while the body is down, until the body rests on ground and is not under water. Hand transfers use `TransferHeldItem` so a refused ground or pack destination leaves the grip intact rather than dropping the item. When a player leaves the world, `ChangeBodyOwners` releases their grip atomically to `SessionActions::Depart`, which places items into the pack (for suspended or epoch-0 departures), onto the ground, or into the persisted `SessionActions::m_waiting` queue (`RetryDrops`) when the ground is full; unplaced packs wait in `BodyPacks::m_pending` (`RetryPlacement`). If a dead `Lose` player leaves before gear settles, `BodyHealthModule::Leave` pays the death cost once, destroys the departing grip and slots, empties the pack, and `Forget`s the record so no later player inherits it. Gear is settled once for each death, and a saved world remembers whether that has happened.
 
-**Return.** The body keeps its key and control epoch; input given while it was down is ignored. The place is the first free one in a fixed ring beside the last campfire the player rested at. A fire that is out still counts. If that fire is gone, no place beside it is free, or the player never rested at one, the search uses the start place and the ring around it. No place lies in the burning area of a fire. Terrain height and collision are sampled from the simulation, as for a joining player, so all worlds agree without the ground being loaded for drawing. A place counts as free if the body fits, touches no other body and is not under water. If none is free, the player stays down and the search repeats each second. A returned player has full health, no injury, at least half of each need, and 10 s in which nothing hurts them: no player, no animal and no fall. A strike of their own ends that time early.
+**Return.** The body keeps its key and control epoch; input given while it was down is discarded and held movement clears. The place is the first free one in a fixed ring beside the last campfire the player rested at. A fire that is out still counts. If that fire is gone, no place beside it is free, or the player never rested at one, the search uses the start place and the ring around it. No place lies in the burning area of a fire (within 1.5 m horizontally and 2.5 m vertically). Terrain height and collision are sampled from the simulation, as for a joining player, so all worlds agree without the ground being loaded for drawing. A place counts as free if the body fits outside terrain, has ground under it, touches no other body and is not in deep water. If none is free, the player stays down and the search repeats each second. A returned player has full health, no injury, at least half of each need, and 10 s in which nothing hurts them: no player, no animal and no fall. A strike or thrown hit of their own ends that time early.
 
-**Resting at a campfire.** A player rests at a hearth after standing still for 5 s within its warm reach of 3 m, while it gives heat and no wall is between them. The nearest such hearth becomes the last fire.
+**Resting at a campfire.** A player rests at a hearth after standing still for 5 s within its warm reach of 3 m, while it gives heat and no wall is between them. The nearest such hearth becomes the last fire, and moving to a different hearth resets the count.
 
-**Leaving while dead.** The record stays, as needs do. The body returns to its owner in the same state on rejoining, and `down_ticks` counts only while the body takes part. Its gear is settled only once.
+**Leaving while dead.** While a player is suspended their record waits in place: they do not heal, count down, settle gear, or return, and cannot be struck. When they depart for good, `Leave` settles any pending `Lose` cost once and `Forget` removes the record so a later player who reuses the body number never inherits wounds, needs, or packs.
 
 ## Rules
 

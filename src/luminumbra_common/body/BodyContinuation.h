@@ -38,6 +38,8 @@ struct ContinuationPlan {
     std::vector<TraversalDescriptor> descriptors;
     // A fresh network join gets new input epochs and no offline command buffer.
     std::optional<std::uint32_t> join_epoch;
+    // Initial yaw for spawn scene gathering and clearance admission (0..kYawUnitsPerTurn-1).
+    std::int32_t spawn_yaw = 0;
     // Detached hosts supply the camera through the existing session spawn point.
     bool noclip = false;
 };

@@ -1157,6 +1157,28 @@ SweepFault TriangleCandidate(const Triangle& triangle, SweepCandidate& out) {
     return SweepFault::None;
 }
 
+bool BodyBoundsOverlap(const SweepShapeSet& a,
+                       const SweepPose& at,
+                       const SweepShapeSet& b,
+                       const SweepPose& other,
+                       std::int64_t margin_mm) {
+    const auto bounds = [](const SweepShapeSet& shapes, const SweepPose& pose) {
+        Bounds result;
+        for (std::size_t i = 0; i < shapes.count; ++i) {
+            const auto box =
+                ShapeBounds(shapes.shapes[i], FromArray(pose.position_mm), pose.yaw, {}, 0);
+            result.add(box.lo);
+            result.add(box.hi);
+        }
+        return result;
+    };
+    if (!a.count || !b.count || a.count > kSweepShapeBudget || b.count > kSweepShapeBudget)
+        return true; // Let the caller report the invalid shape set.
+    auto query = bounds(a, at);
+    query.grow(margin_mm);
+    return query.overlaps(bounds(b, other));
+}
+
 SweepFault BodyCandidates(const BodyKey& key,
                           const SweepShapeSet& shapes,
                           const std::array<std::int64_t, 3>& origin_mm,
