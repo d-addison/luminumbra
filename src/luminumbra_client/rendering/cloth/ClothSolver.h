@@ -72,8 +72,11 @@ public:
     [[nodiscard]] std::span<const glm::vec3> normals() const noexcept {
         return m_normals;
     }
-    // True when the last Simulated step refitted state (initial fit, teleport,
-    // culling re-entry or return from Skinned/Invalid).
+    // True when the last Simulated step refitted state: initial fit, Frame::teleport, a jump
+    // beyond the asset's teleport distance, return from Frozen or Skinned, or recovery after a
+    // non-finite distance or result. A frame rejected as Invalid before simulation (mismatched
+    // spans or non-finite inputs) leaves the state untouched and requests no refit, so a caller
+    // that needs one sets Frame::teleport on the next frame.
     [[nodiscard]] bool refitted() const noexcept {
         return m_refitted;
     }

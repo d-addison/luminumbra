@@ -673,6 +673,130 @@ TEST(ClothContacts, FloorClearanceWinsOverExcursionClampWhenFeasible) {
     EXPECT_NEAR(boundary.positions()[0].x, 0.0f, 1e-4f);
 }
 
+// Resting contact as the static passes leave it: inside the radius by less than
+// Solver::kContactTolerance.
+constexpr float kRestingDepth = 5e-5f;
+
+// Wind speed that moves a free point of unit weight by `distance` in one 1/60 s substep
+// (air drag 1, no damping, no other force): distance = wind * h^2 / (1 + h).
+float WindForDisplacement(float distance) {
+    const float h = 1.0f / kRate;
+    return distance * (1.0f + h) / (h * h);
+}
+
+// One fresh step of a one-substep pattern under `wind` with a single capsule.
+std::vector<Vec>
+StepWithCapsule(const Asset::Ptr& asset, std::span<const Vec> skin, Segment capsule, Vec wind) {
+    Solver solver(asset);
+    Frame frame;
+    frame.gravity = {};
+    frame.wind = wind;
+    const std::array body{capsule};
+    EXPECT_EQ(solver.step(frame, skin, body), Result::Simulated);
+    return {solver.positions().begin(), solver.positions().end()};
+}
+
+TEST(ClothContacts, RestingPointKeepsTangentialMotionButCannotCrossThrough) {
+    constexpr float radius = 0.02f;
+    Pattern p = MinimalTriangle(0.25f, {radius}, 1);
+    p.material.air_drag = 1.0f;
+    p.points[1].rest = {0, 0.25f, 0};
+    p.points[2].rest = {0, 0.25f, 0.25f};
+    p.pins = {{1, 1.0f}, {2, 1.0f}};
+    p.edges = {{1, 2}}; // Isolate point 0 from edge pull.
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+
+    // Point 0 rests on top of the sphere, just inside its radius.
+    const Vec centre{0, -(radius - kRestingDepth), 0};
+    const Segment sphere{centre, centre};
+    const Segment distant{{5, 5, 5}, {5, 5, 5}};
+
+    // Sliding sideways ends outside the sphere. Nothing blocks that, so the step must survive.
+    const Vec slide_wind{WindForDisplacement(0.005f), 0, 0};
+    const Vec free_slide = StepWithCapsule(asset, skin, distant, slide_wind)[0];
+    ASSERT_NEAR(free_slide.x, 0.005f, 1e-5f);
+    const Vec slid = StepWithCapsule(asset, skin, sphere, slide_wind)[0];
+    EXPECT_GE(slid.x, free_slide.x - Solver::kContactTolerance);
+    EXPECT_GE(glm::distance(slid, centre), radius - Solver::kContactTolerance);
+
+    // A step that ends beyond the far side of the sphere has crossed it and is still carried
+    // back to the near side.
+    const Vec through_wind{0, WindForDisplacement(-0.05f), 0};
+    ASSERT_LT(StepWithCapsule(asset, skin, distant, through_wind)[0].y, centre.y - radius);
+    const Vec crossed = StepWithCapsule(asset, skin, sphere, through_wind)[0];
+    EXPECT_GT(crossed.y, centre.y);
+    EXPECT_GE(glm::distance(crossed, centre), radius - Solver::kContactTolerance);
+}
+
+TEST(ClothContacts, RestingEdgeKeepsTangentialMotionButCannotCrossThrough) {
+    constexpr float radius = 0.02f;
+    // Structural edge (0, 1) spans y = [-0.08, 0.08] at x = 0 and rests against the -X side of
+    // the sphere, just inside its radius. Both endpoints stay clear of the sphere.
+    Pattern p = MinimalTriangle(0.25f, {radius}, 1);
+    p.material.air_drag = 1.0f;
+    p.points[0].rest = {0, -0.08f, 0};
+    p.points[1].rest = {0, 0.08f, 0};
+    p.points[2].rest = {0, 0, 0.25f};
+    p.edges = {{0, 1}};
+    p.pins = {{2, 1.0f}};
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+
+    const Vec centre{-(radius - kRestingDepth), 0, 0};
+    const Segment sphere{centre, centre};
+    const Segment distant{{5, 5, 5}, {5, 5, 5}};
+    const auto midpoint = [](const std::vector<Vec>& x) {
+        return 0.5f * (x[0] + x[1]);
+    };
+
+    // Sliding along the surface carries the edge clear of the sphere and must survive the step.
+    const Vec slide_wind{0, 0, WindForDisplacement(0.005f)};
+    const Vec free_slide = midpoint(StepWithCapsule(asset, skin, distant, slide_wind));
+    ASSERT_NEAR(free_slide.z, 0.005f, 1e-5f);
+    const auto slid = StepWithCapsule(asset, skin, sphere, slide_wind);
+    EXPECT_GE(midpoint(slid).z, free_slide.z - Solver::kContactTolerance);
+    EXPECT_GE(SegmentDistanceToPoint(centre, slid[0], slid[1]), radius - Solver::kContactTolerance);
+
+    // An edge carried beyond the far side of the sphere has crossed it.
+    const Vec through_wind{WindForDisplacement(-0.05f), 0, 0};
+    ASSERT_LT(midpoint(StepWithCapsule(asset, skin, distant, through_wind)).x, centre.x - radius);
+    const auto crossed = StepWithCapsule(asset, skin, sphere, through_wind);
+    EXPECT_GT(midpoint(crossed).x, centre.x);
+    EXPECT_GE(SegmentDistanceToPoint(centre, crossed[0], crossed[1]),
+              radius - Solver::kContactTolerance);
+}
+
+TEST(ClothContacts, FloorHoldsAfterTheLastEdgeContactPass) {
+    // A free edge lies on the floor under a sphere that reaches 5 mm below it. The edge pass
+    // pushes both endpoints down every outer pass and the point pass lifts them back, so the
+    // last pass is an edge pass. The floor is the hard constraint and must hold afterwards.
+    Pattern p = MinimalTriangle(0.25f, {0.02f}, 1);
+    p.points[0].rest = {-0.08f, 0, 0};
+    p.points[1].rest = {0.08f, 0, 0};
+    p.points[2].rest = {0, 0, 0.25f};
+    p.edges = {{0, 1}};
+    p.pins = {{2, 1.0f}};
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+
+    Frame frame;
+    frame.gravity = {};
+    frame.floor = 0.0f;
+    const Vec centre{0, 0.015f, 0};
+    const std::array body{Segment{centre, centre}};
+    Solver solver(asset);
+    ASSERT_EQ(solver.step(frame, skin, body), Result::Simulated);
+    EXPECT_GE(solver.positions()[0].y, -1e-6f);
+    EXPECT_GE(solver.positions()[1].y, -1e-6f);
+}
+
 TEST(ClothContacts, CoincidentStructuralLinksRecoverDeterministically) {
     // Nonzero-rest structural edge whose skinned endpoints coincide on a refit must recover
     // deterministically under equal (zero) forces when excursion allows.

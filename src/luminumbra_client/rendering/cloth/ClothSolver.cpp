@@ -136,7 +136,22 @@ struct SweptHit {
     float alpha = 0;
     float beta = 0;
     Vec normal{};
+    // The pair was already closer than the radius at the start of the sweep (u = 0).
+    bool at_start = false;
 };
+
+// A swept hit needs no swept correction when the end of the motion stays on the side of
+// its normal and either is still overlapping (the static passes resolve that together with
+// all other contacts) or the hit began as an existing contact. Static passes leave resting
+// points up to kContactTolerance inside the radius, so such a point that slides or leaves
+// ends outside, and snapping it back to its start surface would discard that motion.
+// Contacts that begin outside still need the correction when they end outside, because
+// that is how they cross the capsule.
+bool EndStaysOnHitSide(const SweptHit& hit, Vec delta_end, float radius) noexcept {
+    if (!(glm::dot(delta_end, hit.normal) > 0.0f))
+        return false;
+    return hit.at_start || Squared(delta_end) < radius * radius;
+}
 
 // Conservative chronological search for the earliest impact u in [0, 1] where
 // Eval(u) drops below radius. Evaluators return separation distance and fill
@@ -158,7 +173,7 @@ SweptHit FindEarliestImpact(Eval&& eval, float vmax, float radius, Vec fallback_
             const float dist1 = eval(1.0f, alpha1, beta1, delta1);
             normal = dist1 > 1e-9f ? delta1 / dist1 : Radial(fallback_axis);
         }
-        return {true, alpha0, beta0, normal};
+        return {true, alpha0, beta0, normal, true};
     }
     if (vmax <= 1e-9f)
         return {};
@@ -320,14 +335,16 @@ void ClampToSkin(Vec& point, Vec target, float limit, std::optional<float> floor
     point = target + offset * scale;
 }
 
+// No default member initializers: the per-point buffer of these is filled by count and only
+// the filled prefix is read, so it must not be zeroed on every pass.
 struct ActiveContact {
-    std::uint32_t index = 0;
-    Vec center{};
-    Vec normal{};
-    Vec motion{};
-    float radius = 0;
-    float depth = 0;
-    bool is_floor = false;
+    std::uint32_t index;
+    Vec center;
+    Vec normal;
+    Vec motion;
+    float radius;
+    float depth;
+    bool is_floor;
 };
 
 // Choose a deterministic, capsule-order-independent escape direction when two or
@@ -770,9 +787,7 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
                                        0.0f,
                                        1.0f);
                         const Vec delta_cur = x - (c.current.a + c.axis * t_cur);
-                        // Ordinary same-side overlap is resolved simultaneously below.
-                        if (Squared(delta_cur) < c.radius * c.radius &&
-                            glm::dot(delta_cur, hit.normal) > 0.0f)
+                        if (EndStaysOnHitSide(hit, delta_cur, c.radius))
                             continue;
                         float beta = hit.beta;
                         const Vec normal =
@@ -819,8 +834,7 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
                     ClosestSegments(m_x[a], m_x[b], c.current.a, c.current.b, alpha_cur, beta_cur);
                     const Vec delta_cur = Interpolate(m_x[a], m_x[b], alpha_cur) -
                                           Interpolate(c.current.a, c.current.b, beta_cur);
-                    if (Squared(delta_cur) < c.radius * c.radius &&
-                        glm::dot(delta_cur, hit.normal) > 0.0f)
+                    if (EndStaysOnHitSide(hit, delta_cur, c.radius))
                         continue;
                     float beta = hit.beta;
                     const Vec normal =
@@ -853,6 +867,7 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
     // 2. Repeated simultaneous static point, edge and floor passes until residual
     // penetration falls within kContactTolerance (or pass cap is reached).
     const int outer_passes = capsule_count > 0 ? kMaxOuterContactPasses : 1;
+    bool edges_displaced = false;
     for (int outer = 0; outer < outer_passes; ++outer) {
         Vec cloth_low = m_x.front();
         Vec cloth_high = cloth_low;
@@ -878,7 +893,7 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
                     const float limit = data.points[i].excursion;
                     const Vec target = m_target[i];
                     for (int pass = 0; pass < kMaxPointContactPasses; ++pass) {
-                        std::array<ActiveContact, kMaxActiveCapsules + 1> hits{};
+                        std::array<ActiveContact, kMaxActiveCapsules + 1> hits;
                         std::size_t hit_count = 0;
                         float max_depth = 0.0f;
                         for (std::uint32_t bits = group_mask; bits != 0; bits &= bits - 1) {
@@ -1040,6 +1055,7 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
                 if (depth <= kMinDepth)
                     continue;
                 max_edge_depth = std::max(max_edge_depth, depth);
+                edges_displaced = true;
                 const Vec normal = distance > 1e-9f ? delta / distance : Radial(c.axis);
                 Vec displacement = normal * depth;
                 if (apply_edge_friction) {
@@ -1068,6 +1084,17 @@ void Solver::contacts(std::optional<float> floor, Vec floor_motion, bool swept) 
         }
         if (max_edge_depth <= kContactTolerance)
             break;
+    }
+
+    // Edge passes move endpoints with no floor constraint of their own, so the last one can
+    // leave an endpoint below the floor that the next point pass would have restored.
+    if (floor && edges_displaced) {
+        for (std::size_t i = 0; i < m_x.size(); ++i) {
+            if (w[i] == 0.0f || m_x[i].y >= *floor)
+                continue;
+            m_x[i].y = *floor;
+            ClampToSkin(m_x[i], m_target[i], data.points[i].excursion, floor);
+        }
     }
 }
 
