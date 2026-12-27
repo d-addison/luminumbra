@@ -165,13 +165,101 @@ class Journal:
         return next((i for i in active if self.events[i].get("for_step") == key
                      and self.events[i]["part"] == part), None)
 
+    def _downstream_steps(self, step_id):
+        downstream = {step_id}
+        changed = True
+        while changed:
+            changed = False
+            for step in self.path["steps"]:
+                if step["id"] not in downstream and set(step["depends_on"]) & downstream:
+                    downstream.add(step["id"])
+                    changed = True
+        downstream.discard(step_id)
+        return downstream
+
+    def _superseded(self, active, *, live=False):
+        """Indices in `active` superseded by a later profile refresh.
+
+        - Earlier profile events are superseded as soon as a later profile refresh gather appears.
+        - Earlier downstream events are superseded once a refreshed profile records a different
+          project_profile digest (so downstream work is dropped and redone), or while a refresh
+          gather is pending and the prior profile file was already overwritten or removed."""
+        sup_profile = set()
+        sup_downstream = set()
+        profile_indices = []
+        last_prof_ref = None
+        pending_refresh = False
+        prof_step_id = None
+        for idx in active:
+            ev = self.events[idx]
+            if ev["event"] == "gather" and ev["part"] is None:
+                step = self._step(ev["for_step"])
+                if step.get("program") == "profile":
+                    prof_step_id = step["id"]
+                    if last_prof_ref is not None:
+                        sup_profile.update(profile_indices)
+                        pending_refresh = True
+                    profile_indices.append(idx)
+            elif ev["event"] == "attempt" and ev["step"] == prof_step_id and ev["part"] is None:
+                profile_indices.append(idx)
+                if ev["exit_result"] == 0:
+                    out = next(o for o in ev["outputs"] if o["role"] == "project_profile")
+                    if (pending_refresh and last_prof_ref is not None
+                            and out["sha256"] != last_prof_ref["sha256"]):
+                        downstream = self._downstream_steps(prof_step_id)
+                        for prev in active:
+                            if prev >= idx:
+                                break
+                            pev = self.events[prev]
+                            pstep = pev["for_step"] if pev["event"] == "gather" else pev.get("step")
+                            if pstep in downstream:
+                                sup_downstream.add(prev)
+                    last_prof_ref = out
+                    pending_refresh = False
+        if (live and pending_refresh and last_prof_ref is not None
+                and self.observe(last_prof_ref["path"]) != last_prof_ref["sha256"]):
+            downstream = self._downstream_steps(prof_step_id)
+            for prev in active:
+                pev = self.events[prev]
+                pstep = pev["for_step"] if pev["event"] == "gather" else pev.get("step")
+                if pstep in downstream:
+                    sup_downstream.add(prev)
+        return sup_profile, sup_downstream
+
+    def resolve_output(self, ref):
+        """Locate `ref` on disk, falling back to an active output with the same digest when a
+        superseded profile file was removed after an unchanged-content redo."""
+        try:
+            path = local(self.root, ref["path"])
+            if "sha256" not in ref or sha(path) == ref["sha256"]:
+                return path
+        except (OSError, ValueError):
+            pass
+        if "sha256" in ref:
+            for idx in reversed(self.active):
+                ev = self.events[idx]
+                if ev["event"] in {"attempt", "judge"}:
+                    for out in ev.get("outputs", []):
+                        if out.get("sha256") == ref["sha256"]:
+                            try:
+                                path = local(self.root, out["path"])
+                                if sha(path) == ref["sha256"]:
+                                    return path
+                            except (OSError, ValueError):
+                                continue
+        return local(self.root, ref["path"])
+
     def _earliest_stale(self, active, observed=None):
         """Find the earliest gather to redo and the changed files behind it.
 
         Live mode compares the files on disk. With `observed`, the files seen when a restart
         was recorded decide, so later rebuilds or reverted files cannot unseat that restart."""
+        sup_profile, sup_downstream = self._superseded(active, live=observed is None)
+        superseded = sup_profile | sup_downstream
         starts = {}
         for idx in active:
+            if idx in superseded:
+                continue
             ev = self.events[idx]
             if ev["event"] == "gather":
                 starts.setdefault((ev["for_step"], ev["part"]), idx)
@@ -198,6 +286,8 @@ class Journal:
                 best = cand
 
         for idx in active:
+            if idx in superseded:
+                continue
             ev = self.events[idx]
             if ev["event"] == "gather":
                 key = (ev["for_step"], ev["part"])
@@ -534,20 +624,10 @@ class Journal:
     def _profile_changed(self, prior, current):
         old = next(out for out in prior["outputs"] if out["role"] == "project_profile")
         new = next(out for out in current["outputs"] if out["role"] == "project_profile")
-        if old["sha256"] == new["sha256"]:
-            return False
-        return read(local(self.root, old["path"])) != read(local(self.root, new["path"]))
+        return old["sha256"] != new["sha256"]
 
     def _drop_after(self, step_id):
-        downstream = {step_id}
-        changed = True
-        while changed:
-            changed = False
-            for step in self.path["steps"]:
-                if step["id"] not in downstream and set(step["depends_on"]) & downstream:
-                    downstream.add(step["id"])
-                    changed = True
-        downstream.discard(step_id)
+        downstream = self._downstream_steps(step_id)
         self.done = {k: v for k, v in self.done.items() if k[0] not in downstream}
         self.rounds = {k: v for k, v in self.rounds.items() if k[0] not in downstream}
         self.fails = {k: v for k, v in self.fails.items() if k[0] not in downstream}
@@ -626,7 +706,11 @@ class Journal:
         retained = [(i, self.events[i]) for i in range(self.since, len(self.events))
                     if i not in active_set and self.events[i]["event"] == "judge"
                     and not self.events[i]["met"]]
+        sup_profile, sup_downstream = self._superseded(self.active, live=True)
+        superseded = sup_profile | sup_downstream
         for idx in self.active:
+            if idx in superseded:
+                continue
             ev = self.events[idx]
             if ev["event"] == "gather":
                 self.starts.setdefault((ev["for_step"], ev["part"]), idx)
@@ -651,7 +735,7 @@ class Journal:
                 else:
                     require(event["event"] == "gather" and event["for_step"] == step["id"]
                             and event["part"] == part, "gather missing or out of order")
-                if self.survey_misses(index):
+                if index not in superseded and self.survey_misses(index):
                     # The survey missed work which its base holds: it is redone. Nothing
                     # recorded after it can be trusted to rest on the right context.
                     self.missed.extend((index, kind) for kind in self.survey_misses(index))
@@ -661,6 +745,14 @@ class Journal:
                 self.pending = event
                 continue
             require(event["event"] in {"attempt", "judge"}, "missing receipt")
+            if index in superseded:
+                # Superseded profile attempt (or downstream attempt dropped by a profile content
+                # change): its live files may have been overwritten or deleted during the redo.
+                require(event["step"] == step["id"] and event["part"] == part
+                        and event["attempt"] == self.pending["attempt"],
+                        "evidence disagrees with the journal")
+                self.finish(step, part, event)
+                continue
             following = []
             for later in self.events[index + 1:]:
                 if later["event"] != "finding":

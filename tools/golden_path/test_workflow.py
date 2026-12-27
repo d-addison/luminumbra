@@ -1512,6 +1512,112 @@ class Workflow(unittest.TestCase):
         self.assertTrue(Journal(self.root, "prog").complete())
         self.assertIsNone(Journal(self.root, "prog").outdated)
 
+    def test_profile_redo_reusing_same_output_path_or_deleting_superseded_file_stays_readable(self):
+        def record_fixed_profile(out_path):
+            # Mimic `python3 -m tools.golden_path profile --out <out_path>` overwriting in place.
+            self.command("profile", "--out", out_path)
+            self.journal = Journal(self.root, self.journal.item)
+            rec = self.receipt()
+            rec["outputs"]["project_profile"] = dict(
+                path=out_path, sha256=sha(self.root / out_path))
+            self.journal = self.journal.record(self.file(rec))
+
+        # Part A: fixed output path on base path (`plant`, where `contracts` has `needs: {profile}`).
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "debug"}]})
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\n")
+        self.until("profile")
+        record_fixed_profile("fixed-profile.json")
+        # Also write contracts to a fixed path so A2 verifies overwriting dropped downstream too.
+        rec_c = self.receipt()
+        c_doc = read(self.root / rec_c["outputs"]["contracts"]["path"])
+        save(self.root / "fixed-contracts.json", c_doc)
+        rec_c["outputs"]["contracts"] = dict(
+            path="fixed-contracts.json", sha256=sha(self.root / "fixed-contracts.json"))
+        self.journal = self.journal.record(self.file(rec_c))
+        contracts_ev = self.journal.done["contracts", None]
+        self.assertEqual(self.journal.due()[0]["id"], "split")
+
+        # A1. Repo-wide comment edit (unchanged profile content) overwriting same fixed path:
+        #     downstream `contracts` stays done and journal reloads cleanly.
+        (self.root / "CMakeLists.txt").write_bytes(b"# comment\nset(CMAKE_CXX_STANDARD 20)\n")
+        self.assertEqual(Journal(self.root, "ivy").outdated,
+                         (("profile", None), "files it checked changed"))
+        self.command("next", "ivy")
+        record_fixed_profile("fixed-profile.json")
+        reloaded = Journal(self.root, "ivy")
+        self.assertIsNone(reloaded.outdated)
+        self.assertEqual(reloaded.done["contracts", None], contracts_ev)
+        self.assertEqual(reloaded.due()[0]["id"], "split")
+
+        # A2. Real profile content change (20 -> 23) overwriting the EXACT SAME fixed path
+        #     BEFORE record(): journal must not wedge, downstream `contracts` is dropped.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 23)\n")
+        self.assertEqual(Journal(self.root, "ivy").outdated,
+                         (("profile", None), "files it checked changed"))
+        self.command("next", "ivy")
+        record_fixed_profile("fixed-profile.json")
+        reloaded = Journal(self.root, "ivy")
+        self.assertIsNone(reloaded.outdated)
+        self.assertIn(("look", None), reloaded.done)
+        self.assertIn(("size", None), reloaded.done)
+        self.assertIn(("profile", None), reloaded.done)
+        self.assertNotIn(("contracts", None), reloaded.done)
+        self.assertEqual(reloaded.due()[0]["id"], "contracts")
+        self.journal = reloaded
+        # Overwriting the dropped downstream output path in place also works cleanly.
+        rec_c2 = self.receipt()
+        c_doc2 = dict(read(self.root / rec_c2["outputs"]["contracts"]["path"]),
+                      sections=dict(mechanism=dict(emits=["use"], terms=dict(use="lever"),
+                                                   units=dict(span="mm")),
+                                    motion=dict(handles=["use"], terms=dict(use="lever"),
+                                                units=dict(span="mm"))))
+        save(self.root / "fixed-contracts.json", c_doc2)
+        rec_c2["outputs"]["contracts"] = dict(
+            path="fixed-contracts.json", sha256=sha(self.root / "fixed-contracts.json"))
+        self.journal = self.journal.record(self.file(rec_c2))
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assert_valid_schema(self.journal)
+
+        # Part B: distinct output paths + deleting the superseded profile file after redo.
+        # B1: unchanged content on plant (contracts needs profile) -> deleting old profile file
+        #     keeps journal readable and contracts preserved.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\n")
+        self.journal = start(self.root, "reed", "plant")
+        self.until("split")
+        old_profile_1 = self.journal.done["profile", None]["outputs"][0]["path"]
+        contracts_reed = self.journal.done["contracts", None]
+        (self.root / "CMakeLists.txt").write_bytes(b"# harmless\nset(CMAKE_CXX_STANDARD 20)\n")
+        self.command("next", "reed")
+        self.journal = Journal(self.root, "reed")
+        self.advance()  # writes a new profile file with the same content digest
+        active_profile_2 = self.journal.done["profile", None]["outputs"][0]["path"]
+        self.assertNotEqual(old_profile_1, active_profile_2)
+        (self.root / old_profile_1).unlink()
+        reloaded_reed = Journal(self.root, "reed")
+        self.assertIsNone(reloaded_reed.outdated)
+        self.assertEqual(reloaded_reed.done["contracts", None], contracts_reed)
+        self.assertEqual(reloaded_reed.due()[0]["id"], "split")
+
+        # B2: changed content + deleting the superseded profile file keeps journal readable and
+        #     drops downstream; deleting the CURRENT active profile file still marks it outdated.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 23)\n")
+        self.command("next", "reed")
+        self.journal = Journal(self.root, "reed")
+        self.advance()
+        active_profile_3 = self.journal.done["profile", None]["outputs"][0]["path"]
+        (self.root / active_profile_2).unlink()
+        reloaded_reed = Journal(self.root, "reed")
+        self.assertIsNone(reloaded_reed.outdated)
+        self.assertNotIn(("contracts", None), reloaded_reed.done)
+        self.assertEqual(reloaded_reed.due()[0]["id"], "contracts")
+        # Deleting the currently active profile file must still trigger outdated.
+        (self.root / active_profile_3).unlink()
+        broken_reed = Journal(self.root, "reed")
+        self.assertEqual(broken_reed.outdated, (("size", None), "project_profile changed"))
+        self.assertFalse(broken_reed.complete())
+
     def test_replay_rechecks_pure_programs_and_recorded_read_paths(self):
         from tools.golden_path import programs
 

@@ -38,8 +38,10 @@ def facts(journal, step):
             contracts=("contracts", "contracts", "sections")).items():
         wanted = step["needs"].get(kind, [])
         if wanted and (node, None) in journal.done:
-            rows = read(local(journal.root, next(
-                row["path"] for row in journal.done[node, None]["outputs"] if row["role"] == role)))
+            ref = next(row for row in journal.done[node, None]["outputs"] if row["role"] == role)
+            path = (journal.resolve_output(ref) if hasattr(journal, "resolve_output")
+                    else local(journal.root, ref["path"]))
+            rows = read(path)
             out[kind] = {name: rows[field].get(name, "unknown") for name in wanted}
     return out
 
