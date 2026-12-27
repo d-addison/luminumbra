@@ -9,6 +9,7 @@
 #include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
 #include "app/BodyShot.h"
+#include "app/DeveloperMode.h"
 #include "app/HandsPresentation.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
@@ -636,7 +637,8 @@ TEST(BodyHostCutover, RemoteBody) {
     ASSERT_TRUE(guest->Follow());
     EXPECT_EQ(remote.polls.size(), sent);
 
-    // Flying would leave the body behind.
+    // Flying would leave the body behind. The joined game's rule stands even in developer mode.
+    const client::App::ScopedDeveloperMode developer;
     EXPECT_FALSE(guest->Host().ToggleNoclip());
     guest.reset();
     EXPECT_EQ(world.session().BodyRoster().size(), 1u);
@@ -735,8 +737,30 @@ TEST(BodyHostCutover, SpawnRefusal) {
     EXPECT_FALSE(error.empty());
 }
 
+// Fault: an ordinary single-player run (no --developer) can leave its body and fly, through
+// the console command or a pad press, because the local session's gate was always open.
+TEST(BodyHostCutover, FreeFlightIsForDeveloperModeOnly) {
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(60);
+    auto& host = world.player()->Host();
+    EXPECT_FALSE(client::App::DeveloperModeDeclared()); // Off until a run declares it.
+    EXPECT_FALSE(host.ToggleNoclip());
+    EXPECT_FALSE(host.Detached());
+    EXPECT_TRUE(world.player()->Walking());
+    {
+        const client::App::ScopedDeveloperMode developer;
+        EXPECT_TRUE(host.ToggleNoclip());
+        EXPECT_TRUE(host.Detached());
+        EXPECT_TRUE(host.ToggleNoclip()); // Land again.
+    }
+    EXPECT_FALSE(client::App::DeveloperModeDeclared());
+    EXPECT_FALSE(host.ToggleNoclip());
+}
+
 TEST(BodyHostCutover, Callers) {
     PlayedWorld world;
+    const client::App::ScopedDeveloperMode developer; // This test flies the camera.
     ASSERT_NE(world.player(), nullptr);
     world.Tick(60);
     auto& host = world.player()->Host();

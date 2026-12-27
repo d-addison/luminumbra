@@ -1702,6 +1702,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             return static_cast<double>(b.GetAudioSfx());
         if (id == "setting_audio_music" && b.GetAudioMusic)
             return static_cast<double>(b.GetAudioMusic());
+        if (id == "setting_audio_ambient" && b.GetAudioAmbient)
+            return static_cast<double>(b.GetAudioAmbient());
         for (const auto& field : SettingsSchema())
             if (field.id == id)
                 return field.initial;
@@ -1748,6 +1750,8 @@ UI::ParameterAccess RmlUiManager::SettingsAccess() {
             b.SetAudioSfx(static_cast<float>(std::get<double>(next)));
         if (id == "setting_audio_music" && b.SetAudioMusic)
             b.SetAudioMusic(static_cast<float>(std::get<double>(next)));
+        if (id == "setting_audio_ambient" && b.SetAudioAmbient)
+            b.SetAudioAmbient(static_cast<float>(std::get<double>(next)));
         if (id == "setting_text_scale" || id == "setting_high_contrast" ||
             id == "setting_reduced_motion")
             ApplyTheme();

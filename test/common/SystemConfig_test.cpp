@@ -825,6 +825,19 @@ TEST(SystemConfig, ExplicitOverrideRefusesInvalidFilesWithoutChangingSnapshot) {
     std::filesystem::remove_all(directory, remove_error);
 }
 
+// Fault: a settings file written before the moonlight strength was removed still sets it, and
+// the removed value is read into its reserved slot or changes the identity of the run.
+TEST(SystemConfig, TheRemovedMoonlightStrengthIsNotRead) {
+    const auto plain = SystemConfig::FromJsonString(
+        R"({"render":{"moonlight":{"params":{"color":[0.1,0.2,0.3]}}}})");
+    const auto earlier = SystemConfig::FromJsonString(
+        R"({"render":{"moonlight":{"params":{"color":[0.1,0.2,0.3],"strength":0.9}}}})");
+    EXPECT_FLOAT_EQ(earlier.param(SysParam::RetiredMoonlightStrength, -1.0f),
+                    plain.param(SysParam::RetiredMoonlightStrength, -1.0f));
+    EXPECT_EQ(ConfigIdentity(earlier), ConfigIdentity(plain));
+    EXPECT_FLOAT_EQ(earlier.param3(SysParam::MoonlightColor, glm::vec3(0.0f)).g, 0.2f);
+}
+
 TEST(SystemConfig, FileReadersRefuseRawNulWithoutChangingExplicitSnapshot) {
     const auto directory =
         Luminumbra::TestSupport::CreateUniqueTempDirectory("lumin-systemconfig-nul-");
@@ -1182,22 +1195,81 @@ TEST(SystemConfig, UserVideoAudioRoundTrip) {
     EXPECT_FLOAT_EQ(u.audio_sfx, 1.0f); // unnamed -> default
 }
 
+// Catches an ambient level that is not saved, or that changes today's loudness for players who
+// never touched it: a file without the key keeps full level, a set level survives save and load.
+TEST(SystemConfig, AmbientLevelDefaultsToFullAndPersists) {
+    EXPECT_FLOAT_EQ(SystemConfig::Defaults().user().audio_ambient, 1.0f);
+    const auto earlier = SystemConfig::FromJsonString(
+        R"({"user": {"audio": {"master": 0.8, "music": 0.5, "sfx": 0.6}}})");
+    EXPECT_FLOAT_EQ(earlier.user().audio_ambient, 1.0f);
+    EXPECT_FLOAT_EQ(earlier.user().audio_sfx, 0.6f);
+
+    auto config = SystemConfig::FromJsonString(R"({"user": {"audio": {"ambient": 0.35}}})");
+    EXPECT_FLOAT_EQ(config.user().audio_ambient, 0.35f);
+    EXPECT_FLOAT_EQ(config.user().audio_music, 1.0f); // The other levels are not touched.
+    EXPECT_FLOAT_EQ(config.user().audio_sfx, 1.0f);
+    const Luminumbra::TestSupport::ScopedTempFile file("ambient_level_", ".json");
+    ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
+    EXPECT_FLOAT_EQ(SystemConfig::LoadLayered("", file.Path()).user().audio_ambient, 0.35f);
+
+    const auto bad = SystemConfig::FromJsonString(R"({"user": {"audio": {"ambient": "loud"}}})");
+    EXPECT_FLOAT_EQ(bad.user().audio_ambient, 1.0f);
+}
+
+TEST(SystemConfig, DopplerIsOffUntilAskedForAndPersists) {
+    EXPECT_FALSE(SystemConfig::Defaults().user().audio_doppler);
+    EXPECT_FALSE(SystemConfig::FromJsonString(R"({"user": {"audio": {"master": 0.8}}})")
+                     .user()
+                     .audio_doppler);
+    auto config = SystemConfig::FromJsonString(R"({"user": {"audio": {"doppler": true}}})");
+    EXPECT_TRUE(config.user().audio_doppler);
+    const Luminumbra::TestSupport::ScopedTempFile file("doppler_", ".json");
+    ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
+    EXPECT_TRUE(SystemConfig::LoadLayered("", file.Path()).user().audio_doppler);
+    // Only a real boolean counts.
+    EXPECT_FALSE(SystemConfig::FromJsonString(R"({"user": {"audio": {"doppler": "yes"}}})")
+                     .user()
+                     .audio_doppler);
+}
+
 TEST(SystemConfig, SoundOutputChoicesPersistAndUnknownPresetsAreIgnored) {
     const auto config = SystemConfig::FromJsonString(
-        R"({"user": {"audio": {"listening": "headphones", "preset": "night"}}})");
+        R"({"user": {"audio": {"listening": "headphones", "preset": "cinematic"}}})");
     EXPECT_EQ(config.user().audio_listening, "headphones");
-    EXPECT_EQ(config.user().audio_preset, "night");
+    EXPECT_EQ(config.user().audio_preset, "cinematic");
     const Luminumbra::TestSupport::ScopedTempFile file("sound_choices_", ".json");
     ASSERT_TRUE(config.SaveUserOverlay(file.Path()));
     const auto reloaded = SystemConfig::LoadLayered("", file.Path());
     EXPECT_EQ(reloaded.user().audio_listening, "headphones");
-    EXPECT_EQ(reloaded.user().audio_preset, "night");
+    EXPECT_EQ(reloaded.user().audio_preset, "cinematic");
     EXPECT_EQ(reloaded.ComputeConfigSubHash(), SystemConfig::Defaults().ComputeConfigSubHash());
 
     const auto bad = SystemConfig::FromJsonString(
         R"({"user": {"audio": {"listening": "loudest", "preset": "loudest"}}})");
     EXPECT_EQ(bad.user().audio_listening, "automatic");
-    EXPECT_EQ(bad.user().audio_preset, "natural");
+    EXPECT_EQ(bad.user().audio_preset, "stylised_readable");
+}
+
+// Fault: a settings file saved before the named presets keeps a name no list offers, so the
+// screen shows nothing chosen and the mixer is never told.
+TEST(SystemConfig, EarlierLoudnessNamesMoveToTheNamedPresets) {
+    const auto saved = [](const char* name) {
+        return SystemConfig::FromJsonString(std::string(R"({"user": {"audio": {"preset": ")") +
+                                            name + R"("}}})")
+            .user()
+            .audio_preset;
+    };
+    EXPECT_EQ(saved("natural"), "stylised_readable");
+    EXPECT_EQ(saved("clear"), "stylised_readable");
+    EXPECT_EQ(saved("night"), "cinematic");
+    EXPECT_EQ(saved("cinematic"), "cinematic");
+    // What is saved afterwards is the new name, so the earlier name is gone for good.
+    const auto migrated =
+        SystemConfig::FromJsonString(R"({"user": {"audio": {"preset": "night"}}})");
+    const Luminumbra::TestSupport::ScopedTempFile file("sound_migrated_", ".json");
+    ASSERT_TRUE(migrated.SaveUserOverlay(file.Path()));
+    EXPECT_EQ(SystemConfig::LoadLayered("", file.Path()).user().audio_preset, "cinematic");
+    EXPECT_EQ(SystemConfig::Defaults().user().audio_preset, "stylised_readable");
 }
 
 // Default look sensitivity is 25% of the prior 0.1 (2026-06-18).

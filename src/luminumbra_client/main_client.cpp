@@ -24,6 +24,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/CrashHandler.h"
 #include "app/CreatureBodyAttachment.h"
 #include "app/DebugOverlays.h"
+#include "app/DeveloperMode.h"
 #include "app/EffectFrame.h"
 #include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
@@ -2197,6 +2198,7 @@ int main(int argc, char* argv[]) {
     }
     g_app.overlay.imgui_enabled = g_app.capture.feature_policy.Apply({}, scenario_config.no_ui).ui;
     g_app.scenario_active = scenario_config.active();
+    DeclareDeveloperMode(HasCommandLineFlag(argc, argv, "--developer"));
     if (scenario_config.temporal_audit) {
         scenario_config.capture_heartbeat = &MainLoopHeartbeat();
     }
@@ -3387,8 +3389,11 @@ int main(int argc, char* argv[]) {
             g_systemConfig.user().audio_music); // apply persisted music-bus volume
         audioManager->SetSfxVolume(
             g_systemConfig.user().audio_sfx); // apply persisted sfx-bus volume
+        audioManager->SetBusVolume(Luminumbra::Client::BusId::Ambient,
+                                   g_systemConfig.user().audio_ambient);
         audioManager->SetListening(g_systemConfig.user().audio_listening);
         audioManager->SetSoundPreset(g_systemConfig.user().audio_preset);
+        audioManager->SetDoppler(g_systemConfig.user().audio_doppler);
         audioManager->LoadBank("data/audio/sfx_main.bank.json");
         audioManager->LoadBank("data/audio/music.bank.json");
         // Environmental audio (day/night beds and biome/weather reverb).
@@ -4909,6 +4914,14 @@ int main(int argc, char* argv[]) {
             if (audioManager)
                 audioManager->SetMusicVolume(v); // applied live to the music bus
         };
+        sb.GetAudioAmbient = [&] {
+            return g_systemConfig.user().audio_ambient;
+        };
+        sb.SetAudioAmbient = [&](float v) {
+            g_systemConfig.user().audio_ambient = v;
+            if (audioManager)
+                audioManager->SetBusVolume(Luminumbra::Client::BusId::Ambient, v);
+        };
         sb.fields["setting_audio_output"] = {
             .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
                 return g_systemConfig.user().audio_listening;
@@ -4925,6 +4938,17 @@ int main(int argc, char* argv[]) {
                            ? "Headphone sound is not available"
                            : "";
             }};
+        sb.fields["setting_audio_doppler"] = {
+            .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
+                return g_systemConfig.user().audio_doppler;
+            },
+            .write =
+                [&](const std::string&, const Luminumbra::Client::UI::Value& next) {
+                    g_systemConfig.user().audio_doppler = std::get<bool>(next);
+                    if (audioManager)
+                        audioManager->SetDoppler(g_systemConfig.user().audio_doppler);
+                },
+            .unavailable = {}};
         sb.fields["setting_audio_preset"] = {
             .read = [&](const std::string&) -> Luminumbra::Client::UI::Value {
                 return g_systemConfig.user().audio_preset;
@@ -5087,6 +5111,8 @@ int main(int argc, char* argv[]) {
                 return Developer::CommandResult{false, "Requires a current player"};
             if (gameSession.visiting())
                 return Developer::CommandResult{false, "The host moves the players"};
+            if (!LocalNoclipPermitted())
+                return Developer::CommandResult{false, std::string(kNoclipNeedsDeveloperMode)};
             if (!g_localPlayer->Host().ToggleNoclip())
                 return Developer::CommandResult{
                     false, "There is no room to stand here. Move to open space and try again."};

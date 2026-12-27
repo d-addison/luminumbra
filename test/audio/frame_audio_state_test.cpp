@@ -1,10 +1,15 @@
 #include "app/FrameAudioState.h"
 #include "app/WorldContentKit.h"
+#include "audio/OfflineSoundRender.h"
 
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,6 +27,16 @@ public:
         props.clear();
     }
     std::vector<std::string> stopped;
+    // The sound engine and the thunder plan a backend with one would give.
+    Luminumbra::Client::Audio::SoundMixer* mixer = nullptr;
+    std::optional<Luminumbra::Client::Audio::ThunderCue> plan;
+    Luminumbra::Client::Audio::SoundMixer* Sounds() override {
+        return mixer;
+    }
+    std::optional<Luminumbra::Client::Audio::ThunderCue>
+    PlanThunder(const Luminumbra::Systems::StrikeEvent&, float, const glm::vec3&) const override {
+        return plan;
+    }
     bool Init() override {
         return true;
     }
@@ -265,5 +280,118 @@ TEST(FrameAudioState, IndependentOwnersNeverShareHistory) {
     ExpectFresh(second);
     EXPECT_EQ(StepsAt(second, 1, 2.0f), 0u);
     EXPECT_EQ(StepsAt(first, 1, 2.0f), 1u);
+}
+
+// Recorded thunder takes the same road as generated thunder: the clap after its travel time,
+// then each reflection the plan found, none dropped by the event's own limits.
+// Faults: the engine path sent one sound at the flash frame, ignoring the plan's delay,
+// absorption and reflections; or its reflections were refused as repeats of the clap.
+TEST(FrameAudioState, RecordedThunderFollowsThePlanWithItsReflections) {
+    using namespace Luminumbra::Client::Audio;
+    const auto event = [] {
+        return nlohmann::json{{"role", "impact"},
+                              {"spatial", false},
+                              {"max_instances", 2},
+                              {"min_interval_s", 1.0},
+                              {"layers",
+                               {{{"synth",
+                                  {{"kind", "impact"},
+                                   {"modes", {{{"hz", 400}, {"decay_s", 0.05}, {"gain", 1}}}},
+                                   {"noise", 0.1}}}}}}};
+    };
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(
+        nlohmann::json{{"schema", "luminumbra.sound_events.v1"},
+                       {"events", {{"thunder_near", event()}, {"thunder_far", event()}}}}
+            .dump());
+    config.telemetry = true;
+    SoundMixer mixer(std::move(config));
+
+    ThunderCue cue;
+    cue.distance = 100.0f;
+    cue.delay_seconds = 0.30f;
+    cue.volume_multiplier = 0.5f;
+    cue.low_pass_hz = 20'000.0f;
+    cue.reflection_count = kMaxThunderReflections;
+    const std::array delays{0.50f, 0.75f, 1.05f};
+    for (std::size_t i = 0; i < cue.reflection_count; ++i)
+        cue.reflections[i] = {.distance = 100.0f + 50.0f * static_cast<float>(i + 1),
+                              .delay_seconds = delays[i],
+                              .volume_multiplier = 0.2f,
+                              .low_pass_hz = 6'000.0f};
+    RecordingAudio audio;
+    audio.mixer = &mixer;
+    audio.plan = cue;
+
+    FrameAudioState frame;
+    frame.pendingThunder.push_back(
+        {.event = {.strike_tick = 5, .world_x = 100.0f, .magnitude = 1.0f},
+         .fired_at_seconds = 0.0,
+         .distance_m = 100.0f});
+
+    std::map<long, std::uint64_t> started; // by hundredths of a second
+    (void)RenderOffline(mixer, 1.6, [&](double t) {
+        frame.DispatchThunder(audio, t);
+        started[std::lround(t * 100.0)] = mixer.Counters().started;
+    });
+    // Each arrival goes out the send-ahead before it is due, not at the flash: the clap at
+    // 0.30 s, the first reflection at 0.50 s, the last at 1.05 s.
+    EXPECT_EQ(started[3], 0u);
+    EXPECT_EQ(started[10], 1u);
+    EXPECT_EQ(started[40], 2u);
+    EXPECT_EQ(started[100], 1 + kMaxThunderReflections);
+    EXPECT_TRUE(frame.pendingThunder.empty());
+    EXPECT_EQ(mixer.Counters().started, 1 + kMaxThunderReflections);
+    // Reflections are not held to the event's two instances or its one-second interval.
+    EXPECT_EQ(mixer.Counters().too_soon, 0u);
+    EXPECT_EQ(mixer.Counters().refused, 0u);
+    EXPECT_EQ(mixer.Counters().duplicate, 0u);
+}
+
+TEST(FrameAudioState, RecordedThunderIsHeardAtTheClapsTravelTimeNotAtTheFlash) {
+    using namespace Luminumbra::Client::Audio;
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(nlohmann::json{
+        {"schema", "luminumbra.sound_events.v1"},
+        {"events",
+         {{"thunder_near",
+           {{"role", "impact"},
+            {"spatial", false},
+            {"layers",
+             {{{"synth",
+                {{"kind", "impact"},
+                 {"modes", {{{"hz", 400}, {"decay_s", 0.2}, {"gain", 1}}}},
+                 {"noise", 0.1}}}}}}}},
+          {"thunder_far",
+           {{"role", "impact"},
+            {"spatial", false},
+            {"layers",
+             {{{"synth",
+                {{"kind", "impact"},
+                 {"modes", {{{"hz", 400}, {"decay_s", 0.2}, {"gain", 1}}}},
+                 {"noise", 0.1}}}}}}}}}}}.dump());
+    SoundMixer mixer(std::move(config));
+    RecordingAudio audio;
+    audio.mixer = &mixer;
+    ThunderCue cue;
+    cue.distance = 343.0f;
+    cue.delay_seconds = 1.0f; // The planned travel time.
+    audio.plan = cue;
+    FrameAudioState frame;
+    frame.pendingThunder.push_back(
+        {.event = {.strike_tick = 5, .world_x = 343.0f, .magnitude = 1.0f},
+         .fired_at_seconds = 0.0,
+         .distance_m = 343.0f});
+    const auto out = RenderOffline(mixer, 1.5, [&](double t) { frame.DispatchThunder(audio, t); });
+    const auto energy = [&](double from, double to) {
+        double sum = 0.0;
+        for (std::size_t i = static_cast<std::size_t>(from * 48'000) * 2;
+             i < static_cast<std::size_t>(to * 48'000) * 2;
+             ++i)
+            sum += static_cast<double>(out[i]) * out[i];
+        return sum;
+    };
+    EXPECT_EQ(energy(0.0, 0.98), 0.0);
+    EXPECT_GT(energy(1.0, 1.1), 1e-4);
 }
 } // namespace

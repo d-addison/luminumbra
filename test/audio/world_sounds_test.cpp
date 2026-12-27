@@ -655,6 +655,48 @@ TEST(WorldSounds, ThunderComesFromTheStrike) {
     EXPECT_NE(near.event_id, next.event_id);
 }
 
+// Fault: a reflection shares the clap's event id and is dropped as a repeat of it, or carries
+// the clap's level and muffling instead of its own.
+TEST(WorldSounds, EachThunderArrivalIsItsOwnSoundWithItsOwnLevelAndMuffling) {
+    const StrikeHeard strike{
+        .tick = 90, .position = {600.0f, 20.0f, 800.0f}, .magnitude = 0.7f, .distance_m = 1'000.0f};
+    ThunderArrivals arrivals;
+    arrivals.items[0] = {.delay_seconds = 2.9f,
+                         .volume_multiplier = 0.3f,
+                         .level = 1.0f,
+                         .low_pass_hz = 9'000.0f,
+                         .reflection = false};
+    arrivals.items[1] = {.delay_seconds = 3.4f,
+                         .volume_multiplier = 0.15f,
+                         .level = 0.5f,
+                         .low_pass_hz = 3'000.0f,
+                         .reflection = true};
+    arrivals.items[2] = {.delay_seconds = 3.9f,
+                         .volume_multiplier = 0.075f,
+                         .level = 0.25f,
+                         .low_pass_hz = 2'000.0f,
+                         .reflection = true};
+    arrivals.count = 3;
+    const auto sounds = ThunderSounds(strike, arrivals);
+    ASSERT_EQ(sounds.size(), 3u);
+    const auto plain = ThunderSound(strike);
+    for (std::size_t i = 0; i < sounds.size(); ++i) {
+        EXPECT_EQ(sounds[i].event, plain.event);
+        EXPECT_EQ(sounds[i].state.position, plain.state.position);
+        EXPECT_FLOAT_EQ(Intensity(sounds[i]), Intensity(plain));
+        EXPECT_FLOAT_EQ(sounds[i].delay_s, arrivals.items[i].delay_seconds);
+        EXPECT_EQ(sounds[i].echo, arrivals.items[i].reflection);
+        EXPECT_FLOAT_EQ(sounds[i].state.lowpass_hz, arrivals.items[i].low_pass_hz);
+        EXPECT_NE(sounds[i].event_id, 0u);
+    }
+    EXPECT_EQ(sounds[0].event_id, plain.event_id); // the clap stays the happening it was
+    EXPECT_NE(sounds[1].event_id, sounds[0].event_id);
+    EXPECT_NE(sounds[2].event_id, sounds[1].event_id);
+    EXPECT_NEAR(sounds[0].state.gain_db, 0.0f, 1e-4f);
+    EXPECT_NEAR(sounds[1].state.gain_db, -6.0206f, 1e-3f);
+    EXPECT_NEAR(sounds[2].state.gain_db, -12.0412f, 1e-3f);
+}
+
 TEST(WorldSounds, FireFollowsTheBurningObject) {
     FireSounds fire;
     FireSource log{.key = 5, .position = kAt, .phase = FirePhase::Unburnt, .fuel = 1.0f};

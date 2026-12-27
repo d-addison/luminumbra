@@ -1,4 +1,5 @@
 #pragma once
+#include "ThunderPropagation.h"
 #include "glm/glm.hpp"
 #include "luminumbra_common/components/audio/AudioTypes.h"
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -93,11 +95,13 @@ public:
     virtual const Materials::PhysicalMaterialRegistry* PhysicalMaterials() const {
         return nullptr;
     }
-    // "natural", "clear" or "night"; false for any other name.
+    // A name in luminumbra_common/core/MixPresets.h; false for any other name.
     virtual bool SetSoundPreset(const std::string&) {
         return false;
     }
     virtual void SetHeadphones(bool) {}
+    // Pitch change of moving sounds and a moving listener; off until asked for.
+    virtual void SetDoppler(bool) {}
     // "automatic" follows the output device; "speakers" and "headphones" are fixed.
     virtual bool SetListening(const std::string&) {
         return false;
@@ -141,6 +145,14 @@ public:
     // Return true when the backend takes ownership of the delayed strike.
     virtual bool ScheduleThunder(const Systems::StrikeEvent&, float, const glm::vec3&, double) {
         return false;
+    }
+    // How a strike reaches the listener: delay, absorption and bounded reflections, from the
+    // acoustic world and its material table. Empty when the backend has neither; the caller then
+    // uses ComputeStrikeThunder without a world, which is distance alone. Every way of playing
+    // thunder, recorded or generated, plays the arrivals of this one cue.
+    [[nodiscard]] virtual std::optional<Audio::ThunderCue> PlanThunder(
+        const Systems::StrikeEvent&, float /*ground_y*/, const glm::vec3& /*listener*/) const {
+        return std::nullopt;
     }
 
     // NEW

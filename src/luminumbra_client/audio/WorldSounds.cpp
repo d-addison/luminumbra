@@ -157,7 +157,10 @@ bool SendWorldSound(SoundMixer* sounds,
                     const Materials::PhysicalMaterialRegistry* materials,
                     const WorldSound& sound,
                     SoundGaps& gaps) {
-    SoundRequest request{.state = sound.state, .event_id = sound.event_id};
+    SoundRequest request{.state = sound.state,
+                         .event_id = sound.event_id,
+                         .delay_s = sound.delay_s,
+                         .echo = sound.echo};
     const bool log = sounds && !sounds->Library().Events().empty();
     if (sound.contact == SurfaceContact::None) {
         const auto event = sounds ? sounds->Library().Find(sound.event) : std::nullopt;
@@ -506,6 +509,24 @@ WorldSound ThunderSound(const StrikeHeard& strike) {
                         std::llround(strike.position.x * 100.0f),
                         std::llround(strike.position.z * 100.0f));
     return sound;
+}
+
+std::vector<WorldSound> ThunderSounds(const StrikeHeard& strike, const ThunderArrivals& arrivals) {
+    std::vector<WorldSound> out;
+    out.reserve(arrivals.count);
+    const WorldSound base = ThunderSound(strike);
+    for (const auto& arrival : arrivals) {
+        WorldSound sound = base;
+        sound.delay_s = arrival.delay_seconds;
+        sound.echo = arrival.reflection;
+        sound.state.gain_db = 20.0f * std::log10(std::min(arrival.level, 1.0f));
+        sound.state.lowpass_hz = arrival.low_pass_hz;
+        // Each arrival is its own happening, or the second would be dropped as a repeat.
+        if (arrival.reflection)
+            sound.event_id = Id(sound.event_id, out.size());
+        out.push_back(std::move(sound));
+    }
+    return out;
 }
 
 std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,

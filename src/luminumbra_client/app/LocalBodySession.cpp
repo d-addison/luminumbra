@@ -1,5 +1,6 @@
 #include "app/LocalBodySession.h"
 
+#include "app/DeveloperMode.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
@@ -113,7 +114,7 @@ LocalBodySession::Create(world::GameSession& session,
     player->m_host = std::make_unique<LocalBodyHost>(
         camera,
         self->m_current,
-        NoclipAccess{[] { return true; },
+        NoclipAccess{[] { return LocalNoclipPermitted(); },
                      self->m_policy->stances.sets[0],
                      [self](const auto& pose, auto& scene, auto& work) {
                          return self->Gather(pose, scene, work);

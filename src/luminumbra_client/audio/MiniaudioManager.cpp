@@ -638,6 +638,7 @@ void MiniaudioManager::ApplySoundLevels() {
     if (m_sounds) {
         m_sounds->SetPreset(m_soundPreset);
         m_sounds->SetHeadphones(m_headphones);
+        m_sounds->SetDoppler(m_doppler);
         m_sounds->SetMasterGain(m_masterVolume);
         m_sounds->SetBusGain(Audio::MixBus::Music, m_musicVolume);
         m_sounds->SetBusGain(Audio::MixBus::Ambient, m_sfxVolume * m_ambientVolume);
@@ -1223,6 +1224,16 @@ bool MiniaudioManager::StartVoice(const AudioEventID& eventID,
     return true;
 }
 
+std::optional<Audio::ThunderCue> MiniaudioManager::PlanThunder(const Systems::StrikeEvent& strike,
+                                                               float ground_y,
+                                                               const glm::vec3& listener) const {
+    return Audio::ComputeStrikeThunder(strike,
+                                       ground_y,
+                                       listener,
+                                       m_thunderMaterials,
+                                       Audio::MakeThunderRaycast(m_cluster_physics_system));
+}
+
 bool MiniaudioManager::ScheduleThunder(const Systems::StrikeEvent& strike,
                                        float ground_y,
                                        const glm::vec3& listener,
@@ -1236,12 +1247,7 @@ bool MiniaudioManager::ScheduleThunder(const Systems::StrikeEvent& strike,
     }
     const auto now = ma_engine_get_time_in_pcm_frames(m_engine.get());
     const auto rate = ma_engine_get_sample_rate(m_engine.get());
-    const auto cue =
-        Audio::ComputeStrikeThunder(strike,
-                                    ground_y,
-                                    listener,
-                                    m_thunderMaterials,
-                                    Audio::MakeThunderRaycast(m_cluster_physics_system));
+    const auto cue = *PlanThunder(strike, ground_y, listener);
     // A strike and its echoes share a recording, independent of unrelated mixer RNG draws.
     const auto index = (strike.strike_tick ^ strike.storm_salt) % def->files.size();
     const auto path = m_rootPath + def->files[static_cast<std::size_t>(index)];
@@ -1279,11 +1285,8 @@ bool MiniaudioManager::ScheduleThunder(const Systems::StrikeEvent& strike,
             m_thunderSounds.push_back(std::move(voice));
         }
     };
-    schedule(cue.delay_seconds, cue.volume_multiplier, cue.low_pass_hz);
-    for (std::size_t i = 0; i < cue.reflection_count; ++i) {
-        const auto& echo = cue.reflections[i];
-        schedule(echo.delay_seconds, echo.volume_multiplier, echo.low_pass_hz);
-    }
+    for (const auto& arrival : Audio::ArrivalsOf(cue))
+        schedule(arrival.delay_seconds, arrival.volume_multiplier, arrival.low_pass_hz);
     return true;
 }
 

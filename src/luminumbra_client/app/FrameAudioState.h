@@ -15,9 +15,11 @@
 
 #include <glm/glm.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,11 @@ struct PendingThunder {
     float distance_m = 0.0f;
     float ground_y = 0.0f;
     glm::vec3 listener{};
+    // Filled when the strike is first dispatched to a sound engine: what reaches the listener,
+    // and which of those arrivals went out already (bit i is arrival i).
+    Audio::ThunderArrivals arrivals{};
+    std::uint32_t sent = 0;
+    bool planned = false;
 
     [[nodiscard]] bool due(double now_seconds) const {
         return now_seconds - fired_at_seconds >=
@@ -88,24 +95,45 @@ struct FrameAudioState {
     RemoteBodySounds remote;
     std::vector<PendingThunder> pendingThunder;
 
+    // An arrival goes to the sound engine this long before it is due, so the engine can start it
+    // on the exact sample. At most kMaxStartDelayS.
+    static constexpr float kSendAheadSeconds = 0.25f;
+
     // Submit during the flash frame. Backends without a device clock retain the due-time path.
+    // The sound engine plays what ThunderPropagation plans, as the older backend does: the clap
+    // after its travel time, absorbed by what stands between, and its bounded reflections.
     void DispatchThunder(IAudioManager& audio, double now_seconds) {
         const bool engine = Audio::HasEvents(audio.Sounds(), {"thunder_near", "thunder_far"});
-        std::erase_if(pendingThunder, [&](const PendingThunder& pending) {
+        std::erase_if(pendingThunder, [&](PendingThunder& pending) {
             if (engine) {
-                if (!pending.due(now_seconds))
-                    return false;
                 const auto& strike = pending.event;
-                Audio::SendWorldSound(
-                    audio.Sounds(),
-                    nullptr,
-                    Audio::ThunderSound(
-                        {.tick = strike.strike_tick,
-                         .position = {strike.world_x, pending.ground_y, strike.world_z},
-                         .magnitude = strike.magnitude,
-                         .distance_m = pending.distance_m}),
-                    world.gaps);
-                return true;
+                const glm::vec3 at{strike.world_x, pending.ground_y, strike.world_z};
+                if (!pending.planned) {
+                    // A backend without a plan still gets the distance delay and its volume.
+                    auto cue = audio.PlanThunder(strike, pending.ground_y, pending.listener);
+                    if (!cue)
+                        cue = Audio::ComputeStrikeThunder(
+                            strike, pending.ground_y, pending.listener, {}, {});
+                    pending.arrivals = Audio::ArrivalsOf(*cue);
+                    pending.planned = true;
+                }
+                const double elapsed = std::max(0.0, now_seconds - pending.fired_at_seconds);
+                const auto sounds = Audio::ThunderSounds({.tick = strike.strike_tick,
+                                                          .position = at,
+                                                          .magnitude = strike.magnitude,
+                                                          .distance_m = pending.distance_m},
+                                                         pending.arrivals);
+                for (std::size_t i = 0; i < sounds.size(); ++i) {
+                    const std::uint32_t bit = 1u << i;
+                    const double remaining = static_cast<double>(sounds[i].delay_s) - elapsed;
+                    if ((pending.sent & bit) || remaining > kSendAheadSeconds)
+                        continue;
+                    auto sound = sounds[i];
+                    sound.delay_s = static_cast<float>(std::max(0.0, remaining));
+                    Audio::SendWorldSound(audio.Sounds(), nullptr, sound, world.gaps);
+                    pending.sent |= bit;
+                }
+                return pending.sent == (1u << sounds.size()) - 1u;
             }
             if (audio.ScheduleThunder(pending.event,
                                       pending.ground_y,

@@ -1,5 +1,6 @@
 #include "audio/SoundMixer.h"
 
+#include "audio/DopplerShift.h"
 #include "audio/LoudnessMeter.h"
 #include "audio/MasterChain.h"
 #include "audio/SoundSynth.h"
@@ -26,13 +27,33 @@ constexpr float kDuckDownDbPerSecond = 1.5f;
 constexpr float kDuckUpDbPerSecond = 1.2f;
 constexpr float kMaxNormaliseDb = 40.0f;
 
+// What the mixer adds to a preset's bus balance (the list is luminumbra_common/core/MixPresets.h).
 // Targets are integrated LUFS. The demo the owner accepted measures -25.5, inside the plan's -24
-// +/-2.
-constexpr std::array<SoundPresetMix, kSoundPresetCount> kPresets{{
-    {"natural", {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, 0.0f, -25.5f, -21.0f, -1.3f},
-    {"clear", {-4.0f, -4.0f, 1.0f, 0.0f, 1.0f, 2.0f}, 0.0f, -25.5f, -21.0f, -1.3f},
-    {"night", {-2.0f, 0.0f, -3.0f, -4.0f, -2.0f, 0.0f}, -6.0f, -32.5f, -28.0f, -6.0f},
+// +/-2. The cinematic target is the readable one less the four decibels its mix policy gives it.
+struct PresetLevels {
+    float output_gain_db;
+    float target_lufs;
+    float max_5s_lufs;
+    float true_peak_db;
+};
+constexpr std::array<PresetLevels, kSoundPresetCount> kLevels{{
+    {0.0f, -25.5f, -21.0f, -1.3f},  // stylised_readable
+    {-4.0f, -29.5f, -25.0f, -1.5f}, // cinematic
 }};
+
+constexpr std::array<SoundPresetMix, kSoundPresetCount> kPresets = [] {
+    std::array<SoundPresetMix, kSoundPresetCount> out{};
+    for (std::size_t i = 0; i < kSoundPresetCount; ++i) {
+        const auto& entry = luminumbra::core::mix_presets::kList[i];
+        out[i] = {entry.name,
+                  entry.bus_trim_db,
+                  kLevels[i].output_gain_db,
+                  kLevels[i].target_lufs,
+                  kLevels[i].max_5s_lufs,
+                  kLevels[i].true_peak_db};
+    }
+    return out;
+}();
 
 // Everything the audio thread needs for one layer.
 struct VoiceTarget {
@@ -286,6 +307,10 @@ struct Instance {
     std::uint64_t event_id = 0;
     std::uint32_t event = 0;
     SoundState state{};
+    // Where the sound stood at the last update, and the pitch ratio its motion gives.
+    glm::vec3 last_position{0.0f};
+    bool last_position_known = false;
+    float doppler = 1.0f;
     float fade = 1.0f;
     float fade_per_second = 0.0f;
     float unrefreshed_s = 0.0f;
@@ -308,7 +333,8 @@ bool Finite(const SoundState& state) {
         return std::isfinite(v);
     };
     return ok(state.position.x) && ok(state.position.y) && ok(state.position.z) &&
-           ok(state.gain_db) && ok(state.pitch) && std::ranges::all_of(state.parameters, ok);
+           ok(state.gain_db) && ok(state.pitch) && ok(state.lowpass_hz) &&
+           std::ranges::all_of(state.parameters, ok);
 }
 
 bool BelongsToPlace(const SoundEvent& event) {
@@ -474,8 +500,8 @@ struct SoundMixer::Impl {
     }
 
     // Room for one more, or -1 when everything already there matters more.
-    int FindPlace(const SoundEvent& event, std::uint32_t event_index, float loudness) {
-        const bool own_limit = starts[event_index].live >= event.max_instances;
+    int FindPlace(const SoundEvent& event, std::uint32_t event_index, float loudness, bool echo) {
+        const bool own_limit = !echo && starts[event_index].live >= event.max_instances;
         int victim = -1;
         float victim_loudness = 0.0f;
         int victim_priority = 0;
@@ -505,11 +531,17 @@ struct SoundMixer::Impl {
         return victim;
     }
 
+    [[nodiscard]] static float StartDelay(const SoundRequest& request) {
+        return std::isfinite(request.delay_s) ? std::clamp(request.delay_s, 0.0f, kMaxStartDelayS)
+                                              : 0.0f;
+    }
+
     SoundHandle Start(const SoundRequest& request) {
         const SoundEvent& event = library.Events()[request.event];
         EventState& history = starts[request.event];
+        const float delay = StartDelay(request);
         const float loudness = Loudness(event, request.state);
-        const int place = FindPlace(event, request.event, loudness);
+        const int place = FindPlace(event, request.event, loudness, request.echo);
         if (place < 0) {
             Count(&SoundMixerCounters::refused);
             return {};
@@ -529,7 +561,8 @@ struct SoundMixer::Impl {
             out.gain_db = layer.gain_db + random.Between(-1.0f, 1.0f) * layer.gain_jitter_db;
             out.pitch = std::exp2(random.Between(-1.0f, 1.0f) * layer.pitch_jitter / 12.0f);
             out.cursor = -std::floor(
-                static_cast<double>(random.Between(layer.delay_min_s, layer.delay_max_s)) *
+                (static_cast<double>(random.Between(layer.delay_min_s, layer.delay_max_s)) +
+                 static_cast<double>(delay)) *
                 kMixSampleRate);
             const SoundClip* clip = clips.Get(out.clip);
             // Two beds from one recording must not run in step.
@@ -557,7 +590,8 @@ struct SoundMixer::Impl {
             instance.fade_per_second = 1.0f / event.fade_in_s;
         }
         ++history.live;
-        history.last_start_s = now_s;
+        if (!request.echo)
+            history.last_start_s = now_s + delay;
         Count(&SoundMixerCounters::started);
         return HandleOf(static_cast<std::size_t>(place));
     }
@@ -568,6 +602,29 @@ struct SoundMixer::Impl {
     void Remember(std::uint64_t event_id) {
         ids[next_id] = event_id;
         next_id = (next_id + 1) % ids.size();
+    }
+
+    // Once per update, before the sounds advance: each moving spatial sound's pitch ratio.
+    // A sound that has no earlier position, a listener that has none, or a jump gives 1.
+    void TrackMotion(float dt) {
+        const bool listener_known = last_listener_known;
+        for (Instance& instance : instances) {
+            if (!instance.live)
+                continue;
+            float ratio = 1.0f;
+            if (doppler_on && listener_known && instance.last_position_known &&
+                EventOf(instance).spatial)
+                ratio = DopplerRatio(last_listener,
+                                     listener.position,
+                                     instance.last_position,
+                                     instance.state.position,
+                                     dt);
+            instance.doppler = ratio;
+            instance.last_position = instance.state.position;
+            instance.last_position_known = true;
+        }
+        last_listener = listener.position;
+        last_listener_known = true;
     }
 
     void Advance(Instance& instance, float dt) {
@@ -631,7 +688,7 @@ struct SoundMixer::Impl {
 
     [[nodiscard]] float PitchOf(const Instance& instance, std::size_t l) const {
         const SoundLayer& spec = EventOf(instance).layers[l];
-        float pitch = instance.layers[l].pitch * instance.state.pitch;
+        float pitch = instance.layers[l].pitch * instance.state.pitch * instance.doppler;
         for (std::size_t p = 0; p < kSoundParameterCount; ++p)
             pitch *= spec.modulation[p].pitch.At(instance.state.parameters[p], 1.0f);
         return std::clamp(pitch, 0.05f, 8.0f);
@@ -686,7 +743,7 @@ struct SoundMixer::Impl {
                     continue;
                 const SoundLayer& spec = event.layers[l];
                 float db = shared_db + layer.gain_db;
-                float lowpass = kOpenLowpassHz;
+                float lowpass = std::min(kOpenLowpassHz, instance.state.lowpass_hz);
                 for (std::size_t p = 0; p < kSoundParameterCount; ++p) {
                     const float value = instance.state.parameters[p];
                     db += spec.modulation[p].gain_db.At(value, 0.0f);
@@ -944,8 +1001,11 @@ struct SoundMixer::Impl {
     ListenerPose listener{};
     std::array<float, kMixBusCount> bus_gain{};
     float master_gain = 1.0f;
-    SoundPreset preset = SoundPreset::Natural;
+    SoundPreset preset = luminumbra::core::mix_presets::kDefault;
     bool headphones = true;
+    bool doppler_on = false;
+    glm::vec3 last_listener{0.0f};
+    bool last_listener_known = false;
     float duck_db = 0.0f;
     std::vector<std::uint32_t> pick;
     std::vector<Candidate> candidates;
@@ -1000,7 +1060,9 @@ SoundHandle SoundMixer::Play(const SoundRequest& request) {
         impl.Remember(request.event_id);
     }
     const SoundEvent& event = impl.library.Events()[request.event];
-    if (impl.now_s - impl.starts[request.event].last_start_s < event.min_interval_s) {
+    if (!request.echo &&
+        impl.now_s + Impl::StartDelay(request) - impl.starts[request.event].last_start_s <
+            event.min_interval_s) {
         impl.Count(&SoundMixerCounters::too_soon);
         return {};
     }
@@ -1079,7 +1141,11 @@ bool SoundMixer::IsPlaying(SoundHandle handle) const noexcept {
 }
 
 void SoundMixer::ResetWorld(float fade_s) {
+    // The listener may stand somewhere else now, so the next update measures no motion.
+    m_impl->last_listener_known = false;
     for (Instance& instance : m_impl->instances) {
+        instance.last_position_known = false;
+        instance.doppler = 1.0f;
         if (!instance.live || !BelongsToPlace(m_impl->EventOf(instance)))
             continue;
         if (instance.sustained)
@@ -1091,6 +1157,7 @@ void SoundMixer::ResetWorld(float fade_s) {
 
 void SoundMixer::ForgetEventIds() {
     m_impl->ids.fill(0);
+    m_impl->last_listener_known = false; // A new world: no motion from the old one.
 }
 
 void SoundMixer::SetListener(const ListenerPose& listener) {
@@ -1111,6 +1178,20 @@ void SoundMixer::SetPreset(SoundPreset preset) {
 void SoundMixer::SetHeadphones(bool headphones) {
     m_impl->headphones = headphones;
 }
+void SoundMixer::SetDoppler(bool on) {
+    if (m_impl->doppler_on == on)
+        return;
+    m_impl->doppler_on = on;
+    // Switching starts from rest: the next update compares positions from then on.
+    m_impl->last_listener_known = false;
+    for (Instance& instance : m_impl->instances) {
+        instance.last_position_known = false;
+        instance.doppler = 1.0f;
+    }
+}
+bool SoundMixer::Doppler() const noexcept {
+    return m_impl->doppler_on;
+}
 
 bool SoundMixer::HasHeadphoneMode() const noexcept {
     return m_impl->spatializer->HasHeadphoneMode();
@@ -1120,6 +1201,7 @@ void SoundMixer::Update(float dt_s) {
     Impl& impl = *m_impl;
     const float dt = std::isfinite(dt_s) ? std::max(dt_s, 0.0f) : 0.0f;
     impl.now_s += dt;
+    impl.TrackMotion(dt);
     for (Instance& instance : impl.instances)
         if (instance.live)
             impl.Advance(instance, dt);
