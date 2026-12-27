@@ -146,6 +146,21 @@ AnimalGroundClearOfSolids(const Systems::SHIELD_WorldSystem& world,
     return std::nullopt;
 }
 
+// Where a distant animal becomes a full one. A place a resident holds is never given. An
+// animal boxed in by rock with nothing free near keeps its place, as before residents existed,
+// so it still promotes. Null only when `occupied` holds its place and nothing free is near,
+// so that it asks again later.
+inline std::optional<Vec3>
+AnimalPlaceOnPromotion(const Systems::SHIELD_WorldSystem& world,
+                       const Vec3& feet,
+                       const std::function<bool(const Vec3&)>& occupied = {}) {
+    if (const auto clear = AnimalGroundClearOfSolids(world, feet, occupied))
+        return clear;
+    if (occupied && occupied(feet))
+        return std::nullopt;
+    return feet;
+}
+
 inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {
     // Keep old world coordinates, including the legacy missing-spawn fallback.
     if (world.get_params().surface_sampling_revision >= Systems::kClimateTerrainRevision) {

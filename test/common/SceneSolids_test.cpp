@@ -231,6 +231,35 @@ TEST(SceneSolidsTest, AnAnimalIsNeverPlacedWhereTheCallerSaysTheSpotIsTaken) {
     EXPECT_FALSE(AnimalGroundClearOfSolids(*world, at, [](const Vec3&) { return true; }));
 }
 
+TEST(SceneSolidsTest, AnAnimalBoxedInByRockStillPromotesWhereASpotIsOnlyTakenBySomeoneElse) {
+    const auto world = FlatWorld();
+    const Vec3 at{8.5f, world->GetTerrainHeightAt(8.5f, 8.5f), 8.5f};
+    // A trunk at every metre round it: no place within reach is free of rock.
+    world->set_scene_solids(std::make_shared<SceneSolids>(SolidShapes{}, [&](int x, int z) {
+        std::vector<body::RockPose> poses;
+        if (x != 0 || z != 0)
+            return poses;
+        std::uint64_t id = 1;
+        for (int i = 1; i <= 15; ++i)
+            for (int j = 1; j <= 15; ++j) {
+                const float px = static_cast<float>(i) + 0.5f, pz = static_cast<float>(j) + 0.5f;
+                poses.push_back({id++,
+                                 SceneSolids::TreeShape(0),
+                                 {px, world->GetTerrainHeightAt(px, pz), pz},
+                                 0,
+                                 1});
+            }
+        return poses;
+    }));
+    ASSERT_TRUE(RockBlocks(*world, at, 0.9f));
+    ASSERT_FALSE(AnimalGroundClearOfSolids(*world, at));
+    // It stays where it is, as before residents existed.
+    EXPECT_EQ(AnimalPlaceOnPromotion(*world, at), at);
+    EXPECT_EQ(AnimalPlaceOnPromotion(*world, at, [](const Vec3&) { return false; }), at);
+    // Where a resident holds the spot and nothing free is near, it waits.
+    EXPECT_FALSE(AnimalPlaceOnPromotion(*world, at, [](const Vec3&) { return true; }));
+}
+
 // ---- structures ------------------------------------------------------------
 
 TEST(SceneSolidsTest, StructuresAreSolidToTheTopWithAndWithoutCaves) {

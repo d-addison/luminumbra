@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -133,6 +134,8 @@ protected:
         const auto people = session->PlacedResidents();
         return {people.begin(), people.end()};
     }
+
+    void EditWiderThanTheRoute(bool fill);
 };
 
 TEST_F(ResidentWorldTest, FirstArrivalPlacesTwoPeopleAndTheirWalkNeverDrifts) {
@@ -294,6 +297,152 @@ TEST_F(ResidentWorldTest, DiggingTheGroundUnderAnIdleResidentMovesItToFirmGround
         return x * x + z * z >= 600 * 600 || std::abs(a.position_mm[1] - b.position_mm[1]) >= 1800;
     };
     EXPECT_TRUE(apart(after.front(), after.back()));
+}
+
+// The ground under a resident, looked for from high above, so that a heap raised over it counts.
+std::optional<std::int64_t> TopGround(GameSession& game, const Resident& person) {
+    const auto& p = person.position_mm;
+    return game.GroundBelowMm({p[0], p[1] + 12000, p[2]});
+}
+
+// An edit wider than the whole route: no place of the route keeps its old ground.
+void ResidentWorldTest::EditWiderThanTheRoute(bool fill) {
+    using Luminumbra::Vec3;
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto before = Snapshot();
+    // Both residents walk along +z from homes 2.2 m apart, 3 m and 3.75 m long.
+    const auto& first = before.front().position_mm;
+    const auto& last = before.back().position_mm;
+    const Vec3 middle = Vec3(static_cast<float>(first[0] + last[0]) / 2,
+                             static_cast<float>(first[1]),
+                             static_cast<float>(first[2]) + 1900.0f) /
+                        1000.0f;
+    constexpr float kRadius = 5.0f;
+    ASSERT_TRUE(session->EditTerrain(middle, kRadius, fill));
+    for (const auto& person : before) {
+        // The old ground is gone at home and at the far end of the route alike.
+        for (const auto along : {0, 3750}) {
+            const std::array<std::int64_t, 3> at{
+                person.position_mm[0], person.position_mm[1], person.position_mm[2] + along};
+            const auto ground = session->GroundBelowMm({at[0], at[1] + 12000, at[2]});
+            ASSERT_TRUE(ground) << person.id;
+            if (fill)
+                ASSERT_GT(*ground, at[1] + 200) << person.id << " " << along;
+            else
+                ASSERT_LT(*ground, at[1] - 200) << person.id << " " << along;
+        }
+        const auto ground = *TopGround(*session, person);
+        const auto x = static_cast<float>(person.position_mm[0]) / 1000;
+        const auto z = static_cast<float>(person.position_mm[2]) / 1000;
+        if (!fill)
+            ASSERT_GT(static_cast<float>(ground) / 1000,
+                      session->GetWorldSystem()->WaterLevelAt(x, z))
+                << "the hole must stay dry for the test to mean anything";
+    }
+    for (std::uint64_t i = 0; i < 2 * Residents::kRetryTicks; ++i)
+        ASSERT_TRUE(Tick());
+    const auto after = Snapshot();
+    ASSERT_EQ(after.size(), before.size());
+    for (std::size_t i = 0; i < after.size(); ++i) {
+        // On the surface that is there now, with nothing above it: not floating, not buried.
+        EXPECT_EQ(TopGround(*session, after[i]), after[i].position_mm[1]) << after[i].id;
+        EXPECT_GT(std::abs(after[i].position_mm[1] - before[i].position_mm[1]), 200) << after[i].id;
+    }
+    const auto x = after.front().position_mm[0] - after.back().position_mm[0];
+    const auto z = after.front().position_mm[2] - after.back().position_mm[2];
+    EXPECT_GE(x * x + z * z, 600 * 600);
+    // They go on with their routine from there, still one step a tick.
+    std::array<std::uint32_t, 2> progress{after.front().progress, after.back().progress};
+    for (int tick = 0; tick < 200; ++tick) {
+        ASSERT_TRUE(Tick());
+        const auto people = session->PlacedResidents();
+        for (std::size_t i = 0; i < people.size(); ++i) {
+            const auto step = people[i].progress > progress[i] ? people[i].progress - progress[i]
+                                                               : progress[i] - people[i].progress;
+            ASSERT_LE(step, 1u) << tick;
+            progress[i] = people[i].progress;
+            ASSERT_EQ(TopGround(*session, people[i]), people[i].position_mm[1]) << tick;
+        }
+    }
+}
+
+TEST_F(ResidentWorldTest, ADugHoleWiderThanTheRouteSeatsEveryResidentOnTheRealGround) {
+    EditWiderThanTheRoute(false);
+}
+
+TEST_F(ResidentWorldTest, AHeapWiderThanTheRouteSeatsEveryResidentOnTheRealGround) {
+    EditWiderThanTheRoute(true);
+}
+
+// A fleeing animal runs straight at the first resident's home. Without residents it gets there.
+TEST_F(ResidentWorldTest, AnAnimalThatRunsAtAResidentIsStoppedBeforeIt) {
+    namespace Comp = Luminumbra::Components;
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto home = Snapshot();
+    const auto& p = home.front().position_mm;
+    const auto at = Luminumbra::Vec3(static_cast<float>(p[0]),
+                                     static_cast<float>(p[1]),
+                                     static_cast<float>(p[2])) /
+                    1000.0f;
+
+    struct Run {
+        bool entered = false;
+        float advanced = 0.0f;
+    };
+    const auto flee = [&](GameSession& game,
+                          std::vector<PlayerAvatar>& bodies,
+                          SessionPlayers& crowd,
+                          bool with_residents) {
+        const auto step = [&](std::vector<SessionEvent> events) {
+            SessionTickRecord record;
+            record.tick = game.GetSimulationTickCount() + 1;
+            record.events = std::move(events);
+            return Support::AdvanceSession(game, bodies, crowd, record);
+        };
+        Run run;
+        if (!with_residents)
+            EXPECT_TRUE(step({Support::Arrival(kOwn, Support::StandingEye(game, 100, 100))}));
+        auto& registry = game.GetRegistry();
+        const auto make = [&](float behind, bool predator) {
+            const auto entity = registry.create();
+            registry.emplace<Comp::TransformComponent>(entity).position =
+                at + Luminumbra::Vec3(0, 0, -behind);
+            auto& creature = registry.emplace<Comp::CreatureComponent>(entity);
+            creature.is_predator = predator;
+            creature.hunger = predator ? 0.9f : 0.0f;
+            creature.stamina = 1.0f;
+            if (predator)
+                creature.move_speed = 0; // it only frightens
+            return entity;
+        };
+        // The prey is 1.6 m before the resident, its threat 3 m behind it: it runs +z.
+        const auto prey = make(1.6f, false);
+        make(4.6f, true);
+        const auto start = registry.get<Comp::TransformComponent>(prey).position.z;
+        for (int tick = 0; tick < 40; ++tick) {
+            EXPECT_TRUE(step({}));
+            const auto where = registry.get<Comp::TransformComponent>(prey).position;
+            run.advanced = std::max(run.advanced, where.z - start);
+            const auto people =
+                with_residents ? game.PlacedResidents() : std::span<const Resident>(home);
+            run.entered = run.entered || Residents::Blocks(people, where, where);
+        }
+        return run;
+    };
+
+    // The same animals in a world of the same seed without residents run into the spot.
+    const Support::HeadlessRoot other;
+    SessionPlayers crowd;
+    std::vector<PlayerAvatar> crowd_avatars;
+    auto bare = FoliageSource(other, crowd);
+    bare->ConfigureOwnerContinuation(crowd_avatars, 0, false, false);
+    const auto control = flee(*bare, crowd_avatars, crowd, false);
+    ASSERT_TRUE(control.entered)
+        << "the animal must be able to reach the home, else this proves nothing";
+
+    const auto run = flee(*session, avatars, players, true);
+    EXPECT_FALSE(run.entered);
+    EXPECT_GT(run.advanced, 0.3f) << "it ran at the resident and was held short of it";
 }
 
 TEST_F(ResidentWorldTest, WalkTurnsBackAtAnOccupiedSpotAndBlocksBothKindsOfMover) {

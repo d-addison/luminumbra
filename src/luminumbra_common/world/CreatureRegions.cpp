@@ -499,15 +499,16 @@ void GameSession::AdvanceCreatureRegions() {
             RestoreFull(m_registry, entity, state);
             RestoreFlightAltitude(entity);
             // Distant animals walk without collision, so one can arrive inside a trunk or a
-            // resident. Take the nearest place that is free of both. With none, the animal
-            // stays distant and asks again on a later tick.
+            // resident. Take the nearest place that is free of both. If a resident holds its
+            // place and none is free, the animal stays distant and asks again on a later tick.
+            // One boxed in by rock only keeps its place.
             const auto people = PlacedResidents();
             std::function<bool(const Vec3&)> occupied;
             if (!people.empty())
                 occupied = [people](const Vec3& at) {
                     return Residents::Blocks(people, at, at);
                 };
-            const auto clear = World::AnimalGroundClearOfSolids(
+            const auto clear = World::AnimalPlaceOnPromotion(
                 *m_worldSystem, m_registry.get<C::TransformComponent>(entity).position, occupied);
             if (!clear) {
                 m_registry.patch<C::TransformComponent>(

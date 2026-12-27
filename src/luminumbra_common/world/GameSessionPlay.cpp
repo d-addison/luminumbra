@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -216,22 +217,45 @@ Near GatherNear(GameSession& session, const Vec3& centre, float range) {
     return near;
 }
 
-// The footing of a resident: dry, free of rock, and within a step of where it stood. Only
+// How a footing is found. Walk: within a step of where the resident stood. Place: the first
+// placement, from the generated ground, so that a site lies on untouched land. Reseat: a
+// resident that lost its footing takes the real ground, edits included, wherever it is.
+enum class Seat {
+    Walk,
+    Place,
+    Reseat
+};
+
+// How far above the generated ground and above the resident a reseat starts looking for
+// the surface, so that a heap raised over it is found by its top and not from inside.
+constexpr std::int64_t kReseatRise = 8000;
+// How many places of its route a resident that lost its footing looks at on one fixed tick.
+constexpr std::size_t kReseatLooks = 6;
+
+// The footing of a resident: dry, free of rock, and where the mode allows. Only
 // owner-published edits and deterministic sites. Rendering and streaming may be at
 // different stages on different peers.
-bool Footing(GameSession& session, Resident& next, bool placing) {
+bool Footing(GameSession& session, Resident& next, Seat seat) {
     const auto& world = *session.GetWorldSystem();
     auto& p = next.position_mm;
     auto start = p[1];
-    if (placing) {
+    std::int64_t look = p[1] + kHeight;
+    if (seat != Seat::Walk) {
         const auto at = Feet(next);
         const float base = world.GetTerrainHeightAt(at.x, at.z);
         if (!std::isfinite(base) || std::abs(base) >= 1048576.0f)
             return false;
-        start = std::llround(static_cast<double>(base) * 1000.0);
+        const auto generated = std::llround(static_cast<double>(base) * 1000.0);
+        if (seat == Seat::Place) {
+            start = generated;
+            look = generated + kHeight;
+        } else {
+            look = std::max<std::int64_t>(generated, p[1]) + kReseatRise;
+        }
     }
-    const auto ground = session.GroundBelowMm({p[0], start + kHeight, p[2]});
-    if (!ground || std::abs(*ground - start) > 200 || std::abs(*ground) >= kMaxY)
+    const auto ground = session.GroundBelowMm({p[0], look, p[2]});
+    if (!ground || std::abs(*ground) >= kMaxY ||
+        (seat != Seat::Reseat && std::abs(*ground - start) > 200))
         return false;
     p[1] = *ground;
     const auto feet = Feet(next);
@@ -270,8 +294,8 @@ bool Clear(GameSession& session, const Resident& next, const Near& near) {
     return true;
 }
 
-bool Settle(GameSession& session, Resident& next, bool placing, const Near& near) {
-    return Footing(session, next, placing) && Clear(session, next, near);
+bool Settle(GameSession& session, Resident& next, Seat seat, const Near& near) {
+    return Footing(session, next, seat) && Clear(session, next, near);
 }
 
 } // namespace
@@ -365,13 +389,13 @@ bool Residents::Place(GameSession& session) {
                     Resident person;
                     person.idle_left = def.idle_ticks;
                     Pose(def, site, person);
-                    if (!Settle(session, person, true, near))
+                    if (!Settle(session, person, Seat::Place, near))
                         break;
                     // Keep at least the beginning of each walk open.
                     Resident ahead = person;
                     ahead.progress = std::min(def.walk_ticks, 15u);
                     Pose(def, site, ahead);
-                    if (!Settle(session, ahead, false, near))
+                    if (!Settle(session, ahead, Seat::Walk, near))
                         break;
                     m_people.push_back(person);
                 }
@@ -400,7 +424,14 @@ void Residents::Advance(GameSession& session) {
             (void)Place(session);
         return;
     }
-    const auto near = GatherNear(session, Vec3(m_site[0], 0.0f, m_site[1]), m_reachM);
+    // Only gathered when something needs it: a resident that stands still on firm ground
+    // asks for nothing, so a world of idle residents does no scan of the animals and containers.
+    std::optional<Near> gathered;
+    const auto near = [&]() -> const Near& {
+        if (!gathered)
+            gathered = GatherNear(session, Vec3(m_site[0], 0.0f, m_site[1]), m_reachM);
+        return *gathered;
+    };
     const auto free_of_others = [&](const Resident& next) {
         return std::ranges::none_of(m_people, [&](const Resident& other) {
             return next.id != other.id && Overlap(next, other);
@@ -411,30 +442,36 @@ void Residents::Advance(GameSession& session) {
         const auto& def = m_table[i];
         if (person.idle_left) {
             --person.idle_left;
-            // The ground can change under a resident that stands still.
+            // The ground can change under a resident that stands still. It is looked at on the
+            // fixed ticks, the same ones on every peer.
+            if (!retry)
+                continue;
             Resident now = person;
-            if (Footing(session, now, false)) {
+            if (Footing(session, now, Seat::Walk)) {
                 if (now.position_mm[1] == person.position_mm[1])
                     continue;
-                if (Clear(session, now, near) && free_of_others(now)) {
+                if (Clear(session, now, near()) && free_of_others(now)) {
                     person.position_mm[1] = now.position_mm[1];
                     continue;
                 }
             }
-            if (!retry)
-                continue;
             // Take the nearest of the route that is open: here, the ends, then every step of
-            // fifteen ticks.
+            // fifteen ticks. A look at only a few of them keeps the cost of one tick small; the
+            // window moves on at each fixed tick until all of them have been looked at.
             std::vector<std::uint32_t> candidates{person.progress, 0, def.walk_ticks};
             for (std::uint32_t step = 15; step < def.walk_ticks; step += 15)
                 candidates.push_back(step);
-            for (const auto progress : candidates) {
+            const auto first =
+                static_cast<std::size_t>((session.GetSimulationTickCount() / kRetryTicks) *
+                                         kReseatLooks % candidates.size());
+            for (std::size_t look = 0; look < std::min(kReseatLooks, candidates.size()); ++look) {
+                const auto progress = candidates[(first + look) % candidates.size()];
                 Resident seat = person;
                 seat.progress = progress;
                 seat.returning =
                     progress == 0 ? false : (progress == def.walk_ticks ? true : person.returning);
                 Pose(def, m_site, seat);
-                if (!Settle(session, seat, true, near) || !free_of_others(seat))
+                if (!Settle(session, seat, Seat::Reseat, near()) || !free_of_others(seat))
                     continue;
                 person = seat;
                 person.idle_left = def.idle_ticks;
@@ -445,7 +482,7 @@ void Residents::Advance(GameSession& session) {
         Resident next = person;
         next.progress = person.returning ? person.progress - 1 : person.progress + 1;
         Pose(def, m_site, next);
-        if (Settle(session, next, false, near) && free_of_others(next)) {
+        if (Settle(session, next, Seat::Walk, near()) && free_of_others(next)) {
             person = next;
             if (person.progress != 0 && person.progress != def.walk_ticks)
                 continue;
