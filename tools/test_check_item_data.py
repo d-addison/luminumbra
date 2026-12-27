@@ -197,6 +197,12 @@ class ItemDataTest(unittest.TestCase):
                   .__setitem__(slice(None), [r for r in d["recipes"] if r["id"] != "make-knife"]))
         self.assertIn("cut", self.sources_refused())
 
+    def test_a_tool_that_is_needed_to_make_itself_is_refused(self):
+        # Without peeling by hand, bark needs a knife and the knife needs bark.
+        self.edit(check.MAKING_PATH, lambda d: d["recipes"]
+                  .__setitem__(slice(None), [r for r in d["recipes"] if r["id"] != "peel-stick"]))
+        self.assertIn("bark-strip", self.sources_refused())
+
     def test_an_exception_that_is_no_longer_needed_is_refused(self):
         saved = dict(check.NO_SOURCE_YET)
         self.addCleanup(lambda: (check.NO_SOURCE_YET.clear(), check.NO_SOURCE_YET.update(saved)))

@@ -390,7 +390,7 @@ def check_making(data: bytes, items: dict) -> None:
 def check_sources(root: Path, items: dict) -> None:
     """Every item that a recipe, a fuel, a repair or a recipe's tool needs can be had: it is
     chest loot, a harvest, or made by a recipe whose own inputs can be had (another recipe,
-    and so on), or it is listed with a reason in NO_SOURCE_YET."""
+    and so on) and whose tool, if it needs one, can be had without it, or it is listed with a reason in NO_SOURCE_YET."""
     making = parse_json((root / MAKING_PATH).read_bytes())
     cooking = parse_json((root / COOKING_PATH).read_bytes())
     containers = parse_json((root / CONTAINERS_PATH).read_bytes())
@@ -399,13 +399,17 @@ def check_sources(root: Path, items: dict) -> None:
         for entry in place["loot"]:
             require(entry["item"] in items, f"loot of an unknown item {entry['item']}")
             loot.add(entry["item"])
-    # (who, what it uses, what it gives)
-    rules = [(f"recipe {row['id']}", [e["item"] for e in row["inputs"]], [row["output"]["item"]])
+    def tools_for(action):
+        return {name for name, item in items.items() if item.get("tool_action") == action}
+
+    # (who, what it uses, the tools of which it needs one, what it gives)
+    rules = [(f"recipe {row['id']}", [e["item"] for e in row["inputs"]],
+              tools_for(row["tool"]) if "tool" in row else None, [row["output"]["item"]])
              for row in making["recipes"]]
-    rules += [(f"recipe {row['id']}", list(row["inputs"]), [row["output"], row["burnt"]])
+    rules += [(f"recipe {row['id']}", list(row["inputs"]), None, [row["output"], row["burnt"]])
               for row in cooking["recipes"]]
     needs = []  # (what, item)
-    for name, inputs, _ in rules:
+    for name, inputs, _, _ in rules:
         needs += [(name, item) for item in inputs]
     needs += [(f"the fire (fuel {row['item']})", row["item"]) for row in cooking["fuels"]]
     needs += [(f"the repair of {name}", item["repair_material"])
@@ -416,8 +420,10 @@ def check_sources(root: Path, items: dict) -> None:
     changed = True
     while changed:
         changed = False
-        for _, inputs, outputs in rules:
-            if all(item in can_be_had for item in inputs) and not set(outputs) <= can_be_had:
+        for _, inputs, tools, outputs in rules:
+            if (all(item in can_be_had for item in inputs)
+                    and (tools is None or tools & can_be_had)
+                    and not set(outputs) <= can_be_had):
                 can_be_had |= set(outputs)
                 changed = True
     for who, item in needs:
@@ -425,8 +431,7 @@ def check_sources(root: Path, items: dict) -> None:
     for row in making["recipes"]:
         tool = row.get("tool")
         if tool:
-            tools = [n for n, i in items.items() if i.get("tool_action") == tool]
-            require(any(n in can_be_had for n in tools),
+            require(tools_for(tool) & can_be_had,
                     f"recipe {row['id']} needs a {tool} tool, which nothing in the data gives")
     needed = {item for _, item in needs}
     for name in NO_SOURCE_YET:
