@@ -154,7 +154,11 @@ class CheckModelPack(unittest.TestCase):
         named = [{"frame": 31, "kind": "hit", "name": name} for name in ("blade", "haft")]
         button = dict(id="button", motion="translate", axis=[0, 0, 1], point_m=[0, 0, 0],
                       parent=None, keys=[[0, 0], [31, 0.01]])
-        rows = [dict(row, markers=named, pivots=[button],
+        hinge_explicit = dict(id="hinge", motion="rotate", axis=[0, 1, 0], point_m=[0, 0, 0],
+                              parent=None, keys=[[0, 0], [31, 15]])
+        hinge_default = {k: v for k, v in hinge_explicit.items() if k != "motion"}
+        rows = [dict(row, markers=named,
+                     pivots=[hinge_explicit if row["variant"] == "upper" else hinge_default, button],
                      tip={"point_m": [0, 0, 1], "pivot": "button"}) for row in entries]
         extended = dict(actions, schema="luminumbra.actions.v2", entries=rows)
         publish(extended)
@@ -162,12 +166,20 @@ class CheckModelPack(unittest.TestCase):
         self.assertEqual(code, 0, output)
         for change, message in [
             ({"markers": [named[0], named[0]]}, "duplicate marker"),
+            ({"markers": ["not_an_object"]}, "invalid marker"),
             ({"pivots": [dict(button, motion="stretch")]}, "pivot motion"),
+            ({"pivots": ["not_an_object"]}, "invalid pivot"),
+            ({"tip": "not_an_object"}, "item tip"),
             ({"tip": {"point_m": [0, 0, 1], "pivot": "missing"}}, "item tip"),
         ]:
             with self.subTest(change=change):
                 publish(dict(extended, entries=[dict(rows[0], **change), *rows[1:]]))
                 self.expect_error(message, "character", self.dir)
+
+        publish([])
+        self.expect_error("invalid action schema", "character", self.dir)
+        publish(dict(extended, entries=["not_an_object"]))
+        self.expect_error("unexpected or missing action fields", "character", self.dir)
 
         # Pin every malformed clip, manifest and action set so only decoding can reject it.
         for data, message in [

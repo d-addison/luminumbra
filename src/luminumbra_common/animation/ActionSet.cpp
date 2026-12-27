@@ -107,24 +107,7 @@ Socket(const Json& value, const body::RigGeometry& rig, const BodyRoleMap& roles
             BodyQuatNormalize({convert(q.x), convert(q.y), convert(q.z), convert(q.w)})};
 }
 
-BodyMask Mask(const Json& spec,
-              const ActionClip& row,
-              const body::RigGeometry& rig,
-              const BodyRoleMap& roles,
-              const Skeleton& skeleton) {
-    const size_t count = skeleton.joints.size();
-    if (row.full) {
-        Require(spec == "full", "expected full action mask");
-        BodyMask result;
-        result.weights.assign(count, 1.0f);
-        // Leave the model and any helpers above the semantic root with locomotion.
-        for (auto j = skeleton.joints[row.root].parentIndex; j >= 0;
-             j = skeleton.joints[static_cast<size_t>(j)].parentIndex) {
-            result.weights[static_cast<size_t>(j)] = 0;
-        }
-        return result;
-    }
-    Require(spec.is_object() && !spec.empty(), "expected weighted upper action mask");
+std::vector<uint8_t> ProtectedRoles(const body::RigGeometry& rig, const BodyRoleMap& roles) {
     std::vector<uint8_t> protectedRole(roles.roleIds.size(), 0);
     protectedRole.front() = 1;
     for (const auto& chain : rig.chains) {
@@ -142,6 +125,27 @@ BodyMask Mask(const Json& spec,
             protectedRole[i] = 2;
         }
     }
+    return protectedRole;
+}
+
+BodyMask Mask(const Json& spec,
+              const ActionClip& row,
+              const std::vector<uint8_t>& protectedRole,
+              const BodyRoleMap& roles,
+              const Skeleton& skeleton) {
+    const size_t count = skeleton.joints.size();
+    if (row.full) {
+        Require(spec == "full", "expected full action mask");
+        BodyMask result;
+        result.weights.assign(count, 1.0f);
+        // Leave the model and any helpers above the semantic root with locomotion.
+        for (auto j = skeleton.joints[row.root].parentIndex; j >= 0;
+             j = skeleton.joints[static_cast<size_t>(j)].parentIndex) {
+            result.weights[static_cast<size_t>(j)] = 0;
+        }
+        return result;
+    }
+    Require(spec.is_object() && !spec.empty(), "expected weighted upper action mask");
     body::RigMask selected;
     std::vector<float> weights(count, -1.0f);
     for (const auto& [name, value] : spec.items()) {
@@ -362,6 +366,19 @@ ActionSet ReadActionSet(std::string_view text,
             "missing action role bindings");
     ActionSet result;
     result.manifestSha256 = manifestSha256;
+    const auto protectedRole = ProtectedRoles(*rig.geometry, roles);
+    body::RigMask nonSupport;
+    for (size_t role = 0; role < roles.roleJoint.size(); ++role) {
+        if (roles.roleJoint[role] >= 0 && !protectedRole[role]) {
+            nonSupport.roles.push_back(static_cast<uint16_t>(role));
+        }
+    }
+    if (!nonSupport.roles.empty()) {
+        Require(BuildBodyMask(nonSupport, roles, skeleton, result.upperBody),
+                "invalid action upper body mask");
+    } else {
+        result.upperBody.weights.assign(skeleton.joints.size(), 0.0f);
+    }
     std::map<std::string, std::shared_ptr<AnimationClip>> loaded;
     for (const auto& value : entries) {
         constexpr auto fields = std::to_array<std::string_view>({"item",
@@ -418,7 +435,7 @@ ActionSet ReadActionSet(std::string_view text,
         row.root = static_cast<size_t>(roles.roleJoint.front());
         row.grip = Socket(value.at("grip"), *rig.geometry, roles, true);
         row.contact = Socket(value.at("contact"), *rig.geometry, roles, false);
-        row.mask = Mask(value.at("mask"), row, *rig.geometry, roles, skeleton);
+        row.mask = Mask(value.at("mask"), row, protectedRole, roles, skeleton);
         ReadMarkers(value.at("markers"), row, extended);
         ReadCurves(value, row, extended);
         result.clips.push_back(std::move(row));

@@ -82,6 +82,12 @@ void OwnBody::Show(entt::registry& scene,
                    const std::shared_ptr<const Rendering::BodyViewFrame>& host,
                    const App::FigureMotion& motion,
                    float seconds) {
+    if (m_scene && m_scene != &scene) {
+        ResetSession();
+        m_entity = entt::null;
+        m_skeleton = nullptr;
+    }
+    m_scene = &scene;
     const auto frame = Dress(figure, host, motion, seconds);
     if (!frame) {
         Hide(scene, pipeline);
@@ -115,6 +121,19 @@ void OwnBody::Present(entt::registry& scene,
                       bool wall_ahead,
                       CharacterRole role,
                       const App::FigureAction* action) {
+    if ((m_session && m_session != &player) || (m_scene && m_scene != &scene) ||
+        (m_bodyKey && *m_bodyKey != player.State().key)) {
+        if (m_scene == &scene) {
+            Hide(scene, pipeline);
+        } else {
+            m_entity = entt::null;
+            m_skeleton = nullptr;
+        }
+        ResetSession();
+    }
+    m_scene = &scene;
+    m_session = &player;
+    m_bodyKey = player.State().key;
     auto figure = models.Acquire(race, role);
     const auto& view = player.View();
     if (!figure || !view) {
@@ -130,6 +149,12 @@ void OwnBody::Present(entt::registry& scene,
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
     m_hand.reset();
     m_figure = nullptr;
+    m_play.actions.reset();
+    m_play.cursor.current.reset();
+    m_play.cursor.queued.reset();
+    m_play.cursor.closing = -1;
+    m_play.cursor.evicted = true;
+    m_presented.reset();
     if (m_entity == entt::null)
         return;
     pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
@@ -137,7 +162,6 @@ void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
         scene.destroy(m_entity);
     m_entity = entt::null;
     m_skeleton = nullptr;
-    m_presented.reset();
 }
 
 } // namespace Luminumbra::Client

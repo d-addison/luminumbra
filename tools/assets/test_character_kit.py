@@ -244,6 +244,9 @@ class CharacterKit(unittest.TestCase):
         put("rig.move.lanim", b"changed")
         with self.assertRaisesRegex(ValueError, "hash"):
             publish(self.root, "rig", source, old, "carry")
+        put("rig.actions.json", b"[]")
+        with self.assertRaisesRegex(ValueError, "schema"):
+            publish(self.root, "rig", source, old, "carry")
 
     def build_with(self, rig_speeds, clips, race="lowhead"):
         """A whole build with a stand-in asset processor that writes the scattered test mesh."""

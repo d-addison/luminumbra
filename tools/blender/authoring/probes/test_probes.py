@@ -585,6 +585,46 @@ class ImporterEvidence(unittest.TestCase):
             self.assertTrue(records[name]["exact_repeat"])
         self.assertEqual(records["unknown_required_extension"]["findings"][0]["rule_id"], "extension.unsupported")
 
+    def test_standalone_tool_build_compiles_processor_directly_with_all_sources(self):
+        cmake = (Path(__file__).parent / "tool_build/CMakeLists.txt").read_text(encoding="utf-8")
+        basisu = (Path(__file__).parent / "tool_build/basisu.cmake").read_text(encoding="utf-8")
+        self.assertNotIn("ExternalProject_Add", cmake)
+        self.assertNotIn("LUMINUMBRA_ENGINE_ONLY", cmake)
+        self.assertIn("LANGUAGES C CXX", cmake)
+        self.assertIn("AuthoringProcessorLinks", cmake)
+        self.assertIn("basisu_transcoder", basisu)
+        self.assertIn("basisu_encoder", basisu)
+        for source in (
+            "tools/asset_processor.cpp",
+            "tools/ActionCompression.cpp",
+            "tools/morph_asset_processor.cpp",
+            "src/luminumbra_common/animation/ActionSet.cpp",
+            "src/luminumbra_common/animation/AnimationRuntime.cpp",
+            "src/luminumbra_common/animation/BodyPose.cpp",
+            "src/luminumbra_common/animation/BodyRootPath.cpp",
+            "src/luminumbra_common/animation/MorphMesh.cpp",
+            "src/luminumbra_common/animation/BodyPalette.cpp",
+            "src/luminumbra_common/animation/RigCompanion.cpp",
+            "src/luminumbra_common/materials/PhysicalMaterial.cpp",
+            "src/luminumbra_common/core/FilesystemPath.cpp",
+            "tools/kit/KitFinish.cpp",
+            "tools/kit/KitLibrary.cpp",
+            "tools/kit/KitTextures.cpp",
+            "tools/kit/KitMeshCodec.cpp",
+            "tools/kit/KitLod.cpp",
+            "tools/kit/KitLodManifest.cpp",
+            "tools/kit/KitLodDeviation.cpp",
+            "src/luminumbra_client/rendering/static_scene/MaterialLibrary.cpp",
+            "src/luminumbra_client/rendering/kit/AtlasTexture.cpp",
+            "src/luminumbra_client/rendering/kit/KitTexture.cpp",
+            "src/luminumbra_common/authoring/PrefabDigest.cpp",
+            "src/luminumbra_client/app/WorldContentKit.cpp",
+            "src/luminumbra_common/destruction/FractureSet.cpp",
+            "src/luminumbra_common/authoring/VariationSet.cpp",
+        ):
+            with self.subTest(source=source):
+                self.assertIn(source, cmake)
+
 
 if __name__ == "__main__":
     unittest.main()

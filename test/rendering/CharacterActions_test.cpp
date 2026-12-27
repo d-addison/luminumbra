@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -29,6 +30,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -53,6 +55,64 @@ std::string Bytes(const fs::path& path) {
 
 void Write(const fs::path& path, const Json& document) {
     std::ofstream(path, std::ios::binary) << document.dump();
+}
+
+void AssertBoneLengthsConstant(const anim::Skeleton& skeleton,
+                               const anim::Pose& bind,
+                               const anim::Pose& pose) {
+    anim::BodyModelPose rest;
+    anim::BodyModelPose current;
+    anim::ComputeBodyModelPose(skeleton, bind, rest);
+    anim::ComputeBodyModelPose(skeleton, pose, current);
+    const auto dist = [](const anim::BodyVec3& a, const anim::BodyVec3& b) {
+        const float dx = a[0] - b[0];
+        const float dy = a[1] - b[1];
+        const float dz = a[2] - b[2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    for (std::size_t j = 0; j < skeleton.joints.size(); ++j) {
+        const int parent = skeleton.joints[j].parentIndex;
+        if (parent < 0) {
+            continue;
+        }
+        const auto p = static_cast<std::size_t>(parent);
+        EXPECT_NEAR(dist(current.position[j], current.position[p]),
+                    dist(rest.position[j], rest.position[p]),
+                    1e-5f)
+            << "joint " << j;
+    }
+}
+
+std::size_t FindJoint(const anim::Skeleton& skeleton, const char* name) {
+    const auto& joints = skeleton.joints;
+    const auto it =
+        std::ranges::find(joints, anim::HashJointName(name), &anim::SkeletonJoint::nameHash);
+    EXPECT_NE(it, joints.end()) << name;
+    return static_cast<std::size_t>(it - joints.begin());
+}
+
+glm::vec3 JointPosition(const anim::Skeleton& skeleton, const anim::Pose& pose, std::size_t joint) {
+    std::array<float, 16> matrix{};
+    EXPECT_TRUE(anim::ComputeJointMatrix(skeleton, pose, joint, matrix.data()));
+    return {matrix[12], matrix[13], matrix[14]};
+}
+
+glm::vec3 JointForward(const anim::Skeleton& skeleton, const anim::Pose& pose, std::size_t joint) {
+    std::array<float, 16> matrix{};
+    EXPECT_TRUE(anim::ComputeJointMatrix(skeleton, pose, joint, matrix.data()));
+    return {matrix[8], matrix[9], matrix[10]};
+}
+
+double ThreadNowMicros() {
+#if defined(__linux__) && defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return static_cast<double>(ts.tv_sec) * 1e6 + static_cast<double>(ts.tv_nsec) * 1e-3;
+    }
+#endif
+    return std::chrono::duration<double, std::micro>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 Json Actions() {
@@ -151,7 +211,7 @@ protected:
             {"clip_speeds_m_s", {{"walk", 1.25}, {"jog", 3.6}, {"run", 6}, {"crouch_walk", 1.8}}},
             {"roles", {{"player", role}}}};
         Write(dir / kCharacterPackFile, pack);
-        models = CharacterModels{};
+        models.Clear();
         std::vector<std::string> errors;
         ASSERT_TRUE(models.LoadPack(dir, {}, errors)) << (errors.empty() ? "" : errors.front());
         figure = models.Find("fixture", CharacterRole::Player);
@@ -173,6 +233,16 @@ struct Player {
     void Step(const App::PlayerFigure& model, float progress, float seconds) {
         input.progress = progress;
         model.Pose(motion, seconds, play, pose);
+    }
+    // Start on the requested pose. Replaying a past hit would hold its contact frame
+    // for one picture and turn the catch-up jump into the measured angular speed.
+    void StartAt(const App::PlayerFigure& model, float progress) {
+        input.historical = true;
+        Step(model, progress, 0);
+        input.historical = false;
+        ASSERT_NE(play.Action(), nullptr);
+        ASSERT_NE(play.Action()->clip, nullptr);
+        ASSERT_NEAR(play.Action()->frame, play.Action()->clip->Frame(progress), 1e-5f);
     }
 };
 
@@ -286,7 +356,7 @@ TEST_F(CharacterActions, PlaybackOwnsItsGenerationAndRebindsAfterThePackIsGone) 
     const auto joints = player.pose.joints.size();
     ASSERT_NE(player.play.actions, nullptr);
     std::weak_ptr<const anim::ActionSet> prior = player.play.actions->generation;
-    models = CharacterModels{};
+    models.Clear();
     ASSERT_FALSE(prior.expired());
     EXPECT_EQ(player.play.Action()->clip->name, "swing");
     ASSERT_NO_FATAL_FAILURE(Install(true, true));
@@ -366,7 +436,10 @@ TEST_F(CharacterActions, ReloadDuringARewindRemapsAnEditedMarkerList) {
 
 TEST_F(CharacterActions, ReadersSeeCompleteGenerationsAndFailedReloadLeavesOldFigure) {
     ASSERT_NO_FATAL_FAILURE(Install());
-    const auto* original = figure;
+    static_assert(!std::is_move_constructible_v<CharacterModels> &&
+                  !std::is_move_assignable_v<CharacterModels>);
+    const auto original = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(original, nullptr);
     models.AssignTextureSets(7);
     const auto packFile = dir / kCharacterPackFile;
     auto pack = Json::parse(Bytes(packFile));
@@ -382,7 +455,7 @@ TEST_F(CharacterActions, ReadersSeeCompleteGenerationsAndFailedReloadLeavesOldFi
         while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
             auto snapshot = models.Acquire("fixture", CharacterRole::Visitor);
             if (!snapshot || !snapshot->Actions() || snapshot->textureSet() != 7 ||
-                !models.Find("fixture", CharacterRole::Player)) {
+                !models.Acquire("fixture", CharacterRole::Player)) {
                 valid = false;
                 break;
             }
@@ -392,7 +465,7 @@ TEST_F(CharacterActions, ReadersSeeCompleteGenerationsAndFailedReloadLeavesOldFi
                 valid = false;
                 break;
             }
-            if (snapshot.get() != original) {
+            if (snapshot.get() != original.get()) {
                 sawReplacement = player.play.Action()->clip->name == "expressive";
                 break;
             }
@@ -412,7 +485,7 @@ TEST_F(CharacterActions, ReadersSeeCompleteGenerationsAndFailedReloadLeavesOldFi
     EXPECT_EQ(models.size(), 2u);
     const auto current = models.Acquire("fixture", CharacterRole::Player);
     ASSERT_NE(current, nullptr);
-    EXPECT_NE(current.get(), original);
+    EXPECT_NE(current.get(), original.get());
     Player before;
     Player after;
     before.Step(*original, 0.25f, 0);
@@ -424,6 +497,38 @@ TEST_F(CharacterActions, ReadersSeeCompleteGenerationsAndFailedReloadLeavesOldFi
     EXPECT_FALSE(models.ReloadPack(dir, errors));
     EXPECT_EQ(models.Acquire("fixture", CharacterRole::Player), current);
     EXPECT_EQ(models.size(), 2u);
+}
+
+TEST_F(CharacterActions, SupersededFiguresAreReleasedAfterReloadEvenWhenLookedUpViaFind) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    ASSERT_NE(models.Find("fixture", CharacterRole::Player), nullptr);
+    VisitorFigures visitors;
+    visitors.Use(&models, "fixture");
+    ASSERT_NE(visitors.FigureFor({body::BodyKind::Avatar, 2, 1}), nullptr);
+    std::weak_ptr<const CharacterFigure> superseded =
+        models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_FALSE(superseded.expired());
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.ReloadPack(dir, errors));
+    EXPECT_TRUE(superseded.expired());
+}
+
+TEST_F(CharacterActions, ReloadPackRejectsNewTexturesAfterTextureSetsWereAssigned) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    models.AssignTextureSets(7);
+    const auto before = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(before, nullptr);
+    const auto beforeTextures = models.textures();
+    std::ofstream(dir / "fresh_albedo.ltex", std::ios::binary) << "stub";
+    auto pack = Json::parse(Bytes(dir / kCharacterPackFile));
+    pack["roles"]["player"]["albedo"] = "fresh_albedo.ltex";
+    Write(dir / kCharacterPackFile, pack);
+    std::vector<std::string> errors;
+    EXPECT_FALSE(models.ReloadPack(dir, errors));
+    EXPECT_FALSE(errors.empty());
+    EXPECT_EQ(models.Acquire("fixture", CharacterRole::Player), before);
+    EXPECT_EQ(models.textures(), beforeTextures);
+    EXPECT_EQ(before->textureSet(), 7);
 }
 
 TEST_F(CharacterActions, LoadsUtf8ActionFilename) {
@@ -440,6 +545,23 @@ TEST_F(CharacterActions, LoadsUtf8ActionFilename) {
     ASSERT_NE(loaded, nullptr);
     EXPECT_NE(loaded.get(), figure);
     EXPECT_NE(loaded->Actions(), nullptr);
+
+    // Also stage the whole pack inside a UTF-8 directory so mesh/clip/companion paths stay UTF-8.
+    const auto utf8Dir = dir / Luminumbra::Filesystem::PathFromUtf8("\xC3\xA9_pack");
+    fs::create_directory(utf8Dir);
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.is_regular_file()) {
+            fs::copy_file(entry.path(), utf8Dir / entry.path().filename());
+        }
+    }
+    CharacterModels utf8Models;
+    errors.clear();
+    ASSERT_TRUE(utf8Models.LoadPack(utf8Dir, {}, errors)) << (errors.empty() ? "" : errors.front());
+    const auto utf8Figure = utf8Models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(utf8Figure, nullptr);
+    EXPECT_NE(utf8Figure->Actions(), nullptr);
+    EXPECT_NE(utf8Figure->mesh().find("\xC3\xA9_pack/"), std::string::npos);
+    EXPECT_EQ(utf8Figure->mesh().find('\\'), std::string::npos);
 }
 
 TEST_F(CharacterActions, NamedSimultaneousContactsAndTranslatingParts) {
@@ -447,6 +569,9 @@ TEST_F(CharacterActions, NamedSimultaneousContactsAndTranslatingParts) {
     auto document = Json::parse(Bytes(actions));
     document["schema"] = "luminumbra.actions.v2";
     for (auto& row : document["entries"]) {
+        if (row.at("variant") == "upper") {
+            row["pivots"][0]["motion"] = "rotate";
+        }
         row["markers"][1]["name"] = "edge";
         row["markers"][2] = {{"kind", "hit"}, {"frame", 30}, {"name", "haft"}};
         for (const auto* id : {"slide", "trigger", "button"}) {
@@ -466,12 +591,12 @@ TEST_F(CharacterActions, NamedSimultaneousContactsAndTranslatingParts) {
     Write(dir / kCharacterPackFile, pack);
     std::vector<std::string> errors;
     ASSERT_TRUE(models.ReloadPack(dir, errors)) << (errors.empty() ? "" : errors.front());
-    figure = models.Find("fixture", CharacterRole::Player);
-    ASSERT_NE(figure, nullptr);
+    const auto loaded = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(loaded, nullptr);
     Player player;
-    player.Step(*figure, 0, 0);
-    player.Step(*figure, 0.2f, 0.1f);
-    player.Step(*figure, 0.51f, 0.1f);
+    player.Step(*loaded, 0, 0);
+    player.Step(*loaded, 0.2f, 0.1f);
+    player.Step(*loaded, 0.51f, 0.1f);
     const auto& frame = *player.play.Action();
     ASSERT_EQ(frame.count, 2u);
     EXPECT_EQ(frame.events[0].marker.name, "edge");
@@ -481,9 +606,9 @@ TEST_F(CharacterActions, NamedSimultaneousContactsAndTranslatingParts) {
     ASSERT_TRUE(frame.clip->tip.has_value());
     EXPECT_EQ(frame.clip->tip->pivot, 3);
     player.input.stop = App::ActionStop::Cancel;
-    player.Step(*figure, 0.51f, 0);
+    player.Step(*loaded, 0.51f, 0);
     EXPECT_FLOAT_EQ(frame.pivotMetres[3], 0.01f);
-    player.Step(*figure, 0.51f, 0.1f);
+    player.Step(*loaded, 0.51f, 0.1f);
     EXPECT_FLOAT_EQ(frame.pivotMetres[3], 0);
     for (auto& row : document["entries"]) {
         row["markers"][2]["name"] = "edge";
@@ -538,6 +663,20 @@ TEST_F(CharacterActions, BoundsGrowingDocumentsAndAggregateDecodedCopies) {
     budget.remaining = charge;
     EXPECT_NO_THROW((void)App::LoadBodyKit(manifest, manifestHash, actions, actionHash, &budget));
     EXPECT_EQ(budget.remaining, 0u);
+
+    // Oversized root_paths JSON entries must be refused before attempting to read them.
+    auto brokenManifest = Json::parse(Bytes(manifest));
+    brokenManifest["root_paths"].push_back(
+        {{"file", "rig.root_path_1.json"},
+         {"bytes", (1u << 20) + 1},
+         {"sha256", std::string(64, 'a')},
+         {"definition", {{"action_path", 1}, {"loop", false}, {"knots", {{0, 0, 0, 0, 0}}}}}});
+    const auto oversizedManifest = dir / "oversized.body_rig.manifest.json";
+    Write(oversizedManifest, brokenManifest);
+    body::RigGeneration gen;
+    body::RigError rigError;
+    EXPECT_FALSE(body::VerifyRigGeneration(oversizedManifest, gen, rigError));
+    EXPECT_EQ(rigError.rule, "generation.digest");
 }
 
 TEST_F(CharacterActions, MovingOverridesKeepGaitAndSupportsBitIdentical) {
@@ -595,12 +734,10 @@ TEST_F(CharacterActions, MovingOverridesKeepGaitAndSupportsBitIdentical) {
             }
             const auto hand = frame.clip->grip.joint;
             EXPECT_NE(active.pose.joints[hand].rotation[1], base.pose.joints[hand].rotation[1]);
-            if (active.play.actions->duration == 0) {
-                EXPECT_NEAR(active.pose.joints[hand].translation[0] -
-                                base.pose.joints[hand].translation[0],
-                            0.01f,
-                            1e-6f);
-            }
+            EXPECT_NEAR(active.pose.joints[hand].translation[0] -
+                            base.pose.joints[hand].translation[0],
+                        0.01f,
+                        1e-6f);
             if (i == 60) {
                 const auto& weights = frame.clip->mask.weights;
                 const auto found = std::ranges::find(weights, 0.25f);
@@ -673,11 +810,10 @@ TEST_F(CharacterActions, OwnerAndVisitorHaveIndependentClocksAndAuthoritativeCus
     ASSERT_NO_FATAL_FAILURE(Install());
     VisitorFigures visitors;
     visitors.Use(&models, "fixture");
-    const auto* other = visitors.FigureFor({body::BodyKind::Avatar, 2, 1});
-    ASSERT_EQ(other, figure);
+    const auto other = visitors.AcquireFigure({body::BodyKind::Avatar, 2, 1});
+    ASSERT_EQ(other.get(), figure);
     Player visitor;
-    visitor.Step(*other, 0, 0);
-    visitor.Step(*other, 0.1f, 0.1f);
+    visitor.Step(*other, 0.1f, 0);
     ASSERT_NE(visitor.play.Action(), nullptr);
     OwnBody own;
     auto view = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
@@ -689,7 +825,7 @@ TEST_F(CharacterActions, OwnerAndVisitorHaveIndependentClocksAndAuthoritativeCus
     ASSERT_NE(own.Dress(figure, view, motion, 0.016f), nullptr);
     ASSERT_NE(own.Action(), nullptr);
     EXPECT_FALSE(own.Action()->inHand);
-    EXPECT_EQ(own.Action()->count, 0u);
+    EXPECT_EQ(own.Action()->count, 3u);
     EXPECT_EQ(visitor.play.Action()->count, 1u);
     input.inHand = true;
     ASSERT_NE(own.Dress(figure, view, motion, 0.016f), nullptr);
@@ -703,6 +839,155 @@ TEST_F(CharacterActions, OwnerAndVisitorHaveIndependentClocksAndAuthoritativeCus
     input.inHand = false;
     ASSERT_NE(own.Dress(figure, view, motion, 0.016f), nullptr);
     EXPECT_FALSE(own.Action()->inHand);
+
+    // Late-join snapshots explicitly suppress historical markers and still deliver later ones.
+    OwnBody lateJoin;
+    input.historical = true;
+    input.progress = 0.6f;
+    ASSERT_NE(lateJoin.Dress(figure, view, motion, 0.016f), nullptr);
+    ASSERT_NE(lateJoin.Action(), nullptr);
+    EXPECT_EQ(lateJoin.Action()->count, 0u);
+    EXPECT_NEAR(lateJoin.Action()->frame, 36.0f, 1e-5f);
+    input.progress = 0.9f;
+    ASSERT_NE(lateJoin.Dress(figure, view, motion, 0.016f), nullptr);
+    ASSERT_EQ(lateJoin.Action()->count, 1u);
+    EXPECT_EQ(lateJoin.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+}
+
+TEST_F(CharacterActions, FirstActionDeliversAllEventsEvenWhenFirstPictureStartsPastMarkers) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    Player firstHitch;
+    firstHitch.Step(*figure, 0.12f, 0.033f);
+    ASSERT_NE(firstHitch.play.Action(), nullptr);
+    ASSERT_EQ(firstHitch.play.Action()->count, 1u);
+    EXPECT_EQ(firstHitch.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+    firstHitch.Step(*figure, 0.60f, 0.033f);
+    ASSERT_EQ(firstHitch.play.Action()->count, 2u);
+    EXPECT_EQ(firstHitch.play.Action()->events[0].marker.kind, anim::ActionEvent::Hit);
+    EXPECT_EQ(firstHitch.play.Action()->events[1].marker.kind, anim::ActionEvent::Flame);
+    EXPECT_FLOAT_EQ(firstHitch.play.Action()->frame, 30);
+    firstHitch.Step(*figure, 0.90f, 0.033f);
+    ASSERT_EQ(firstHitch.play.Action()->count, 1u);
+    EXPECT_EQ(firstHitch.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+    firstHitch.Step(*figure, 1.0f, 0.033f);
+    EXPECT_EQ(firstHitch.play.Action()->count, 0u);
+
+    Player deepFirst;
+    deepFirst.Step(*figure, 0.60f, 0.05f);
+    ASSERT_EQ(deepFirst.play.Action()->count, 3u);
+    EXPECT_EQ(deepFirst.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+    EXPECT_EQ(deepFirst.play.Action()->events[1].marker.kind, anim::ActionEvent::Hit);
+    EXPECT_EQ(deepFirst.play.Action()->events[2].marker.kind, anim::ActionEvent::Flame);
+    EXPECT_FLOAT_EQ(deepFirst.play.Action()->frame, 30);
+}
+
+TEST_F(CharacterActions, EvictionSuppressesElapsedEventsAcrossSameAndNewSequencesWithoutSnapping) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    Player visitor;
+    visitor.Step(*figure, 0.60f, 0.1f);
+    ASSERT_EQ(visitor.play.Action()->count, 3u);
+    visitor.Step(*figure, 1.0f, 0.1f);
+    ASSERT_EQ(visitor.play.Action()->count, 1u);
+
+    // Evicted after sequence 1, re-admitted mid-way through sequence 5: no replay, no contact snap.
+    visitor.play.cursor.evicted = true;
+    visitor.play.actions.reset();
+    visitor.input.current = {"tool", "chop", 5};
+    visitor.Step(*figure, 0.80f, 0.01f);
+    ASSERT_NE(visitor.play.Action(), nullptr);
+    EXPECT_EQ(visitor.play.Action()->count, 0u);
+    EXPECT_NEAR(visitor.play.Action()->frame, 48.0f, 1e-5f);
+    visitor.Step(*figure, 0.90f, 0.01f);
+    ASSERT_EQ(visitor.play.Action()->count, 1u);
+    EXPECT_EQ(visitor.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+
+    // Evicted mid-sequence on sequence 6 and re-admitted later in the same sequence: no hit replay.
+    visitor.input.current = {"tool", "chop", 6};
+    visitor.Step(*figure, 0.20f, 0.01f);
+    ASSERT_EQ(visitor.play.Action()->count, 1u);
+    EXPECT_EQ(visitor.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+    visitor.play.cursor.evicted = true;
+    visitor.play.actions.reset();
+    visitor.Step(*figure, 0.80f, 0.01f);
+    EXPECT_EQ(visitor.play.Action()->count, 0u);
+    EXPECT_NEAR(visitor.play.Action()->frame, 48.0f, 1e-5f);
+    visitor.Step(*figure, 0.90f, 0.01f);
+    ASSERT_EQ(visitor.play.Action()->count, 1u);
+    EXPECT_EQ(visitor.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+}
+
+TEST_F(CharacterActions, OwnBodyResetSessionUnlocksNewWorldAndReconnectSequences) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    OwnBody own;
+    auto view = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
+    App::FigureAction input;
+    input.current = {"tool", "chop", 25};
+    input.progress = 0.60f;
+    App::FigureMotion motion;
+    motion.action = &input;
+    ASSERT_NE(own.Dress(figure, view, motion, 0.016f), nullptr);
+    ASSERT_NE(own.Action(), nullptr);
+    ASSERT_EQ(own.Action()->count, 3u);
+
+    // Leaving World A or reconnecting resets the action clock and releases World A's ActionSet.
+    std::weak_ptr<const CharacterFigure> worldA = models.Acquire("fixture", CharacterRole::Player);
+    own.ResetSession();
+    models.Clear();
+    EXPECT_TRUE(worldA.expired());
+
+    // Entering World B starts fresh at sequence 1 and delivers every event once.
+    ASSERT_NO_FATAL_FAILURE(Install());
+    input.current = {"tool", "chop", 1};
+    input.progress = 0.60f;
+    ASSERT_NE(own.Dress(figure, view, motion, 0.016f), nullptr);
+    ASSERT_NE(own.Action(), nullptr);
+    ASSERT_NE(own.Action()->clip, nullptr);
+    ASSERT_EQ(own.Action()->count, 3u);
+    EXPECT_EQ(own.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+    EXPECT_EQ(own.Action()->events[1].marker.kind, anim::ActionEvent::Hit);
+    EXPECT_EQ(own.Action()->events[2].marker.kind, anim::ActionEvent::Flame);
+    input.progress = 0.90f;
+    ASSERT_NE(own.Dress(figure, view, motion, 0.016f), nullptr);
+    ASSERT_EQ(own.Action()->count, 1u);
+    EXPECT_EQ(own.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+}
+
+TEST_F(CharacterActions, ReloadOnClosingFrameAndNullNextInputDeliverAllDeferredEvents) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    Player player;
+    player.Step(*figure, 0.45f, 0.01f);
+    ASSERT_EQ(player.play.Action()->count, 1u);
+    EXPECT_EQ(player.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+
+    // Reload pack on the exact picture the action closes past hit + flame + link.
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.ReloadPack(dir, errors));
+    const auto reloaded = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(reloaded, nullptr);
+    player.input.current = {};
+    player.input.previousProgress = 1.0f;
+    player.Step(*reloaded, 0.0f, 0.01f);
+    ASSERT_NE(player.play.Action(), nullptr);
+    ASSERT_EQ(player.play.Action()->count, 2u);
+    EXPECT_EQ(player.play.Action()->events[0].marker.kind, anim::ActionEvent::Hit);
+    EXPECT_EQ(player.play.Action()->events[1].marker.kind, anim::ActionEvent::Flame);
+    EXPECT_FLOAT_EQ(player.play.Action()->frame, 30);
+
+    // Passing null motion.action on the next picture still drains deferred post-hit markers.
+    player.motion.action = nullptr;
+    player.Step(*reloaded, 0.0f, 0.01f);
+    ASSERT_NE(player.play.Action(), nullptr);
+    ASSERT_EQ(player.play.Action()->count, 1u);
+    EXPECT_EQ(player.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+    EXPECT_EQ(player.play.Action()->clip, nullptr);
+
+    // Explicit stop still cancels deferred post-hit markers instead of draining them.
+    Player cancelled;
+    cancelled.Step(*reloaded, 1.0f, 0.01f);
+    ASSERT_EQ(cancelled.play.Action()->count, 3u);
+    cancelled.input.stop = App::ActionStop::Cancel;
+    cancelled.Step(*reloaded, 1.0f, 0.01f);
+    EXPECT_EQ(cancelled.play.Action()->count, 0u);
 }
 
 TEST_F(CharacterActions, SingleAcceptedLinkSpansSkippedEventsAndHonoursStops) {
@@ -799,6 +1084,7 @@ TEST_F(CharacterActions, DelayedCrossingRetimesContactEvenAcrossASecondCorrectio
 
 TEST_F(CharacterActions, WalkingAndCancellingKeepTheModelSpaceGripTipAndCurvesContinuous) {
     ASSERT_NO_FATAL_FAILURE(Install());
+    const auto bind = anim::MakeBindPose(figure->skeleton());
     for (const bool walk : {false, true}) {
         for (const bool cancel : {false, true}) {
             if (!walk && !cancel) {
@@ -831,6 +1117,7 @@ TEST_F(CharacterActions, WalkingAndCancellingKeepTheModelSpaceGripTipAndCurvesCo
             }
             EXPECT_LT(glm::distance(point(0), grip), 2e-6f);
             EXPECT_LT(glm::distance(point(1), tip), 2e-6f);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
             ASSERT_NE(frame.curveClip, nullptr);
             EXPECT_NEAR(frame.pivotDegrees[0], 8, 1e-5f);
             EXPECT_NEAR(frame.camera[0], 0.8f, 1e-5f);
@@ -839,12 +1126,294 @@ TEST_F(CharacterActions, WalkingAndCancellingKeepTheModelSpaceGripTipAndCurvesCo
             EXPECT_LT(glm::distance((point(1) - tip) / step, speed), 0.3f);
             EXPECT_NEAR((frame.pivotDegrees[0] - 8) / step, 20, 0.5f);
             EXPECT_NEAR((frame.camera[0] - 0.8f) / step, 2, 0.05f);
-            player.Step(*figure, 0.49f, 0.09f);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
+            // Sample across the whole 80 ms transition and verify every bone length stays rigid.
+            float elapsed = step;
+            for (int sample = 1; sample <= 9; ++sample) {
+                const float targetElapsed = static_cast<float>(sample) * 0.01f;
+                const float delta = targetElapsed - elapsed;
+                elapsed = targetElapsed;
+                player.Step(*figure, 0.4f + elapsed, delta);
+                AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
+            }
             EXPECT_EQ(player.play.actions->duration, 0);
             EXPECT_NEAR(frame.pivotDegrees[0], cancel ? 0 : 9.8f, 1e-5f);
             EXPECT_NEAR(frame.camera[0], cancel ? 0 : 0.98f, 1e-5f);
             EXPECT_GT(glm::distance(point(1), tip), 0.1f);
         }
+    }
+}
+
+TEST_F(CharacterActions, MidBlendStartWalkingReleasesLowerBodyWithoutSnappingOrStretching) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    const auto bind = anim::MakeBindPose(figure->skeleton());
+    const auto point = [&](const anim::Pose& pose, float reach) {
+        return glm::vec3(figure->HandFrame(pose).value() * glm::vec4(0, 0, reach, 1));
+    };
+    constexpr float step = 0.001f;
+    constexpr float dt = 0.0001f;
+    for (const float cut : {0.020f, 0.040f}) {
+        SCOPED_TRACE(cut);
+        Player player;
+        player.input.allowFull = true;
+        player.Step(*figure, 0.399f, 0);
+        player.Step(*figure, 0.400f, step);
+        const auto hips = player.play.Action()->clip->root;
+        player.input.stop = App::ActionStop::Cancel;
+        player.Step(*figure, 0.400f, 0);
+        player.Step(*figure, 0.400f, cut - step);
+        const auto previous = player.pose;
+        player.Step(*figure, 0.400f, step);
+        const auto gripAt = point(player.pose, 0);
+        const auto tipAt = point(player.pose, 1);
+        const auto frameSpeed = glm::distance(tipAt, point(previous, 1)) / step;
+        ASSERT_GT(frameSpeed, 0.3f);
+        // The tip travels on an arc. The whole frame gives its average speed, but
+        // the chord estimates direction near mid-frame. Sample the last dt of the
+        // joint motion to compare velocity vectors on either side of the cut.
+        const auto before = anim::BlendPoses(previous, player.pose, 1.0f - dt / step);
+        const auto incoming = (tipAt - point(before, 1)) / dt;
+        ASSERT_GT(std::abs(player.pose.joints[hips].rotation[1]), 0.2f);
+
+        // The pelvis returns to gait while the upper body carries the visible motion.
+        player.motion.speed = 1.25f;
+        player.Step(*figure, 0.400f, 0);
+        EXPECT_LT(std::abs(player.pose.joints[hips].rotation[1]), 0.01f);
+        EXPECT_LT(glm::distance(point(player.pose, 0), gripAt), 2e-6f);
+        EXPECT_LT(glm::distance(point(player.pose, 1), tipAt), 2e-6f);
+        AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
+        player.Step(*figure, 0.400f, dt);
+        const auto outgoing = (point(player.pose, 1) - tipAt) / dt;
+        EXPECT_LT(std::abs(glm::length(outgoing) - frameSpeed), 0.3f);
+        EXPECT_LT(glm::distance(outgoing, incoming), 0.3f);
+        for (int i = 0; i < 9; ++i) {
+            player.Step(*figure, 0.400f, 0.01f);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
+        }
+        EXPECT_EQ(player.play.actions->duration, 0);
+    }
+}
+
+TEST_F(CharacterActions, FullToUpperAndCancelWhileWalkingKeepHeadAndOffHandContinuous) {
+    Sources(false);
+    const auto gltfPath = dir / "rig.gltf";
+    auto asset = Json::parse(Bytes(gltfPath));
+    const auto findNode = [&](const char* name) {
+        std::size_t index = 0;
+        for (const auto& node : asset.at("nodes")) {
+            if (node.at("name") == name) {
+                break;
+            }
+            ++index;
+        }
+        return index;
+    };
+    const auto headNode = findNode("head");
+    const auto leftArmNode = findNode("upper_arm_l");
+    ASSERT_LT(headNode, asset.at("nodes").size());
+    ASSERT_LT(leftArmNode, asset.at("nodes").size());
+    for (auto& clip : asset.at("animations")) {
+        const auto name = clip.at("name").get<std::string>();
+        if (name == "swing" || name == "expressive") {
+            auto channel = clip.at("channels").back();
+            channel["target"]["node"] = headNode;
+            clip["channels"].push_back(channel);
+            channel["target"]["node"] = leftArmNode;
+            clip["channels"].push_back(channel);
+        }
+    }
+    Write(gltfPath, asset);
+    ASSERT_TRUE(Import());
+    Json role = {
+        {"kit", manifest.filename().string()},
+        {"actions",
+         {{"file", actions.filename().string()}, {"sha256", body::Sha256Hex(Bytes(actions))}}}};
+    Json pack = {
+        {"schema", kCharacterPackSchema},
+        {"race", "fixture"},
+        {"action_style", "realistic"},
+        {"clip_speeds_m_s", {{"walk", 1.25}, {"jog", 3.6}, {"run", 6}, {"crouch_walk", 1.8}}},
+        {"roles", {{"player", role}}}};
+    Write(dir / kCharacterPackFile, pack);
+    models.Clear();
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(dir, {}, errors)) << (errors.empty() ? "" : errors.front());
+    const auto loaded = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(loaded, nullptr);
+    const auto& skeleton = loaded->skeleton();
+    const auto bind = anim::MakeBindPose(skeleton);
+    const auto hips = FindJoint(skeleton, "hips");
+    const auto head = FindJoint(skeleton, "head");
+    const auto upperArmL = FindJoint(skeleton, "upper_arm_l");
+    const auto handL = FindJoint(skeleton, "hand_l");
+
+    for (const bool cancel : {false, true}) {
+        Player player;
+        player.input.allowFull = true;
+        const auto tip = [&] {
+            return glm::vec3(loaded->HandFrame(player.pose).value() * glm::vec4(0, 0, 1, 1));
+        };
+        constexpr float dt = 0.001f;
+        player.Step(*loaded, 0.4f - dt, 0);
+        const auto headBefore = JointForward(skeleton, player.pose, head);
+        const auto armBefore = JointForward(skeleton, player.pose, upperArmL);
+        const auto handLBefore = JointPosition(skeleton, player.pose, handL);
+        const auto tipBefore = tip();
+        player.Step(*loaded, 0.4f, dt);
+        ASSERT_GT(std::abs(player.pose.joints[head].rotation[1]), 0.3f);
+        ASSERT_GT(std::abs(player.pose.joints[upperArmL].rotation[1]), 0.3f);
+        const auto headAt = JointForward(skeleton, player.pose, head);
+        const auto armAt = JointForward(skeleton, player.pose, upperArmL);
+        const auto handLAt = JointPosition(skeleton, player.pose, handL);
+        const auto tipAt = tip();
+        const auto headSpeed = (headAt - headBefore) / dt;
+        const auto armSpeed = (armAt - armBefore) / dt;
+        const auto handLSpeed = (handLAt - handLBefore) / dt;
+        const auto tipSpeed = (tipAt - tipBefore) / dt;
+
+        player.motion.speed = 1.25f;
+        player.input.stop = cancel ? App::ActionStop::Cancel : App::ActionStop::None;
+        player.Step(*loaded, 0.4f, 0);
+        EXPECT_LT(std::abs(player.pose.joints[hips].rotation[1]), 0.01f);
+        EXPECT_LT(glm::distance(JointForward(skeleton, player.pose, head), headAt), 2e-5f);
+        EXPECT_LT(glm::distance(JointForward(skeleton, player.pose, upperArmL), armAt), 2e-5f);
+        EXPECT_LT(glm::distance(JointPosition(skeleton, player.pose, handL), handLAt), 2e-5f);
+        EXPECT_LT(glm::distance(tip(), tipAt), 2e-5f);
+        AssertBoneLengthsConstant(skeleton, bind, player.pose);
+
+        constexpr float step = 0.0001f;
+        player.Step(*loaded, 0.4f + step, step);
+        EXPECT_LT(
+            glm::distance((JointForward(skeleton, player.pose, head) - headAt) / step, headSpeed),
+            0.3f);
+        EXPECT_LT(glm::distance((JointForward(skeleton, player.pose, upperArmL) - armAt) / step,
+                                armSpeed),
+                  0.3f);
+        EXPECT_LT(glm::distance((JointPosition(skeleton, player.pose, handL) - handLAt) / step,
+                                handLSpeed),
+                  0.3f);
+        EXPECT_LT(glm::distance((tip() - tipAt) / step, tipSpeed), 0.3f);
+        AssertBoneLengthsConstant(skeleton, bind, player.pose);
+
+        for (int i = 1; i <= 9; ++i) {
+            player.Step(*loaded, 0.4f + static_cast<float>(i) * 0.01f, 0.01f);
+            AssertBoneLengthsConstant(skeleton, bind, player.pose);
+        }
+        EXPECT_EQ(player.play.actions->duration, 0);
+        EXPECT_LT(std::abs(player.pose.joints[head].rotation[1]), 1e-4f);
+        EXPECT_LT(std::abs(player.pose.joints[upperArmL].rotation[1]), 1e-4f);
+    }
+}
+
+TEST_F(CharacterActions, CurveTransitionsIsolateUnrelatedPivotsAndClampCameraAndStops) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    auto document = Json::parse(Bytes(actions));
+    document["schema"] = "luminumbra.actions.v2";
+    for (auto& row : document["entries"]) {
+        row["tip"] = {{"point_m", {0, 0, 0.5}}, {"pivot", nullptr}};
+        if (row.at("action") == "chop") {
+            row["item"] = "winch";
+            row["action"] = "crank";
+            row["camera"] = {{0, 0, 0, 0}, {2, 2, 0, 1.5}, {60, 2, 0, 1.5}};
+            row["pivots"] = {{{"id", "crank"},
+                              {"parent", nullptr},
+                              {"axis", {0, 0, 1}},
+                              {"point_m", {0, 0.1, 0}},
+                              {"motion", "rotate"},
+                              {"keys", {{0, 0}, {30, 90}, {60, 90}}}},
+                             {{"id", "slide"},
+                              {"parent", nullptr},
+                              {"axis", {0, 0, 1}},
+                              {"point_m", {0, 0, 0}},
+                              {"motion", "translate"},
+                              {"keys", {{0, 0}, {2, 0.02}, {60, 0.02}}}}};
+        } else {
+            row["item"] = "oar";
+            row["action"] = "row";
+            row["camera"] = {{0, 0, 0, 0}, {60, 0, 0, 0}};
+            row["pivots"] = {{{"id", "paddle"},
+                              {"parent", nullptr},
+                              {"axis", {0, 0, 1}},
+                              {"point_m", {0, 0.1, 0}},
+                              {"motion", "rotate"},
+                              {"keys", {{0, 0}, {60, 10}}}}};
+        }
+    }
+    Write(actions, document);
+    auto pack = Json::parse(Bytes(dir / kCharacterPackFile));
+    pack["roles"]["player"]["actions"]["sha256"] = body::Sha256Hex(Bytes(actions));
+    Write(dir / kCharacterPackFile, pack);
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.ReloadPack(dir, errors)) << (errors.empty() ? "" : errors.front());
+    const auto loaded = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(loaded, nullptr);
+
+    // Interrupting across unrelated items/pivots must never bleed crank's 90 degrees into paddle.
+    Player swap;
+    swap.input.current = {"winch", "crank", 1};
+    swap.Step(*loaded, 0.49f, 0);
+    swap.Step(*loaded, 0.50f, 0.01f);
+    ASSERT_NEAR(swap.play.Action()->pivotDegrees[0], 90.0f, 1e-4f);
+    ASSERT_NEAR(swap.play.Action()->pivotMetres[1], 0.02f, 1e-5f);
+    swap.input.current = {"oar", "row", 2};
+    swap.Step(*loaded, 0.0f, 0);
+    EXPECT_NEAR(swap.play.Action()->pivotDegrees[0], 0.0f, 1e-5f);
+    EXPECT_NEAR(swap.play.Action()->pivotMetres[1], 0.0f, 1e-5f);
+    swap.Step(*loaded, 0.02f, 0.02f);
+    EXPECT_NEAR(swap.play.Action()->pivotDegrees[0], 0.2f, 1e-4f);
+    EXPECT_NEAR(swap.play.Action()->pivotMetres[1], 0.0f, 1e-5f);
+
+    // Cancelling at peak velocity must never overshoot camera limits or mechanical stops.
+    Player fast;
+    fast.input.current = {"winch", "crank", 1};
+    fast.Step(*loaded, 1.0f / 60.0f, 0);
+    fast.Step(*loaded, 2.0f / 60.0f, 1.0f / 60.0f);
+    ASSERT_NEAR(fast.play.Action()->camera[0], 2.0f, 1e-4f);
+    ASSERT_NEAR(fast.play.Action()->camera[2], 1.5f, 1e-4f);
+    ASSERT_NEAR(fast.play.Action()->pivotMetres[1], 0.02f, 1e-5f);
+    fast.input.stop = App::ActionStop::Cancel;
+    for (int i = 0; i <= 16; ++i) {
+        fast.Step(*loaded, 2.0f / 60.0f, i ? 0.005f : 0.0f);
+        const auto& frame = *fast.play.Action();
+        EXPECT_LE(std::abs(frame.camera[0]), 2.0f + 1e-5f) << i;
+        EXPECT_LE(std::abs(frame.camera[1]), 2.0f + 1e-5f) << i;
+        EXPECT_LE(std::abs(frame.camera[2]), 1.5f + 1e-5f) << i;
+        EXPECT_GE(frame.pivotMetres[1], -1e-6f) << i;
+        EXPECT_LE(frame.pivotMetres[1], 0.02f + 1e-6f) << i;
+    }
+}
+
+TEST_F(CharacterActions, InterruptingAfterHeldContactCatchUpProducesNoVelocitySpike) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    const auto bind = anim::MakeBindPose(figure->skeleton());
+    Player player;
+    const auto tip = [&] {
+        return glm::vec3(figure->HandFrame(player.pose).value() * glm::vec4(0, 0, 1, 1));
+    };
+    player.Step(*figure, 0.45f, 0.01f);
+    player.Step(*figure, 0.60f, 0.15f);
+    ASSERT_FLOAT_EQ(player.play.Action()->frame, 30.0f);
+    ASSERT_EQ(player.play.Action()->count, 2u);
+    // 240 Hz catch-up picture jumps from held contact frame 30 to frame 36.24.
+    player.Step(*figure, 0.604f, 0.004f);
+    ASSERT_NEAR(player.play.Action()->frame, 36.24f, 1e-4f);
+    const auto tipAt = tip();
+    const float pivotAt = player.play.Action()->pivotDegrees[0];
+    const float cameraAt = player.play.Action()->camera[0];
+
+    player.input.stop = App::ActionStop::Cancel;
+    player.Step(*figure, 0.604f, 0);
+    EXPECT_LT(glm::distance(tip(), tipAt), 2e-6f);
+    EXPECT_NEAR(player.play.Action()->pivotDegrees[0], pivotAt, 1e-5f);
+    EXPECT_NEAR(player.play.Action()->camera[0], cameraAt, 1e-5f);
+    constexpr float dt = 0.0001f;
+    player.Step(*figure, 0.604f, dt);
+    EXPECT_LT(glm::distance(tip(), tipAt) / dt, 1.0f);
+    EXPECT_LT(std::abs(player.play.Action()->pivotDegrees[0] - pivotAt) / dt, 5.0f);
+    EXPECT_LT(std::abs(player.play.Action()->camera[0] - cameraAt) / dt, 2.0f);
+    for (int i = 0; i < 9; ++i) {
+        player.Step(*figure, 0.604f, 0.01f);
+        AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
     }
 }
 
@@ -872,12 +1441,12 @@ TEST_F(CharacterActions, StartingToWalkOnAnAlreadyDisplayedHitKeepsTheGrip) {
 
 TEST_F(CharacterActions, InterruptionsCarryPoseAndAngularSpeedEvenInsideABlend) {
     ASSERT_NO_FATAL_FAILURE(Install());
+    const auto bind = anim::MakeBindPose(figure->skeleton());
     constexpr float dt = 0.0001f;
     for (const float cut : {0.08f, 0.35f, 0.5f, 0.75f, 0.99f}) {
+        SCOPED_TRACE(cut);
         Player player;
-        player.Step(*figure, cut - dt, 0);
-        ASSERT_NE(player.play.Action(), nullptr);
-        ASSERT_NE(player.play.Action()->clip, nullptr);
+        ASSERT_NO_FATAL_FAILURE(player.StartAt(*figure, cut - dt));
         const auto hand = player.play.Action()->clip->grip.joint;
         const auto angle = [&] {
             const auto frame = figure->HandFrame(player.pose).value();
@@ -896,12 +1465,18 @@ TEST_F(CharacterActions, InterruptionsCarryPoseAndAngularSpeedEvenInsideABlend) 
                 "tool", i == 0 ? "recover" : "chop", static_cast<std::uint64_t>(2 + i)};
             player.Step(*figure, 0, 0);
             EXPECT_NEAR(delta(at), 0, 1e-6f);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
             player.Step(*figure, dt, dt);
             EXPECT_NEAR(delta(at) / dt, speed, 0.2f);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
             player.Step(*figure, 0.02f, 0.02f - dt);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
             before = angle();
             player.Step(*figure, 0.02f + dt, dt);
+            AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
         }
+        player.Step(*figure, 0.06f, 0.04f - dt);
+        AssertBoneLengthsConstant(figure->skeleton(), bind, player.pose);
         player.Step(*figure, 0.5f, 0.1f);
         EXPECT_NEAR(player.pose.joints[hand].rotation[1], 0.5f, 1e-5f);
         EXPECT_EQ(player.play.actions->duration, 0);
@@ -911,7 +1486,7 @@ TEST_F(CharacterActions, InterruptionsCarryPoseAndAngularSpeedEvenInsideABlend) 
 TEST_F(CharacterActions, CarryDoesNotReverseWhenTheTargetPassesAHalfTurn) {
     ASSERT_NO_FATAL_FAILURE(Install());
     Player player;
-    player.Step(*figure, 0.98f, 0);
+    ASSERT_NO_FATAL_FAILURE(player.StartAt(*figure, 0.98f));
     player.Step(*figure, 0.99f, 0.01f);
     ASSERT_NE(player.play.Action(), nullptr);
     ASSERT_NE(player.play.Action()->clip, nullptr);
@@ -1115,8 +1690,9 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
     const auto measure = [&](bool armed) {
         OwnBody owner;
         auto host = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
-        host->palette.resize(figure->skeleton().joints.size() * 16);
-        std::vector<float> submitted = host->palette;
+        // Keep host->palette smaller than the visual rig to verify Dress() does not copy it.
+        host->palette.resize(16);
+        std::vector<float> submitted(figure->skeleton().joints.size() * 16);
         Player local;
         if (!armed) {
             local.motion.action = nullptr;
@@ -1139,11 +1715,10 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
         std::size_t events = 0;
         std::size_t allocations = 0;
         std::size_t ownerAllocations = 0;
-        using Clock = std::chrono::steady_clock;
         {
             Luminumbra::TestSupport::AllocationScope counter;
             for (int i = 0; i < frames; ++i) {
-                const auto begin = Clock::now();
+                const double begin = ThreadNowMicros();
                 const auto start = counter.calls();
                 local.motion.speed = (i % 60 < 30) ? 1.25f : 6.0f;
                 local.input.current.sequence = i < 120 ? 1 : 2;
@@ -1160,8 +1735,7 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
                     anim::ComputeJointPalette(figure->skeleton(), player.pose, palettes[j]);
                     events += player.play.Action()->count;
                 }
-                micros[static_cast<std::size_t>(i)] =
-                    std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+                micros[static_cast<std::size_t>(i)] = ThreadNowMicros() - begin;
             }
             allocations = counter.calls();
         }
@@ -1170,6 +1744,9 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
         EXPECT_EQ(allocations, ownerAllocations);
         // One immutable shared view and one palette. Debug iterators may have a proxy.
         EXPECT_LE(ownerAllocations, 3u * frames);
+#ifdef NDEBUG
+        EXPECT_LE(ownerAllocations, 2u * frames);
+#endif
         std::ranges::sort(micros);
         return micros[frames * 99 / 100];
     };

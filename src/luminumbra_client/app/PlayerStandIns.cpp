@@ -203,25 +203,53 @@ void PlayerStandIns::Update(entt::registry& scene,
         const FigureAction* action = nullptr;
         auto& play = found->play;
         play.actionSlot = false;
-        if (figure && figure->SupportsActions() && remaining) {
-            action = m_actions ? m_actions(state.key) : nullptr;
-            const bool active = action && action->current.sequence && !found->now.flat &&
-                                std::isfinite(action->progress) &&
-                                (action->stop == ActionStop::None ||
-                                 (action->stop == ActionStop::Cancel && action->committed));
-            const bool fading =
-                play.actions && (play.actions->output.clip || play.actions->duration > 0);
-            if (active || fading) {
-                --remaining;
-                play.actionSlot = true;
-                if (!play.actions) {
-                    auto& model = scene.get<anim::AnimationPlayerComponent>(found->entity);
-                    figure->Prepare(play, model.pose);
+        if (figure && figure->SupportsActions()) {
+            if (!remaining) {
+                play.cursor.evicted = true;
+                play.cursor.current.reset();
+                play.cursor.queued.reset();
+                play.cursor.closing = -1;
+                play.actions.reset();
+            } else {
+                action = m_actions ? m_actions(state.key) : nullptr;
+                const bool stopped =
+                    found->now.flat ||
+                    (action && (!std::isfinite(action->progress) ||
+                                (action->stop != ActionStop::None &&
+                                 !(action->stop == ActionStop::Cancel && action->committed))));
+                const bool active = action && action->current.sequence && !stopped;
+                const bool hasPendingMarkers =
+                    play.cursor.current &&
+                    play.cursor.delivered < play.cursor.current->markers.size();
+                const bool closing =
+                    hasPendingMarkers && !play.cursor.evicted && !stopped &&
+                    (action ? ((!action->current.sequence ||
+                                action->current.sequence > play.cursor.sequence) &&
+                               std::max(play.cursor.closing, action->previousProgress) >= 0)
+                            : play.cursor.closing >= 0);
+                const bool fading =
+                    play.actions && (play.actions->output.clip || play.actions->duration > 0);
+                if (active || closing || fading) {
+                    --remaining;
+                    play.actionSlot = true;
+                    if (!play.actions) {
+                        auto& model = scene.get<anim::AnimationPlayerComponent>(found->entity);
+                        figure->Prepare(play, model.pose);
+                    }
+                } else {
+                    play.cursor.evicted = false;
+                    play.cursor.current.reset();
+                    play.cursor.queued.reset();
+                    play.cursor.closing = -1;
+                    if (play.actions) {
+                        play.actions->ResetTransient();
+                    }
                 }
             }
+        } else {
+            play.actions.reset();
         }
         if (!play.actionSlot) {
-            play.actions.reset();
             action = nullptr;
         }
         Draw(scene, *found, std::max(0.0f, seconds), tick_seconds, action);
@@ -231,6 +259,19 @@ void PlayerStandIns::Update(entt::registry& scene,
             scene.destroy(player.entity);
         return !player.seen;
     });
+    std::size_t retained = 0;
+    for (const auto& player : m_players) {
+        if (player.play.actions)
+            ++retained;
+    }
+    for (auto& player : m_players) {
+        if (retained <= kActionBodyBudget - 1)
+            break;
+        if (!player.play.actionSlot && player.play.actions) {
+            player.play.actions.reset();
+            --retained;
+        }
+    }
 }
 
 void PlayerStandIns::Dress(entt::registry& scene,

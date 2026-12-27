@@ -66,6 +66,8 @@ public:
               const App::FigureMotion& motion,
               float seconds);
     void Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline);
+    // Clears action clock and cached figure/session ownership when leaving a world or session.
+    void ResetSession();
 
     // True when solid ground or a wall stands close ahead of the body at chest height: one short
     // ray, so call it once a frame at most. Bodies and loose objects do not count.
@@ -103,6 +105,9 @@ private:
     [[nodiscard]] bool Owns(const entt::registry& scene) const;
 
     entt::entity m_entity = entt::null;
+    const entt::registry* m_scene = nullptr;
+    const App::LocalBodySession* m_session = nullptr;
+    std::optional<luminumbra::body::BodyKey> m_bodyKey;
     const luminumbra::animation::Skeleton* m_skeleton = nullptr;
     const CharacterFigure* m_figure = nullptr;
     std::shared_ptr<const CharacterFigure> m_presented;

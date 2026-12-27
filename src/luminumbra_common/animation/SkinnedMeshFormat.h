@@ -360,7 +360,7 @@ inline bool ReadSkinMorphs(std::istream& in, SkinnedMeshAsset& mesh, std::stream
     return true;
 }
 
-inline bool LoadSkinnedMeshAsset(const std::string& path, SkinnedMeshAsset& out) {
+inline bool LoadSkinnedMeshAsset(const std::filesystem::path& path, SkinnedMeshAsset& out) {
     Luminumbra::Filesystem::ContentInput in(path, std::ios::binary | std::ios::ate);
     if (!in) {
         return false;

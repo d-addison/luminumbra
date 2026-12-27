@@ -4026,6 +4026,7 @@ int main(int argc, char* argv[]) {
         look_follower.restart();
         renderPipeline.set_look(look_follower.update({}, 0.0));
         look_follower.restart();
+        g_app.hud.game->ownBody.ResetSession();
         if (g_localPlayer) {
             if (g_camera)
                 g_app.hud.freeCamera.Exit(*g_camera);

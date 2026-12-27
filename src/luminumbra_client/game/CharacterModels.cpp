@@ -172,20 +172,20 @@ std::optional<glm::mat4> CharacterFigure::HandFrame(const anim::Pose& pose) cons
     return glm::make_mat4(matrix.data()) * m_hand_local;
 }
 
+void CharacterModels::Clear() {
+    std::lock_guard lock(m_mutex);
+    m_firstTexture.reset();
+    m_figures.clear();
+    m_textures.clear();
+}
+
 const CharacterFigure* CharacterModels::Find(std::string_view race, CharacterRole role) const {
-    auto figure = Acquire(race, role);
-    if (figure) {
-        std::lock_guard lock(*m_mutex);
-        if (std::ranges::find(m_pinned, figure) == m_pinned.end()) {
-            m_pinned.push_back(figure);
-        }
-    }
-    return figure.get();
+    return Acquire(race, role).get();
 }
 
 std::shared_ptr<const CharacterFigure> CharacterModels::Acquire(std::string_view race,
                                                                 CharacterRole role) const {
-    std::lock_guard lock(*m_mutex);
+    std::lock_guard lock(m_mutex);
     for (const auto candidate : FallbackRoles(role)) {
         for (const auto& entry : m_figures)
             if (entry.race == race && entry.role == candidate)
@@ -195,7 +195,7 @@ std::shared_ptr<const CharacterFigure> CharacterModels::Acquire(std::string_view
 }
 
 void CharacterModels::AssignTextureSets(std::int32_t first) {
-    std::lock_guard lock(*m_mutex);
+    std::lock_guard lock(m_mutex);
     AssignLocked(first);
 }
 
@@ -313,7 +313,7 @@ bool CharacterModels::Publish(const fs::path& directory,
                 throw std::invalid_argument("action grip differs from the role hand socket");
             }
             figure->m_race = pack.race;
-            figure->m_mesh = MeshOf(manifest, text).string();
+            figure->m_mesh = Filesystem::GenericUtf8PathString(MeshOf(manifest, text));
             figure->m_scale = pack.scale;
             figure->m_skeleton = anim::BuildSkeleton(*kit.mesh);
             figure->m_clip_of.fill(-1);
@@ -409,7 +409,7 @@ bool CharacterModels::Publish(const fs::path& directory,
         errors.push_back("character pack " + name + ": " + e.what());
         return false;
     }
-    std::lock_guard lock(*m_mutex);
+    std::lock_guard lock(m_mutex);
     const auto sameRace = [&](const Entry& entry) {
         return entry.race == pack.race;
     };
@@ -424,8 +424,14 @@ bool CharacterModels::Publish(const fs::path& directory,
         const auto& files = stagedTextures[entry.texture];
         const auto found = std::ranges::find(textures, files);
         entry.texture = static_cast<std::size_t>(found - textures.begin());
-        if (found == textures.end())
+        if (found == textures.end()) {
+            if (replace && m_firstTexture) {
+                errors.push_back("character pack " + name +
+                                 ": reload cannot add new texture sets after upload");
+                return false;
+            }
             textures.push_back(files);
+        }
         if (m_firstTexture) {
             entry.figure->m_texture_set =
                 *m_firstTexture + static_cast<std::int32_t>(entry.texture);

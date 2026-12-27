@@ -888,6 +888,9 @@ public:
         , m_scale(scale) {
         m_skeleton.joints.resize(2);
         m_skeleton.joints[1].parentIndex = 0;
+        m_clip = std::make_shared<luminumbra::animation::ActionClip>();
+        m_clip->markers = {{6, luminumbra::animation::ActionEvent::Sound},
+                           {30, luminumbra::animation::ActionEvent::Hit}};
     }
     const std::string& mesh() const override {
         return m_mesh;
@@ -915,16 +918,47 @@ public:
               luminumbra::animation::Pose& out) const override {
         last = motion;
         ++play.clip;
-        if (play.actions && motion.action) {
-            const auto sequence = motion.action->current.sequence;
-            if (sequence != play.cursor.sequence) {
-                play.cursor.sequence = sequence;
-                play.cursor.delivered = motion.action->progress >= 0.5f ? 1u : 0u;
+        if (play.actions) {
+            play.actions->output.count = 0;
+            if (!motion.action) {
+                play.cursor.current.reset();
+                play.cursor.closing = -1;
+                play.cursor.evicted = false;
+            } else {
+                const auto sequence = motion.action->current.sequence;
+                if (!sequence) {
+                    if (!play.cursor.evicted && play.cursor.current &&
+                        play.cursor.delivered < play.cursor.current->markers.size() &&
+                        std::max(play.cursor.closing, motion.action->previousProgress) >= 0.5f) {
+                        play.actions->output.count = 1u;
+                        play.cursor.delivered = play.cursor.current->markers.size();
+                        play.actions->output.frame = 0.5f;
+                    }
+                    play.cursor.current.reset();
+                    play.cursor.closing = -1;
+                    play.cursor.evicted = false;
+                } else {
+                    const bool same = sequence == play.cursor.sequence;
+                    const bool suppress =
+                        play.cursor.evicted || (!same && motion.action->historical);
+                    if (!same) {
+                        play.cursor.sequence = sequence;
+                        play.cursor.delivered = 0u;
+                    }
+                    play.cursor.evicted = false;
+                    play.cursor.current = m_clip;
+                    if (suppress && motion.action->progress >= 0.5f) {
+                        play.cursor.delivered = 2u;
+                    }
+                    const bool crossed =
+                        play.cursor.delivered < 2u && motion.action->progress >= 0.5f;
+                    play.actions->output.count = crossed ? 1u : 0u;
+                    if (crossed) {
+                        play.cursor.delivered = 2u;
+                    }
+                    play.actions->output.frame = motion.action->progress;
+                }
             }
-            const bool crossed = !play.cursor.delivered && motion.action->progress >= 0.5f;
-            play.actions->output.count = crossed ? 1u : 0u;
-            play.cursor.delivered += play.actions->output.count;
-            play.actions->output.frame = motion.action->progress;
         }
         out = luminumbra::animation::MakeBindPose(m_skeleton);
         out.joints[0].translation[0] = motion.speed;
@@ -937,6 +971,7 @@ private:
     std::int32_t m_set;
     float m_scale;
     luminumbra::animation::Skeleton m_skeleton;
+    std::shared_ptr<luminumbra::animation::ActionClip> m_clip;
 };
 
 class OneFigure final : public client::App::PlayerFigureSource {
@@ -1030,6 +1065,174 @@ TEST(PlayerStandInsTest, IdleInputsLeaveSlotsFreeAndRedressingPreservesDelivery)
     swing.progress = 0.6f;
     players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
     EXPECT_EQ(players.Action(active)->count, 0u);
+}
+
+TEST(PlayerStandInsTest, EvictedVisitorDoesNotReplayHistoricalEventsOnReadmission) {
+    entt::registry scene;
+    body::BodyRegistry roster;
+    RecordingFigure model("character.lmesh", 7, 1.0f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    constexpr auto budget = client::App::kActionBodyBudget;
+    for (std::uint64_t i = 2; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    const body::BodyKey evicted{body::BodyKind::Avatar, budget + 1, 1};
+    const body::BodyKey firstVisitor{body::BodyKind::Avatar, 2, 1};
+    client::App::FigureAction idle;
+    client::App::FigureAction crowd;
+    client::App::FigureAction late;
+    late.current = {"tool", "chop", 1};
+    late.progress = 0.6f;
+    bool crowdActive = false;
+    bool firstActive = true;
+    players.UseActions([&](const body::BodyKey& key) {
+        if (key == evicted)
+            return &late;
+        if (key == firstVisitor && !firstActive)
+            return &idle;
+        return crowdActive ? &crowd : &idle;
+    });
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    ASSERT_NE(players.Action(evicted), nullptr);
+    EXPECT_EQ(players.Action(evicted)->count, 1u);
+
+    // Visitors 2..10 fill every visitor action slot and evict visitor 11.
+    crowdActive = true;
+    crowd.current = {"tool", "chop", 1};
+    crowd.progress = 0.2f;
+    late.current = {"tool", "chop", 5};
+    late.progress = 0.8f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(players.Action(evicted), nullptr);
+
+    // A slot opens while visitor 11 is already past the hit: no historical replay.
+    firstActive = false;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    ASSERT_NE(players.Action(evicted), nullptr);
+    EXPECT_EQ(players.Action(evicted)->count, 0u);
+    EXPECT_FLOAT_EQ(players.Action(evicted)->frame, 0.8f);
+
+    // The next fresh sequence fires normally after re-admission.
+    late.current = {"tool", "chop", 6};
+    late.progress = 0.6f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    ASSERT_NE(players.Action(evicted), nullptr);
+    EXPECT_EQ(players.Action(evicted)->count, 1u);
+
+    // An idle visitor evicted by budget pressure clears eviction once seen idle with a free slot.
+    late = {};
+    crowdActive = true;
+    firstActive = true;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(players.Action(evicted), nullptr);
+    firstActive = false;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(players.Action(evicted), nullptr);
+    late.current = {"tool", "chop", 7};
+    late.progress = 0.6f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    ASSERT_NE(players.Action(evicted), nullptr);
+    EXPECT_EQ(players.Action(evicted)->count, 1u);
+}
+
+TEST(PlayerStandInsTest, SimultaneousModelReloadAndClosingActionPreservesClosingContact) {
+    entt::registry scene;
+    body::BodyRegistry roster;
+    RecordingFigure first("first.lmesh", 7, 1.0f);
+    RecordingFigure second("second.lmesh", 8, 1.0f);
+    OneFigure source;
+    source.figure = &first;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    const body::BodyKey visitor{body::BodyKind::Avatar, 2, 1};
+    body::BodyState state;
+    state.key = visitor;
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    client::App::FigureAction action;
+    action.current = {"tool", "chop", 1};
+    action.progress = 0.45f;
+    players.UseActions([&](const body::BodyKey&) { return &action; });
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    ASSERT_NE(players.Action(visitor), nullptr);
+    EXPECT_EQ(players.Action(visitor)->count, 0u);
+
+    // Reload the model on the exact picture the outgoing sequence finishes.
+    source.figure = &second;
+    action.current = {};
+    action.progress = 0.0f;
+    action.previousProgress = 1.0f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(second.preparations, 1u);
+    ASSERT_NE(players.Action(visitor), nullptr);
+    EXPECT_EQ(players.Action(visitor)->count, 1u);
+}
+
+TEST(PlayerStandInsTest, ReusesPlaybackBuffersAcrossSwingsWithinBudget) {
+    entt::registry scene;
+    body::BodyRegistry roster;
+    RecordingFigure model("character.lmesh", 7, 1.0f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    constexpr auto budget = client::App::kActionBodyBudget;
+    for (std::uint64_t i = 2; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    const body::BodyKey v2{body::BodyKind::Avatar, 2, 1};
+    const body::BodyKey v3{body::BodyKind::Avatar, 3, 1};
+    client::App::FigureAction idle;
+    client::App::FigureAction swing;
+    client::App::FigureAction crowd;
+    swing.current = {"tool", "chop", 1};
+    swing.progress = 0.3f;
+    bool v2Active = true;
+    bool crowdActive = false;
+    bool v3Active = true;
+    players.UseActions([&](const body::BodyKey& key) {
+        if (key == v2)
+            return v2Active ? &swing : &idle;
+        if (key == v3 && !v3Active)
+            return &idle;
+        return crowdActive ? &crowd : &idle;
+    });
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(model.preparations, 1u);
+
+    // Finishing the swing and idling retains the buffer without allocating on the next swing.
+    v2Active = false;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(players.Action(v2), nullptr);
+    v2Active = true;
+    swing.current = {"tool", "chop", 2};
+    swing.progress = 0.6f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(model.preparations, 1u);
+    ASSERT_NE(players.Action(v2), nullptr);
+    EXPECT_EQ(players.Action(v2)->count, 1u);
+
+    // Filling all 9 other slots reclaims the idle visitor's buffer so retained count stays bounded.
+    v2Active = false;
+    crowdActive = true;
+    crowd.current = {"tool", "chop", 1};
+    crowd.progress = 0.3f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(model.preparations, budget);
+    v3Active = false;
+    v2Active = true;
+    swing.current = {"tool", "chop", 3};
+    swing.progress = 0.6f;
+    players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
+    EXPECT_EQ(model.preparations, budget + 1);
+    ASSERT_NE(players.Action(v2), nullptr);
+    EXPECT_EQ(players.Action(v2)->count, 1u);
 }
 
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told

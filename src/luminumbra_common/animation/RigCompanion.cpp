@@ -2,6 +2,7 @@
 
 #include "../authoring/PrefabDigest.h"
 #include "../core/BoundedFile.h"
+#include "../core/FilesystemPath.h"
 #include "RigRootPaths.h"
 
 #include <nlohmann/json.hpp>
@@ -2036,7 +2037,7 @@ RigGenerationFile DecodeFile(const Json& j, bool companion) {
 }
 
 std::string ReadFileChecked(const std::filesystem::path& dir, const RigGenerationFile& f) {
-    const auto path = dir / f.file;
+    const auto path = dir / Luminumbra::Filesystem::PathFromUtf8(f.file);
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     Require(!ec, "generation.missing", "generation file " + f.file + " is missing");
@@ -2165,6 +2166,9 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
             definitions.push_back(Get(entry, "definition"));
             entry.erase("definition");
             roots.push_back(DecodeFile(entry, false));
+            Require(roots.back().bytes <= kMaxJsonBytes,
+                    "generation.digest",
+                    "a root path file exceeds the document limit");
             Require(names.insert(roots.back().file).second,
                     "manifest.path",
                     "a root path file is listed twice");
@@ -2176,13 +2180,16 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
         for (const auto& c : clips)
             ReadFileChecked(dir, c);
         const auto companionBytes = ReadFileChecked(dir, companionFile);
-        Require(animation::LoadSkinnedMeshAsset((dir / meshFile.file).string(), generation.mesh),
+        Require(animation::LoadSkinnedMeshAsset(
+                    dir / Luminumbra::Filesystem::PathFromUtf8(meshFile.file), generation.mesh),
                 "generation.mesh",
                 "the generation mesh does not load");
         for (const auto& c : clips) {
             animation::AnimClipAsset clip;
-            Require(animation::LoadAnimClipAsset(
-                        dir / c.file, clip, generation.mesh.joints.size(), &clipBudget),
+            Require(animation::LoadAnimClipAsset(dir / Luminumbra::Filesystem::PathFromUtf8(c.file),
+                                                 clip,
+                                                 generation.mesh.joints.size(),
+                                                 &clipBudget),
                     "generation.clip",
                     "generation clip " + c.file + " does not load");
         }
@@ -2196,7 +2203,8 @@ bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
                 "the manifest digests differ from the companion");
         VerifyImpl(generation.companion, generation.mesh);
         const auto sources = RootDefinitions(definitions, *generation.companion.geometry);
-        const auto stem = std::filesystem::path(meshFile.file).stem().string();
+        const auto stem = Luminumbra::Filesystem::GenericUtf8PathString(
+            Luminumbra::Filesystem::PathFromUtf8(meshFile.file).stem());
         for (size_t i = 0; i < sources.size(); ++i) {
             const auto& source = sources[i];
             const auto& file = roots[i];

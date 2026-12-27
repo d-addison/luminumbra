@@ -69,8 +69,9 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
     kit.manifestSha256 = body::Sha256Hex(manifest);
     if (kit.manifestSha256 != expectedManifestSha256)
         Refuse("kit.stale",
-               "manifest " + manifestPath.filename().string() + " is " + kit.manifestSha256 +
-                   ", the reviewed pin is " + std::string(expectedManifestSha256));
+               "manifest " + Filesystem::GenericUtf8PathString(manifestPath.filename()) + " is " +
+                   kit.manifestSha256 + ", the reviewed pin is " +
+                   std::string(expectedManifestSha256));
 
     // A clip may also be retained as a bound action and a locomotion clip.
     static_assert(sizeof(anim::AnimTrack) >= sizeof(anim::ClipTrack));
@@ -92,14 +93,18 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
     for (const auto& entry : doc.at("clips"))
         clips.push_back(Listed(entry));
 
-    const auto stem = std::filesystem::path(mesh.file).stem().string() + ".";
+    const auto stem =
+        Filesystem::GenericUtf8PathString(Filesystem::PathFromUtf8(mesh.file).stem()) + ".";
     for (const auto& listed : clips) {
         const std::string_view file = listed.file;
         if (file.size() <= stem.size() + 6 || !file.starts_with(stem) || !file.ends_with(".lanim"))
             Refuse("kit.clip", "clip " + listed.file + " is not named <mesh stem>.<clip>.lanim");
         auto clip = std::make_shared<anim::AnimClipAsset>();
-        if (!anim::LoadAnimClipAsset(
-                dir / listed.file, *clip, generation.mesh.joints.size(), &staging, copies))
+        if (!anim::LoadAnimClipAsset(dir / Filesystem::PathFromUtf8(listed.file),
+                                     *clip,
+                                     generation.mesh.joints.size(),
+                                     &staging,
+                                     copies))
             Refuse("kit.clip", "clip " + listed.file + " does not load");
         BodyKitClip staged{std::string(file.substr(stem.size(), file.size() - stem.size() - 6)),
                            listed.file,
@@ -154,7 +159,8 @@ BodyKit LoadBodyKit(const std::filesystem::path& manifestPath,
         all.push_back(Listed(entry));
     for (const auto& listed : all) {
         const auto limit = std::min(listed.bytes, kMaxKitFileBytes);
-        if (body::Sha256Hex(ReadBytes(dir / listed.file, limit, "kit.file")) != listed.sha256)
+        if (body::Sha256Hex(ReadBytes(
+                dir / Filesystem::PathFromUtf8(listed.file), limit, "kit.file")) != listed.sha256)
             Refuse("kit.stale", listed.file + " changed while the kit was staged");
     }
 

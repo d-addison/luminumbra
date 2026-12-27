@@ -100,6 +100,7 @@ bool ApplyActionLayer(
 struct ActionSet {
     std::string manifestSha256;
     std::vector<ActionClip> clips;
+    BodyMask upperBody; // every bound/unmapped joint outside root and support chains
     [[nodiscard]] const ActionClip*
     Find(std::string_view item, std::string_view action, ActionStyle style, bool full) const;
 };

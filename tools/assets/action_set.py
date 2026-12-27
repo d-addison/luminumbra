@@ -69,6 +69,7 @@ def curves(row, extended):
             "invalid pivots")
     seen = set()
     for part in row["pivots"]:
+        require(isinstance(part, dict), "invalid pivot")
         fields = {"id", "parent", "point_m", "axis", "keys"}
         if extended and "motion" in part:
             fields.add("motion")
@@ -83,7 +84,8 @@ def curves(row, extended):
         check(part["keys"], 2)
     if extended:
         tip = row["tip"]
-        require(set(tip) == {"point_m", "pivot"} and vector(tip["point_m"], 3) and
+        require(isinstance(tip, dict) and set(tip) == {"point_m", "pivot"} and
+                vector(tip["point_m"], 3) and
                 (tip["pivot"] is None or tip["pivot"] in seen), "invalid item tip")
 
 
@@ -152,6 +154,7 @@ def timeline(row, duration, extended):
     previous = first
     seen = set()
     for marker in markers:
+        require(isinstance(marker, dict), "invalid marker")
         fields = {"kind", "frame"}
         if extended and "name" in marker:
             fields.add("name")
@@ -166,19 +169,27 @@ def timeline(row, duration, extended):
 
 
 def listed(directory, entry):
-    name = entry["file"]
-    require(name and Path(name).name == name and not any(c in name for c in "\\:/\0"),
+    require(isinstance(entry, dict), "invalid action asset entry")
+    name = entry.get("file")
+    require(isinstance(name, str) and name and Path(name).name == name and
+            not any(c in name for c in "\\:/\0"),
             "invalid action asset path")
     path = directory / name
-    require(digest(path) == entry["sha256"] and path.stat().st_size == entry["bytes"],
+    require(digest(path) == entry.get("sha256") and path.stat().st_size == entry.get("bytes"),
             "action asset hash or size mismatch")
     return path
 
 
+def canonical_pivots(pivots):
+    return [{**part, "motion": part.get("motion", "rotate")} for part in pivots]
+
+
 def validate(document, manifest_path, hand):
-    extended = document["schema"] == "luminumbra.actions.v2"
+    require(isinstance(document, dict), "invalid action schema")
+    schema = document.get("schema")
+    extended = schema == "luminumbra.actions.v2"
     require(set(document) == {"schema", "entries", "manifest_sha256"} and
-            (extended or document["schema"] == "luminumbra.actions.v1"), "invalid action schema")
+            (extended or schema == "luminumbra.actions.v1"), "invalid action schema")
     require(document["manifest_sha256"] == digest(manifest_path), "stale action generation")
     entries = document["entries"]
     require(isinstance(entries, list) and 0 < len(entries) <= 256, "invalid action entries")
@@ -211,7 +222,7 @@ def validate(document, manifest_path, hand):
     fields = FIELDS | {"tip"} if extended else FIELDS
     families = {}
     for row in entries:
-        require(set(row) == fields, "unexpected or missing action fields")
+        require(isinstance(row, dict) and set(row) == fields, "unexpected or missing action fields")
         require(all(identifier(row[k]) for k in ("item", "action")),
                 "invalid action id")
         require(row["style"] in STYLES and row["variant"] in VARIANTS,
@@ -239,10 +250,12 @@ def validate(document, manifest_path, hand):
     for family in families.values():
         require(len(family) == 4, "missing action variant")
         first = next(iter(family.values()))
+        first_pivots = canonical_pivots(first["pivots"])
         for (style, variant), row in family.items():
             require(row.get("tip") == first.get("tip") and
+                    canonical_pivots(row["pivots"]) == first_pivots and
                     all(row[k] == first[k] for k in ("rate", "first", "last", "markers", "grip",
-                                                     "contact", "pivots")) and
+                                                     "contact")) and
                     row["mask"] == family["realistic", variant]["mask"],
                     "action timing, masks or contact geometry disagree")
 
@@ -252,6 +265,7 @@ def publish(directory: Path, stem: str, source: Path, previous: str, hand: str):
     path = directory / (stem + ".actions.json")
     manifest = directory / (stem + ".body_rig.manifest.json")
     document = read(path)
+    require(isinstance(document, dict) and "manifest_sha256" in document, "invalid action schema")
     require(document.pop("manifest_sha256") == previous, "stale action generation")
     require(document == read(source), "compiled action metadata changed")
     document["manifest_sha256"] = digest(manifest)

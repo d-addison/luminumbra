@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/animation/ActionSet.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -36,7 +37,8 @@ struct FigureAction {
     float progress = 0;
     bool allowFull = false;
     bool committed = false;
-    bool inHand = false; // draw/stow custody is independent of animation progress
+    bool inHand = false;     // draw/stow custody is independent of animation progress
+    bool historical = false; // true on late-join or snapshot restore to skip elapsed markers
     ActionStop stop = ActionStop::None;
     ActionIdentity accepted;
     // Optional normalized crossing times in authored marker order. Leave empty for
@@ -84,6 +86,7 @@ struct ActionCursor {
     float progress = 0;
     float furthest = 0; // remap a changed marker list even during a correction
     float closing = -1;
+    bool evicted = false; // lost action slot or hidden; suppress elapsed markers on re-entry
 };
 
 struct ActionPlayback {
@@ -93,10 +96,14 @@ struct ActionPlayback {
     ActionCurves lastCurves;
     ActionCurves originCurves;
     ActionCurves curveVelocity;
+    const luminumbra::animation::ActionClip* previousCurveClip = nullptr;
+    const luminumbra::animation::ActionClip* lastCurveClip = nullptr;
+    std::uint32_t blendPivots = 0;
     float elapsed = 0;
     float duration = 0;
     float lastStep = 0;
     bool history = false;
+    bool heldContact = false;
     luminumbra::animation::Pose sample;
     luminumbra::animation::Pose scratch;
     luminumbra::animation::Pose previous;
@@ -105,6 +112,28 @@ struct ActionPlayback {
     luminumbra::animation::Pose velocity; // rotation.xyz holds the angular velocity vector
     std::vector<luminumbra::animation::BodyQuat> arcs;
     std::vector<std::uint8_t> fading;
+
+    void ResetTransient() {
+        output.clip = nullptr;
+        output.curveClip = nullptr;
+        output.frame = 0;
+        output.inHand = false;
+        output.count = 0;
+        static_cast<ActionCurves&>(output) = {};
+        previousCurves = {};
+        lastCurves = {};
+        originCurves = {};
+        curveVelocity = {};
+        previousCurveClip = nullptr;
+        lastCurveClip = nullptr;
+        blendPivots = 0;
+        elapsed = 0;
+        duration = 0;
+        lastStep = 0;
+        history = false;
+        heldContact = false;
+        std::fill(fading.begin(), fading.end(), std::uint8_t{0});
+    }
 };
 
 } // namespace Luminumbra::Client::App

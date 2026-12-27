@@ -123,20 +123,21 @@ public:
 
     // Replace all roles of a loaded race in one publication after successful staging.
     bool ReloadPack(const std::filesystem::path& directory, std::vector<std::string>& errors);
+    void Clear();
     [[nodiscard]] bool empty() const {
         return size() == 0;
     }
     [[nodiscard]] std::size_t size() const {
-        std::lock_guard lock(*m_mutex);
+        std::lock_guard lock(m_mutex);
         return m_figures.size();
     }
     [[nodiscard]] std::shared_ptr<const CharacterFigure> Acquire(std::string_view race,
                                                                  CharacterRole role) const;
-    // Raw lookups pin the returned figure for this registry's lifetime. Live views use Acquire.
+    // Non-owning lookup for non-reloading startup/test registries; live views use Acquire.
     [[nodiscard]] const CharacterFigure* Find(std::string_view race, CharacterRole role) const;
     // The race of the first pack, by name, or empty.
     [[nodiscard]] std::string FirstRace() const {
-        std::lock_guard lock(*m_mutex);
+        std::lock_guard lock(m_mutex);
         return m_figures.empty() ? std::string{} : m_figures.front().race;
     }
     // The texture files of every figure, in the order of their sets, to append after the
@@ -149,7 +150,7 @@ public:
         bool operator==(const TextureFiles&) const = default;
     };
     [[nodiscard]] std::vector<TextureFiles> textures() const {
-        std::lock_guard lock(*m_mutex);
+        std::lock_guard lock(m_mutex);
         return m_textures;
     }
     void AssignTextureSets(std::int32_t first);
@@ -157,7 +158,7 @@ public:
     // own. `Set` is built from an albedo, a normal and an orm path.
     template<typename Set>
     void AppendTextureSets(std::vector<Set>& sets) {
-        std::lock_guard lock(*m_mutex);
+        std::lock_guard lock(m_mutex);
         AssignLocked(static_cast<std::int32_t>(sets.size()));
         for (const auto& files : m_textures)
             sets.push_back(Set{files.albedo, files.normal, files.orm});
@@ -173,8 +174,7 @@ private:
         std::shared_ptr<CharacterFigure> figure;
         std::size_t texture = 0; // into m_textures
     };
-    std::unique_ptr<std::mutex> m_mutex = std::make_unique<std::mutex>();
-    mutable std::vector<std::shared_ptr<const CharacterFigure>> m_pinned;
+    mutable std::mutex m_mutex;
     std::optional<std::int32_t> m_firstTexture;
     std::vector<Entry> m_figures;
     std::vector<TextureFiles> m_textures;
