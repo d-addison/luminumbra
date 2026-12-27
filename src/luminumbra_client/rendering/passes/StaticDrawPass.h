@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../ModelDetail.h"
+#include "../RenderHistory.h"
 #include "../StaticTemporalView.h"
 #include "../TexturePool.h"
 #include "../rhi/StaticDraw.h"
@@ -49,6 +50,7 @@ struct StaticCallerState {
     bool replay = false;
     std::optional<StaticTemporalView> temporal{};
     std::optional<StaticWind> wind{};
+    std::optional<HistoryKey> prior_motion{}, pending_motion{};
     bool frustum_cull = false; // World placements skip off-screen draws. Inspection draws all.
 };
 
@@ -70,6 +72,11 @@ public:
                            const GBuffer& target,
                            bool temporal_enabled = false,
                            const CallerState* caller = nullptr);
+    // Admit the camera snapshot before its first cascade. Render includes these
+    // uploads in its frame totals, even if the equipment is hidden from the eye.
+    StaticDrawStats PrepareCasters(const RenderView& view,
+                                   const std::shared_ptr<const StaticDrawSnapshot>& snapshot,
+                                   const TexturePoolConfig& pool);
     // Draws one sun-shadow group with the bound shadow-caster program. False when its mesh or
     // cutout texture is not resident yet; this never uploads either.
     bool DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group);

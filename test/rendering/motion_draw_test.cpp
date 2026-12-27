@@ -169,6 +169,16 @@ TEST(MotionHistoryGl, SkinnedPreviousBonesSurviveReorderedDrawsAndFrozenReplay) 
     ASSERT_NE(right, replacement);
     attach(replacement, 0, TwoTranslations(.5f, .5f));
     scene.check(scene.draw("replacement", {.01f, .02f}), 40, glm::vec2(0));
+
+    // Keep the palette fixed. Only the body moves, then only the camera moves.
+    scene.entities.patch<Transform>(left, [](auto& t) { t.position.x += .5f; });
+    const auto translated = scene.draw("body_translation", {});
+    scene.check(translated, 24, {-2, 0});
+    scene.check(translated, 40, {0, 0});
+    scene.camera.Position.x = .5f;
+    const auto camera = scene.draw("camera_translation", {});
+    scene.check(camera, 24, {2, 0});
+    scene.check(camera, 40, {2, 0});
     EXPECT_EQ(scene.resources.history_storage(), baseline);
 }
 

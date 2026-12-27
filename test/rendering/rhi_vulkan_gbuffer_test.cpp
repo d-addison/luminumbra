@@ -368,6 +368,27 @@ TEST_F(RhiVulkanGBuffer, MatchesActorsWithTheirPreviousPose) {
             EXPECT_EQ(tilted[i], colour[i]);
         }
     }
+
+    // With both palettes at rest, moving one body changes only its own motion.
+    const auto check = [&](float left, float right) {
+        frame();
+        const auto depth = gl_values(pass.gbuffer().depth());
+        const auto motion = gl_values(pass.gbuffer().motion());
+        ASSERT_EQ(depth.size(), wide * high);
+        ASSERT_EQ(motion.size(), depth.size() * 2);
+        const auto pixel = [&](unsigned x, float expected) {
+            const auto at = wide * (high / 2) + x;
+            ASSERT_GT(depth[at], 0.f);
+            EXPECT_NEAR(motion[2 * at], expected, 4e-3f);
+            EXPECT_NEAR(motion[2 * at + 1], 0.f, 4e-3f);
+        };
+        pixel(24, left);
+        pixel(40, right);
+    };
+    entities.patch<Place>(actors[0], [](auto& transform) { transform.position.x += .5f; });
+    check(-2, 0);
+    camera.Position.x = .5f;
+    check(2, 2);
     context.scene_textures = nullptr;
     context.skinned_textures = {};
     context.skinned_normals = {};

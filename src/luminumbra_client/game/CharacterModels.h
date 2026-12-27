@@ -25,19 +25,23 @@
 #include <utility>
 #include <vector>
 
+namespace luminumbra::body {
+struct RigCompanion;
+}
+
 namespace Luminumbra::Client {
 
 // One race's model in one role, ready to pose.
 class CharacterFigure final : public App::PlayerFigure {
 public:
+    explicit CharacterFigure(luminumbra::animation::Skeleton rig)
+        : PlayerFigure(std::move(rig)) {}
+
     const std::string& mesh() const override {
         return m_mesh;
     }
     std::int32_t textureSet() const override {
         return m_texture_set;
-    }
-    const luminumbra::animation::Skeleton& skeleton() const override {
-        return m_skeleton;
     }
     float scale() const override {
         return m_scale;
@@ -80,7 +84,6 @@ private:
     std::string m_mesh;
     std::int32_t m_texture_set = 0;
     float m_scale = 1.0f;
-    luminumbra::animation::Skeleton m_skeleton;
     std::vector<luminumbra::animation::AnimationClip> m_clips;
     std::array<int, static_cast<std::size_t>(Move::Count)> m_clip_of{}; // -1: none
     int m_head = -1; // skeleton joint the look pitch turns
@@ -103,6 +106,14 @@ public:
     bool LoadPack(const std::filesystem::path& directory,
                   const luminumbra::game::RaceBodies& races,
                   std::vector<std::string>& errors);
+
+    // Resolves the head joint and pelvis/spine equipment mounts for a compiled skeleton and rig
+    // companion, excluding the hidden head/neck subtree and degenerate inverse-bind matrices.
+    static void ResolveTorsoMounts(const luminumbra::animation::Skeleton& skeleton,
+                                   const luminumbra::body::RigCompanion& companion,
+                                   int& head,
+                                   App::FigureMount& pelvis,
+                                   App::FigureMount& spine);
 
     [[nodiscard]] bool empty() const {
         return m_figures.empty();

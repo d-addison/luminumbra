@@ -30,7 +30,7 @@ uniform float u_snowCover = 0.0; // the lighting pass snows only surfaces withou
 uniform bool u_temporal = false;
 uniform mat4 u_prev_view_proj;
 uniform vec2 u_inv_screen_size;
-uniform vec2 u_jitter_ndc; // Raster offset removed from the current position.
+uniform mat4 u_current_view_proj;
 uniform float u_firstMip;
 uniform vec4 u_propState = vec4(0.0); // live char, ember glow, grime darkening, grime matting
 uniform sampler2D u_metallicRoughness;
@@ -233,13 +233,16 @@ void main() {
         float t = clamp(floor(max(mip, 0.0) + u_firstMip) / 8.0, 0.0, 1.0);
         gAlbedoRoughness.rgb = vec3(t, 1.0 - abs(2.0 * t - 1.0), 1.0 - t);
     }
-    // World draws stand still, so only the camera moves them. Hosts without a
-    // temporal resolve keep the zero vector.
+    // TAAU reprojects to the previous sample in right/down render pixels.
     gMotionVector = vec2(0.0);
     if (u_temporal) {
-        vec2 current = gl_FragCoord.xy * u_inv_screen_size * 2.0 - 1.0 - u_jitter_ndc;
+        vec4 current = u_current_view_proj * vec4(worldPosition, 1.0);
         vec4 previous = u_prev_view_proj * vec4(previousWorldPosition, 1.0);
-        if (previous.w > 1e-5) gMotionVector = current - previous.xy / previous.w;
+        if (previous.w > 1e-5 && current.w > 1e-5 &&
+            all(greaterThan(u_inv_screen_size, vec2(0.0)))) {
+            vec2 delta = previous.xy / previous.w - current.xy / current.w;
+            gMotionVector = delta * vec2(0.5, -0.5) / u_inv_screen_size;
+        }
     }
     gAuthoredSurface = vec4(sharedTile ? vec3(0.0) : texture(u_emissive, sampleUv(4)).rgb * u_emissiveFactor + ember * (1.0 - snow),
                             authoredTag(SurfaceFinish(0u, 0u)) + u_glowResponse);

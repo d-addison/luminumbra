@@ -951,7 +951,7 @@ TEST_F(RhiVulkanShadow, SunAndFireShareTheWholePresentedBody) {
     local.destroy(registry);
 }
 
-// Authored models cast from what their own draw left on each device.
+// Exercise the first cascade before the camera and the warm cascades that follow.
 TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
     const auto mesh = std::make_shared<StaticMesh>();
     mesh->identity = "card";
@@ -970,7 +970,17 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
     cut->alpha_mode = StaticAlphaMode::Mask;
     const auto holes = std::make_shared<StaticTexture>();
     holes->identity = "holes";
-    holes->mips = {{2, 1, {255, 255, 255, 255, 255, 255, 255, 0}}, {1, 1, {255, 255, 255, 255}}};
+    // Mip zero is solid. Only the admitted levels have the hole, so the first
+    // shadow itself distinguishes the selected mip on both devices.
+    for (unsigned width = 4096; width; width /= 2) {
+        auto& level = holes->mips.emplace_back();
+        level.width = width;
+        level.height = 1;
+        level.rgba8.assign(4 * width, 255);
+        if (width < 4096)
+            for (unsigned x = width / 2; x < width; ++x)
+                level.rgba8[4 * x + 3] = 0;
+    }
     cut->textures[0].texture = holes;
     cut->textures[0].sampler = {33071, 33071, 9728, 9728};
 
@@ -983,7 +993,7 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
         Rhi::finish_casters();
     };
     frame();
-    EXPECT_EQ(covered(0), 0u) << "nothing is there before the models were drawn once";
+    EXPECT_EQ(covered(0), 0u) << "the cascade itself never uploads";
 
     GBuffer scene;
     CreateGBufferTargets(scene, registry, 16, 16, true);
@@ -1008,10 +1018,40 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
     eye.far_plane = 9;
     const auto lens = glm::orthoRH_ZO(-1., 1., -1., 1., 9., 1.);
     std::copy_n(glm::value_ptr(lens), 16, eye.projection.begin());
-    const std::shared_ptr<const StaticDrawSnapshot> shown = snapshot;
-    lockstep([&] { authored.Render(RenderView::Validate(eye), shown, scene, false, nullptr); });
-
+    const auto view = RenderView::Validate(eye);
+    const TexturePoolConfig pool{.budget = 64 * kTextureMiB, .small_gpu = true};
+    snapshot->equipment_count = snapshot->draws.size();
+    snapshot->draws[1].hero_held = true;
+    const auto groups = SelectStaticCasters(*snapshot, {}, {40, 3, 3});
+    ASSERT_EQ(groups.size(), 3u);
+    lockstep([&] {
+        const auto stats = authored.PrepareCasters(view, snapshot, pool);
+        EXPECT_EQ(stats.uploaded_meshes, 2u);
+        EXPECT_EQ(stats.uploaded_textures, 1u);
+        EXPECT_EQ(stats.residency.dropped, 1u);
+        EXPECT_EQ(stats.residency.bytes, 4u * 4095u);
+    });
     resident = true;
+    frame();
+    const auto first = covered(0);
+    ASSERT_GT(first, 0u);
+    group.material = cut;
+    frame();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), first);
+    group.material = solid;
+
+    StaticCallerState caller;
+    caller.draw_framebuffer = Resources::name(registry, scene.target);
+    caller.depth = PassDepthState::QueryExternal();
+    caller.texture_pool = pool;
+    lockstep([&] {
+        const auto stats = authored.Render(view, snapshot, scene, false, &caller);
+        EXPECT_EQ(stats.uploaded_meshes, 2u);
+        EXPECT_EQ(stats.uploaded_textures, 1u);
+        EXPECT_EQ(stats.residency.dropped, 1u);
+    });
+
     const auto depth = [&] {
         frame();
         return gl_values(pass.shadow_map().targets.depth);

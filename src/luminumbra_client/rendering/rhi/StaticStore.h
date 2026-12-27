@@ -534,13 +534,21 @@ inline void view_parameters(const StaticBatch& batch) {
                 "u_projection",
                 temporal ? temporal->projection : glm::make_mat4(view.projection().data()));
     set_uniform(program, "u_temporal", temporal != nullptr);
+    // The immutable world precedes all moving equipment in submission order.
+    set_uniform(program, "u_hasPreviousModel", 0);
     if (temporal) {
         set_uniform(program, "u_prev_view_proj", temporal->previous_view_projection);
         set_uniform(program,
                     "u_inv_screen_size",
                     1.0f / static_cast<float>(view.description().width),
                     1.0f / static_cast<float>(view.description().height));
-        set_uniform(program, "u_jitter_ndc", temporal->jitter.x, temporal->jitter.y);
+        // Remove the NDC raster offset in clip space for both perspective and ortho views.
+        auto current = temporal->projection;
+        for (int column = 0; column < 4; ++column) {
+            current[column].x -= temporal->jitter.x * current[column].w;
+            current[column].y -= temporal->jitter.y * current[column].w;
+        }
+        set_uniform(program, "u_current_view_proj", current * glm::make_mat4(view.view().data()));
     }
     const auto wind =
         batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
@@ -561,7 +569,7 @@ inline TexturePoolConfig pool_of(const StaticBatch& batch) {
 }
 
 // Gpu names the four objects of a backend. Each extends the entry of its kind and frees
-// what it owns when it goes. An image also has empty() and swap_images().
+// what it owns when it goes. Images and samplers can exchange their handles.
 template<class Gpu>
 struct Store {
     using MeshObject = typename Gpu::Mesh;
@@ -578,14 +586,15 @@ struct Store {
         MeshObject* mesh;
         std::array<Binding, kStaticTextureCount> bindings{};
         LibraryObject* library = nullptr;
+        SamplerObject* library_sampler = nullptr;
     };
 
     TextureObject white;
     std::vector<TextureDemand*> requests;
     TextureResidency residency;
-    std::map<std::string_view, MeshObject> meshes;
-    std::map<std::string_view, TextureObject> textures;
-    std::map<std::string_view, LibraryObject> libraries;
+    std::map<std::string, MeshObject> meshes;
+    std::map<std::string, TextureObject> textures;
+    std::map<std::string, LibraryObject> libraries;
     std::map<SamplerKey, SamplerObject> samplers;
     // Prepared pointers refer to stable map nodes, never to caller storage.
     // Compare snapshot ownership, since revisions can repeat across scenes.
@@ -595,11 +604,127 @@ struct Store {
     std::vector<std::size_t> blended;
     std::size_t blended_indices = 0;
 
+    // Only resident objects need an undo record. Fresh map nodes own even a
+    // partially created GPU object and are erased together on any failure.
+    template<class Object>
+    struct Replacements {
+        std::vector<std::pair<Object*, std::unique_ptr<Object>>> saved;
+
+        static void exchange(Object& item, Object& other) {
+            item.swap_handles(other);
+            if constexpr (!std::is_same_v<Object, SamplerObject>)
+                std::swap(item.first, other.first);
+        }
+
+        void replace(Object& item, const auto& upload) {
+            if (!item.resident) {
+                upload(item);
+                return;
+            }
+            auto next = std::make_unique<Object>();
+            upload(*next);
+            auto& old = saved.emplace_back(&item, std::move(next));
+            exchange(item, *old.second);
+        }
+
+        void restore() {
+            for (auto& [item, old] : saved)
+                exchange(*item, *old);
+        }
+    };
+
     struct UploadTransaction {
         Store& storage;
-        bool changed;
+        const StaticPreparation batch;
+        const bool changed;
         bool committed = false;
+        TextureResidency next;
+        Replacements<TextureObject> textures;
+        Replacements<LibraryObject> libraries;
+        Replacements<SamplerObject> samplers;
+        std::vector<Prepared> previous;
+        std::vector<std::size_t> blended;
+        std::size_t indices = 0;
+
+        UploadTransaction(Store& store, StaticPreparation input)
+            : storage(store)
+            , batch(input)
+            , changed(store.generation.lock() != input.snapshot)
+            , next(store.residency) {
+            if (changed) {
+                previous.swap(storage.prepared);
+                blended.swap(storage.blended);
+                indices = storage.blended_indices;
+            }
+        }
+
+        UploadTransaction(const UploadTransaction&) = delete;
+        UploadTransaction& operator=(const UploadTransaction&) = delete;
+
+        void prepare(bool replay = false) {
+            Require(!replay || !changed, "Replay requires resident static textures");
+            if (changed)
+                storage.prepare(batch.snapshot->draws);
+        }
+
+        void upload(Gpu gpu, bool reuse = false) {
+            if (!changed && (reuse || !storage.needs_plan(batch.pool)))
+                return;
+            next = storage.plan(batch, changed);
+            if (changed) {
+                for (auto& [key, mesh] : storage.meshes) {
+                    if (mesh.used && !mesh.resident) {
+                        gpu.upload_mesh(mesh);
+                        ++batch.stats.uploaded_meshes;
+                    }
+                }
+            }
+            const auto images = [&](auto& entries, auto& replacements, unsigned count) {
+                for (auto& [key, entry] : entries) {
+                    if (changed && !entry.used)
+                        continue;
+                    next.textures += count;
+                    if (entry.resident && entry.first == entry.demand.first)
+                        continue;
+                    replacements.replace(entry, [&](auto& image) {
+                        image.source = entry.source;
+                        image.first = entry.demand.first;
+                        gpu.upload_texture(image);
+                    });
+                    batch.stats.uploaded_textures += count;
+                }
+            };
+            images(storage.textures, textures, 1);
+            images(storage.libraries, libraries, 2);
+            for (auto& [key, sampler] : storage.samplers) {
+                if (sampler.resident && next.bias == storage.residency.bias)
+                    continue;
+                const auto [s, t, smaller, larger] = key;
+                samplers.replace(sampler, [&](auto& target) {
+                    gpu.upload_sampler(
+                        target, {s, t, smaller, larger}, static_cast<float>(next.bias));
+                });
+            }
+        }
+
+        void commit() {
+            storage.residency = batch.stats.residency = next;
+            storage.generation = batch.snapshot;
+            committed = true;
+        }
+
         ~UploadTransaction() {
+            storage.requests.clear();
+            if (!committed) {
+                textures.restore();
+                libraries.restore();
+                samplers.restore();
+                if (changed) {
+                    previous.swap(storage.prepared);
+                    blended.swap(storage.blended);
+                    storage.blended_indices = indices;
+                }
+            }
             if (!changed)
                 return;
             const auto retire = [this](auto& entries, bool keep_unused = false) {
@@ -618,8 +743,6 @@ struct Store {
             retire(storage.textures);
             retire(storage.libraries);
             retire(storage.samplers, true);
-            if (!committed)
-                storage.prepared.clear();
         }
     };
 
@@ -635,6 +758,7 @@ struct Store {
             Require(result.source == mesh ||
                         (old.vertices.size() == mesh->vertices.size() &&
                          old.indices == mesh->indices && old.wear == mesh->wear &&
+                         old.wind == mesh->wind &&
                          std::memcmp(old.vertices.data(),
                                      mesh->vertices.data(),
                                      old.vertices.size() * sizeof(StaticVertex)) == 0),
@@ -719,7 +843,7 @@ struct Store {
         return &result;
     }
 
-    TextureResidency plan(const StaticBatch& batch, bool changed, const TexturePoolConfig& pool) {
+    TextureResidency plan(const StaticPreparation& batch, bool changed) {
         requests.clear();
         const auto collect = [&](auto& entries) {
             for (auto& [key, entry] : entries) {
@@ -750,53 +874,17 @@ struct Store {
                 for (const auto& binding : item.bindings)
                     touch(*binding.texture);
         }
-        return PlanTexturePool(pool, requests, residency.loading_stopped && residency.dropped);
+        return PlanTexturePool(
+            batch.pool, requests, residency.loading_stopped && residency.dropped);
     }
 
     // Frustum changes cannot affect a full set below the reclamation threshold.
-    bool needs_plan(bool changed, const TexturePoolConfig& pool) const {
-        return changed || pool.small_gpu || residency.dropped || residency.loading_stopped ||
+    bool needs_plan(const TexturePoolConfig& pool) const {
+        return pool.small_gpu || residency.dropped || residency.loading_stopped ||
                pool.pinned + residency.bytes >= pool.budget / 2;
     }
 
-    // Decides which levels to keep, then uploads every image that changes.
-    TextureResidency exchange(const StaticBatch& batch,
-                              bool changed,
-                              const TexturePoolConfig& pool,
-                              const auto& upload) {
-        auto next = plan(batch, changed, pool);
-        // Shrink existing objects before admitting promotions. A replacement
-        // owns its old images after the swap, also on partial library failure.
-        const auto replace = [&](auto& entries, bool shrink, unsigned images) {
-            for (auto& [key, entry] : entries) {
-                if (changed && !entry.used)
-                    continue;
-                const auto first = entry.demand.first;
-                if (shrink != (!entry.empty() && first > entry.first) ||
-                    (!entry.empty() && first == entry.first))
-                    continue;
-                std::remove_cvref_t<decltype(entry)> replacement;
-                replacement.source = entry.source;
-                replacement.first = first;
-                upload(replacement);
-                entry.swap_images(replacement);
-                entry.first = first;
-                batch.stats.uploaded_textures += images;
-            }
-        };
-        for (const bool shrink : {true, false}) {
-            replace(textures, shrink, 1);
-            replace(libraries, shrink, 2);
-        }
-        for (const auto& [key, entry] : textures)
-            next.textures += !changed || entry.used;
-        for (const auto& [key, entry] : libraries)
-            next.textures += !changed || entry.used ? 2 : 0;
-        return next;
-    }
-
     void prepare(std::span<const StaticDraw> draws) {
-        generation.reset();
         prepared.clear();
         blended.clear();
         blended_indices = 0;
@@ -819,6 +907,7 @@ struct Store {
                              draw.material_id);
             if (draw.material->library) {
                 item.library = library_for(*draw.material);
+                item.library_sampler = sampler_for({});
                 continue;
             }
             for (size_t i = 0; i < item.bindings.size(); ++i) {

@@ -5,36 +5,51 @@
 // behind, steps in a scenario, or a sound consumer changes a tick. Green: the same input
 // gives the same world with and without a listener.
 
+#include "../authoring/GeneratedRigSources.h"
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SessionBodyWorld.h"
 #include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
 #include "app/BodyShot.h"
 #include "app/HandsPresentation.h"
+#include "app/HeldDraws.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
+#include "game/CharacterPack.h"
+#include "game/GearDraws.h"
 #include "game/OwnBody.h"
 #include "game/PlayerRace.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
+#include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/Residents.h"
+#include "luminumbra_common/world/WorldContainers.h"
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
+#include "rendering/RenderPipeline.h"
+#include "rendering/StaticCasters.h"
+#include "rendering/rhi/StaticStore.h"
+#include <set>
+#include <tuple>
 #include <utility>
 
 #include <GLFW/glfw3.h>
+#include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -48,6 +63,8 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+bool process_gltf_checked(const std::string& input_path, const std::string& output_path);
 
 namespace {
 namespace body = luminumbra::body;
@@ -71,13 +88,16 @@ public:
         LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
         float height = 0.5f,
         const Regions& regions = {},
-        const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody()) {
+        const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody(),
+        std::shared_ptr<const luminumbra::game::ItemCatalogue> items = {}) {
         jobs_.startup(1);
         session_ = std::make_unique<Luminumbra::world::GameSession>();
         session_->SetRootPath(root_.root_string());
         session_->SetJobSystem(&jobs_);
         if (regions.enabled)
             session_->SetActiveRegionsEnabled(true);
+        if (items)
+            session_->SetItems(std::move(items));
         std::string error;
         EXPECT_TRUE(session_->RegisterPlayModules(error)) << error;
         // A world with regions is saved into its own folder, which a transient one lacks.
@@ -320,8 +340,125 @@ TEST(OwnBodyTest, TheCommittedBodyDrivesTheClipAndTheViewIsKept) {
     state.posture = 2;
     EXPECT_TRUE(client::OwnBody::MotionOf(state, profile).lying);
     state.posture = 0;
-    state.medium = 1;
+    state.medium = static_cast<std::uint8_t>(body::SurfaceMode::Wade);
+    EXPECT_FALSE(client::OwnBody::MotionOf(state, profile).lying) << "wading stays upright";
+    state.medium = static_cast<std::uint8_t>(body::SurfaceMode::Air);
+    EXPECT_FALSE(client::OwnBody::MotionOf(state, profile).lying) << "jumping stays upright";
+    state.medium = static_cast<std::uint8_t>(body::SurfaceMode::Swim);
     EXPECT_TRUE(client::OwnBody::MotionOf(state, profile).lying) << "a swimmer lies on the water";
+}
+
+TEST(WornGearTest, LookingDownShowsThePackUntilTheHandTakesItsContents) {
+    using Luminumbra::world::ContainerItemTag;
+    using Luminumbra::world::PackAct;
+    using Result = Luminumbra::world::SessionActionResult;
+    std::string error;
+    const auto items = luminumbra::game::ItemCatalogue::Installed(
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
+    ASSERT_TRUE(items) << error;
+    PlayedWorld world(LocalBodySession::Mode::Live,
+                      0.5f,
+                      {.enabled = true},
+                      luminumbra::game::DefaultRaceBody(),
+                      items);
+    ASSERT_TRUE(world.player());
+    world.Tick(60);
+    for (int turn = 0; turn < 4; ++turn) {
+        world.player()->Host().OnLook(0.0, -100000.0);
+        world.Tick(10);
+    }
+    world.player()->Present(1.0f);
+    ASSERT_TRUE(world.player()->View());
+    ASSERT_LT(world.camera().Pitch, -80.0f);
+
+    auto& session = world.session();
+    auto* packs = session.Packs();
+    ASSERT_NE(packs, nullptr);
+    const client::OwnBody own;
+    client::App::GearDraws gear;
+    client::App::KitGroundDraws ground;
+    client::App::HeldDraws held([&](std::uint32_t type) {
+        return client::App::ItemModel(std::nullopt, items.get(), type);
+    });
+    const auto show = [&] {
+        const auto& camera = world.camera();
+        held.Update(client::App::HandsPresentation{}.Held(session, kPlayer, camera), ground);
+        gear.Frame(held, packs, camera, world.player().get(), own, nullptr, session.GetRegistry());
+        return held.AddTo(ground.Snapshot(&session.GetGroundObjects()));
+    };
+    EXPECT_FALSE(show());
+    auto pack = packs->Of(kPlayer.id);
+    pack.slots[0] = {"berries", 1};
+    pack.slots[9] = {"log", 1};
+    ASSERT_TRUE(packs->Set(kPlayer.id, pack));
+    const auto worn = show();
+    ASSERT_TRUE(worn);
+    ASSERT_EQ(worn->draws.size(), 4u);
+    EXPECT_EQ(packs->Of(kPlayer.id), pack);
+    EXPECT_EQ(ground.size(), 0u);
+    const auto& draws = worn->draws;
+    for (const auto& draw : draws) {
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_mesh(*draw.mesh));
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw));
+        EXPECT_FALSE(draw.shadow_only);
+        EXPECT_FALSE(draw.cast_shadow) << "no disembodied shadow without an installed body model";
+    }
+    EXPECT_TRUE(
+        Luminumbra::Rendering::SelectStaticCasters(*worn, world.camera().Position, {40.0f, 16, 16})
+            .empty());
+    EXPECT_EQ(draws[0].key.node_id, "pouch");
+    EXPECT_EQ(draws[1].key.node_id, "pack");
+    EXPECT_EQ(draws[2].key.node_id, "log");
+    EXPECT_EQ(draws[3].key.node_id, "straps");
+    const auto visible = [&](const Luminumbra::Rendering::StaticDraw& draw) {
+        const auto& camera = world.camera();
+        const auto clip = glm::dmat4(camera.GetProjectionMatrix(1600, 900)) *
+                          glm::dmat4(camera.GetViewMatrix()) * glm::make_mat4(draw.model.data());
+        return std::ranges::any_of(draw.mesh->vertices, [&](const auto& vertex) {
+            const auto point = clip * glm::dvec4(glm::make_vec3(vertex.position.data()), 1.0);
+            return point.w > camera.GetNearPlane() && std::abs(point.x) < point.w &&
+                   std::abs(point.y) < point.w;
+        });
+    };
+    EXPECT_TRUE(visible(draws[0]));
+    EXPECT_TRUE(visible(draws[2]));
+    const auto pouch = draws[0].model;
+    const auto log = draws[2].model;
+    ASSERT_EQ(packs->Use(kPlayer, {PackAct::Arrange, 0, 1, ContainerItemTag("berries")}),
+              Result::Done);
+    ASSERT_EQ(packs->Use(kPlayer, {PackAct::Arrange, 9, 10, ContainerItemTag("log")}),
+              Result::Done);
+    ASSERT_EQ(show(), worn) << "the same parts only moved";
+    EXPECT_NE(draws[0].model, pouch);
+    EXPECT_NE(draws[2].model, log);
+    EXPECT_EQ(draws[2].model[12], draws[3].model[12]);
+
+    ASSERT_EQ(packs->Use(kPlayer, {PackAct::Hold, 10, 0, ContainerItemTag("log")}), Result::Done);
+    world.Tick(2);
+    ASSERT_NE(session.HeldItemOf(kPlayer), nullptr);
+    const auto id = std::to_string(session.HeldItemOf(kPlayer)->id);
+    const auto hand = show();
+    ASSERT_TRUE(hand);
+    ASSERT_EQ(hand->draws.size(), 2u);
+    EXPECT_EQ(hand->draws.front().key.instance_id, "held_" + id);
+    EXPECT_EQ(hand->draws.back().key.node_id, "pouch");
+    world.Key(InputAction::Grab, true);
+    world.Tick(3);
+    world.Key(InputAction::Grab, false);
+    world.Tick(3);
+    const auto dropped = show();
+    ASSERT_TRUE(dropped);
+    ASSERT_EQ(dropped->draws.size(), 2u);
+    EXPECT_EQ(dropped->draws.front().key.instance_id, "ground_" + id);
+    EXPECT_EQ(dropped->draws.back().key.node_id, "pouch");
+    ASSERT_EQ(packs->Use(kPlayer, {PackAct::Hold, 1, 0, ContainerItemTag("berries")}),
+              Result::Done);
+    world.Tick(2);
+    const auto empty = show();
+    ASSERT_TRUE(empty);
+    ASSERT_EQ(empty->draws.size(), 2u);
+    EXPECT_EQ(empty->draws.front().key.instance_id, "ground_" + id);
+    EXPECT_TRUE(empty->draws.back().key.instance_id.starts_with("held_"));
 }
 
 // The whole way from the keys to the ground and back, in a world of one's own.
@@ -1059,20 +1196,18 @@ namespace {
 class RecordingFigure final : public client::App::PlayerFigure {
 public:
     explicit RecordingFigure(std::string mesh, std::int32_t set, float scale)
-        : m_mesh(std::move(mesh))
+        : PlayerFigure(Rig())
+        , m_mesh(std::move(mesh))
         , m_set(set)
         , m_scale(scale) {
-        m_skeleton.joints.resize(2);
-        m_skeleton.joints[1].parentIndex = 0;
+        m_pelvis.joint = 0;
+        m_spine.joint = 1;
     }
     const std::string& mesh() const override {
         return m_mesh;
     }
     std::int32_t textureSet() const override {
         return m_set;
-    }
-    const luminumbra::animation::Skeleton& skeleton() const override {
-        return m_skeleton;
     }
     float scale() const override {
         return m_scale;
@@ -1083,8 +1218,13 @@ public:
               luminumbra::animation::Pose& out) const override {
         last = motion;
         ++play.clip;
-        out = luminumbra::animation::MakeBindPose(m_skeleton);
+        out = luminumbra::animation::MakeBindPose(skeleton());
         out.joints[0].translation[0] = motion.speed;
+        out.joints[1].rotation[0] = std::sin(0.5f * motion.pitch);
+        out.joints[1].rotation[3] = std::cos(0.5f * motion.pitch);
+    }
+    void RemoveMounts() {
+        m_pelvis.joint = m_spine.joint = -1;
     }
     mutable client::App::FigureMotion last;
 
@@ -1092,7 +1232,12 @@ private:
     std::string m_mesh;
     std::int32_t m_set;
     float m_scale;
-    luminumbra::animation::Skeleton m_skeleton;
+    static luminumbra::animation::Skeleton Rig() {
+        luminumbra::animation::Skeleton rig;
+        rig.joints.resize(2);
+        rig.joints[1].parentIndex = 0;
+        return rig;
+    }
 };
 
 class OneFigure final : public client::App::PlayerFigureSource {
@@ -1144,6 +1289,990 @@ TEST(PlayerStandInsTest, ResidentsUseSeparateSkinsAndWalkBetweenCommittedPoses) 
     figures.UpdateResidents(scene, {}, 4, dt, dt, resolve);
     EXPECT_EQ(figures.size(), 0u);
     EXPECT_TRUE(scene.view<SkinnedMeshComponent>().empty());
+}
+
+TEST(WornGearTest, AFullStandInPackIsBoundedAndLeavesTheGroundAlone) {
+    using client::App::GearDraws;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr body::BodyKey neighbour{body::BodyKind::Avatar, 3, 1};
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    body::BodyState state;
+    for (const auto key : {kPlayer, other, neighbour}) {
+        state.key = key;
+        state.position_mm[0] += 1000;
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    client::App::PlayerStandIns players;
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    players.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+    ASSERT_EQ(players.size(), 2u);
+    const client::OwnBody own;
+    Camera camera(glm::vec3(0.0f));
+    Luminumbra::world::BodyPacks packs;
+    Luminumbra::world::GroundObjectStore lying;
+    ASSERT_TRUE(lying.insert({.id = other.id, .type = 1}));
+    client::App::KitGroundDraws ground;
+    client::App::HeldDraws held(nullptr);
+    GearDraws gear;
+    held.Lay(lying, camera.Position, ground);
+    const auto resting = ground.Snapshot(&lying);
+    ASSERT_TRUE(resting);
+    const auto show = [&] {
+        gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+        return held.AddTo(ground.Snapshot(&lying));
+    };
+    auto full = packs.Of(other.id);
+    for (auto& stack : full.slots)
+        stack = {"berries", 20};
+    full.slots.back() = {"log", 4};
+    ASSERT_TRUE(packs.Set(kPlayer.id, full));
+    EXPECT_EQ(show(), resting) << "the local player has no stand-in";
+    ASSERT_TRUE(packs.Set(other.id, full));
+    const auto drawn = show();
+    ASSERT_TRUE(drawn);
+    ASSERT_EQ(drawn->draws.size(), 1u + GearDraws::kMaxDraws);
+    EXPECT_EQ(drawn->draws.front().key.instance_id, "ground_2");
+    std::size_t triangles = 0;
+    for (std::size_t i = 1; i < drawn->draws.size(); ++i) {
+        const auto& draw = drawn->draws[i];
+        EXPECT_EQ(draw.key.instance_id, "worn_2");
+        ASSERT_TRUE(draw.mesh);
+        triangles += draw.mesh->indices.size() / 3;
+        EXPECT_GT(glm::determinant(glm::make_mat3(draw.normal.data())), 0.0);
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_mesh(*draw.mesh));
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw));
+        EXPECT_FALSE(draw.shadow_only);
+        EXPECT_TRUE(draw.cast_shadow);
+    }
+    EXPECT_GT(triangles, 0u);
+    EXPECT_LE(triangles, GearDraws::kMaxTriangles);
+    EXPECT_EQ(show(), drawn);
+    EXPECT_EQ(ground.Snapshot(&lying), resting);
+    EXPECT_EQ(packs.Of(other.id), full);
+
+    const auto pouch = drawn->draws[1].model;
+    const auto log = drawn->draws[3].model;
+    auto looking = roster.Find(other)->ledger.state();
+    looking.pitch = -60 * 256;
+    ++looking.tick;
+    ASSERT_TRUE(roster.Remove(other));
+    ASSERT_TRUE(roster.Add(body::BodyEntry(looking, {})));
+    players.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+    ASSERT_EQ(show(), drawn);
+    EXPECT_EQ(drawn->draws[1].model, pouch) << "only the head turned";
+    EXPECT_EQ(drawn->draws[3].model, log);
+
+    --full.slots.front().count;
+    --full.slots.back().count;
+    ASSERT_TRUE(packs.Set(other.id, full));
+    ASSERT_EQ(show(), drawn);
+    EXPECT_LT(drawn->draws[1].model[10], pouch[10]);
+    EXPECT_GT(drawn->draws[3].model[14], log[14]);
+    EXPECT_EQ(drawn->draws[3].model[14], drawn->draws[4].model[14]);
+
+    auto second = packs.Of(neighbour.id);
+    second.slots[0] = {"stone", 1};
+    ASSERT_TRUE(packs.Set(neighbour.id, second));
+    const auto both = show();
+    ASSERT_TRUE(both);
+    ASSERT_EQ(both->draws.size(), 2u + GearDraws::kMaxDraws);
+    EXPECT_EQ(both->draws.back().key.instance_id, "worn_3");
+    EXPECT_EQ(both->draws.back().key.node_id, "pouch");
+    second.slots[0] = {};
+    ASSERT_TRUE(packs.Set(neighbour.id, second));
+    camera.Position = glm::vec3(glm::make_vec3(drawn->draws[1].model.data() + 12));
+    const auto close = show();
+    ASSERT_TRUE(close);
+    EXPECT_TRUE(std::ranges::none_of(close->draws, [](const auto& draw) {
+        return !draw.shadow_only && draw.key.node_id == "pouch";
+    })) << "pouch hides from the near eye";
+    const auto closePouch = std::ranges::find_if(
+        close->draws, [](const auto& draw) { return draw.key.node_id == "pouch"; });
+    ASSERT_NE(closePouch, close->draws.end());
+    EXPECT_TRUE(closePouch->shadow_only);
+    EXPECT_TRUE(closePouch->cast_shadow) << "near-eye clearance keeps the cast shadow";
+    camera.Position = glm::vec3(glm::make_vec3(drawn->draws[3].model.data() + 12));
+    const auto beside = show();
+    ASSERT_TRUE(beside);
+    EXPECT_EQ(beside, close) << "camera clearance flips shadow_only without rebuilding the list";
+    const auto visibleCount = static_cast<std::size_t>(
+        std::ranges::count_if(beside->draws, [](const auto& draw) { return !draw.shadow_only; }));
+    ASSERT_EQ(visibleCount, 2u) << "the log and its straps leave the eye view together";
+    const auto besidePouch = std::ranges::find_if(beside->draws, [](const auto& draw) {
+        return !draw.shadow_only && draw.key.node_id == "pouch";
+    });
+    ASSERT_NE(besidePouch, beside->draws.end());
+    const auto casters =
+        Luminumbra::Rendering::SelectStaticCasters(*beside, camera.Position, {40.0f, 32, 32});
+    std::size_t casterInstances = 0;
+    for (const auto& group : casters)
+        casterInstances += group.models.size();
+    EXPECT_EQ(casterInstances, beside->draws.size()) << "all worn parts still cast shadows";
+    camera.Position = {2.0f + static_cast<float>(GearDraws::kRange), 0.0f, 0.0f};
+    EXPECT_NE(show(), resting);
+    camera.Position.x += 0.01f;
+    EXPECT_EQ(show(), resting);
+    camera.Position = glm::vec3(0.0f);
+    EXPECT_NE(show(), resting);
+    ASSERT_TRUE(roster.Remove(other));
+    players.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+    EXPECT_EQ(show(), resting) << "the body left before its pack";
+}
+
+TEST(WornGearTest, VisitorGearFollowsTheCurrentRootAndSpine) {
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float step = 1.0f / 30.0f;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    body::BodyState state;
+    state.key = other;
+    state.position_mm[0] = 2000;
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    RecordingFigure model("visitor.lmesh", 0, 1.2f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    players.Update(scene, roster, kPlayer, 0.0f, step);
+
+    Luminumbra::world::BodyPacks packs;
+    auto pack = packs.Of(other.id);
+    pack.slots[0] = {"stone", 1};
+    pack.slots[1] = {"log", 1};
+    ASSERT_TRUE(packs.Set(other.id, pack));
+    const Camera camera(glm::vec3(0.0f));
+    const client::OwnBody own;
+    client::App::HeldDraws held(nullptr);
+    client::App::GearDraws gear;
+    const auto show = [&] {
+        gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+        return held.AddTo({});
+    };
+    const auto before = show();
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->draws.size(), 4u);
+    for (const auto& draw : before->draws)
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw));
+    const auto belt = before->draws[0].model;
+    const auto bounds = before->draws[0].world_bounds;
+    EXPECT_NEAR(belt[12], 2.0 + 1.2 * 0.11, 1e-5);
+    ASSERT_TRUE(roster.Remove(other));
+    ++state.tick;
+    state.position_mm[0] += 100;
+    state.pitch = 30 * 256;
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    players.Update(scene, roster, kPlayer, 0.5f * step, step);
+    ASSERT_EQ(show(), before);
+    EXPECT_NEAR(before->draws[0].model[12] - belt[12], 1.2 * 3.0, 1e-4);
+    EXPECT_NEAR(before->draws[1].model[6], 1.2 * 0.5, 1e-5);
+    players.Update(scene, roster, kPlayer, 0.5f * step, step);
+    ASSERT_EQ(show(), before);
+    const auto& pouch = before->draws[0];
+    const auto& back = before->draws[1];
+    const double shift = 0.05 + 1.2 * 3.0;
+    EXPECT_NEAR(pouch.model[12] - belt[12], shift, 1e-4);
+    EXPECT_NEAR(pouch.world_bounds.minimum[0] - bounds.minimum[0], shift, 1e-4);
+    EXPECT_NEAR(pouch.model[6], 0.0, 1e-5);
+    EXPECT_NEAR(back.model[6], 1.2 * 0.5, 1e-5) << "only the spine pitched";
+    EXPECT_NEAR(before->draws[2].model[6], 1.2 * std::sin(glm::radians(-12.0)), 1e-5);
+    pack.slots[1] = {};
+    ASSERT_TRUE(packs.Set(other.id, pack));
+    const auto remaining = show();
+    ASSERT_TRUE(remaining);
+    ASSERT_EQ(remaining->draws.size(), 1u);
+    EXPECT_EQ(remaining->draws.front().key.node_id, "pouch");
+    pack.slots[0] = {};
+    ASSERT_TRUE(packs.Set(other.id, pack));
+    EXPECT_FALSE(show());
+}
+
+TEST(WornGearTest, StancesAndMediaKeepGearUnshearedAboveGroundAndMatched) {
+    using client::App::GearDraws;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    client::App::PlayerStandIns players;
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    const client::OwnBody own;
+    const Camera camera(glm::vec3(0.0f, 1.5f, -4.0f));
+    Luminumbra::world::BodyPacks packs;
+    auto pack = packs.Of(other.id);
+    pack.slots[0] = {"berries", 20};
+    pack.slots[1] = {"log", 1};
+    ASSERT_TRUE(packs.Set(other.id, pack));
+
+    const auto checkOrthogonal = [](const Luminumbra::Rendering::StaticDraw& draw,
+                                    const char* label) {
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw)) << label;
+        const glm::dmat3 linear(glm::make_mat4(draw.model.data()));
+        const glm::dvec3 a = glm::normalize(linear[0]);
+        const glm::dvec3 b = glm::normalize(linear[1]);
+        const glm::dvec3 c = glm::normalize(linear[2]);
+        EXPECT_NEAR(glm::dot(a, b), 0.0, 1e-5) << label << " " << draw.key.node_id;
+        EXPECT_NEAR(glm::dot(a, c), 0.0, 1e-5) << label << " " << draw.key.node_id;
+        EXPECT_NEAR(glm::dot(b, c), 0.0, 1e-5) << label << " " << draw.key.node_id;
+        if (draw.key.node_id == "log" || draw.key.node_id == "straps") {
+            EXPECT_NEAR(glm::length(linear[0]), 1.0, 1e-5) << label << " " << draw.key.node_id;
+            EXPECT_NEAR(glm::length(linear[1]), 1.0, 1e-5) << label << " " << draw.key.node_id;
+            EXPECT_NEAR(glm::length(linear[2]), 1.0, 1e-5) << label << " " << draw.key.node_id;
+        }
+    };
+
+    using SnapshotPtr = std::shared_ptr<const Luminumbra::Rendering::StaticDrawSnapshot>;
+    const auto evalInto =
+        [&](std::uint8_t posture, body::SurfaceMode mode, const char* label, SnapshotPtr& result) {
+            body::BodyRegistry roster;
+            body::BodyState state;
+            state.key = other;
+            state.tick = 1;
+            state.position_mm = {2000, 0, 0};
+            state.yaw = 45 * 256;
+            state.posture = posture;
+            state.medium = static_cast<std::uint8_t>(mode);
+            ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+            players.Forget();
+            scene.clear();
+            players.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+
+            const glm::mat4 rootMat =
+                glm::translate(glm::mat4(1.0f), glm::vec3(2.0f, 0.0f, 0.0f)) *
+                glm::rotate(glm::mat4(1.0f), glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+            const auto localTorso = own.Torso(rootMat, state);
+            std::optional<client::App::FigureTorso> remoteTorso;
+            players.ForEachTorso(
+                scene,
+                [&](const body::BodyKey&, const client::App::FigureTorso& t) { remoteTorso = t; });
+            ASSERT_TRUE(remoteTorso.has_value()) << label;
+            for (int col = 0; col < 4; ++col)
+                for (int row = 0; row < 4; ++row)
+                    EXPECT_NEAR(localTorso.model[col][row], remoteTorso->model[col][row], 1e-4f)
+                        << label;
+            EXPECT_NEAR(localTorso.pelvis.bind.y, remoteTorso->pelvis.bind.y, 1e-5f) << label;
+            EXPECT_NEAR(localTorso.spine.bind.y, remoteTorso->spine.bind.y, 1e-5f) << label;
+
+            client::App::HeldDraws held(nullptr);
+            GearDraws gear;
+            gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+            const auto snap = held.AddTo({});
+            ASSERT_TRUE(snap) << label;
+            ASSERT_EQ(snap->draws.size(), 4u) << label;
+            for (const auto& draw : snap->draws) {
+                checkOrthogonal(draw, label);
+                EXPECT_GE(draw.world_bounds.minimum[1], 0.0) << label << " " << draw.key.node_id;
+            }
+            result = snap;
+        };
+    const auto evalCase = [&](std::uint8_t posture, body::SurfaceMode mode, const char* label) {
+        SnapshotPtr result;
+        evalInto(posture, mode, label, result);
+        return result;
+    };
+
+    const auto stand = evalCase(0, body::SurfaceMode::Dry, "stand_dry");
+    const auto jump = evalCase(0, body::SurfaceMode::Air, "jump_air");
+    const auto wade = evalCase(0, body::SurfaceMode::Wade, "wade");
+    if (HasFatalFailure())
+        return;
+    // Jumping and wading stay upright, identical to dry standing.
+    for (std::size_t i = 0; i < 4u; ++i) {
+        EXPECT_NEAR(jump->draws[i].model[13], stand->draws[i].model[13], 1e-4);
+        EXPECT_NEAR(wade->draws[i].model[13], stand->draws[i].model[13], 1e-4);
+    }
+
+    const auto crouch = evalCase(1, body::SurfaceMode::Dry, "crouch_dry");
+    const auto crouchJump = evalCase(1, body::SurfaceMode::Air, "crouch_air");
+    const auto crouchWade = evalCase(1, body::SurfaceMode::Wade, "crouch_wade");
+    if (HasFatalFailure())
+        return;
+    EXPECT_LT(crouch->draws[0].model[13], stand->draws[0].model[13] - 0.2);
+    EXPECT_GT(crouch->draws[0].model[13], 0.5);
+    for (std::size_t i = 0; i < 4u; ++i) {
+        EXPECT_NEAR(crouchJump->draws[i].model[13], crouch->draws[i].model[13], 1e-4);
+        EXPECT_NEAR(crouchWade->draws[i].model[13], crouch->draws[i].model[13], 1e-4);
+    }
+
+    const auto prone = evalCase(2, body::SurfaceMode::Dry, "prone");
+    const auto swim = evalCase(0, body::SurfaceMode::Swim, "swim");
+    const auto crouchSwim = evalCase(1, body::SurfaceMode::Swim, "crouch_swim");
+    if (HasFatalFailure())
+        return;
+    // Prone and swim lay flat identically, and crouch+swim does not squash the flat body.
+    for (std::size_t i = 0; i < 4u; ++i) {
+        EXPECT_NEAR(swim->draws[i].model[13], prone->draws[i].model[13], 1e-4);
+        EXPECT_NEAR(crouchSwim->draws[i].model[13], prone->draws[i].model[13], 1e-4);
+    }
+}
+
+TEST(WornGearTest, DrawCapPrioritizesWorldHeldAndNearestWearersAndValidatesMatrices) {
+    using client::App::GearDraws;
+    using client::App::HeldDraws;
+    using Luminumbra::Rendering::StaticDraw;
+    using Luminumbra::Rendering::StaticDrawSnapshot;
+
+    const std::array boxes{client::App::StandInBox{{}, {0.1f, 0.1f, 0.1f}}};
+    const auto baseMesh = client::App::StandInMesh("cap/mesh", boxes);
+    const auto baseMat = client::App::StandInMaterial(
+        "cap/mat", {0.5, 0.5, 0.5}, 0.8, Luminumbra::Rendering::StaticGrain::Unset);
+    StaticDraw proto = client::App::StandInDraw("box", baseMesh, baseMat);
+    proto.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    proto.world_bounds = {{-0.1, -0.1, -0.1}, {0.1, 0.1, 0.1}};
+
+    const auto makeWorld = [&](std::size_t count) {
+        auto snap = std::make_shared<StaticDrawSnapshot>();
+        snap->revision = 1;
+        snap->draws.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            auto draw = proto;
+            draw.key.instance_id = "world";
+            draw.key.primitive_index = static_cast<std::uint32_t>(i);
+            snap->draws.push_back(std::move(draw));
+        }
+        return snap;
+    };
+
+    // Far player joins before near player; nearest player must win the limited budget.
+    constexpr body::BodyKey farBody{body::BodyKind::Avatar, 10, 1};
+    constexpr body::BodyKey nearBody{body::BodyKind::Avatar, 11, 1};
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    {
+        body::BodyState s;
+        s.key = farBody;
+        s.position_mm = {15000, 0, 0};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(s, {})));
+        s.key = nearBody;
+        s.position_mm = {2000, 0, 0};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(s, {})));
+    }
+    client::App::PlayerStandIns players;
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    players.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+
+    Luminumbra::world::BodyPacks packs;
+    auto full = packs.Of(farBody.id);
+    full.slots[0] = {"berries", 2};
+    full.slots[1] = {"log", 1};
+    ASSERT_TRUE(packs.Set(farBody.id, full));
+    ASSERT_TRUE(packs.Set(nearBody.id, full));
+
+    const Camera camera(glm::vec3(0.0f));
+    const client::OwnBody own;
+    client::App::KitGroundDraws ground;
+    HeldDraws held(nullptr);
+    GearDraws gear;
+
+    // 5 slots left: 1 held item + 4 draws for the nearest wearer; far wearer is dropped cleanly.
+    const auto worldTight = makeWorld(HeldDraws::kDrawLimit - 5);
+    held.Update({{.id = 77, .type = 1, .position = {1.0, 1.0, 1.0}}}, ground);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    const auto tight = held.AddTo(worldTight);
+    ASSERT_TRUE(tight);
+    ASSERT_EQ(tight->draws.size(), HeldDraws::kDrawLimit);
+    EXPECT_EQ(tight->draws[HeldDraws::kDrawLimit - 5].key.instance_id, "held_77");
+    for (std::size_t i = HeldDraws::kDrawLimit - 4; i < HeldDraws::kDrawLimit; ++i) {
+        EXPECT_EQ(tight->draws[i].key.instance_id, "worn_11") << "nearest wearer wins";
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(tight->draws[i]));
+    }
+    // Warm frame movement at the cap must reuse the snapshot without overflowing or crashing.
+    held.Update({{.id = 77, .type = 1, .position = {1.5, 1.0, 1.0}}}, ground);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    const auto movedTight = held.AddTo(worldTight);
+    ASSERT_EQ(movedTight, tight);
+    EXPECT_EQ(movedTight->draws.size(), HeldDraws::kDrawLimit);
+    EXPECT_NEAR(movedTight->draws[HeldDraws::kDrawLimit - 5].model[12], 1.5, 1e-6);
+
+    // Full world at kDrawLimit and above kDrawLimit: held and worn never overflow kDrawLimit.
+    const auto worldCap = makeWorld(HeldDraws::kDrawLimit);
+    const auto atCap = held.AddTo(worldCap);
+    ASSERT_TRUE(atCap);
+    EXPECT_EQ(atCap->draws.size(), HeldDraws::kDrawLimit);
+    held.Update({{.id = 77, .type = 1, .position = {2.0, 1.0, 1.0}}}, ground);
+    const auto movedCap = held.AddTo(worldCap);
+    ASSERT_EQ(movedCap, atCap);
+    EXPECT_EQ(movedCap->draws.size(), HeldDraws::kDrawLimit);
+    const auto oversized = makeWorld(HeldDraws::kDrawLimit + 3);
+    const auto overCap = held.AddTo(oversized);
+    ASSERT_TRUE(overCap);
+    EXPECT_TRUE(overCap->draws.empty()) << "one oversized placement cannot be split";
+    EXPECT_EQ(held.AddTo(oversized), overCap);
+
+    HeldDraws emptyHands(nullptr);
+    const auto partial = makeWorld(HeldDraws::kDrawLimit + 3);
+    for (auto it = partial->draws.end() - 5; it != partial->draws.end(); ++it)
+        it->key.instance_id = "tail";
+    const auto prefix = emptyHands.AddTo(partial);
+    ASSERT_TRUE(prefix);
+    ASSERT_EQ(prefix->draws.size(), HeldDraws::kDrawLimit - 2);
+    EXPECT_EQ(prefix->draws.back().key.instance_id, "world");
+    EXPECT_EQ(emptyHands.AddTo(partial), prefix);
+    EXPECT_EQ(partial->draws.size(), HeldDraws::kDrawLimit + 3);
+
+    // Only 2 slots left: held item takes 1, 4-draw outfit is not split.
+    const auto noSplit = held.AddTo(makeWorld(HeldDraws::kDrawLimit - 2));
+    ASSERT_TRUE(noSplit);
+    EXPECT_EQ(noSplit->draws.size(), HeldDraws::kDrawLimit - 1);
+    EXPECT_EQ(noSplit->draws.back().key.instance_id, "held_77");
+
+    // Hard wearer cap: more than kMaxWearers players yields only the nearest kMaxWearers.
+    {
+        body::BodyRegistry crowd;
+        Luminumbra::world::BodyPacks crowdPacks;
+        for (std::uint64_t i = 0; i < GearDraws::kMaxWearers + 6; ++i) {
+            body::BodyState s;
+            s.key = {body::BodyKind::Avatar, 100 + i, 1};
+            // Reverse distance order so later joiners are closer.
+            const std::int64_t distMm =
+                static_cast<std::int64_t>((GearDraws::kMaxWearers + 6 - i) * 400);
+            s.position_mm = {distMm, 0, 0};
+            ASSERT_TRUE(crowd.Add(body::BodyEntry(s, {})));
+            auto p = crowdPacks.Of(s.key.id);
+            p.slots[0] = {"berries", 1};
+            ASSERT_TRUE(crowdPacks.Set(s.key.id, p));
+        }
+        entt::registry crowdScene;
+        client::App::PlayerStandIns crowdPlayers;
+        ASSERT_TRUE(crowdPlayers.Prepare(root.path(), error)) << error;
+        crowdPlayers.Update(crowdScene, crowd, kPlayer, 0.0f, 1.0f / 30.0f);
+        HeldDraws crowdHeld(nullptr);
+        GearDraws crowdGear;
+        crowdGear.Frame(crowdHeld, &crowdPacks, camera, nullptr, own, &crowdPlayers, crowdScene);
+        const auto capped = crowdHeld.AddTo({});
+        ASSERT_TRUE(capped);
+        ASSERT_EQ(capped->draws.size(), GearDraws::kMaxWearers);
+        std::set<std::string> expected;
+        for (std::size_t i = 0; i < GearDraws::kMaxWearers; ++i)
+            expected.insert("worn_" + std::to_string(106 + i));
+        for (const auto& draw : capped->draws)
+            EXPECT_EQ(expected.erase(draw.key.instance_id), 1u);
+        EXPECT_TRUE(expected.empty());
+    }
+
+    // HeldDraws::Wear guards null model, singular/NaN matrices, mirrored winding, and duplicate
+    // IDs.
+    HeldDraws direct(nullptr);
+    const auto partA = std::make_shared<const StaticDraw>(proto);
+    auto protoB = proto;
+    protoB.key.node_id = "extra";
+    const auto partB = std::make_shared<const StaticDraw>(protoB);
+    direct.BeginWear();
+    direct.Wear(5, nullptr, glm::dmat4(1.0));
+    direct.Wear(5, partA, glm::scale(glm::dmat4(1.0), glm::dvec3(0.0)));
+    glm::dmat4 nanMat(1.0);
+    nanMat[3][0] = std::numeric_limits<double>::quiet_NaN();
+    direct.Wear(5, partA, nanMat);
+    const glm::dmat4 mirrored = glm::scale(glm::dmat4(1.0), glm::dvec3(-1.0, 1.0, 1.0));
+    direct.Wear(5, partA, mirrored);
+    direct.Wear(6, partA, glm::dmat4(1.0));
+    // Non-contiguous duplicate body 5 and duplicate node key on body 6 must not create duplicates.
+    direct.Wear(6, partA, glm::dmat4(1.0));
+    direct.Wear(5, partB, glm::dmat4(1.0));
+    const auto checked = direct.AddTo({});
+    ASSERT_TRUE(checked);
+    ASSERT_EQ(checked->draws.size(), 2u);
+    EXPECT_TRUE(checked->draws[0].reverse_front_face) << "mirrored matrix flips front face";
+    EXPECT_FALSE(checked->draws[1].reverse_front_face);
+    std::set<std::tuple<std::string, std::string, std::uint32_t>> keys;
+    for (const auto& draw : checked->draws) {
+        EXPECT_NO_THROW(Luminumbra::Rendering::Rhi::StaticScenes::validate_draw(draw));
+        EXPECT_TRUE(
+            keys.emplace(draw.key.instance_id, draw.key.node_id, draw.key.primitive_index).second);
+    }
+}
+
+TEST(WornGearTest, ShownLocalKitDrivesBothMountsAndRetiresOnSwap) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    PlayedWorld world;
+    world.Tick(60);
+    auto& player = *world.player();
+    player.Present(1.0f);
+    ASSERT_TRUE(player.Walking() && player.View());
+    const auto pack = world.root() / "tester";
+    std::filesystem::create_directories(pack);
+    Luminumbra::BodyKitFixture::WriteAnimatedBiped(pack, {"idle"});
+    ASSERT_TRUE(process_gltf_checked((pack / "rig.gltf").string(), (pack / "rig.lmesh").string()));
+    std::filesystem::remove(pack / "rig.gltf");
+    std::filesystem::remove(pack / "rig.body_rig_source.json");
+    std::ofstream(pack / client::kCharacterPackFile)
+        << R"({"schema":"luminumbra.character_pack.v1","race":"tester","scale":1.25,)"
+        << R"("roles":{"player":{"kit":"rig.body_rig.manifest.json"}}})";
+    client::CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(pack, luminumbra::game::RaceBodies{}, errors))
+        << (errors.empty() ? "" : errors.front());
+    const auto* figure = models.Find("tester", client::CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+    const auto pipeline = std::make_unique<Luminumbra::Rendering::RenderPipeline>();
+    entt::registry scene;
+    client::OwnBody own;
+    own.Present(scene, *pipeline, models, "tester", player, 0.5f);
+    const auto key = player.State().key;
+    ASSERT_TRUE(own.ShownIn(scene, key));
+    EXPECT_FALSE(own.ShownIn(scene, {body::BodyKind::Avatar, key.id, 2}));
+    const auto visible = scene.view<AnimationPlayerComponent>();
+    ASSERT_EQ(visible.size(), 1u);
+    const auto& palette = scene.get<AnimationPlayerComponent>(visible.front()).palette;
+    const auto rig = figure->Torso(glm::mat4(1.0f), {});
+    ASSERT_GE(rig.pelvis.joint, 0);
+    ASSERT_GE(rig.spine.joint, 0);
+    ASSERT_LT(static_cast<std::size_t>(rig.pelvis.joint), palette.size() / 16);
+    ASSERT_LT(static_cast<std::size_t>(rig.spine.joint), palette.size() / 16);
+    const auto hip = glm::make_mat4(palette.data() + rig.pelvis.joint * 16);
+    const auto spine = glm::make_mat4(palette.data() + rig.spine.joint * 16);
+    ASSERT_NEAR(std::abs(hip[0].z), std::sin(glm::radians(5.0f)), 1e-3f);
+
+    Luminumbra::world::BodyPacks packs;
+    auto contents = packs.Of(key.id);
+    contents.slots[0] = {"berries", 20};
+    contents.slots[1] = {"log", 1};
+    ASSERT_TRUE(packs.Set(key.id, contents));
+    client::App::GearDraws gear;
+    client::App::HeldDraws held(nullptr);
+    gear.Frame(held, &packs, world.camera(), &player, own, nullptr, scene, figure);
+    const auto drawn = held.AddTo({});
+    ASSERT_TRUE(drawn);
+    ASSERT_EQ(drawn->draws.size(), 4u);
+    for (const auto& draw : drawn->draws)
+        EXPECT_TRUE(draw.cast_shadow) << draw.key.node_id;
+    const auto model = glm::scale(player.View()->model, glm::vec3(1.25f));
+    const auto check = [&](const char* node, const glm::mat4& expected) {
+        const auto part = std::ranges::find_if(
+            drawn->draws, [&](const auto& draw) { return draw.key.node_id == node; });
+        ASSERT_NE(part, drawn->draws.end());
+        for (std::size_t i = 0; i < 16; ++i)
+            EXPECT_NEAR(part->model[i], glm::value_ptr(expected)[i], 1e-3) << node << i;
+    };
+    check("pouch",
+          glm::scale(glm::translate(model * hip, glm::vec3(0.11f, 0.95f, 0.175f)),
+                     glm::vec3(1.0f, 1.0f, 1.3f)));
+    check("pack", glm::translate(model * spine, glm::vec3(0, 1.205f, -0.19f)));
+
+    entt::registry next;
+    const auto decoy = next.create();
+    ASSERT_EQ(decoy, visible.front());
+    next.emplace<Luminumbra::Components::TransformComponent>(decoy);
+    next.emplace<Luminumbra::Components::SkinnedMeshComponent>(decoy).meshPath = "foreign";
+    next.emplace<AnimationPlayerComponent>(decoy).skeleton = &figure->skeleton();
+    EXPECT_FALSE(own.ShownIn(next));
+    own.Present(next, *pipeline, models, "tester", player, 0.5f);
+    EXPECT_TRUE(scene.storage<AnimationPlayerComponent>().empty());
+    EXPECT_TRUE(own.ShownIn(next, key));
+    ASSERT_EQ(next.storage<AnimationPlayerComponent>().size(), 2u);
+    own.Hide(next, *pipeline);
+    EXPECT_FALSE(own.Hand());
+    EXPECT_FALSE(own.Shown());
+    EXPECT_EQ(next.storage<AnimationPlayerComponent>().size(), 1u);
+    ASSERT_TRUE(next.valid(decoy));
+    EXPECT_EQ(next.get<Luminumbra::Components::SkinnedMeshComponent>(decoy).meshPath, "foreign");
+}
+
+TEST(WornGearTest, PronePouchClearsBothArmsAndTimberOnEitherSide) {
+    namespace anim = luminumbra::animation;
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    client::App::PlayerStandIns players;
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    body::BodyRegistry roster;
+    body::BodyState state;
+    state.key = {body::BodyKind::Avatar, 2, 1};
+    state.posture = 2;
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    players.Update(scene, roster, kPlayer, 0.0f, 0.0f);
+    anim::SkinnedMeshAsset boxes;
+    const auto path = root.path() / "player_stand_in.lmesh";
+    ASSERT_TRUE(anim::LoadSkinnedMeshAsset(path.string(), boxes));
+    // Project the actual idle arm vertices through the prone pose.
+    std::optional<client::App::FigureTorso> torso;
+    players.ForEachTorso(scene, [&](auto, const auto& t) { torso = t; });
+    ASSERT_TRUE(torso);
+    float end = std::numeric_limits<float>::max();
+    for (const auto& v : boxes.vertices) {
+        const auto joint = v.joints[0];
+        ASSERT_LT(joint, boxes.joints.size());
+        const auto name = boxes.joints[joint].nameHash;
+        if (name != anim::HashJointName("stand_in_arm_a") &&
+            name != anim::HashJointName("stand_in_arm_b"))
+            continue;
+        ASSERT_LT(joint, torso->palette.size() / 16);
+        const auto pose = glm::make_mat4(torso->palette.data() + 16 * joint);
+        const auto point = torso->model * pose * glm::vec4(glm::make_vec3(v.pos), 1);
+        end = (std::min)(end, point.z);
+    }
+    ASSERT_NEAR(end, -0.07f, 1e-4f);
+    const client::OwnBody own;
+    const Camera camera(glm::vec3(0, 2, -3));
+    for (const auto& [pouch, log] : {std::pair{0, 1}, std::pair{0, 2}, std::pair{1, 5}}) {
+        Luminumbra::world::BodyPacks packs;
+        auto pack = packs.Of(state.key.id);
+        pack.slots[pouch] = {"berries", 20};
+        pack.slots[log] = {"log", 1};
+        ASSERT_TRUE(packs.Set(state.key.id, pack));
+        client::App::GearDraws gear;
+        client::App::HeldDraws held(nullptr);
+        gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+        const auto snapshot = held.AddTo({});
+        ASSERT_TRUE(snapshot);
+        ASSERT_EQ(snapshot->draws.size(), 4u);
+        const auto bag = std::ranges::find_if(
+            snapshot->draws, [](const auto& draw) { return draw.key.node_id == "pouch"; });
+        ASSERT_NE(bag, snapshot->draws.end());
+        EXPECT_LT(bag->world_bounds.maximum[2], end);
+        EXPECT_GE(bag->world_bounds.minimum[1], 0.0);
+        for (const auto& draw : snapshot->draws) {
+            if (draw.key.node_id == "log" || draw.key.node_id == "straps") {
+                EXPECT_LT(bag->world_bounds.maximum[2], draw.world_bounds.minimum[2]);
+            }
+        }
+    }
+
+    RecordingFigure unbound("no_roles.lmesh", 0, 1.0f);
+    unbound.RemoveMounts();
+    OneFigure source;
+    source.figure = &unbound;
+    players.UseFigures(&source);
+    players.Update(scene, roster, kPlayer, 0.0f, 0.0f);
+    torso.reset();
+    players.ForEachTorso(scene, [&](auto, const auto& t) { torso = t; });
+    ASSERT_TRUE(torso);
+    EXPECT_NEAR(torso->model[2].y, -1.0f, 1e-5f);
+    EXPECT_NEAR(torso->model[3].y, 0.15f, 1e-5f);
+    EXPECT_TRUE(torso->palette.empty());
+    players.UseFigures(nullptr);
+}
+
+TEST(WornGearTest, InvalidHeldPrimitiveRejectsWholeItemAndRecovers) {
+    const std::array boxes{client::App::StandInBox{{}, {0.1f, 0.1f, 0.1f}}};
+    const auto mesh = client::App::StandInMesh("tool", boxes);
+    const auto mat = client::App::StandInMaterial(
+        "steel", {0.5, 0.5, 0.5}, 0.8, Luminumbra::Rendering::StaticGrain::Unset);
+    auto model = std::make_shared<Luminumbra::Rendering::StaticDrawSnapshot>();
+    model->draws.push_back(client::App::StandInDraw("handle", mesh, mat));
+    model->draws.push_back(client::App::StandInDraw("head", mesh, mat));
+    model->draws.back().model[12] = 2.0;
+    client::App::KitPlacement placement;
+    placement.draws = model;
+    client::App::KitGroundDraws ground;
+    ground.Track(7, placement);
+    client::App::HeldDraws held(nullptr);
+    const auto frame = [&](double x) {
+        held.Update({{.id = 7, .type = 1, .position = {x, 1, 1}},
+                     {.id = 8, .type = 2, .position = {5, 1, 1}}},
+                    ground);
+        return held.AddTo({});
+    };
+    const auto good = frame(1.0);
+    ASSERT_TRUE(good);
+    ASSERT_EQ(good->draws.size(), 3u);
+    for (const double x : {999999.0, std::numeric_limits<double>::quiet_NaN()}) {
+        const auto rejected = frame(x);
+        ASSERT_TRUE(rejected);
+        ASSERT_EQ(rejected->draws.size(), 1u);
+        EXPECT_EQ(rejected->draws.front().key.instance_id, "held_8");
+    }
+    const auto back = frame(3.0);
+    ASSERT_TRUE(back);
+    ASSERT_EQ(back->draws.size(), 3u);
+    EXPECT_DOUBLE_EQ(back->draws[0].model[12], 3.0);
+    EXPECT_DOUBLE_EQ(back->draws[1].model[12], 5.0);
+}
+
+TEST(WornGearTest, SharedRigSurvivesSceneCollisionAndDistanceCrossing) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    constexpr body::BodyKey a{body::BodyKind::Avatar, 2, 1};
+    constexpr body::BodyKey b{body::BodyKind::Avatar, 3, 1};
+    RecordingFigure model("shared.lmesh", 0, 1.0f);
+    OneFigure source;
+    source.figure = &model;
+    client::App::PlayerStandIns players;
+    players.UseFigures(&source);
+    const auto show = [&](entt::registry& scene, int x, int y, unsigned tick) {
+        body::BodyRegistry roster;
+        for (const auto key : {a, b}) {
+            if (key == a && !x)
+                continue;
+            body::BodyState state;
+            state.key = key;
+            state.tick = tick;
+            state.position_mm[0] = key == a ? x : y;
+            ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+        }
+        players.Update(scene, roster, kPlayer, 0.0f, 0.0f);
+    };
+    entt::registry old;
+    show(old, 6000, 7000, 1);
+    ASSERT_EQ(old.storage<AnimationPlayerComponent>().size(), 2u);
+    {
+        entt::registry scene;
+        const auto decoy = scene.create();
+        ASSERT_TRUE(old.valid(decoy));
+        scene.emplace<TransformComponent>(decoy).position.x = 90.0f;
+        scene.emplace<SkinnedMeshComponent>(decoy).meshPath = "decoy";
+        scene.emplace<AnimationPlayerComponent>(decoy).skeleton = &model.skeleton();
+        show(scene, 2000, 4000, 1);
+        EXPECT_TRUE(old.storage<AnimationPlayerComponent>().empty());
+        ASSERT_EQ(scene.storage<AnimationPlayerComponent>().size(), 3u);
+        EXPECT_FLOAT_EQ(scene.get<TransformComponent>(decoy).position.x, 90.0f);
+        EXPECT_EQ(scene.get<SkinnedMeshComponent>(decoy).meshPath, "decoy");
+
+        Luminumbra::world::BodyPacks packs;
+        for (const auto key : {a, b}) {
+            auto pack = packs.Of(key.id);
+            pack.slots[0] = {"berries", 1};
+            ASSERT_TRUE(packs.Set(key.id, pack));
+        }
+        const Camera camera(glm::vec3(0.0f));
+        const client::OwnBody own;
+        client::App::GearDraws gear;
+        client::App::HeldDraws held(nullptr);
+        client::App::KitGroundDraws ground;
+        auto world = std::make_shared<Luminumbra::Rendering::StaticDrawSnapshot>();
+        world->draws.emplace_back().key.instance_id = "fixed";
+        const auto frame = [&] {
+            gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+            return held.AddTo(world);
+        };
+        held.Update({{.id = 7, .type = 1}, {.id = 8, .type = 1}}, ground);
+        const auto first = frame();
+        ASSERT_TRUE(first);
+        ASSERT_EQ(first->draws.size(), 5u);
+        EXPECT_EQ(first->equipment_count, 4u);
+        const auto check = [&](double ax, double bx) {
+            for (const auto& draw : first->draws) {
+                if (draw.key.instance_id == "worn_2") {
+                    EXPECT_NEAR(draw.model[12], ax + 0.11, 1e-5);
+                }
+                if (draw.key.instance_id == "worn_3") {
+                    EXPECT_NEAR(draw.model[12], bx + 0.11, 1e-5);
+                }
+            }
+        };
+        check(2, 4);
+        for (const auto& draw : first->draws) {
+            if (draw.key.instance_id == "worn_2") {
+                EXPECT_EQ(draw.motion_generation, a.generation);
+            }
+        }
+        std::vector<std::string> ids;
+        for (const auto& draw : first->draws)
+            ids.push_back(draw.key.instance_id);
+        ASSERT_EQ(std::ranges::count(ids, "worn_2"), 1);
+        ASSERT_EQ(std::ranges::count(ids, "worn_3"), 1);
+        show(scene, 4000, 2000, 2);
+        ASSERT_EQ(frame(), first);
+        check(4, 2);
+        held.Update({{.id = 8, .type = 1}, {.id = 7, .type = 1, .position = {9, 0, 0}}}, ground);
+        ASSERT_EQ(frame(), first);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            EXPECT_EQ(first->draws[i].key.instance_id, ids[i]);
+            if (ids[i] == "held_7") {
+                EXPECT_DOUBLE_EQ(first->draws[i].model[12], 9.0);
+            }
+        }
+        show(scene, 0, 2000, 3);
+        ASSERT_EQ(scene.storage<AnimationPlayerComponent>().size(), 2u);
+        ASSERT_TRUE(scene.valid(decoy));
+        EXPECT_FLOAT_EQ(scene.get<TransformComponent>(decoy).position.x, 90.0f);
+        EXPECT_EQ(players.size(), 1u);
+    }
+    // The new registry can die first.
+    players.Forget();
+    EXPECT_EQ(players.size(), 0u);
+}
+
+TEST(WornGearTest, StandInTeardownSceneSwapAndReloadNeverUseStalePointers) {
+    using client::App::GearDraws;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    constexpr float step = 1.0f / 30.0f;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    body::BodyState state;
+    state.key = other;
+    state.position_mm = {2000, 0, 0};
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+
+    Luminumbra::world::BodyPacks packs;
+    auto pack = packs.Of(other.id);
+    pack.slots[0] = {"berries", 1};
+    pack.slots[1] = {"log", 1};
+    ASSERT_TRUE(packs.Set(other.id, pack));
+
+    const Camera camera(glm::vec3(0.0f));
+    const client::OwnBody own;
+    client::App::HeldDraws held(nullptr);
+    GearDraws gear;
+    client::App::PlayerStandIns players; // no Prepare(): m_mesh is empty
+
+    {
+        RecordingFigure model("ephemeral.lmesh", 0, 1.0f);
+        OneFigure source;
+        source.figure = &model;
+        players.UseFigures(&source);
+        players.Update(scene, roster, kPlayer, 0.0f, step);
+        ASSERT_EQ(players.size(), 1u);
+        gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+        const auto active = held.AddTo({});
+        ASSERT_TRUE(active);
+        ASSERT_EQ(active->draws.size(), 4u);
+
+        // Detach before destroying `source` and `model`.
+        players.UseFigures(nullptr);
+        EXPECT_TRUE(scene.storage<luminumbra::animation::AnimationPlayerComponent>().empty());
+        EXPECT_TRUE(scene.storage<Luminumbra::Components::SkinnedMeshComponent>().empty());
+        EXPECT_EQ(players.size(), 0u);
+    }
+    // Skipped frame before Update(): ForEachTorso must skip detached figures without UAF.
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_FALSE(held.AddTo({}));
+    // A subsequent update with no replacement remains empty.
+    players.Update(scene, roster, kPlayer, 0.0f, step);
+    EXPECT_EQ(players.size(), 0u);
+    EXPECT_TRUE(scene.storage<Luminumbra::Components::TransformComponent>().empty());
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_FALSE(held.AddTo({}));
+
+    // Model reload while PlayerFigureSource pointer stays the same, without calling Update() yet.
+    using luminumbra::animation::AnimationPlayerComponent;
+    std::optional<RecordingFigure> model;
+    model.emplace("first.lmesh", 0, 1.0f);
+    OneFigure reloadable;
+    reloadable.figure = &*model;
+    players.UseFigures(&reloadable);
+    players.Update(scene, roster, kPlayer, 0.0f, step);
+    ASSERT_EQ(players.size(), 1u);
+    const auto entity = *scene.view<AnimationPlayerComponent>().begin();
+    const auto& animation = scene.get<AnimationPlayerComponent>(entity);
+    std::weak_ptr<const luminumbra::animation::Skeleton> old = model->SkeletonOwner();
+    // Reuse the exact model address. The bound rig still belongs to the scene.
+    model.emplace("second.lmesh", 1, 1.1f);
+    reloadable.figure = &*model;
+    ASSERT_FALSE(old.expired());
+    ASSERT_EQ(animation.skeleton, old.lock().get());
+    std::vector<float> palette;
+    luminumbra::animation::ComputeJointPalette(*animation.skeleton, animation.pose, palette);
+    EXPECT_EQ(palette, animation.palette);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_FALSE(held.AddTo({})) << "stale cached figure skipped until Update() re-dresses";
+    players.Update(scene, roster, kPlayer, 0.0f, step);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_TRUE(old.expired());
+    EXPECT_EQ(animation.skeleton, &model->skeleton());
+    EXPECT_EQ(scene.get<Luminumbra::Components::SkinnedMeshComponent>(entity).meshPath,
+              "second.lmesh");
+    const auto redressed = held.AddTo({});
+    ASSERT_TRUE(redressed);
+    EXPECT_EQ(redressed->draws.size(), 4u);
+
+    // Scene swap without Forget(): entity handles in an unrelated registry are never read.
+    entt::registry swappedScene;
+    const auto decoy = swappedScene.create();
+    swappedScene.emplace<Luminumbra::Components::TransformComponent>(decoy);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, swappedScene);
+    EXPECT_FALSE(held.AddTo({}));
+    players.Update(swappedScene, roster, kPlayer, 0.0f, step);
+    EXPECT_TRUE(swappedScene.valid(decoy)) << "foreign entity in swapped scene is untouched";
+    gear.Frame(held, &packs, camera, nullptr, own, &players, swappedScene);
+    const auto recovered = held.AddTo({});
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->draws.size(), 4u);
+}
+
+TEST(WornGearTest, WideFovClearanceHidesFromEyeKeepsShadowsAndHysteresisStopsThrashing) {
+    using client::App::GearDraws;
+    constexpr body::BodyKey other{body::BodyKind::Avatar, 2, 1};
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    entt::registry scene;
+    body::BodyRegistry roster;
+    body::BodyState state;
+    state.key = other;
+    state.position_mm = {2000, 0, 0};
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    client::App::PlayerStandIns players;
+    std::string error;
+    ASSERT_TRUE(players.Prepare(root.path(), error)) << error;
+    players.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+
+    Luminumbra::world::BodyPacks packs;
+    auto pack = packs.Of(other.id);
+    pack.slots[0] = {"berries", 1};
+    ASSERT_TRUE(packs.Set(other.id, pack));
+
+    Camera camera(glm::vec3(0.0f));
+    const client::OwnBody own;
+    client::App::HeldDraws held(nullptr);
+    GearDraws gear;
+
+    // First read the pouch centre from a safe distance.
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene, nullptr, 16.0 / 9.0);
+    const auto farSnap = held.AddTo({});
+    ASSERT_TRUE(farSnap);
+    ASSERT_EQ(farSnap->draws.size(), 1u);
+    EXPECT_FALSE(farSnap->draws[0].shadow_only);
+    const glm::vec3 pouchPos(glm::make_vec3(farSnap->draws[0].model.data() + 12));
+    const double halfX = 0.5 * (farSnap->draws[0].world_bounds.maximum[0] -
+                                farSnap->draws[0].world_bounds.minimum[0]);
+
+    // Place camera at AABB distance = 1.9 * near: safe at default 45 deg 16:9, but clips near
+    // plane corners at 90 deg 21:9.
+    const float nearPlane = camera.GetNearPlane();
+    camera.Position = pouchPos + glm::vec3(static_cast<float>(halfX + 1.9 * nearPlane), 0.0f, 0.0f);
+    camera.Zoom = 45.0f;
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene, nullptr, 16.0 / 9.0);
+    const auto narrowSnap = held.AddTo({});
+    ASSERT_TRUE(narrowSnap);
+    ASSERT_EQ(narrowSnap->draws.size(), 1u);
+    EXPECT_FALSE(narrowSnap->draws[0].shadow_only) << "45 deg 16:9 clears at 1.9 * near";
+
+    const auto nearEye = camera.Position;
+    camera.Position = pouchPos + glm::vec3(static_cast<float>(halfX + 2.5 * nearPlane), 0, 0);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene, nullptr, 4.0);
+    ASSERT_EQ(held.AddTo({}), narrowSnap);
+    EXPECT_FALSE(narrowSnap->draws.front().shadow_only);
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene, nullptr, 8.0);
+    ASSERT_EQ(held.AddTo({}), narrowSnap);
+    EXPECT_TRUE(narrowSnap->draws.front().shadow_only);
+    camera.Position = nearEye;
+    camera.Zoom = 90.0f;
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene, nullptr, 21.0 / 9.0);
+    const auto wideSnap = held.AddTo({});
+    ASSERT_TRUE(wideSnap);
+    ASSERT_EQ(wideSnap->draws.size(), 1u);
+    EXPECT_TRUE(wideSnap->draws[0].shadow_only) << "90 deg 21:9 hides near-plane corner hazard";
+    EXPECT_TRUE(wideSnap->draws[0].cast_shadow) << "visitor gear still casts shadows";
+
+    // Reusable scratch overload matches SelectStaticCasters and includes shadow_only casters.
+    Luminumbra::Rendering::StaticCasterScratch scratch;
+    std::vector<Luminumbra::Rendering::StaticCasterGroup> reused;
+    const Luminumbra::Rendering::StaticCasterBudget budget{40.0f, 16, 16};
+    Luminumbra::Rendering::SelectStaticCasters(*wideSnap, camera.Position, budget, scratch, reused);
+    const auto direct =
+        Luminumbra::Rendering::SelectStaticCasters(*wideSnap, camera.Position, budget);
+    ASSERT_EQ(reused.size(), 1u);
+    ASSERT_EQ(direct.size(), 1u);
+    EXPECT_EQ(reused[0].models.size(), direct[0].models.size());
+
+    // Range hysteresis: active wearer stays until > kRange (40 m), and does not pop back in
+    // until <= kEnterRange (38 m).
+    camera.Zoom = 45.0f;
+    camera.Position = {2.0f + 39.5f, 0.0f, 0.0f};
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_TRUE(held.AddTo({})) << "active wearer stays within leave range (40 m)";
+    camera.Position = {2.0f + 40.5f, 0.0f, 0.0f};
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_FALSE(held.AddTo({})) << "leaves past 40 m";
+    camera.Position = {2.0f + 39.0f, 0.0f, 0.0f};
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_FALSE(held.AddTo({})) << "hysteresis prevents re-entry above 38 m";
+    camera.Position = {2.0f + 37.5f, 0.0f, 0.0f};
+    gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_TRUE(held.AddTo({})) << "re-enters at or below 38 m";
 }
 
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told

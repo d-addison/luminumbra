@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -71,7 +72,7 @@ inline constexpr float kClipBlendSeconds = 0.25f;
 
 // Client-only drawing state of one animal.
 struct WildlifeMotion {
-    const WildlifeLook* look = nullptr;
+    std::shared_ptr<const WildlifeLook> look;
     luminumbra::ai::LifeStage stage = luminumbra::ai::LifeStage::Adult;
     luminumbra::ai::GrowthPose build{};
     Vec3 last_position{0.0f}; // simulated position seen last frame

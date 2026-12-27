@@ -80,29 +80,33 @@ void CharacterPreview::Hide() {
     if (m_entity != entt::null && m_scene.valid(m_entity))
         m_scene.destroy(m_entity);
     m_entity = entt::null;
-    m_figure = nullptr;
     m_play = {};
 }
 
 void CharacterPreview::Show(std::string_view race) {
-    if (m_figure && race == m_race)
-        return;
+    Select(race);
+}
+
+const CharacterFigure* CharacterPreview::Select(std::string_view race) {
+    const auto* figure =
+        m_models && !race.empty() ? m_models->Find(race, CharacterRole::Visitor) : nullptr;
+    if (Showing() && race == m_race && figure &&
+        m_scene.get<anim::AnimationPlayerComponent>(m_entity).skeleton_owner ==
+            figure->SkeletonOwner())
+        return figure;
     Hide();
     m_race = std::string(race);
     m_spin.Reset();
-    if (!m_models || race.empty())
-        return;
-    // The role other players are seen in: the head is there.
-    m_figure = m_models->Find(race, CharacterRole::Visitor);
-    if (!m_figure)
-        return;
+    if (!figure)
+        return nullptr;
     m_entity = m_scene.create();
     m_scene.emplace<Components::TransformComponent>(m_entity);
     auto& mesh = m_scene.emplace<Components::SkinnedMeshComponent>(m_entity);
-    mesh.meshPath = m_figure->mesh();
-    mesh.textureSet = m_figure->textureSet();
+    mesh.meshPath = figure->mesh();
+    mesh.textureSet = figure->textureSet();
     auto& player = m_scene.emplace<anim::AnimationPlayerComponent>(m_entity);
-    player.skeleton = &m_figure->skeleton();
+    player.BindSkeleton(figure->SkeletonOwner());
+    return figure;
 }
 
 void CharacterPreview::Advance(float seconds) {
@@ -120,15 +124,19 @@ glm::quat CharacterPreview::Rotation(const glm::vec3& flat_front) const {
     return glm::angleAxis(shot.facing + m_spin.yaw(), glm::vec3(0.0f, 1.0f, 0.0f));
 }
 
-void CharacterPreview::Place(const glm::vec3& stand, const glm::vec3& flat_front, float seconds) {
+bool CharacterPreview::Place(const glm::vec3& stand, const glm::vec3& flat_front, float seconds) {
+    const auto* figure = Select(m_race);
+    if (!figure)
+        return false;
     auto& transform = m_scene.get<Components::TransformComponent>(m_entity);
     transform.position = stand;
     transform.rotation = Rotation(flat_front);
-    transform.scale = glm::vec3(m_figure->scale());
+    transform.scale = glm::vec3(figure->scale());
     auto& player = m_scene.get<anim::AnimationPlayerComponent>(m_entity);
     // At rest: the idle clip of the model, with nothing held.
-    m_figure->Pose(App::FigureMotion{}, std::max(seconds, 0.0f), m_play, player.pose);
-    anim::ComputeJointPalette(m_figure->skeleton(), player.pose, player.palette);
+    figure->Pose(App::FigureMotion{}, std::max(seconds, 0.0f), m_play, player.pose);
+    anim::ComputeJointPalette(figure->skeleton(), player.pose, player.palette);
+    return true;
 }
 
 } // namespace Luminumbra::Client

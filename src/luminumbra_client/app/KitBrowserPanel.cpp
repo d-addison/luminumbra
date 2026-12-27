@@ -1,4 +1,5 @@
 #include "app/KitBrowserPanel.h"
+#include "app/KitPreviewPlan.h"
 
 #include "core/Environment.h"
 #include "core/Log.h"
@@ -205,19 +206,19 @@ void KitBrowserPanel::BeginFrame(
     bool visible,
     bool sceneCapture,
     const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed) {
-    if (!placed) {
+    const auto plan = KitPreviewPlan::Begin(
+        {browser.Active(), capture, sceneCapture, visible, placed != nullptr});
+    if (plan.clearGround)
         ground.Import({});
-    }
-    if (capture && !sceneCapture) {
+    if (plan.endCapture) {
         Stop();
         capture = false;
     }
-    if (!visible && !capture && browser.Active())
+    if (plan.stopHidden)
         Stop();
-    if (!browser.Active() && !placed) {
+    if (plan.restoreRenderer)
         Restore(renderer);
-    }
-    if (sceneCapture && !capture) {
+    if (plan.beginCapture) {
         if (const auto setting = Core::ReadEnvironment("LUMIN_KIT_PREVIEW")) {
             Load();
             const auto controls = browser.SelectCapture(*setting);
@@ -241,52 +242,60 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
             LUMINUMBRA_CORE_WARN("World kit parts are hidden: the viewport exceeds 4096 per axis.");
         world.reset();
     }
-    if (!browser.Active() && !ground.HasParts()) {
-        Restore(renderer);
-        const bool shown = world != nullptr;
-        if (held && width <= 4096 && height <= 4096)
-            world = held->AddTo(std::move(world));
-        renderer.set_authored_static_draws(std::move(world));
-        return shown;
-    }
     const bool shown = world != nullptr;
-    try {
-        if (width == 0 || height == 0 || width > 4096 || height > 4096)
-            throw std::invalid_argument("Static preview requires a viewport up to 4096 per axis.");
-        const glm::dmat4 view = camera.GetViewMatrix();
-        const auto frame =
-            browser.Active() ? browser.Frame(glm::inverse(view), yaw, finish) : KitPreview{};
-        const auto placed = ground.Select(renderer.lod_view(camera), camera.Position);
-        auto draws = combined.Join(std::move(world), previewed.Join(placed, frame.draws));
-        if (held)
-            draws = held->AddTo(std::move(draws));
-        if (draws->draws.size() > 65536)
-            throw std::invalid_argument("Kit draws exceed the static draw budget.");
-        // StaticDrawPass requires native resolution and has no temporal history.
-        if (!attached) {
-            previousScale = renderer.render_scale();
-            previousTaau = renderer.taau_enabled();
-            attached = true;
+    const bool fits = width <= 4096 && height <= 4096;
+    const auto placed = [&]() -> HeldDraws::Draws {
+        if (!fits || !ground.HasParts())
+            return {};
+        return ground.Select(renderer.lod_view(camera), camera.Position);
+    };
+    if (browser.Active()) {
+        try {
+            if (!width || !height || !fits)
+                throw std::invalid_argument(
+                    "Static preview requires a viewport up to 4096 per axis.");
+            const glm::dmat4 view = camera.GetViewMatrix();
+            const auto frame = browser.Frame(glm::inverse(view), yaw, finish);
+            const auto count = frame.draws ? frame.draws->draws.size() : 0;
+            if (KitPreviewPlan::EntersPreview(browser.Active(), count)) {
+                auto draws = composition.Compose(world, placed(), frame.draws, held);
+                // Inspect the authored image at native resolution without TAAU.
+                if (!attached) {
+                    previousScale = renderer.render_scale();
+                    previousTaau = renderer.taau_enabled();
+                    attached = true;
+                }
+                renderer.set_taau_enabled(false);
+                if (renderer.render_scale() != 1)
+                    renderer.set_render_scale(1);
+                if (renderer.render_scale() != 1)
+                    throw std::runtime_error("Native resolution unavailable for kit preview.");
+                renderer.set_authored_static_draws(std::move(draws));
+                if (overlay && !capture) {
+                    const auto projection = camera.GetProjectionMatrix(
+                        static_cast<int>(width), static_cast<int>(height));
+                    DrawBounds(frame, glm::dmat4(projection) * view);
+                }
+                return shown;
+            }
+        } catch (const std::exception& error) {
+            const auto failure = KitPreviewPlan::OnPreviewFailure(capture);
+            if (failure.stopBrowser)
+                Stop();
+            if (failure.restoreRenderer)
+                Restore(renderer);
+            if (failure.rethrow)
+                throw;
+            if (failure.showMessage)
+                message = error.what();
         }
-        renderer.set_taau_enabled(false);
-        if (renderer.render_scale() != 1)
-            renderer.set_render_scale(1);
-        if (renderer.render_scale() != 1)
-            throw std::runtime_error("Native resolution unavailable for kit preview.");
-        renderer.set_authored_static_draws(std::move(draws));
-        if (frame.draws && overlay && !capture)
-            DrawBounds(frame,
-                       glm::dmat4(camera.GetProjectionMatrix(static_cast<int>(width),
-                                                             static_cast<int>(height))) *
-                           view);
-    } catch (const std::exception& error) {
-        Stop();
-        Restore(renderer);
-        if (capture)
-            throw;
-        message = error.what();
-        return false;
     }
+
+    // Even on preview refusal, install this frame's complete gameplay placements.
+    Restore(renderer);
+    if (fits)
+        world = composition.Compose(std::move(world), placed(), {}, held);
+    renderer.set_authored_static_draws(std::move(world));
     return shown;
 }
 } // namespace Luminumbra::Client::App

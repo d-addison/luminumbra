@@ -216,18 +216,42 @@ class UploadBudgetWiring(unittest.TestCase):
         prepare = body(source, "std::size_t prepare(")
         self.assertIn("mesh_bytes + texture_bytes <= 512ull * 1024 * 1024", prepare)
         render = body(source, "StaticDrawStats StaticDrawPass::Render(")
-        self.assertIn("snapshot->draws.size() <= 65536", render)
+        self.assertIn("source->draws.size() <= 65536", prepare)
+        shadow = body(source, "StaticDrawStats StaticDrawPass::PrepareCasters(")
+        self.assertLess(shadow.index("impl.prepare("), shadow.index(".prepare_static_casters("))
         self.assertLess(render.index("impl.prepare("), render.index(".draw_static(batch)"))
         self.assertLess(render.index(".draw_static(batch)"), render.index("impl.previous = "))
+        store = read(RENDERING / "rhi/StaticStore.h")
+        upload = body(store, "void upload(Gpu gpu,")
+        for call in ("gpu.upload_mesh(", "gpu.upload_texture(", "gpu.upload_sampler("):
+            self.assertLess(upload.index("storage.plan("), upload.index(call))
+        self.assertIn("committed = true", body(store, "void commit()"))
         adapter = read(RENDERING / "rhi/gl/StaticDraw.cpp")
         encode = body(adapter, "bool Gl::draw_static(")
-        self.assertLess(encode.index("storage.prepare("), encode.index("GlState state("))
-        for upload in ("upload_mesh(", "upload_texture(", "upload_sampler("):
-            self.assertLess(encode.index(upload), encode.index("submit(batch,"))
-        self.assertLess(encode.index("submit(batch,"), encode.index("uploads.committed = true"))
+        caster = body(adapter, "void Gl::prepare_static_casters(")
+        for path in (encode, caster):
+            self.assertLess(path.index("uploads.prepare("), path.index("GlState state("))
+            self.assertLess(path.index("GlState state("), path.index("uploads.upload("))
+            self.assertLess(path.index("uploads.upload("), path.index("uploads.commit()"))
+        self.assertLess(encode.index("uploads.upload("), encode.index("submit(batch,"))
+        self.assertLess(encode.index("submit(batch,"), encode.index("uploads.commit()"))
         self.assertIn("AttributedGl::Submit(glDrawElements,", compact(body(adapter, "void submit(")))
         for manifest in ("src/luminumbra_client/sources.cmake", "tools/static_preview/CMakeLists.txt"):
             self.assertEqual(read(ROOT / manifest).count("/rendering/rhi/gl/StaticDraw.cpp"), 1)
+
+    def test_gl_caster_cutout_unit_binds_after_every_throwing_step_and_releases_on_exit(self):
+        source = read(RENDERING / "rhi/gl/StaticDraw.cpp")
+        draw = compact(body(source, "bool Gl::draw_static_casters("))
+        # The instance upload and layout creation may throw. Unit 4 is bound only after them.
+        self.assertNotIn("glBindTextureUnit(4, texture->second.name)", draw)
+        bind = draw.index("glBindTextureUnit(4, cutout_texture);")
+        for step in ("Static caster instance upload failed", "create_caster_layout("):
+            self.assertLess(draw.index(step), bind)
+        self.assertLess(bind, draw.index("glDrawElementsInstanced"))
+        # A guard object releases the unit on a throw, not only on the normal return.
+        self.assertIn("~CutoutUnit() { if (bound) { glBindSampler(4, 0); glBindTextureUnit(4, 0); } }",
+                      draw)
+        self.assertEqual(draw.count("glBindSampler(4, 0)"), 1)
 
     def test_terrain_stream_reuse_requires_completion_or_fresh_storage(self):
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")

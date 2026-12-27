@@ -3,6 +3,7 @@
 // Interpolates committed poses into skinned characters, with a box figure for missing art.
 // Use a separate instance for each scene and roster.
 
+#include "FigureEntity.h"
 #include "PlayerFigure.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -41,6 +43,9 @@ public:
     // Draws each player with the model `source` has for them; a player it has none for keeps
     // the box figure. The source must outlive the figures, or be replaced by null.
     void UseFigures(const PlayerFigureSource* source) {
+        if (source == m_figures)
+            return;
+        Forget();
         m_figures = source;
     }
     // Tells whether a wall is close ahead of the body `key` standing at `feet`, turned by `turn`,
@@ -70,6 +75,13 @@ public:
                          float seconds,
                          float tick_seconds,
                          const ResidentFigure& resolve);
+    // Read the same interpolated model and palette the scene will draw, until the next Update.
+    template<typename Visit>
+    void ForEachTorso(const entt::registry& scene, Visit visit) const {
+        for (const auto& player : m_players)
+            if (const auto torso = TorsoOf(scene, player))
+                visit(player.key, *torso);
+    }
 
     // Moves an arm of the player's figure once: `overhead` for a throw or a blow, otherwise
     // for work in front of it.
@@ -95,7 +107,7 @@ private:
     };
     struct Player {
         luminumbra::body::BodyKey key;
-        entt::entity entity = entt::null;
+        FigureEntity entity;
         Stand before;
         Stand now;
         float since_tick = 0.0f;   // seconds
@@ -103,10 +115,11 @@ private:
         bool overhead = false;
         float stride = 0.0f; // radians
         bool seen = false;
-        const PlayerFigure* figure = nullptr; // null: the box figure
         FigurePlay play;
     };
     [[nodiscard]] static float GestureOf(const Player& player);
+    [[nodiscard]] std::optional<FigureTorso> TorsoOf(const entt::registry& scene,
+                                                     const Player& player) const;
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
     void Show(entt::registry& scene,
@@ -115,16 +128,19 @@ private:
               const PlayerFigure* figure,
               float seconds,
               float tick_seconds);
-    void Retire(entt::registry& scene);
-    void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
+    void Retire();
+    void Draw(entt::registry& scene,
+              Player& player,
+              const PlayerFigure* figure,
+              float seconds,
+              float tick_seconds) const;
 
     void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;
 
     const PlayerFigureSource* m_figures = nullptr;
     WallProbe m_wall;
     std::string m_mesh;
-    // The animation players of the figures point at it.
-    luminumbra::animation::Skeleton m_skeleton;
+    std::shared_ptr<const luminumbra::animation::Skeleton> m_skeleton;
     std::vector<Player> m_players;
 };
 

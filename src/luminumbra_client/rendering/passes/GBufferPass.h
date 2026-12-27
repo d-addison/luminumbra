@@ -90,7 +90,11 @@ public:
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
-    void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
+    void prepare_shadow_casters(const RenderContext& ctx,
+                                entt::registry& registry,
+                                bool impostors,
+                                const std::shared_ptr<const StaticDrawSnapshot>& authored = {},
+                                const TexturePoolConfig& pool = {});
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
     static constexpr std::size_t kBushCasterBudget = 512;
     static constexpr std::size_t kBushCasterCandidateBudget = 8192;
@@ -166,9 +170,6 @@ public:
         std::size_t submitted_instances = 0;
     };
     // Last prepared selection in distance/content order; clock-free render diagnostics.
-    // Authored rocks and plants share the tree budget. Trees choose first, so call this after
-    // prepare_shadow_casters().
-    void prepare_authored_casters(const StaticDrawSnapshot* snapshot, const glm::vec3& camera);
     bool has_authored_casters() const noexcept {
         return !m_authoredCasters.empty();
     }
@@ -177,6 +178,10 @@ public:
     }
     std::size_t shadow_caster_prepared_visits() const noexcept {
         return m_shadowCasterPreparedVisits;
+    }
+    // Draws examined by authored selection, separate from tree BVH visits.
+    std::size_t authored_caster_visits() const noexcept {
+        return m_authoredCasterScratch.candidate_visits;
     }
     // Last cascade submission, including empty/refused submissions; no GL queries.
     const ShadowCasterWork& shadow_caster_work() const noexcept {
@@ -580,6 +585,7 @@ private:
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
     std::vector<StaticCasterGroup> m_authoredCasters;
+    StaticCasterScratch m_authoredCasterScratch;
     std::vector<glm::mat4> m_litCasters; // Scratch for one group in one view of a light.
     std::vector<glm::vec3> m_shadowCasterPositions;
     bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);

@@ -55,13 +55,6 @@ bool OwnBody::WallAheadOf(const Systems::PhysicsSystem& physics,
     return hit.hit && !hit.dynamic_body && std::abs(hit.surface_normal.y) < kWallUprightNormalY;
 }
 
-bool OwnBody::Owns(const entt::registry& scene) const {
-    if (m_entity == entt::null || !scene.valid(m_entity))
-        return false;
-    const auto* player = scene.try_get<anim::AnimationPlayerComponent>(m_entity);
-    return player && m_skeleton && player->skeleton == m_skeleton;
-}
-
 App::FigureMotion
 OwnBody::MotionOf(const body::BodyState& state, const body::BodyProfile& profile, bool wall_ahead) {
     App::FigureMotion motion;
@@ -69,7 +62,8 @@ OwnBody::MotionOf(const body::BodyState& state, const body::BodyProfile& profile
     const float z = static_cast<float>(state.velocity_mm_s[2]) * kMetresPerMm;
     motion.speed = std::sqrt(x * x + z * z);
     motion.crouched = state.posture == 1;
-    motion.lying = state.posture == 2 || state.medium != 0;
+    motion.lying =
+        state.posture == 2 || state.medium == static_cast<std::uint8_t>(body::SurfaceMode::Swim);
     motion.holding = Holds(state, profile);
     motion.wall_ahead = wall_ahead;
     motion.pitch = static_cast<float>(state.pitch) * kRadiansPerUnit;
@@ -81,30 +75,30 @@ void OwnBody::Show(entt::registry& scene,
                    const CharacterFigure* figure,
                    const std::shared_ptr<const Rendering::BodyViewFrame>& host,
                    const App::FigureMotion& motion,
-                   float seconds) {
+                   float seconds,
+                   const body::BodyKey& key) {
+    if (!ShownIn(scene, key))
+        Forget(pipeline);
     const auto frame = Dress(figure, host, motion, seconds);
     if (!frame) {
         Hide(scene, pipeline);
         return;
     }
-    if (!Owns(scene)) {
-        // The world this body was made in may be gone; its id can name something else here.
-        m_entity = scene.create();
-        scene.emplace<Components::TransformComponent>(m_entity);
-        scene.emplace<Components::SkinnedMeshComponent>(m_entity);
-        scene.emplace<anim::AnimationPlayerComponent>(m_entity);
+    if (!Shown()) {
+        m_key = key;
+        m_entity.Create(scene, key);
     }
-    auto& mesh = scene.get<Components::SkinnedMeshComponent>(m_entity);
+    const auto entity = m_entity.Get();
+    auto& mesh = scene.get<Components::SkinnedMeshComponent>(entity);
     mesh.meshPath = figure->mesh();
     mesh.textureSet = figure->textureSet();
-    auto& player = scene.get<anim::AnimationPlayerComponent>(m_entity);
-    player.skeleton = &figure->skeleton();
-    m_skeleton = player.skeleton;
+    auto& player = scene.get<anim::AnimationPlayerComponent>(entity);
+    player.BindSkeleton(figure->SkeletonOwner());
     player.pose = m_pose;
     player.palette = m_palette;
     scene.patch<Components::TransformComponent>(
-        m_entity, [&](auto& transform) { transform.position = glm::vec3(frame->model[3]); });
-    pipeline.select_body_view(m_entity, frame, Rendering::BodyPass::Local);
+        entity, [&](auto& transform) { transform.position = glm::vec3(frame->model[3]); });
+    pipeline.select_body_view(entity, frame, Rendering::BodyPass::Local);
 }
 
 void OwnBody::Present(entt::registry& scene,
@@ -126,19 +120,23 @@ void OwnBody::Present(entt::registry& scene,
          figure,
          view,
          MotionOf(player.State(), player.Profile(), wall_ahead),
-         seconds);
+         seconds,
+         player.State().key);
 }
 
-void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
+void OwnBody::Hide(entt::registry&, Rendering::RenderPipeline& pipeline) {
+    Forget(pipeline);
+}
+
+void OwnBody::Forget(Rendering::RenderPipeline& pipeline) {
+    if (m_key.valid())
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
+    m_entity.Retire();
+    m_key = {};
     m_hand.reset();
-    m_figure = nullptr;
-    if (m_entity == entt::null)
-        return;
-    pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
-    if (Owns(scene))
-        scene.destroy(m_entity);
-    m_entity = entt::null;
-    m_skeleton = nullptr;
+    m_skeleton.reset();
+    m_palette.clear();
+    m_play = {};
 }
 
 } // namespace Luminumbra::Client

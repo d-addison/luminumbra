@@ -29,7 +29,7 @@ struct TextureObject : Scenes::TextureEntry {
     bool empty() const {
         return !image;
     }
-    void swap_images(TextureObject& other) {
+    void swap_handles(TextureObject& other) {
         std::swap(image, other.image);
     }
 };
@@ -38,19 +38,31 @@ struct LibraryObject : Scenes::LibraryEntry {
     bool empty() const {
         return !base;
     }
-    void swap_images(LibraryObject& other) {
+    void swap_handles(LibraryObject& other) {
         std::swap(base, other.base);
         std::swap(data, other.data);
     }
 };
 struct SamplerObject : Scenes::Residency {
     RefCntAutoPtr<ISampler> sampler;
+    void swap_handles(SamplerObject& other) {
+        std::swap(sampler, other.sampler);
+    }
 };
 struct VulkanObjects {
     using Mesh = MeshObject;
     using Texture = TextureObject;
     using Library = LibraryObject;
     using Sampler = SamplerObject;
+
+    DeviceVk& device;
+    void upload_mesh(Mesh& result) const;
+    void upload_texture(Texture& result) const;
+    void upload_texture(Library& result) const;
+    void upload_sampler(Sampler& target, const StaticSampler& source, float bias) const {
+        device.device().CreateSampler(static_sampler(source, bias), &target.sampler);
+        Scenes::Require(target.sampler, "Static sampler allocation failed");
+    }
 };
 
 RefCntAutoPtr<ITexture>
@@ -134,10 +146,10 @@ RefCntAutoPtr<ITexture> make_grain_tiles(DeviceVk& device) {
                        pixels);
 }
 
-void upload(DeviceVk& device, TextureObject& result) {
+void VulkanObjects::upload_texture(TextureObject& result) const {
     result.image = make_image(device.device(), *result.source, result.first);
 }
-void upload(DeviceVk& device, LibraryObject& result) {
+void VulkanObjects::upload_texture(LibraryObject& result) const {
     const auto& source = *result.source;
     const auto edge = source.edge >> result.first;
     std::vector<std::uint8_t> reduced;
@@ -150,7 +162,7 @@ void upload(DeviceVk& device, LibraryObject& result) {
     result.data = make_layers(
         device, edge, TEX_FORMAT_RGBA8_UNORM, 2 * source.entries, {}, &source, result.first);
 }
-void upload(IRenderDevice& device, MeshObject& result) {
+void VulkanObjects::upload_mesh(MeshObject& result) const {
     const auto make = [&](const auto& records, BIND_FLAGS use) {
         const auto bytes = std::as_bytes(std::span(records));
         BufferDesc desc;
@@ -160,7 +172,7 @@ void upload(IRenderDevice& device, MeshObject& result) {
         desc.Usage = USAGE_IMMUTABLE;
         const BufferData data(bytes.data(), desc.Size);
         RefCntAutoPtr<IBuffer> buffer;
-        device.CreateBuffer(desc, &data, &buffer);
+        device.device().CreateBuffer(desc, &data, &buffer);
         Scenes::Require(buffer, "Static mesh GPU allocation/upload failed");
         return buffer;
     };
@@ -197,7 +209,6 @@ VertexLayout mesh_layout(bool wear, bool wind) {
 
 struct FullscreenDevice::StaticSet : Scenes::Store<VulkanObjects> {
     decltype(StaticGlass::resources) owner;
-    SamplerObject library_sampler;
     RefCntAutoPtr<ITexture> grain_tiles; // Made for the first close-up draw that needs it.
     Ref<ITextureView> grain_view;
     // A view carries its sampler, so one image can need several. They are made again
@@ -208,28 +219,31 @@ struct FullscreenDevice::StaticSet : Scenes::Store<VulkanObjects> {
         return !owner.owner_before(pass) && !pass.owner_before(owner);
     }
     ITextureView* view(ITexture* image, ISampler* sampler) {
-        auto& made = views[{image, sampler}];
-        if (!made) {
-            TextureViewDesc desc;
-            desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
-            image->CreateView(desc, &made);
-            Scenes::Require(made, "Static texture view allocation failed");
-            made->SetSampler(sampler);
-        }
-        return made;
+        const std::pair<const ITexture*, const ISampler*> key{image, sampler};
+        if (const auto found = views.find(key); found != views.end())
+            return found->second;
+        TextureViewDesc desc;
+        desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
+        Ref<ITextureView> made;
+        image->CreateView(desc, &made);
+        Scenes::Require(made, "Static texture view allocation failed");
+        made->SetSampler(sampler);
+        return views.emplace(key, std::move(made)).first->second;
     }
     ITextureView* grain(DeviceVk& device) {
         if (!grain_view) {
-            if (!grain_tiles)
-                grain_tiles = make_grain_tiles(device);
+            auto tiles = make_grain_tiles(device);
             RefCntAutoPtr<ISampler> sampler;
             device.device().CreateSampler(static_sampler({}, 0), &sampler);
             Scenes::Require(sampler, "Static sampler allocation failed");
             TextureViewDesc desc;
             desc.ViewType = TEXTURE_VIEW_SHADER_RESOURCE;
-            grain_tiles->CreateView(desc, &grain_view);
-            Scenes::Require(grain_view, "Static texture view allocation failed");
-            grain_view->SetSampler(sampler);
+            Ref<ITextureView> made;
+            tiles->CreateView(desc, &made);
+            Scenes::Require(made, "Static texture view allocation failed");
+            made->SetSampler(sampler);
+            grain_tiles = std::move(tiles);
+            grain_view = std::move(made);
         }
         return grain_view;
     }
@@ -249,34 +263,36 @@ struct FullscreenDevice::StaticSet : Scenes::Store<VulkanObjects> {
                                                       : Cull::Back;
         step.fill_attributes = true; // Most meshes have no wear and no wind.
     }
-    void upload_images(DeviceVk& device, const StaticBatch& batch, bool changed) {
-        const auto pool = Scenes::pool_of(batch);
-        if ((batch.caller && batch.caller->replay) || !needs_plan(changed, pool))
-            return;
-        const auto uploaded = batch.stats.uploaded_textures;
-        const auto next =
-            exchange(batch, changed, pool, [&](auto& entry) { upload(device, entry); });
-        if (changed || next.bias != residency.bias || uploaded != batch.stats.uploaded_textures) {
-            views.clear();
-            const auto make = [&](SamplerObject& entry, const StaticSampler& source) {
-                entry.sampler.Release();
-                device.device().CreateSampler(static_sampler(source, float(next.bias)),
-                                              &entry.sampler);
-                Scenes::Require(entry.sampler, "Static sampler allocation failed");
-            };
-            for (auto& [key, entry] : samplers) {
-                const auto [s, t, smaller, larger] = key;
-                make(entry, {s, t, smaller, larger});
-            }
-            make(library_sampler, {});
-        }
-        residency = next;
+};
+
+// Keep the previous views alive until recording succeeds. Each view owns its
+// image and sampler, so rejected views must retire with their replacements.
+struct FullscreenDevice::StaticUploads : StaticSet::UploadTransaction {
+    StaticSet& set;
+    decltype(StaticSet::views) previous_views;
+    bool invalidate = false;
+
+    StaticUploads(StaticSet& owner, StaticPreparation input)
+        : UploadTransaction(owner, input)
+        , set(owner) {}
+
+    void transfer(DeviceVk& device, bool reuse = false) {
+        upload(VulkanObjects{device}, reuse);
+        invalidate = changed || !textures.saved.empty() || !libraries.saved.empty() ||
+                     !samplers.saved.empty();
+        if (invalidate)
+            previous_views.swap(set.views);
+    }
+
+    ~StaticUploads() {
+        if (invalidate && !committed)
+            previous_views.swap(set.views);
     }
 };
 
-bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, Steps& steps) {
+FullscreenDevice::StaticSet& FullscreenDevice::static_set(StaticResources& resources) {
     std::erase_if(static_sets_, [](const auto& set) { return set->owner.expired(); });
-    const auto owner = batch.resources.identity();
+    const auto owner = resources.identity();
     auto known =
         std::ranges::find_if(static_sets_, [&](const auto& set) { return set->belongs_to(owner); });
     if (known == static_sets_.end()) {
@@ -287,10 +303,23 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
         created->white.image = make_image(device_.device(), white, 0);
         known = static_sets_.insert(static_sets_.end(), std::move(created));
     }
-    auto& set = **known;
+    return **known;
+}
+
+void FullscreenDevice::prepare_static_casters(const StaticPreparation& batch) {
+    StaticUploads uploads{static_set(batch.resources), batch};
+    uploads.prepare();
+    uploads.transfer(device_);
+    uploads.commit();
+}
+
+bool FullscreenDevice::plan_static(const StaticBatch& batch,
+                                   Program& program,
+                                   Steps& steps,
+                                   StaticUploads& uploads) {
+    auto& set = uploads.set;
     const auto& draws = batch.snapshot->draws;
-    const bool changed = set.generation.lock() != batch.snapshot;
-    if (changed && batch.caller && batch.caller->replay)
+    if (uploads.changed && batch.caller && batch.caller->replay)
         return refuse("a replay needs the images of the frame it repeats");
 
     Step base;
@@ -323,16 +352,9 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
 
     // Every upload comes before the first draw. If one fails, the scene shown before
     // keeps its objects.
-    StaticSet::UploadTransaction uploads{set, changed};
-    if (changed) {
-        set.prepare(draws);
-        for (auto& item : set.prepared)
-            if (!item.mesh->indices) {
-                upload(device_.device(), *item.mesh);
-                ++batch.stats.uploaded_meshes;
-            }
-    }
-    set.upload_images(device_, batch, changed);
+    const bool replay = batch.caller && batch.caller->replay;
+    uploads.prepare(replay);
+    uploads.transfer(device_, replay || batch.prepared);
 
     Views empty;
     if (!empty_views(program, empty))
@@ -345,7 +367,7 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
     for (std::size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
         const auto& item = set.prepared[i];
-        if (draw.material->alpha_mode == StaticAlphaMode::Blend)
+        if (draw.shadow_only || draw.material->alpha_mode == StaticAlphaMode::Blend)
             continue;
         if (Scenes::culled(batch, draw, *item.mesh)) {
             ++batch.stats.culled;
@@ -371,7 +393,7 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
                 give(program, views, "u_grain", set.grain(device_));
             }
             if (item.library) {
-                auto* sampler = set.library_sampler.sampler.RawPtr();
+                auto* sampler = item.library_sampler->sampler.RawPtr();
                 give(program, views, "u_matlibBase", set.view(item.library->base, sampler));
                 give(program, views, "u_matlibData", set.view(item.library->data, sampler));
             } else {
@@ -398,11 +420,6 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
         ++batch.stats.draws;
         batch.stats.indices += draw.mesh->indices.size();
     }
-    batch.stats.residency = set.residency;
-    set.generation = batch.snapshot;
-    uploads.committed = true;
-    if (!set.blended.empty())
-        batch.stats.glass = {owner, batch.snapshot, set.blended.size(), set.blended_indices};
     return true;
 }
 
@@ -414,7 +431,21 @@ bool FullscreenDevice::draw_static(const StaticBatch& batch) {
         return refuse("there is no static scene to draw, or it is too large");
     const auto kept = program->values;
     try {
-        return run(*program, [&](Steps& steps) { return plan_static(batch, *program, steps); });
+        const auto pool = Scenes::pool_of(batch);
+        auto& set = static_set(batch.resources);
+        StaticUploads uploads{
+            set, {batch.resources, batch.view, batch.snapshot, pool, batch.stats}};
+        if (!run(*program, [&](Steps& steps) {
+                return plan_static(batch, *program, steps, uploads);
+            }))
+            return false;
+        uploads.commit();
+        if (!set.blended.empty())
+            batch.stats.glass = {batch.resources.identity(),
+                                 batch.snapshot,
+                                 set.blended.size(),
+                                 set.blended_indices};
+        return true;
     } catch (const std::invalid_argument& error) {
         program->values = kept;
         return refuse(error.what());
@@ -488,7 +519,7 @@ bool FullscreenDevice::plan_static_casters(const StaticCasterBatch& batch,
     return prepare(program, views, std::move(step), steps);
 }
 
-// Only uses what the last static scene left here, like OpenGL.
+// Shadow submission only reads prepared meshes and cutouts.
 bool FullscreenDevice::draw_static_casters(const StaticCasterBatch& batch) {
     auto* program = lookup(programs_, batch.program);
     if (!program)
@@ -512,6 +543,8 @@ bool FullscreenDevice::plan_static_glass(
     set_uniform(program.handle, "u_lodFade", 0);
     for (const auto index : set.blended) {
         const auto& draw = snapshot->draws[index];
+        if (draw.shadow_only)
+            continue;
         const auto& item = set.prepared[index];
         Scenes::draw_parameters(program.handle, draw, item, {}, 0);
         auto maps = views;

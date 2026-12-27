@@ -8,18 +8,25 @@
 #include "game/CharacterPack.h"
 #include "game/CharacterPreview.h"
 #include "game/OwnBody.h"
+#include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "player/BodyView.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <entt/entt.hpp>
 #include <filesystem>
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#include <initializer_list>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path);
@@ -932,6 +939,168 @@ TEST(OwnBodyTest, TheModelNeverChangesWhetherThePlayerIsAiming) {
         << "without a model nothing replaces the host's own view";
 }
 
+TEST(CharacterModelsTest, TorsoMountsExtractBindPositionsAndExcludeHeadSubtree) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+        << (errors.empty() ? "" : errors.front());
+    const auto* figure = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(figure, nullptr);
+
+    // GenerateBiped places hips at y=0.95 and spine at y=1.15 with non-identity inverseBind.
+    const auto torso = figure->Torso(glm::mat4(1.0f), {});
+    EXPECT_GE(torso.pelvis.joint, 0);
+    EXPECT_GE(torso.spine.joint, 0);
+    EXPECT_NE(torso.pelvis.joint, torso.spine.joint);
+    EXPECT_NEAR(torso.pelvis.bind.y, 0.95f, 1e-4f);
+    EXPECT_NEAR(torso.spine.bind.y, 1.15f, 1e-4f);
+
+    // Synthetic companion checks: exclude neck and head descendants, reject degenerate
+    // inverseBind matrices, and fall back to a valid torso joint when one role is missing.
+    const auto makeJoint = [](std::int32_t parent, float y) {
+        luminumbra::animation::SkeletonJoint joint;
+        joint.parentIndex = parent;
+        joint.inverseBind[13] = -y;
+        return joint;
+    };
+    luminumbra::animation::Skeleton skeleton;
+    skeleton.joints.push_back(makeJoint(-1, 0.90f)); // 0: hips
+    skeleton.joints.push_back(makeJoint(0, 1.10f));  // 1: spine
+    skeleton.joints.push_back(makeJoint(1, 1.50f));  // 2: neck
+    skeleton.joints.push_back(makeJoint(2, 1.65f));  // 3: head
+    skeleton.joints.push_back(makeJoint(3, 1.60f));  // 4: jaw (child of head)
+
+    const auto makeCompanion =
+        [](std::initializer_list<std::pair<const char*, std::uint32_t>> pairs) {
+            luminumbra::body::RigCompanion companion;
+            auto geometry = std::make_shared<luminumbra::body::RigGeometry>();
+            auto visual = std::make_shared<luminumbra::body::RigVisualBinding>();
+            for (const auto& [name, jointIdx] : pairs) {
+                luminumbra::body::RigRole role;
+                role.id = name;
+                const auto roleIdx = static_cast<std::uint16_t>(geometry->roles.size());
+                geometry->roles.push_back(std::move(role));
+                luminumbra::body::RigBinding binding;
+                binding.role = roleIdx;
+                binding.joint = jointIdx;
+                visual->bindings.push_back(std::move(binding));
+            }
+            companion.geometry = std::move(geometry);
+            companion.visual = std::move(visual);
+            return companion;
+        };
+
+    int head = -1;
+    App::FigureMount pelvis;
+    App::FigureMount spine;
+    const auto badHeadMounts =
+        makeCompanion({{"hips", 0u}, {"neck", 2u}, {"head", 3u}, {"spine", 2u}, {"chest", 4u}});
+    CharacterModels::ResolveTorsoMounts(skeleton, badHeadMounts, head, pelvis, spine);
+    EXPECT_EQ(head, 3);
+    EXPECT_EQ(pelvis.joint, 0);
+    EXPECT_NEAR(pelvis.bind.y, 0.90f, 1e-5f);
+    EXPECT_NE(spine.joint, 2) << "neck belongs to the hidden head subtree";
+    EXPECT_NE(spine.joint, 3) << "head belongs to the hidden head subtree";
+    EXPECT_NE(spine.joint, 4) << "head descendants belong to the hidden head subtree";
+    EXPECT_EQ(spine.joint, 0) << "missing valid spine falls back to animated pelvis";
+    EXPECT_NEAR(spine.bind.y, 1.10f, 1e-5f);
+
+    for (const char* role : {"torso", "trunk"}) {
+        CharacterModels::ResolveTorsoMounts(
+            skeleton, makeCompanion({{role, 1u}}), head, pelvis, spine);
+        ASSERT_EQ(pelvis.joint, 1) << role;
+        EXPECT_EQ(spine.joint, pelvis.joint) << role;
+        EXPECT_NEAR(pelvis.bind.y, 1.10f, 1e-5f) << role;
+        EXPECT_NEAR(spine.bind.y - pelvis.bind.y, 0.20f, 1e-5f) << role;
+    }
+
+    // Degenerate (singular and underflowing) inverseBind matrices must never emit NaN/Inf.
+    auto broken = skeleton;
+    for (float& value : broken.joints[0].inverseBind)
+        value = 0.0f;
+    for (float& value : broken.joints[1].inverseBind)
+        value = 0.0f;
+    broken.joints[1].inverseBind[0] = 1e-20f;
+    broken.joints[1].inverseBind[5] = 1e-20f;
+    broken.joints[1].inverseBind[10] = 1e-20f;
+    broken.joints[1].inverseBind[15] = 1.0f;
+    const auto normalBindings = makeCompanion({{"hips", 0u}, {"spine", 1u}, {"head", 3u}});
+    CharacterModels::ResolveTorsoMounts(broken, normalBindings, head, pelvis, spine);
+    EXPECT_EQ(pelvis.joint, -1);
+    EXPECT_EQ(spine.joint, -1);
+    EXPECT_TRUE(std::isfinite(pelvis.bind.x) && std::isfinite(pelvis.bind.y) &&
+                std::isfinite(pelvis.bind.z));
+    EXPECT_TRUE(std::isfinite(spine.bind.x) && std::isfinite(spine.bind.y) &&
+                std::isfinite(spine.bind.z));
+
+    // When only spine has a valid inverseBind, pelvis falls back to the animated spine joint.
+    broken.joints[1] = makeJoint(0, 1.20f);
+    CharacterModels::ResolveTorsoMounts(broken, normalBindings, head, pelvis, spine);
+    EXPECT_EQ(spine.joint, 1);
+    EXPECT_NEAR(spine.bind.y, 1.20f, 1e-5f);
+    EXPECT_EQ(pelvis.joint, 1);
+    EXPECT_NEAR(pelvis.bind.y, 1.00f, 1e-5f);
+}
+
+TEST(OwnBodyTest, TorsoUsesInstalledFigureAndRejectsReloadedOrForeignScene) {
+    const TempDir temp;
+    InstallTester(temp.path(), "", std::string(kTesterSpeeds) + R"("scale":1.25,)");
+
+    OwnBody body;
+    auto host = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
+    host->model = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f));
+    const App::FigureMotion motion;
+    const luminumbra::body::BodyState state;
+
+    {
+        CharacterModels models;
+        std::vector<std::string> errors;
+        ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+            << (errors.empty() ? "" : errors.front());
+        const auto* figure = models.Find("tester", CharacterRole::Player);
+        ASSERT_NE(figure, nullptr);
+
+        const auto dressed = body.Dress(figure, host, motion, 0.1f);
+        ASSERT_NE(dressed, nullptr);
+
+        const auto expected = figure->Torso(glm::mat4(1.0f), {});
+        const auto torso = body.Torso(host->model, state, figure);
+        EXPECT_EQ(torso.pelvis.joint, expected.pelvis.joint);
+        EXPECT_EQ(torso.spine.joint, expected.spine.joint);
+        EXPECT_NEAR(torso.pelvis.bind.y, 0.95f, 1e-4f);
+        EXPECT_NEAR(torso.spine.bind.y, 1.15f, 1e-4f);
+        EXPECT_EQ(torso.palette.size(), 16u * figure->skeleton().joints.size());
+        EXPECT_NEAR(torso.model[0].x, 1.25f, 1e-5f);
+        EXPECT_NEAR(torso.model[3].x, 1.0f, 1e-5f);
+        EXPECT_NEAR(torso.model[3].y, 2.0f, 1e-5f);
+
+        // A scene that does not own the body entity must not reuse the dressed palette.
+        entt::registry otherScene;
+        const auto foreign = body.Torso(otherScene, host->model, state, figure);
+        EXPECT_FALSE(body.ShownIn(otherScene));
+        EXPECT_TRUE(foreign.palette.empty());
+        EXPECT_EQ(foreign.pelvis.joint, -1);
+
+        // A freshly reloaded CharacterModels yields a different pointer: do not reuse old palette.
+        CharacterModels reloaded;
+        ASSERT_EQ(reloaded.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u);
+        const auto* fresh = reloaded.Find("tester", CharacterRole::Player);
+        ASSERT_NE(fresh, nullptr);
+        ASSERT_NE(fresh, figure);
+        const auto mismatched = body.Torso(host->model, state, fresh);
+        EXPECT_TRUE(mismatched.palette.empty());
+        EXPECT_EQ(mismatched.pelvis.joint, -1);
+    }
+
+    // `models` is now destroyed; Torso must fall back cleanly without dereferencing stale state.
+    const auto afterDestroy = body.Torso(host->model, state, nullptr);
+    EXPECT_TRUE(afterDestroy.palette.empty());
+    EXPECT_EQ(afterDestroy.pelvis.joint, -1);
+    EXPECT_NEAR(afterDestroy.model[3].x, 1.0f, 1e-5f);
+}
+
 } // namespace
 
 // The character page's live figure. The drawing itself needs a renderer; what it is told does
@@ -1053,6 +1222,35 @@ TEST(CharacterPreviewTest, AnInstalledModelStandsOnThePageAndAMissingOneLeavesTh
     preview.Hide();
     EXPECT_FALSE(preview.Showing());
     EXPECT_EQ(Figures(preview), 0u);
+}
+
+TEST(CharacterPreviewTest, ReloadKeepsTheDisplayedSkeletonUntilThePreviewChanges) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    CharacterModels models;
+    std::vector<std::string> errors;
+    const luminumbra::game::RaceBodies races;
+    ASSERT_EQ(models.Load(temp.path(), races, errors), 1u);
+    CharacterPreview preview;
+    preview.Bind(&models, &races);
+    preview.Show("tester");
+    ASSERT_TRUE(preview.Showing());
+    using Player = luminumbra::animation::AnimationPlayerComponent;
+    const auto& scene = preview.scene();
+    const auto entity = *scene.view<const Player>().begin();
+    std::weak_ptr<const luminumbra::animation::Skeleton> old =
+        scene.get<Player>(entity).skeleton_owner;
+    models = CharacterModels{};
+    ASSERT_EQ(models.Load(temp.path(), races, errors), 1u);
+    ASSERT_FALSE(old.expired());
+    EXPECT_EQ(scene.get<Player>(entity).skeleton, old.lock().get());
+    preview.Show("tester");
+    ASSERT_TRUE(preview.Showing());
+    EXPECT_TRUE(old.expired());
+    const auto* current = models.Find("tester", CharacterRole::Visitor);
+    ASSERT_NE(current, nullptr);
+    const auto replacement = *scene.view<const Player>().begin();
+    EXPECT_EQ(scene.get<Player>(replacement).skeleton, &current->skeleton());
 }
 
 TEST(CharacterPreviewTest, TheFigureIsAsTallAsItsRaceAndTheDefaultWhenTheRaceIsUnknown) {

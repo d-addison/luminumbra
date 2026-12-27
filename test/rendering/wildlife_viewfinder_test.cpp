@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -115,15 +116,15 @@ TEST(WildlifeViewfinder, KeepsItsAnimalAndSideWhileItWalks) {
 
 TEST(WildlifeViewfinder, OnlyLivingDrawnAnimalsOfTheAskedSpeciesCount) {
     entt::registry registry;
-    WildlifeLook look;
-    look.centre_height = 0.6f;
+    auto look = std::make_shared<WildlifeLook>();
+    look->centre_height = 0.6f;
     const auto add = [&](std::uint16_t species, float x) {
         const auto entity = registry.create();
         registry.emplace<C::CreatureComponent>(entity).species_id = species;
         registry.emplace<C::TransformComponent>(entity).position = Vec3(x, 0, 0);
         registry.emplace<C::SkinnedMeshComponent>(entity);
         auto& motion = registry.emplace<WildlifeMotion>(entity);
-        motion.look = &look;
+        motion.look = look;
         motion.placed = true;
         motion.drawn_position = Vec3(x, 0, 0);
         return entity;

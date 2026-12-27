@@ -804,9 +804,13 @@ bool GBufferPass::aiming_down_sights() const {
     return m_bodyFrame && m_bodyPass == BodyPass::Local && m_bodyFrame->aiming_down_sights;
 }
 
-void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
-                                         entt::registry& registry,
-                                         bool impostors) {
+void GBufferPass::prepare_shadow_casters(
+    const RenderContext& ctx,
+    entt::registry& registry,
+    bool impostors,
+    const std::shared_ptr<const StaticDrawSnapshot>& authored,
+    const TexturePoolConfig& pool) {
+    RecycleStaticCasters(m_authoredCasters, m_authoredCasterScratch, kTreeCasterGroupBudget);
     prepare_static_props(registry, ctx.frozen_replay);
     m_shadowCasterGroups.clear();
     m_shadowCasterPositions.clear();
@@ -836,6 +840,19 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
     if (!ctx.camera || ctx.frozen_replay)
         return;
     const auto& camera = ctx.camera->Position;
+    constexpr auto instances = kTreeCasterInstanceBudget / kTreeCasterCascades;
+    // Leave at most eight complete four-part outfits and eight material groups.
+    // With no eligible equipment the forest retains its full budget.
+    std::size_t reserve = 0;
+    if (authored && m_authored_pass && authored->equipment_count <= authored->draws.size()) {
+        for (const auto& draw : std::span(authored->draws).last(authored->equipment_count)) {
+            if (StaticCasterDistanceSquared(draw, camera) <=
+                    kTreeCasterMaxDistance * kTreeCasterMaxDistance &&
+                ++reserve == 32)
+                break;
+        }
+    }
+    const auto treeGroups = kTreeCasterGroupBudget - (std::min)(reserve, std::size_t{8});
     std::size_t selected = 0;
     m_shadowCasterPreparedVisits = m_treeCasterIndex->Visit(
         {camera.x, camera.z},
@@ -892,7 +909,7 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             if (batch == m_shadowCasterGroups.end()) {
                 // Stop at the first new group over the draw cap: retained instances
                 // remain a distance-ordered prefix, rather than admitting later trees.
-                if (m_shadowCasterGroups.size() == kTreeCasterGroupBudget)
+                if (m_shadowCasterGroups.size() == treeGroups)
                     return false;
                 m_shadowCasterGroups.push_back({.mesh = mesh,
                                                 .drawPath = *drawPath,
@@ -909,9 +926,27 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
             }
             batch->mats.push_back(cp.model);
             m_shadowCasterPositions.push_back(cp.position);
-            return ++selected < kTreeCasterInstanceBudget / kTreeCasterCascades;
+            return ++selected < instances - reserve;
         });
     release_anchor_chunks();
+    if (authored && m_authored_pass) {
+        SelectStaticCasters(*authored,
+                            camera,
+                            {kTreeCasterMaxDistance,
+                             instances - m_shadowCasterPositions.size(),
+                             kTreeCasterGroupBudget - m_shadowCasterGroups.size()},
+                            m_authoredCasterScratch,
+                            m_authoredCasters);
+        const auto equipment = m_authoredCasterScratch.equipment_groups;
+        if (equipment && ctx.render_view) {
+            try {
+                m_authored_pass->PrepareCasters(*ctx.render_view, authored, pool);
+            } catch (...) {
+                m_authoredCasters.clear();
+                throw;
+            }
+        }
+    }
 }
 
 const Mesh* GBufferPass::bush_caster_mesh(const CachedStaticProp& prop) const {
@@ -1270,20 +1305,6 @@ bool GBufferPass::draw_bush_casters(Shader& caster, const ShadowCasterView& view
     caster.setInt("u_bushFade", 0);
     Rhi::finish_casters();
     return complete;
-}
-
-void GBufferPass::prepare_authored_casters(const StaticDrawSnapshot* snapshot,
-                                           const glm::vec3& camera) {
-    m_authoredCasters.clear();
-    constexpr auto instances = kTreeCasterInstanceBudget / kTreeCasterCascades;
-    if (!snapshot || !m_authored_pass || m_shadowCasterPositions.size() >= instances ||
-        m_shadowCasterGroups.size() >= kTreeCasterGroupBudget)
-        return;
-    m_authoredCasters = SelectStaticCasters(*snapshot,
-                                            camera,
-                                            {kTreeCasterMaxDistance,
-                                             instances - m_shadowCasterPositions.size(),
-                                             kTreeCasterGroupBudget - m_shadowCasterGroups.size()});
 }
 
 void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {
@@ -2288,7 +2309,11 @@ GBufferDrawStats GBufferPass::execute(const RenderContext& ctx,
             authored_caller.world_tick = ctx.world_tick;
             authored_caller.specular_aa = m_specular_aa;
             authored_caller.texture_pool = input.texture_pool;
-            authored_caller.replay = ctx.frozen_replay;
+            authored_caller.replay = ctx.frozen_replay || input.replay_motion();
+            if (history) {
+                authored_caller.prior_motion = history->motion_history().previous(false);
+                authored_caller.pending_motion = history->motion_history().next_write();
+            }
             authored_caller.temporal = input.authored_temporal;
             authored_caller.wind = StaticWind{ctx.time_seconds, ctx.prev_time};
             authored_caller.frustum_cull = input.authored_frustum_cull;
