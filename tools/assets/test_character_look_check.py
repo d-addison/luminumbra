@@ -18,7 +18,6 @@ import io
 import json
 import math
 import os
-import shutil
 import struct
 import sys
 import tempfile
@@ -566,11 +565,20 @@ class CharacterLookCheck(unittest.TestCase):
         self.assertTrue((self.folder / "figure.body_rig_source.json").is_file())
         self.assertEqual(sorted(p.name for p in self.folder.glob("figure.*lmesh")), [])
 
+    def test_a_processor_named_relative_to_the_callers_folder_is_found(self):
+        glb, _ = write_figure(self.folder)
+        folder, name = PROCESSOR.absolute().parent, PROCESSOR.name
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder)
+        with mock.patch.dict(globals(), PROCESSOR=Path(name)):
+            code, text = self.run_tool(glb)
+        self.assertEqual(code, 0, text)
+
     def test_a_missing_or_silent_processor_is_an_error_and_not_a_pass(self):
         glb, _ = write_figure(self.folder)
         for processor, message in (
             (self.folder / "absent", "is not a file"),
-            (Path(shutil.which("true")), "true refused"),
+            (Path(sys.executable), f"{Path(sys.executable).name} refused"),
         ):
             with self.subTest(processor.name), mock.patch.dict(globals(), PROCESSOR=processor):
                 code, text = self.run_tool(glb)

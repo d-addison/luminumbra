@@ -48,7 +48,6 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Self
 
 import numpy as np
 
@@ -227,6 +226,7 @@ def compile_figure(processor: Path, glb: Path, work: Path) -> Path:
     source next to the original changes what is compiled. Returns the .lmesh it wrote."""
     if not processor.is_file():
         raise CheckError(f"--processor {processor} is not a file")
+    processor = processor.absolute()  # it runs from the work folder
     source, mesh = work / "figure.glb", work / "figure.lmesh"
     shutil.copyfile(glb, source)
     try:
@@ -314,7 +314,7 @@ class Figure:
         self.loaded = None
         self.work.cleanup()
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> "Figure":
         return self
 
     def __exit__(self, *_: object) -> None:
