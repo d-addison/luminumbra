@@ -1386,8 +1386,11 @@ Keep that exact stage order. Give every stage the same contiguous levels
 starting at zero, up to level four, with a distinct GLB key per stage and
 level within the part. The part's own `lods` must equal the adult rows,
 including any `max_deviation_m`. These are the levels the client still draws.
-Kit admission records and checks the other chains for future use. It does
-not select a stage, change the simulation or add save data.
+Kit admission checks every chain. The client picks the stage from the
+plant's saved state (see [life stages](@ref prop-kit-life-stages)). A
+change of stage plays as growth: the incoming model is the only one drawn,
+and its points settle in the order of `_GROWTH_ORDER`. Nothing dissolves or
+cross-fades at a stage change. The kit adds no save data.
 
 Use metres and keep the selected scene roots at the origin with local +Y
 pointing up. The page is a kit identifier shared across all stages and
@@ -1426,7 +1429,27 @@ match `LMS5`. A contiguous stream of little-endian 32-bit floats follows
 the last wind tuple in compiled vertex order. Welding compares growth
 order as well as wind. Each generated LOD copies both values from the
 vertices it keeps. Even an all-zero growth stream is present in full.
-The stream is available to CPU readers and does not change drawing.
+The client reads the stream only while a plant changes stage and never
+uploads it for a plant at rest.
+
+### Life stages {#prop-kit-life-stages}
+
+`plant_visual.life_stages` in the foliage scatter set maps the saved state
+to sprout, young, adult, old or dead. Each simulation stage maps to one of
+sprout, young or adult. A plant turns old once `old_from_permille` of its
+mortality or ripe lifespan is used, and dead when it is burnt, withered or
+flagged dead. Species listed in `wild_species` age slowly: they stop at
+`wild_cap` unless the plant carries its own mortality counter, so a world
+saved before this table draws the same plants. `change_seconds` sets how long
+a change into each stage plays, and `animate_within_m` the distance beyond
+which a change settles at once. The table is refused whole when any field
+is missing, unknown or out of range.
+
+The generated plants follow the table today. A kit's own stage models are
+chosen the same way once the kit's variants are bound to `PlantVisuals`;
+the game binds none yet, so a kit's plant stages are checked and kept but not
+drawn. A generated plant has no dead model: it keeps its shape and takes the
+withered tint.
 
 | Stage | LOD0 triangles | Maximum LOD0 GLB | LOD1 | LOD2 | LOD3 | LOD4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

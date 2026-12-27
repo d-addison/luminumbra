@@ -56,6 +56,7 @@ GAME_PATTERNS = (
         "CreatureProcgen", "CropLifecycle", "Farming", "Irrigation", "PhotoScoring",
         "PlantCoarse", "PlantDisease", "PlantGrowth", "PlantProcgen", "Pollination", "SoilNutrient",
         "WildTrees")),
+    "src/luminumbra_common/foliage/PlantLifeStage.h",
     "src/luminumbra_common/persistence/PlantPersistence.h",
     "src/luminumbra_common/persistence/SessionAuthority.cpp",
     "src/luminumbra_common/replay/SessionReplay.*",
@@ -86,7 +87,7 @@ GAME_PATTERNS = (
     *("src/luminumbra_client/app/" + name + "*" for name in (
         "BodyShot", "BushFoliage", "CaveFlourishes", "Container", "CreatureBodyAttachment",
         "FarmSpeciesCache", "GameAssets", "Hearth", "HudGameState", "MenuScreens", "Needs", "PlantUse",
-        "ProcgenPalettes", "StandInShapes", "WildfireLook")),
+        "PlantVisuals", "ProcgenPalettes", "StandInShapes", "WildfireLook")),
     # They show and play the farming, creatures and combat of this game; not for the engine.
     "src/luminumbra_client/app/DebugOverlays.cpp",
     "src/luminumbra_client/app/FrameAudio.cpp",

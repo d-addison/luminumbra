@@ -46,6 +46,10 @@ struct PlantDraw::Storage {
     GLuint vao = 0;
     Store vertices, indices, offsets;
     StorageBuffer changes;
+    // Streams only for the plants that change stage. Empty at rest.
+    Store orders, starts;
+    StorageBuffer grows;
+    u32 order_count = 0, start_count = 0;
     u32 live_base = 0, live_count = 0;
     GLint64 block_limit = 0;
     SceneGeometry geometry;
@@ -196,6 +200,77 @@ bool PlantDraw::scale_plants(ProgramHandle program,
         return false;
     signature_ = signature;
     return true;
+}
+
+bool PlantDraw::set_growth_streams(std::span<const float> order, std::span<const u32> start_words) {
+    static_assert(sizeof(PlantGrow) == 9 * sizeof(float));
+    if (!storage_ || order.empty() || start_words.size() % 2 != 0 ||
+        order.size() > storage_->live_count ||
+        order.size() * sizeof(float) > static_cast<std::size_t>(storage_->block_limit))
+        return false;
+    if (start_words.size_bytes() > static_cast<std::size_t>(storage_->block_limit))
+        return false;
+    // The kernel binds both streams, so an absent start stream is one unread place.
+    constexpr std::array<u32, 2> unread{};
+    const auto words = start_words.empty() ? std::span<const u32>(unread) : start_words;
+    if (!storage_->orders.upload(std::as_bytes(order), "plant_procgen.growth_order") ||
+        !storage_->starts.upload(std::as_bytes(words), "plant_procgen.growth_start"))
+        return false;
+    storage_->order_count = static_cast<u32>(order.size());
+    storage_->start_count = static_cast<u32>(start_words.size() / 2);
+    return true;
+}
+
+std::size_t PlantDraw::growth_stream_bytes() const {
+    if (!storage_ || !storage_->order_count)
+        return 0;
+    return storage_->order_count * sizeof(float) + storage_->start_count * 2 * sizeof(u32);
+}
+
+void PlantDraw::release_growth_streams() {
+    if (!storage_)
+        return;
+    for (auto* store : {&storage_->orders, &storage_->starts}) {
+        store->buffer.reset();
+        store->capacity = 0;
+    }
+    storage_->order_count = storage_->start_count = 0;
+}
+
+bool PlantDraw::grow_plants(ProgramHandle program, std::span<const PlantGrow> plants) {
+    if (!program || !count_ || !storage_ || plants.empty() || plants.size() > kMaxChanges ||
+        !storage_->order_count)
+        return false;
+    u32 end = 0;
+    for (const auto& plant : plants) {
+        if (!plant.count || plant.first < end || plant.first >= storage_->live_count ||
+            plant.count > storage_->live_count - plant.first ||
+            plant.order_first > storage_->order_count ||
+            plant.count > storage_->order_count - plant.order_first ||
+            (plant.start_first != PlantGrow::kNoStart &&
+             (plant.start_first > storage_->start_count ||
+              plant.count > storage_->start_count - plant.start_first)) ||
+            !(plant.progress >= 0.f && plant.progress <= 1.f) || !(plant.scale > 0.f))
+            return false;
+        end = plant.first + plant.count;
+    }
+    if (!storage_->grows.handle() &&
+        !storage_->grows.allocate(kMaxChanges * sizeof(PlantGrow), "plant_procgen.grows"))
+        return false;
+    if (!storage_->grows.update(0, plants.size_bytes(), plants.data()))
+        return false;
+    const BufferView buffers[]{{storage_->offsets.buffer.handle()},
+                               {storage_->grows.handle()},
+                               {storage_->vertices.buffer.handle(),
+                                NextUse::Vertex | NextUse::Storage | NextUse::CopySource},
+                               {storage_->orders.buffer.handle()},
+                               {storage_->starts.buffer.handle()}};
+    const ComputeValue constants[]{storage_->live_base};
+    return current_device().graphics().dispatch({.program = program,
+                                                 .x = static_cast<u32>(plants.size()),
+                                                 .buffers = buffers,
+                                                 .constants = constants,
+                                                 .exit = ComputeExit::UnbindBuffers});
 }
 
 std::optional<SceneDraw>

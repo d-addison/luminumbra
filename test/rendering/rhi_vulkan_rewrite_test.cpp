@@ -528,6 +528,7 @@ TEST(VulkanGlslRewrite, AcceptsTheShippedPrograms) {
                              "instance_cull.comp",
                              "grass_scatter.comp",
                              "grass_compact_prefix.comp",
+                             "plant_grow.comp",
                              "plant_scale.comp"})
         EXPECT_TRUE(to_vulkan_compute(shader(name), error)) << name << ": " << error;
 }

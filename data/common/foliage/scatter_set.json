@@ -79,6 +79,21 @@
   "plant_visual": {
     "schema": "luminumbra.plant_visual.v1",
     "enabled": true,
+    "life_stages": {
+      "sim_stage": {
+        "seed": "sprout",
+        "sprout": "sprout",
+        "juvenile": "young",
+        "mature": "adult",
+        "flowering": "adult",
+        "fruiting": "adult"
+      },
+      "wild_species": ["wild", "wild_tree"],
+      "wild_cap": "adult",
+      "old_from_permille": 750,
+      "change_seconds": {"sprout": 4, "young": 6, "adult": 8, "old": 8, "dead": 5},
+      "animate_within_m": 64
+    },
     "_source": "Synthetic annual and perennial examples. The cover keys match the engine biome and sound fixtures.",
     "species": [
       {"id": "annual", "cover": "grass_tuft", "grazed": 0.4, "recovering": 0.7, "healthy": 1.0},
