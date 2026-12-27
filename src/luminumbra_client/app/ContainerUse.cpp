@@ -490,6 +490,12 @@ void ContainerScreen::Leave(const ContainerHands& hands) {
     *this = {};
 }
 
+bool ContainerScreen::CanPutAway(const ContainerHands& hands) {
+    const auto* all = hands.session.PlacedContainers();
+    const auto key = World::SessionBodyKey(hands.body);
+    return all && hands.body && all->Within(key) && hands.session.HeldItemOf(key);
+}
+
 void ContainerScreen::PutAway(const ContainerHands& hands, double now) {
     const auto* all = hands.session.PlacedContainers();
     const auto key = World::SessionBodyKey(hands.body);

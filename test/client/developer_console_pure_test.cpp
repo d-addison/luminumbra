@@ -8,6 +8,11 @@
 #include "core/Crc32.h"
 #include "core/LogDispatcherSink.h"
 #include "debug/DeveloperConsole.h"
+#include "input/PlayerKeyScopes.h"
+
+#if defined(GLFW_VERSION_MAJOR) || defined(GLFW_KEY_SPACE)
+#error "developer_console_pure_test must not depend on GLFW headers"
+#endif
 
 #include <spdlog/logger.h>
 
@@ -2394,5 +2399,30 @@ TEST_F(ConsoleFixture, ModuleHelpIncludesDescriptionsAndResolvedActionHotkeys) {
     EXPECT_FALSE(console.Submit("widget show shader.reload").success);
     EXPECT_TRUE(console.Submit("bind shader.reload Ctrl+F5").success);
     EXPECT_NE(console.Submit("widgets").message.find("shader.reload = Ctrl+F5"), std::string::npos);
+}
+
+TEST(DeveloperKeyScopes, MapsPlayAndCameraModesWithoutGlfw) {
+    namespace KeyMode = Luminumbra::Client::KeyMode;
+    struct SampleDef {
+        unsigned key_modes = 0u;
+    };
+    static_assert(PlayerKeyScopes(0u) == 0u);
+    static_assert(PlayerKeyScopes(KeyMode::Play) == static_cast<unsigned>(Gameplay));
+    static_assert(PlayerKeyScopes(KeyMode::Camera) == static_cast<unsigned>(FreeCamera));
+    static_assert(PlayerKeyScopes(KeyMode::PlayAndCamera) ==
+                  (static_cast<unsigned>(Gameplay) | static_cast<unsigned>(FreeCamera)));
+    static_assert(PlayerKeyScopes(SampleDef{KeyMode::ClimbOrFly | KeyMode::Camera}) ==
+                  (static_cast<unsigned>(Gameplay) | static_cast<unsigned>(FreeCamera)));
+
+    EXPECT_EQ(PlayerKeyScopes(0u), 0u);
+    EXPECT_EQ(PlayerKeyScopes(KeyMode::PauseMenu), 0u);
+    EXPECT_EQ(PlayerKeyScopes(KeyMode::PackMenu), 0u);
+    EXPECT_EQ(PlayerKeyScopes(SampleDef{KeyMode::OnFoot}), static_cast<unsigned>(Gameplay));
+    EXPECT_EQ(PlayerKeyScopes(SampleDef{KeyMode::Swimming}), static_cast<unsigned>(Gameplay));
+    EXPECT_EQ(PlayerKeyScopes(SampleDef{KeyMode::Camera}), static_cast<unsigned>(FreeCamera));
+    EXPECT_EQ(PlayerKeyScopes(SampleDef{KeyMode::Play | KeyMode::PackMenu}),
+              static_cast<unsigned>(Gameplay));
+    EXPECT_EQ(PlayerKeyScopes(SampleDef{KeyMode::PlayAndCamera}),
+              static_cast<unsigned>(Gameplay) | static_cast<unsigned>(FreeCamera));
 }
 } // namespace

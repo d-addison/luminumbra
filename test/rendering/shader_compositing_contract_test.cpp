@@ -175,6 +175,8 @@ TEST(GroundCoverContract, CoarseRocksKeepClosedHullsAndBushesKeepLeavesAtEveryDi
             rocks, call + "BuildGroundCoverMesh(lo, hi, " + (lod == 3 ? "true" : "false") + "));");
         ExpectContains(bushes, call + "mesh(" + std::to_string(lod) + "));");
     }
+    ExpectContains(bushes, "rp.register_procgen_mesh(base, mesh(0));");
+    ExpectContains(bushes, "rp.share_leaf_texture(base);");
     EXPECT_EQ(rocks.find("Billboard"), std::string::npos);
     EXPECT_EQ(bushes.find("BuildGroundCover"), std::string::npos);
     const auto upload = ExtractBlock(source, "BuildGroundCoverMesh(");

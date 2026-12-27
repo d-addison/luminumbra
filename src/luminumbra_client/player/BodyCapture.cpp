@@ -46,10 +46,10 @@ void BodyCapture::Rebind(const KeyMap& keys,
                          const BodyMouseMap& mouse,
                          const BodyActionSet& toggle) {
     // A button still down belongs to the old binding, so it needs a fresh press.
-    m_downButtons.clear();
+    m_keys = keys;
     m_mouse = mouse;
     m_config.toggle = toggle;
-    Rebind(keys);
+    Neutralize(Scope::KeyboardAndMouse, false);
 }
 
 void BodyCapture::SetTarget(std::optional<body::BodyKey> target,
@@ -58,21 +58,105 @@ void BodyCapture::SetTarget(std::optional<body::BodyKey> target,
     m_seat = seat;
 }
 
+void BodyCapture::CancelThrow(std::uint32_t sequence, std::uint32_t host_charge) {
+    constexpr std::size_t kMaxCancelledThrows = 64;
+    if (sequence != 0 && std::find(m_cancelledThrows.begin(), m_cancelledThrows.end(), sequence) ==
+                             m_cancelledThrows.end()) {
+        if (m_cancelledThrows.size() == kMaxCancelledThrows)
+            m_cancelledThrows.erase(m_cancelledThrows.begin());
+        m_cancelledThrows.push_back(sequence);
+    }
+    if (host_charge != 0 &&
+        std::find(m_cancelledHostCharges.begin(), m_cancelledHostCharges.end(), host_charge) ==
+            m_cancelledHostCharges.end()) {
+        if (m_cancelledHostCharges.size() == kMaxCancelledThrows)
+            m_cancelledHostCharges.erase(m_cancelledHostCharges.begin());
+        m_cancelledHostCharges.push_back(host_charge);
+    }
+}
+
 void BodyCapture::SetHands(const BodyHandsView& hands) {
     // A visited host answers later. Ask again only when the answer is long overdue.
     constexpr int kRetryTicks = 30;
     m_hands = hands;
-    if (!m_config.tap_hands || !hands.holding || !hands.charge)
+    if (!m_config.tap_hands)
         return;
+
+    ReconcileGrab();
+
+    if (m_endedCharge != 0 && (!hands.holding || hands.charge != m_endedCharge)) {
+        std::erase(m_cancelledHostCharges, m_endedCharge);
+        if (m_endedLocalCharge != 0)
+            std::erase(m_cancelledThrows, m_endedLocalCharge);
+        m_endedCharge = 0;
+        m_endedLocalCharge = 0;
+        m_endedTicks = 0;
+    }
+
+    if (!hands.holding || !hands.charge)
+        return;
+
+    const std::uint32_t local_charge = hands.local_charge.value_or(hands.charge);
+    if (m_heldThrow && m_heldThrow->host_charge == 0 && local_charge != 0 &&
+        m_heldThrow->sequence == local_charge) {
+        m_heldThrow->host_charge = hands.charge;
+    }
+
     if (m_endedCharge == hands.charge && ++m_endedTicks < kRetryTicks)
         return;
-    if (m_active.test(static_cast<std::size_t>(InputAction::Throw)) && !m_dropThrow)
+
+    const bool cancelled =
+        std::find(m_cancelledHostCharges.begin(), m_cancelledHostCharges.end(), hands.charge) !=
+            m_cancelledHostCharges.end() ||
+        (local_charge != 0 &&
+         (local_charge <= m_cancelThrowsThrough ||
+          std::find(m_cancelledThrows.begin(), m_cancelledThrows.end(), local_charge) !=
+              m_cancelledThrows.end()));
+    const bool active_throw =
+        m_active.test(static_cast<std::size_t>(InputAction::Throw)) && m_heldThrow &&
+        ((m_heldThrow->host_charge != 0 && m_heldThrow->host_charge == hands.charge) ||
+         (local_charge != 0 && m_heldThrow->sequence == local_charge));
+    if (active_throw && !cancelled)
         return;
+
     m_endedCharge = hands.charge;
+    m_endedLocalCharge = local_charge;
     m_endedTicks = 0;
     EmitHand(InputAction::Throw,
-             m_dropThrow ? body::HandVerb::CancelCharge : body::HandVerb::Release,
+             cancelled ? body::HandVerb::CancelCharge : body::HandVerb::Release,
              hands.charge);
+}
+
+// The one rule for what losing a device may close. A pad that took an item owns that grab, and
+// only that grab, for as long as the hands hold the item that Down took:
+//  * pending (the hands have not shown the item yet): the grab is still the pad's;
+//  * confirmed: the hands must still show the host's grab number AND the item the Down asked
+//    for. The number alone is not enough, because a pack transfer takes the oldest number and a
+//    remote poll can skip the tick in which the hands were empty;
+//  * a remote host's number is tied back to the Down through the host's renumbering. A number
+//    that was never mapped belongs to nobody here.
+// Once the item is not the one this Down took, the device no longer owns anything.
+void BodyCapture::ReconcileGrab() {
+    if (!m_config.tap_hands)
+        return;
+    auto& open = m_open[static_cast<std::size_t>(InputAction::Grab)];
+    if (!open || !open->device)
+        return;
+    const BodyHandsView& hands = m_hands;
+    const bool same_item = !open->object || *open->object == hands.object;
+    bool owned = true;
+    if (open->host_grab != 0) {
+        owned = hands.holding && hands.grab == open->host_grab && same_item;
+    } else if (hands.holding && hands.grab != 0) {
+        const std::uint32_t local_grab = hands.local_grab.value_or(hands.grab);
+        owned = local_grab == open->sequence && same_item;
+        if (owned)
+            open->host_grab = hands.grab;
+    }
+    if (!owned) {
+        open->device.reset();
+        open->host_grab = 0;
+    }
 }
 
 void BodyCapture::EmitHand(InputAction action, body::HandVerb verb, std::uint32_t addressed) {
@@ -99,14 +183,14 @@ void BodyCapture::EmitHand(InputAction action, body::HandVerb verb, std::uint32_
     Feedback(BodyCaptureFeedbackKind::Pending, action, edge.sequence);
 }
 
-void BodyCapture::PressGrab(const BodyMotion& motion) {
+void BodyCapture::PressGrab(const BodyMotion& motion, InputDevice source) {
     if (m_hands.holding) {
         EmitHand(InputAction::Grab, body::HandVerb::Drop, m_hands.grab);
         return;
     }
     // The last grab stayed open while the item was in the hand. End it before the next one.
     EmitUp(InputAction::Grab, motion);
-    EmitDown(InputAction::Grab, motion);
+    EmitDown(InputAction::Grab, motion, source);
 }
 
 BodyActionSet BodyCapture::KeyboardHeld() const {
@@ -139,7 +223,7 @@ BodyMotion BodyCapture::Motion(const BodyActionSet& active) const {
 void BodyCapture::OnKey(int key, int action) {
     if (action == GLFW_RELEASE) {
         if (Erase(m_downKeys, key))
-            Update({});
+            Update(InputDevice::Keyboard, {});
         return;
     }
     // Repeats never become presses; a key down across a release stays quarantined.
@@ -153,13 +237,13 @@ void BodyCapture::OnKey(int key, int action) {
     if (pressed.none())
         return;
     m_downKeys.push_back(key);
-    Update(pressed);
+    Update(InputDevice::Keyboard, pressed);
 }
 
 void BodyCapture::OnMouseButton(int button, int action) {
     if (action == GLFW_RELEASE) {
         if (Erase(m_downButtons, button))
-            Update({});
+            Update(InputDevice::Mouse, {});
         return;
     }
     if (action != GLFW_PRESS || !Open() || Contains(m_downButtons, button))
@@ -172,7 +256,7 @@ void BodyCapture::OnMouseButton(int button, int action) {
     if (pressed.none())
         return;
     m_downButtons.push_back(button);
-    Update(pressed);
+    Update(InputDevice::Mouse, pressed);
 }
 
 void BodyCapture::OnLook(double dx, double dy) {
@@ -197,10 +281,12 @@ void BodyCapture::OnGate(const Input::GamepadGate& gate) {
 
 void BodyCapture::OnGamepadFrame(const Input::GamepadFrame& frame, double seconds) {
     if (frame.disconnected_event || !frame.connected) {
-        if (m_padHeld.any() || m_stickX != 0.0f || m_stickY != 0.0f || m_lean != 0.0f)
+        // Even a neutral last sample can have left toggles or open holds.
+        if (std::exchange(m_padConnected, false))
             Neutralize(Scope::Pad, false);
         return;
     }
+    m_padConnected = true;
     // The pad gates and quarantines its own buttons on the same gate.
     if (!Open())
         return;
@@ -215,12 +301,12 @@ void BodyCapture::OnGamepadFrame(const Input::GamepadFrame& frame, double second
     m_stickY = sample.stick_y;
     m_lean = sample.lean;
     m_look.AddStick(frame.look_x, frame.look_y, m_config.stick_degrees_per_second, seconds);
-    Update(pressed);
+    Update(InputDevice::Pad, pressed);
 }
 
-void BodyCapture::Update(const BodyActionSet& pressed) {
-    const BodyActionSet held = KeyboardHeld() | MouseHeld() | m_padHeld;
-    const BodyActionSet next = m_latch.Apply(held, pressed, m_config.toggle);
+void BodyCapture::Update(InputDevice source, const BodyActionSet& pressed) {
+    const DeviceHolds held{KeyboardHeld(), MouseHeld(), m_padHeld};
+    const auto next = m_latch.Apply(source, held, pressed, m_config.toggle);
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
         if (!pressed.test(i))
             continue;
@@ -238,19 +324,21 @@ void BodyCapture::Update(const BodyActionSet& pressed) {
             continue;
         if (m_config.tap_hands && action == InputAction::Grab) {
             if (pressed.test(i))
-                PressGrab(motion);
+                PressGrab(motion, source);
         } else if (!spec->hold) {
-            if (action == InputAction::Throw && pressed.test(i))
-                m_dropThrow = false;
             if (pressed.test(i))
-                EmitDown(action, motion);
+                EmitDown(action, motion, source);
         } else if (next.test(i) && !m_active.test(i)) {
-            EmitDown(action, motion);
+            EmitDown(action, motion, source);
         } else if (!next.test(i) && m_active.test(i)) {
             EmitUp(action, motion);
         }
     }
     m_active = next;
+    if (m_heldThrow &&
+        !m_latch.OwnedBy(m_heldThrow->device).test(static_cast<std::size_t>(InputAction::Throw))) {
+        m_heldThrow.reset();
+    }
 }
 
 bool BodyCapture::PressQueueFull(InputAction action) {
@@ -268,7 +356,7 @@ bool BodyCapture::PressQueueFull(InputAction action) {
     return true;
 }
 
-void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion) {
+void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion, InputDevice source) {
     const body::VerbSpec* spec = BodyVerbSpec(action);
     if (PressQueueFull(action))
         return;
@@ -294,16 +382,22 @@ void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion) {
     m_queue.push_back({*edge, action});
     if (spec->channel != body::VerbChannel::Control)
         m_lastDown = edge->sequence;
-    if (spec->hold)
-        m_open.set(static_cast<std::size_t>(action));
+    if (spec->hold) {
+        m_open[static_cast<std::size_t>(action)] =
+            OpenHold{source, edge->sequence, edge->target, 0};
+    }
+    if (action == InputAction::Throw && !m_heldThrow &&
+        m_latch.OwnedBy(source).test(static_cast<std::size_t>(InputAction::Throw))) {
+        m_heldThrow = HeldThrow{source, edge->sequence, 0};
+    }
     Feedback(BodyCaptureFeedbackKind::Pending, action, edge->sequence);
 }
 
 void BodyCapture::EmitUp(InputAction action, const BodyMotion& motion) {
     const auto index = static_cast<std::size_t>(action);
-    if (!m_open.test(index))
+    if (!m_open[index])
         return;
-    m_open.reset(index);
+    m_open[index].reset();
     std::optional<body::BodyEdge> edge = MakeBodyEdge(action, body::EdgeDirection::Up, motion);
     if (!edge)
         return;
@@ -314,40 +408,76 @@ void BodyCapture::EmitUp(InputAction action, const BodyMotion& motion) {
 
 void BodyCapture::Neutralize(Scope scope, bool withdraw) {
     if (withdraw) {
-        m_dropThrow = true;
-        BodyActionSet withdrawn;
+        if (m_nextSequence > 1)
+            m_cancelThrowsThrough = std::max(m_cancelThrowsThrough, m_nextSequence - 1);
+        if (m_hands.holding && m_hands.charge != 0)
+            CancelThrow(0, m_hands.charge);
+        std::array<unsigned, kInputActionCount> withdrawn{};
         std::deque<Queued> kept;
         for (const Queued& queued : m_queue) {
             const auto index = static_cast<std::size_t>(queued.action);
             if (queued.edge.direction == body::EdgeDirection::Down) {
-                withdrawn.set(index);
-                m_open.reset(index);
+                const bool module_edge = queued.edge.verb_namespace == body::verbs::kModule;
+                const body::VerbSpec* spec = module_edge ? nullptr : BodyVerbSpec(queued.action);
+                if (spec && spec->hold) {
+                    ++withdrawn[index];
+                    if (m_open[index] && m_open[index]->sequence == queued.edge.sequence)
+                        m_open[index].reset();
+                }
+                if (!module_edge && queued.action == InputAction::Throw) {
+                    std::erase(m_cancelledThrows, queued.edge.sequence);
+                    if (m_heldThrow && m_heldThrow->sequence == queued.edge.sequence)
+                        m_heldThrow.reset();
+                } else if (module_edge && queued.action == InputAction::Throw &&
+                           m_endedCharge != 0 && queued.edge.addressed == m_endedCharge) {
+                    m_endedCharge = 0;
+                    m_endedLocalCharge = 0;
+                    m_endedTicks = 0;
+                }
                 if (m_lastDown == queued.edge.sequence)
                     m_lastDown.reset();
                 Feedback(BodyCaptureFeedbackKind::Withdrawn, queued.action, queued.edge.sequence);
-            } else if (withdrawn.test(index)) {
-                withdrawn.reset(index); // its Down never left; drop the pair
+            } else if (withdrawn[index] > 0) {
+                --withdrawn[index]; // its Down never left; drop the pair
             } else {
                 kept.push_back(queued); // the sealed Down still needs its Up
             }
         }
         m_queue = std::move(kept);
     }
+    const auto release = [&](InputDevice device) {
+        if (m_heldThrow && m_heldThrow->device == device) {
+            CancelThrow(m_heldThrow->sequence, m_heldThrow->host_charge);
+            m_heldThrow.reset();
+        }
+        m_latch.Clear(device);
+    };
     if (scope != Scope::Pad) {
         m_downKeys.clear();
-        if (scope == Scope::All)
-            m_downButtons.clear();
+        release(InputDevice::Keyboard);
     }
-    if (scope != Scope::Keyboard) {
+    if (scope == Scope::KeyboardAndMouse || scope == Scope::All) {
+        m_downButtons.clear();
+        release(InputDevice::Mouse);
+    }
+    if (scope == Scope::Pad || scope == Scope::All) {
         m_padHeld.reset();
         m_stickX = 0.0f;
         m_stickY = 0.0f;
         m_lean = 0.0f;
+        release(InputDevice::Pad);
     }
     if (scope == Scope::All)
         m_look.Clear();
-    m_latch.Clear();
-    Update({});
+    Update(scope == Scope::Pad ? InputDevice::Pad : InputDevice::Keyboard, {});
+    // A tap grab stays open while carrying, even across menus. Only losing
+    // its device should also close holds that outlived the physical press.
+    if (scope == Scope::Pad) {
+        for (std::size_t i = 0; i < m_open.size(); ++i) {
+            if (m_open[i] && m_open[i]->device == InputDevice::Pad)
+                EmitUp(static_cast<InputAction>(i), {});
+        }
+    }
 }
 
 void BodyCapture::Feedback(BodyCaptureFeedbackKind kind,

@@ -2228,7 +2228,10 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertNotIn("BindFixture(", preview)
 
     def test_save_fence_preserves_current_world_until_quit_save_succeeds(self):
-        quit_action = body(self.main, '} else if (act == "quit")')
+        callback = body(self.main, "WirePauseMenu(window, *g_uiManager, [&]")
+        visitor = body(callback, "if (gameSession.visiting())")
+        self.assertNotIn("SaveWorld()", visitor)
+        quit_action = body(callback, "} else {")
         save = quit_action.index("if (!gameSession->SaveWorld())")
         fence = "renderPipeline.wait_for_accepted_far_tile_writes();"
         self.assertIn(fence, quit_action[:save])

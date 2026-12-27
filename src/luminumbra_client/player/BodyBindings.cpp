@@ -289,22 +289,34 @@ void BodyLookAccumulator::Clear() {
     m_pitch = 0.0;
 }
 
-BodyActionSet BodyToggleLatch::Apply(const BodyActionSet& held,
+BodyActionSet ActionOwners::Update(InputDevice source,
+                                   const DeviceHolds& held,
+                                   const BodyActionSet& toggle,
+                                   const BodyActionSet& latched) {
+    const auto active = (held.All() & ~toggle) | latched;
+    auto& current = m_owned[static_cast<std::size_t>(source)];
+    current |= active & ~m_previous;
+    current &= held.Of(source) | latched;
+    m_previous = active;
+    BodyActionSet result;
+    for (auto& actions : m_owned) {
+        actions &= active;
+        result |= actions;
+    }
+    return result;
+}
+
+BodyActionSet BodyToggleLatch::Apply(InputDevice source,
+                                     const DeviceHolds& held,
                                      const BodyActionSet& pressed,
                                      const BodyActionSet& toggle) {
-    BodyActionSet active;
+    auto enabled = toggle;
     for (std::size_t i = 0; i < kInputActionCount; ++i) {
-        const auto action = static_cast<InputAction>(i);
-        if (toggle.test(i) && BodyToggleable(action)) {
-            if (pressed.test(i))
-                m_latched.flip(i);
-            active.set(i, m_latched.test(i));
-        } else {
-            m_latched.reset(i);
-            active.set(i, held.test(i));
-        }
+        if (enabled.test(i) && !BodyToggleable(static_cast<InputAction>(i)))
+            enabled.reset(i);
     }
-    return active;
+    m_latched = (m_latched ^ pressed) & enabled;
+    return m_owners.Update(source, held, enabled, m_latched);
 }
 
 } // namespace Luminumbra::Client

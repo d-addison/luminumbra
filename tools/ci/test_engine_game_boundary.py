@@ -90,6 +90,7 @@ GAME_PATTERNS = (
     "src/luminumbra_client/app/DebugOverlays.cpp",
     "src/luminumbra_client/app/FrameAudio.cpp",
     "src/luminumbra_client/app/HandsPresentation.cpp",
+    "src/luminumbra_client/app/PlayerVerbs.cpp",
     "src/luminumbra_client/app/PropUse.cpp",
     "src/luminumbra_client/audio/EnvironmentalAudio*",
 )

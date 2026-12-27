@@ -53,6 +53,10 @@ namespace Luminumbra::Rendering {
 class CaptureVerdict;
 }
 
+namespace Luminumbra::Client::Input {
+class GamepadInput;
+}
+
 namespace Luminumbra::Client::App {
 
 using Rendering::CaptureFeaturePolicy;
@@ -99,9 +103,12 @@ struct HudState {
     int rebindCaptureAction = -1;
     // The capture waits for a controller button instead of a key or mouse button.
     bool rebindCapturePad = false;
-    int rebindPadModifier = -1; // bumper held first, for a two-button binding
+    int rebindPadModifier = -1; // bumper for a chord, or Back for capture commands
     // A controller binding changed without the controller; the next poll applies it.
     bool padBindingsChanged = false;
+    // The controller for tool and button names, and whether it was used last.
+    const Input::GamepadInput* pad = nullptr;
+    bool padLast = false;
     std::string rebindStatus; // why the last rebind was refused; empty otherwise
 };
 
@@ -376,7 +383,19 @@ struct FoliageRenderState {
 
 // Edge-trigger bookkeeping for interactive farming and terraforming controls.
 struct InteractionEdgeState {
-    bool farmPlant = false;
+    bool toolKey = false;
+    bool plantKey = false;
+    bool plantButton = false;
+
+    // An older layout can give planting and use the same key. Remember even a refused
+    // key press until release, independently of the mouse and controller.
+    [[nodiscard]] bool PlantPressed(bool key, bool key_busy, bool button) {
+        const bool pressed = (key && !plantKey && !key_busy) || (button && !plantButton);
+        plantKey = key;
+        plantButton = button;
+        return pressed;
+    }
+
     bool farmWater = false;
     bool farmFertilize = false;
     bool farmHarvest = false;

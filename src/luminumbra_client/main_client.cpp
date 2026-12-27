@@ -24,6 +24,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/CrashHandler.h"
 #include "app/CreatureBodyAttachment.h"
 #include "app/DebugOverlays.h"
+#include "app/DeveloperKeyDispatch.h"
 #include "app/EffectFrame.h"
 #include "app/FrameAttribution.h"
 #include "app/FrameAudio.h"
@@ -40,6 +41,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/LocalBodySession.h"
 #include "app/MenuScreens.h"
 #include "app/PlayerChoices.h"
+#include "app/PlayerVerbs.h"
 #include "app/ProcgenPalettes.h"
 #include "app/PropSounds.h"
 #include "app/PropUse.h"
@@ -94,6 +96,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "game/WildlifePresentation.h"
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
+#include "input/PlayerKeyScopes.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species metadata for interactive spawning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning
 #include "luminumbra_common/animation/AnimationRuntime.h" // skinned skeleton/clip loaders for ambient wildlife
@@ -252,8 +255,6 @@ using namespace Luminumbra::Client::App;
 using Luminumbra::Rendering::WritePixelBufferPpm;
 namespace Rhi = Luminumbra::Rendering::Rhi;
 
-// Short human label for a GLFW key code (for the settings controls list). Printable keys use
-// glfwGetKeyName; special keys are named explicitly.
 // Derive the user-preset slug (and world-type id "user_<slug>") from a display name.
 // Shared by the save/exists/rename bridges so collision detection matches save behaviour.
 static std::string UserPresetSlug(const std::string& displayName) {
@@ -269,45 +270,6 @@ static std::string UserPresetSlug(const std::string& displayName) {
     if (slug.empty())
         slug = "preset";
     return slug.substr(0, 32);
-}
-
-static std::string KeyDisplayLabel(int key) {
-    switch (key) {
-        case GLFW_KEY_SPACE:
-            return "Space";
-        case GLFW_KEY_ENTER:
-            return "Enter";
-        case GLFW_KEY_LEFT_SHIFT:
-        case GLFW_KEY_RIGHT_SHIFT:
-            return "Shift";
-        case GLFW_KEY_LEFT_CONTROL:
-        case GLFW_KEY_RIGHT_CONTROL:
-            return "Ctrl";
-        case GLFW_KEY_LEFT_ALT:
-        case GLFW_KEY_RIGHT_ALT:
-            return "Alt";
-        case GLFW_KEY_ESCAPE:
-            return "Esc";
-        case GLFW_KEY_TAB:
-            return "Tab";
-        case GLFW_KEY_LEFT_BRACKET:
-            return "[";
-        case GLFW_KEY_RIGHT_BRACKET:
-            return "]";
-        case GLFW_KEY_EQUAL:
-            return "=";
-        case GLFW_KEY_MINUS:
-            return "-";
-        default:
-            break;
-    }
-    if (const char* n = glfwGetKeyName(key, 0); n && n[0]) {
-        std::string s(n);
-        for (char& c : s)
-            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        return s;
-    }
-    return "?";
 }
 
 // Ambient wildlife is placed once per world, by one background job that reads the
@@ -1273,53 +1235,6 @@ static void PlayEvent(Luminumbra::Client::IAudioManager& audio,
         audio.PlayOneShot(event, at);
 }
 
-struct PlayerVerbs {
-    ClientAppContext& app;
-    GLFWwindow* window;
-    const UiInputRouter& router;
-    const Luminumbra::Client::LocalBodyHost& player;
-    Luminumbra::Rendering::Camera& camera;
-    Luminumbra::Client::IAudioManager* audio;
-    Luminumbra::world::GameSession& session;
-    // Where the action ray starts: the settled eye of the own body, as the host works it out,
-    // and else the camera. The camera is smoothed on its way there.
-    std::optional<glm::vec3> ray = {};
-
-    [[nodiscard]] glm::vec3 Eye() const {
-        return ray ? *ray : glm::vec3(camera.Position);
-    }
-    [[nodiscard]] bool Down(int key) const {
-        return router.GameplayKeyAllowed(key) && glfwGetKey(window, key) == GLFW_PRESS;
-    }
-    // The action's key, or the mouse or controller button the player gave it.
-    [[nodiscard]] bool Down(Luminumbra::Client::InputAction action) const {
-        return Down(player.key(action)) || player.DeviceHeld(action);
-    }
-    [[nodiscard]] bool Pressed(Luminumbra::Client::InputAction action, bool& previous) const {
-        const bool now = Down(action);
-        const bool fired = now && !previous;
-        previous = now;
-        return fired;
-    }
-    // False when the sound engine has nothing for it, so the older recording plays instead.
-    bool Send(Luminumbra::Client::Audio::WorldSound sound, const glm::vec3& at) const {
-        sound.state.position = at;
-        return Luminumbra::Client::Audio::SendWorldSound(
-            audio->Sounds(), audio->PhysicalMaterials(), sound, app.audio.world.gaps);
-    }
-    void Play(const char* event, const glm::vec3& at) const {
-        if (audio && !Send({.event = event, .material = {}}, at))
-            audio->PlayOneShot(event, at);
-    }
-    void Strike(std::string_view material, const char* recording, const glm::vec3& at) const {
-        if (audio && !Send({.event = {},
-                            .material = std::string(material),
-                            .contact = Luminumbra::Client::Audio::SurfaceContact::Impact},
-                           at))
-            audio->PlayOneShot(recording, at);
-    }
-};
-
 static void UpdateFarmSpecies(ClientAppContext& g_app,
                               const std::filesystem::path& root_dir,
                               double frame_seconds) {
@@ -1334,40 +1249,6 @@ static void UpdateFarmSpecies(ClientAppContext& g_app,
         LUMINUMBRA_CORE_WARN("Farm species: {}", error);
     if (species_update == SpeciesUpdate::Recovered)
         LUMINUMBRA_CORE_INFO("Farm species: directory load recovered");
-}
-
-// FarmCycleSpecies (V) cycles the selected species to plant.
-static void CycleFarmSpecies(const PlayerVerbs& verbs) {
-    auto& hud = verbs.app.hud;
-    const auto& species = hud.game->farmSpecies.all();
-    if (!verbs.Pressed(Luminumbra::Client::InputAction::FarmCycleSpecies,
-                       verbs.app.interactions.farmCycleSpecies) ||
-        species.empty())
-        return;
-    hud.game->farmSelectedSpecies =
-        (hud.game->farmSelectedSpecies + 1) % static_cast<int>(species.size());
-    if (verbs.audio)
-        verbs.audio->PlayOneShot2D("ui_button_click");
-    LUMINUMBRA_CORE_INFO("Farm: selected species '{}'",
-                         species[static_cast<std::size_t>(hud.game->farmSelectedSpecies)].id);
-}
-
-static void PlantAtAim(const PlayerVerbs& verbs, const Luminumbra::Vec3& aim) {
-    auto& hud = verbs.app.hud;
-    const auto& species = hud.game->farmSpecies.all();
-    if (species.empty())
-        return;
-    const std::uint64_t tick = verbs.session.GetSimulationTickCount();
-    const luminumbra::foliage::SpeciesTemplate& tmpl =
-        species[static_cast<std::size_t>(hud.game->farmSelectedSpecies) % species.size()];
-    auto rng = luminumbra::core::DeterministicRng::seeded(
-        luminumbra::foliage::kPlantSeedOffset,
-        static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.x * 8.0f)),
-        static_cast<std::uint64_t>(static_cast<std::int64_t>(aim.z * 8.0f)) ^ tick);
-    if (hud.game->farming.Seed(verbs.session.GetRegistry(), aim, tmpl, rng, tick) == entt::null)
-        return;
-    verbs.Play(VerbEvent::kPlant, glm::vec3(aim.x, aim.y, aim.z));
-    LUMINUMBRA_CORE_INFO("Farm: planted {} ({} seeds left)", tmpl.id, hud.game->farming.seeds);
 }
 
 // For trying a fire: a stand-in hearth on the ground two metres ahead of the player.
@@ -1401,8 +1282,6 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
     using IA = Luminumbra::Client::InputAction;
     namespace App = Luminumbra::Client::App;
     auto& game = *verbs.app.hud.game;
-    const int use_key = verbs.player.key(IA::Interact);
-    const int other_key = verbs.player.key(IA::InteractOther);
     const bool use = verbs.Down(IA::Interact);
     const bool other = verbs.Down(IA::InteractOther);
     const auto* hearth =
@@ -1423,116 +1302,11 @@ HandleHearthVerbs(const PlayerVerbs& verbs, double now, Luminumbra::Client::Visi
             result.status != Luminumbra::Commands::Status::Ok)
             LUMINUMBRA_CORE_WARN("Hearth: {}", result.message);
     }
-    game.usePrompt = App::HearthPrompt(
-        offer, KeyDisplayLabel(use_key), KeyDisplayLabel(other_key), game.hearthUse.Progress());
+    game.usePrompt = App::HearthPrompt(offer,
+                                       verbs.Label(IA::Interact),
+                                       verbs.Label(IA::InteractOther),
+                                       game.hearthUse.Progress());
     return true;
-}
-
-struct FoodUse {
-    std::uint64_t body = 0;
-    const Luminumbra::world::SessionHands* hands = nullptr; // what a visitor carries
-    std::function<void()> eat;                              // asks the simulation
-};
-
-// The use key on the plant or wild tree at `aim`, or else on the food in the hand, with its
-// prompt. Null `aim`: the player looks at no ground. `busy`: the key means something else.
-static std::optional<Luminumbra::Client::App::PlantVerb> UsePlantOrFood(const PlayerVerbs& verbs,
-                                                                        const Luminumbra::Vec3* aim,
-                                                                        bool busy,
-                                                                        const FoodUse& food) {
-    using IA = Luminumbra::Client::InputAction;
-    namespace App = Luminumbra::Client::App;
-    auto& game = *verbs.app.hud.game;
-    const std::string use_key = KeyDisplayLabel(verbs.player.key(IA::Interact));
-    const bool use = verbs.Down(IA::Interact);
-    const bool pressed = verbs.Pressed(IA::Interact, verbs.app.interactions.foodUse);
-    const auto* world = verbs.session.GetWorldSystem();
-    game.needsBody = food.body;
-    const auto chosen = App::ChoosePlantOrFood(
-        busy,
-        world && aim && !busy ? game.plantUse.OfferAt(verbs.session.GetRegistry(), *world, *aim)
-                              : std::nullopt,
-        busy ? std::nullopt : App::FoodAtHand(verbs.session, food.body, food.hands));
-    if (chosen.plant) {
-        const auto verb = game.plantUse.Update(*chosen.plant, use, glfwGetTime());
-        game.usePrompt = App::PlantPrompt(*chosen.plant, use_key, game.plantUse.Progress());
-        return verb;
-    }
-    game.plantUse.Leave(use);
-    if (chosen.food) {
-        game.usePrompt = App::EatPrompt(*chosen.food, use_key);
-        if (pressed)
-            food.eat();
-    }
-    return std::nullopt;
-}
-
-// Plant / water / fertilize / harvest (K/G/H/J) the plant nearest the player's aim point,
-// via the deterministic FarmingSystem verbs (FarmingController).
-static void HandleFarmingVerbs(const PlayerVerbs& verbs,
-                               ProcgenPlantState& g_procgen,
-                               bool busy,
-                               const FoodUse& food) {
-    using IA = Luminumbra::Client::InputAction;
-    CycleFarmSpecies(verbs);
-    const auto& camera = verbs.camera;
-    const glm::vec3 ahead = glm::normalize(glm::vec3(camera.Front.x, 0.0f, camera.Front.z));
-    const glm::vec3 aimXZ = glm::vec3(camera.Position) + ahead * 3.0f;
-    const auto* world = verbs.session.GetWorldSystem();
-    const float aimY = world ? world->GetTerrainHeightAt(aimXZ.x, aimXZ.z) : aimXZ.y;
-    const Luminumbra::Vec3 aim(aimXZ.x, aimY, aimXZ.z);
-    const glm::vec3 aimSnd(aim.x, aim.y, aim.z);
-    auto& registry = verbs.session.GetRegistry();
-    auto& farming = verbs.app.hud.game->farming;
-    auto& held = verbs.app.interactions;
-    using PlantVerb = Luminumbra::Client::App::PlantVerb;
-    const auto used = UsePlantOrFood(verbs, &aim, busy, food);
-    // Settings saved before the use key existed may still plant with it. Using things wins.
-    const bool plant_key_is_busy =
-        !verbs.app.hud.game->usePrompt.empty() &&
-        verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
-        PlantAtAim(verbs, aim);
-    // Tend the nearest plant; if there's no SIM plant in reach but a wild scatter tree is,
-    // PROMOTE it to a sim plant first (unification: one continuum).
-    bool promoted = false;
-    const auto pick = [&]() -> entt::entity {
-        entt::entity e = luminumbra::foliage::FarmingController::NearestPlant(registry, aim, 3.0f);
-        if (e != entt::null)
-            return e;
-        e = PromoteNearestScatter(
-            g_procgen, registry, aim, 3.0f, verbs.session.GetSimulationTickCount());
-        if (e != entt::null) {
-            promoted = true;
-            verbs.Play(VerbEvent::kPlant, aimSnd);
-            LUMINUMBRA_CORE_INFO("Farm: promoted a wild plant to a tended crop");
-            return e;
-        }
-        return world ? PlantToTend(registry, *world, aim, verbs.session.GetSimulationTickCount())
-                     : e;
-    };
-    const auto asked = [&](IA key, bool& previous, PlantVerb verb) {
-        return verbs.Pressed(key, previous) || used == verb;
-    };
-    if (asked(IA::FarmWater, held.farmWater, PlantVerb::Water) && farming.Water(registry, pick()))
-        verbs.Play(VerbEvent::kWater, aimSnd);
-    if (asked(IA::FarmFertilize, held.farmFertilize, PlantVerb::Feed) &&
-        farming.Fertilize(registry, pick()))
-        verbs.Play(VerbEvent::kFertilize, aimSnd);
-    if (asked(IA::FarmHarvest, held.farmHarvest, PlantVerb::Harvest)) {
-        const auto hr = luminumbra::game::HarvestIntoWorld(verbs.session, farming, pick());
-        if (hr.harvestable) {
-            verbs.Play(VerbEvent::kHarvest, aimSnd);
-            LUMINUMBRA_CORE_INFO("Farm: harvested yield {:.2f} (+{} seeds, {} total)",
-                                 hr.yield,
-                                 hr.seeds,
-                                 farming.harvests);
-        }
-    }
-    // A promotion suppressed a scatter instance -> rebuild the scatter cache so
-    // the next composite re-bake (RebakeAllPlants) drops the now-promoted dup.
-    if (promoted)
-        BakeProcgenPlants(g_procgen);
 }
 
 // Digging picks its sample from the material we're cutting into.
@@ -1671,50 +1445,17 @@ static bool HandlePropVerbs(
     const auto held = props->HeldBy(body);
     const auto sight =
         App::PropInSight(*props, eye, front, App::kPropSightMetres, held ? held->id : 0);
-    verbs.app.hud.game->usePrompt =
-        App::PropPrompt(*props,
-                        held,
-                        sight,
-                        {.take = KeyDisplayLabel(verbs.player.key(IA::Interact)),
-                         .toss = KeyDisplayLabel(verbs.player.key(IA::Throw)),
-                         .strike = KeyDisplayLabel(verbs.player.key(IA::Melee))});
+    verbs.app.hud.game->usePrompt = App::PropPrompt(*props,
+                                                    held,
+                                                    sight,
+                                                    {.take = verbs.Label(IA::Interact),
+                                                     .toss = verbs.Label(IA::Throw),
+                                                     .strike = verbs.Label(IA::Melee)});
     if (use && held)
         send(App::PropVerb::Release, App::PropSetDownAim(*props, held->id, ground, eye, front));
     else if (use && sight)
         send(App::PropVerb::PickUp, sight->aim);
     return held || sight;
-}
-
-// Open the container in front of the player with the use key, open the pack anywhere, and put the
-// held item away. True while the use key means a container.
-static bool HandleContainerVerbs(const PlayerVerbs& verbs,
-                                 const Luminumbra::Client::App::ContainerHands& hands,
-                                 bool busy,
-                                 double now) {
-    using IA = Luminumbra::Client::InputAction;
-    namespace App = Luminumbra::Client::App;
-    auto& game = *verbs.app.hud.game;
-    auto& edges = verbs.app.interactions;
-    const bool use = verbs.Pressed(IA::Interact, edges.containerUse);
-    if (verbs.Pressed(IA::PutAway, edges.putAway))
-        game.containerScreen.PutAway(hands, now);
-    if (verbs.Pressed(IA::Pack, edges.pack) && game.containerScreen.OpenPack(hands)) {
-        App::SetContainerOpen(verbs.window, App::ContainerScreen::kPackOnly);
-        return true;
-    }
-    const auto* seen =
-        busy
-            ? nullptr
-            : App::ContainerInSight(hands, glm::dvec3(verbs.Eye()), glm::dvec3(verbs.camera.Front));
-    if (!seen)
-        return false;
-    game.usePrompt = App::ContainerPrompt(
-        *seen, *verbs.session.PlacedContainers(), KeyDisplayLabel(verbs.player.key(IA::Interact)));
-    if (use) {
-        game.containerScreen.Open(hands, seen->id, now);
-        Luminumbra::Client::App::SetContainerOpen(verbs.window, seen->id);
-    }
-    return true;
 }
 
 // Every frame in a world, also while the container's page owns the input.
@@ -1807,12 +1548,9 @@ static void HandleVisitVerbs(const PlayerVerbs& verbs,
         send(*used == PlantVerb::Water  ? Kind::Water
              : *used == PlantVerb::Feed ? Kind::Fertilize
                                         : Kind::Harvest);
-    // Settings saved before the use key existed may still plant with it. Using things wins.
-    const bool plant_key_is_busy =
-        !hud.game->usePrompt.empty() &&
-        verbs.player.key(IA::FarmPlant) == verbs.player.key(IA::Interact);
-    if (verbs.Pressed(IA::FarmPlant, held.farmPlant) && !plant_key_is_busy)
+    if (verbs.PlantPressed()) {
         send(Kind::Plant);
+    }
     ask(IA::FarmWater, held.farmWater, Kind::Water);
     ask(IA::FarmFertilize, held.farmFertilize, Kind::Fertilize);
     ask(IA::FarmHarvest, held.farmHarvest, Kind::Harvest);
@@ -2986,6 +2724,7 @@ int main(int argc, char* argv[]) {
     // can be applied immediately. Never hashed; missing overlay -> struct defaults.
     g_systemConfig = luminumbra::core::SystemConfig::LoadFromRuntimeRoot(
         root_dir, luminumbra::core::SystemConfig::DefaultUserOverlayPath());
+    Luminumbra::Client::LoadKeyboardAndMouseBindings(g_systemConfig, g_app.hud.rebindStatus);
     runtime_state_recorder.bind_audio_acceptance(audioManager,
                                                  g_systemConfig,
                                                  g_uiManager,
@@ -3694,9 +3433,18 @@ int main(int argc, char* argv[]) {
         inputCallbackBindings.windowState = &g_windowState;
         inputCallbackBindings.camera = &g_camera;
         inputCallbackBindings.uiManager = &g_uiManager;
+        inputCallbackBindings.canPutAway = [&] {
+            if (!gameSession || !g_localPlayer)
+                return false;
+            const auto body =
+                gameSession.visiting() && together ? together->body_id() : LoneAvatar(*gameSession);
+            return ContainerScreen::CanPutAway(
+                {.session = *gameSession, .body = body, .send = {}, .pack = {}});
+        };
         glfwSetWindowUserPointer(window, &inputCallbackBindings);
         RefreshInputSettings(window);
-        gamepadInput.Bindings() = Luminumbra::Client::App::ResolvePadBindings(g_systemConfig);
+        gamepadInput.SetBindings(
+            Luminumbra::Client::App::LoadPadBindings(g_systemConfig, &g_app.hud.rebindStatus));
         glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 
         // Apply the requested interactive window mode now that the GL context and
@@ -4022,6 +3770,7 @@ int main(int argc, char* argv[]) {
     // Player ownership marks a live gameplay presentation. Retiring it is the
     // common boundary for menu exits, world replacements and failed-entry drains.
     auto release_player_controller = [&]() {
+        ResetPlayerInput(inputCallbackBindings, gamepadInput);
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
@@ -4935,8 +4684,6 @@ int main(int argc, char* argv[]) {
             return "";
         };
         sb.GetKeybindStatus = [&]() -> std::string {
-            if (!g_app.hud.rebindStatus.empty())
-                return g_app.hud.rebindStatus;
             return Luminumbra::Client::DescribeBindingConflicts(
                 [&](const auto& def) { return g_systemConfig.keybind(def.name, def.default_key); });
         };
@@ -4972,39 +4719,38 @@ int main(int argc, char* argv[]) {
         g_uiManager->SetLanguage(g_systemConfig.user().language);
         g_uiManager->SetSettingsBridge(std::move(sb));
         g_app.hud.game->containerScreen.Bind(*g_uiManager);
-        // Pause document actions and keyboard/controller Back share the same transition.
-        g_uiManager->Actions().Register(
-            Luminumbra::Client::GameUi::kPause, [&](const std::string& act) {
-                if (act == "resume") {
-                    SetGamePaused(window, false);
-                } else if (act == "quit" && gameSession.visiting()) {
-                    // The host keeps the world. update_visit shows the menu.
-                    together->Leave();
-                    SetGamePaused(window, false);
-                } else if (act == "quit") {
-                    if (!session_persistence_allowed())
-                        return;
-                    if (g_camera)
-                        gameSession->SetSpawnPoint(g_localPlayer
-                                                       ? g_localPlayer->Host().SavedSpawnAnchor()
-                                                       : g_camera->Position);
-                    // Complete accepted cache writes without dismantling the live world.
-                    renderPipeline.wait_for_accepted_far_tile_writes();
-                    if (!gameSession->SaveWorld()) {
-                        if (g_uiManager)
-                            g_uiManager->ShowMessage(
-                                "Could not save this world. Check available disk "
-                                "space and permissions before leaving.");
-                        return;
-                    }
-                    prepare_world_entry();
-                    release_player_controller();
-                    SetGamePaused(window, false);
-                    SetGameState(window, gameStateManager, GameState::MAIN_MENU);
-                    if (g_uiManager)
-                        g_uiManager->RequestLoadDocument("main_menu.rml");
+        WirePauseMenu(window, *g_uiManager, [&] {
+            if (gameSession.visiting()) {
+                // The host keeps the world. update_visit shows the menu.
+                together->Leave();
+                SetGamePaused(window, false);
+            } else {
+                if (!session_persistence_allowed()) {
+                    return;
                 }
-            });
+                if (g_camera) {
+                    gameSession->SetSpawnPoint(g_localPlayer
+                                                   ? g_localPlayer->Host().SavedSpawnAnchor()
+                                                   : g_camera->Position);
+                }
+                // Complete accepted cache writes without dismantling the live world.
+                renderPipeline.wait_for_accepted_far_tile_writes();
+                if (!gameSession->SaveWorld()) {
+                    if (g_uiManager) {
+                        g_uiManager->ShowMessage("Could not save this world. Check available disk "
+                                                 "space and permissions before leaving.");
+                    }
+                    return;
+                }
+                prepare_world_entry();
+                release_player_controller();
+                SetGamePaused(window, false);
+                SetGameState(window, gameStateManager, GameState::MAIN_MENU);
+                if (g_uiManager) {
+                    g_uiManager->RequestLoadDocument("main_menu.rml");
+                }
+            }
+        });
     }
 
     const bool worldgenGraphAtBoot = HasCommandLineFlag(argc, argv, "--worldgen-graph");
@@ -5410,9 +5156,7 @@ int main(int argc, char* argv[]) {
         if (std::find(navigation.begin(), navigation.end(), chord.key) != navigation.end())
             return std::string("Reserved window/navigation key");
         for (const auto& def : Luminumbra::Client::kInputActionDefs) {
-            const bool free_camera_only = def.action == Luminumbra::Client::InputAction::Screenshot;
-            const unsigned active = free_camera_only ? Developer::FreeCamera
-                                                     : Developer::Gameplay | Developer::FreeCamera;
+            const unsigned active = PlayerKeyScopes(def);
             if ((active & scopes) && chord.key == g_systemConfig.keybind(def.name, def.default_key))
                 return std::string("Conflicts with gameplay: ") + def.name;
         }
@@ -7214,8 +6958,7 @@ int main(int argc, char* argv[]) {
         const auto padGate = Luminumbra::Client::Input::MakeGamepadGate(uiInputRouter);
         Luminumbra::Client::Input::GamepadFrame gamepadFrame;
         if (!scenario_config.active()) {
-            gamepadFrame = gamepadInput.Poll(padGate);
-            DispatchUiNavigation(window, gamepadInput);
+            gamepadFrame = PollGamepad(window, gamepadInput, padGate, glfwGetTime());
         }
         if (g_uiManager) {
             const bool playing = gameStateManager.GetCurrentState() == GameState::IN_GAME;
@@ -7618,12 +7361,7 @@ int main(int argc, char* argv[]) {
                     if (g_localPlayer) {
                         if (padGate.revision != uiInputRouter.Revision() ||
                             !uiInputRouter.GameplayAllowed())
-                            gamepadFrame = {};
-                        if (gamepadFrame.pressed.test(static_cast<std::size_t>(
-                                Luminumbra::Client::InputAction::ToggleFreeCamera))) {
-                            SetFreeCamera(window, true);
-                            gamepadFrame = {};
-                        }
+                            gamepadFrame = gamepadFrame.ConnectionOnly();
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                         g_localPlayer->Host().ApplyGamepadFrame(gamepadFrame, deltaTime);
                     }
@@ -7752,17 +7490,12 @@ int main(int argc, char* argv[]) {
                     // ownership since the poll. Never apply that stale sample.
                     if (padGate.revision != uiInputRouter.Revision() ||
                         !uiInputRouter.GameplayAllowed())
-                        gamepadFrame = {};
+                        gamepadFrame = gamepadFrame.ConnectionOnly();
                     if (gamepadFrame.connected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad connected ({} backend)",
                                              gamepadInput.BackendName());
                     if (gamepadFrame.disconnected_event)
                         LUMINUMBRA_CORE_INFO("Gamepad disconnected");
-                    if (gamepadFrame.pressed.test(static_cast<std::size_t>(
-                            Luminumbra::Client::InputAction::ToggleFreeCamera))) {
-                        SetFreeCamera(window, true);
-                        gamepadFrame = {};
-                    }
                     if (g_camera)
                         g_app.hud.freeCamera.ShowPlayer(*g_camera);
                     if (g_app.hud.game->bodyShot.enabled() && g_camera)
@@ -9696,6 +9429,7 @@ int main(int argc, char* argv[]) {
                     // Render-side, read-only observer.
                     if (g_localPlayer)
                         UpdateGameplayHud(g_app,
+                                          g_localPlayer->Host(),
                                           currentState,
                                           window,
                                           root_path_str,

@@ -168,20 +168,77 @@ private:
     double m_pitch = 0.0;
 };
 
-// Hold or toggle resolution. A toggled action latches on its press and unlatches on its next
-// press; a held action is active while held. Releases never fire anything.
+enum class InputDevice : std::uint8_t {
+    Keyboard,
+    Mouse,
+    Pad,
+    Count
+};
+
+struct DeviceHolds {
+    BodyActionSet keyboard;
+    BodyActionSet mouse;
+    BodyActionSet pad;
+
+    [[nodiscard]] BodyActionSet All() const {
+        return keyboard | mouse | pad;
+    }
+    [[nodiscard]] const BodyActionSet& Of(InputDevice device) const {
+        return device == InputDevice::Keyboard ? keyboard
+               : device == InputDevice::Mouse  ? mouse
+                                               : pad;
+    }
+};
+
+// The first press owns the gesture. A second device held across the loss of
+// the owner cannot inherit the gesture until the controls return to neutral.
+class ActionOwners {
+public:
+    BodyActionSet Update(InputDevice source,
+                         const DeviceHolds& held,
+                         const BodyActionSet& toggle = {},
+                         const BodyActionSet& latched = {});
+    [[nodiscard]] const BodyActionSet& Of(InputDevice source) const {
+        return m_owned[static_cast<std::size_t>(source)];
+    }
+    void Clear(InputDevice source) {
+        m_owned[static_cast<std::size_t>(source)].reset();
+    }
+
+private:
+    std::array<BodyActionSet, static_cast<std::size_t>(InputDevice::Count)> m_owned{};
+    BodyActionSet m_previous;
+};
+
+// A toggle can be switched off by any device. Only the press that switched
+// it on owns the latch, including after the physical button was released.
 class BodyToggleLatch {
 public:
+    [[nodiscard]] BodyActionSet Apply(InputDevice source,
+                                      const DeviceHolds& held,
+                                      const BodyActionSet& pressed,
+                                      const BodyActionSet& toggle);
     [[nodiscard]] BodyActionSet
-    Apply(const BodyActionSet& held, const BodyActionSet& pressed, const BodyActionSet& toggle);
+    Apply(const BodyActionSet& held, const BodyActionSet& pressed, const BodyActionSet& toggle) {
+        return Apply(InputDevice::Keyboard, {held, {}, {}}, pressed, toggle);
+    }
+    [[nodiscard]] const BodyActionSet& OwnedBy(InputDevice source) const {
+        return m_owners.Of(source);
+    }
+    void Clear(InputDevice source) {
+        m_latched &= ~m_owners.Of(source);
+        m_owners.Clear(source);
+    }
     void Clear() {
         m_latched.reset();
+        m_owners = {};
     }
     [[nodiscard]] const BodyActionSet& Latched() const {
         return m_latched;
     }
 
 private:
+    ActionOwners m_owners;
     BodyActionSet m_latched;
 };
 

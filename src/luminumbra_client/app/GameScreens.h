@@ -215,7 +215,13 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
         "Heads-up display",
         "",
         "",
-        {"farming_panel", "farm_inv", "farm_crop", "use_prompt", "needs_panel", "down_notice"});
+        {"farming_panel",
+         "farm_inv",
+         "farm_crop",
+         "farm_hint",
+         "use_prompt",
+         "needs_panel",
+         "down_notice"});
     add("hud_layout.rml", "Edit display", "hud_scale", "settings.rml");
     // Elements of the in-game display: name, default place and expected size in dp. A new
     // element needs only an entry here and its markup in hud.rml. Mark a warning the player

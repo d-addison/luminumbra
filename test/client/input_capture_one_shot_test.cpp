@@ -328,7 +328,9 @@ TEST_F(InputCaptureOneShotTest, FreeCameraGamepadChordAndBackNeverReachThePlayer
     backend.state.connected = true;
     backend.state.device_id = 1;
     GamepadInput pad(backend);
-    pad.Bindings().Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
+    auto layout = pad.Bindings();
+    layout.Bind(InputAction::Screenshot, GamepadButton::A, GamepadButton::LeftBumper);
+    pad.SetBindings(layout);
     const auto poll = [&] {
         const auto frame = pad.Poll(MakeGamepadGate(router_));
         EXPECT_TRUE(frame.pressed.none());
@@ -387,8 +389,11 @@ TEST_F(InputCaptureOneShotTest, FreeCameraTakesTheViewWithoutMovingOrTurningTheP
         Key(key, GLFW_RELEASE);
     };
     config_.user().mouse_sensitivity = 0.5f;
+    config_.user().keybinds["NoclipUp"] = GLFW_KEY_F12;
     config_.user().keybinds["Screenshot"] = player_->key(InputAction::Jump);
     player_->ApplyKeyBindings(config_);
+    ASSERT_EQ(player_->key(InputAction::Screenshot), player_->key(InputAction::Jump));
+    ASSERT_NE(player_->key(InputAction::Screenshot), player_->key(InputAction::NoclipUp));
     config_.user().invert_look = true;
     RefreshInputSettings(window_);
     content_scale_callback(window_, 2.0f, 1.5f);

@@ -463,6 +463,7 @@ TEST_F(BodyDeviceParity, PadBindingsMatchKeyboardKeys) {
             continue;
         SCOPED_TRACE(Name(action));
         PadRig rig;
+        rig.pad.SetModeContext({.swimming = action == InputAction::NoclipUp});
         rig.HoldBinding(action);
         const GamepadFrame frame = rig.Poll();
         EXPECT_TRUE(frame.pressed.test(i)) << "pad press";
@@ -624,7 +625,7 @@ TEST_F(BodyDeviceParity, LeanMatches) {
         rig.backend.Release(GamepadButton::LeftBumper);
         const GamepadFrame after = rig.Poll();
         EXPECT_FALSE(after.pressed.test(Idx(InputAction::Use)));
-        EXPECT_TRUE(after.held.test(Idx(InputAction::Use)));
+        EXPECT_FALSE(after.held.test(Idx(InputAction::Use)));
         EXPECT_FLOAT_EQ(after.lean, 0.0f);
     }
     {
@@ -715,6 +716,162 @@ TEST_F(BodyDeviceParity, ToggledHoldsLatch) {
         EXPECT_TRUE(latch.Apply(held, pressed, {}).test(Idx(InputAction::Aim)));
         EXPECT_FALSE(latch.Apply({}, {}, {}).test(Idx(InputAction::Aim)));
     }
+}
+
+TEST_F(BodyDeviceParity, PadDisconnectPreservesKeyboardAndMouseToggles) {
+    Luminumbra::Client::BodyBindingConfig config;
+    config.toggle.set(Idx(InputAction::Sprint));
+    config.toggle.set(Idx(InputAction::Aim));
+    BodyCapture capture(config);
+    capture.OnKey(GLFW_KEY_LEFT_SHIFT, GLFW_PRESS);
+    capture.OnKey(GLFW_KEY_LEFT_SHIFT, GLFW_RELEASE);
+    capture.OnMouseButton(GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS);
+    capture.OnMouseButton(GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE);
+    PadRig rig;
+    rig.backend.Hold(GamepadButton::RightTrigger);
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    ASSERT_TRUE(capture.Active().test(Idx(InputAction::Use)));
+    rig.backend.Disconnect();
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    EXPECT_FALSE(capture.Active().test(Idx(InputAction::Use)));
+    EXPECT_TRUE(capture.Active().test(Idx(InputAction::Sprint)));
+    EXPECT_TRUE(capture.Active().test(Idx(InputAction::Aim)));
+    capture.OnFocus(false);
+    EXPECT_TRUE(capture.Active().none());
+}
+
+TEST_F(BodyDeviceParity, PadLossReleasesEveryToggleOnceEvenAfterButtonRelease) {
+    for (const auto& def : kInputActionDefs) {
+        const auto action = def.action;
+        if (!Luminumbra::Client::BodyToggleable(action))
+            continue;
+        SCOPED_TRACE(def.name);
+        for (const bool released : {false, true}) {
+            SCOPED_TRACE(released);
+            Luminumbra::Client::BodyBindingConfig config;
+            config.toggle.set(Idx(action));
+            BodyCapture capture(config);
+            capture.SetTarget(body::BodyKey{body::BodyKind::Avatar, 2, 1}, std::nullopt);
+            PadRig rig;
+            rig.HoldBinding(action);
+            capture.OnGamepadFrame(rig.Poll(), 0.016);
+            const auto down = capture.Seal({});
+            ASSERT_TRUE(capture.Active().test(Idx(action)));
+            const auto bit = Luminumbra::Client::BodyMeaning(action).held_bit;
+            EXPECT_EQ(down.held, bit);
+            if (Luminumbra::Client::BodyVerbSpec(action))
+                ExpectEdges(down.edges, {{action, body::EdgeDirection::Down, 1}}, "latched");
+            if (released) {
+                rig.backend.state.buttons.reset();
+                rig.backend.state.axes = {};
+                capture.OnGamepadFrame(rig.Poll(), 0.016);
+                ASSERT_TRUE(capture.Active().test(Idx(action)));
+                EXPECT_TRUE(capture.Seal({}).edges.empty());
+                rig.backend.Connect(2); // a replacement between polls also loses the old pad
+            } else {
+                rig.backend.Disconnect();
+            }
+            const auto lost = rig.Poll();
+            ASSERT_TRUE(lost.disconnected_event);
+            capture.OnGamepadFrame(lost, 0.016);
+            const auto up = capture.Seal({});
+            EXPECT_FALSE(capture.Active().test(Idx(action)));
+            EXPECT_EQ(up.held, 0u);
+            if (Luminumbra::Client::BodyVerbSpec(action))
+                ExpectEdges(up.edges, {{action, body::EdgeDirection::Up, 2}}, "device lost");
+            capture.OnGamepadFrame(rig.Poll(), 0.016);
+            EXPECT_TRUE(capture.Seal({}).edges.empty());
+        }
+    }
+}
+
+TEST_F(BodyDeviceParity, RebindingKeysKeepsMouseAndPadTogglesWithTheirOwners) {
+    Luminumbra::Client::BodyBindingConfig config;
+    for (auto action : {InputAction::Guard, InputAction::Aim, InputAction::Sprint})
+        config.toggle.set(Idx(action));
+    BodyCapture capture(config);
+    capture.OnMouseButton(GLFW_MOUSE_BUTTON_RIGHT, GLFW_PRESS);
+    capture.OnMouseButton(GLFW_MOUSE_BUTTON_RIGHT, GLFW_RELEASE);
+    capture.OnKey(GLFW_KEY_LEFT_SHIFT, GLFW_PRESS);
+    capture.OnKey(GLFW_KEY_LEFT_SHIFT, GLFW_RELEASE);
+    PadRig rig;
+    rig.HoldBinding(InputAction::Guard);
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    rig.backend.state.buttons.reset();
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    ASSERT_EQ(capture.Seal({}).held, body::kHeldGuard | body::kHeldAim | body::kHeldSprint);
+    capture.Rebind(BodyCapture::DefaultKeys());
+    EXPECT_EQ(capture.Seal({}).held, body::kHeldGuard | body::kHeldAim);
+    rig.backend.Disconnect();
+    capture.OnGamepadFrame(rig.Poll(), 0.016);
+    EXPECT_EQ(capture.Seal({}).held, body::kHeldAim);
+}
+
+TEST_F(BodyDeviceParity, OverlappingHoldsEndWithTheirStartingDevice) {
+    for (const bool pad_first : {false, true}) {
+        BodyCapture capture;
+        PadRig rig;
+        rig.HoldBinding(InputAction::Guard);
+        if (!pad_first)
+            capture.OnKey(GLFW_KEY_B, GLFW_PRESS);
+        capture.OnGamepadFrame(rig.Poll(), 0.016);
+        if (pad_first)
+            capture.OnKey(GLFW_KEY_B, GLFW_PRESS);
+        ExpectEdges(capture.Seal({}).edges,
+                    {{InputAction::Guard, body::EdgeDirection::Down, 1}},
+                    "first press");
+        rig.backend.Disconnect();
+        capture.OnGamepadFrame(rig.Poll(), 0.016);
+        const auto lost = capture.Seal({});
+        EXPECT_EQ(lost.held, pad_first ? 0u : body::kHeldGuard);
+        if (pad_first)
+            ExpectEdges(lost.edges, {{InputAction::Guard, body::EdgeDirection::Up, 2}}, "pad");
+        else
+            EXPECT_TRUE(lost.edges.empty());
+        capture.OnKey(GLFW_KEY_B, GLFW_RELEASE);
+        const auto released = capture.Seal({});
+        if (pad_first)
+            EXPECT_TRUE(released.edges.empty());
+        else
+            ExpectEdges(
+                released.edges, {{InputAction::Guard, body::EdgeDirection::Up, 2}}, "keyboard");
+        capture.OnKey(GLFW_KEY_B, GLFW_PRESS);
+        EXPECT_EQ(capture.Seal({}).held, body::kHeldGuard);
+    }
+}
+
+TEST_F(BodyDeviceParity, ControllerBackLeavesDeveloperCaptureBeforeClosingConsole) {
+    namespace App = Luminumbra::Client::App;
+    OpenCallbacks();
+    if (HasFatalFailure())
+        return;
+    App::SetGamePaused(window_, true);
+    Tap(GLFW_KEY_F1);
+    ASSERT_TRUE(console_.IsOpen());
+    const auto original = console_.Bindings().Get("console.toggle");
+    console_.BeginRebind("console.toggle");
+    ASSERT_TRUE(console_.IsCapturing());
+    EndOfBatch();
+    ASSERT_EQ(router_.NavigationOwner(), App::InputOwner::Unfocused);
+    PadRig rig;
+    const auto poll = [&] {
+        rig.pad.Poll(Gate());
+        App::DispatchUiNavigation(window_, rig.pad);
+    };
+    rig.backend.Hold(GamepadButton::B);
+    poll();
+    ASSERT_FALSE(console_.IsCapturing());
+    EXPECT_EQ(console_.Bindings().Get("console.toggle"), original);
+    EXPECT_EQ(router_.NavigationOwner(), App::InputOwner::Developer);
+    poll();
+    EXPECT_TRUE(console_.IsOpen());
+    rig.backend.Release(GamepadButton::B);
+    poll();
+    rig.backend.Hold(GamepadButton::B);
+    poll();
+    EXPECT_FALSE(console_.IsOpen());
+    EXPECT_TRUE(app_.hud.paused);
+    EXPECT_EQ(router_.NavigationOwner(), App::InputOwner::RmlUi);
 }
 
 TEST_F(BodyDeviceParity, ControllerBackRestoresPauseBeforeReturningToPlay) {

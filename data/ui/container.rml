@@ -56,8 +56,11 @@
                 </div>
                 <p id="container_notice" class="slot-notice hidden"></p>
                 <p class="slot-notice text-secondary">Click or drag to move things. Enter moves, Tab changes side, H holds, E eats, X takes all.</p>
-                <p class="slot-notice text-secondary">Controller: A moves, RB changes side, LB holds, Y eats, X takes all, B closes.</p>
+                <p class="slot-notice text-secondary">Controller: A moves, RB changes side, LB holds, Y eats, X takes all. B or Back always closes, even if Pack is rebound.</p>
             </div>
+        </div>
+        <div id="notification" class="notification hidden">
+            <span id="notification_text"></span>
         </div>
     </body>
 </rml>

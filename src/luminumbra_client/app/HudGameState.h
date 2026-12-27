@@ -18,6 +18,7 @@
 #include "luminumbra_client/game/OwnBody.h"
 #include "luminumbra_client/game/PlayerRace.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
+#include "luminumbra_client/input/GamepadInput.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
 #include "luminumbra_common/game/HarvestItems.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
@@ -62,6 +63,8 @@ struct HudGameState {
     PlantUse plantUse;
     std::string usePrompt;
     std::string usePromptShown;
+    Input::PadTool padToolShown = Input::PadTool::Hands;
+    double padToolShownUntil = 0.0; // glfwGetTime
     // The body whose needs are shown: the player's own, alone or visiting. 0 for none.
     std::uint64_t needsBody = 0;
     NeedsDisplay needs;

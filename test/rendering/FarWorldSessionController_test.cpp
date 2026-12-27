@@ -483,6 +483,9 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     EXPECT_LE(max_admit, 1536u);
     EXPECT_GT(max_records, 0u);
     EXPECT_LE(max_records, kFarWorldLiveAdmissionRecords);
+    constexpr std::uint64_t hash_records_per_probe = 64;
+    EXPECT_LE(max_admit, limits.operations_per_pump);
+    EXPECT_LE(max_admit, limits.live_ticks_per_pump * probes_per_ms * hash_records_per_probe);
     ASSERT_EQ(controller.phase(), Controller::Phase::Waiting);
     ASSERT_EQ(producer->capture_progress().reads, 1u);
     ASSERT_EQ(producer->capture()->serial, serial + 1);

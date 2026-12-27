@@ -378,6 +378,11 @@ class PlayerControllerRelease(unittest.TestCase):
     def setUp(self):
         self.main = read(CLIENT / "main_client.cpp")
 
+    def solo_quit(self):
+        callback = block(self.main, "WirePauseMenu(window, *g_uiManager, [&]")
+        self.assertIn("together->Leave();", block(callback, "if (gameSession.visiting())"))
+        return block(callback, "} else {")
+
     def test_release_leaves_the_free_camera_before_the_player_is_destroyed(self):
         release = compact(block(self.main, "auto release_player_controller ="))
         self.assertIn("if (g_camera) g_app.hud.freeCamera.Exit(*g_camera); "
@@ -392,7 +397,7 @@ class PlayerControllerRelease(unittest.TestCase):
         self.assertIn(reset, release)
 
     def test_quit_to_menu_releases_the_player_before_the_menu_preview(self):
-        quit_body = block(self.main, 'else if (act == "quit")')
+        quit_body = self.solo_quit()
         self.assertLess(quit_body.index("release_player_controller();"),
                         quit_body.index("GameState::MAIN_MENU"))
 
@@ -410,19 +415,20 @@ class PlayerControllerRelease(unittest.TestCase):
                       "m_weather_intensity = classification.intensity;", driven)
 
     def test_save_refusals_keep_the_player_and_free_camera(self):
-        quit_body = block(self.main, 'else if (act == "quit")')
+        quit_body = self.solo_quit()
         retirement = quit_body.index("release_player_controller();")
         self.assertIn("return;", block(quit_body, "if (!gameSession->SaveWorld())"))
         self.assertLess(quit_body.index("if (!gameSession->SaveWorld())"), retirement)
-        self.assertRegex(quit_body[:retirement],
-                         r"if \(!session_persistence_allowed\(\)\)\s+return;")
+        guard = block(quit_body[:retirement], "if (!session_persistence_allowed())")
+        self.assertEqual(compact(guard), "return;")
 
     def test_every_controller_retirement_uses_the_shared_release(self):
         # Includes quit, benchmark quit, immediate and staged load/create,
         # adopted-world refusal, rollback-to-menu and final shutdown.
         self.assertEqual(self.main.count("g_localPlayer.reset();"), 1)
+        self.assertIn("release_player_controller();", self.solo_quit())
         for marker in ("auto finish_world_replacement =", "auto refuse_world_entry =",
-                       "auto finish_world_entry =", 'else if (act == "quit")',
+                       "auto finish_world_entry =",
                        "auto drain_entry =", "auto return_entry_to_menu =",
                        "if (saved && main_menu)"):
             with self.subTest(site=marker):

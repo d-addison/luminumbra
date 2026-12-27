@@ -95,6 +95,8 @@ public:
     void Leave(const ContainerHands& hands);
     // The held item into the container in reach, whose lid opens first when it is shut.
     void PutAway(const ContainerHands& hands, double now);
+    // Something is held and a container is in reach.
+    [[nodiscard]] static bool CanPutAway(const ContainerHands& hands);
     // Every frame of play without the page: finishes PutAway.
     void Continue(const ContainerHands& hands, double now);
     [[nodiscard]] std::uint32_t shown() const {

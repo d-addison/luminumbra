@@ -147,6 +147,10 @@ HearthUse::Update(const HearthOffer& offer, bool use, bool other, double now) {
     return offer.hold;
 }
 
+void HearthUse::CancelPrimary() {
+    Leave(false, m_other);
+}
+
 void HearthUse::Leave(bool use, bool other) {
     m_id = 0;
     m_use = use;

@@ -16,17 +16,21 @@ namespace luminumbra::core {
 class SystemConfig;
 }
 namespace Luminumbra::Client {
+class LocalBodyHost;
 struct SettingsBridge;
-}
+} // namespace Luminumbra::Client
 
 namespace Luminumbra::Client::App {
 struct ClientAppContext;
+struct HudState;
 
-struct PadBinding {
-    Input::GamepadButton button{};
-    std::optional<Input::GamepadButton> modifier;
-    bool operator==(const PadBinding&) const = default;
-};
+[[nodiscard]] std::string KeyDisplayLabel(int key);
+[[nodiscard]] bool PadPrompts(const HudState& hud);
+[[nodiscard]] std::string
+ActionPrompt(const HudState& hud, const LocalBodyHost& player, InputAction action);
+[[nodiscard]] std::string FarmHint(const HudState& hud, const LocalBodyHost& player);
+
+using Input::PadBinding;
 
 // "LeftBumper+A" in the settings file. Empty text means no button.
 [[nodiscard]] std::string PadBindingText(const std::optional<PadBinding>& binding);
@@ -35,11 +39,20 @@ struct PadBinding {
 [[nodiscard]] std::string PadBindingLabel(const std::optional<PadBinding>& binding);
 [[nodiscard]] std::string MouseButtonLabel(int button);
 
+// The prompt line that names the controller's tool and what its buttons do. `button` gives
+// the name of an action's button; `species` is what seeds would plant.
+[[nodiscard]] std::string PadToolLine(Input::PadTool tool,
+                                      const std::function<std::string(InputAction)>& button,
+                                      std::string_view species);
+
 [[nodiscard]] std::optional<PadBinding> PadBindingOf(const Input::GamepadBindings& bindings,
                                                      InputAction action);
-// The compiled defaults with the saved changes on top.
+// Preview the saved layout without changing the settings.
 [[nodiscard]] Input::GamepadBindings
 ResolvePadBindings(const luminumbra::core::SystemConfig& config);
+// Apply migration to the loaded settings before edits or a controls checkpoint.
+[[nodiscard]] Input::GamepadBindings LoadPadBindings(luminumbra::core::SystemConfig& config,
+                                                     std::string* report = nullptr);
 
 // Changes one binding and saves it in `config`. Returns why it was refused, or nothing.
 // kNoMouseButton and nullopt clear the binding.
@@ -51,12 +64,13 @@ BindMouseButton(luminumbra::core::SystemConfig& config, InputAction action, int 
 // Mouse and controller buttons that saved settings already use twice; empty when none.
 [[nodiscard]] std::string DescribeButtonConflicts(const luminumbra::core::SystemConfig& config);
 
+void CancelBindingCapture(ClientAppContext& app);
 // While a binding is being captured. Each returns true when it consumed the event and the
 // capture ended; app.hud.rebindStatus then says whether the change was refused.
 [[nodiscard]] bool
 CaptureMouseBinding(ClientAppContext& app, luminumbra::core::SystemConfig& config, int button);
 // A bumper held first makes a two-button binding; a bumper pressed and released alone binds
-// itself. Start and Guide stay with the menus.
+// itself. Back alone binds on release, Back+B cancels and Back+X clears.
 [[nodiscard]] bool CapturePadBinding(ClientAppContext& app,
                                      luminumbra::core::SystemConfig& config,
                                      Input::GamepadInput& pad);

@@ -154,7 +154,7 @@ void MergeDeveloperRecord(std::map<std::string, Value>& records,
 }
 
 // Never compare JSON signed and unsigned numbers before checking their representation.
-bool DeveloperInteger(const nlohmann::json& value, int minimum, int maximum, int& result) {
+bool BindingInteger(const nlohmann::json& value, int minimum, int maximum, int& result) {
     if (value.is_number_unsigned()) {
         const auto number = value.get<nlohmann::json::number_unsigned_t>();
         if (number < static_cast<nlohmann::json::number_unsigned_t>(std::max(minimum, 0)) ||
@@ -424,8 +424,8 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
                     !record.contains("mods") || !record["mods"].is_number_integer())
                     continue;
                 int key = 0, mods = 0;
-                if (!DeveloperInteger(record["key"], -1, 348, key) ||
-                    !DeveloperInteger(record["mods"], 0, 15, mods))
+                if (!BindingInteger(record["key"], -1, 348, key) ||
+                    !BindingInteger(record["mods"], 0, 15, mods))
                     continue;
                 const bool known_key =
                     key == -1 || key == 32 || key == 39 || (key >= 44 && key <= 57) || key == 59 ||
@@ -491,14 +491,17 @@ void ParseUserSection(const nlohmann::json& data, UserSettings& user) {
     }
     if (u.contains("controls") && u["controls"].is_object()) {
         for (const auto& [action, key] : u["controls"].items()) {
-            if (key.is_number_integer())
-                user.keybinds[action] = key.get<int>();
+            int code = 0;
+            if (BindingInteger(key, -1, std::numeric_limits<int>::max(), code))
+                user.keybinds[action] = code;
         }
     }
     if (u.contains("mouse_binds") && u["mouse_binds"].is_object()) {
-        for (const auto& [action, button] : u["mouse_binds"].items())
-            if (button.is_number_integer())
-                user.mouse_binds[action] = button.get<int>();
+        for (const auto& [action, button] : u["mouse_binds"].items()) {
+            int code = 0;
+            if (BindingInteger(button, -1, std::numeric_limits<int>::max(), code))
+                user.mouse_binds[action] = code;
+        }
     }
     if (u.contains("pad_binds") && u["pad_binds"].is_object()) {
         for (const auto& [action, buttons] : u["pad_binds"].items())
