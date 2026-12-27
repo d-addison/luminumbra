@@ -72,6 +72,14 @@ def load_standard(path: Path = STANDARD) -> dict:
     return std
 
 
+def within(std: dict, value: float, low: float = -math.inf, high: float = math.inf) -> bool:
+    """Whether value lies in [low, high]. Every limit of the standard is compared here, with the
+    slack std["compare_slack"] (mm or degrees) that float32 files need: 45 mm is stored as
+    45.000002, and a part of exactly 12 mm must still be a flat part."""
+    slack = std["compare_slack"]
+    return low - slack <= value <= high + slack
+
+
 class Findings:
     """What breaks the standard (faults) and what only needs saying (notes)."""
 
@@ -315,7 +323,7 @@ def measure_hand(skeleton: Skeleton, std: dict, side: str, legacy: bool) -> dict
     lengths = [chain_length_mm(skeleton, chain) for chain in [bones["hold"]] + followers["hold"]
                if all(skeleton.has(bone) for bone in chain)]
     if lengths:
-        out["hold_chain_mm"] = min(lengths)
+        out["hold_chain_mm"] = max(lengths)
     return out
 
 
@@ -341,29 +349,37 @@ def check_digits(skeleton: Skeleton, std: dict, where: str, side: str, bones: di
     for group in std["groups"]:
         kind = "thumb" if group == "thumb" else "fingers"
         rule = std["digits"][kind]
-        reference = np.array(rule["direction"], dtype=float)
-        reference /= np.linalg.norm(reference)
         for chain in [bones[group]] + followers[group]:
             if not all(skeleton.has(bone) for bone in chain):
                 continue
-            root, tip = local(chain[0]), local(chain[2])
+            root, middle, tip = (local(bone) for bone in chain)
             outside = [f"{axis} {root[i]:.0f} mm (window {rule['root_mm'][axis][0]:g} to "
                        f"{rule['root_mm'][axis][1]:g})" for i, axis in enumerate("xyz")
-                       if not rule["root_mm"][axis][0] <= root[i] <= rule["root_mm"][axis][1]]
+                       if not within(std, root[i], *rule["root_mm"][axis])]
             if outside:
                 findings.fault(
                     f"{where}: {chain[0]} ({group}) lies outside the place of its digit kind in "
-                    f"the palm frame: {', '.join(outside)}. The hand looks mirrored, turned about "
-                    "the forearm or has this digit in another place.")
+                    f"the palm frame: {', '.join(outside)}. The hand looks mirrored or turned "
+                    "about the forearm, has this digit in another place, or its arm is bound in "
+                    "another pose than the body rig's (the palm frame takes its forward "
+                    f"direction from {std['anatomical_frame']['root']}).")
             chord = tip - root
             length = float(np.linalg.norm(chord))
-            turn = (math.degrees(math.acos(max(-1.0, min(1.0, float(chord @ reference / length)))))
-                    if length > 1e-9 else 180.0)
-            if not turn <= rule["direction_limit_deg"]:
+            turn = min((math.degrees(math.acos(max(-1.0, min(1.0, float(
+                chord @ np.array(ref) / np.linalg.norm(ref) / length))))) if length > 1e-9 else 180.0)
+                for ref in rule["directions"])
+            if not within(std, turn, high=rule["direction_limit_deg"]):
                 findings.fault(
                     f"{where}: the {group} digit {chain[0]} to {chain[2]} points {turn:.0f} degrees "
-                    f"away from the standard direction of its kind (at most "
+                    f"away from the standard directions of its kind (at most "
                     f"{rule['direction_limit_deg']:g}); it does not close toward the grip.")
+            path = float(np.linalg.norm(middle - root) + np.linalg.norm(tip - middle))
+            if path > 1e-9 and not within(std, length / path, low=std["digits"]["min_chord_share"]):
+                findings.fault(
+                    f"{where}: the {group} digit {chain[0]} to {chain[2]} is folded: its end lies "
+                    f"{length:.0f} mm from its root but its bones are {path:.0f} mm long (at least "
+                    f"{std['digits']['min_chord_share'] * 100:.0f} % needed); a folded digit "
+                    "cannot reach a control or close around a grip.")
     order = [("pointer", bones["pointer"][0])] + [("hold", bones["hold"][0])] + [
         ("hold follower", chain[0]) for chain in followers["hold"]]
     placed = [(label, bone, float(local(bone)[2])) for label, bone in order if skeleton.has(bone)]
@@ -421,7 +437,7 @@ def check_hand(skeleton: Skeleton, std: dict, who: str, side: str, legacy: bool,
         want = want if side == "r" else mirror_x(want)
         got = numbers["grip_offset_mm"]
         gap = float(np.linalg.norm(got - want))
-        if gap > grip["position_tolerance_mm"]:
+        if not within(std, gap, high=grip["position_tolerance_mm"]):
             findings.fault(
                 f"{where}: {joints['grip']} sits {gap:.1f} mm from the standard place "
                 f"(measured {_triple(got)} mm from the wrist in forearm axes, the standard has "
@@ -430,7 +446,7 @@ def check_hand(skeleton: Skeleton, std: dict, who: str, side: str, legacy: bool,
         want_rot = np.array(grip["rotation_in_forearm"], dtype=float).reshape(3, 3)
         want_rot = want_rot if side == "r" else mirror_rotation(want_rot)
         turn = angle_between(want_rot, numbers["grip_rotation"])
-        if turn > grip["direction_tolerance_deg"]:
+        if not within(std, turn, high=grip["direction_tolerance_deg"]):
             findings.fault(
                 f"{where}: {joints['grip']} points {turn:.1f} degrees away from the standard "
                 f"direction relative to the forearm (at most {grip['direction_tolerance_deg']:g}).")
@@ -438,21 +454,23 @@ def check_hand(skeleton: Skeleton, std: dict, who: str, side: str, legacy: bool,
     if "palm_width_mm" in numbers:
         width = numbers["palm_width_mm"]
         off = (width - palm["width_mm"]) / palm["width_mm"]
-        if abs(off) > palm["tolerance"]:
+        if not within(std, width, palm["width_mm"] * (1 - palm["tolerance"]),
+                      palm["width_mm"] * (1 + palm["tolerance"])):
             findings.fault(
                 f"{where}: the palm is {width:.1f} mm wide across the digit roots, "
                 f"{abs(off) * 100:.0f} % {'wider' if off > 0 else 'narrower'} than the standard "
                 f"{palm['width_mm']:g} mm (at most {palm['tolerance'] * 100:.0f} % either way).")
     high = std["control_reach_mm"][1]
     reach = numbers.get("pointer_reach_mm")
-    if reach is not None and reach < high:
+    if reach is not None and not within(std, reach, low=high):
         findings.fault(f"{where}: the pointer stretches only {reach:.0f} mm from the grip point; "
                        f"a control {high:g} mm away is out of its reach.")
     wrap = std["round_grip_mm"][1] * math.pi * std["hold_wrap_fraction"]
     chain = numbers.get("hold_chain_mm")
-    if chain is not None and chain < wrap:
-        findings.fault(f"{where}: the shortest hold digit is {chain:.0f} mm long; it cannot close "
-                       f"around a {std['round_grip_mm'][1]:g} mm round grip (needs {wrap:.0f} mm).")
+    if chain is not None and not within(std, chain, low=wrap):
+        findings.fault(f"{where}: the longest hold digit is {chain:.0f} mm long; it cannot close "
+                       f"around a {std['round_grip_mm'][1]:g} mm round grip (needs {wrap:.0f} mm). "
+                       "Extra holders may be short, but one holder must be long enough.")
     return numbers
 
 
@@ -618,7 +636,7 @@ def check_skin(model: Model, std: dict, who: str, legacy: bool, findings: Findin
             np.linalg.inv(ibm[slot[skeleton.index[n]]])[:3, 3] * 1000.0 - skeleton.point(n))), n)
             for n in checked if skeleton.index[n] in slot), default=(0.0, ""))
         row["bind_gap_mm"] = worst[0]
-        if worst[0] > skin_std["bind_tolerance_mm"]:
+        if not within(std, worst[0], high=skin_std["bind_tolerance_mm"]):
             findings.fault(
                 f"{where}: the skin was bound with {worst[1]} {worst[0]:.1f} mm from where the "
                 f"node pose puts it (at most {skin_std['bind_tolerance_mm']:g} mm). The hand is "
@@ -635,7 +653,7 @@ def check_skin(model: Model, std: dict, who: str, legacy: bool, findings: Findin
         elif skeleton.has(grip):
             gap = float(np.linalg.norm(rest[palm] - skeleton.point(grip), axis=1).min())
             row["palm_surface_mm"] = gap
-            if not window[0] <= gap <= window[1]:
+            if not within(std, gap, *window):
                 findings.fault(
                     f"{where}: the palm surface lies {gap:.1f} mm from {grip}; handles of "
                     f"{std['round_grip_mm'][0]:g}-{std['round_grip_mm'][1]:g} mm sit against a "
@@ -652,15 +670,18 @@ def check_skin(model: Model, std: dict, who: str, legacy: bool, findings: Findin
                                    f"at least {skin_std['min_triangles']} needed; it has no surface.")
                     continue
                 points = [skeleton.point(b) for b in chain]
-                stray = float(np.minimum(segment_gap(rest[mine], points[0], points[1]),
-                                         segment_gap(rest[mine], points[1], points[2])).max())
-                row.setdefault("digit_stray_mm", 0.0)
-                row["digit_stray_mm"] = max(row["digit_stray_mm"], stray)
-                if stray > skin_std["reach_mm"]:
+                distance = np.minimum(segment_gap(rest[mine], points[0], points[1]),
+                                      segment_gap(rest[mine], points[1], points[2]))
+                # Claws, horns and tufts are free: the nearest `reach_share` of the surface counts.
+                stray = float(np.percentile(distance, skin_std["reach_share"] * 100))
+                row["digit_stray_mm"] = max(row.get("digit_stray_mm", 0.0), stray)
+                if not within(std, stray, high=skin_std["reach_mm"]):
                     findings.fault(f"{where}: the mesh skinned to the {group} digit "
                                    f"({chain[0]} to {chain[2]}) lies up to {stray:.0f} mm from "
-                                   f"its bones (at most {skin_std['reach_mm']:g} mm); the surface "
-                                   "does not belong to the digit.")
+                                   f"its bones for {skin_std['reach_share'] * 100:.0f} % of its "
+                                   f"surface (at most {skin_std['reach_mm']:g} mm); the surface "
+                                   "does not belong to the digit. Claws and tufts beyond the "
+                                   "rest are free.")
     return numbers
 
 
@@ -684,6 +705,8 @@ def read_sheet(path: Path, model: Path | None = None) -> dict:
         raise Unreadable(f"{path}: not a JSON object")
     if document.get("schema") == SHEET_SCHEMA:
         sheet = dict(document)
+        if "model" in sheet and not isinstance(sheet["model"], str):
+            raise Unreadable(f"{path}: 'model' must be a file name")
         if model is None and "model" in sheet:
             model = Path(path).parent / sheet["model"]
     elif isinstance(document.get("actions"), dict) and isinstance(document.get("parts"), dict):
@@ -703,6 +726,8 @@ def validate_sheet(sheet: dict, path: Path) -> None:
     def refuse(what: str):
         raise Unreadable(f"{path}: {what}")
 
+    if not isinstance(sheet["id"], str):
+        refuse("'id' must be a name")
     for key in ("grips", "controls"):
         if not isinstance(sheet.get(key, []), list) or not all(
                 isinstance(row, dict) for row in sheet.get(key, [])):
@@ -726,6 +751,12 @@ def validate_sheet(sheet: dict, path: Path) -> None:
     for control in sheet.get("controls", []):
         if not isinstance(control.get("node"), str):
             refuse("a control needs a node name")
+        for key in ("socket", "id", "digit"):
+            if key in control and not isinstance(control[key], str):
+                refuse(f"a control's {key} must be a name")
+    ignore = sheet.get("ignore")
+    if ignore is not None and not (isinstance(ignore, list) and all(isinstance(p, str) for p in ignore)):
+        refuse("'ignore' must be a list of name prefixes")
 
 
 def sheet_from_contract(contract: dict) -> dict:
@@ -876,7 +907,7 @@ def grip_kind(section: dict, std: dict, kind: str) -> str:
     if kind in ("round", "flat"):
         return kind
     wide = section["major_mm"] >= std["item"]["flat_ratio"] * section["minor_mm"]
-    return "flat" if section["minor_mm"] <= std["flat_part_mm"][1] and wide else "round"
+    return "flat" if within(std, section["minor_mm"], high=std["flat_part_mm"][1]) and wide else "round"
 
 
 def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findings, dict]:
@@ -911,8 +942,7 @@ def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findi
         kind = grip_kind(section, std, grip.get("kind", "auto"))
         numbers["grips"][socket] = dict(section, kind=kind)
         tolerance = std["grip_point"]["position_tolerance_mm"]
-        slack = std["item"]["band_epsilon_mm"]  # float32 files: exactly 45 mm reads 45.000002
-        if section["outside_mm"] > tolerance:
+        if not within(std, section["outside_mm"], high=tolerance):
             findings.fault(
                 f"{who}: {socket} is {section['outside_mm']:.0f} mm away from the handle, which "
                 f"is {section['major_mm']:.0f} x {section['minor_mm']:.0f} mm across (at most "
@@ -921,7 +951,7 @@ def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findi
         if kind == "round":
             low, high = std["round_grip_mm"]
             for label, value in (("thinnest", section["minor_mm"]), ("widest", section["major_mm"])):
-                if not low - slack <= value <= high + slack:
+                if not within(std, value, low, high):
                     findings.fault(
                         f"{who}: the grip at {socket} is {section['major_mm']:.1f} x "
                         f"{section['minor_mm']:.1f} mm; its {label} side is outside the round-grip "
@@ -931,7 +961,7 @@ def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findi
                     break
         else:
             low, high = std["flat_part_mm"]
-            if not low - slack <= section["minor_mm"] <= high + slack:
+            if not within(std, section["minor_mm"], low, high):
                 findings.fault(
                     f"{who}: the flat part at {socket} is {section['minor_mm']:.1f} mm thick, "
                     f"outside {low:g}-{high:g} mm that thumb side and pointer can pinch.")
@@ -947,7 +977,6 @@ def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findi
         points = model.triangles(node).reshape(-1, 3)
         distance = float(np.linalg.norm((points.max(axis=0) + points.min(axis=0)) / 2 - origin))
         numbers["controls"][label] = distance
-        slack = std["item"]["band_epsilon_mm"]
         digit = control.get("digit", "pointer")
         if digit not in ("pointer", "thumb"):
             findings.fault(f"{who}: control {label!r} names the digit {digit!r}; "
@@ -955,14 +984,14 @@ def check_item(sheet: dict, std: dict, hands: dict | None = None) -> tuple[Findi
             continue
         if digit == "pointer":
             low, high = std["control_reach_mm"]
-            if not low - slack <= distance <= high + slack:
+            if not within(std, distance, low, high):
                 findings.fault(
                     f"{who}: control {label!r} is {distance:.1f} mm from {socket}; the pointer "
                     f"reaches {low:g}-{high:g} mm without the holders opening. "
                     + ("Too close: the pointer lands on the holders." if distance < low
                        else "Too far: the holders would have to open."))
         reach = (hands or {}).get(socket[-1], {}).get(f"{digit}_reach_mm")
-        if reach is not None and distance > reach:
+        if reach is not None and not within(std, distance, high=reach):
             findings.fault(f"{who}: control {label!r} is {distance:.0f} mm from {socket}, further "
                            f"than the {digit} of this hand stretches ({reach:.0f} mm).")
     return findings, numbers
@@ -1041,6 +1070,12 @@ def main(argv: list[str] | None = None, out=None) -> int:
                           file=out)
     except Unreadable as error:
         print(f"cannot read: {error}", file=sys.stderr)
+        return 2
+    except (TypeError, AttributeError, KeyError, IndexError, ValueError, OverflowError,
+            RecursionError) as error:
+        # A glTF or sheet with a field of the wrong kind or out of range: not a verdict on the hand.
+        print(f"cannot read: a field has the wrong kind or is out of range "
+              f"({type(error).__name__}: {error})", file=sys.stderr)
         return 2
     return 1 if failed else 0
 

@@ -57,7 +57,7 @@ def about_forearm(vector, degrees):
 
 def hand_nodes(side, grip_shift=(0, 0, 0), grip_turn_deg=0.0, palm_scale=1.0, drop=(), names=None,
                digits_from="own", swap_pointer_hold=False, roll_deg=0.0, digits_roll_deg=0.0,
-               root_shift=None, direction=None, scale=None):
+               root_shift=None, direction=None, scale=None, bend=None):
     """Joints of one hand as (name, parent, translation in mm, rotation) rows.
 
     Forearm at the origin, wrist 250 mm down it. The digit roots and directions are the accepted
@@ -65,7 +65,8 @@ def hand_nodes(side, grip_shift=(0, 0, 0), grip_turn_deg=0.0, palm_scale=1.0, dr
     Each digit is three joints, two 40 mm segments. digits_from="other" builds the digits as the
     other hand has them, digits_roll_deg turns all digits about the forearm, root_shift moves one
     digit's root ({"hold": (dx, dy, dz)}), direction sets one digit's segment direction, scale
-    one digit's segment length ({"pointer": 0.1}), roll_deg rolls the forearm bone
+    one digit's segment length ({"pointer": 0.1}), bend the direction of one digit's second
+    segment ({"pointer": (-0.4, 0.9, -0.1)} folds it back), roll_deg rolls the forearm bone
     about its length with the hand below it turned back, so that its world pose does not change."""
     names = names or {"pointer": "pointer", "hold": "hold", "follower": "hold_f1"}
     roots = {names[key]: root for key, root in FINGER_ROOTS.items()}
@@ -90,8 +91,10 @@ def hand_nodes(side, grip_shift=(0, 0, 0), grip_turn_deg=0.0, palm_scale=1.0, dr
         segment = about_forearm(unit(way, SEGMENT_MM * (scale or {}).get(digit, 1.0)),
                                 digits_roll_deg)
         root = about_forearm(root, digits_roll_deg)
+        second = about_forearm(unit(bend[digit], SEGMENT_MM * (scale or {}).get(digit, 1.0)),
+                               digits_roll_deg) if digit in (bend or {}) else segment
         for n in (1, 2, 3):
-            offset = tuple(mirrored(root if n == 1 else segment, built))
+            offset = tuple(mirrored(root if n == 1 else second if n == 3 else segment, built))
             rows.append((f"{digit}_{n}_{side}", f"hand_{side}" if n == 1 else f"{digit}_{n - 1}_{side}",
                          offset, None))
     return [row for row in rows if row[0] not in drop]
@@ -204,7 +207,7 @@ class SkeletonCases(unittest.TestCase):
                 self.assertIn(words, self.faults(skeleton(**moves)))
 
     def test_digits_that_do_not_run_toward_the_grip_fail_and_name_the_digit(self):
-        words = "away from the standard direction of its kind"
+        words = "away from the standard directions of its kind"
         cases = {
             "fingers run up the forearm": (dict(r={"direction": {"pointer": (0.4, 0.9, 0.1)}}),
                                            "pointer digit pointer_1_r to pointer_3_r points"),
@@ -230,20 +233,40 @@ class SkeletonCases(unittest.TestCase):
         self.assertIn("thumb_1_r lies on the far side of hold_1_r", text)
 
     def test_short_holders_that_cannot_close_around_the_widest_grip_fail(self):
-        self.assertIn("cannot close around", self.faults(skeleton(r={"scale": {"hold": 0.5}})))
+        self.assertIn("cannot close around", self.faults(skeleton(r={"scale": {"hold": 0.5, "hold_f1": 0.5}})))
+
+    def test_digit_folded_back_on_itself_fails_and_names_the_digit(self):
+        for digit, back in (("pointer", (-0.4, 0.9, -0.1)), ("thumb", (-0.5, 0.6, -0.6))):
+            with self.subTest(digit):
+                text = self.faults(skeleton(r={"bend": {digit: back}}))
+                self.assertIn(f"the {digit} digit {digit}_1_r to {digit}_3_r is folded", text)
+
+    def test_hands_that_differ_in_shape_but_can_hold_pass(self):
+        straight = (0.0, -1.0, 0.0)
+        cases = {
+            "fingers straight down the forearm": dict(direction={"pointer": straight, "hold": straight, "hold_f1": straight}),
+            "three digits, the holder at the outer root": dict(
+                drop=tuple(f"hold_f1_{n}_{side}" for n in (1, 2, 3) for side in "rl"),
+                **{side: dict(root_shift={"hold": tuple(f - h for f, h in zip(FINGER_ROOTS["follower"], FINGER_ROOTS["hold"]))})
+                   for side in "rl"}),
+            "short extra holder": dict(scale={"hold_f1": 0.3}),
+        }
+        for label, moves in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.faults(skeleton(**moves) if "drop" in moves else skeleton(r=moves, l=moves)), "")
 
     def test_pointer_that_cannot_reach_a_control_75_mm_away_fails(self):
         self.assertIn("the pointer stretches only", self.faults(skeleton(r={"scale": {"pointer": 0.1}})))
 
 def hand_glb(path, palm_gap=18.0, skin=True, mesh=True, bind_shift_mm=0.0, bare=(), collapsed=(),
-             strayed=(), weight_sum=1.0, unskinned=(), split=False, junk_lod=False,
+             strayed=(), claws=(), weight_sum=1.0, unskinned=(), split=False, junk_lod=False,
              nan_normal=False, **moves):
     """A model file with both hands: the skeleton of skeleton_document and, when asked, a skin on
     every node with a mesh made of patches: a ring of 14 vertices palm_gap mm from each grip point
     for the palm, and one ring of 8 mm radius around the middle joint of every digit, each a fan of
     12 triangles. bind_shift_mm binds the skin with the right hand's joint that far off its node
     pose; bare lists digits that get no patch, collapsed digits whose ring is a single point,
-    strayed digits whose ring lies 2 m away; weight_sum scales every weight; unskinned lists
+    strayed digits whose ring lies 2 m away, claws digits with one vertex 150 mm out; weight_sum scales every weight; unskinned lists
     joints left out of the skin; split puts the body (a patch on each forearm) in the first mesh
     node and the hands in a second one on the same skin; junk_lod adds a Body_lod1 node with a
     thrown-away mesh; nan_normal gives the mesh a normal that is not a number."""
@@ -276,12 +299,13 @@ def hand_glb(path, palm_gap=18.0, skin=True, mesh=True, bind_shift_mm=0.0, bare=
     def primitive(patches):
         """One primitive of fans: patches are (centre mm, radius mm, joint name)."""
         positions, joints, triangles = [], [], []
-        for centre, radius, joint in patches:
+        for centre, radius, joint, *claw in patches:
             first = len(positions)
             for k in range(14):
                 angle = 2 * math.pi * k / 14
+                tip = np.array([claw[0] if claw and k == 0 else 0.0, 0, 0])
                 positions.append((np.asarray(centre) + radius * np.array(
-                    [math.cos(angle), 0, math.sin(angle)])) / 1000.0)
+                    [math.cos(angle), 0, math.sin(angle)]) + tip) / 1000.0)
                 joints.append([joint_nodes.index(names.index(joint)), 0, 0, 0])
             triangles += [(first, first + k, first + k + 1) for k in range(1, 13)]
         attributes = {"POSITION": add(positions, "VEC3", 5126), "JOINTS_0": add(joints, "VEC4", 5123),
@@ -301,7 +325,8 @@ def hand_glb(path, palm_gap=18.0, skin=True, mesh=True, bind_shift_mm=0.0, bare=
                     centre = pose.point(name.replace("_1_", "_2_"))
                     if digit in strayed:
                         centre = centre + 2000.0
-                    patches.append((centre, 0.0 if digit in collapsed else 8.0, name))
+                    patches.append((centre, 0.0 if digit in collapsed else 8.0, name, 150.0) if digit in claws
+                                   else (centre, 0.0 if digit in collapsed else 8.0, name))
         return patches
 
     if mesh:
@@ -313,7 +338,7 @@ def hand_glb(path, palm_gap=18.0, skin=True, mesh=True, bind_shift_mm=0.0, bare=
             document["meshes"] = [{"primitives": [primitive(hand_patches())]}]
             nodes = [("Body", 0)]
         if junk_lod:
-            junk = [(centre + 2000.0, radius, joint) for centre, radius, joint in hand_patches()]
+            junk = [(centre + 2000.0, radius, joint) for centre, radius, joint, *_ in hand_patches()]
             document["meshes"].append({"primitives": [primitive(junk)]})
             nodes.append(("Body_lod1", len(document["meshes"]) - 1))
         for label, index in nodes:
@@ -388,6 +413,10 @@ class ModelFileCases(unittest.TestCase):
         self.assertEqual(code, 1, text)
         self.assertRegex(text, r"right hand: the mesh skinned to the hold digit \(hold_1_r to hold_3_r\) lies up to \d+ mm from its bones")
 
+    def test_claws_beyond_the_reach_of_the_rest_of_the_digit_pass(self):
+        code, text = self.run_main(hand_glb(self.dir / "claw.glb", claws=("pointer",)))
+        self.assertEqual((code, text), (0, "ok: claw keeps the hand standard.\n"))
+
     def test_weights_that_do_not_add_up_to_one_fail(self):
         code, text = self.run_main(hand_glb(self.dir / "weights.glb", weight_sum=1.02, palm_gap=14.0))
         self.assertEqual(code, 1, text)
@@ -405,6 +434,23 @@ class ModelFileCases(unittest.TestCase):
         code, text = self.run_main(hand_glb(self.dir / "nan.glb", nan_normal=True))
         self.assertEqual(code, 2, text)
         self.assertIn("a number that does not fit", text)
+
+    def test_files_with_fields_of_the_wrong_kind_exit_2_with_a_plain_message(self):
+        broken = {"a node that is not an object": lambda d: d["nodes"].__setitem__(3, 5),
+                  "children that are not indexes": lambda d: d["nodes"][0].__setitem__("children", [[1]]),
+                  "1500 nodes above the arm": lambda d: d["nodes"].extend(
+                      [{"name": f"n{i}", "children": [len(d["nodes"]) + i + 1 if i < 1499 else 0]}
+                       for i in range(1500)])}
+        for label, damage in broken.items():
+            with self.subTest(label):
+                document = dict(skeleton_document(), asset={"version": "2.0"}, scenes=[{"nodes": [0]}], scene=0)
+                damage(document)
+                path = self.dir / "odd.glb"
+                item_fixtures.write_glb(path, document, bytearray())
+                code, text = self.run_main(path)
+                self.assertEqual(code, 2, text)
+                self.assertIn("cannot read", text)
+                self.assertNotIn("Traceback", text)
 
     def test_contract_without_a_socket_and_a_skinned_item_part_exit_2(self):
         sheet = {"schema": hs.SHEET_SCHEMA, "id": "probe", "model": "m.glb", "grips": [{"kind": "round"}]}
@@ -620,10 +666,11 @@ class ItemCases(unittest.TestCase):
                  "thickest flat": (0.040, 0.012, "flat", None), "thinnest flat": (0.040, 0.003, "flat", None),
                  "nearest control": (0.034, 0.034, "round", 0.055), "furthest control": (0.034, 0.034, "round", 0.075)}
         for label, (wide, thin, kind, control) in cases.items():
-            with self.subTest(label):
-                model = item_model(self.dir / "edge.glb", (wide, thin), control=None if control is None else (0, 0, control))
-                controls = [] if control is None else [{"id": "trigger", "node": "Trigger", "socket": "grip_r"}]
-                self.assertEqual(self.run_item(self.sheet(model, kind=kind, controls=controls))[0], "")
+            for declared in (kind, "auto"):   # a sheet may leave the kind to be told from the section
+                with self.subTest(f"{label}, kind {declared}"):
+                    model = item_model(self.dir / "edge.glb", (wide, thin), control=None if control is None else (0, 0, control))
+                    controls = [] if control is None else [{"id": "trigger", "node": "Trigger", "socket": "grip_r"}]
+                    self.assertEqual(self.run_item(self.sheet(model, kind=declared, controls=controls))[0], "")
 
     def test_sheets_with_fields_that_cannot_be_read_exit_2_not_1(self):
         model = item_model(self.dir / "m.glb")
@@ -631,11 +678,15 @@ class ItemCases(unittest.TestCase):
         cases = {"axis not a list": dict(grips=[dict(grip, axis="x")]), "axis of two numbers": dict(grips=[dict(grip, axis=[1, 0])]),
                  "axis of zeros": dict(grips=[dict(grip, axis=[0, 0, 0])]), "parts not a list": dict(grips=[dict(grip, parts=5)]),
                  "parts one string": dict(grips=[dict(grip, parts="Handle")]), "unknown kind": dict(grips=[dict(grip, kind="oval")]),
-                 "grips not a list": dict(grips=5), "control without node": dict(grips=[grip], controls=[{"id": "t"}])}
+                 "grips not a list": dict(grips=5), "control without node": dict(grips=[grip], controls=[{"id": "t"}]),
+                 "control socket a list": dict(grips=[grip], controls=[{"node": "T", "socket": ["a"]}]),
+                 "control id a list": dict(grips=[grip], controls=[{"node": "T", "id": ["a"]}]),
+                 "sheet id a list": dict(grips=[grip], id=["a"]),
+                 "model a number": dict(grips=[grip], model=5), "ignore a number": dict(grips=[grip], ignore=5), "ignore one string": dict(grips=[grip], ignore="Reference")}
         for label, fields in cases.items():
             with self.subTest(label):
                 path = self.dir / "sheet.json"
-                path.write_text(json.dumps(dict(schema=hs.SHEET_SCHEMA, id="p", model=str(model), **fields)), encoding="utf-8")
+                path.write_text(json.dumps({"schema": hs.SHEET_SCHEMA, "id": "p", "model": str(model), **fields}), encoding="utf-8")
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(hs.main(["--item", str(path)], io.StringIO()), 2)
