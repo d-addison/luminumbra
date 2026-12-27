@@ -35,6 +35,7 @@ struct Options {
     double require_walkable = 0; // each seed must keep this share of its land walkable
     bool require_passes = false; // every long ridge line needs two walkable passes
     bool require_spawn = false;  // the player start must not be walled in
+    bool require_start_landmark = false; // the real start sees a landmark, not only the lattice
     bool maps = true;
 };
 
@@ -58,6 +59,8 @@ Options ParseArgs(int argc, char** argv) {
             options.require_passes = true;
         } else if (arg == "--require-spawn") {
             options.require_spawn = true;
+        } else if (arg == "--require-start-landmark") {
+            options.require_start_landmark = true;
         } else if (i + 1 == argc) {
             throw std::invalid_argument("missing value for " + arg);
         } else if (arg == "--out") {
@@ -195,14 +198,6 @@ void WriteProfile(const fs::path& path, const Grid& grid, std::size_t peak) {
     });
 }
 
-// What one seed measured that a --require flag can judge.
-struct Verdict {
-    double landmark_share = 0;
-    double walkable_share = 0;
-    bool every_ridge_line_passable = true;
-    bool spawn_trapped = false;
-};
-
 Verdict Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const auto start = std::chrono::steady_clock::now();
     const auto& path = options.presets[index];
@@ -250,34 +245,29 @@ Verdict Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     std::cout << json.string() << "  " << grid.cells.size() << " samples at " << grid.step << " m  "
               << elapsed.count() << " s\n";
-    const auto& passes = report.at("passes");
-    const auto& trapped = report.at("spawn").at("trapped");
-    return {report.at("landmarks").at("share").get<double>(),
-            report.at("walkable_share_of_land").get<double>(),
-            passes.at("ridge_lines_over_1500m") ==
-                passes.at("ridge_lines_over_1500m_with_two_walkable_passes"),
-            trapped.is_boolean() && trapped.get<bool>()};
+    const auto& spawn = report.at("spawn");
+    if (spawn.contains("landmark")) {
+        const auto& landmark = spawn.at("landmark");
+        std::cout << "  start landmark: " << (landmark.at("found").get<bool>() ? "yes" : "no");
+        if (landmark.at("found").get<bool>()) {
+            std::cout << "  path " << landmark.at("path_m").get<float>() << " m  relief "
+                      << landmark.at("relief_m").get<float>() << " m";
+        }
+        std::cout << '\n';
+    }
+    return Judge(report);
 }
 
-void Judge(
+void Report(
     const Options& options, const fs::path& preset, int seed, const Verdict& verdict, int& status) {
-    const auto fail = [&](const std::string& what) {
+    const Requirements required{options.require_share,
+                                options.require_walkable,
+                                options.require_passes,
+                                options.require_spawn,
+                                options.require_start_landmark};
+    for (const auto& what : Failures(verdict, required)) {
         std::cerr << preset.string() << " seed " << seed << ": " << what << '\n';
         status = 3;
-    };
-    if (verdict.landmark_share < options.require_share) {
-        fail("landmark share " + std::to_string(verdict.landmark_share) + " below " +
-             std::to_string(options.require_share));
-    }
-    if (verdict.walkable_share < options.require_walkable) {
-        fail("walkable share of land " + std::to_string(verdict.walkable_share) + " below " +
-             std::to_string(options.require_walkable));
-    }
-    if (options.require_passes && !verdict.every_ridge_line_passable) {
-        fail("a ridge line over 1500 m has fewer than two walkable passes");
-    }
-    if (options.require_spawn && verdict.spawn_trapped) {
-        fail("the player start cannot reach a kilometre of walkable ground");
     }
 }
 } // namespace
@@ -294,7 +284,7 @@ int main(int argc, char** argv) try {
                 auto each = options;
                 each.seed += k;
                 each.maps = k == 0;
-                Judge(options, options.presets[index], each.seed, Run(each, index, jobs), status);
+                Report(options, options.presets[index], each.seed, Run(each, index, jobs), status);
             }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
@@ -307,6 +297,6 @@ int main(int argc, char** argv) try {
               << "\nusage: mountain_probe [--out DIR] [--seed N] "
                  "[--size-m N] [--step-m N] [--seeds N] [--require-landmarks SHARE] "
                  "[--require-walkable SHARE] [--require-passes] "
-                 "[--require-spawn] PRESET.json ...\n";
+                 "[--require-spawn] [--require-start-landmark] PRESET.json ...\n";
     return 2;
 }

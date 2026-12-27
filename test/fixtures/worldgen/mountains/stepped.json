@@ -68,11 +68,11 @@
             1
           ]
         ],
-        "ridge_amplitude": 60,
+        "ridge_amplitude": 120,
         "ridge_frequency": 0.0005,
         "ridge_width": 0.5,
-        "ridge_variation": 0.0,
-        "gorge_depth": 80,
+        "ridge_variation": 0.4,
+        "gorge_depth": 32,
         "gorge_frequency": 0.0006,
         "gorge_width": 0.25,
         "gorge_variation": 0.8,

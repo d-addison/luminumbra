@@ -76,7 +76,7 @@
         "ridge_frequency": 0.0004,
         "ridge_width": 0.4,
         "ridge_variation": 0.3,
-        "gorge_depth": 100,
+        "gorge_depth": 40,
         "gorge_frequency": 0.0005,
         "gorge_width": 0.12,
         "gorge_variation": 0.7,

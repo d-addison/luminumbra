@@ -581,7 +581,10 @@ TEST(TerrainSettings, CreaseReliefHeightPathsAreBitIdentical) {
     }
 }
 
-// Switched off, the control must leave every bit alone, including a negative zero.
+// Switched off, the control must leave every height path agreeing bit for bit with a world whose
+// control fields are inert. Both sides share the combine code, so this cannot see a regression
+// that only flips the sign of a zero height (adding +0.0f to -0.0f); the guard on that is the
+// `crease != 0.0f` branch in CombineShapedHeightSample.
 TEST(TerrainSettings, CreaseReliefOffLeavesEveryPathUntouchedByTheTerm) {
     const auto bits = [](float v) {
         return std::bit_cast<std::uint32_t>(v);

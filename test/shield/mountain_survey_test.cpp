@@ -416,7 +416,100 @@ TEST(MountainSurvey, SpawnWithoutWalkableGroundOrOutsideTheMapIsReportedAsSuch) 
 
     spawn = Spawn({5000.0f, 10.0f, 0.0f}, FlatGrid(41), Measure(FlatGrid(41), jobs));
     EXPECT_FALSE(spawn.at("in_map").get<bool>());
+    EXPECT_FALSE(spawn.at("measured").get<bool>());
     EXPECT_TRUE(spawn.at("trapped").is_null());
+}
+
+TEST(MountainSurvey, SpawnReachIsStraightLineNotTheLongestPathInAPocket) {
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    // A walled pocket 26 cells across. Its longest path (corner to corner, 416 m) passes the
+    // 320 m bound, but nothing in it lies 320 m from the start: it is a pocket, not ground.
+    auto grid = FlatGrid(41);
+    WallRing(grid, 15, 500.0f);
+    const auto spawn = Spawn({0.0f, 10.0f, 0.0f}, grid, Measure(grid, jobs));
+    const float required = spawn.at("required_reach_m").get<float>();
+    EXPECT_GE(spawn.at("path_reach_m").get<float>(), required);
+    EXPECT_LT(spawn.at("reach_m").get<float>(), required);
+    EXPECT_TRUE(spawn.at("trapped").get<bool>());
+}
+
+// A report as the probe builds it, from a grid and the spawn the generator would choose.
+nlohmann::json ReportFor(const Grid& grid, const Vec3& spawn) {
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    auto survey = Measure(grid, jobs);
+    survey.report["spawn"] = Spawn(spawn, grid, survey);
+    return survey.report;
+}
+
+TEST(MountainSurvey, RequireSpawnFailsWhenTheMapDoesNotHoldTheSpawn) {
+    const Requirements spawn_only{.spawn = true};
+    // On the map and open: met.
+    auto open = Judge(ReportFor(FlatGrid(41), {0.0f, 10.0f, 0.0f}));
+    EXPECT_TRUE(open.spawn_measured);
+    EXPECT_TRUE(Failures(open, spawn_only).empty());
+
+    // Off the map: nothing was measured, so the gate must say so rather than pass.
+    const auto off = Judge(ReportFor(FlatGrid(41), {5000.0f, 10.0f, 0.0f}));
+    EXPECT_FALSE(off.spawn_measured);
+    EXPECT_FALSE(off.spawn_trapped);
+    const auto failed = Failures(off, spawn_only);
+    ASSERT_EQ(failed.size(), 1u);
+    EXPECT_NE(failed[0].find("outside the survey map"), std::string::npos) << failed[0];
+    // Without the flag the same verdict asks for nothing.
+    EXPECT_TRUE(Failures(off, Requirements{}).empty());
+
+    // Walled in on the map is still a different failure.
+    auto walled = FlatGrid(41);
+    WallRing(walled, 4, 500.0f);
+    const auto trapped = Failures(Judge(ReportFor(walled, {0.0f, 10.0f, 0.0f})), spawn_only);
+    ASSERT_EQ(trapped.size(), 1u);
+    EXPECT_NE(trapped[0].find("kilometre"), std::string::npos) << trapped[0];
+}
+
+TEST(MountainSurvey, RequirePassesFailsOnAMapWithNoRidgeLineToJudge) {
+    const Requirements passes{.passes = true};
+    // Flat land holds no ridge line over 1500 m: zero of zero must not read as success.
+    const auto none = Judge(ReportFor(FlatGrid(41), {0.0f, 10.0f, 0.0f}));
+    EXPECT_EQ(none.ridge_lines, 0u);
+    const auto failed = Failures(none, passes);
+    ASSERT_EQ(failed.size(), 1u);
+    EXPECT_NE(failed[0].find("no ridge line"), std::string::npos) << failed[0];
+
+    // A long ridge with no pass fails the gate by the other reason.
+    auto grid = FlatGrid(161);
+    for (std::size_t x = 10; x < 150; ++x) {
+        for (std::size_t z = 79; z <= 81; ++z) {
+            grid.cells[z * grid.side + x].height = 200.0f;
+        }
+    }
+    const auto ridge = Judge(ReportFor(grid, {0.0f, 10.0f, 0.0f}));
+    EXPECT_EQ(ridge.ridge_lines, 1u);
+    const auto walled = Failures(ridge, passes);
+    ASSERT_EQ(walled.size(), 1u);
+    EXPECT_NE(walled[0].find("fewer than two"), std::string::npos) << walled[0];
+}
+
+TEST(MountainSurvey, TheRealStartIsJudgedApartFromTheLattice) {
+    // One tall cone 600 m east of the start at the middle of the map. The lattice counts
+    // every walkable start, most of which see nothing; the real start sees the cone.
+    auto grid = FlatGrid(161);
+    AddCone(grid, 80 + 38, 80, 400);
+    const auto seen = ReportFor(grid, {0.0f, 10.0f, 0.0f}).at("spawn").at("landmark");
+    EXPECT_TRUE(seen.at("found").get<bool>());
+    EXPECT_NEAR(seen.at("path_m").get<float>(), 560.0f, 20.0f);
+    EXPECT_NEAR(seen.at("relief_m").get<float>(), 390.0f, 1.0f);
+
+    // The same cone is behind a taller hill: the start has none, and says how near the
+    // nearest tall summit was.
+    AddCone(grid, 80 + 19, 80, 500);
+    const auto hidden_report = ReportFor(grid, {0.0f, 10.0f, 0.0f});
+    const auto& hidden = hidden_report.at("spawn").at("landmark");
+    EXPECT_FALSE(hidden.at("found").get<bool>());
+    EXPECT_NEAR(hidden.at("nearest_tall_summit_straight_m").get<float>(), 19 * 16.0f, 1.0f);
+    const Requirements start{.start_landmark = true};
+    EXPECT_TRUE(Failures(Judge(ReportFor(grid, {0.0f, 10.0f, 0.0f})), start).size() == 1u);
 }
 
 TEST(MountainSurvey, WalkableShareAndComponentsFollowTheSlopeLimit) {

@@ -468,6 +468,23 @@ void Walk(const Grid& grid,
     }
 }
 
+// Terrain height at a fractional cell position, bilinear between the four corners. A sight
+// line that crosses a slope must not read the nearest cell: on a face that climbs 12 m a
+// cell, half a cell of rounding lifts the ground 6 m into the line and a start on the
+// slope would never see the summit above it.
+float HeightAt(const Grid& grid, float x, float z) {
+    const float limit = static_cast<float>(grid.side - 1);
+    x = std::clamp(x, 0.0f, limit);
+    z = std::clamp(z, 0.0f, limit);
+    const auto x0 = std::min(static_cast<std::size_t>(x), grid.side - 2);
+    const auto z0 = std::min(static_cast<std::size_t>(z), grid.side - 2);
+    const float fx = x - static_cast<float>(x0), fz = z - static_cast<float>(z0);
+    const auto at = [&](std::size_t dx, std::size_t dz) {
+        return grid.cells[(z0 + dz) * grid.side + x0 + dx].height;
+    };
+    return glm::mix(glm::mix(at(0, 0), at(1, 0), fx), glm::mix(at(0, 1), at(1, 1), fx), fz);
+}
+
 // Nothing between eye and summit rises above the sight line.
 bool InSight(const Grid& grid, std::size_t from, std::size_t to) {
     const auto side = grid.side;
@@ -479,17 +496,72 @@ bool InSight(const Grid& grid, std::size_t from, std::size_t to) {
     const int steps = static_cast<int>(cells * 2.0f);
     for (int k = 1; k < steps; ++k) {
         const float t = static_cast<float>(k) / static_cast<float>(steps);
-        const auto x = static_cast<std::size_t>(std::lround(x0 + (x1 - x0) * t));
-        const auto z = static_cast<std::size_t>(std::lround(z0 + (z1 - z0) * t));
-        const auto index = z * side + x;
-        if (index == to || index == from) {
-            continue;
-        }
-        if (grid.cells[index].height > eye + (target - eye) * t + 0.5f) {
+        if (HeightAt(grid, x0 + (x1 - x0) * t, z0 + (z1 - z0) * t) >
+            eye + (target - eye) * t + 0.5f) {
             return false;
         }
     }
     return true;
+}
+
+// The summit a start sees best: at least kLandmarkRelief above it, reached on foot at a
+// path length within the window, in sight. `distance` holds Walk() results from `from`.
+struct Landmark {
+    bool found = false;
+    std::size_t summit = 0;
+    float path = 0;
+    float relief = 0;
+    // Why a start without one has none: how many summits of enough relief stand within
+    // reach of the walk, how many of them the walk reaches, how many at a path length in
+    // the window (the rest are too close or too far), and how many of those are in sight.
+    std::size_t tall = 0, reached = 0, in_window = 0, in_sight = 0;
+};
+
+Landmark BestLandmark(const Grid& grid,
+                      const std::vector<std::size_t>& summits,
+                      const std::vector<float>& distance,
+                      std::size_t from) {
+    constexpr float kUnreached = std::numeric_limits<float>::max();
+    const auto side = grid.side;
+    Landmark best;
+    best.path = kUnreached;
+    for (const auto summit : summits) {
+        const float relief = grid.cells[summit].height - grid.cells[from].height;
+        if (relief < kLandmarkRelief) {
+            continue;
+        }
+        // A path is never shorter than the straight line, less the foot search.
+        const auto along = glm::distance(Vec2(grid.point(from).x, grid.point(from).z),
+                                         Vec2(grid.point(summit).x, grid.point(summit).z));
+        if (along > kLandmarkFar + 5.0f * grid.step) {
+            continue;
+        }
+        // A summit can be too steep to stand on: reach its foot, within three cells.
+        const auto sx = summit % side, sz = summit / side;
+        float reach = kUnreached;
+        for (auto nz = sz > 3 ? sz - 3 : 0; nz <= std::min(side - 1, sz + 3); ++nz) {
+            for (auto nx = sx > 3 ? sx - 3 : 0; nx <= std::min(side - 1, sx + 3); ++nx) {
+                reach = std::min(reach, distance[nz * side + nx]);
+            }
+        }
+        ++best.tall;
+        best.reached += reach <= kLandmarkFar;
+        if (reach < kLandmarkNear || reach > kLandmarkFar) {
+            continue;
+        }
+        ++best.in_window;
+        if (!InSight(grid, from, summit)) {
+            continue;
+        }
+        ++best.in_sight;
+        if (reach < best.path) {
+            best.found = true;
+            best.summit = summit;
+            best.path = reach;
+            best.relief = relief;
+        }
+    }
+    return best;
 }
 } // namespace
 
@@ -585,43 +657,15 @@ Json Landmarks(const Grid& grid, const Survey& survey) {
             ++starts;
             touched.clear();
             Walk(grid, survey.walkable, from, kLandmarkFar, distance, touched);
-            float best = kUnreached;
-            float best_relief = 0;
-            std::size_t best_summit = from;
-            for (const auto summit : summits) {
-                const float relief = grid.cells[summit].height - grid.cells[from].height;
-                if (relief < kLandmarkRelief) {
-                    continue;
-                }
-                // A path is never shorter than the straight line, less the foot search.
-                const auto along = glm::distance(Vec2(grid.point(from).x, grid.point(from).z),
-                                                 Vec2(grid.point(summit).x, grid.point(summit).z));
-                if (along > kLandmarkFar + 5.0f * grid.step) {
-                    continue;
-                }
-                // A summit can be too steep to stand on: reach its foot, within three cells.
-                const auto sx = summit % side, sz = summit / side;
-                float reach = kUnreached;
-                for (auto nz = sz > 3 ? sz - 3 : 0; nz <= std::min(side - 1, sz + 3); ++nz) {
-                    for (auto nx = sx > 3 ? sx - 3 : 0; nx <= std::min(side - 1, sx + 3); ++nx) {
-                        reach = std::min(reach, distance[nz * side + nx]);
-                    }
-                }
-                if (reach >= kLandmarkNear && reach <= kLandmarkFar && reach < best &&
-                    InSight(grid, from, summit)) {
-                    best = reach;
-                    best_relief = relief;
-                    best_summit = summit;
-                }
-            }
+            const auto best = BestLandmark(grid, summits, distance, from);
             for (const auto i : touched) {
                 distance[i] = kUnreached;
             }
-            if (best <= kLandmarkFar) {
+            if (best.found) {
                 ++served;
-                nearest.push_back(best);
-                in_band += best_relief <= 300.0f;
-                served_examples.push_back({from, best_summit, best});
+                nearest.push_back(best.path);
+                in_band += best.relief <= 300.0f;
+                served_examples.push_back({from, best.summit, best.path});
             } else if (worst.is_null()) {
                 worst = Position(grid.point(from));
             }
@@ -845,11 +889,15 @@ Json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey) {
     const auto side = static_cast<long>(grid.side);
     Json report = {{"position_m", Position(spawn)}};
     if (column < 0 || row < 0 || column >= side || row >= side) {
+        // Not measured: the map does not hold the spawn. A gate must treat this as a
+        // failure of the survey, never as a pass.
         report["in_map"] = false;
-        report["trapped"] = nullptr; // not measured: the map does not hold the spawn
+        report["measured"] = false;
+        report["trapped"] = nullptr;
         return report;
     }
     report["in_map"] = true;
+    report["measured"] = true;
     // The spawn rule checks a metre-scale patch; the map sees only grid cells. Take the
     // nearest walkable cell within a few cells of the spawn as its ground.
     std::size_t start = grid.cells.size();
@@ -865,13 +913,14 @@ Json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey) {
             }
         }
     }
-    // A bound the map can meet: a kilometre of path, or half the map when it is smaller.
+    // A bound the map can meet: a kilometre of ground, or half the map when it is smaller.
     const float required =
         std::min(kSpawnReach, 0.5f * grid.step * static_cast<float>(grid.side - 1));
     report["required_reach_m"] = required;
     if (start == grid.cells.size()) {
         report["walkable_ground_near_spawn"] = false;
         report["reach_m"] = 0;
+        report["path_reach_m"] = 0;
         report["component_cells"] = 0;
         report["trapped"] = true;
         return report;
@@ -879,8 +928,14 @@ Json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey) {
     report["walkable_ground_near_spawn"] = true;
     std::vector<int> steps(grid.cells.size(), -1);
     const auto component = WalkComponent(grid, survey.walkable, start, steps);
-    const int farthest = steps[component.back()];
-    const float reached = static_cast<float>(farthest) * grid.step;
+    // How far the component carries the player from the start, in a straight line. A
+    // longest path would count a winding pocket as a kilometre.
+    const auto origin = grid.point(start);
+    float farthest = 0;
+    for (const auto i : component) {
+        const auto p = grid.point(i);
+        farthest = std::max(farthest, std::hypot(p.x - origin.x, p.z - origin.z));
+    }
     std::size_t walkable_total = 0;
     for (const auto w : survey.walkable) {
         walkable_total += w;
@@ -888,9 +943,87 @@ Json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey) {
     report["component_cells"] = component.size();
     report["component_share_of_walkable"] =
         static_cast<double>(component.size()) / static_cast<double>(walkable_total);
-    report["reach_m"] = reached;
-    report["trapped"] = reached < required;
+    report["reach_m"] = farthest;
+    report["path_reach_m"] = static_cast<float>(steps[component.back()]) * grid.step;
+    report["trapped"] = farthest < required;
+
+    // The landmark the player sees from where they begin, by the rule of Landmarks(). The
+    // report lists the tall summits that were in range when none qualifies, so a miss shows
+    // whether the summit was too far, hidden, or off the walkable ground.
+    constexpr float kUnreached = std::numeric_limits<float>::max();
+    std::vector<float> distance(grid.cells.size(), kUnreached);
+    std::vector<std::size_t> touched;
+    Walk(grid, survey.walkable, start, kLandmarkFar, distance, touched);
+    const auto summits = Summits(grid, std::numeric_limits<std::size_t>::max());
+    const auto found = BestLandmark(grid, summits, distance, start);
+    Json landmark = {{"found", found.found},
+                     {"start_m", Position(origin)},
+                     {"tall_summits_in_range", found.tall},
+                     {"reached_on_foot", found.reached},
+                     {"on_foot_400_to_900m", found.in_window},
+                     {"in_sight", found.in_sight}};
+    if (found.found) {
+        landmark["summit_m"] = Position(grid.point(found.summit));
+        landmark["path_m"] = found.path;
+        landmark["relief_m"] = found.relief;
+    } else {
+        float nearest = kUnreached;
+        for (const auto summit : summits) {
+            if (grid.cells[summit].height - origin.y >= kLandmarkRelief) {
+                const auto p = grid.point(summit);
+                nearest = std::min(nearest, std::hypot(p.x - origin.x, p.z - origin.z));
+            }
+        }
+        landmark["nearest_tall_summit_straight_m"] =
+            nearest == kUnreached ? Json(nullptr) : Json(nearest);
+    }
+    report["landmark"] = std::move(landmark);
     return report;
+}
+
+Verdict Judge(const Json& report) {
+    const auto& passes = report.at("passes");
+    const auto& spawn = report.at("spawn");
+    Verdict verdict;
+    verdict.landmark_share = report.at("landmarks").at("share").get<double>();
+    verdict.walkable_share = report.at("walkable_share_of_land").get<double>();
+    verdict.ridge_lines = passes.at("ridge_lines_over_1500m").get<std::size_t>();
+    verdict.every_ridge_line_passable =
+        verdict.ridge_lines == passes.at("ridge_lines_over_1500m_with_two_walkable_passes");
+    verdict.spawn_measured = spawn.at("measured").get<bool>();
+    const auto& trapped = spawn.at("trapped");
+    verdict.spawn_trapped = trapped.is_boolean() && trapped.get<bool>();
+    verdict.start_has_landmark = verdict.spawn_measured && spawn.contains("landmark") &&
+                                 spawn.at("landmark").at("found").get<bool>();
+    return verdict;
+}
+
+std::vector<std::string> Failures(const Verdict& verdict, const Requirements& required) {
+    std::vector<std::string> failed;
+    if (verdict.landmark_share < required.landmark_share) {
+        failed.push_back("landmark share " + std::to_string(verdict.landmark_share) + " below " +
+                         std::to_string(required.landmark_share));
+    }
+    if (verdict.walkable_share < required.walkable_share) {
+        failed.push_back("walkable share of land " + std::to_string(verdict.walkable_share) +
+                         " below " + std::to_string(required.walkable_share));
+    }
+    if (required.passes && verdict.ridge_lines == 0) {
+        failed.push_back("no ridge line over 1500 m on the map, so passes were not measured; "
+                         "enlarge --size-m");
+    } else if (required.passes && !verdict.every_ridge_line_passable) {
+        failed.push_back("a ridge line over 1500 m has fewer than two walkable passes");
+    }
+    const bool needs_spawn = required.spawn || required.start_landmark;
+    if (needs_spawn && !verdict.spawn_measured) {
+        failed.push_back("spawn outside the survey map, so the start was not measured; "
+                         "enlarge --size-m");
+    } else if (required.spawn && verdict.spawn_trapped) {
+        failed.push_back("the player start cannot reach a kilometre of walkable ground");
+    } else if (required.start_landmark && !verdict.start_has_landmark) {
+        failed.push_back("the player start has no landmark in sight at 400 to 900 m on foot");
+    }
+    return failed;
 }
 
 namespace {

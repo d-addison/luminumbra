@@ -91,8 +91,17 @@ looks at every summit of the map (any local maximum above the relief minimum), n
 the three the pictures use. `--require-walkable SHARE` gates `walkable_share_of_land`
 (dry cells under the slope limit, over all dry cells), `--require-passes` gates every
 ridge line over 1500 m having two walkable passes, and `--require-spawn` gates the
-player start (`TerrainSpawn`) reaching a kilometre of connected walkable ground, or half
-the map on a smaller one. The report holds all of these under `walkable_share_of_land`,
+player start (`TerrainSpawn`) carrying the player a kilometre (in a straight line) over
+connected walkable ground, or half the map on a smaller one. A gate that was asked for
+but could not measure fails, never passes: `--require-spawn` and `--require-start-landmark`
+fail when the spawn lies outside the map (`spawn.measured` is false; enlarge `--size-m`),
+and `--require-passes` fails when the map holds no ridge line over 1500 m.
+`--require-start-landmark` gates the real start: `spawn.landmark.found` must be true for
+every seed. This is the owner's rule (one great landmark in sight of every start). The
+`--require-landmarks` share is over the 128 m lattice of starts, a different and broader
+population, and does not stand in for it. `spawn.landmark` also lists, for a start without
+a landmark, how many tall summits were in range, reached on foot, at a path length of 400
+to 900 m, and in sight, so the blocking step shows. The report holds all of these under `walkable_share_of_land`,
 `walkable_components`, `passes` and `spawn`. None of the gates is wired into a CTest
 until a native run has set the floor; the crease candidates are expected to stay near
 0.9 of land walkable with every ridge line passable.
@@ -151,7 +160,9 @@ Larger areas can cost more cold hydro and lake work even at a coarser pitch.
   saddles, walkable ones, counts per range and how many ranges longer than 1.5 km
   have at least two walkable passes.
 - A landmark for a start is a summit at least 100 m above the start, with a walkable
-  path of 400 to 900 m to it and a clear line of sight from eye height. Starts are a
+  path of 400 to 900 m to it and a clear line of sight from eye height (terrain read by
+  bilinear interpolation along the line, so a start on a slope is not blocked by the
+  rounding of the cell it looks over). Starts are a
   128 m lattice of walkable cells at least 900 m from the map edge. `landmarks`
   reports the share of starts with one, the share with 100 m of relief within 300 m,
   the path length distribution and the first start that lacks one. No upper height
