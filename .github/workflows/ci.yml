@@ -1418,6 +1418,7 @@ jobs:
           python3 tools/ci/render_visual_catalog.py --check
           python3 tools/ci/validate_public_tree.py
           python3 tools/ci/validate_assets.py --check config/public-asset-inventory.json
+          python3 -I -B tools/assets/check_item_index.py --repository .
           python3 tools/check_runtime_data_manifest.py
           python3 tools/check_sdf_contract_doc.py
           python3 tools/config_codegen.py --check

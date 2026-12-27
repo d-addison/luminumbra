@@ -1094,6 +1094,10 @@ to `default` or `hero`. Both keys are optional and default to `placed` and
 refuse both keys. A [rig sidecar](@ref prop-check-rig) describes one part
 and uses the same keys at its root. A shared GLB must fit every use.
 
+For a held part, register the kit key and part ID in the catalogue and supply the
+[item contract](item-contracts.md) for the nearest model. CI checks hand custody
+and the pinned model bytes along with the actor, actions and effects.
+
 All held items in one view share a budget of **150,000 submitted triangles**,
 including every shadow pass. Each scheduled cascade that sees the item uses
 LOD2, falling back to the coarsest resident level if LOD2 is missing.

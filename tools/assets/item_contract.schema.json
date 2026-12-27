@@ -1,0 +1,1538 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:item-contract:v1",
+  "title": "Item contract",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "id",
+    "source",
+    "licence",
+    "design",
+    "inputs",
+    "features",
+    "parts",
+    "controls",
+    "probes",
+    "body_meshes",
+    "body_clips",
+    "service_clips",
+    "states",
+    "effects",
+    "carry",
+    "failures",
+    "actions",
+    "model_nodes"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "item_contract.v1"
+    },
+    "version": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "#/$defs/id"
+    },
+    "design": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/pin"
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "inputs": {
+      "$ref": "#/$defs/inputs"
+    },
+    "features": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/feature"
+      },
+      "maxProperties": 256
+    },
+    "parts": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/part"
+      },
+      "maxProperties": 256
+    },
+    "controls": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 0,
+      "additionalProperties": {
+        "$ref": "#/$defs/control"
+      },
+      "maxProperties": 256
+    },
+    "probes": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/probe"
+      },
+      "maxProperties": 256
+    },
+    "body_meshes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "body_clips": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      },
+      "minItems": 0,
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "service_clips": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      },
+      "minItems": 0,
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "states": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/id"
+        },
+        "minItems": 0,
+        "uniqueItems": true,
+        "maxItems": 4096
+      },
+      "maxProperties": 256
+    },
+    "effects": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 0,
+      "additionalProperties": {
+        "$ref": "#/$defs/effect"
+      },
+      "maxProperties": 256
+    },
+    "carry": {
+      "$ref": "#/$defs/carry"
+    },
+    "failures": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 0,
+      "additionalProperties": {
+        "$ref": "#/$defs/failure"
+      },
+      "maxProperties": 256
+    },
+    "power": {
+      "type": "object",
+      "required": [
+        "powered",
+        "empty"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "powered": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "empty": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        }
+      }
+    },
+    "actions": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/action"
+      },
+      "maxProperties": 64
+    },
+    "model_nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "model_frame": {
+      "$ref": "#/$defs/node"
+    },
+    "exclusive": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/id"
+        },
+        "uniqueItems": true,
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "uniqueItems": true,
+      "maxItems": 4096
+    },
+    "source": {
+      "$ref": "#/$defs/text"
+    },
+    "licence": {
+      "$ref": "#/$defs/text"
+    },
+    "actor_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "model_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "service_rate": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 480
+    },
+    "lod_nodes": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/node"
+        },
+        "minItems": 1,
+        "uniqueItems": true,
+        "maxItems": 4096
+      },
+      "maxItems": 4096
+    },
+    "ignition": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "part": {
+            "$ref": "#/$defs/id"
+          },
+          "control": {
+            "$ref": "#/$defs/id"
+          },
+          "prop": {
+            "$ref": "#/$defs/node"
+          },
+          "circuit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/id"
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "maxItems": 4096
+          },
+          "heat": {
+            "$ref": "#/$defs/id"
+          },
+          "transfer": {
+            "$ref": "#/$defs/id"
+          },
+          "mechanism": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/id"
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "maxItems": 4096
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "part"
+        ]
+      },
+      "maxProperties": 256
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "actions_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "actions_source_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "legacy_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "legacy_clips": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      },
+      "minItems": 1,
+      "maxItems": 512,
+      "uniqueItems": true
+    },
+    "profile": {
+      "enum": [
+        "lanm",
+        "glb"
+      ]
+    },
+    "families": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 1,
+      "maxProperties": 64,
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/id"
+        },
+        "uniqueItems": true,
+        "minItems": 1,
+        "maxItems": 64
+      }
+    },
+    "conditions": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "minProperties": 0,
+      "maxProperties": 64,
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/id"
+        },
+        "uniqueItems": true,
+        "minItems": 1,
+        "maxItems": 64
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,32}(?![\\s\\S])"
+    },
+    "text": {
+      "type": "string",
+      "pattern": "^(?!.*[\\x00-\\x1f\\x7f]).*\\S.*(?![\\s\\S])",
+      "maxLength": 2048
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//)(?!.*[\\\\:\\x00-\\x1f\\x7f])[^/]+(?:/[^/]+)*(?![\\s\\S])",
+      "maxLength": 512
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "pin": {
+      "type": "object",
+      "required": [
+        "file",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "$ref": "#/$defs/path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "feature": {
+      "type": "object",
+      "required": [
+        "description"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "$ref": "#/$defs/text"
+        },
+        "decorative": {
+          "$ref": "#/$defs/text"
+        },
+        "part": {
+          "$ref": "#/$defs/id"
+        },
+        "control": {
+          "$ref": "#/$defs/id"
+        },
+        "effect": {
+          "$ref": "#/$defs/id"
+        },
+        "marker": {
+          "enum": [
+            "link",
+            "hit",
+            "flame",
+            "sound"
+          ]
+        }
+      }
+    },
+    "part": {
+      "type": "object",
+      "required": [
+        "node",
+        "surface",
+        "parent",
+        "pivot_m",
+        "axis",
+        "motion",
+        "range",
+        "rest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "node": {
+          "$ref": "#/$defs/node"
+        },
+        "surface": {
+          "$ref": "#/$defs/node"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pivot_m": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "axis": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "motion": {
+          "enum": [
+            "fixed",
+            "slide",
+            "turn",
+            "bow"
+          ]
+        },
+        "range": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "rest": {
+          "type": "number",
+          "minimum": -1000000.0,
+          "maximum": 1000000.0
+        },
+        "surface_radius_mm": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 5000
+        }
+      }
+    },
+    "control": {
+      "type": "object",
+      "required": [
+        "part",
+        "probe",
+        "travel",
+        "force_n",
+        "spring",
+        "max_mm"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "part": {
+          "$ref": "#/$defs/id"
+        },
+        "probe": {
+          "$ref": "#/$defs/id"
+        },
+        "travel": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 36000
+        },
+        "force_n": {
+          "type": "number",
+          "minimum": 0.001,
+          "maximum": 1000000.0
+        },
+        "spring": {
+          "type": "boolean"
+        },
+        "max_mm": {
+          "type": "number",
+          "minimum": 0.01,
+          "maximum": 30
+        }
+      }
+    },
+    "probe": {
+      "type": "object",
+      "required": [
+        "hand",
+        "node",
+        "offset_m"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "hand": {
+          "$ref": "#/$defs/id"
+        },
+        "node": {
+          "$ref": "#/$defs/node"
+        },
+        "offset_m": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "tip": {
+          "type": "boolean"
+        }
+      }
+    },
+    "effect": {
+      "type": "object",
+      "required": [
+        "kind",
+        "socket"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "particle",
+            "light",
+            "sound"
+          ]
+        },
+        "socket": {
+          "$ref": "#/$defs/node"
+        },
+        "oneshot": {
+          "type": "boolean"
+        },
+        "flame": {
+          "type": "boolean"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "profile": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "$ref": "#/$defs/id"
+        },
+        "attached_to": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "hold": {
+      "type": "object",
+      "required": [
+        "window",
+        "probe",
+        "part",
+        "socket",
+        "max_mm"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "window": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 28800
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "probe": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "$ref": "#/$defs/id"
+        },
+        "socket": {
+          "$ref": "#/$defs/node"
+        },
+        "max_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 50
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "window",
+        "uses"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "enum": [
+            "contact",
+            "hold",
+            "travel",
+            "state",
+            "release",
+            "reach"
+          ]
+        },
+        "window": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 28800
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "uses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "control": {
+          "$ref": "#/$defs/id"
+        },
+        "moves": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1000000.0,
+              "maximum": 1000000.0
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "state": {
+          "$ref": "#/$defs/id"
+        },
+        "start": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "stop": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "markers": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "hit",
+              "link",
+              "sound",
+              "flame"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "required_props": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "forbidden_props": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "touch": {
+          "type": "object",
+          "required": [
+            "probe",
+            "part",
+            "max_mm"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "probe": {
+              "$ref": "#/$defs/id"
+            },
+            "part": {
+              "$ref": "#/$defs/id"
+            },
+            "max_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 150
+            },
+            "min_mm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 149
+            }
+          }
+        },
+        "direction": {
+          "$ref": "#/$defs/text"
+        },
+        "near": {
+          "type": "object",
+          "required": [
+            "socket",
+            "prop",
+            "max_mm"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "socket": {
+              "$ref": "#/$defs/node"
+            },
+            "prop": {
+              "$ref": "#/$defs/node"
+            },
+            "max_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 30
+            }
+          }
+        },
+        "required_hands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "forbidden_hands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "ignite": {
+          "$ref": "#/$defs/id"
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 4096
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "required": [
+        "game_action",
+        "initial",
+        "final",
+        "interrupt",
+        "clips",
+        "rate",
+        "grip",
+        "contact",
+        "required_hands",
+        "forbidden_hands",
+        "required_props",
+        "forbidden_props",
+        "holds",
+        "steps"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "game_action": {
+          "$ref": "#/$defs/id"
+        },
+        "effect_controls": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "cell": {
+          "enum": [
+            "powered",
+            "empty",
+            "either"
+          ]
+        },
+        "initial": {
+          "$ref": "#/$defs/id"
+        },
+        "final": {
+          "$ref": "#/$defs/id"
+        },
+        "interrupt": {
+          "type": "object",
+          "required": [
+            "before",
+            "after",
+            "commit"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "before": {
+              "$ref": "#/$defs/id"
+            },
+            "after": {
+              "$ref": "#/$defs/id"
+            },
+            "commit": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        "clips": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "minProperties": 1,
+          "maxProperties": 64,
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": {
+              "$ref": "#/$defs/id"
+            },
+            "minProperties": 1,
+            "maxProperties": 64,
+            "additionalProperties": {
+              "$ref": "#/$defs/node"
+            }
+          }
+        },
+        "rate": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 480
+        },
+        "grip": {
+          "$ref": "#/$defs/node"
+        },
+        "contact": {
+          "$ref": "#/$defs/node"
+        },
+        "required_hands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 256
+        },
+        "forbidden_hands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 256
+        },
+        "required_props": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 256
+        },
+        "forbidden_props": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/node"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 256
+        },
+        "holds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hold"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 256
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 256
+        },
+        "pose": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/id"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": -1000000.0,
+            "maximum": 1000000.0
+          }
+        },
+        "min_motion_mm": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10000
+        },
+        "condition": {
+          "$ref": "#/$defs/id"
+        },
+        "grip_slide_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 50
+        },
+        "roll_axis": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": -1,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "hit_roll_deg": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "grip_roll_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 180
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "required": [
+        "model",
+        "actor",
+        "actions",
+        "wiring"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/path"
+        },
+        "actor": {
+          "$ref": "#/$defs/path"
+        },
+        "actions": {
+          "$ref": "#/$defs/path"
+        },
+        "actions_source": {
+          "$ref": "#/$defs/path"
+        },
+        "wiring": {
+          "$ref": "#/$defs/path"
+        },
+        "manifest": {
+          "$ref": "#/$defs/path"
+        },
+        "legacy": {
+          "$ref": "#/$defs/path"
+        }
+      }
+    },
+    "carry": {
+      "type": "object",
+      "required": [
+        "places",
+        "mount",
+        "orientation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "places": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 4096
+        },
+        "mount": {
+          "$ref": "#/$defs/node"
+        },
+        "storage_frame": {
+          "$ref": "#/$defs/node"
+        },
+        "orientation": {
+          "$ref": "#/$defs/text"
+        },
+        "stored": {
+          "$ref": "#/$defs/id"
+        },
+        "draw": {
+          "type": "object",
+          "required": [
+            "contact",
+            "clear",
+            "ready"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "contact": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28800
+            },
+            "clear": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28800
+            },
+            "ready": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28800
+            },
+            "action": {
+              "$ref": "#/$defs/id"
+            },
+            "contact_step": {
+              "$ref": "#/$defs/id"
+            },
+            "clear_step": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        "stow": {
+          "type": "object",
+          "required": [
+            "contact",
+            "clear",
+            "ready"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "contact": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28800
+            },
+            "clear": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28800
+            },
+            "ready": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 28800
+            },
+            "action": {
+              "$ref": "#/$defs/id"
+            },
+            "contact_step": {
+              "$ref": "#/$defs/id"
+            },
+            "clear_step": {
+              "$ref": "#/$defs/id"
+            }
+          }
+        },
+        "tick_rate": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "mode": {
+          "enum": [
+            "mounted",
+            "permanent",
+            "transfer"
+          ]
+        }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "required": [
+        "when",
+        "response"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/text"
+        },
+        "response": {
+          "$ref": "#/$defs/text"
+        },
+        "action": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "node": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*[\\\\:\\x00-\\x1f\\x7f])\\S(?:.*\\S)?(?![\\s\\S])",
+      "maxLength": 160
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "inputs": {
+            "type": "object",
+            "required": ["legacy"],
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "then": {
+        "type": "object",
+        "required": ["legacy_sha256"],
+        "additionalProperties": true
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "manifest_sha256"
+        ],
+        "additionalProperties": true
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "actions_sha256"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "profile"
+        ],
+        "properties": {
+          "profile": {
+            "const": "glb"
+          }
+        },
+        "additionalProperties": true
+      },
+      "then": {
+        "type": "object",
+        "required": [
+          "families",
+          "conditions"
+        ],
+        "properties": {
+          "power": false,
+          "actions_source_sha256": false,
+          "actions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [],
+              "properties": {
+                "cell": false
+              },
+              "additionalProperties": true
+            }
+          },
+          "inputs": {
+            "type": "object",
+            "required": [],
+            "properties": {
+              "legacy": false,
+              "actions_source": false
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "else": {
+        "type": "object",
+        "allOf": [
+          {
+            "if": {
+              "type": "object",
+              "required": ["manifest_sha256"],
+              "additionalProperties": true
+            },
+            "then": {
+              "type": "object",
+              "required": ["actions_source_sha256"],
+              "additionalProperties": true
+            }
+          }
+        ],
+        "required": [
+          "power"
+        ],
+        "properties": {
+          "families": false,
+          "conditions": false,
+          "inputs": {
+            "type": "object",
+            "required": ["actions_source"],
+            "additionalProperties": true
+          },
+          "actions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "cell"
+              ],
+              "properties": {
+                "clips": {
+                  "type": "object",
+                  "required": [
+                    "realistic",
+                    "animated"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "realistic": {
+                      "type": "object",
+                      "required": [
+                        "upper",
+                        "full"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "upper": {
+                          "$ref": "#/$defs/node"
+                        },
+                        "full": {
+                          "$ref": "#/$defs/node"
+                        }
+                      }
+                    },
+                    "animated": {
+                      "type": "object",
+                      "required": [
+                        "upper",
+                        "full"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "upper": {
+                          "$ref": "#/$defs/node"
+                        },
+                        "full": {
+                          "$ref": "#/$defs/node"
+                        }
+                      }
+                    }
+                  }
+                },
+                "condition": false,
+                "holds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": true
+                },
+                "required_hands": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": true
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "carry": {
+            "type": "object",
+            "required": [
+              "places",
+              "mount",
+              "orientation",
+              "stored",
+              "draw",
+              "stow",
+              "tick_rate"
+            ],
+            "properties": {
+              "mode": {
+                "const": "transfer"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "carry"
+        ],
+        "properties": {
+          "carry": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "enum": [
+                  "mounted",
+                  "permanent"
+                ]
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "then": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "carry": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "draw": false,
+              "stow": false,
+              "tick_rate": false,
+              "stored": false
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "else": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "carry": {
+            "type": "object",
+            "required": [
+              "places",
+              "mount",
+              "orientation",
+              "stored",
+              "draw",
+              "stow",
+              "tick_rate"
+            ],
+            "properties": {},
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "required": [
+          "carry"
+        ],
+        "properties": {
+          "carry": {
+            "type": "object",
+            "required": [
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "const": "mounted"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "else": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "actions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": [],
+              "properties": {
+                "holds": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": true
+                },
+                "required_hands": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": true
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  ]
+}
