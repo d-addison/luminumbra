@@ -17885,6 +17885,14 @@ TEST(GameSessionHeadlessWorldTest, DueFoliageFailureRestoresExistingResourceGrid
 }
 
 namespace {
+::testing::AssertionResult SameFoliageIndexes(const GameSession& kept, const GameSession& rebuilt) {
+    std::string mismatch;
+    if (kept.SameFoliageIndexes(rebuilt, &mismatch)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << "foliage index mismatch: " << mismatch;
+}
+
 void CompleteFoliageTick(GameSession& session) {
     const auto initial_tick = session.GetSimulationTickCount();
     for (unsigned update = 0; update < 2050; ++update) {
@@ -17931,7 +17939,7 @@ TEST(GameSessionHeadlessWorldTest, FoliageHistoryDropsEveryEvictedOwnerIncluding
         ASSERT_FALSE(session.GetRegionSchedulerFault());
         ASSERT_NO_FATAL_FAILURE(TickOnce(rebuilt));
         ASSERT_FALSE(rebuilt.GetRegionSchedulerFault());
-        ASSERT_TRUE(session.SameFoliageIndexes(rebuilt)) << index;
+        ASSERT_TRUE(SameFoliageIndexes(session, rebuilt)) << index;
         ASSERT_EQ(session.GetActiveRegionLedger().encode(),
                   rebuilt.GetActiveRegionLedger().encode());
         const RegionKey removed{index, 0};
@@ -18817,7 +18825,7 @@ TEST(GameSessionHeadlessWorldTest, MixedFoliageCadencesOnlyCaptureEnteringWindow
             ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
             ASSERT_FALSE(session->GetRegionSchedulerFault());
         }
-        ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+        ASSERT_TRUE(SameFoliageIndexes(kept, rebuilt));
         EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
         EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
     }
@@ -18838,7 +18846,7 @@ TEST(GameSessionHeadlessWorldTest, FoliageReferenceDetectsAMissingCadenceTransit
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(kept, first_root, jobs, ledger, {}));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(rebuilt, second_root, jobs, ledger, {}));
     rebuilt.RebuildFoliageEachTickForTesting();
-    ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    ASSERT_TRUE(SameFoliageIndexes(kept, rebuilt));
     for (auto* session : {&kept, &rebuilt}) {
         // Simulate loss of a transition notification on both sides. The
         // scheduler sees the new cadence and emits no delta on this idle phase.
@@ -18854,13 +18862,16 @@ TEST(GameSessionHeadlessWorldTest, FoliageReferenceDetectsAMissingCadenceTransit
     }
     ASSERT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
     ASSERT_EQ(kept.GetFoliageHistorySize(), rebuilt.GetFoliageHistorySize());
-    EXPECT_FALSE(kept.SameFoliageIndexes(rebuilt));
+    std::string mismatch;
+    EXPECT_FALSE(kept.SameFoliageIndexes(rebuilt, &mismatch));
+    EXPECT_NE(mismatch.find("cadences"), std::string::npos) << mismatch;
+    EXPECT_NE(mismatch.find("cadence_owners"), std::string::npos) << mismatch;
     for (auto* session : {&kept, &rebuilt}) {
         session->PinActiveRegion(changed, true);
         ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
         ASSERT_FALSE(session->GetRegionSchedulerFault());
     }
-    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    EXPECT_TRUE(SameFoliageIndexes(kept, rebuilt));
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageReferenceFindsAnOffPhaseResumeWithoutADelta) {
@@ -18936,7 +18947,7 @@ TEST(GameSessionHeadlessWorldTest, FoliageReferenceDerivesDeadlinesFromPublished
         EXPECT_TRUE(after.owner_deadlines->empty());
         EXPECT_TRUE(Foliage::FarmingActionsAllowed(registry, kFieldOwner));
     }
-    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    EXPECT_TRUE(SameFoliageIndexes(kept, rebuilt));
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageSelectionVisitsOnlyDueOwnerParticipantsAfterWarmup) {
@@ -19396,11 +19407,59 @@ TEST(GameSessionHeadlessWorldTest, AbortedThawKeepsFirstPlantDeadline) {
         ASSERT_NO_FATAL_FAILURE(check_deadline());
         EXPECT_EQ(Foliage::PlantSeed(registry, position, {}, 0, 35), kNullEntity);
     }
-    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    EXPECT_TRUE(SameFoliageIndexes(kept, rebuilt));
     EXPECT_EQ(SessionWorldHash(kept), SessionWorldHash(rebuilt));
     EXPECT_EQ(FoliageSnapshot(kept.GetRegistry()), FoliageSnapshot(rebuilt.GetRegistry()));
     EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());
     EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
+}
+
+TEST(GameSessionHeadlessWorldTest, FoliagePreflightIncludesStormOwnerAdoptedAfterScheduling) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    auto ledger = ScheduledFieldLedger(33, {{kFieldOwner, RegionState::Frozen}});
+    auto& frozen =
+        const_cast<std::map<RegionKey, ActiveRegionRecord>&>(ledger.records()).at(kFieldOwner);
+    frozen.first_active = 0;
+    frozen.frozen_at = 1;
+    FieldPageState fields;
+    ASSERT_TRUE(fields.set_soil({8, 8}, Foliage::kSoilBaseline - 1));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, fields));
+    // Force a separate owner independently of the terrain spawn and weather seed.
+    const Luminumbra::Systems::AmbientContinuation weather{.tick = ledger.tick(),
+                                                           .anchor =
+                                                               session.GetMetadata().spawnPoint,
+                                                           .constructor_state = false,
+                                                           .storms = {{.center_world = {768, 256},
+                                                                       .velocity = {0, 0},
+                                                                       .intensity = 0,
+                                                                       .spawn_tick = ledger.tick(),
+                                                                       .lifetime_ticks = 240,
+                                                                       .seed_salt = 23}},
+                                                           .strikes = {},
+                                                           .wind = {}};
+    session.GetWeatherSystem()->RestoreContinuation(weather, *session.GetWindFieldSystem());
+    session.PinActiveRegion(kFieldOwner, true);
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    const auto& records = session.GetActiveRegionLedger().records();
+    ASSERT_EQ(records.size(), 2u);
+    ASSERT_EQ(records.at({1, 0}).first_active, 34u);
+    ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 0u);
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetFoliageHistorySize(), records.size());
+    EXPECT_EQ(session.GetFoliageReplayRemainingSteps(), 2u);
+    EXPECT_FALSE(session.GetActiveRegionLedger().foliage_completion(kFieldOwner));
+    EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilBaseline - 1);
+    ASSERT_NO_FATAL_FAILURE(TickOnce(session));
+    ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetWorldClock().tick(), 35u);
+    EXPECT_EQ(session.GetFoliageReplayRemainingSteps(), 0u);
+    EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).frozen_at, 0u);
+    EXPECT_EQ(session.GetActiveRegionLedger().foliage_completion(kFieldOwner), 35u);
+    EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilBaseline);
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageIndexesMatchAtEachPausedReplayStep) {
@@ -19423,27 +19482,33 @@ TEST(GameSessionHeadlessWorldTest, FoliageIndexesMatchAtEachPausedReplayStep) {
         ASSERT_NO_FATAL_FAILURE(TickOnce(*session));
         ASSERT_FALSE(session->GetRegionSchedulerFault());
     }
-    ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    ASSERT_TRUE(SameFoliageIndexes(kept, rebuilt));
     const auto published = kept.GetFieldPages().serialize();
     // Soil saturates on the first step. Subsequent pauses have identical cells
     // even when one cursor has evolved another full batch.
     for (const auto remaining : {67u, 35u, 3u}) {
+        SCOPED_TRACE(remaining);
         ASSERT_EQ(kept.TickSimulation(kept.GetSimulationClock().fixed_dt()), 0u);
         ASSERT_FALSE(kept.GetRegionSchedulerFault());
-        EXPECT_FALSE(kept.SameFoliageIndexes(rebuilt));
+        std::string mismatch;
+        EXPECT_FALSE(kept.SameFoliageIndexes(rebuilt, &mismatch));
+        if (rebuilt.GetFoliageReplayRemainingSteps() != 0) {
+            EXPECT_NE(mismatch.find("replay.progress"), std::string::npos) << mismatch;
+        }
         ASSERT_EQ(rebuilt.TickSimulation(rebuilt.GetSimulationClock().fixed_dt()), 0u);
         ASSERT_FALSE(rebuilt.GetRegionSchedulerFault());
         EXPECT_EQ(kept.GetFoliageReplayRemainingSteps(), remaining);
         EXPECT_EQ(rebuilt.GetFoliageReplayRemainingSteps(), remaining);
         EXPECT_EQ(kept.GetFieldPages().serialize(), published);
         EXPECT_EQ(rebuilt.GetFieldPages().serialize(), published);
-        ASSERT_TRUE(kept.SameFoliageIndexes(rebuilt));
+        EXPECT_EQ(kept.GetFoliageHistorySize(), kept.GetActiveRegionLedger().records().size());
+        ASSERT_TRUE(SameFoliageIndexes(kept, rebuilt));
     }
     ASSERT_NO_FATAL_FAILURE(TickOnce(kept));
     ASSERT_NO_FATAL_FAILURE(TickOnce(rebuilt));
     ASSERT_FALSE(kept.GetRegionSchedulerFault());
     ASSERT_FALSE(rebuilt.GetRegionSchedulerFault());
-    EXPECT_TRUE(kept.SameFoliageIndexes(rebuilt));
+    EXPECT_TRUE(SameFoliageIndexes(kept, rebuilt));
     EXPECT_EQ(kept.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilBaseline);
     EXPECT_EQ(kept.GetFieldPages().serialize(), rebuilt.GetFieldPages().serialize());
     EXPECT_EQ(kept.GetActiveRegionLedger().encode(), rebuilt.GetActiveRegionLedger().encode());

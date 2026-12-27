@@ -868,10 +868,13 @@ public:
     FoliageParticipants(FoliageParticipants&&) = delete;
     FoliageParticipants& operator=(FoliageParticipants&&) = delete;
 
-    bool Matches(const FoliageParticipants& other) const {
-        return m_members == other.m_members && m_owners == other.m_owners &&
-               m_plantCounts == other.m_plantCounts && m_plantPhases == other.m_plantPhases &&
-               m_candidates == other.m_candidates && m_selectedOwners == other.m_selectedOwners;
+    void Compare(const FoliageParticipants& other, const auto& check) const {
+        check(m_members == other.m_members, "participants.members");
+        check(m_owners == other.m_owners, "participants.owners");
+        check(m_plantCounts == other.m_plantCounts, "participants.plant_counts");
+        check(m_plantPhases == other.m_plantPhases, "participants.plant_phases");
+        check(m_candidates == other.m_candidates, "participants.candidates");
+        check(m_selectedOwners == other.m_selectedOwners, "participants.selected_owners");
     }
     std::uint64_t member_changes() const {
         return m_memberChanges;
@@ -1337,6 +1340,7 @@ struct GameSession::FoliageStep {
     std::map<RegionKey, std::uint64_t> replay_work;
     std::map<std::uint8_t, std::map<std::uint32_t, std::set<RegionKey>>> cadence_owners;
     std::map<RegionKey, std::pair<std::uint8_t, std::uint32_t>> cadences;
+    std::vector<RegionKey> storm_handover_owners;
     std::set<RegionKey> deferred;
     entt::registry idle_registry;
     std::map<RegionKey, std::pair<RegionState, std::pair<std::uint8_t, std::uint32_t>>> states;
@@ -1487,6 +1491,14 @@ struct GameSession::FoliageStep {
         if (record.state != RegionState::Frozen) {
             cadence_owners[record.cadence_shift][record.cadence_phase].insert(key);
             cadences[key] = {record.cadence_shift, record.cadence_phase};
+        }
+    }
+    void IndexNewOwner(RegionKey key, const ActiveRegionLedger& ledger) {
+        if (!cadences.contains(key)) {
+            const auto found = ledger.records().find(key);
+            if (found != ledger.records().end()) {
+                IndexOwner(key, found->second);
+            }
         }
     }
     void RemoveCadence(RegionKey key) {
@@ -1689,12 +1701,7 @@ struct GameSession::FoliageStep {
             // A new owner's committed stamp precedes scheduling, even when
             // Prepare is its first encounter with the runtime foliage index.
             committed_ticks.try_emplace(key, session.m_regionSchedule.prior_ticks[index]);
-            if (!cadences.contains(key)) {
-                const auto found = records.find(key);
-                if (found != records.end()) {
-                    IndexOwner(key, found->second);
-                }
-            }
+            IndexNewOwner(key, session.m_activeRegionLedger);
         }
     }
     void Begin(GameSession& session,
@@ -2019,6 +2026,12 @@ struct GameSession::FoliageStep {
             clock.set_tick(clock.tick() + 1);
             if (session.m_rebuildFoliageEachTick) {
                 step.RebuildReferenceSchedule(session.m_activeRegionLedger);
+            } else {
+                // The first ambient publication can add owners after scheduling.
+                // A blocked replay selects its windows before the next due list.
+                for (const auto key : step.storm_handover_owners) {
+                    step.IndexNewOwner(key, session.m_activeRegionLedger);
+                }
             }
             std::set<RegionKey> selected(step.deferred);
             for (const auto& [shift, phases] : step.cadence_owners) {
@@ -2529,27 +2542,53 @@ GameSession::FoliageIndexWork GameSession::GetFoliageIndexWork() const {
     return result;
 }
 
-bool GameSession::SameFoliageIndexes(const GameSession& other) const {
+bool GameSession::SameFoliageIndexes(const GameSession& other, std::string* mismatch) const {
+    if (mismatch) {
+        mismatch->clear();
+    }
+    bool same = true;
+    const auto check = [&](bool equal, std::string_view part) {
+        if (equal) {
+            return;
+        }
+        same = false;
+        if (mismatch) {
+            if (!mismatch->empty()) {
+                *mismatch += ", ";
+            }
+            *mismatch += part;
+        }
+    };
     if (!m_foliageStep || !other.m_foliageStep) {
-        return !m_foliageStep && !other.m_foliageStep;
+        check(!m_foliageStep && !other.m_foliageStep, "foliage_step");
+        return same;
     }
     const auto& a = *m_foliageStep;
     const auto& b = *other.m_foliageStep;
-    if (a.target_tick != b.target_tick || a.blocked != b.blocked || a.prepared != b.prepared ||
-        a.committed != b.committed || a.incomplete != b.incomplete || a.deferred != b.deferred ||
-        a.replay_work != b.replay_work) {
-        return false;
-    }
-    if (a.prepared) {
-        if (!a.replay || !b.replay || !a.replay->SameProgress(*b.replay) ||
-            a.advanced != b.advanced || a.advanced_steps != b.advanced_steps ||
-            a.states != b.states ||
-            m_fieldPages.soil().pages() != other.m_fieldPages.soil().pages() ||
-            m_fieldPages.irrigation().pages() != other.m_fieldPages.irrigation().pages()) {
-            return false;
+    check(a.target_tick == b.target_tick, "target_tick");
+    check(a.blocked == b.blocked, "blocked");
+    check(a.prepared == b.prepared, "prepared");
+    check(a.committed == b.committed, "committed");
+    check(a.incomplete == b.incomplete, "incomplete");
+    check(a.deferred == b.deferred, "deferred");
+    check(a.replay_work == b.replay_work, "replay_work");
+    if (a.prepared && b.prepared) {
+        if (!a.replay || !b.replay) {
+            check(false, "replay");
+        } else {
+            check(a.replay->SameProgress(*b.replay), "replay.progress");
         }
+        check(a.advanced == b.advanced, "advanced");
+        check(a.advanced_steps == b.advanced_steps, "advanced_steps");
+        check(a.states == b.states, "states");
+        check(m_fieldPages.soil().pages() == other.m_fieldPages.soil().pages(), "live_soil_pages");
+        check(m_fieldPages.irrigation().pages() == other.m_fieldPages.irrigation().pages(),
+              "live_irrigation_pages");
     }
     const auto matches = [](const FoliageStep& step, const FieldPageState& live) {
+        if (step.prepared && !step.replay) {
+            return false;
+        }
         namespace fol = luminumbra::foliage;
         const auto& owners = step.prepared ? step.replay->owners() : step.interiors;
         for (const auto& [key, elapsed] : step.field_windows) {
@@ -2571,17 +2610,27 @@ bool GameSession::SameFoliageIndexes(const GameSession& other) const {
         }
         return true;
     };
-    return a.participants.Matches(b.participants) && a.windows.elapsed == b.windows.elapsed &&
-           a.windows.resumes == b.windows.resumes && a.due == b.due &&
-           a.plant_windows == b.plant_windows && a.field_windows == b.field_windows &&
-           a.staged_owners == b.staged_owners && a.borders == b.borders &&
-           a.field_owners == b.field_owners && a.border_owners == b.border_owners &&
-           a.cadences == b.cadences && a.cadence_owners == b.cadence_owners &&
-           a.pending == b.pending && a.last_ticks == b.last_ticks &&
-           a.committed_ticks == b.committed_ticks && a.deadlines == b.deadlines &&
-           a.pages.soil().pages() == b.pages.soil().pages() &&
-           a.pages.irrigation().pages() == b.pages.irrigation().pages() &&
-           matches(a, m_fieldPages) && matches(b, other.m_fieldPages);
+    a.participants.Compare(b.participants, check);
+    check(a.windows.elapsed == b.windows.elapsed, "windows.elapsed");
+    check(a.windows.resumes == b.windows.resumes, "windows.resumes");
+    check(a.due == b.due, "due");
+    check(a.plant_windows == b.plant_windows, "plant_windows");
+    check(a.field_windows == b.field_windows, "field_windows");
+    check(a.staged_owners == b.staged_owners, "staged_owners");
+    check(a.borders == b.borders, "borders");
+    check(a.field_owners == b.field_owners, "field_owners");
+    check(a.border_owners == b.border_owners, "border_owners");
+    check(a.cadences == b.cadences, "cadences");
+    check(a.cadence_owners == b.cadence_owners, "cadence_owners");
+    check(a.pending == b.pending, "pending");
+    check(a.last_ticks == b.last_ticks, "last_ticks");
+    check(a.committed_ticks == b.committed_ticks, "committed_ticks");
+    check(a.deadlines == b.deadlines, "deadlines");
+    check(a.pages.soil().pages() == b.pages.soil().pages(), "pages.soil");
+    check(a.pages.irrigation().pages() == b.pages.irrigation().pages(), "pages.irrigation");
+    check(matches(a, m_fieldPages), "interiors.left");
+    check(matches(b, other.m_fieldPages), "interiors.right");
+    return same;
 }
 
 std::uint64_t GameSession::GetFoliageSelectionVisits() const {
@@ -5780,6 +5829,7 @@ std::optional<FieldPageState> GameSession::PrepareScheduledFieldPages(std::uint6
     m_regionalWeatherProjectionVisitCount = 0;
     if (!m_activeRegionsEnabled || !m_worldSystem)
         return std::nullopt;
+    m_foliageStep->storm_handover_owners.clear();
     if (!m_activeRegionLedger.prepare_owner_adoption({}))
         throw std::runtime_error("Regional weather owner reset refused");
     const auto& records = m_activeRegionLedger.records();
@@ -5916,6 +5966,9 @@ void GameSession::StageProceduralStorms(FieldPageState& fields, std::uint64_t ti
     m_regionalWeatherScanCount += fields.weather_validation_visits();
     if (!m_activeRegionLedger.prepare_owner_adoption(owners))
         throw std::runtime_error("Procedural storm owner admission refused");
+    // Retain the bounded handover keys for preflight. Only published records
+    // supply cadence and history, and publication itself stays allocation-free.
+    m_foliageStep->storm_handover_owners = std::move(owners);
     // The completed tick's strikes have already been delivered. The first regional
     // tick schedules only its own strikes, using each adopted storm's active age.
 }

@@ -258,7 +258,8 @@ void ChangePlants(GameSession& session, std::uint64_t tick) {
 }
 
 void CompareFoliage(Host& kept, Host& rebuilt) {
-    ASSERT_TRUE(kept.session->SameFoliageIndexes(*rebuilt.session));
+    std::string mismatch;
+    ASSERT_TRUE(kept.session->SameFoliageIndexes(*rebuilt.session, &mismatch)) << mismatch;
     EXPECT_EQ(kept.session->GetFieldPages().serialize(),
               rebuilt.session->GetFieldPages().serialize());
     EXPECT_EQ(WorldHash(*kept.session, kept.players), WorldHash(*rebuilt.session, rebuilt.players));

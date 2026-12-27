@@ -15,6 +15,7 @@
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/RegionalFieldSource.h"
+#include "luminumbra_common/systems/RegionalWater.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 
@@ -24,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -35,6 +37,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -79,6 +82,24 @@ protected:
     static void Advance(GameSession& game) {
         ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
         ASSERT_FALSE(game.GetRegionSchedulerFault());
+    }
+
+    static void WaitForPoolIdle(Luminumbra::JobSystem& pool) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            const auto stats = pool.get_runtime_stats();
+            ASSERT_TRUE(stats.accepting_jobs);
+            ASSERT_GT(stats.worker_count, 0u);
+            if (stats.queue_depth == 0 && stats.sleeping_workers == stats.worker_count) {
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                FAIL() << "Worker pool stayed busy: queue_depth=" << stats.queue_depth
+                       << " sleeping_workers=" << stats.sleeping_workers
+                       << " worker_count=" << stats.worker_count;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     static std::string Hash(GameSession& game) {
@@ -310,6 +331,7 @@ public:
     }
 
     bool CanSampleRegionalWeatherInParallel() const noexcept override {
+        m_checked.store(true);
         const bool allowed = m_session.CanSampleRegionalWeatherInParallel();
         m_armed.store(allowed);
         return allowed;
@@ -328,6 +350,9 @@ public:
             }
         }
         return m_session.SampleRegionalWeather(position);
+    }
+    bool Checked() const {
+        return m_checked.load();
     }
     bool Claimed() const {
         return m_ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
@@ -355,10 +380,122 @@ public:
 
 private:
     GameSession& m_session;
+    mutable std::atomic<bool> m_checked{false};
     mutable std::atomic<bool> m_armed{false};
     mutable std::promise<void> m_claimed;
     const std::future<void> m_ready = m_claimed.get_future();
 };
+
+TEST_F(RuntimeCheckpointTest, RegionalWaterWorkersFollowFundedInteriors) {
+    {
+        auto host = Fresh("1337", true);
+        ASSERT_TRUE(host->GetWorldSystem()->adopt_streamed_chunk(Support::SchedulerChunk(0, 16)));
+        const std::array anchors{Vec3(40, 0, 40)};
+        host->SetReplicatedSimulationAnchors({anchors.begin(), anchors.end()});
+        ASSERT_NO_FATAL_FAILURE(Advance(*host));
+        ASSERT_TRUE(host->GetFieldPages().has_ambient());
+        const auto& water = *host->GetWaterSystem();
+        ASSERT_EQ(water.sim_resolution(), 16);
+        const auto crests = host->GetWorldSystem()->waterfall_crest_columns();
+        ASSERT_FALSE(crests.empty());
+        EXPECT_EQ(host->GetWorldSystem()->waterfall_crest_scan_count(), 1u);
+        const auto check_crest_participation = [](const Systems::WaterSystem::RegionalWork& work,
+                                                  const Systems::RegionalWater::Columns& ring) {
+            if (work.visits.size() < work.global_windows) {
+                return true;
+            }
+            const auto ring_end = ring.ids.begin() + static_cast<std::ptrdiff_t>(ring.size);
+            return std::any_of(work.visits.begin(), work.visits.end(), [&](Luminumbra::ChunkID id) {
+                return !std::binary_search(ring.ids.begin(), ring_end, id);
+            });
+        };
+        const auto initial_ring =
+            Systems::RegionalWater::SelectColumns(anchors, {}, host->GetActiveRegionLedger());
+        ASSERT_EQ(initial_ring.size, Systems::RegionalWater::kSimulationRingColumns);
+        EXPECT_GT(water.regional_work().residents_visited, initial_ring.size);
+        bool crest_participated = check_crest_participation(water.regional_work(), initial_ring);
+        for (int step = 1; step < 5; ++step) {
+            SCOPED_TRACE(step);
+            const auto ring =
+                Systems::RegionalWater::SelectColumns(anchors, {}, host->GetActiveRegionLedger());
+            const auto admitted = Systems::RegionalWater::SelectColumns(
+                anchors, {}, host->GetActiveRegionLedger(), crests);
+            ASSERT_EQ(ring.size, Systems::RegionalWater::kSimulationRingColumns);
+            ASSERT_GT(admitted.size, ring.size);
+            ASSERT_TRUE(host->CanSampleRegionalWeatherInParallel());
+            ASSERT_NO_FATAL_FAILURE(WaitForPoolIdle(jobs));
+            const WaterWorkerGate gate(*host);
+            ASSERT_NO_FATAL_FAILURE(Advance(*host));
+            const auto& work = water.regional_work();
+            // Keep the generated crest survey here. Only funded interiors count
+            // towards the two 512-cell lanes needed to dispatch a helper.
+            const bool parallel = work.visits.size() >= 4;
+            std::cout << "regional water tick=" << host->GetSimulationTickCount()
+                      << " residents=" << work.residents_visited
+                      << " interiors=" << work.visits.size() << " checked=" << gate.Checked()
+                      << " worker_cells=" << water.regional_worker_cells() << '\n';
+            EXPECT_EQ(work.global_windows, 7u);
+            EXPECT_EQ(work.residents_visited, admitted.size);
+            EXPECT_GT(work.residents_visited, ring.size);
+            EXPECT_EQ(gate.Checked(), parallel);
+            EXPECT_EQ(gate.Claimed(), parallel);
+            EXPECT_EQ(water.regional_worker_cells() > 0, parallel);
+            crest_participated = crest_participated || check_crest_participation(work, ring);
+        }
+        EXPECT_TRUE(crest_participated);
+    }
+
+    {
+        // Control a single region with three admitted columns so the below-threshold
+        // case stays under the four-grid (two 512-cell lane) minimum on purpose.
+        auto below = Fresh();
+        below->SetReplicatedSimulationAnchors({});
+        below->PinActiveRegion({0, 0}, true);
+        std::vector<Luminumbra::ChunkID> below_crests;
+        for (std::size_t index = 0; index < 3; ++index) {
+            auto chunk = Support::SchedulerChunk(index, 16);
+            below_crests.push_back(chunk->get_id());
+            ASSERT_TRUE(below->GetWorldSystem()->adopt_streamed_chunk(std::move(chunk)));
+        }
+        std::sort(below_crests.begin(), below_crests.end());
+        below->GetWorldSystem()->debug_set_waterfall_crest_columns(below_crests);
+        ASSERT_NO_FATAL_FAILURE(Advance(*below));
+        ASSERT_TRUE(below->GetFieldPages().has_ambient());
+        ASSERT_TRUE(below->CanSampleRegionalWeatherInParallel());
+        ASSERT_EQ(below->GetWaterSystem()->sim_resolution(), 16);
+        ASSERT_NO_FATAL_FAILURE(WaitForPoolIdle(jobs));
+        const WaterWorkerGate gate(*below);
+        ASSERT_NO_FATAL_FAILURE(Advance(*below));
+        const auto& work = below->GetWaterSystem()->regional_work();
+        EXPECT_EQ(work.global_windows, 7u);
+        EXPECT_EQ(work.border_windows, 0u);
+        EXPECT_EQ(work.residents_visited, 3u);
+        EXPECT_EQ(work.visits.size(), 3u);
+        EXPECT_FALSE(gate.Checked());
+        EXPECT_FALSE(gate.Claimed());
+        EXPECT_EQ(below->GetWaterSystem()->regional_worker_cells(), 0u);
+    }
+
+    {
+        // A fresh region beyond the waterfall survey funds only its anchor ring.
+        // Exercise the normal session bindings and worker pool with no crest override.
+        auto distant = Fresh();
+        distant->SetReplicatedSimulationAnchors({Vec3(2088, 0, 40)});
+        ASSERT_NO_FATAL_FAILURE(Advance(*distant));
+        ASSERT_TRUE(distant->GetFieldPages().has_ambient());
+        ASSERT_TRUE(distant->CanSampleRegionalWeatherInParallel());
+        ASSERT_NO_FATAL_FAILURE(WaitForPoolIdle(jobs));
+        const WaterWorkerGate gate(*distant);
+        ASSERT_NO_FATAL_FAILURE(Advance(*distant));
+        const auto& work = distant->GetWaterSystem()->regional_work();
+        EXPECT_EQ(work.global_windows, 7u);
+        EXPECT_EQ(work.residents_visited, Systems::RegionalWater::kSimulationRingColumns);
+        EXPECT_EQ(work.visits.size(), 7u);
+        EXPECT_TRUE(gate.Checked());
+        EXPECT_TRUE(gate.Claimed());
+        EXPECT_GT(distant->GetWaterSystem()->regional_worker_cells(), 0u);
+    }
+}
 
 TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     Luminumbra::JobSystem guest_jobs;
@@ -372,6 +509,14 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
     const Vec3 anchor(40, 0, 40);
     host->SetReplicatedSimulationAnchors({anchor});
     serial->SetReplicatedSimulationAnchors({anchor});
+    // Keep the 5x5 ring and one extra crest in the pond's region. Cross-region
+    // faces reserve two windows each before any interior grants are made.
+    const auto set_crest = [](GameSession& game) {
+        game.GetWorldSystem()->debug_set_waterfall_crest_columns(
+            {Luminumbra::Chunk::calculate_id({5, 0, 0})});
+    };
+    set_crest(*host);
+    set_crest(*serial);
     // A tick entered on another pool's worker must use the serial interior loop.
     // Both worlds retain the ordinary weather and wind wiring and live I/O pools.
     const auto advance_serial = [&] {
@@ -383,21 +528,26 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
         ASSERT_FALSE(serial->GetRegionSchedulerFault());
         ASSERT_EQ(serial->GetWaterSystem()->regional_worker_cells(), 0u);
     };
-    const auto advance_peer = [](GameSession& peer, bool require_worker) {
-        if (!require_worker) {
-            Advance(peer);
-            return;
-        }
-        ASSERT_TRUE(peer.GetFieldPages().has_ambient());
-        const WaterWorkerGate gate(peer);
-        ASSERT_NO_FATAL_FAILURE(Advance(peer));
-        EXPECT_TRUE(gate.Claimed());
-    };
+    const auto advance_peer =
+        [](GameSession& peer, Luminumbra::JobSystem& pool, bool require_worker) {
+            if (!require_worker) {
+                Advance(peer);
+                return;
+            }
+            ASSERT_TRUE(peer.GetFieldPages().has_ambient());
+            ASSERT_TRUE(peer.CanSampleRegionalWeatherInParallel());
+            ASSERT_NO_FATAL_FAILURE(WaitForPoolIdle(pool));
+            const WaterWorkerGate gate(peer);
+            ASSERT_NO_FATAL_FAILURE(Advance(peer));
+            EXPECT_EQ(peer.GetWaterSystem()->regional_work().visits.size(), 7u);
+            EXPECT_TRUE(gate.Checked());
+            EXPECT_TRUE(gate.Claimed());
+        };
     std::size_t host_cells = 0;
     for (int step = 0; step < 4; ++step) {
         ASSERT_NO_FATAL_FAILURE(advance_serial());
         // The first tick installs the regional weather binding.
-        ASSERT_NO_FATAL_FAILURE(advance_peer(*host, step == 1));
+        ASSERT_NO_FATAL_FAILURE(advance_peer(*host, jobs, step == 1));
         ASSERT_TRUE(host->GetFieldPages().has_ambient());
         host_cells += host->GetWaterSystem()->regional_worker_cells();
         EXPECT_EQ(host->GetWaterSystem()->regional_work(),
@@ -453,6 +603,8 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
         RuntimeCheckpoint::Restore(bytes, Fresh("1337", false, &guest_jobs), root.path(), report);
     ASSERT_TRUE(joined) << report.error;
     auto& guest = joined->session();
+    set_crest(*loaded);
+    set_crest(guest);
     ASSERT_EQ(Hash(guest), Hash(*host));
     ASSERT_EQ(Hash(*loaded), Hash(*host));
     std::size_t loaded_cells = 0, joined_cells = 0;
@@ -466,7 +618,8 @@ TEST_F(RuntimeCheckpointTest, RegionalWaterMatchesAfterSaveReloadAndJoin) {
         const auto chunks = serial->ComputeChunkStateHash();
         const auto authority = Hash(*serial);
         for (auto* peer : {host.get(), loaded.get(), &guest}) {
-            ASSERT_NO_FATAL_FAILURE(advance_peer(*peer, step == 0 && peer != host.get()));
+            ASSERT_NO_FATAL_FAILURE(advance_peer(
+                *peer, peer == host.get() ? jobs : guest_jobs, step == 0 && peer != host.get()));
             EXPECT_EQ(peer->GetWaterSystem()->regional_work(), work);
             EXPECT_EQ(peer->GetActiveRegionLedger().encode(), ledger);
             EXPECT_EQ(peer->ComputeChunkStateHash(), chunks);
