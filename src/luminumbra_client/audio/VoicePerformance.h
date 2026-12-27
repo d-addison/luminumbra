@@ -17,6 +17,10 @@ namespace Luminumbra::Client::Audio {
 
 // These match tools/audio/voice_perf.py; both readers refuse the same files.
 inline constexpr std::size_t kVoicePerfMaxFileBytes = 262144;
+// The most memory a parsed file and the object around it can hold (about 0.5 MiB for the worst
+// legal file: every event with two 64-character names, the most channel keys, the longest contour),
+// rounded up.
+inline constexpr std::size_t kVoicePerfMaxResidentBytes = 1u << 20;
 inline constexpr std::uint32_t kVoicePerfMaxDurationMs = 60000;
 inline constexpr std::size_t kVoicePerfMaxStrings = 64;
 inline constexpr std::size_t kVoicePerfMaxStringBytes = 64;
@@ -80,6 +84,10 @@ struct VoicePerformanceParse {
     std::optional<VoicePerformance> performance; // Empty when the file was refused.
     std::string error;                           // Names the rule that was broken.
 };
+
+// What a parsed performance holds in memory: the structure, the vectors at their capacity and
+// the text of every string. More than the file, which is packed. Counted by the pack store.
+[[nodiscard]] std::size_t ResidentBytes(const VoicePerformance& performance) noexcept;
 
 // Never throws, never reads outside `bytes`, never allocates past the limits above.
 [[nodiscard]] VoicePerformanceParse ParseVoicePerformance(std::span<const std::uint8_t> bytes);

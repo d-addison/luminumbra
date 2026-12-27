@@ -1,0 +1,274 @@
+#include "audio/SpeechPlayback.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+#include <nlohmann/json.hpp>
+
+namespace Luminumbra::Client::Audio {
+
+namespace {
+
+using Json = nlohmann::json;
+
+// Limits shared with tools/audio/voice_pack.py.
+constexpr std::string_view kLocaleSchema = "luminumbra.locale.v1";
+constexpr std::size_t kMaxCaptionBytes = 240;
+constexpr std::size_t kMaxCaptions = 20000;
+
+} // namespace
+
+std::optional<VoiceCaptionTable> ParseVoiceCaptions(std::string_view json_text,
+                                                    std::string_view locale) {
+    if (json_text.size() > kVoiceManifestMaxBytes)
+        return std::nullopt;
+    const Json document = Json::parse(json_text.begin(), json_text.end(), nullptr, false);
+    if (document.is_discarded() || !document.is_object())
+        return std::nullopt;
+    const auto schema = document.find("schema");
+    const auto name = document.find("locale");
+    const auto strings = document.find("strings");
+    if (schema == document.end() || !schema->is_string() ||
+        schema->get<std::string>() != kLocaleSchema || name == document.end() ||
+        !name->is_string() || name->get<std::string>() != locale || strings == document.end() ||
+        !strings->is_object() || strings->size() > kMaxCaptions)
+        return std::nullopt;
+    VoiceCaptionTable table;
+    for (const auto& [key, value] : strings->items()) {
+        if (!value.is_string())
+            return std::nullopt;
+        std::string text = value.get<std::string>();
+        if (text.empty() || text.size() > kMaxCaptionBytes)
+            return std::nullopt;
+        table.strings.emplace(key, std::move(text));
+    }
+    return table;
+}
+
+SpeechPlayback::SpeechPlayback(SoundMixer& mixer,
+                               VoicePackStore& store,
+                               const SpeechSlots& slots,
+                               VoiceCaptionTable captions,
+                               SpeechConfig config)
+    : m_mixer(mixer)
+    , m_store(store)
+    , m_slots(slots)
+    , m_captions(std::move(captions))
+    , m_config(config) {
+    if (m_config.worker)
+        m_worker = std::thread([this] { WorkerLoop(); });
+}
+
+SpeechPlayback::~SpeechPlayback() {
+    {
+        const std::lock_guard lock(m_mutex);
+        m_stop = true;
+    }
+    m_wake.notify_all();
+    if (m_worker.joinable())
+        m_worker.join();
+    for (std::size_t i = 0; i < m_state.size(); ++i)
+        if (m_state[i].state != SlotState::Free)
+            m_mixer.Clips().Recall(m_slots[i].clip);
+}
+
+void SpeechPlayback::Count(std::uint64_t SpeechCounters::*field) {
+    const std::lock_guard lock(m_mutex);
+    ++(m_counters.*field);
+}
+
+SpeechCounters SpeechPlayback::Counters() const {
+    const std::lock_guard lock(m_mutex);
+    return m_counters;
+}
+
+std::size_t SpeechPlayback::PlayingCount() const noexcept {
+    return static_cast<std::size_t>(std::ranges::count_if(
+        m_state, [](const Slot& slot) { return slot.state == SlotState::Playing; }));
+}
+
+bool SpeechPlayback::Say(const SpeechRequest& request) {
+    {
+        const std::lock_guard lock(m_mutex);
+        ++m_counters.said;
+        if (m_waiting.size() + m_ready.size() >= m_config.max_waiting) {
+            ++m_counters.dropped_queue_full;
+            return false;
+        }
+        m_waiting.push_back(request);
+    }
+    m_wake.notify_one();
+    return true;
+}
+
+SpeechPlayback::Loaded SpeechPlayback::Load(const SpeechRequest& request) {
+    VoiceLoad load = m_store.Acquire(request.clip);
+    return {request, load.status == VoiceLoadStatus::Loaded ? std::move(load.data) : nullptr};
+}
+
+void SpeechPlayback::WorkerLoop() {
+    std::unique_lock lock(m_mutex);
+    while (true) {
+        m_wake.wait(lock, [this] { return m_stop || !m_waiting.empty(); });
+        if (m_stop)
+            return;
+        const SpeechRequest request = m_waiting.front();
+        lock.unlock();
+        Loaded loaded = Load(request);
+        lock.lock();
+        m_waiting.pop_front();
+        m_ready.push_back(std::move(loaded));
+    }
+}
+
+void SpeechPlayback::MoveSpeaker(std::uint64_t speaker, const glm::vec3& position) {
+    for (Slot& slot : m_state) {
+        if (slot.state == SlotState::Playing && slot.speaker == speaker) {
+            slot.sound_state.position = position;
+            m_mixer.Set(slot.handle, slot.sound_state);
+        }
+    }
+}
+
+void SpeechPlayback::Retire(Slot& slot) {
+    slot.state = SlotState::Retiring;
+    slot.retired_for_s = 0.0f;
+    slot.retired_updates = 0;
+    slot.clock.reset();
+}
+
+void SpeechPlayback::Finish(Slot& slot, SpeechUpdate& out, bool stop) {
+    if (stop)
+        m_mixer.Stop(slot.handle, 0.05f);
+    // The last frame of a line is at its end, so the words and the mouth do not stop short
+    // of what the file says; a line cut short ends where it was.
+    const double end_s =
+        stop ? slot.clock->Advance(0.0).position_s : slot.data->performance.duration_ms / 1000.0;
+    SpeechLineFrame line;
+    line.line = slot.line;
+    line.speaker = slot.speaker;
+    line.clip = slot.clip;
+    line.frame = slot.clock->Advance(end_s);
+    line.frame.finished = true;
+    line.performance = &slot.data->performance;
+    out.lines.push_back(std::move(line));
+    Count(&SpeechCounters::finished);
+    Retire(slot);
+}
+
+void SpeechPlayback::Begin(Loaded loaded, SpeechUpdate& out) {
+    if (!loaded.data) {
+        Count(&SpeechCounters::load_failed);
+        return;
+    }
+    // One voice per speaker: a new line ends that speaker's earlier one.
+    for (Slot& other : m_state)
+        if (other.state == SlotState::Playing && other.speaker == loaded.request.speaker)
+            Finish(other, out, true);
+    std::size_t index = m_state.size();
+    for (std::size_t i = 0; i < m_state.size(); ++i) {
+        if (m_state[i].state == SlotState::Free) {
+            index = i;
+            break;
+        }
+    }
+    if (index == m_state.size()) {
+        Count(&SpeechCounters::no_free_slot);
+        return;
+    }
+    Slot& slot = m_state[index];
+    m_mixer.Clips().Lend(m_slots[index].clip, &loaded.data->clip);
+    SoundRequest request;
+    request.event = m_slots[index].event;
+    request.state.position = loaded.request.position;
+    request.state.gain_db = static_cast<float>(loaded.data->performance.gain_cdb) / 100.0f;
+    request.event_id = loaded.request.event_id;
+    const SoundHandle handle = m_mixer.Play(request);
+    if (!handle) {
+        m_mixer.Clips().Recall(m_slots[index].clip);
+        Count(&SpeechCounters::mixer_refused);
+        return;
+    }
+    slot.state = SlotState::Playing;
+    slot.handle = handle;
+    slot.line = m_next_line++;
+    slot.speaker = loaded.request.speaker;
+    slot.clip = loaded.request.clip;
+    slot.data = std::move(loaded.data);
+    slot.clock = std::make_unique<SpeechClock>(slot.data->performance);
+    slot.sound_state = request.state;
+    Count(&SpeechCounters::started);
+}
+
+SpeechUpdate SpeechPlayback::Update(float dt_s) {
+    SpeechUpdate out;
+    if (!m_config.worker) {
+        std::deque<SpeechRequest> waiting;
+        {
+            const std::lock_guard lock(m_mutex);
+            waiting.swap(m_waiting);
+        }
+        for (const SpeechRequest& request : waiting) {
+            Loaded loaded = Load(request);
+            const std::lock_guard lock(m_mutex);
+            m_ready.push_back(std::move(loaded));
+        }
+    }
+    std::deque<Loaded> ready;
+    {
+        const std::lock_guard lock(m_mutex);
+        ready.swap(m_ready);
+    }
+    for (Loaded& loaded : ready)
+        Begin(std::move(loaded), out);
+
+    for (Slot& slot : m_state) {
+        if (slot.state == SlotState::Retiring) {
+            slot.retired_for_s += dt_s;
+            ++slot.retired_updates;
+            if (slot.retired_for_s >= kRetireSeconds && slot.retired_updates >= kRetireUpdates) {
+                const auto index = static_cast<std::size_t>(&slot - m_state.data());
+                m_mixer.Clips().Recall(m_slots[index].clip);
+                slot.data.reset();
+                slot.state = SlotState::Free;
+            }
+            continue;
+        }
+        if (slot.state != SlotState::Playing)
+            continue;
+        const auto clock = m_mixer.PlayClock(slot.handle);
+        if (!clock) {
+            Finish(slot, out, false); // The mixer let it go: the recording has played out.
+            continue;
+        }
+        SpeechLineFrame line;
+        line.line = slot.line;
+        line.speaker = slot.speaker;
+        line.clip = slot.clip;
+        line.from_audio = clock->from_audio;
+        line.frame = slot.clock->Advance(clock->seconds);
+        line.performance = &slot.data->performance;
+        if (line.frame.caption_started) {
+            const auto text = m_captions.strings.find(slot.data->performance.text_key);
+            if (text != m_captions.strings.end()) {
+                const VoicePerformance& perf = slot.data->performance;
+                SpeechCaption caption;
+                caption.line = slot.line;
+                caption.speaker = slot.speaker;
+                caption.text = text->second;
+                caption.start_ms = perf.caption_start_ms;
+                caption.end_ms = perf.caption_end_ms;
+                for (const VoicePerfWord& word : perf.words)
+                    caption.word_ms.push_back(word.start_ms > perf.caption_start_ms
+                                                  ? word.start_ms - perf.caption_start_ms
+                                                  : 0u);
+                out.captions.push_back(std::move(caption));
+            }
+        }
+        out.lines.push_back(std::move(line));
+    }
+    return out;
+}
+
+} // namespace Luminumbra::Client::Audio

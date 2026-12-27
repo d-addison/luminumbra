@@ -85,7 +85,7 @@ VoicePackManifest ParseManifest(std::string_view json_text) {
         Whole(document, "resident_limit_bytes", 1, kVoiceManifestMaxResidentBytes);
     const std::uint64_t one_longest =
         std::uint64_t{manifest.max_clip_ms} * (kVoicePackSampleRate / 1000) * kBytesPerSample +
-        kVoicePerfMaxFileBytes;
+        kVoicePerfMaxResidentBytes;
     if (manifest.resident_limit_bytes < one_longest)
         throw Refusal{"resident_limit_bytes cannot hold one longest clip"};
 
@@ -243,14 +243,12 @@ std::size_t VoicePackStore::EvictUnused() {
 VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     if (index >= m_manifest.clips.size())
         return {VoiceLoadStatus::UnknownClip, nullptr};
+    // A line that is already here is handed out without waiting for anyone else's decode.
+    if (auto hit = FindResident(index))
+        return {VoiceLoadStatus::Loaded, std::move(hit)};
     const std::lock_guard load_lock(m_load_mutex);
-    {
-        const std::lock_guard lock(m_mutex);
-        if (const auto found = m_entries.find(index); found != m_entries.end()) {
-            found->second.last_use = ++m_clock;
-            return {VoiceLoadStatus::Loaded, found->second.data};
-        }
-    }
+    if (auto hit = FindResident(index)) // Another thread may have loaded it while we waited.
+        return {VoiceLoadStatus::Loaded, std::move(hit)};
     const VoiceClipInfo& info = m_manifest.clips[index];
 
     std::vector<std::uint8_t> file;
@@ -265,15 +263,18 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     auto parsed = ParseVoicePerformance(file);
     if (!parsed.performance || !Matches(info, *parsed.performance))
         return {VoiceLoadStatus::BadPerformance, nullptr};
+    file = {}; // Only the parsed performance stays.
 
-    // The line's whole footprint is reserved before decoding starts, so the limit holds
-    // while the decoder runs, not only afterwards.
-    const std::uint64_t need = std::uint64_t{info.frames} * sizeof(float) + file.size();
+    // The line's footprint is reserved before decoding starts, so the limit holds while the
+    // decoder runs, not only afterwards. It is what the line will hold: the samples, the
+    // parsed performance with its vectors and strings, and the object that carries them.
+    const std::uint64_t fixed = ResidentBytes(*parsed.performance) + sizeof(VoiceClipData);
+    std::uint64_t reserved = std::uint64_t{info.frames} * sizeof(float) + fixed;
     {
         const std::lock_guard lock(m_mutex);
-        if (!MakeRoom(need))
+        if (!MakeRoom(reserved))
             return {VoiceLoadStatus::OverLimit, nullptr};
-        m_stats.resident_bytes += need;
+        m_stats.resident_bytes += reserved;
         m_stats.peak_resident_bytes = std::max(m_stats.peak_resident_bytes, m_stats.resident_bytes);
     }
 
@@ -287,11 +288,26 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     decoded = decoded && data->clip.channels == 1 && data->clip.samples.size() == info.frames &&
               std::ranges::all_of(data->clip.samples, [](float s) { return std::isfinite(s); });
     if (!decoded) {
-        Release(need);
+        Release(reserved);
         return {VoiceLoadStatus::DecodeFailed, nullptr};
     }
+    // A decoder grows its vector in steps and may leave room it does not use. The line is
+    // kept at its real size, and what it really holds is what counts.
+    data->clip.samples.shrink_to_fit();
+    const std::uint64_t held = data->clip.samples.capacity() * sizeof(float) + fixed;
+    if (held > reserved) {
+        const std::lock_guard lock(m_mutex);
+        if (!MakeRoom(held - reserved)) {
+            m_stats.resident_bytes -= reserved;
+            return {VoiceLoadStatus::OverLimit, nullptr};
+        }
+        m_stats.resident_bytes += held - reserved;
+        m_stats.peak_resident_bytes = std::max(m_stats.peak_resident_bytes, m_stats.resident_bytes);
+    } else if (held < reserved) {
+        Release(reserved - held);
+    }
     data->performance = std::move(*parsed.performance);
-    data->resident_bytes = static_cast<std::size_t>(need);
+    data->resident_bytes = static_cast<std::size_t>(held);
 
     const std::lock_guard lock(m_mutex);
     ++m_stats.loads;
@@ -299,6 +315,15 @@ VoiceLoad VoicePackStore::Acquire(std::size_t index) {
     entry.data = std::move(data);
     entry.last_use = ++m_clock;
     return {VoiceLoadStatus::Loaded, entry.data};
+}
+
+std::shared_ptr<const VoiceClipData> VoicePackStore::FindResident(std::size_t index) {
+    const std::lock_guard lock(m_mutex);
+    const auto found = m_entries.find(index);
+    if (found == m_entries.end())
+        return nullptr;
+    found->second.last_use = ++m_clock;
+    return found->second.data;
 }
 
 } // namespace Luminumbra::Client::Audio

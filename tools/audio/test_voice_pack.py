@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import flac_codec  # noqa: E402
 import voice_export  # noqa: E402
 import voice_pack  # noqa: E402
 import voice_pack_fixture  # noqa: E402
@@ -202,6 +203,30 @@ class VoiceSetRules(unittest.TestCase):
         for code, document in cases.items():
             with self.subTest(code):
                 self.assertEqual([f.code for f in voice_pack.validate_voice_set(document)], [code])
+
+
+class TextRules(PackCase):
+    def test_text_that_ends_in_a_newline_is_refused_like_the_client_does(self):
+        patterns = (voice_pack.CLIP_ID, voice_pack.SHA256, voice_pack.LOCALE_ID,
+                    voice_perf.IDENTIFIER, voice_perf.TEXT_KEY)
+        samples = ("abc", "a" * 64, "en", "abc", "abc")
+        for pattern, text in zip(patterns, samples):
+            with self.subTest(pattern.pattern):
+                self.assertIsNotNone(pattern.fullmatch(text))
+                self.assertIsNone(pattern.fullmatch(text + "\n"))
+        model = voice_perf.from_bytes((self.root / "lines" / "line_c.perf").read_bytes())
+        model["voice"] += "\n"
+        with self.assertRaises(voice_perf.PerfError):
+            voice_perf.to_bytes(model)
+
+    def test_flac_cut_at_any_length_is_a_flac_error(self):
+        data = flac_codec.encode([(k % 120) * 40 - 2400 for k in range(480)])
+        for length in range(0, len(data)):
+            try:
+                flac_codec.decode(data[:length])
+            except flac_codec.FlacError:
+                continue
+            self.fail(f"a stream cut to {length} bytes decoded")
 
 
 if __name__ == "__main__":

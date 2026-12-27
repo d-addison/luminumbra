@@ -26,10 +26,10 @@
 namespace Luminumbra::Client::Audio {
 
 // Limits shared with tools/audio/voice_pack.py.
-inline constexpr std::size_t kVoiceManifestMaxBytes = 4u * 1024u * 1024u;
+inline constexpr std::size_t kVoiceManifestMaxBytes = 16u * 1024u * 1024u;
 inline constexpr std::size_t kVoiceManifestMaxClips = 20000;
 inline constexpr std::uint32_t kVoiceManifestMaxClipMs = kVoicePerfMaxDurationMs;
-inline constexpr std::uint64_t kVoiceManifestMaxResidentBytes = 1ull << 30;
+inline constexpr std::uint64_t kVoiceManifestMaxResidentBytes = 256ull << 20;
 inline constexpr std::uint32_t kVoicePackSampleRate = 48'000;
 inline constexpr const char* kVoicePackSchema = "luminumbra.voice_pack.v1";
 
@@ -121,8 +121,8 @@ public:
     }
     [[nodiscard]] std::optional<std::size_t> Find(std::string_view id) const;
 
-    // Loads the line if it is not resident. Safe to call from several threads; loads
-    // run one at a time.
+    // Loads the line if it is not resident. Safe to call from several threads; loads run
+    // one at a time, and a line that is already resident does not wait for them.
     [[nodiscard]] VoiceLoad Acquire(std::size_t index);
     [[nodiscard]] bool IsResident(std::size_t index) const;
     // Drops every line nobody holds. Returns the bytes freed.
@@ -136,6 +136,8 @@ private:
     };
     // Frees unused lines, oldest first, until `needed` more bytes fit. False if they cannot.
     bool MakeRoom(std::uint64_t needed);
+    // The resident line, marked as just used, or null.
+    [[nodiscard]] std::shared_ptr<const VoiceClipData> FindResident(std::size_t index);
     void Release(std::uint64_t bytes);
 
     VoicePackManifest m_manifest;

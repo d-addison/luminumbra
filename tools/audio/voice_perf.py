@@ -29,6 +29,8 @@ NONE_INDEX = 0xFFFF
 
 # Limits shared by the writer, both readers and the validator.
 MAX_FILE_BYTES = 262144
+# What a parsed file and the object around it can hold in the client (worst legal file ~0.5 MiB).
+MAX_RESIDENT_BYTES = 1 << 20
 MAX_DURATION_MS = 60000
 MAX_STRINGS = 64
 MAX_STRING_BYTES = 64
@@ -39,8 +41,8 @@ MAX_WORDS = 512
 MAX_CONTOUR_SAMPLES = 4096
 MAX_PERMILLE = 1000
 
-IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
-TEXT_KEY = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*$")
+IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+TEXT_KEY = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*")
 
 _TOP_KEYS = {"schema", "duration_ms", "gain_cdb", "level_pct", "distance_dm", "voice", "mask",
              "feeling", "text_key", "subtitle", "channels", "events", "words", "contour"}
@@ -98,11 +100,11 @@ def validate_performance(model: Any) -> list[str]:
     if not _in_range(model["distance_dm"], 0, 65535):
         problems.append("distance_dm: must be 0..65535")
     for name in ("voice", "feeling"):
-        if not isinstance(model[name], str) or not IDENTIFIER.match(model[name]):
+        if not isinstance(model[name], str) or not IDENTIFIER.fullmatch(model[name]):
             problems.append(f"{name}: must be an identifier")
-    if model["mask"] is not None and (not isinstance(model["mask"], str) or not IDENTIFIER.match(model["mask"])):
+    if model["mask"] is not None and (not isinstance(model["mask"], str) or not IDENTIFIER.fullmatch(model["mask"])):
         problems.append("mask: must be an identifier or null")
-    if not isinstance(model["text_key"], str) or not TEXT_KEY.match(model["text_key"]) \
+    if not isinstance(model["text_key"], str) or not TEXT_KEY.fullmatch(model["text_key"]) \
             or len(model["text_key"]) > MAX_STRING_BYTES:
         problems.append("text_key: must be a lower-case locale key")
 
@@ -120,7 +122,7 @@ def validate_performance(model: Any) -> list[str]:
             if not _exact_keys(channel, {"name", "keys"}, where, problems):
                 continue
             name = channel["name"]
-            if not isinstance(name, str) or not IDENTIFIER.match(name):
+            if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
                 problems.append(f"{where}: name must be an identifier")
             elif name in seen:
                 problems.append(f"{where}: duplicate channel '{name}'")
@@ -174,9 +176,9 @@ def _check_event(item: Any, duration: int, where: str, problems: list[str]) -> N
     if not _exact_keys(item, {"start_ms", "end_ms", "source", "style"}, where, problems):
         return
     _check_span(item["start_ms"], item["end_ms"], duration, where, problems)
-    if not isinstance(item["source"], str) or not IDENTIFIER.match(item["source"]):
+    if not isinstance(item["source"], str) or not IDENTIFIER.fullmatch(item["source"]):
         problems.append(f"{where}: source must be an identifier")
-    if item["style"] is not None and (not isinstance(item["style"], str) or not IDENTIFIER.match(item["style"])):
+    if item["style"] is not None and (not isinstance(item["style"], str) or not IDENTIFIER.fullmatch(item["style"])):
         problems.append(f"{where}: style must be an identifier or null")
 
 

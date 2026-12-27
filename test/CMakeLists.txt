@@ -1011,6 +1011,9 @@ add_library(sound_engine_test_support STATIC
     ../src/luminumbra_client/audio/SoundEvents.cpp
     ../src/luminumbra_client/audio/SoundFileDecoder.cpp
     ../src/luminumbra_client/audio/SoundMixer.cpp
+    ../src/luminumbra_client/audio/SpeechClock.cpp
+    ../src/luminumbra_client/audio/SpeechPlayback.cpp
+    ../src/luminumbra_client/audio/SpeechSound.cpp
     ../src/luminumbra_client/audio/VoicePackStore.cpp
     ../src/luminumbra_client/audio/VoicePerformance.cpp)
 target_include_directories(sound_engine_test_support PUBLIC
@@ -1196,6 +1199,10 @@ add_test(NAME VoicePackExport COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/audio/test_voice_export.py")
 set_tests_properties(VoicePerformanceFormat VoicePackValidator VoicePackExport PROPERTIES
     LABELS "audio;tools" TIMEOUT 180 ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
+# The guard that speech code knows no name of any pack (slice 8 of #3055); the pack is made by the test.
+add_test(NAME SpeechNoNamesGuard COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/audio/test_check_speech_no_names.py")
+set_tests_properties(SpeechNoNamesGuard PROPERTIES LABELS "audio;tools" TIMEOUT 60)
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>"
     --processor "$<TARGET_FILE:asset_processor>")
@@ -1860,6 +1867,7 @@ luminumbra_configure_first_party_target(audio_output_test)
 add_executable(voice_pack_test
     audio/voice_performance_test.cpp
     audio/voice_pack_store_test.cpp
+    audio/speech_test.cpp
 )
 target_include_directories(voice_pack_test PRIVATE ../include ../src ../src/luminumbra_client)
 target_link_libraries(voice_pack_test PRIVATE gtest_main sound_engine_test_support)

@@ -2,12 +2,18 @@
 // test builds itself. The decoder and the "folder" are in memory.
 #include "audio/VoicePackStore.h"
 
+#include "audio/SoundFileDecoder.h"
+
 #include "VoicePackTestSupport.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
 #include <limits>
 #include <string>
 #include <thread>
@@ -19,8 +25,8 @@ using namespace Luminumbra::Client::Audio::Testing;
 namespace {
 
 constexpr std::uint32_t kFrames = 40000; // 0.83 s: about 160 kB decoded.
-// The longest clip the manifest allows (1000 ms) plus the largest performance file.
-constexpr std::uint64_t kLeastLimit = 1000 * 48 * sizeof(float) + kVoicePerfMaxFileBytes;
+// The longest clip the manifest allows (1000 ms) plus the most a performance can hold.
+constexpr std::uint64_t kLeastLimit = 1000 * 48 * sizeof(float) + kVoicePerfMaxResidentBytes;
 
 SyntheticPack Uniform(std::size_t count, std::uint64_t limit) {
     return SyntheticPack(count, limit, [](std::size_t) { return kFrames; });
@@ -296,3 +302,89 @@ TEST(VoicePackStore, SeveralThreadsRequestingLinesKeepTheLimit) {
 }
 
 } // namespace
+
+TEST(VoicePackStore, ALineAlreadyHereIsNotHeldUpByTheDecodeOfAnotherLine) {
+    const SyntheticPack pack = Uniform(2, 4 * CostOfOneLine());
+    std::promise<void> reached;
+    std::promise<void> may_finish;
+    auto reached_future = reached.get_future();
+    auto may_finish_future = may_finish.get_future().share();
+    std::atomic<int> decodes{0};
+    SoundClipDecoder inner = pack.Decoder();
+    VoicePackStore store(
+        pack.Manifest(),
+        [&](const std::string& path, SoundClip& clip) {
+            if (decodes.fetch_add(1) == 1) { // The second line stops here.
+                reached.set_value();
+                may_finish_future.wait();
+            }
+            return inner(path, clip);
+        },
+        pack.Reader());
+    ASSERT_EQ(store.Acquire(0).status, VoiceLoadStatus::Loaded);
+
+    auto slow = std::async(std::launch::async, [&] { return store.Acquire(1).status; });
+    ASSERT_EQ(reached_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    auto quick = std::async(std::launch::async, [&] { return store.Acquire(0).status; });
+    const bool answered = quick.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    may_finish.set_value(); // Whatever happened, let the slow decode end.
+    EXPECT_TRUE(answered) << "a resident line waited for another line's decode";
+    EXPECT_EQ(slow.get(), VoiceLoadStatus::Loaded);
+    EXPECT_EQ(quick.get(), VoiceLoadStatus::Loaded);
+}
+
+TEST(VoicePackStore, TheLimitCountsWhatALineReallyHoldsNotWhatItsFileSays) {
+    const SyntheticPack pack = Uniform(1, kLeastLimit);
+    SoundClipDecoder inner = pack.Decoder();
+    // A decoder that grows its vector in steps leaves room it does not use.
+    VoicePackStore store(
+        pack.Manifest(),
+        [&](const std::string& path, SoundClip& clip) {
+            if (!inner(path, clip))
+                return false;
+            clip.samples.reserve(clip.samples.size() * 2);
+            return true;
+        },
+        pack.Reader());
+    const auto load = store.Acquire(0);
+    ASSERT_EQ(load.status, VoiceLoadStatus::Loaded);
+    const std::uint64_t really_held =
+        load.data->clip.samples.capacity() * sizeof(float) + ResidentBytes(load.data->performance);
+    EXPECT_GE(store.Stats().resident_bytes, really_held);
+    EXPECT_GE(load.data->resident_bytes, really_held);
+    EXPECT_LE(store.Stats().peak_resident_bytes, kLeastLimit);
+}
+
+// The stream was written by tools/audio/flac_codec.py (480 samples; sample k is
+// (k % 120) * 40 - 2400 + (k / 120) * 90). The engine's own decoder has to read it.
+constexpr const char* kPythonFlacHex =
+    "664c6143800000221000100000009b00009b0bb800f0000001e039746adf1dca150792f6"
+    "7ba052efa600fff870080001df1c14f6a0f6c8143ffe1fffc3fff87fff0fffe1fffc3fff"
+    "87fffa004cb004cc8010020040080100200400801002004008001fffc3fff87fff0fffe1"
+    "fffc3fff87fffa004cb004cc8010020040080100200400801002004008001fffc3fff87f"
+    "ff0fffe1fffc3fff87fffa004cb004cc8010020040080100200400801002004008001fff"
+    "c3fff87fff0fffe1fffc3fff87fff0c31b";
+
+TEST(VoiceFlac, TheEnginesOwnDecoderReadsAStreamWrittenByTheExportTool) {
+    std::vector<std::uint8_t> bytes;
+    const std::string hex = kPythonFlacHex;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        bytes.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+    const auto folder = std::filesystem::temp_directory_path() / "voice_flac_decoder_test";
+    std::filesystem::create_directories(folder);
+    {
+        std::ofstream file(folder / "line.flac", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes.data()),
+                   static_cast<std::streamsize>(bytes.size()));
+    }
+    SoundClip clip;
+    const bool decoded = MakeSoundFileDecoder((folder / "").string())("line.flac", clip);
+    std::filesystem::remove_all(folder);
+    ASSERT_TRUE(decoded);
+    ASSERT_EQ(clip.channels, 1u);
+    ASSERT_EQ(clip.samples.size(), 480u);
+    for (std::size_t k = 0; k < 480; ++k) {
+        const int expected = static_cast<int>((k % 120) * 40 + (k / 120) * 90) - 2400;
+        ASSERT_FLOAT_EQ(clip.samples[k], static_cast<float>(expected) / 32768.0f) << "sample " << k;
+    }
+}

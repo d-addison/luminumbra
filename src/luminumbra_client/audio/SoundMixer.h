@@ -102,6 +102,14 @@ struct SoundMixerCounters {
     std::uint64_t displaced = 0;  // Rendered layers that lost their place to others.
 };
 
+// How far a sound has played. `from_audio`: the number is where the audio thread is in the
+// recording, which is what the ear hears (up to the output delay, see docs); otherwise it
+// is the control thread's estimate, used while the sound is not rendered or waits to start.
+struct SoundClock {
+    double seconds = 0.0;
+    bool from_audio = false;
+};
+
 class SoundMixer {
 public:
     explicit SoundMixer(SoundMixerConfig config);
@@ -156,6 +164,8 @@ public:
     // Layers rendered since the last update, by slot. Valid until the next one.
     [[nodiscard]] std::span<const VoiceInfo> Rendered() const noexcept;
     [[nodiscard]] std::size_t PlayingCount() const noexcept;
+    // Control thread. Empty once the handle no longer names a sound. Looks at the first layer.
+    [[nodiscard]] std::optional<SoundClock> PlayClock(SoundHandle handle) const noexcept;
     [[nodiscard]] const SoundMixerCounters& Counters() const noexcept;
     [[nodiscard]] float DuckDb() const noexcept;
     // Lowest gain the limiter used in the last block, and the guard's reduction.

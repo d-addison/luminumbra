@@ -38,12 +38,12 @@ MAX_VOICES = 64
 MAX_MASKS = 16
 MAX_CAPTION_BYTES = 240  # SubtitleQueue text limit (ui/AccessibilityModel.h)
 BYTES_PER_MS = SAMPLE_RATE * 4 // 1000  # decoded 32 bit float mono, as the engine holds a clip
-MAX_RESIDENT_LIMIT_BYTES = 1 << 30
+MAX_RESIDENT_LIMIT_BYTES = 256 * 1024 * 1024
 LOUDNESS_RECHECK_LU = 0.05
 
-CLIP_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
-LOCALE_ID = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+CLIP_ID = re.compile(r"[a-z][a-z0-9_]{0,63}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+LOCALE_ID = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 
 _PACK_KEYS = {"schema", "pack_id", "revision", "sample_rate", "loudness_meter", "loudness_ref_lufs",
               "loudness_tolerance_lu", "peak_ceiling_dbfs", "max_clip_ms", "resident_limit_bytes",
@@ -71,7 +71,7 @@ def _is_number(value: Any) -> bool:
 
 
 def _identifier(value: Any) -> bool:
-    return isinstance(value, str) and voice_perf.IDENTIFIER.match(value) is not None
+    return isinstance(value, str) and voice_perf.IDENTIFIER.fullmatch(value) is not None
 
 
 def clip_paths(clip_id: str) -> tuple[str, str]:
@@ -179,13 +179,13 @@ def validate_pack_document(doc: Any, voices_doc: Any) -> list[Finding]:
     if not _is_int(limit) or not 1 <= limit <= MAX_RESIDENT_LIMIT_BYTES:
         findings.append(Finding("bad-field", "pack.json",
                                 f"resident_limit_bytes must be 1..{MAX_RESIDENT_LIMIT_BYTES}"))
-    elif max_ms and limit < max_ms * BYTES_PER_MS + voice_perf.MAX_FILE_BYTES:
+    elif max_ms and limit < max_ms * BYTES_PER_MS + voice_perf.MAX_RESIDENT_BYTES:
         findings.append(Finding("limit-too-small", "pack.json",
                                 f"resident_limit_bytes {limit} cannot hold one clip of max_clip_ms "
-                                f"({max_ms * BYTES_PER_MS + voice_perf.MAX_FILE_BYTES} bytes: decoded samples plus the largest performance file)"))
+                                f"({max_ms * BYTES_PER_MS + voice_perf.MAX_RESIDENT_BYTES} bytes: decoded samples plus the most memory a performance can hold)"))
     locales = doc["locales"]
     if not isinstance(locales, list) or not 1 <= len(locales) <= 32 \
-            or not all(isinstance(item, str) and LOCALE_ID.match(item) for item in locales) \
+            or not all(isinstance(item, str) and LOCALE_ID.fullmatch(item) for item in locales) \
             or len(set(locales)) != len(locales):
         findings.append(Finding("bad-field", "pack.json", "locales must be 1..32 distinct locale ids"))
     voice_table = _voice_table(voices_doc)
@@ -218,14 +218,14 @@ def _check_clip(clip: dict[str, Any], where: str, doc: dict[str, Any],
                 voices: dict[str, dict[str, Any]], ids: set[str], takes: set[tuple[str, int]],
                 findings: list[Finding]) -> None:
     clip_id = clip["id"]
-    if not isinstance(clip_id, str) or not CLIP_ID.match(clip_id):
+    if not isinstance(clip_id, str) or not CLIP_ID.fullmatch(clip_id):
         findings.append(Finding("bad-field", where, "id must be lower-case letters, digits and _"))
         return
     where = f"clip '{clip_id}'"
     if clip_id in ids:
         findings.append(Finding("duplicate-id", where, "id is used by an earlier clip"))
     ids.add(clip_id)
-    if not isinstance(clip["line"], str) or not CLIP_ID.match(clip["line"]) \
+    if not isinstance(clip["line"], str) or not CLIP_ID.fullmatch(clip["line"]) \
             or not _is_int(clip["take"]) or not 0 <= clip["take"] <= 255:
         findings.append(Finding("bad-field", where, "line must be an id and take 0..255"))
     elif (clip["line"], clip["take"]) in takes:
@@ -249,7 +249,7 @@ def _check_clip(clip: dict[str, Any], where: str, doc: dict[str, Any],
     elif _is_int(max_ms) and frames * 1000 > max_ms * SAMPLE_RATE:
         findings.append(Finding("clip-too-long", where, f"{frames} frames is longer than max_clip_ms {max_ms}"))
     for name in ("audio_sha256", "perf_sha256"):
-        if not isinstance(clip[name], str) or not SHA256.match(clip[name]):
+        if not isinstance(clip[name], str) or not SHA256.fullmatch(clip[name]):
             findings.append(Finding("bad-field", where, f"{name} must be 64 lower-case hex digits"))
     if not _is_number(clip["loudness_lufs"]) or not _is_number(clip["peak_dbfs"]):
         findings.append(Finding("bad-field", where, "loudness_lufs and peak_dbfs must be numbers"))
@@ -285,10 +285,10 @@ def validate_pack_dir(root: Path, decode: bool = False) -> list[Finding]:
     locales = pack.get("locales") if isinstance(pack.get("locales"), list) else []
     captions = _load_captions(root, [item for item in locales if isinstance(item, str)], findings)
     expected_files = {"lines/" + name for clip in pack["clips"] if isinstance(clip, dict)
-                      and isinstance(clip.get("id"), str) and CLIP_ID.match(clip["id"])
+                      and isinstance(clip.get("id"), str) and CLIP_ID.fullmatch(clip["id"])
                       for name in (f"{clip['id']}.flac", f"{clip['id']}.perf")}
     for clip in pack["clips"]:
-        if isinstance(clip, dict) and isinstance(clip.get("id"), str) and CLIP_ID.match(clip["id"]):
+        if isinstance(clip, dict) and isinstance(clip.get("id"), str) and CLIP_ID.fullmatch(clip["id"]):
             _check_clip_files(root, pack, clip, voice_table, captions, decode, findings)
     lines = root / "lines"
     if lines.is_dir():

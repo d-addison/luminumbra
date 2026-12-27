@@ -391,6 +391,35 @@ SoundLibrary SoundLibrary::Parse(std::string_view text) {
     return library;
 }
 
+SoundLibrary SoundLibrary::Extended(SoundLibrary base,
+                                    std::vector<SoundEvent> events,
+                                    const std::vector<std::string>& paths) {
+    if (base.m_events.size() + events.size() > kMaxSoundEvents)
+        Fail("events", "would be more than 4096");
+    const auto offset = static_cast<std::uint32_t>(base.m_clip_paths.size());
+    for (SoundEvent& event : events) {
+        if (event.name.empty() || base.Find(event.name))
+            Fail(event.name, "is empty or already an event");
+        for (SoundLayer& layer : event.layers) {
+            for (std::uint32_t& clip : layer.clips) {
+                if (clip >= paths.size())
+                    Fail(event.name, "names a clip that is not in the new paths");
+                clip += offset;
+            }
+        }
+    }
+    base.m_clip_paths.insert(base.m_clip_paths.end(), paths.begin(), paths.end());
+    for (SoundEvent& event : events)
+        base.m_events.push_back(std::move(event));
+    std::ranges::sort(
+        base.m_events, {}, [](const SoundEvent& event) { return std::string_view(event.name); });
+    const auto same = std::ranges::adjacent_find(
+        base.m_events, [](const SoundEvent& a, const SoundEvent& b) { return a.name == b.name; });
+    if (same != base.m_events.end())
+        Fail(same->name, "is given twice");
+    return base;
+}
+
 std::optional<std::uint32_t> SoundLibrary::Find(std::string_view name) const {
     const auto it = std::ranges::lower_bound(
         m_events, name, {}, [](const SoundEvent& event) { return std::string_view(event.name); });

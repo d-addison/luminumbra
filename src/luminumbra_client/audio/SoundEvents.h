@@ -185,6 +185,15 @@ public:
     // Throws std::invalid_argument naming the event and field at fault.
     [[nodiscard]] static SoundLibrary Parse(std::string_view json);
 
+    // This library with more events, built in code instead of read from a file. Clip numbers in
+    // the layers of `events` count into `paths`, which follow the clips already listed.
+    // Event numbers of the old events change: look them up again with Find. Throws
+    // std::invalid_argument for a name that is empty or already taken, a clip number out of
+    // range, or too many events.
+    [[nodiscard]] static SoundLibrary Extended(SoundLibrary base,
+                                               std::vector<SoundEvent> events,
+                                               const std::vector<std::string>& paths);
+
     [[nodiscard]] std::optional<std::uint32_t> Find(std::string_view name) const;
     [[nodiscard]] const std::vector<SoundEvent>& Events() const noexcept {
         return m_events;

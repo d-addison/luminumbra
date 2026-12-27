@@ -284,4 +284,25 @@ VoicePerformanceParse ParseVoicePerformance(std::span<const std::uint8_t> bytes)
     return result;
 }
 
+std::size_t ResidentBytes(const VoicePerformance& performance) noexcept {
+    // A string is counted at its capacity plus one, even when it sits inside the object: a
+    // little too much is safe, too little would break the limit.
+    const auto text = [](const std::string& value) {
+        return value.capacity() + 1;
+    };
+    std::size_t bytes = sizeof(VoicePerformance) + text(performance.voice) +
+                        text(performance.mask) + text(performance.feeling) +
+                        text(performance.text_key);
+    bytes += performance.channels.capacity() * sizeof(VoicePerfChannel);
+    for (const VoicePerfChannel& channel : performance.channels)
+        bytes += text(channel.name) + channel.keys.capacity() * sizeof(VoicePerfKey);
+    bytes += performance.events.capacity() * sizeof(VoicePerfEvent);
+    for (const VoicePerfEvent& event : performance.events)
+        bytes += text(event.source) + text(event.style);
+    bytes += performance.words.capacity() * sizeof(VoicePerfWord);
+    bytes += (performance.pitch_cst.capacity() + performance.loudness_cdb.capacity()) *
+             sizeof(std::int16_t);
+    return bytes;
+}
+
 } // namespace Luminumbra::Client::Audio

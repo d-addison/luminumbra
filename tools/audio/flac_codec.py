@@ -289,10 +289,14 @@ class _BitReader:
 
 
 def _decode_utf8_number(data: bytes, position: int) -> tuple[int, int]:
+    if position >= len(data):
+        raise FlacError("stream ends inside a frame header")
     first = data[position]
     for continuation, marker, mask in ((0, 0x00, 0x80), (1, 0xC0, 0xE0), (2, 0xE0, 0xF0), (3, 0xF0, 0xF8)):
         if first & mask == marker:
             value = first & (0x7F >> (continuation + 1))
+            if position + continuation >= len(data):
+                raise FlacError("stream ends inside a frame header")
             for offset in range(1, continuation + 1):
                 value = (value << 6) | (data[position + offset] & 0x3F)
             return value, position + continuation + 1
@@ -333,6 +337,8 @@ def decode(data: bytes) -> tuple[np.ndarray, int]:
         start = position
         if data[position:position + 2] != b"\xff\xf8":
             raise FlacError("lost frame sync")
+        if position + 4 > len(data):
+            raise FlacError("stream ends inside a frame header")
         size_code = data[position + 2] >> 4
         if data[position + 2] & 0x0F != 0 or data[position + 3] != (4 << 1):
             raise FlacError("unsupported frame header")
@@ -344,6 +350,8 @@ def decode(data: bytes) -> tuple[np.ndarray, int]:
             position += 2
         else:
             raise FlacError("unsupported block size")
+        if position >= len(data):
+            raise FlacError("stream ends inside a frame header")
         if _crc8(data[start:position]) != data[position]:
             raise FlacError("frame header CRC mismatch")
         position += 1

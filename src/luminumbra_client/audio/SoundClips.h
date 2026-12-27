@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -52,7 +53,21 @@ public:
     SoundClipStore(const SoundClipStore&) = delete;
     SoundClipStore& operator=(const SoundClipStore&) = delete;
 
-    // Null until decoded. The pointer stays valid for the life of the store.
+    // A path that starts with this is never decoded. Its entry is a slot for a recording that
+    // someone else holds, such as one line of speech that a pack store loaded on demand.
+    static constexpr std::string_view kLentPrefix = "lent:";
+    [[nodiscard]] static bool IsLentPath(std::string_view path) noexcept {
+        return path.starts_with(kLentPrefix);
+    }
+    // Control thread. Lend puts `clip` in a lent slot and makes it ready; Recall empties it
+    // again. The lender keeps the clip alive until the audio thread cannot be reading it any
+    // more, which is a few updates after the sounds that used it stopped. Ignored for an
+    // index that is not a lent slot.
+    void Lend(std::size_t index, const SoundClip* clip) noexcept;
+    void Recall(std::size_t index) noexcept;
+
+    // Null until decoded. The pointer stays valid for the life of the store, except for a
+    // lent slot, whose pointer is the lender's.
     [[nodiscard]] const SoundClip* Get(std::size_t index) const noexcept;
     [[nodiscard]] State StateOf(std::size_t index) const noexcept;
     // Blocks until every clip is ready or failed. For tests and loading screens.
@@ -62,6 +77,8 @@ private:
     struct Entry {
         std::string path;
         SoundClip clip;
+        std::atomic<const SoundClip*> lent{nullptr};
+        bool is_lent = false;
         std::atomic<State> state{State::Pending};
     };
     void DecodeAll(const std::atomic<bool>& stop);

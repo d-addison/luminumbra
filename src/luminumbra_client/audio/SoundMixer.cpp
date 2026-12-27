@@ -104,6 +104,10 @@ public:
     [[nodiscard]] bool Ended() const noexcept {
         return m_ended;
     }
+    // Frames of the recording played so far; zero while it still waits to start.
+    [[nodiscard]] double Played() const noexcept {
+        return std::max(0.0, m_cursor);
+    }
     [[nodiscard]] const VoiceTarget& Now() const noexcept {
         return m_now;
     }
@@ -356,6 +360,8 @@ struct SoundMixer::Impl {
         }
         for (auto& finished_sound : finished)
             finished_sound.store(0, std::memory_order_relaxed);
+        for (auto& played : position)
+            played.store(0, std::memory_order_relaxed);
     }
 
     struct EventState {
@@ -873,6 +879,8 @@ struct SoundMixer::Impl {
             RenderVoice(voice, slot, leaving);
             if (voice.Ended())
                 finished[slot].store(voice.Sound(), std::memory_order_release);
+            position[slot].store(PackPosition(voice.Sound(), voice.Played()),
+                                 std::memory_order_release);
             if (leaving)
                 voice.Clear(); // The newcomer starts with the next block.
         }
@@ -957,6 +965,13 @@ struct SoundMixer::Impl {
     // Shared.
     LatestValue<MixTarget> shared;
     std::array<std::atomic<std::uint64_t>, kMaxRenderedVoices> finished;
+    // Where the audio thread is in the recording of each slot: the sound in the high 40 bits,
+    // the frames played in the low 24.
+    std::array<std::atomic<std::uint64_t>, kMaxRenderedVoices> position;
+    static constexpr std::uint64_t kPositionFrames = (std::uint64_t{1} << 24u) - 1u;
+    [[nodiscard]] static std::uint64_t PackPosition(std::uint64_t sound, double frames) noexcept {
+        return (sound << 24u) | std::min(static_cast<std::uint64_t>(frames), kPositionFrames);
+    }
     std::atomic<float> guard_db{0.0f};
     std::atomic<float> limiter_gain{1.0f};
 
@@ -1164,6 +1179,23 @@ float SoundMixer::LimiterGain() const noexcept {
 }
 float SoundMixer::GuardReductionDb() const noexcept {
     return m_impl->guard_db.load(std::memory_order_relaxed);
+}
+
+std::optional<SoundClock> SoundMixer::PlayClock(SoundHandle handle) const noexcept {
+    const Instance* instance = m_impl->Find(handle);
+    if (!instance)
+        return std::nullopt;
+    const Layer& layer = instance->layers[0];
+    if (layer.slot >= 0) {
+        const std::uint64_t packed =
+            m_impl->position[static_cast<std::size_t>(layer.slot)].load(std::memory_order_acquire);
+        const std::uint64_t sound =
+            m_impl->SoundOf(*instance, 0) & ((std::uint64_t{1} << 40u) - 1u);
+        if ((packed >> 24u) == sound && sound != 0)
+            return SoundClock{static_cast<double>(packed & Impl::kPositionFrames) / kMixSampleRate,
+                              true};
+    }
+    return SoundClock{std::max(0.0, layer.cursor) / kMixSampleRate, false};
 }
 
 } // namespace Luminumbra::Client::Audio
