@@ -52,6 +52,7 @@ struct PerfLeverProbe {
     // Count completed work at the consumer, independently of the requested switches.
     std::size_t prop_population = 0, prop_candidates = 0, prop_cells = 0;
     std::size_t vulkan_material_view_builds = 0;
+    std::size_t tree_caster_regions = 0, bush_caster_regions = 0;
     unsigned caustics_draws = 0, opaque_copies = 0;
     // The timing sweep fixes a dry scene. Pixel comparisons can retain live water.
     bool dry_water = true;

@@ -28,6 +28,7 @@ enum class PerfLever : std::size_t {
     GpuTimerPoll,
     DrawPreparationReuse,
     DrawSubmissionReuse,
+    BushShadows,
 
     Count
 };
@@ -55,7 +56,8 @@ public:
                 "ssao_fast_filter",
                 "gpu_timer_poll",
                 "draw_preparation_reuse",
-                "draw_submission_reuse"};
+                "draw_submission_reuse",
+                "bush_shadows"};
     }
 
     bool Enabled(PerfLever lever) const {

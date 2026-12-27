@@ -20089,6 +20089,63 @@ TEST(RenderSmokeTest, HeldItemSubmissionsShareTheViewBudgetAcrossScheduledShadow
     EXPECT_EQ(pair.omitted_draws, 0u);
     EXPECT_EQ(pair.submitted(), 147'600u);
 
+    // Compare a complete rotation with and without one animated triangle in
+    // each near cascade. Count actual submissions as well as the per-layer detail.
+    constexpr auto paths =
+        std::to_array<const char*>({"procgen://bush_0", "procgen://bush_0.lod2"});
+    for (const auto* path : paths) {
+        pass.register_cached_mesh(
+            path,
+            MeshLoader::CreateFromArrays({{{-.3f, -.3f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.3f, -.3f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{0, .4f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                         {0, 2, 1}));
+    }
+    const auto bush = spawn("procgen://bush_0");
+    shadow.set_tree_casters_enabled(true);
+    shadow.set_cascade_update_intervals({4, 4, 4, 4});
+    depth.bush_casters = &pass;
+    const auto rotation = [&](bool enabled) {
+        const auto switches = PerfLeverSwitches::Parse(enabled ? "" : "bush_shadows");
+        EXPECT_TRUE(switches.Error().empty());
+        const PerfLeverProbe::Queries queries{};
+        PerfLeverProbe probe(switches, queries, [](std::uint32_t) {});
+        std::array<std::array<std::uint64_t, ShadowMap::CASCADE_COUNT>, 5> submitted{};
+        for (std::size_t frame = 0; frame < submitted.size(); ++frame) {
+            depth.frame_index = frame;
+            ctx.time_seconds = .1f * static_cast<float>(frame);
+            pass.prepare_shadow_casters(ctx, entities, false);
+            EXPECT_TRUE(pass.prepare_held_items(ctx, entities));
+            ModelDetailFrame detail;
+            depth.cascade_detail = detail.shadow_cascades;
+            const auto generated = count([&] { shadow.execute_external(ctx, depth); });
+            std::uint64_t total = 0;
+            for (std::size_t layer = 0; layer < detail.shadow_cascades.size(); ++layer) {
+                const auto trianglesDrawn = detail.shadow_cascades[layer].submitted_triangles;
+                const auto foliage = enabled && layer < kTreeCasterCascades ? 1u : 0u;
+                if (layer < kTreeCasterCascades) {
+                    EXPECT_EQ(pass.bush_casters(layer).size(), foliage);
+                }
+                EXPECT_GE(trianglesDrawn, foliage);
+                submitted[frame][layer] = trianglesDrawn - foliage;
+                total += trianglesDrawn;
+            }
+            EXPECT_EQ(total, generated);
+            const auto stats = pass.execute(ctx, entities, input);
+            EXPECT_EQ(stats.held_items.main_triangles, 120'000u);
+            EXPECT_EQ(stats.held_items.shadow_triangles + (enabled ? 2u : 0u), generated);
+        }
+        return submitted;
+    };
+    const auto withoutBushes = rotation(false);
+    EXPECT_EQ(withoutBushes[1], std::to_array<std::uint64_t>({0, 24'000, 0, 0}));
+    EXPECT_EQ(rotation(true), withoutBushes);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    entities.destroy(bush);
+    depth.bush_casters = nullptr;
+    shadow.set_tree_casters_enabled(false);
+    shadow.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
+
     const auto third = spawn("hero.lmesh");
     const auto crowded = render(GraphicsPreset::Medium, false);
     EXPECT_EQ(crowded.main_triangles, 60'000u + 2u * 36'000u);

@@ -92,6 +92,27 @@ public:
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
     void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
+    static constexpr std::size_t kBushCasterBudget = 512;
+    static constexpr std::size_t kBushCasterCandidateBudget = 8192;
+    static constexpr int kBushCasterLevel = 2;
+    static constexpr std::uint32_t kBushCasterTriangles = 120;
+    struct BushCaster {
+        entt::entity entity;
+        float coverage;
+    };
+    // Call after prepare_shadow_casters, once the two light volumes are known.
+    // Scheduled passes supply the matrices paired with the retained depth.
+    void prepare_bush_casters(const RenderContext& ctx,
+                              const ShadowPassInput& input,
+                              glm::vec2 splits = {15.f, 40.f},
+                              std::span<const glm::mat4> matrices = {});
+    // Account for an offscreen frame attempt that advanced the shared frame counter
+    // (including held upload waits or terrain-isolated previews) without altering live state.
+    void note_offscreen_bush_frame(std::uint64_t frame);
+    std::size_t bush_caster_visits() const;
+    std::span<const BushCaster> bush_casters(std::size_t layer) const;
+    std::uint64_t bush_caster_revision(std::size_t layer) const;
+    bool draw_bush_casters(Shader& caster, const ShadowCasterView& view);
     // Reserve main-view detail before the shadow schedule commits any draws.
     bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
     bool has_held_items() const {
@@ -514,7 +535,8 @@ private:
                                  std::size_t& cached);
     void clear_static_prop_cache();
     void remove_static_prop(std::size_t slot);
-    void index_tree_region(StaticPropRegionKey key);
+    void index_caster_region(StaticPropRegionKey key, bool bushes);
+    const Mesh* bush_caster_mesh(const CachedStaticProp& prop) const;
     std::vector<std::size_t> m_fireProps; // cache slots with live fire
 
     // Reused across frames (avoid per-frame unordered_map / vector reallocation).
@@ -545,11 +567,16 @@ private:
         int albedo_layer = -1;
         bool two_sided = false;
         float wind_strength = 0.0f;
+        bool operator==(const ShadowCasterMaterial&) const = default;
     };
-    static ShadowCasterMaterial classify_shadow_caster(const InstanceBatchCached& batch,
+    static ShadowCasterMaterial classify_shadow_caster(const std::string& basePath,
+                                                       const Mesh& mesh,
+                                                       float windStrength,
                                                        const ShadowCasterView& view);
     // At most 256 batches and 1,024 selected matrices total; query pops are capped at 8,192 nodes.
     std::unique_ptr<TreeShadowCasterIndex> m_treeCasterIndex;
+    struct BushCasters;
+    std::unique_ptr<BushCasters> m_bushCasters;
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
     std::vector<StaticCasterGroup> m_authoredCasters;

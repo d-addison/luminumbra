@@ -834,6 +834,7 @@ private:
         const std::array images{command.targets.depth, command.targets.tint};
         for (const auto image : images)
             mirror_image(image, "Lockstep shadow");
+        mirror_image(command.background, "Lockstep shadow background");
         in_shadow_ = true;
         const bool accepted = opengl_->graphics().draw_shadow(command);
         in_shadow_ = false;

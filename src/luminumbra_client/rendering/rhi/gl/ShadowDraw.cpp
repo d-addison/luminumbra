@@ -18,6 +18,7 @@ namespace {
 using Gl::program_name;
 using Gl::Resources;
 constexpr auto depth_key = "shadow_depth_cascades";
+constexpr auto background_key = "shadow_background";
 constexpr auto tint_key = "shadow_tint_cascades";
 constexpr auto quad_key = "shadow_quad";
 constexpr auto local_depth_key = "local_shadow_depth";
@@ -195,7 +196,11 @@ bool depth_parameters(Cache& cache, const ShadowLayers& draw, DepthParameters& f
     return found.caster >= 0;
 }
 
-void draw_depth(const ShadowLayers& draw, GLuint image, GLuint target, DepthParameters found) {
+void draw_depth(const ShadowLayers& draw,
+                GLuint image,
+                GLuint target,
+                DepthParameters found,
+                GLuint background = 0) {
     glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
     const auto size = static_cast<GLsizei>(draw.resolution);
     glViewport(0, 0, size, size);
@@ -213,9 +218,29 @@ void draw_depth(const ShadowLayers& draw, GLuint image, GLuint target, DepthPara
             continue;
         const auto i = static_cast<int>(index);
         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, image, 0, i);
-        glClear(GL_DEPTH_BUFFER_BIT);
-        glUniformMatrix4fv(found.terrain.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);
-        draw.submit_terrain(i);
+        const auto load = draw.layers[index].load;
+        if (load == ShadowLoad::Clear) {
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glUniformMatrix4fv(found.terrain.matrix, 1, GL_FALSE, &draw.matrices[index][0][0]);
+            draw.submit_terrain(i);
+        } else if (load == ShadowLoad::Save || load == ShadowLoad::Restore) {
+            const bool save = load == ShadowLoad::Save;
+            glCopyImageSubData(save ? image : background,
+                               GL_TEXTURE_2D_ARRAY,
+                               0,
+                               0,
+                               0,
+                               i,
+                               save ? background : image,
+                               GL_TEXTURE_2D_ARRAY,
+                               0,
+                               0,
+                               0,
+                               i,
+                               size,
+                               size,
+                               1);
+        }
         if (draw.layers[index].caster) {
             bind_program(draw.caster);
             glUniformMatrix4fv(found.caster, 1, GL_FALSE, &draw.matrices[index][0][0]);
@@ -268,6 +293,43 @@ void draw_tint(const ShadowDraw& draw, const Atlas& atlas, GLuint quad, TintPara
     glDepthMask(GL_TRUE);
 }
 } // namespace
+
+TextureHandle
+create_shadow_background(RenderResourceRegistry& registry, u32 resolution, u32 layers) {
+    auto desc = cascade_desc(resolution, true);
+    desc.layers = layers;
+    desc.debug_label = "shadow.background";
+    return registry.create_texture(background_key, desc);
+}
+
+bool ShadowLayers::valid_loads(const RenderResourceRegistry& registry) const {
+    const auto* desc = background ? registry.owned_texture_desc(background_key) : nullptr;
+    if (background && (!desc || registry.texture(background_key) != background ||
+                       desc->format != StorageFormat::Depth32F || desc->width != resolution ||
+                       desc->height != resolution)) {
+        return false;
+    }
+    bool needsBackground = false;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = layers[i];
+        if (layer.caster && !layer.depth) {
+            return false;
+        }
+        if (layer.load == ShadowLoad::Clear) {
+            continue;
+        }
+        if (layers.size() != ShadowMap::CASCADE_COUNT || !layer.depth) {
+            return false;
+        }
+        if (layer.load != ShadowLoad::Keep) {
+            if (!desc || i >= desc->layers) {
+                return false;
+            }
+            needsBackground = true;
+        }
+    }
+    return !background || needsBackground;
+}
 
 bool init_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {
     ShadowTargets targets;
@@ -380,27 +442,34 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
     const auto depth_layers = draw.depth_layers();
     auto& cache = *draw.parameters.storage_;
     DepthParameters depth;
-    if (!depth_parameters(cache, depth_layers, depth) ||
-        !resolve(draw.resources, draw.targets, draw.resolution, atlas))
+    if (!depth_layers.valid_loads(draw.resources) ||
+        !depth_parameters(cache, depth_layers, depth) ||
+        !resolve(draw.resources, draw.targets, draw.resolution, atlas)) {
         return false;
-    const bool panes = !draw.panes.empty();
-    bool any_tint = false;
-    for (const auto& layer : draw.layers) {
-        if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
-            return false;
-        any_tint |= layer.tint;
     }
-    const auto tint_program = program_name(draw.tint);
-    const auto quad = Resources::name(draw.resources, draw.quad);
-    if ((panes && (!tint_program || !quad ||
-                   (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
-                    (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
-                     !valid_quad(quad))))) ||
-        (!panes && (draw.quad || draw.tint)))
+    GLuint background = 0;
+    if (draw.background) {
+        background =
+            Resources::sampled_name(draw.resources, draw.background, ViewDimension::Array2D);
+        if (!background) {
+            return false;
+        }
+    }
+    const bool panes = !draw.panes.empty();
+    const bool any_tint = std::ranges::any_of(draw.layers, &ShadowLayer::tint);
+    if ((panes && !any_tint) || (!panes && (draw.quad || draw.tint)))
         return false;
 
+    GLuint quad = 0;
     TintParameters tint{};
     if (any_tint && panes) {
+        const auto tint_program = program_name(draw.tint);
+        quad = Resources::name(draw.resources, draw.quad);
+        if (!tint_program || !quad ||
+            (draw.quad != Resources::imported_geometry(draw.resources, "glass_quad") &&
+             (draw.quad != Resources::imported_geometry(draw.resources, quad_key) ||
+              !valid_quad(quad))))
+            return false;
         tint = cache.tint.Get(draw.tint, [&] {
             return TintParameters{location(tint_program, "u_model", GL_FLOAT_MAT4),
                                   location(tint_program, "u_tint", GL_FLOAT_VEC3),
@@ -412,7 +481,7 @@ bool Gl::draw_shadow(const ShadowDraw& draw) {
     }
 
     ReplayRollback restore_raster([&draw]() noexcept { draw.caller.Restore(); });
-    draw_depth(depth_layers, atlas.depth, atlas.depth_target, depth);
+    draw_depth(depth_layers, atlas.depth, atlas.depth_target, depth, background);
     if (any_tint)
         draw_tint(draw, atlas, quad, tint);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -427,8 +496,10 @@ bool Gl::draw_local_shadow(const LocalShadowDraw& draw) {
         desc->layers != kLocalShadowFaces || draw.faces.layers.size() != kLocalShadowFaces ||
         registry.texture(local_depth_key) != draw.targets.depth ||
         registry.fbo(local_target_key) != draw.targets.target ||
-        !depth_parameters(*draw.parameters.storage_, draw.faces, depth))
+        !draw.faces.valid_loads(registry) ||
+        !depth_parameters(*draw.parameters.storage_, draw.faces, depth)) {
         return false;
+    }
     const auto image =
         Resources::sampled_name(registry, draw.targets.depth, ViewDimension::Array2D);
     const auto target = Resources::name(registry, draw.targets.target);

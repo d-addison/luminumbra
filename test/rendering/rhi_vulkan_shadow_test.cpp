@@ -367,6 +367,322 @@ TEST_F(RhiVulkanShadow, HeldCastersDrawBeforeTheNextPageReplacesTheirImport) {
     compare_held_runs(
         std::to_array<std::uint32_t>({3, 3}), {{-6.f}, {-3.f}}, std::to_array<unsigned>({1, 3}));
     EXPECT_EQ(lookups, 2u * 2u * ShadowMap::CASCADE_COUNT * pages.size());
+
+TEST_F(RhiVulkanPass, BushShadowBackgroundLifetime) {
+    // Use each device's own registry. Lockstep imports images for individual commands.
+    const auto check = [&](bool nativeVulkan) {
+        SCOPED_TRACE(nativeVulkan);
+        RenderResourceRegistry own;
+        ShadowPass sun;
+        sun.shadow_map().resolution = 32;
+        sun.init_shader(LUMINUMBRA_SOURCE_ROOT);
+        ASSERT_TRUE(sun.init_shadow_map(own));
+        sun.set_tree_casters_enabled(true);
+        GBufferPass scene;
+        scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+        scene.register_cached_mesh(
+            "procgen://bush_0.lod2",
+            MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                          {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                          {{0, .5f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                         {0, 2, 1}));
+        Camera camera;
+        RenderContext context;
+        context.camera = &camera;
+        entt::registry entities;
+        const auto bush = entities.create();
+        entities.emplace<Luminumbra::Components::TransformComponent>(bush);
+        entities.emplace<Luminumbra::Components::StaticMeshComponent>(bush).meshPath =
+            "procgen://bush_0";
+        ShadowPassInput input;
+        input.light_space_matrices.assign(ShadowMap::CASCADE_COUNT, glm::mat4(1));
+        input.terrain_revision = 1;
+        input.bush_casters = &scene;
+        input.submit_terrain = [](const glm::vec4*) {
+            return TerrainSubmitStats{};
+        };
+        ModelDetailFrame detail;
+        input.cascade_detail = detail.shadow_cascades;
+        const auto render = [&](bool visible) {
+            ++input.frame_index;
+            detail = {};
+            entities.patch<Luminumbra::Components::TransformComponent>(
+                bush, [visible](auto& transform) { transform.position.x = visible ? 0.f : 8.f; });
+            scene.prepare_shadow_casters(context, entities, false);
+            sun.execute_external(context, input);
+            return own.texture("shadow_background");
+        };
+        const auto baseline = own.allocated_bytes();
+        EXPECT_FALSE(render(false));
+        const auto saved = render(true);
+        ASSERT_TRUE(saved);
+        if (nativeVulkan) {
+            EXPECT_TRUE(draws->texture(saved));
+        }
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        EXPECT_EQ(own.allocated_bytes(), baseline + 2 * 32 * 32 * sizeof(float));
+        EXPECT_EQ(render(false), saved);
+        EXPECT_EQ(render(true), saved);
+        // Settled, reusable layers still need their copy even when no overlay runs.
+        for (int frame = 0; frame < 128; ++frame) {
+            ASSERT_EQ(render(true), saved);
+        }
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 0u);
+        // Rewind and then repeat an index. Count only the empty frames actually drawn.
+        for (int frame = 1; frame < 120; ++frame) {
+            input.frame_index = 0;
+            ASSERT_EQ(render(false), saved);
+        }
+        input.frame_index = 0;
+        EXPECT_FALSE(render(false));
+        EXPECT_EQ(own.allocated_bytes(), baseline);
+        EXPECT_FALSE(own.valid(saved));
+        if (nativeVulkan) {
+            EXPECT_FALSE(draws->texture(saved));
+        }
+        // Removing the terrain revision forces a fresh base on every layer. Bushes
+        // still draw, but none can use the old background.
+        const auto unused = render(true);
+        ASSERT_TRUE(unused);
+        input.terrain_revision.reset();
+        for (int frame = 1; frame < 120; ++frame) {
+            ASSERT_EQ(render(true), unused);
+            EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        }
+        EXPECT_FALSE(render(true));
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        EXPECT_FALSE(own.valid(unused));
+        EXPECT_EQ(own.allocated_bytes(), baseline);
+        input.terrain_revision = 2;
+        ASSERT_TRUE(render(true));
+        {
+            const auto off = PerfLeverSwitches::Parse("bush_shadows");
+            ASSERT_TRUE(off.Error().empty());
+            const PerfLeverProbe::Queries ids{};
+            PerfLeverProbe disable(off, ids, [](std::uint32_t) {});
+            EXPECT_FALSE(render(true));
+            EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 0u);
+            EXPECT_EQ(own.allocated_bytes(), baseline);
+        }
+        ASSERT_TRUE(render(true));
+        own.reset();
+        ASSERT_TRUE(sun.init_shadow_map(own));
+        ASSERT_TRUE(render(true));
+        EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
+        input.unshadowed = true;
+        EXPECT_FALSE(render(true));
+        EXPECT_EQ(own.allocated_bytes(), baseline);
+        scene.destroy_instanced_static_mesh();
+        sun.destroy_shadow_map(own);
+    };
+    ASSERT_NO_FATAL_FAILURE(check(false));
+    const Rhi::DeviceScope scope(*draws);
+    ASSERT_NO_FATAL_FAILURE(check(true));
+}
+
+TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
+    GBufferPass scene;
+    scene.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    scene.init_gbuffer(registry, side, side);
+    scene.register_cached_mesh("procgen://bush_0.lod2", std::move(card));
+    Camera camera;
+    context.camera = &camera;
+    context.registry = &registry;
+    entt::registry entities;
+    const auto bush = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(bush).position = {0, 0, 0};
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(bush).meshPath =
+        "procgen://bush_0";
+    StaticModelTex leaves;
+    leaves.albedoLayer = 0;
+    leaves.doubleSided = true;
+    input.static_model_texture_array = albedo;
+    input.static_model_tex = [&](const std::string& path) -> const StaticModelTex* {
+        return path == "procgen://bush_0" ? &leaves : nullptr;
+    };
+    input.bush_casters = &scene;
+    input.terrain_revision = 1;
+    pass.set_tree_caster_frame(camera.Position, 0, false);
+    const auto render = [&] {
+        scene.prepare_shadow_casters(context, entities, false);
+        ++input.frame_index;
+        lockstep([&] { pass.execute_external(context, input); });
+        EXPECT_EQ(glGetError(), GLenum{GL_NO_ERROR});
+    };
+    scene.prepare_shadow_casters(context, entities, false);
+    for (int frameIndex = 1; frameIndex < 8; ++frameIndex) {
+        ++input.frame_index;
+        scene.prepare_bush_casters(context, input);
+    }
+    render();
+    const auto whole = covered(0);
+    EXPECT_GT(whole, 0u);
+    EXPECT_GT(covered(1), 0u);
+    EXPECT_EQ(covered(2), 0u);
+    EXPECT_EQ(covered(3), 0u);
+    EXPECT_EQ(shadow_casters(), 2u);
+    leaves.alphaTest = true;
+    render();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), whole);
+    const auto still = gl_values(pass.shadow_map().targets.depth);
+    const auto count = shadow_casters();
+    render();
+    EXPECT_EQ(shadow_casters(), count);
+    EXPECT_EQ(gl_values(pass.shadow_map().targets.depth), still);
+    context.time_seconds = 1.3f;
+    render();
+    EXPECT_NE(gl_values(pass.shadow_map().targets.depth), still);
+
+    // The pane is behind the card. Its tint must show through the cutout only.
+    glass({{.model = glm::translate(glm::mat4(1), glm::vec3(0, 0, .4f)),
+            .tint = {.25f, .5f, .75f},
+            .thickness = 1}});
+    pass.set_cascade_update_intervals({1, 8, 1, 1});
+    render();
+    const auto occluded = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(occluded.size(), layer_texels * ShadowMap::CASCADE_COUNT * 4);
+    const auto red = [](const auto& colors, std::size_t layer, std::size_t x) {
+        return colors[4 * (layer * layer_texels + side * (side / 2) + x)];
+    };
+    EXPECT_EQ(red(occluded, 0, 14), 1.f);
+    EXPECT_LT(red(occluded, 0, 18), .5f);
+    EXPECT_EQ(red(occluded, 1, 14), 1.f);
+    EXPECT_LT(red(occluded, 1, 20), .5f);
+    EXPECT_LT(red(occluded, 2, 14), .5f);
+    // A pane moving alone waits for the schedule. Make the fresh projection miss
+    // the pane so a skipped layer can only tint correctly with its retained matrix.
+    const auto retained = input.light_space_matrices[1];
+    input.light_space_matrices[1][3].x = 4.f;
+    panes.front().model[3].z = -.4f;
+    render();
+    const auto inFront = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(inFront.size(), occluded.size());
+    EXPECT_LT(red(inFront, 0, 14), .5f);
+    EXPECT_EQ(red(inFront, 1, 14), 1.f) << "Layer one kept its previous tint";
+
+    // Move the opaque half of the card from one sample to the other.
+    const auto moveBush = [&](float x) {
+        entities.patch<Luminumbra::Components::TransformComponent>(
+            bush, [x](auto& transform) { transform.position.x = x; });
+    };
+    panes.front().model[3].z = .4f;
+    moveBush(.32f);
+    context.time_seconds += .1f;
+    render();
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    const auto moved = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(moved.size(), occluded.size());
+    EXPECT_LT(red(moved, 1, 14), .5f);
+    EXPECT_EQ(red(moved, 1, 20), 1.f);
+
+    // With no bushes left, the restore and glass draw share the first command.
+    moveBush(8.f);
+    const auto beforeRestore = compared();
+    render();
+    EXPECT_EQ(compared(), beforeRestore + 1);
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    EXPECT_EQ(covered(1), 0u);
+    const auto restored = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(restored.size(), occluded.size());
+    EXPECT_LT(red(restored, 1, 20), .5f);
+
+    // Refresh layer one with a settled bush and glass, then restore layer one while
+    // a second bush updates cascade zero on a skipped frame (updateBushes == true).
+    input.light_space_matrices[1] = retained;
+    moveBush(0.f);
+    for (int settle = 0; settle < 4; ++settle) {
+        context.time_seconds += .04f;
+        render();
+    }
+    ASSERT_GT(covered(1), 0u);
+    const auto beforeSplitTint = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(beforeSplitTint.size(), occluded.size());
+    ASSERT_EQ(red(beforeSplitTint, 1, 14), 1.f);
+    const auto savedCascade0 = input.light_space_matrices[0];
+    const auto nearOnly = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(nearOnly).position = {8.f, 0, 0};
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(nearOnly).meshPath =
+        "procgen://bush_0";
+    input.light_space_matrices[0][3].x = -8.f;
+    input.light_space_matrices[1][3].x = 4.f;
+    moveBush(-8.f);
+    context.time_seconds += .04f;
+    const auto beforeSplitRestore = compared();
+    render();
+    EXPECT_EQ(compared(), beforeSplitRestore + 2);
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_EQ(covered(1), 0u);
+    const auto splitRestored = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(splitRestored.size(), occluded.size());
+    EXPECT_LT(red(splitRestored, 1, 14), .5f);
+    entities.destroy(nearOnly);
+    input.light_space_matrices[0] = savedCascade0;
+
+    // Re-enter layer one with both present, then remove both during the skip.
+    input.light_space_matrices[1] = retained;
+    moveBush(0.f);
+    context.time_seconds += .04f;
+    render();
+    ASSERT_GT(covered(1), 0u);
+    ASSERT_TRUE(tinted());
+    input.light_space_matrices[1][3].x = 4.f;
+    panes.clear();
+    entities.destroy(bush);
+    const auto beforeClear = compared();
+    render();
+    EXPECT_EQ(compared(), beforeClear + 1);
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    EXPECT_EQ(covered(0), 0u);
+    EXPECT_EQ(covered(1), 0u);
+    EXPECT_FALSE(tinted());
+    EXPECT_FALSE(pass.tint_dirty());
+    input.light_space_matrices[1] = retained;
+    pass.set_cascade_update_intervals(ShadowCascadeSchedule::kEveryFrame);
+
+    // A separate patch of ground must survive both bush admission and removal.
+    TerrainChunks ground;
+    ASSERT_NO_FATAL_FAILURE(ground.add({-.7f, -.4f, .2f}, .2f, 3));
+    input.submit_terrain = [&](const glm::vec4*) {
+        submit_terrain(ground.pool, ground.stream, ground.submission());
+        return TerrainSubmitStats{};
+    };
+    glDisable(GL_CULL_FACE);
+    input.terrain_revision = 2;
+    render();
+    const auto terrain = gl_values(pass.shadow_map().targets.depth);
+    const auto groundPixels = covered(0);
+    ASSERT_GT(groundPixels, 0u);
+    const auto submitted = terrain_draws();
+    ASSERT_GT(submitted, 0u);
+    const auto replacement = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(replacement).position = {0, 0, 0};
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(replacement).meshPath =
+        "procgen://bush_0";
+    render();
+    EXPECT_GT(covered(0), groundPixels);
+    EXPECT_EQ(terrain_draws(), submitted);
+    // Read Vulkan's Save before the next command imports OpenGL's background.
+    const auto background = registry.texture("shadow_background");
+    ASSERT_TRUE(background);
+    const auto saved = vulkan_values(background);
+    ASSERT_EQ(saved.size(), layer_texels * kTreeCasterCascades);
+    ASSERT_GE(terrain.size(), saved.size());
+    EXPECT_TRUE(std::ranges::equal(saved, std::span(terrain).first(saved.size())));
+    const auto mixed = gl_values(pass.shadow_map().targets.depth);
+    ASSERT_EQ(mixed.size(), terrain.size());
+    for (std::size_t i = 0; i < terrain.size(); ++i) {
+        if (terrain[i] < 1.f) {
+            EXPECT_EQ(mixed[i], terrain[i]);
+        }
+    }
+    entities.destroy(replacement);
+    render();
+    EXPECT_EQ(terrain_draws(), submitted);
+    EXPECT_EQ(gl_values(pass.shadow_map().targets.depth), terrain);
+    scene.destroy_instanced_static_mesh();
+    scene.destroy_gbuffer(registry);
 }
 
 TEST_F(RhiVulkanShadow, MatchesTerrainInEveryCascade) {
@@ -738,6 +1054,78 @@ TEST_F(RhiVulkanShadow, MatchesColoredGlassAndItsRemoval) {
     panes.clear();
     frame();
     EXPECT_FALSE(tinted()) << "glass that is gone still colors the light";
+}
+
+TEST_F(RhiVulkanShadow, RefusesPanesWithoutATintLayerBeforeDrawingDepth) {
+    frame();
+    glass({{.tint = {.25f, .5f, .75f}}});
+    Rhi::ShadowParameters parameters;
+    int submissions = 0;
+    const auto submit = [&](int) {
+        ++submissions;
+    };
+    Rhi::ShadowDraw draw{.resources = registry,
+                         .targets = pass.shadow_map().targets,
+                         .resolution = side,
+                         .caller = Rhi::RasterState::QueryExternal(),
+                         .terrain = pass.shader()->handle(),
+                         .tint = pass.tint_shader()->handle(),
+                         .parameters = parameters,
+                         .matrices = input.light_space_matrices,
+                         .layers = {},
+                         .submit_terrain = Rhi::ShadowSubmit(submit),
+                         .submit_caster = Rhi::ShadowSubmit(submit),
+                         .quad = input.pane,
+                         .panes = panes};
+    draw.layers[0].depth = true;
+    const auto run = [&] {
+        EXPECT_EQ(Rhi::current_device().graphics().draw_shadow(draw), expect_accepted);
+    };
+    expect_accepted = false;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    draw.layers[0].tint = true;
+    expect_accepted = true;
+    lockstep(run);
+    EXPECT_EQ(submissions, 2); // Once per backend.
+    EXPECT_TRUE(tinted());
+}
+
+TEST_F(RhiVulkanShadow, RefusesUnusedBackgroundBeforeDrawingDepth) {
+    frame();
+    const auto background = Rhi::create_shadow_background(registry, side, kTreeCasterCascades);
+    ASSERT_TRUE(background);
+    Rhi::ShadowParameters parameters;
+    int submissions = 0;
+    const auto submit = [&](int) {
+        ++submissions;
+    };
+    Rhi::ShadowDraw draw{.resources = registry,
+                         .targets = pass.shadow_map().targets,
+                         .resolution = side,
+                         .caller = Rhi::RasterState::QueryExternal(),
+                         .terrain = pass.shader()->handle(),
+                         .parameters = parameters,
+                         .matrices = input.light_space_matrices,
+                         .layers = {},
+                         .submit_terrain = Rhi::ShadowSubmit(submit),
+                         .submit_caster = Rhi::ShadowSubmit(submit),
+                         .background = background};
+    draw.layers[0].depth = true;
+    const auto run = [&] {
+        EXPECT_EQ(Rhi::current_device().graphics().draw_shadow(draw), expect_accepted);
+    };
+    expect_accepted = false;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    draw.layers[0].load = Rhi::ShadowLoad::Keep;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    draw.layers[0].load = Rhi::ShadowLoad::Save;
+    expect_accepted = true;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    EXPECT_TRUE(registry.release(background));
 }
 
 TEST_F(RhiVulkanShadow, RefusesTheSameBrokenCasters) {

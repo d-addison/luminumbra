@@ -50,6 +50,9 @@ bool FullscreenDevice::has_parameter(const Program* program,
 bool FullscreenDevice::check_shadow_layers(const ShadowLayers& draw) {
     if (!draw.caller.valid() || draw.matrices.size() < draw.layers.size())
         return refuse("the shadow draw is incomplete");
+    if (draw.background && !texture(draw.background)) {
+        return refuse("the shadow background is unavailable");
+    }
     const auto* terrain = lookup(programs_, draw.terrain);
     if (!has_parameter(terrain, "u_useInstanceOrigin", UniformType::Int) ||
         !has_parameter(terrain, "u_lightSpaceMatrix", UniformType::Mat4))
@@ -71,25 +74,23 @@ bool FullscreenDevice::check_shadow(const ShadowDraw& draw) {
         !has_layers(texture(depth), draw.resolution, ShadowMap::CASCADE_COUNT) ||
         !has_layers(texture(tint), draw.resolution, ShadowMap::CASCADE_COUNT))
         return refuse("the shadow images are not the current ones");
-    const bool panes = !draw.panes.empty();
-    bool any_tint = false;
-    for (const auto& layer : draw.layers) {
-        if ((layer.caster && !layer.depth) || (panes && layer.tint != layer.depth))
-            return refuse("the parts of a shadow layer do not match");
-        any_tint |= layer.tint;
+    if (!draw.depth_layers().valid_loads(draw.resources)) {
+        return refuse("the shadow layer cannot load that background");
     }
     if (!check_shadow_layers(draw.depth_layers()))
         return false;
-    if (!panes)
+    if (draw.panes.empty())
         return (!draw.quad && !draw.tint) || refuse("there are no panes to tint the shadow");
+    if (std::ranges::none_of(draw.layers, &ShadowLayer::tint))
+        return refuse("no shadow layer takes the panes");
     const auto* quad = lookup(geometry_, draw.quad);
     const auto* program = lookup(programs_, draw.tint);
     if (!program || !quad || quad->indices || quad->count < pane_vertices)
         return refuse("the panes of the shadow are not registered");
-    if (any_tint && (!has_parameter(program, "u_model", UniformType::Mat4) ||
-                     !has_parameter(program, "u_tint", UniformType::Vec3) ||
-                     !has_parameter(program, "u_thickness", UniformType::Float) ||
-                     !has_parameter(program, "u_lightSpaceMatrix", UniformType::Mat4)))
+    if (!has_parameter(program, "u_model", UniformType::Mat4) ||
+        !has_parameter(program, "u_tint", UniformType::Vec3) ||
+        !has_parameter(program, "u_thickness", UniformType::Float) ||
+        !has_parameter(program, "u_lightSpaceMatrix", UniformType::Mat4))
         return refuse("the tint program lacks a parameter");
     return true;
 }
@@ -105,31 +106,48 @@ bool FullscreenDevice::draw_shadow_depth(const ShadowLayers& draw, TextureHandle
             continue;
         const auto i = static_cast<int>(index);
         shadow_ = ShadowLayerTarget{texture(image), i, extent, draw.caller.cull_enabled};
-        Step clear;
-        clear.depth = shadow_->depth;
-        clear.layer = i;
-        clear.extent = extent;
-        clear.clear_depth = true;
-        clear.cleared_depth = 1;
-        if (!make_layer_views(clear))
-            return false;
-        Steps steps;
-        steps.push_back(std::move(clear));
-        if (!record(steps))
-            return false;
         const auto matrix = light_space(draw.matrices[index]);
-        set_uniform(draw.terrain, "u_useInstanceOrigin", 1);
-        set_uniform(draw.terrain, "u_lightSpaceMatrix", matrix);
-        Step terrain;
-        terrain.depth = shadow_->depth;
-        terrain.layer = i;
-        terrain.extent = extent;
-        terrain.state.depth_test = DepthTest::Less;
-        terrain.state.depth_write = true;
-        terrain.state.cull = shadow_->cull ? Cull::Front : Cull::None;
-        keep_terrain(draw.terrain, std::move(terrain), views);
-        draw.submit_terrain(i);
-        terrain_.reset();
+        const auto load = draw.layers[index].load;
+        if (load == ShadowLoad::Clear) {
+            Step clear;
+            clear.depth = shadow_->depth;
+            clear.layer = i;
+            clear.extent = extent;
+            clear.clear_depth = true;
+            clear.cleared_depth = 1;
+            if (!make_layer_views(clear)) {
+                return false;
+            }
+            Steps steps;
+            steps.push_back(std::move(clear));
+            if (!record(steps)) {
+                return false;
+            }
+            set_uniform(draw.terrain, "u_useInstanceOrigin", 1);
+            set_uniform(draw.terrain, "u_lightSpaceMatrix", matrix);
+            Step terrain;
+            terrain.depth = shadow_->depth;
+            terrain.layer = i;
+            terrain.extent = extent;
+            terrain.state.depth_test = DepthTest::Less;
+            terrain.state.depth_write = true;
+            terrain.state.cull = shadow_->cull ? Cull::Front : Cull::None;
+            keep_terrain(draw.terrain, std::move(terrain), views);
+            draw.submit_terrain(i);
+            terrain_.reset();
+        } else if (load == ShadowLoad::Save || load == ShadowLoad::Restore) {
+            auto& context = device_.context();
+            context.SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+            auto* background = texture(draw.background);
+            const bool save = load == ShadowLoad::Save;
+            constexpr auto transition = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
+            CopyTextureAttribs copy(save ? shadow_->depth : background,
+                                    transition,
+                                    save ? background : shadow_->depth,
+                                    transition);
+            copy.SrcSlice = copy.DstSlice = static_cast<Uint32>(index);
+            context.CopyTexture(copy);
+        }
         if (draw.layers[index].caster) {
             set_uniform(draw.caster, "u_lightSpaceMatrix", matrix);
             draw.submit_caster(i);
@@ -203,9 +221,10 @@ bool FullscreenDevice::draw_local_shadow(const LocalShadowDraw& draw) {
         return refuse("a shadow draw cannot start inside another one");
     if (!depth || !target || draw.resources.texture("local_shadow_depth") != depth ||
         draw.resources.fbo("local_shadow_fbo") != target ||
-        draw.faces.layers.size() != kLocalShadowFaces ||
-        !has_layers(texture(depth), draw.faces.resolution, kLocalShadowFaces))
+        draw.faces.layers.size() != kLocalShadowFaces || !draw.faces.valid_loads(draw.resources) ||
+        !has_layers(texture(depth), draw.faces.resolution, kLocalShadowFaces)) {
         return refuse("the images of the local shadow are not the current ones");
+    }
     if (!check_shadow_layers(draw.faces))
         return false;
     const DeviceScope scope(*this);

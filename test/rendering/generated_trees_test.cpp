@@ -1,5 +1,6 @@
 #include "luminumbra_client/app/BushFoliage.h"
 #include "luminumbra_client/rendering/GeneratedTrees.h"
+#include "luminumbra_client/rendering/passes/GBufferPass.h"
 
 #include <gtest/gtest.h>
 
@@ -409,6 +410,21 @@ const std::array kSuns{glm::normalize(glm::vec3(.2f, 1, .15f)),     // noon
 
 // Triangles for a bush within 20 m, 50 m, 150 m and beyond.
 constexpr std::array<std::size_t, 4> kBushTriangles{1600, 400, 120, 36};
+
+TEST(GeneratedBushes, ShadowMeshIsTheCompleteThirdLevelWithinBudget) {
+    ASSERT_EQ(GBufferPass::kBushCasterLevel, 2);
+    ASSERT_FALSE(Bushes().empty());
+    for (const auto& bush : Bushes()) {
+        const auto& mesh = bush.at(GBufferPass::kBushCasterLevel);
+        ASSERT_FALSE(mesh.vertices.empty());
+        ASSERT_GT(mesh.indices.size(), bush.back().indices.size());
+        EXPECT_EQ(mesh.indices.size() % 3, 0u);
+        EXPECT_LE(mesh.indices.size() / 3, GBufferPass::kBushCasterTriangles);
+        EXPECT_LE(mesh.indices.size() / 3 * GBufferPass::kBushCasterBudget, 61440u);
+        EXPECT_TRUE(std::ranges::all_of(mesh.indices,
+                                        [&](auto index) { return index < mesh.vertices.size(); }));
+    }
+}
 
 TEST(GeneratedBushes, KeepTheScatteredBoxAndASmallMesh) {
     // Tops of the bushes as scattered since v0.3.3. WorldScatter keeps landmarks clear by them.

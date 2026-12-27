@@ -3302,6 +3302,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
     }
     m_far_world_advanced = false;
     ++m_far_world_frame;
+    if (m_offscreen_target_active && m_gbuffer_pass) {
+        m_gbuffer_pass->note_offscreen_bush_frame(m_far_world_frame);
+    }
     prepare_frame(
         registry, world_system, camera, deltaTime, wireframe, presentation, sky_publication);
     // prepare_frame resets the counters, including on a held upload frame.
@@ -3945,10 +3948,19 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
                                              !m_gbuffer_pass->shadow_caster_positions().empty() ||
                                                  m_gbuffer_pass->has_authored_casters());
         ShadowPassInput shadow_input;
-        if (!m_far_world_paired && m_frame_prepared.registry &&
-            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain) &&
+        const bool staticProps =
+            !m_far_world_paired && m_frame_prepared.registry &&
+            m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain);
+        if (staticProps && m_shadow_pass->tree_casters_enabled() &&
+            m_runtime_lighting.cascaded_shadows &&
+            PerformanceLevers().Enabled(PerfLever::BushShadows)) {
+            shadow_input.bush_casters = m_gbuffer_pass.get();
+        }
+        if (staticProps &&
             m_gbuffer_pass->prepare_held_items(shadow_ctx, *m_frame_prepared.registry)) {
             shadow_input.held_items = m_gbuffer_pass.get();
+        }
+        if (shadow_input.held_items || shadow_input.bush_casters) {
             shadow_input.cascade_detail = m_last_render_pass_stats.model_detail.shadow_cascades;
             shadow_input.static_model_texture_array = m_scene_textures.model_albedo();
             shadow_input.static_model_tex = StaticModelTexLookup{m_staticModelTextures};
