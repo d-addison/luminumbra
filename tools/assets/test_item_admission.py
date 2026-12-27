@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small acceptance and refusal cases for the shared evidence format."""
 
+import hashlib
 import json
 import os
 import struct
@@ -14,8 +15,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_check_item import Evidence, author, digest, invoke, load, save
-from item_fixtures import EXAMPLES, encoded, flame_burst, miniature_texture, switch_lamp
-from item_geometry import Invalid, Pose, Scene, displacement
+from item_fixtures import (EXAMPLES, assemble_companion, encoded, flame_burst, miniature_texture,
+                           refresh_publication, skinned_hand, switch_lamp)
+from item_geometry import Invalid, Pose, Scene, displacement, identity
 
 
 class Admission(Evidence):
@@ -386,17 +388,12 @@ class Admission(Evidence):
         author(self.root, alternate=True)
         self.result("action.set", code=2)
         self.edit("hand.actions.json", lambda d: [
-            row.update(mask={"root": 1}) for row in d["entries"]
+            row["mask"].update(root=1) for row in d["entries"]
             if row["action"] == "draw" and row["variant"] == "upper"])
         actions = load(self.root/"hand.actions.json")
         save(self.root/"hand.actions_source.json",
              dict(schema=actions["schema"], entries=actions["entries"]))
-        a_sha = digest(self.root/"hand.actions.json")
-        s_sha = digest(self.root/"hand.actions_source.json")
-        self.change(lambda c: c.update(actions_sha256=a_sha, actions_source_sha256=s_sha))
-        self.edit("bell.bindings.json", lambda w: (
-            w["assets"].update(actions=a_sha, actions_source=s_sha),
-            w.update(contract_sha256=digest(self.root/"bell.json"))))
+        refresh_publication(self.root)
         result = self.result("action.set", code=1)
         found = [f["found"] for f in result["findings"]]
         self.assertNotIn("action metadata changed", found)
@@ -404,7 +401,7 @@ class Admission(Evidence):
         self.assertIn("invalid role mask", found)
 
     def test_morph_track(self):
-        from item_actions import decoded_tracks, identity
+        from item_actions import decoded_tracks
         scene = Scene((self.root/"hand.glb").read_bytes())
         scene.morphs = {identity("bend".ljust(64, "\0")): ("thumb_r", 1)}
         data = struct.pack("<4sIIf5I4f", b"LANM", 3, 1, 1, *scene.morphs, 3, 2, 1, 2,
@@ -636,17 +633,6 @@ class Admission(Evidence):
         save(self.root/"bell.bindings.json", w)
         self.result("game.binding", code=1)
 
-    def _refresh_manifest_pins(self, manifest_doc):
-        manifest = self.root/"hand.body_rig.manifest.json"
-        manifest.write_bytes(encoded(manifest_doc))
-        m_sha = digest(manifest)
-        self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=m_sha))
-        a_sha = digest(self.root/"hand.actions.json")
-        self.change(lambda c: c.update(manifest_sha256=m_sha, actions_sha256=a_sha))
-        self.edit("bell.bindings.json", lambda w: (
-            w["assets"].update(manifest=m_sha, actions=a_sha),
-            w.update(contract_sha256=digest(self.root/"bell.json"))))
-
     def test_published_mesh(self):
         data = (self.root/"hand.lmesh").read_bytes()
         magic, version, v_count, i_count, j_count = struct.unpack_from("<4sIIII", data, 0)
@@ -656,33 +642,157 @@ class Admission(Evidence):
         (self.root/"hand.lmesh").write_bytes(data[:-1])
         m = load(self.root/"hand.body_rig.manifest.json")
         m["mesh"].update(bytes=len(data) - 1, sha256=digest(self.root/"hand.lmesh"))
-        self._refresh_manifest_pins(m)
+        refresh_publication(self.root, m)
         result = self.result("action.set", code=1)
         found = [f["found"] for f in result["findings"]]
         self.assertNotIn("action asset hash or size mismatch", found)
         self.assertIn("truncated LMS2 payload", found)
 
+    def publish_mesh(self, mesh, *, projection=False, filename="hand.lmesh"):
+        path = self.root/filename
+        path.write_bytes(mesh)
+        manifest = load(self.root/"hand.body_rig.manifest.json")
+        manifest["mesh"].update(file=filename, bytes=len(mesh), sha256=digest(path))
+        manifest["source_sha256"] = digest(self.root/"hand.glb")
+        if projection:
+            rig = load(self.root/"hand.body_rig.json")
+            vertices, indices, joints = struct.unpack_from("<3I", mesh, 8)
+            start = 36 + vertices*40 + indices*4
+            rigs = mesh[start:start+joints*112]
+            rig["pins"]["projection_sha256"] = hashlib.sha256(rigs).hexdigest()
+            doc, raw = assemble_companion(rig["authority"], rig["visual"], rig["pins"])
+            path = self.root/"hand.body_rig.json"
+            path.write_bytes(raw)
+            manifest["companion"].update(bytes=len(raw), sha256=digest(path),
+                                         authority_sha256=doc["authority_sha256"],
+                                         visual_sha256=doc["visual_sha256"])
+        refresh_publication(self.root, manifest)
+
+    def test_published_thumb_influences(self):
+        original = (self.root/"hand.lmesh").read_bytes()
+        for other_weight in (255, 1):
+            mesh = bytearray(original)
+            for i in range(3, 6):
+                start = 36 + 40*i + 32
+                if other_weight == 255:
+                    mesh[start] = 0
+                else:
+                    mesh[start+4:start+6] = bytes((255-other_weight, other_weight))
+            self.publish_mesh(mesh)
+            rows = self.result(code=1)["findings"]
+            self.assertEqual({r["rule_id"] for r in rows}, {"action.set"})
+            self.assertTrue(any("skin influences" in str(r["found"]) for r in rows), rows)
+
+    def test_published_inverse_bind(self):
+        mesh = bytearray((self.root/"hand.lmesh").read_bytes())
+        # A Z scale change is invisible on these planar faces at rest.
+        struct.pack_into("<f", mesh, 36+9*44+2*112+8+10*4, 2)
+        self.publish_mesh(mesh, projection=True)
+        rows = self.result(code=1)["findings"]
+        self.assertIn("published inverse bind disagrees with actor", [r["found"] for r in rows])
+
+    def morph_generation(self, default):
+        author(self.root)
+        skinned_hand(self.root)
+        self.mutate_glb("hand.glb", lambda g: g["meshes"][-1].update(weights=[default, 0]))
+        mesh = bytearray((self.root/"hand.lmesh").read_bytes())
+        struct.pack_into("<I", mesh, 4, 3)
+        mesh.extend(struct.pack("<III64sf64sf", 0xffffffff, 1, 2, b"raise", default, b"flex", 0))
+        mesh.extend(struct.pack("<6f", 0, 0, .001, 0, 0, 0)*9)
+        mesh.extend(struct.pack("<6f", .002, 0, 0, 0, .01, 0)*9)
+        signature = identity("raise".ljust(64, "\0")+"flex".ljust(64, "\0"))
+        clip = self.root/"hand.tap.lanim"
+        data = bytearray(clip.read_bytes())
+        struct.pack_into("<II", data, 4, 3, 2)
+        data.extend(struct.pack("<5I5f10f", signature, 3, 5, 2, 2, 0, 4/60, 8/60, 12/60, 20/60,
+                                1, 0, .5, .2, 0, 1, .5, .2, 1, 0))
+        clip.write_bytes(data)
+        self.edit("hand.body_rig.manifest.json", lambda m: [
+            e.update(bytes=len(data), sha256=digest(clip)) for e in m["clips"]
+            if e["file"] == clip.name])
+        self.publish_mesh(mesh)
+        return mesh
+
+    def test_published_morph_geometry(self):
+        mesh = self.morph_generation(1)
+        self.result()
+        # Move whole triangles and rotate their corners without changing the winding.
+        struct.pack_into("<9I", mesh, 36+9*40, 4, 5, 3, 6, 7, 8, 2, 0, 1)
+        self.publish_mesh(mesh)
+        self.result()
+        original = self.morph_generation(0)
+        self.result()
+        for offset, error in ((-24, "morph deltas"), (-8, "morph deltas"),
+                              (-2*9*24-4, "morph defaults")):
+            with self.subTest(offset=offset):
+                mesh = bytearray(original)
+                struct.pack_into("<f", mesh, len(mesh)+offset, .004)
+                self.publish_mesh(mesh)
+                rows = self.result(code=1)["findings"]
+                self.assertTrue(any(error in str(r["found"]) for r in rows), rows)
+        mesh = bytearray(original)
+        struct.pack_into("<64sf64sf", mesh, len(mesh)-2*(68+9*24), b"flex", 0, b"raise", 0)
+        self.publish_mesh(mesh)
+        rows = self.result(code=1)["findings"]
+        self.assertTrue(any("morph targets" in str(r["found"]) for r in rows), rows)
+        # Actor skin index zero is the thumb, whereas runtime index zero is the body.
+        mesh = bytearray(original)
+        for i in range(3, 6):
+            mesh[36+40*i+32] = 0
+        self.publish_mesh(mesh)
+        rows = self.result(code=1)["findings"]
+        self.assertTrue(any("skin influences" in str(r["found"]) for r in rows), rows)
+
+    def test_published_weight_rounding(self):
+        mesh = self.morph_generation(0)
+        # Split the first vertex equally between the palm and thumb in source lane order.
+        path = self.root/"hand.glb"
+        data = bytearray(path.read_bytes())
+        length, = struct.unpack_from("<I", data, 12)
+        g = json.loads(data[20:20+length])
+        attrs = g["meshes"][-1]["primitives"][0]["attributes"]
+        view = g["accessors"][attrs["WEIGHTS_0"]]["bufferView"]
+        struct.pack_into("<4f", data, 28+length+g["bufferViews"][view]["byteOffset"], .5, .5, 0, 0)
+        path.write_bytes(data)
+        # The first tied lane gets the extra byte even when packed lanes are reordered.
+        mesh[36+32:36+40] = bytes([2, 1, 0, 0, 127, 128, 0, 0])
+        self.publish_mesh(mesh)
+        self.result()
+        mesh[36+36:36+38] = bytes([128, 127])
+        self.publish_mesh(mesh)
+        rows = self.result(code=1)["findings"]
+        self.assertIn("published skin influences disagree", [r["found"] for r in rows])
+
+    def test_weights_need_published_binding(self):
+        mesh = self.morph_generation(0)
+
+        # A second named shape set in the review scene is absent from the runtime mesh.
+        def other(g):
+            extra = dict(g["meshes"][-1], extras=dict(targetNames=["open", "close"]))
+            g["nodes"].append(dict(name="Prop", mesh=len(g["meshes"]), skin=0))
+            g["meshes"].append(extra)
+            g["scenes"][0]["nodes"].append(len(g["nodes"])-1)
+            tap = next(a for a in g["animations"] if a["name"] == "tap")
+            tap["channels"][-1]["target"]["node"] = len(g["nodes"])-1
+
+        self.result("action.set", code=2)
+        self.mutate_glb("hand.glb", other)
+        signature = identity("open".ljust(64, "\0")+"close".ljust(64, "\0"))
+        clip = self.root/"hand.tap.lanim"
+        data = bytearray(clip.read_bytes())
+        struct.pack_into("<I", data, len(data)-80, signature)
+        clip.write_bytes(data)
+        self.edit("hand.body_rig.manifest.json", lambda m: [
+            e.update(sha256=digest(clip)) for e in m["clips"] if e["file"] == clip.name])
+        self.publish_mesh(mesh)
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertIn("LANM weights missing from published morph binding",
+                      [r["found"] for r in rows])
+
     def test_invalid_published_mesh_with_refreshed_pins(self):
-        # Reviewer counterexample #3: 1-byte mesh, unsupported .stl, shifted vertex, bad joint.
         def check_bad(filename, content, expected_substr, *, refresh_companion_projection=False):
             author(self.root)
-            mesh = self.root/filename
-            mesh.write_bytes(content)
-            m = load(self.root/"hand.body_rig.manifest.json")
-            m["mesh"] = {"bytes": len(content), "file": filename, "sha256": digest(mesh)}
-            if refresh_companion_projection:
-                from item_fixtures import assemble_companion
-                rig = load(self.root/"hand.body_rig.json")
-                j_off = 36 + 40 * 9 + 4 * 9
-                import hashlib
-                rig["pins"]["projection_sha256"] = hashlib.sha256(content[j_off:]).hexdigest()
-                rig_doc, rig_bytes = assemble_companion(rig["authority"], rig["visual"], rig["pins"])
-                (self.root/"hand.body_rig.json").write_bytes(rig_bytes)
-                m["companion"].update(
-                    bytes=len(rig_bytes), sha256=digest(self.root/"hand.body_rig.json"),
-                    authority_sha256=rig_doc["authority_sha256"],
-                    visual_sha256=rig_doc["visual_sha256"])
-            self._refresh_manifest_pins(m)
+            self.publish_mesh(content, filename=filename, projection=refresh_companion_projection)
             result = self.result(code=1)
             self.assertEqual(result["rules"]["action.set"], "fail")
             self.assertTrue(any(expected_substr in str(f["found"]) for f in result["findings"]),

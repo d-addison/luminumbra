@@ -91,12 +91,15 @@ required and the accuracy of the registry export.
 
 ## Regression coverage
 
-On Linux, the CTest expression `^ItemContract(Admission|Index|Rules|Evidence|Publication)$`
-selects the catalogue gate and all four suites. `ItemContractIndex` exercises discovery,
+On Linux, the CTest expression
+`^ItemContract(Admission|Index|Rules|Evidence|Publication|Publisher)$`
+selects the catalogue gate and all five suites. `ItemContractIndex` exercises discovery,
 approval, kit pins, missing fits, incomplete receipts and changed input bytes.
 `ItemContractRules` checks CLI output and isolates each rule with a working example
 and a mutation. `ItemContractEvidence` covers additional geometry, file and approval
 cases. `ItemContractPublication` covers the adapters, decoded clips and resources.
+`ItemContractPublisher` runs the built `asset_processor` on a skinned GLB with
+morphs and root motion, then submits the generated files for admission.
 
 | Rule | Example that must fail |
 | --- | --- |
@@ -222,8 +225,19 @@ holds, hand and prop sets and ordered steps. In `lanm`, every family supplies
 adapter reads `actions.v1` bound by `manifest_sha256` to `luminumbra.body_rig.manifest.v2`
 (`version: 2`, with `source_sha256`, `rig_source_sha256`, LMS2 `.lmesh` mesh, canonical
 `luminumbra.body_rig.v1` companion with `authority_sha256`/`visual_sha256`/`pins`,
-adjacent `.lanim` clips, and baked `root_paths`). The published LMS2 mesh is decoded and
-checked for geometry, joint palette, and pin parity against both companion and actor.
+adjacent `.lanim` clips, and baked `root_paths`). For every published level, supply
+corresponding actor geometry in `body_meshes`. Mesh `extras.body_lod` defaults to zero.
+Oriented corners must agree on base position, joint identities, quantized weights
+and ordered position and normal deltas. Supply matching inverse binds, target
+names and defaults. A rigid body piece follows its own joint at full weight.
+
+The checker derives reach, protected roles and view origin from rest frames and
+checks the rig plan and capability dependencies. A baked path must encode the
+steps derived from its integer knots. A named clip must appear in the manifest
+and match the path duration at 30 Hz within 0.001 tick. A stripped clip contains
+no record of its original travel. Confirm that travel at publication time with
+the source GLB and the native publisher.
+
 Upper masks use bound semantic role IDs. Exclude root, support chains,
 their ancestors and support descendants. Use weight one for the grip role and
 each required hold, touch and control probe after inheritance. Bind their nodes
@@ -235,14 +249,15 @@ bound role. Unused sockets can be virtual offsets without a corresponding actor 
 Use absolute inclusive frame windows at the declared 1–480 Hz. Adjacent windows
 share the boundary. Step events occur at the first frame. Clips cover at most
 60 seconds per action. Sample keys, integer frames, a 240 Hz grid and interval
-midpoints. Compare LANM v2 joint tracks and v3 joint and named morph tracks with source poses
-for the compiled body skeleton palette (body skin joints, companion bound nodes,
-probes, declared grip/contact sockets and their ancestors, plus body morph meshes).
-Decode every listed clip, including idle motion and other items' actions. Preserve
-source item, helper and prop tracks when measuring decoded movement. Component
-tolerance is 0.0002. The same physical limits apply to both poses. Mechanisms below
-the attachment use the part and pivot
-curves. Child turning pivots are authored in their parent pivot's local frame. Root
+midpoints. Every LANM transform track must target an LMS2 joint. Actor sockets
+alone cannot supply that binding. LANM v3 weights must match the published
+morph signature and width. The checker applies morphs before skinning and
+compares posed corners across both clips, including idle and foreign actions.
+All declared clips and alternate scenes must respect local and composed
+transform limits. Source item, helper and prop tracks remain in the action
+measurements. Component tolerance is 0.0002. The same physical limits apply to
+both poses. Mechanisms below the attachment use the part and pivot curves.
+Child turning pivots are authored in their parent pivot's local frame. Root
 pivots lift through intermediate nodes to item space at stroke start, listing parent
 pivots first.
 
@@ -306,10 +321,11 @@ Optional textures use `path` and `sha256`. The
 emitter budgets, spawn and render modules, events and attachments. Omit `enabled_phases`
 for unrestricted operation or give a nonempty list of distinct phase names on an
 emitter or sound attachment from the `phase` enum. Sound gain must be able to go
-above zero. Every emitter needs a direct or reachable event spawn. Event cycles
-are invalid. A full flame system needs a reachable `flame_sheet` renderer with an
-emission flipbook. Use uncompressed linear RGBA8 KTX2 textures, enough layers for
-the flipbook and matching flow dimensions and layers. See
+above zero. Every emitter needs a direct or reachable event spawn. A death event
+needs a reachable finite-lived spawn or a collision that kills the particle in
+the relevant phase. Event cycles are invalid. A full flame system needs a reachable
+`flame_sheet` renderer with an emission flipbook. Use uncompressed linear RGBA8 KTX2
+textures, enough layers for the flipbook and matching flow dimensions and layers. See
 `tools/assets/item_resources.py` for accepted fields. Pin all texture bytes.
 
 ## Direct GLB publication

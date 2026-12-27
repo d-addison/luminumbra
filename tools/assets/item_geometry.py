@@ -194,11 +194,15 @@ def decompose(matrix):
 
 
 def same_triangles(x, y, tol=1e-6):
-    """Match oriented faces one-to-one up to cyclic corner order within tolerance."""
+    return match_triangles(x, y, tol) is not None
+
+
+def match_triangles(x, y, tol):
+    """Return the corresponding flat y corner for every x corner, preserving winding."""
     if x.shape != y.shape:
-        return False
-    if not len(x) or np.allclose(x, y, rtol=0, atol=tol):
-        return True
+        return None
+    if not len(x) or (abs(x-y) <= tol).all():
+        return np.arange(3*len(x))
 
     # Index by the widest centroid coordinate. A match must lie within
     # tolerance on that coordinate, even across a rounding boundary.
@@ -207,8 +211,9 @@ def same_triangles(x, y, tol=1e-6):
     order = centers[:, axis].argsort()
     sorted_y = centers[order, axis]
     left_centers = x[:, :, axis].mean(axis=1)
-    low = sorted_y.searchsorted(left_centers-tol-1e-12)
-    high = sorted_y.searchsorted(left_centers+tol+1e-12, side="right")
+    radius = np.broadcast_to(tol, (x.shape[-1],))[axis]
+    low = sorted_y.searchsorted(left_centers-radius-1e-12)
+    high = sorted_y.searchsorted(left_centers+radius+1e-12, side="right")
 
     def candidates(i):
         indices = order[low[i]:high[i]]
@@ -241,8 +246,16 @@ def same_triangles(x, y, tol=1e-6):
                 continue
             break
         else:
-            return False
-    return True
+            return None
+    faces = np.empty(len(x), dtype=np.intp)
+    for j, i in owner.items():
+        faces[i] = j
+    corners = np.arange(3)
+    shifts = np.zeros((len(x), 1), dtype=np.intp)
+    for shift in (2, 1, 0):
+        match = (abs(y[faces]-np.roll(x, shift, axis=1)) <= tol).all(axis=(1, 2))
+        shifts[match] = shift
+    return (3*faces[:, None] + (corners+shifts) % 3).ravel()
 
 
 def same_mesh(a, b, left, right):
@@ -289,6 +302,30 @@ def lod_groups(doc):
     return groups
 
 
+def quantized_influences(weights):
+    """Use the publisher's common denominator and stable largest-remainder ties."""
+    total = weights.sum(axis=-1, keepdims=True)
+    numerator = weights*255
+    whole = np.floor(numerator/total)
+    remainder = numerator - whole*total
+    order = np.argsort(-remainder, axis=-1, kind="stable")
+    ranks = np.argsort(order, axis=-1)
+    return (whole + (ranks < 255-whole.sum(axis=-1, keepdims=True))).astype(np.uint8)
+
+
+def skin_points(points, palette, joints, weights):
+    """Apply joint global times inverse bind to morphed points, optionally batched."""
+    out = np.zeros_like(points)
+    for lane in range(4):
+        if not weights[..., lane].any():
+            continue
+        m = palette[..., joints[..., lane], :, :]
+        xyz = (m[..., :3, :3] @ points[..., None])[..., 0] + m[..., :3, 3]
+        out += xyz * weights[..., lane, None]
+    require(np.isfinite(out).all(), "non-finite skinned surface")
+    return out
+
+
 class Scene:
     """A named hierarchy per scene. Validate alternate levels independently."""
 
@@ -306,6 +343,8 @@ class Scene:
         self.expansion_bytes = 0
         self.morphs = {}
         self.skin_data = {}
+        self.skin_bytes = {}
+        self.morph_normals = {}
         self.morph_deltas = {}
         count, tag = struct.unpack_from("<I4s", data, 20 + size)
         self.bin = memoryview(data)[28 + size:]
@@ -319,6 +358,7 @@ class Scene:
                 all("uri" not in im for im in g.get("images", [])), "external GLB resource")
         self.nodes, self.parents, self.names = {}, {}, {}
         self.trs, self.geometry, self.bends = {}, {}, {}
+        self.bind_world = {}
         groups = lod_groups(g)
         self.lod_count = len(next(iter(groups.values()), []))
         require(0 <= lod <= self.lod_count, "missing node LOD")
@@ -359,6 +399,7 @@ class Scene:
                     np.max(abs(local_m)) <= MAX_TRANSFORM and
                     np.max(abs(world_m)) <= MAX_TRANSFORM,
                     "transform outside physical precision range")
+            self.bind_world[name] = world_m
             self.trs[name] = dict(translation=pos, rotation=unit_rot, scale=scale)
             if "mesh" in n:
                 mesh = at(g["meshes"], n["mesh"])
@@ -443,31 +484,37 @@ class Scene:
         require(0 < pairs <= 16 and count*pairs <= 1500000 and
                 sets == {f"{k}_{i}" for k in ("JOINTS", "WEIGHTS") for i in range(pairs)},
                 "missing or excessive skin sets")
-        joints, weights = [], []
+        joints, weights, scaled = [], [], []
         for i in range(pairs):
             j = self.accessor(attrs[f"JOINTS_{i}"], "VEC4", True)
             w = self.accessor(attrs[f"WEIGHTS_{i}"], "VEC4", weights=True)
             require(j.dtype.itemsize <= 2 and j.max() < joint_count and
                     len(j) == len(w) == count and (w >= 0).all(), "invalid skin influences")
             joints.append(j)
+            # Recover integer UNORM ratios before quantization, as in ReadInfluences.
             weights.append(w)
-        j, w = np.hstack(joints), np.hstack(weights)
+            ratio = w*65535
+            if self.doc["accessors"][attrs[f"WEIGHTS_{i}"]].get("normalized", False):
+                ratio = np.rint(ratio)
+            scaled.append(ratio)
+        j, w, ratios = np.hstack(joints), np.hstack(weights), np.hstack(scaled)
         active = np.sort(np.where(w > 0, j, joint_count), axis=1)
         require(not ((active[:, 1:] == active[:, :-1]) & (active[:, 1:] < joint_count)).any(),
                 "repeated positive joint")
         if pairs > 1:
-            order = np.argsort(-w, axis=1, kind="stable")[:, :4]
+            order = np.argsort(-ratios, axis=1, kind="stable")[:, :4]
+            ratios = np.take_along_axis(ratios, order, axis=1)
             j = np.take_along_axis(j, order, axis=1)
             w = np.take_along_axis(w, order, axis=1)
         total = w.sum(axis=1, keepdims=True)
         require((total > 0).all() and (total <= np.finfo(np.float32).max).all(),
                 "invalid skin weight sum")
-        return j, w/total
+        return j, w/total, quantized_influences(ratios)
 
     def budget_mesh(self, node, primitives):
         """Charge the whole mesh before expanding even the first indexed primitive."""
         targets = len(self.trs[node["name"]].get("weights", []))
-        stride = 3*8*(1+targets) + (4*(2+8) if "skin" in node else 0)
+        stride = 3*8*(1+2*targets) + (4*(2+8+1) if "skin" in node else 0)
         for p in primitives:
             ref = p.get("indices", p["attributes"]["POSITION"])
             count = at(self.doc["accessors"], ref)["count"]
@@ -555,7 +602,8 @@ class Scene:
         if name not in self.geometry:
             n = self.nodes[name]
             mesh = at(self.doc["meshes"], n["mesh"])
-            pieces, bends, joints, weights = [], [], [], []
+            pieces, bends, normals = [], [], []
+            joints, weights, packed = [], [], []
             require(0 < len(mesh["primitives"]) <= 256, "primitive count limit")
             self.budget_mesh(n, mesh["primitives"])
             for p in mesh["primitives"]:
@@ -573,15 +621,16 @@ class Scene:
                 count = len(pos) if isinstance(idx, slice) else len(idx)
                 if "skin" in n:
                     skin = at(self.doc["skins"], n["skin"])
-                    j, w = self.influences(attrs, len(pos), len(skin["joints"]))
+                    j, w, quantized = self.influences(attrs, len(pos), len(skin["joints"]))
                     joints.append(j[idx].reshape(-1, 3, 4))
+                    packed.append(quantized[idx].reshape(-1, 3, 4))
                     weights.append(w[idx].reshape(-1, 3, 4))
                 if "weights" in self.trs[name]:
                     width = len(self.trs[name]["weights"])
                     targets = p.get("targets", [])
                     require(len(targets) in (0, width) and count*width <= 2400000,
                             "inconsistent or oversized morph data")
-                    deltas = []
+                    deltas, normal_deltas = [], []
                     for target in targets or [{}]*width:
                         require(isinstance(target, dict), "invalid morph target")
                         for attr, acc_index in target.items():
@@ -592,7 +641,11 @@ class Scene:
                             bend = self.accessor(target["POSITION"], "VEC3")
                             require(bend.shape == pos.shape, "invalid morph deltas")
                         deltas.append(bend[idx].reshape(-1, 3, 3))
+                        normal = (self.accessor(target["NORMAL"], "VEC3") if "NORMAL" in target
+                                  else np.zeros_like(pos))
+                        normal_deltas.append(normal[idx].reshape(-1, 3, 3))
                     bends.append(np.stack(deltas, axis=1))
+                    normals.append(np.stack(normal_deltas, axis=1))
                 pieces.append(pos[idx].reshape(-1, 3, 3))
             tris = np.concatenate(pieces)
             if not (joints or bends):
@@ -611,7 +664,9 @@ class Scene:
                 j = np.concatenate(joints)
                 require(j.max() < len(names), "invalid joint index")
                 self.skin_data[name] = names, bind, j, np.concatenate(weights)
+                self.skin_bytes[name] = np.concatenate(packed)
             if bends:
+                self.morph_normals[name] = np.concatenate(normals)
                 deltas = np.concatenate(bends)
                 if deltas.shape[1] == 1:
                     self.bends[name] = deltas[:, 0]
@@ -669,10 +724,10 @@ class Scene:
 
 
 class Pose:
-    def __init__(self, scene, clip, rate, first=0, last=None, *, tracks=None):
+    def __init__(self, scene, clip, rate, first=0, last=None, *, tracks=None, extra_keys=()):
         self.scene = scene
         self.tracks = scene.tracks(clip) if tracks is None else tracks
-        keys = np.unique(np.concatenate([t for t, _ in self.tracks.values()]))
+        keys = np.unique(np.concatenate([t for t, _ in self.tracks.values()] + list(extra_keys)))
         if last is None:
             last = keys[-1] * rate
         require(len(keys) <= MAX_KEYS and 0 < rate <= 480 and
@@ -734,13 +789,7 @@ class Pose:
         names, bind, joints, weights = scene.skin_data[node]
         require(len(tri) <= 50000, "skinned prop size limit")
         matrices = np.stack([self.world(j)[frame] for j in names]) @ bind
-        out = np.zeros_like(tri)
-        for i in range(4):
-            m = matrices[joints[:, :, i]]
-            xyz = (m[:, :, :3, :3] @ tri[..., None])[..., 0] + m[:, :, :3, 3]
-            out += xyz*weights[:, :, i, None]
-        require(np.isfinite(out).all(), "non-finite skinned surface")
-        return out
+        return skin_points(tri, matrices, joints, weights)
 
     def visible(self, node, required=True, *, landmark=False):
         """Test actual triangle area after skinning, morphs and inherited scale."""

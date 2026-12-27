@@ -4,6 +4,7 @@
 import json
 import os
 import shutil
+import struct
 import sys
 import unittest
 import wave
@@ -723,7 +724,6 @@ class Submission(Evidence):
         self.assertEqual(self.result(contract="lamp.json")["status"], "pass")
 
     def test_snuff_arrival(self):
-        import struct
         a = load(item_fixtures.EXAMPLES / "lamp_steps.json")["actions"]["snuff"]
         steps = a["steps"]
         self.assertEqual(steps[0]["kind"], "contact")
@@ -1120,7 +1120,6 @@ class Submission(Evidence):
         self.result("animation.contacts", "action.set", code=2)
         path = self.root/"hand.press.lanim"
         data = bytearray(path.read_bytes())
-        import struct
         for i in range(5):
             pos = 56+12*i+8
             z, = struct.unpack_from("<f", data, pos)
@@ -1134,10 +1133,93 @@ class Submission(Evidence):
 
     def refresh_clips(self):
         path = self.root/"hand.body_rig.manifest.json"
-        self.edit(path.name, lambda m: [entry.update(
-            sha256=digest(self.root/entry["file"]), bytes=(self.root/entry["file"]).stat().st_size)
-            for entry in m["clips"]])
-        self.edit("hand.actions.json", lambda d: d.update(manifest_sha256=digest(path)))
+        manifest = load(path)
+        manifest["source_sha256"] = digest(self.root/"hand.glb")
+        for entry in manifest["clips"]:
+            clip = self.root/entry["file"]
+            entry.update(sha256=digest(clip), bytes=clip.stat().st_size)
+        item_fixtures.refresh_publication(self.root, manifest)
+
+    def test_published_pose_composes_small_track_errors(self):
+        # These components are each below tolerance. Combined, they displace the far hand.
+        clip = self.root/"hand.tap.lanim"
+        data = bytearray(clip.read_bytes())
+        struct.pack_into("<I", data, 8, 3)
+        data.extend(struct.pack("<5I4f", identity("body"), 0, 1, 3, 2, 0, 0, .00019, 0))
+        data.extend(struct.pack("<5I5f", identity("body"), 1, 1, 4, 2, 0, 0, 0, .00019, 1))
+        clip.write_bytes(data)
+        self.refresh_clips()
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertIn("tap.geometry", [r["field"] for r in rows])
+
+    def test_socket_track_needs_published_joint(self):
+        def retarget(g, vectors):
+            grip = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "grip_r")
+            for animation in g["animations"]:
+                if animation["name"].startswith("tap"):
+                    animation["channels"][0]["target"]["node"] = grip
+                    animation["samplers"][0]["output"] = vectors(values)
+                    path = self.root/("hand."+animation["name"]+".lanim")
+                    data = bytearray(path.read_bytes())
+                    struct.pack_into("<I", data, 16, identity("grip_r"))
+                    data[56:] = np.asarray(values, dtype="<f4").tobytes()
+                    path.write_bytes(data)
+
+        values = [[0, 0, z] for z in (0, .001, .0005, 0, 0)]
+        self.edit_scene("hand.glb", retarget)
+        self.refresh_clips()
+        self.result("animation.motion", "animation.holds", code=2)
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertIn("LANM track missing from published skeleton", [r["found"] for r in rows])
+
+    def test_body_clip_transform_bounds(self):
+        def idle(g, vectors):
+            nodes = {n["name"]: i for i, n in enumerate(g["nodes"])}
+            times = vectors([0., 1.])
+            anim = dict(name="idle", channels=[], samplers=[])
+            for i, (joint, x) in enumerate(zip(("body", "hand_r"), offsets)):
+                anim["channels"].append(dict(sampler=i, target=dict(node=nodes[joint],
+                                                                   path="translation")))
+                anim["samplers"].append(dict(input=times, output=vectors([[0, 0, 0], [x, 0, 0]])))
+            g["animations"].append(anim)
+
+        for offsets in ((1e30, 0), (600000, 600000), (0, 0)):
+            author(self.root)
+            self.edit_scene("hand.glb", idle)
+            self.change(lambda c: c.update(body_clips=["idle"]))
+            if any(offsets):
+                rows = self.result("animation.clips", code=1)["findings"]
+                self.assertIn("transform outside physical precision range",
+                              [r["found"] for r in rows])
+            else:
+                self.result("animation.clips", code=2)
+                data = bytearray((self.root/"hand.tap.lanim").read_bytes())
+                struct.pack_into("<f", data, 68, 1e30)
+                (self.root/"hand.idle.lanim").write_bytes(data)
+                self.edit("hand.body_rig.manifest.json",
+                          lambda d: d["clips"].append(dict(file="hand.idle.lanim")))
+                self.refresh_clips()
+                rows = self.result("action.set", code=1)["findings"]
+                self.assertIn("transform outside physical precision range",
+                              [r["found"] for r in rows])
+
+    def test_alternate_scene_transform_bounds(self):
+        def alternate(g, vectors):
+            index = len(g["nodes"])
+            g["scenes"].append(dict(nodes=[index]))
+            g["nodes"].append(dict(name="Alternate"))
+            anim = g["animations"][0]
+            anim["channels"].append(dict(sampler=len(anim["samplers"]),
+                                         target=dict(node=index, path="translation")))
+            anim["samplers"].append(dict(input=vectors([0., 1.]),
+                                         output=vectors([[0, 0, 0], [1e30, 0, 0]])))
+
+        author(self.root, model_fault="frozen_service")
+        self.edit_scene("bell.glb", alternate)
+        self.change(lambda c: c.update(model_sha256=digest(self.root/"bell.glb"),
+                                       lod_nodes=[["Alternate"]]))
+        rows = self.result("model.parts", code=1)["findings"]
+        self.assertIn("transform outside physical precision range", [r["found"] for r in rows])
 
     def test_packed_body_and_foreign_clips(self):
         for foreign in (False, True):
@@ -1174,8 +1256,43 @@ class Submission(Evidence):
             bytes=path.stat().st_size,
             sha256=digest(path),
         )
-        manifest.write_bytes(item_fixtures.canonical_bytes(doc))
-        self.edit("hand.actions.json", lambda d: d.update(manifest_sha256=digest(manifest)))
+        item_fixtures.refresh_publication(self.root, doc)
+
+    def test_socket_precision(self):
+        for delta, valid in ((1e-6, True), (1.5e-6, False)):
+            for field in ("offset_m", "rotation"):
+                with self.subTest(field=field, delta=delta):
+                    author(self.root)
+                    if field == "offset_m":
+                        self.node("grip_r", translation=[delta, 0, 0])
+                    else:
+                        self.node("grip_r", rotation=[delta, 0, 0, 1])
+                    self.refresh_clips()
+                    rows = self.result("action.set", code=2 if valid else 1)["findings"]
+                    if not valid:
+                        self.assertIn("authority.sockets.grip_r."+field,
+                                      [row["field"] for row in rows])
+
+    def test_derived_rig_authority(self):
+        self.result("action.set", code=2)
+        for reason, edit in (
+            ("socket reach", lambda r: r["sockets"][0].update(reach=1)),
+            ("protected roles", lambda r: r.update(protected=[0])),
+            ("view origin", lambda r: r.update(view_origin=[1, 0, 0])),
+            ("eye roles", lambda r: r.update(eye_roles=[1])),
+            ("eye frame", lambda r: r.update(capabilities=["view", "item_use"])),
+            ("rig plan", lambda r: r.update(plan="fish")),
+            ("gait supports", lambda r: r["capabilities"].append("gait.biped")),
+            ("grip socket", lambda r: r["sockets"][0].update(kind="carry")),
+            ("self filter", lambda r: r.update(filter=[[0, 1], [0, 1]])),
+        ):
+            with self.subTest(reason=reason):
+                author(self.root)
+                rig = load(self.root/"hand.body_rig.json")
+                edit(rig["authority"])
+                self.publish_rig(rig)
+                rows = self.result("action.set", code=1)["findings"]
+                self.assertTrue(any(reason in str(row["found"]) for row in rows), rows)
 
     def test_virtual_and_anchored_sockets(self):
         rig = load(self.root/"hand.body_rig.json")
@@ -1224,8 +1341,13 @@ class Submission(Evidence):
             "plane": [0, 1000000, 0, 0], "pole": [0, 0, 1000000],
             "reach": 50000, "roles": [1, 2], "support": True,
         }]
+        rig["authority"]["protected"] = [0, 1, 2]
         rig_doc, _ = item_fixtures.assemble_companion(rig["authority"], rig["visual"], rig["pins"])
         self.assertNotIn("operator", rig_roles(rig_doc)[2])
+        rig["authority"]["chains"][0]["reach"] += 1
+        rig_doc, _ = item_fixtures.assemble_companion(rig["authority"], rig["visual"], rig["pins"])
+        with self.assertRaisesRegex(Invalid, "chain reach"):
+            rig_roles(rig_doc)
         rig = load(self.root/"hand.body_rig.json")
         for local in ([0, 30000, 0, 0, 0, 0, 1000000], [0, 0, 0, 0, 1000000, 0, 0]):
             rig["authority"]["sockets"][0]["local"] = local
@@ -1243,6 +1365,7 @@ class Submission(Evidence):
             "hash": identity("hand_l"), "joint": 3, "path": "body/hand_l", "role": 2,
         })
         rig["authority"]["sockets"][0]["role"] = 2
+        rig["authority"]["protected"] = [0, 2]
         self.publish_rig(rig)
         rows = self.result("action.set", code=1)["findings"]
         self.assertIn("socket outside bound role", [r["found"] for r in rows])
@@ -1335,7 +1458,6 @@ class Submission(Evidence):
         self.result("action.set", contract=path.name, code=1)
 
     def test_skinned_prop_palette(self):
-        import struct
         author(self.root, actor_fault="prop")
         path = self.root/"hand.glb"
         raw = path.read_bytes()
@@ -1378,7 +1500,6 @@ class Submission(Evidence):
         self.result("rig.bindings", code=1)
 
     def test_alternate_hand_grip(self):
-        import struct
         author(self.root)
         for role in ("bell.glb", "hand.glb"):
             path = self.root/role
@@ -1476,7 +1597,6 @@ class Submission(Evidence):
 
     def test_nested_turning_action_set(self):
         import math
-        import struct
         author(self.root)
         path = self.root/"hand.glb"
         raw = path.read_bytes()
@@ -1563,7 +1683,6 @@ class Submission(Evidence):
             for e in d["entries"] if e["action"] == "press"])
         tap_path = self.root/"hand.tap.lanim"
         raw = bytearray(tap_path.read_bytes())
-        import struct
         struct.pack_into("<f", raw, 56, 0.25)
         tap_path.write_bytes(raw)
         self.edit("hand.body_rig.manifest.json", lambda m: [
@@ -1697,10 +1816,7 @@ class Submission(Evidence):
         save(self.root/"bell.json", bad)
         self.result("design.sequence", code=1)
 
-    def test_real_publisher_generation(self):
-        # Reviewer counterexample #2: genuine RigCompanion.cpp publisher format including root_paths
-        # passes all 15 rules, and tampering with any additional pin or reverting to simplified
-        # companion/manifest fields is refused.
+    def test_baked_root_path_and_generation_pins(self):
         rig = load(self.root/"hand.body_rig.json")
         rig["authority"]["action_paths"] = [2]
         rig_doc, rig_bytes = item_fixtures.assemble_companion(
@@ -1720,8 +1836,8 @@ class Submission(Evidence):
             "clip_sha256": digest(self.root/"hand.tap.lanim"),
             "loop": False,
             "schema": "luminumbra.body_root_path.v1",
-            "steps": [[0, 0, 60, 0], [0, 0, 60, 0]],
-            "ticks": 2,
+            "steps": [[0, 0, 12, 0] for _ in range(10)],
+            "ticks": 10,
         }
         rp_path = self.root/"hand.root_path_2.json"
         rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
@@ -1730,21 +1846,13 @@ class Submission(Evidence):
             "definition": {
                 "action_path": 2,
                 "clip": "tap",
-                "knots": [[0, 0, 0, 0, 0], [2, 0, 0, 120, 0]],
+                "knots": [[0, 0, 0, 0, 0], [10, 0, 0, 120, 0]],
                 "loop": False,
             },
             "file": rp_path.name,
             "sha256": digest(rp_path),
         }]
-        m_path = self.root/"hand.body_rig.manifest.json"
-        m_path.write_bytes(item_fixtures.canonical_bytes(manifest))
-        m_sha = digest(m_path)
-        self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=m_sha))
-        a_sha = digest(self.root/"hand.actions.json")
-        self.change(lambda c: c.update(manifest_sha256=m_sha, actions_sha256=a_sha))
-        self.edit("bell.bindings.json", lambda w: (
-            w["assets"].update(manifest=m_sha, actions=a_sha),
-            w.update(contract_sha256=digest(self.root/"bell.json"))))
+        item_fixtures.refresh_publication(self.root, manifest)
         ok = self.result()
         self.assertEqual(ok["status"], "pass")
         self.assertIn({"path": rp_path.name, "sha256": digest(rp_path)}, ok["inputs"])
@@ -1755,13 +1863,36 @@ class Submission(Evidence):
             m = deepcopy(manifest)
             r = deepcopy(rig_doc)
             mutate(m, r)
-            m_path.write_bytes(item_fixtures.canonical_bytes(m))
-            self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=digest(m_path)))
+            item_fixtures.refresh_publication(self.root, m)
             rows = self.result("action.set", code=1)["findings"]
             self.assertTrue(any(expected_substr in str(row["found"]) for row in rows), rows)
             # Restore canonical files.
             (self.root/"hand.body_rig.json").write_bytes(rig_bytes)
             rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
+
+        def replace_path(m, change):
+            entry = m["root_paths"][0]
+            value = deepcopy(baked)
+            change(entry["definition"], value)
+            rp_path.write_bytes(item_fixtures.canonical_bytes(value))
+            entry.update(bytes=rp_path.stat().st_size, sha256=digest(rp_path))
+
+        def short_path(definition, value):
+            definition["knots"][-1][0] = 2
+            value.update(ticks=2, steps=[[0, 0, 60, 0], [0, 0, 60, 0]])
+
+        def missing_clip(definition, value):
+            definition["clip"] = "absent"
+            value.update(clip="absent", clip_sha256=None)
+
+        def boolean_step(definition, value):
+            value["steps"][0][0] = False
+
+        for change, reason in ((short_path, "root path duration"),
+                               (missing_clip, "root path clip missing"),
+                               (boolean_step, "baked root path disagrees")):
+            with self.subTest(change=change.__name__):
+                check_refused(lambda m, r: replace_path(m, change), reason)
 
         check_refused(lambda m, r: m.update(version=1), "invalid kit manifest")
         check_refused(lambda m, r: m.update(source_sha256="bad"), "invalid kit manifest")
@@ -1904,6 +2035,24 @@ class Submission(Evidence):
         self._sync_bell_bindings(c)
         r = self.result("design.sequence", code=1)
         self.assertEqual(r["rules"]["design.sequence"], "fail")
+
+    def test_death_requires_reachable_lifetime(self):
+        doc = lamp_profile()
+        by_name = {e["id"]: e["modules"] for e in doc["emitters"]}
+        by_name["body"][0] = dict(op="spawn", mode="event")
+        smoke = by_name["smoke"]
+        smoke[0] = dict(op="spawn", mode="persistent", count=1)
+        smoke.append(dict(op="spawn", mode="event", lifetime_s=[.1, .2]))
+        smoke.append(dict(op="event", on="death", emit="body", count=1))
+        with self.assertRaisesRegex(Invalid, "death event requires"):
+            profile(doc, doc["id"], "particle")
+        # An incoming event can enable the finite-lived spawn only in its own phase.
+        doc["events"].append(dict(on="phase_change", **{"from": "burning"},
+                                  to="embers", emit="smoke", count=1))
+        with self.assertRaisesRegex(Invalid, "unreachable emitter"):
+            profile(doc, doc["id"], "particle")
+        doc["events"][-1].update({"from": "embers", "to": "burning"})
+        self.assertTrue(profile(doc, doc["id"], "particle"))
 
     def test_event_driven_flame_requires_valid_trigger_and_source(self):
         # Reviewer counterexample #7: event-driven flame connected with missing trigger/count,

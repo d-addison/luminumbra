@@ -4,14 +4,16 @@ import io
 import json
 import math
 import struct
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
 import action_set
-from item_geometry import (MAX_KEYS, Pose, decode, displacement, identity, norm, require, rotation,
-                           same_triangles, track)
+from item_geometry import (MAX_EXPANDED_BYTES, MAX_KEYS, MAX_TRANSFORM, Invalid, Pose, decode,
+                           displacement, identity, match_triangles, norm, require, rotation,
+                           skin_points, track)
 from item_limits import relative, sha
 from item_profiles import clips, markers, versioned
 
@@ -36,7 +38,12 @@ MAX_ROOT_PATHS = 16
 MAX_ROOT_PATH_TICKS = 900
 MAX_ROOT_PATH_MM = 100_000
 MAX_ROOT_PATH_YAW = 4 * 360 * 256
-PLANS = ("biped", "quadruped", "fish", "bird")
+PLANS = {
+    "biped": {"view", "item_use", "gait.biped"},
+    "quadruped": {"view", "gait.quadruped"},
+    "fish": {"view", "swim"},
+    "bird": {"view", "lift", "gait.biped"},
+}
 SIDES = ("none", "left", "right")
 CHAIN_KINDS = ("limb", "wing", "fin", "tail", "spine")
 SOCKET_KINDS = ("grip", "support_hand", "sight", "item_origin", "shield",
@@ -84,14 +91,19 @@ class Snapshot:
         return io.BytesIO(self.read_bytes())
 
 
-def decoded_tracks(scene, data):
+def _clip_header(data):
     require(len(data) >= 16, "truncated LANM header")
     magic, version, count, duration = struct.unpack_from("<4sIIf", data)
     require(magic == b"LANM" and version in (2, 3) and 0 < count <= 2048 and
             np.isfinite(duration) and duration > 0,
             "bad LANM header")
-    names = {identity(node): node for node in scene.nodes}
-    require(len(names) == len(scene.nodes), "ambiguous joint identity")
+    return version, count, duration
+
+
+def decoded_tracks(skeleton, data):
+    version, count, duration = _clip_header(data)
+    names = {identity(node): node for node in skeleton.nodes}
+    require(len(names) == len(skeleton.nodes), "ambiguous joint identity")
     offset = 16
     result = {}
     total = morph_count = 0
@@ -100,17 +112,19 @@ def decoded_tracks(scene, data):
         joint, target, n, size, mode = struct.unpack_from("<5I", data, offset)
         offset += 20
         total += n
-        require(mode in (1, 2, 3) and 0 < n <= MAX_KEYS and total <= 500000,
-                "LANM key or mode limit")
+        require(mode in (1, 2, 3) and 0 < n <= MAX_KEYS and total <= 500000 and
+                (mode != 3 or n >= 2), "LANM key or mode limit")
         if target == 3:
             morph_count += 1
-            require(version == 3 and mode != 3 and joint in scene.morphs, "bad weights track")
-            node, width = scene.morphs[joint]
+            require(version == 3 and mode != 3, "bad weights track")
+            require(joint in skeleton.morphs, "LANM weights missing from published morph binding")
+            node, width = skeleton.morphs[joint]
             require(size == width, "wrong morph component count")
             key = node, "weights"
         else:
             require(target in (0, 1, 2) and size == (4 if target == 1 else 3),
                     "unsupported LANM track")
+            require(joint in names, "LANM track missing from published skeleton")
             key = names[joint], ("translation", "rotation", "scale")[target]
         require(key not in result, "duplicate LANM track")
         length = n*size*(3 if mode == 3 else 1)
@@ -120,7 +134,7 @@ def decoded_tracks(scene, data):
         values = np.frombuffer(data, "<f4", length, offset).astype(float).reshape(-1, size)
         offset += 4*length
         require(np.isfinite(times).all() and np.isfinite(values).all() and
-                times[-1] <= duration+.00001, "invalid LANM keys")
+                times[-1] <= duration, "invalid LANM keys")
         if target == 3:
             require(values.min() >= 0 and values.max() <= 1, "invalid morph weights")
         result[key] = track(times, values, ("", "STEP", "LINEAR", "CUBICSPLINE")[mode],
@@ -131,8 +145,8 @@ def decoded_tracks(scene, data):
 
 
 def body_palette(check, scene, bound):
-    # The body publisher extracts joint ancestors and runtime sockets. Props
-    # and the item assembly are measured in the source scene separately.
+    # Source-only socket and probe motion must also agree with the runtime pose.
+    # Only the LMS2 joint list can authorize a packed transform track.
     palette = set()
     roots = scene.body_joints(check.c["body_meshes"], effective=False) | set(bound)
     roots.update(p["node"] for p in check.c["probes"].values())
@@ -144,19 +158,18 @@ def body_palette(check, scene, bound):
         while node is not None and node not in palette:
             palette.add(node)
             node = scene.parents[node]
-    morph_nodes = {n for n, _ in scene.morphs.values() if n in check.c["body_meshes"]}
-    return palette, morph_nodes
+    return palette
 
 
-def compare_tracks(check, scene, pose, packed, palette, morph_nodes):
+def compare_tracks(check, scene, pose, packed, mesh, palette):
     """Rebuild the runtime pose with source item, helper and prop tracks intact."""
     combined = {}
-    changed = False
+    changed = mesh.defaults_changed
     times = pose.frames / pose.rate
     for key in sorted(packed.keys() | pose.tracks.keys()):
         node, path = key
         if key not in packed and node not in palette and not (
-                path == "weights" and node in morph_nodes):
+                path == "weights" and node == mesh.morph_node):
             combined[key] = pose.tracks[key]
             continue
         default = scene.trs[node][path]
@@ -169,7 +182,7 @@ def compare_tracks(check, scene, pose, packed, palette, morph_nodes):
             t = np.union1d(t, (t[1:]+t[:-1])/2)
         original = pose.tracks.get(key)
         a = original[1](t) if original else default
-        b = other[1](t) if other else default
+        b = other[1](t) if other else mesh.runtime.trs[node][path]
         diff = np.abs(a-b).max(axis=-1)
         if path == "rotation":
             diff = np.minimum(diff, np.abs(a+b).max(axis=-1))
@@ -180,7 +193,8 @@ def compare_tracks(check, scene, pose, packed, palette, morph_nodes):
             check.fail("component error <= 0.0002", float(np.max(diff)), field=f"{node}.{path}",
                        part=node, cause="packed "+path, scope=check.c["inputs"]["manifest"])
     if changed:
-        return Pose(scene, check.clip, pose.rate, pose.frames[0], pose.frames[-1], tracks=combined)
+        return Pose(mesh.runtime, check.clip, pose.rate, pose.frames[0], pose.frames[-1],
+                    tracks=combined)
     return None
 
 
@@ -282,19 +296,19 @@ def _from_qframe(qf):
     return p, q / norm(q)
 
 
+def _quantize_length(value):
+    require(abs(value) <= 2000, "rig length outside quantization range")
+    magnitude = math.floor(abs(float(value)) * RIG_UNIT + .5)
+    return -magnitude if value < 0 else magnitude
+
+
 def _quantize_frame(frame):
     p, q = frame
     q = q / norm(q)
     if (q[3] < 0 or (q[3] == 0 and (q[0] < 0 or (q[0] == 0 and (q[1] < 0 or (q[1] == 0 and q[2] < 0)))))):
         q = -q
 
-    def qround(v):
-        # Match C++ std::llround (half away from zero).
-        s = v * RIG_UNIT
-        return int(math.floor(s + 0.5)) if s >= 0 else -int(math.floor(-s + 0.5))
-
-    return [qround(float(p[0])), qround(float(p[1])), qround(float(p[2])),
-            qround(float(q[0])), qround(float(q[1])), qround(float(q[2])), qround(float(q[3]))]
+    return [_quantize_length(v) for v in (*p, *q)]
 
 
 def _decompose_rigid_mat(m):
@@ -442,10 +456,12 @@ def decode_lmesh(data):
                     next_retained[j] = True
                 retained = next_retained
                 tri_counts.append(li_count // 3)
-                lods.append(SimpleNamespace(slots=slots, verts=lverts, indices=lindices))
+                lods.append(SimpleNamespace(slots=slots, verts=lverts, indices=lindices,
+                                            deltas=np.empty((0, lv_count, 6), dtype="<f4")))
             require(_valid_skin_chain(role, tri_counts), "invalid LMS2 triangle progression")
     morph_signature = None
     morph_targets = []
+    deltas = np.empty((0, v_count, 6), dtype="<f4")
     if version == 3:
         require(offset + 4 <= len(data), "truncated LMS2 morph header")
         target_count, = struct.unpack_from("<I", data, offset)
@@ -469,12 +485,20 @@ def decode_lmesh(data):
             raw_names.append(raw_name)
             morph_targets.append((text, weight))
         morph_signature = identity(b"".join(raw_names).decode("ascii"))
-        deltas = np.frombuffer(data, "<f4", target_count * total_verts * 6, offset)
-        require(np.isfinite(deltas).all(), "non-finite LMS2 morph delta")
-        offset += target_count * total_verts * 24
+        # The publisher writes levels first, then target-major streams within each level.
+        def read_deltas(count):
+            nonlocal offset
+            values = np.frombuffer(data, "<f4", target_count * count * 6, offset)
+            require(np.isfinite(values).all(), "non-finite LMS2 morph delta")
+            offset += values.nbytes
+            return values.reshape(target_count, count, 6)
+
+        deltas = read_deltas(v_count)
+        for lod in lods:
+            lod.deltas = read_deltas(len(lod.verts))
     require(offset == len(data), "trailing LMS2 bytes")
     return SimpleNamespace(
-        version=version, verts=verts, indices=indices, joints=joints,
+        version=version, verts=verts, indices=indices, joints=joints, deltas=deltas,
         joints_bytes=joints_bytes, lods=lods,
         bounding_sphere=(np.array([bx, by, bz], dtype=float), float(br)),
         morph_signature=morph_signature, morph_targets=morph_targets,
@@ -488,7 +512,8 @@ def _mesh_world_matrices(joints):
         local[:3, :3] = rotation(joint.q) * joint.s
         local[:3, 3] = joint.t
         mat = local if joint.parent < 0 else world[joint.parent] @ local
-        require(np.isfinite(mat).all(), "LMS2 skeleton pose overflow")
+        require(np.max(abs(local)) <= MAX_TRANSFORM and np.max(abs(mat)) <= MAX_TRANSFORM,
+                "transform outside physical precision range")
         world.append(mat)
     return world
 
@@ -520,22 +545,245 @@ def _compute_remap(joints, bindings, retain):
     return remap
 
 
-def _actor_bind_world(scene):
-    world = {}
+def _surface(points, joints, weights, deltas, *, merge=False):
+    """Keep deformation inputs attached to oriented triangle corners through matching."""
+    slots = joints.reshape(-1, 4).astype(np.intp)
+    weights = weights.reshape(-1, 4).astype(np.int32)
+    if merge:
+        # Reduced palettes collapse multiple source joints onto one retained ancestor.
+        for i in range(1, 4):
+            for j in range(i):
+                same = slots[:, i] == slots[:, j]
+                weights[same, j] += weights[same, i]
+                weights[same, i] = 0
+    slots[weights == 0] = 256
+    order = slots.argsort(axis=1)
+    slots = np.take_along_axis(slots, order, axis=1)
+    weights = np.take_along_axis(weights, order, axis=1)
+    require(not ((slots[:, 1:] == slots[:, :-1]) & (slots[:, 1:] != 256)).any(),
+            "repeated published skin influence")
+    slots[weights == 0] = 0
+    return np.column_stack((points.reshape(-1, 3), slots, weights,
+                            deltas.reshape(len(slots), -1)))
 
-    def build(name):
-        if name not in world:
-            trs = scene.trs[name]
-            local = np.eye(4, dtype=float)
-            local[:3, :3] = rotation(trs["rotation"]) * trs["scale"]
-            local[:3, 3] = trs["translation"]
-            parent = scene.parents[name]
-            world[name] = local if parent is None else build(parent) @ local
-        return world[name]
 
-    for name in scene.nodes:
-        build(name)
-    return world
+def _actor_surface(scene, name, joint_ids, remap, targets):
+    node = scene.nodes[name]
+    mesh = scene.doc["meshes"][node["mesh"]]
+    points = scene.triangles(name, skinned=True)
+    deltas = np.zeros((len(points), 3, len(targets), 6))
+    if "weights" in scene.trs[name]:
+        require(mesh.get("extras", {}).get("targetNames") == [t for t, _ in targets],
+                "published mesh morph targets disagree with actor")
+        for owner in (mesh, node):
+            if "weights" in owner:
+                values = owner["weights"]
+                require(isinstance(values, list) and len(values) == len(targets) and
+                        all(type(x) in (int, float) and 0 <= x <= 1 for x in values),
+                        "invalid actor morph defaults")
+        require(np.array_equal(scene.trs[name]["weights"].astype("<f4"),
+                               [w for _, w in targets]), "published morph defaults disagree")
+        require(all(t and set(t) <= {"POSITION", "NORMAL"} for p in mesh["primitives"]
+                    for t in p.get("targets", [])), "unsupported body morph attribute")
+        positions = (scene.bends[name][:, None] if name in scene.bends
+                     else scene.morph_deltas[name])
+        deltas[..., :3] = positions.swapaxes(1, 2)
+        deltas[..., 3:] = scene.morph_normals[name].swapaxes(1, 2)
+    if name in scene.skin_data:
+        names, _, indices, _ = scene.skin_data[name]
+        slots = np.array([joint_ids[n] for n in names])[indices]
+        weights = scene.skin_bytes[name]
+    else:
+        # A rigid actor piece is one full-weight joint in the published rest basis.
+        world = scene.bind_world[name]
+        points = points @ world[:3, :3].T + world[:3, 3]
+        if len(targets):
+            deltas[..., :3] = deltas[..., :3] @ world[:3, :3].T
+            deltas[..., 3:] = deltas[..., 3:] @ np.linalg.inv(world[:3, :3])
+        slots = np.full((*points.shape[:2], 4), joint_ids[name])
+        weights = np.broadcast_to([255, 0, 0, 0], slots.shape)
+    return _surface(points, remap[slots], weights, deltas.astype("<f4"), merge=True)
+
+
+def _match_level(scene, names, mesh, level, joint_ids):
+    slots = getattr(level, "slots", tuple(range(len(mesh.joints))))
+    remap = np.empty(len(mesh.joints), dtype=np.intp)
+    for i, joint in enumerate(mesh.joints):
+        remap[i] = i if i in slots else remap[joint.parent]
+    count = len(level.indices)
+    width = 11 + 6*len(mesh.morph_targets)
+    require(sum(3*len(scene.geometry[n]) for n in names) == count,
+            "published mesh geometry disagrees with actor body")
+    require(count*width*8*4 <= MAX_EXPANDED_BYTES, "published corner matching byte limit")
+    actor = np.concatenate([_actor_surface(scene, n, joint_ids, remap, mesh.morph_targets)
+                            for n in names])
+    indices = level.indices
+    v = level.verts[indices]
+    published = _surface(v["pos"], np.asarray(slots)[v["joints"]], v["weights"],
+                         level.deltas[:, indices].swapaxes(0, 1))
+    # Skin bytes and float32 target deltas are exact. Only base geometry has a tolerance.
+    tolerance = np.zeros(width)
+    tolerance[:3] = 1e-4
+
+    def match(columns):
+        return match_triangles(actor.reshape(-1, 3, width)[..., :columns],
+                               published.reshape(-1, 3, width)[..., :columns],
+                               tolerance[:columns])
+
+    order = match(width)
+    if order is None:
+        require(match(3) is not None, "published mesh geometry disagrees with actor body")
+        require(width > 11 and match(11) is not None, "published skin influences disagree")
+        raise Invalid("published morph deltas disagree")
+    return actor, published[order]
+
+
+def _skin_surface(corners, palette, morph):
+    """Morph in model space first, then skin all frames in this batch."""
+    points = np.broadcast_to(corners[:, :3], (len(palette), len(corners), 3))
+    if morph.shape[1]:
+        deltas = corners[:, 11:].reshape(len(corners), -1, 6)
+        points = points + np.einsum("ft,vtc->fvc", morph, deltas[..., :3])
+    return skin_points(points, palette, corners[:, 3:7].astype(np.intp), corners[:, 7:11]/255)
+
+
+def _morph_weights(values):
+    # AnimationRuntime quantizes both defaults and animated values to UNORM8.
+    values = np.asarray(values, dtype="<f4").astype(float)
+    require(((values >= 0) & (values <= 1)).all(), "invalid body morph weights")
+    return np.floor(values*255 + .5)/255
+
+
+def _check_surface_motion(check, mesh, scene, clip, packed):
+    """Compare the same corners throughout both clips on a common sampling grid."""
+    original = scene.tracks(clip)
+    require(not any((n, "weights") in original for n in mesh.lower_morphs),
+            "independent body LOD morph track")
+    source = Pose(scene, clip, 240, tracks=original, extra_keys=(k for k, _ in packed.values()))
+    runtime = Pose(mesh.runtime, clip, 240, tracks=packed,
+                   extra_keys=(k for k, _ in original.values()))
+    require(np.array_equal(source.frames, runtime.frames), "inconsistent clip sampling")
+    if mesh.morph_node is None:
+        a = b = np.empty((len(source.frames), 0))
+    else:
+        a = _morph_weights(source.get(mesh.morph_node, "weights"))
+        b = _morph_weights(runtime.get(mesh.morph_node, "weights"))
+    # Limit temporary gathers independent of vertex and sample counts.
+    for actor, published in mesh.surfaces:
+        step = max(1, 65536 // max(len(actor), len(mesh.nodes)))
+        for start in range(0, len(source.frames), step):
+            frames = slice(start, start+step)
+            left = np.stack([source.world(n)[frames] for n in mesh.nodes], axis=1)
+            right = np.stack([runtime.world(n)[frames] for n in mesh.nodes], axis=1)
+            left = left @ mesh.actor_inverse
+            right = right @ mesh.inverse
+            for first in range(0, len(actor), 65536):
+                corners = slice(first, first+65536)
+                expected = _skin_surface(actor[corners], left, a[frames])
+                actual = _skin_surface(published[corners], right, b[frames])
+                error = float(abs(actual-expected).max())
+                if error > .0002:
+                    check.fail("posed body component error <= 0.0002", error,
+                               field=clip+".geometry", cause="published skin motion")
+                    return
+
+
+def _check_bounds(mesh, level, palette, posed):
+    """The publisher bounds every bind vertex and all simultaneous target displacements."""
+    v = level.verts
+    slots = np.asarray(getattr(level, "slots", tuple(range(len(mesh.joints)))))
+    joints = slots[v["joints"]]
+    weights = v["weights"].astype(float)/255
+    base = skin_points(v["pos"].astype(float), palette, joints, weights)
+    for points in (base[level.indices], posed):
+        a, b, c = points.reshape(-1, 3, 3).transpose(1, 0, 2)
+        require((norm(np.cross(b-a, c-a)) > 1e-13).any(),
+                "published mesh has no non-degenerate triangles")
+    if level is not mesh:
+        a, b, c = v["pos"][level.indices].astype(float).reshape(-1, 3, 3).transpose(1, 0, 2)
+        require((norm(np.cross(b-a, c-a)) > 1e-13).any(),
+                "published mesh LOD has no non-degenerate triangles")
+    low, high = base.copy(), base.copy()
+    linear = palette.copy()
+    linear[:, :3, 3] = 0
+    for delta in level.deltas:
+        offset = skin_points(delta[:, :3].astype(float), linear, joints, weights)
+        low += np.minimum(offset, 0)
+        high += np.maximum(offset, 0)
+    center, radius = mesh.bounding_sphere
+    farthest = np.maximum(abs(low-center), abs(high-center))
+    require(float(norm(farthest).max()) <= radius + 1e-3,
+            "LMS2 bounding sphere does not enclose geometry")
+
+
+def _match_body(check, scene, mesh, joint_nodes, mesh_world):
+    body = check.c["body_meshes"]
+    joint_ids = {n: i for i, n in enumerate(joint_nodes)}
+    levels = [[] for _ in range(1 + len(mesh.lods))]
+    actor_inverse = np.tile(np.eye(4), (len(joint_nodes), 1, 1))
+    inverse = np.stack([j.inv_bind for j in mesh.joints])
+    for name in body:
+        node = scene.nodes[name]
+        extras = scene.doc["meshes"][node["mesh"]].get("extras", {})
+        level = extras.get("body_lod", 0)
+        require(_int_in(level, 0, len(mesh.lods)), "actor body LOD missing from publication")
+        levels[level].append(name)
+        if name in scene.skin_data:
+            names, bind, _, _ = scene.skin_data[name]
+            slots = [joint_ids[n] for n in names]
+            require(len(set(names)) == len(names) and np.array_equal(bind, inverse[slots]),
+                    "published inverse bind disagrees with actor")
+            actor_inverse[slots] = bind
+        else:
+            slot = joint_ids[name]
+            world = scene.bind_world[name]
+            require(np.allclose(world @ inverse[slot], np.eye(4), atol=1e-6, rtol=0),
+                    "published inverse bind disagrees with actor")
+            actor_inverse[slot] = np.linalg.inv(world)
+    require(all(levels), "missing actor geometry for published body LOD")
+    mesh.morph_node = None
+    mesh.morphs = {}
+    mesh.lower_morphs = set()
+    mesh.surfaces = []
+    mesh.actor_inverse = actor_inverse
+    mesh.inverse = inverse
+    mesh.nodes = joint_nodes
+    defaults = np.asarray([w for _, w in mesh.morph_targets])
+    rest = np.stack([scene.bind_world[n] for n in joint_nodes])
+    actor_palette = (rest @ actor_inverse)[None]
+    palette = (np.stack(mesh_world) @ inverse)[None]
+    for index, (names, level) in enumerate(zip(levels, [mesh, *mesh.lods])):
+        morphs = [n for n in names if "weights" in scene.trs[n]]
+        require(len(morphs) == int(bool(mesh.morph_targets)),
+                "published mesh morph targets disagree with actor")
+        source, published = _match_level(scene, names, mesh, level, joint_ids)
+        if index:
+            mesh.lower_morphs.update(morphs)
+        elif morphs:
+            mesh.morph_node = morphs[0]
+            binding = mesh.morph_node, len(defaults)
+            require(scene.morphs.get(mesh.morph_signature) == binding,
+                    "ambiguous published morph binding")
+            mesh.morphs[mesh.morph_signature] = binding
+        mesh.surfaces.append((source, published))
+        weights = _morph_weights(defaults[None])
+        posed = _skin_surface(published, palette, weights)
+        expected = _skin_surface(source, actor_palette, weights)
+        require(np.allclose(posed, expected, rtol=0, atol=1e-4),
+                "published mesh geometry disagrees with actor body")
+        _check_bounds(mesh, level, palette[0], posed)
+    # Use published defaults for untracked components without changing the review scene.
+    runtime = copy(scene)
+    runtime.trs = scene.trs.copy()
+    for node, joint in zip(joint_nodes, mesh.joints):
+        runtime.trs[node] = dict(scene.trs[node], translation=joint.t, rotation=joint.q,
+                                 scale=joint.s)
+    if mesh.morph_node is not None:
+        runtime.trs[mesh.morph_node] = dict(runtime.trs[mesh.morph_node], weights=defaults)
+    mesh.runtime = runtime
+    mesh.defaults_changed = any(
+        not np.array_equal(scene.trs[n][k].astype("<f4"), runtime.trs[n][k].astype("<f4"))
+        for n in joint_nodes for k in ("translation", "rotation", "scale"))
 
 
 def _verify_published_mesh(check, lmesh, doc, scene):
@@ -559,6 +807,7 @@ def _verify_published_mesh(check, lmesh, doc, scene):
                     "published mesh joint hierarchy disagrees with actor")
             joint_paths.append(joint_paths[joint.parent] + "/" + node)
         else:
+            require(scene.parents[node] is None, "published skeleton omits actor ancestor")
             joint_paths.append(node)
         joint_nodes.append(node)
         trs = scene.trs[node]
@@ -609,56 +858,7 @@ def _verify_published_mesh(check, lmesh, doc, scene):
         if "skin" not in scene.nodes[body_name]:
             required_joints.add(body_name)
     require(required_joints <= joint_set, "published mesh missing actor body joints")
-    if lmesh.morph_signature is not None:
-        require(lmesh.morph_signature in scene.morphs and
-                scene.morphs[lmesh.morph_signature][1] == len(lmesh.morph_targets),
-                "published mesh morph targets disagree with actor")
-    # Evaluate LMS2 LOD 0 skinned bind geometry and compare against actor body_meshes.
-    palette = np.stack([mesh_world[i] @ joints[i].inv_bind for i in range(len(joints))])
-    pos = lmesh.verts["pos"].astype(float)
-    vjoints = lmesh.verts["joints"]
-    vweights = lmesh.verts["weights"].astype(float) / 255.0
-    skinned = np.zeros_like(pos)
-    for lane in range(4):
-        m = palette[vjoints[:, lane]]
-        xyz = (m[:, :3, :3] @ pos[:, :, None])[:, :, 0] + m[:, :3, 3]
-        skinned += xyz * vweights[:, lane, None]
-    require(np.isfinite(skinned).all(), "non-finite LMS2 skinned bind geometry")
-    center, radius = lmesh.bounding_sphere
-    require(float(norm(skinned - center).max()) <= radius + 1e-3,
-            "LMS2 bounding sphere does not enclose geometry")
-    lmesh_tris = skinned[lmesh.indices].reshape(-1, 3, 3)
-    a, b_v, c_v = lmesh_tris.transpose(1, 0, 2)
-    lmesh_valid = norm(np.cross(b_v - a, c_v - a)) > 1e-13
-    require(lmesh_valid.any(), "published mesh has no non-degenerate triangles")
-    lmesh_tris = lmesh_tris[lmesh_valid]
-    for lod in lmesh.lods:
-        lpos = lod.verts["pos"].astype(float)
-        lpts = lpos[lod.indices].reshape(-1, 3, 3)
-        la, lb, lc = lpts.transpose(1, 0, 2)
-        require((norm(np.cross(lb - la, lc - la)) > 1e-13).any(),
-                "published mesh LOD has no non-degenerate triangles")
-    actor_world = _actor_bind_world(scene)
-    actor_pieces = []
-    for body_name in check.c["body_meshes"]:
-        tri = scene.morphed(body_name)
-        if body_name in scene.skin_data:
-            snames, sbind, sjoints, sweights = scene.skin_data[body_name]
-            mats = np.stack([actor_world[n] for n in snames]) @ sbind
-            out = np.zeros_like(tri)
-            for lane in range(4):
-                m = mats[sjoints[:, :, lane]]
-                xyz = (m[:, :, :3, :3] @ tri[..., None])[..., 0] + m[:, :, :3, 3]
-                out += xyz * sweights[:, :, lane, None]
-            actor_pieces.append(out)
-        else:
-            m = actor_world[body_name]
-            actor_pieces.append(tri @ m[:3, :3].T + m[:3, 3])
-    actor_tris = np.concatenate(actor_pieces)
-    aa, ab, ac = actor_tris.transpose(1, 0, 2)
-    actor_tris = actor_tris[norm(np.cross(ab - aa, ac - aa)) > 1e-13]
-    require(same_triangles(lmesh_tris, actor_tris, tol=1e-4),
-            "published mesh geometry disagrees with actor body")
+    _match_body(check, scene, lmesh, joint_nodes, mesh_world)
     return joint_nodes
 
 
@@ -718,34 +918,114 @@ def _verify_root_paths(directory, stem, entries, doc, clip_hashes):
         seen_actions.add(action_path)
         clip = defn.get("clip", "")
         if "clip" in defn:
-            require(isinstance(clip, str) and bool(clip) and clip not in seen_clips,
-                    "invalid or duplicate root path clip")
+            require(isinstance(clip, str) and 0 < len(clip) <= 64 and clip[-1] not in ". " and
+                    all(c.isascii() and (c.isalnum() or c in "_-. ") for c in clip) and
+                    clip not in seen_clips, "invalid or duplicate root path clip")
             seen_clips.add(clip)
         require(entry["file"] == f"{stem}root_path_{action_path}.json",
                 "root path file name disagrees with action_path")
         expected_steps = _root_path_steps(action_path, defn["loop"], defn["knots"])
         child = directory / entry["file"]
         action_set.listed(directory, entry)
-        raw = child.read_bytes()
-        baked = decode(raw)
-        require(isinstance(baked, dict) and
-                set(baked) == {"action_path", "authority_sha256", "clip", "clip_sha256",
-                               "loop", "schema", "steps", "ticks"} and
-                baked["schema"] == ROOT_PATH_SCHEMA and
-                baked["action_path"] == action_path and
-                baked["loop"] is defn["loop"] and
-                baked["ticks"] == len(expected_steps) and
-                baked["steps"] == expected_steps and
-                baked["clip"] == clip and
-                baked["authority_sha256"] == doc["authority_sha256"] and
-                raw == _canonical_bytes(baked),
-                "baked root path disagrees with manifest or companion")
+        digest = ""
         if clip:
             clip_file = stem + clip + ".lanim"
-            require(clip_hashes.get(clip_file) == baked["clip_sha256"],
-                    "baked root path clip digest mismatch")
+            require(clip_file in clip_hashes, "root path clip missing from manifest")
+            digest = clip_hashes[clip_file]
+            _, _, duration = _clip_header((directory / clip_file).read_bytes())
+            require(abs(duration*30 - len(expected_steps)) <= .001,
+                    "root path duration disagrees with bound clip")
+        expected = dict(action_path=action_path, authority_sha256=doc["authority_sha256"],
+                        clip=clip, clip_sha256=digest, loop=defn["loop"], schema=ROOT_PATH_SCHEMA,
+                        steps=expected_steps, ticks=len(expected_steps))
+        require(child.read_bytes() == _canonical_bytes(expected),
+                "baked root path disagrees with manifest or companion")
+
+
+def _check_authority(rig):
+    """Reconstruct the fields derived by RigCompanion from quantized rest frames."""
+    roles, chains = rig["roles"], rig["chains"]
+    world = []
+    for role in roles:
+        local = _from_qframe(role["local"])
+        world.append(_compose_frame(world[role["parent"]], local) if world else local)
+        x = world[-1][0][0]
+        require(role["side"] == "none" or
+                (x >= -.01 if role["side"] == "left" else x <= .01), "wrong role side")
+
+    by_id = {r["id"]: i for i, r in enumerate(roles)}
+    eyes = []
+    if "eye" in by_id:
+        eyes = [by_id["eye"]]
+    elif "eye.l" in by_id and "eye.r" in by_id:
+        eyes = [by_id["eye.l"], by_id["eye.r"]]
+    origin = np.mean([world[i][0] for i in eyes], axis=0) if eyes else np.zeros(3)
+    require(eyes == rig["eye_roles"], "derived eye roles disagree")
+    require([_quantize_length(v) for v in origin] == rig["view_origin"],
+            "derived view origin disagrees")
+
+    protected = {0, *eyes}
+    supports, wings = [], []
+    for chain in chains:
+        indices = chain["roles"]
+        protected.update(indices)
+        side = roles[indices[0]]["side"]
+        if chain["kind"] == "limb":
+            require(len(indices) >= 2 and all(
+                abs(math.hypot(*v)/RIG_UNIT - 1) <= 1e-5
+                for v in (chain["pole"], chain["plane"][:3])), "invalid limb pole or plane")
+            if chain["support"]:
+                supports.append(side)
         else:
-            require(baked["clip_sha256"] == "", "unexpected clip digest on clip-free root path")
+            require(not chain["support"] and not any(chain["pole"] + chain["plane"]),
+                    "non-limb support, pole or plane")
+            if chain["kind"] == "wing" and len(indices) >= 2:
+                wings.append(side)
+        length = sum(norm(world[a][0] - world[b][0]) for a, b in zip(indices, indices[1:]))
+        reach = _quantize_length(length) + chain["extent"]
+        require(chain["reach"] == reach and (reach > 0 or len(indices) == 1),
+                "invalid derived chain reach")
+    for socket in rig["sockets"]:
+        protected.add(socket["role"])
+        reach = 0
+        if socket["chain"] >= 0:
+            chain = chains[socket["chain"]]
+            at, _ = _compose_frame(world[socket["role"]], _from_qframe(socket["local"]))
+            reach = _quantize_length(norm(at - world[chain["roles"][0]][0]))
+            require(reach <= chain["reach"], "socket beyond chain reach")
+        require(socket["reach"] == reach, "derived socket reach disagrees")
+    for i in range(len(roles)-1, 0, -1):
+        if i in protected:
+            protected.add(roles[i]["parent"])
+    require(sorted(protected) == rig["protected"], "derived protected roles disagree")
+
+    pairs = rig["filter"]
+    require(all(a < b for a, b in zip(pairs, pairs[1:])) and
+            all(roles[b]["parent"] in (a, roles[a]["parent"]) for a, b in pairs),
+            "non-adjacent or unordered self filter")
+    require(len({g["id"] for g in rig["gait"]}) == len(rig["gait"]), "duplicate gait")
+    for group in rig["gait"]:
+        indices = [s[0] for s in group["supports"]]
+        require(len(set(indices)) == len(indices) and all(chains[i]["support"] for i in indices),
+                "invalid gait supports")
+
+    caps = rig["capabilities"]
+    require(set(caps) <= PLANS[rig["plan"]], "capability unavailable to rig plan")
+    if "view" in caps:
+        require(len(eyes) == 1 or [roles[i]["side"] for i in eyes] == ["left", "right"],
+                "view needs an eye frame or sided eye pair")
+    if "item_use" in caps:
+        require(any(s["kind"] == "grip" for s in rig["sockets"]), "item use needs grip socket")
+    for capability, count in (("gait.biped", 1), ("gait.quadruped", 2)):
+        if capability in caps:
+            require(sorted(supports) == ["left"]*count + ["right"]*count and
+                    any(len(g["supports"]) >= 2*count for g in rig["gait"]),
+                    "missing gait supports")
+    if "lift" in caps:
+        require(wings.count("left") == wings.count("right") == 1, "missing functional wings")
+    if "swim" in caps:
+        require(any(c["kind"] == "spine" and len(c["roles"]) >= 3 for c in chains),
+                "missing swim spine")
 
 
 def rig_roles(doc, raw_bytes=None):
@@ -786,7 +1066,7 @@ def rig_roles(doc, raw_bytes=None):
         parent = role["parent"]
         is_virtual = role["virtual"]
         require(type(is_virtual) is bool and
-                (parent == -1 and not is_virtual if not i else
+                (_int_in(parent, -1, -1) and not is_virtual if not i else
                  _int_in(parent, 0, i - 1) and not roles[parent]["virtual"]),
                 "invalid role hierarchy")
         _qframe(role["local"])
@@ -898,6 +1178,7 @@ def rig_roles(doc, raw_bytes=None):
     require(isinstance(rig["eye_roles"], list) and len(rig["eye_roles"]) <= 2 and
             all(_int_in(r, 0, len(roles) - 1) for r in rig["eye_roles"]), "invalid eye_roles")
     require(_strictly_ascending(rig["protected"], len(roles)), "invalid protected roles")
+    _check_authority(rig)
     visual = doc["visual"]
     require(isinstance(visual, dict) and
             set(visual) == {"bindings", "lods", "mask_version", "masks", "path_version"} and
@@ -916,7 +1197,7 @@ def rig_roles(doc, raw_bytes=None):
                 b["role"] > last_role and
                 _int_in(b["joint"], 0, pins["joint_count"] - 1) and b["joint"] not in seen_joints and
                 _int_in(b["hash"], 0, 0xFFFFFFFF) and
-                isinstance(b["path"], str) and 0 < len(b["path"]) <= 512,
+                isinstance(b["path"], str) and 0 < len(b["path"].encode("utf-8")) <= 512,
                 "invalid visual binding")
         last_role = b["role"]
         seen_joints.add(b["joint"])
@@ -1001,12 +1282,12 @@ def companion_nodes(check, doc, scene, sockets, joint_nodes, used):
         require(scene.ancestor(key, anchor), "socket outside bound role")
         targets.add(key)
         actual_offset, actual_rot = socket_rest(scene, key, anchor)
-        if not np.allclose(expected_offset, actual_offset, atol=2e-6, rtol=0):
+        if not np.allclose(expected_offset, actual_offset, atol=1e-6, rtol=0):
             check.fail(expected_offset.tolist(), actual_offset.tolist(),
                        field=check.field + ".offset_m")
         if float(expected_rot @ actual_rot) < 0:
             actual_rot = -actual_rot
-        if not np.allclose(expected_rot, actual_rot, atol=2e-6, rtol=0):
+        if not np.allclose(expected_rot, actual_rot, atol=1e-6, rtol=0):
             check.fail(expected_rot.tolist(), actual_rot.tolist(),
                        field=check.field + ".rotation")
     return targets, role_nodes
@@ -1042,6 +1323,7 @@ def validate_manifest(check, document):
     check.focus(filename, "$")
     path = Snapshot(check.files, filename)
     manifest_raw = path.read_bytes()
+    require(len(manifest_raw) <= 1 << 20, "oversized kit manifest")
     manifest = decode(manifest_raw)
     require(isinstance(manifest, dict) and
             set(manifest) == {"clips", "companion", "mesh", "rig_source_sha256",
@@ -1083,6 +1365,7 @@ def validate_manifest(check, document):
     companion = directory / companion_entry["file"]
     check.focus(companion.path.as_posix(), "authority")
     companion_raw = companion.read_bytes()
+    require(len(companion_raw) <= 1 << 20, "oversized companion")
     doc = decode(companion_raw)
     rig = rig_roles(doc, companion_raw)
     require(companion_entry["authority_sha256"] == doc["authority_sha256"] and
@@ -1112,19 +1395,18 @@ def validate_manifest(check, document):
     expected = set(c["body_clips"]) | {clip for _, _, _, clip in clips(c)}
     check.equal(sorted(stem+n+".lanim" for n in expected), sorted(names),
                 field="clips", file=filename)
-    palette, morphs = body_palette(check, scene, bound)
+    palette = body_palette(check, scene, bound) | set(joint_nodes)
     packed = {}
     actions = {clip for _, _, _, clip in clips(c)}
     for name in names:
         child = directory / name
         check.focus(child.path.as_posix(), "tracks", "publication")
-        tracks = decoded_tracks(scene, child.read_bytes())
-        require(all(node in (morphs if path == "weights" else palette)
-                    for node, path in tracks), "LANM track outside body palette")
+        tracks = decoded_tracks(lmesh, child.read_bytes())
         clip = name[len(stem):-len(".lanim")]
+        _check_surface_motion(check, lmesh, scene, clip, tracks)
         if clip in actions:
             packed[clip] = tracks
-    return directory, stem, rig, role_nodes, packed, palette, morphs
+    return directory, stem, rig, role_nodes, packed, lmesh, palette
 
 
 def pivot_frame(check, pose, part, active, frame):
@@ -1296,7 +1578,7 @@ def action_set_rule(check):
     if canonical(source) != canonical({k: v for k, v in document.items() if k != "manifest_sha256"}):
         check.fail("source matches published actions", "action metadata changed", field="entries")
     publication = validate_manifest(check, document)
-    directory, stem, (roles, sockets, allowed), role_nodes, packed, palette, morphs = publication
+    directory, stem, (roles, sockets, allowed), role_nodes, packed, lmesh, palette = publication
     scene = check.scene("actor")
     families = {}
     rows = {}
@@ -1377,7 +1659,7 @@ def action_set_rule(check):
                             "style hit frames disagree")
             path = directory / (stem+clip+".lanim")
             check.focus(path.path.as_posix(), "tracks", name)
-            runtime = compare_tracks(check, scene, pose, packed[clip], palette, morphs)
+            runtime = compare_tracks(check, scene, pose, packed[clip], lmesh, palette)
             if runtime is not None:
                 for measure in (contacts, holds, motion, props):
                     check.focus(path.path.as_posix(), "tracks", name)

@@ -1163,8 +1163,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${CMAKE_SOURCE_DIR}/tools/assets/test_item_admission.py")
     add_test(NAME ItemContractPublication COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/tools/assets/test_item_submission.py")
+    add_test(NAME ItemContractPublisher COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/assets/test_item_publisher.py"
+        --processor "$<TARGET_FILE:asset_processor>")
     set_tests_properties(ItemContractAdmission ItemContractIndex ItemContractRules
-        ItemContractEvidence ItemContractPublication PROPERTIES
+        ItemContractEvidence ItemContractPublication ItemContractPublisher PROPERTIES
         LABELS "tools" TIMEOUT 120 ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
 endif()
 add_test(NAME AudioDependencyRecord COMMAND "${Python3_EXECUTABLE}" -I -B

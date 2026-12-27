@@ -356,8 +356,27 @@ def assemble_companion(authority, visual, pins):
     return doc, canonical_bytes(doc)
 
 
+def refresh_publication(root, manifest=None):
+    """Re-pin all affected layers after replacing a generation or its actor."""
+    contract = load(root/"bell.json")
+    inputs = contract["inputs"]
+    if manifest is not None:
+        (root/inputs["manifest"]).write_bytes(canonical_bytes(manifest))
+    actions = load(root/inputs["actions"])
+    actions["manifest_sha256"] = digest(root/inputs["manifest"])
+    save(root/inputs["actions"], actions)
+    wiring = load(root/inputs["wiring"])
+    for role in ("actor", "actions", "actions_source", "manifest"):
+        value = digest(root/inputs[role])
+        wiring["assets"][role] = value
+        contract[role+"_sha256"] = value
+    save(root/"bell.json", contract)
+    wiring["contract_sha256"] = digest(root/"bell.json")
+    save(root/inputs["wiring"], wiring)
+
+
 def packed_hand(root, drift=0, alternate=False):
-    """Genuine RigCompanion.cpp publisher manifest, companion, LMS2 mesh and LANM clips."""
+    """Synthetic generation for targeted binary and metadata mutations."""
     def listed(name):
         path = root/name
         return {"bytes": path.stat().st_size, "file": name, "sha256": digest(path)}
@@ -509,6 +528,96 @@ def write_glb(path, doc, blob):
     path.write_bytes(struct.pack("<4sIIII", b"glTF", 2, 28+len(text)+len(blob),
                                  len(text), 0x4e4f534a) + text +
                      struct.pack("<I4s", len(blob), b"BIN\0") + blob)
+
+
+def skinned_hand(root, *, publisher_source=None):
+    """Author a shared skin with remapped joints, two shape keys and a named weights track."""
+    import numpy as np
+
+    actor = root/"hand.glb"
+    data = actor.read_bytes()
+    size, = struct.unpack_from("<I", data, 12)
+    doc = json.loads(data[20:20+size])
+    blob = bytearray(data[28+size:])
+
+    def stream(rows, kind="VEC3", dtype="<f4"):
+        values = np.asarray(rows, dtype=dtype)
+        view = len(doc["bufferViews"])
+        doc["bufferViews"].append(dict(buffer=0, byteOffset=len(blob), byteLength=values.nbytes))
+        blob.extend(values.tobytes())
+        blob.extend(bytes(-len(blob) % 4))
+        component = {"<f4": 5126, "u1": 5121, "<u4": 5125}[dtype]
+        doc["accessors"].append(dict(bufferView=view, count=len(values), type=kind,
+                                     componentType=component))
+        return len(doc["accessors"])-1
+
+    nodes = {n["name"]: i for i, n in enumerate(doc["nodes"])}
+    joint_order = ["thumb_r", "hand_l", "body", "hand_r"]
+    inverse = np.tile(np.eye(4), (4, 1, 1))
+    for i, name in enumerate(joint_order):
+        joint = doc["nodes"][nodes[name]]
+        joint.pop("mesh", None)
+        inverse[i, 3, :3] = -np.array(joint.get("translation", [0., 0., 0.]))
+    doc["skins"] = [dict(joints=[nodes[n] for n in joint_order],
+                         inverseBindMatrices=stream(inverse, "MAT4"))]
+    points, joints = [], []
+    for name in ("hand_r", "thumb_r", "hand_l"):
+        slot = joint_order.index(name)
+        x = -inverse[slot, 3, 0]
+        points.extend([[x-.009, -.009, 0], [x+.009, -.009, 0], [x, .009, 0]])
+        joints.extend([[slot, 0, 0, 0]]*3)
+    pos = stream(points)
+    doc["accessors"][pos].update(min=[-.009, -.009, 0], max=[.309, .009, 0])
+    attrs = dict(POSITION=pos, NORMAL=stream([[0, 0, 1]]*9),
+                 TEXCOORD_0=stream([[0, 0], [1, 0], [.5, 1]]*3, "VEC2"),
+                 JOINTS_0=stream(joints, "VEC4", "u1"),
+                 WEIGHTS_0=stream([[1, 0, 0, 0]]*9, "VEC4"))
+    targets = [dict(POSITION=stream([[0, 0, .001]]*9)),
+               dict(POSITION=stream([[.002, 0, 0]]*9), NORMAL=stream([[0, .01, 0]]*9))]
+    prim = dict(attributes=attrs, indices=stream(range(9), "SCALAR", "<u4"), targets=targets)
+    mesh = dict(primitives=[prim], extras=dict(targetNames=["raise", "flex"]), weights=[1, 0])
+    skin = len(doc["nodes"])
+    doc["nodes"].append(dict(name="Skin", mesh=len(doc["meshes"]), skin=0))
+    doc["meshes"].append(mesh)
+    doc["scenes"][0]["nodes"].append(skin)
+    tap = next(a for a in doc["animations"] if a["name"] == "tap")
+    times = tap["samplers"][0]["input"]
+    tap["channels"].append(dict(sampler=1, target=dict(node=skin, path="weights")))
+    tap["samplers"].append(dict(input=times, output=stream([1, 0, .5, .2, 0, 1, .5, .2, 1, 0],
+                                                          "SCALAR")))
+    write_glb(actor, doc, blob)
+    contract = load(root/"bell.json")
+    contract["body_meshes"] = ["Skin"]
+    save(root/"bell.json", contract)
+    if publisher_source is None:
+        return
+
+    # Export the body alone. The assembly and pivot tracks stay in the review scene.
+    doc["meshes"] = [mesh]
+    doc["nodes"][skin]["mesh"] = 0
+    for n in doc["nodes"]:
+        if n["name"].startswith("bell."):
+            n.pop("mesh", None)
+    doc["nodes"][nodes["grip_r"]].pop("children")
+    selected = {nodes[n] for n in joint_order} | {skin}
+    for anim in doc["animations"]:
+        anim["channels"] = [ch for ch in anim["channels"] if ch["target"]["node"] in selected]
+    # The publisher extracts and strips this root translation before writing the LANM.
+    tap["channels"].append(dict(sampler=2, target=dict(node=nodes["body"], path="translation")))
+    tap["samplers"].append(dict(input=times, output=stream([[0, 0, z]
+                                                          for z in (0, .024, .048, .072, .12)])))
+    write_glb(publisher_source/"hand.glb", doc, blob)
+    shape = dict(kind="capsule", role="root", dims=[.05, .1, 0])
+    rig = dict(schema="luminumbra.body_rig.v1", plan="biped", capabilities=["item_use"],
+               roles=[dict(id="root", path="body", mass_ppm=500000),
+                      dict(id="operator", parent="root", path="body/hand_r", mass_ppm=500000)],
+               sockets=[dict(id="grip_r", kind="grip", role="operator", occupants=["item"],
+                             local=dict(t=[0, 0, 0], q=[0, 0, 0, 1]))],
+               chains=[], stances=[dict(id="stand", shapes=[shape])], hurt=[dict(shape, region=1)],
+               envelope=dict(height=1.7, radius=.3, step=.4), action_paths=[2],
+               root_paths=[dict(action_path=2, clip="tap", loop=False,
+                                knots=[[0, 0, 0, 0, 0], [10, 0, 0, 120, 0]])])
+    save(publisher_source/"hand.body_rig_source.json", rig)
 
 
 def skin_prop(path, component):

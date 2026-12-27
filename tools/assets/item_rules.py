@@ -446,7 +446,7 @@ def model(check):
                 other.triangles(name)
         for clip, animation in other.animations.items():
             if any(ch["target"].get("node") in other.names for ch in animation["channels"]):
-                other.tracks(clip)
+                Pose(other, clip, c.get("service_rate", 240))
     require(len(seen) == len(scene.doc["nodes"]), "unlisted model nodes")
     if "model_frame" in c:
         frame = c["model_frame"]
@@ -630,7 +630,7 @@ def inventory(check):
         for clip in sorted(scene.animations):
             check.focus(c["inputs"][role], "animations."+clip)
             try:
-                scene.tracks(clip)
+                Pose(scene, clip, c.get("service_rate", 240) if role == "model" else 240)
             except check.errors as exc:
                 check.error(exc)
     if "legacy" in c["inputs"]:

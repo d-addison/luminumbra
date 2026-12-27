@@ -202,8 +202,9 @@ def profile(doc, key, kind):
     parents = {name: set() for name in ids}
     reachable = {name: set() for name in ids}
     collisions = {name: [] for name in ids}
-    has_lifetime = {name: False for name in ids}
-    emitter_events = []
+    incoming = {name: set() for name in ids}
+    lifetime = {name: set() for name in ids}
+    events = {name: [] for name in ids}
     for emitter in emitters:
         name = emitter["id"]
         fields(emitter, "id space max_particles modules", "enabled_phases")
@@ -225,7 +226,7 @@ def profile(doc, key, kind):
                         scale = doc["parameters"][scale[1:]]["range"][1]
                     require(number(scale) and scale > 0, "spawn scale has no attainable positive value")
                 if "lifetime_s" in module and module["lifetime_s"][1] > 0:
-                    has_lifetime[name] = True
+                    lifetime[name].add(mode)
                 if mode != "event":
                     positive(module["per_second" if mode == "rate" else "count"])
                     reachable[name].update(allowed[name])
@@ -256,7 +257,7 @@ def profile(doc, key, kind):
                 require(module["on"] in ("ground_impact", "water_impact", "collision", "death"),
                         "unsupported event trigger")
                 require(module["emit"] in ids, "missing event emitter")
-                emitter_events.append((name, module["on"], module["emit"]))
+                events[name].append((module["on"], module["emit"]))
                 parents[module["emit"]].add(name)
         require({"spawn", "render"} <= ops, "empty emitter")
     for event in doc.get("events", []):
@@ -265,27 +266,32 @@ def profile(doc, key, kind):
         count(event["count"])
         require(event["on"] == "phase_change", "invalid phase event")
         phase_set(doc["parameters"], [event["from"], event["to"]])
-        reachable[event["emit"]].add(event["to"])
+        incoming[event["emit"]].add(event["to"])
     try:
         order = list(TopologicalSorter(parents).static_order())
     except CycleError as exc:
         raise Invalid("cyclic emitter events") from exc
-    for source, trigger, _ in emitter_events:
-        if trigger == "ground_impact":
-            require(any(s in ("ground", "ground_water") for s, _ in collisions[source]),
-                    "ground_impact event requires ground collision")
-        elif trigger == "water_impact":
-            require(any(s in ("water", "ground_water") for s, _ in collisions[source]),
-                    "water_impact event requires water collision")
-        elif trigger == "collision":
-            require(bool(collisions[source]), "collision event requires collision module")
-        elif trigger == "death":
-            require(has_lifetime[source] or any(r == "die" for _, r in collisions[source]),
-                    "death event requires finite lifetime or die collision")
     for name in order:
-        for parent in parents[name]:
-            reachable[name].update(reachable[parent])
-        reachable[name].intersection_update(allowed[name])
+        # Only incoming events can start an event-mode spawn. Keep its phases
+        # separate from persistent, rate and burst particles in the same emitter.
+        triggered = incoming[name] & allowed[name]
+        reachable[name].update(triggered)
+        for trigger, target in events[name]:
+            phases = reachable[name]
+            surfaces = {s for s, _ in collisions[name]}
+            if trigger == "ground_impact":
+                require(surfaces & {"ground", "ground_water"},
+                        "ground_impact event requires ground collision")
+            elif trigger == "water_impact":
+                require(surfaces & {"water", "ground_water"},
+                        "water_impact event requires water collision")
+            elif trigger == "collision":
+                require(surfaces, "collision event requires collision module")
+            elif not any(r == "die" for _, r in collisions[name]):
+                if not lifetime[name] - {"event"}:
+                    phases = triggered if "event" in lifetime[name] else set()
+                require(phases, "death event requires reachable finite lifetime or die collision")
+            incoming[target].update(phases)
     require(all(reachable.values()), "unreachable emitter")
     require(not fire or sheets, "flame needs a working flame sheet")
     for attach in doc.get("attachments", []):
