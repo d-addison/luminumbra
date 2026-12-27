@@ -1183,11 +1183,16 @@ with open(os.environ['GITHUB_OUTPUT'], 'a', encoding="utf-8") as f:
         self.assertNotIn("matrix.shard", lane)
         self.assertEqual(re.findall(r"^      - name: (.*)$", lane, re.MULTILINE), [
             "Reject draft pull requests", "Check out repository", "Select pinned Linux toolchain",
+            "Check golden path records",
             "Install standalone Python test dependencies",
             "Run standalone Python contracts (including CTest-registered suites)",
         ])
         self.assertEqual(lane.split("    steps:\n", 1)[1].split("      - name: Select pinned", 1)[0],
-                         jobs["linux"].split("    steps:\n", 1)[1].split("      - name: Record job start", 1)[0])
+                         jobs["linux"].split("    steps:\n", 1)[1].split(
+                             "      - name: Record job start", 1)[0] +
+                         "        with:\n          fetch-depth: 2\n")
+        self.assertIn("      - name: Check golden path records\n"
+                      "        run: python3 -B -m tools.golden_path check --parent\n", lane)
         self.assertIn("uses: ./tools/ci/packages", lane)
         self.assertIn("list: apt/python.txt", lane)
         self.assertCountEqual((ROOT / "tools/ci/packages/apt/python.txt").read_text(encoding="utf-8").split(),

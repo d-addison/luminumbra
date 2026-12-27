@@ -196,9 +196,13 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
       - name: Select pinned Linux toolchain
         shell: bash
         run: python3 -I -B tools/ci/image/runner.py select
+      - name: Check golden path records
+        run: python3 -B -m tools.golden_path check --parent
       - name: Install standalone Python test dependencies
         if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
         uses: ./tools/ci/packages

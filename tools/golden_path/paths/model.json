@@ -1,0 +1,10 @@
+{
+  "version": 1, "id": "model", "extends": "base",
+  "focus": "Match construction, mass, silhouette, finish and contact in use.",
+  "steps": [
+    {"id": "controller", "skip": "A static model has no controls."},
+    {"id": "hands", "skip": "A static model has no held pose."},
+    {"id": "motion", "check": "Check collision, attachment points and clearance."},
+    {"id": "first_use", "check": "Observe recognition on first approach."}
+  ]
+}

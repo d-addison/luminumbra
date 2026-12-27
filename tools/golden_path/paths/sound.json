@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "id": "sound",
+  "extends": "base",
+  "focus": "Use matched listening levels. Compare individual stems, then the in-game mix.",
+  "criteria": [
+    "timing",
+    "pitch",
+    "texture",
+    "dynamics",
+    "space",
+    "contact"
+  ],
+  "sample": "audio/wav",
+  "steps": [
+    {"id": "budgets", "check": "Measure voice count, distance transitions, memory and latency."},
+    {"id": "first_use", "check": "Check first playback, repeated triggers and fatigue."},
+    {
+      "id": "wear",
+      "skip": "Condition changes belong to the emitter."
+    },
+    {
+      "id": "controller",
+      "skip": "Controller output belongs to the emitter."
+    },
+    {
+      "id": "hands",
+      "skip": "Hand poses belong to the emitter."
+    },
+    {
+      "id": "motion",
+      "check": "Measure attacks, releases and movement against events."
+    },
+    {
+      "id": "compare",
+      "check": "Listen to matched game and reference clips and compare their spectrograms side by side."
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+"""Shared, portable representations for paths, evidence and receipts."""
+
+import hashlib
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def fields(obj, names):
+    require(isinstance(obj, dict) and set(obj) == set(names.split()), f"expected fields {names}")
+
+
+def identifier(value):
+    require(isinstance(value, str) and re.fullmatch(r"[a-z0-9]+(?:[-_][a-z0-9]+)*", value)
+            and len(value) <= 80, "expected a short lower-case identifier")
+    return value
+
+
+def note(value):
+    require(isinstance(value, str) and value.strip() and len(value) <= 400
+            and value.isprintable() and not re.search(r"[/\\]|data:|[A-Za-z0-9+=]{80}", value),
+            "supply a short reason without paths or embedded data")
+    return value
+
+
+def local(root, name):
+    require(isinstance(name, str) and name and all(
+        re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]*", part) for part in name.split("/")
+    ) and name.split("/")[0].lower() not in {"logs", "scratch", "build", "tmp", "home", "users"}
+            and not {"private", "internal"}.intersection(name.lower().split("/")),
+            "use a public repository-relative path")
+    path = root / name
+    require(path.resolve() == path and path.is_file(), f"missing or linked file {name}")
+    return path
+
+
+def pairs(items):
+    result = dict(items)
+    require(len(items) == len(result), "duplicate key in JSON")
+    return result
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=pairs)
+
+
+def digest(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def sha(path):
+    total = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            total.update(block)
+    return total.hexdigest()
+
+
+def atomic(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w",
+                                     encoding="utf-8", newline="\n") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name, path)
+
+
+def save(path, value):
+    atomic(path, json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+
+
+@contextmanager
+def exclusive(root, item):
+    """Serialize competing writers. The OS releases the lock after a crash."""
+    path = root / "build/golden_path" / identifier(item) / "lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield

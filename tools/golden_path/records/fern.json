@@ -1,0 +1,108 @@
+{
+  "schema": "golden_path.item",
+  "version": 1,
+  "item": "fern",
+  "path": "plant",
+  "path_version": "fa51f220da23b0c73195bf641ed5dc9151e247bd80620f4d980cfdf5c9723ea2",
+  "skips": [
+    {
+      "step": "controller",
+      "reason": "Rooted growth has no controller."
+    },
+    {
+      "step": "hands",
+      "reason": "This plant stays rooted."
+    }
+  ],
+  "events": [
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "fern",
+      "path": "plant",
+      "path_version": "fa51f220da23b0c73195bf641ed5dc9151e247bd80620f4d980cfdf5c9723ea2",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 1,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Keep both heights of 0.28 m and 0.25 m, two detail levels and seasonal colour.",
+          "path": "data/common/foliage/scatter_set.json",
+          "sha256": "b7aa3a23dc47952a086b820dca9e304df0f70ba5d318473dd9fadd33d352f6e9"
+        },
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Keep the rustle linked to the shared forest sound.",
+          "path": "parts-library/manifests/atlas-fixture-v1.sound.json",
+          "sha256": "2c513e40c250c78a895cb59f0aa927f2c9f5590d2c04be270ecc186710a05e54"
+        },
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "change",
+          "reason": "Plan a close view to check frond joins on the near part before changing detail.",
+          "path": "parts-library/manifests/atlas-fixture-v1.json",
+          "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df"
+        },
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "missing",
+          "reason": "A reviewed close reference is missing.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "path",
+          "item": "fern",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/foliage/scatter_set.json",
+          "sha256": "b7aa3a23dc47952a086b820dca9e304df0f70ba5d318473dd9fadd33d352f6e9",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "parts-library/manifests/atlas-fixture-v1.sound.json",
+          "sha256": "2c513e40c250c78a895cb59f0aa927f2c9f5590d2c04be270ecc186710a05e54",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "parts-library/manifests/atlas-fixture-v1.json",
+          "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/fern.json",
+          "media_type": "application/json",
+          "sha256": "fb027991710accfb724720bc4edb622d34770386ad9acf66d2144ebf85d4657c",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T07:27:03+00:00",
+      "ended": "2026-12-27T07:27:03+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed"
+    }
+  ]
+}

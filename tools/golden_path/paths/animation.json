@@ -1,0 +1,8 @@
+{
+  "version": 1, "id": "animation", "extends": "base",
+  "focus": "Split motion into phases. Compare matched key poses and contacts in frame strips.",
+  "steps": [
+    {"id": "wear", "skip": "The clip has no repair state."},
+    {"id": "hands", "check": "Inspect extremities for sliding, contact and believable recovery."}
+  ]
+}

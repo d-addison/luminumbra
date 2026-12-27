@@ -1,0 +1,70 @@
+"""Start, inspect and advance a golden path from the repository root."""
+
+import argparse
+import subprocess
+import sys
+
+from . import brief, gate, runner
+from .common import ROOT, read, require
+from .record import Journal, start
+
+
+def main(argv=None, root=ROOT):
+    parser = argparse.ArgumentParser(prog="python3 -m tools.golden_path")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("status")
+    commands.add_parser("check").add_argument("--parent", action="store_true")
+    for name in ("start", "next", "record", "run"):
+        command = commands.add_parser(name)
+        command.add_argument("item")
+        if name == "start":
+            command.add_argument("kind")
+            command.add_argument("--context")
+        if name == "record":
+            command.add_argument("receipt")
+        if name == "run":
+            command.add_argument("--command", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "check":
+            gate.check(root, gate.parent_history(root) if args.parent else None)
+        elif args.action == "status":
+            print(f"{'ITEM':18} {'KIND':12} DONE OPEN  NEXT")
+            for file in sorted((root / gate.HOME / "records").glob("*.json")):
+                journal = Journal(root, file.stem)
+                print(f"{file.stem:18} {journal.path['id']:12} {len(journal.done):4} "
+                      f"{len(journal.open):4}  {brief.status(journal)}")
+        else:
+            if args.action == "start":
+                reviewed = ()
+                if args.context:
+                    source = (root / args.context).resolve()
+                    require(source.is_relative_to(root), "use context from this repository")
+                    reviewed = read(source)
+                journal = start(root, args.item, args.kind).prepare(reviewed)
+            else:
+                journal = Journal(root, args.item)
+            if args.action == "record":
+                journal = journal.record(args.receipt)
+            elif args.action == "run":
+                journal = runner.run(journal, args.command)
+            if args.action in ("next", "run"):
+                journal = journal.prepare()
+                path = brief.write(journal)
+                if path:
+                    print(f"brief  {path}")
+            print(f"{args.item}  {brief.status(journal)}")
+            if args.action in ("next", "run") and journal.pending and not journal.open:
+                task = journal.task()
+                print(task["check"])
+                print("deliver  " + ", ".join(
+                    f"{role} ({medium})" for role, medium in task["outputs"].items()))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+            subprocess.CalledProcessError) as error:
+        print(f"golden path: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

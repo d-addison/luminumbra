@@ -1,0 +1,122 @@
+{
+  "schema": "golden_path.item",
+  "version": 1,
+  "item": "grovestrider",
+  "path": "animal",
+  "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+  "skips": [
+    {
+      "step": "controller",
+      "reason": "Autonomous movement."
+    },
+    {
+      "step": "hands",
+      "reason": "No held pose for a free animal."
+    }
+  ],
+  "events": [
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 1,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Keep the base colour and habitat range.",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Preserve the joint names and idle and walk clip bindings used across species.",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Reuse the diagonal foot pairs and their timed contact sounds.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "change",
+          "reason": "Review the box limbs against the agreed anatomy before changing shared geometry.",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "No approved matched reference or independent review yet.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "path",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/grovestrider.json",
+          "media_type": "application/json",
+          "sha256": "40778b583b40f405990b999ec20800194ba02da8ab9fed53ccf1934f6f5eefc9",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T07:27:03+00:00",
+      "ended": "2026-12-27T07:27:03+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed"
+    }
+  ]
+}
