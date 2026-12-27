@@ -4201,6 +4201,20 @@ target_compile_definitions(hearths_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(hearths_test)
 
+add_executable(cooking_test common/Cooking_test.cpp)
+target_include_directories(cooking_test PRIVATE ../src)
+target_link_libraries(cooking_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(cooking_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(cooking_test)
+
+add_executable(hearth_sites_test common/HearthSites_test.cpp)
+target_include_directories(hearth_sites_test PRIVATE ../src)
+target_link_libraries(hearth_sites_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(hearth_sites_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(hearth_sites_test)
+
 add_executable(body_needs_test common/BodyNeeds_test.cpp)
 target_include_directories(body_needs_test PRIVATE ../src ../src/luminumbra_common ../include)
 target_link_libraries(body_needs_test PRIVATE gtest_main luminumbra_common)
@@ -4233,6 +4247,7 @@ add_executable(hearth_use_test
     client/hearth_use_test.cpp
     ../src/luminumbra_client/app/HearthUse.cpp)
 target_include_directories(hearth_use_test PRIVATE ../src ../src/luminumbra_client)
+target_compile_definitions(hearth_use_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(hearth_use_test PRIVATE gtest_main glfw luminumbra_common)
 luminumbra_configure_first_party_target(hearth_use_test)
 
@@ -4676,6 +4691,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     discovered_places_test
     module_components_test
     hearths_test
+    cooking_test
+    hearth_sites_test
     body_needs_test
     body_health_test
     hunter_attacks_test

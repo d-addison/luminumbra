@@ -47,6 +47,19 @@ NeedLevel LevelOf(const NeedRow& row, int percent) {
 }
 } // namespace
 
+const world::GroundObject*
+ItemAtHand(const world::GameSession& session, std::uint64_t id, const world::SessionHands* hands) {
+    const auto* own = OwnBody(session, id);
+    if (!own)
+        return nullptr;
+    if (const auto* item = session.HeldItemOf(own->key))
+        return item;
+    if (!hands)
+        return nullptr;
+    const auto& carried = hands->items.at(hands->in_hand);
+    return carried ? &*carried : nullptr;
+}
+
 std::optional<std::string>
 FoodAtHand(const world::GameSession& session, std::uint64_t id, const world::SessionHands* hands) {
     const auto* own = OwnBody(session, id);

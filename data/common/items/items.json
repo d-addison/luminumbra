@@ -2,6 +2,20 @@
   "schema": "luminumbra.game.items.v1",
   "items": [
     {
+      "id": "baked-root",
+      "kind": "food",
+      "food_state": "cooked",
+      "keep_ticks": 540000,
+      "mass_g": 230,
+      "volume_ml": 260,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_wet",
+      "fallback": "root",
+      "food_milli": 320,
+      "stack": 10
+    },
+    {
       "id": "berries",
       "kind": "food",
       "food_state": "raw",
@@ -14,6 +28,19 @@
       "fallback": "berries",
       "food_milli": 120,
       "stack": 20
+    },
+    {
+      "id": "burnt-food",
+      "kind": "food",
+      "food_state": "burnt",
+      "mass_g": 150,
+      "volume_ml": 200,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_dry",
+      "fallback": "root",
+      "food_milli": 20,
+      "stack": 10
     },
     {
       "id": "cooked-fish",
@@ -38,6 +65,20 @@
       "sound": "wood_dry",
       "fallback": "seeds",
       "stack": 50
+    },
+    {
+      "id": "fish-stew",
+      "kind": "food",
+      "food_state": "cooked",
+      "keep_ticks": 324000,
+      "mass_g": 700,
+      "volume_ml": 900,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "wood_wet",
+      "fallback": "fish",
+      "food_milli": 600,
+      "stack": 5
     },
     {
       "id": "garden-greens",

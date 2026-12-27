@@ -190,6 +190,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 295,
+      "license": "MIT",
+      "path": "data/common/game/hearth_sites.json",
+      "sha256": "a56acd566c1acdd26dde8a07f6a9d9a4bec9d6b1f9c9178e5b09d0554330c948",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 1675,
       "license": "MIT",
       "path": "data/common/game/races.json",
@@ -218,10 +225,17 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 2194,
+      "bytes": 1076,
+      "license": "MIT",
+      "path": "data/common/items/cooking.json",
+      "sha256": "91658cb1b02e7fa1207eea5234eb65f2c36537fa8625d1ed9e86920126e08193",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 3092,
       "license": "MIT",
       "path": "data/common/items/items.json",
-      "sha256": "6eb3acd9327128f0c8537058ec6880263bbcf95540be3dfa50054b05b614462b",
+      "sha256": "181421b5ef94d006fd8a50fa67104953a58ce888445d010d6f4c951a01982733",
       "source": "Luminumbra first-party runtime data"
     },
     {

@@ -105,19 +105,27 @@ Whether the rain is heavy depends on sustained rain alone: the regional front
 or a weather schedule. Storm cells last seconds, so they add to the rain but
 cannot make light rain heavy. Snow does not count. Ticks that were skipped pass
 under the weather each hearth last had, and only the newest tick uses the new
-sample. The host says how open the sky is, or lets `PlaceMeasured` find out once
-from the collision above. Nothing measures again if a roof is built later.
+sample. A hearth laid from `hearth_sites.json` gets its openness from the terrain alone
+(`HearthSkyOpenMilli`: the horizon in eight directions out to 32 m), so it is the same on
+every run and machine and does not depend on what has loaded. For `hearth.place` the host
+says how open the sky is, or lets `PlaceMeasured` find out once from the collision above.
+Nothing measures again if a roof is built later.
 
 | Command | Effect |
 | --- | --- |
 | `hearth.place x y z [sky_open] [logs]` | Adds a hearth. Without `sky_open` the collision above decides; six logs unless given |
 | `hearth.add id`, `hearth.take id` | Moves a log between the pile and the bed |
 | `hearth.light id`, `hearth.put_out id` | Lights the fire or puts it out |
-| `hearth.remove id` | Removes the hearth and its wood |
+| `hearth.remove id` | Removes the hearth and its wood; refused while food is on a place (take it off first) |
 
 Commands run at the next tick in order, so the second player to reach for the
 last log is refused. Session commands do not name the player, so the simulation
 does not check who stands beside the hearth. Run `hearths_test`.
+
+Food on a hearth is the same module: each hearth holds three cooking places (version 3 of
+the component), and `hearth.give id place x y z mm body`, `hearth.collect id x y z mm body` (`body` is the avatar that acts, so they work with any number of avatars) and the
+`Give` and `Collect` hearth actions move food between the hand and the fire. What can be
+cooked is data (`CookingTable`, see @ref hearth-cooking). Run `cooking_test`.
 
 ### Fire and sickness among plants
 

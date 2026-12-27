@@ -1,4 +1,5 @@
 #include "ItemCatalogue.h"
+#include "CookingTable.h"
 #include "ItemContainers.h"
 #include "StrictItemJson.h"
 #include "authoring/PrefabDigest.h"
@@ -451,6 +452,16 @@ std::shared_ptr<const ItemCatalogue> ItemCatalogue::Installed(const std::filesys
             return {};
         }
     }
+    const auto cooking = root / CookingTable::kRelativePath;
+    if (std::filesystem::exists(cooking, missing)) {
+        try {
+            if (!items.AddCooking(ReadBounded(cooking, kMaxBytes), error))
+                return {};
+        } catch (const std::exception& exception) {
+            error = std::string("Cooking table: ") + exception.what();
+            return {};
+        }
+    }
     return std::make_shared<const ItemCatalogue>(std::move(items));
 }
 
@@ -459,6 +470,15 @@ bool ItemCatalogue::AddContainers(std::string_view bytes, std::string& error) {
     if (!ItemContainers::parse(bytes, *this, containers, error))
         return false;
     m_containers = std::make_shared<const ItemContainers>(std::move(containers));
+    m_digest = Fold(m_digest, bytes);
+    return true;
+}
+
+bool ItemCatalogue::AddCooking(std::string_view bytes, std::string& error) {
+    CookingTable cooking;
+    if (!CookingTable::parse(bytes, *this, cooking, error))
+        return false;
+    m_cooking = std::make_shared<const CookingTable>(std::move(cooking));
     m_digest = Fold(m_digest, bytes);
     return true;
 }

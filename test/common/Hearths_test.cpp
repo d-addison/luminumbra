@@ -366,7 +366,8 @@ TEST(HearthsTest, EachFieldOfADamagedRecordIsRefused) {
         EXPECT_EQ(reason.empty(), valid);
         return valid;
     };
-    ASSERT_EQ(good[0].bytes.size(), 137u);
+    ASSERT_EQ(good[0].bytes.size(), 137u + 159u)
+        << "137 for the fire and 159 for the three places of food";
     ASSERT_TRUE(accepts(0, {}));
     for (std::size_t axis = 0; axis < 3; ++axis)
         EXPECT_FALSE(accepts(4 * axis, {0xFF, 0xFF, 0xFF, 0x7F}));

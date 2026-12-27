@@ -368,6 +368,11 @@
     ],
     [
       "luminumbra_client_main",
+      "src/luminumbra_client/main_client.cpp",
+      "src/luminumbra_common/world/HearthSites.h"
+    ],
+    [
+      "luminumbra_client_main",
       "src/luminumbra_common/ai/SimTuningConfig.h",
       "src/luminumbra_common/ai/CreatureReproductionSystem.h"
     ],

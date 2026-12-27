@@ -72,6 +72,7 @@ GAME_PATTERNS = (
     "src/luminumbra_common/world/GameSessionReturn.*",
     "src/luminumbra_common/world/GrownTrunks.*",
     "src/luminumbra_common/world/Hearths.*",
+    "src/luminumbra_common/world/HearthSites.*",
     "src/luminumbra_common/world/LivingDanger.*",
     "src/luminumbra_common/world/LooseProps.cpp",
     "src/luminumbra_common/world/PlayerAvatar.*",

@@ -92,6 +92,7 @@ struct ItemDefinition {
 inline constexpr std::uint32_t kMaxFoodMilli = 1000;
 
 struct ItemContainers;
+class CookingTable;
 
 struct KitPartReference {
     std::string_view kit, part;
@@ -154,6 +155,12 @@ public:
     }
     // Reads the containers of this catalogue; Digest() covers them from then on.
     bool AddContainers(std::string_view bytes, std::string& error);
+    // Null when no cooking table was read.
+    [[nodiscard]] const std::shared_ptr<const CookingTable>& Cooking() const {
+        return m_cooking;
+    }
+    // Reads what a fire does to the items; Digest() covers it from then on.
+    bool AddCooking(std::string_view bytes, std::string& error);
     // Every type with the ID of its item, in ascending order.
     [[nodiscard]] const std::map<std::uint32_t, std::string>& Types() const {
         return m_types;
@@ -174,6 +181,7 @@ private:
     std::map<std::uint32_t, std::string> m_types;
     std::uint64_t m_digest = 0;
     std::shared_ptr<const ItemContainers> m_containers;
+    std::shared_ptr<const CookingTable> m_cooking;
     Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game

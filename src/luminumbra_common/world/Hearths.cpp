@@ -1,9 +1,12 @@
 #include "Hearths.h"
 
+#include "../game/CookingTable.h"
+#include "../game/ItemCatalogue.h"
 #include "../systems/PhysicsSystem.h"
 #include "../systems/WeatherSystem.h"
 #include "../systems/WindFieldSystem.h"
 #include "GameSession.h"
+#include "LooseProps.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,11 +23,15 @@ using Components::FuelLogFire;
 
 constexpr std::int32_t kMaxCoordinateMm = 2'000'000'000;
 constexpr float kMaxCoordinate = 2'000'000.0f; // metres
+// Body ids stay whole numbers in the float of a command line.
+constexpr float kMaxBodyId = 16'777'216.0f;
 constexpr std::uint32_t kMaxWindCmS = 100'000;
-constexpr std::size_t kRecordBytes = 3 * 4 + 3 * 4                   // site and weather
-                                     + Components::kFuelBedSlots * 9 // logs in the bed
-                                     + 4 + 1 + 8                     // embers, ash, changes
-                                     + kWoodpileLogs * 8;
+constexpr std::size_t kRecordBytes =
+    3 * 4 + 3 * 4                   // site and weather
+    + Components::kFuelBedSlots * 9 // logs in the bed
+    + 4 + 1 + 8                     // embers, ash, changes
+    + kWoodpileLogs * 8 +
+    luminumbra::game::kCookPlaces * (1 + 4 + luminumbra::game::kCookInputs * (4 + 8));
 
 void Put(std::string& bytes, std::uint64_t value, std::size_t size) {
     for (std::size_t i = 0; i < size; ++i)
@@ -62,6 +69,14 @@ std::string Encode(const Hearth& hearth) {
     for (const auto& log : hearth.pile) {
         Put(bytes, log.fuel, 4);
         Put(bytes, log.moisture, 4);
+    }
+    for (const auto& place : hearth.cook) {
+        Put(bytes, place.count, 1);
+        Put(bytes, place.progress, 4);
+        for (const auto& item : place.items) {
+            Put(bytes, item.type, 4);
+            Put(bytes, item.made_tick, 8);
+        }
     }
     return bytes;
 }
@@ -109,7 +124,65 @@ const char* Decode(const ComponentRecord& record, Hearth& hearth) {
             return "impossible woodpile";
         ended = ended || log.fuel == 0;
     }
+    for (auto& place : hearth.cook) {
+        place.count = static_cast<std::uint8_t>(Get(bytes, at, 1));
+        place.progress = Get32(bytes, at);
+        for (auto& item : place.items) {
+            item.type = Get32(bytes, at);
+            item.made_tick = Get(bytes, at, 8);
+        }
+        if (place.count > luminumbra::game::kCookInputs ||
+            place.progress > luminumbra::game::kMaxCookProgress ||
+            (place.count == 0 && place.progress != 0))
+            return "impossible food on a hearth";
+        for (std::size_t i = 0; i < place.items.size(); ++i) {
+            const auto& item = place.items[i];
+            const bool filled = i < place.count;
+            if (filled ? item.type == 0 || item.made_tick >= WorldClock::kTickLimit
+                       : item.type != 0 || item.made_tick != 0)
+                return "impossible food on a hearth";
+        }
+    }
     return nullptr;
+}
+
+std::array<std::uint32_t, luminumbra::game::kCookInputs> TypesOf(const CookPlace& place) {
+    std::array<std::uint32_t, luminumbra::game::kCookInputs> types{};
+    for (std::size_t i = 0; i < place.count; ++i)
+        types[i] = place.items[i].type;
+    return types;
+}
+
+// The heat that the places get from a bed in this state, per tick. 1000 is a full flame.
+std::uint32_t HeatOf(FuelBedState state, luminumbra::game::CookHeat wants) {
+    if (state == FuelBedState::Burning)
+        return 1000;
+    return state == FuelBedState::Embers && wants == luminumbra::game::CookHeat::Any
+               ? Hearths::Rules().Tuning().ember_heat_milli
+               : 0;
+}
+
+// The food on the places over `ticks` of one state of the fire.
+void Cook(Hearth& hearth,
+          const luminumbra::game::CookingTable* table,
+          FuelBedState state,
+          std::uint64_t ticks) {
+    if (!table || ticks == 0)
+        return;
+    const auto holders = table->Holders();
+    for (std::size_t i = 0; i < hearth.cook.size() && i < holders.size(); ++i) {
+        auto& place = hearth.cook[i];
+        const std::uint32_t rate = HeatOf(state, holders[i].heat);
+        if (place.count == 0 || rate == 0)
+            continue;
+        const auto types = TypesOf(place);
+        const auto* recipe = table->Complete(i, std::span(types.data(), place.count));
+        if (!recipe)
+            continue;
+        const std::uint32_t most = recipe->cook_units + recipe->burn_units;
+        const std::uint64_t room = most - (std::min)(place.progress, most);
+        place.progress += static_cast<std::uint32_t>((std::min)(room, ticks * rate));
+    }
 }
 
 HearthWeatherSpan SampleWeather(const GameSession& session, const glm::vec3& at) {
@@ -241,6 +314,76 @@ Commands::Definition PlaceCommand(Hearths* hearths) {
     return command;
 }
 
+// The body named by a command: the avatar of that id, or else nobody.
+std::optional<::luminumbra::body::BodyKey> AvatarOf(const GameSession* session, float body) {
+    if (!session || body != std::floor(body))
+        return std::nullopt;
+    for (const auto& participant : session->BodyParticipants())
+        if (participant.key.kind == ::luminumbra::body::BodyKind::Avatar &&
+            static_cast<float>(participant.key.id) == body)
+            return participant.key;
+    return std::nullopt;
+}
+
+Commands::Result GiveExecute(void* state, const Commands::Invocation& invocation) {
+    auto& own = *static_cast<Hearths*>(state);
+    const auto number = [&](std::size_t i) {
+        return std::get<float>(invocation.arguments[i]);
+    };
+    const float id = number(0);
+    const float place = number(1);
+    if (id != std::floor(id) || place != std::floor(place))
+        return {Commands::Status::InvalidInput, "The hearth id and the place are whole numbers"};
+    return Report(own,
+                  own.GiveFromAvatar(number(5),
+                                     static_cast<std::uint32_t>(id),
+                                     glm::vec3(number(2), number(3), number(4)) * 0.001f,
+                                     static_cast<std::uint8_t>(place)));
+}
+
+Commands::Result CollectExecute(void* state, const Commands::Invocation& invocation) {
+    auto& own = *static_cast<Hearths*>(state);
+    const auto number = [&](std::size_t i) {
+        return std::get<float>(invocation.arguments[i]);
+    };
+    const float id = number(0);
+    if (id != std::floor(id))
+        return {Commands::Status::InvalidInput, "The hearth id is a whole number"};
+    return Report(own,
+                  own.CollectForAvatar(number(4),
+                                       static_cast<std::uint32_t>(id),
+                                       glm::vec3(number(1), number(2), number(3)) * 0.001f));
+}
+
+Commands::Definition ItemCommand(Hearths* hearths, bool give) {
+    using Commands::ArgumentType;
+    Commands::Definition command;
+    command.name = give ? "hearth.give" : "hearth.collect";
+    command.description = give ? "Put what an avatar holds onto the fire at a place, in millimetres"
+                               : "Take the dish of a hearth into the hand of an avatar";
+    command.arguments = {{.name = "id",
+                          .type = ArgumentType::Float,
+                          .minimum = 1.0f,
+                          .maximum = static_cast<float>(Hearths::kMaxHearths)}};
+    if (give)
+        command.arguments.push_back({.name = "place",
+                                     .type = ArgumentType::Float,
+                                     .minimum = 0.0f,
+                                     .maximum = static_cast<float>(luminumbra::game::kCookPlaces)});
+    for (const char* axis : {"x_mm", "y_mm", "z_mm"})
+        command.arguments.push_back({.name = axis,
+                                     .type = ArgumentType::Float,
+                                     .minimum = -static_cast<float>(kMaxCoordinateMm),
+                                     .maximum = static_cast<float>(kMaxCoordinateMm)});
+    // Who acts: the id of the avatar's body. With several in the world a command must say.
+    command.arguments.push_back(
+        {.name = "body", .type = ArgumentType::Float, .minimum = 1.0f, .maximum = kMaxBodyId});
+    command.authority = Commands::Authority::Authoritative;
+    command.state = hearths;
+    command.execute = give ? &GiveExecute : &CollectExecute;
+    return command;
+}
+
 HearthResult FromBed(const sim::FuelBedResult& result, std::uint32_t id) {
     return {result.ok() ? HearthRefusal::None : HearthRefusal::Bed, result.refusal, id};
 }
@@ -271,11 +414,32 @@ std::size_t Hearth::PileLogs() const {
 
 std::string
 HearthTendCommand(std::uint32_t id, HearthAction action, const std::array<std::int32_t, 3>& at_mm) {
-    std::string line = "hearth.tend " + std::to_string(id) + ' ' +
-                       kActionNames.at(static_cast<std::size_t>(action));
+    const auto index = static_cast<std::size_t>(action);
+    if (index >= kActionNames.size())
+        return {};
+    std::string line = "hearth.tend " + std::to_string(id) + ' ' + kActionNames[index];
     for (const auto mm : at_mm)
         line += ' ' + std::to_string(mm);
     return line;
+}
+
+std::string HearthGiveCommand(std::uint32_t id,
+                              std::uint8_t place,
+                              const std::array<std::int32_t, 3>& at_mm,
+                              std::uint64_t body) {
+    std::string line = "hearth.give " + std::to_string(id) + ' ' + std::to_string(place);
+    for (const auto mm : at_mm)
+        line += ' ' + std::to_string(mm);
+    return line + ' ' + std::to_string(body);
+}
+
+std::string HearthCollectCommand(std::uint32_t id,
+                                 const std::array<std::int32_t, 3>& at_mm,
+                                 std::uint64_t body) {
+    std::string line = "hearth.collect " + std::to_string(id);
+    for (const auto mm : at_mm)
+        line += ' ' + std::to_string(mm);
+    return line + ' ' + std::to_string(body);
 }
 
 std::string_view HearthRefusalText(const HearthResult& result) {
@@ -295,6 +459,26 @@ std::string_view HearthRefusalText(const HearthResult& result) {
             return "The woodpile is full";
         case HearthRefusal::NothingToTake:
             return "There is no log to take back";
+        case HearthRefusal::NeedsItem:
+            return "That needs something in the hand";
+        case HearthRefusal::NotForTheFire:
+            return "That does not belong on the fire";
+        case HearthRefusal::NoPlace:
+            return "There is no place for that on this fire";
+        case HearthRefusal::PlaceBusy:
+            return "That place is taken";
+        case HearthRefusal::GoneOff:
+            return "That has gone off";
+        case HearthRefusal::NothingCooking:
+            return "Nothing is cooking";
+        case HearthRefusal::HandsFull:
+            return "Your hands are full";
+        case HearthRefusal::FoodOnFire:
+            return "Take the food off the fire first";
+        case HearthRefusal::NoPlayer:
+            return "Nobody is here to do that";
+        case HearthRefusal::NoCookingTable:
+            return "This world does not cook";
         case HearthRefusal::Bed:
             break;
     }
@@ -401,8 +585,12 @@ HearthResult Hearths::PlaceMeasured(const glm::vec3& position, std::size_t logs)
 }
 
 HearthResult Hearths::Remove(std::uint32_t id) {
-    if (std::erase_if(m_hearths, [&](const Hearth& hearth) { return hearth.id == id; }) == 0)
+    const auto* const hearth = Find(id);
+    if (!hearth)
         return {HearthRefusal::NoHearth};
+    if (std::ranges::any_of(hearth->cook, [](const CookPlace& place) { return place.count != 0; }))
+        return {HearthRefusal::FoodOnFire, {}, id};
+    std::erase_if(m_hearths, [&](const Hearth& other) { return other.id == id; });
     return {.id = id};
 }
 
@@ -448,6 +636,9 @@ HearthResult Hearths::Apply(Hearth& hearth, HearthAction action) {
             return FromBed(Rules().Light(hearth.bed), hearth.id);
         case HearthAction::PutOut:
             return FromBed(Rules().Extinguish(hearth.bed), hearth.id);
+        case HearthAction::Give:
+        case HearthAction::Collect:
+            return {HearthRefusal::NeedsItem};
     }
     return {HearthRefusal::NothingToTake};
 }
@@ -457,7 +648,304 @@ HearthResult Hearths::Apply(std::uint32_t id, HearthAction action) {
     return hearth ? Apply(*hearth, action) : HearthResult{HearthRefusal::NoHearth};
 }
 
-void Hearths::Advance(Hearth& hearth, std::span<const HearthWeatherSpan> spans) {
+void Hearths::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue> items) {
+    m_items = std::move(items);
+}
+
+const luminumbra::game::CookingTable* Hearths::Table() const {
+    return m_items ? m_items->Cooking().get() : nullptr;
+}
+
+namespace {
+
+using luminumbra::game::CookingTable;
+using luminumbra::game::FoodState;
+using luminumbra::game::ItemCatalogue;
+using luminumbra::game::ItemKind;
+
+bool Ready(const CookingTable& table, const Hearth& hearth, std::size_t place) {
+    const auto& cook = hearth.cook[place];
+    if (cook.count == 0 || place >= table.Holders().size())
+        return false;
+    const auto types = TypesOf(cook);
+    const auto* recipe = table.Complete(place, std::span(types.data(), cook.count));
+    return recipe && cook.progress >= recipe->cook_units;
+}
+
+// Whether `type` can join what lies on the place, and if it cannot, whether it is only busy.
+enum class Joins : std::uint8_t {
+    Yes,
+    Never,
+    Busy
+};
+
+Joins CanJoin(const CookingTable& table,
+              const Hearth& hearth,
+              std::size_t place,
+              std::uint32_t type) {
+    if (place >= table.Holders().size())
+        return Joins::Never;
+    const auto& cook = hearth.cook[place];
+    std::array<std::uint32_t, luminumbra::game::kCookInputs + 1> all{};
+    for (std::size_t i = 0; i < cook.count; ++i)
+        all[i] = cook.items[i].type;
+    all[cook.count] = type;
+    const std::size_t count = static_cast<std::size_t>(cook.count) + 1;
+    if (count <= luminumbra::game::kCookInputs && table.Fits(place, std::span(all.data(), count)))
+        return Ready(table, hearth, place) ? Joins::Busy : Joins::Yes;
+    // It belongs here but something else lies there, or the place is full.
+    return cook.count != 0 && table.Fits(place, std::span(&type, 1)) ? Joins::Busy : Joins::Never;
+}
+
+} // namespace
+
+HearthResult Hearths::Give(Hearth& hearth,
+                           const ItemCatalogue& items,
+                           std::uint32_t type,
+                           Containers::ItemState state,
+                           std::uint64_t tick,
+                           std::uint8_t place) {
+    const auto* table = items.Cooking().get();
+    const auto* item = items.FindByType(type);
+    if (!table || !item)
+        return {
+            table ? HearthRefusal::NotForTheFire : HearthRefusal::NoCookingTable, {}, hearth.id};
+    if (const std::uint32_t fuel = table->FuelOf(type)) {
+        // A carried log is dry: rain only wets what lies in the open.
+        return FromBed(Rules().AddLog(hearth.bed, {fuel, 0}), hearth.id);
+    }
+    if (item->kind != ItemKind::Food || item->food_state != FoodState::Raw || item->payload != 0 ||
+        !item->Accepts(state, 0))
+        return {HearthRefusal::NotForTheFire, {}, hearth.id};
+    if (state.made_tick > tick || item->Spoiled(state, tick))
+        return {HearthRefusal::GoneOff, {}, hearth.id};
+    std::size_t chosen = hearth.cook.size();
+    Joins worst = Joins::Never;
+    if (place != kAnyPlace) {
+        if (place > hearth.cook.size())
+            return {HearthRefusal::NoPlace, {}, hearth.id};
+        const auto joins = CanJoin(*table, hearth, place - 1u, type);
+        if (joins == Joins::Yes)
+            chosen = place - 1u;
+        worst = joins;
+    } else {
+        // A dish that is being put together comes first, then an empty place.
+        for (const bool begun : {true, false}) {
+            for (std::size_t i = 0; i < hearth.cook.size() && chosen == hearth.cook.size(); ++i) {
+                if ((hearth.cook[i].count != 0) != begun)
+                    continue;
+                const auto joins = CanJoin(*table, hearth, i, type);
+                if (joins == Joins::Yes)
+                    chosen = i;
+                else if (joins == Joins::Busy)
+                    worst = joins;
+            }
+        }
+    }
+    if (chosen == hearth.cook.size())
+        return {worst == Joins::Busy ? HearthRefusal::PlaceBusy : HearthRefusal::NoPlace,
+                {},
+                hearth.id};
+    auto& cook = hearth.cook[chosen];
+    cook.items[cook.count++] = {type, state.made_tick};
+    cook.progress = 0; // a new thing starts the dish again
+    return {.id = hearth.id};
+}
+
+HearthResult Hearths::Collect(
+    Hearth& hearth, const ItemCatalogue& items, std::uint64_t tick, CookOutput& out, bool apply) {
+    const auto* table = items.Cooking().get();
+    if (!table)
+        return {HearthRefusal::NoCookingTable, {}, hearth.id};
+    std::size_t chosen = hearth.cook.size();
+    for (std::size_t i = 0; i < hearth.cook.size() && chosen == hearth.cook.size(); ++i)
+        if (Ready(*table, hearth, i))
+            chosen = i;
+    for (std::size_t i = 0; i < hearth.cook.size() && chosen == hearth.cook.size(); ++i)
+        if (hearth.cook[i].count != 0)
+            chosen = i;
+    if (chosen == hearth.cook.size())
+        return {HearthRefusal::NothingCooking, {}, hearth.id};
+    auto& cook = hearth.cook[chosen];
+    CookOutput taken;
+    if (Ready(*table, hearth, chosen)) {
+        const auto types = TypesOf(cook);
+        const auto* recipe = table->Complete(chosen, std::span(types.data(), cook.count));
+        const bool burnt =
+            CookingTable::StageOf(*recipe, cook.progress) == luminumbra::game::CookStage::Burnt;
+        const auto* dish = items.FindByType(burnt ? recipe->burnt : recipe->output);
+        if (!dish)
+            return {HearthRefusal::NotForTheFire, {}, hearth.id};
+        taken = {dish->type, dish->NewState(tick), true};
+        if (apply)
+            cook = {};
+    } else {
+        const auto& last = cook.items[cook.count - 1u];
+        taken = {last.type, Containers::ItemState{.made_tick = last.made_tick}, false};
+        if (apply) {
+            cook.items[--cook.count] = {};
+            cook.progress = 0;
+        }
+    }
+    out = taken;
+    return {.id = hearth.id};
+}
+
+HearthResult Hearths::Give(std::uint32_t id,
+                           const glm::vec3& at,
+                           std::uint32_t type,
+                           Containers::ItemState state,
+                           std::uint64_t tick,
+                           std::uint8_t place) {
+    constexpr float kSamePlace = 0.5f; // metres, as Tend
+    Hearth* const hearth = Mutable(id);
+    if (!hearth || !(glm::distance(hearth->Position(), at) <= kSamePlace))
+        return {HearthRefusal::NoHearth};
+    return m_items ? Give(*hearth, *m_items, type, state, tick, place)
+                   : HearthResult{HearthRefusal::NoCookingTable, {}, id};
+}
+
+HearthResult
+Hearths::Peek(std::uint32_t id, const glm::vec3& at, std::uint64_t tick, CookOutput& out) {
+    constexpr float kSamePlace = 0.5f;
+    Hearth* const hearth = Mutable(id);
+    if (!hearth || !(glm::distance(hearth->Position(), at) <= kSamePlace))
+        return {HearthRefusal::NoHearth};
+    return m_items ? Collect(*hearth, *m_items, tick, out, false)
+                   : HearthResult{HearthRefusal::NoCookingTable, {}, id};
+}
+
+HearthResult
+Hearths::Collect(std::uint32_t id, const glm::vec3& at, std::uint64_t tick, CookOutput& out) {
+    constexpr float kSamePlace = 0.5f;
+    Hearth* const hearth = Mutable(id);
+    if (!hearth || !(glm::distance(hearth->Position(), at) <= kSamePlace))
+        return {HearthRefusal::NoHearth};
+    return m_items ? Collect(*hearth, *m_items, tick, out, true)
+                   : HearthResult{HearthRefusal::NoCookingTable, {}, id};
+}
+
+HearthResult Hearths::GiveFromHand(GameSession& session,
+                                   const ::luminumbra::body::BodyKey& owner,
+                                   std::uint32_t id,
+                                   const glm::vec3& at,
+                                   std::uint8_t place) {
+    const auto* held = session.HeldItemOf(owner);
+    if (!held)
+        return {HearthRefusal::NeedsItem};
+    // Ask a copy first, so that the player hears now what the fire will say in the body step.
+    const std::uint64_t tick = session.GetSimulationTickCount();
+    const Hearth* const found = Find(id);
+    if (!found || !(glm::distance(found->Position(), at) <= 0.5f))
+        return {HearthRefusal::NoHearth};
+    if (!m_items)
+        return {HearthRefusal::NoCookingTable, {}, id};
+    Hearth copy = *found;
+    if (const auto asked = Give(copy, *m_items, held->type, held->state, tick, place); !asked.ok())
+        return asked;
+    const auto into = [this, &session, id, at, place](const GroundObject& spent) {
+        return Give(id, at, spent.type, spent.state, session.GetSimulationTickCount(), place).ok();
+    };
+    if (!session.TransferHeldItem(owner, into))
+        return {HearthRefusal::NeedsItem, {}, id};
+    return {.id = id};
+}
+
+HearthResult Hearths::CollectToHand(GameSession& session,
+                                    const ::luminumbra::body::BodyKey& owner,
+                                    std::uint32_t id,
+                                    const glm::vec3& at) {
+    const std::uint64_t tick = session.GetSimulationTickCount();
+    CookOutput out;
+    if (const auto peeked = Peek(id, at, tick, out); !peeked.ok())
+        return peeked;
+    // Held things and dragged props need the hand.
+    const auto* props = session.Props();
+    if (session.HeldItemOf(owner) || (props && props->HeldBy(owner.id)))
+        return {HearthRefusal::HandsFull, {}, id};
+    const auto* item = m_items->FindByType(out.type);
+    const Hearth* const hearth = Find(id);
+    if (!item || !hearth)
+        return {HearthRefusal::NotForTheFire, {}, id};
+    // The dish exists in the world before the fire lets go of it.
+    const auto object = session.SpawnGroundObject(item->type,
+                                                  std::int64_t{hearth->position_mm[0]},
+                                                  std::int64_t{hearth->position_mm[1]} + 500,
+                                                  std::int64_t{hearth->position_mm[2]},
+                                                  item->despawn_after,
+                                                  item->payload,
+                                                  out.state);
+    if (object == 0)
+        return {HearthRefusal::PlaceBusy, {}, id};
+    // The hand takes one thing in a step, and only so many take things in one tick. If it
+    // cannot take this dish now, the dish goes again and stays on the fire.
+    if (!session.GiveGroundItem(owner, object)) {
+        static_cast<void>(session.TakeGroundObject(object));
+        return {HearthRefusal::HandsFull, {}, id};
+    }
+    CookOutput again;
+    if (!Collect(id, at, tick, again).ok() || again.type != out.type) {
+        // Cannot happen between the two calls. The dish goes, so the hand finds nothing to take.
+        static_cast<void>(session.TakeGroundObject(object));
+        return {HearthRefusal::NothingCooking, {}, id};
+    }
+    return {.id = id};
+}
+
+HearthResult
+Hearths::GiveFromAvatar(float body, std::uint32_t id, const glm::vec3& at, std::uint8_t place) {
+    const auto owner = AvatarOf(m_session, body);
+    return owner ? GiveFromHand(*m_session, *owner, id, at, place)
+                 : HearthResult{HearthRefusal::NoPlayer};
+}
+
+HearthResult Hearths::CollectForAvatar(float body, std::uint32_t id, const glm::vec3& at) {
+    const auto owner = AvatarOf(m_session, body);
+    return owner ? CollectToHand(*m_session, *owner, id, at)
+                 : HearthResult{HearthRefusal::NoPlayer};
+}
+
+bool Hearths::Admit(const ComponentRecord& record,
+                    const ItemCatalogue* items,
+                    std::uint64_t tick,
+                    std::string& error) {
+    Hearth hearth;
+    if (const char* refusal = Decode(record, hearth)) {
+        error = refusal;
+        return false;
+    }
+    const auto* table = items ? items->Cooking().get() : nullptr;
+    for (std::size_t i = 0; i < hearth.cook.size(); ++i) {
+        const auto& place = hearth.cook[i];
+        if (place.count == 0)
+            continue;
+        bool sound =
+            table && i < table->Holders().size() && place.count <= table->Holders()[i].slots;
+        auto types = TypesOf(place);
+        for (std::size_t at = 0; sound && at < place.count; ++at) {
+            const auto* item = items->FindByType(place.items[at].type);
+            sound = item && item->kind == ItemKind::Food && item->food_state == FoodState::Raw &&
+                    item->payload == 0 && place.items[at].made_tick <= tick;
+        }
+        if (sound) {
+            const std::span<const std::uint32_t> held(types.data(), place.count);
+            const auto* recipe = table->Complete(i, held);
+            // Heat only reaches a dish that is whole, and never more than the recipe takes.
+            sound = table->Fits(i, held) &&
+                    (place.progress == 0 ||
+                     (recipe && place.progress <= recipe->cook_units + recipe->burn_units));
+        }
+        if (!sound) {
+            error = "A hearth holds food that this world cannot cook.";
+            return false;
+        }
+    }
+    return true;
+}
+
+void Hearths::Advance(Hearth& hearth,
+                      std::span<const HearthWeatherSpan> spans,
+                      const luminumbra::game::CookingTable* table) {
     const auto warm = [](FuelBedState state) {
         return state == FuelBedState::Burning || state == FuelBedState::Embers;
     };
@@ -466,23 +954,25 @@ void Hearths::Advance(Hearth& hearth, std::span<const HearthWeatherSpan> spans) 
             continue;
         hearth.weather.rain_milli = span.rain_milli;
         hearth.weather.wind_cm_s = span.wind_cm_s;
-        bool beside_fire = warm(Rules().StateOf(hearth.bed));
+        FuelBedState state = Rules().StateOf(hearth.bed);
         const auto advance = Rules().Advance(hearth.bed, hearth.weather, span.ticks);
         // The pile is covered, so rain does not reach it, but the fire dries it faster while
-        // it lasts: divide the span where the fire starts or ends.
+        // it lasts. The food takes the heat of the state it is in. Divide the span where the
+        // fire starts, ends or changes.
         std::uint64_t done = 0;
-        const auto dry = [&](std::uint64_t until) {
+        const auto settle = [&](std::uint64_t until) {
             for (auto& log : hearth.pile)
                 if (log.fuel != 0)
                     log.moisture =
-                        Rules().AdvanceMoisture(log.moisture, 0, beside_fire, until - done);
+                        Rules().AdvanceMoisture(log.moisture, 0, warm(state), until - done);
+            Cook(hearth, table, state, until - done);
             done = until;
         };
         for (const auto& change : advance.changes) {
-            dry(change.tick);
-            beside_fire = warm(change.after);
+            settle(change.tick);
+            state = change.after;
         }
-        dry(span.ticks);
+        settle(span.ticks);
     }
 }
 
@@ -492,7 +982,7 @@ void Hearths::AdvanceTo(std::uint64_t tick, const Sampler& sample) {
         const std::array spans{
             HearthWeatherSpan{hearth.weather.rain_milli, hearth.weather.wind_cm_s, skipped},
             sample(hearth.Position())};
-        Advance(hearth, spans);
+        Advance(hearth, spans, Table());
     }
     m_tick = tick;
 }
@@ -561,6 +1051,13 @@ SessionModule Hearths::Module() {
                              return SampleWeather(session, at);
                          });
                      }}};
+    module.start = [](void* state, GameSession& session, ModuleRegistry&) noexcept {
+        static_cast<Hearths*>(state)->m_session = &session;
+        return true;
+    };
+    module.stop = [](void* state, GameSession&) noexcept {
+        static_cast<Hearths*>(state)->m_session = nullptr;
+    };
     // The component holds all state, and a checkpoint already carries that. This only tells
     // the session that nothing is missing.
     module.checkpoint = SessionModuleState{.version = 1,
@@ -578,6 +1075,8 @@ SessionModule Hearths::Module() {
     module.commands = {
         PlaceCommand(this),
         TendCommand(this),
+        ItemCommand(this, true),
+        ItemCommand(this, false),
         ActionCommand<&Hearths::Remove>(this, "hearth.remove", "Remove a hearth and its wood"),
         ActionCommand<&Hearths::Add>(this, "hearth.add", "Lay a log from the woodpile"),
         ActionCommand<&Hearths::Take>(this, "hearth.take", "Take a log back that is not alight"),

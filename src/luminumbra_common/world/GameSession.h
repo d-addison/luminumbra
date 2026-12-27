@@ -206,6 +206,7 @@ public:
 class DrinkingPlaces;
 class RegionConsumerGate;
 struct Hearth;
+class Hearths;
 class LooseProps;
 class BodyHealthModule;
 class HunterAttacks;
@@ -1516,6 +1517,8 @@ public:
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     [[nodiscard]] std::span<const Resident> PlacedResidents() const;
+    // The same fires, to light, feed and cook on. Null without the play modules.
+    [[nodiscard]] Hearths* Fires() const;
     // What players have thrown and still flies. Null without the play modules.
     [[nodiscard]] ThrownItems* Thrown() const;
     // The loose props of the world. Null without the play modules.
