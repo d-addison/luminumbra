@@ -25,7 +25,9 @@ struct StartChoice {
     // no viable candidate at all and `position` is the ring-search start.
     bool met = false;
     bool fallback = false;
-    bool capped = false; // the candidate cap ended the search
+    bool capped = false;   // a cap (candidates or walked cells) ended the search
+    bool recorded = false; // a saved world's start, pinned (RecordStart); nothing else is set
+    bool trapped = false;  // the walkable ground around `position` is a closed pocket
     int candidates = 0;  // judged
     int rank = 0;        // 0 to kMaxRank: how many of the rules the chosen candidate meets
     float reach_m = 0;   // straight-line distance the walkable ground carries the player
@@ -41,6 +43,20 @@ inline constexpr int kStartMaxWindowCells = 260;
 inline constexpr float kStartCellM = 16.0f;
 inline constexpr float kStartCandidatePitchM = 64.0f;
 inline constexpr float kStartReachM = 1000.0f;
+// Hard bound on the work a legal preset can ask for: the walks of all candidates together touch at
+// most this many cells (the default rule touches about 70k per candidate), on top of one height
+// window of at most 521 x 521 samples.
+inline constexpr std::size_t kStartMaxWalkedCells = 8'000'000;
+
+// How candidates are compared when none meets every rule.
+struct StartScore {
+    bool trapped = false;
+    int rank = 0;
+    float reach_m = 0;
+};
+// True when `candidate` replaces `best`. Not trapped comes before every other rule; ties keep the
+// earlier (nearer the origin) candidate.
+bool Outranks(const StartScore& candidate, const StartScore& best);
 
 // Always returns a start; never fails world creation. Computed once per world (CachedStart).
 // Requires an enabled rule; the caller dispatches (see TerrainSpawn).

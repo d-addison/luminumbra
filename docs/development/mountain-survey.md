@@ -53,9 +53,9 @@ continentalness above `crease_onset`, so they appear on uplands only.
 
 | File | Shape | Ridge (m, 1/m, width, saddles) | Gorge (m, 1/m, width, fords) |
 | --- | --- | --- | --- |
-| ridgeline.json | long sharp ridges with shallow side valleys | 140, .0006, .38, .55 | 9, .0012, .25, .5 |
-| massif.json | broad massifs cut by deep gorges | 60, .0004, .4, .3 | 40, .0005, .12, .7 |
-| stepped.json | terraced cliffs with hanging valleys | 120, .0005, .5, .4 | 32, .0006, .25, .8 |
+| ridgeline.json | long sharp ridges with shallow side valleys | 140, .00075, .65, .72 | 9, .0012, .25, .5 |
+| massif.json | broad massifs cut by deep gorges | 105, .00075, .78, .78 | 40, .00085, .52, .6 |
+| stepped.json | terraced cliffs with hanging valleys | 130, .00075, .64, .72 | 26, .0008, .34, .75 |
 
 Source review found no value outside `world/TerrainSettings.h`. The loader's
 `ValidateSettings` rejects peak amplitudes above 150, continental outputs outside
@@ -65,7 +65,7 @@ final elevation. The probe and loader test supply the repository data root
 explicitly so biome and structure dependencies resolve outside the preset catalogue.
 The loader warns when a crease term is steep enough to make walls
 (`size * frequency / width` above 1, see `CreaseSlopeIndex`); the largest term of
-the candidates is about 0.22 (ridgeline), 0.17 (massif) and 0.12 (stepped). A world
+the candidates is about 0.16 (ridgeline), 0.10 (massif) and 0.15 (stepped). A world
 with a crease term on also samples a 5-by-5 lattice at 4 m per column for the loaded
 vertical span, because the crest apex can stand above the 5-point samples.
 The loader test checks all three inputs and rejects any warning. Actual acceptance
@@ -182,6 +182,11 @@ start is one place per seed.
 
 `python3 tools/mountain_survey_map.py survey/1-ridgeline-424242.json maps/ridgeline.png`
 draws the probe's top-down map with the start (ring) and its landmark (triangle).
+
+Add `--passes` to box every range longer than 1.5 km (green when it has two walkable
+passes, red when not, numbered as in `passes.ranges`) and to mark each saddle in those
+ranges (green walkable, red steep). The report carries what it needs: `bounds_m` per
+range and `saddles_listed` (position, prominence, walkable, range index; at most 96).
 
 `python3 tools/mountain_capture_plan.py survey/1-ridgeline-424242.json
 test/fixtures/worldgen/mountains/ridgeline.json --out shots/ridgeline` writes six

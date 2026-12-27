@@ -1716,24 +1716,24 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 2709,
+      "bytes": 2740,
       "license": "MIT",
       "path": "test/fixtures/worldgen/mountains/massif.json",
-      "sha256": "d3d37772bf7f730bd47ed24828d68a1296eaac4d0749ad2aa3a03453c76f9c9a",
+      "sha256": "135c99d168830aa54550fb237dc682e171516fae175e54185ed8a740d15e1ae2",
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 2663,
+      "bytes": 2692,
       "license": "MIT",
       "path": "test/fixtures/worldgen/mountains/ridgeline.json",
-      "sha256": "43062caa9a18fca3b61ee44bba9856e2a3bff072ce1cf0c49fe6ef4725771e2b",
+      "sha256": "95b4376911db6875cd57dabf092a0f6d576d308dc6e9014a87c8f0fedb1e59b1",
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 2733,
+      "bytes": 2766,
       "license": "MIT",
       "path": "test/fixtures/worldgen/mountains/stepped.json",
-      "sha256": "e883bc3136b1d1ed976068f544e88a95482834001106b7c6ee66567063fb2d3b",
+      "sha256": "57f43b2d6291e2c4930fc658bda9f9002a9e1d33747b979b064838faaf8d0c05",
       "source": "Luminumbra test fixtures"
     },
     {

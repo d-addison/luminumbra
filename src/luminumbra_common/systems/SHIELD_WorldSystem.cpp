@@ -866,6 +866,8 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     // Both worlds bake the same bytes, so they share one relief cache.
     m_hydro_cache = source.m_hydro_cache;
     m_lake_field = make_lake_field(source.m_lake_field.get());
+    // Same seed and params, so the same start (and a recorded one stays recorded).
+    m_chosen_start = source.CachedStartIfKnown();
 }
 
 std::shared_ptr<const SHIELD_WorldSystem> SHIELD_WorldSystem::capture_water_seed_sampler() const {
@@ -1551,6 +1553,7 @@ void SHIELD_WorldSystem::reinitialize_noise(const TerrainGenParams* params,
     {
         const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
         m_chosen_start.reset();
+        ++m_chosen_start_generation;
     }
 
     // Every bake holds the shared epoch, so none can publish offsets from the old
@@ -2574,7 +2577,8 @@ float SHIELD_WorldSystem::CreaseHeightOffset(float world_x,
     float offset = 0.0f;
     if (ridges) {
         // Crest belts follow the zero-line of one noise field: a sharp crest with
-        // concave flanks. A slower field lowers stretches of the crest into saddles.
+        // concave flanks. A cross-field along the belt lowers stretches of the crest into
+        // walkable passes at sub-kilometre spacing so long ridge lines do not form unbroken walls.
         const float f = m_params.ridge_frequency;
         const float line =
             m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 13);
@@ -2582,9 +2586,9 @@ float SHIELD_WorldSystem::CreaseHeightOffset(float world_x,
             std::clamp(std::abs(line) / std::max(m_params.ridge_width, 1e-3f), 0.0f, 1.0f);
         float crest = (1.0f - t) * (1.0f - t);
         if (m_params.ridge_variation > 0.0f && crest > 0.0f) {
-            const float slow = m_continentalness_generator->GenSingle2D(
-                world_x * f * 0.3f, world_z * f * 0.3f, m_seed + 14);
-            const float high = glm::smoothstep(-0.25f, 0.25f, slow);
+            const float pass = m_continentalness_generator->GenSingle2D(
+                world_x * f * 3.0f, world_z * f * 3.0f, m_seed + 14);
+            const float high = glm::smoothstep(-0.45f, 0.45f, pass);
             crest *= 1.0f - m_params.ridge_variation * (1.0f - high);
         }
         offset += m_params.ridge_amplitude * crest * gate;
@@ -8934,16 +8938,35 @@ void SHIELD_WorldSystem::process_completed_meshing_jobs(bool force) {
 
 std::shared_ptr<const World::StartChoice> SHIELD_WorldSystem::CachedStart(
     const std::function<std::shared_ptr<const World::StartChoice>()>& compute) const {
+    std::uint64_t generation = 0;
     {
         const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
         if (m_chosen_start)
             return m_chosen_start;
+        generation = m_chosen_start_generation;
+    }
+    // One thread searches; the others wait for its answer instead of each repeating the work. The
+    // search itself runs outside the memo's lock, so a reset never waits for it.
+    const std::lock_guard<std::mutex> compute_lock(m_chosen_start_compute_mutex);
+    {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        if (m_chosen_start)
+            return m_chosen_start;
+        generation = m_chosen_start_generation;
     }
     auto chosen = compute();
     const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+    // A seed or params change while the search ran makes its answer stale: use it once, keep none.
+    if (generation != m_chosen_start_generation)
+        return chosen;
     if (!m_chosen_start)
         m_chosen_start = std::move(chosen);
     return m_chosen_start;
+}
+
+void SHIELD_WorldSystem::RecordStart(std::shared_ptr<const World::StartChoice> chosen) const {
+    const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+    m_chosen_start = std::move(chosen);
 }
 
 void SHIELD_WorldSystem::set_params(const TerrainGenParams& params) {

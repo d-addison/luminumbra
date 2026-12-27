@@ -6,17 +6,17 @@
     "terrain": {
       "surface_sampling_revision": 3,
       "base_frequency": 0.006,
-      "base_amplitude": 24,
+      "base_amplitude": 10,
       "octaves": 6,
       "persistence": 0.5,
       "lacunarity": 2.0,
       "height_offset": 10.0,
       "shaping": {
-        "continentalness_frequency": 0.0006,
+        "continentalness_frequency": 0.0005,
         "erosion_frequency": 0.0004,
-        "peaks_frequency": 0.0007,
-        "peaks_amplitude": 150,
-        "domain_warp_amplitude": 30,
+        "peaks_frequency": 0.0008,
+        "peaks_amplitude": 98,
+        "domain_warp_amplitude": 20,
         "domain_warp_frequency": 0.0015,
         "continental_spline": [
           [
@@ -29,15 +29,15 @@
           ],
           [
             0.2,
-            40
+            42
           ],
           [
-            0.4,
-            110
+            0.45,
+            95
           ],
           [
             1,
-            160
+            138
           ]
         ],
         "erosion_spline": [
@@ -72,14 +72,14 @@
             1
           ]
         ],
-        "ridge_amplitude": 60,
-        "ridge_frequency": 0.0004,
-        "ridge_width": 0.4,
-        "ridge_variation": 0.3,
+        "ridge_amplitude": 105,
+        "ridge_frequency": 0.00075,
+        "ridge_width": 0.78,
+        "ridge_variation": 0.78,
         "gorge_depth": 40,
-        "gorge_frequency": 0.0005,
-        "gorge_width": 0.12,
-        "gorge_variation": 0.7,
+        "gorge_frequency": 0.00085,
+        "gorge_width": 0.52,
+        "gorge_variation": 0.6,
         "crease_onset": -0.2
       },
       "island_mask_enabled": false,
@@ -118,7 +118,8 @@
       "surface_breaks_enabled": true
     },
     "start": {
-      "landmark_in_sight": true
+      "landmark_in_sight": true,
+      "min_relief_m": 170
     }
   }
 }

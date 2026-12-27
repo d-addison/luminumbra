@@ -2181,6 +2181,25 @@ same code `mountain_probe` measures with. The result is a pure function of seed 
 settings. Every reader of the start (`TerrainSpawn`) reaches the same value through
 `World::ChooseStart`, computed once per world.
 
+Ranking when no candidate meets every rule: a start that is not trapped (room to walk
+at least `kStartReachM` from it) always outranks a trapped one, whatever else it scores;
+between two trapped starts the one with more room wins. When the window holds no dry
+ground at all the start is the legacy ring-search position and `StartChoice::trapped`
+says whether it is closed in. The search also stops after `kStartMaxWalkedCells` cells
+walked in total, so the worst legal setting (long walk, wide radius, 256 candidates)
+costs a bounded amount; that stop sets `capped` like the candidate cap does.
+
+A saved world keeps its start. At creation the search result is recorded as the world's
+spawn point; at open, and when a continuation of an owner's world is admitted, the saved
+spawn point is placed in the world's start memo (`SHIELD_WorldSystem::RecordStart`), so
+the site rules that clear a circle around the start read the saved value and never the
+current search. Retuning the search rules affects new worlds only. Worlds that predate
+the recorded spawn point recompute their start.
+
+The loader refuses a `max_candidates` that is not a whole number, and warns when the
+block cannot apply: no `landmark_in_sight` key, or a `surface_sampling_revision` below 3
+(the rule needs the climate terrain revision).
+
 ### Settings contract
 
 `src/luminumbra_common/world/TerrainSettings.h` supplies inclusive loader bounds

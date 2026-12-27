@@ -17,6 +17,8 @@ SCALE = 2
 START = (255, 255, 255)
 LANDMARK = (255, 214, 10)
 LINE = (255, 255, 255)
+PASS_OK = (60, 255, 90)
+PASS_BAD = (255, 40, 40)
 SHADOW = (0, 0, 0)
 
 
@@ -55,9 +57,31 @@ def outlined(draw, shape, *points, **style):
     getattr(draw, shape)(*points, **style)
 
 
-def draw_map(image, report):
+def draw_passes(draw, report, width):
+    """Ridge lines over 1500 m as boxes (red: fewer than two walkable passes, green: enough) and
+    their saddles (green dot: walkable, red dot: too steep to walk). Boxes are the bounds of each
+    range, so a diagonal range shows a larger box than the ground it covers."""
+    passes = report.get("passes", {})
+    for number, line in enumerate(passes.get("ranges", [])):
+        if line["span_m"] < 1500 or "bounds_m" not in line:
+            continue
+        x0, z0, x1, z1 = line["bounds_m"]
+        a = pixel(report, width, {"x": x0, "z": z0})
+        b = pixel(report, width, {"x": x1, "z": z1})
+        colour = PASS_OK if line["walkable_passes"] >= 2 else PASS_BAD
+        draw.rectangle([a, b], outline=colour, width=2)
+        draw.text((a[0] + 4, a[1] + 2), str(number), fill=colour)
+    for saddle in passes.get("saddles_listed", []):
+        x, y = pixel(report, width, saddle["position_m"])
+        colour = PASS_OK if saddle["walkable"] else PASS_BAD
+        draw.ellipse([x - 5, y - 5, x + 5, y + 5], fill=colour, outline=SHADOW)
+
+
+def draw_map(image, report, with_passes=False):
     image = image.resize((image.width * SCALE, image.height * SCALE), Image.NEAREST)
     draw = ImageDraw.Draw(image)
+    if with_passes:
+        draw_passes(draw, report, image.width // SCALE)
     spawn = report["spawn"]
     marks = {}
     if spawn.get("in_map"):
@@ -105,9 +129,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="mountain_probe JSON report")
     parser.add_argument("png", type=Path, help="output PNG")
+    parser.add_argument("--passes", action="store_true",
+                        help="also mark ridge lines over 1500 m and their saddles")
     args = parser.parse_args(argv)
     report = json.loads(args.report.read_text())
-    image = draw_map(read_ppm(args.report.parent / report["map"]), report)
+    image = draw_map(read_ppm(args.report.parent / report["map"]), report, args.passes)
     args.png.parent.mkdir(parents=True, exist_ok=True)
     image.save(args.png)
     print(args.png)

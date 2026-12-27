@@ -137,8 +137,6 @@ std::vector<std::size_t> Summits(const Grid& grid, std::size_t limit) {
     return peaks;
 }
 
-// Look along the profile from the lower of the two approaches. Raise the
-
 // Terrain height at a fractional cell position, bilinear between the four corners. A sight
 // line that crosses a slope must not read the nearest cell: on a face that climbs 12 m a
 // cell, half a cell of rounding lifts the ground 6 m into the line and a start on the

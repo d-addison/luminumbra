@@ -940,6 +940,17 @@ public:
     std::shared_ptr<const World::StartChoice>
     CachedStart(const std::function<std::shared_ptr<const World::StartChoice>()>& compute) const;
 
+    // Pins the start of a world whose start is already recorded: a saved world's spawn point, or
+    // the answer creation just computed. Every later query, and so every site rule, reads it
+    // instead of searching again, which is what keeps an existing world's start where it was
+    // saved when the search or its constants are tuned. Cleared with the memo when the seed or
+    // params change.
+    void RecordStart(std::shared_ptr<const World::StartChoice> chosen) const;
+    std::shared_ptr<const World::StartChoice> CachedStartIfKnown() const {
+        const std::lock_guard<std::mutex> lock(m_chosen_start_mutex);
+        return m_chosen_start;
+    }
+
     const TerrainGenParams& get_params() const {
         return m_params;
     }
@@ -2234,6 +2245,9 @@ private:
     JobSystem* m_job_system;
     TerrainGenParams m_params;
     mutable std::mutex m_chosen_start_mutex;
+    mutable std::mutex m_chosen_start_compute_mutex; // one searcher at a time
+    mutable std::uint64_t m_chosen_start_generation =
+        0; // counts resets, under m_chosen_start_mutex
     mutable std::shared_ptr<const World::StartChoice> m_chosen_start;
     int m_seed;
     std::shared_ptr<const World::LandmarkVolumes> m_landmarks;

@@ -234,7 +234,17 @@ Verdict Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const auto spawn_position = World::TerrainSpawn(generator);
     const std::chrono::duration<double, std::milli> search_ms =
         std::chrono::steady_clock::now() - begun;
-    report["spawn"] = Spawn(spawn_position, grid, survey);
+    // Judge the real start with the preset's own landmark window when the rule is on, so the
+    // report and map show the landmark the start search asked for.
+    Window spawn_window{};
+    if (loaded.params.start.enabled) {
+        const auto& rule = loaded.params.start;
+        spawn_window = {std::max(rule.min_relief_m, 1.0f),
+                        World::LandmarkSight::kWalkSpeedMS * std::max(rule.min_walk_s, 0.0f),
+                        World::LandmarkSight::kWalkSpeedMS *
+                            std::max(rule.max_walk_s, rule.min_walk_s + 1.0f)};
+    }
+    report["spawn"] = Spawn(spawn_position, grid, survey, spawn_window);
     report["start_search"] = {{"landmark_rule", loaded.params.start.enabled},
                               {"milliseconds", search_ms.count()}};
     if (loaded.params.start.enabled) {

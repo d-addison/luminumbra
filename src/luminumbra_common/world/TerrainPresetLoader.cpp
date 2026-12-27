@@ -501,6 +501,17 @@ void ParseStartBlock(const nlohmann::json& gen,
     number("max_walk_s", 1.0, 7200.0, rule.max_walk_s);
     number("search_radius_m", 0.0, 4096.0, rule.search_radius_m);
     number("max_candidates", 1.0, 256.0, rule.max_candidates);
+    // A count is a whole number: 2.5 candidates is a typo, not 2.
+    if (block.contains("max_candidates") && block.at("max_candidates").is_number() &&
+        block.at("max_candidates").get<double>() !=
+            std::floor(block.at("max_candidates").get<double>()))
+        result.errors.emplace_back(
+            "failed to resolve world preset: generation_params.start.max_candidates must be a "
+            "whole number");
+    if (!block.contains("landmark_in_sight"))
+        result.warnings.push_back("generation_params.start has no landmark_in_sight, so the start "
+                                  "rule is off: " +
+                                  provenance);
     if (rule.max_walk_s <= rule.min_walk_s)
         result.errors.emplace_back(
             "failed to resolve world preset: generation_params.start.max_walk_s must exceed "
@@ -869,6 +880,11 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         }
         params.surface_sampling_revision = revision->get<int>();
     }
+    if (params.start.enabled && params.surface_sampling_revision < Systems::kClimateTerrainRevision)
+        result.warnings.push_back(
+            "generation_params.start is ignored at surface_sampling_revision " +
+            std::to_string(params.surface_sampling_revision) + " (the landmark start needs " +
+            std::to_string(Systems::kClimateTerrainRevision) + " or later): " + provenance);
     if (params.surface_sampling_revision == Systems::kSurfaceSamplingRevision &&
         schema_revision < 8) {
         result.errors.push_back("surface_sampling_revision 2 requires preset schema revision 8: " +

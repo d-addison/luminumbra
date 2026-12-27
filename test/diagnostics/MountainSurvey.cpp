@@ -404,8 +404,11 @@ Json Passes(const Grid& grid, const std::vector<u8>& walkable) {
             for (const auto index : component) {
                 range_of[index] = static_cast<int>(ranges.size());
             }
-            ranges.push_back(
-                {{"span_m", span}, {"summit_m", high.y}, {"saddles", 0}, {"walkable_passes", 0}});
+            ranges.push_back({{"span_m", span},
+                              {"summit_m", high.y},
+                              {"bounds_m", {low.x, low.z, high.x, high.z}},
+                              {"saddles", 0},
+                              {"walkable_passes", 0}});
         }
     });
     // A saddle below the range contour joins two separate ranges, so it belongs to neither:
@@ -436,7 +439,22 @@ Json Passes(const Grid& grid, const std::vector<u8>& walkable) {
                               {"prominence_m", pass.prominence}});
         }
     }
+    // Every saddle inside a long ridge line, walkable or not, so a map can show where a ridge
+    // line is crossable and where its saddles are too steep.
+    Json saddles_listed = Json::array();
+    for (const auto& saddle : all) {
+        const int r = range_of[saddle.cell];
+        if (r >= 0 &&
+            ranges[static_cast<std::size_t>(r)]["span_m"].get<float>() >= kPassRangeSpan &&
+            saddles_listed.size() < 96) {
+            saddles_listed.push_back({{"position_m", Position(grid.point(saddle.cell))},
+                                      {"prominence_m", saddle.prominence},
+                                      {"walkable", static_cast<bool>(walkable[saddle.cell])},
+                                      {"range", r}});
+        }
+    }
     return {{"prominence_m", kPassProminence},
+            {"saddles_listed", saddles_listed},
             {"saddles", all.size()},
             {"walkable_passes", foot.size()},
             {"ranges", ranges},

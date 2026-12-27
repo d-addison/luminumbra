@@ -8,6 +8,7 @@
 #include <cmath>
 #include <exception>
 #include <memory>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -57,9 +58,17 @@ LandmarkSight::Grid SampleWindow(const Systems::SHIELD_WorldSystem& world,
         }
     };
     std::vector<std::thread> threads;
-    for (std::size_t lane = 1; lane < workers; ++lane)
-        threads.emplace_back(work, lane);
+    std::vector<std::size_t> inline_lanes; // lanes whose thread could not start run here instead
+    for (std::size_t lane = 1; lane < workers; ++lane) {
+        try {
+            threads.emplace_back(work, lane);
+        } catch (const std::system_error&) {
+            inline_lanes.push_back(lane);
+        }
+    }
     work(0);
+    for (const auto lane : inline_lanes)
+        work(lane);
     for (auto& thread : threads)
         thread.join();
     for (const auto& error : errors) {
@@ -70,6 +79,16 @@ LandmarkSight::Grid SampleWindow(const Systems::SHIELD_WorldSystem& world,
 }
 
 } // namespace
+
+bool Outranks(const StartScore& candidate, const StartScore& best) {
+    // A player who cannot walk away from the start is worse off than one who sees no landmark, so
+    // that is compared before anything else. Among closed pockets the larger one wins.
+    if (candidate.trapped != best.trapped)
+        return !candidate.trapped;
+    if (candidate.trapped && candidate.reach_m != best.reach_m)
+        return candidate.reach_m > best.reach_m;
+    return candidate.rank > best.rank;
+}
 
 StartChoice SearchStart(const Systems::SHIELD_WorldSystem& world, std::size_t workers) {
     using namespace LandmarkSight;
@@ -95,7 +114,9 @@ StartChoice SearchStart(const Systems::SHIELD_WorldSystem& world, std::size_t wo
     std::vector<float> distance(grid.cells.size(), kUnreached);
     std::vector<std::size_t> touched;
     StartChoice best;
+    StartScore best_score;
     bool any = false;
+    std::size_t walked = 0; // cells the walks touched, over all candidates
     const auto center = static_cast<long>(half);
     const auto side = static_cast<long>(grid.side);
     bool done = false;
@@ -113,7 +134,7 @@ StartChoice SearchStart(const Systems::SHIELD_WorldSystem& world, std::size_t wo
                 const float z = grid.coordinate(static_cast<std::size_t>(row));
                 if (!walkable[from] || !ViableSpawn(world, x, z))
                     continue;
-                if (best.candidates >= max_candidates) {
+                if (best.candidates >= max_candidates || walked >= kStartMaxWalkedCells) {
                     best.capped = true;
                     done = true;
                     continue;
@@ -121,6 +142,7 @@ StartChoice SearchStart(const Systems::SHIELD_WorldSystem& world, std::size_t wo
                 ++best.candidates;
                 touched.clear();
                 Walk(grid, walkable, from, window.far_m, distance, touched);
+                walked += touched.size();
                 const float reach = StraightReach(grid, from, touched);
                 const auto landmark = BestLandmark(grid, summits, distance, from, window);
                 for (const auto cell : touched)
@@ -128,9 +150,12 @@ StartChoice SearchStart(const Systems::SHIELD_WorldSystem& world, std::size_t wo
                 const bool trapped = reach < required;
                 const int rank = 1 + !trapped + (landmark.tall > 0) + (landmark.reached > 0) +
                                  (landmark.in_window > 0) + landmark.found;
-                if (any && rank <= best.rank)
+                const StartScore score{trapped, rank, reach};
+                if (any && !Outranks(score, best_score))
                     continue;
                 any = true;
+                best_score = score;
+                best.trapped = trapped;
                 best.position = {x, world.GetTerrainHeightAt(x, z), z};
                 best.rank = rank;
                 best.reach_m = reach;
@@ -145,6 +170,24 @@ StartChoice SearchStart(const Systems::SHIELD_WorldSystem& world, std::size_t wo
     if (!any) {
         best.fallback = true;
         best.position = LegacyTerrainSpawn(world);
+        // Say honestly whether the ring-search start is a closed pocket, when it lies in the
+        // window.
+        const float half_m = grid.coordinate(grid.side - 1);
+        if (std::abs(best.position.x) <= half_m && std::abs(best.position.z) <= half_m) {
+            const auto column = static_cast<std::size_t>(std::lround(
+                best.position.x / kStartCellM + 0.5 * static_cast<double>(grid.side - 1)));
+            const auto row = static_cast<std::size_t>(std::lround(
+                best.position.z / kStartCellM + 0.5 * static_cast<double>(grid.side - 1)));
+            const auto from = row * grid.side + column;
+            if (walkable[from]) {
+                touched.clear();
+                Walk(grid, walkable, from, window.far_m, distance, touched);
+                best.reach_m = StraightReach(grid, from, touched);
+                best.trapped = best.reach_m < required;
+            } else {
+                best.trapped = true;
+            }
+        }
     }
     return best;
 }

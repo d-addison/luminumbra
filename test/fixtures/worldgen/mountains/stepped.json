@@ -6,7 +6,7 @@
     "terrain": {
       "surface_sampling_revision": 3,
       "base_frequency": 0.006,
-      "base_amplitude": 24,
+      "base_amplitude": 12,
       "octaves": 6,
       "persistence": 0.5,
       "lacunarity": 2.0,
@@ -15,7 +15,7 @@
         "continentalness_frequency": 0.0004,
         "erosion_frequency": 0.0004,
         "peaks_frequency": 0.0008,
-        "peaks_amplitude": 150,
+        "peaks_amplitude": 120,
         "domain_warp_amplitude": 20,
         "domain_warp_frequency": 0.0015,
         "continental_spline": [
@@ -29,11 +29,11 @@
           ],
           [
             0.5,
-            60
+            75
           ],
           [
             1,
-            90
+            115
           ]
         ],
         "erosion_spline": [
@@ -68,14 +68,14 @@
             1
           ]
         ],
-        "ridge_amplitude": 120,
-        "ridge_frequency": 0.0005,
-        "ridge_width": 0.5,
-        "ridge_variation": 0.4,
-        "gorge_depth": 32,
-        "gorge_frequency": 0.0006,
-        "gorge_width": 0.25,
-        "gorge_variation": 0.8,
+        "ridge_amplitude": 130,
+        "ridge_frequency": 0.00075,
+        "ridge_width": 0.64,
+        "ridge_variation": 0.72,
+        "gorge_depth": 26,
+        "gorge_frequency": 0.0008,
+        "gorge_width": 0.34,
+        "gorge_variation": 0.75,
         "crease_onset": -0.2
       },
       "island_mask_enabled": false,
@@ -112,12 +112,13 @@
       "cliffs_enabled": true,
       "structures_enabled": true,
       "surface_breaks_enabled": true,
-      "cliff_threshold": -0.2,
-      "cliff_step": 28.0,
+      "cliff_threshold": -0.15,
+      "cliff_step": 24.0,
       "cliff_frequency": 0.0011
     },
     "start": {
-      "landmark_in_sight": true
+      "landmark_in_sight": true,
+      "min_relief_m": 170
     }
   }
 }

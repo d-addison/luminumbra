@@ -24,6 +24,7 @@
 #include "DrinkingPlaces.h"
 #include "FarWorldAuthorityProducer.h"
 #include "GrownTrunks.h"
+#include "LandmarkStart.h"
 #include "MarchingCubes.h"
 #include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
@@ -229,6 +230,22 @@ RegionalWaterAnchors(const std::optional<std::vector<Luminumbra::Vec3>>& replica
 }
 
 constexpr float kSpawnEyeHeight = 1.95f;
+
+// A world whose preset derives its start by search keeps the start it was created with. Site
+// rules (rocks, plants, loose props clear a circle around the start) read the start from the
+// world, so the recorded spawn point is pinned there: retuning the search later cannot move a
+// saved world's start or the sites around it. Worlds without the rule are untouched.
+void PinRecordedStart(const Luminumbra::Systems::SHIELD_WorldSystem& world,
+                      const std::optional<Luminumbra::Vec3>& spawn_point) {
+    const auto& params = world.get_params();
+    if (!spawn_point || !params.start.enabled ||
+        params.surface_sampling_revision < Luminumbra::Systems::kClimateTerrainRevision)
+        return;
+    auto recorded = std::make_shared<Luminumbra::World::StartChoice>();
+    recorded->position = {spawn_point->x, spawn_point->y - kSpawnEyeHeight, spawn_point->z};
+    recorded->recorded = true;
+    world.RecordStart(std::move(recorded));
+}
 constexpr int kScentFieldCells = 128;
 constexpr int kScentFieldChannels = 4;
 constexpr float kScentCellSize = 1.0f;
@@ -2129,6 +2146,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_terrain = m_worldSystem && m_continuationOptions.owner_continuation
                                  ? std::make_shared<TerrainGenParams>(m_worldSystem->get_params())
                                  : nullptr,
+            .owner_spawn_point = m_metadata.spawnPoint,
             .owner_preset_identity = m_presetContentHash.substr(0, 16),
             .owner_roster_count = m_ownerRosterCount,
             .owner_moving_anchor = m_ownerMovingAnchor,
@@ -4641,6 +4659,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // 1. Create the World System
     m_worldSystem =
         std::make_shared<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
+    // Creation already found the start; the live world reuses it instead of searching again.
+    PinRecordedStart(*m_worldSystem, m_metadata.spawnPoint);
     if (m_groundCacheRegions)
         m_worldSystem->set_hydro_cache_regions(m_groundCacheRegions);
     // Physics borrows the world for procedural audio queries. Teardown detaches
@@ -4851,6 +4871,8 @@ GameSession::PrepareWorldLoad(const WorldPreparationOptions& options,
         ClampTerrainParams(*params);
         state_options.owner_terrain = std::move(params);
     }
+    if (saved.has_spawn_point)
+        state_options.owner_spawn_point = saved.metadata.spawnPoint;
     state_options.owner_preset_identity = preset.preset_content_hash.substr(0, 16);
     if (options.body_plan)
         state_options.saved_preset_checksum = Persistence::StableChecksum(saved.preset_json);
@@ -4963,6 +4985,10 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
 
     m_worldSystem =
         std::make_shared<Systems::SHIELD_WorldSystem>(m_jobSystem, nullptr, params, world_seed);
+    // A saved world keeps the start it was saved with, whatever the search does today.
+    PinRecordedStart(*m_worldSystem,
+                     saved.has_spawn_point ? std::optional<Luminumbra::Vec3>(m_metadata.spawnPoint)
+                                           : std::nullopt);
     if (m_groundCacheRegions)
         m_worldSystem->set_hydro_cache_regions(m_groundCacheRegions);
     // Physics borrows the world for procedural audio queries. Teardown detaches
@@ -10716,6 +10742,7 @@ bool GameSession::ReadPreparedWorldState(
                 nullptr,
                 *options.owner_terrain,
                 static_cast<int>(options.owner_world_seed));
+            PinRecordedStart(*sampler, options.owner_spawn_point);
             if (durable) {
                 sampler->set_durable_residency(true);
                 sampler->set_durable_chunk_loader(

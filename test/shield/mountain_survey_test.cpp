@@ -639,6 +639,31 @@ TEST(MountainSurvey, TheStartBlockRefusesValuesNoSearchCouldUse) {
     EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"min_walk_s", 600}, {"max_walk_s", 300}}));
     EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"search_radius_m", 1.0e9}}));
     EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"min_relief_m", -5}}));
+    // A count is a whole number; 2.5 candidates is a typo, not a request for 2.
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"max_candidates", 2.5}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", true}, {"max_candidates", "many"}}));
+    EXPECT_TRUE(refused({{"landmark_in_sight", "yes"}}));
+    EXPECT_TRUE(refused(true));
+}
+
+TEST(MountainSurvey, ABlockThatCannotApplyIsReportedNotSilentlyDropped) {
+    const auto warned = [](const nlohmann::json& preset, const std::string& text) {
+        const auto loaded = Load(preset);
+        EXPECT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+        return std::any_of(loaded.warnings.begin(), loaded.warnings.end(), [&](const auto& line) {
+            return line.find(text) != std::string::npos;
+        });
+    };
+    auto preset = CandidateJson("ridgeline.json");
+    EXPECT_FALSE(warned(preset, "ignored"));
+    // The rule is off without the flag; a block with only tuning numbers says so.
+    preset["generation_params"]["start"] = {{"min_relief_m", 180}};
+    EXPECT_TRUE(warned(preset, "no landmark_in_sight"));
+    // The landmark start needs the climate terrain revision; an older one starts the old way.
+    preset = CandidateJson("balanced.json");
+    preset["generation_params"]["terrain"]["surface_sampling_revision"] = 2;
+    preset["generation_params"]["start"] = {{"landmark_in_sight", true}};
+    EXPECT_TRUE(warned(preset, "ignored at surface_sampling_revision 2"));
 }
 
 TEST(MountainSurvey, TheChosenStartIsTheSameForEveryWorkerCountAndFreshWorld) {
@@ -688,5 +713,111 @@ TEST(MountainSurvey, WhenTheCapEndsTheSearchTheBestStartIsKeptAndSaidToMissTheRu
     EXPECT_EQ(choice.candidates, 3);
     EXPECT_LT(choice.rank, World::kStartMaxRank);
     EXPECT_TRUE(World::ViableSpawn(generator, choice.position.x, choice.position.z));
+}
+
+TEST(MountainSurvey, ANotTrappedStartAlwaysBeatsATrappedOneHoweverWellItScores) {
+    using World::Outranks;
+    using World::StartScore;
+    const StartScore pocket_with_a_summit{true, 5, 300.0f};
+    const StartScore open_without_one{false, 2, 4000.0f};
+    EXPECT_TRUE(Outranks(open_without_one, pocket_with_a_summit));
+    EXPECT_FALSE(Outranks(pocket_with_a_summit, open_without_one));
+    // Equal open candidates keep the one nearer the origin, which came first.
+    EXPECT_FALSE(Outranks({false, 3, 4000.0f}, {false, 3, 2000.0f}));
+    EXPECT_TRUE(Outranks({false, 4, 1500.0f}, {false, 3, 4000.0f}));
+    // Between closed pockets the larger one wins before the score does.
+    EXPECT_TRUE(Outranks({true, 2, 600.0f}, {true, 5, 300.0f}));
+}
+
+TEST(MountainSurvey, WhenNoRuleCanBeMetTheStartStillHasRoomToWalkAndIsNotInWater) {
+    // No summit is 5 km above anything, so every candidate misses the rule and the best one is
+    // kept. Over several worlds that start must be on dry viable ground with open ground around.
+    for (const int seed : {424242, 424243, 424244, 424245}) {
+        auto preset = CandidateJson("ridgeline.json");
+        preset["generation_params"]["start"] = {
+            {"landmark_in_sight", true}, {"min_relief_m", 5000}, {"max_candidates", 24}};
+        const auto loaded = Load(preset);
+        ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+        JobSystem jobs;
+        jobs.startup(kWorkers);
+        const Generator generator(&jobs, nullptr, loaded.params, seed);
+        const auto choice = World::SearchStart(generator);
+        EXPECT_FALSE(choice.met) << seed;
+        EXPECT_FALSE(choice.trapped) << seed;
+        EXPECT_GE(choice.reach_m, World::kStartReachM) << seed;
+        EXPECT_TRUE(World::ViableSpawn(generator, choice.position.x, choice.position.z)) << seed;
+        EXPECT_GT(choice.position.y,
+                  generator.GeneratedWaterAt(choice.position.x, choice.position.z).level)
+            << seed;
+    }
+}
+
+TEST(MountainSurvey, AWorldWithNoDryGroundFallsBackToTheRingSearchStart) {
+    auto preset = CandidateJson("massif.json");
+    const auto loaded = Load(preset);
+    ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+    auto params = loaded.params;
+    params.start.enabled = true;
+    params.height_offset = -4000.0f; // everything under the sea
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const Generator generator(&jobs, nullptr, params, 424242);
+    const auto choice = World::SearchStart(generator);
+    EXPECT_TRUE(choice.fallback);
+    EXPECT_TRUE(choice.trapped);
+    EXPECT_FALSE(choice.met);
+    EXPECT_EQ(choice.candidates, 0);
+    EXPECT_EQ(choice.position, World::LegacyTerrainSpawn(generator));
+}
+
+TEST(MountainSurvey, TheWorkOfTheWorstLegalPresetIsBoundedByTheWalkBudget) {
+    // The largest walk window, radius and candidate count the loader allows, and a relief no
+    // summit has, so nothing ends the search early. It must stop at the walk budget, long
+    // before 256 candidates.
+    auto preset = CandidateJson("massif.json");
+    preset["generation_params"]["start"] = {{"landmark_in_sight", true},
+                                            {"min_relief_m", 5000},
+                                            {"max_walk_s", 7200},
+                                            {"search_radius_m", 4096},
+                                            {"max_candidates", 256}};
+    const auto loaded = Load(preset);
+    ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const Generator generator(&jobs, nullptr, loaded.params, 424242);
+    const auto choice = World::SearchStart(generator);
+    EXPECT_TRUE(choice.capped);
+    EXPECT_LT(choice.candidates, 256);
+    EXPECT_TRUE(World::ViableSpawn(generator, choice.position.x, choice.position.z));
+}
+
+TEST(MountainSurvey, ARecordedStartIsReturnedInsteadOfASearchAndSurvivesNewRules) {
+    auto preset = CandidateJson("massif.json");
+    preset["generation_params"]["start"] = {{"landmark_in_sight", true}};
+    const auto first = Load(preset);
+    ASSERT_TRUE(first.ok) << testing::PrintToString(first.errors);
+    // A retuned search: a taller landmark and narrower walking window that moves the chosen start.
+    preset["generation_params"]["start"] = {{"landmark_in_sight", true},
+                                            {"min_relief_m", 190},
+                                            {"min_walk_s", 500},
+                                            {"max_walk_s", 600}};
+    const auto retuned = Load(preset);
+    ASSERT_TRUE(retuned.ok) << testing::PrintToString(retuned.errors);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const Generator creation(&jobs, nullptr, first.params, 424243);
+    const auto saved = World::TerrainSpawn(creation);
+    const Generator unpinned(&jobs, nullptr, retuned.params, 424243);
+    ASSERT_NE(World::TerrainSpawn(unpinned), saved) << "the retuned rule must move this start";
+    Generator reopened(&jobs, nullptr, retuned.params, 424243);
+    auto recorded = std::make_shared<World::StartChoice>();
+    recorded->position = saved;
+    recorded->recorded = true;
+    reopened.RecordStart(recorded);
+    EXPECT_EQ(World::TerrainSpawn(reopened), saved);
+    EXPECT_TRUE(World::ChooseStart(reopened).recorded);
+    // A new seed or new settings drop the record: it belongs to one world.
+    reopened.set_seed(424244);
+    EXPECT_FALSE(World::ChooseStart(reopened).recorded);
 }
 } // namespace
