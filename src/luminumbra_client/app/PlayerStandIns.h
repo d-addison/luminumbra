@@ -34,7 +34,13 @@ public:
     // Draws each player with the model `source` has for them; a player it has none for keeps
     // the box figure. The source must outlive the figures, or be replaced by null.
     void UseFigures(const PlayerFigureSource* source) {
+        if (source == m_figures)
+            return;
         m_figures = source;
+        for (auto& player : m_players) {
+            player.figure = nullptr;
+            player.redress = true;
+        }
     }
     // Tells whether a wall is close ahead of the body `key` standing at `feet`, turned by `turn`,
     // in `posture` (0 standing, 1 crouching, 2 prone): the probe is the race's, lower and longer
@@ -60,7 +66,8 @@ public:
     template<typename Visit>
     void ForEachTorso(const entt::registry& scene, Visit visit) const {
         for (const auto& player : m_players)
-            visit(player.key, TorsoOf(scene, player));
+            if (const auto torso = TorsoOf(scene, player))
+                visit(player.key, *torso);
     }
 
     // Moves an arm of the player's figure once: `overhead` for a throw or a blow, otherwise
@@ -96,10 +103,14 @@ private:
         float stride = 0.0f; // radians
         bool seen = false;
         const PlayerFigure* figure = nullptr; // null: the box figure
+        const luminumbra::animation::Skeleton* skeleton = nullptr;
+        bool redress = false;
         FigurePlay play;
     };
+    [[nodiscard]] static bool Owns(const entt::registry& scene, const Player& player);
     [[nodiscard]] static float GestureOf(const Player& player);
-    [[nodiscard]] static FigureTorso TorsoOf(const entt::registry& scene, const Player& player);
+    [[nodiscard]] std::optional<FigureTorso> TorsoOf(const entt::registry& scene,
+                                                     const Player& player) const;
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
     void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;

@@ -15,6 +15,7 @@
 #include "WildfireLook.h"
 #include "luminumbra_client/game/AntColony.h"
 #include "luminumbra_client/game/CharacterPreview.h"
+#include "luminumbra_client/game/GearDraws.h"
 #include "luminumbra_client/game/OwnBody.h"
 #include "luminumbra_client/game/PlayerRace.h"
 #include "luminumbra_client/game/WildlifeCapture.h"
@@ -54,6 +55,7 @@ struct HudGameState {
     Luminumbra::Client::CharacterPreview characterPreview; // the character page's live figure
     Luminumbra::Client::VisitorFigures visitors;           // which of them other players wear
     Luminumbra::Client::OwnBody ownBody; // the player's own body in the first person view
+    GearDraws gearDraws;                 // worn equipment shown on local and visiting bodies
     // The use keys and prompt of the hearth in reach. The prompt is written once per frame
     // of play and shown once, so it clears itself.
     HearthUse hearthUse;

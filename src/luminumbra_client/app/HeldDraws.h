@@ -18,6 +18,7 @@ class HeldDraws {
 public:
     static constexpr double kRange = 48.0;        // metres
     static constexpr std::size_t kMaxLying = 256; // drawn at once
+    static constexpr std::size_t kDrawLimit = 65536;
     using Draws = std::shared_ptr<const Rendering::StaticDrawSnapshot>;
     // The model of an item type. Empty when it has none; it may throw with the reason.
     using FindModel = std::function<std::optional<KitPlacement>(std::uint32_t type)>;
@@ -37,7 +38,9 @@ public:
     }
     void Wear(std::uint64_t body,
               const std::shared_ptr<const Rendering::StaticDraw>& model,
-              const glm::dmat4& placement);
+              const glm::dmat4& placement,
+              bool shadow_only = false,
+              bool cast_shadow = true);
 
     // Every item that lies near `eye` and that `ground` does not know yet, as after a load or in
     // somebody else's world: with the model of its type, or as a plain box. Call it before
@@ -64,9 +67,11 @@ private:
         float yaw = 0.0f;
     };
     struct Worn {
-        std::uint64_t body;
+        std::uint64_t body = 0;
         std::shared_ptr<const Rendering::StaticDraw> model;
-        glm::dmat4 placement;
+        glm::dmat4 placement{1.0};
+        bool shadow_only = false;
+        bool cast_shadow = true;
     };
     const std::optional<KitPlacement>& Model(std::uint32_t type);
     void Move();
@@ -77,6 +82,8 @@ private:
     std::vector<Item> m_items;
     std::vector<Worn> m_worn;
     std::size_t m_wornCount = 0;
+    std::vector<std::size_t> m_admittedHeld;
+    std::vector<std::size_t> m_admittedWorn;
     Draws m_world;
     // No one else writes to it, and the renderer reads it between two calls of AddTo.
     std::shared_ptr<Rendering::StaticDrawSnapshot> m_list;

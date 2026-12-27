@@ -476,16 +476,19 @@ void GBufferPass::prepare_shadow_casters(const RenderContext& ctx,
 
 void GBufferPass::prepare_authored_casters(const StaticDrawSnapshot* snapshot,
                                            const glm::vec3& camera) {
-    m_authoredCasters.clear();
     constexpr auto instances = kTreeCasterInstanceBudget / kTreeCasterCascades;
     if (!snapshot || !m_authored_pass || m_shadowCasterPositions.size() >= instances ||
-        m_shadowCasterGroups.size() >= kTreeCasterGroupBudget)
+        m_shadowCasterGroups.size() >= kTreeCasterGroupBudget) {
+        RecycleStaticCasters(m_authoredCasters, m_authoredCasterScratch, kTreeCasterGroupBudget);
         return;
-    m_authoredCasters = SelectStaticCasters(*snapshot,
-                                            camera,
-                                            {kTreeCasterMaxDistance,
-                                             instances - m_shadowCasterPositions.size(),
-                                             kTreeCasterGroupBudget - m_shadowCasterGroups.size()});
+    }
+    SelectStaticCasters(*snapshot,
+                        camera,
+                        {kTreeCasterMaxDistance,
+                         instances - m_shadowCasterPositions.size(),
+                         kTreeCasterGroupBudget - m_shadowCasterGroups.size()},
+                        m_authoredCasterScratch,
+                        m_authoredCasters);
 }
 
 void GBufferPass::draw_shadow_casters(Shader& caster, const ShadowCasterView& view) {

@@ -90,7 +90,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "debug/widgets/DeveloperWidgetUi.h"
 #include "debug/widgets/PassiveDeveloperWidgets.h"
 #include "debug/widgets/RenderControlWidgets.h"
-#include "game/GearDraws.h"
 #include "game/WildlifePresentation.h"
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
@@ -4020,6 +4019,7 @@ int main(int argc, char* argv[]) {
 
     // Player ownership marks a live gameplay presentation. Retiring it is the
     // common boundary for menu exits, world replacements and failed-entry drains.
+    std::function<void()> clear_held_draws;
     auto release_player_controller = [&]() {
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
@@ -4033,6 +4033,15 @@ int main(int argc, char* argv[]) {
             inputCallbackBindings.localBody = nullptr;
             g_localPlayer.reset();
         }
+        if (g_app.hud.game) {
+            if (gameSession)
+                g_app.hud.game->ownBody.Hide(gameSession.scene(), renderPipeline);
+            else
+                g_app.hud.game->ownBody.Forget(renderPipeline);
+            g_app.hud.game->gearDraws.Clear();
+        }
+        if (clear_held_draws)
+            clear_held_draws();
     };
 
     auto entry_world_revision = gameSession->WorldRevision();
@@ -5214,6 +5223,11 @@ int main(int argc, char* argv[]) {
         heldDraws.Update(hands.Held(*gameSession, own, *g_camera, g_app.hud.game->ownBody.Hand()),
                          kitGround);
         heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
+    };
+    clear_held_draws = [&] {
+        hands.Forget();
+        heldDraws.Clear();
+        (void)kitGround.Snapshot(nullptr);
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {
@@ -7990,7 +8004,7 @@ int main(int argc, char* argv[]) {
                                 g_app.hud.game->bodyShot.Frame(
                                     *g_localPlayer, *g_camera, g_app.hud.game->playerRace.Body());
                         }
-                        present_own_body(deltaTime);
+                        present_own_body(advance_frame_simulation ? deltaTime : 0.0f);
                         developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
@@ -9116,13 +9130,28 @@ int main(int argc, char* argv[]) {
                         // The ticks and the camera moved since the frame began.
                         if (g_localPlayer)
                             showHeld();
-                        GearDraws::Frame(heldDraws,
-                                         gameSession->Packs(),
-                                         *g_camera,
-                                         g_localPlayer.get(),
-                                         g_app.hud.game->ownBody,
-                                         gameSession.visiting() ? &together->others : nullptr,
-                                         gameSession.scene());
+                        else
+                            heldDraws.Update({}, kitGround);
+                        const auto* ownFigure =
+                            g_localPlayer
+                                ? g_app.hud.game->characters.Find(g_app.hud.game->playerRace.id(),
+                                                                  g_app.hud.game->bodyShot.Role())
+                                : nullptr;
+                        const double gearAspect =
+                            renderPipeline.screen_height() > 0
+                                ? static_cast<double>(renderPipeline.screen_width()) /
+                                      static_cast<double>(renderPipeline.screen_height())
+                                : 16.0 / 9.0;
+                        g_app.hud.game->gearDraws.Frame(heldDraws,
+                                                        gameSession->Packs(),
+                                                        *g_camera,
+                                                        g_localPlayer.get(),
+                                                        g_app.hud.game->ownBody,
+                                                        gameSession.visiting() ? &together->others
+                                                                               : nullptr,
+                                                        gameSession.scene(),
+                                                        ownFigure,
+                                                        gearAspect);
                         if (shown_props) {
                             g_app.propDraws.Frame(*shown_props,
                                                   g_app.kits.Content().props,

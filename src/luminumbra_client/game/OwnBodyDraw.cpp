@@ -55,13 +55,6 @@ bool OwnBody::WallAheadOf(const Systems::PhysicsSystem& physics,
     return hit.hit && !hit.dynamic_body && std::abs(hit.surface_normal.y) < kWallUprightNormalY;
 }
 
-bool OwnBody::Owns(const entt::registry& scene) const {
-    if (m_entity == entt::null || !scene.valid(m_entity))
-        return false;
-    const auto* player = scene.try_get<anim::AnimationPlayerComponent>(m_entity);
-    return player && m_skeleton && player->skeleton == m_skeleton;
-}
-
 App::FigureMotion
 OwnBody::MotionOf(const body::BodyState& state, const body::BodyProfile& profile, bool wall_ahead) {
     App::FigureMotion motion;
@@ -69,7 +62,8 @@ OwnBody::MotionOf(const body::BodyState& state, const body::BodyProfile& profile
     const float z = static_cast<float>(state.velocity_mm_s[2]) * kMetresPerMm;
     motion.speed = std::sqrt(x * x + z * z);
     motion.crouched = state.posture == 1;
-    motion.lying = state.posture == 2 || state.medium != 0;
+    motion.lying =
+        state.posture == 2 || state.medium == static_cast<std::uint8_t>(body::SurfaceMode::Swim);
     motion.holding = Holds(state, profile);
     motion.wall_ahead = wall_ahead;
     motion.pitch = static_cast<float>(state.pitch) * kRadiansPerUnit;
@@ -132,11 +126,24 @@ void OwnBody::Present(entt::registry& scene,
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
     m_hand.reset();
     m_figure = nullptr;
+    m_palette.clear();
+    m_play = {};
     if (m_entity == entt::null)
         return;
     pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
     if (Owns(scene))
         scene.destroy(m_entity);
+    m_entity = entt::null;
+    m_skeleton = nullptr;
+}
+
+void OwnBody::Forget(Rendering::RenderPipeline& pipeline) {
+    m_hand.reset();
+    m_figure = nullptr;
+    m_palette.clear();
+    m_play = {};
+    if (m_entity != entt::null)
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
     m_entity = entt::null;
     m_skeleton = nullptr;
 }

@@ -208,6 +208,8 @@ struct StaticDraw {
     bool hero_held = false;
     std::uint8_t lod_level = 0;
     bool merged_proxy = false; // One replacement instance, even when reusing a member key.
+    bool shadow_only = false;  // Hidden from camera passes while still casting shadows.
+    bool cast_shadow = true;   // False suppresses sun and local shadow casting.
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;

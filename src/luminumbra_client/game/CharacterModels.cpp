@@ -195,6 +195,90 @@ std::size_t CharacterModels::Load(const fs::path& root,
     return m_figures.size() - before;
 }
 
+void CharacterModels::ResolveTorsoMounts(const anim::Skeleton& skeleton,
+                                         const luminumbra::body::RigCompanion& companion,
+                                         int& head,
+                                         App::FigureMount& pelvis,
+                                         App::FigureMount& spine) {
+    head = -1;
+    pelvis = App::FigureTorso{}.pelvis;
+    spine = App::FigureTorso{}.spine;
+    if (!companion.geometry || !companion.visual)
+        return;
+    const auto& geometry = *companion.geometry;
+    const auto& bindings = companion.visual->bindings;
+    const auto jointOf = [&](std::string_view role_id) {
+        for (const auto& binding : bindings)
+            if (binding.role < geometry.roles.size() &&
+                geometry.roles[binding.role].id == role_id &&
+                binding.joint < skeleton.joints.size())
+                return static_cast<int>(binding.joint);
+        return -1;
+    };
+    head = jointOf("head");
+    const int neck = jointOf("neck");
+    const auto inHeadSubtree = [&](int joint) {
+        const std::size_t limit = skeleton.joints.size();
+        int current = joint;
+        for (std::size_t steps = 0;
+             current >= 0 && static_cast<std::size_t>(current) < limit && steps < limit;
+             ++steps) {
+            if (current == head || current == neck)
+                return true;
+            current = skeleton.joints[static_cast<std::size_t>(current)].parentIndex;
+        }
+        return false;
+    };
+    const auto bindPositionOf = [&](int joint, glm::vec3& out) {
+        if (joint < 0 || static_cast<std::size_t>(joint) >= skeleton.joints.size())
+            return false;
+        const auto& bone = skeleton.joints[static_cast<std::size_t>(joint)];
+        for (const float value : bone.inverseBind)
+            if (!std::isfinite(value))
+                return false;
+        const glm::dmat4 invBind(glm::make_mat4(bone.inverseBind));
+        if (invBind[0][3] != 0.0 || invBind[1][3] != 0.0 || invBind[2][3] != 0.0 ||
+            invBind[3][3] != 1.0)
+            return false;
+        const double det3 = glm::determinant(glm::dmat3(invBind));
+        const double det4 = glm::determinant(invBind);
+        if (!std::isfinite(det3) || std::abs(det3) <= 1e-12 || !std::isfinite(det4) ||
+            std::abs(det4) <= 1e-12)
+            return false;
+        const glm::dvec3 pos(glm::inverse(invBind)[3]);
+        for (int axis = 0; axis < 3; ++axis)
+            if (!std::isfinite(pos[axis]) || std::abs(pos[axis]) > 1e6)
+                return false;
+        out = glm::vec3(pos);
+        return true;
+    };
+    const auto mount = [&](App::FigureMount& at, std::string_view role_id) {
+        if (at.joint >= 0)
+            return;
+        const int joint = jointOf(role_id);
+        if (joint < 0 || inHeadSubtree(joint))
+            return;
+        glm::vec3 bind{};
+        if (!bindPositionOf(joint, bind))
+            return;
+        at = {joint, bind};
+    };
+    mount(pelvis, "hips");
+    mount(pelvis, "pelvis");
+    mount(pelvis, "torso");
+    mount(pelvis, "trunk");
+    mount(spine, "spine");
+    mount(spine, "chest");
+    mount(spine, "torso");
+    mount(spine, "trunk");
+    if (spine.joint < 0 && pelvis.joint >= 0) {
+        spine = {pelvis.joint, pelvis.bind + glm::vec3(0.0f, 0.20f, 0.0f)};
+    } else if (pelvis.joint < 0 && spine.joint >= 0) {
+        pelvis = {spine.joint,
+                  {spine.bind.x, (std::max)(0.0f, spine.bind.y - 0.20f), spine.bind.z}};
+    }
+}
+
 bool CharacterModels::LoadPack(const fs::path& directory,
                                const luminumbra::game::RaceBodies&,
                                std::vector<std::string>& errors) {
@@ -248,26 +332,11 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             for (const auto& listed : kit.clips)
                 add(listed);
             const auto& geometry = *kit.companion->geometry;
-            const auto jointOf = [&](std::string_view role_id) {
-                for (const auto& binding : kit.companion->visual->bindings)
-                    if (binding.role < geometry.roles.size() &&
-                        geometry.roles[binding.role].id == role_id &&
-                        binding.joint < figure->m_skeleton.joints.size())
-                        return static_cast<int>(binding.joint);
-                return -1;
-            };
-            figure->m_head = jointOf("head");
-            const auto mount = [&](App::FigureMount& at, std::string_view role_id) {
-                const int joint = jointOf(role_id);
-                if (joint < 0 || joint == figure->m_head || at.joint >= 0)
-                    return;
-                const auto& bone = figure->m_skeleton.joints[static_cast<std::size_t>(joint)];
-                at = {joint, glm::vec3(glm::inverse(glm::make_mat4(bone.inverseBind))[3])};
-            };
-            mount(figure->m_pelvis, "hips");
-            mount(figure->m_pelvis, "pelvis");
-            mount(figure->m_spine, "spine");
-            mount(figure->m_spine, "chest");
+            ResolveTorsoMounts(figure->m_skeleton,
+                               *kit.companion,
+                               figure->m_head,
+                               figure->m_pelvis,
+                               figure->m_spine);
             figure->m_head_hidden = files.head_hidden;
             for (const auto& socket : geometry.sockets) {
                 if (socket.id != files.hand)

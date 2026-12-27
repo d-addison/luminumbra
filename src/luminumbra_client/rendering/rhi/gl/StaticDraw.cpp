@@ -586,7 +586,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
     const GlStore::Prepared* previous_bindings = nullptr;
     const auto& eye = batch.view.eye();
     for (size_t i = 0; i < draws.size(); ++i) {
-        if (draws[i].material->alpha_mode == StaticAlphaMode::Blend)
+        if (draws[i].shadow_only || draws[i].material->alpha_mode == StaticAlphaMode::Blend)
             continue;
         if (culled(batch, draws[i], *storage.prepared[i].mesh)) {
             ++batch.stats.culled;
@@ -759,7 +759,10 @@ void Gl::draw_static_glass(const StaticGlass& glass, ProgramHandle program) {
         StaticIdentity write_identity;
     };
     const GlassSubmission batch{program, StaticIdentity(glass.write_identity)};
-    for (const auto index : storage->blended)
+    for (const auto index : storage->blended) {
+        if (snapshot->draws[index].shadow_only)
+            continue;
         submit(batch, snapshot->draws[index], storage->prepared[index], {});
+    }
 }
 } // namespace Luminumbra::Rendering::Rhi

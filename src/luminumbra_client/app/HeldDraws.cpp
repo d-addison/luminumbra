@@ -70,13 +70,46 @@ const HeldDraws::Draws& Box() {
     return box;
 }
 
-// Recompute normals and bounds from the original mesh, including any scale from the figure.
+constexpr double kMaxGpuScalar = 1e6;
+
+bool ValidScalar(double value) {
+    return std::isfinite(value) && std::abs(value) <= kMaxGpuScalar;
+}
+
+bool ComputeAffine(const glm::dmat4& model, glm::dmat3& normal, double& det) {
+    for (int col = 0; col < 4; ++col)
+        for (int row = 0; row < 4; ++row)
+            if (!ValidScalar(model[col][row]))
+                return false;
+    if (model[0][3] != 0.0 || model[1][3] != 0.0 || model[2][3] != 0.0 || model[3][3] != 1.0)
+        return false;
+    const glm::dmat3 linear(model);
+    det = glm::determinant(linear);
+    if (!std::isfinite(det) || std::abs(det) <= 1e-12)
+        return false;
+    normal = glm::transpose(glm::inverse(linear));
+    for (int col = 0; col < 3; ++col)
+        for (int row = 0; row < 3; ++row)
+            if (!ValidScalar(normal[col][row]))
+                return false;
+    return true;
+}
+
+// Recompute normals, winding and bounds from the original mesh, including any figure scale.
 void Place(StaticDraw& draw, const StaticDraw& source, const glm::dmat4& placement, double lift) {
-    const glm::dmat4 model = placement * glm::make_mat4(source.model.data());
+    glm::dmat4 model = placement * glm::make_mat4(source.model.data());
+    glm::dmat3 normal(1.0);
+    double det = 1.0;
+    if (!ComputeAffine(model, normal, det)) {
+        model = glm::dmat4(1.0);
+        normal = glm::dmat3(1.0);
+        det = 1.0;
+        lift = 0.0;
+    }
     std::copy_n(glm::value_ptr(model), draw.model.size(), draw.model.begin());
-    const glm::dmat3 normal = glm::transpose(glm::inverse(glm::dmat3(model)));
     std::copy_n(glm::value_ptr(normal), draw.normal.size(), draw.normal.begin());
-    draw.world_bounds.minimum.fill(std::numeric_limits<double>::max());
+    draw.reverse_front_face = det < 0.0;
+    draw.world_bounds.minimum.fill((std::numeric_limits<double>::max)());
     draw.world_bounds.maximum.fill(std::numeric_limits<double>::lowest());
     const auto& box = draw.mesh->bounds;
     for (unsigned corner = 0; corner < 8; ++corner) {
@@ -87,11 +120,12 @@ void Place(StaticDraw& draw, const StaticDraw& source, const glm::dmat4& placeme
         const glm::dvec4 point = model * at;
         for (std::size_t axis = 0; axis < 3; ++axis) {
             const double value = point[static_cast<int>(axis)];
-            draw.world_bounds.minimum[axis] = std::min(draw.world_bounds.minimum[axis], value);
-            draw.world_bounds.maximum[axis] = std::max(draw.world_bounds.maximum[axis], value);
+            draw.world_bounds.minimum[axis] = (std::min)(draw.world_bounds.minimum[axis], value);
+            draw.world_bounds.maximum[axis] = (std::max)(draw.world_bounds.maximum[axis], value);
         }
     }
-    draw.story_origin_y = source.story_origin_y + lift;
+    const double storyY = source.story_origin_y + lift;
+    draw.story_origin_y = ValidScalar(storyY) ? storyY : 0.0;
 }
 
 } // namespace
@@ -179,9 +213,18 @@ void HeldDraws::Update(std::vector<HeldPart> held, KitGroundDraws& ground) {
 
 void HeldDraws::Wear(std::uint64_t body,
                      const std::shared_ptr<const StaticDraw>& model,
-                     const glm::dmat4& placement) {
+                     const glm::dmat4& placement,
+                     bool shadow_only,
+                     bool cast_shadow) {
+    if (!model || !model->mesh || !model->material)
+        return;
+    glm::dmat3 normal(1.0);
+    double det = 0.0;
+    const glm::dmat4 full = placement * glm::make_mat4(model->model.data());
+    if (!ComputeAffine(full, normal, det) || !ValidScalar(model->story_origin_y + placement[3].y))
+        return;
     if (m_wornCount == m_worn.size()) {
-        m_worn.push_back({body, model, placement});
+        m_worn.push_back({body, model, placement, shadow_only, cast_shadow});
         m_list.reset();
     } else {
         auto& part = m_worn[m_wornCount];
@@ -191,6 +234,8 @@ void HeldDraws::Wear(std::uint64_t body,
             part.model = model;
         }
         part.placement = placement;
+        part.shadow_only = shadow_only;
+        part.cast_shadow = cast_shadow;
     }
     ++m_wornCount;
 }
@@ -203,30 +248,79 @@ HeldDraws::Draws HeldDraws::AddTo(Draws world) {
     if (m_items.empty() && m_worn.empty()) {
         m_world.reset();
         m_list.reset();
+        m_admittedHeld.clear();
+        m_admittedWorn.clear();
+        if (world && world->draws.size() > kDrawLimit) {
+            auto capped = std::make_shared<StaticDrawSnapshot>(*world);
+            capped->draws.resize(kDrawLimit);
+            capped->revision = ++m_revision;
+            return capped;
+        }
         return world;
     }
     if (!m_list || m_world != world) {
         auto list = world ? std::make_shared<StaticDrawSnapshot>(*world)
                           : std::make_shared<StaticDrawSnapshot>();
+        if (list->draws.size() > kDrawLimit)
+            list->draws.resize(kDrawLimit);
         list->revision = ++m_revision;
         m_first = list->draws.size();
-        for (const auto& item : m_items) {
+        m_admittedHeld.clear();
+        m_admittedWorn.clear();
+        bool heldCapped = false;
+        for (std::size_t i = 0; i < m_items.size(); ++i) {
+            const auto& item = m_items[i];
+            if (!item.model || item.model->draws.empty())
+                continue;
+            const bool duplicate = std::ranges::any_of(
+                m_admittedHeld, [&](std::size_t prev) { return m_items[prev].id == item.id; });
+            if (duplicate)
+                continue;
+            if (list->draws.size() + item.model->draws.size() > kDrawLimit) {
+                heldCapped = true;
+                break;
+            }
+            m_admittedHeld.push_back(i);
+            const auto id = "held_" + std::to_string(item.id);
             for (const auto& source : item.model->draws) {
                 auto& draw = list->draws.emplace_back(source);
-                draw.key.instance_id = "held_" + std::to_string(item.id);
+                draw.key.instance_id = id;
             }
         }
-        // Leave the world and hands first claim on the static pass. Admit a whole outfit.
-        constexpr std::size_t kDrawLimit = 65536;
-        for (std::size_t first = 0; first < m_worn.size();) {
-            std::size_t end = first + 1;
-            while (end < m_worn.size() && m_worn[end].body == m_worn[first].body)
-                ++end;
-            if (list->draws.size() + (end - first) > kDrawLimit)
-                break;
-            const auto id = "worn_" + std::to_string(m_worn[first].body);
-            for (; first < end; ++first)
-                list->draws.emplace_back(*m_worn[first].model).key.instance_id = id;
+        // Leave the world and hands first claim on the static pass. Admit whole outfits in
+        // caller priority order (nearest first), skipping duplicate wearers or node keys.
+        if (!heldCapped) {
+            std::vector<std::uint64_t> seenBodies;
+            std::vector<std::size_t> outfit;
+            for (std::size_t first = 0; first < m_worn.size();) {
+                const std::uint64_t body = m_worn[first].body;
+                std::size_t end = first + 1;
+                while (end < m_worn.size() && m_worn[end].body == body)
+                    ++end;
+                if (std::ranges::find(seenBodies, body) == seenBodies.end()) {
+                    outfit.clear();
+                    for (std::size_t i = first; i < end; ++i) {
+                        const auto& candidate = m_worn[i].model->key;
+                        const bool duplicateKey =
+                            std::ranges::any_of(outfit, [&](std::size_t prev) {
+                                const auto& existing = m_worn[prev].model->key;
+                                return existing.node_id == candidate.node_id &&
+                                       existing.primitive_index == candidate.primitive_index;
+                            });
+                        if (!duplicateKey)
+                            outfit.push_back(i);
+                    }
+                    if (list->draws.size() + outfit.size() > kDrawLimit)
+                        break;
+                    seenBodies.push_back(body);
+                    const auto id = "worn_" + std::to_string(body);
+                    for (const std::size_t idx : outfit) {
+                        m_admittedWorn.push_back(idx);
+                        list->draws.emplace_back(*m_worn[idx].model).key.instance_id = id;
+                    }
+                }
+                first = end;
+            }
         }
         m_world = std::move(world);
         m_list = std::move(list);
@@ -237,7 +331,8 @@ HeldDraws::Draws HeldDraws::AddTo(Draws world) {
 
 void HeldDraws::Move() {
     std::size_t next = m_first;
-    for (const auto& item : m_items) {
+    for (const std::size_t index : m_admittedHeld) {
+        const auto& item = m_items[index];
         const double c = std::cos(item.yaw), s = std::sin(item.yaw);
         glm::dmat4 placement(1.0);
         placement[0] = {c, 0.0, -s, 0.0};
@@ -247,10 +342,12 @@ void HeldDraws::Move() {
         for (const auto& source : item.model->draws)
             Place(m_list->draws[next++], source, placement, lift);
     }
-    for (const auto& part : m_worn) {
-        if (next == m_list->draws.size())
-            break;
-        Place(m_list->draws[next++], *part.model, part.placement, part.placement[3].y);
+    for (const std::size_t index : m_admittedWorn) {
+        const auto& part = m_worn[index];
+        auto& draw = m_list->draws[next++];
+        Place(draw, *part.model, part.placement, part.placement[3].y);
+        draw.shadow_only = part.shadow_only;
+        draw.cast_shadow = part.cast_shadow;
     }
 }
 
@@ -260,6 +357,8 @@ void HeldDraws::Clear() {
     m_items.clear();
     m_worn.clear();
     m_wornCount = 0;
+    m_admittedHeld.clear();
+    m_admittedWorn.clear();
     m_world.reset();
     m_list.reset();
 }

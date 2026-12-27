@@ -27,33 +27,55 @@ struct StaticCasterBudget {
     std::size_t instances = 0, groups = 0;
 };
 
-// The nearest opaque and cutout draws, in distance order. Selection stops at the first
-// draw over the budget, so a far draw never replaces a nearer one. Glass tints light in
-// its own pass and casts no solid shadow.
-inline std::vector<StaticCasterGroup> SelectStaticCasters(const StaticDrawSnapshot& snapshot,
-                                                          const glm::vec3& camera,
-                                                          const StaticCasterBudget& budget) {
+struct StaticCasterScratch {
     std::vector<std::pair<double, std::size_t>> nearest;
+    std::vector<std::vector<glm::mat4>> model_pool;
+};
+
+// Reclaims existing per-group model buffers into `scratch` without shrinking capacity.
+inline void RecycleStaticCasters(std::vector<StaticCasterGroup>& groups,
+                                 StaticCasterScratch& scratch,
+                                 std::size_t pool_cap = 256) {
+    for (auto& group : groups) {
+        group.models.clear();
+        if (scratch.model_pool.size() < pool_cap)
+            scratch.model_pool.push_back(std::move(group.models));
+    }
+    groups.clear();
+}
+
+// The nearest opaque and cutout draws, in distance order, reusing caller-owned buffers.
+// Selection stops at the first draw over the budget, so a far draw never replaces a nearer one.
+// Glass tints light in its own pass and casts no solid shadow.
+inline void SelectStaticCasters(const StaticDrawSnapshot& snapshot,
+                                const glm::vec3& camera,
+                                const StaticCasterBudget& budget,
+                                StaticCasterScratch& scratch,
+                                std::vector<StaticCasterGroup>& groups) {
+    RecycleStaticCasters(groups, scratch, (std::max)(budget.groups, std::size_t{256}));
+    scratch.nearest.clear();
+    if (budget.instances == 0 || budget.groups == 0)
+        return;
     const double reach = static_cast<double>(budget.distance) * budget.distance;
     for (std::size_t i = 0; i < snapshot.draws.size(); ++i) {
         const auto& draw = snapshot.draws[i];
-        if (!draw.mesh || !draw.material || draw.material->alpha_mode == StaticAlphaMode::Blend ||
+        if (!draw.cast_shadow || !draw.mesh || !draw.material ||
+            draw.material->alpha_mode == StaticAlphaMode::Blend ||
             draw.mesh->indices.size() >
-                static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+                static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
             continue;
         const auto& bounds = draw.world_bounds;
         const auto gap = [&](std::size_t axis, double eye) {
-            return std::max({bounds.minimum[axis] - eye, eye - bounds.maximum[axis], 0.0});
+            return (std::max)({bounds.minimum[axis] - eye, eye - bounds.maximum[axis], 0.0});
         };
         const double x = gap(0, camera.x), z = gap(2, camera.z);
         const double distance = x * x + z * z;
         if (distance <= reach)
-            nearest.emplace_back(distance, i);
+            scratch.nearest.emplace_back(distance, i);
     }
-    std::ranges::sort(nearest);
-    std::vector<StaticCasterGroup> groups;
+    std::ranges::sort(scratch.nearest);
     std::size_t selected = 0;
-    for (const auto& [distance, index] : nearest) {
+    for (const auto& [distance, index] : scratch.nearest) {
         if (selected == budget.instances)
             break;
         const auto& draw = snapshot.draws[index];
@@ -64,8 +86,16 @@ inline std::vector<StaticCasterGroup> SelectStaticCasters(const StaticDrawSnapsh
         if (group == groups.end()) {
             if (groups.size() == budget.groups)
                 break;
-            groups.push_back(
-                {draw.mesh, draw.material, draw.reverse_front_face, draw.lod_level, {}});
+            std::vector<glm::mat4> models;
+            if (!scratch.model_pool.empty()) {
+                models = std::move(scratch.model_pool.back());
+                scratch.model_pool.pop_back();
+            }
+            groups.push_back({draw.mesh,
+                              draw.material,
+                              draw.reverse_front_face,
+                              draw.lod_level,
+                              std::move(models)});
             group = std::prev(groups.end());
         }
         glm::mat4 model;
@@ -74,6 +104,15 @@ inline std::vector<StaticCasterGroup> SelectStaticCasters(const StaticDrawSnapsh
         group->models.push_back(model);
         ++selected;
     }
+}
+
+// Convenience wrapper returning a fresh vector of groups.
+inline std::vector<StaticCasterGroup> SelectStaticCasters(const StaticDrawSnapshot& snapshot,
+                                                          const glm::vec3& camera,
+                                                          const StaticCasterBudget& budget) {
+    StaticCasterScratch scratch;
+    std::vector<StaticCasterGroup> groups;
+    SelectStaticCasters(snapshot, camera, budget, scratch, groups);
     return groups;
 }
 

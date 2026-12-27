@@ -345,7 +345,7 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
     for (std::size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
         const auto& item = set.prepared[i];
-        if (draw.material->alpha_mode == StaticAlphaMode::Blend)
+        if (draw.shadow_only || draw.material->alpha_mode == StaticAlphaMode::Blend)
             continue;
         if (Scenes::culled(batch, draw, *item.mesh)) {
             ++batch.stats.culled;
@@ -512,6 +512,8 @@ bool FullscreenDevice::plan_static_glass(
     set_uniform(program.handle, "u_lodFade", 0);
     for (const auto index : set.blended) {
         const auto& draw = snapshot->draws[index];
+        if (draw.shadow_only)
+            continue;
         const auto& item = set.prepared[index];
         Scenes::draw_parameters(program.handle, draw, item, {}, 0);
         auto maps = views;

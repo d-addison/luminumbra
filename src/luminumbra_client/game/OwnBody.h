@@ -7,8 +7,10 @@
 
 #include "app/PlayerFigure.h"
 #include "game/CharacterModels.h"
+#include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyState.h"
+#include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/game/RaceBodies.h"
 
 #include <entt/entt.hpp>
@@ -56,21 +58,28 @@ public:
         return m_hand;
     }
 
-    // As in Dress, the installed figure supplies the scale and the final skinning palette.
-    // The host alone has only a root and an eye, so use the stance of the box figure.
+    // As in Dress, the live `figure` supplies the scale and mounts when it still matches the
+    // figure that produced the current skinning palette; cached raw pointers are never
+    // dereferenced. Without a matching figure, use the rigid stance of the box figure.
     [[nodiscard]] App::FigureTorso Torso(const glm::mat4& root,
-                                         const luminumbra::body::BodyState& state) const {
-        if (m_figure)
-            return m_figure->Torso(glm::scale(root, glm::vec3(m_figure->scale())), m_palette);
-        App::FigureTorso torso;
-        torso.model = root;
-        if (state.posture == 2 || state.medium != 0)
-            torso.model = glm::rotate(glm::translate(root, glm::vec3(0.0f, 0.15f, -0.91f)),
-                                      glm::radians(90.0f),
-                                      glm::vec3(1, 0, 0));
-        else if (state.posture == 1)
-            torso.model = glm::scale(root, glm::vec3(1.0f, 0.72f, 1.0f));
-        return torso;
+                                         const luminumbra::body::BodyState& state,
+                                         const CharacterFigure* figure = nullptr) const {
+        if (figure && figure == m_figure &&
+            m_palette.size() == 16u * figure->skeleton().joints.size())
+            return figure->Torso(glm::scale(root, glm::vec3(figure->scale())), m_palette);
+        return FallbackTorso(root, state);
+    }
+
+    // Scene-checked overload: also requires the dressed entity to still belong to `scene` so a
+    // world swap without Hide() cannot reuse a prior world's pose palette.
+    [[nodiscard]] App::FigureTorso Torso(const entt::registry& scene,
+                                         const glm::mat4& root,
+                                         const luminumbra::body::BodyState& state,
+                                         const CharacterFigure* figure) const {
+        if (figure && figure == m_figure && Owns(scene) &&
+            m_palette.size() == 16u * figure->skeleton().joints.size())
+            return figure->Torso(glm::scale(root, glm::vec3(figure->scale())), m_palette);
+        return FallbackTorso(root, state);
     }
 
     // Draws it: makes the entity the renderer draws the body on and selects the dressed view.
@@ -82,6 +91,8 @@ public:
               const App::FigureMotion& motion,
               float seconds);
     void Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline);
+    // Clears local body state and unselects the view when the previous scene is already gone.
+    void Forget(Rendering::RenderPipeline& pipeline);
 
     // True when solid ground or a wall stands close ahead of the body at chest height: one short
     // ray, so call it once a frame at most. Bodies and loose objects do not count.
@@ -112,10 +123,39 @@ public:
     [[nodiscard]] bool Shown() const {
         return m_entity != entt::null;
     }
+    [[nodiscard]] bool ShownIn(const entt::registry& scene) const {
+        return Owns(scene);
+    }
 
 private:
+    // Rigid box-equivalent torso when no installed model is active. Lowering mount heights on
+    // crouch instead of non-uniformly scaling `model` keeps angled gear free of affine shear.
+    [[nodiscard]] static App::FigureTorso FallbackTorso(const glm::mat4& root,
+                                                        const luminumbra::body::BodyState& state) {
+        App::FigureTorso torso;
+        torso.model = root;
+        const bool flat =
+            state.posture == 2 ||
+            state.medium == static_cast<std::uint8_t>(luminumbra::body::SurfaceMode::Swim);
+        if (flat) {
+            torso.model = glm::rotate(glm::translate(root, glm::vec3(0.0f, 0.15f, -0.91f)),
+                                      glm::radians(90.0f),
+                                      glm::vec3(1, 0, 0));
+        } else if (state.posture == 1) {
+            torso.pelvis.bind.y *= 0.72f;
+            torso.spine.bind.y *= 0.72f;
+        }
+        return torso;
+    }
+
     // Whether the entity is still ours in this scene (a new world has its own entities).
-    [[nodiscard]] bool Owns(const entt::registry& scene) const;
+    [[nodiscard]] bool Owns(const entt::registry& scene) const {
+        if (m_entity == entt::null || !scene.valid(m_entity))
+            return false;
+        const auto* player =
+            scene.try_get<luminumbra::animation::AnimationPlayerComponent>(m_entity);
+        return player && m_skeleton && player->skeleton == m_skeleton;
+    }
 
     entt::entity m_entity = entt::null;
     const luminumbra::animation::Skeleton* m_skeleton = nullptr;

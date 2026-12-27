@@ -553,6 +553,7 @@ private:
     std::vector<InstanceBatchCached> m_shadowCasterGroups;
     std::size_t m_shadowCasterPreparedVisits = 0;
     std::vector<StaticCasterGroup> m_authoredCasters;
+    StaticCasterScratch m_authoredCasterScratch;
     std::vector<glm::mat4> m_litCasters; // Scratch for one group in one view of a light.
     std::vector<glm::vec3> m_shadowCasterPositions;
     bool static_prop_supported(const RenderContext& ctx, const CachedStaticProp& cp);

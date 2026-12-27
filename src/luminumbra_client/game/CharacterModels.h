@@ -25,6 +25,10 @@
 #include <utility>
 #include <vector>
 
+namespace luminumbra::body {
+struct RigCompanion;
+}
+
 namespace Luminumbra::Client {
 
 // One race's model in one role, ready to pose.
@@ -103,6 +107,14 @@ public:
     bool LoadPack(const std::filesystem::path& directory,
                   const luminumbra::game::RaceBodies& races,
                   std::vector<std::string>& errors);
+
+    // Resolves the head joint and pelvis/spine equipment mounts for a compiled skeleton and rig
+    // companion, excluding the hidden head/neck subtree and degenerate inverse-bind matrices.
+    static void ResolveTorsoMounts(const luminumbra::animation::Skeleton& skeleton,
+                                   const luminumbra::body::RigCompanion& companion,
+                                   int& head,
+                                   App::FigureMount& pelvis,
+                                   App::FigureMount& spine);
 
     [[nodiscard]] bool empty() const {
         return m_figures.empty();

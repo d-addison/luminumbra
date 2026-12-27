@@ -18,6 +18,8 @@ OwnBody::Dress(const CharacterFigure* figure,
     m_hand.reset();
     if (!figure || !host) {
         m_figure = nullptr;
+        m_palette.clear();
+        m_play = {};
         return {};
     }
     if (figure != m_figure) {
