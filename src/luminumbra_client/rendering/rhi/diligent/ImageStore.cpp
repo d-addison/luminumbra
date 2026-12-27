@@ -271,7 +271,8 @@ bool ImageStore::create(TextureHandle handle, const ImageDesc& source, const cha
     if (!image.view)
         return false;
     // Volumes are read smoothly and pyramids by exact level, as on OpenGL.
-    image.view->SetSampler(sampler(volume ? Filter::Linear : Filter::Nearest, Wrap::Clamp));
+    image.view->SetSampler(
+        sampler(volume || source.linear ? Filter::Linear : Filter::Nearest, Wrap::Clamp));
     store(images_, std::move(image));
     return true;
 }

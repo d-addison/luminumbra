@@ -125,6 +125,7 @@ struct ImageDesc {
     ImageFormat format;
     u32 width, height, depth = 1, levels = 1;
     ViewDimension dimension = ViewDimension::Image2D;
+    bool linear = false;
 };
 
 class StorageImage {

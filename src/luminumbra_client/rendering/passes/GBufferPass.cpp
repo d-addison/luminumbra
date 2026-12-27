@@ -3423,6 +3423,7 @@ void UploadImpostorParameters(Shader& impostor_program,
     const bool sameViews = canopy && canopy->grid.gridResolution == grid;
     impostor_program.setVec2("u_quadExtent", sameViews ? canopy->quadExtent : glm::vec2(1));
     impostor_program.setVec3("u_cameraPos", camera_pos);
+    impostor_program.setVec3("u_prevCameraPos", ctx.prev_eye.value_or(camera_pos));
     impostor_program.setFloat("u_radius", canopy ? canopy->radius : input.tree_impostor_radius);
     impostor_program.setVec3("u_center", canopy ? canopy->center : input.tree_impostor_center);
     impostor_program.setFloat("u_grid", static_cast<float>(grid));

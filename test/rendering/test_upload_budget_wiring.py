@@ -659,22 +659,48 @@ class UploadBudgetWiring(unittest.TestCase):
                           dispatch)
         self.assertIn("snapshot.water_depth_mm = water_source.water_depth_mm;", dispatch)
         self.assertIn("MeshingSnapshotBytes(*chunk, terrain_mesh_required, water_source)", dispatch)
-        mesher = compact(body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
-                              "void GenerateWaterMesh("))
+        mesh = read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp")
+        mesher = compact(body(mesh, "void GenerateWaterMesh("))
+        mask = compact(body(mesh, "WaterSurface CaptureWaterSurface("))
         self.assertIn("chunk.water_mesh_inputs_captured ? chunk : "
                       "world_system.column_water_mesh_source(chunk)", mesher)
-        self.assertIn("const float surface = water_source.water_level_data[cell_index];", mesher)
         self.assertIn("HasCompleteWaterGrid(source, resolution)", mesher)
-        # Waterfall cascades mesh from a projected copy of the column source.
+        self.assertIn("HasCompleteWaterGrid(source, side)", mask)
+        self.assertIn("VisitWaterQuads(world_system, chunk, source, resolution, "
+                      "chunk.water_mesh_min_y, chunk.water_mesh_max_y, emit)", mesher)
+        self.assertIn("VisitWaterQuads(world, source, source, side, -infinity, infinity, capture)",
+                      mask)
+        shared = compact(body(mesh, "void VisitWaterQuads("))
+        self.assertIn("const float surface = water_source.water_level_data[cell_index];", shared)
         self.assertIn("WaterGridView water_source{source.water_level_data, "
-                      "source.water_depth_mm};", mesher)
-        self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
-        self.assertIn("water_source.water_depth_mm[", mesher)
-        self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
+                      "source.water_depth_mm};", shared)
+        self.assertEqual(shared.count("SampleChunkWaterLevel(water_source,"), 4)
+        for helper in ("StandingWaterAt", "BankWaterAt", "ProjectWaterGrid", "LegacyWaterVisible",
+                       "ShorelineOffset", "BankCornerLevel"):
+            self.assertIn(helper + "(", shared)
+        self.assertIn("WaterSurface::indices", mesher)
+        self.assertIn("q[indices[i + 2]]", body(mesh, "float WaterSurface::at("))
+        self.assertIn("depth_mm = grid.water_depth_mm[index];", body(mesh, "StandingWaterAt("))
+        surface = read(RENDERING / "FoliageSurface.cpp")
+        self.assertIn("CaptureWaterSurface(world, *selected)", surface)
+        self.assertIn("selected->water_geometry_revision()", surface)
+        self.assertNotIn("selected->water_revision()", surface)
+        cache_update = compact(body(surface, "FoliageColumnCache::update("))
+        self.assertLess(cache_update.index("if (admit && !admit()) return visible;"),
+                        cache_update.index("TerrainColumn(world, chunk->get_coords())"))
+        self.assertLess(cache_update.index("if (!miss && admit && !admit()) return visible;"),
+                        cache_update.index("entry.water.apply(world, target, column);"))
+        self.assertIn("if (!need_water || need_water(column))", cache_update)
+        self.assertLess(cache_update.index("pending.push_back(&column);"),
+                        cache_update.index("last_complete = true;"))
+        self.assertRegex(compact(self.main),
+                         r"columns\.update\(\s*\*fol_ws, fol_ws->renderable_chunks_view\(\), "
+                         r"admit, need_water\)")
+        self.assertNotIn("SampleChunkWaterLevel(chunk,", shared)
 
     def test_column_owner_filter_partitions_boundaries_and_rejects_nonfinite_samples(self):
         mesher = body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
-                      "void GenerateWaterMesh(")
+                      "void VisitWaterQuads(")
         predicate = re.search(r"if \((!std::isfinite\(surface\).*?)\) \{", mesher,
                               re.S).group(1)
         predicate = compact(predicate).replace("std::isfinite", "math.isfinite")
@@ -686,8 +712,6 @@ class UploadBudgetWiring(unittest.TestCase):
         guard = compact(body(cascade, "void project(")).split("{ return; }")[0]
         self.assertTrue(guard.startswith("if ("), guard)
         self.assertIn("!std::isfinite(level))", guard)
-        predicate = predicate.replace("chunk.water_mesh_min_y", "lower")
-        predicate = predicate.replace("chunk.water_mesh_max_y", "upper")
         predicate = predicate.replace("!", " not ").replace("||", " or ").strip()
         bounds = (-math.inf, -48.0, 16.0, math.inf)
         for surface in (-1000.0, -48.001, -48.0, 0.0, 15.999, 16.0, 17.0, 1000.0,
@@ -4360,8 +4384,11 @@ class SkyAppearanceWiring(unittest.TestCase):
             seed ^= seed >> 16u;
             return float(seed >> 8u) * (1.0 / 16777216.0);
         """))
-        stars = compact(body(shader, "vec3 renderStars("))
-        self.assertIn("vec3 p = viewDir * 320.0;", stars)
+        layers = compact(body(shader, "vec3 renderStars("))
+        self.assertIn("vec3 p = viewDir * 320.0;", layers)
+        self.assertIn("starLayer(p, visibility, column)", layers)
+        self.assertIn("starLayer(2.0 * p +", layers)
+        stars = compact(body(shader, "vec3 starLayer("))
         self.assertIn("uint seed = starCellSeed(ivec3(floor(p)));", stars)
         self.assertIn("float brightness = starRandom(seed);", stars)
         for salt in ("0x9e3779b9u", "0x85ebca6bu", "0xc2b2ae35u"):
@@ -4405,7 +4432,8 @@ class SkyAppearanceWiring(unittest.TestCase):
         stars = compact(body(shader, "vec3 renderStars("))
         self.assertIn("nightIntensity < 0.1 || viewDir.y <= 0.0", stars)
         self.assertIn("float horizonFade = smoothstep(0.0, 0.1, viewDir.y);", stars)
-        self.assertIn("* nightIntensity * horizonFade;", stars)
+        self.assertIn("float visibility = nightIntensity * horizonFade;", stars)
+        self.assertIn("* visibility;", compact(body(shader, "vec3 starLayer(")))
         # Stars use one path after LUT/fallback selection, rather than a capture override.
         main = body(shader, "void main()")
         self.assertGreater(main.index("skyColor += renderStars("),
@@ -4413,7 +4441,7 @@ class SkyAppearanceWiring(unittest.TestCase):
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
         shader = read(ROOT / "res/shaders/skybox.frag")
-        stars = compact(body(shader, "vec3 renderStars("))
+        stars = compact(body(shader, "vec3 starLayer("))
         self.assertIn("starProfile(length(fract(p) - centre))", stars)
         self.assertIn("* 0.5 + 0.25;", stars)
         self.assertNotIn("noise(", stars)
@@ -4582,7 +4610,7 @@ class NightLightingSourceTests(unittest.TestCase):
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
             source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
-            self.assertIn('const float kMoonKeyScale = 0.16;', source)
+            self.assertIn('const float kMoonKeyScale = 0.26;', source)
             self.assertIn('u_moonRadiance *', source)
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)

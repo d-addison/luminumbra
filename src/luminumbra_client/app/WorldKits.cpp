@@ -146,12 +146,49 @@ std::string OverBudget(const Rendering::KitModel& model) {
            " are allowed";
 }
 
+std::map<std::string, const Json*> GlowProfiles(const Json& role, const auto& parts) {
+    std::map<std::string, const Json*> glows;
+    if (role.contains("glow")) {
+        Require(role.at("glow").is_array(), "invalid glow list");
+        for (const auto& profile : role.at("glow")) {
+            const auto id = profile.at("part").get<std::string>();
+            Require(std::ranges::find(parts, id) != parts.end() &&
+                        glows.emplace(id, &profile).second,
+                    "invalid glow part " + id);
+        }
+    }
+    return glows;
+}
+
+// Keep the same geometry, wind, LOD errors and textures. Only the masked
+// material changes, once per level at load time, never per visible plant.
+WorldKitContent::Model DormantPlant(const Rendering::KitModel& plant) {
+    auto result = std::make_shared<Rendering::KitModel>(plant);
+    for (auto& level : result->levels) {
+        auto snapshot = std::make_shared<Rendering::StaticDrawSnapshot>(*level.draws);
+        std::shared_ptr<Rendering::StaticMaterial> dormant;
+        for (auto& draw : snapshot->draws) {
+            if (!draw.material->living_glow)
+                continue;
+            if (!dormant) {
+                dormant = std::make_shared<Rendering::StaticMaterial>(*draw.material);
+                dormant->emissive = {};
+                dormant->landmark_radius = 0;
+                dormant->living_glow = false;
+            }
+            draw.material = dormant;
+        }
+        level.draws = std::move(snapshot);
+    }
+    return result;
+}
+
 void LoadCover(const KitBrowser& browser,
                const Json& role,
                const fs::path& data,
                const fs::path& pack,
                WorldKitContent& result) {
-    Authoring::KitJson::FieldsOptional(role, {"bundle"}, {"surface"});
+    Authoring::KitJson::FieldsOptional(role, {"bundle"}, {"surface", "glow"});
     Require(!result.cover, "another installed kit already supplies the ground cover");
     const auto& kit = Bundle(browser, role);
     const auto bindings = LoadBiomeScatterBindings(Read(data / "atlas_content.json"));
@@ -174,16 +211,24 @@ void LoadCover(const KitBrowser& browser,
     }
     Require(!parts.empty(), "the ground cover kit has no part that a biome uses");
     const auto key = role.at("bundle").get<std::string>();
+    const auto glows = GlowProfiles(role, parts);
     for (const auto& id : parts) {
+        const auto glow = glows.find(id);
         auto reason = UnsupportedLod(kit, kit.manifest.parts.at(id));
         if (reason.empty()) {
-            auto model = LoadModel(browser, key, id, nullptr, true);
+            auto model =
+                LoadModel(browser, key, id, glow == glows.end() ? nullptr : glow->second, true);
             reason = OverBudget(*model);
             if (reason.empty()) {
+                if (glow != glows.end()) {
+                    result.glowingPlants.emplace(id, model);
+                    model = DormantPlant(*model);
+                }
                 result.plants.emplace(id, std::move(model));
                 continue;
             }
         }
+        Require(glow == glows.end(), "glowing plant " + id + " cannot be shown: " + reason);
         result.notices.push_back("part " + id + " shows only as ground cover cards: " + reason);
     }
     result.cover = kit.manifest;
@@ -270,16 +315,7 @@ void LoadRocks(const KitBrowser& browser, const Json& role, WorldKitContent& res
     Require(!parts.empty() && parts.size() <= 64 &&
                 std::set<std::string>(parts.begin(), parts.end()).size() == parts.size(),
             "invalid rock list");
-    std::map<std::string, const Json*> glows;
-    if (role.contains("glow")) {
-        Require(role.at("glow").is_array(), "invalid glow list");
-        for (const auto& profile : role.at("glow")) {
-            const auto id = profile.at("part").get<std::string>();
-            Require(std::ranges::find(parts, id) != parts.end() &&
-                        glows.emplace(id, &profile).second,
-                    "invalid glow part " + id);
-        }
-    }
+    const auto glows = GlowProfiles(role, parts);
     for (const auto& id : parts) {
         const auto glow = glows.find(id);
         result.rocks.push_back(
@@ -579,7 +615,8 @@ void WorldKits::RemoveRock(const glm::vec3& surface) {
 std::vector<Rendering::KitSite>
 KitPlantSites(const Rendering::FoliagePlacement& placement,
               std::span<const glm::vec4> samples,
-              const std::map<std::string, WorldKitContent::Model>& models) {
+              const std::map<std::string, WorldKitContent::Model>& models,
+              const std::map<std::string, WorldKitContent::Model>& glowing) {
     std::vector<Rendering::KitSite> sites;
     // A phase per column keeps the kept candidates from lining up between columns.
     auto index = static_cast<std::uint32_t>(placement.basis % kPlantStride);
@@ -596,6 +633,12 @@ KitPlantSites(const Rendering::FoliagePlacement& placement,
         Rendering::KitSite site;
         site.id = hash;
         site.model = model->second;
+        // One in eight already accepted mesh sites of an opted-in variant.
+        // Use the stable placement id, independent of camera, LOD and time.
+        if (hash % 8 == 0) {
+            if (const auto lit = glowing.find(card.part); lit != glowing.end())
+                site.model = lit->second;
+        }
         site.ground = {sample.x, sample.y, sample.z};
         site.yaw = 2 * std::numbers::pi * Unit(Rendering::foliage_splitmix64(hash));
         site.scale = Rendering::foliage_size_jitter(hash);
@@ -604,7 +647,20 @@ KitPlantSites(const Rendering::FoliagePlacement& placement,
     return sites;
 }
 
-void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
+bool WorldKits::NeedsPlants(const Rendering::FoliagePass& pass,
+                            const Rendering::FoliageScatterInput& column,
+                            const glm::vec3& eye) const {
+    if (content.plants.empty())
+        return false;
+    const auto* cover = pass.enabled() ? pass.cover() : nullptr;
+    if (!cover || !cover->keyed)
+        return false;
+    const auto half = .5f * column.extent_m;
+    const glm::vec2 offset{column.origin.x + half - eye.x, column.origin.z + half - eye.z};
+    return glm::length(offset) <= static_cast<float>(kPlantReach.distance) + 1.5f * half;
+}
+
+void WorldKits::UpdatePlants(Rendering::FoliagePass& pass,
                              std::span<const Rendering::FoliageScatterInput> columns,
                              const glm::vec3& eye) {
     if (content.plants.empty())
@@ -614,9 +670,7 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
     bool changed = false;
     if (cover && cover->keyed) {
         for (const auto& column : columns) {
-            const auto half = .5f * column.extent_m;
-            const glm::vec2 offset{column.origin.x + half - eye.x, column.origin.z + half - eye.z};
-            if (glm::length(offset) > static_cast<float>(kPlantReach.distance) + 1.5f * half)
+            if (!NeedsPlants(pass, column, eye))
                 continue;
             const std::pair key{column.chunk_xz.x, column.chunk_xz.y};
             const auto old = plants.find(key);
@@ -627,8 +681,9 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
                 next.insert(plants.extract(old));
             } else if (samples) {
                 const Rendering::FoliagePlacement placement(column, cover, pass.density_scale());
-                next.insert_or_assign(
-                    key, PlantColumn{version, KitPlantSites(placement, *samples, content.plants)});
+                auto sites =
+                    KitPlantSites(placement, *samples, content.plants, content.glowingPlants);
+                next.insert_or_assign(key, PlantColumn{version, std::move(sites)});
                 changed = true;
             }
         }

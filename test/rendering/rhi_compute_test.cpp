@@ -110,7 +110,7 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
     const auto unpack = [](const Half4& pixel, std::size_t channel) {
         return glm::unpackHalf1x16(pixel[channel]);
     };
-    constexpr float density = 0.012f;
+    constexpr float density = 0.010f;
     EXPECT_NEAR(unpack(media.front(), 3), density, 0.00001f);
     float transmittance = 1;
     float integral = 0;
@@ -130,6 +130,42 @@ TEST_F(RhiCompute, FroxelInjectionAndIntegration) {
                 FAIL() << "nonuniform medium at " << i;
         }
     }
+    // The first slice of the centre ray samples almost exactly the eye height.
+    // Keep the same kernels while changing the sun, then rise one scale height.
+    const auto eye_density = [&] {
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        std::array<float, 4> pixel{};
+        glGetTextureSubImage(static_cast<GLuint>(scatter),
+                             0,
+                             Froxel::kGridX / 2,
+                             Froxel::kGridY / 2,
+                             0,
+                             1,
+                             1,
+                             1,
+                             GL_RGBA,
+                             GL_FLOAT,
+                             static_cast<GLsizei>(sizeof(pixel)),
+                             pixel.data());
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pixel.back();
+    };
+    ctx.sun.direction = {0, -1, 0};
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    const float noon = eye_density();
+    EXPECT_NEAR(noon, .0018f, .000005f);
+    camera.Position.y = 42;
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_NEAR(eye_density(), noon * std::exp(-1.f), .000005f);
+    camera.Position.y = -200;
+    ctx.sun.direction = {0, 0, 1};
+    ctx.sun.intensity = .35f;
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_NEAR(eye_density(), noon + (density - noon) * .35f, .00001f);
+    ctx.sun.intensity = 0;
+    ASSERT_TRUE(pass.execute_inject(ctx, LUMINUMBRA_SOURCE_ROOT));
+    EXPECT_NEAR(eye_density(), noon, .000005f);
+    ctx.sun.intensity = 1;
     // Replay the warmed kernels with a real depth array and a red-only
     // transmission filter. The projection samples the middle of each layer.
     RenderResourceRegistry registry;

@@ -277,7 +277,8 @@ std::string ReferenceLightingSource() {
     for (const std::string name : {"far_world_position.glsl",
                                    "config_constants.gen.glsl",
                                    "gbuffer_finish.glsl",
-                                   "surface_weather.glsl"}) {
+                                   "surface_weather.glsl",
+                                   "cloud_shadow.glsl"}) {
         const std::string directive = "#include \"" + name + "\"";
         const auto include = source.find(directive);
         if (include == std::string::npos) {
@@ -1179,13 +1180,13 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
     // Includes studio reflections, smooth subsurface lobes, local snow coverage, storm lighting,
     // far terrain sun and distant water.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xe3a7e780d081650dULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xf38524ce78dc9237ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation, story finishes, distant
-    // leaf cards and the transmitted light of kit tree leaves.
+    // leaf cards, transmitted leaf light, terrain relief and wet banks.
     EXPECT_EQ(Hash(CaptureOff(Source("res/shaders/g_buffer.frag"), "#ifdef LUMIN_DIAG_SURFACE\n")),
-              0xc86279b404d1ee22ULL);
+              0xde49c39dd79be05cULL);
 }
 
 TEST(DiagnosticContributions, UnsupportedAndStaleInputsAreHatchedWithoutSamplingGuessedPlanes) {
@@ -1242,25 +1243,25 @@ void CheckStormContributions(Shader& shader, bool& point_case, const Draw& draw)
     const auto open = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1);
     shader.setInt("u_cloudShadowEnabled", 1);
     shader.setVec3("u_cloudSunDir", glm::vec3(0, 1, 0));
-    shader.setFloat("u_cloudCoverageAmount", 1.0f);
     shader.setFloat("u_cloudShadowStrength", 1.0f);
-    float darkest = open[0];
-    for (int step = 0; step < 12; ++step) {
-        shader.setVec2("u_cloudScrollOffset", 600.0f * static_cast<float>(step), 0.0f);
-        const auto covered = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1);
-        darkest = std::min(darkest, covered[0]);
-        shader.setInt("u_strikeLightCount", 0);
-        EXPECT_EQ(draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1), open);
-        shader.setInt("u_strikeLightCount", 1);
-    }
+    GLuint field = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &field);
+    glTextureStorage2D(field, 1, GL_R32F, 1, 1);
+    const float coverage = 0.8f;
+    glClearTexImage(field, 0, GL_RED, GL_FLOAT, &coverage);
+    glBindTextureUnit(15, field);
+    shader.setVec3("u_cloudFieldMap", glm::vec3(-18000, -18000, 1.0f / 36000));
+    const float darkest = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1)[0];
+    shader.setInt("u_strikeLightCount", 0);
+    EXPECT_EQ(draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1), open);
+    glDeleteTextures(1, &field);
     EXPECT_LT(darkest, open[0] - 0.01f);
     EXPECT_GT(darkest, 0.65f * open[0]);
     shader.setInt("u_strikeLightCount", 0);
     shader.setInt("u_cloudShadowEnabled", 0);
     shader.setVec3("u_cloudSunDir", glm::vec3(0, -1, 0));
-    shader.setFloat("u_cloudCoverageAmount", 0.45f);
     shader.setFloat("u_cloudShadowStrength", 0.0f);
-    shader.setVec2("u_cloudScrollOffset", 0.0f, 0.0f);
+    shader.setVec3("u_cloudFieldMap", glm::vec3(0));
 }
 
 template<typename Draw>
@@ -1326,14 +1327,14 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
     moon_case = true;
     const auto moon = draw(diagnostic, Pass::DirectMoon, GL_COLOR_ATTACHMENT1);
     constexpr float pi = 3.14159265358979323846f;
-    // Lunar key 0.16; albedo loses 40% of its chroma before the cool Purkinje mix.
+    // Face-on diffuse includes 0.60 cosine and 0.09 wrap. The rim vanishes here.
     const float albedo_luma =
         changed_albedo[0] * 0.2126f + changed_albedo[1] * 0.7152f + changed_albedo[2] * 0.0722f;
     std::array<float, 3> moon_lit{};
     for (std::size_t channel = 0; channel < moon_lit.size(); ++channel) {
         const float moon_albedo =
             changed_albedo[channel] + (albedo_luma - changed_albedo[channel]) * 0.40f;
-        moon_lit[channel] = moon_albedo * 0.16f * 0.85f + pi * 0.16f * 0.21f;
+        moon_lit[channel] = moon_albedo * 0.26f * 0.69f + pi * 0.26f * 0.21f;
     }
     const float moon_luma = moon_lit[0] * 0.2126f + moon_lit[1] * 0.7152f + moon_lit[2] * 0.0722f;
     constexpr std::array<float, 3> lunar_tint = {0.70f, 0.80f, 1.05f};
@@ -1342,14 +1343,14 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
         EXPECT_NEAR(moon[channel],
                     moon_lit[channel] * 0.45f + moon_luma * lunar_tint[channel] * 0.55f,
                     0.000001f);
-        EXPECT_NEAR(lunar_irradiance[channel], 0.136f, 0.000001f);
+        EXPECT_NEAR(lunar_irradiance[channel], 0.1794f, 0.000001f);
     }
     const auto lunar_specular = draw(diagnostic, Pass::Specular, GL_COLOR_ATTACHMENT1);
     point_case = true;
     const auto point_irradiance = draw(diagnostic, Pass::Lighting, GL_COLOR_ATTACHMENT1);
     const auto combined_specular = draw(diagnostic, Pass::Specular, GL_COLOR_ATTACHMENT1);
     for (std::size_t channel = 0; channel < moon_lit.size(); ++channel) {
-        EXPECT_NEAR(point_irradiance[channel], 0.136f + 1.0f / pi, 0.000001f);
+        EXPECT_NEAR(point_irradiance[channel], 0.1794f + 1.0f / pi, 0.000001f);
         EXPECT_GT(combined_specular[channel], lunar_specular[channel]);
     }
     CheckStormContributions(diagnostic, point_case, draw);
@@ -2608,6 +2609,10 @@ TEST(DiagnosticContributions, SurfaceLodUsesTheProductionSamplerGradientsAndBias
           "diagnosticRecordMip(diagnosticTerrainMips[materialId >= 1u && materialId <= 5u ? "
           "int(materialId) : 0]);",
           "diagnosticRecordMip(diagnosticSandMip);",
+          "vec3 mips = diagnosticGrainMips[materialId];",
+          "if (w.x > 0.0) diagnosticRecordMip(mips.x);",
+          "if (w.y > 0.0) diagnosticRecordMip(mips.y);",
+          "if (w.z > 0.0) diagnosticRecordMip(mips.z);",
           "diagnosticRecordMip(diagnosticUvMips.x);",
           "diagnosticRecordMip(diagnosticUvMips.z);",
           "diagnosticDensity = max(diagnosticDensity, lambda);"}) {
@@ -2648,6 +2653,7 @@ TEST(DiagnosticContributions, SurfaceFiniteChecksPrecedeStorageAndCoverEveryMate
           "diagnosticCheck(texInfo);",
           "diagnosticCheck(rockProps);",
           "diagnosticCheck(rockInfo);",
+          "diagnosticCheck(heights);",
           "diagnosticCheck(vec4(albedoScale, albedoTint));",
           "diagnosticCheck(vec4(rockAlbedoScale, rockAlbedoTint));",
           "diagnosticCheck(vec4(bx, 0.0));",

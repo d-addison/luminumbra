@@ -27,10 +27,17 @@ import compile_shaders as shaders
 import ci_paths
 
 ROOT = Path(__file__).resolve().parents[2]
+# The native smoke translation unit is larger than an individual shader.
+MAX_SMOKE_BYTES = 1152 * 1024
+SMOKE_SOURCE = ROOT / "test/rendering/render_smoke_test.cpp"
 VALIDATOR = None
 SHADER_TOOLS = None
 VALID = "#version 450 core\nvoid main() {}\n"
 BROKEN = "#version 450 core\nvoid main() { this is deliberately invalid GLSL; }\n"
+
+
+def read_smoke_source():
+    return shaders.read_bounded_source(SMOKE_SOURCE, MAX_SMOKE_BYTES)
 
 
 def manifest_data():
@@ -72,11 +79,11 @@ class ShaderInventoryTests(unittest.TestCase):
     def test_repository_inventory_and_every_runtime_permutation(self):
         manifest = shaders.MANIFEST
         sources = shaders.inventory(ROOT / "res/shaders")
-        self.assertEqual(len(sources), 80)
+        self.assertEqual(len(sources), 82)
         self.assertIn("glass_motion.glsl", shaders.INCLUDES)
         self.assertIn('#include "glass_motion.glsl"', sources["glass_oit.frag"])
         units = shaders.compile_units(sources)
-        self.assertEqual(len(units), 120)
+        self.assertEqual(len(units), 121)
         self.assertEqual({unit.name for unit in units}, sources.keys() - shaders.INCLUDES - shaders.EXCLUDED)
         self.assertEqual({(unit.name, unit.variant) for unit in units}, set(shaders.variant_keys(manifest)))
         self.assertEqual({unit.name for unit in units if unit.defines},
@@ -101,7 +108,7 @@ class ShaderInventoryTests(unittest.TestCase):
             else:
                 self.assertEqual(unit.defines, ())
         by_stage = {stage: sum(unit.stage == stage for unit in units) for stage in shaders.STAGES}
-        self.assertEqual(by_stage, {"vert": 55, "frag": 55, "comp": 9, "geom": 1})
+        self.assertEqual(by_stage, {"vert": 55, "frag": 55, "comp": 10, "geom": 1})
 
     def test_enumeration_is_sorted_and_refuses_growth_deletion_and_unknown_extensions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -156,6 +163,29 @@ class ShaderInventoryTests(unittest.TestCase):
                 with patch.object(shaders, "MAX_SOURCE_BYTES", 3):
                     with self.assertRaisesRegex(shaders.ShaderError, "size bound exceeded"):
                         shaders.read_source(source)
+
+    def test_native_smoke_reader_bounds_the_descriptor_and_the_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "smoke.cpp"
+            source.write_bytes(b"x" * (shaders.MAX_SOURCE_BYTES + 1))
+            with patch(__name__ + ".SMOKE_SOURCE", source):
+                with self.assertRaisesRegex(shaders.ShaderError, "size bound"):
+                    shaders.read_source(source)
+                self.assertEqual(len(read_smoke_source()), shaders.MAX_SOURCE_BYTES + 1)
+                source.write_bytes(b"x" * (MAX_SMOKE_BYTES + 1))
+                with self.assertRaisesRegex(shaders.ShaderError, "size bound"):
+                    read_smoke_source()
+                # A growing file can outrun the size observed at open.
+                small = os.stat_result((0o100644, 0, 0, 1, 0, 0, 1, 0, 0, 0))
+                with patch.object(shaders.os, "fstat", return_value=small):
+                    with self.assertRaisesRegex(shaders.ShaderError, "size bound exceeded"):
+                        read_smoke_source()
+                fifo = os.stat_result((0o010644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                with patch.object(shaders.os, "fstat", return_value=fifo), \
+                        patch.object(shaders.os, "fdopen") as wrap:
+                    with self.assertRaisesRegex(shaders.ShaderError, "not a regular shader"):
+                        read_smoke_source()
+                    wrap.assert_not_called()
 
     def test_special_files_and_redirections_are_refused_without_reading(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -575,7 +605,7 @@ class DualShaderTests(unittest.TestCase):
                     patch.object(shaders, "link_program", return_value="") as link_one, \
                     redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(shaders.main(), 0)
-                for call, desktop_count in ((compile_one, 120), (link_one, 78)):
+                for call, desktop_count in ((compile_one, 121), (link_one, 79)):
                     self.assertEqual([c.kwargs["target"] for c in call.call_args_list if "target" in c.kwargs], targets)
                     self.assertEqual(call.call_count, len(targets) + (desktop_count if target == "dual" else 0))
                 self.assertIn("dual_compute for vulkan1.3", output.getvalue())
@@ -783,7 +813,7 @@ class ShaderLinkTests(unittest.TestCase):
     def repository_programs(self):
         sources = shaders.inventory(ROOT / "res/shaders")
         units = shaders.compile_units(sources)
-        registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        registry = shaders.read_source(ROOT / "test/rendering/pipeline_program_specs.h")
         layouts = shaders.read_source(ROOT / "src/luminumbra_client/rendering/PassShaderLayouts.cpp")
         return units, shaders.link_programs(units, registry, layouts), registry
 
@@ -794,14 +824,14 @@ class ShaderLinkTests(unittest.TestCase):
         names = {program.name for program in programs}
         self.assertEqual(names, {name for name, _ in shaders.registry_entries(registry)} |
                          {unit.name[:-5] for unit in units if unit.stage == "comp"})
-        self.assertEqual(len(programs), 78)
+        self.assertEqual(len(programs), 79)
         # Ladder (3 programs), IDs, surface and their combined forms; one IDs variant for each
         # forward/material program, plus the capture-only ID, shadow, lighting and view variants.
         self.assertEqual(sum(bool(program.variant) for program in programs), 32)
         # The live particle billboard program has no geometry stage; only the legacy program does.
         geometry = [program for program in programs if any(unit.stage == "geom" for unit in program.units)]
         self.assertEqual([(program.name, program.variant) for program in geometry], [("magical_particles", "")])
-        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 9)
+        self.assertEqual(sum(program.units[0].stage == "comp" for program in programs), 10)
         for program in programs:
             for unit in program.units:
                 self.assertTrue(any(unit is compiled for compiled in units))
@@ -812,10 +842,11 @@ class ShaderLinkTests(unittest.TestCase):
         A new manifest variant once updated this suite but not the native pin, so the
         drift only showed in the Linux GCC shard after a full build.
         """
-        _, programs, registry = self.repository_programs()
-        start = registry.index("TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink)")
-        end = registry.find("\nTEST(", start + 1)
-        pins = re.findall(r"EXPECT_EQ\(linked,\s*(\d+)u\);", registry[start:end if end > 0 else None])
+        _, programs, _ = self.repository_programs()
+        native = read_smoke_source()
+        start = native.index("TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink)")
+        end = native.find("\nTEST(", start + 1)
+        pins = re.findall(r"EXPECT_EQ\(linked,\s*(\d+)u\);", native[start:end if end > 0 else None])
         self.assertEqual(len(pins), 1, "expected one linked-program pin in the native smoke test")
         self.assertEqual(int(pins[0]), len(programs),
                          "render_smoke_test.cpp ShaderProgramManifestVariantsLink pins a different "
@@ -1060,8 +1091,8 @@ class ShaderManifestTests(unittest.TestCase):
 
     def test_repository_manifest_loads_and_mirrors_the_registry(self):
         manifest = shaders.load_manifest()
-        self.assertEqual(len(manifest.programs), 46)
-        registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        self.assertEqual(len(manifest.programs), 47)
+        registry = shaders.read_source(ROOT / "test/rendering/pipeline_program_specs.h")
         self.assertEqual({program.name: program.stages for program in manifest.programs if program.registered},
                          dict(shaders.registry_entries(registry)))
         self.assertEqual(sorted(manifest.variants), sorted(
@@ -1166,7 +1197,7 @@ class ShaderManifestTests(unittest.TestCase):
 
     def test_unlinked_permutation_and_missing_unit_are_refused(self):
         units = shaders.compile_units(shaders.inventory(ROOT / "res/shaders"))
-        registry = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        registry = shaders.read_source(ROOT / "test/rendering/pipeline_program_specs.h")
         layouts = shaders.read_source(ROOT / "src/luminumbra_client/rendering/PassShaderLayouts.cpp")
         stray = shaders.Unit("g_buffer.vert", "vert", ("STRAY 1",), units[0].source, "stray")
         with self.assertRaisesRegex(shaders.ShaderError, "missing from link set.*stray"):
@@ -1240,7 +1271,7 @@ class ShaderManifestTests(unittest.TestCase):
         self.assertFalse(crlf.pre.endswith("\n"))
 
     def test_native_tests_replay_the_same_manifest(self):
-        smoke = shaders.read_source(ROOT / "test/rendering/render_smoke_test.cpp")
+        smoke = read_smoke_source()
         source = shaders.read_source(ROOT / "test/rendering/ShaderSource_test.cpp")
         for text in (smoke, source):
             self.assertIn("tools/ci/shader_programs.json", text)

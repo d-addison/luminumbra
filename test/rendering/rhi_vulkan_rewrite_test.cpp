@@ -522,6 +522,7 @@ TEST(VulkanGlslRewrite, AcceptsTheShippedPrograms) {
             << first << " + " << second << ": " << error;
     for (const char* name : {"luminance_reduce.comp",
                              "hiz_pyramid.comp",
+                             "cloud_shadow.comp",
                              "froxel_inject.comp",
                              "froxel_integrate.comp",
                              "instance_cull.comp",

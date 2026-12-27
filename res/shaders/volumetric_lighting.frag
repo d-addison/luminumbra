@@ -46,9 +46,9 @@ uniform float u_stormIntensity = 0.0;
 // VALLEY / GROUND FOG: a ground-hugging mist layer that pools in low terrain and
 // fades with altitude, so valleys fill with morning/evening mist while hilltops
 // stay clear. Defaulted (C++ need not set them); stronger at low sun (dawn/dusk).
-uniform float u_groundFogDensity = 0.022; // accumulation per metre of view depth
-uniform float u_fogHeight = 70.0;         // world Y where the mist top fades out
-uniform float u_fogThickness = 52.0;      // metres of vertical falloff to the top
+uniform float u_groundFogDensity = 0.0022; // extinction per metre in the full layer
+uniform float u_fogHeight = 26.0;          // world Y where the mist top fades out
+uniform float u_fogThickness = 18.0;       // metres of vertical falloff to the top
 
 // UNDERWATER: when the camera is submerged this pass becomes a murky-water volume
 // instead of atmospheric haze — a blue-green tint thickening with view distance
@@ -102,9 +102,35 @@ vec3 sunTransmittance(float cosZenith) {
 
 // Largest channel gain the warm sun-path tint may apply to the in-scatter.
 const float WARM_TINT_MAX_GAIN = 1.5;
-// Largest scene-linear radiance mist may reach, before the display curve. A low
-// sun's HDR sky light would otherwise outshine the ground; dimmer light passes.
+// Keep the daylight diffuse ceiling for distant ground contrast. At sunset
+// the thinner valley layer can carry more of the coloured horizon light.
 const float MIST_RADIANCE = 0.35;
+const float DUSK_MIST_RADIANCE = 0.55;
+
+// Full below the layer, then exponential falloff rescaled to reach zero at
+// the top. Integrate only the portion of the ray inside each interval, so a
+// glimpse of the valley floor from a high ridge cannot fog the entire ray.
+float meanValleyDensity(float eyeY, float endY) {
+    float thickness = max(u_fogThickness, 1.0);
+    float bottom = u_fogHeight - thickness;
+    float h0 = (min(eyeY, endY) - bottom) / thickness;
+    float h1 = (max(eyeY, endY) - bottom) / thickness;
+    if (h0 >= 1.0) return 0.0;
+    if (h1 <= 0.0) return 1.0;
+
+    const float top = exp(-1.0);
+    float dh = h1 - h0;
+    if (dh < 0.001) {
+        // Horizontal limit avoids cancellation between almost equal exponentials.
+        float h = clamp(0.5 * (h0 + h1), 0.0, 1.0);
+        return (exp(-h) - top) / (1.0 - top);
+    }
+    float full = max(-h0, 0.0);
+    h0 = max(h0, 0.0);
+    h1 = min(h1, 1.0);
+    float column = (exp(-h0) - exp(-h1) - top * (h1 - h0)) / (1.0 - top);
+    return clamp((full + column) / dh, 0.0, 1.0);
+}
 
 // The mist may desaturate the veil, but cannot add illumination.
 // Preserve the authored day colour whenever the sky can actually light it.
@@ -156,9 +182,9 @@ vec4 composeFinalFog(float analyticFog, vec3 inscatter, bool froxelOn,
     if (froxelOn) {
         vec3 fxL = fx.rgb;
         float fxFog = clamp(1.0 - fx.a, 0.0, 1.0);
-        vec3 blended_num = inscatter * fog * fx.a + fxL * fxFog;
+        vec3 blended_num = inscatter * fog * fx.a + fxL;
         float outFog = clamp(fog * fx.a + fxFog, 0.0, 0.94);
-        if (outFog > 1e-4) {
+        if (outFog > 0.0) {
             inscatter = blended_num / outFog;
         }
         fog = outFog;
@@ -239,20 +265,17 @@ void main() {
     float fog = 1.0 - exp(-dist * u_aerialDensity * meanDensity);
     fog = clamp(fog, 0.0, 1.0);
 
-    // VALLEY / GROUND FOG: density rises toward the valley floor (low worldPos.y),
-    // fades out above u_fogHeight, accumulates over view distance, and is strongest
-    // at low sun (dawn/dusk morning mist). Hilltops above the fog top stay clear.
-    float heightF = clamp((u_fogHeight - worldPos.y) / max(u_fogThickness, 1.0), 0.0, 1.0);
-    heightF *= heightF; // denser toward the valley floor
-    // Mist is a DAWN/DUSK phenomenon: zero at high sun (midday has no valley fog),
-    // ramping to full only as the sun nears/drops below the horizon. (Also stops the
-    // pale midday mist reading as "sky below the horizon" in the PlayerView gate.)
+    // Skip the valley integral at midday and at night. Clip its endpoint to
+    // the same distance used for extinction, including in the far world.
     float lowSunMist = 1.0 - smoothstep(0.08, 0.42, u_sunCosZenith);
-    float groundFog = (1.0 - exp(-dist * u_groundFogDensity * heightF)) * lowSunMist;
-    // Valley-mist density follows the daylight envelope once, as at sunset.
-    // Colour illumination and neutral unlit extinction are separate contracts.
-    groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);
-    fog = max(fog, clamp(groundFog, 0.0, 0.9));
+    float groundFog = 0.0;
+    if (lowSunMist > 0.0 && u_skyDayFactor > 0.0) {
+        float valley = meanValleyDensity(u_viewPos.y, u_viewPos.y + viewDir.y * dist);
+        groundFog = (1.0 - exp(-dist * u_groundFogDensity * valley)) * lowSunMist;
+        groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);
+        groundFog = clamp(groundFog, 0.0, 0.55);
+        fog = max(fog, groundFog);
+    }
 
     // In-scatter color from the shared sky scattering, as HDR radiance.
     // Apply the dome's radiance envelope once to the colour.
@@ -261,15 +284,7 @@ void main() {
     float skyLuminance = dot(inscatter, vec3(0.2126, 0.7152, 0.0722));
     vec3 rawInscatter = inscatter; // un-warmed sky-view hue (crisp/aerial blue)
 
-    //  FIX (FarLodHorizon): the raw sky-view in-scatter is BLUE-dominant
-    // (b > r). Composited over the far-LOD terrain at the live/far seam it tinted
-    // the distant ground blue enough to trip the FarLodHorizon boundary-band sky
-    // detector (b >= r+35, g >= r+18 reads as "sky") -- the aerial term was
-    // breaking the very horizon sky-ratio it promised not to touch. We warm the
-    // aerial in-scatter toward the sun-path transmittance hue (the SAME warm grade
-    // the dome uses, so the palette stays coherent) and pull its blue down toward
-    // green, so the far-terrain haze is a pale/warm aerial veil rather than blue
-    // sky -- it no longer classifies as a sky band over the terrain.
+    // The daylight grade keeps blue haze over distant land distinct from sky.
     vec3 aerialTrans = sunTransmittance(u_sunCosZenith);
     float aNorm = max(aerialTrans.r, max(aerialTrans.g, aerialTrans.b));
     vec3 aHue = pow(clamp(aerialTrans / max(aNorm, 1e-4), vec3(0.0), vec3(1.0)),
@@ -282,15 +297,30 @@ void main() {
     float warmPeak = max(warmTint.r, max(warmTint.g, warmTint.b));
     warmTint = mix(vec3(1.0), warmTint, min(1.0, (WARM_TINT_MAX_GAIN - 1.0) / max(warmPeak - 1.0, 1e-4)));
     inscatter *= warmTint;
-    inscatter.b = min(inscatter.b, inscatter.g);   // warmed: never blue-dominant
+    inscatter.b = min(inscatter.b, inscatter.g);
 
     float warmth = clamp(u_atmosphereWarmth, 0.0, 1.0);
-    inscatter = mix(rawInscatter, inscatter, warmth);
+    float dusk = 1.0 - smoothstep(0.06, 0.18, u_sunCosZenith);
+    inscatter = mix(rawInscatter, inscatter, warmth * (1.0 - dusk));
 
-    // Both sources stay scene-linear. Mist supplies the colour in proportion
-    // to its share of the opacity, including the entire veil in dense valleys.
     vec3 mistColor = litValleyMist(inscatter, aHue);
     inscatter = daylightHaze(inscatter, aHue, warmth);
+    if (dusk > 0.0 && u_skyDayFactor > 0.0 && warmth > 0.0) {
+        // Follow the dome's broad sun lobe from violet to peach. The same
+        // directional LUT sample supplies the light and increasingly the hue
+        // as the view approaches the horizon. Neutral sunlight needs no tint.
+        float sunward = smoothstep(-0.28, 0.43, dot(viewDir, u_sunDirection));
+        vec3 palette = mix(vec3(0.80, 0.61, 1.0), vec3(1.0, 0.61, 0.43), sunward);
+        float peak = max(rawInscatter.r, max(rawInscatter.g, rawInscatter.b));
+        vec3 hue = mix(palette, rawInscatter / max(peak, 1e-4), 0.25);
+        float light = skyLuminance / max(dot(hue, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float tint = dusk * warmth * max(aHue.r - aHue.b, 0.0);
+        mistColor = mix(mistColor, hue * min(DUSK_MIST_RADIANCE, light), tint);
+        vec3 horizon = mix(hue * light, rawInscatter, 0.6 * smoothstep(200.0, 2400.0, dist));
+        inscatter = mix(inscatter, horizon * (26.0 / DEFAULT_INSCATTER_STRENGTH), tint);
+    }
+    // Both sources stay scene-linear. Only the mist's share of opacity
+    // contributes its diffuse colour.
     float mistShare = clamp(groundFog / max(fog, 1e-4), 0.0, 1.0);
     inscatter = mix(inscatter, mistColor, mistShare);
     // This veil is composited after the weather overlay. A storm deck blocks

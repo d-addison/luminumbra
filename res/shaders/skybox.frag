@@ -6,40 +6,33 @@ in vec3 WorldPos;
 // Enhanced atmospheric uniforms
 uniform vec3 u_sunDirection;
 uniform vec3 u_moonDirection;
-uniform float u_sunIntensity;
+uniform vec3 u_cloudEye = vec3(0.0);
 // continuous day->twilight->night factor from the sun
 // elevation (1 sun high, ~0 sun below horizon). Drives the dome's brightness
 // and tint so the dusk dome warms/darkens and the night dome goes genuinely
-// dark, instead of riding the clamped u_sunIntensity that saturates to 1 while
-// the sun is still low. Defaulted so older callers fall back to a lit day dome.
+// dark. Defaulted so older callers fall back to a lit day dome.
 uniform float u_skyDayFactor = 1.0;
 // Eye adaptation of diffuse night/twilight radiance, independent of the solar
 // LUT exposure and the star/disc emitters. Bound by the CPU lunar/twilight model.
 uniform float u_nightSkyGain = 1.0;
 uniform float u_moonSkyLight = 0.0;
+uniform float u_moonIllum = 1.0;
+uniform int u_nightDetail = 0;
 uniform float u_time;
 uniform float u_atmosDensity = 1.0;
 uniform float u_cloudCoverage = 0.5;
 uniform vec3 u_skyTint = vec3(1.0, 0.95, 0.8);
 uniform vec3 u_biomeTint = vec3(1.0);
 
-// wind-advected 2.5D cloud coverage field. The coverage is a pure
-// function of world XZ position, a wind-driven scroll offset, the weather-derived
-// coverage amount, and a biome variation factor. The IDENTICAL coverage function
-// (cloudCoverageAt below) is evaluated here for the sky-dome cloud layer AND in
-// lighting_pass.frag for the projected cast shadow, so the drifting dome clouds
-// and the crawling terrain shadows stay registered. Render-only: nothing here
-// writes back into any sim/world_hash input (regression contract, one-way render->sim).
+// The shadow compute pass samples the same wind-advected field.
 //   u_cloudScrollOffset  - wind * tick-phase, in world metres (drift vector)
 //   u_cloudCoverageAmount - [0,1] sky fraction the weather state wants covered
 //   u_cloudBiomeVariation - biome-driven coverage bias (e.g. wetter biomes cloudier)
 //   u_cloudPlaneHeight    - world Y of the cloud sheet (for dome projection + shadow)
-//   u_cloudShadowStrength - how much the projected coverage darkens the sun
 uniform vec2  u_cloudScrollOffset = vec2(0.0);
 uniform float u_cloudCoverageAmount = 0.45;
 uniform float u_cloudBiomeVariation = 0.0;
 uniform float u_cloudPlaneHeight = 900.0;
-uniform float u_cloudShadowStrength = 0.0;
 
 // PBR atmospheric scattering. The authored vertical gradient + ad-hoc
 // rayleigh/mie haze is replaced by the precomputed Hillaire 2020 sky-view LUT
@@ -162,12 +155,7 @@ float fbmPeriodicX(vec2 p, int octaves, float period) {
     return value;
 }
 
-// the SHARED wind-advected cloud coverage field. Returns the cloud
-// optical density [0,1] at a world XZ position. This EXACT function is duplicated
-// verbatim in lighting_pass.frag (GLSL has no shared includes here); the dome
-// clouds below and the projected cast shadow there evaluate the same field at the
-// same world XZ, so a dome cloud and its ground shadow stay registered as both
-// drift with the wind. f(noise, wind offset, weather coverage, biome):
+// Coverage at a world position, matching cloud_shadow.comp.
 //   - the world XZ is scrolled by u_cloudScrollOffset (wind * tick-phase) so the
 //     whole field translates with the large-scale wind direction;
 //   - two fbm octave-stacks at different scales give billowy structure;
@@ -175,10 +163,6 @@ float fbmPeriodicX(vec2 p, int octaves, float period) {
 //     low coverage yields sparse fair-weather puffs and a high coverage an
 //     overcast sheet. PARTLY-CLOUDY is the mid range the CloudShadow gate uses.
 float cloudCoverageAt(vec2 worldXZ) {
-    // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
-    // more pronounced cloud masses. MUST stay identical to
-    // lighting_pass.frag::cloudCoverageAt so the dome cloud and its cast shadow
-    // remain registered.
     vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
     float base = fbm(p, 5);
     float detail = fbm(p * 2.7 + vec2(11.3, 4.7), 3);
@@ -328,31 +312,45 @@ float cloudDensity(vec3 p, float structureWeight, out float coverageOut) {
 // tier-1 single-plane projection. dayFactor lights the clouds; at night they
 // fall to a faint dark silhouette.
 vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
-    if (viewDir.y <= 0.0) return baseColor;
-
     // Zero coverage means clear sky. Even at its highest threshold, the
     // shared noise field has isolated peaks that would still enter the march.
     if (u_cloudCoverageAmount <= 0.0) return baseColor;
     float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount);
 
-    // Eye at the origin of the (translation-stripped) sky cube. The slab spans
-    // [tEnter, tExit] along the ray; p.xz = viewDir.xz * t matches the lighting
-    // pass world XZ (same as the tier-1 plane projection -> registration kept).
-    float tEnter = cloudSlabBottom() / max(viewDir.y, 1e-3);
-    float tExit  = cloudSlabTop()    / max(viewDir.y, 1e-3);
+    // Translation is stripped from the sky cube, but the cloud slab is fixed in world space.
+    float toBase = cloudSlabBottom() - u_cloudEye.y;
+    float toTop = cloudSlabTop() - u_cloudEye.y;
+    float insideDepth = min(-toBase, toTop);
+    float elevation = abs(viewDir.y);
+    // Inside the slab a horizontal ray never exits. Bound its march, and
+    // approach the same interval from either side of the horizon.
+    const float kInsideReach = 16000.0;
+    float tEnter = 0.0;
+    float tExit = kInsideReach;
+    if (elevation < 1e-6) {
+        if (insideDepth <= 0.0) return baseColor;
+    } else {
+        float baseHit = toBase / viewDir.y;
+        float topHit = toTop / viewDir.y;
+        tEnter = max(0.0, min(baseHit, topHit));
+        tExit = max(baseHit, topHit);
+        if (tExit <= tEnter) return baseColor;
+        if (insideDepth > 0.0) tExit = min(tExit, kInsideReach);
+    }
 
-    // Probe the bounded slab at bottom, middle, and top. A midpoint-only reject
+    // Probe the bounded slab at entry, middle, and exit. A midpoint-only reject
     // can miss tilted columns that clip cloud near a slab edge.
-    float lowCov = cloudCoverageAt(viewDir.xz * tEnter);
-    float midCov = cloudCoverageAt(viewDir.xz * (0.5 * (tEnter + tExit)));
-    float highCov = cloudCoverageAt(viewDir.xz * tExit);
+    float lowCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tEnter);
+    float midCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * (0.5 * (tEnter + tExit)));
+    float highCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tExit);
     midCov = max(midCov, max(lowCov, highCov));
     midCov = mix(midCov, max(midCov, mix(0.55, 0.95, structureWeight)), structureWeight);
     if (midCov <= 0.01) return baseColor;
 
-    // Horizon fade: fair weather thins to clear haze at the horizon (clear-sky
-    // gate intact); a storm keeps near-full cover right down to the horizon band.
-    float horizonFade = cloudHorizonFade(viewDir.y, structureWeight);
+    // From above, the deck recedes toward the same horizon as from below.
+    // Within the cloud body the horizontal ray starts in nearby vapour.
+    float horizonFade = mix(cloudHorizonFade(elevation, structureWeight), 1.0,
+                            smoothstep(0.0, 60.0, insideDepth));
     horizonFade *= smoothstep(0.0, 0.10, u_cloudCoverageAmount);
 
     // --- Raymarch the slab front-to-back. ---
@@ -380,12 +378,12 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     if (structureWeight > 0.0) {
         // An opaque slab integrates constant ambient to a flat colour even with
         // density erosion. Vary its incident fill on two wind-advected scales.
-        // Intersect a gently curved underside: unlike clamping the ray elevation,
+        // Intersect the nearer face of a gently curved deck: unlike clamping the ray elevation,
         // this bounded distance has a nonzero elevation derivative at the horizon.
         // Keep the density/shadow projection on the original world-space ray.
-        float deckDistance = 2.0 * cloudSlabBottom()
-                             / (viewDir.y + sqrt(viewDir.y * viewDir.y + 0.012));
-        vec3 deckBase = viewDir * deckDistance
+        float deckDistance = 2.0 * max(-insideDepth, 0.0)
+                             / (elevation + sqrt(elevation * elevation + 0.012));
+        vec3 deckBase = u_cloudEye + viewDir * deckDistance
                         + vec3(u_cloudScrollOffset.x, 0.0, u_cloudScrollOffset.y);
         float deckMass = cloudNoise3D(deckBase * (1.0 / 1600.0));
         float deckDetail = cloudNoise3D(deckBase * (1.0 / 430.0));
@@ -407,7 +405,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
 
     for (int i = 0; i < kSteps; ++i) {
         float t = tEnter + (float(i) + jitter) * dt;
-        vec3 p = viewDir * t;
+        vec3 p = u_cloudEye + viewDir * t;
         float cov;
         float density = cloudDensity(p, structureWeight, cov);
         if (density > 0.001) {
@@ -473,7 +471,7 @@ float starProfile(float radius) {
     return 1.0 - smoothstep(0.0, 0.18, radius);
 }
 
-// Integer cells span [-320, 320]; conversion is exact before unsigned mixing.
+// Both grids use small integer cells, exact before unsigned mixing.
 uint starCellSeed(ivec3 cell) {
     uvec3 p = uvec3(cell);
     uint seed = (p.x * 0x8da6b343u) ^ (p.y * 0xd8163841u) ^ (p.z * 0xcb1ab31fu);
@@ -501,53 +499,49 @@ float deepNightWeight() {
 
 // A 3D field avoids projection seams and axis-aligned noise peaks. Intersecting
 // each spherical spot with the view sphere gives a round, soft stellar disc.
-vec3 renderStars(vec3 viewDir, float nightIntensity) {
-    if (nightIntensity < 0.1 || viewDir.y <= 0.0) return vec3(0.0);
-    vec3 p = viewDir * 320.0;
+vec3 starLayer(vec3 p, float visibility, float column) {
     uint seed = starCellSeed(ivec3(floor(p)));
     float brightness = starRandom(seed);
+    if (brightness <= 0.94) return vec3(0.0);
     vec3 centre = vec3(starRandom(seed ^ 0x9e3779b9u),
                        starRandom(seed ^ 0x85ebca6bu),
                        starRandom(seed ^ 0xc2b2ae35u)) * 0.5 + 0.25;
     float radial = starProfile(length(fract(p) - centre));
-    float horizonFade = smoothstep(0.0, 0.1, viewDir.y);
     float twinkle = 0.8 + 0.2 * sin(u_time * 3.0 + brightness * 1000.0);
     vec3 starColor = vec3(0.9, 0.9, 1.0);
-    float totalStars = radial * smoothstep(0.94, 1.0, brightness) * twinkle
-                       * nightIntensity * horizonFade;
+    float magnitude = smoothstep(0.94, 1.0, brightness);
+    if (u_nightDetail != 0) {
+        // Temperature belongs to the cell. Only the intensity twinkles.
+        float temperature = float(seed >> 8u) * (1.0 / 16777216.0);
+        starColor = mix(vec3(1.0, 0.86, 0.72), vec3(0.76, 0.88, 1.0), temperature);
+        // Widen the magnitude range in the dark upper sky. The lower dome
+        // needs the full profile to resolve a star against moonlit air.
+        magnitude *= mix(magnitude, 1.0, column);
+    }
+    float totalStars = radial * magnitude * twinkle * visibility;
     // Recover contrast lost against diffuse moonlight in the half-resolution
     // dome. Taper the boost to zero at half radiance so already bright cores
     // stay below the speck budget. Keep the same radial support and zenith.
-    float column = 1.0 - smoothstep(0.10, 0.65, viewDir.y);
     float faint = max(0.0, 1.0 - 2.0 * totalStars);
-    float contrast = 1.0 + 2.0 * faint * faint * u_moonSkyLight * deepNightWeight() * column;
+    float contrast = 1.0 + 2.0 * faint * faint * column;
     return starColor * totalStars * contrast;
 }
 
-// Aurora effect for magical atmosphere. : aurora is a
-// NIGHT-ONLY phenomenon, gated by u_auroraStrength (CPU-derived from the sun's RAW
-// elevation): a hard 0 through day + dusk + dawn, only opening once the sun is well
-// below the horizon, so the twilight dome stays clean .
-//
-// the aurora is rebuilt as flowing vertical
-// CURTAINS (draped sheets), NOT the old soft circular blobs. The previous version
-// took a product sin(uv.x)*cos(uv.y) of the raw screen-space viewDir.x/.y and
-// smoothstep(abs(.)) -> isolated 2D lobes that read as discrete green/magenta ORBS
-// and, because they keyed off viewDir.x, hugged/cut hard at the frame edge.
-//
-// The rewrite parameterizes the dome by AZIMUTH around the horizon (continuous,
-// wraps seamlessly -> no frame-edge hard cut) and HEIGHT. A curtain is a set of
-// thin azimuthal RIDGES that wander slowly with the flow (the draped sheet seen
-// edge-on), with fine vertical striations running up the sheet and a height
-// envelope so the curtain hangs from the upper dome and feathers out at the
-// horizon and the zenith. The result is band/sheet structure, not splotches.
+vec3 renderStars(vec3 viewDir, float nightIntensity) {
+    if (nightIntensity < 0.1 || viewDir.y <= 0.0) return vec3(0.0);
+    float horizonFade = smoothstep(0.0, 0.1, viewDir.y);
+    float visibility = nightIntensity * horizonFade;
+    float column = (1.0 - smoothstep(0.10, 0.65, viewDir.y)) * u_moonSkyLight * deepNightWeight();
+    vec3 p = viewDir * 320.0;
+    vec3 stars = starLayer(p, visibility, column);
+    if (u_nightDetail != 0)
+        stars += 0.18 * starLayer(2.0 * p + vec3(17.5, 9.5, 31.5), visibility, column);
+    return stars;
+}
+
+// The sun elevation gate opens only in deep night. Local cloud occlusion
+// follows this pass so thin clouds can still drift across a bright ridge.
 vec3 renderAurora(vec3 viewDir, float dayFactor) {
-    // Suppress aurora in a STORM/overcast sky in addition to the local cloud
-    // occlusion applied in main(). Gate the aurora OFF as the
-    // sky-wide cloud coverage rises into the overcast band: clear/fair-weather night
-    // keeps its full green curtains (the night-aurora gate), a storm night shows
-    // NONE. Keyed on the same u_cloudCoverageAmount the cloud deck uses, so the gate
-    // tracks the actual overcast level (clear ~0.45 -> 1.0, storm ~0.85 -> 0.0).
     float overcastGate = 1.0 - smoothstep(0.55, 0.72, u_cloudCoverageAmount);
     // The explicit storm floor closes the gate even if coverage state lags a
     // frame behind the active storm lighting.
@@ -571,8 +565,7 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // sitting on fixed meridians. fbm of (azimuth, slow time) gives the meander.
     // azu jumps from 1 back to 0 at az = +-pi. A periodic domain makes every
     // azimuth-driven noise term repeat after one turn, with curtainCoord advancing
-    // exactly seven sheets. This keeps the wrap continuous (issue 1536) with one
-    // evaluation per noise term instead of cross-fading duplicate evaluations.
+    // exactly seven sheets with a single evaluation per noise term.
     float meander = fbmPeriodicX(vec2(azu * 6.0, t * 1.3), 4, 6.0) - 0.5;
     // Bend each sheet with altitude. Three complete azimuth cycles keep the
     // bend and its slope continuous where the dome wraps.
@@ -588,15 +581,7 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     float widthMod = 0.45 + 0.40 * fbmPeriodicX(vec2(curtainCoord * (5.0 / 7.0), t), 3, 5.0);
     float sheet = 1.0 - smoothstep(0.0, widthMod, ridge);         // bright sheet cores
 
-    // Vary sheet brightness so the curtain breaks into separate draped panels
-    // rather than a uniform ring -- but as VERTICAL panels, never round blobs. The
-    // panel only DIMS sheets (floor 0.45) instead of fully dropping them, so some
-    // green curtain is always present whatever azimuth a view frames (the night
-    // aurora gate needs a reliable green fraction in its sky ROI).
-    // Lower floor (0.45 -> 0.28) so the curtains break into more distinct draped
-    // panels with dark sky GAPS between them, instead of an always-on green wash
-    // across the whole dome (which read as GREEN_SKY_SPECKLE). Some green is still
-    // always present for the night-aurora-presence gate.
+    // Interpolate adjacent panels to leave dark gaps without vertical seams.
     float panelCell = floor(curtainCoord);
     float panelBlend = smoothstep(0.0, 1.0, fract(curtainCoord));
     float cellA = mod(panelCell, 7.0);
@@ -611,7 +596,8 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // upward slowly. Kept SMOOTH + low-contrast (lower amplitude + frequency) so the
     // aurora reads as soft luminous curtains rather than high-frequency green specks
     // sharp striations registered as firefly speckle in the up-view sky critique.
-    float striation = 0.82 + 0.18 * fbmPeriodicX(vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5), 3, 21.0);
+    vec2 streaks = vec2(curtainCoord * 3.0, height * 5.0 - t * 1.5);
+    float striation = 0.82 + 0.18 * fbmPeriodicX(streaks, 3, 21.0);
     sheet *= striation;
 
     // --- height envelope: curtains hang from the upper dome --------------------
@@ -629,9 +615,10 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     float bottomGlow = 0.60 + 0.40 * (1.0 - smoothstep(0.12, 0.60, height));
     float vertEnv = lowerEdge * upperFade * bottomGlow;
 
-    // Dimmer overall (0.46 -> 0.30): aurora reads as luminous curtains, not a
-    // sky-filling green wash. Still clearly present in the night ROI.
-    float auroraIntensity = sheet * vertEnv * nightEnvelope * 0.30;
+    // Leave dark gaps around the few bright ridges. A uniform cut also
+    // extinguishes their green cores against a moonlit sky.
+    float gain = mix(0.10, 0.25, smoothstep(0.0, 0.60, sheet));
+    float auroraIntensity = sheet * vertEnv * nightEnvelope * gain;
 
     // Colour: a tall GREEN body  topped by a thin magenta/violet fringe
     // only near the zenith. The split is driven by HEIGHT plus a slow azimuthal
@@ -641,7 +628,7 @@ vec3 renderAurora(vec3 viewDir, float dayFactor) {
     // FOV, top 55%), so the green body must reach high to register the night-only
     // aurora curtain there -- only a thin violet cap sits above it.
     float hue = clamp((height - 0.74) * 3.0 + 0.16 * sin(t * 1.7 + az * 2.0), 0.0, 1.0);
-    vec3 auroraColor = mix(vec3(0.12, 0.85, 0.45),   // green base
+    vec3 auroraColor = mix(vec3(0.12, 0.85, 0.28),   // green base
                            vec3(0.55, 0.22, 0.85),   // violet tips
                            hue);
 
@@ -657,27 +644,28 @@ vec3 legacyGradient(vec3 viewDir) {
     return mix(dayBottomColor, dayTopColor, horizonBlend);
 }
 
-// Night base colour. A wide, smooth horizon-to-zenith blend (no step across the horizon row),
-// lifted from near black to a dark blue. Matches SkyNightFloorBlend in SkyTwilightModel.h.
-// There is no broad moon lobe: a pow-6 lobe spread tens of degrees from a low full moon and
-// read as a horizon glow through astronomical night (issue #2199).
 float moonElevationFade() {
     return smoothstep(-0.10, 0.25, u_moonDirection.y);
 }
 
 vec3 nightSkyFloor(vec3 viewDir) {
-    const vec3 nightHorizon = vec3(0.010, 0.020, 0.050);
-    const vec3 nightZenith = vec3(0.004, 0.009, 0.028);
-    vec3 base = mix(nightHorizon, nightZenith, smoothstep(-0.35, 0.6, viewDir.y));
-    // Moonlight scattered by the lower atmosphere. The column is deepest at the
-    // horizon and thins evenly toward the zenith: a column that starts above the
-    // horizon leaves a dark band under a pale one (issue #2640). Keep it
-    // azimuth-independent so a low moon cannot light up one side of the horizon.
-    // The scattered hue deepens with height. Twilight replaces it as the sun rises.
-    float scattering = 1.0 - smoothstep(0.0, 0.72, viewDir.y);
-    vec3 moonlight = mix(vec3(0.0406, 0.0530, 0.0941), vec3(0.0307, 0.0475, 0.0990),
-                         smoothstep(0.0, 0.6, viewDir.y)) * u_moonSkyLight;
-    return base * u_nightSkyGain + moonlight * scattering * (1.0 - u_skyTwilight);
+    const vec3 nightHorizon = vec3(0.004, 0.009, 0.024);
+    const vec3 nightZenith = vec3(0.0015, 0.004, 0.014);
+    // Retain the dusk palette until nautical twilight, then sink into indigo.
+    float height = smoothstep(-0.35, 0.6, viewDir.y);
+    vec3 dusk = mix(vec3(0.010, 0.020, 0.050), vec3(0.004, 0.009, 0.028), height);
+    float night = smoothstep(0.12, 0.309017, -u_sunCosZenith);
+    vec3 base = mix(dusk, mix(nightHorizon, nightZenith, height), night);
+    // Keep a narrow band of airglow behind silhouettes on moonless nights.
+    // The lunar column replaces that light and falls off rapidly with height.
+    float column = 1.0 - smoothstep(0.08, 0.62, viewDir.y);
+    float facing = max(0.0, dot(viewDir, u_moonDirection));
+    facing *= facing * smoothstep(0.35, 0.80, u_moonDirection.y);
+    vec3 horizon = mix(vec3(0.003, 0.009, 0.015) * night,
+                       vec3(0.031, 0.061, 0.109), u_moonSkyLight);
+    vec3 scattered = mix(vec3(0.010, 0.020, 0.046) * facing * u_moonSkyLight,
+                         horizon, column * column);
+    return base * u_nightSkyGain + scattered * (1.0 - u_skyTwilight);
 }
 
 // Inverse of post.frag's neutral presentation (fitted ACES curve, then gamma):
@@ -781,6 +769,9 @@ void main()
     vec3 daylightSky;
     if (u_useSkyLut != 0) {
         daylightSky = sampleSkyView(viewDir) * u_skyExposure;
+        // Leave room for sunset colour before the filmic shoulder. Scale the
+        // supplied exposure so custom settings follow the same smooth rolloff.
+        daylightSky *= mix(26.0 / 38.0, 1.0, smoothstep(0.04, 0.20, u_sunCosZenith));
     } else {
         daylightSky = legacyGradient(viewDir);
     }
@@ -826,11 +817,10 @@ void main()
 
     // --- 3. MOON ---
     float moonDot = dot(viewDir, u_moonDirection);
-    float moonMask = smoothstep(0.996, 0.9999, moonDot) * nightFactor;
-    // Tight aureole (half-strength within about 4 degrees) that fades as the moon sinks,
-    // so a low or set moon does not leave a broad glow on the horizon. pow 48 still added
-    // about 40% of the night floor 20 degrees from a low full moon (issue #2199).
-    float moonGlow = pow(max(0.0, moonDot), 256.0) * nightFactor * 0.16 * moonElevationFade();
+    float visibleMoon = nightFactor * clamp(u_moonIllum, 0.0, 1.0);
+    float moonMask = smoothstep(0.996, 0.9999, moonDot) * visibleMoon;
+    // A tight aureole fades as the moon sinks below the horizon.
+    float moonGlow = pow(max(0.0, moonDot), 256.0) * visibleMoon * 0.16 * moonElevationFade();
     float craterNoise = fbm(viewDir.xy * 25.0, 4);
     vec3 moonSurface = vec3(0.8, 0.8, 0.7) * (0.7 + 0.3 * craterNoise);
     vec3 moonGlowColor = vec3(0.8, 0.9, 1.0) * moonGlow;

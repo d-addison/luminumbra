@@ -51,6 +51,7 @@ struct WorldKitContent {
     // Surface pages for the cover cards, or empty: cards keep the procedural blade.
     std::optional<Rendering::CoverSurface> coverSurface;
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
+    std::map<std::string, Model> glowingPlants; // Same geometry, rare luminous sites only.
     std::optional<Trees> trees;
     std::vector<Model> rocks;
     World::RockShapes rockShapes;  // Collision of `rocks`, in the same order.
@@ -106,8 +107,13 @@ public:
     // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
     void RemoveRock(const glm::vec3& surface);
 
+    // True when this column falls inside the active kit plant draw reach.
+    [[nodiscard]] bool NeedsPlants(const Rendering::FoliagePass& pass,
+                                   const Rendering::FoliageScatterInput& column,
+                                   const glm::vec3& eye) const;
+
     // Near-camera meshes for a share of the ground cover the pass already placed.
-    void UpdatePlants(const Rendering::FoliagePass& pass,
+    void UpdatePlants(Rendering::FoliagePass& pass,
                       std::span<const Rendering::FoliageScatterInput> columns,
                       const glm::vec3& eye);
 
@@ -144,6 +150,7 @@ inline constexpr std::uint32_t kPlantStride = 640;
 [[nodiscard]] std::vector<Rendering::KitSite>
 KitPlantSites(const Rendering::FoliagePlacement& placement,
               std::span<const glm::vec4> samples,
-              const std::map<std::string, WorldKitContent::Model>& models);
+              const std::map<std::string, WorldKitContent::Model>& models,
+              const std::map<std::string, WorldKitContent::Model>& glowing = {});
 
 } // namespace Luminumbra::Client::App

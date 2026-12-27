@@ -2029,6 +2029,41 @@ class FrameAttributionWiring(unittest.TestCase):
                              ("scatter_ms, foliage_ms" if "rb_scatter_ms" not in call
                               else "rb_scatter_ms, rb_foliage_ms"))
 
+    def test_foliage_column_cache_carries_admission_budget_and_defers_water_capture(self):
+        sig_start = self.main.index("static void UpdateFoliageScatter(")
+        header = self.main[sig_start:self.main.index("{", sig_start)]
+        update = block(self.main, "static void UpdateFoliageScatter(")
+        self.assertIn("const std::function<bool()>& admit = nullptr", header)
+        self.assertIn("StageTimer scatter_timer(rb_scatter_ms, true);", update)
+        call = update.index("g_app.foliage.columns.update(")
+        guard = update.index("if (!g_app.foliage.columns.complete())", call)
+        stop = update.index("scatter_timer.stop();", call)
+        rebuild = update.index("foliage->rebuild_instances(", call)
+        plants = update.index("g_app.kits.UpdatePlants(", call)
+        self.assertIn("admit, need_water", compact(update[call:guard]))
+        self.assertIn("return;", update[guard:stop])
+        self.assertLess(guard, stop)
+        self.assertLess(stop, rebuild)
+        self.assertLess(rebuild, plants)
+        self.assertIn("foliage->contributes_to_scatter(column, g_camera->Position)", update)
+        self.assertIn("g_app.kits.NeedsPlants(*foliage, column, g_camera->Position)", update)
+        self.assertIn("foliage->has_finished_ground_samples(column)", update)
+        surface = read(CLIENT / "rendering/FoliageSurface.cpp")
+        cache = block(surface, "FoliageColumnCache::update(")
+        miss = cache.index("if (miss)")
+        miss_guard = cache.index("if (admit && !admit())", miss)
+        terrain = cache.index("TerrainColumn(world, chunk->get_coords())", miss)
+        self.assertLess(miss_guard, terrain)
+        self.assertIn("return visible;", cache[miss_guard:terrain])
+        self.assertLess(cache.index("entries.emplace("), cache.index("visible.resize(count);"))
+        self.assertLess(cache.index("visible.resize(count);"), cache.index("last_complete = true;"))
+        observe = block(surface, "FoliageWaterStamp::observe(")
+        self.assertIn("selected->water_geometry_revision()", observe)
+        self.assertNotIn("water_revision()", observe)
+        finished = block(self.foliage, "FoliagePass::finished_ground_samples(")
+        self.assertIn("if (refresh_water_mask(chunk, surface_key))", finished)
+        self.assertIn("cached->second.visibility_dirty = true;", finished)
+
     def test_capture_simulation_decision_covers_ticks_physics_and_water(self):
         main = compact(self.main)
         self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '
@@ -3187,8 +3222,7 @@ class FrameAttributionWiring(unittest.TestCase):
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
         self.assertIn("m_foliage_pass->begin_ground_frame();", constructor)
         render = block(pipeline, "void RenderPipeline::render_frame(")
-        self.assertIn("m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));",
-                      render)
+        self.assertIn("m_prev_time = m_wall_clock_time;", render)
         self.assertEqual(render.count("m_foliage_pass->begin_ground_frame();"), 1)
         self.assertGreater(render.index("m_foliage_pass->begin_ground_frame();"),
                            render.index("dispatch_stages(camera, deferred_only_capture);"))
@@ -4142,8 +4176,10 @@ class CloudRenderingWiring(unittest.TestCase):
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
-        self.assertIn("if (viewDir.y <= 0.0) return baseColor;", march)
-        self.assertIn("cloudHorizonFade(viewDir.y, structureWeight)", march)
+        self.assertNotIn("if (viewDir.y <= 0.0) return baseColor;", march)
+        self.assertIn("float elevation = abs(viewDir.y);", march)
+        self.assertIn("cloudHorizonFade(elevation, structureWeight)", march)
+        self.assertIn("smoothstep(0.0, 60.0, insideDepth)", march)
         for structure in (0.0, 0.5, 1.0):
             def sample(elevation):
                 return self.scalar(expression, elevation=elevation, structureWeight=structure)
@@ -4152,6 +4188,62 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertLess(sample(0.00001), 1e-6)
             self.assertLess(abs(sample(0.020001) - sample(0.019999)), 0.0001)
             self.assertEqual(sample(1.0), 1.0)
+
+    def test_cloud_intersection_clips_both_signed_plane_hits_to_the_forward_ray(self):
+        march = compact(block(read(ROOT / "res/shaders/skybox.frag"), "vec3 renderClouds("))
+        self.assertIn("float toBase = cloudSlabBottom() - u_cloudEye.y;", march)
+        self.assertIn("float toTop = cloudSlabTop() - u_cloudEye.y;", march)
+        self.assertIn("float insideDepth = min(-toBase, toTop);", march)
+        self.assertIn("if (elevation < 1e-6) { if (insideDepth <= 0.0) return baseColor;", march)
+        self.assertIn("if (tExit <= tEnter) return baseColor;", march)
+        self.assertIn("if (insideDepth > 0.0) tExit = min(tExit, kInsideReach);", march)
+        self.assertIn("vec3 p = u_cloudEye + viewDir * t;", march)
+        signed = march[march.index("float baseHit ="):]
+        expressions = {key: re.search(rf"\b{key} = ([^;]+);", signed).group(1)
+                       for key in ("baseHit", "topHit", "tEnter", "tExit")}
+        for eye, direction, expected in (
+            (500, 1, (400, 820)), (500, -1, None), (900, -1, None),
+            (1110, 1, (0, 210)), (1110, -1, (0, 210)),
+            (1320, -1, (0, 420)), (1320, 1, None),
+            (1500, -.5, (360, 1200)), (1500, 1, None),
+        ):
+            values = dict(toBase=900 - eye, toTop=1320 - eye, dy=direction, min=min, max=max)
+            for key, expression in expressions.items():
+                values[key] = self.scalar(expression.replace("viewDir.y", "dy"), **values)
+            start, end = values["tEnter"], values["tExit"]
+            self.assertEqual((start, end) if end > start else None, expected, (eye, direction))
+
+    def test_one_projected_cloud_field_serves_every_receiver(self):
+        shaders = ROOT / "res/shaders"
+        renderer = CLIENT / "rendering"
+        pipeline = read(renderer / "RenderPipeline.cpp")
+        self.assertEqual(pipeline.count("m_lighting_pass->prepare_cloud_shadows("), 1)
+        for name in ("foliage", "water"):
+            context = block(pipeline, f"RenderContext RenderPipeline::make_{name}_context(")
+            self.assertIn("ctx.cloud_field = m_frame_lighting_ctx.cloud_field;", context)
+            self.assertIn("ctx.cloud_state = m_cloud_state;", context)
+        for file, point in (("lighting_pass", "FragPos"), ("foliage", "fs_in.worldPos"),
+                            ("water", "fs_in.world_pos")):
+            source = read(shaders / (file + ".frag"))
+            self.assertIn('#include "cloud_shadow.glsl"', source)
+            self.assertEqual(source.count(f"cloudShadow({point})"), 1)
+            self.assertNotIn("cloud_fbm", source)
+        field = read(shaders / "cloud_shadow.glsl")
+        self.assertEqual(field.count("textureLod(u_cloudField,"), 1)
+        self.assertNotIn("noise", field)
+        for file in ("LightingPass", "WaterPass"):
+            source = read(renderer / "passes" / (file + ".cpp"))
+            self.assertIn('"u_cloudField", ctx.cloud_field.texture', source)
+            self.assertIn('"u_cloudFieldMap", ctx.cloud_field.map', source)
+        for backend in ("gl", "diligent"):
+            source = read(renderer / "rhi" / backend / "FoliageDraw.cpp")
+            self.assertIn("draw.inputs.cloud_field.texture", source)
+            self.assertIn('"u_cloudFieldMap"', source)
+        dome = block(read(renderer / "passes/SkyboxPass.cpp"), "void SkyboxPass::execute(")
+        self.assertIn('setVec3("u_cloudEye", camera.Position)', dome)
+        for unused in ("u_cloudShadowStrength", "u_sunIntensity"):
+            self.assertNotIn(unused, dome)
+            self.assertNotIn(unused, read(shaders / "skybox.frag"))
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
         source = read(ROOT / "res/shaders/skybox.frag")
@@ -4811,7 +4903,10 @@ class TerrainMaterialWiring(unittest.TestCase):
         self.assertIn("dot(fs_in.GroundWeights, vec4(1.0)) + fs_in.DeepslateWeight", main)
         self.assertIn("for (int lane = 0; lane < 5; ++lane)", blend)
         lane = block(blend, "if (weight > 0.0)")
-        self.assertIn("weight / coverage", lane)
+        self.assertIn("float w = weight / coverage;", lane)
+        self.assertIn("w = max(w + min(w, 0.35 * nearFade * relief), 0.0);", lane)
+        self.assertIn("total += w;", lane)
+        self.assertIn("float inverseTotal = 1.0 / max(total, 1e-5);", blend)
         self.assertIn("terrainSurface(uint(lane + 1)", lane)
         self.assertIn("vec3 laneN = geomN;", lane)
         for output, sampled in (("albedo", "laneAlbedo"), ("worldN", "laneN"),
@@ -4819,7 +4914,12 @@ class TerrainMaterialWiring(unittest.TestCase):
                                 ("metallic", "laneMetallic"), ("ao", "laneAO")):
             with self.subTest(channel=output):
                 self.assertRegex(blend, rf"{output} = (vec3\()?0\.0")
-                self.assertIn(f"{output} += {sampled} * normalizedWeight;", lane)
+                self.assertIn(f"{output} += {sampled} * w;", lane)
+                if output != "worldN":
+                    self.assertIn(f"{output} *= inverseTotal;", blend)
+        self.assertIn("groundMix[lane % 4] += w;", lane)
+        self.assertIn("groundMix *= inverseTotal;", blend)
+        self.assertIn("u_surfaceGround * groundMix", main)
         self.assertIn("worldN = normalize(worldN);", blend)
         surface = block(self.fragment, "void terrainSurface(")
         self.assertIn("float matIndex = float(materialId) / 255.0;", surface)
@@ -4876,7 +4976,7 @@ class TerrainMaterialWiring(unittest.TestCase):
         self.assertIn("vnoise(worldPos * 0.13)", sand)
         for name in ("albedo", "normal", "roughness"):
             self.assertIn("triplanar_" + name + "(detailPos,", sand)
-        self.assertEqual(sand.count("detailDx, detailDy)"), 3)
+        self.assertEqual(sand.count("detailDx, detailDy"), 3)
         self.assertIn("if (u_terrainRoughnessValid == 1)", sand)
         self.assertNotIn("gl_FragCoord", sand)
         self.assertNotIn("u_time", sand)
@@ -6775,9 +6875,9 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0xe3a7e780d081650d)
+                         0xf38524ce78dc9237)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
-                         0xc86279b404d1ee22)
+                         0xde49c39dd79be05c)
 
     def test_ground_contact_runs_on_solid_props_only(self):
         pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
@@ -6838,15 +6938,17 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
         self.assertEqual(aerial.count("groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);"), 1)
-        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"),
-                        aerial.index("fog = max(fog, clamp(groundFog"))
+        cap = aerial.index("groundFog = clamp(groundFog, 0.0, 0.55);")
+        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"), cap)
+        self.assertLess(cap, aerial.index("fog = max(fog, groundFog);"))
+        self.assertLess(cap, aerial.index("float mistShare = clamp(groundFog /"))
 
     def test_lunar_fill_uses_the_shipping_terrain_and_foliage_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
             shader = read(ROOT / "res/shaders" / path)
             scale = re.search(r"const float kMoonKeyScale = ([0-9.]+);", shader)
             self.assertIsNotNone(scale)
-            self.assertEqual(float(scale.group(1)), 0.16)
+            self.assertEqual(float(scale.group(1)), 0.26)
             self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
@@ -6857,6 +6959,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         sky = block(pipeline, "RenderContext RenderPipeline::make_skybox_context(")
         self.assertIn("ctx.moon_illumination = m_moonIllumination;", sky)
+        dome = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
+        self.assertIn('setFloat("u_moonIllum", ctx.moon_illumination)', dome)
+        for stage in ("skybox", "lighting"):
+            context = block(pipeline, f"RenderContext RenderPipeline::make_{stage}_context(")
+            self.assertIn("ctx.volumetric_quality = m_volumetric_quality;", context)
+            upload = read(CLIENT / f"rendering/passes/{stage.title()}Pass.cpp")
+            self.assertIn('setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0)', upload)
 
     def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
@@ -6870,7 +6979,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         import hashlib
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
-                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                         {"res/shaders/cloud_shadow.comp", "res/shaders/water_motion.vert",
+                          "res/shaders/froxel_inject.comp", "res/shaders/water.frag",
                           "res/shaders/skinned_mesh.vert", "res/shaders/shadow_map.vert",
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():
@@ -7008,7 +7118,10 @@ class FroxelShadowFetchBudget(unittest.TestCase):
         revision5 = block(presets, "constexpr auto kRevision5")
         self.assertRegex(revision5, r"auto values\s*=\s*kRevision4;")
         self.assertNotIn("volumetric_quality", revision5)
-        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*5;")
+        revision6 = block(presets, "constexpr auto kRevision6")
+        self.assertRegex(revision6, r"auto values\s*=\s*kRevision5;")
+        self.assertNotIn("volumetric_quality", revision6)
+        self.assertRegex(header, r"kGraphicsPresetRevision\s*=\s*6;")
         validation = re.findall(r'if \(key == "volumetric_quality" && (.*?)\)\s*\{', presets)
         self.assertEqual(validation, ["(*number == 0.0 || *number == 1.0)"],
                          "A new volumetric quality level needs its own row in the froxel "

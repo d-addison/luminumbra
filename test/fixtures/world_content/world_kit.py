@@ -145,10 +145,11 @@ def cover():
 
     def plant(name, radius, height, color, phase, wind, chain=PLANT):
         lods = []
+        tips = [(0, 0, 0)] * 12 + [(255, 255, 255)] * 4 if name == "fern_d" else None
         for level, (slices, rings) in enumerate(chain):
             file = f"{name}_{level}.glb"
             glbs[file] = glb([blob(radius, height, slices, rings, phase, wind)],
-                             [matte("leaf", color)])
+                             [matte("leaf", color)], tips)
             lods.append(dict(level=level, glb=file, max_deviation_m=.004 * (level + 1)))
         parts.append(dict(id=name, kind="scatter", sound_id="sound_" + name, lods=lods))
 
@@ -357,9 +358,12 @@ def stage(root, processor):
                     (seed, matlib_pin), world=True)
     pinned = tree(pack / "trees/oak", build / "canopy", processor)
     surfaced = surface(pack / "trees/surface", build, processor)
+    tips = dict(schema="luminumbra.emission.v1", material_version=1, kit_id="atlas",
+                part="fern_d", material="Bioluminescent", linear_rgb=[.2, .85, .8], intensity=.9,
+                radius_m=4, aether_response=0, pulse_amplitude=0, pulse_hz=0)
     (pack / "kit.json").write_bytes(canonical({
         "schema": "luminumbra.world_kit.v1",
-        "cover": {"bundle": "plants-v1"},
+        "cover": {"bundle": "plants-v1", "glow": [tips]},
         "canopy": {"bundle": "plants-v1", "anchor": "fixture_oak",
                    "trees": [{"directory": "trees/oak", "sha256": pinned}],
                    "surface": {"directory": "trees/surface", "sha256": surfaced}},

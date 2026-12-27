@@ -421,7 +421,7 @@ void WorldgenPreview::rebuild_foliage_if_needed(Rendering::RenderPipeline& pipel
     // No wind in the static diorama (the shader still animates sway via u_time);
     // pass the live world as the surface-query context (height/slope/moisture).
     foliage->set_wind(glm::vec2(0.0f, 0.0f));
-    Rendering::FoliageScatterContext ctx{m_world.get()};
+    Rendering::FoliageScatterContext ctx{m_world.get(), true};
     foliage->rebuild_instances(m_foliage_scatter,
                                &Rendering::FoliageSurfaceQuery,
                                &ctx,

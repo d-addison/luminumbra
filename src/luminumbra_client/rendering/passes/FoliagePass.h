@@ -123,23 +123,9 @@ public:
     // Double-buffer the persistent mapping (CPU writes frame N+1 while the GPU
     // may still read frame N).
     static constexpr std::size_t kRingFrames = Rhi::FoliageBuffers::rings;
-    // Per-chunk scatter cap (placement evaluates this many candidate slots per
-    // chunk; density + slope/moisture decide which actually emit).
-    //  (defect 2): raised 256 -> 2048 so daytime ground
-    // reads as real grass COVER rather than a few sparse tufts. The placement is
-    // still a pure per-chunk hash (idx in [0,candidates)), so determinism + the
-    //  contract are preserved; only the candidate count per chunk grows.
-    // 2048 -> 4096 candidate slots. The per-frame CPU rebuild that once capped this
-    // is removed by the scatter cache (#1, rebuild only on change). Density is then capped
-    // by the BIOME contract, not perf: the FoliageInstancing gate requires coverage to
-    // track the biome's vegetation density (within a band), so 8192 (coverage saturates to
-    // 1.0, ignoring biome) FAILS — desert would carpet too. 4096 -> ~0.73 coverage tracks
-    // the plains 0.3 density (in-band). "Continuous turf" in a scene is therefore the
-    // biome's vegetation density (data/common/biomes.json), not this raw cap.
-    static constexpr std::size_t kMaxCandidatesPerChunk =
-        8192; // grass overhaul: 2x denser per-chunk
-              // carpet (paired with the tighter near
-              // fade so the global cap still fits).
+    // Each immutable surface slot holds one column of candidate roots.
+    // Biome density and terrain choose viable roots before radial thinning.
+    static constexpr std::size_t kMaxCandidatesPerChunk = 8192;
     static_assert(kMaxCandidatesPerChunk == FoliageGroundBuild::kCandidates);
 
     using InstanceRecord = Rhi::FoliageInstance;
@@ -295,10 +281,14 @@ public:
         m_cover_maps = maps;
         m_cover_pages = std::move(pages);
     }
-    // Every candidate of a column on the rendered ground, with its version, once the
-    // column's build finished. Null before that and on the CPU fallback.
+    // True when this column already has a finished ground grid matching current terrain support.
+    bool has_finished_ground_samples(const FoliageScatterInput& chunk) const;
+    // Published worker or GPU samples, refreshed against the caller's current water mask.
+    // A positive fourth word identifies a visible root. Null without a finished grid.
     const std::vector<glm::vec4>* finished_ground_samples(const FoliageScatterInput& chunk,
-                                                          FoliageGroundVersion& version) const;
+                                                          FoliageGroundVersion& version);
+    bool contributes_to_scatter(const FoliageScatterInput& chunk,
+                                const glm::vec3& camera_pos) const;
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }
@@ -547,7 +537,6 @@ private:
     bool m_worker_ground_active = false;
     bool m_ground_queue_available = false;
     bool m_ground_frame_driven = false;
-    bool contributes_to_scatter(const ChunkScatter& chunk, const glm::vec3& camera_pos) const;
     bool m_use_rendered_ground = false;
     // Render-only revision allocator. Only a contributing column's stored token
     // enters the scatter signature; absent columns have revision zero. Storage
@@ -606,12 +595,23 @@ private:
     // Rebuild scratch retains its high-water capacity. GPU input scratch is
     // bounded by 512 columns, each with 8192 vec4 samples (64 MiB total).
     struct GpuChunk {
-        std::uint32_t hash_low, hash_high, count;
-        std::uint32_t quota;
-        float id_density[4];
+        std::uint32_t hash_low, hash_high;
+        // Low/high 16-bit pairs. Keep the column coordinates in their original
+        // words for slot ownership readback without widening each upload.
+        std::uint32_t count_step, quota_middle;
+        float column_x, column_z;
+        std::uint32_t biome_last;
+        float density;
     };
+    static_assert(kMaxCandidatesPerChunk <= 0xffffu);
     static_assert(sizeof(GpuChunk) == 8 * sizeof(float));
     std::vector<ChunkScatter> m_ordered_chunks;
+    struct ContributingWater {
+        std::uint64_t key = 0;
+        std::uint64_t placement = 0;
+        const ChunkScatter* chunk = nullptr;
+    };
+    std::vector<ContributingWater> m_contributing_water;
     std::vector<const ChunkScatter*> m_admitted_chunks;
     std::vector<GpuChunk> m_chunk_params;
     FoliageSurfaceSlots m_surface_slots;
@@ -678,7 +678,6 @@ private:
     std::shared_ptr<const LandmarkVolumes> m_landmarks;
     RustleSource m_rustle;
     std::uint64_t m_rustle_column = 0;
-    std::uint32_t column_quota(const ChunkScatter& chunk, const glm::vec3& camera) const;
     void consider_rustle(std::uint64_t column, const glm::vec4& sample, const glm::vec3& camera);
     void invalidate_placement() {
         m_rustle = {};
@@ -723,10 +722,16 @@ private:
     float m_density_scale = 1.35f; // #1b-lush: showcase density multiplier (1.0 = baseline)
 
     // Cleared on palette/scale changes. Remeshing drops only the affected column.
+    struct CachedRoot {
+        InstanceRecord blade;
+        float choice; // Same signed word as the surface slot.
+    };
     struct CachedChunkRecords {
         glm::vec4 first_sample{0};
         std::uint64_t placement = 0;
-        std::vector<InstanceRecord> records;
+        std::uint64_t surface_revision = 0; // Zero for records built without a grid.
+        std::vector<CachedRoot> records;
+        std::shared_ptr<const FoliageWaterGrid> water;
     };
     const CachedChunkRecords& build_chunk_records(std::uint64_t key,
                                                   const ChunkScatter& chunk,
@@ -740,7 +745,10 @@ private:
         std::uint64_t revision = 0;
         std::vector<glm::vec4> samples;
         glm::vec4 first_sample{0};
+        std::shared_ptr<const FoliageWaterGrid> water{};
+        bool visibility_dirty = false;
     };
+    bool refresh_water_mask(const ChunkScatter& chunk, FoliageSurfaceSlots::Key key);
     std::unordered_map<FoliageSurfaceSlots::Key, CachedSurfaceSamples, FoliageSurfaceSlots::KeyHash>
         m_surf_grid_cache;
     std::uint64_t m_next_surface_revision = 0;

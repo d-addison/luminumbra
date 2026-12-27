@@ -8,8 +8,8 @@
 
 namespace Luminumbra::Rendering {
 
-// Mirrors valley-mist density before the 0.9 cap. height_factor is the shader's
-// squared, clamped height profile; only one daylight envelope gates density.
+// The height factor is the mean density along the ray through the valley layer.
+// Apply the daylight envelope once before the shader's opacity cap.
 inline float ValleyMistDensity(float distance,
                                float density,
                                float height_factor,
@@ -63,9 +63,9 @@ inline glm::vec4 ComposeFinalFog(float analytic_fog,
     if (froxel_on) {
         const glm::vec3 fx_l(froxel);
         const float fx_fog = std::clamp(1.0f - froxel.a, 0.0f, 1.0f);
-        const glm::vec3 blended_num = inscatter * fog * froxel.a + fx_l * fx_fog;
+        const glm::vec3 blended_num = inscatter * fog * froxel.a + fx_l;
         const float out_fog = std::clamp(fog * froxel.a + fx_fog, 0.0f, cap);
-        if (out_fog > 1e-4f) {
+        if (out_fog > 0.0f) {
             inscatter = blended_num / out_fog;
         }
         fog = out_fog;

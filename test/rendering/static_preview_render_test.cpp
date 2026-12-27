@@ -582,6 +582,46 @@ TEST_F(StaticPreviewRender, EmissionProfileDrivesHdrInDarknessWithoutStackingSou
     EXPECT_GT(TileRed(lit, 79), TileRed(dark, 79) + 150);
 }
 
+TEST_F(StaticPreviewRender, LivingTipsBloomAtNightAndGoDarkByDay) {
+    Luminumbra::TestSupport::GlowFixture fixture;
+    auto& part = fixture.kit.parts.at("prism");
+    part.prop.reset();
+    part.kind = "scatter";
+    fixture.profile.erase("hum");
+    fixture.profile["material"] = "Bioluminescent";
+    fixture.profile["linear_rgb"] = {.2, .85, .8};
+    fixture.profile["intensity"] = .9;
+    fixture.profile["radius_m"] = 4;
+    fixture.profile["aether_response"] = 0;
+    fixture.profile["pulse_amplitude"] = 0;
+    fixture.profile["pulse_hz"] = 0;
+    auto source = Material();
+    source->textures[4].texture =
+        Texture("near", {255, 255, 255, 255, 0, 0, 0, 255}, StaticEncoding::Srgb);
+    fixture.levels.front() = source;
+    const auto plant = std::make_shared<StaticMaterial>(fixture.admit().material(0, 0));
+    const auto scene = Scene(plant, MaskedTile());
+    StaticRenderOptions options;
+    options.rig.sun_color = {};
+    options.rig.sky_ambient = {};
+    options.rig.sun_direction = {0, -1, 0};
+    const auto day = renderer->Render(OrthographicView(), scene, options);
+    options.rig.sun_direction = {0, 1, 0};
+    const auto night = renderer->Render(OrthographicView(), scene, options);
+    const auto core = AuthoredSurface(79);
+    EXPECT_NEAR(core[0], .36f, .002f);
+    EXPECT_NEAR(core[1], 1.53f, .002f);
+    EXPECT_NEAR(core[2], 1.44f, .002f);
+    EXPECT_FLOAT_EQ(AuthoredSurface(80)[1], 0);
+    const auto green = [](const StaticFrame& frame, std::size_t x) {
+        return frame.rgba8[4 * (60 * 160 + x) + 1];
+    };
+    EXPECT_EQ(green(day, 79), 4);
+    EXPECT_GT(green(night, 79), TileRed(night, 79) + 25);
+    // The neighbouring texel has no mask or reflected light. Only bloom reaches it.
+    EXPECT_GT(green(night, 80), green(day, 80));
+}
+
 TEST_F(StaticPreviewRender, MaskedHdrTileBloomsAcrossTheUnlitEdge) {
     const auto mesh = MaskedTile();
     auto lamp = Material();

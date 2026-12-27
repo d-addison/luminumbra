@@ -214,6 +214,36 @@ TEST(WeatherRenderBridge, ClearWeatherDoesNotAddASecondFogLayer) {
     EXPECT_GT(Rendering::WeatherBridge::BuildWeatherRenderState(sample).fog_density, 0.0f);
 }
 
+TEST(WeatherRenderBridge, ClearCloudsDriftAndCastSofterShadowsThanOvercast) {
+    using Rendering::WeatherBridge::BuildCloudRenderState;
+    WeatherSample sample{};
+    sample.category = WeatherCategory::Clear;
+    sample.wind = {3, -4};
+    const auto clear = BuildCloudRenderState(sample, 0);
+    const auto later = BuildCloudRenderState(sample, 120);
+    ASSERT_TRUE(clear.enabled && clear.shadow_enabled);
+    EXPECT_GT(clear.coverage_amount, .4f);
+    EXPECT_LT(clear.coverage_amount, .55f); // Below the storm slab's first threshold.
+    EXPECT_NEAR(clear.shadow_strength, .2295f, 1e-5f);
+    EXPECT_EQ(later.shadow_strength, clear.shadow_strength);
+    EXPECT_GT(glm::dot(clear.scroll_offset - later.scroll_offset, sample.wind), 0.f);
+
+    World::BiomeAtmosphere dry;
+    dry.wetness_bias = -.2f;
+    const auto sparse = BuildCloudRenderState(sample, 0, {0, -1, 0}, dry);
+    EXPECT_LT(sparse.biome_variation, 0.f);
+    EXPECT_FLOAT_EQ(sparse.shadow_strength, .18f);
+    sample.category = WeatherCategory::Overcast;
+    const auto overcast = BuildCloudRenderState(sample, 0);
+    EXPECT_GT(overcast.coverage_amount, clear.coverage_amount);
+    EXPECT_GT(overcast.shadow_strength, clear.shadow_strength);
+    sample.category = WeatherCategory::Rain;
+    sample.storm_intensity = 1;
+    const auto storm = BuildCloudRenderState(sample, 0);
+    EXPECT_GT(storm.shadow_strength, overcast.shadow_strength);
+    EXPECT_FLOAT_EQ(storm.shadow_strength, .65f);
+}
+
 namespace {
 
 #ifndef LUMINUMBRA_SOURCE_ROOT
@@ -921,7 +951,7 @@ TEST(TwilightScene, RisingFullMoonDoesNotLeaveAnAmbientTrough) {
         std::array<float, 7> fill{};
         for (std::size_t i = 0; i < fill.size(); ++i) {
             const auto sun = R::ComputeSunGeometry(.25f + static_cast<float>(i) / 96, tilt);
-            const auto moon = R::ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+            const auto moon = R::ComputeMoonGeometry(sun.direction);
             const auto night = R::NightAmbientColor(1, moon.upFactor);
             const auto ambient = glm::max(glm::mix(night, glm::vec3(0), sun.sunIntensity),
                                           R::TwilightAmbientFloor(sun.upFactor, night));
@@ -1066,6 +1096,22 @@ TEST(MoonLightModel, PhaseAndElevationBoundTheKeyAndAmbient) {
     EXPECT_FLOAT_EQ(R::MoonLightFactor(2.0f, 1.0f), 1.0f);
     EXPECT_FLOAT_EQ(R::MoonLightFactor(0.5f, 1.0f), 0.5f);
     EXPECT_LT(R::NightAmbientColor(R::kNewMoonFloor, 1.0f).b, full.b * 0.2f);
+}
+
+TEST(MoonLightModel, HalfMoonLeavesMostOfTheShadowDetailForLocalLight) {
+    namespace R = Luminumbra::Rendering;
+    const auto exposedFill = [](float phase) {
+        return SceneLuminance(R::NightAmbientColor(phase, .8f)) *
+               R::MoonScaledAutoExposure(1.75f, -1.f, phase, .8f);
+    };
+    const float dark = exposedFill(0);
+    const float half = exposedFill(.5f);
+    const float full = exposedFill(1);
+    EXPECT_GT(dark, .008f);
+    EXPECT_GT(half, 5 * dark);
+    EXPECT_LT(half, .30f * full);
+    EXPECT_GT(full, .24f);
+    EXPECT_GT(exposedFill(.9f), .95f * full);
 }
 
 TEST(MoonLightModel, KeyScalesWithIlluminationAndElevation) {
@@ -1402,13 +1448,12 @@ TEST(TimeOfDayModel, MoonAndSeasonPaletteMatchCanonicalPrimitivesAndAnchors) {
     EXPECT_LT(R::SeasonPaletteTint(1.0f).r, R::SeasonPaletteTint(1.0f).b);   // summer cool (B>R)
     EXPECT_FLOAT_EQ(R::SeasonPaletteTint(0.0f).r, R::SeasonPaletteTint(0.0f).b); // neutral at
 
-    // MOON GEOMETRY: bit-exact vs the std::sin/std::cos (FLOAT overload) rebuild.
+    // The disc, directional key and shadows share the full seasonal tilt.
     for (float tod : {0.0f, 0.25f, 0.5f, 0.75f}) {
         for (float decl : {0.0f, 0.41015237f, -0.41015237f}) {
             const R::SunGeometry sg = R::ComputeSunGeometry(tod, decl);
-            const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.angleRad, sg.tiltZ, sg.direction);
-            const glm::vec3 ldir =
-                glm::normalize(glm::vec3(-std::sin(sg.angleRad), std::cos(sg.angleRad), sg.tiltZ));
+            const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.direction);
+            const glm::vec3 ldir = -sg.direction;
             EXPECT_EQ(mg.direction.x, -sg.direction.x);
             EXPECT_EQ(mg.direction.y, -sg.direction.y);
             EXPECT_EQ(mg.direction.z, -sg.direction.z);
@@ -1420,7 +1465,7 @@ TEST(TimeOfDayModel, MoonAndSeasonPaletteMatchCanonicalPrimitivesAndAnchors) {
     }
     { // the moon is OVERHEAD at midnight (sun below the horizon) — high moon up-factor at tod 0.5.
         const R::SunGeometry sg = R::ComputeSunGeometry(0.5f, 0.0f);
-        const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.angleRad, sg.tiltZ, sg.direction);
+        const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.direction);
         EXPECT_GT(mg.upFactor, 0.97f);
     }
 
@@ -1832,8 +1877,7 @@ TEST(CelestialBodyModel, SunMoonSeamBitExactAgainstPrimitives) {
                     EXPECT_EQ(f.sun.elevation_rad, sg.elevationRad);
                     EXPECT_EQ(f.sun.day_factor, sg.sunIntensity);
                     EXPECT_EQ(f.sun.sky_dome_day_factor, sg.skyDomeDayFactor);
-                    const R::MoonGeometry mg =
-                        R::ComputeMoonGeometry(sg.angleRad, sg.tiltZ, sg.direction);
+                    const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.direction);
                     EXPECT_EQ(
                         0, std::memcmp(&f.moon.travel_direction, &mg.direction, sizeof(glm::vec3)));
                     EXPECT_EQ(

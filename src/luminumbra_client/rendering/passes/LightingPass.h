@@ -30,6 +30,8 @@ public:
         glm::vec3 sun_travel{0.0f};
         static CallerState QueryExternal();
     };
+    Rhi::CloudShadowField
+    prepare_cloud_shadows(const CloudRenderState& cloud, Vec3 eye, bool replay = false);
     struct FarSunStats {
         u32 dispatches = 0;
         u32 columns = 0;
@@ -118,6 +120,8 @@ public:
     }
 
 private:
+    struct CloudResources;
+    std::unique_ptr<CloudResources> m_clouds;
     struct FarSunResources;
     std::unique_ptr<FarSunResources> m_far_sun;
     FarSunStats m_far_sun_stats;

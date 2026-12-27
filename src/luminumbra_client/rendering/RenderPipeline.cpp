@@ -1400,8 +1400,13 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
+    ctx.cloud_field = m_frame_lighting_ctx.cloud_field;
     ctx.sun = m_sun;
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
@@ -1462,6 +1467,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
+    ctx.volumetric_quality = m_volumetric_quality;
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     //  rendering: photo-mode manual EV OVERRIDES the auto exposure;
     // the -1 sentinel (photo mode inactive) selects it.: with
@@ -1532,6 +1538,12 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.moon_direction = m_moonDirection;
     ctx.moon_illumination = m_moonIllumination;
+    ctx.volumetric_quality = m_volumetric_quality;
+    // Fade from the authored dusk exposure to the same night exposure as
+    // post. Otherwise post brightens a full moon and crushes the starlit sky.
+    ctx.exposure = glm::mix(PostPass::presented_exposure(ctx),
+                            m_frame_lighting_ctx.exposure,
+                            glm::smoothstep(.12f, .309017f, m_sun.direction.y));
     ctx.sky_day_factor = m_skyDayFactor;
     ctx.biome_tint = biome_tint();
     ctx.sky_lut_ready = m_sky_lut.ready();
@@ -1577,9 +1589,15 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     m_scene.populate_fullscreen(ctx);
     ctx.time_seconds = m_wall_clock_time;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
     ctx.motion_history_valid = m_prev_motion_valid;
+    ctx.cloud_field = m_frame_lighting_ctx.cloud_field;
+    ctx.cloud_state = m_cloud_state;
     ctx.sun = m_sun;
     ctx.motion_vectors = m_gbuffer_pass->gbuffer().motion();
     return ctx;
@@ -1694,6 +1712,10 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.time_seconds = m_wall_clock_time;
     ctx.world_tick = m_celestialTick;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
     if (!ctx.frozen_replay)
@@ -3068,8 +3090,12 @@ void RenderPipeline::refresh_runtime_lighting() {
 
 std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
-    if (m_authored_draws)
-        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
+    if (m_authored_draws) {
+        // Same dusk fade as the masked emission in lighting_pass.frag.
+        const float plant_gain =
+            m_bloom_quality >= 2 ? glm::smoothstep(.05f, .30f, m_sun.direction.y) : 0.f;
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos, plant_gain);
+    }
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();
@@ -3319,6 +3345,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
     if (m_far_session && purpose == FarWorldPurpose::World)
         m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
+    m_far_world_pair_prev_eye = m_prev_view_proj_valid && m_history_camera
+                                    ? std::optional{m_history_camera->position}
+                                    : std::nullopt;
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
     m_far_world_pair_prev_view_proj_valid = m_prev_view_proj_valid;
     m_far_world_pair_prev_time = m_prev_time;
@@ -3399,7 +3428,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
-    m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    m_prev_time = m_wall_clock_time;
     m_prev_motion_valid = m_prev_view_proj_valid;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
@@ -4112,25 +4141,36 @@ void RenderPipeline::prepare_ground_contact(const Camera& camera) {
         m_ground_patch.Invalidate();
         m_ground_patch_world = world;
     }
+    const bool detailed = m_near_terrain_refinement.enabled();
+    // The patch is metre-spaced but a water cell can span 0.5 to 4 metres.
+    const int resolution = detailed ? world->debug_water_sim_resolution() : 0;
+    const auto grid = resolution > 0 ? glm::vec2(static_cast<float>(resolution))
+                                     : glm::vec2(WATER_SIM_RESOLUTION_X, WATER_SIM_RESOLUTION_Z);
+    const glm::vec2 water_cell = glm::vec2(CHUNK_SIZE_X, CHUNK_SIZE_Z) / grid;
+    const auto sample = [&](float x, float z) {
+        const float height = world->GetTerrainHeightAt(x, z);
+        const auto id = static_cast<std::size_t>(
+            World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
+        const auto& lut = m_material_texture_lut;
+        const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
+        if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
+            return glm::vec4(0, 0, 0, GroundPatch::unknown);
+        const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
+        const float level = detailed ? GroundPatch::BankLevel(*world, {x, z}, height, water_cell)
+                                     : GroundPatch::unknown;
+        return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id],
+                         GroundPatch::BankHeight(height, level));
+    };
     // A paired replay must see exactly the ground of the frame it repeats.
     const bool changed =
         !m_far_world_paired &&
-        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, [&](float x, float z) {
-            const float height = world->GetTerrainHeightAt(x, z);
-            const auto id = static_cast<std::size_t>(
-                World::MarchingCubes::TerrainSurfaceMaterialAt(*world, x, z, height));
-            const auto& lut = m_material_texture_lut;
-            const int layer = id < lut.texture_layer.size() ? lut.texture_layer[id] : -1;
-            if (layer < 0 || static_cast<std::size_t>(layer) >= layer_means.size())
-                return glm::vec4(0, 0, 0, GroundPatch::unknown);
-            const glm::vec3 mean(layer_means[static_cast<std::size_t>(layer)]);
-            return glm::vec4(mean * lut.albedo_scale[id] * lut.albedo_tint[id], height);
-        });
+        m_ground_patch.Follow({camera.Position.x, camera.Position.z}, sample, detailed);
     if ((changed || !m_scene_textures.has_ground_patch()) &&
         !m_scene_textures.upload_ground_patch(m_ground_patch.Texels(), GroundPatch::side))
         return;
     m_scene_textures.bind_ground_patch();
-    contact = {camera.Position.x, camera.Position.z, GroundPatch::reach, 1.0f};
+    const float reach = detailed ? GroundPatch::reach : GroundPatch::basic_reach;
+    contact = {camera.Position.x, camera.Position.z, reach, 1.0f};
 }
 
 void RenderPipeline::prepare_surface_weather(const Camera& camera) {
@@ -4190,6 +4230,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         GBufferPassInput gbuffer_input;
         if (m_gpu_timers_suppressed || m_far_world_paired) {
             gbuffer_input.motion = GBufferPassInput::MotionPublication::Replay;
+            gbuffer_ctx.prev_eye = m_far_world_pair_prev_eye;
             gbuffer_ctx.prev_view_proj = m_far_world_pair_prev_view_proj;
             gbuffer_ctx.prev_time = m_far_world_pair_prev_time;
         } else {
@@ -4465,6 +4506,11 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     record_frame_stage("lighting");
     m_frame_lighting_ctx = make_lighting_context(camera);
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
+    if (-m_frame_lighting_ctx.cloud_state.sun_travel_dir.y >= 0.05f ||
+        m_frame_lighting_ctx.strike_light_count != 0) {
+        m_frame_lighting_ctx.cloud_field = m_lighting_pass->prepare_cloud_shadows(
+            m_frame_lighting_ctx.cloud_state, camera.Position, m_far_world_paired);
+    }
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
     LightingPass::CallerState caller{.depth_test_enabled = true};
@@ -5287,8 +5333,7 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
         return false;
     // Preserve historical selections and any explicit non-default interval table.
     auto intervals = resolved.values.shadow_cascade_update_interval_frames;
-    if (resolved.preset_revision == luminumbra::core::kGraphicsPresetRevision &&
-        intervals == ShadowCascadeSchedule::kEveryFrame) {
+    if (resolved.preset_revision >= 5 && intervals == ShadowCascadeSchedule::kEveryFrame) {
         if (resolved.base_preset == luminumbra::core::GraphicsPreset::Low)
             intervals = {1, 2, 4, 4};
         else if (resolved.base_preset == luminumbra::core::GraphicsPreset::Medium)
@@ -5311,7 +5356,12 @@ bool RenderPipeline::apply_graphics(const luminumbra::core::ResolvedGraphics& re
     const auto policy = legacy ? LodPolicy{} : LodPolicy::ForPreset(resolved.base_preset);
     const bool lodChanged = m_lod_policy.bias != policy.bias;
     m_lod_policy = policy;
-    m_foliage_pass->set_fade_distances(config.grass_fade_start_m, config.grass_fade_end_m, policy);
+    // Ultra now stores the final grass distances. Keep the historical 1.25x
+    // range for earlier selections and the usual mesh bias for every tier.
+    const bool final_range = resolved.preset_revision >= 6 &&
+                             resolved.base_preset == luminumbra::core::GraphicsPreset::Ultra;
+    m_foliage_pass->set_fade_distances(
+        config.grass_fade_start_m, config.grass_fade_end_m, final_range ? LodPolicy{} : policy);
     m_farlod->set_horizon(config.far_radius_m, config.far_outer_clip_m);
     set_volumetric_quality(config.volumetric_quality);
     m_bloom_quality = config.bloom_quality;

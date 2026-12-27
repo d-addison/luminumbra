@@ -54,7 +54,13 @@ TEST(FarWorldFog, IndependentCompositionIncludesFroxelColorAndRetainsZeroFogColo
     // Froxel radiance stays scene-linear; only the post pass maps to display.
     for (int channel = 0; channel < 3; ++channel) {
         const double v = volume[channel];
-        EXPECT_NEAR(result[channel], (color[channel] * 0.94 * 0.25 + v * 0.75) / composed, 1e-6);
+        EXPECT_NEAR(result[channel], (color[channel] * 0.94 * 0.25 + v) / composed, 1e-6);
+    }
+    // An integrated thin layer contributes its radiance once under alpha blending.
+    for (float alpha : {0.1f, 0.01f, 0.00005f}) {
+        const glm::vec4 thin(color * alpha, 1.f - alpha);
+        const auto mist = ComposeFinalFog(0, glm::vec3(0), true, thin, 100, false);
+        EXPECT_NEAR(mist.r * mist.a, thin.r, 1e-8f);
     }
     EXPECT_EQ(ComposeFinalFog(0, color, true, {0, 0, 0, 1}, radius, true), glm::vec4(color, 1));
     // Evaluation might be clamped to 1000 m; the raw 20 km ray still fades fully.

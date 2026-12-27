@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <vector>
 
 // Group L `isolation` points at the harness IsolationConfig (fwd-decl only).
@@ -201,6 +202,7 @@ struct RenderContext {
     Rhi::TextureHandle local_shadow{};
     const std::array<glm::mat4, 6>* local_shadow_matrices = nullptr;
     int local_shadow_light = -1;
+    Rhi::CloudShadowField cloud_field{};
     CloudRenderState cloud_state{};                        // <- m_cloud_state (by value)
     const WeatherRenderState* weather_state = nullptr;     // <- &m_weather_state
     WeatherType weather_type = WeatherType::None;          // <- m_weather_type
@@ -224,6 +226,7 @@ struct RenderContext {
     // Group L — GBuffer frame state.
     const glm::vec4* frustum_planes = nullptr;   // <- frustum_planes[6] built in render_frame
     glm::vec2 taau_jitter_ndc = glm::vec2(0.0f); // <- taau_jitter_ndc()
+    std::optional<glm::vec3> prev_eye{};
     glm::mat4 prev_view_proj = glm::mat4(0.0f);  // <- prev_view_proj()
     bool prev_view_proj_valid = false;           // true after first frame and outside resets
     float prev_time = 0.0f;                      // <- prev_time()

@@ -32,11 +32,11 @@
 #include "rendering/DrawPreparationStats.h"
 #include "rendering/EffectAnchors.h"
 #include "rendering/EffectHost.h"
+#include "rendering/FoliageSurface.h"
 #include "rendering/LightningBolt.h"
 #include "rendering/LiveStrikeTracker.h"
 #include "rendering/ScentFieldRenderMirror.h"
 #include "rendering/SnowCoverModel.h"
-#include "rendering/passes/FoliagePass.h"
 
 #include <glm/glm.hpp>
 
@@ -369,17 +369,9 @@ struct LiveWeatherState {
     Luminumbra::Rendering::SnowCover::State snow;
 };
 
-struct FoliageScatterEntry {
-    bool accepted = false;
-    Luminumbra::Rendering::FoliagePass::ChunkScatter scatter;
-};
-
-// Live foliage setup and the normal-play per-chunk scatter cache.
 struct FoliageRenderState {
     bool loaded = false;
-    std::vector<Luminumbra::Rendering::FoliagePass::ChunkScatter> cachedScatter;
-    std::uint64_t cachedScatterSig = ~0ull;
-    std::unordered_map<Luminumbra::ChunkID, FoliageScatterEntry> scatterByChunk;
+    Luminumbra::Rendering::FoliageColumnCache columns;
 };
 
 // Edge-trigger bookkeeping for interactive farming and terraforming controls.

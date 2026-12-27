@@ -28,6 +28,7 @@
 #include "rendering/Camera.h"
 #include "rendering/ClusteredLights.h"
 #include "rendering/Shader.h"
+#include "rendering/ShaderSource.h"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,57 @@ void main() {
                                                    {"u_steps", ValueType::Int}}});
     }
 };
+
+struct LightingPass::CloudResources {
+    Rhi::Program program;
+    Rhi::StorageImage field;
+    Vec2 origin{0.0f};
+    float coverage = -1.0f;
+};
+
+Rhi::CloudShadowField
+LightingPass::prepare_cloud_shadows(const CloudRenderState& cloud, Vec3 eye, bool replay) {
+    if (!m_clouds || !cloud.enabled || !cloud.shadow_enabled || cloud.shadow_strength <= 0.0f ||
+        cloud.coverage_amount <= 0.0f)
+        return {};
+    auto& cache = *m_clouds;
+    constexpr u32 side = 512;
+    constexpr float pitch = 70.0f;
+    constexpr float span = side * pitch;
+    constexpr float step = 8.0f * pitch;
+    const Vec3 sun = -cloud.sun_travel_dir;
+    Vec2 center = Vec2(eye.x, eye.z) + cloud.scroll_offset;
+    if (sun.y >= 0.05f)
+        center += Vec2(sun.x, sun.z) * ((cloud.plane_height - eye.y) / sun.y);
+    // Snap in cloud coordinates so overlapping cells survive a recenter unchanged.
+    const Vec2 origin = glm::floor(center / step) * step - Vec2(span * 0.5f);
+    const float coverage = std::clamp(cloud.coverage_amount + cloud.biome_variation, 0.0f, 1.0f);
+    if (cache.coverage != coverage || cache.origin != origin) {
+        if (replay)
+            return {};
+        if (!cache.field.handle() && !cache.field.allocate({.format = Rhi::ImageFormat::R32Float,
+                                                            .width = side,
+                                                            .height = side,
+                                                            .linear = true},
+                                                           "lighting.cloud_shadow"))
+            return {};
+        const Rhi::StorageView images[]{{cache.field.handle(), 0, Rhi::NextUse::Sample}};
+        const Rhi::ComputeValue constants[]{origin, coverage};
+        if (!Rhi::current_device().graphics().dispatch(
+                {.program = cache.program.handle(),
+                 .x = side / 16,
+                 .y = side / 16,
+                 .images = images,
+                 .constants = constants,
+                 .exit = Rhi::ComputeExit::UnbindImagesAndSamples})) {
+            cache.coverage = -1.0f;
+            return {};
+        }
+        cache.origin = origin;
+        cache.coverage = coverage;
+    }
+    return {cache.field.handle(), Vec3(origin - cloud.scroll_offset, 1.0f / span)};
+}
 
 bool LightingPass::prepare_far_sun(const FarWorldTerrainCoverage& terrain, glm::vec3 sun_travel) {
     m_far_sun_stats = {};
@@ -244,6 +296,7 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
     m_contribution_shader.reset();
     m_contribution_source_program = {};
     reset_contributions();
+    m_clouds.reset();
     m_far_sun.reset();
     m_root_path = root_path; // retained for the lazy lightning overlay ()
     m_uniform_names->normal = {};
@@ -267,6 +320,26 @@ void LightingPass::init_shader(const std::filesystem::path& root_path) {
             m_far_sun = std::move(sun);
         else
             LUMINUMBRA_CORE_ERROR("Far terrain sun initialization failed: {}", compiled.log);
+
+        std::string source;
+        std::string diagnostic;
+        const auto path = root_path / "res/shaders/cloud_shadow.comp";
+        if (LoadShaderSource(path.string().c_str(), source, diagnostic)) {
+            auto result = CreateCachedComputeProgram(source);
+            diagnostic = result.log;
+            if (result.program &&
+                Rhi::prepare_compute(result.program.handle(),
+                                     {.name = "cloud_shadow",
+                                      .images = {{Rhi::ImageFormat::R32Float, Rhi::Access::Write}},
+                                      .constants = {{"u_origin", Rhi::ValueType::Float2},
+                                                    {"u_coverage", Rhi::ValueType::Float}}})) {
+                m_clouds = std::make_unique<CloudResources>();
+                m_clouds->program = std::move(result.program);
+                m_clouds->program.label("shader.cloud_shadow");
+            }
+        }
+        if (!m_clouds)
+            LUMINUMBRA_CORE_ERROR("Cloud shadow initialization failed: {}", diagnostic);
     }
 }
 
@@ -334,6 +407,7 @@ void LightingPass::destroy_lighting_fbo(RenderResourceRegistry& registry) {
 }
 
 void LightingPass::reset_shader() {
+    m_clouds.reset();
     m_far_sun.reset();
     m_far_sun_stats = {};
     m_contribution_shader.reset();
@@ -433,6 +507,7 @@ void LightingPass::execute(const RenderContext& ctx,
         {"u_authoredSurface", inputs.authored, Image2D, !ctx.static_studio, 13},
         {"u_shadowCascades", inputs.shadows, Array2D, true, 5},
         {"u_shadowTintCascades", inputs.tint, Array2D, true, 11},
+        {"u_cloudField", ctx.cloud_field.texture, Image2D, true, 15},
         {"u_localShadow",
          local_shadow ? ctx.local_shadow : Rhi::TextureHandle{},
          Array2D,
@@ -512,23 +587,24 @@ void LightingPass::execute(const RenderContext& ctx,
         // lights + keys the cast-shadow lookup off this so moonlit terrain has real
         // directional form and shadows from the now-moon shadow cascade.
         lighting_shader->setVec3("u_moonDir", ctx.moon_light_dir);
+        lighting_shader->setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0);
         lighting_shader->setFloat("u_moonIllum", ctx.moon_illumination); // rendering: lunar phase
         lighting_shader->setVec3("u_moonRadiance",
                                  ctx.moon_radiance); // rendering : dedicated moon radiance channel
+        constexpr float kMoonWrapFloor = 0.09f;
         if (ctx.static_studio) {
-            lighting_shader->setFloat("u_moonWrapFloor", 0.25f);
+            lighting_shader->setFloat("u_moonWrapFloor", kMoonWrapFloor);
         } else {
-            // LUMIN_MOON_WRAP_FLOOR is a supported photo-grade override for the moon
-            // wrap floor. It is parsed once; 0.25 is the shipped navigable-night default.
+            // Parse the optional photo-grade override once per process.
             static const float s_moon_wrap_floor = [] {
                 if (const auto value = Core::ReadEnvironment("LUMIN_MOON_WRAP_FLOOR")) {
-                    float wrap_floor = 0.25f;
+                    float wrap_floor = kMoonWrapFloor;
                     if (Core::ParseNumber(*value, wrap_floor))
                         return wrap_floor;
                     // The static initializer bounds this diagnostic to once per process.
-                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.25");
+                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.09");
                 }
-                return 0.25f;
+                return kMoonWrapFloor;
             }();
             lighting_shader->setFloat("u_moonWrapFloor", s_moon_wrap_floor);
         }
@@ -633,10 +709,7 @@ void LightingPass::execute(const RenderContext& ctx,
             const bool shadow_on =
                 cloud.enabled && cloud.shadow_enabled && cloud.shadow_strength > 0.0f;
             lighting_shader->setInt("u_cloudShadowEnabled", shadow_on ? 1 : 0);
-            lighting_shader->setVec2("u_cloudScrollOffset", cloud.scroll_offset);
-            lighting_shader->setFloat("u_cloudCoverageAmount",
-                                      cloud.enabled ? cloud.coverage_amount : 0.0f);
-            lighting_shader->setFloat("u_cloudBiomeVariation", cloud.biome_variation);
+            lighting_shader->setVec3("u_cloudFieldMap", ctx.cloud_field.map);
             lighting_shader->setFloat("u_cloudPlaneHeight", cloud.plane_height);
             lighting_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
             lighting_shader->setVec3("u_cloudSunDir", cloud.sun_travel_dir);

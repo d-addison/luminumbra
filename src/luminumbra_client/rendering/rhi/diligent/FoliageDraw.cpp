@@ -49,6 +49,7 @@ void set_blade_parameters(const FoliageDraw& draw, const Set& set) {
     set("u_view", draw.view);
     set("u_projection", draw.projection);
     set("u_cameraPos", draw.camera);
+    set("u_prevCameraPos", draw.prev_camera);
     set("u_time", draw.time);
     set("u_prevTime", draw.prev_time);
     set("u_prev_view_proj", draw.prev_view_proj);
@@ -73,9 +74,8 @@ void set_blade_parameters(const FoliageDraw& draw, const Set& set) {
     set("u_moonIllum", light.moon_illumination);
     const auto& cloud = light.cloud_state;
     set("u_cloudShadowEnabled", int{cloud.enabled && cloud.shadow_enabled});
-    set("u_cloudScrollOffset", cloud.scroll_offset);
+    set("u_cloudFieldMap", light.cloud_field.map);
     set("u_cloudCoverageAmount", cloud.coverage_amount);
-    set("u_cloudBiomeVariation", cloud.biome_variation);
     set("u_cloudPlaneHeight", cloud.plane_height);
     set("u_cloudShadowStrength", cloud.shadow_strength);
     set("u_cloudSunDir", cloud.sun_travel_dir);
@@ -156,7 +156,14 @@ bool FullscreenDevice::set_cover(Program& program, const CoverMaps& cover) {
     return true;
 }
 
-bool FullscreenDevice::give_cover(const Program& program, Views& views, const CoverMaps& cover) {
+bool FullscreenDevice::give_cover(const Program& program, Views& views, const FoliageDraw& draw) {
+    const auto& cover = draw.cover;
+    if (const auto field = draw.inputs.cloud_field.texture) {
+        const auto* image = images_.find(field);
+        if (!image)
+            return refuse("the cloud shadow field is not registered");
+        give(program, views, "u_cloudField", image->view);
+    }
     for (std::size_t map = 0; map < cover.maps.size(); ++map) {
         if (!cover.maps[map])
             continue;
@@ -266,7 +273,7 @@ bool FullscreenDevice::plan_foliage_feedback(const FoliageDraw& draw,
     Views plain, reported;
     if (!set_ramps(*reporting, draw.packed_ramps) || !set_cover(*reporting, draw.cover) ||
         !empty_views(*program, plain) || !empty_views(*reporting, reported) ||
-        !give_cover(*program, plain, draw.cover) || !give_cover(*reporting, reported, draw.cover))
+        !give_cover(*program, plain, draw) || !give_cover(*reporting, reported, draw))
         return false;
     Steps planned;
     const auto add =
@@ -334,7 +341,7 @@ bool FullscreenDevice::plan_foliage(const FoliageDraw& draw,
     });
     Views views;
     if (!set_ramps(program, draw.packed_ramps) || !set_cover(program, draw.cover) ||
-        !empty_views(program, views) || !give_cover(program, views, draw.cover))
+        !empty_views(program, views) || !give_cover(program, views, draw))
         return false;
     captures = plan_foliage_feedback(draw, step, steps);
     return captures || prepare(program, views, std::move(step), steps);

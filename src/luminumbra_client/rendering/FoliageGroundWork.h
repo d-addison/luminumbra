@@ -6,6 +6,7 @@
 #include "LandmarkVolumes.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/world/BiomeTable.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 
 #include <algorithm>
 #include <array>
@@ -53,25 +54,8 @@ struct FoliageClimateGrid {
     }
 };
 
-// Depth of the generated water over one column, zero on dry ground.
-struct FoliageWaterGrid {
-    static constexpr std::size_t cells = 8;
-    static constexpr std::size_t side = cells + 1;
-    std::array<float, side * side> depth{};
-    std::uint64_t signature = Core::kFnv1a64HistoricalBasis;
-
-    float at(float u, float v) const {
-        const float x = std::clamp(u, 0.0f, 1.0f) * cells;
-        const float z = std::clamp(v, 0.0f, 1.0f) * cells;
-        const auto ix = std::min(static_cast<std::size_t>(x), cells - 1);
-        const auto iz = std::min(static_cast<std::size_t>(z), cells - 1);
-        const auto line = [&](std::size_t start) {
-            return std::lerp(depth[start], depth[start + 1], x - static_cast<float>(ix));
-        };
-        const auto start = iz * side + ix;
-        return std::lerp(line(start), line(start + side), z - static_cast<float>(iz));
-    }
-};
+using FoliageWaterGrid = World::MarchingCubes::WaterSurface;
+inline constexpr float kRootClearance = 0.18f;
 
 struct FoliageScatterInput {
     glm::ivec2 chunk_xz{0, 0};
@@ -84,25 +68,21 @@ struct FoliageScatterInput {
     float density = 0.0f;
     std::optional<glm::vec4> density_corners{};
     std::shared_ptr<const FoliageClimateGrid> climate{};
-    // Null where the column holds no water above its ground.
+    // Sea level is implicit, so inland dry columns need no grid.
     std::shared_ptr<const FoliageWaterGrid> water{};
 
-    template<class Depth>
-    void sample_water(Depth depth) {
-        auto grid = std::make_shared<FoliageWaterGrid>();
-        const float step = extent_m / FoliageWaterGrid::cells;
-        bool wet = false;
-        for (std::size_t i = 0; i < grid->depth.size(); ++i) {
-            grid->depth[i] =
-                depth(origin.x + step * static_cast<float>(i % FoliageWaterGrid::side),
-                      origin.z + step * static_cast<float>(i / FoliageWaterGrid::side));
-            wet = wet || grid->depth[i] > 0;
-        }
-        water.reset();
-        if (!wet)
-            return;
-        grid->signature = Core::Fnv1a64(grid->depth.data(), sizeof(grid->depth), grid->signature);
-        water = std::move(grid);
+    void set_water(FoliageWaterGrid surface) {
+        if (surface.quads.empty())
+            water.reset();
+        else if (!water || *water != surface)
+            water = std::make_shared<const FoliageWaterGrid>(std::move(surface));
+    }
+
+    bool submerged(float x, float height, float z) const {
+        if (!water || height > water->maximum + kRootClearance)
+            return false;
+        const float level = water->at((x - origin.x) / extent_m, (z - origin.z) / extent_m);
+        return height <= level + kRootClearance;
     }
 
     template<class Sample>
@@ -207,9 +187,9 @@ inline float foliage_size_jitter(std::uint64_t variant_hash) {
 }
 
 // A footprint has one immutable set of candidate coordinates and choices.
-// The fourth word is zero for rejection. Positive values encode one plus
-// (local accepted ordinal * 256 + card index). At most 21 bits, exactly
-// representable in the existing 16-byte surface slot.
+// The fourth word is zero for rejection. Its magnitude encodes one plus
+// (ordinal before bank and landmark masks * 256 + card index). Only the owner
+// changes its sign to hide a flooded root without losing the original choice.
 struct FoliagePlacement {
     static constexpr std::uint32_t kCandidates = 8192;
     std::uint64_t basis;
@@ -253,15 +233,12 @@ struct FoliagePlacement {
     fill(std::vector<glm::vec4>& grid, const FoliageScatterInput& chunk, Query query) const {
         grid.resize(kCandidates);
         glm::vec4 first{0};
-        std::uint32_t accepted = 0;
+        std::uint32_t next_ordinal = 0;
         for (std::uint32_t i = 0; i < kCandidates; ++i) {
             auto& hit = grid[i];
-            hit = sample(chunk, i, query);
-            if (cover && hit.w > 0) {
-                if (accepted == 0)
-                    first = hit;
-                hit.w += static_cast<float>(256u * accepted++);
-            }
+            hit = terrain_sample(chunk, i, query, &next_ordinal);
+            if (cover && hit.w > 0 && first.w == 0)
+                first = hit;
         }
         return first;
     }
@@ -296,7 +273,21 @@ struct FoliagePlacement {
     }
 
     template<typename Query>
-    glm::vec4 sample(const FoliageScatterInput& chunk, std::uint32_t candidate, Query query) const {
+    glm::vec4 sample(const FoliageScatterInput& chunk,
+                     std::uint32_t candidate,
+                     Query query,
+                     std::uint32_t* next_ordinal = nullptr) const {
+        const auto hit = terrain_sample(chunk, candidate, query, next_ordinal);
+        if (cover && hit.w > 0 && chunk.submerged(hit.x, hit.y, hit.z))
+            return {};
+        return hit;
+    }
+
+    template<typename Query>
+    glm::vec4 terrain_sample(const FoliageScatterInput& chunk,
+                             std::uint32_t candidate,
+                             Query query,
+                             std::uint32_t* next_ordinal) const {
         if (cover && cover->keyed && candidate >= count) {
             return {};
         }
@@ -344,11 +335,6 @@ struct FoliagePlacement {
         if (!anchors && foliage_hash_unit(h2) > accept) {
             return {};
         }
-        // Ground cover on the bed of a river or lake would stick out of the water.
-        constexpr float kWadeDepth = 0.15f;
-        if (chunk.water && chunk.water->at((x - chunk.origin.x) / chunk.extent_m,
-                                           (z - chunk.origin.z) / chunk.extent_m) > kWadeDepth)
-            return {};
         const auto h3 = foliage_splitmix64(h2 ^ 0xBF58476D1CE4E5B9ull);
         const auto index = anchors ? anchors->at(candidate).card : select(h3, *choices);
         const auto& card = cover->cards[index];
@@ -364,9 +350,12 @@ struct FoliagePlacement {
         if (hit.slope >= card.max_slope || hit.moisture < card.wetness.x ||
             hit.moisture > card.wetness.y)
             return {};
+        // Removing a tuft must not promote an unrelated root elsewhere in
+        // the column through the radial cutoff. Masks leave holes in the order.
+        const auto ordinal = next_ordinal ? (*next_ordinal)++ : 0u;
         if (landmarks && !landmarks->allows({x, z}, card.height * foliage_size_jitter(h3), h0))
             return {};
-        return {x, hit.height, z, static_cast<float>(index + 1)};
+        return {x, hit.height, z, static_cast<float>(256u * ordinal + index + 1)};
     }
 };
 
@@ -395,8 +384,9 @@ struct FoliageMeshPayload {
 };
 
 struct FoliageGroundVersion {
-    std::uint64_t mesh = 0;    // Column mesh revision (world epoch when absent).
-    std::uint64_t support = 0; // Exact scatter footprint signature.
+    std::uint64_t mesh = 0;       // Column mesh revision (world epoch when absent).
+    std::uint64_t support = 0;    // Exact scatter footprint signature.
+    std::uint64_t visibility = 0; // Set only for published samples consumed by kit plants.
     bool operator==(const FoliageGroundVersion&) const = default;
 };
 

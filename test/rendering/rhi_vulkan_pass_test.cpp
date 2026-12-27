@@ -4,6 +4,7 @@
 #include "rendering/passes/GodRaysPass.h"
 #include "rhi_vulkan_pass_fixture.h"
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -72,6 +73,36 @@ TEST_F(RhiVulkanPass, GodRaysAndAerialMatchOpenGl) {
     const auto haze = gl_pixels();
     EXPECT_NE(haze, shafts);
     expect_near(vulkan_pixels(*drawn), haze, 2, "haze");
+
+    // Force a 500 m ground ray descending through the entire 26..8 m profile.
+    // Subtract black from white to isolate transmittance regardless of the sky LUT.
+    camera.Position.y = 26;
+    camera.Pitch = 0;
+    camera.updateCameraVectors();
+    ctx.far_world_ladder = true;
+    ctx.gbuffer_inverse_projection = glm::mat4(0);
+    ctx.gbuffer_inverse_projection[3] = {0, -18, -std::sqrt(500.f * 500.f - 324.f), 1};
+    ctx.sun.direction = {0, 0, 1};
+    ctx.sky_day_factor = .34f;
+    ctx.aerial_density = 0;
+    ctx.atmosphere_warmth = 1;
+    ctx.inscatter_strength = 60;
+    const auto dusk = [&](float background) {
+        const std::array<float, 4> rgba{background, background, background, background};
+        glClearTexImage(target, 0, GL_RGBA, GL_FLOAT, rgba.data());
+        clear(*drawn, background);
+        aerial.execute(ctx);
+        on_vulkan(aerial);
+        const auto pixels = gl_pixels();
+        expect_near(vulkan_pixels(*drawn), pixels, 2, "dusk");
+        return pixels;
+    };
+    const auto black = dusk(0);
+    const auto white = dusk(1);
+    // Integral of (exp(-h) - exp(-1)) / (1 - exp(-1)) over unit height.
+    const double mean = 1.0 - 1.0 / std::expm1(1.0);
+    const double opacity = .34 * (1.0 - std::exp(-500 * .0022 * mean));
+    EXPECT_NEAR(255 - (white[0] - black[0]), 255 * opacity, 2);
     EXPECT_TRUE(vulkan->messages().empty()) << joined(vulkan->messages());
 }
 

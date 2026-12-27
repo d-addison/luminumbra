@@ -4,17 +4,22 @@
 
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 #include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/GroundCover.h"
+#include "rendering/Landmarks.h"
 #include "rendering/ModelDetail.h"
+#include "rendering/passes/FoliagePass.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -207,6 +212,222 @@ TEST(WorldKits, CoverUsesEveryKitVariantAndPlantsStandOnTheirCards) {
         EXPECT_EQ(again[i].yaw, sites[i].yaw);
     }
     EXPECT_TRUE(KitPlantSites(placement, samples, {}).empty());
+}
+
+TEST(WorldKits, FloodedColumnDoesNotRepopulatePlantsWhenReenteredOutsideGrassRange) {
+    const auto biomes = World::BiomeTable::Load(kSource / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(biomes.ok());
+    WorldKits kits;
+    kits.Adopt(Content());
+    ASSERT_FALSE(Content().plants.empty());
+
+    JobSystem jobs;
+    jobs.startup(1);
+    Rendering::FoliagePass pass;
+    ASSERT_TRUE(pass.load_scatter_set(
+        kSource / "data/common/foliage/scatter_set.json", &biomes, 42, std::nullopt, kits.Cover()));
+    pass.set_density_scale(1.0f);
+    // Low's effective grass radius (36.9 m) is smaller than the 40 m kit plant draw radius.
+    pass.set_fade_distances(0.0f, 36.9f);
+    pass.use_rendered_ground();
+    pass.attach_job_system(&jobs);
+
+    u8 plant_biome = 0;
+    float best_share = 0.0f;
+    for (std::size_t id = 0; id < biomes.biomes().size(); ++id) {
+        const auto& row = pass.cover()->row(static_cast<u8>(id));
+        if (row.total <= 0.0f)
+            continue;
+        const auto has_plant = [&](const Rendering::CoverVariants& variants) {
+            for (std::size_t i = variants.first; i < variants.first + variants.count; ++i) {
+                if (Content().plants.contains(pass.cover()->cards[i].part))
+                    return true;
+            }
+            return false;
+        };
+        float plant_weight = 0.0f;
+        for (const auto& key : row.keys) {
+            if (has_plant(key) || std::any_of(key.members.begin(), key.members.end(), has_plant)) {
+                plant_weight += key.weight;
+            }
+        }
+        const float share = plant_weight / row.total;
+        if (share > best_share) {
+            best_share = share;
+            plant_biome = static_cast<u8>(id);
+        }
+    }
+    ASSERT_GT(best_share, 0.0f);
+
+    constexpr float kExtent = static_cast<float>(CHUNK_SIZE_X);
+    const std::vector<VoxelVertex> ground{{{0, 8, 0}, {0, 1, 0}, 3},
+                                          {{kExtent, 8, 0}, {0, 1, 0}, 3},
+                                          {{kExtent, 8, kExtent}, {0, 1, 0}, 3},
+                                          {{0, 8, kExtent}, {0, 1, 0}, 3}};
+    pass.update_ground_mesh(1, {0, 0, 0}, ground, {0, 2, 1, 0, 3, 2});
+
+    Rendering::FoliageScatterInput column;
+    column.chunk_xz = {0, 0};
+    column.origin = {0, 0, 0};
+    column.extent_m = kExtent;
+    column.biome_id = plant_biome;
+    column.density = 1.0f;
+    std::vector<Rendering::FoliageScatterInput> columns{column};
+    const auto query = +[](void*, float, float) {
+        return Rendering::FoliagePass::SurfaceSample{8.0f, 0.0f, 1.0f, true};
+    };
+
+    // Build dry ground samples inside grass range and populate kit plants.
+    const glm::vec3 near_eye{8.0f, 9.0f, 8.0f};
+    pass.rebuild_instances(
+        columns, query, nullptr, near_eye, Rendering::FoliagePass::Preparation::Deferred);
+    jobs.shutdown();
+    jobs.startup(1);
+    pass.rebuild_instances(
+        columns, query, nullptr, near_eye, Rendering::FoliagePass::Preparation::Deferred);
+    ASSERT_TRUE(pass.has_finished_ground_samples(columns.front()));
+    kits.UpdatePlants(pass, columns, near_eye);
+    ASSERT_NE(kits.Draws(kView, near_eye), nullptr);
+    const auto dry_sites = kits.Stats().sites;
+    ASSERT_GT(dry_sites, 0u);
+
+    // Leave both grass and plant ranges so WorldKits drops the column while FoliagePass caches it.
+    const glm::vec3 away{100.0f, 9.0f, 8.0f};
+    kits.UpdatePlants(pass, columns, away);
+    EXPECT_EQ(kits.Draws(kView, near_eye), nullptr);
+
+    // Flood the column while away, then return inside plant reach but outside Low's grass radius.
+    Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+    Chunk source(IVec3(0));
+    source.has_water_sim.store(true);
+    source.current_water_resolution.store(8);
+    source.water_depth_mm.assign(64, 500);
+    source.water_level_data.assign(64, 8.5f);
+    const auto flooded = World::MarchingCubes::CaptureWaterSurface(world, source);
+    columns.front().set_water(flooded);
+    ASSERT_TRUE(columns.front().water);
+
+    // Edge distance is 53.5 - 16 = 37.5 m (> 36.9 m grass); center distance is 45.5 m (<= 52 m).
+    const glm::vec3 reentry{53.5f, 9.0f, 8.0f};
+    ASSERT_FALSE(pass.contributes_to_scatter(columns.front(), reentry));
+    ASSERT_TRUE(kits.NeedsPlants(pass, columns.front(), reentry));
+    pass.rebuild_instances(
+        columns, query, nullptr, reentry, Rendering::FoliagePass::Preparation::Deferred);
+    kits.UpdatePlants(pass, columns, reentry);
+    EXPECT_EQ(kits.Draws(kView, near_eye), nullptr);
+    EXPECT_EQ(kits.Draws(kView, reentry), nullptr);
+
+    // Draining while still outside grass range restores the dry plants without re-sampling terrain.
+    columns.front().water.reset();
+    pass.rebuild_instances(
+        columns, query, nullptr, reentry, Rendering::FoliagePass::Preparation::Deferred);
+    kits.UpdatePlants(pass, columns, reentry);
+    ASSERT_NE(kits.Draws(kView, near_eye), nullptr);
+    EXPECT_EQ(kits.Stats().sites, dry_sites);
+
+    // Flooding again while already in plant reach (outside grass range) immediately clears them.
+    columns.front().set_water(flooded);
+    kits.UpdatePlants(pass, columns, reentry);
+    EXPECT_EQ(kits.Draws(kView, near_eye), nullptr);
+
+    jobs.shutdown();
+}
+
+TEST(WorldKits, LivingTipsAreRareStableAndShareThePlantMeshAtEveryLevel) {
+    const auto& content = Content();
+    ASSERT_EQ(content.glowingPlants.size(), 1u);
+    const auto& lit = content.glowingPlants.at("fern_d");
+    const auto& dark = content.plants.at("fern_d");
+    ASSERT_EQ(lit->levels.size(), dark->levels.size());
+    ASSERT_GT(lit->levels.size(), 1u);
+    constexpr auto mask = static_cast<std::size_t>(Rendering::StaticTextureRole::Emissive);
+    for (std::size_t i = 0; i < lit->levels.size(); ++i) {
+        const auto& glow = lit->levels[i].draws->draws.front();
+        const auto& plain = dark->levels[i].draws->draws.front();
+        EXPECT_EQ(glow.mesh, plain.mesh);
+        ASSERT_TRUE(glow.material->textures[mask].texture);
+        EXPECT_EQ(glow.material->textures[mask].texture, plain.material->textures[mask].texture);
+        EXPECT_EQ(plain.material->emissive, (std::array<double, 3>{}));
+        EXPECT_EQ(plain.material->landmark_radius, 0);
+        const auto& material = *glow.material;
+        EXPECT_TRUE(material.living_glow);
+        EXPECT_EQ(material.emissive, (std::array<double, 3>{.2, .85, .8}));
+        EXPECT_GT(material.emissive[1] * material.emissive_strength * material.glow_intensity, 1);
+    }
+
+    const auto biomes = World::BiomeTable::Load(kSource / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(biomes.ok());
+    const auto palette = ReadJson(kSource / "data/common/foliage/scatter_set.json");
+    const auto cover =
+        Rendering::GroundCover::Compile(palette, &biomes, 42, std::nullopt, &*content.cover);
+    std::size_t fern = 0;
+    while (fern < cover.cards.size() && cover.cards[fern].part != "fern_d")
+        ++fern;
+    ASSERT_LT(fern, cover.cards.size());
+    const std::vector<glm::vec4> samples(Rendering::FoliagePlacement::kCandidates,
+                                         {1, 2, 3, static_cast<float>(fern + 1)});
+    Rendering::FoliageScatterInput column;
+    column.density = 1;
+    std::size_t bright = 0, total = 0;
+    for (int x = -64; x < 64; ++x) {
+        column.chunk_xz.x = x;
+        const Rendering::FoliagePlacement placement(column, &cover, 1);
+        const auto baseline = KitPlantSites(placement, samples, content.plants);
+        const auto select = [&] {
+            return KitPlantSites(placement, samples, content.plants, content.glowingPlants);
+        };
+        const auto sites = select();
+        const auto again = select();
+        ASSERT_EQ(sites.size(), baseline.size());
+        ASSERT_EQ(again.size(), sites.size());
+        for (std::size_t i = 0; i < sites.size(); ++i) {
+            EXPECT_EQ(sites[i].id, baseline[i].id);
+            EXPECT_EQ(sites[i].yaw, baseline[i].yaw);
+            EXPECT_EQ(sites[i].scale, baseline[i].scale);
+            EXPECT_EQ(sites[i].model, again[i].model);
+            EXPECT_TRUE(sites[i].model == lit || sites[i].model == dark);
+            if (sites[i].model == lit)
+                ++bright;
+            ++total;
+        }
+    }
+    EXPECT_GT(bright, 0u);
+    EXPECT_LT(bright * 4, total);
+}
+
+TEST(WorldKits, OnlyTheNearestLivingMaskSpillsLightWithinTheLandmarkBudget) {
+    const auto& model = Content().glowingPlants.at("fern_d");
+    Rendering::WorldKitDraws draws;
+    draws.SetSites(Rendering::KitChannel::Plant,
+                   {40, 256},
+                   {Site(1, model, {2, 0, 0}), Site(2, model, {6, 0, 0})});
+    const auto snapshot = draws.Select(kView, {});
+    ASSERT_TRUE(snapshot);
+    std::vector<Rendering::Landmark> lights;
+    Rendering::OfferAuthoredLights(lights, *snapshot, {}, 0);
+    EXPECT_TRUE(lights.empty());
+    Rendering::OfferAuthoredLights(lights, *snapshot, {20, 0, 0}, 1);
+    EXPECT_TRUE(lights.empty());
+    // Either side of the midpoint the spill fades to avoid a sudden jump
+    // between two patches of ground. The masks stay lit at both sites.
+    Rendering::OfferAuthoredLights(lights, *snapshot, {4, 0, 0}, 1);
+    EXPECT_TRUE(lights.empty() || lights.front().light.intensity < .05f);
+    lights.clear();
+    Rendering::OfferAuthoredLights(lights, *snapshot, {}, .5f);
+    ASSERT_EQ(lights.size(), 1u);
+    EXPECT_FLOAT_EQ(lights.front().light.intensity, .45f);
+    lights.clear();
+    Rendering::OfferAuthoredLights(lights, *snapshot, {}, 1);
+    ASSERT_EQ(lights.size(), 1u);
+    const auto& light = lights.front().light;
+    EXPECT_NEAR(light.position.x, 2, .05f);
+    EXPECT_GT(light.position.y, 0);
+    EXPECT_EQ(light.radius, 4);
+    EXPECT_FLOAT_EQ(light.intensity, .9f);
+    EXPECT_EQ(light.color, glm::vec3(.2f, .85f, .8f));
+    EXPECT_FALSE(light.casts_shadow);
+    EXPECT_TRUE(lights.front().hum.empty());
 }
 
 TEST(WorldKits, PlantsSwayWithAuthoredWeightsOrByHeight) {
@@ -639,6 +860,21 @@ TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {
     Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["hum"] = "x"; }), "hum");
     Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["masks"] = Json::array(); }), "masks");
     Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["part"] = "boulder"; }), "emissive texture");
+    const auto plant = [&](const char* key, const Json& value) {
+        return refuse([&](Json& kit) { kit["cover"]["glow"][0][key] = value; });
+    };
+    Has(plant("part", "geode"), "invalid glow part");
+    Has(plant("part", "fern"), "emissive texture");
+    Has(plant("material", "LuminCrystal"), "non-luminous plant");
+    Has(plant("linear_rgb", {1., .65, .2}), "blue-green");
+    Has(plant("intensity", 1.), "intensity or radius");
+    Has(plant("radius_m", 5.1), "intensity or radius");
+    Has(plant("pulse_amplitude", .05), "steady and silent");
+    Has(refuse([](Json& kit) {
+            auto& list = kit["cover"]["glow"];
+            list.push_back(Json(list.at(0)));
+        }),
+        "invalid glow part");
 }
 
 } // namespace

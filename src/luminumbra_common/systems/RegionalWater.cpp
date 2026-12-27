@@ -719,7 +719,7 @@ void CaptureWater(const Chunk& original, Chunk& copy) {
     copy.water_mesh_invalidation_version = original.water_mesh_invalidation_version;
 }
 
-void PublishWater(Chunk& destination, Chunk& staged, bool changed) noexcept {
+void PublishWater(Chunk& destination, Chunk& staged, bool changed, bool geometry_changed) noexcept {
     destination.water_depth_mm.swap(staged.water_depth_mm);
     destination.water_bed_mm.swap(staged.water_bed_mm);
     destination.water_edge_flux.swap(staged.water_edge_flux);
@@ -738,6 +738,9 @@ void PublishWater(Chunk& destination, Chunk& staged, bool changed) noexcept {
     destination.water_mesh_invalidation_version = staged.water_mesh_invalidation_version;
     if (changed) {
         destination.publish_water_state();
+    }
+    if (geometry_changed) {
+        destination.bump_water_geometry_revision();
     }
 }
 
@@ -1367,6 +1370,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
             ValidateStageGrid(*entry.grid);
             volume = AddVolume(volume, Volume(*entry.grid));
             entry.changed = !entry.live->same_water_state(*entry.grid);
+            entry.geometry_changed = !entry.live->same_water_geometry(*entry.grid);
         }
         if (volume != m_expectedVolume) {
             Refuse();
@@ -1402,7 +1406,7 @@ void Transaction::Publish(SHIELD_WorldSystem* shield,
         // Owner-thread access keeps the prepared additions private until this
         // nonthrowing tail publishes water. Allocation failure removes only new IDs.
         for (auto& entry : m_entries) {
-            PublishWater(*entry.live, *entry.grid, entry.changed);
+            PublishWater(*entry.live, *entry.grid, entry.changed, entry.geometry_changed);
         }
         m_ledger->commit_water_patch(m_patches, m_debts);
         if (shield && authority) {

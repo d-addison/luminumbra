@@ -371,6 +371,8 @@ int Serve(int argc, char** argv) {
                                                              "surface_weather.glsl",
                                                              "far_world_position.glsl",
                                                              "gbuffer_finish.glsl",
+                                                             "cloud_shadow.glsl",
+                                                             "cloud_shadow.comp",
                                                              "specular_aa.glsl",
                                                              "ssao.vert",
                                                              "post.frag",

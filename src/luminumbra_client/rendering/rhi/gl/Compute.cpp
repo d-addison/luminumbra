@@ -353,8 +353,9 @@ bool StorageImage::allocate(ImageDesc desc, const char* label) {
         glGetTextureParameteriv(name, GL_TEXTURE_IMMUTABLE_LEVELS, &allocated_levels);
         if (allocated_levels != levels)
             return false;
-        glTextureParameteri(name, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
-        glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTextureParameteri(
+            name, GL_TEXTURE_MIN_FILTER, desc.linear ? GL_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
+        glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, desc.linear ? GL_LINEAR : GL_NEAREST);
         glTextureParameteri(name, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTextureParameteri(name, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         Gl::label_gl_object(GL_TEXTURE, name, label);

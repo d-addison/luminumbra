@@ -80,6 +80,7 @@ struct FoliageInputs {
     float moon_illumination;
     const CloudRenderState& cloud_state;
     TextureHandle motion_vectors{};
+    CloudShadowField cloud_field{};
 };
 FoliageInputs foliage_inputs(const RenderContext&, RenderResourceRegistry&);
 
@@ -113,6 +114,7 @@ struct FoliageDraw {
     const SurfaceWeatherFrame* surface_weather = nullptr;
     float season_phase = 0;
     std::span<const u32> packed_ramps{};
+    Vec3 prev_camera = camera;
     Mat4 prev_view_proj{0.0f};
     Vec2 jitter_ndc{0.0f, 0.0f};
     float prev_time = 0.0f;

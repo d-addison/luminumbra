@@ -15,6 +15,7 @@ uniform mat4 u_prev_view_proj;
 uniform mat4 u_current_view_proj;
 uniform vec2 u_quadExtent = vec2(1.0);
 uniform vec3 u_cameraPos;
+uniform vec3 u_prevCameraPos;
 uniform float u_radius;   // tree local bounding-sphere radius
 uniform vec3 u_center;   // tree local bounding-sphere center
 
@@ -25,6 +26,14 @@ out vec4 vCurrClip;
 flat out mat3 vObjectToWorld;
 flat out vec3 vTint;
 out vec3 vViewPos;  // view-space position (gPosition attachment)
+
+vec3 billboardOffset(vec3 vd, vec3 up, vec2 corner) {
+    vec3 right = cross(up, vd);
+    float rl = length(right);
+    right = (rl < 0.01) ? vec3(1.0, 0.0, 0.0) : right / rl;
+    vec3 bUp = normalize(cross(vd, right));
+    return right * corner.x + bUp * corner.y;
+}
 
 void main() {
     // Triangle-strip quad corners.
@@ -39,13 +48,9 @@ void main() {
     float halfSize = u_radius * max(scale.x, max(scale.y, scale.z));
 
     vec3 vd = normalize(u_cameraPos - treeCenter);
-    vec3 up = orientation[1];
-    vec3 right = cross(up, vd);
-    float rl = length(right);
-    right = (rl < 0.01) ? vec3(1.0, 0.0, 0.0): right / rl; // top-down fallback
-    vec3 bUp = normalize(cross(vd, right));                 // billboard up tilts toward world-up
-
-    vec3 worldPos = treeCenter + right * (c.x * halfSize) + bUp * (c.y * halfSize);
+    vec3 worldPos = treeCenter + billboardOffset(vd, orientation[1], c * halfSize);
+    vec3 prevDir = normalize(u_prevCameraPos - treeCenter);
+    vec3 prevPos = treeCenter + billboardOffset(prevDir, orientation[1], c * halfSize);
     gl_Position = u_proj * u_view * vec4(worldPos, 1.0);
 
     vQuadUV = c * 0.5 + 0.5;
@@ -54,9 +59,7 @@ void main() {
     vTint = iTint.rgb;
     if (u_leafRamp[0].w > 0.0)
         vTint *= seasonTint(u_leafRamp, iModel[3].xz);
-    // The baked silhouette is static. Reproject its visible surface through
-    // the previous camera using the same world-space convention as the mesh.
     vCurrClip = u_current_view_proj * vec4(worldPos, 1.0);
-    vPrevClip = u_prev_view_proj * vec4(worldPos, 1.0);
+    vPrevClip = u_prev_view_proj * vec4(prevPos, 1.0);
     vViewPos = (u_view * vec4(worldPos, 1.0)).xyz;
 }

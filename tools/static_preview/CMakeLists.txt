@@ -100,6 +100,8 @@ install(FILES "${STATIC_PREVIEW_ROOT}/res/shaders/static_asset.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/far_world_position.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/surface_weather.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/gbuffer_finish.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/cloud_shadow.glsl"
+              "${STATIC_PREVIEW_ROOT}/res/shaders/cloud_shadow.comp"
               "${STATIC_PREVIEW_ROOT}/res/shaders/specular_aa.glsl"
               "${STATIC_PREVIEW_ROOT}/res/shaders/ssao.vert"
               "${STATIC_PREVIEW_ROOT}/res/shaders/post.frag"
@@ -188,7 +190,8 @@ list(APPEND PREVIEW_IDENTITY_INPUTS ${PREVIEW_SOURCES} "${CMAKE_CURRENT_LIST_FIL
 foreach(shader IN ITEMS static_asset.vert static_asset.frag prop_variation.glsl static_wear.glsl surface_weather.glsl lighting_pass.vert lighting_pass.frag
                         glass_oit.vert glass_oit.frag glass_motion.glsl lod_fade.glsl glass_oit_resolve.frag
                         volumetric_lighting.vert
-                        far_world_position.glsl gbuffer_finish.glsl specular_aa.glsl ssao.vert post.frag config_constants.gen.glsl)
+                        far_world_position.glsl gbuffer_finish.glsl cloud_shadow.glsl cloud_shadow.comp
+                        specular_aa.glsl ssao.vert post.frag config_constants.gen.glsl)
     list(APPEND PREVIEW_IDENTITY_INPUTS "${STATIC_PREVIEW_ROOT}/res/shaders/${shader}")
 endforeach()
 list(SORT PREVIEW_IDENTITY_INPUTS)

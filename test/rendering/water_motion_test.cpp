@@ -142,6 +142,19 @@ TEST(WaterMotion, RejectHistorySentinelIsFiniteExactHalfAndUnconditionallyOutOfB
     }
 }
 
+TEST(WaterMotion, MovingEyeChangesSwellWithFrozenTime) {
+    WaterMotionParameters params;
+    params.history_valid = true;
+    params.eye = {0, 0, 150};
+    params.prev_eye = {0, 0, 30};
+    const auto previous = EvaluateWaterWaveDisplacement(glm::vec2(0), 0);
+    const auto motion = ComputeWaterMotionNdc(glm::vec3(0), glm::vec2(0), params);
+    EXPECT_GT(glm::length(motion), 0.001f);
+    EXPECT_EQ(motion, glm::unpackHalf2x16(glm::packHalf2x16(-glm::vec2(previous))));
+    params.prev_eye = params.eye;
+    EXPECT_EQ(ComputeWaterMotionNdc(glm::vec3(0), glm::vec2(0), params), glm::vec2(0));
+}
+
 TEST(WaterMotion, StationaryCalmWaterIsExactZero) {
     WaterMotionParameters params = MakeValidOrthoParams();
     params.flow_velocity = {0.0f, 0.0f};
