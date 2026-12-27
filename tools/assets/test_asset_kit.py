@@ -8,6 +8,7 @@ import copy
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -34,6 +36,18 @@ PROP_KIT = FIXTURES / "prop_kit.json"
 ATLAS_KIT = FIXTURES / "atlas_kit.json"
 CPP_TEST = ROOT / "test" / "client" / "world_content_kit_test.cpp"
 REMOVE = object()
+
+
+def path_without_asset_processor():
+    """PATH minus the directories that hold asset_processor.
+
+    Other directories stay: a native program loads its runtime libraries through PATH on
+    Windows, so an empty PATH stops asset_processor even when it is named explicitly.
+    """
+    names = ("asset_processor", "asset_processor.exe")
+    kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+            if entry and not any(Path(entry, name).is_file() for name in names)]
+    return os.pathsep.join(kept)
 
 
 def prop_manifest() -> dict:
@@ -553,12 +567,13 @@ class PlantGrowthTests(unittest.TestCase):
         return kit, source, archive, members
 
     def _assert_plant_ktx2_uses_only_explicit_processor(self, kit, source, archive, members, processor):
-        from unittest import mock
         import meshopt_bundle as bundle
         import parts_library as parts
 
-        with mock.patch.dict(os.environ, PATH=""):
+        with mock.patch.dict(os.environ, PATH=path_without_asset_processor()):
             os.environ.pop("LUMINUMBRA_ASSET_PROCESSOR", None)
+            # The lookup the tools use must find nothing, so only the explicit executable works.
+            self.assertIsNone(shutil.which("asset_processor"))
             with self.assertRaisesRegex(ak.KitError, "material.texture"):
                 parts.plant_files(self.doc, source)
             with self.assertRaisesRegex(ak.KitError, "material.texture"):
@@ -576,8 +591,11 @@ class PlantGrowthTests(unittest.TestCase):
             os.environ["LUMINUMBRA_ASSET_PROCESSOR"] = str(self.root / "missing_asset_processor")
             parts.validate_parts(kit, installed, processor)
 
-    def test_plant_ktx2_threads_explicit_processor_standalone(self):
-        # Always run without --processor: invoke a real standalone executable outside PATH/env.
+    # Valid 104-byte direct BC7 KTX2 header matching the 1x1 leaf PNG fallback.
+    DIRECT_KTX2 = b"\xabKTX 20\xbb\r\n\x1a\n" + struct.pack("<IIII", 146, 1, 1, 1) + bytes(76)
+
+    def _write_decode_stub(self):
+        """A real standalone executable outside PATH and the environment, and its call log."""
         tool_dir = self.root / "explicit_tool"
         tool_dir.mkdir()
         calls = tool_dir / "calls.log"
@@ -599,12 +617,49 @@ class PlantGrowthTests(unittest.TestCase):
             processor = tool_dir / "decode_stub"
             processor.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
             processor.chmod(0o755)
-        # Valid 104-byte direct BC7 KTX2 header matching the 1x1 leaf PNG fallback.
-        ktx2 = b"\xabKTX 20\xbb\r\n\x1a\n" + struct.pack("<IIII", 146, 1, 1, 1) + bytes(76)
-        kit, source, archive, members = self._build_ktx2_plant_kit(ktx2)
+        return processor, calls
+
+    def test_plant_ktx2_threads_explicit_processor_standalone(self):
+        # Always run without --processor.
+        processor, calls = self._write_decode_stub()
+        kit, source, archive, members = self._build_ktx2_plant_kit(self.DIRECT_KTX2)
         self._assert_plant_ktx2_uses_only_explicit_processor(kit, source, archive, members, processor)
         # fetch + validate_parts + load_manifest + encode + decoy-env validate_parts (5 stages each).
         self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["color"] * 25)
+
+    def test_command_lines_take_the_explicit_processor(self):
+        import contextlib
+        import io
+        import validate_glb
+
+        processor, calls = self._write_decode_stub()
+        _, source, _, _ = self._build_ktx2_plant_kit(self.DIRECT_KTX2)
+        manifest = [str(source / "manifest.json"), "--glb-dir", str(source)]
+        glb = str(source / self.growth["stages"][0]["lods"][0]["glb"])
+
+        def run(main, arguments):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(arguments)
+            return code, out.getvalue(), err.getvalue()
+
+        with mock.patch.dict(os.environ, PATH=path_without_asset_processor()):
+            os.environ.pop("LUMINUMBRA_ASSET_PROCESSOR", None)
+            self.assertIsNone(shutil.which("asset_processor"))
+            code, _, error = run(ak.main, manifest)
+            self.assertEqual(code, 1)
+            self.assertIn("material.texture", error)
+            code, output, error = run(ak.main, [*manifest, "--processor", str(processor)])
+            self.assertEqual((code, output.strip(), error), (0, "valid", ""))
+
+            def rules(arguments):
+                _, output, _ = run(validate_glb.main, ["--profile", "kit", *arguments, glb])
+                return {finding["rule_id"] for finding in json.loads(output)["findings"]}
+
+            # The growth attribute belongs to the plant profile; only the texture rule matters here.
+            self.assertIn("material.texture", rules([]))
+            self.assertNotIn("material.texture", rules(["--processor", str(processor)]))
+        self.assertTrue(calls.read_text(encoding="utf-8").splitlines())
 
     def test_plant_ktx2_uses_only_the_explicit_processor(self):
         if PROCESSOR is None:

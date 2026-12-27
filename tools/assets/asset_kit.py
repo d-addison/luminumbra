@@ -911,6 +911,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strict", action="store_true", help="reject undersized species groups")
     parser.add_argument("--admission", choices=ADMISSIONS, default="mod")
     parser.add_argument("--variations", type=Path, help="variation_set.v1 sidecar for the complete kit")
+    parser.add_argument("--processor", type=Path,
+                        help="asset_processor executable that decodes KTX2 images; otherwise "
+                             "LUMINUMBRA_ASSET_PROCESSOR or PATH")
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
     parser.add_argument("--cover-surface", nargs=2, metavar=("DIR", "SHA256"),
                         help="validate the cover_kit_surface.v1 in DIR (surface.json and its images) against the kit parts")
@@ -931,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
                           if isinstance(part, dict) and "id" in part and "kind" in part})
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
             summaries.append(load_manifest(manifest, glbs, materials, library, strict=args.strict,
-                                           admission=args.admission))
+                                           admission=args.admission, processor=args.processor))
         if args.merge:
             kit = merge_bundles(summaries)
         else:
