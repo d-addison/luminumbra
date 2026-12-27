@@ -42,7 +42,7 @@ void SkyboxPass::init_shader(const std::filesystem::path& root_path) {
     invalidate_dome();
     // the atmospheric skybox (scattering, clouds, stars, aurora)
     // supersedes the original flat-gradient sky shader. It honors the same
-    // uniform interface (u_sunDirection/u_moonDirection/u_sunIntensity/u_time)
+    // uniform interface (u_sunDirection/u_moonDirection/u_skyDayFactor/u_time)
     // plus defaulted u_atmosDensity/u_cloudCoverage/u_skyTint uniforms.
     m_skybox_shader =
         std::make_unique<Shader>((root_path / "res/shaders/skybox.vert").string().c_str(),
@@ -252,6 +252,7 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
     const DomeKey key{m_skybox_shader->ProgramGeneration(),
                       target,
                       glm::mat3(camera.GetViewMatrix()),
+                      camera.Position,
                       camera.Zoom,
                       camera.GetNearPlane(),
                       camera.GetFarPlane(),
@@ -260,7 +261,6 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                       static_cast<int>(ctx.isolation->backdrop),
                       ctx.sun.direction,
                       ctx.moon_direction,
-                      ctx.sun.intensity,
                       ctx.moon_illumination,
                       ctx.sky_day_factor,
                       daylight ? 0.f : ctx.time_seconds,
@@ -272,7 +272,6 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                       cloud.coverage_amount,
                       cloud.biome_variation,
                       cloud.plane_height,
-                      cloud.shadow_strength,
                       ctx.biome_tint,
                       ctx.volumetric_quality > 0};
     if (m_dome == key) {
@@ -359,10 +358,10 @@ void SkyboxPass::execute(const RenderContext& ctx,
         m_skybox_shader->setVec3("u_moonDirection", -ctx.moon_direction);
         m_skybox_shader->setFloat("u_moonIllum", ctx.moon_illumination);
         m_skybox_shader->setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0);
-        m_skybox_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
+        m_skybox_shader->setVec3("u_cloudEye", camera.Position);
         // continuous day->twilight->night factor from the
         // sun elevation (1 sun high, ~0 sun below horizon). The dome derives its
-        // brightness/tint from this instead of the clamped u_sunIntensity, so the
+        // brightness/tint from this continuous factor, so the
         // dusk dome warms/darkens and the night dome goes genuinely dark in lockstep
         // with the terrain lighting that shares the same elevation signal.
         m_skybox_shader->setFloat("u_skyDayFactor", ctx.sky_day_factor);
@@ -397,7 +396,6 @@ void SkyboxPass::execute(const RenderContext& ctx,
             m_skybox_shader->setFloat("u_cloudCoverageAmount", coverage);
             m_skybox_shader->setFloat("u_cloudBiomeVariation", cloud.biome_variation);
             m_skybox_shader->setFloat("u_cloudPlaneHeight", cloud.plane_height);
-            m_skybox_shader->setFloat("u_cloudShadowStrength", cloud.shadow_strength);
         }
 
         // Twilight uniforms follow the sun elevation, adding a cool-to-warm glow only

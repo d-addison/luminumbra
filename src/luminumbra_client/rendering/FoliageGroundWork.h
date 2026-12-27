@@ -5,7 +5,6 @@
 #include "GroundCover.h"
 #include "LandmarkVolumes.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
-#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/world/BiomeTable.h"
 
 #include <algorithm>
@@ -58,9 +57,8 @@ struct FoliageClimateGrid {
 // under each root, even where it differs from the generated heightmap.
 struct FoliageWaterGrid {
     static constexpr float clearance = 0.18f;
-    static constexpr std::size_t max_side = HighWaterSeedInputs::kResolution;
-    std::size_t side = max_side;
-    std::array<float, max_side * max_side> levels{};
+    std::size_t side = 0;
+    std::vector<float> levels;
     std::uint64_t signature = Core::kFnv1a64HistoricalBasis;
 
     float at(float u, float v) const {
@@ -86,53 +84,20 @@ struct FoliageScatterInput {
     // Sea level is implicit, so inland dry columns need no grid.
     std::shared_ptr<const FoliageWaterGrid> water{};
 
-    template<class Level>
-    void sample_water(Level level, int resolution = HighWaterSeedInputs::kResolution) {
-        // BankWaterAt continues the sheet one cell in all eight directions.
-        // Include the neighbouring cell centres even across chunk boundaries.
-        constexpr auto max_pitch = FoliageWaterGrid::max_side + 2;
-        const std::size_t side = resolution == 8 ? 8 : FoliageWaterGrid::max_side;
-        const auto pitch = side + 2;
-        const float step = extent_m / static_cast<float>(side);
-        const auto surface = [&](float x, float z) {
-            if (side == FoliageWaterGrid::max_side)
-                return level(x, z);
-            // Medium remaps river depths from four one-metre samples. Protect
-            // the highest of these and the cell centre used for lakes.
-            const float d = step * 0.25f;
-            return std::max({level(x, z),
-                             level(x - d, z - d),
-                             level(x + d, z - d),
-                             level(x - d, z + d),
-                             level(x + d, z + d)});
-        };
-        std::array<float, max_pitch * max_pitch> samples;
-        float highest = SEA_LEVEL;
-        for (std::size_t z = 0; z < pitch; ++z) {
-            for (std::size_t x = 0; x < pitch; ++x) {
-                const float h = surface(origin.x + (static_cast<float>(x) - 0.5f) * step,
-                                        origin.z + (static_cast<float>(z) - 0.5f) * step);
-                samples[z * pitch + x] = h;
-                highest = std::max(highest, h);
-            }
+    void set_water(int resolution, std::vector<float> levels) {
+        if (resolution < 2 || resolution > 32 ||
+            levels.size() != static_cast<std::size_t>(resolution * resolution) ||
+            std::none_of(levels.begin(), levels.end(), [](float h) { return h > SEA_LEVEL; })) {
+            water.reset();
+            return;
         }
-        water.reset();
-        if (highest <= SEA_LEVEL)
+        if (water && water->levels == levels)
             return;
         auto grid = std::make_shared<FoliageWaterGrid>();
-        grid->side = side;
-        for (std::size_t z = 0; z < side; ++z) {
-            for (std::size_t x = 0; x < side; ++x) {
-                float bank = SEA_LEVEL;
-                for (std::size_t dz = 0; dz < 3; ++dz) {
-                    const auto i = (z + dz) * pitch + x;
-                    bank = std::max({bank, samples[i], samples[i + 1], samples[i + 2]});
-                }
-                grid->levels[z * side + x] = bank;
-            }
-        }
+        grid->side = static_cast<std::size_t>(resolution);
         grid->signature =
-            Core::Fnv1a64(grid->levels.data(), side * side * sizeof(float), grid->signature);
+            Core::Fnv1a64(levels.data(), levels.size() * sizeof(float), grid->signature);
+        grid->levels = std::move(levels);
         water = std::move(grid);
     }
 

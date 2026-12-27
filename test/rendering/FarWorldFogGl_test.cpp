@@ -574,7 +574,7 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
          GL_TEXTURE_3D);
     const auto emitting = Draw();
     EXPECT_NEAR(emitting.a, .5f, 2e-5f);
-    EXPECT_GT(emitting.r, 0);
+    EXPECT_NEAR(emitting.r * emitting.a, .001f, 2e-6f);
 }
 
 TEST_F(FarWorldFogGl, ProductionNightRetainsOuterFadeAndFroxelOpacity) {
@@ -865,7 +865,7 @@ TEST_F(FarWorldFogGl, MoonlitVegetationAndTerrainRetainDetail) {
     for (const float time : {.28f, .5f}) {
         SCOPED_TRACE(time);
         const auto sun = ComputeSunGeometry(time, 0);
-        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        const auto moon = ComputeMoonGeometry(sun.direction);
         const auto key = MoonKeyRadiance({.40f, .52f, .92f}, moon.upFactor);
         const auto night = NightAmbientColor(1, moon.upFactor);
         ASSERT_EQ(sun.sunIntensity, 0);
@@ -958,7 +958,7 @@ TEST_F(FarWorldFogGl, GrassDoesNotBrightenOrFlashGreenWhenTheSunSets) {
     for (int frame = 23; frame <= 26; ++frame) {
         SCOPED_TRACE(frame);
         const auto sun = ComputeSunGeometry(static_cast<float>(frame) / 96, 0);
-        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        const auto moon = ComputeMoonGeometry(sun.direction);
         const auto key = SunIrradiance(
             lut.sun_transmittance(sun.upFactor), lut.sun_transmittance(1), sun.upFactor);
         shader.setVec3("u_sunDirection", sun.direction);
@@ -1225,7 +1225,7 @@ void FarWorldFogGl::CheckTwilightGround(bool vista) {
     const auto times = vista ? std::span<const float>(civil) : std::span<const float>(grove);
     for (const float time : times) {
         const auto sun = ComputeSunGeometry(time, -kSeasonalTiltAmplitude);
-        const auto moon = ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+        const auto moon = ComputeMoonGeometry(sun.direction);
         ctx.sun.direction = sun.direction;
         ctx.sun.intensity = sun.sunIntensity;
         ctx.sky_day_factor = sun.skyDomeDayFactor;

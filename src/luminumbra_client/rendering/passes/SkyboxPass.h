@@ -87,14 +87,15 @@ private:
         std::uint64_t program;
         Rhi::TextureHandle texture;
         glm::mat3 view;
+        glm::vec3 eye;
         float zoom, near_plane, far_plane;
         int width, height, backdrop;
         glm::vec3 sun, moon;
-        float intensity, illumination, day, animation_time, storm;
+        float illumination, day, animation_time, storm;
         bool lut_ready;
         Rhi::TextureHandle sky_lut, transmittance;
         glm::vec2 scroll;
-        float coverage, variation, plane_height, shadow;
+        float coverage, variation, plane_height;
         glm::vec3 biome_tint;
         bool night_detail;
         bool operator==(const DomeKey&) const = default;

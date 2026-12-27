@@ -509,7 +509,89 @@ TEST(FoliageColumns, AnalyticQueryRejectsAShallowRiverAboveSeaLevel) {
             EXPECT_FALSE(column->water);
         }
         EXPECT_EQ(sample.valid, !wet);
+        if (wet) {
+            // Resident water takes precedence even if the grid is now dry and
+            // the query lands in a different vertical slab from the owner.
+            auto live = std::make_shared<Luminumbra::Chunk>(glm::ivec3(0, 1, 0));
+            live->set_state(Luminumbra::ChunkState::Ready);
+            live->current_water_resolution.store(16);
+            live->water_level_data.assign(256, sample.height);
+            live->water_depth_mm.assign(256, 0);
+            live->has_water_sim.store(true);
+            ASSERT_TRUE(world.adopt_streamed_chunk(live));
+            EXPECT_TRUE(FoliageSurfaceQuery(&context, 0.5f, 0.5f).valid);
+            live->water_depth_mm.front() = 300;
+            live->water_level_data.front() += .3f;
+            live->mark_water_state_dirty();
+            EXPECT_FALSE(FoliageSurfaceQuery(&context, 0.5f, 0.5f).valid);
+        }
     }
+}
+
+TEST(FoliageColumns, ChangingTheNeighbouringRiverRefreshesOnlyTheBank) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.rivers_enabled = true;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const auto make = [&](int x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_water_resolution.store(16);
+        chunk->water_level_data.assign(256, 8.f);
+        chunk->water_depth_mm.assign(256, 0);
+        chunk->has_water_sim.store(true);
+        EXPECT_TRUE(world.adopt_streamed_chunk(chunk));
+        return chunk;
+    };
+    const auto bank = make(0);
+    const auto river = make(1);
+    const auto revision = bank->water_revision();
+    Rendering::FoliageWaterStamp stamp;
+    Column column;
+    const auto refresh = [&] {
+        stamp.refresh(world, bank.get(), column);
+    };
+    refresh();
+    EXPECT_FALSE(column.water);
+    const auto raise = [&](float level) {
+        river->water_level_data.front() = level;
+        river->water_depth_mm.front() = 500;
+        river->mark_water_state_dirty();
+        world.invalidate_column_water_mesh(*river);
+        refresh();
+    };
+    raise(8.25f);
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(column.water->at(.99f, .01f), 8.25f);
+    EXPECT_FLOAT_EQ(column.water->at(.90f, .01f), SEA_LEVEL);
+    const auto mask = column.water;
+    raise(8.25f);
+    EXPECT_EQ(column.water, mask);
+    raise(8.26f);
+    EXPECT_FALSE(column.water);
+    EXPECT_EQ(bank->water_revision(), revision);
+}
+
+TEST(FoliageColumns, ResidentLevelsWithoutDepthUseTheMeshTerrainFallback) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.rivers_enabled = params.lakes_enabled = false;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    auto lake = std::make_shared<Chunk>(IVec3(0));
+    lake->set_state(ChunkState::Ready);
+    lake->current_water_resolution.store(8);
+    lake->water_level_data.assign(64, 1000.f);
+    lake->has_water_sim.store(true);
+    ASSERT_TRUE(world.adopt_streamed_chunk(lake));
+    Rendering::FoliageWaterStamp stamp;
+    Column column;
+    stamp.refresh(world, lake.get(), column);
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(column.water->at(.5f, .5f), 1000);
+    // A completed dry depth grid now overrides the legacy estimate.
+    lake->water_depth_mm.assign(64, 0);
+    stamp.refresh(world, lake.get(), column);
+    EXPECT_FALSE(column.water);
 }
 
 // A plain at exactly 32 m lost its grass in whole chunks because its columns
@@ -994,7 +1076,11 @@ TEST_F(GroundCoverTest, ClearingOneBankDoesNotReseedTheDryHalfOfAThinnedColumn) 
 
         // Ground is at 8 m. A sheet over the first eight metres extends
         // through the ninth metre, leaving the other seven untouched.
-        tile.sample_water([](float x, float) { return x < 88 ? 8.05f : 0.0f; });
+        std::vector<float> levels(256, 0.f);
+        for (std::size_t i = 0; i < levels.size(); ++i)
+            if (i % 16 < 9)
+                levels[i] = 8.05f;
+        tile.set_water(16, std::move(levels));
         const auto removed = std::erase_if(expected, [](const Record& r) { return r.pos[0] < 89; });
         ASSERT_GT(removed, 0u);
         ASSERT_FALSE(expected.empty());

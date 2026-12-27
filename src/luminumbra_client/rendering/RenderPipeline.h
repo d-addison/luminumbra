@@ -1802,6 +1802,7 @@ private:
     bool m_far_world_full_manifest = false;
     bool m_far_world_submission = true, m_far_world_advanced = false, m_far_world_paired = false;
     std::uint64_t m_far_world_epoch = 1;
+    std::optional<glm::vec3> m_far_world_pair_prev_eye;
     glm::mat4 m_far_world_pair_prev_view_proj{0.0f};
     bool m_far_world_pair_prev_view_proj_valid = false;
     float m_far_world_pair_prev_time = 0;

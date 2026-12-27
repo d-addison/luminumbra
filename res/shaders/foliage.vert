@@ -47,6 +47,7 @@ uniform uvec3 u_seasonRamps[256];
 uniform mat4  u_view;
 uniform mat4  u_projection;
 uniform vec3  u_cameraPos;
+uniform vec3  u_prevCameraPos;
 uniform float u_time;
 uniform float u_prevTime = 0.0;
 uniform mat4  u_prev_view_proj = mat4(0.0);
@@ -149,13 +150,20 @@ void main() {
     // WIND SWAY: displace only the upper part of the card (quadratic in height
     // so the base is pinned). The sway flag scale rides in aColor.a; pebbles /
     // clutter pack a 0 there so they do not sway. Evaluate both current and
-    // previous times from the same undisplaced position for motion vectors.
+    // previous times with the taper seen from each eye.
     vec3 undisplaced = aPos + local;
     float swayScale = aColor.a;
     float bend = cornerY * cornerY * taper;
     vec3 worldPos = foliageSway(undisplaced, bend, swayScale, u_time);
+    float prevDist = length(aPos - u_prevCameraPos);
+    float prevT = (prevDist - u_fadeStart) / max(0.001, u_fadeEnd - u_fadeStart);
+    float prevSettle = aColor.a > 0.5 && aRampIndex < 1024.0 ? smoothstep(0.0, 1.0, prevT) : 0.0;
+    float prevTaper = 1.0 - 0.28 * prevSettle;
+    vec3 prevBase = aPos + cardRight * (cornerX * aSize.x)
+                    + cardUp * (cornerY * aSize.y * prevTaper);
+    float prevBend = cornerY * cornerY * prevTaper;
     vec3 prevWorldPos = u_swayMotionEnabled != 0
-        ? foliageSway(undisplaced, bend, swayScale, u_prevTime)
+        ? foliageSway(prevBase, prevBend, swayScale, u_prevTime)
         : worldPos;
 
     vec4 clip = u_projection * (u_view * vec4(worldPos, 1.0));

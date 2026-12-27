@@ -29,8 +29,7 @@ SINE_HASH_SEED = {
 # so these copies of the cloud lattice hash must be integer hashes with one body.
 CLOUD_HASHES = (
     ("skybox.frag", "hash"),
-    ("lighting_pass.frag", "cloud_hash"),
-    ("foliage.frag", "fol_cloud_hash"),
+    ("cloud_shadow.comp", "cloud_hash"),
 )
 
 SINE_HASH = re.compile(r"fract\s*\(\s*sin\s*\(|\bsin\s*\([^;]*\)\s*\)?\s*\*\s*4375\d")

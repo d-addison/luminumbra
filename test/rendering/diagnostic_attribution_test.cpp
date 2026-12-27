@@ -368,7 +368,7 @@ TEST(DiagnosticAttribution, DefaultShaderTextIsUnchangedWithoutTheVariant) {
     // Foliage separates diffuse sky attenuation from direct cloud shadows and emits sway
     // in render pixels.
     EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(Read("res/shaders/foliage.frag"))),
-              0xd740034f4f00e4f3ull);
+              0x322c846f0ab4c355ull);
     EXPECT_EQ(SourceHash(Read("res/shaders/skinned_mesh.vert")), 0x7e4c569dd296b74full);
     EXPECT_EQ(SourceHash(Read("res/shaders/shadow_map.vert")), 0x4d547f89a90cfd03ull);
     // Instanced leaves sample the seasonal ramp at the world-space root and carry story inputs.
@@ -4194,9 +4194,9 @@ TEST(DiagnosticAttribution, WaterAttributesOriginalChunkSubmissionsOnTheContribu
     Contains(draw, ".generated_mesh = mesh_key");
     EXPECT_EQ(Count(adapter, "glDrawElements,"), 1u);
     EXPECT_LT(shader.rfind("discard;"), shader.find("gDiagnosticIds ="));
-    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x867f94e32c9610cbull);
-    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0x2a058a91573947c8ull);
-    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x2613b33b63056127ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(draw)), 0x7fa282aacf033426ull);
+    EXPECT_EQ(SourceHash(WithoutWhitespace(execute + submit)), 0xfa9b9ef4bda2a06full);
+    EXPECT_EQ(SourceHash(WithoutDiagnosticBlocks(shader, 3)), 0x38f7d033df1dba16ull);
     EXPECT_EQ(SourceHash(WithoutWhitespace(Body(adapter, "void generate_caustics("))),
               0xca6881c3f24240baull);
 }

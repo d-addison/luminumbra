@@ -1,4 +1,5 @@
 #version 450 core
+#include "cloud_shadow.glsl"
 
 #ifdef LUMIN_DIAG_IDS
 layout (location = 0)
@@ -209,7 +210,10 @@ void main()
     // floor keeps a hint of ambient/moon sheen on the surface.
     // The daylight term saturates while the sun is still low, which left the water at
     // noon brightness after the land had darkened. The measured light bounds it.
+    float cloud_shadow = cloudShadow(fs_in.world_pos);
+    vec3 sun_color = u_sun_color * (1.0 - cloud_shadow);
     vec3 light_scale = min(vec3(mix(0.06, 1.0, daylight)), u_incident_light);
+    light_scale *= 1.0 - 0.65 * cloud_shadow;
 
     // --- 2. Surface Normals & Flow ---
     vec4 flow_data = texture(u_flow_map, fs_in.world_pos.xz * 0.05);
@@ -288,7 +292,7 @@ void main()
     // The sky proxy is a zenith colour, so its misses take the horizon haze.
     vec3 miss_color = background_has_opaque_depth
                           ? water_miss_color(deep_fill, sky_miss_color, reflection_vector,
-                                             u_sun_direction, u_sun_color)
+                                             u_sun_direction, sun_color)
                           : mix(deep_fill, sky_miss_color,
                                 clamp(reflection_vector.y * 2.0 + 0.2, 0.0, 1.0));
     vec3 reflected_color = miss_color;
@@ -388,7 +392,7 @@ void main()
     // --- 8. Specular Highlight ---
     // Both inputs point toward the surface; Blinn needs surface-to-light + surface-to-eye.
     float specular_power = water_specular_power(surface_normal, -u_sun_direction, -view_dir);
-    vec3 specular_highlight = u_sun_color * specular_power * fresnel * 2.0;
+    vec3 specular_highlight = sun_color * specular_power * fresnel * 2.0;
 
     // --- 9. Enhanced Caustics ---
     vec3 caustics_color = vec3(0.0);
@@ -460,7 +464,7 @@ void main()
     vec3 through_water = mix(water_color, caustic_refraction + underwater_color, transmission);
     vec3 final_color = mix(through_water, reflected_color, fresnel) + specular_highlight;
     final_color = mix(final_color,
-                      distant_water(-view_dir, u_sun_direction, u_sun_color, u_sky_color, light_scale,
+                      distant_water(-view_dir, u_sun_direction, sun_color, u_sky_color, light_scale,
                                     u_shallow_color, u_deep_color, u_reflection_power),
                       far_water);
     final_color = mix(final_color, foam_color, foam_factor * (1.0 - far_water));

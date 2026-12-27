@@ -1988,6 +1988,7 @@ FoliagePass::execute(const RenderContext& ctx, const Camera& camera, const Calle
                           .surface_weather = ctx.surface_weather,
                           .season_phase = ctx.season_phase,
                           .packed_ramps = m_cover->packedRamps,
+                          .prev_camera = ctx.prev_eye.value_or(camera.Position),
                           .prev_view_proj = ctx.prev_view_proj,
                           .jitter_ndc = ctx.taau_jitter_ndc,
                           .prev_time = prev_time,

@@ -79,6 +79,7 @@ struct Bindings {
         int view = -1;
         int projection = -1;
         int camera_pos = -1;
+        int prev_camera_pos = -1;
         int time = -1;
         int prev_time = -1;
         int prev_view_proj = -1;
@@ -100,9 +101,8 @@ struct Bindings {
         int moon_radiance = -1;
         int moon_illumination = -1;
         int cloud_shadow_enabled = -1;
-        int cloud_scroll_offset = -1;
+        int cloud_field_map = -1;
         int cloud_coverage_amount = -1;
-        int cloud_biome_variation = -1;
         int cloud_plane_height = -1;
         int cloud_shadow_strength = -1;
         int cloud_sun_dir = -1;
@@ -134,6 +134,7 @@ struct Bindings {
             .view = glGetUniformLocation(program, "u_view"),
             .projection = glGetUniformLocation(program, "u_projection"),
             .camera_pos = glGetUniformLocation(program, "u_cameraPos"),
+            .prev_camera_pos = glGetUniformLocation(program, "u_prevCameraPos"),
             .time = glGetUniformLocation(program, "u_time"),
             .prev_time = glGetUniformLocation(program, "u_prevTime"),
             .prev_view_proj = glGetUniformLocation(program, "u_prev_view_proj"),
@@ -155,9 +156,8 @@ struct Bindings {
             .moon_radiance = glGetUniformLocation(program, "u_moonRadiance"),
             .moon_illumination = glGetUniformLocation(program, "u_moonIllum"),
             .cloud_shadow_enabled = glGetUniformLocation(program, "u_cloudShadowEnabled"),
-            .cloud_scroll_offset = glGetUniformLocation(program, "u_cloudScrollOffset"),
+            .cloud_field_map = glGetUniformLocation(program, "u_cloudFieldMap"),
             .cloud_coverage_amount = glGetUniformLocation(program, "u_cloudCoverageAmount"),
-            .cloud_biome_variation = glGetUniformLocation(program, "u_cloudBiomeVariation"),
             .cloud_plane_height = glGetUniformLocation(program, "u_cloudPlaneHeight"),
             .cloud_shadow_strength = glGetUniformLocation(program, "u_cloudShadowStrength"),
             .cloud_sun_dir = glGetUniformLocation(program, "u_cloudSunDir"),
@@ -203,6 +203,7 @@ struct Bindings {
         glUniformMatrix4fv(
             m_draw_uniforms.projection, 1, GL_FALSE, glm::value_ptr(draw.projection));
         glUniform3fv(m_draw_uniforms.camera_pos, 1, glm::value_ptr(draw.camera));
+        glUniform3fv(m_draw_uniforms.prev_camera_pos, 1, glm::value_ptr(draw.prev_camera));
         glUniform1f(m_draw_uniforms.time, draw.time);
         glUniform1f(m_draw_uniforms.prev_time, draw.prev_time);
         glUniformMatrix4fv(
@@ -240,9 +241,8 @@ struct Bindings {
         const auto& cloud = ctx.cloud_state;
         const bool cloud_on = cloud.enabled && cloud.shadow_enabled;
         glUniform1i(m_draw_uniforms.cloud_shadow_enabled, cloud_on ? 1 : 0);
-        glUniform2fv(m_draw_uniforms.cloud_scroll_offset, 1, glm::value_ptr(cloud.scroll_offset));
+        glUniform3fv(m_draw_uniforms.cloud_field_map, 1, glm::value_ptr(ctx.cloud_field.map));
         glUniform1f(m_draw_uniforms.cloud_coverage_amount, cloud.coverage_amount);
-        glUniform1f(m_draw_uniforms.cloud_biome_variation, cloud.biome_variation);
         glUniform1f(m_draw_uniforms.cloud_plane_height, cloud.plane_height);
         glUniform1f(m_draw_uniforms.cloud_shadow_strength, cloud.shadow_strength);
         glUniform3fv(m_draw_uniforms.cloud_sun_dir, 1, glm::value_ptr(cloud.sun_travel_dir));
@@ -499,7 +499,8 @@ FoliageInputs foliage_inputs(const RenderContext& ctx, RenderResourceRegistry& r
             ctx.moon_radiance,
             ctx.moon_illumination,
             ctx.cloud_state,
-            owned ? ctx.motion_vectors : TextureHandle{}};
+            owned ? ctx.motion_vectors : TextureHandle{},
+            owned ? ctx.cloud_field : CloudShadowField{}};
 }
 
 bool foliage_feedback_supported() {
@@ -665,6 +666,10 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
         stream = storage->buffers[storage->cursor];
     }
 
+    const auto field = draw.inputs.cloud_field.texture;
+    const auto shadow = field ? Gl::sampled_image_name(field, ViewDimension::Image2D) : 0;
+    if (field && !shadow)
+        return {};
     storage->bindings.cache_draw_uniforms(draw.program, program);
     if (!storage->bindings.valid)
         return {};
@@ -688,6 +693,8 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
         glDisable(GL_CULL_FACE);
     bind_program(draw.program);
     storage->bindings.upload(draw);
+    if (shadow)
+        glBindTextureUnit(15, shadow);
     std::array<GLuint, 3> cover_names{};
     for (std::size_t i = 0; i < cover_names.size(); ++i)
         if (draw.cover.maps[i]) {
@@ -717,6 +724,8 @@ FoliageResult Gl::draw_foliage(const FoliageDraw& draw) {
     for (std::size_t i = 0; i < cover_names.size(); ++i)
         if (cover_names[i])
             glBindTextureUnit(cover_first_unit + static_cast<GLuint>(i), 0);
+    if (shadow)
+        glBindTextureUnit(15, 0);
     if (draw.cull_enabled)
         glEnable(GL_CULL_FACE);
     glDisable(GL_BLEND);

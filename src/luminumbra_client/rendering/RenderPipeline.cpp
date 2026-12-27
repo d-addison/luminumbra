@@ -1400,8 +1400,13 @@ RenderContext RenderPipeline::make_foliage_context(const Camera& camera) {
     ctx.registry = &m_render_registry;
     ctx.time_seconds = m_wall_clock_time;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
+    ctx.cloud_field = m_frame_lighting_ctx.cloud_field;
     ctx.sun = m_sun;
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
@@ -1584,9 +1589,15 @@ RenderContext RenderPipeline::make_water_context(const Camera& camera) {
     m_scene.populate_fullscreen(ctx);
     ctx.time_seconds = m_wall_clock_time;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
     ctx.motion_history_valid = m_prev_motion_valid;
+    ctx.cloud_field = m_frame_lighting_ctx.cloud_field;
+    ctx.cloud_state = m_cloud_state;
     ctx.sun = m_sun;
     ctx.motion_vectors = m_gbuffer_pass->gbuffer().motion();
     return ctx;
@@ -1701,6 +1712,10 @@ RenderContext RenderPipeline::make_gbuffer_context(const Camera& camera,
     ctx.time_seconds = m_wall_clock_time;
     ctx.world_tick = m_celestialTick;
     ctx.taau_jitter_ndc = m_taau_jitter_ndc;
+    if (m_far_world_paired)
+        ctx.prev_eye = m_far_world_pair_prev_eye;
+    else if (m_prev_view_proj_valid && m_history_camera)
+        ctx.prev_eye = m_history_camera->position;
     ctx.prev_view_proj = m_prev_view_proj;
     ctx.prev_time = m_prev_time;
     if (!ctx.frozen_replay)
@@ -3327,6 +3342,9 @@ void RenderPipeline::render_frame(entt::registry& registry,
     if (m_far_session && purpose == FarWorldPurpose::World)
         m_far_session->pumped_while_settling = false;
     // Retain the exact ON temporal inputs before the frame epilogue updates them.
+    m_far_world_pair_prev_eye = m_prev_view_proj_valid && m_history_camera
+                                    ? std::optional{m_history_camera->position}
+                                    : std::nullopt;
     m_far_world_pair_prev_view_proj = m_prev_view_proj;
     m_far_world_pair_prev_view_proj_valid = m_prev_view_proj_valid;
     m_far_world_pair_prev_time = m_prev_time;
@@ -3407,7 +3425,7 @@ void RenderPipeline::render_frame(entt::registry& registry,
     //  TAAU: also remember this frame's wind wall-clock so next frame's instanced vertex shader
     // can reconstruct where each wind-swayed vertex WAS (camera-only reprojection ghosts
     // tree-tops).
-    m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));
+    m_prev_time = m_wall_clock_time;
     m_prev_motion_valid = m_prev_view_proj_valid;
     // Scatter preparation happens before render_frame. Open admission for the
     // next rendered frame here, so nested sweeps/previews need no outer loop.
@@ -4200,6 +4218,7 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
         GBufferPassInput gbuffer_input;
         if (m_gpu_timers_suppressed || m_far_world_paired) {
             gbuffer_input.motion = GBufferPassInput::MotionPublication::Replay;
+            gbuffer_ctx.prev_eye = m_far_world_pair_prev_eye;
             gbuffer_ctx.prev_view_proj = m_far_world_pair_prev_view_proj;
             gbuffer_ctx.prev_time = m_far_world_pair_prev_time;
         } else {
@@ -4475,6 +4494,11 @@ void RenderPipeline::execute_stage_lighting(const Camera& camera) {
     record_frame_stage("lighting");
     m_frame_lighting_ctx = make_lighting_context(camera);
     begin_gpu_pass_timer(GpuTimerPass::Lighting);
+    if (-m_frame_lighting_ctx.cloud_state.sun_travel_dir.y >= 0.05f ||
+        m_frame_lighting_ctx.strike_light_count != 0) {
+        m_frame_lighting_ctx.cloud_field = m_lighting_pass->prepare_cloud_shadows(
+            m_frame_lighting_ctx.cloud_state, camera.Position, m_far_world_paired);
+    }
     // G-buffer establishes depth testing; plant/decal stages retain or restore it,
     // SSAO only changes bindings, and diagnostic replay restores its entry state.
     LightingPass::CallerState caller{.depth_test_enabled = true};

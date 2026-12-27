@@ -236,109 +236,10 @@ uniform float u_caveThickness;         // m: occluder depth band
 uniform mat4  u_projection;            // view -> clip, to step the ray in screen space
 uniform vec2  u_screenSize;            // pixels
 
-// wind-advected cloud cast-shadow uniforms. The coverage field is a
-// pure function of replicated weather state + tick + wind, evaluated render-side;
-// nothing here writes back into the sim (regression contract, one-way). directSun is
-// scaled by (1 - cloudShadow(worldPos)) so cloud cores throw crawling terrain
-// shadows that drift with the SAME wind scroll as the sky-dome clouds. The fbm/
-// hash/cloudCoverageAt trio below is byte-identical to skybox.frag so the
-// dome cloud and its ground shadow stay registered (GLSL has no shared includes).
-//   u_cloudShadowEnabled  - 0 disables the sample entirely (zero added cost)
-//   u_cloudScrollOffset   - wind * tick-phase, world metres (matches the dome)
-//   u_cloudCoverageAmount - [0,1] weather sky-cover fraction
-//   u_cloudBiomeVariation - biome coverage bias
-//   u_cloudPlaneHeight    - world Y of the cloud sheet
-//   u_cloudShadowStrength - [0,1] max darkening the cloud sheet applies to the sun
-//   u_cloudSunDir         - sun TRAVEL direction (same as u_sun.direction)
-uniform int   u_cloudShadowEnabled = 0;
-uniform vec2  u_cloudScrollOffset = vec2(0.0);
-uniform float u_cloudCoverageAmount = 0.45;
-uniform float u_cloudBiomeVariation = 0.0;
-uniform float u_cloudPlaneHeight = 900.0;
-uniform float u_cloudShadowStrength = 0.0;
-uniform vec3  u_cloudSunDir = vec3(0.0, -1.0, 0.0);
+// The same wind-advected cloud sheet as skybox.frag, filtered once by cloud_shadow.comp.
+#include "cloud_shadow.glsl"
 
 const float PI = 3.14159265359;
-
-// ---  cloud coverage field (MUST match skybox.frag verbatim) ---
-float cloud_hash(vec2 p) {
-    // Integer lattice hash (pcg2d). The noise lattice is integer valued, so this is
-    // exact: the same corner always hashes to the same value whichever cell asks for
-    // it. The previous fract(sin(dot(p, k)) * 43758.5) hash was ill-conditioned: the
-    // same corner reached from two neighbouring cells could differ, and with every
-    // octave sharing the lattice line at p = 0 the errors stacked into a hard vertical
-    // seam in the dome clouds and zig-zag steps elsewhere (issue 1536).
-    uvec2 v = uvec2(ivec2(floor(p)));
-    v = v * 1664525u + 1013904223u;
-    v.x += v.y * 1664525u;
-    v.y += v.x * 1664525u;
-    v ^= v >> 16u;
-    v.x += v.y * 1664525u;
-    v.y += v.x * 1664525u;
-    v ^= v >> 16u;
-    return float(v.x >> 8u) * (1.0 / 16777216.0);
-}
-float cloud_noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f*f*(3.0-2.0*f);
-    float a = cloud_hash(i + vec2(0.,0.));
-    float b = cloud_hash(i + vec2(1.,0.));
-    float c = cloud_hash(i + vec2(0.,1.));
-    float d = cloud_hash(i + vec2(1.,1.));
-    return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
-}
-float cloud_fbm(vec2 p, int octaves) {
-    float value = 0.0;
-    float amplitude = 0.5;
-    float frequency = 1.0;
-    for(int i = 0; i < octaves; i++) {
-        value += amplitude * cloud_noise(p * frequency);
-        amplitude *= 0.5;
-        frequency *= 2.0;
-    }
-    return value;
-}
-float cloudCoverageAt(vec2 worldXZ) {
-    // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
-    // more pronounced cloud masses + their cast shadows. MUST stay identical to
-    // skybox.frag::cloudCoverageAt so the dome cloud and its ground
-    // shadow remain registered.
-    vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
-    float base = cloud_fbm(p, 5);
-    float detail = cloud_fbm(p * 2.7 + vec2(11.3, 4.7), 3);
-    float field = base * 0.72 + detail * 0.28;
-    float cov = clamp(u_cloudCoverageAmount + u_cloudBiomeVariation, 0.0, 1.0);
-    float lo = mix(0.62, 0.30, cov);
-    float hi = mix(0.82, 0.55, cov);
-    return smoothstep(lo, hi, field);
-}
-
-// Projected cloud cast shadow at a world position: walk from the fragment up the
-// sun ray to the cloud plane, sample the coverage at that XZ, return the [0,1]
-// shadow amount. The projection along the sun direction is what makes the shadow
-// CRAWL across terrain as the sun moves / the clouds drift -- a real cast shadow,
-// not a screen-space overlay.
-float cloudShadow(vec3 worldPos) {
-    if (u_cloudShadowEnabled == 0 || u_cloudShadowStrength <= 0.0) return 0.0;
-    // toward-sun = -travel direction. Skip when the sun is at/below the horizon.
-    vec3 toSun = -u_cloudSunDir;
-    if (toSun.y < 0.05) return 0.0;
-    float dh = u_cloudPlaneHeight - worldPos.y;
-    if (dh <= 0.0) return 0.0;
-    float t = dh / toSun.y;                 // distance along the sun ray to the plane
-    vec2 hitXZ = worldPos.xz + toSun.xz * t;
-    // Soft PENUMBRA: average the coverage over a small kernel at the cloud plane so
-    // the cast shadow has soft edges instead of a hard decal. Only paid when cloud
-    // shadows are enabled (early-out above), so the common in-game path is free.
-    const float r = 70.0; // metres at the cloud plane
-    float coverage = cloudCoverageAt(hitXZ) * 0.40
-                   + cloudCoverageAt(hitXZ + vec2( r, 0.0)) * 0.15
-                   + cloudCoverageAt(hitXZ + vec2(-r, 0.0)) * 0.15
-                   + cloudCoverageAt(hitXZ + vec2(0.0,  r)) * 0.15
-                   + cloudCoverageAt(hitXZ + vec2(0.0, -r)) * 0.15;
-    return clamp(coverage * u_cloudShadowStrength, 0.0, 1.0);
-}
 
 // ---: exposure / irradiance transfer ---
 // The diffuse BRDF below divides albedo by PI (kD * albedo / PI), the
@@ -1359,7 +1260,9 @@ void main() {
         vec3 light = min(vec3(mix(0.06, 1.0, water_daylight(u_waterSky, u_sun.direction))),
                          u_waterLight);
         Lo = vec3(0.0);
-        ambient = distant_water(V, u_sun.direction, u_sun.color, u_waterSky, light,
+        light *= 1.0 - 0.65 * cloud_shadow;
+        ambient = distant_water(V, u_sun.direction, u_sun.color * (1.0 - cloud_shadow),
+                                u_waterSky, light,
                                 WATER_SHALLOW, WATER_DEEP, WATER_REFLECTION);
     }
 

@@ -597,6 +597,24 @@ struct CascadeGrid {
     }
 };
 
+void ProjectWaterGrid(const Systems::SHIELD_WorldSystem& world,
+                      const Chunk& source,
+                      int resolution,
+                      WaterGridView& grid,
+                      WaterCellRing& ring,
+                      CascadeGrid& projected) {
+    if (!world.get_params().rivers_enabled)
+        return;
+    const auto coords = source.get_coords();
+    const glm::vec2 origin(coords.x * CHUNK_SIZE_X, coords.z * CHUNK_SIZE_Z);
+    const glm::vec2 extent(CHUNK_SIZE_X, CHUNK_SIZE_Z);
+    const glm::vec2 pitch = extent / static_cast<float>(resolution);
+    const Systems::WaterCascade cascade(
+        world.waterfall_sites_for_meshing(), origin - pitch, origin + extent + pitch);
+    if (!cascade.empty())
+        projected.project(cascade, origin, pitch, resolution, grid, ring);
+}
+
 // Surface height at grid corner (corner_x, corner_z), 0..resolution on each
 // axis. The corner is shared by the four cells around it, in this fixed
 // footprint order: (-1,-1), (0,-1), (-1,0), (0,0). Cells beyond this chunk's
@@ -776,6 +794,22 @@ float WaterFilmAtCorner(const WaterGridView& grid,
         }
     }
     return cells > 0.0f ? 1.0f - std::min(depth_sum / (cells * kOpenWaterDepthMm), 1.0f) : 0.0f;
+}
+
+// Older columns without a depth grid use the first corner against generated terrain.
+bool LegacyWaterVisible(const Systems::SHIELD_WorldSystem& world,
+                        const Chunk& source,
+                        int x,
+                        int z,
+                        int resolution,
+                        float corner) {
+    const auto coords = source.get_coords();
+    const float side = static_cast<float>(resolution);
+    const float wx =
+        static_cast<float>(coords.x * CHUNK_SIZE_X) + static_cast<float>(x) * (CHUNK_SIZE_X / side);
+    const float wz =
+        static_cast<float>(coords.z * CHUNK_SIZE_Z) + static_cast<float>(z) * (CHUNK_SIZE_Z / side);
+    return corner - world.GetTerrainHeightAt(wx, wz) > 0.05f;
 }
 
 struct StandingWater {
@@ -2428,6 +2462,46 @@ AddBoundaryTransitionSkirts(Chunk& chunk, int step, TerrainTransitionFaceMask fa
 
 // ===================== NEW WATER MESH GENERATION =====================
 
+std::vector<float> StandingWaterLevels(const Systems::SHIELD_WorldSystem& world,
+                                       const Chunk& source) {
+    const int side = source.current_water_resolution.load(std::memory_order_acquire);
+    if (side > 32 || !HasCompleteWaterGrid(source, side))
+        return {};
+    const auto cells = static_cast<std::size_t>(side * side);
+    const bool have_depth = source.water_depth_mm.size() == cells;
+    std::vector<float> ring_levels;
+    std::vector<std::int32_t> ring_depths;
+    const bool banks = world.get_params().rivers_enabled;
+    if (!have_depth || banks)
+        world.capture_water_mesh_ring(source, side, ring_levels, ring_depths);
+    WaterCellRing ring{&ring_levels, &ring_depths};
+    const WaterGridView original{source.water_level_data, source.water_depth_mm};
+    auto grid = original;
+    CascadeGrid projected;
+    ProjectWaterGrid(world, source, side, grid, ring, projected);
+    std::vector<float> levels(cells, SEA_LEVEL);
+    for (int z = 0; z < side; ++z) {
+        for (int x = 0; x < side; ++x) {
+            const auto index = static_cast<std::size_t>(z * side + x);
+            if (!have_depth) {
+                const float level = grid.water_level_data[index];
+                if (std::isfinite(level)) {
+                    const float corner = SampleChunkWaterLevel(grid, x, z, side, level, ring);
+                    if (LegacyWaterVisible(world, source, x, z, side, corner))
+                        levels[index] = level;
+                }
+                continue;
+            }
+            auto water = StandingWaterAt(grid, original, x, z, side, ring);
+            if (!water && banks)
+                water = BankWaterAt(grid, original, x, z, side, ring);
+            if (water)
+                levels[index] = water->level;
+        }
+    }
+    return levels;
+}
+
 void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                        const Systems::SHIELD_WorldSystem& world_system,
                        Chunk& chunk) {
@@ -2470,7 +2544,6 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
         chunk.get_coords() * IVec3(CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z);
     const Vec3 normal = {0.0f, 1.0f, 0.0f}; // Water surface normal is always up
     const u32 water_mat_id = static_cast<u32>(MaterialType::Water);
-    constexpr float kMinRenderableWaterDepth = 0.05f;
     //  fix: cull on the ACTUAL standing depth (water_depth_mm, which terraform edits update), NOT
     // on (water_level - GetTerrainHeightAt). GetTerrainHeightAt is pure worldgen and is blind to
     // runtime digs, so water filling a CARVED basin (its surface below the original worldgen
@@ -2501,16 +2574,7 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
     // Still ponds keep their level rim; only river sheets run out across a bank.
     const bool draw_banks = have_depth && world_system.get_params().rivers_enabled;
     CascadeGrid projected;
-    if (world_system.get_params().rivers_enabled) {
-        const glm::vec2 origin(chunk_base_pos.x, chunk_base_pos.z);
-        const glm::vec2 pitch(cell_width_x, cell_width_z);
-        const Systems::WaterCascade cascade(world_system.waterfall_sites_for_meshing(),
-                                            origin - pitch,
-                                            origin + glm::vec2(CHUNK_SIZE_X, CHUNK_SIZE_Z) + pitch);
-        if (!cascade.empty()) {
-            projected.project(cascade, origin, pitch, resolution, water_source, ring);
-        }
-    }
+    ProjectWaterGrid(world_system, source, resolution, water_source, ring, projected);
 
     const auto add_quad =
         [&](int x, int z, float water_h00, float water_h10, float water_h01, float water_h11) {
@@ -2589,11 +2653,6 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
                 continue;
             }
             // Get the water surface heights at the four corners of this water grid cell
-            float world_x0 =
-                static_cast<float>(chunk_base_pos.x) + static_cast<float>(x) * cell_width_x;
-            float world_z0 =
-                static_cast<float>(chunk_base_pos.z) + static_cast<float>(z) * cell_width_z;
-
             float water_h00 = SampleChunkWaterLevel(water_source, x, z, resolution, surface, ring);
             float water_h10 =
                 SampleChunkWaterLevel(water_source, x + 1, z, resolution, surface, ring);
@@ -2611,10 +2670,10 @@ void GenerateWaterMesh(const Systems::WaterSystem& water_system,
             // the legacy worldgen-height test only if the depth array is unavailable.
             bool renderable;
             if (have_depth) {
-                renderable = water_source.water_depth_mm[cell_index] > kMinRenderableWaterDepthMm;
+                renderable =
+                    StandingWaterAt(water_source, unprojected, x, z, resolution, ring).has_value();
             } else {
-                renderable = (water_h00 - world_system.GetTerrainHeightAt(world_x0, world_z0)) >
-                             kMinRenderableWaterDepth;
+                renderable = LegacyWaterVisible(world_system, source, x, z, resolution, water_h00);
             }
             if (renderable) {
                 add_quad(x, z, water_h00, water_h10, water_h01, water_h11);

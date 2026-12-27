@@ -80,7 +80,7 @@ bool FullscreenDevice::plan_water_items(const WaterDraw& draw,
 
 bool FullscreenDevice::plan_water(const WaterDraw& draw, ITexture* visibility, Steps& steps) {
     auto* program = lookup(programs_, draw.program);
-    if (!program || draw.textures.size() != 6)
+    if (!program || draw.textures.size() != 7)
         return refuse("the water program or its images are not registered");
     if (!set_parameters(*program, draw.write))
         return false;
@@ -156,7 +156,7 @@ WaterResult FullscreenDevice::draw_water(const WaterDraw& draw) {
     }
     // The pattern is generated just before the water samples it.
     const auto* generator = images_.find(draw.caustics.target);
-    if (draw.caustics.target && (!generator || !generator->color || draw.textures.size() != 6 ||
+    if (draw.caustics.target && (!generator || !generator->color || draw.textures.size() != 7 ||
                                  texture(draw.textures[4].texture) != generator->color.RawPtr())) {
         refuse("the caustics pattern must be the fifth sampled image");
         return {};

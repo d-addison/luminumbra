@@ -496,7 +496,7 @@ bool ScenarioRunnerImpl::onPreRenderFoliage() {
         foliage->set_wind(glm::vec2(phase == 2 ? FoliageVisualProfile::windy_input : 0.0f, 0.0f));
         foliage->set_evidence_frame(scenario_frame_count + 1, phase);
         // Build the per-chunk scatter inputs from the visible chunks.
-        Luminumbra::Client::ScenarioHarness::FoliageScatterContext ctx{world_system};
+        Luminumbra::Client::ScenarioHarness::FoliageScatterContext ctx{world_system, true};
         std::vector<Luminumbra::Rendering::FoliagePass::ChunkScatter> chunk_scatter;
         const auto& renderable = world_system->get_renderable_chunks();
         chunk_scatter.reserve(renderable.size());

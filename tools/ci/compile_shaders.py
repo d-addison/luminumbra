@@ -1011,7 +1011,7 @@ def main() -> int:
         sources = inventory(args.root)
         units = compile_units(sources)
         programs = link_programs(
-            units, read_source(REPO_ROOT / "test/rendering/render_smoke_test.cpp"),
+            units, read_source(REPO_ROOT / "test/rendering/pipeline_program_specs.h"),
             read_source(REPO_ROOT / "src/luminumbra_client/rendering/PassShaderLayouts.cpp"))
         failures = []
         for unit in units:

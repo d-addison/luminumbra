@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // Forward declarations
 namespace Luminumbra {
@@ -58,6 +59,11 @@ constexpr std::size_t WaterRingIndex(int resolution, int cell_x, int cell_z) {
     }
     return kNoWaterRingCell;
 }
+
+// Owner-thread snapshot of the horizontal sheet, including river banks and
+// projected falls. Dry cells carry sea level. No references escape to a worker.
+std::vector<float> StandingWaterLevels(const Systems::SHIELD_WorldSystem& world,
+                                       const Chunk& source);
 
 struct TerrainMeshBuildStats {
     std::size_t jobs = 0;

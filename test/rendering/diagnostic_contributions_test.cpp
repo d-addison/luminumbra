@@ -277,7 +277,8 @@ std::string ReferenceLightingSource() {
     for (const std::string name : {"far_world_position.glsl",
                                    "config_constants.gen.glsl",
                                    "gbuffer_finish.glsl",
-                                   "surface_weather.glsl"}) {
+                                   "surface_weather.glsl",
+                                   "cloud_shadow.glsl"}) {
         const std::string directive = "#include \"" + name + "\"";
         const auto include = source.find(directive);
         if (include == std::string::npos) {
@@ -1179,7 +1180,7 @@ TEST(DiagnosticContributions, CaptureOffLightingAndGBufferKeepEveryOriginalByte)
     EXPECT_NE(lighting.find("#ifdef LUMIN_DIAG_CONTRIBUTIONS\n"), std::string::npos);
     // Includes studio reflections, smooth subsurface lobes, local snow coverage, storm lighting,
     // far terrain sun and distant water.
-    EXPECT_EQ(Hash(CaptureOff(lighting)), 0x80f2ec76904df664ULL);
+    EXPECT_EQ(Hash(CaptureOff(lighting)), 0xf38524ce78dc9237ULL);
     // Pin the production source outside additive diagnostic instrumentation. Re-pinned for
     // the matte grass and dry soil roughness floor in terrainSurface, then for the four-lane
     // ground material blend cap, specular AA, per-instance variation, story finishes, distant
@@ -1242,25 +1243,25 @@ void CheckStormContributions(Shader& shader, bool& point_case, const Draw& draw)
     const auto open = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1);
     shader.setInt("u_cloudShadowEnabled", 1);
     shader.setVec3("u_cloudSunDir", glm::vec3(0, 1, 0));
-    shader.setFloat("u_cloudCoverageAmount", 1.0f);
     shader.setFloat("u_cloudShadowStrength", 1.0f);
-    float darkest = open[0];
-    for (int step = 0; step < 12; ++step) {
-        shader.setVec2("u_cloudScrollOffset", 600.0f * static_cast<float>(step), 0.0f);
-        const auto covered = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1);
-        darkest = std::min(darkest, covered[0]);
-        shader.setInt("u_strikeLightCount", 0);
-        EXPECT_EQ(draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1), open);
-        shader.setInt("u_strikeLightCount", 1);
-    }
+    GLuint field = 0;
+    glCreateTextures(GL_TEXTURE_2D, 1, &field);
+    glTextureStorage2D(field, 1, GL_R32F, 1, 1);
+    const float coverage = 0.8f;
+    glClearTexImage(field, 0, GL_RED, GL_FLOAT, &coverage);
+    glBindTextureUnit(15, field);
+    shader.setVec3("u_cloudFieldMap", glm::vec3(-18000, -18000, 1.0f / 36000));
+    const float darkest = draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1)[0];
+    shader.setInt("u_strikeLightCount", 0);
+    EXPECT_EQ(draw(shader, Pass::Lighting, GL_COLOR_ATTACHMENT1), open);
+    glDeleteTextures(1, &field);
     EXPECT_LT(darkest, open[0] - 0.01f);
     EXPECT_GT(darkest, 0.65f * open[0]);
     shader.setInt("u_strikeLightCount", 0);
     shader.setInt("u_cloudShadowEnabled", 0);
     shader.setVec3("u_cloudSunDir", glm::vec3(0, -1, 0));
-    shader.setFloat("u_cloudCoverageAmount", 0.45f);
     shader.setFloat("u_cloudShadowStrength", 0.0f);
-    shader.setVec2("u_cloudScrollOffset", 0.0f, 0.0f);
+    shader.setVec3("u_cloudFieldMap", glm::vec3(0));
 }
 
 template<typename Draw>

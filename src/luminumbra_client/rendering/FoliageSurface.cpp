@@ -1,7 +1,10 @@
 #include "rendering/FoliageSurface.h"
 
 #include "core/FoliageDirectory.h"
+#include "luminumbra_common/core/WaterSeedInputs.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +34,7 @@ bool LoadWorldFoliage(FoliagePass& pass,
                                  data_root / "common/atlas_content.json");
 }
 
-std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
+static std::optional<FoliageScatterInput> TerrainColumn(const Systems::SHIELD_WorldSystem& world,
                                                         const glm::ivec3& coords) {
     static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
     FoliageScatterInput column;
@@ -58,12 +61,115 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
     } else {
         column.density = .3f;
     }
-    const auto& params = world.get_params();
-    if (params.rivers_enabled || params.lakes_enabled) {
-        column.sample_water([&](float x, float z) { return world.WaterLevelAt(x, z); },
-                            world.debug_water_sim_resolution());
-    }
     return column;
+}
+
+// Same centre samples and conservative river remap as the initial mesh. A dry
+// resident column supersedes this fallback just as completely as a wet one.
+static void
+GeneratedWater(const Systems::SHIELD_WorldSystem& world, int side, FoliageScatterInput& column) {
+    if (!world.get_params().rivers_enabled && !world.get_params().lakes_enabled) {
+        column.water.reset();
+        return;
+    }
+    Chunk seed({column.chunk_xz.x, 0, column.chunk_xz.y});
+    HighWaterSeedInputs inputs;
+    ComputeWaterSeedInputs(inputs, seed.get_coords(), side, world);
+    const auto cells = static_cast<std::size_t>(side * side);
+    seed.water_level_data.assign(inputs.rest.begin(), inputs.rest.begin() + side * side);
+    seed.water_depth_mm.resize(cells);
+    const bool remap =
+        world.get_params().rivers_enabled && side != HighWaterSeedInputs::kResolution;
+    if (remap)
+        ComputeConservativeWaterSeedDepths(seed.water_depth_mm, seed.get_coords(), side, world);
+    for (std::size_t i = 0; i < cells; ++i) {
+        if (remap) {
+            const double bed = std::round(static_cast<double>(inputs.terrain[i]) * 1000);
+            seed.water_level_data[i] = static_cast<float>(bed + seed.water_depth_mm[i]) / 1000.f;
+        } else {
+            const double depth = static_cast<double>(inputs.rest[i] - inputs.terrain[i]) * 1000;
+            seed.water_depth_mm[i] =
+                static_cast<std::int32_t>(std::clamp(std::round(depth), 0.0, 2147483647.0));
+        }
+    }
+    seed.current_water_resolution.store(side);
+    seed.has_water_sim.store(true);
+    column.set_water(side, World::MarchingCubes::StandingWaterLevels(world, seed));
+}
+
+void FoliageWaterStamp::refresh(const Systems::SHIELD_WorldSystem& world,
+                                const Chunk* owner,
+                                FoliageScatterInput& column) {
+    // The queried terrain slab may be absent or exactly on a vertical seam.
+    if (!owner) {
+        world.visit_resident_water(
+            column.chunk_xz.x, column.chunk_xz.y, [&](const Chunk& layer) { owner = &layer; });
+    }
+    const Chunk* selected = owner ? &world.column_water_mesh_source(*owner) : nullptr;
+    const int side = selected ? selected->current_water_resolution.load() : 0;
+    const bool live = selected && selected->get_state() != ChunkState::Loading &&
+                      selected->has_water_sim.load() && side > 1 && side <= 32 &&
+                      selected->water_level_data.size() >= static_cast<std::size_t>(side * side);
+    const bool depth =
+        live && selected->water_depth_mm.size() == static_cast<std::size_t>(side * side);
+    const int sim = live ? side : world.debug_water_sim_resolution();
+    const int next = live ? side : (HighWaterSeedInputs::supports_resolution(sim) ? sim : 16);
+    const auto border = owner ? owner->water_mesh_ring_version : 0;
+    const auto version = live ? selected->water_revision() : 0;
+    const auto wake = live ? selected->water_mesh_invalidation_version : 0;
+    if (resident == live && resolution == next && revision == version && ring == border &&
+        has_depth == depth && invalidation == wake && (!live || source.lock().get() == selected))
+        return;
+    if (live) {
+        column.set_water(side, World::MarchingCubes::StandingWaterLevels(world, *selected));
+        source = world.find_streamed_chunk(selected->get_coords());
+    } else {
+        GeneratedWater(world, next, column);
+        source.reset();
+    }
+    resident = live;
+    has_depth = depth;
+    resolution = next;
+    revision = version;
+    ring = border;
+    invalidation = wake;
+}
+
+std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
+                                                        const glm::ivec3& coords) {
+    auto column = TerrainColumn(world, coords);
+    if (column)
+        FoliageWaterStamp{}.refresh(world, world.find_streamed_chunk(coords).get(), *column);
+    return column;
+}
+
+const std::vector<FoliageScatterInput>&
+FoliageColumnCache::update(const Systems::SHIELD_WorldSystem& world,
+                           std::span<Chunk* const> chunks) {
+    ++frame;
+    std::size_t count = 0;
+    for (const auto* chunk : chunks) {
+        if (!chunk)
+            continue;
+        auto [it, inserted] = entries.try_emplace(chunk->get_id());
+        auto& entry = it->second;
+        entry.seen = frame;
+        if (inserted)
+            entry.column = TerrainColumn(world, chunk->get_coords());
+        if (!entry.column)
+            continue;
+        auto& column = *entry.column;
+        entry.water.refresh(world, chunk, column);
+        if (count == visible.size())
+            visible.push_back(column);
+        else if (visible[count].chunk_xz != column.chunk_xz || visible[count].water != column.water)
+            visible[count] = column;
+        ++count;
+    }
+    visible.resize(count);
+    if (entries.size() > 4096)
+        std::erase_if(entries, [this](const auto& item) { return item.second.seen != frame; });
+    return visible;
 }
 
 FoliagePass::SurfaceSample FoliageSurfaceQuery(void* ctx, float world_x, float world_z) {
@@ -76,9 +182,23 @@ FoliagePass::SurfaceSample FoliageSurfaceQuery(void* ctx, float world_x, float w
     Luminumbra::Systems::SHIELD_WorldSystem* ws = fctx->world_system;
     const float h = ws->GetTerrainHeightAt(world_x, world_z);
     s.height = h;
-    if (h <= ws->WaterLevelAt(world_x, world_z) + FoliageWaterGrid::clearance) {
-        s.valid = false;
-        return s;
+    if (!fctx->masked_by_placement) {
+        const auto coords =
+            Systems::SHIELD_WorldSystem::world_to_chunk_coords({world_x, h, world_z});
+        auto& column = fctx->last_column;
+        if (!column || column->chunk_xz != glm::ivec2(coords.x, coords.z)) {
+            column.emplace();
+            column->chunk_xz = {coords.x, coords.z};
+            fctx->water = {};
+        }
+        fctx->water.refresh(*ws, ws->find_streamed_chunk(coords).get(), *column);
+        const float level = column->water ? column->water->at(world_x / CHUNK_SIZE_X - coords.x,
+                                                              world_z / CHUNK_SIZE_Z - coords.z)
+                                          : SEA_LEVEL;
+        if (h <= level + FoliageWaterGrid::clearance) {
+            s.valid = false;
+            return s;
+        }
     }
     // ROOFED-CAVE REJECT (cave bug A): GetTerrainHeightAt is the ANALYTIC heightmap
     // surface and ignores the cave SDF. Where a cavern roof rises above that surface,

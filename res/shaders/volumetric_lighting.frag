@@ -182,9 +182,9 @@ vec4 composeFinalFog(float analyticFog, vec3 inscatter, bool froxelOn,
     if (froxelOn) {
         vec3 fxL = fx.rgb;
         float fxFog = clamp(1.0 - fx.a, 0.0, 1.0);
-        vec3 blended_num = inscatter * fog * fx.a + fxL * fxFog;
+        vec3 blended_num = inscatter * fog * fx.a + fxL;
         float outFog = clamp(fog * fx.a + fxFog, 0.0, 0.94);
-        if (outFog > 1e-4) {
+        if (outFog > 0.0) {
             inscatter = blended_num / outFog;
         }
         fog = outFog;

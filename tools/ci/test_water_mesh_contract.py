@@ -262,8 +262,11 @@ class WaterMeshContract(unittest.TestCase):
     def test_sampling_and_quad_culling_use_one_strict_threshold(self):
         self.assertEqual(self.mesh.count("constexpr std::int32_t kMinRenderableWaterDepthMm"), 1)
         self.assertIn("kMinRenderableWaterDepthMm = 50;", self.mesh)
-        self.assertRegex(self.producer, r"water_source.water_depth_mm\[[^;]+ > "
-                         r"kMinRenderableWaterDepthMm;")
+        self.assertIn("StandingWaterAt(water_source, unprojected, x, z, resolution, ring)",
+                      self.producer)
+        self.assertIn("depth_mm = grid.water_depth_mm[index];", self.sampler)
+        self.assertIn("if (!std::isfinite(level) || depth_mm <= kMinRenderableWaterDepthMm) "
+                      "return std::nullopt;", self.sampler)
         self.assertIn("if (renderable) {", self.producer)
 
     def test_missing_partial_and_fully_wet_grids_preserve_legacy_interpolation(self):

@@ -427,10 +427,10 @@ class TerrainShaderContract(unittest.TestCase):
         pass_source = source("src/luminumbra_client/rendering/passes/GBufferPass.cpp")
         self.assertIn('shader->setInt("u_macroRockOverlay", 1);', pass_source)
         self.assertIn('shader->setInt("u_macroRockOverlay", 0);', pass_source)
-        specs = source("test/rendering/render_smoke_test.cpp")
+        specs = source("test/rendering/pipeline_program_specs.h")
         for vertex in ("g_buffer.vert", "instanced_mesh.vert", "skinned_mesh.vert"):
             self.assertRegex(specs, '"' + re.escape(vertex) + '", "g_buffer.frag"')
-        self.assertIn("LUMINUMBRA_FAR_WORLD_LADDER", specs)
+        self.assertIn("LUMINUMBRA_FAR_WORLD_LADDER", source("test/rendering/render_smoke_test.cpp"))
 
     def test_shader_changes_run_this_registered_suite_on_both_ci_platforms(self):
         spec = importlib.util.spec_from_file_location("terrain_ci_paths", ROOT / "tools/ci/ci_paths.py")

@@ -3187,8 +3187,7 @@ class FrameAttributionWiring(unittest.TestCase):
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")
         self.assertIn("m_foliage_pass->begin_ground_frame();", constructor)
         render = block(pipeline, "void RenderPipeline::render_frame(")
-        self.assertIn("m_prev_time = static_cast<float>(Client::presentation_clock().now(glfwGetTime));",
-                      render)
+        self.assertIn("m_prev_time = m_wall_clock_time;", render)
         self.assertEqual(render.count("m_foliage_pass->begin_ground_frame();"), 1)
         self.assertGreater(render.index("m_foliage_pass->begin_ground_frame();"),
                            render.index("dispatch_stages(camera, deferred_only_capture);"))
@@ -4152,6 +4151,38 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertLess(sample(0.00001), 1e-6)
             self.assertLess(abs(sample(0.020001) - sample(0.019999)), 0.0001)
             self.assertEqual(sample(1.0), 1.0)
+
+    def test_one_projected_cloud_field_serves_every_receiver(self):
+        shaders = ROOT / "res/shaders"
+        renderer = CLIENT / "rendering"
+        pipeline = read(renderer / "RenderPipeline.cpp")
+        self.assertEqual(pipeline.count("m_lighting_pass->prepare_cloud_shadows("), 1)
+        for name in ("foliage", "water"):
+            context = block(pipeline, f"RenderContext RenderPipeline::make_{name}_context(")
+            self.assertIn("ctx.cloud_field = m_frame_lighting_ctx.cloud_field;", context)
+            self.assertIn("ctx.cloud_state = m_cloud_state;", context)
+        for file, point in (("lighting_pass", "FragPos"), ("foliage", "fs_in.worldPos"),
+                            ("water", "fs_in.world_pos")):
+            source = read(shaders / (file + ".frag"))
+            self.assertIn('#include "cloud_shadow.glsl"', source)
+            self.assertEqual(source.count(f"cloudShadow({point})"), 1)
+            self.assertNotIn("cloud_fbm", source)
+        field = read(shaders / "cloud_shadow.glsl")
+        self.assertEqual(field.count("textureLod(u_cloudField,"), 1)
+        self.assertNotIn("noise", field)
+        for file in ("LightingPass", "WaterPass"):
+            source = read(renderer / "passes" / (file + ".cpp"))
+            self.assertIn('"u_cloudField", ctx.cloud_field.texture', source)
+            self.assertIn('"u_cloudFieldMap", ctx.cloud_field.map', source)
+        for backend in ("gl", "diligent"):
+            source = read(renderer / "rhi" / backend / "FoliageDraw.cpp")
+            self.assertIn("draw.inputs.cloud_field.texture", source)
+            self.assertIn('"u_cloudFieldMap"', source)
+        dome = block(read(renderer / "passes/SkyboxPass.cpp"), "void SkyboxPass::execute(")
+        self.assertIn('setVec3("u_cloudEye", camera.Position)', dome)
+        for unused in ("u_cloudShadowStrength", "u_sunIntensity"):
+            self.assertNotIn(unused, dome)
+            self.assertNotIn(unused, read(shaders / "skybox.frag"))
 
     def test_cloud_volume_has_independent_height_and_advects_both_scales(self):
         source = read(ROOT / "res/shaders/skybox.frag")
@@ -6783,7 +6814,7 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
             return value
 
         self.assertEqual(fingerprint(without_guard(self.lighting, "LUMIN_DIAG_CONTRIBUTIONS")),
-                         0x17a912c86bc815e4)
+                         0xf38524ce78dc9237)
         self.assertEqual(fingerprint(without_guard(self.fragment, "LUMIN_DIAG_SURFACE")),
                          0xde49c39dd79be05c)
 
@@ -6887,7 +6918,8 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         import hashlib
         inventory = json.loads(read(ROOT / "test/rendering/shader_scenes/scenes.json"))
         self.assertEqual(set(inventory["regression_inputs"]),
-                         {"res/shaders/froxel_inject.comp", "res/shaders/water.frag",
+                         {"res/shaders/cloud_shadow.comp", "res/shaders/water_motion.vert",
+                          "res/shaders/froxel_inject.comp", "res/shaders/water.frag",
                           "res/shaders/skinned_mesh.vert", "res/shaders/shadow_map.vert",
                           "res/shaders/volumetric_lighting.frag"})
         for path, expected in inventory["regression_inputs"].items():

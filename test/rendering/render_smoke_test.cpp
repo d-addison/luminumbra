@@ -69,6 +69,7 @@
 #include "luminumbra_client/rendering/passes/WaterPass.h"
 #include "luminumbra_client/rendering/passes/WaterfallPass.h"
 #include "luminumbra_client/rendering/rhi/ParityTargets.h"
+#include "luminumbra_client/rendering/rhi/gl/Compute.h"
 #include "luminumbra_client/rendering/rhi/gl/FarVolumeGlBackend.h"
 #include "luminumbra_client/rendering/rhi/gl/FrameBuffers.h"
 #include "luminumbra_client/rendering/rhi/gl/LegacyResources.h"
@@ -83,6 +84,7 @@
 #include "luminumbra_common/world/NearTerrainMeshSnapshot.h"
 #include "luminumbra_common/world/WorldgenDependencySnapshot.h"
 #include "pass_resource_probe.h"
+#include "pipeline_program_specs.h"
 #include "rendering/rhi/WindowHost.h"
 #include "rhi_8_fixture.h"
 #include "rhi_program_probe.h"
@@ -496,13 +498,6 @@ TEST(RenderSmokeTest, LadderImpostorsRequireConfirmedTerrainCoverage) {
         StaticPropSubmission::Refused);
 }
 
-struct ShaderProgramSpec {
-    const char* name;
-    const char* vertex;
-    const char* fragment;
-    const char* geometry = nullptr;
-};
-
 struct ShaderSourceInventoryEntry {
     std::string file;
     std::string stage;
@@ -905,60 +900,6 @@ GLuint LinkProgram(const ShaderProgramSpec& spec) {
     }
 
     return program;
-}
-
-std::vector<ShaderProgramSpec> PipelineProgramSpecs() {
-    // Also consumed by the offline GLSL linker. Keep entries literal so additions
-    // cannot escape its exhaustive registry parser and permutation coverage check.
-    return {
-        {"basic", "basic.vert", "basic.frag"},
-        {"g_buffer", "g_buffer.vert", "g_buffer.frag"},
-        {"instanced_mesh_gbuffer", "instanced_mesh.vert", "g_buffer.frag"},
-        {"skinned_mesh_gbuffer", "skinned_mesh.vert", "g_buffer.frag"},
-        {"lighting_pass", "lighting_pass.vert", "lighting_pass.frag"},
-        {"skybox", "skybox.vert", "skybox.frag"},
-        {"shadow_map", "shadow_map.vert", "shadow_map.frag"},
-        {"ssao", "ssao.vert", "ssao.frag"},
-        {"post", "ssao.vert", "post.frag"},
-        {"ssao_blur", "ssao.vert", "ssao_blur.frag"},
-        {"water", "water.vert", "water.frag"},
-        {"water_motion", "water_motion.vert", "water_motion.frag"},
-        {"rml_ui", "rml.vert", "rml.frag"},
-        {"loading_hologram", "loading_hologram.vert", "loading_hologram.frag"},
-        {"loading_visual", "loading_visual.vert", "loading_visual.frag"},
-        {"volumetric_lighting", "volumetric_lighting.vert", "volumetric_lighting.frag"},
-        {"magical_particles",
-         "magical_particles.vert",
-         "magical_particles.frag",
-         "magical_particles.geom"},
-        {"foliage", "foliage.vert", "foliage.frag"},
-        // Render-optimization (cloud-raymarch-optimization, ): the depth-masked
-        // upsample compositing the reduced-res sky dome into the lighting FBO.
-        {"cloud_composite", "ssao.vert", "cloud_composite.frag"},
-        // Render-optimization (ssao-gtao): XeGTAO horizon-slice AO variant.
-        {"ssao_gtao", "ssao.vert", "ssao_gtao.frag"},
-        // Render-optimization (ssao-gtao ): joint-bilateral AO upsample.
-        {"ssao_bilateral_upsample", "ssao.vert", "ssao_bilateral_upsample.frag"},
-        // Fidelity: screen-space crepuscular rays (god rays).
-        {"god_rays", "ssao.vert", "god_rays.frag"},
-        {"tree_impostor", "tree_impostor.vert", "tree_impostor.frag"},
-        {"static_asset", "static_asset.vert", "static_asset.frag"},
-        {"shadow_tint", "shadow_tint.vert", "shadow_tint.frag"},
-        {"plant_procgen", "plant_procgen.vert", "plant_procgen.frag"},
-        {"waterfall", "basic.vert", "waterfall.frag"},
-        {"caustics_generator", "lighting_pass.vert", "caustics_generator.frag"},
-        {"taau_resolve", "ssao.vert", "taau_resolve.frag"},
-        {"glass_oit", "glass_oit.vert", "glass_oit.frag"},
-        {"glass_oit_resolve", "volumetric_lighting.vert", "glass_oit_resolve.frag"},
-        {"aerial_perspective", "ssao.vert", "volumetric_lighting.frag"},
-        {"lightning_overlay", "lightning_overlay.vert", "lightning_overlay.frag"},
-        {"weather_overlay", "ssao.vert", "weather_system.frag"},
-        {"debug_view", "fullscreen_tri.vert", "debug_view.frag"},
-        {"decal_box", "decal_box.vert", "decal_box.frag"},
-        {"scent_decal", "fullscreen_tri.vert", "scent_decal.frag"},
-        // The live particle path omits geometry; retain both registered pipelines.
-        {"magical_particles_billboards", "magical_particles.vert", "magical_particles.frag"},
-    };
 }
 
 // The offline linker's program manifest (tools/ci/compile_shaders.py reads the same file).
@@ -2130,7 +2071,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 78u);
+    EXPECT_EQ(linked, 79u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -4634,102 +4575,6 @@ void main() {
     glDeleteProgram(program);
 }
 
-TEST(RenderSmokeTest, GrassAndTerrainSampleTheSameProjectedCloudShadow) {
-    HiddenGlContext context;
-    if (!context.ready())
-        GTEST_SKIP() << context.error();
-    std::array<GLuint, 2> programs{};
-    for (int path = 0; path < 2; ++path) {
-        const std::string source = ReadTextFile(SourceRoot() / "res/shaders" /
-                                                (path ? "foliage.frag" : "lighting_pass.frag"));
-        const auto begin = source.find(path ? "float fol_cloud_hash" : "float cloud_hash");
-        const auto end = source.find(path ? "void main()" : "// ---: exposure", begin);
-        ASSERT_NE(begin, std::string::npos);
-        ASSERT_NE(end, std::string::npos);
-        // Compile the actual production sampling functions, exposing their numerical result
-        // before the different terrain/blade BRDFs and tone curves obscure spatial agreement.
-        std::string probe = R"(#version 450 core
-out vec4 FragColor;
-uniform int u_cloudShadowEnabled;
-uniform vec2 u_cloudScrollOffset;
-uniform float u_cloudCoverageAmount, u_cloudBiomeVariation;
-uniform float u_cloudPlaneHeight, u_cloudShadowStrength;
-uniform vec3 u_cloudSunDir, u_probeOrigin;
-)";
-        probe += source.substr(begin, end - begin);
-        probe += "\nvoid main() { float shadow = ";
-        probe += path ? "fol_cloudShadow" : "cloudShadow";
-        probe += R"((u_probeOrigin + vec3(gl_FragCoord.x * 137.0, 0, gl_FragCoord.x * 71.0));
-FragColor = vec4(shadow, shadow, shadow, 1); })";
-        GLuint fragment = glCreateShader(GL_FRAGMENT_SHADER);
-        const char* text = probe.c_str();
-        glShaderSource(fragment, 1, &text, nullptr);
-        glCompileShader(fragment);
-        GLint compiled = GL_FALSE;
-        glGetShaderiv(fragment, GL_COMPILE_STATUS, &compiled);
-        ASSERT_EQ(compiled, GL_TRUE) << GetShaderInfoLog(fragment);
-        const GLuint vertex =
-            CompileShader(SourceRoot() / "res/shaders/ssao.vert", GL_VERTEX_SHADER);
-        programs[static_cast<std::size_t>(path)] = glCreateProgram();
-        glAttachShader(programs[static_cast<std::size_t>(path)], vertex);
-        glAttachShader(programs[static_cast<std::size_t>(path)], fragment);
-        glLinkProgram(programs[static_cast<std::size_t>(path)]);
-        glDeleteShader(vertex);
-        glDeleteShader(fragment);
-        GLint linked = GL_FALSE;
-        glGetProgramiv(programs[static_cast<std::size_t>(path)], GL_LINK_STATUS, &linked);
-        ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(programs[static_cast<std::size_t>(path)]);
-    }
-    FullscreenFloatProbe probe;
-    float largest_shadow = 0, largest_difference = 0;
-    for (float coverage : {0.2f, 0.7f, 1.0f}) {
-        for (const glm::vec2 scroll : {glm::vec2(0), glm::vec2(1837, -729)}) {
-            for (int condition = 0; condition < 4; ++condition) {
-                std::array<std::array<glm::vec4, FullscreenFloatProbe::width>, 2> samples{};
-                for (int path = 0; path < 2; ++path) {
-                    const GLuint program = programs[static_cast<std::size_t>(path)];
-                    glUseProgram(program);
-                    glUniform1i(glGetUniformLocation(program, "u_cloudShadowEnabled"),
-                                condition != 1);
-                    glUniform2f(
-                        glGetUniformLocation(program, "u_cloudScrollOffset"), scroll.x, scroll.y);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), coverage);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudBiomeVariation"), 0.1f);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900);
-                    glUniform1f(glGetUniformLocation(program, "u_cloudShadowStrength"), 0.8f);
-                    glUniform3f(glGetUniformLocation(program, "u_cloudSunDir"),
-                                -0.6f,
-                                condition == 2 ? 0.0f : -0.8f,
-                                0);
-                    glUniform3f(glGetUniformLocation(program, "u_probeOrigin"),
-                                -2500,
-                                condition == 3 ? 950.0f : 17.0f,
-                                -1400);
-                    samples[static_cast<std::size_t>(path)] = probe.draw();
-                }
-                for (int i = 0; i < FullscreenFloatProbe::width; ++i) {
-                    largest_difference =
-                        std::max(largest_difference,
-                                 std::abs(samples[0][static_cast<std::size_t>(i)].r -
-                                          samples[1][static_cast<std::size_t>(i)].r));
-                    largest_shadow =
-                        std::max(largest_shadow, samples[0][static_cast<std::size_t>(i)].r);
-                    if (condition != 0) {
-                        EXPECT_FLOAT_EQ(samples[0][static_cast<std::size_t>(i)].r, 0);
-                        EXPECT_FLOAT_EQ(samples[1][static_cast<std::size_t>(i)].r, 0);
-                    }
-                }
-            }
-        }
-    }
-    EXPECT_GT(largest_shadow, 0.3f) << "the comparison must sample actual cloud cores";
-    EXPECT_LT(largest_difference, 0.002f)
-        << "grass and terrain must share shadow position and penumbra";
-    EXPECT_EQ(glGetError(), GL_NO_ERROR);
-    for (GLuint program : programs)
-        glDeleteProgram(program);
-}
-
 // Returns the text of `name` up to `next` in a production shader, or an empty string.
 std::string ShaderSpan(const std::string& file, const char* name, const char* next) {
     const std::string source = ReadTextFile(SourceRoot() / "res/shaders" / file);
@@ -4759,15 +4604,191 @@ void CompileSkyProbeSource(const std::string& probe, GLuint& program) {
     ASSERT_EQ(linked, GL_TRUE) << GetProgramInfoLog(program);
 }
 
+TEST(RenderSmokeTest, GrassAndTerrainSampleTheSameProjectedCloudShadow) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    LightingPass lighting;
+    lighting.init_shader(SourceRoot());
+    const glm::vec3 eye(-512, 36, 200);
+    CloudRenderState cloud;
+    cloud.sun_travel_dir = {-0.6f, -0.8f, 0};
+    cloud.biome_variation = 0.1f;
+    cloud.shadow_strength = 0.8f;
+    EXPECT_FALSE(lighting.prepare_cloud_shadows(cloud, eye).texture);
+    cloud.enabled = cloud.shadow_enabled = true;
+
+    // Compare the real compute texture at lattice centers to an independent
+    // five-tap projection through the shipping sky density function.
+    std::string source = R"(#version 450 core
+out vec4 FragColor;
+uniform vec2 u_cloudScrollOffset;
+uniform float u_cloudCoverageAmount, u_cloudBiomeVariation, u_height;
+#define cloudCoverageAt skyCoverage
+)";
+    source += ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT");
+    source += "\n#undef cloudCoverageAt\n";
+    source += ReadTextFile(SourceRoot() / "res/shaders/cloud_shadow.glsl");
+    source += R"(
+void main() {
+    vec2 cell = vec2(87.5, 106.5) + floor(gl_FragCoord.x) * vec2(11, 7);
+    vec2 hit = u_cloudFieldMap.xy + cell * 70.0;
+    vec3 receiver = vec3(hit.x - 0.75 * (900.0 - u_height), u_height, hit.y);
+    vec2 x = vec2(70, 0), z = vec2(0, 70);
+    float expected = 0.40 * skyCoverage(hit)
+        + 0.15 * (skyCoverage(hit + x) + skyCoverage(hit - x)
+                + skyCoverage(hit + z) + skyCoverage(hit - z));
+    FragColor = vec4(cloudShadow(receiver), expected * 0.8, 0, 1);
+})";
+    GLuint program = 0;
+    CompileSkyProbeSource(source, program);
+    ASSERT_NE(program, 0u);
+    FullscreenFloatProbe probe;
+    float peak = 0.0f;
+    for (float coverage : {0.2f, 0.7f, 1.0f}) {
+        cloud.coverage_amount = coverage;
+        for (const glm::vec2 scroll : {glm::vec2(0), glm::vec2(1837, -729)}) {
+            cloud.scroll_offset = scroll;
+            const auto field = lighting.prepare_cloud_shadows(cloud, eye);
+            ASSERT_TRUE(field.texture);
+            EXPECT_FLOAT_EQ(field.map.z, 1.0f / 35840);
+            const auto texture =
+                Rhi::Gl::sampled_image_name(field.texture, Rhi::ViewDimension::Image2D);
+            ASSERT_NE(texture, 0u);
+            GLint filter = 0;
+            glGetTextureParameteriv(texture, GL_TEXTURE_MAG_FILTER, &filter);
+            EXPECT_EQ(filter, GL_LINEAR);
+            cloud.scroll_offset.x += 3.5f;
+            const auto reused = lighting.prepare_cloud_shadows(cloud, eye, true);
+            EXPECT_EQ(reused.texture, field.texture);
+            EXPECT_FLOAT_EQ(reused.map.x, field.map.x - 3.5f);
+            EXPECT_FALSE(lighting.prepare_cloud_shadows(cloud, eye + glm::vec3(800), true).texture);
+
+            glBindTextureUnit(15, texture);
+            glUseProgram(program);
+            const auto loc = [&](const char* name) {
+                return glGetUniformLocation(program, name);
+            };
+            glUniform3fv(loc("u_cloudFieldMap"), 1, glm::value_ptr(field.map));
+            glUniform2f(loc("u_cloudScrollOffset"), scroll.x, scroll.y);
+            glUniform1f(loc("u_cloudCoverageAmount"), coverage);
+            glUniform1f(loc("u_cloudBiomeVariation"), cloud.biome_variation);
+            glUniform1f(loc("u_cloudPlaneHeight"), cloud.plane_height);
+            glUniform1f(loc("u_cloudShadowStrength"), cloud.shadow_strength);
+            for (int condition = 0; condition < 4; ++condition) {
+                glUniform1i(loc("u_cloudShadowEnabled"), condition != 1);
+                glUniform3f(loc("u_cloudSunDir"), -0.6f, condition == 2 ? 0.0f : -0.8f, 0);
+                glUniform1f(loc("u_height"), condition == 3 ? 950.0f : 17.0f);
+                for (const auto sample : probe.draw()) {
+                    EXPECT_NEAR(sample.r, condition == 0 ? sample.g : 0.0f, 0.002f);
+                    peak = std::max(peak, sample.r);
+                }
+            }
+        }
+    }
+    EXPECT_GT(peak, 0.3f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, MovingEyeReproducesFrozenGrassWavesAndBillboards) {
+    HiddenGlContext context;
+    if (!context.ready())
+        GTEST_SKIP() << context.error();
+    GLuint vao = 0, buffer = 0;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 8 * sizeof(float), nullptr, GL_STREAM_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+    glEnable(GL_RASTERIZER_DISCARD);
+    for (const std::string file : {"foliage.vert", "water_motion.vert", "tree_impostor.vert"}) {
+        SCOPED_TRACE(file);
+        const bool water = file == "water_motion.vert";
+        const bool tree = file == "tree_impostor.vert";
+        const GLuint vertex = CompileShader(SourceRoot() / "res/shaders" / file, GL_VERTEX_SHADER);
+        ASSERT_NE(vertex, 0u);
+        const GLuint program = glCreateProgram();
+        glAttachShader(program, vertex);
+        const char* varyings[]{tree    ? "vCurrClip"
+                               : water ? "VS_OUT.world_pos"
+                                       : "VS_OUT.currClip",
+                               tree    ? "vPrevClip"
+                               : water ? "VS_OUT.prev_wave_world_pos"
+                                       : "VS_OUT.prevClip"};
+        glTransformFeedbackVaryings(program, 2, varyings, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(program);
+        glDeleteShader(vertex);
+        GLint linked = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        ASSERT_TRUE(linked) << GetProgramInfoLog(program);
+        glUseProgram(program);
+        const auto loc = [&](const char* name) {
+            return glGetUniformLocation(program, name);
+        };
+        // Identity projections isolate deformation. Keep model, vertex and time fixed.
+        for (const auto* name : {"u_model",
+                                 "u_view",
+                                 "u_projection",
+                                 "u_proj",
+                                 "u_unjittered_view_proj",
+                                 "u_current_view_proj",
+                                 "u_prev_view_proj"})
+            SetMat4Identity(program, name);
+        if (tree) {
+            const glm::mat4 model(1);
+            for (int i = 0; i < 4; ++i)
+                glVertexAttrib4fv(static_cast<GLuint>(i), glm::value_ptr(model[i]));
+            glUniform1f(loc("u_radius"), 2);
+        } else if (water) {
+            glVertexAttrib3f(0, 0, 0, 0);
+            glVertexAttrib3f(1, 0, 1, 0);
+            glUniform1f(loc("u_wave_scale"), 1);
+        } else {
+            glVertexAttrib3f(0, 0, 0, 0);
+            glVertexAttrib2f(1, 0.1f, 1);
+            glVertexAttrib4f(2, 1, 1, 1, 1);
+            glVertexAttrib2f(3, 0.3f, 0.1f);
+            glUniform1f(loc("u_swayAmplitude"), 1);
+            glUniform1f(loc("u_fadeStart"), 60);
+            glUniform1f(loc("u_fadeEnd"), 140);
+        }
+        glUniform3f(loc(water ? "u_prev_camera_pos" : "u_prevCameraPos"), 0, 0, 40);
+        const auto capture = [&](float x, float z) {
+            glUniform3f(loc(water ? "u_camera_pos" : "u_cameraPos"), x, 0, z);
+            glBeginTransformFeedback(GL_POINTS);
+            glDrawArrays(GL_POINTS, 2, 1);
+            glEndTransformFeedback();
+            std::array<float, 8> pair{};
+            glGetNamedBufferSubData(buffer, 0, (water ? 6 : 8) * sizeof(float), pair.data());
+            return pair;
+        };
+        const auto first = capture(0, 40);
+        const auto next = capture(120, 0);
+        float change = 0;
+        for (std::size_t i = 0; i < 3; ++i) {
+            EXPECT_NEAR(first[i], next[i + (water ? 3u : 4u)], 1e-5f);
+            change = std::max(change, std::abs(first[i] - next[i]));
+        }
+        EXPECT_GT(change, 0.001f);
+        glDeleteProgram(program);
+    }
+    glDisable(GL_RASTERIZER_DISCARD);
+    glDeleteBuffers(1, &buffer);
+    glDeleteVertexArrays(1, &vao);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 // Compiles the production sky dome noise (hash, noise, fbm, cloudCoverageAt) and aurora,
-// the two other copies of the cloud field hash, and a probe main() into one program
+// the compute copy of the cloud field hash, and a probe main() into one program
 // drawn by FullscreenFloatProbe.
 void CompileSkyDomeProbe(const std::string& probeMain, GLuint& program) {
-    const std::array<std::string, 4> spans = {
+    const std::array<std::string, 3> spans = {
         ShaderSpan("skybox.frag", "float hash(vec2 p)", "// sample the sky-view LUT"),
         ShaderSpan("skybox.frag", "vec3 renderAurora(", "// Legacy authored gradient"),
-        ShaderSpan("lighting_pass.frag", "float cloud_hash(vec2 p)", "float cloud_noise("),
-        ShaderSpan("foliage.frag", "float fol_cloud_hash(vec2 p)", "float fol_cloud_noise(")};
+        ShaderSpan("cloud_shadow.comp", "float cloud_hash(vec2 p)", "float cloud_noise(")};
     std::string probe = R"(#version 450 core
 out vec4 FragColor;
 const float PI_SKY = 3.14159265359;
@@ -4885,7 +4906,7 @@ TEST(RenderSmokeTest, SkyCloudFieldHashDependsOnlyOnTheLatticeCell) {
 void main() {
     float pixel = floor(gl_FragCoord.x);
     vec2 corner = vec2(pixel * 131.0 + u_probe.x, pixel * -97.0 + u_probe.y);
-    FragColor = vec4(hash(corner), cloud_hash(corner), fol_cloud_hash(corner),
+    FragColor = vec4(hash(corner), cloud_hash(corner), cloud_hash(corner + u_probe.zw),
                      hash(corner + u_probe.zw));
 })",
                         program);
@@ -6874,8 +6895,9 @@ TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
             const float peak = std::max({veil.r, veil.g, veil.b});
             // The shader thins mist as the sun climbs, so only the lowest sun is dense.
             EXPECT_GT(veil.a, 0.15f) << "the scene must exercise mist";
-            if (height < 0.3f)
+            if (height < 0.3f) {
                 EXPECT_NEAR(veil.a, .55f, .001f) << "only the valley contribution is capped";
+            }
             EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
             EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g
                                   << ", sun height " << height;
@@ -18223,7 +18245,7 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
     capture.Init(false);
     ASSERT_FALSE(HasFatalFailure());
     const auto sun = ComputeSunGeometry(.5f, -kSeasonalTiltAmplitude);
-    const auto toward = -ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction).direction;
+    const auto toward = -ComputeMoonGeometry(sun.direction).direction;
     // Even in winter (the lowest midnight moon), its lower limb is above
     // both default timelapse frusta. Include the full five-degree soft limb.
     for (const auto& view : {Luminumbra::TimelapseVista::GroveFraming(glm::vec3(0)),

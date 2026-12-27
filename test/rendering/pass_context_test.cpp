@@ -580,6 +580,14 @@ TEST(PassContext, LightingAndSkyboxKnownAndExternalEntriesAreEquivalent) {
     const auto original = dome(false);
     ctx.time_seconds += 1.f;
     EXPECT_EQ(original, dome(true));
+    ctx.sun.intensity += .25f;
+    EXPECT_EQ(original, dome(true));
+    ctx.cloud_state.shadow_strength += .25f;
+    EXPECT_EQ(original, dome(true));
+    camera.Position.x += 512;
+    dome(false);
+    camera.Position.y += 100;
+    dome(false);
     ctx.cloud_state.scroll_offset.x += .01f;
     dome(false);
     camera.Zoom += 1.f;

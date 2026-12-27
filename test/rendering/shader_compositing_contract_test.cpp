@@ -721,6 +721,7 @@ TEST(FarWorldFogContract, FinalFadeFollowsBothCapsAndKeepsUnderwaterSeparate) {
     const auto compose = ExtractBlock(source, "vec4 composeFinalFog(");
     ExpectContains(compose, "float fog = min(analyticFog, 0.94);");
     ExpectContains(compose, "float outFog = clamp(fog * fx.a + fxFog, 0.0, 0.94);");
+    ExpectContains(compose, "vec3 blended_num = inscatter * fog * fx.a + fxL;");
     const auto fade = compose.find("float finalTransmittance");
     ASSERT_NE(fade, std::string::npos);
     EXPECT_LT(compose.find("fog = outFog;"), fade);
@@ -811,8 +812,12 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
     const std::string source = ReadShader("res/shaders/skybox.frag");
     ASSERT_FALSE(source.empty());
 
-    ExpectContains(source, "float lowCov = cloudCoverageAt(viewDir.xz * tEnter)");
-    ExpectContains(source, "float highCov = cloudCoverageAt(viewDir.xz * tExit)");
+    ExpectContains(source, "float lowCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tEnter)");
+    ExpectContains(source, "float highCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tExit)");
+    ExpectContains(source, "float toBase = cloudSlabBottom() - u_cloudEye.y;");
+    ExpectContains(source, "(cloudSlabTop() - u_cloudEye.y)");
+    ExpectContains(source, "vec3 p = u_cloudEye + viewDir * t;");
+    ExpectContains(source, "vec3 deckBase = u_cloudEye + viewDir * deckDistance");
     ExpectContains(source, "midCov = max(midCov, max(lowCov, highCov))");
     ExpectContains(source, "float stormGate = 1.0 - smoothstep(0.05, 0.35, u_stormSkyFloor)");
     ExpectContains(source, "overcastGate * stormGate");

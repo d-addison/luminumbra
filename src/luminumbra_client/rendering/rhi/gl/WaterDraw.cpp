@@ -356,7 +356,7 @@ WaterResult Gl::draw_water(const WaterDraw& draw,
     const auto generator = Resources::name(draw.resources, generation.target);
     const auto quad = Resources::name(draw.resources, generation.quad);
     const auto program = program_name(draw.program);
-    if (!program || inputs.size() != 6 || (draw.target && !scene) || (draw.depth && !depth))
+    if (!program || inputs.size() != 7 || (draw.target && !scene) || (draw.depth && !depth))
         return {};
     bool active = false;
     for (const auto& item : draw.items) {

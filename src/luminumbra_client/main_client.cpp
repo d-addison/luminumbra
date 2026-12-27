@@ -1180,75 +1180,10 @@ static void UpdateFoliageScatter(ClientAppContext& g_app,
                 wind_xz = biome.wind(wind->SampleWind(position), storm);
             }
             foliage->set_wind(wind_xz);
-            Luminumbra::Rendering::FoliageScatterContext fol_ctx{fol_ws};
+            Luminumbra::Rendering::FoliageScatterContext fol_ctx{fol_ws, true};
             const auto _rb_scatter_t0 = std::chrono::steady_clock::now(); // Scatter-build timing.
-            // the scatter build (a GetTerrainHeightAt + BiomeIdAt per
-            // renderable chunk) was the frame's BIGGEST CPU cost (~5.3 ms) yet it's
-            // a pure function of the renderable-chunk SET — independent of
-            // camera/time. Cache it; rebuild only when that set changes (cheap
-            // coord-XOR signature vs the expensive per-chunk terrain sampling).
-            // rebuild_instances still runs every frame (camera LOD/fade), so
-            // foliage stays camera-responsive. Gated OFF while any scenario is
-            // active so every gate rebuilds byte-exact (mirrors the readback gating
-            // above) — zero gate/determinism impact.
-            const auto& fol_renderable = fol_ws->renderable_chunks_view();
-            std::uint64_t scatter_sig = fol_renderable.size();
-            for (const Luminumbra::Chunk* chunk : fol_renderable) {
-                if (chunk == nullptr) {
-                    continue;
-                }
-                const Luminumbra::IVec3 c = chunk->get_coords();
-                scatter_sig = scatter_sig * 1099511628211ull ^
-                              (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.x)) |
-                               (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.z)) << 21) |
-                               (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.y)) << 42));
-            }
-            const bool scatter_rebuild = (scenario_config.active() && !g_app.capture.play_paths) ||
-                                         scatter_sig != g_app.foliage.cachedScatterSig;
-            if (scatter_rebuild) {
-                // Cache height admission, placement seed and shared biome
-                // corners by chunk id. Only newly streamed chunks need sampling.
-                g_app.foliage.cachedScatter.clear();
-                g_app.foliage.cachedScatter.reserve(fol_renderable.size());
-                for (const Luminumbra::Chunk* chunk : fol_renderable) {
-                    if (chunk == nullptr) {
-                        continue;
-                    }
-                    const Luminumbra::ChunkID id = chunk->get_id();
-                    auto it = g_app.foliage.scatterByChunk.find(id);
-                    if (it == g_app.foliage.scatterByChunk.end()) {
-                        FoliageScatterEntry entry{};
-                        if (const auto column = Luminumbra::Rendering::FoliageScatterColumn(
-                                *fol_ws, chunk->get_coords())) {
-                            entry.accepted = true;
-                            entry.scatter = *column;
-                        }
-                        it = g_app.foliage.scatterByChunk.emplace(id, entry).first;
-                    }
-                    if (it->second.accepted) {
-                        g_app.foliage.cachedScatter.push_back(it->second.scatter);
-                    }
-                }
-                g_app.foliage.cachedScatterSig = scatter_sig;
-                // Bound the cache: drop entries no longer renderable once it grows
-                // large.
-                if (g_app.foliage.scatterByChunk.size() > 4096) {
-                    std::unordered_set<Luminumbra::ChunkID> live;
-                    live.reserve(fol_renderable.size());
-                    for (const Luminumbra::Chunk* ch : fol_renderable) {
-                        if (ch) {
-                            live.insert(ch->get_id());
-                        }
-                    }
-                    for (auto pit = g_app.foliage.scatterByChunk.begin();
-                         pit != g_app.foliage.scatterByChunk.end();) {
-                        pit = live.count(pit->first) ? std::next(pit)
-                                                     : g_app.foliage.scatterByChunk.erase(pit);
-                    }
-                }
-            }
-            const std::vector<Luminumbra::Rendering::FoliagePass::ChunkScatter>& chunk_scatter =
-                g_app.foliage.cachedScatter;
+            const auto& chunk_scatter =
+                g_app.foliage.columns.update(*fol_ws, fol_ws->renderable_chunks_view());
             rb_scatter_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - _rb_scatter_t0)
                                 .count();                             //
@@ -4158,9 +4093,7 @@ int main(int argc, char* argv[]) {
         renderPipeline.set_lightning_state({});
         g_app.interactions = {};
         g_app.foliage.loaded = false;
-        g_app.foliage.cachedScatter.clear();
-        g_app.foliage.scatterByChunk.clear();
-        g_app.foliage.cachedScatterSig = ~0ull;
+        g_app.foliage.columns = {};
         // A real world replaces the  menu-backdrop world; stop the menu-branch from
         // rendering with the (now game-owned) camera/world.
         g_app.menu.menu_backdrop_active = false;

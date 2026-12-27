@@ -44,6 +44,8 @@ struct WaterMotionParameters {
     glm::vec2 flow_velocity{0.0f};
     bool history_valid = false;
     bool surface_servable = true;
+    glm::vec3 eye{0.0f};
+    glm::vec3 prev_eye = eye;
 };
 
 struct GerstnerWaveSpec {
@@ -146,14 +148,20 @@ inline glm::vec2 ComputeWaterMotionNdc(glm::vec3 base_world_pos,
     const glm::vec2 base_xz(base_world_pos.x, base_world_pos.z);
     // Match the elevation fade on open water in both vertex shaders.
     const float inland = glm::smoothstep(0.15f, 0.85f, base_world_pos.y);
-    const float scale = params.wave_scale * glm::mix(1.0f, 0.18f, inland);
+    const auto scale = [&](glm::vec3 eye) {
+        const float distance = glm::length(glm::vec2(eye.x, eye.z) - base_xz);
+        const float far = glm::smoothstep(60.0f, 140.0f, distance);
+        return params.wave_scale * (1.0f - far) * glm::mix(1.0f, 0.18f, inland);
+    };
     const glm::vec3 curr_world =
-        base_world_pos + EvaluateWaterWaveDisplacement(base_xz, params.time_seconds, scale);
+        base_world_pos +
+        EvaluateWaterWaveDisplacement(base_xz, params.time_seconds, scale(params.eye));
     const float dt = params.time_seconds - params.prev_time_seconds;
     const glm::vec2 velocity_xz =
         WaterSurfaceVelocityXz(flow_map_vector, params.flow_scale, params.flow_velocity);
     const glm::vec3 prev_world =
-        base_world_pos + EvaluateWaterWaveDisplacement(base_xz, params.prev_time_seconds, scale) -
+        base_world_pos +
+        EvaluateWaterWaveDisplacement(base_xz, params.prev_time_seconds, scale(params.prev_eye)) -
         glm::vec3(velocity_xz.x, 0.0f, velocity_xz.y) * dt;
     const glm::vec4 curr_clip = params.unjittered_view_proj * glm::vec4(curr_world, 1.0f);
     const glm::vec4 prev_clip = params.prev_view_proj * glm::vec4(prev_world, 1.0f);

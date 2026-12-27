@@ -40,6 +40,12 @@ private:
 };
 
 using TextureHandle = Handle<ResourceKind::Texture>;
+
+struct CloudShadowField {
+    TextureHandle texture{};
+    Vec3 map{0.0f};
+};
+
 using TargetHandle = Handle<ResourceKind::Target>;
 using DepthHandle = Handle<ResourceKind::DepthAttachment>;
 using GeometryHandle = Handle<ResourceKind::Geometry>;

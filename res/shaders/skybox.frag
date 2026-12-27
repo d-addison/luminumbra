@@ -6,12 +6,11 @@ in vec3 WorldPos;
 // Enhanced atmospheric uniforms
 uniform vec3 u_sunDirection;
 uniform vec3 u_moonDirection;
-uniform float u_sunIntensity;
+uniform vec3 u_cloudEye = vec3(0.0);
 // continuous day->twilight->night factor from the sun
 // elevation (1 sun high, ~0 sun below horizon). Drives the dome's brightness
 // and tint so the dusk dome warms/darkens and the night dome goes genuinely
-// dark, instead of riding the clamped u_sunIntensity that saturates to 1 while
-// the sun is still low. Defaulted so older callers fall back to a lit day dome.
+// dark. Defaulted so older callers fall back to a lit day dome.
 uniform float u_skyDayFactor = 1.0;
 // Eye adaptation of diffuse night/twilight radiance, independent of the solar
 // LUT exposure and the star/disc emitters. Bound by the CPU lunar/twilight model.
@@ -25,23 +24,15 @@ uniform float u_cloudCoverage = 0.5;
 uniform vec3 u_skyTint = vec3(1.0, 0.95, 0.8);
 uniform vec3 u_biomeTint = vec3(1.0);
 
-// wind-advected 2.5D cloud coverage field. The coverage is a pure
-// function of world XZ position, a wind-driven scroll offset, the weather-derived
-// coverage amount, and a biome variation factor. The IDENTICAL coverage function
-// (cloudCoverageAt below) is evaluated here for the sky-dome cloud layer AND in
-// lighting_pass.frag for the projected cast shadow, so the drifting dome clouds
-// and the crawling terrain shadows stay registered. Render-only: nothing here
-// writes back into any sim/world_hash input (regression contract, one-way render->sim).
+// The shadow compute pass samples the same wind-advected field.
 //   u_cloudScrollOffset  - wind * tick-phase, in world metres (drift vector)
 //   u_cloudCoverageAmount - [0,1] sky fraction the weather state wants covered
 //   u_cloudBiomeVariation - biome-driven coverage bias (e.g. wetter biomes cloudier)
 //   u_cloudPlaneHeight    - world Y of the cloud sheet (for dome projection + shadow)
-//   u_cloudShadowStrength - how much the projected coverage darkens the sun
 uniform vec2  u_cloudScrollOffset = vec2(0.0);
 uniform float u_cloudCoverageAmount = 0.45;
 uniform float u_cloudBiomeVariation = 0.0;
 uniform float u_cloudPlaneHeight = 900.0;
-uniform float u_cloudShadowStrength = 0.0;
 
 // PBR atmospheric scattering. The authored vertical gradient + ad-hoc
 // rayleigh/mie haze is replaced by the precomputed Hillaire 2020 sky-view LUT
@@ -164,12 +155,7 @@ float fbmPeriodicX(vec2 p, int octaves, float period) {
     return value;
 }
 
-// the SHARED wind-advected cloud coverage field. Returns the cloud
-// optical density [0,1] at a world XZ position. This EXACT function is duplicated
-// verbatim in lighting_pass.frag (GLSL has no shared includes here); the dome
-// clouds below and the projected cast shadow there evaluate the same field at the
-// same world XZ, so a dome cloud and its ground shadow stay registered as both
-// drift with the wind. f(noise, wind offset, weather coverage, biome):
+// Coverage at a world position, matching cloud_shadow.comp.
 //   - the world XZ is scrolled by u_cloudScrollOffset (wind * tick-phase) so the
 //     whole field translates with the large-scale wind direction;
 //   - two fbm octave-stacks at different scales give billowy structure;
@@ -177,10 +163,6 @@ float fbmPeriodicX(vec2 p, int octaves, float period) {
 //     low coverage yields sparse fair-weather puffs and a high coverage an
 //     overcast sheet. PARTLY-CLOUDY is the mid range the CloudShadow gate uses.
 float cloudCoverageAt(vec2 worldXZ) {
-    // larger cloud clusters (~2400 m feature scale, was 1200) for bolder,
-    // more pronounced cloud masses. MUST stay identical to
-    // lighting_pass.frag::cloudCoverageAt so the dome cloud and its cast shadow
-    // remain registered.
     vec2 p = (worldXZ + u_cloudScrollOffset) * (1.0 / 2400.0);
     float base = fbm(p, 5);
     float detail = fbm(p * 2.7 + vec2(11.3, 4.7), 3);
@@ -337,17 +319,17 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     if (u_cloudCoverageAmount <= 0.0) return baseColor;
     float structureWeight = smoothstep(0.55, 0.80, u_cloudCoverageAmount);
 
-    // Eye at the origin of the (translation-stripped) sky cube. The slab spans
-    // [tEnter, tExit] along the ray; p.xz = viewDir.xz * t matches the lighting
-    // pass world XZ (same as the tier-1 plane projection -> registration kept).
-    float tEnter = cloudSlabBottom() / max(viewDir.y, 1e-3);
-    float tExit  = cloudSlabTop()    / max(viewDir.y, 1e-3);
+    // Translation is stripped from the sky cube, but the cloud slab is fixed in world space.
+    float toBase = cloudSlabBottom() - u_cloudEye.y;
+    float tEnter = max(toBase, 0.0) / max(viewDir.y, 1e-3);
+    float tExit = (cloudSlabTop() - u_cloudEye.y) / max(viewDir.y, 1e-3);
+    if (tExit <= tEnter) return baseColor;
 
     // Probe the bounded slab at bottom, middle, and top. A midpoint-only reject
     // can miss tilted columns that clip cloud near a slab edge.
-    float lowCov = cloudCoverageAt(viewDir.xz * tEnter);
-    float midCov = cloudCoverageAt(viewDir.xz * (0.5 * (tEnter + tExit)));
-    float highCov = cloudCoverageAt(viewDir.xz * tExit);
+    float lowCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tEnter);
+    float midCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * (0.5 * (tEnter + tExit)));
+    float highCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tExit);
     midCov = max(midCov, max(lowCov, highCov));
     midCov = mix(midCov, max(midCov, mix(0.55, 0.95, structureWeight)), structureWeight);
     if (midCov <= 0.01) return baseColor;
@@ -385,9 +367,9 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
         // Intersect a gently curved underside: unlike clamping the ray elevation,
         // this bounded distance has a nonzero elevation derivative at the horizon.
         // Keep the density/shadow projection on the original world-space ray.
-        float deckDistance = 2.0 * cloudSlabBottom()
+        float deckDistance = 2.0 * max(toBase, 0.0)
                              / (viewDir.y + sqrt(viewDir.y * viewDir.y + 0.012));
-        vec3 deckBase = viewDir * deckDistance
+        vec3 deckBase = u_cloudEye + viewDir * deckDistance
                         + vec3(u_cloudScrollOffset.x, 0.0, u_cloudScrollOffset.y);
         float deckMass = cloudNoise3D(deckBase * (1.0 / 1600.0));
         float deckDetail = cloudNoise3D(deckBase * (1.0 / 430.0));
@@ -409,7 +391,7 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
 
     for (int i = 0; i < kSteps; ++i) {
         float t = tEnter + (float(i) + jitter) * dt;
-        vec3 p = viewDir * t;
+        vec3 p = u_cloudEye + viewDir * t;
         float cov;
         float density = cloudDensity(p, structureWeight, cov);
         if (density > 0.001) {

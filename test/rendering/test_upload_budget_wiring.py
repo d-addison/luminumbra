@@ -669,7 +669,14 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("WaterGridView water_source{source.water_level_data, "
                       "source.water_depth_mm};", mesher)
         self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
-        self.assertIn("water_source.water_depth_mm[", mesher)
+        mesh = read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp")
+        mask = body(mesh, "std::vector<float> StandingWaterLevels(")
+        for helper in ("StandingWaterAt", "BankWaterAt", "ProjectWaterGrid", "LegacyWaterVisible"):
+            self.assertIn(helper + "(", mesher)
+            self.assertIn(helper + "(", mask)
+        self.assertIn("depth_mm = grid.water_depth_mm[index];", body(mesh, "StandingWaterAt("))
+        self.assertIn("StandingWaterLevels(world, *selected)", read(RENDERING / "FoliageSurface.cpp"))
+        self.assertIn("columns.update(*fol_ws, fol_ws->renderable_chunks_view())", self.main)
         self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
 
     def test_column_owner_filter_partitions_boundaries_and_rejects_nonfinite_samples(self):

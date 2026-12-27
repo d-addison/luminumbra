@@ -951,7 +951,7 @@ TEST(TwilightScene, RisingFullMoonDoesNotLeaveAnAmbientTrough) {
         std::array<float, 7> fill{};
         for (std::size_t i = 0; i < fill.size(); ++i) {
             const auto sun = R::ComputeSunGeometry(.25f + static_cast<float>(i) / 96, tilt);
-            const auto moon = R::ComputeMoonGeometry(sun.angleRad, sun.tiltZ, sun.direction);
+            const auto moon = R::ComputeMoonGeometry(sun.direction);
             const auto night = R::NightAmbientColor(1, moon.upFactor);
             const auto ambient = glm::max(glm::mix(night, glm::vec3(0), sun.sunIntensity),
                                           R::TwilightAmbientFloor(sun.upFactor, night));
@@ -1448,13 +1448,12 @@ TEST(TimeOfDayModel, MoonAndSeasonPaletteMatchCanonicalPrimitivesAndAnchors) {
     EXPECT_LT(R::SeasonPaletteTint(1.0f).r, R::SeasonPaletteTint(1.0f).b);   // summer cool (B>R)
     EXPECT_FLOAT_EQ(R::SeasonPaletteTint(0.0f).r, R::SeasonPaletteTint(0.0f).b); // neutral at
 
-    // MOON GEOMETRY: bit-exact vs the std::sin/std::cos (FLOAT overload) rebuild.
+    // The disc, directional key and shadows share the full seasonal tilt.
     for (float tod : {0.0f, 0.25f, 0.5f, 0.75f}) {
         for (float decl : {0.0f, 0.41015237f, -0.41015237f}) {
             const R::SunGeometry sg = R::ComputeSunGeometry(tod, decl);
-            const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.angleRad, sg.tiltZ, sg.direction);
-            const glm::vec3 ldir =
-                glm::normalize(glm::vec3(-std::sin(sg.angleRad), std::cos(sg.angleRad), sg.tiltZ));
+            const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.direction);
+            const glm::vec3 ldir = -sg.direction;
             EXPECT_EQ(mg.direction.x, -sg.direction.x);
             EXPECT_EQ(mg.direction.y, -sg.direction.y);
             EXPECT_EQ(mg.direction.z, -sg.direction.z);
@@ -1466,7 +1465,7 @@ TEST(TimeOfDayModel, MoonAndSeasonPaletteMatchCanonicalPrimitivesAndAnchors) {
     }
     { // the moon is OVERHEAD at midnight (sun below the horizon) — high moon up-factor at tod 0.5.
         const R::SunGeometry sg = R::ComputeSunGeometry(0.5f, 0.0f);
-        const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.angleRad, sg.tiltZ, sg.direction);
+        const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.direction);
         EXPECT_GT(mg.upFactor, 0.97f);
     }
 
@@ -1878,8 +1877,7 @@ TEST(CelestialBodyModel, SunMoonSeamBitExactAgainstPrimitives) {
                     EXPECT_EQ(f.sun.elevation_rad, sg.elevationRad);
                     EXPECT_EQ(f.sun.day_factor, sg.sunIntensity);
                     EXPECT_EQ(f.sun.sky_dome_day_factor, sg.skyDomeDayFactor);
-                    const R::MoonGeometry mg =
-                        R::ComputeMoonGeometry(sg.angleRad, sg.tiltZ, sg.direction);
+                    const R::MoonGeometry mg = R::ComputeMoonGeometry(sg.direction);
                     EXPECT_EQ(
                         0, std::memcmp(&f.moon.travel_direction, &mg.direction, sizeof(glm::vec3)));
                     EXPECT_EQ(
