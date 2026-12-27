@@ -31,6 +31,7 @@ namespace Luminumbra::Client::UI {
                                   InputAction::InteractOther,
                                   InputAction::FarmPlant,
                                   InputAction::FarmCycleSpecies,
+                                  InputAction::FarmDropSeed,
                                   InputAction::FarmWater,
                                   InputAction::FarmFertilize,
                                   InputAction::FarmHarvest};

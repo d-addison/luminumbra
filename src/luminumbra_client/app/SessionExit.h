@@ -1,16 +1,10 @@
 #pragma once
 
+#include "app/ProfileFlight.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/world/GameSession.h"
 
 namespace Luminumbra::Client {
-
-inline bool SessionPersistenceAllowed(bool capture_active,
-                                      int exit_code,
-                                      bool scenario_failed,
-                                      bool content_refused) {
-    return !capture_active || (exit_code == 0 && !scenario_failed && !content_refused);
-}
 
 // Keep the frame's fault decision independent of GLFW so headless hosts can
 // exercise the same quit request. The caller owns the window and shutdown loop.

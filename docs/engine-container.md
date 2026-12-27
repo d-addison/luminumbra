@@ -208,8 +208,9 @@ LP_NUM_THREADS=4 xvfb-run -a bash test/ui/theme_c.sh
 python3 -B test/ui/check_mockups.py --theme-c --sheets
 ```
 
-The script captures 22 views at 800 × 600, 1280 × 720, 1920 × 1080 and
-2560 × 1440, at 100% and 150% text size. Each resolution has a separate
+The script captures each view at 800 × 600, 1280 × 720, 1920 × 1080,
+2560 × 1440, 3440 × 1440 and 3840 × 2160 with 100% and 150% text.
+Each resolution has a separate
 `Ui/ThemeCReview.DISABLED_Capture` test case. The PNGs and measured layouts
 live in `build/debug/test-artifacts/ui/theme-c/{default,large}/`. The two sheets
 are `theme-c-sheet.png` and `theme-c-sizes.png` in the parent directory.

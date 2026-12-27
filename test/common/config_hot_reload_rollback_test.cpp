@@ -134,6 +134,26 @@ private:
 // -------------------------------------------------------------------------------------
 // (a) codegen fidelity — the generated moonlight constant equals the config default.
 
+TEST(ConfigHotReloadRollback, MoonlightStrengthIsRetiredAndItsSlotStaysReserved) {
+    const auto schema = LoadSchema();
+    constexpr auto slot = static_cast<std::size_t>(SysParam::RetiredMoonlightStrength);
+    ASSERT_EQ(slot, 1u);
+    const auto& retired = schema.at("params").at(slot);
+    EXPECT_EQ(retired.at("enum"), "RetiredMoonlightStrength");
+    EXPECT_EQ(retired.at("owner"), "RenderMoonlight");
+    EXPECT_EQ(retired.at("json_name"), "retired_strength");
+    EXPECT_TRUE(retired.at("constant").is_null());
+    for (const auto& param : schema.at("params")) {
+        if (param.at("owner") == "RenderMoonlight") {
+            EXPECT_NE(param.at("json_name"), "strength");
+        }
+    }
+    const auto config = SystemConfig::FromJsonString(
+        R"({"render":{"moonlight":{"params":{"strength":0.75,"color":[0.25,0.5,1]}}}})");
+    EXPECT_FLOAT_EQ(config.param(SysParam::RetiredMoonlightStrength, -1.0f), -1.0f);
+    EXPECT_FLOAT_EQ(config.param3(SysParam::MoonlightColor, glm::vec3(0)).r, 0.25f);
+}
+
 TEST(ConfigHotReloadRollback, GeneratedMoonlightConstantMatchesSchemaDefault) {
     const nlohmann::json schema = LoadSchema();
 

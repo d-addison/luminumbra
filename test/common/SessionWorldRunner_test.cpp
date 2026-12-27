@@ -366,6 +366,31 @@ protected:
     }
 };
 
+TEST_F(SessionWorldRunnerTest, GameBootRequiresItemsAndEngineBootDoesNot) {
+    namespace fs = std::filesystem;
+    {
+        ServerWorldRunner engine(Config());
+        ASSERT_TRUE(engine.Boot()) << engine.GetBootError();
+        EXPECT_EQ(engine.Session()->Items(), nullptr);
+        EXPECT_FALSE(engine.Shutdown().save_failed);
+    }
+    const fs::path package = "data/common/game/systems.json";
+    fs::create_directories((root.path() / package).parent_path());
+    fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / package, root.path() / package);
+    {
+        ServerWorldRunner missing(Config());
+        EXPECT_FALSE(missing.Boot());
+        EXPECT_NE(missing.GetBootError().find("items.json"), std::string::npos);
+    }
+    const auto items = root.path() / luminumbra::game::ItemCatalogue::kRelativePath;
+    fs::create_directories(items.parent_path());
+    std::ofstream(items, std::ios::binary)
+        << R"({"schema":"luminumbra.game.items.v1","items":[]})" << '\n';
+    ServerWorldRunner unusable(Config());
+    EXPECT_FALSE(unusable.Boot());
+    EXPECT_NE(unusable.GetBootError().find("farming-seed"), std::string::npos);
+}
+
 // The pack of a player who comes and goes. It exists once, whatever happens to the link.
 class SessionPackTest : public SessionWorldRunnerTest {
 protected:

@@ -44,6 +44,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/PlayerStandIns.h"
 #include "app/PlayerVerbs.h"
 #include "app/ProcgenPalettes.h"
+#include "app/ProfileFlight.h"
 #include "app/PropSounds.h"
 #include "app/PropUse.h"
 #include "app/QualificationBake.h"
@@ -151,7 +152,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_server/SessionScratch.h"
 #include "nlohmann/json.hpp"
 #include "platform/PlatformSession.h"
-#include "player/BindingRules.h"
 #include "player/RemoteBodySounds.h"
 #include "rendering/Camera.h"
 #include "rendering/CaptureManifestLive.h"
@@ -1678,7 +1678,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               GameState currentState,
                               const RuntimeScenarioConfig& scenario_config,
                               const std::filesystem::path& root_dir,
-                              const Luminumbra::Client::LocalBodyHost* player,
+                              Luminumbra::Client::LocalBodyHost* player,
                               const std::optional<glm::vec3>& rayOrigin,
                               Luminumbra::Rendering::Camera* g_camera,
                               Luminumbra::Client::IAudioManager* audioManager,
@@ -1690,6 +1690,8 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                               Luminumbra::Client::RmlUiManager* ui) {
     if (!player || currentState != GameState::IN_GAME || scenario_config.active() || !gameSession ||
         !g_camera) {
+        if (player)
+            (void)player->Commands().TakeSeedDrops();
         g_app.hud.game->containerScreen = {};
         if (g_app.hud.containerOpen != 0) {
             g_app.hud.containerOpen = 0;
@@ -1710,7 +1712,10 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         RunContainerScreen(g_app, window, container_hands, *ui, frame_seconds);
     if (visit)
         ShowVisitAnswers(verbs, *visit, ui);
-    if (!inputRouter.GameplayAllowed() || g_app.hud.paused)
+    const bool playing = inputRouter.GameplayAllowed() && !g_app.hud.paused;
+    if (!playing || visit || !player->GameplayAllowed())
+        (void)player->Commands().TakeSeedDrops();
+    if (!playing)
         return;
     UpdateFarmSpecies(g_app, root_dir, frame_seconds);
     if (visit) {
@@ -1741,6 +1746,11 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                         });
     const bool at_container =
         HandleContainerVerbs(verbs, container_hands, at_hearth || at_prop, frame_seconds);
+    const int drop_key = player->key(Luminumbra::Client::InputAction::FarmDropSeed);
+    if (drop_key >= 0 && inputRouter.GameplayKeyAllowed(drop_key) &&
+        glfwGetKey(window, drop_key) == GLFW_RELEASE)
+        player->SeedKeyReleased();
+    Luminumbra::Client::App::DispatchSeedDrops(*player, *gameSession, g_camera->Front);
     const auto eat = [&] {
         const auto result =
             gameSession->SubmitCommand("needs.eat_held",
@@ -1752,6 +1762,9 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         else
             LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
     };
+    // Solo planting, harvesting and dropping share the session balance. While visiting,
+    // ShowVisitAnswers instead populates the HUD from the host's hands.
+    g_app.hud.game->farming = gameSession->GetFarmingController();
     // A plant verb edits the registry now, not at the next tick. Publish the trunks on this
     // frame whether or not anything is saved, so that every later save, spawn update and quit
     // finds them settled and none of them has any effect on the simulation.
@@ -1764,6 +1777,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         if (!gameSession->PreparePlantCollisions())
             LUMINUMBRA_CORE_WARN("Farm: plant collisions wait for the next tick");
     }
+    gameSession->GetFarmingController() = g_app.hud.game->farming;
     if (gameSession->GetWorldSystem())
         HandleTerraformVerbs(verbs);
 }
@@ -1918,6 +1932,11 @@ int main(int argc, char* argv[]) {
         scenario_config.preset_json_override = std::move(json_text);
     }
     const ScenarioRunnerFactory scenario_runner_factory = GetScenarioRunnerFactory();
+    const auto flight = Luminumbra::Client::AdmitProfileFlight(scenario_runner_factory, argc, argv);
+    if (flight.refused) {
+        LUMINUMBRA_CORE_ERROR("--profile-fly requires the QA client");
+        return 6;
+    }
     // Refuse unavailable scenarios before any window/GL work.
     if (scenario_config.active() && !scenario_runner_factory) {
         // Exit code for a `--scenario` request against a binary compiled WITHOUT the
@@ -2150,9 +2169,7 @@ int main(int argc, char* argv[]) {
     //  rendering (,  ): opt-in froxel volumetrics tier.
     const auto volumetric_option = GetCommandLineOption(argc, argv, "--volumetric-quality", "");
     std::optional<int> volumetric_override;
-    g_app.capture.profile_fly_seconds = static_cast<double>(GetCommandLineIntOption(
-        argc, argv, "--profile-fly", 0)); // runtime telemetry: constant-speed eye-level moving
-                                          // profiler (normal-play, self-exits)
+    g_app.capture.profile_fly_seconds = flight.seconds;
     try {
         if (!volumetric_option.empty()) {
             int quality = 0;
@@ -3087,8 +3104,8 @@ int main(int argc, char* argv[]) {
         if (std::string package_error;
             !gameSession->SetGamePackage(game_package, package_error) ||
             (gameSession->SetItems(
-                 luminumbra::game::ItemCatalogue::Installed(root_path_str, package_error)),
-             !package_error.empty()) ||
+                 luminumbra::game::ItemCatalogue::ForGame(root_path_str, package_error)),
+             !gameSession->Items()) ||
             !gameSession->RegisterPlayModules(package_error, std::move(prop_kinds)) ||
             !Luminumbra::world::LoadScriptPackages(
                 *gameSession, path_options.packages, script_packages, package_error)) {
@@ -3762,7 +3779,7 @@ int main(int argc, char* argv[]) {
     // All persistence entry points share this decision. In particular, digest
     // refusal leaves the previous session loaded but must not rewrite its save.
     const auto session_persistence_allowed = [&]() {
-        return entry_save_allowed && Luminumbra::Client::SessionPersistenceAllowed(
+        return entry_save_allowed && flight.SessionPersistenceAllowed(
                                          benchmark_v4,
                                          exit_code,
                                          scenario_failed,
@@ -4827,6 +4844,7 @@ int main(int argc, char* argv[]) {
     std::uint64_t inspectorFrame = 0;
     std::vector<std::string> developerShaderReloads;
     Developer::DeveloperHost developerHost;
+    developerHost.allow_noclip = flight.allow_noclip;
     const auto overlayPath = luminumbra::core::SystemConfig::DefaultUserOverlayPath();
     if (Luminumbra::Filesystem::IsAbsolutePath(overlayPath)) {
         developerHost.queue_bundle = [&](Developer::BundleMode mode) {
@@ -5850,7 +5868,8 @@ int main(int argc, char* argv[]) {
                 scenario_config.active() || benchmark_v4 ? LocalBodySession::Mode::Parked
                                                          : LocalBodySession::Mode::Live,
                 playerError,
-                g_app.hud.game->playerRace.Body());
+                g_app.hud.game->playerRace.Body(),
+                flight.allow_noclip);
             if (g_localPlayer) {
                 bind_local_player();
             } else {

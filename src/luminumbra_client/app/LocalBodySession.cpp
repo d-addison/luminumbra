@@ -109,7 +109,8 @@ LocalBodySession::Create(world::GameSession& session,
                          const std::optional<glm::vec3>& restored_feet,
                          Mode mode,
                          std::string& error,
-                         const luminumbra::game::RaceBody& race) {
+                         const luminumbra::game::RaceBody& race,
+                         bool allow_noclip) {
     auto policy = luminumbra::game::CompileRaceBiped(race, error);
     if (!policy)
         return {};
@@ -129,7 +130,7 @@ LocalBodySession::Create(world::GameSession& session,
     player->m_host = std::make_unique<LocalBodyHost>(
         camera,
         self->m_current,
-        NoclipAccess{[] { return true; },
+        NoclipAccess{[allow_noclip] { return allow_noclip; },
                      self->m_policy->stances.sets[0],
                      [self](const auto& pose, auto& scene, auto& work) {
                          return self->Gather(pose, scene, work);

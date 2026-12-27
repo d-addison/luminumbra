@@ -629,6 +629,7 @@ add_executable(common_tests
     common/PlantCreationIdentity_test.cpp
     common/SceneSolidsAllocation_test.cpp
     common/ItemCatalogue_test.cpp
+    common/ItemDrop_test.cpp
     common/GroundObjectStore_test.cpp
     common/WaterShare_test.cpp
     common/FieldPageState_test.cpp
@@ -2940,7 +2941,7 @@ luminumbra_configure_first_party_target(world_entry_test)
 add_executable(local_body_session_test client/LocalBodySession_test.cpp client/CharacterPicker_test.cpp)
 target_include_directories(local_body_session_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(local_body_session_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client luminumbra_save_fixture_support)
+target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client_qa luminumbra_save_fixture_support)
 luminumbra_configure_first_party_target(local_body_session_test)
 
 # Scan lifecycle is CPU-only: no renderer, window or real world.
@@ -3724,6 +3725,7 @@ target_include_directories(client_policy_test PRIVATE
     ../src/luminumbra_client
 )
 target_link_libraries(client_policy_test PRIVATE
+    luminumbra_client_shipping
     gtest_main
     glm::glm
     luminumbra_common

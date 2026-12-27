@@ -694,6 +694,59 @@ TEST(ItemCatalogueTest, PinnedLibraryRequiresTheReviewedManifestBytes) {
     EXPECT_NE(error.find("atlas-fixture-v1.json"), std::string::npos) << error;
     EXPECT_TRUE(pins.Contains("atlas-fixture-v1", "fern"));
 }
+TEST(ItemCatalogueTest, RawNulCannotHideTrailingBytes) {
+    ItemCatalogue items;
+    std::string error;
+    auto bytes = Bytes(CatalogueDocument());
+    ASSERT_TRUE(ItemCatalogue::parse(bytes, items, error)) << error;
+    const auto digest = items.Digest();
+    bytes.push_back('\0');
+    bytes += "hidden\n";
+    EXPECT_FALSE(ItemCatalogue::parse(bytes, items, error));
+    EXPECT_NE(error.find("NUL"), std::string::npos);
+    EXPECT_EQ(items.Digest(), digest);
+}
+
+TEST(ItemCatalogueTest, GameRequiresUsableSeedAndInstalledPins) {
+    const auto root = Luminumbra::TestSupport::CreateUniqueTempDirectory("game_items_");
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{root};
+    std::string error;
+    EXPECT_FALSE(ItemCatalogue::Installed(root, error));
+    EXPECT_TRUE(error.empty());
+    EXPECT_FALSE(ItemCatalogue::ForGame(root, error));
+    EXPECT_FALSE(error.empty());
+    const auto path = root / ItemCatalogue::kRelativePath;
+    std::filesystem::create_directories(path.parent_path());
+    const auto library =
+        Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT) / "parts-library";
+    const auto write = [&](const Json& doc) {
+        std::ofstream(path, std::ios::binary) << Bytes(doc);
+        return ItemCatalogue::ForGame(root, error);
+    };
+    auto document = CatalogueDocument();
+    document["items"].clear();
+    EXPECT_FALSE(write(document));
+    EXPECT_NE(error.find("farming-seed"), std::string::npos);
+    document = CatalogueDocument();
+    document["items"][0]["payload"] = 1;
+    EXPECT_FALSE(write(document));
+    EXPECT_NE(error.find("payload"), std::string::npos);
+    EXPECT_TRUE(write(CatalogueDocument())) << error;
+    EXPECT_FALSE(write(RenderingCatalogue("atlas-fixture-v1:fern")));
+    EXPECT_NE(error.find("unpinned kit"), std::string::npos);
+    std::filesystem::copy(
+        library, root / "parts-library", std::filesystem::copy_options::recursive);
+    EXPECT_FALSE(write(RenderingCatalogue("atlas-fixture-v1:unknown")));
+    EXPECT_NE(error.find("unknown part"), std::string::npos);
+    EXPECT_TRUE(write(RenderingCatalogue("atlas-fixture-v1:fern"))) << error;
+}
+
 TEST(ItemCatalogueTest, SharedJsonDepthLimitRefusesBeforeRecursiveSerialization) {
     constexpr auto limit = Luminumbra::Persistence::SavedInputLimits::kJsonNestingDepth;
     ItemCatalogue catalogue;

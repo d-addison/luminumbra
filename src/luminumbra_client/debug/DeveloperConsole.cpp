@@ -519,7 +519,9 @@ void DeveloperConsole::RegisterCommands() {
                 }
                 return m_host.execute(name, values);
             },
-            [this, renderer] {
+            [this, renderer, name] {
+                if (name == "player noclip" && !m_host.allow_noclip)
+                    return Availability{false, "Free flight requires the QA client"};
                 if (renderer) {
                     const auto availability = m_host.renderer_available
                                                   ? m_host.renderer_available()

@@ -230,6 +230,54 @@ TEST_F(InputCaptureOneShotTest, UncapturedActionStaysQueuedUntilTheNextUpdate) {
     }
 }
 
+TEST_F(InputCaptureOneShotTest, ReboundSeedDropNeedsANewReleaseAfterConsoleOrFocusChanges) {
+    constexpr auto drop = InputAction::FarmDropSeed;
+    ASSERT_EQ(player_->key(drop), GLFW_KEY_B);
+    EXPECT_EQ(player_->key(InputAction::Guard), GLFW_KEY_0);
+    config_.user().keybinds["FarmDropSeed"] = GLFW_KEY_9;
+    player_->ApplyKeyBindings(config_);
+    const int key = player_->key(drop);
+    ASSERT_EQ(key, GLFW_KEY_9);
+    const auto sample = [&](int action) {
+        Key(key, action);
+        EndOfBatch();
+        return player_->Commands().TakeSeedDrops() == 1;
+    };
+    for (const bool console : {true, false}) {
+        EXPECT_FALSE(sample(GLFW_RELEASE));
+        if (console) {
+            console_.SetOpen(true);
+            RefreshInputOwnership(window_);
+            ASSERT_FALSE(router_.GameplayAllowed());
+            console_.SetOpen(false);
+        } else {
+            window_focus_callback(window_, GLFW_FALSE);
+            ASSERT_FALSE(router_.GameplayAllowed());
+            window_focus_callback(window_, GLFW_TRUE);
+        }
+        EndOfBatch();
+        ASSERT_TRUE(router_.GameplayAllowed());
+        EXPECT_FALSE(sample(GLFW_PRESS));
+        EXPECT_FALSE(sample(GLFW_REPEAT));
+        EXPECT_FALSE(sample(GLFW_RELEASE));
+        EXPECT_TRUE(sample(GLFW_PRESS));
+        EXPECT_FALSE(sample(GLFW_REPEAT));
+        ExpectNeutralCommand();
+    }
+}
+
+TEST_F(InputCaptureOneShotTest, SeedDropRejectsConflictingSavedKey) {
+    config_.user().keybinds["FarmDropSeed"] = player_->key(InputAction::Jump);
+    player_->ApplyKeyBindings(config_);
+    const auto key = player_->key(InputAction::Jump);
+    Key(key, GLFW_RELEASE);
+    Key(key, GLFW_PRESS);
+    Key(key, GLFW_RELEASE);
+    EndOfBatch();
+    EXPECT_EQ(player_->Commands().TakeSeedDrops(), 0u);
+    EXPECT_FALSE(NextCommand().edges.empty());
+}
+
 TEST_F(InputCaptureOneShotTest, JumpPressedBeforeConsoleOpensInSameBatchNeverFires) {
     PressOpenReleaseClose(InputAction::Jump);
 }

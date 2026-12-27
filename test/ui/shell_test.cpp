@@ -2,6 +2,7 @@
 #include "app/GameScreens.h"
 #include "core/SystemConfig.h"
 #include "debug/PresetParameters.h"
+#include "input/UiInputSettings.h"
 #include "ui/core/Parameter.h"
 #include "ui/core/ScreenRegistry.h"
 #include "ui/core/ScreenStack.h"
@@ -11,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <set>
 #include <string_view>
+#include <utility>
 
 using namespace Luminumbra::Client;
 namespace {
@@ -182,6 +184,40 @@ TEST(Shell, InGameDisplayElementsExistInTheHudDocument) {
     }
     EXPECT_NE(registry.Hud().Find("perf.hud"), nullptr);
 }
+
+TEST(Shell, DefaultHudPlacesFitTogetherIncludingBothPerformanceOverlays) {
+    UI::ScreenRegistry registry{std::filesystem::path(LUMINUMBRA_SOURCE_ROOT)};
+    ASSERT_TRUE(App::RegisterGameScreens(registry));
+    ASSERT_NE(registry.Hud().Find("perf.hud"), nullptr);
+    ASSERT_NE(registry.Hud().Find("texture_pool_meter"), nullptr);
+    for (const auto& [width, height] : {std::pair{1280, 720},
+                                        std::pair{1920, 1080},
+                                        std::pair{2560, 1440},
+                                        std::pair{3440, 1440},
+                                        std::pair{3840, 2160}}) {
+        SCOPED_TRACE(width);
+        const UI::HudView view{static_cast<float>(width),
+                               static_cast<float>(height),
+                               Input::UiInputSettings{}.Density(width, height)};
+        for (const auto& element : registry.Hud().List()) {
+            SCOPED_TRACE(element.id);
+            const auto box = UI::ResolveHud(element, {}, view, element.size);
+            EXPECT_GE(box.x, 0);
+            EXPECT_GE(box.y, 0);
+            EXPECT_LE(box.x + box.width, view.width);
+            EXPECT_LE(box.y + box.height, view.height);
+            for (const auto& other : registry.Hud().List()) {
+                if (other.id >= element.id)
+                    continue;
+                const auto next = UI::ResolveHud(other, {}, view, other.size);
+                EXPECT_TRUE(box.x + box.width <= next.x || next.x + next.width <= box.x ||
+                            box.y + box.height <= next.y || next.y + next.height <= box.y)
+                    << other.id;
+            }
+        }
+    }
+}
+
 TEST(Shell, EveryPresetLeafSurvivesSchema) {
     const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
     std::size_t count = 0;

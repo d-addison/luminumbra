@@ -35,10 +35,12 @@ namespace Luminumbra::world {
 bool GameSession::ValidItemAt(const GroundObject& object,
                               const luminumbra::game::ItemCatalogue* items,
                               std::uint64_t tick) {
-    const auto* item = items ? items->FindByType(object.type) : nullptr;
-    // Engine objects without a catalogue entry have no game-specific traits.
-    return GroundObjectStore::valid(object) && object.spawn_tick <= tick &&
-           (!item || item->Accepts(object.state, object.despawn_after));
+    if (!GroundObjectStore::valid(object) || object.spawn_tick > tick)
+        return false;
+    if (!items)
+        return true;
+    const auto* item = items->FindByType(object.type);
+    return item && item->Accepts(object.state, object.despawn_after);
 }
 
 bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,

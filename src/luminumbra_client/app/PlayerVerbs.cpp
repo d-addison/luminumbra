@@ -257,6 +257,16 @@ bool HandleContainerVerbs(const PlayerVerbs& verbs,
     return true;
 }
 
+void DispatchSeedDrops(LocalBodyHost& player,
+                       world::GameSession& session,
+                       const glm::vec3& forward) {
+    const auto presses = player.Commands().TakeSeedDrops();
+    if (!player.GameplayAllowed())
+        return;
+    for (std::size_t i = 0; i < presses; ++i)
+        (void)session.DropFarmingSeed(player.GetPosition(), forward);
+}
+
 void CancelWorldUse(HudState& hud, WorldUseScope scope) {
     if (!hud.game)
         return;

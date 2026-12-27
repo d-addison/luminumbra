@@ -108,6 +108,7 @@ class CreatureSpeciesRegistry; // per-world species definition table
 } // namespace luminumbra::ai
 
 namespace luminumbra::foliage {
+struct FarmingController;
 class PlantTerrainCache;
 class SoilGrid;       // soil nutrient field (systems/SoilNutrientSystem.h)
 class IrrigationGrid; // soil-moisture field (systems/IrrigationSystem.h)
@@ -1531,6 +1532,10 @@ public:
     [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
         return m_items.get();
     }
+    // The local player's seeds travel with the world save. Visiting players keep
+    // seeds in SessionActions.
+    [[nodiscard]] luminumbra::foliage::FarmingController& GetFarmingController();
+    [[nodiscard]] std::uint64_t DropFarmingSeed(Vec3 feet, Vec3 forward);
     // The container traits of the items of this world. Null without items.
     [[nodiscard]] const Luminumbra::Containers::ItemTraitsTable* ItemContainerTraits() const;
     // The container traits of the item catalogue installed under root. Empty without a catalogue
@@ -1647,6 +1652,7 @@ private:
     friend class SessionActions;
     SessionPlayers* m_sessionPlayers = nullptr; // while the actions module is registered
     std::shared_ptr<const luminumbra::game::ItemCatalogue> m_items;
+    bool m_hadFarmingInventory = false;
     static bool AdmitItemRecords(std::span<const ComponentBlock> blocks,
                                  std::span<const body::HeldContinuation> custody,
                                  const GroundObjectStore& ground,
@@ -1984,7 +1990,8 @@ private:
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
     bool Release(GroundObject object, body::CustodyEvent& event);
     bool DropHeldItems(const body::BodyKey& owner);
-    [[nodiscard]] bool GroundObjectsToSave(GroundObjectStore& store) const;
+    [[nodiscard]] bool GroundObjectsToSave(GroundObjectStore& store,
+                                           const GroundNotifications& notifications) const;
     void HoldUnsteppedBodies(std::uint64_t tick);
     void ValidateBodyCommands(std::uint64_t tick, body::BodyStepResult* step = nullptr);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
@@ -2002,6 +2009,7 @@ private:
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
     std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
+    [[nodiscard]] std::size_t PendingGroundBytes() const;
     // The one rule for an item that a hand lets go of: a placed item (despawn_after 0) ages out
     // like any dropped one. Used by PutGroundObject, which also takes a departing body's grip.
     void AgeLikeDropped(GroundObject& object) const;

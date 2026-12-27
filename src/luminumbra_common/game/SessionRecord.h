@@ -10,6 +10,10 @@
 #include <string>
 #include <string_view>
 
+namespace luminumbra::game {
+class ItemCatalogue;
+}
+
 namespace Luminumbra::world {
 
 struct SessionRecord {
@@ -36,8 +40,13 @@ enum class SessionRecordStatus : std::uint8_t {
 [[nodiscard]] std::string EncodeSessionRecord(const SessionRecord& record,
                                               const Net::SessionCredential& secret);
 // Only a host opening the whole roster will subsequently adopt inline items.
-[[nodiscard]] bool
-AdmitSessionRecord(std::string_view text, std::string& error, bool adopting_players = false);
+[[nodiscard]] bool AdmitSessionRecord(std::string_view text,
+                                      std::string& error,
+                                      bool adopting_players = false,
+                                      const luminumbra::game::ItemCatalogue* items = nullptr);
+[[nodiscard]] bool AdmitSessionRecord(std::string_view text,
+                                      const luminumbra::game::ItemCatalogue* items,
+                                      std::string& error);
 [[nodiscard]] SessionRecordStatus DecodeSessionRecord(std::string_view text,
                                                       const Net::SessionCredential& secret,
                                                       SessionRecord& record,

@@ -80,6 +80,7 @@ GamepadBindings GamepadBindings::Defaults() {
     bindings.Bind(InputAction::NextTool, GamepadButton::RightBumper);
     bindings.Bind(InputAction::FarmPlant, GamepadButton::RightTrigger);
     bindings.Bind(InputAction::FarmCycleSpecies, GamepadButton::LeftTrigger);
+    bindings.Bind(InputAction::FarmDropSeed, GamepadButton::Y, GamepadButton::RightBumper);
     bindings.Bind(InputAction::TerrainDig, GamepadButton::RightTrigger);
     bindings.Bind(InputAction::TerrainFill, GamepadButton::LeftTrigger);
     constexpr GamepadButton kChord = GamepadButton::LeftBumper;
@@ -508,6 +509,27 @@ void GamepadInput::ApplyTool(GamepadFrame& frame) {
     }
     frame.held &= ~off;
     frame.pressed &= ~off;
+
+    // Reject drop presses when another action shares the same chord mapping,
+    // including reversed runtime binds loaded directly into m_bindings.
+    constexpr auto drop = InputAction::FarmDropSeed;
+    if (frame.held.test(Index(drop))) {
+        const auto button = m_bindings.Get(drop);
+        const auto modifier = m_bindings.Modifier(drop);
+        for (const auto& def : kInputActionDefs) {
+            if (def.action == drop || !frame.held.test(Index(def.action)))
+                continue;
+            const auto other = m_bindings.Get(def.action);
+            const auto chord = m_bindings.Modifier(def.action);
+            const bool same = other == button && chord == modifier;
+            const bool reversed = other == modifier && chord == button;
+            if (same || reversed) {
+                frame.held.reset(Index(drop));
+                frame.pressed.reset(Index(drop));
+                break;
+            }
+        }
+    }
 }
 
 } // namespace Luminumbra::Client::Input

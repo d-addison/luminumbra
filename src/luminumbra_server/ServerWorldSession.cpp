@@ -15,6 +15,8 @@
 
 #include <chrono>
 #include <exception>
+#include <filesystem>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -28,8 +30,13 @@ struct ServerWorldRunner::SessionParts {
 
 bool ServerWorldRunner::LoadPackages() {
     // The session is new, so nothing uses an earlier set of packages.
-    m_session->SetItems(
-        luminumbra::game::ItemCatalogue::Installed(m_config.root_path, m_bootError));
+    const std::filesystem::path root = m_config.root_path;
+    const auto items = root / luminumbra::game::ItemCatalogue::kRelativePath;
+    std::error_code missing;
+    if (!world::GameSession::ComposedPackage(root).config.empty() ||
+        std::filesystem::status(items.parent_path(), missing).type() !=
+            std::filesystem::file_type::not_found)
+        m_session->SetItems(luminumbra::game::ItemCatalogue::ForGame(root, m_bootError));
     if (m_bootError.empty() && m_session->RegisterPlayModules(m_bootError, m_propKinds) &&
         world::LoadScriptPackages(*m_session, m_config.packages_path, m_packages, m_bootError))
         return true;

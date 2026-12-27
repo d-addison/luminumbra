@@ -92,13 +92,21 @@ BodyActionSet ResolveToggles(const luminumbra::core::SystemConfig& config, BodyA
 }
 
 void PlayerCommands::ApplyInputEvent(InputAction action, int event, bool gameplay) {
-    if (event == GLFW_PRESS && gameplay && action >= InputAction::FarmPlant &&
-        action <= InputAction::FarmHarvest)
+    if (event != GLFW_PRESS || !gameplay)
+        return;
+    if (action == InputAction::FarmDropSeed)
+        ++m_seedDrops;
+    if (action >= InputAction::FarmPlant && action <= InputAction::FarmHarvest)
         m_farming.set(static_cast<std::size_t>(action));
 }
 
 void PlayerCommands::Clear() {
     m_farming.reset();
+    m_seedDrops = 0;
+}
+
+std::size_t PlayerCommands::TakeSeedDrops() {
+    return std::exchange(m_seedDrops, 0);
 }
 
 BodyActionSet PlayerCommands::TakeFarming() {

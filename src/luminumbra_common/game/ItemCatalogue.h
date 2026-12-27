@@ -141,6 +141,9 @@ public:
     // without an error where none is installed.
     [[nodiscard]] static std::shared_ptr<const ItemCatalogue>
     Installed(const std::filesystem::path& root, std::string& error);
+    // A game needs an installed catalogue admitted against the runtime's reviewed parts.
+    [[nodiscard]] static std::shared_ptr<const ItemCatalogue>
+    ForGame(const std::filesystem::path& root, std::string& error);
     // Equal for equal files. Worlds that share a session need the same one.
     [[nodiscard]] std::uint64_t Digest() const {
         return m_digest;
@@ -184,4 +187,9 @@ private:
     std::shared_ptr<const CookingTable> m_cooking;
     Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
+
+// Engine worlds without game content use numeric types directly.
+[[nodiscard]] inline bool AdmitsItemType(const ItemCatalogue* items, std::uint32_t type) {
+    return !items || items->FindByType(type);
+}
 } // namespace luminumbra::game

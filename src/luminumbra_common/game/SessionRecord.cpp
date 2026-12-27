@@ -1,4 +1,5 @@
 #include "SessionRecord.h"
+#include "ItemCatalogue.h"
 
 #include "../core/IntegerPrimitives.h"
 #include "../net/SessionProof.h"
@@ -235,7 +236,10 @@ bool ReadRecord(std::string_view text, SessionRecord& next, std::array<std::uint
 }
 } // namespace
 
-bool AdmitSessionRecord(std::string_view text, std::string& error, bool adopting_players) {
+bool AdmitSessionRecord(std::string_view text,
+                        std::string& error,
+                        bool adopting_players,
+                        const luminumbra::game::ItemCatalogue* items) {
     SessionRecord record;
     std::array<std::uint8_t, 8> mark{};
     SessionActions actions;
@@ -249,9 +253,20 @@ bool AdmitSessionRecord(std::string_view text, std::string& error, bool adopting
         error = "This save contains legacy inline session inventory and needs host adoption.";
         return false;
     }
+    if (!actions.CheckItems([&](const GroundObject& item) {
+            return luminumbra::game::AdmitsItemType(items, item.type);
+        })) {
+        error = "Saved-input admission refused: unknown carried item type.";
+        return false;
+    }
     return true;
 }
 
+bool AdmitSessionRecord(std::string_view text,
+                        const luminumbra::game::ItemCatalogue* items,
+                        std::string& error) {
+    return AdmitSessionRecord(text, error, false, items);
+}
 SessionRecordStatus DecodeSessionRecord(std::string_view text,
                                         const Net::SessionCredential& secret,
                                         SessionRecord& record,

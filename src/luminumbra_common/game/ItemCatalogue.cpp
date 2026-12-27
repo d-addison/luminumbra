@@ -465,6 +465,26 @@ std::shared_ptr<const ItemCatalogue> ItemCatalogue::Installed(const std::filesys
     return std::make_shared<const ItemCatalogue>(std::move(items));
 }
 
+std::shared_ptr<const ItemCatalogue> ItemCatalogue::ForGame(const std::filesystem::path& root,
+                                                            std::string& error) {
+    auto items = Installed(root, error);
+    if (!items) {
+        if (error.empty())
+            error = std::string("Missing game item catalogue: ") + kRelativePath;
+        return {};
+    }
+    // A headless installation can omit the library only if nothing names a kit part.
+    PinnedKitParts pins;
+    const auto library = root / "parts-library";
+    std::error_code missing;
+    if (std::filesystem::status(library, missing).type() != std::filesystem::file_type::not_found &&
+        !PinnedKitParts::LoadPartsLibrary(library, pins, error))
+        return {};
+    if (!items->ValidateGameAdmission(pins, error))
+        return {};
+    return items;
+}
+
 bool ItemCatalogue::AddContainers(std::string_view bytes, std::string& error) {
     ItemContainers containers;
     if (!ItemContainers::parse(bytes, *this, containers, error))

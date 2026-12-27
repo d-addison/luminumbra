@@ -241,7 +241,7 @@ inline bool RegisterGameScreens(UI::ScreenRegistry& registry) {
               .anchor = {0, -1, 0, 200},
               .size = {360, 90},
               .essential = true},
-             {"texture_pool_meter", "Texture memory", {-1, -1, 28, 24}, {340, 50}}}) {
+             {"texture_pool_meter", "Texture memory", {-1, 0, 28, 0}, {340, 50}}}) {
         if (!registry.Hud().Register(std::move(element)))
             registered = false;
     }

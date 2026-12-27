@@ -71,4 +71,8 @@ UsePlantOrFood(const PlayerVerbs& verbs, const Vec3* aim, bool busy, const FoodU
                                       const FoodUse& food);
 [[nodiscard]] bool
 HandleContainerVerbs(const PlayerVerbs& verbs, const ContainerHands& hands, bool busy, double now);
+// Drain once per frame, including quick taps whose release has already arrived.
+void DispatchSeedDrops(LocalBodyHost& player,
+                       world::GameSession& session,
+                       const glm::vec3& forward);
 } // namespace Luminumbra::Client::App

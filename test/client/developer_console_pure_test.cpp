@@ -481,6 +481,26 @@ TEST_F(ConsoleFixture, InvalidTypedCommandsHaveNoEffects) {
     EXPECT_TRUE(console.Widgets().Visible("perf.hud"));
 }
 
+TEST_F(ConsoleFixture, FreeFlightNeedsAnExplicitHostGrant) {
+    const auto refused = console.Submit("player noclip");
+    EXPECT_FALSE(refused.success);
+    EXPECT_NE(refused.message.find("QA client"), std::string::npos);
+    EXPECT_EQ(effects, 0);
+
+    DeveloperConsole qa;
+    DeveloperHost host;
+    host.allow_noclip = true;
+    host.execute = [&](const std::string& name, const CommandArguments&) {
+        ++effects;
+        last_effect = name;
+        return CommandResult{};
+    };
+    qa.Initialize(std::move(host));
+    EXPECT_TRUE(qa.Submit("player noclip").success);
+    EXPECT_EQ(effects, 1);
+    EXPECT_EQ(last_effect, "player noclip");
+}
+
 TEST_F(ConsoleFixture, TextButtonsAndBindingsDispatchTheSameOperation) {
     EXPECT_TRUE(console.Submit("shader reload all").success);
     EXPECT_EQ(last_effect, "shader reload");

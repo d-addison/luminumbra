@@ -189,17 +189,41 @@ RegionKey GroundObjectStore::region_of(const GroundObject& object) {
     return RegionKey{FloorRegion(object.x_mm), FloorRegion(object.z_mm)};
 }
 
-bool GroundObjectStore::insert(const GroundObject& object, std::size_t notification_bytes) {
-    if (!valid(object) || m_objects.size() >= kMaxObjects) {
-        return false;
-    }
-    if (m_objects.find(object.id) != m_objects.end()) {
-        return false;
-    }
+void GroundObjectStore::Reservation::Hold(GroundObject object) {
+    object.x_mm = object.z_mm = -kMaxCoordinateMm + 1;
+    ++count;
+    bytes += ReservedBytes(object);
+}
+
+void GroundObjectStore::Reservation::Release(GroundObject object) {
+    object.x_mm = object.z_mm = -kMaxCoordinateMm + 1;
+    --count;
+    bytes -= ReservedBytes(object);
+}
+
+std::size_t GroundObjectStore::admitted_bytes(const GroundObject& object,
+                                              std::size_t notification_bytes,
+                                              Reservation held) const {
+    if (!valid(object) || held.count >= kMaxObjects - m_objects.size() ||
+        m_objects.contains(object.id))
+        return 0;
     const auto reserved = ReservedBytes(object);
-    // The envelope includes a notification cursor at its maximum width. Each object reservation
-    // also covers its eventual despawn event at maximum tick/sequence widths.
-    if (!FitsFileBudget(m_reserved_bytes + reserved, notification_bytes))
+    if (!FitsFileBudget(m_reserved_bytes + reserved + held.bytes, notification_bytes))
+        return 0;
+    return reserved;
+}
+
+bool GroundObjectStore::can_insert(const GroundObject& object,
+                                   std::size_t notification_bytes,
+                                   Reservation held) const {
+    return admitted_bytes(object, notification_bytes, held) != 0;
+}
+
+bool GroundObjectStore::insert(const GroundObject& object,
+                               std::size_t notification_bytes,
+                               Reservation held) {
+    const auto reserved = admitted_bytes(object, notification_bytes, held);
+    if (!reserved)
         return false;
     m_objects.emplace(object.id, object);
     m_byRegion[region_of(object)].insert(object.id);

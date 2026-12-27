@@ -13,7 +13,8 @@ from typing import Any
 from .scenarios import ScenarioError
 
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
-EXECUTABLE = "luminumbra_client_app.exe"
+SHIPPING = "luminumbra_client_app.exe"
+QA = "luminumbra_client_qa_app.exe"
 
 
 def recipes(catalogue: dict[str, Any]) -> dict[str, Any]:
@@ -64,23 +65,25 @@ def _grouped(args: list[str]) -> list[str]:
 
 
 def powershell(catalogue: dict[str, Any], name: str, overrides: dict[str, str]) -> str:
-    """PowerShell for the Windows host with the card. `$Root` holds bin\\luminumbra_client_app.exe; logs\\ is written under the working directory."""
+    """PowerShell for the Windows host with the card."""
     args, values, recipe = command_args(catalogue, name, overrides)
+    flying = any(arg.partition("=")[0] == "--profile-fly" for arg in args)
+    executable = QA if flying else SHIPPING
     # PowerShell reads `$Out\\saves` in a double-quoted string, so path arguments built from variables are quoted that way.
     shown = _grouped([f'"{arg}"' if "$" in arg else _quote(arg) for arg in args])
     lines = [
         f"# {name}: {recipe['description']}",
         "# One client at a time, on the booked quiet window. Nothing here opens a visible window.",
-        "$Root = 'C:\\path\\to\\luminumbra'        # the tree that holds bin\\" + EXECUTABLE + " (and tools\\ if a fixture is used)",
+        "$Root = 'C:\\path\\to\\luminumbra'        # the tree that holds bin\\" + executable + " (and tools\\ if a fixture is used)",
         f"$Out  = Join-Path $Root 'profile-out\\{name}'",
         "New-Item -ItemType Directory -Force $Out | Out-Null",
         "Set-Location $Root                        # the client writes logs\\ under its working directory",
-        "if (Get-Process luminumbra_client_app -ErrorAction SilentlyContinue) { throw 'a client is already running' }",
+        "if (Get-Process luminumbra_client_qa_app,luminumbra_client_app -ErrorAction SilentlyContinue) { throw 'a client is already running' }",
         "$Busy = (Get-Counter '\\Processor(_Total)\\% Processor Time' -SampleInterval 1 -MaxSamples 5 |",
         "         ForEach-Object { $_.CounterSamples.CookedValue } | Measure-Object -Average).Average",
         "\"machine busy before the run: $Busy %\" | Tee-Object \"$Out\\load.txt\"",
         "nvidia-smi --query-gpu=name,driver_version,clocks.sm,utilization.gpu,temperature.gpu --format=csv > \"$Out\\nvidia-smi-before.txt\"",
-        f"& \"$Root\\bin\\{EXECUTABLE}\" `",
+        f"& \"$Root\\bin\\{executable}\" `",
     ]
     stale = ", ".join(f'"$Root\\{item.replace("/", chr(92))}"' for item in recipe.get("collect", []))
     if stale:

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "app/HudDocumentSignatures.h"
+#include "app/ProfileFlight.h"
 #include "core/BenchmarkPose.h"
 #include "core/TimelapseVista.h"
 #include "player/SaveAnchor.h"
@@ -30,6 +31,23 @@ namespace {
 constexpr float kStanding = 1.8f;
 constexpr float kCrouch = 0.9f;
 } // namespace
+
+TEST(ProfileFlight, ShippingRefusesFlightBeforeOpeningAWindow) {
+    namespace client = Luminumbra::Client;
+    const auto factory = client::ScenarioHarness::GetScenarioRunnerFactory();
+    ASSERT_EQ(factory, nullptr);
+    char name[] = "client";
+    char option[] = "--profile-fly=22";
+    char* argv[]{name, option};
+    const auto flight = client::AdmitProfileFlight(factory, 2, argv);
+    EXPECT_TRUE(flight.refused);
+    EXPECT_FALSE(flight.allow_noclip);
+    EXPECT_FALSE(flight.SessionPersistenceAllowed(false, 0, false, false));
+    const auto play = client::AdmitProfileFlight(factory, 1, argv);
+    EXPECT_FALSE(play.refused);
+    EXPECT_FALSE(play.allow_noclip);
+    EXPECT_TRUE(play.SessionPersistenceAllowed(false, 0, false, false));
+}
 
 TEST(HudDocumentSignatures, UnchangedInitialGenerationPreservesSignatures) {
     std::uint64_t seen_generation = 0;

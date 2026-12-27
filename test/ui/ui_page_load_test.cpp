@@ -51,6 +51,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/SessionAction.h"
+#include "player/InputActions.h"
 #include "player/LocalBodyHost.h"
 #include "rendering/Camera.h"
 #include "session/PlayTogetherMenu.h"
@@ -152,8 +153,16 @@ protected:
         ui->Init(context.window(), nullptr);
         ASSERT_NE(ui->GetContext(), nullptr);
         ASSERT_TRUE(Luminumbra::Client::App::RegisterGameScreens(ui->Documents()));
+        luminumbra::body::BodyState initial;
+        initial.key = {luminumbra::body::BodyKind::Avatar, 1, 1};
+        initial.position_mm = {320000, 12000, 320000};
+        player = std::make_unique<Luminumbra::Client::LocalBodyHost>(camera, initial);
+        player->ApplyKeyBindings(key_config);
+        bindings.localBody = player.get();
         bindings.app = &app;
         bindings.router = &router;
+        bindings.systemConfig = &key_config;
+        bindings.windowState = &key_window;
         bindings.in_world = true;
         bindings.uiManager = &ui;
         glfwSetWindowUserPointer(context.window(), &bindings);
@@ -178,28 +187,80 @@ protected:
         return hud->AppendChild(hud->CreateElement("div"));
     }
 
+    void DropKey(int action) {
+        constexpr auto drop = Luminumbra::Client::InputAction::FarmDropSeed;
+        const auto& def = Luminumbra::Client::kInputActionDefs[static_cast<std::size_t>(drop)];
+        const int key = def.default_key;
+        EXPECT_EQ(key, GLFW_KEY_B);
+        Luminumbra::Client::App::key_callback(context.window(), key, 0, action, 0);
+    }
+
     bool SampleDrop(int action) {
-        Luminumbra::Client::App::RefreshInputOwnership(context.window());
-        router.Key(GLFW_KEY_B, action, false, false);
-        // Only an allowed release followed by an allowed press counts, as for every held key.
-        const bool down = action != GLFW_RELEASE;
-        const bool allowed = router.GameplayAllowed() && router.GameplayKeyAllowed(GLFW_KEY_B);
-        const bool pressed = allowed && was_allowed && down && !was_down;
-        was_down = down;
-        was_allowed = allowed;
-        return pressed;
+        DropKey(action);
+        return player->Commands().TakeSeedDrops() == 1;
     }
 
     HiddenGlContext context;
     std::unique_ptr<Luminumbra::Client::App::HudGameState> game_state;
+    Luminumbra::Rendering::Camera camera;
+    std::unique_ptr<Luminumbra::Client::LocalBodyHost> player;
     std::unique_ptr<Luminumbra::Client::RmlUiManager> ui;
     Rml::ElementDocument* hud = nullptr;
     Luminumbra::Client::App::ClientAppContext app;
     Luminumbra::Client::App::UiInputRouter router;
+    luminumbra::core::SystemConfig key_config;
+    Luminumbra::Client::App::WindowState key_window;
     Luminumbra::Client::App::InputCallbackBindings bindings;
-    bool was_down = false;
-    bool was_allowed = false;
 };
+
+TEST_F(HudKeyboardTest, GroundSeedsRequireAReleasedPressEvenAfterASameBatchPause) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    std::string error;
+    session.SetItems(luminumbra::game::ItemCatalogue::Installed(SourceRoot(), error));
+    ASSERT_NE(session.Items(), nullptr) << error;
+    ASSERT_TRUE(session.CreateWorld("HUD seeds", "1337", "default"));
+    const auto dispatch = [&] {
+        Luminumbra::Client::App::DispatchSeedDrops(*player, session, {1, 0, 0});
+        return session.GetGroundObjects().size();
+    };
+    const auto sample = [&](int action) {
+        DropKey(action);
+        return dispatch();
+    };
+    EXPECT_EQ(sample(GLFW_PRESS), 0u);
+    EXPECT_EQ(sample(GLFW_RELEASE), 0u);
+    EXPECT_EQ(sample(GLFW_PRESS), 1u);
+    EXPECT_EQ(sample(GLFW_REPEAT), 1u);
+    EXPECT_EQ(sample(GLFW_RELEASE), 1u);
+    app.hud.paused = true;
+    Luminumbra::Client::App::RefreshInputOwnership(context.window());
+    ASSERT_FALSE(router.GameplayAllowed());
+    app.hud.paused = false;
+    Luminumbra::Client::App::RefreshInputOwnership(context.window());
+    EXPECT_EQ(sample(GLFW_PRESS), 1u);
+    EXPECT_EQ(sample(GLFW_REPEAT), 1u);
+    EXPECT_EQ(sample(GLFW_RELEASE), 1u);
+    EXPECT_EQ(sample(GLFW_PRESS), 2u);
+    EXPECT_EQ(session.GetFarmingController().seeds, 3);
+    DropKey(GLFW_RELEASE);
+    DropKey(GLFW_PRESS);
+    DropKey(GLFW_RELEASE);
+    EXPECT_EQ(dispatch(), 3u);
+    EXPECT_EQ(dispatch(), 3u);
+    DropKey(GLFW_PRESS);
+    DropKey(GLFW_RELEASE);
+    app.hud.paused = true;
+    Luminumbra::Client::App::RefreshInputOwnership(context.window());
+    app.hud.paused = false;
+    Luminumbra::Client::App::RefreshInputOwnership(context.window());
+    EXPECT_EQ(dispatch(), 3u);
+    EXPECT_EQ(session.GetFarmingController().seeds, 2);
+}
 
 TEST_F(HudKeyboardTest, DefaultFocusAllowsOneSeedDropPerPressAndTypingBlocksDrops) {
     EXPECT_FALSE(ui->HasInputInteraction());

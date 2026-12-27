@@ -49,7 +49,8 @@ HARD_FLAGS.update("NATIVE_" + identifier.upper() for identifier in NATIVE_CHECKS
 # detectors mirror the native checks so frames without a verdict.json are still judged;
 # the streak, fog-wedge and canopy-shadow detectors have no native twin.
 HARD_FLAGS.update(frame_defects.FLAGS)
-HARD_FLAGS.add("MOON_DISC_MISSING")
+HARD_FLAGS.update(("MOON_DISC_MISSING", "NIGHT_HORIZON_BAND", "NIGHT_HORIZON_DARK_BAND",
+                   "AURORA_STRAIGHT_EDGE"))
 HARD_FLAGS.update(("TWILIGHT_GROUND_STEP", "TWILIGHT_DARK_GROUND"))
 # render_settings.weather_type values (WeatherType in RenderFrameTypes.h)
 WEATHER_NAMES = {0: "none", 1: "rain", 2: "snow", 3: "fog", 4: "storm"}
@@ -229,7 +230,7 @@ def number(mapping, key, low=None, high=None):
     return value
 
 
-def analyze_frame(a, manifest, plant_metrics=None):
+def analyze_frame(a, manifest, plant_metrics=None, *, showcase_view=None):
     """Pure numpy core; reject incomplete/invalid metadata rather than pass it."""
     import numpy as np
 
@@ -273,7 +274,36 @@ def analyze_frame(a, manifest, plant_metrics=None):
                   and out["storm_intensity"] == 0 and out["rain_intensity"] == 0)
     out["flags"] = (["CLEAR_MOON_NIGHT_UNDEREXPOSED"]
                     if clear_moon and out["mean_luma"] < T["night_luma_min"] else [])
-    if settings.get("timelapse_camera") == "moon":
+    moon_camera = settings.get("timelapse_camera") == "moon"
+    if showcase_view is not None:
+        from visual_critique import showcase_metrics
+
+        if showcase_view == "moon" and not moon_camera:
+            raise ValueError("missing --timelapse-moon camera tag")
+        if showcase_view != "moon" and moon_camera:
+            raise ValueError(f"{showcase_view} has an unexpected --timelapse-moon camera tag")
+        if settings.get("time_of_day") != 0.5:
+            raise ValueError(f"{showcase_view} requires midnight (time_of_day 0.5)")
+        if not clear_moon or out["weather_type"] != 0:
+            raise ValueError(f"{showcase_view} requires a clear moonlit night")
+        camera = manifest["camera"]
+        front = camera["forward"]
+        if (not 0 < number(camera, "vertical_fov_degrees") < 180 or len(front) != 3
+                or not math.isclose(math.hypot(*front), 1.0, abs_tol=0.01)):
+            raise ValueError("invalid showcase camera")
+        # Use the actual sightline for the horizon and the seasonal moon. The
+        # aurora mask subtracts channels, so promote the RGB8 input first.
+        meta = dict(tod="night", camera=camera, sun_travel=direction)
+        metrics, flags = showcase_metrics(a.astype(np.float32, copy=False), meta)
+        if not moon_camera:
+            for key in ("night_horizon_step", "night_horizon_deficit", "aurora_edge_pixels"):
+                if metrics.get(key) is None:
+                    raise ValueError(f"{showcase_view} requires a measurable horizon ({key})")
+        out.update(metrics)
+        out["flags"].extend(flags)
+        if moon_camera and metrics["moon_disc_pixels"] is None:
+            out["flags"].append("MOON_DISC_MISSING")
+    elif moon_camera:
         from visual_critique import moon_disc
 
         # As in visual_critique, native sun travel points toward the opposite
@@ -495,13 +525,13 @@ def summarize(frames):
             "weather_rates": weather, "flags": sorted(flags)}
 
 
-def analyze_frames(pairs):
+def analyze_frames(pairs, *, showcase_view=None):
     """Keep only the scalar metrics for each frame, including optional plant measurements."""
     frames = []
     for pair in pairs:
         if len(frames) >= MAX_FRAMES:
             raise ValueError("too many frames")
-        frames.append(analyze_frame(*pair))
+        frames.append(analyze_frame(*pair, showcase_view=showcase_view))
     report = summarize(frames)
     if "leaf_rg" in frames[0] or "leaf_rg" in frames[-1]:
         if len(frames) < 2 or not all("leaf_rg" in f for f in (frames[0], frames[-1])):

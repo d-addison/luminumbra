@@ -173,8 +173,13 @@ const std::deque<GroundObject>& GameSession::WaitingDrops() const {
 }
 
 std::size_t GameSession::GroundPickupRoom() const {
-    return m_sessionPlayers ? m_sessionPlayers->actions().AcquisitionRoom(*this)
-                            : (std::numeric_limits<std::size_t>::max)();
+    if (m_regionFault)
+        return 0;
+    const auto available =
+        (std::numeric_limits<std::uint64_t>::max)() - m_simulationEventBus.next_sequence();
+    const auto room = m_sessionPlayers ? m_sessionPlayers->actions().AcquisitionRoom(*this)
+                                       : (std::numeric_limits<std::size_t>::max)();
+    return static_cast<std::size_t>((std::min<std::uint64_t>)(room, available));
 }
 
 luminumbra::game::CombatWorld
@@ -523,12 +528,13 @@ bool GameSession::DropHeldItems(const body::BodyKey& owner) {
     return true;
 }
 
-bool GameSession::GroundObjectsToSave(GroundObjectStore& store) const {
+bool GameSession::GroundObjectsToSave(GroundObjectStore& store,
+                                      const GroundNotifications& notifications) const {
     store = m_groundObjects;
     // A full owner record holds the hands itself. Other saves remember only where
     // the player stood, so the item waits there with a mark.
     if (m_continuationOptions.body_plan) {
-        return true;
+        return store.fits_file_budget(notifications);
     }
     for (const auto& item : m_bodyCustody) {
         if (!item.retained) {
@@ -541,12 +547,13 @@ bool GameSession::GroundObjectsToSave(GroundObjectStore& store) const {
         object.y_mm = at[1];
         object.z_mm = at[2];
         object.flags = GroundObject::kHeld;
-        if (!m_activeRegionsEnabled || !store.insert(object)) {
+        if (!ValidItemAt(object, Items(), m_worldClock.tick()) || !m_activeRegionsEnabled ||
+            !store.insert(object)) {
             LUMINUMBRA_CORE_ERROR("Save refused. Cannot store held item {}.", object.id);
             return false;
         }
     }
-    return true;
+    return store.fits_file_budget(notifications);
 }
 
 bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,

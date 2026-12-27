@@ -13,10 +13,15 @@
 #include "app/HandsPresentation.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
+#include "app/PlayerChoices.h"
 #include "app/PlayerStandIns.h"
+#include "app/PlayerVerbs.h"
+#include "app/ProfileFlight.h"
+#include "app/SessionExit.h"
 #include "game/BipedRoster.h"
 #include "game/OwnBody.h"
 #include "game/PlayerRace.h"
+#include "input/GamepadInput.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyContinuation.h"
@@ -24,9 +29,11 @@
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/Residents.h"
 #include "player/FreeCamera.h"
@@ -63,6 +70,7 @@ constexpr body::BodyKey kPlayer{body::BodyKind::Avatar, 1, 1};
 struct Regions {
     bool enabled = false;
     std::filesystem::path load{}; // a saved state to continue
+    std::shared_ptr<const luminumbra::game::ItemCatalogue> items{};
 };
 
 class PlayedWorld {
@@ -71,11 +79,14 @@ public:
         LocalBodySession::Mode mode = LocalBodySession::Mode::Live,
         float height = 0.5f,
         const Regions& regions = {},
-        const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody()) {
+        const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody(),
+        bool allow_noclip = false) {
         jobs_.startup(1);
         session_ = std::make_unique<Luminumbra::world::GameSession>();
         session_->SetRootPath(root_.root_string());
         session_->SetJobSystem(&jobs_);
+        if (regions.items)
+            session_->SetItems(regions.items);
         if (regions.enabled)
             session_->SetActiveRegionsEnabled(true);
         std::string error;
@@ -94,7 +105,8 @@ public:
             spawn.x, session_->GetWorldSystem()->GetTerrainHeightAt(spawn.x, spawn.z), spawn.z);
         camera_ = std::make_unique<Camera>(
             client::Player::SavedSpawnAnchorForFeet(ground + glm::vec3(0, height, 0)));
-        player_ = LocalBodySession::Create(*session_, *camera_, std::nullopt, mode, error, race);
+        player_ = LocalBodySession::Create(
+            *session_, *camera_, std::nullopt, mode, error, race, allow_noclip);
         EXPECT_NE(player_, nullptr) << error;
         if (player_) {
             player_->Host().ApplyKeyBindings(config_);
@@ -363,6 +375,105 @@ TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
     press(world, InputAction::Grab);
     EXPECT_TRUE(world.session().BodyCustody().empty());
     EXPECT_NE(world.session().GetGroundObjects().find(id), nullptr);
+}
+
+TEST(LocalBodyHands, OnlyFreshUnconflictedGamepadPressesSpendSeeds) {
+    using namespace Luminumbra::Client::Input;
+    struct Pad final : IGamepadBackend {
+        GamepadRawState state;
+        const char* Name() const override {
+            return "scripted";
+        }
+        GamepadRawState Poll() override {
+            return state;
+        }
+    } backend;
+    backend.state.connected = true;
+    backend.state.device_id = 0;
+    GamepadInput pad(backend);
+    std::string error;
+    auto items = luminumbra::game::ItemCatalogue::ForGame(LUMINUMBRA_SOURCE_ROOT, error);
+    ASSERT_NE(items, nullptr) << error;
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true, .items = items});
+    ASSERT_NE(world.player(), nullptr);
+    auto& session = world.session();
+    auto& host = world.player()->Host();
+    const auto step = [&](bool rb, bool y) {
+        backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::RightBumper), rb);
+        backend.state.buttons.set(static_cast<std::size_t>(GamepadButton::Y), y);
+        host.ApplyGamepadFrame(pad.Poll({.gameplay_allowed = true, .revision = 1}), 0.016);
+        client::App::DispatchSeedDrops(host, session, world.camera().Front);
+        return session.GetFarmingController().seeds;
+    };
+    EXPECT_EQ(step(false, false), 5);
+    EXPECT_EQ(step(false, true), 5);
+    EXPECT_EQ(step(true, true), 5);
+    EXPECT_EQ(step(true, false), 5);
+    EXPECT_EQ(step(true, true), 4);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(step(false, true), 4);
+        EXPECT_EQ(step(true, true), 4);
+    }
+    EXPECT_EQ(step(true, false), 4);
+    EXPECT_EQ(step(true, true), 3);
+    EXPECT_EQ(step(true, false), 3);
+    luminumbra::core::SystemConfig saved;
+    saved.user().pad_binds["Pack"] = "RightBumper+Y";
+    pad.SetBindings(client::App::ResolvePadBindings(saved));
+    EXPECT_EQ(step(true, true), 3);
+    EXPECT_TRUE(host.DeviceHeld(InputAction::Pack));
+    EXPECT_EQ(session.GetGroundObjects().size(), 2u);
+}
+
+TEST(LocalBodyHands, TheLastSeedSpaceSurvivesPickupAndReload) {
+    std::string error;
+    auto items = luminumbra::game::ItemCatalogue::ForGame(LUMINUMBRA_SOURCE_ROOT, error);
+    ASSERT_NE(items, nullptr) << error;
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true, .items = items});
+    ASSERT_NE(world.player(), nullptr);
+    auto& session = world.session();
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto drop = [&] {
+        return session.DropFarmingSeed(world.player()->Host().GetPosition(), world.camera().Front);
+    };
+    const auto id = drop();
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(session.GiveGroundItem(kPlayer, id));
+    world.Tick(3);
+    ASSERT_NE(session.HeldItemOf(kPlayer), nullptr);
+    ASSERT_EQ(session.HeldItemOf(kPlayer)->id, id);
+
+    // Fill the shared file budget with pending notifications. One seed and a spawn event
+    // still fit, but a second seed would take the space needed to save the hand.
+    auto& bus = session.GetSimulationEventBus();
+    const luminumbra::simulation::SimulationEvent event{
+        session.GetSimulationTickCount(), 0, bus.next_sequence(), "ground.spawned", {}};
+    constexpr auto target = Luminumbra::world::GroundObjectStore::kMaxFileBytes - 468;
+    const auto used = bus.pending_bytes("ground.spawned") + bus.pending_bytes("ground.despawned") +
+                      event.canonical_size() + 1;
+    ASSERT_LT(used, target);
+    bus.publish(event.tick, event.topic, std::string(target - used, 'x'));
+    EXPECT_EQ(drop(), 0u);
+    EXPECT_EQ(session.GetFarmingController().seeds, 4);
+    const auto save = world.root() / "seed-in-hand";
+    ASSERT_TRUE(session.SaveWorldStateTo(save));
+
+    // An impossible snapshot must fail before replacing the good one.
+    auto& custody = session.BodyCustody();
+    const auto duplicate = custody.front();
+    custody.push_back(duplicate);
+    EXPECT_FALSE(session.SaveWorldStateTo(save));
+    custody.pop_back();
+
+    PlayedWorld again(
+        LocalBodySession::Mode::Live, 0.5f, {.enabled = true, .load = save, .items = items});
+    ASSERT_NE(again.player(), nullptr);
+    again.Tick(3);
+    ASSERT_NE(again.session().HeldItemOf(kPlayer), nullptr);
+    EXPECT_EQ(again.session().HeldItemOf(kPlayer)->id, id);
+    EXPECT_EQ(again.session().GetGroundObjects().find(id), nullptr);
+    EXPECT_EQ(again.session().GetFarmingController().seeds, 4);
 }
 
 // Red: the item in the hand is drawn nowhere, or not after a load. Green: it floats before the
@@ -911,8 +1022,48 @@ TEST(BodyHostCutover, SpawnRefusal) {
     EXPECT_FALSE(error.empty());
 }
 
+TEST(BodyHostCutover, ProfileFlightRequiresQaAndCannotSaveTheCamera) {
+    const auto factory = client::ScenarioHarness::GetScenarioRunnerFactory();
+    ASSERT_NE(factory, nullptr);
+    char name[] = "client";
+    char option[] = "--profile-fly";
+    char duration[] = "22";
+    char* argv[]{name, option, duration};
+    for (const bool qa : {false, true}) {
+        const auto flight = client::AdmitProfileFlight(qa ? factory : nullptr, 3, argv);
+        ASSERT_EQ(flight.refused, !qa);
+        ASSERT_EQ(flight.seconds, 22.0);
+        PlayedWorld world(LocalBodySession::Mode::Live,
+                          0.5f,
+                          {.enabled = true},
+                          luminumbra::game::DefaultRaceBody(),
+                          flight.allow_noclip);
+        ASSERT_NE(world.player(), nullptr);
+        auto& host = world.player()->Host();
+        const auto camera = world.camera().Position;
+        const auto spawn = world.session().GetMetadata().spawnPoint;
+        host.ProfileFly(0.25f, {1, 0, 0});
+        EXPECT_EQ(host.Detached(), qa);
+        EXPECT_EQ(world.camera().Position, camera + glm::vec3(qa ? 3.75f : 0.0f, 0, 0));
+        const bool allowed = flight.SessionPersistenceAllowed(false, 0, false, false);
+        EXPECT_FALSE(allowed);
+        const auto play = client::AdmitProfileFlight(factory, 1, argv);
+        EXPECT_TRUE(play.SessionPersistenceAllowed(false, 0, false, false));
+        client::SaveSessionOnExit(
+            &world.session(),
+            allowed,
+            [&] {
+                ADD_FAILURE() << "flight must not change the next spawn";
+                world.session().SetSpawnPoint(host.SavedSpawnAnchor());
+            },
+            [] { ADD_FAILURE() << "flight must not publish a save"; });
+        EXPECT_EQ(world.session().GetMetadata().spawnPoint, spawn);
+    }
+}
+
 TEST(BodyHostCutover, Callers) {
-    PlayedWorld world;
+    PlayedWorld world(
+        LocalBodySession::Mode::Live, 0.5f, {}, luminumbra::game::DefaultRaceBody(), true);
     ASSERT_NE(world.player(), nullptr);
     world.Tick(60);
     auto& host = world.player()->Host();

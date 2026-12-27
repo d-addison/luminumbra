@@ -17,7 +17,7 @@ MATRIX = ("main_menu world_selection world_creation preview progress overwrite d
           "settings_display settings_graphics settings_audio settings_controls "
           "settings_accessibility pause hud toast error "
           "loading developer").split()
-SIZES = ((800, 600), (1280, 720), (1920, 1080), (2560, 1440))
+SIZES = ((800, 600), (1280, 720), (1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160))
 PANELS = set(("folio library creation-panel preview-section settings-panel pause-panel "
               "modal notification "
               "hud-corner hud-texture hud-farming").split())

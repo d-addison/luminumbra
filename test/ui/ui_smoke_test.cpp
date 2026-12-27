@@ -1633,7 +1633,9 @@ INSTANTIATE_TEST_SUITE_P(Ui,
                          testing::Values(std::pair{800, 600},
                                          std::pair{1280, 720},
                                          std::pair{1920, 1080},
-                                         std::pair{2560, 1440}));
+                                         std::pair{2560, 1440},
+                                         std::pair{3440, 1440},
+                                         std::pair{3840, 2160}));
 
 TEST(UiSmokeTest, DISABLED_ThemeMockups) {
     for (const std::string theme : {"A", "B", "C"}) {
