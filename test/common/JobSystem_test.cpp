@@ -374,6 +374,110 @@ TEST(JobSystem, BoundedDispatchRetainsPayloadUntilExecutionThenReleasesStorage) 
     EXPECT_TRUE(observer.expired());
 }
 
+TEST(JobSystem, AvailableDispatchRejectsBusyOrBackloggedPoolAndAdmitsIdleCapacity) {
+    // Declare shared synchronization state before the pool so shutdown joins
+    // workers before any referenced state is destroyed.
+    std::atomic<int> blocker_entered{0};
+    std::atomic<bool> second_entered{false};
+    std::atomic<bool> release_blockers{false};
+    std::atomic<int> completed{0};
+    auto payload = std::make_shared<std::atomic<int>*>(&completed);
+    const auto task = +[](void* data) {
+        (*static_cast<std::atomic<int>**>(data))->fetch_add(1, std::memory_order_relaxed);
+    };
+
+    struct ReleaseGuard {
+        std::atomic<bool>& flag;
+        ~ReleaseGuard() {
+            flag.store(true, std::memory_order_release);
+        }
+    };
+
+    Luminumbra::JobSystem jobs;
+    const ReleaseGuard guard{release_blockers};
+    EXPECT_FALSE(jobs.try_dispatch_available(task, payload));
+    jobs.startup(2);
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto stats = jobs.get_runtime_stats();
+        return stats.sleeping_workers == 2u && stats.busy_workers == 0u;
+    }));
+    EXPECT_FALSE(jobs.try_dispatch_available(nullptr, payload));
+
+    // Occupy one of two workers; one worker remains available.
+    jobs.dispatch([&] {
+        blocker_entered.fetch_add(1, std::memory_order_release);
+        while (!release_blockers.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto stats = jobs.get_runtime_stats();
+        return blocker_entered.load(std::memory_order_acquire) == 1 && stats.busy_workers == 1u;
+    }));
+
+    // Occupy the second worker as well -> saturated pool rejects immediately.
+    jobs.dispatch([&] {
+        blocker_entered.fetch_add(1, std::memory_order_release);
+        while (!release_blockers.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto stats = jobs.get_runtime_stats();
+        return blocker_entered.load(std::memory_order_acquire) == 2 && stats.busy_workers == 2u;
+    }));
+    EXPECT_FALSE(jobs.try_dispatch_available(task, payload));
+    EXPECT_EQ(jobs.get_runtime_stats().queue_depth, 0u);
+
+    // Release both blockers and wait for the pool to become idle again.
+    release_blockers.store(true, std::memory_order_release);
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto stats = jobs.get_runtime_stats();
+        return stats.sleeping_workers == 2u && stats.busy_workers == 0u && stats.queue_depth == 0u;
+    }));
+
+    // Occupy only one worker with a fresh gate, leaving one worker available.
+    release_blockers.store(false, std::memory_order_release);
+    blocker_entered.store(0, std::memory_order_release);
+    jobs.dispatch([&] {
+        blocker_entered.fetch_add(1, std::memory_order_release);
+        while (!release_blockers.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    ASSERT_TRUE(WaitUntil([&] {
+        const auto stats = jobs.get_runtime_stats();
+        return blocker_entered.load(std::memory_order_acquire) == 1 && stats.busy_workers == 1u &&
+               stats.sleeping_workers == 1u;
+    }));
+
+    // Park the remaining worker on a gate via try_dispatch_available, proving
+    // admission accepts exactly up to available capacity and rejects excess.
+    struct SecondGate {
+        std::atomic<bool>* entered;
+        std::atomic<bool>* release;
+        std::atomic<int>* done;
+    };
+    auto second_payload =
+        std::make_shared<SecondGate>(SecondGate{&second_entered, &release_blockers, &completed});
+    ASSERT_TRUE(jobs.try_dispatch_available(
+        +[](void* data) {
+            auto& gate = *static_cast<SecondGate*>(data);
+            gate.entered->store(true, std::memory_order_release);
+            while (!gate.release->load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            gate.done->fetch_add(1, std::memory_order_relaxed);
+        },
+        second_payload));
+    EXPECT_FALSE(jobs.try_dispatch_available(task, payload));
+    ASSERT_TRUE(WaitUntil([&] { return second_entered.load(std::memory_order_acquire); }));
+    release_blockers.store(true, std::memory_order_release);
+    jobs.shutdown();
+    EXPECT_EQ(completed.load(std::memory_order_relaxed), 1);
+    EXPECT_FALSE(jobs.try_dispatch_available(task, payload));
+}
+
 std::vector<Luminumbra::Job> MakeLaneMarkerJobs(int count,
                                                 int marker,
                                                 std::mutex& order_mutex,

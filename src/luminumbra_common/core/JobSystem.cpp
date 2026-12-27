@@ -266,6 +266,7 @@ void JobSystem::startup(std::size_t worker_count) {
         m_stop_threads.store(false, std::memory_order_release);
         m_accepting_jobs = true;
         m_consecutive_high_served = 0;
+        m_busy_workers = 0;
         m_worker_wake_calls = 0;
         m_worker_wake_permits = 0;
 
@@ -407,6 +408,25 @@ bool JobSystem::try_dispatch(void (*task)(void*),
     return true;
 }
 
+bool JobSystem::try_dispatch_available(void (*task)(void*),
+                                       std::shared_ptr<void> payload,
+                                       JobPriority priority) {
+    if (!task) {
+        return false;
+    }
+    LUMIN_PROFILE_LOCK(std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
+    const std::size_t workers = m_workers.size();
+    // Subtraction prevents overflow on the combined lane depth.
+    if (!m_accepting_jobs || m_stop_threads.load(std::memory_order_acquire) ||
+        m_busy_workers >= workers || m_high_queue.size() >= workers - m_busy_workers ||
+        m_normal_queue.size() >= workers - m_busy_workers - m_high_queue.size()) {
+        return false;
+    }
+    queue_for(priority).push(PooledJob{{}, {}, task, std::move(payload)});
+    unlock_and_wake(lock, 1);
+    return true;
+}
+
 template<typename Iterator>
 bool JobSystem::enqueue_batch(Iterator first,
                               Iterator last,
@@ -492,6 +512,7 @@ JobSystem::RuntimeStats JobSystem::get_runtime_stats() const {
     stats.accepting_jobs = m_accepting_jobs;
     stats.stop_requested = m_stop_threads.load(std::memory_order_acquire);
     stats.sleeping_workers = m_sleeping_workers;
+    stats.busy_workers = m_busy_workers;
     stats.worker_wake_calls = m_worker_wake_calls;
     stats.worker_wake_permits = m_worker_wake_permits;
     return stats;
@@ -508,11 +529,16 @@ bool JobSystem::is_worker_thread() noexcept {
 void JobSystem::worker_loop() {
     CurrentWorkerPool() = this;
     LUMIN_PROFILE_THREAD("Job worker");
+    bool was_busy = false;
     while (true) {
         PooledJob slot;
         {
             LUMIN_PROFILE_LOCK(
                 std::unique_lock<std::mutex>, lock, m_queue_mutex, "Job queue lock wait");
+            if (was_busy) {
+                --m_busy_workers;
+                was_busy = false;
+            }
             while (m_high_queue.empty() && m_normal_queue.empty() && !m_stop_threads.load()) {
                 ++m_sleeping_workers;
                 lock.unlock();
@@ -543,6 +569,8 @@ void JobSystem::worker_loop() {
                 slot = throttled_pop(m_high_queue);
                 ++m_consecutive_high_served;
             }
+            ++m_busy_workers;
+            was_busy = true;
         }
 
         // run outside the queue lock. run_slot

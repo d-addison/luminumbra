@@ -12,6 +12,18 @@ if(NOT TARGET luminumbra_look_model)
     luminumbra_configure_first_party_target(luminumbra_look_model)
 endif()
 
+if(NOT TARGET luminumbra_cloth)
+    add_library(luminumbra_cloth OBJECT
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothAsset.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothSolver.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothPresentation.cpp)
+    target_include_directories(luminumbra_cloth PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
+    target_link_libraries(luminumbra_cloth PUBLIC glm::glm
+        PRIVATE nlohmann_json::nlohmann_json luminumbra_profiler)
+    luminumbra_configure_first_party_target(luminumbra_cloth)
+    luminumbra_pin_fp_determinism(luminumbra_cloth)
+endif()
+
 if(NOT TARGET luminumbra_hybrid_rt_gi)
     add_library(luminumbra_hybrid_rt_gi OBJECT ${CMAKE_CURRENT_LIST_DIR}/rendering/HybridRtGi.cpp)
     target_include_directories(luminumbra_hybrid_rt_gi PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -506,6 +518,7 @@ list(APPEND CLIENT_ENGINE_SOURCES
 # Objects of the shared GL-free libraries above. An OBJECT library does not pass on
 # the objects of another one, so each archive or executable takes them directly.
 set(CLIENT_ENGINE_OBJECTS
+    $<TARGET_OBJECTS:luminumbra_cloth>
     $<TARGET_OBJECTS:luminumbra_look_model>
     $<TARGET_OBJECTS:luminumbra_hybrid_rt_gi>
     $<TARGET_OBJECTS:luminumbra_hybrid_lighting>

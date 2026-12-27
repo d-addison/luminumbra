@@ -56,6 +56,7 @@ public:
         // Workers waiting without a wake permit. Wake totals count releases
         // and permits since startup, including shutdown but excluding job waits.
         std::size_t sleeping_workers = 0;
+        std::size_t busy_workers = 0;
         std::uint64_t worker_wake_calls = 0;
         std::uint64_t worker_wake_permits = 0;
     };
@@ -75,6 +76,13 @@ public:
                       std::shared_ptr<void> payload,
                       std::size_t queue_limit,
                       JobPriority priority = JobPriority::Normal);
+    // Nonblocking admission only when a worker is immediately available
+    // (busy workers + combined queue depth < worker count). Rejects when the
+    // pool is saturated, backlogged or closed, so synchronous callers never
+    // stall behind unrelated work.
+    bool try_dispatch_available(void (*task)(void*),
+                                std::shared_ptr<void> payload,
+                                JobPriority priority = JobPriority::High);
     JobHandle dispatch_batch(const std::vector<Job>& jobs,
                              JobPriority priority = JobPriority::Normal);
     void wait(const JobHandle& handle);
@@ -194,6 +202,7 @@ private:
     // Register under m_queue_mutex and reserve each sleeper at most once.
     // The semaphore retains releases made before the worker enters acquire().
     std::size_t m_sleeping_workers = 0;
+    std::size_t m_busy_workers = 0;
     std::uint64_t m_worker_wake_calls = 0;
     std::uint64_t m_worker_wake_permits = 0;
 #if defined(__linux__)

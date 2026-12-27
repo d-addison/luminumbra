@@ -1198,6 +1198,13 @@
       "source": "Luminumbra test fixtures"
     },
     {
+      "bytes": 788,
+      "license": "MIT",
+      "path": "test/fixtures/cloth-panel.json",
+      "sha256": "dbf1bf3726e4faa566bb31c04792ec872cd778bc2b0d3498c0d0707624320a75",
+      "source": "Luminumbra test fixtures"
+    },
+    {
       "bytes": 15174,
       "license": "MIT",
       "path": "test/fixtures/creatures/grovestrider_pose.json",

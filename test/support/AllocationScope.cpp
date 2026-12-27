@@ -1,6 +1,7 @@
 #include "AllocationScope.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <new>
 
@@ -18,6 +19,9 @@ AllocationState& Allocations() noexcept {
     static thread_local AllocationState state;
     return state;
 }
+
+std::atomic<std::size_t> g_process_scope_depth{0};
+std::atomic<std::size_t> g_process_allocation_calls{0};
 
 void FreeAligned(void* storage) noexcept {
 #if defined(_WIN32)
@@ -122,6 +126,8 @@ void RecordAllocation() noexcept {
     auto& state = Allocations();
     if (state.enabled)
         ++state.calls;
+    if (g_process_scope_depth.load(std::memory_order_relaxed) != 0)
+        g_process_allocation_calls.fetch_add(1, std::memory_order_relaxed);
 }
 
 AllocationScope::AllocationScope() {
@@ -134,5 +140,18 @@ AllocationScope::~AllocationScope() {
 
 std::size_t AllocationScope::calls() const {
     return Allocations().calls;
+}
+
+ProcessAllocationScope::ProcessAllocationScope() {
+    g_process_scope_depth.fetch_add(1, std::memory_order_acq_rel);
+    m_start = g_process_allocation_calls.load(std::memory_order_acquire);
+}
+
+ProcessAllocationScope::~ProcessAllocationScope() {
+    g_process_scope_depth.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+std::size_t ProcessAllocationScope::calls() const noexcept {
+    return g_process_allocation_calls.load(std::memory_order_acquire) - m_start;
 }
 } // namespace Luminumbra::TestSupport
