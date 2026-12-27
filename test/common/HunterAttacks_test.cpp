@@ -1796,7 +1796,7 @@ TEST(HunterRules, ALightlyWoundedCalmHunterKeepsItsCalmPeriodAcrossHealingAndRel
     for (const auto e : registry.view<Comp::CreatureComponent>())
         if (ai::CreatureId(registry, e) == hunter_id)
             hunter = e;
-    ASSERT_NE(hunter, entt::null);
+    ASSERT_NE(hunter, entt::entity{entt::null});
     ASSERT_TRUE(registry.all_of<Comp::CreatureWoundComponent>(hunter));
     EXPECT_EQ(registry.get<Comp::CreatureWoundComponent>(hunter).hit_tick, hit_tick);
     EXPECT_FALSE(registry.all_of<Threat>(hunter));
@@ -2191,7 +2191,7 @@ RunBesidePlayer(Luminumbra::JobSystem& jobs, const std::string& root, bool attac
     });
     std::optional<Vec3> corner;
     std::vector<Vec3> open_quadrants;
-    for (const auto [sx, sz] : corners) {
+    for (const auto& [sx, sz] : corners) {
         const float bx = static_cast<float>(sx * 64);
         const float bz = static_cast<float>(sz * 64);
         const float by = world->GetTerrainHeightAt(bx, bz);
