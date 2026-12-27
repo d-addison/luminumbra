@@ -251,7 +251,8 @@ class CaptureTests(unittest.TestCase):
                 revision = 22 if historical else 27
                 raw = bytearray(build_lrec(
                     revision=revision if failure != "boot" else 19, preset="default", seed=seed,
-                    engine_version=version, start_hash=start, identity="d" * 16))
+                    engine_version=version, start_hash=start, identity="d" * 16,
+                    packages=() if historical else (("containers", 1),)))
                 struct.pack_into("<Q", raw, 10, 89 if failure == "ticks" else 90)
                 if historical:
                     struct.pack_into("<II", raw, 34, 4, 2)
@@ -293,6 +294,11 @@ class CaptureTests(unittest.TestCase):
                          "sub_hashes": dict(hashes, mesh=mesh)} for mesh in ("one", "two")]
                 if failure == "sub-hash":
                     runs[1]["sub_hashes"]["water"] = "a" * 16
+                if failure == "containers" and not historical:
+                    runs[1]["sub_hashes"]["containers"] = "a" * 16
+                if failure == "missing-containers" and not historical:
+                    for row in runs:
+                        del row["sub_hashes"]["containers"]
                 artifact = {
                     "schema": "luminumbra.server_tick.v1", "passed": failure != "smoke",
                     "deterministic": True, "sub_hashes_match": True, "preset": "default",
@@ -304,7 +310,7 @@ class CaptureTests(unittest.TestCase):
             Path(command[-1]).write_text(json.dumps(artifact), encoding="utf-8")
 
         for failure in ("", "checkout", "stale", "boot", "ticks", "divergence",
-                        "smoke", "sub-hash", "schedule"):
+                        "smoke", "sub-hash", "containers", "missing-containers", "schedule"):
             calls.clear()
             head = COMMIT[:12] + "b" * 28 if failure == "checkout" else COMMIT
             if failure == "stale":
@@ -317,6 +323,12 @@ class CaptureTests(unittest.TestCase):
                     mock.patch.object(subprocess, "run", side_effect=run):
                 if failure == "schedule":
                     with self.assertRaisesRegex(ValueError, "schedule checksum"):
+                        gate.capture(Path(__file__), LANES[0], COMMIT)
+                elif failure == "containers":
+                    with self.assertRaisesRegex(gates.GateError, "shipping: smoke sub-hash"):
+                        gate.capture(Path(__file__), LANES[0], COMMIT)
+                elif failure == "missing-containers":
+                    with self.assertRaisesRegex(gates.GateError, "shipping: missing simulation"):
                         gate.capture(Path(__file__), LANES[0], COMMIT)
                 elif failure:
                     with self.assertRaises(gates.GateError):

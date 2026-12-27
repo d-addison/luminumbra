@@ -2907,6 +2907,7 @@ TEST(WaterSeedInputs, BootSurfaceAndGenerationJobsRespectPresetAndResolutionElig
 TEST(WaterSeedInputs, RegionalSchedulingStagesNoPayloadAndDoesNoSeedWork) {
     JobSystem jobs;
     jobs.startup(2);
+    std::vector<std::string> staged_records;
     for (const bool regional : {false, true}) {
         auto params = SeedParams();
         params.lakes_enabled = true;
@@ -2920,6 +2921,17 @@ TEST(WaterSeedInputs, RegionalSchedulingStagesNoPayloadAndDoesNoSeedWork) {
         const std::vector<IVec3> coords{IVec3(10, 0, 10), IVec3(10, -1, 10), IVec3(-3, 0, 5)};
         world.dispatch_generation_jobs(coords);
         world.wait_for_streaming_jobs();
+        std::vector<std::string> records;
+        for (const auto& position : coords) {
+            const auto chunk = world.find_streamed_chunk(position);
+            ASSERT_TRUE(chunk);
+            records.push_back(Persistence::SerializeChunkRecordPayloadJson(*chunk));
+        }
+        if (regional) {
+            EXPECT_EQ(records, staged_records);
+        } else {
+            staged_records = std::move(records);
+        }
         ASSERT_TRUE(world.EnsureSurfaceReadyNear(Vec3(-48.0f, 0.0f, -32.0f), &physics, 0, 0));
         for (const auto& chunk : world.snapshot_streamed_chunks()) {
             ASSERT_TRUE(chunk);

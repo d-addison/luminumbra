@@ -54,6 +54,9 @@ add_test(NAME DiffuseReverbHygiene COMMAND diffuse_reverb_hygiene_test)
 
 # Head filters, terrain paths and traced reverb, with and without the pinned
 # Steam Audio release (LUMINUMBRA_STEAM_AUDIO_ROOT).
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
 include("${ROOT}/cmake/steam-audio.cmake")
 luminumbra_configure_steam_audio()
 find_package(Threads REQUIRED)

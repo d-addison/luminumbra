@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,9 @@ def check_header_reader(raw, server):
     boot = header["authority_boot"]
     assert boot["system_config_identity"] == header["system_config_identity"], header
     assert boot["authority_rules_revision"] > 0, header
-    end = raw.index(b"AUBD") + 4
+    boot_start = raw.index(b"AUBD")
+    end = boot_start + struct.unpack_from("<I", raw, boot_start - 4)[0]
+    assert end <= len(raw)
     for size in range(end):
         try:
             parse_lrec_header(raw[:size])

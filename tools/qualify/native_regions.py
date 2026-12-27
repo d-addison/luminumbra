@@ -113,6 +113,10 @@ LREC_VERSIONS = range(3, 11)
 LREC_PACKAGES_VERSION = 11
 MAX_PACKAGES = 64
 PACKAGE_ID = re.compile(r"[a-z0-9_.:-]{1,80}")
+# Frozen prefix in AuthorityBootDescriptor.h, common to all descriptor versions.
+BOOT_PREFIX = struct.Struct("<4sHIIII")
+BOOT_IDENTITY_BYTES = 256
+BOOT_GATE_COUNT = 25
 
 
 def parse_lrec_header(raw: bytes) -> dict:
@@ -127,6 +131,8 @@ def parse_lrec_header(raw: bytes) -> dict:
     if not raw.startswith(b"LREC1") or len(raw) < 42:
         raise ValueError("not an LREC1 recording")
     version = struct.unpack_from("<H", raw, 6)[0]
+    if version >= 5 and raw[5] != 0:
+        raise ValueError("nonzero recording reserved byte")
     position = 42
 
     def number(layout: str) -> int:
@@ -170,17 +176,25 @@ def parse_lrec_header(raw: bytes) -> dict:
     header["authority_boot"] = None
     if version in (5, 6, 9, 10):
         size = number("<I")
-        blob = raw[position:position + size]
-        if len(blob) != size or blob[:4] != b"AUBD" or size < 18:
+        if size < BOOT_PREFIX.size or position + size > len(raw):
             raise ValueError("bad boot descriptor")
-        descriptor_version, revision, seed, conversion = struct.unpack_from("<HIII", blob, 4)
-        (length,) = struct.unpack_from("<I", blob, 18)
-        if 22 + length > size:
+        magic, descriptor_version, revision, seed, conversion, length = (
+            BOOT_PREFIX.unpack_from(raw, position))
+        if (magic != b"AUBD" or descriptor_version not in (1, 2, 3)
+                or not revision or conversion > 1):
+            raise ValueError("bad boot descriptor")
+        start = position + BOOT_PREFIX.size
+        end = start + length
+        if (not 1 <= length <= BOOT_IDENTITY_BYTES or end + 2 + BOOT_GATE_COUNT > position + size
+                or raw[start:end].decode("utf-8") != header["system_config_identity"]):
             raise ValueError("bad boot descriptor identity")
+        if (struct.unpack_from("<H", raw, end)[0] != BOOT_GATE_COUNT
+                or any(gate > 1 for gate in raw[end + 2:end + 2 + BOOT_GATE_COUNT])):
+            raise ValueError("bad boot descriptor gates")
         header["authority_boot"] = {
             "version": descriptor_version, "authority_rules_revision": revision,
             "resolved_world_seed": seed, "seed_conversion_version": conversion,
-            "system_config_identity": blob[22:22 + length].decode("utf-8")}
+            "system_config_identity": header["system_config_identity"]}
     return header
 
 
@@ -200,7 +214,7 @@ def build_lrec(*, revision: int, preset: str, seed: str, engine_version: str, st
     for value in (seed, preset, start_hash, engine_version, identity, "c" * 16):
         out += text(value)
     blob = (b"AUBD" + struct.pack("<HIII", 1, revision, 1337, 1) + text(identity)
-            + struct.pack("<H", 25) + bytes(25))
+            + struct.pack("<H", BOOT_GATE_COUNT) + bytes(BOOT_GATE_COUNT))
     out += struct.pack("<I", len(blob)) + blob
     return bytes(out)
 

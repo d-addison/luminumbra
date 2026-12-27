@@ -74,6 +74,14 @@ TEST(RegionCache, StaysWithinItsSizeAndKeepsRegionsInUse) {
     EXPECT_TRUE(cache.contains({999, 0}));
 }
 
+TEST(RegionCache, AnEmptyResultIsAlsoCached) {
+    Cache cache(4);
+    EXPECT_FALSE(cache.get_shared({3, -2}, [] { return Cache::Entry{}; }));
+    EXPECT_TRUE(cache.contains({3, -2}));
+    EXPECT_FALSE(cache.get({3, -2}, [] { return 42; }));
+    EXPECT_EQ(cache.stats().built, 1u);
+}
+
 Systems::TerrainGenParams Relief(bool lakes) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.hydro_enabled = true;
@@ -230,6 +238,31 @@ TEST(GroundBakes, OnlyAClientKeepsTheLargeCache) {
     // The size outlives a reset.
     world.set_seed(7331);
     EXPECT_EQ(world.hydro_cache_regions(), 8192u);
+}
+
+TEST(GroundBakes, LakeBudgetsSurviveResetAndDetachedSamplersKeepTheirEpoch) {
+    SHIELD_WorldSystem server(nullptr, nullptr, Relief(true), 1337);
+    SHIELD_WorldSystem client(nullptr, nullptr, Relief(true), 1337);
+    client.set_hydro_cache_regions(SHIELD_WorldSystem::kClientHydroCacheRegions);
+    const auto small = server.lake_cache_stats();
+    const auto large = client.lake_cache_stats();
+    EXPECT_EQ(small.shapes.limit, 128u);
+    EXPECT_EQ(small.candidates.limit, 256u);
+    EXPECT_EQ(small.neighborhoods.limit, 1024u);
+    EXPECT_EQ(large.shapes.limit, 512u);
+    EXPECT_EQ(large.candidates.limit, 1024u);
+    EXPECT_EQ(large.neighborhoods.limit, 4096u);
+    const auto level = client.GeneratedWaterAt(10.0f, -10.0f).level;
+    EXPECT_EQ(level, server.GeneratedWaterAt(10.0f, -10.0f).level);
+    const auto sampler = client.capture_water_seed_sampler();
+    EXPECT_TRUE(sampler->LakesReadyAt(10.0f, -10.0f));
+    EXPECT_GT(client.lake_cache_stats().payload_bytes, 0u);
+    client.set_seed(7331);
+    EXPECT_EQ(client.lake_cache_stats().shapes.limit, large.shapes.limit);
+    EXPECT_EQ(client.lake_cache_stats().payload_bytes, 0u);
+    EXPECT_FALSE(client.LakesReadyAt(10.0f, -10.0f));
+    EXPECT_EQ(sampler->GeneratedWaterAt(10.0f, -10.0f).level, level);
+    EXPECT_EQ(sampler->lake_cache_stats().neighborhoods.built, 1u);
 }
 
 TEST(GroundBakes, ASessionGivesItsWorldsTheSizeItWasSet) {

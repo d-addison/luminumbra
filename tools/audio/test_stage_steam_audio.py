@@ -17,6 +17,23 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class Deployment(unittest.TestCase):
+    def test_programs_depend_on_one_runtime_copy(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        module = (root / "cmake/steam-audio.cmake").read_text(encoding="utf-8")
+        configure, deploy = module.split("function(luminumbra_deploy_steam_audio target)")
+        self.assertIn("add_custom_target(luminumbra_steam_audio_files DEPENDS", configure)
+        self.assertIn("${runtime_dir}/steam-audio/notices/${notice}", configure)
+        self.assertIn("add_dependencies(${target} luminumbra_steam_audio_files)", deploy)
+        self.assertNotIn("POST_BUILD", module)
+        # The standalone probes and the engine both need a destination before configuration.
+        for project in (root, root / "tools/audio/qualification"):
+            with self.subTest(project=project):
+                script = (project / "CMakeLists.txt").read_text(encoding="utf-8")
+                before, _ = script.split("luminumbra_configure_steam_audio()")
+                self.assertIn("set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ", before)
+
+
 class Stage(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

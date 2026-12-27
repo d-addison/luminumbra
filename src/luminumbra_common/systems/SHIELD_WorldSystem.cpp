@@ -863,7 +863,7 @@ SHIELD_WorldSystem::SHIELD_WorldSystem(const SHIELD_WorldSystem& source, WaterSe
     // The epoch is held by capture. Nodes are configured before publication and
     // replaced on reset, never mutated. Surface/rest sampling does not consult
     // material or structure tables: no content reload or world-sized data copy.
-    // Both worlds bake the same bytes, so they share one relief cache.
+    // Both worlds bake the same bytes, so they share relief and lake caches.
     m_hydro_cache = source.m_hydro_cache;
     m_lake_field = make_lake_field(source.m_lake_field.get());
 }
@@ -2160,6 +2160,7 @@ void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
 void SHIELD_WorldSystem::set_hydro_cache_regions(std::size_t regions) {
     wait_for_hydro_prefetch_jobs();
     m_hydro_cache = std::make_shared<HydroCache>(regions);
+    m_lake_field = make_lake_field();
 }
 
 void SHIELD_WorldSystem::bake_ground(const HydroPrefetchKey& key) const {
@@ -2357,11 +2358,13 @@ std::unique_ptr<World::LakeField>
 SHIELD_WorldSystem::make_lake_field(const World::LakeField* warm) const {
     if (!m_params.lakes_enabled)
         return nullptr;
+    // A 768 m lake cell covers just over two 512 m relief regions.
     const World::LakeField::Params params{.depth_m = m_params.lake_depth,
                                           .max_carve_m = m_params.lake_max_carve,
                                           .threshold = m_params.lake_threshold,
                                           .floor_level_m = SEA_LEVEL,
-                                          .bank_m = m_params.lake_bank_offset};
+                                          .bank_m = m_params.lake_bank_offset,
+                                          .cache_cells = m_hydro_cache->capacity() / 2};
     // The lake noise is the continentalness generator at its own seed.
     auto noise =
         [this](std::span<const float> xs, std::span<const float> zs, std::span<float> out) {

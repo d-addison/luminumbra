@@ -114,8 +114,9 @@ def catalog(library=LIBRARY):
                 ROOT / "data/common/physical_materials.json"))
             morphs = frozenset(lod["glb"] for part in document["parts"]
                                if part.get("prop", {}).get("morph") for lod in part["lods"])
-            if any(lod["glb"] in morphs for part in document["parts"]
-                   if not part.get("prop", {}).get("morph") for lod in part["lods"]):
+            if any(path in morphs for part in document["parts"]
+                   if not part.get("prop", {}).get("morph")
+                   for path, _ in asset_kit.part_files(part)):
                 raise ValueError(f"{name}: GLB shared between mesh and morph profiles")
         expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
         assets = {**document["glbs"], **document.get("fracture_sidecars", {})}
@@ -314,11 +315,21 @@ def texture_counts(output, direct=()):
     return totals
 
 
+def plant_files(manifest, directory, library=None):
+    """Validate all authored stages with the same profile as the kit reader."""
+    def read(name):
+        return acquire.checked_path(directory, name).read_bytes()
+
+    return set(asset_kit.check_plant_members(manifest["parts"], read, library, []))
+
+
 def validate_parts(kit, directory, processor, library=None):
+    manifest = parse_json((directory / MANIFEST).read_bytes())
+    plants = plant_files(manifest, directory, library)
     profiles = {}
-    wind_glbs = set()
+    wind_glbs = set(plants)
     for name in kit.members:
-        if name == MANIFEST or name.endswith(".fracture.json"):
+        if name == MANIFEST or name.endswith(".fracture.json") or name in plants:
             continue
         profile = "morph" if name in kit.morphs else "kit"
         report, status = report_for_path(directory / name, profile=profile, matlib=library, processor=processor)
@@ -330,7 +341,7 @@ def validate_parts(kit, directory, processor, library=None):
         profiles[name] = (detected, report.get("finishes"), report.get("direct_textures"),
                           report.get("body"))
     if wind_glbs:
-        validate_wind_lods(parse_json((directory / MANIFEST).read_bytes())["parts"], wind_glbs)
+        validate_wind_lods(manifest["parts"], wind_glbs)
     return profiles
 
 

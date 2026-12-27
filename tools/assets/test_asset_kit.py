@@ -526,6 +526,48 @@ class PlantGrowthTests(unittest.TestCase):
         self.model(grows=True)
         self.compare("young_1.glb: plant.order_forbidden")
 
+    def test_mixed_plant_bundle_preserves_all_stages_through_admission(self):
+        import meshopt_bundle as bundle
+        import parts_library as parts
+
+        # Two variants share the swaying stages. The third uses growth order.
+        sway = copy.deepcopy(self.growth)
+        sway["grows"] = False
+        for stage in sway["stages"]:
+            for lod in stage["lods"]:
+                lod["glb"] = f"{stage['stage']}_sway_{lod['level']}.glb"
+                self.model(lod["glb"], grows=False)
+        for index in (0, 2):
+            self.doc["parts"][index].update(plant_growth=sway, lods=sway["stages"][2]["lods"])
+        (self.root / "plain.glb").unlink()
+        self.doc["glbs"] = {p.name: parts.file_digest(p) for p in self.root.glob("*.glb")}
+        manifest = bundle.canonical(self.doc)
+        (self.root / parts.MANIFEST).write_bytes(manifest)
+        members = {p.name: bundle.identity(p) for p in self.root.iterdir()}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            archive = work / "source.zip"
+            parts.pack(self.root, archive)
+            kit = parts.Kit("oak-v1", bundle.identity(archive), members, ak.sha256_hex(manifest))
+            source = parts.fetch(kit, work / "tree", work / "cache", offline=True, archive=archive)
+            output = work / "candidate.zip"
+            report = bundle.encode(kit, source, output, processor=None)
+            tree = work / "readback"
+            parts.extract(output, tree, report["members"])
+            encoded = ak.read_manifest(tree / parts.MANIFEST)
+            self.assertEqual(encoded, self.doc)
+            ak.load_manifest(encoded, ak.read_glbs(encoded, tree), admission="official-server-list")
+            check = subprocess.run([sys.executable, "-I", "-B", ROOT / "tools/blender/kit_check.py",
+                                    "--input", tree, "--offline", "--admission",
+                                    "official-server-list"], text=True, capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            if CHECKER:
+                subprocess.run([CHECKER, "--variety", tree, kit.world_content_sha256,
+                                "official-server-list"], check=True)
+            self.model("young_sway_1.glb", grows=True)
+            with self.assertRaisesRegex(ak.KitError, "plant.order_forbidden"):
+                parts.validate_parts(kit, self.root, None)
+
     def test_manifest(self):
         path = "/parts/1/plant_growth"
         for field, value, reason in [

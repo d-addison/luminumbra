@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -176,6 +177,25 @@ class RegionsFamilyTests(unittest.TestCase):
                 MODULE.parse_lrec_header(recording(good, version))
         with self.assertRaises(ValueError):
             MODULE.parse_lrec_header(recording((), 12))
+
+    def test_damaged_packaged_boot_header(self):
+        raw = MODULE.build_lrec(revision=22, preset="default", seed="1337",
+                                engine_version="9.9", start_hash="a" * 16, identity="ident",
+                                packages=[("containers", 1)])
+        boot = raw.index(b"AUBD")
+        for offset, fmt, value in (
+                (5, "B", 1), (boot + 4, "H", 0), (boot + 6, "I", 0),
+                (boot + 14, "I", 2), (boot + 18, "I", 257), (boot + 22, "B", ord("X")),
+                (boot + 27, "H", 24), (boot + 29, "B", 2)):
+            damaged = bytearray(raw)
+            struct.pack_into("<" + fmt, damaged, offset, value)
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                MODULE.parse_lrec_header(bytes(damaged))
+        for size in (18, 19, 20, 21, 27, 28, 29, 53):
+            damaged = bytearray(raw)
+            struct.pack_into("<I", damaged, boot - 4, size)
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                MODULE.parse_lrec_header(bytes(damaged))
 
     def test_disable_only_touches_the_regional_gate(self):
         check = MODULE._check_module()

@@ -54,6 +54,13 @@ public:
     // not ask this cache for anything. If it throws, the next one in line builds.
     template<typename Build>
     Entry get(const Key& key, Build&& build) {
+        return get_shared(
+            key, [&] { return std::make_shared<const Value>(std::forward<Build>(build)()); });
+    }
+
+    // A builder can supply its own immutable entry. A null entry is a cached negative result.
+    template<typename Build>
+    Entry get_shared(const Key& key, Build&& build) {
         Entry entry;
         const auto keep = [&](const Entry& value) {
             entry = value;
@@ -79,7 +86,7 @@ public:
                 cache.m_build_done.notify_all();
             }
         } const claim{*this, key};
-        entry = std::make_shared<const Value>(std::forward<Build>(build)());
+        entry = std::forward<Build>(build)();
         store(key, entry);
         return entry;
     }
@@ -92,6 +99,14 @@ public:
     Stats stats() const {
         const std::shared_lock lock(m_mutex);
         return {m_slots.size(), m_peak, m_built};
+    }
+
+    // Diagnostics only. Visiting does not refresh entries or move the eviction hand.
+    template<typename Visit>
+    void visit_entries(Visit&& visit) const {
+        const std::shared_lock lock(m_mutex);
+        for (const auto& slot : m_slots)
+            visit(slot.value);
     }
 
 private:

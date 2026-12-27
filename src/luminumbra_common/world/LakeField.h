@@ -1,14 +1,11 @@
 #pragma once
 
-#include <condition_variable>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
-#include <shared_mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -36,6 +33,8 @@ public:
 
     // The level stays at least this far under the lowest ground along the shore.
     static constexpr float kFreeboardM = 0.5f;
+    static constexpr std::size_t kDefaultCacheCells = 1024;
+    static constexpr std::size_t kMaxCacheCells = 4096;
 
     struct Params {
         float depth_m = 6.0f;
@@ -43,6 +42,7 @@ public:
         float threshold = 0.45f;    // lake noise below this never holds a lake
         float floor_level_m = 0.0f; // the sea: no lake at or below it
         float bank_m = kFreeboardM; // how far the shore stands above the water, at least
+        std::size_t cache_cells = kDefaultCacheCells;
     };
 
     // All lakes share one world lattice, so two of them can be compared node by node.
@@ -85,7 +85,19 @@ public:
         std::size_t ground_samples = 0;
     };
 
-    // warm: a field over the same noise, ground and parameters, whose finished lakes are kept.
+    struct TableStats {
+        std::size_t limit = 0;
+        std::size_t entries = 0;
+        std::uint64_t built = 0;
+    };
+    struct CacheStats {
+        TableStats shapes;
+        TableStats candidates;
+        TableStats neighborhoods;
+        std::size_t payload_bytes = 0;
+    };
+
+    // A warm field shares caches with a sampler over the same noise, ground and parameters.
     LakeField(const Params& params,
               NoiseSampler noise,
               GroundSampler ground,
@@ -106,8 +118,11 @@ public:
     // Two lakes, or one lake and the bank of the other, share ground.
     static bool Touch(const Lake& a, const Lake& b);
     Work work() const;
+    // Walks the retained values for a memory report. Sample after workers have drained.
+    CacheStats cache_stats() const;
 
 private:
+    struct Cache;
     struct Shape;
     using Key = std::pair<std::int64_t, std::int64_t>;
 
@@ -120,20 +135,9 @@ private:
     Params m_params;
     NoiseSampler m_noise;
     GroundSampler m_ground;
-    // One thread works out a missing entry; others that need it wait for that one. Shapes need no
-    // other entry and lakes need only shapes, so nobody waits in a circle.
-    template<typename Value, typename Build>
-    std::shared_ptr<const Value> once(std::map<Key, std::shared_ptr<const Value>>& entries,
-                                      std::set<Key>& building,
-                                      Key cell,
-                                      Build&& build) const;
-    mutable std::shared_mutex m_mutex;
-    mutable std::condition_variable_any m_built;
-    mutable std::set<Key> m_building_shapes, m_building_candidates;
-    mutable std::map<Key, std::shared_ptr<const Shape>> m_shapes;
-    mutable std::map<Key, std::shared_ptr<const Lake>> m_candidates;
-    mutable std::map<Key, std::shared_ptr<const Lakes>> m_near;
-    mutable Work m_work;
+    std::shared_ptr<Cache> m_cache;
+    mutable std::atomic<std::size_t> m_noise_samples{0};
+    mutable std::atomic<std::size_t> m_ground_samples{0};
 };
 
 } // namespace Luminumbra::World

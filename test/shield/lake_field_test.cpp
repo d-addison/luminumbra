@@ -6,8 +6,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -29,9 +31,16 @@ struct Hill {
 
 // Noise from cones, over ground from any function.
 template<typename Ground>
-LakeField Field(const std::vector<Hill>& hills, Ground ground, const LakeField* warm = nullptr) {
+LakeField Field(const std::vector<Hill>& hills,
+                Ground ground,
+                const LakeField* warm = nullptr,
+                std::size_t cache_cells = LakeField::kDefaultCacheCells) {
     return LakeField(
-        {.depth_m = 6.0f, .max_carve_m = 30.0f, .threshold = 0.5f, .floor_level_m = 0.0f},
+        {.depth_m = 6.0f,
+         .max_carve_m = 30.0f,
+         .threshold = 0.5f,
+         .floor_level_m = 0.0f,
+         .cache_cells = cache_cells},
         [hills](std::span<const float> xs, std::span<const float> zs, std::span<float> out) {
             for (std::size_t i = 0; i < xs.size(); ++i) {
                 out[i] = -1.0f;
@@ -190,6 +199,43 @@ TEST(LakeField, ColumnsAreTheSameInEveryOrderAndFromAWarmCache) {
     EXPECT_EQ(shared.work().noise_samples, forward_field.work().noise_samples)
         << "threads that need the same lake wait for one of them";
     EXPECT_EQ(shared.work().ground_samples, forward_field.work().ground_samples);
+}
+
+TEST(LakeField, EvictionKeepsReadersAliveAndRebuildsTheSameLake) {
+    const auto ground = [](float, float) {
+        return 50.0f;
+    };
+    std::vector<Hill> hills;
+    for (int i : {0, 4, 8})
+        hills.push_back({static_cast<float>(i * LakeField::kCellM + 300), 300.0f, 0.9f, 120.0f});
+    const auto field = Field(hills, ground, nullptr, 8);
+    const auto pinned = field.LakesNear(0, 0);
+    ASSERT_EQ(pinned->size(), 1u);
+    const auto first = LakeField::At(*pinned, 310.0f, 320.0f);
+    ASSERT_TRUE(first);
+    const auto warm = Field(hills, ground, &field, 8);
+    EXPECT_EQ(warm.LakesNear(0, 0), pinned);
+    for (int i = 1; i <= 8; ++i)
+        ASSERT_EQ(warm.LakesNear(i, 0)->size(), i % 4 == 0 ? 1u : 0u);
+    EXPECT_FALSE(field.known(0, 0));
+    const auto stats = field.cache_stats();
+    EXPECT_EQ(stats.shapes.entries, 1u);
+    EXPECT_EQ(stats.candidates.entries, 2u);
+    EXPECT_EQ(stats.neighborhoods.entries, 8u);
+    EXPECT_GT(stats.shapes.built, stats.shapes.entries);
+    EXPECT_GT(stats.candidates.built, stats.candidates.entries);
+    EXPECT_GT(stats.neighborhoods.built, stats.neighborhoods.entries);
+    EXPECT_GT(stats.payload_bytes, 0u);
+    const auto rebuilt = field.LakesNear(0, 0);
+    ASSERT_EQ(rebuilt->size(), 1u);
+    EXPECT_NE(rebuilt->front(), pinned->front());
+    EXPECT_EQ(rebuilt->front()->field, pinned->front()->field);
+    const auto again = LakeField::At(*rebuilt, 310.0f, 320.0f);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(first->level),
+              std::bit_cast<std::uint32_t>(again->level));
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(first->weight),
+              std::bit_cast<std::uint32_t>(again->weight));
 }
 
 std::vector<fs::path> Presets() {

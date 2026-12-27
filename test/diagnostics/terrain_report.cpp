@@ -1,6 +1,8 @@
 #include "TerrainAnalysis.h"
 #include "luminumbra_client/rendering/LiquidReport.h"
 #include "world/FarLodStore.h"
+#include "world/FarTierTable.h"
+#include "world/LakeField.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -8,11 +10,46 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 namespace fs = std::filesystem;
 using namespace Luminumbra;
 using namespace Luminumbra::World::Analysis;
+
+// Visit one column per lake cell. The second pass measures reuse of the finished lists.
+void ReportLakeCache(const fs::path& root) {
+    const auto preset =
+        world::LoadTerrainPreset(root / "worlds/atlas/presets/default.json", root / "data");
+    if (!preset.ok || !preset.params.lakes_enabled)
+        throw std::runtime_error("expected a default preset with lakes");
+    using World::LakeField;
+    for (const bool client : {false, true}) {
+        Generator generator(nullptr, nullptr, preset.params, 424242);
+        if (client)
+            generator.set_hydro_cache_regions(Generator::kClientHydroCacheRegions);
+        const float radius = client ? static_cast<float>(World::kFarOuterRadiusMeters)
+                                    : static_cast<float>(LakeField::kCellM);
+        const auto first = LakeField::CellOf(-radius);
+        const auto last = LakeField::CellOf(radius);
+        for (int pass = 1; pass <= 2; ++pass) {
+            for (auto z = first; z <= last; ++z) {
+                for (auto x = first; x <= last; ++x) {
+                    (void)generator.GeneratedWaterAt(static_cast<float>(x * LakeField::kCellM),
+                                                     static_cast<float>(z * LakeField::kCellM));
+                }
+            }
+            const auto stats = generator.lake_cache_stats();
+            std::cout << (client ? "client" : "server") << " pass " << pass << " radius_m "
+                      << radius << " payload_bytes " << stats.payload_bytes << " shapes "
+                      << stats.shapes.entries << " candidates " << stats.candidates.entries
+                      << " neighborhoods " << stats.neighborhoods.entries << " shapes_built "
+                      << stats.shapes.built << " candidates_built " << stats.candidates.built
+                      << " neighborhoods_built " << stats.neighborhoods.built << '\n';
+        }
+    }
+}
 
 void Map(const fs::path& path, const Region& grid) {
     std::vector<unsigned char> rgb(3 * side * side * 3);
@@ -33,11 +70,16 @@ void Map(const fs::path& path, const Region& grid) {
 } // namespace
 
 int main(int argc, char** argv) try {
+    const fs::path root = LUMINUMBRA_SOURCE_ROOT;
+    if (argc == 2 && std::string_view(argv[1]) == "--lake-cache") {
+        ReportLakeCache(root);
+        return 0;
+    }
     if (argc < 2 || argc > 4) {
-        std::cerr << "usage: terrain_report OUTPUT.json [preset-directory] [png-directory]\n";
+        std::cerr << "usage: terrain_report OUTPUT.json [preset-directory] [png-directory]\n"
+                  << "       terrain_report --lake-cache\n";
         return 2;
     }
-    const fs::path root = LUMINUMBRA_SOURCE_ROOT;
     const fs::path presets = argc >= 3 ? fs::path(argv[2]) : root / "worlds/atlas/presets";
     if (argc == 4)
         fs::create_directories(argv[3]);
