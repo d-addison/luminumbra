@@ -7994,21 +7994,26 @@ bool GameSession::RestGroundObject(GroundObject object) {
     return PutGroundObject(object);
 }
 
+// An object that was placed on purpose never ages while it lies in its place (despawn_after is
+// 0). Once a hand has had it, it is an ordinary item again: it ages out like one that was
+// dropped. Every way an item leaves a hand and enters the ground store calls this: Return and
+// Rest through PutGroundObject, and a body that leaves the session (ChangeBodyOwners).
+void GameSession::AgeLikeDropped(GroundObject& object) const {
+    if (object.despawn_after != 0)
+        return;
+    const auto* definition = m_items ? m_items->FindByType(object.type) : nullptr;
+    if (definition && definition->despawn_after != 0) {
+        object.despawn_after = definition->despawn_after;
+        object.active_age = 0;
+    }
+}
+
 bool GameSession::PutGroundObject(GroundObject object) {
     if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
         !GroundObjectStore::valid(object))
         return false;
-    // An object that was placed on purpose never ages while it lies in its place (despawn_after
-    // is 0). Once a hand has had it, it is an ordinary item again: it ages out like one that was
-    // dropped. Every way out of a hand ends here (Return, Rest), so one rule covers them all.
-    if (object.despawn_after == 0) {
-        const auto* definition = m_items ? m_items->FindByType(object.type) : nullptr;
-        if (definition && definition->despawn_after != 0) {
-            object.despawn_after = definition->despawn_after;
-            object.active_age = 0;
-        }
-    }
+    AgeLikeDropped(object);
     const auto height = GroundHeightMm(object);
     if (m_regionFault.has_value() ||
         !m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object)))

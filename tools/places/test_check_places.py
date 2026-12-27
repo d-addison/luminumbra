@@ -143,27 +143,37 @@ class CheckPlacesTest(unittest.TestCase):
 
     def test_item_on_the_ground_under_its_centre_of_a_slope_passes(self):
         def slope(a):
-            a["things"][0].update(y_mm=40, support_y_mm=40, ground_min_mm=0, ground_max_mm=50)
+            a["things"][0].update(kind="item", ref="stone", y_mm=40, support_y_mm=40,
+                                  ground_min_mm=0, ground_max_mm=50)
         self.assertEqual(self.failures(mutate=slope), [])
 
     def test_item_above_the_ground_under_its_centre_floats(self):
         def lifted(a):
-            a["things"][0].update(y_mm=200, support_y_mm=40, ground_min_mm=0, ground_max_mm=50)
+            a["things"][0].update(kind="item", ref="stone", y_mm=200, support_y_mm=40,
+                                  ground_min_mm=0, ground_max_mm=50)
         self.assertFails("floats", mutate=lifted)
+
+    def test_a_thing_that_is_not_an_item_lifted_to_the_high_ground_is_refused(self):
+        # It rests at the highest ground of its footprint: y equals its support, so it does not
+        # "float" by that measure, but only items may stand above the lowest ground.
+        def lifted(a):
+            a["things"][0].update(y_mm=50, support_y_mm=50, ground_min_mm=0, ground_max_mm=50)
+        self.assertFails("lowest ground", mutate=lifted)
 
     def test_support_outside_the_ground_span_is_refused(self):
         def outside(a):
-            a["things"][0].update(y_mm=300, support_y_mm=300, ground_min_mm=0, ground_max_mm=50)
+            a["things"][0].update(kind="item", ref="stone", y_mm=300, support_y_mm=300,
+                                  ground_min_mm=0, ground_max_mm=50)
         self.assertFails("outside the ground", mutate=outside)
 
     def test_sunk_thing(self):
         def sink(a):
-            a["things"][0].update(y_mm=-300, ground_min_mm=-300, ground_max_mm=0)
+            a["things"][0].update(y_mm=-300, support_y_mm=-300, ground_min_mm=-300, ground_max_mm=0)
         self.assertFails("is sunk", mutate=sink)
 
     def test_slope_inside_sink_allowance_passes(self):
         def slope(a):
-            a["things"][0].update(y_mm=-50, ground_min_mm=-50, ground_max_mm=0)
+            a["things"][0].update(y_mm=-50, support_y_mm=-50, ground_min_mm=-50, ground_max_mm=0)
         self.assertEqual(self.failures(mutate=slope), [])
 
     def test_item_off_its_surface(self):

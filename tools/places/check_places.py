@@ -109,10 +109,14 @@ def check(place: dict, arrangement: dict, limits: dict) -> tuple[list[str], dict
                 failures.append(f"thing {t['id']} ({t['ref']}) is off its surface by "
                                 f"{t['y_mm'] - t['support_y_mm']} mm")
             continue
-        # It stands on the lowest ground of its footprint, or an item on the ground under its
-        # centre; either way inside the span of ground that the footprint covers.
-        if not t["ground_min_mm"] <= t["support_y_mm"] <= t["ground_max_mm"]:
-            failures.append(f"thing {t['id']} ({t['ref']}) stands outside the ground under it")
+        # An item lies on the ground under its centre, like any dropped item: anywhere inside the
+        # span of ground that its footprint covers. Everything else stands on the lowest ground.
+        if t["kind"] == "item":
+            if not t["ground_min_mm"] <= t["support_y_mm"] <= t["ground_max_mm"]:
+                failures.append(f"thing {t['id']} ({t['ref']}) stands outside the ground under it")
+        elif t["support_y_mm"] != t["ground_min_mm"]:
+            failures.append(f"thing {t['id']} ({t['ref']}) does not stand on the lowest ground "
+                            f"under it ({t['support_y_mm'] - t['ground_min_mm']} mm above)")
         if t["y_mm"] > t["support_y_mm"] + ground["float_tolerance_mm"]:
             failures.append(f"thing {t['id']} ({t['ref']}) floats {t['y_mm'] - t['support_y_mm']} mm")
         if t["y_mm"] < t["ground_max_mm"] - t["sink_mm"]:

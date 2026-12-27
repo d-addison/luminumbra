@@ -200,9 +200,11 @@ bool GameSession::ChangeBodyOwners(
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();
-    for (const auto& item : dropped)
+    for (auto& item : dropped) {
+        AgeLikeDropped(item);
         if (m_groundObjects.insert(item) && !ActivateGroundRegion(item))
             m_groundObjects.erase(item.id);
+    }
     error.clear();
     return true;
 }

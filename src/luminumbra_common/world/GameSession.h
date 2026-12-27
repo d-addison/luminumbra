@@ -1805,6 +1805,9 @@ private:
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
     std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
+    // The one rule for an item that a hand lets go of: a placed item (despawn_after 0) ages out
+    // like any dropped one. Used by PutGroundObject and by bodies that leave the session.
+    void AgeLikeDropped(GroundObject& object) const;
     bool PutGroundObject(GroundObject object);
     std::uint64_t SpawnGroundObjectWithFlags(std::uint32_t type,
                                              std::int64_t x_mm,

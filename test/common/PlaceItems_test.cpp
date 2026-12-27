@@ -334,6 +334,60 @@ TEST_F(PlaceItemsTest, APlacedItemThatAHandHadAgesOutLikeAnyDroppedOne) {
     EXPECT_EQ(SpawnPlaceItems(*session, arranged, ledger).spawned, 0);
 }
 
+TEST_F(PlaceItemsTest, APlacedItemInTheHandOfABodyThatLeavesAgesOutLikeADroppedOne) {
+    using Luminumbra::Net::SessionEvent;
+    using Luminumbra::Net::SessionEventKind;
+    std::vector<Luminumbra::World::PlayerAvatar> avatars;
+    session->ConfigureOwnerContinuation(avatars, 0, false, false);
+    const auto tick = [&](std::vector<SessionEvent> events = {}) {
+        Luminumbra::Net::SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        return Support::AdvanceSession(*session, avatars, players, record);
+    };
+    auto arranged = Arranged();
+    const auto* seed_item = Items()->FindByName("farming-seed");
+    ASSERT_NE(seed_item, nullptr);
+    ASSERT_GT(seed_item->despawn_after, 0u);
+    ASSERT_LE(seed_item->despawn_after, 2000u);
+    for (auto& arrangement : arranged) {
+        for (auto& thing : arrangement.things) {
+            if (OnTheGround(thing))
+                thing.ref = "farming-seed";
+        }
+    }
+    const auto old_ids = GroundIds();
+    PlaceItemLedger ledger;
+    ASSERT_GE(SpawnPlaceItems(*session, arranged, ledger).spawned, 1);
+    std::uint64_t placed = 0;
+    for (const auto& [id, object] : session->GetGroundObjects().objects()) {
+        if (!old_ids.contains(id) && !placed)
+            placed = id;
+    }
+    ASSERT_NE(placed, 0u);
+
+    // A body comes in and takes the placed item into its hand.
+    const auto key = Luminumbra::World::SessionBodyKey(1);
+    ASSERT_TRUE(tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f))}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(tick());
+    ASSERT_TRUE(session->GiveGroundItem(key, placed));
+    for (int i = 0; i < 2; ++i)
+        ASSERT_TRUE(tick());
+    ASSERT_NE(session->HeldItemOf(key), nullptr);
+    ASSERT_EQ(session->HeldItemOf(key)->id, placed);
+    EXPECT_EQ(session->HeldItemOf(key)->despawn_after, 0u) << "a placed item does not age";
+
+    // The body leaves the session with the item in its hand: it lies on the ground as a dropped
+    // item does, and goes with time.
+    ASSERT_TRUE(tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    const auto& objects = session->GetGroundObjects().objects();
+    ASSERT_EQ(objects.count(placed), 1u) << "the item is on the ground again";
+    EXPECT_EQ(objects.at(placed).despawn_after, seed_item->despawn_after);
+    TickPast(seed_item->despawn_after);
+    EXPECT_EQ(objects.count(placed), 0u) << "left behind by a leaving body, it ages out";
+}
+
 TEST_F(PlaceItemsTest, AHiddenFindIsLeftOutOfTheWorldAndTheLedger) {
     const auto arranged = Arranged();
     const int hidden = HiddenItemThings(arranged);
