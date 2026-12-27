@@ -106,11 +106,29 @@ struct PlantVisuals {
         std::uint64_t base = 0;
         std::uint64_t target = 0;
         bool grew = false; // the plant was growing when the plan started
+        std::uint64_t started = 0; // the frame the plan was dispatched in
+        std::uint64_t ready = 0;   // the frame it was first seen finished (0: not yet)
+        bool expired = false;      // it took too long: the plant takes its new model at once
     };
-    // At most this many plans run at once. A plant that finds them all taken
-    // keeps its old model and tries again next frame; the others go on.
-    static constexpr std::size_t kPlansInFlight = 4;
+    // At most this many plans are in flight. A job holds copies of the model it
+    // grows into, about 80 bytes per point (0.8 MB at 10000 points), so the limit
+    // bounds the memory to about 26 MB. A plant that finds them all taken keeps
+    // its old model and tries again once a group has been applied.
+    static constexpr std::size_t kPlansInFlight = 32;
+    // Finished plans are applied as a group: every plan that is ready is taken in
+    // one frame, so the plant batch and the growth streams are rebuilt and
+    // uploaded once for the group, not once per plan. The group is taken when
+    // none of the plans in flight is still being made, or when the oldest finished
+    // plan has waited this many frames (a plant at rest keeps its old model, a
+    // growing plant stands still meanwhile).
+    static constexpr std::uint64_t kReadyWaitFrames = 12;
+    // A plan that is still not finished this many frames after it was dispatched
+    // (the pool is busy with other work) is dropped, and the plant takes its new
+    // model at once.
+    static constexpr std::uint64_t kPlanDeadlineFrames = 90;
     std::map<std::uint64_t, PlanTicket> planning;
+    std::uint64_t planFrame = 0; // counts the frames that merge changes
+    bool takePlans = false;      // this frame applies the plans that are finished
     // Where the plans run. Without it every stage change shows its new model at
     // once. The owner clears it before the job system stops.
     JobSystem* jobs = nullptr;

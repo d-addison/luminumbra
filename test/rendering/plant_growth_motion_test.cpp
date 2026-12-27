@@ -551,7 +551,7 @@ TEST_F(PlantGrowthTest, ManyChangesRunAtMostAFewPlansAtOnceAndEveryPlantPlays) {
     std::vector<entt::entity> plants;
     for (std::size_t i = 0; i < count; ++i)
         plants.push_back(
-            BranchyPlant(registry, C::PlantStage::Mature, static_cast<float>(i) * 3.f));
+            BranchyPlant(registry, C::PlantStage::Mature, static_cast<float>(i) * 0.8f));
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
     ASSERT_TRUE(state.live.growing.empty());
     for (const auto plant : plants)
@@ -581,6 +581,131 @@ TEST_F(PlantGrowthTest, ManyChangesRunAtMostAFewPlansAtOnceAndEveryPlantPlays) {
     EXPECT_EQ(state.live.growthStats.dispatchedPlants, count);
 }
 
+TEST_F(PlantGrowthTest, AFieldThatChangesStageTogetherRebuildsTheBatchOncePerGroupNotPerPlan) {
+    using Luminumbra::Client::App::PlantVisuals;
+    constexpr std::size_t count = 100;
+    for (std::size_t i = 0; i < count; ++i)
+        BranchyPlant(registry, C::PlantStage::Mature, static_cast<float>(i) * 0.5f);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    ASSERT_EQ(state.live.applied.size(), count);
+    for (auto [entity, growth] : registry.view<C::PlantGrowthComponent>().each())
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Flowering);
+    // Every frame starts when all plans in flight are made, so the groups do not
+    // depend on the order in which the worker takes them.
+    std::size_t rebuilds = 0;
+    auto last = pass.signature();
+    for (int frame = 0; frame < 40 && state.live.growing.size() < count; ++frame) {
+        ASSERT_NO_FATAL_FAILURE(WaitForPlans());
+        ASSERT_NO_FATAL_FAILURE(Step(0.f, &nearby));
+        EXPECT_LE(state.live.planning.size(), PlantVisuals::kPlansInFlight);
+        if (pass.signature() != last) {
+            ++rebuilds;
+            last = pass.signature();
+        }
+    }
+    EXPECT_EQ(state.live.growing.size(), count);
+    EXPECT_TRUE(state.live.planning.empty());
+    for (const auto& [id, mesh] : state.live.applied)
+        EXPECT_EQ(mesh.stageKey & 0xFFu, static_cast<unsigned>(C::PlantStage::Flowering)) << id;
+    // One rebuild per group of plans in flight (4 groups here), not one per
+    // few plans (25 when 4 run at once).
+    RecordProperty("rebuilds_for_100_plants", static_cast<int>(rebuilds));
+    EXPECT_GE(rebuilds, 1u);
+    EXPECT_LE(rebuilds, 5u);
+}
+
+TEST_F(PlantGrowthTest, AFinishedPlanWaitsForItsGroupForABoundedTimeAndALatePlanIsDropped) {
+    using Luminumbra::Client::App::PlantVisuals;
+    BranchyPlant(registry, C::PlantStage::Mature, 0.f);
+    BranchyPlant(registry, C::PlantStage::Mature, 4.f);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    ASSERT_EQ(state.live.applied.size(), 2u);
+    const auto lateId = state.live.applied.begin()->first;
+    const auto earlyId = std::next(state.live.applied.begin())->first;
+    for (auto [entity, growth] : registry.view<C::PlantGrowthComponent>().each())
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Flowering);
+    const auto stage = [&](std::uint64_t id) {
+        return state.live.applied.at(id).stageKey & 0xFFu;
+    };
+    constexpr auto mature = static_cast<unsigned>(C::PlantStage::Mature);
+    constexpr auto flowering = static_cast<unsigned>(C::PlantStage::Flowering);
+    ASSERT_NO_FATAL_FAILURE(Step(0.f, &nearby));
+    ASSERT_EQ(state.live.planning.size(), 2u);
+    ASSERT_NO_FATAL_FAILURE(WaitForPlans());
+    // One plan counts as still being made, as when the pool is busy with other work.
+    const auto late = state.live.planning.at(lateId).job;
+    late->finished.store(false);
+
+    // The other one is made, but it waits for the group ...
+    const int window = static_cast<int>(PlantVisuals::kReadyWaitFrames);
+    int waited = 0;
+    while (stage(earlyId) == mature && waited < 2 * window) {
+        ASSERT_NO_FATAL_FAILURE(Step(0.f, &nearby));
+        ++waited;
+        if (waited == 1) {
+            EXPECT_EQ(stage(earlyId), mature);
+            EXPECT_EQ(state.live.planning.size(), 2u);
+        }
+    }
+    // ... for a bounded number of frames, and then it is taken without the late one.
+    EXPECT_GE(waited, window);
+    EXPECT_LE(waited, window + 1);
+    EXPECT_EQ(stage(earlyId), flowering);
+    EXPECT_TRUE(state.live.growing.contains(earlyId));
+    EXPECT_EQ(stage(lateId), mature);
+    EXPECT_TRUE(state.live.planning.contains(lateId));
+    EXPECT_FALSE(state.live.growing.contains(lateId));
+
+    // A plan that is not made in time is dropped and the plant shows its new
+    // model at once, without a growth. Nothing waits for it for ever.
+    while (state.live.planning.contains(lateId) &&
+           state.live.planFrame < PlantVisuals::kPlanDeadlineFrames * 2)
+        ASSERT_NO_FATAL_FAILURE(Step(0.f, &nearby));
+    EXPECT_GE(state.live.planFrame, PlantVisuals::kPlanDeadlineFrames);
+    EXPECT_LE(state.live.planFrame, PlantVisuals::kPlanDeadlineFrames + 4);
+    EXPECT_TRUE(late->cancelled.load());
+    EXPECT_TRUE(state.live.planning.empty());
+    EXPECT_EQ(stage(lateId), flowering);
+    EXPECT_FALSE(state.live.growing.contains(lateId));
+    EXPECT_TRUE(state.live.growing.contains(earlyId));
+}
+
+TEST_F(PlantGrowthTest, ARefusedDispatchShowsTheNewModelAtOnce) {
+    const auto plant = BranchyPlant(registry, C::PlantStage::Mature);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    registry.get<C::PlantGrowthComponent>(plant).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Flowering);
+    // More queued jobs than a plan may wait behind.
+    Hold();
+    for (int i = 0; i < 70; ++i)
+        jobs.dispatch([] {});
+    ASSERT_NO_FATAL_FAILURE(Step(0.f, &nearby));
+    EXPECT_TRUE(state.live.planning.empty());
+    EXPECT_TRUE(state.live.growing.empty());
+    EXPECT_EQ(state.live.applied.begin()->second.stageKey & 0xFFu,
+              static_cast<unsigned>(C::PlantStage::Flowering));
+    Release();
+}
+
+TEST_F(PlantGrowthTest, APlantThatLeavesTheRangeWhileItsPlanIsMadeTakesTheNewModelAtOnce) {
+    const auto plant = BranchyPlant(registry, C::PlantStage::Mature);
+    ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
+    registry.get<C::PlantGrowthComponent>(plant).stage =
+        static_cast<std::uint8_t>(C::PlantStage::Flowering);
+    Hold();
+    ASSERT_NO_FATAL_FAILURE(Step(0.f, &nearby));
+    ASSERT_EQ(state.live.planning.size(), 1u);
+    const auto job = state.live.planning.begin()->second.job;
+    const glm::vec3 distant{0, 1, 500};
+    ASSERT_NO_FATAL_FAILURE(Step(0.f, &distant));
+    EXPECT_TRUE(job->cancelled.load());
+    EXPECT_TRUE(state.live.planning.empty());
+    EXPECT_TRUE(state.live.growing.empty());
+    EXPECT_EQ(state.live.applied.begin()->second.stageKey & 0xFFu,
+              static_cast<unsigned>(C::PlantStage::Flowering));
+    Release();
+}
+
 TEST_F(PlantGrowthTest, ClosingTheWorldWithAPlanInFlightDropsItAndNothingRunsLate) {
     const auto plant = BranchyPlant(registry, C::PlantStage::Mature);
     ASSERT_NO_FATAL_FAILURE(Frame(0.f, &nearby));
@@ -600,16 +725,15 @@ TEST_F(PlantGrowthTest, ClosingTheWorldWithAPlanInFlightDropsItAndNothingRunsLat
     state.live = {};
     state.live.jobs = &jobs;
     Release();
-    // The worker takes the queued plans in order, so the sentinel runs after both.
-    std::atomic<bool> last{false};
-    jobs.dispatch([&] { last = true; });
+    // Both jobs end whatever order the worker takes them in.
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!last && std::chrono::steady_clock::now() < limit)
+    while (!(job->finished.load() && second->finished.load()) &&
+           std::chrono::steady_clock::now() < limit)
         std::this_thread::yield();
-    ASSERT_TRUE(last);
-    EXPECT_TRUE(job->finished.load());
+    ASSERT_TRUE(job->finished.load());
+    ASSERT_TRUE(second->finished.load());
     EXPECT_FALSE(job->computed);
-    EXPECT_TRUE(second->finished.load()); // it ran to its end on its own copies ...
+    // The second one ran to its end on its own copies ...
     // ... and the new state has none of it.
     EXPECT_TRUE(state.live.planning.empty());
     EXPECT_TRUE(state.live.growing.empty());

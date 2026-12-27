@@ -588,16 +588,45 @@ GrowthStart BeginGrowth(PlantVisuals& visuals,
         next = std::move(job->next);
         return stop();
     }
-    visuals.planning.insert_or_assign(plant.id,
-                                      PlantVisuals::PlanTicket{job, old.signature, target, had});
+    visuals.planning.insert_or_assign(
+        plant.id, PlantVisuals::PlanTicket{job, old.signature, target, had, visuals.planFrame});
     return GrowthStart::Planned;
 }
 
 enum class PlanState {
     None,    // no plan for this change
-    Pending, // the plan is being made
-    Ready    // the plan is made and can be applied
+    Pending, // the plan is being made, or is made and waits for its group
+    Ready,   // the plan is made and can be applied
+    Expired  // the plan took too long: the plant takes its new model at once
 };
+
+// Once per frame, before the plans are looked at plant by plant: dates the plans
+// that have just finished, drops the ones that took too long, and decides
+// whether this frame applies the finished plans. They go together, so that a
+// field of plants that change at once rebuilds the batch and the growth streams
+// once per group and not once per plan. The group is applied when no plan is
+// still being made, or when the oldest finished one has waited long enough.
+void AgePlans(PlantVisuals& visuals) {
+    const auto frame = ++visuals.planFrame;
+    std::size_t pending = 0;
+    std::uint64_t oldest = 0; // the frame the longest waiting finished plan was seen
+    for (auto& [id, ticket] : visuals.planning) {
+        if (ticket.expired)
+            continue;
+        if (ticket.job->finished.load(std::memory_order_acquire)) {
+            if (!ticket.ready)
+                ticket.ready = frame;
+            oldest = oldest ? std::min(oldest, ticket.ready) : ticket.ready;
+        } else if (frame - ticket.started >= PlantVisuals::kPlanDeadlineFrames) {
+            ticket.expired = true;
+            ticket.job->cancelled.store(true, std::memory_order_release);
+        } else {
+            ++pending;
+        }
+    }
+    visuals.takePlans =
+        oldest && (pending == 0 || frame - oldest >= PlantVisuals::kReadyWaitFrames);
+}
 
 // What the plan of this plant says about the change that the snapshot shows
 // now. A plan made for another change, or one that cannot play any more, is
@@ -620,8 +649,11 @@ PlanState CheckPlan(PlantVisuals& visuals,
         visuals.planning.erase(found);
         return PlanState::None;
     }
-    return ticket.job->finished.load(std::memory_order_acquire) ? PlanState::Ready
-                                                                : PlanState::Pending;
+    if (ticket.expired)
+        return PlanState::Expired; // the caller drops the ticket when it applies the plant
+    return visuals.takePlans && ticket.job->finished.load(std::memory_order_acquire)
+               ? PlanState::Ready
+               : PlanState::Pending;
 }
 
 // Takes the new model of a plant whose plan is ready, and starts its growth.
@@ -659,6 +691,7 @@ void ApplyChanges(PlantVisuals& visuals,
                   Changes& changes,
                   const GrowthContext& growth) {
     auto& applied = visuals.applied;
+    AgePlans(visuals);
     const auto resume = visuals.nextId;
     const auto split = std::ranges::lower_bound(snapshot, resume, {}, &PlantSnapshot::id);
     auto merge = [&](auto plant, auto last, auto current, auto end) {
@@ -714,9 +747,14 @@ void ApplyChanges(PlantVisuals& visuals,
                 } else {
                     auto next =
                         plan == PlanState::Ready ? TakePlan(visuals, *plant) : Bake(*plant, shape);
-                    if (plan != PlanState::Ready && exists &&
-                        BeginGrowth(visuals, *plant, current->second, next, growth) ==
-                            GrowthStart::Planned) {
+                    if (plan == PlanState::Expired) {
+                        // No plan in time: the new model shows now, without a growth.
+                        visuals.planning.erase(plant->id);
+                        if (visuals.growing.erase(plant->id))
+                            visuals.growthStreamsStale = true;
+                    } else if (plan != PlanState::Ready && exists &&
+                               BeginGrowth(visuals, *plant, current->second, next, growth) ==
+                                   GrowthStart::Planned) {
                         // The old model stays up until the plan is ready.
                         ++current;
                         ++plant;
