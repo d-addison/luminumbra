@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 import numpy as np  # noqa: E402
@@ -250,7 +251,10 @@ def write_figure(folder, fault="", edit=None):
     data = struct.pack("<4sIIII", b"glTF", 2, size, len(text), 0x4E4F534A) + text
     glb, sidecar = Path(folder) / "figure.glb", Path(folder) / "figure.parts.json"
     glb.write_bytes(data + struct.pack("<II", len(blob), 0x004E4942) + blob)
-    sidecar.write_text(json.dumps({"schema": tool.PARTS_SCHEMA, "vertices": start, "parts": parts}))
+    sidecar.write_text(
+        json.dumps({"schema": tool.PARTS_SCHEMA, "vertices": start, "parts": parts}),
+        encoding="utf-8",
+    )
     return glb, sidecar
 
 
@@ -263,7 +267,9 @@ class CharacterLookCheck(unittest.TestCase):
         self.write_checks(CHECKS)
 
     def write_checks(self, checks, schema=tool.LOOKS_SCHEMA):
-        self.checks.write_text(json.dumps({"schema": schema, "checks": checks}))
+        self.checks.write_text(
+            json.dumps({"schema": schema, "checks": checks}), encoding="utf-8"
+        )
 
     def run_tool(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -440,14 +446,348 @@ class CharacterLookCheck(unittest.TestCase):
                 self.assertEqual(code, 2, text)
                 self.assertIn(message, text)
         self.write_checks(CHECKS)
-        sidecar = json.loads(parts.read_text())
+        sidecar = json.loads(parts.read_text(encoding="utf-8"))
         sidecar["vertices"] += 1
-        parts.write_text(json.dumps(sidecar))
+        parts.write_text(json.dumps(sidecar), encoding="utf-8")
         code, text = self.run_tool(*args)
         self.assertEqual(code, 2, text)
         self.assertIn("another export", text)
         glb.write_bytes(b"not a model")
         self.assertEqual(self.run_tool(glb)[0], 2)
+
+    def test_every_empty_view_or_sample_guard_is_an_error(self):
+        glb, parts = write_figure(self.folder)
+        args = (glb, "--parts", parts, "--checks", self.checks)
+
+        # islands: hidden blade is completely occluded by head from view 0.
+        hidden_glb, hidden_parts = write_figure(self.folder, "hidden blade")
+        self.write_checks([CHECKS[2] | {"cover": ["blade"], "frames": 1, "views": [0]}])
+        code, text = self.run_tool(hidden_glb, "--parts", hidden_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no cover visible", text)
+
+        # visible_share: blade on the head is off-frame when framed around foot.
+        self.write_checks([CHECKS[3] | {"parts": ["blade"], "around": ["foot"], "views": [0]}])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no part to measure", text)
+
+        # bare_band (no triangles in band): foot sits far below the band under coat top.
+        self.write_checks([CHECKS[6] | {"parts": ["foot"], "frames": 1}])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no triangles to measure in the band", text)
+
+        # bare_band (no cover or band visible in view): camera framed on head misses coat and leg.
+        self.write_checks([CHECKS[6] | {"around": ["head"], "frames": 1}])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no cover or band visible", text)
+
+        # outline (completely occluded): collapse crest inside the opaque head box.
+        def bury_crest(doc, store):
+            sidecar = json.loads(parts.read_text(encoding="utf-8"))
+            start, count = next((s, c) for name, s, c in sidecar["parts"] if name == "crest")
+            prim = doc["meshes"][0]["primitives"][0]
+            pos = tool.Figure(glb).points.copy()
+            pos[start : start + count] = [0.0, 1.56, 0.0]
+            prim["attributes"]["POSITION"] = store(pos, "<f4", "VEC3")
+
+        buried_glb, buried_parts = write_figure(self.folder, edit=bury_crest)
+        self.write_checks([CHECKS[4]])
+        code, text = self.run_tool(buried_glb, "--parts", buried_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no outline to measure", text)
+
+        # outline (too narrow to span an angular bin): one sub-pixel crest sliver outside head.
+        def pinpoint_crest(doc, store):
+            sidecar = json.loads(parts.read_text(encoding="utf-8"))
+            start, count = next((s, c) for name, s, c in sidecar["parts"] if name == "crest")
+            prim = doc["meshes"][0]["primitives"][0]
+            pos = tool.Figure(glb).points.copy()
+            pos[start : start + count] = [0.0, 1.56, 0.09]
+            pos[start + 1] = [0.0, 1.5602, 0.09]
+            pos[start + 2] = [0.0, 1.56, 0.0902]
+            prim["attributes"]["POSITION"] = store(pos, "<f4", "VEC3")
+
+        sliver_glb, sliver_parts = write_figure(self.folder, edit=pinpoint_crest)
+        self.write_checks([CHECKS[4]])
+        code, text = self.run_tool(sliver_glb, "--parts", sliver_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no outline to measure", text)
+
+        # folds: a part with only one isolated triangle has no shared edges to measure.
+        def isolated_triangle(doc, store):
+            prim = doc["meshes"][0]["primitives"][0]
+            fig = tool.Figure(glb)
+            n = len(fig.points)
+            extra_pos = np.array([[0.0, 1.5, 0.3], [0.05, 1.5, 0.3], [0.0, 1.55, 0.3]], float)
+            extra_jnt = np.tile([NAMES.index("chest"), 0, 0, 0], (3, 1))
+            extra_wgt = np.tile([1.0, 0.0, 0.0, 0.0], (3, 1))
+            prim["attributes"]["POSITION"] = store(
+                np.vstack([fig.points, extra_pos]), "<f4", "VEC3"
+            )
+            prim["attributes"]["JOINTS_0"] = store(
+                np.vstack([fig.skin_joints, extra_jnt]), "<u2", "VEC4"
+            )
+            prim["attributes"]["WEIGHTS_0"] = store(
+                np.vstack([fig.skin_weights, extra_wgt]), "<f4", "VEC4"
+            )
+            prim["indices"] = store(
+                np.vstack([fig.triangles, [[n, n + 1, n + 2]]]).ravel(), "<u4", "SCALAR"
+            )
+
+        chip_glb, chip_parts = write_figure(self.folder, edit=isolated_triangle)
+        chip_sidecar = json.loads(chip_parts.read_text(encoding="utf-8"))
+        chip_sidecar["parts"].append(["chip", chip_sidecar["vertices"], 3])
+        chip_sidecar["vertices"] += 3
+        chip_parts.write_text(json.dumps(chip_sidecar), encoding="utf-8")
+        self.write_checks([CHECKS[5] | {"parts": ["chip"]}])
+        code, text = self.run_tool(chip_glb, "--parts", chip_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no shared edges", text)
+
+    def test_untrusted_glb_and_json_inputs_are_refused_cleanly(self):
+        glb, parts = write_figure(self.folder)
+        args = (glb, "--parts", parts, "--checks", self.checks)
+
+        # File size bounds on GLB, --parts and --checks.
+        with mock.patch.object(tool, "MAX_GLB_BYTES", 64):
+            code, text = self.run_tool(glb)
+            self.assertEqual(code, 2, text)
+            self.assertIn("size limit", text)
+        with mock.patch.object(tool, "MAX_JSON_BYTES", 32):
+            code, text = self.run_tool(*args)
+            self.assertEqual(code, 2, text)
+            self.assertIn("size limit", text)
+
+        # Malformed GLB container headers and chunks.
+        raw_glb = glb.read_bytes()
+        bad_version = raw_glb[:4] + struct.pack("<I", 1) + raw_glb[8:]
+        bad_length = raw_glb[:8] + struct.pack("<I", len(raw_glb) + 4) + raw_glb[12:]
+        bad_chunk0 = raw_glb[:16] + struct.pack("<I", 0x004E4942) + raw_glb[20:]
+        json_len = struct.unpack_from("<I", raw_glb, 12)[0]
+        no_bin = raw_glb[:8] + struct.pack("<I", 20 + json_len) + raw_glb[12 : 20 + json_len]
+        bad_bin_type = (
+            raw_glb[: 20 + json_len + 4]
+            + struct.pack("<I", 0x12345678)
+            + raw_glb[20 + json_len + 8 :]
+        )
+        for label, payload, message in (
+            ("version", bad_version, "unsupported GLB version"),
+            ("header length", bad_length, "GLB header length"),
+            ("chunk 0 type", bad_chunk0, "JSON chunk"),
+            ("missing BIN", no_bin, "BIN chunk"),
+            ("bad BIN type", bad_bin_type, "BIN chunk"),
+        ):
+            with self.subTest(label):
+                bad_path = self.folder / "bad.glb"
+                bad_path.write_bytes(payload)
+                code, text = self.run_tool(bad_path)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+        # Node cycles, multiple parents, null JSON entries, huge clip durations, bad accessors.
+        def cycle(doc, _):
+            # hips (0) <-> chest (1)
+            doc["nodes"][1].setdefault("children", []).append(0)
+
+        def multi_parent(doc, _):
+            doc["nodes"][0]["children"].append(NAMES.index("shin_l"))
+
+        def huge_duration(doc, store):
+            walk = doc["animations"][1]
+            walk["samplers"][0]["input"] = store([0.0, 1e7], "<f4", "SCALAR")
+            walk["samplers"][0]["output"] = store(turned(np.array([0.0, 10.0])), "<f4", "VEC4")
+
+        def negative_stride(doc, _):
+            doc["bufferViews"][0]["byteStride"] = -4
+
+        def cross_view_read(doc, _):
+            doc["bufferViews"][0]["byteLength"] = 4
+
+        def negative_view(doc, _):
+            doc["accessors"][0]["bufferView"] = -1
+
+        def negative_offset(doc, _):
+            doc["accessors"][0]["byteOffset"] = -4
+
+        def signed_joints(doc, store):
+            prim = doc["meshes"][0]["primitives"][0]
+            count = doc["accessors"][prim["attributes"]["POSITION"]]["count"]
+            data = np.full((count, 4), -1, dtype="<i2")
+            prim["attributes"]["JOINTS_0"] = store(data, "<u2", "VEC4")
+            doc["accessors"][prim["attributes"]["JOINTS_0"]]["componentType"] = 5122
+
+        def oob_joint(doc, store):
+            prim = doc["meshes"][0]["primitives"][0]
+            count = doc["accessors"][prim["attributes"]["POSITION"]]["count"]
+            data = np.full((count, 4), len(NAMES), dtype="<u2")
+            prim["attributes"]["JOINTS_0"] = store(data, "<u2", "VEC4")
+
+        def signed_indices(doc, _):
+            prim = doc["meshes"][0]["primitives"][0]
+            doc["accessors"][prim["indices"]]["componentType"] = 5122
+
+        def oob_index(doc, store):
+            prim = doc["meshes"][0]["primitives"][0]
+            count = doc["accessors"][prim["attributes"]["POSITION"]]["count"]
+            prim["indices"] = store([0, 1, count], "<u4", "SCALAR")
+
+        for label, edit, message in (
+            ("node cycle", cycle, "hierarchy cycle"),
+            ("multiple parents", multi_parent, "more than one parent"),
+            ("null animation", lambda d, _: d["animations"].append(None), "list of JSON objects"),
+            (
+                "body_role with null mesh extras",
+                lambda d, _: (
+                    d["asset"].update(extras={"body_role": "player"}),
+                    d["meshes"][0].update(extras=None),
+                ),
+                "LOD0",
+            ),
+            ("huge clip duration", huge_duration, "frame limit"),
+            ("negative byteStride", negative_stride, "byteStride"),
+            ("cross-view accessor read", cross_view_read, "exceeds its bufferView"),
+            ("negative bufferView", negative_view, "invalid bufferView index"),
+            ("negative byteOffset", negative_offset, "invalid byte offsets"),
+            ("signed JOINTS_0", signed_joints, "unsupported componentType"),
+            ("out-of-range JOINTS_0", oob_joint, "outside the skin"),
+            ("signed indices", signed_indices, "unsupported componentType"),
+            ("out-of-range indices", oob_index, "vertex range"),
+        ):
+            with self.subTest(label):
+                bad_glb, _ = write_figure(self.folder, edit=edit)
+                code, text = self.run_tool(bad_glb)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+        # Standalone GLB with null extras matches C++ SkinProfile (no AttributeError).
+        null_extras_glb, _ = write_figure(
+            self.folder,
+            edit=lambda d, _: (d["asset"].update(extras=None), d["meshes"][0].update(extras=None)),
+        )
+        code, text = self.run_tool(null_extras_glb)
+        self.assertEqual(code, 0, text)
+
+        # Untrusted --parts and --checks JSON shapes, deep nesting, and excessive frames.
+        good_glb, good_parts = write_figure(self.folder)
+        self.write_checks([CHECKS[0] | {"frames": tool.MAX_FRAMES + 1}])
+        code, text = self.run_tool(good_glb, "--parts", good_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("exceeds the limit", text)
+
+        for label, bad_parts, bad_checks, message in (
+            ("parts array", "[]", None, "JSON object"),
+            (
+                "negative part range",
+                json.dumps({"schema": tool.PARTS_SCHEMA, "vertices": 1, "parts": [["a", -1, 1]]}),
+                None,
+                "invalid part range",
+            ),
+            ("checks array", None, "[]", "JSON object"),
+            (
+                "null check item",
+                None,
+                json.dumps({"schema": tool.LOOKS_SCHEMA, "checks": [None]}),
+                "JSON objects",
+            ),
+            ("deeply nested json", '{"a":' * 10000 + "0" + "}" * 10000, None, "nested too deeply"),
+            (
+                "non-finite json constant",
+                None,
+                '{"schema": "luminumbra.character_looks.v1", "checks": [{"kind": "ground", "clip": "idle", "frames": 1, "below_cm": NaN, "above_cm": 1}]}',
+                "invalid JSON constant",
+            ),
+        ):
+            with self.subTest(label):
+                p = self.folder / "u_parts.json"
+                c = self.folder / "u_checks.json"
+                p.write_text(
+                    bad_parts if bad_parts is not None else good_parts.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                c.write_text(
+                    bad_checks
+                    if bad_checks is not None
+                    else json.dumps({"schema": tool.LOOKS_SCHEMA, "checks": CHECKS[:1]}),
+                    encoding="utf-8",
+                )
+                code, text = self.run_tool(good_glb, "--parts", p, "--checks", c)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+    def test_step_rotations_bind_rotations_and_matrix_nodes_are_validated_by_name(self):
+        # Direct rotations() guard: zero-length raises CheckError, non-unit is normalized.
+        with self.assertRaises(tool.CheckError):
+            tool.rotations(np.array([[0.0, 0.0, 0.0, 0.0]]))
+        ortho = tool.rotations(np.array([[0.0, 2.0, 0.0, 0.0]]))[0]
+        np.testing.assert_allclose(ortho @ ortho.T, np.eye(3), atol=1e-12)
+
+        def step_key(bad_quat):
+            def edit(doc, store):
+                walk = doc["animations"][1]
+                walk["samplers"][0] = {
+                    "input": store([0.0, 1.0], "<f4", "SCALAR"),
+                    "output": store([bad_quat, [0.0, 0.0, 0.0, 1.0]], "<f4", "VEC4"),
+                    "interpolation": "STEP",
+                }
+
+            return edit
+
+        def bind_rot(bad_quat):
+            def edit(doc, _):
+                doc["nodes"][NAMES.index("cape_back")]["rotation"] = bad_quat
+
+            return edit
+
+        def ancestor_matrix(matrix):
+            def edit(doc, _):
+                doc["nodes"].append(
+                    {
+                        "name": "rig_root",
+                        "matrix": matrix.T.ravel().tolist(),
+                        "children": [0],
+                    }
+                )
+
+            return edit
+
+        non_affine = np.eye(4)
+        non_affine[3, 3] = 2.0
+        singular = np.eye(4)
+        singular[0, 0] = 0.0
+        sheared = np.eye(4)
+        sheared[0, 1] = 0.5
+
+        for label, edit, expected in (
+            ("STEP zero quaternion", step_key([0.0, 0.0, 0.0, 0.0]), ("STEP", "cape_back")),
+            ("STEP non-unit quaternion", step_key([0.0, 2.0, 0.0, 0.0]), ("STEP", "cape_back")),
+            ("bind zero quaternion", bind_rot([0.0, 0.0, 0.0, 0.0]), ("cape_back", "bind rotation")),
+            (
+                "bind non-unit quaternion",
+                bind_rot([0.0, 2.0, 0.0, 0.0]),
+                ("cape_back", "bind rotation"),
+            ),
+            ("non-affine matrix", ancestor_matrix(non_affine), ("rig_root", "non-affine")),
+            ("singular matrix", ancestor_matrix(singular), ("rig_root", "singular")),
+            ("sheared matrix", ancestor_matrix(sheared), ("rig_root", "sheared")),
+        ):
+            with self.subTest(label):
+                bad_glb, _ = write_figure(self.folder, edit=edit)
+                code, text = self.run_tool(bad_glb)
+                self.assertEqual(code, 2, text)
+                for needle in expected:
+                    self.assertIn(needle, text)
+
+        # Valid STEP rotation keys still work cleanly and produce orthogonal transforms.
+        valid_step_glb, _ = write_figure(
+            self.folder,
+            edit=step_key(turned(np.array([45.0]))[0].tolist()),
+        )
+        matrices, _ = tool.Figure(valid_step_glb).sample("walk", 4)
+        rot = matrices[0, NAMES.index("cape_back"), :3, :3]
+        np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-6)
 
     def test_the_shipped_limits_have_all_arguments_and_keep_their_sample_counts(self):
         common = [

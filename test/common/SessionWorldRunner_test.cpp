@@ -9,6 +9,7 @@
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RaceBodies.h"
+#include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -797,6 +798,60 @@ TEST_F(SessionWorldRunnerTest, ALockedPlayerRaceStopsTheHostAndLeavesTheSaveInta
     std::ofstream(path) << original;
     ASSERT_NO_FATAL_FAILURE(Host(config));
     EXPECT_EQ(host->SessionCharacter(1), "ilo");
+}
+
+TEST_F(SessionWorldRunnerTest, AFailedRestoreSessionLeavesNoHalfRestoredState) {
+    namespace fs = std::filesystem;
+    const auto path = root.path() / luminumbra::game::kRaceBodiesPath;
+    fs::create_directories(path.parent_path());
+    std::ofstream(path)
+        << R"({"schema":"luminumbra.race_bodies.v1","races":{"ilo":{"selectable":true}}})";
+    auto config = Config();
+    config.avatar_count = 1;
+    config.host_character = "ilo";
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_EQ(host->SessionCharacter(1), "ilo");
+    std::vector<std::string> errors;
+    const auto shipped = luminumbra::game::LoadRaceBodies(LUMINUMBRA_SOURCE_ROOT, errors);
+    ASSERT_TRUE(errors.empty());
+    host->Session()->SetGameTablesDigest(shipped->SessionDigest());
+    Luminumbra::world::RuntimeCheckpointReport report;
+    const auto captured = Luminumbra::world::RuntimeCheckpoint::Capture(*host->Session(), report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string checkpoint;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+
+    fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / luminumbra::game::kRaceBodiesPath,
+                  path,
+                  fs::copy_options::overwrite_existing);
+    const auto scratch = root.path() / "restore_scratch";
+    fs::create_directories(scratch);
+    auto join_config = Config();
+    join_config.joins_session = true;
+    ServerWorldRunner joiner(join_config);
+    ASSERT_TRUE(joiner.Boot()) << joiner.GetBootError();
+    ASSERT_NE(joiner.Session(), nullptr);
+
+    EXPECT_FALSE(joiner.RestoreSession(checkpoint, scratch));
+    EXPECT_NE(joiner.GetBootError().find("ilo"), std::string::npos) << joiner.GetBootError();
+    EXPECT_NE(joiner.GetBootError().find("not selectable"), std::string::npos)
+        << joiner.GetBootError();
+    EXPECT_EQ(joiner.Session(), nullptr);
+    EXPECT_TRUE(joiner.Avatars().empty());
+    EXPECT_TRUE(joiner.SessionCharacter(1).empty());
+    EXPECT_EQ(joiner.SessionBody(1), nullptr);
+    EXPECT_EQ(joiner.SessionActionState(1), nullptr);
+    EXPECT_TRUE(joiner.SessionDeeds().empty());
+    EXPECT_TRUE(fs::is_empty(scratch));
+    EXPECT_FALSE(joiner.RestoreSession(checkpoint, scratch));
+    std::optional<std::uint64_t> hash;
+    SessionTickRecord tick_record;
+    tick_record.tick = 4;
+    EXPECT_FALSE(joiner.ApplySessionTick(tick_record, false, hash));
+    EXPECT_FALSE(joiner.Shutdown().save_failed);
 }
 
 TEST_F(SessionWorldRunnerTest, ADamagedPlayerRecordStopsTheHostByName) {

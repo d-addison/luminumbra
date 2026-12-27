@@ -256,9 +256,12 @@ bool SessionPlayers::Change(GameSession& session,
     luminumbra::body::BodyOwnerChange change;
     World::SessionRoster next;
     std::string error;
-    if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next) ||
-        !CheckCharacters(next, error))
+    if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
         return false;
+    if (!CheckCharacters(next, error)) {
+        LUMINUMBRA_CORE_ERROR("Session players refused at tick {}: {}", record.tick, error);
+        return false;
+    }
     std::vector<std::pair<std::uint64_t, Vec3>> departed;
     std::vector<std::pair<std::uint64_t, Vec3>> gone;
     // In the hands of those whose place expired. Whoever leaves by choice lets go of theirs.
