@@ -41,10 +41,6 @@ ALLOWLIST = {
         frozenset({"graphics_preset_classifier_test", "hardware_info_test"}),
         "Hardware collection adds the fake SDK include path; the standalone "
         "classifier has no SDK override in its compiler arguments."),
-    "src/luminumbra_client/audio/AudioSpatialCluster.cpp": (
-        frozenset({"audio_occlusion_test", "audio_manager_test_support"}),
-        "The shared audio manager library inherits miniaudio's include path; "
-        "occlusion keeps the common-only header search path."),
     "src/luminumbra_client/ui/core/UIComponent.cpp": _UI_VARIANTS,
     "src/luminumbra_client/ui/core/UIStateManager.cpp": _UI_VARIANTS,
     "src/luminumbra_client/app/RegisterDeveloperWidgets.cpp": _DEVELOPER_VARIANTS,

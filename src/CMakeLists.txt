@@ -15,6 +15,43 @@ luminumbra_configure_first_party_target(luminumbra_reverb)
 luminumbra_pin_fp_determinism(luminumbra_reverb)
 luminumbra_pin_fp_determinism(steam_audio_reverb)
 
+# Shared audio engine, mixer and acoustics for both the client and headless tests.
+add_library(luminumbra_audio STATIC
+    luminumbra_client/audio/AcousticGrid.cpp
+    luminumbra_client/audio/AcousticMaterialTable.cpp
+    luminumbra_client/audio/AcousticOcclusion.cpp
+    luminumbra_client/audio/AcousticPaths.cpp
+    luminumbra_client/audio/AcousticSpatializer.cpp
+    luminumbra_client/audio/AcousticTerrain.cpp
+    luminumbra_client/audio/AudioDeviceRecovery.cpp
+    luminumbra_client/audio/AudioManagerFactory.cpp
+    luminumbra_client/audio/AudioOutput.cpp
+    luminumbra_client/audio/AudioSpatialCluster.cpp
+    luminumbra_client/audio/MiniaudioManager.cpp
+    luminumbra_client/audio/MiniaudioOutputDevice.cpp
+    luminumbra_client/audio/SoundClips.cpp
+    luminumbra_client/audio/SoundEvents.cpp
+    luminumbra_client/audio/SoundFileDecoder.cpp
+    luminumbra_client/audio/SoundMixer.cpp
+    luminumbra_client/audio/SteamAudioBackend.cpp
+    luminumbra_client/audio/ThunderPropagation.cpp
+)
+target_include_directories(luminumbra_audio PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_client
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(luminumbra_audio PUBLIC
+    luminumbra_engine
+    luminumbra_reverb
+    luminumbra_steam_audio
+    miniaudio
+    nlohmann_json
+    glm
+    spdlog
+    ${CMAKE_DL_LIBS}
+)
+luminumbra_configure_first_party_target(luminumbra_audio)
+
 # --- Client Library (Rendering, UI, Input) ---
 # The shared manifest includes the developer registry and widget adapters in every
 # client build configuration, including Release and the QA client.
@@ -86,6 +123,7 @@ target_link_libraries(luminumbra_client_engine PUBLIC
     stb_headers
     PRIVATE
     luminumbra_rhi_startup
+    luminumbra_audio
     luminumbra_reverb
     luminumbra_steam_audio
     kit_texture

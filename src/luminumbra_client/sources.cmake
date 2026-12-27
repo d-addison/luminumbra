@@ -59,33 +59,15 @@ set(CLIENT_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/StbImage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/RuntimeScenarioConfig.cpp
 
-    # Audio
+    # Audio (the shared mixer, manager and acoustics live in luminumbra_audio)
     ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticEnvironmentEstimator.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticGrid.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticMaterialTable.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticOcclusion.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticPaths.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticSpatializer.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AcousticTerrain.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioDeviceRecovery.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioManagerFactory.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioOutput.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/AudioPropagationSystem.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/AudioSpatialCluster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/HrtfSpatializer.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundClips.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundEvents.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundFileDecoder.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/SoundMixer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/Soundscape.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/SteamAudioBackend.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/ThunderPropagation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/WorldSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/WildSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropIslandSounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/BodyActionSounds.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioManager.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/audio/MiniaudioOutputDevice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudio.cpp
     ${CMAKE_CURRENT_LIST_DIR}/audio/PropAudioDrive.cpp
 

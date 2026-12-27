@@ -40,19 +40,24 @@ bool HeadlessAudioHarness::FileTracker::Init() {
         return false;
 
     // Preserve the native VFS for all I/O, counting only successful transitions.
+    opens = 0;
     original = vfs.cb;
     vfs.cb.onOpen = [](ma_vfs* fs, const char* path, ma_uint32 mode, ma_vfs_file* file) {
         auto& tracker = *static_cast<FileTracker*>(fs);
         const auto result = tracker.original.onOpen(fs, path, mode, file);
-        if (result == MA_SUCCESS)
+        if (result == MA_SUCCESS) {
             ++tracker.files;
+            ++tracker.opens;
+        }
         return result;
     };
     vfs.cb.onOpenW = [](ma_vfs* fs, const wchar_t* path, ma_uint32 mode, ma_vfs_file* file) {
         auto& tracker = *static_cast<FileTracker*>(fs);
         const auto result = tracker.original.onOpenW(fs, path, mode, file);
-        if (result == MA_SUCCESS)
+        if (result == MA_SUCCESS) {
             ++tracker.files;
+            ++tracker.opens;
+        }
         return result;
     };
     vfs.cb.onClose = [](ma_vfs* fs, ma_vfs_file file) {
@@ -80,6 +85,8 @@ bool HeadlessAudioHarness::Open(const std::string& bank, bool master) {
     if (!Shutdown() || Filesystem::capture_content_paths().active() || !m_files.Init())
         return false;
 
+    // Seed before InitEngine so the mixer constructor and bank selection see the same stream.
+    m_manager.m_rng.seed(std::mt19937::default_seed);
     auto config = ma_engine_config_init();
     config.noDevice = MA_TRUE;
     config.pResourceManagerVFS = &m_files;
@@ -96,8 +103,7 @@ bool HeadlessAudioHarness::Open(const std::string& bank, bool master) {
         m_manager.Shutdown();
         return false;
     }
-    // Start each render with the same bank choices, bus gains and duck envelope.
-    m_manager.m_rng.seed(std::mt19937::default_seed);
+    // Start each render with the same bus gains and duck envelope.
     m_manager.SetDuckParams({});
     for (const auto bus :
          {BusId::Master, BusId::Music, BusId::Sfx, BusId::Ambient, BusId::Events, BusId::Ui})

@@ -267,20 +267,29 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
     impulse[onset] = 0.5f;
     ASSERT_TRUE(WriteFixture(root + "impulse.wav", impulse, kRate, 1));
     Block direct{};
+    std::size_t direct_frame = 0;
     std::array<double, 20> energy{};
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < 4; ++pass) {
         SCOPED_TRACE(pass);
-        ASSERT_TRUE(harness.Load(manifest));
+        ASSERT_TRUE(pass == 3 ? harness.LoadWithMaster(manifest) : harness.Load(manifest));
         auto& manager = harness.Manager();
         manager.SetBusVolume(BusId::Ambient, 0.5f);
         manager.SetBusVolume(BusId::Sfx, 0.5f);
         manager.SetMasterVolume(0.5f);
-        if (pass == 1)
+        if (pass == 1 || pass == 3)
             manager.SetGlobalReverb(0.0f, 1.0f, 0.0f);
         if (pass == 2) {
             manager.SetGlobalReverb(0.5f, 0.25f, 1.2f);
             // The room glides to new settings; measure it once it has arrived.
             ASSERT_NO_FATAL_FAILURE(PullBlocks(50));
+        }
+        Block expected_direct = direct;
+        if (pass == 3) {
+            expected_direct = Block{};
+            const auto delayed = direct_frame + Audio::TruePeakLimiter::kLatencyFrames;
+            ASSERT_LT(delayed, kFrames);
+            expected_direct[2 * delayed] = 0.0625f;
+            expected_direct[2 * delayed + 1] = 0.0625f;
         }
         ASSERT_TRUE(manager.PlayOneShot2D("impulse", BusId::Ambient));
         for (int index = 0; index < 20; ++index) {
@@ -291,8 +300,10 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
                 const auto frame = static_cast<std::size_t>(peak - block.begin()) / 2;
                 ASSERT_GE(frame, onset);
                 ASSERT_LE(frame, onset + 4);
+                direct_frame = frame;
                 direct[2 * frame] = 0.0625f;
                 direct[2 * frame + 1] = 0.0625f;
+                expected_direct = direct;
             }
             if (pass == 2) {
                 for (const float sample : block)
@@ -304,7 +315,7 @@ TEST_F(HeadlessAudioTest, ImpulseBypassIsTransparentAndRoomProducesDelayedFeedba
                 }
                 continue;
             }
-            ASSERT_EQ(block, index == 0 ? direct : Block{}) << "block " << index;
+            ASSERT_EQ(block, index == 0 ? expected_direct : Block{}) << "block " << index;
         }
         if (pass == 2) {
             for (std::size_t index = 5; index < 20; ++index)
@@ -440,7 +451,19 @@ TEST_F(HeadlessAudioTest, ShutdownRejectsAnUnclosedMusicStreamUntilItsFileIsRele
     ASSERT_NE(file, nullptr);
     ASSERT_EQ(ma_vfs_close(&files, file), MA_SUCCESS);
     ASSERT_TRUE(harness.Shutdown());
-    EXPECT_TRUE(harness.Resources().Empty());
+    const auto drained = harness.Resources();
+    EXPECT_TRUE(drained.Empty());
+    // Seed each leak independently so no one counter can mask a missing check.
+    using Resources = Luminumbra::Client::AudioGraphResources;
+    for (auto member : {&Resources::voices,
+                        &Resources::nodes,
+                        &Resources::files,
+                        &Resources::allocations,
+                        &Resources::spatial_sources}) {
+        auto leaked = drained;
+        leaked.*member = 1;
+        EXPECT_FALSE(leaked.Empty());
+    }
     CheckStopped();
 }
 
@@ -485,16 +508,29 @@ void HeadlessAudioTest::ReloadAndCancelSoak(bool master) {
         ASSERT_TRUE(manager.ScheduleThunder(strike, 0.0f, glm::vec3(0.0f), 0.0));
         ASSERT_EQ(harness.Resources().voices, before.voices + 1);
         ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
+        Audio::SoundHandle wind_handle{};
         if (master) {
             auto* mixer = manager.Sounds();
             ASSERT_NE(mixer, nullptr);
             const auto wind = mixer->Library().Find("wind");
             ASSERT_TRUE(wind.has_value());
-            ASSERT_TRUE(mixer->Sustain(1, {.event = *wind}));
+            wind_handle = mixer->Sustain(1, {.event = *wind});
+            ASSERT_TRUE(wind_handle);
         }
         ASSERT_EQ(harness.Pull(block), kFrames);
         ASSERT_EQ(harness.Resources().voices, before.voices + (master ? 2u : 1u));
         ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
+        if (master) {
+            // Spatial wind publishes its scene on the first update and takes a render slot
+            // on the second; require the live handle in Rendered() before reload or shutdown.
+            ASSERT_EQ(harness.Pull(block), kFrames);
+            const auto* mixer = manager.Sounds();
+            ASSERT_NE(mixer, nullptr);
+            ASSERT_TRUE(std::ranges::any_of(
+                mixer->Rendered(), [&](const auto& voice) { return voice.handle == wind_handle; }));
+            ASSERT_EQ(harness.Resources().voices, before.voices + 2u);
+            ASSERT_EQ(harness.Resources().nodes, before.nodes + 2);
+        }
     };
     for (int cycle = 0; cycle < cycles; ++cycle) {
         SCOPED_TRACE(cycle);
@@ -553,5 +589,95 @@ TEST_F(HeadlessAudioTest, ReloadAndCancelSoakDrainsMixerAndPendingThunder) {
     events.close();
     ASSERT_TRUE(events.good());
     ReloadAndCancelSoak(true);
+}
+
+TEST_F(HeadlessAudioTest, MasterReloadRepeatsSynthesizedOutput) {
+    std::filesystem::create_directories(root + "data/audio");
+    std::ofstream events(root + "data/audio/sound_events.json");
+    events << R"({"schema":"luminumbra.sound_events.v1","events":{
+        "wind":{"role":"wind","layers":[
+            {"synth":{"kind":"noise","low_hz":100,"high_hz":2000}}]}
+    }})";
+    events.close();
+    ASSERT_TRUE(events.good());
+
+    const auto render = [&](std::vector<Block>& out) {
+        ASSERT_TRUE(harness.LoadWithMaster(manifest));
+        auto* mixer = harness.Manager().Sounds();
+        ASSERT_NE(mixer, nullptr);
+        const auto wind = mixer->Library().Find("wind");
+        ASSERT_TRUE(wind.has_value());
+        const auto wind_handle = mixer->Sustain(1, {.event = *wind});
+        ASSERT_TRUE(wind_handle);
+        out.clear();
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_EQ(harness.Pull(block), kFrames);
+            out.push_back(block);
+        }
+        ASSERT_TRUE(std::ranges::any_of(
+            mixer->Rendered(), [&](const auto& voice) { return voice.handle == wind_handle; }));
+    };
+
+    std::vector<Block> first;
+    std::vector<Block> second;
+    ASSERT_NO_FATAL_FAILURE(render(first));
+    double energy = 0.0;
+    for (const auto& chunk : first) {
+        for (const float sample : chunk)
+            energy += static_cast<double>(sample) * sample;
+    }
+    EXPECT_GT(energy, 1e-4);
+
+    ASSERT_NO_FATAL_FAILURE(render(second));
+    EXPECT_EQ(second, first);
+    ASSERT_TRUE(harness.Shutdown());
+    CheckStopped();
+}
+
+TEST_F(HeadlessAudioTest, FileBackedMixerLayerUsesTrackedVfsAndCleanlyDrains) {
+    std::filesystem::create_directories(root + "data/audio");
+    std::ofstream events(root + "data/audio/sound_events.json");
+    events << R"({"schema":"luminumbra.sound_events.v1","events":{
+        "chime":{"role":"interface","layers":[{"clips":["tone.wav"]}]}
+    }})";
+    events.close();
+    ASSERT_TRUE(events.good());
+
+    auto& files = Luminumbra::Client::HeadlessAudioHarnessTestPeer::Files(harness);
+    const auto render = [&](std::vector<Block>& out) {
+        ASSERT_TRUE(harness.LoadWithMaster(manifest));
+        auto* mixer = harness.Manager().Sounds();
+        ASSERT_NE(mixer, nullptr);
+        mixer->Clips().Wait();
+        EXPECT_EQ(mixer->Clips().StateOf(0), Audio::SoundClipStore::State::Ready);
+        // The clip decoder must open and close tone.wav through the harness VFS.
+        EXPECT_EQ(files.opens.load(), 1u);
+        EXPECT_EQ(harness.Resources().files, 0u);
+        const auto chime = mixer->Library().Find("chime");
+        ASSERT_TRUE(chime.has_value());
+        const auto handle = mixer->Play({.event = *chime});
+        ASSERT_TRUE(handle);
+        out.clear();
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_EQ(harness.Pull(block), kFrames);
+            out.push_back(block);
+        }
+        ASSERT_TRUE(std::ranges::any_of(mixer->Rendered(), [&](const auto& voice) {
+            return voice.handle == handle && voice.clip == 0u;
+        }));
+    };
+
+    std::vector<Block> first;
+    std::vector<Block> second;
+    ASSERT_NO_FATAL_FAILURE(render(first));
+    EXPECT_GT(Amplitude(first.back(), 0, 400), 0.01);
+    EXPECT_LT(Amplitude(first.back(), 0, 700), 0.002);
+    EXPECT_LT(Amplitude(first.back(), 1, 400), 0.002);
+    EXPECT_GT(Amplitude(first.back(), 1, 700), 0.005);
+
+    ASSERT_NO_FATAL_FAILURE(render(second));
+    EXPECT_EQ(second, first);
+    ASSERT_TRUE(harness.Shutdown());
+    CheckStopped();
 }
 } // namespace

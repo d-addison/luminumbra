@@ -389,7 +389,7 @@ private:
     bool InitEngine(EngineInitializer initialize_engine,
                     ma_engine_config capture_config,
                     MasterStage master = MasterStage::On);
-    std::unique_ptr<Audio::SoundMixer> MakeSoundMixer();
+    std::unique_ptr<Audio::SoundMixer> MakeSoundMixer(ma_vfs* vfs);
     void ApplySoundLevels();
     void UpdateGraph(std::optional<float> block_seconds);
 

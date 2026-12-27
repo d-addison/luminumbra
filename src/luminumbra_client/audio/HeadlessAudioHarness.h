@@ -54,6 +54,7 @@ private:
         ma_default_vfs vfs{};
         ma_vfs_callbacks original{};
         std::atomic<std::size_t> files{0};
+        std::atomic<std::size_t> opens{0};
 
         bool Init();
     } m_files;
