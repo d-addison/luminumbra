@@ -322,14 +322,26 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
                     z >= static_cast<float>(cell_z + static_cast<int>(rule.cell_m)))
                     continue;
                 const auto low = LevelGround(world, x, z);
-                if (!low || !water.Dry(x, z))
+                if (!low)
+                    continue;
+                // A candidate whose lakes are not known yet is no answer: skipping it would let a
+                // later candidate win and the place would depend on how warm the cache happens to
+                // be.
+                const bool dry = water.Dry(x, z);
+                if (!water.ready)
+                    return BankSearch::NotReady;
+                if (!dry)
                     continue;
                 // Facing +Z, +X, -Z, -X: the first of them with the river in reach.
                 constexpr std::array<std::array<int, 2>, 4> kFacing{
                     {{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
                 for (std::uint8_t turn = 0; turn < 4; ++turn) {
-                    if (water.Wet(x + static_cast<float>(kFacing[turn][0] * reach),
-                                  z + static_cast<float>(kFacing[turn][1] * reach))) {
+                    const bool wet = water.Wet(x + static_cast<float>(kFacing[turn][0] * reach),
+                                               z + static_cast<float>(kFacing[turn][1] * reach));
+                    // Same rule for the facings: a cold one never lets a later one answer.
+                    if (!water.ready)
+                        return BankSearch::NotReady;
+                    if (wet) {
                         found = Spot{{static_cast<std::int32_t>(Millimetres(x)),
                                       static_cast<std::int32_t>(Millimetres(*low)),
                                       static_cast<std::int32_t>(Millimetres(z))},
@@ -337,8 +349,6 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
                         return BankSearch::Found;
                     }
                 }
-                if (!water.ready)
-                    return BankSearch::NotReady;
             }
         }
     }
@@ -647,6 +657,9 @@ bool WorldContainers::ChosenItemsAreThere(const body::BodyKey& key,
                              GuardNames(guard, held->state.Identity()));
         }
         case ContainerAct::TakeAll:
+            // Without a guard (an old client, or a hand made input) the whole state of every
+            // item still moves with it, so nothing is lost or copied; only the promise "this
+            // serial, this container revision" is not asked of such an act.
             return !guard || guard->container_revision == state.revision;
         case ContainerAct::Open:
         case ContainerAct::Close:
@@ -1086,8 +1099,10 @@ void WorldContainers::PlaceNearPlayers() {
     const auto walkers = Walkers(*m_session);
     // Puts a container down and stocks it in one step: the stacks (and the serials of whatever
     // is individual in them) exist before the container does, so a refusal leaves nothing behind.
-    // False when no more containers can be placed at all.
+    // False when no more containers can be placed at all. A place that cannot take its container is
+    // left alone from then on: its serials are spent, so asking again would spend more each pass.
     const auto publish = [&](const luminumbra::game::ContainerPlace* rule,
+                             const SiteKey& kind,
                              std::string_view container,
                              const Spot& spot,
                              const std::array<std::int32_t, 2>& key,
@@ -1102,8 +1117,10 @@ void WorldContainers::PlaceNearPlayers() {
             return false;
         const auto id = Place(container, spot.position_mm, spot.quarter_turns, key);
         auto* state = id == 0 ? nullptr : Mutable(*Find(id));
-        if (!state)
-            return false;
+        if (!state) {
+            m_unfit.insert(kind);
+            return m_placed.size() < kMaxContainers;
+        }
         std::size_t slot = 0;
         for (auto& stack : *staged)
             if (!stack.empty())
@@ -1157,7 +1174,7 @@ void WorldContainers::PlaceNearPlayers() {
                         return LevelDistance(other, there) < kClearOfBodies;
                     }))
                     continue;
-                if (!publish(&rule, rule.container, *spot, key, site.site_seed))
+                if (!publish(&rule, kind, rule.container, *spot, key, site.site_seed))
                     return;
             }
         }
@@ -1222,6 +1239,7 @@ void WorldContainers::PlaceNearPlayers() {
             }))
             continue;
         if (!publish(nullptr,
+                     kind,
                      kind.first,
                      Spot{found->second.position_mm, found->second.quarter_turns},
                      kind.second,

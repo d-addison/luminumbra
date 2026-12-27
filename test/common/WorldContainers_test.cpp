@@ -1192,6 +1192,151 @@ TEST_F(WorldContainersTest, ACountIsOnlyEverTheCountOfAChargerWithItsCellInIt) {
     EXPECT_FALSE(actions.ItemsFit(*session)) << "a count cannot start in the future";
 }
 
+// A cell that is part-way through a charge: a player who joins in the middle of it has the same
+// wheel, and what the cell has earned when it comes out is the same number for everybody, and the
+// number that plain arithmetic gives.
+TEST_F(WorldContainersTest, ACellEarnsTheSameForAPlayerWhoJoinsInTheMiddleOfItsCharge) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto* cell = Shipped()->CellItem();
+    ASSERT_NE(cell, nullptr);
+    const auto wheel = PlaceAt(100.6f, 101.5f, "river_wheel");
+    ASSERT_NE(wheel, 0u);
+    const auto identity = Boxes().Find(wheel)->identity;
+    const auto key = SessionBodyKey(1);
+    const auto tag = ContainerItemTag(cell->container_id.c_str());
+    std::uint64_t serial = 0;
+    ASSERT_TRUE(const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger())
+                    .allocate_persistent_id(serial));
+    const Box::CellState base{.serial = serial, .charge = 12, .progress = 1000};
+    {
+        auto pack = session->Packs()->Of(key.id);
+        pack.slots[0] = {cell->container_id, 1, {.cell = base}};
+        ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    }
+    const SessionGuard cell_in_place{.place_serial = serial, .container = identity};
+    ASSERT_EQ(DoGuarded(1,
+                        Kind::PutFromPack,
+                        ContainerRequest{ContainerAct::PutFromPack, wheel, 0, tag},
+                        cell_in_place),
+              Result::Done);
+    const auto anchor = State(wheel).charge_since_tick;
+    ASSERT_NE(anchor, 0u);
+    ASSERT_TRUE(Wait(40));
+
+    // A player joins now, in the middle of the charge.
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(
+        checkpoint,
+        Support::SessionBodyWorld(root.root_string(), jobs, joined, {}, WithItems),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    const auto copy_wheel = [&]() -> const Box::ContainerComponent& {
+        auto& boxes = *copy->session().PlacedContainers();
+        return *boxes.StateOf(*boxes.Find(wheel));
+    };
+    EXPECT_EQ(copy_wheel().charge_since_tick, anchor) << "the count came along, unchanged";
+    EXPECT_EQ(copy_wheel().store.slots[0].state.cell, base) << "stored as it was, not settled";
+
+    const auto both = [&](std::vector<SessionInput> inputs) {
+        const auto record = Next({}, std::move(inputs));
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
+        ASSERT_EQ(Everything(copy->session()), Everything(*session)) << record.tick;
+    };
+    for (int i = 0; i < 20; ++i)
+        ASSERT_NO_FATAL_FAILURE(both({}));
+    const auto when = session->GetSimulationTickCount() + 1;
+    ASSERT_GT(when, anchor);
+    ASSERT_NO_FATAL_FAILURE(
+        both({AskGuarded(1,
+                         Kind::TakeToPack,
+                         ContainerRequest{ContainerAct::TakeToPack, wheel, 0, tag},
+                         cell_in_place)}));
+
+    const std::uint64_t total = base.progress + (when - anchor) * 3;
+    Box::CellState expected = base;
+    expected.charge = static_cast<std::uint16_t>(base.charge + total / 1080);
+    expected.progress = static_cast<std::uint16_t>(total % 1080);
+    ASSERT_GT(expected.charge, base.charge) << "the test needs a whole unit to be earned";
+    const auto in_pack = [&](GameSession& game) {
+        for (const auto& stack : game.Packs()->Of(key.id).slots)
+            if (stack.item_id == cell->container_id)
+                return stack.state.cell;
+        return Box::CellState{};
+    };
+    EXPECT_EQ(in_pack(*session), expected);
+    EXPECT_EQ(in_pack(copy->session()), expected) << "the same for the player who joined";
+    EXPECT_EQ(Everything(*session)[cell->container_id], 1u);
+}
+
+// A save in the middle of a charge keeps the cell as stored and the moment it started counting;
+// opening a world refuses a count from the future and a count on a container that is no charger.
+TEST_F(WorldContainersTest, ASaveKeepsAChargeAndOpeningRefusesAnImpossibleCount) {
+    session = std::make_unique<GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(&jobs);
+    session->SetActiveRegionsEnabled(true);
+    WithItems(*session);
+    ASSERT_TRUE(session->CreateWorld("Charges", "1337", "default")) << session->GetWorldOpenError();
+    const auto* cell = Shipped()->CellItem();
+    ASSERT_NE(cell, nullptr);
+    const auto wheel = PlaceAt(100.6f, 101.5f, "river_wheel");
+    const auto chest = PlaceAt(100.6f, 104.5f);
+    ASSERT_NE(wheel, 0u);
+    ASSERT_NE(chest, 0u);
+    for (int i = 0; i < 6; ++i)
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    const auto now = session->GetSimulationTickCount();
+    ASSERT_GT(now, 3u);
+    std::uint64_t serial = 0;
+    ASSERT_TRUE(const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger())
+                    .allocate_persistent_id(serial));
+    const Box::ItemStack stored{
+        cell->container_id, 1, {.cell = {.serial = serial, .charge = 12, .progress = 1000}}};
+    State(wheel).store.slots[0] = stored;
+    State(wheel).charge_since_tick = now - 3;
+    const auto before = Everything(*session);
+    const auto save = root.path() / "charging";
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+
+    State(wheel).store.slots[0] = {};
+    State(wheel).charge_since_tick = 0;
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    EXPECT_EQ(State(wheel).store.slots[0], stored) << "the same cell, not settled by the save";
+    EXPECT_EQ(State(wheel).charge_since_tick, now - 3);
+    EXPECT_EQ(Everything(*session), before) << "no cell lost, none made";
+
+    // A count from after the moment of the save: refused, and the live world stays as it is.
+    State(wheel).charge_since_tick = now + 1;
+    const auto future = root.path() / "future-count";
+    ASSERT_TRUE(session->SaveWorldStateTo(future, nullptr, true));
+    State(wheel).charge_since_tick = now - 3;
+    EXPECT_FALSE(session->LoadWorldStateFrom(future));
+    EXPECT_EQ(State(wheel).charge_since_tick, now - 3);
+    EXPECT_EQ(State(wheel).store.slots[0], stored);
+
+    // A count on a chest, with a cell in it: refused too.
+    State(wheel).store.slots[0] = {};
+    State(wheel).charge_since_tick = 0;
+    State(chest).store.slots[0] = stored;
+    State(chest).charge_since_tick = now - 3;
+    const auto plain = root.path() / "count-on-a-chest";
+    ASSERT_TRUE(session->SaveWorldStateTo(plain, nullptr, true));
+    State(chest).charge_since_tick = 0;
+    EXPECT_FALSE(session->LoadWorldStateFrom(plain));
+    EXPECT_EQ(State(chest).charge_since_tick, 0u);
+    EXPECT_EQ(State(chest).store.slots[0], stored);
+}
+
 TEST_F(WorldContainersTest, ARuinHasOneChestWithTheLootOfItsSeed) {
     const auto& world = *session->GetWorldSystem();
     std::optional<DiscoveredPlace> ruin;
@@ -1421,6 +1566,57 @@ TEST_F(WorldContainersTest, AWatersidePlaceDependsOnTheSeedAndTheCellAlone) {
         EXPECT_EQ(water.source, Luminumbra::Systems::SHIELD_WorldSystem::WaterSource::River);
         EXPECT_GT(water.level, world.GetTerrainHeightAt(wx, wz)) << "river water within reach";
     }
+}
+
+// The place of a river wheel must not depend on how many lakes the world has already worked out.
+// Asked in a world that knows nothing yet, a cell answers either "not yet" or exactly what it
+// answers once every lake is known; it never answers with another place or with "none" early.
+TEST_F(WorldContainersTest, AWatersidePlaceIsTheSameWhetherTheLakesAreColdOrWarm) {
+    const auto& world = *session->GetWorldSystem();
+    const auto& rule = Shipped()->Containers()->banks.front();
+    const std::int32_t size = static_cast<std::int32_t>(rule.cell_m);
+    struct Answer {
+        BankSearch found = BankSearch::NotReady;
+        BankPlace place;
+    };
+    const auto ask = [&](std::int32_t cx, std::int32_t cz) {
+        Answer answer;
+        answer.found = FindRiverBank(world, rule, cx * size, cz * size, answer.place);
+        return answer;
+    };
+    // Cold: the very first questions of this world, in order, each one warming what it touches.
+    std::map<std::pair<std::int32_t, std::int32_t>, Answer> cold;
+    for (std::int32_t cx = -12; cx < 12; ++cx)
+        for (std::int32_t cz = -12; cz < 12; ++cz)
+            cold[{cx, cz}] = ask(cx, cz);
+
+    // Warm: every lake of the grid and its surroundings is known now.
+    for (float x = -1800.0f; x <= 1800.0f; x += 128.0f)
+        for (float z = -1800.0f; z <= 1800.0f; z += 128.0f)
+            (void)world.GetTerrainHeightAt(x, z);
+    ASSERT_TRUE(world.LakesReadyAt(0.5f, 0.5f));
+    ASSERT_TRUE(world.LakesReadyAt(1500.5f, -1500.5f));
+
+    std::size_t found = 0, compared = 0;
+    for (std::int32_t cx = 11; cx >= -12; --cx) {
+        for (std::int32_t cz = 11; cz >= -12; --cz) {
+            const auto& before = cold[{cx, cz}];
+            const auto after = ask(cx, cz);
+            if (before.found == BankSearch::NotReady)
+                continue;
+            ++compared;
+            EXPECT_EQ(before.found, after.found) << "cell " << cx << "," << cz;
+            if (before.found == BankSearch::Found && after.found == BankSearch::Found) {
+                ++found;
+                EXPECT_EQ(before.place.position_mm, after.place.position_mm)
+                    << "cell " << cx << "," << cz;
+                EXPECT_EQ(before.place.quarter_turns, after.place.quarter_turns)
+                    << "cell " << cx << "," << cz;
+            }
+        }
+    }
+    ASSERT_GT(compared, 0u) << "every cell of the cold grid waited; nothing was compared";
+    EXPECT_GT(found, 0u) << "no cell of the grid has a bank";
 }
 
 TEST_F(WorldContainersTest, AnItemGoesFromTheChestToTheHandAndBack) {
