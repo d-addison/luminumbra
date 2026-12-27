@@ -1326,14 +1326,14 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
     moon_case = true;
     const auto moon = draw(diagnostic, Pass::DirectMoon, GL_COLOR_ATTACHMENT1);
     constexpr float pi = 3.14159265358979323846f;
-    // Lunar key 0.16; albedo loses 40% of its chroma before the cool Purkinje mix.
+    // Face-on diffuse includes 0.60 cosine and 0.09 wrap. The rim vanishes here.
     const float albedo_luma =
         changed_albedo[0] * 0.2126f + changed_albedo[1] * 0.7152f + changed_albedo[2] * 0.0722f;
     std::array<float, 3> moon_lit{};
     for (std::size_t channel = 0; channel < moon_lit.size(); ++channel) {
         const float moon_albedo =
             changed_albedo[channel] + (albedo_luma - changed_albedo[channel]) * 0.40f;
-        moon_lit[channel] = moon_albedo * 0.16f * 0.85f + pi * 0.16f * 0.21f;
+        moon_lit[channel] = moon_albedo * 0.26f * 0.69f + pi * 0.26f * 0.21f;
     }
     const float moon_luma = moon_lit[0] * 0.2126f + moon_lit[1] * 0.7152f + moon_lit[2] * 0.0722f;
     constexpr std::array<float, 3> lunar_tint = {0.70f, 0.80f, 1.05f};
@@ -1342,14 +1342,14 @@ void CheckLightingContributionTerms(const std::array<GLuint, 9>& textures,
         EXPECT_NEAR(moon[channel],
                     moon_lit[channel] * 0.45f + moon_luma * lunar_tint[channel] * 0.55f,
                     0.000001f);
-        EXPECT_NEAR(lunar_irradiance[channel], 0.136f, 0.000001f);
+        EXPECT_NEAR(lunar_irradiance[channel], 0.1794f, 0.000001f);
     }
     const auto lunar_specular = draw(diagnostic, Pass::Specular, GL_COLOR_ATTACHMENT1);
     point_case = true;
     const auto point_irradiance = draw(diagnostic, Pass::Lighting, GL_COLOR_ATTACHMENT1);
     const auto combined_specular = draw(diagnostic, Pass::Specular, GL_COLOR_ATTACHMENT1);
     for (std::size_t channel = 0; channel < moon_lit.size(); ++channel) {
-        EXPECT_NEAR(point_irradiance[channel], 0.136f + 1.0f / pi, 0.000001f);
+        EXPECT_NEAR(point_irradiance[channel], 0.1794f + 1.0f / pi, 0.000001f);
         EXPECT_GT(combined_specular[channel], lunar_specular[channel]);
     }
     CheckStormContributions(diagnostic, point_case, draw);

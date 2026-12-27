@@ -284,16 +284,28 @@ TEST_F(VulkanParity, SkyDomeMatchesByDayDuskAndNight) {
     ctx.isolation = &isolation;
     ctx.skybox_draw_counter = &drawn_domes;
     ctx.time_seconds = 12;
-    ctx.moon_illumination = 1;
     ctx.exposure = 1;
+    // Exercise the exposed LUT as well as the fallback gradient in both dome paths.
+    ctx.sky_view = input("sky_view_lut", 1, 1, GL_RGBA16F, GL_RGBA, {.04f, .03f, .02f, 1});
+    ctx.transmittance = input("transmittance_lut", 1, 1, GL_RGBA16F, GL_RGBA, {1, .4f, .1f, 1});
     struct Moment {
         const char* name;
         float day, up;
+        bool use_lut = false;
+        float moon = 1;
+        int quality = 1;
     };
-    for (const auto [name, day, up] :
-         {Moment{"day", 1, .7f}, Moment{"dusk", .3f, .02f}, Moment{"night", 0, -.6f}})
+    for (const auto [name, day, up, use_lut, moon, quality] :
+         {Moment{"day", 1, .7f},
+          Moment{"dusk", .3f, .02f},
+          Moment{"dusk_lut", .3f, .02f, true},
+          Moment{"night", 0, -.6f},
+          Moment{"moonless", 0, -.6f, true, 0, 0}})
         for (const bool reduced : {false, true}) {
             SCOPED_TRACE(testing::Message() << name << (reduced ? " reduced" : ""));
+            ctx.sky_lut_ready = use_lut;
+            ctx.moon_illumination = moon;
+            ctx.volumetric_quality = quality;
             const glm::vec3 toward_sun = glm::normalize(glm::vec3(1, up, .2f));
             ctx.sun.direction = -toward_sun;
             ctx.moon_direction = toward_sun;
@@ -328,7 +340,7 @@ TEST_F(VulkanParity, SkyDomeMatchesByDayDuskAndNight) {
                         .02f,
                         (std::string("sky_") + name + (reduced ? "_reduced" : "")).c_str());
         }
-    EXPECT_EQ(drawn_domes, 12u);
+    EXPECT_EQ(drawn_domes, 20u);
     glDeleteFramebuffers(1, &framebuffer_name);
 }
 } // namespace VulkanTest

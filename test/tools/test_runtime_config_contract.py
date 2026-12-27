@@ -423,12 +423,14 @@ class RuntimeConfigSourceContract(unittest.TestCase):
     def test_moon_override_diagnostics_stay_in_one_time_initializers(self):
         for filename, initializer, variable, fallback in (
                 ("rendering/passes/LightingPass.cpp", "staticconstfloats_moon_wrap_floor=",
-                 "wrap_floor", "0.25f"),
+                 "wrap_floor", "kMoonWrapFloor"),
                 ("rendering/RenderPipeline.cpp", "staticconstfloats_moon_env=",
                  "illumination", "-1.0f")):
             with self.subTest(filename=filename):
                 source = compact_cpp((ROOT / "src/luminumbra_client" / filename)
                                      .read_text(encoding="utf-8"))
+                if variable == "wrap_floor":
+                    self.assertIn("constexprfloatkMoonWrapFloor=0.09f;", source)
                 body = cpp_block(source, initializer)
                 self.assertIn(f"float{variable}={fallback};", body)
                 checked_return = f"if(Core::ParseNumber(*value,{variable}))return{variable};"

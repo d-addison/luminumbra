@@ -61,11 +61,12 @@ inline glm::vec3 TwilightAmbientFloor(float sunUp) {
            TwilightAmbientWeight(sunUp);
 }
 
-// Ease diffuse fill and eye adaptation together. The flat ends keep crescents
-// close to starlight and preserve shadow detail as a full moon rises. The
-// directional key still follows phase linearly in the terrain and foliage shaders.
+// Let the directional key pick out silhouettes before the diffuse column
+// brightens. Keep the shaded-soil floor as a nearly full moon rises.
 inline float MoonAdaptation(float illumination, float moonUpFactor) {
-    return glm::smoothstep(0.0f, 1.0f, MoonLightFactor(illumination, moonUpFactor));
+    const float phase = glm::smoothstep(0.25f, 0.90f, illumination);
+    // Shape phase separately so a rising full moon still takes over from twilight.
+    return phase * glm::smoothstep(0.0f, 1.0f, MoonLightFactor(1.0f, moonUpFactor));
 }
 
 // Limit the directional key so shaded soil keeps its low-moon fill.
@@ -77,9 +78,9 @@ inline glm::vec3 MoonKeyRadiance(const glm::vec3& base, float moonUpFactor) {
     return base * kMoonRadianceGain * MoonLightFactor(1.0f, moonUpFactor);
 }
 
-// Full-moon ambient irradiance is about 0.19 before albedo. This keeps a
+// Full-moon ambient irradiance is about 0.18 before albedo. This keeps a
 // shaded 12% diffuse receiver readable while leaving room for the lunar key.
-inline constexpr float kNightAmbientGain = 6.0f;
+inline constexpr float kNightAmbientGain = 5.9f;
 // Preserve the original absolute starlight fill (3.0 * 0.12) without a lunar key.
 inline constexpr float kStarlightFillFloor = 0.36f / kNightAmbientGain;
 
@@ -154,7 +155,7 @@ inline glm::vec3 SurfaceSkyAmbient(const glm::vec3& ambient, float sunElevationR
 // Automatic exposure ceiling without a visible lunar key.
 inline constexpr float kNightExposureCeilingNewMoon = 0.75f;
 // Automatic exposure ceiling for an elevated full moon, below the 4.0 metering maximum.
-inline constexpr float kNightExposureCeilingFullMoon = 1.40f;
+inline constexpr float kNightExposureCeilingFullMoon = 1.37f;
 
 // Sky light does not consume surface exposure: the dome and aerial in-scatter
 // divide out the exposure that the shared filmic transfer in post.frag applies.

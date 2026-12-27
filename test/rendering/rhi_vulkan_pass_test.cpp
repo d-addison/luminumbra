@@ -72,6 +72,20 @@ TEST_F(RhiVulkanPass, GodRaysAndAerialMatchOpenGl) {
     const auto haze = gl_pixels();
     EXPECT_NE(haze, shafts);
     expect_near(vulkan_pixels(*drawn), haze, 2, "haze");
+
+    // With distance haze disabled, only the default valley layer can change
+    // the ground. The lower rays cross its falloff toward the horizon sun.
+    camera.Position.y = 12;
+    ctx.sun.direction = {0, 0, 1};
+    ctx.sky_day_factor = .34f;
+    ctx.aerial_density = 0;
+    ctx.atmosphere_warmth = 1;
+    ctx.inscatter_strength = 60;
+    aerial.execute(ctx);
+    on_vulkan(aerial);
+    const auto dusk = gl_pixels();
+    EXPECT_NE(dusk, haze);
+    expect_near(vulkan_pixels(*drawn), dusk, 2, "dusk");
     EXPECT_TRUE(vulkan->messages().empty()) << joined(vulkan->messages());
 }
 

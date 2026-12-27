@@ -4339,8 +4339,11 @@ class SkyAppearanceWiring(unittest.TestCase):
             seed ^= seed >> 16u;
             return float(seed >> 8u) * (1.0 / 16777216.0);
         """))
-        stars = compact(body(shader, "vec3 renderStars("))
-        self.assertIn("vec3 p = viewDir * 320.0;", stars)
+        layers = compact(body(shader, "vec3 renderStars("))
+        self.assertIn("vec3 p = viewDir * 320.0;", layers)
+        self.assertIn("starLayer(p, visibility, column)", layers)
+        self.assertIn("starLayer(2.0 * p +", layers)
+        stars = compact(body(shader, "vec3 starLayer("))
         self.assertIn("uint seed = starCellSeed(ivec3(floor(p)));", stars)
         self.assertIn("float brightness = starRandom(seed);", stars)
         for salt in ("0x9e3779b9u", "0x85ebca6bu", "0xc2b2ae35u"):
@@ -4384,7 +4387,8 @@ class SkyAppearanceWiring(unittest.TestCase):
         stars = compact(body(shader, "vec3 renderStars("))
         self.assertIn("nightIntensity < 0.1 || viewDir.y <= 0.0", stars)
         self.assertIn("float horizonFade = smoothstep(0.0, 0.1, viewDir.y);", stars)
-        self.assertIn("* nightIntensity * horizonFade;", stars)
+        self.assertIn("float visibility = nightIntensity * horizonFade;", stars)
+        self.assertIn("* visibility;", compact(body(shader, "vec3 starLayer(")))
         # Stars use one path after LUT/fallback selection, rather than a capture override.
         main = body(shader, "void main()")
         self.assertGreater(main.index("skyColor += renderStars("),
@@ -4392,7 +4396,7 @@ class SkyAppearanceWiring(unittest.TestCase):
 
     def test_stars_use_compact_radial_profiles_without_grid_noise_thresholds(self):
         shader = read(ROOT / "res/shaders/skybox.frag")
-        stars = compact(body(shader, "vec3 renderStars("))
+        stars = compact(body(shader, "vec3 starLayer("))
         self.assertIn("starProfile(length(fract(p) - centre))", stars)
         self.assertIn("* 0.5 + 0.25;", stars)
         self.assertNotIn("noise(", stars)
@@ -4561,7 +4565,7 @@ class NightLightingSourceTests(unittest.TestCase):
     def test_forward_and_deferred_keys_use_the_scaled_radiance(self):
         for filename in ('lighting_pass.frag', 'foliage.frag'):
             source = (ROOT / 'res/shaders' / filename).read_text(encoding='utf-8')
-            self.assertIn('const float kMoonKeyScale = 0.16;', source)
+            self.assertIn('const float kMoonKeyScale = 0.26;', source)
             self.assertIn('u_moonRadiance *', source)
             self.assertIn('kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE', source)
             self.assertNotIn('const vec3 kMoonColor', source)

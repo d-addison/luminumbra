@@ -10,6 +10,7 @@
 #include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/GroundCover.h"
+#include "rendering/Landmarks.h"
 #include "rendering/ModelDetail.h"
 
 #include <gtest/gtest.h>
@@ -207,6 +208,102 @@ TEST(WorldKits, CoverUsesEveryKitVariantAndPlantsStandOnTheirCards) {
         EXPECT_EQ(again[i].yaw, sites[i].yaw);
     }
     EXPECT_TRUE(KitPlantSites(placement, samples, {}).empty());
+}
+
+TEST(WorldKits, LivingTipsAreRareStableAndShareThePlantMeshAtEveryLevel) {
+    const auto& content = Content();
+    ASSERT_EQ(content.glowingPlants.size(), 1u);
+    const auto& lit = content.glowingPlants.at("fern_d");
+    const auto& dark = content.plants.at("fern_d");
+    ASSERT_EQ(lit->levels.size(), dark->levels.size());
+    ASSERT_GT(lit->levels.size(), 1u);
+    constexpr auto mask = static_cast<std::size_t>(Rendering::StaticTextureRole::Emissive);
+    for (std::size_t i = 0; i < lit->levels.size(); ++i) {
+        const auto& glow = lit->levels[i].draws->draws.front();
+        const auto& plain = dark->levels[i].draws->draws.front();
+        EXPECT_EQ(glow.mesh, plain.mesh);
+        ASSERT_TRUE(glow.material->textures[mask].texture);
+        EXPECT_EQ(glow.material->textures[mask].texture, plain.material->textures[mask].texture);
+        EXPECT_EQ(plain.material->emissive, (std::array<double, 3>{}));
+        EXPECT_EQ(plain.material->landmark_radius, 0);
+        const auto& material = *glow.material;
+        EXPECT_TRUE(material.living_glow);
+        EXPECT_EQ(material.emissive, (std::array<double, 3>{.2, .85, .8}));
+        EXPECT_GT(material.emissive[1] * material.emissive_strength * material.glow_intensity, 1);
+    }
+
+    const auto biomes = World::BiomeTable::Load(kSource / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(biomes.ok());
+    const auto palette = ReadJson(kSource / "data/common/foliage/scatter_set.json");
+    const auto cover =
+        Rendering::GroundCover::Compile(palette, &biomes, 42, std::nullopt, &*content.cover);
+    std::size_t fern = 0;
+    while (fern < cover.cards.size() && cover.cards[fern].part != "fern_d")
+        ++fern;
+    ASSERT_LT(fern, cover.cards.size());
+    const std::vector<glm::vec4> samples(Rendering::FoliagePlacement::kCandidates,
+                                         {1, 2, 3, static_cast<float>(fern + 1)});
+    Rendering::FoliageScatterInput column;
+    column.density = 1;
+    std::size_t bright = 0, total = 0;
+    for (int x = -64; x < 64; ++x) {
+        column.chunk_xz.x = x;
+        const Rendering::FoliagePlacement placement(column, &cover, 1);
+        const auto baseline = KitPlantSites(placement, samples, content.plants);
+        const auto select = [&] {
+            return KitPlantSites(placement, samples, content.plants, content.glowingPlants);
+        };
+        const auto sites = select();
+        const auto again = select();
+        ASSERT_EQ(sites.size(), baseline.size());
+        ASSERT_EQ(again.size(), sites.size());
+        for (std::size_t i = 0; i < sites.size(); ++i) {
+            EXPECT_EQ(sites[i].id, baseline[i].id);
+            EXPECT_EQ(sites[i].yaw, baseline[i].yaw);
+            EXPECT_EQ(sites[i].scale, baseline[i].scale);
+            EXPECT_EQ(sites[i].model, again[i].model);
+            EXPECT_TRUE(sites[i].model == lit || sites[i].model == dark);
+            if (sites[i].model == lit)
+                ++bright;
+            ++total;
+        }
+    }
+    EXPECT_GT(bright, 0u);
+    EXPECT_LT(bright * 4, total);
+}
+
+TEST(WorldKits, OnlyTheNearestLivingMaskSpillsLightWithinTheLandmarkBudget) {
+    const auto& model = Content().glowingPlants.at("fern_d");
+    Rendering::WorldKitDraws draws;
+    draws.SetSites(Rendering::KitChannel::Plant,
+                   {40, 256},
+                   {Site(1, model, {2, 0, 0}), Site(2, model, {6, 0, 0})});
+    const auto snapshot = draws.Select(kView, {});
+    ASSERT_TRUE(snapshot);
+    std::vector<Rendering::Landmark> lights;
+    Rendering::OfferAuthoredLights(lights, *snapshot, {}, 0);
+    EXPECT_TRUE(lights.empty());
+    Rendering::OfferAuthoredLights(lights, *snapshot, {20, 0, 0}, 1);
+    EXPECT_TRUE(lights.empty());
+    // Either side of the midpoint the spill fades to avoid a sudden jump
+    // between two patches of ground. The masks stay lit at both sites.
+    Rendering::OfferAuthoredLights(lights, *snapshot, {4, 0, 0}, 1);
+    EXPECT_TRUE(lights.empty() || lights.front().light.intensity < .05f);
+    lights.clear();
+    Rendering::OfferAuthoredLights(lights, *snapshot, {}, .5f);
+    ASSERT_EQ(lights.size(), 1u);
+    EXPECT_FLOAT_EQ(lights.front().light.intensity, .45f);
+    lights.clear();
+    Rendering::OfferAuthoredLights(lights, *snapshot, {}, 1);
+    ASSERT_EQ(lights.size(), 1u);
+    const auto& light = lights.front().light;
+    EXPECT_NEAR(light.position.x, 2, .05f);
+    EXPECT_GT(light.position.y, 0);
+    EXPECT_EQ(light.radius, 4);
+    EXPECT_FLOAT_EQ(light.intensity, .9f);
+    EXPECT_EQ(light.color, glm::vec3(.2f, .85f, .8f));
+    EXPECT_FALSE(light.casts_shadow);
+    EXPECT_TRUE(lights.front().hum.empty());
 }
 
 TEST(WorldKits, PlantsSwayWithAuthoredWeightsOrByHeight) {
@@ -639,6 +736,21 @@ TEST_F(WorldKitRefusal, AMismatchedKitSaysWhatIsWrong) {
     Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["hum"] = "x"; }), "hum");
     Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["masks"] = Json::array(); }), "masks");
     Has(refuse([](Json& kit) { kit["rocks"]["glow"][0]["part"] = "boulder"; }), "emissive texture");
+    const auto plant = [&](const char* key, const Json& value) {
+        return refuse([&](Json& kit) { kit["cover"]["glow"][0][key] = value; });
+    };
+    Has(plant("part", "geode"), "invalid glow part");
+    Has(plant("part", "fern"), "emissive texture");
+    Has(plant("material", "LuminCrystal"), "non-luminous plant");
+    Has(plant("linear_rgb", {1., .65, .2}), "blue-green");
+    Has(plant("intensity", 1.), "intensity or radius");
+    Has(plant("radius_m", 5.1), "intensity or radius");
+    Has(plant("pulse_amplitude", .05), "steady and silent");
+    Has(refuse([](Json& kit) {
+            auto& list = kit["cover"]["glow"];
+            list.push_back(Json(list.at(0)));
+        }),
+        "invalid glow part");
 }
 
 } // namespace

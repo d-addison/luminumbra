@@ -51,6 +51,7 @@ struct WorldKitContent {
     // Surface pages for the cover cards, or empty: cards keep the procedural blade.
     std::optional<Rendering::CoverSurface> coverSurface;
     std::map<std::string, Model> plants; // Part id to its model. Cards cover the rest.
+    std::map<std::string, Model> glowingPlants; // Same geometry, rare luminous sites only.
     std::optional<Trees> trees;
     std::vector<Model> rocks;
     World::RockShapes rockShapes;  // Collision of `rocks`, in the same order.
@@ -144,6 +145,7 @@ inline constexpr std::uint32_t kPlantStride = 640;
 [[nodiscard]] std::vector<Rendering::KitSite>
 KitPlantSites(const Rendering::FoliagePlacement& placement,
               std::span<const glm::vec4> samples,
-              const std::map<std::string, WorldKitContent::Model>& models);
+              const std::map<std::string, WorldKitContent::Model>& models,
+              const std::map<std::string, WorldKitContent::Model>& glowing = {});
 
 } // namespace Luminumbra::Client::App

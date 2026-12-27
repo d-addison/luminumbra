@@ -5095,6 +5095,88 @@ void SetSkyProbeSun(GLuint program, float degrees) {
         Luminumbra::Rendering::NightSkyRadianceGain(Luminumbra::Rendering::SkyTwilightGlow(sun_y)));
 }
 
+TEST(RenderSmokeTest, SkyDomeRollsOffLutExposureAtSunset) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    WorldPos = vec3(0, 0, -1);
+    skyDomeMain();
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    SkyDomeProbe probe;
+    probe.texture(0, {glm::vec4(.01f)});
+    probe.texture(1, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_skyViewLut"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 1);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0);
+    // Hold illumination fixed and look across the sun so neither the disc
+    // nor twilight contributes to the measured brightness.
+    const auto across_sun = [&](float degrees) {
+        SetSkyProbeSun(program, degrees);
+        glUniform1f(glGetUniformLocation(program, "u_skyDayFactor"), 1);
+        return SkyProbeLuma(glm::vec3(probe.drawSky().front()));
+    };
+    const float high = across_sun(55);
+    const float rising = across_sun(7);
+    const float horizon = across_sun(0);
+    EXPECT_GT(high, rising);
+    EXPECT_GT(rising, horizon);
+    EXPECT_GT(high - horizon, .04f);
+    glUniform1f(glGetUniformLocation(program, "u_skyExposure"), 26);
+    EXPECT_NEAR(horizon, across_sun(55), .001f);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
+TEST(RenderSmokeTest, NightDetailAddsFaintStarsWithWarmAndCoolCores) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    // Sample equal solid angles across a hemisphere above the horizon fade.
+    vec4 counts = vec4(0.0);
+    float y = 0.1 + 0.9 * gl_FragCoord.x / 32.0;
+    float radius = sqrt(1.0 - y * y);
+    for (int i = 0; i < 2048; ++i) {
+        float az = (float(i) + 0.5) * (2.0 * PI_SKY / 2048.0);
+        vec3 rgb = renderStars(vec3(radius * cos(az), y, radius * sin(az)), 1.0);
+        if (rgb.r > 1.1 * rgb.b) counts.r += 1.0;
+        if (rgb.b > 1.1 * rgb.r) counts.b += 1.0;
+        if (rgb.g > 0.00001 && rgb.g < 0.1) counts.g += 1.0;
+        if (rgb.g > 0.2) counts.a += 1.0;
+    }
+    FragColor = counts;
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    const auto sample = [&](int detail) {
+        glUniform1i(glGetUniformLocation(program, "u_nightDetail"), detail);
+        glm::vec4 counts(0);
+        for (const auto& row : probe.draw())
+            counts += row;
+        return counts;
+    };
+    const auto base = sample(0);
+    const auto fine = sample(1);
+    EXPECT_GT(base.g, 0);
+    EXPECT_GT(fine.g, base.g);
+    EXPECT_GT(fine.r, 10);
+    EXPECT_GT(fine.b, 10);
+    EXPECT_GT(fine.a, 0);
+    EXPECT_LE(fine.a, base.a);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeClearSkyAndLitCloudContrast) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
@@ -5392,6 +5474,24 @@ TEST(RenderSmokeTest, FullMoonHorizonLimitsAbsoluteRowSlope) {
     RecordProperty("row_step", std::to_string(worst));
     EXPECT_LE(worst, 6.f);
     EXPECT_GT(SkyProbeLuma(rows[20]), .28f); // still a lit sky
+    // Across from the high moon the upper dome should fall away rapidly.
+    // Keep any aurora out of the measurement, leaving the actual star field.
+    glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 0);
+    const auto upper = [&] {
+        return MeanOfRows(SkyHorizonRowMeans(program, probe, .70f, .005f, -.6f, 1.2f, 32));
+    };
+    const auto full = upper();
+    glUniform1f(glGetUniformLocation(program, "u_moonSkyLight"), 0);
+    glUniform1f(glGetUniformLocation(program, "u_moonIllum"), 0);
+    const auto dark = upper();
+    const auto skyline = SkyHorizonRowMeans(program, probe, 0, .005f, 0, glm::two_pi<float>(), 32);
+    EXPECT_GT(255 * SkyProbeLuma(skyline.front()), 24);
+    EXPECT_LT(255 * SkyProbeLuma(skyline.front()), 30);
+    EXPECT_LT(SkyProbeLuma(full), .14f);
+    EXPECT_GT(SkyProbeLuma(full), SkyProbeLuma(dark) + .01f);
+    EXPECT_LT(SkyProbeLuma(dark), .062f);
+    EXPECT_GT(dark.b, 1.5f * dark.g);
+    EXPECT_GT(dark.g, dark.r);
     glDeleteProgram(program);
 }
 
@@ -5823,6 +5923,7 @@ void main() {
     glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), 1.0f);
     glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.2f);
     float largest_step = 0, brightest = 0;
+    float peak_time = 0, peak_offset = 0;
     for (const float time : {0.0f, 37.0f, 123.0f, 400.0f, 911.0f, 2750.0f}) {
         glUniform1f(glGetUniformLocation(program, "u_time"), time);
         float first = 0, previous = 0;
@@ -5833,7 +5934,11 @@ void main() {
             const auto pixels = probe.draw();
             for (std::size_t i = 0; i < pixels.size(); ++i) {
                 const float luma = SkyProbeLuma(glm::vec3(pixels[i]));
-                brightest = std::max(brightest, luma);
+                if (luma > brightest) {
+                    brightest = luma;
+                    peak_time = time;
+                    peak_offset = static_cast<float>(offset);
+                }
                 if (offset == 0 && i == 0) {
                     first = luma;
                 } else {
@@ -5845,9 +5950,21 @@ void main() {
         largest_step = std::max(largest_step, std::abs(first - previous));
     }
     EXPECT_GT(brightest, 0.02f);
-    // CPU evaluation of the base shader gives 0.00203411 at time 400,
-    // column 3302/4096; periodic noise and panels give a CPU maximum of 0.00153877.
+    EXPECT_LT(brightest, .105f) << "a curtain overwhelms the mid-dome sky";
     EXPECT_LT(largest_step, 0.0019f) << "adjacent-column aurora luma step";
+    // Revisit the brightest panel. Each gate alone must put it out.
+    glUniform1f(glGetUniformLocation(program, "u_time"), peak_time);
+    glUniform4f(glGetUniformLocation(program, "u_probe"), peak_offset, 0, 0, 0);
+    const auto closed = [&](float strength, float cloud, float storm) {
+        glUniform1f(glGetUniformLocation(program, "u_auroraStrength"), strength);
+        glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), cloud);
+        glUniform1f(glGetUniformLocation(program, "u_stormSkyFloor"), storm);
+        for (const auto& pixel : probe.draw())
+            EXPECT_EQ(glm::vec3(pixel), glm::vec3(0));
+    };
+    closed(0, .2f, 0);
+    closed(1, .8f, 0);
+    closed(1, .2f, 1);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
     glUseProgram(0);
     glDeleteProgram(program);
@@ -6687,7 +6804,7 @@ TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyCle
 }
 
 // A low sun leaves almost pure red. Scaling that hue to keep the luminance of HDR
-// sky light, behind mist that may hide 90% of the ground, painted dusk neon yellow.
+// sky light behind dense mist painted dusk neon yellow.
 TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
     HiddenGlContext context;
     if (!context.ready())
@@ -6732,7 +6849,9 @@ TEST(RenderSmokeTest, LowSunMistStaysDimAndMutedOverTheGround) {
             const float luma = glm::dot(glm::vec3(veil), glm::vec3(0.2126f, 0.7152f, 0.0722f));
             const float peak = std::max({veil.r, veil.g, veil.b});
             // The shader thins mist as the sun climbs, so only the lowest sun is dense.
-            EXPECT_GT(veil.a, height < 0.15f ? 0.8f : 0.15f) << "the scene must exercise mist";
+            EXPECT_GT(veil.a, 0.15f) << "the scene must exercise mist";
+            if (height < 0.3f)
+                EXPECT_NEAR(veil.a, .55f, .001f) << "only the valley contribution is capped";
             EXPECT_GT(luma, 0.05f) << "lit mist must not turn black";
             EXPECT_LT(peak, 0.6f) << "mist outshines the ground, sun path green " << sun_path.g
                                   << ", sun height " << height;
@@ -18095,16 +18214,22 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
     capture.camera.updateCameraVectors();
     constexpr int width = ControlledSkyCapture::width, height = ControlledSkyCapture::height;
     for (const bool lut : {false, true}) {
+        capture.moon_illumination = 0;
+        const auto dark = capture.Draw(.5f, -kSeasonalTiltAmplitude, 0, lut);
+        ASSERT_EQ(dark.size(), ControlledSkyCapture::channels);
+        capture.moon_illumination = 1;
         const auto image = capture.Draw(.5f, -kSeasonalTiltAmplitude, 0, lut);
         ASSERT_EQ(image.size(), ControlledSkyCapture::channels);
-        int core = 0, ring = 0;
+        int core = 0, ring = 0, dark_core = 0;
         for (int y = -24; y <= 24; ++y) {
             for (int x = -24; x <= 24; ++x) {
                 const auto i =
                     static_cast<std::size_t>((height / 2 + y) * width + width / 2 + x) * 3;
                 const double luma = .2126 * image[i] + .7152 * image[i + 1] + .0722 * image[i + 2];
+                const int r2 = x * x + y * y;
+                if (r2 <= 64 && dark[i + 1] >= 190)
+                    ++dark_core;
                 if (luma >= 190) {
-                    const int r2 = x * x + y * y;
                     core += r2 <= 64 ? 1 : 0;
                     ring += r2 >= 324 ? 1 : 0;
                 }
@@ -18113,6 +18238,7 @@ TEST(RenderSmokeTest, FullMoonIsCompactAndBrightWhenInFrame) {
         RecordProperty(lut ? "lut_core" : "fallback_core", core);
         EXPECT_GT(core, 150);
         EXPECT_LT(ring, 12);
+        EXPECT_LT(dark_core, 3);
     }
 }
 

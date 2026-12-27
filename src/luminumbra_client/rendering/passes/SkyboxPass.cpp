@@ -273,7 +273,8 @@ bool SkyboxPass::execute_dome(const RenderContext& ctx,
                       cloud.biome_variation,
                       cloud.plane_height,
                       cloud.shadow_strength,
-                      ctx.biome_tint};
+                      ctx.biome_tint,
+                      ctx.volumetric_quality > 0};
     if (m_dome == key) {
         // Leave the depth state a reduced dome draw would have left.
         PassDepthState{.function = GL_GREATER, .write_mask = GL_FALSE, .test_enabled = GL_FALSE}
@@ -356,6 +357,8 @@ void SkyboxPass::execute(const RenderContext& ctx,
         const glm::vec3 toward_sun = -ctx.sun.direction;
         m_skybox_shader->setVec3("u_sunDirection", toward_sun);
         m_skybox_shader->setVec3("u_moonDirection", -ctx.moon_direction);
+        m_skybox_shader->setFloat("u_moonIllum", ctx.moon_illumination);
+        m_skybox_shader->setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0);
         m_skybox_shader->setFloat("u_sunIntensity", ctx.sun.intensity);
         // continuous day->twilight->night factor from the
         // sun elevation (1 sun high, ~0 sun below horizon). The dome derives its

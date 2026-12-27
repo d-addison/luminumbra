@@ -166,6 +166,7 @@ struct StaticMaterial {
     double landmark_radius = 0;
     std::string landmark_hum;
     StaticGrain grain = StaticGrain::Unset;
+    bool living_glow = false; // A masked plant emitter that fades out in daylight.
 };
 
 // Immutable validated generation, loaded by the real pinned PrefabAsset reader.

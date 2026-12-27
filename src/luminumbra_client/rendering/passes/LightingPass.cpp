@@ -512,23 +512,24 @@ void LightingPass::execute(const RenderContext& ctx,
         // lights + keys the cast-shadow lookup off this so moonlit terrain has real
         // directional form and shadows from the now-moon shadow cascade.
         lighting_shader->setVec3("u_moonDir", ctx.moon_light_dir);
+        lighting_shader->setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0);
         lighting_shader->setFloat("u_moonIllum", ctx.moon_illumination); // rendering: lunar phase
         lighting_shader->setVec3("u_moonRadiance",
                                  ctx.moon_radiance); // rendering : dedicated moon radiance channel
+        constexpr float kMoonWrapFloor = 0.09f;
         if (ctx.static_studio) {
-            lighting_shader->setFloat("u_moonWrapFloor", 0.25f);
+            lighting_shader->setFloat("u_moonWrapFloor", kMoonWrapFloor);
         } else {
-            // LUMIN_MOON_WRAP_FLOOR is a supported photo-grade override for the moon
-            // wrap floor. It is parsed once; 0.25 is the shipped navigable-night default.
+            // Parse the optional photo-grade override once per process.
             static const float s_moon_wrap_floor = [] {
                 if (const auto value = Core::ReadEnvironment("LUMIN_MOON_WRAP_FLOOR")) {
-                    float wrap_floor = 0.25f;
+                    float wrap_floor = kMoonWrapFloor;
                     if (Core::ParseNumber(*value, wrap_floor))
                         return wrap_floor;
                     // The static initializer bounds this diagnostic to once per process.
-                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.25");
+                    LUMINUMBRA_CORE_WARN("Invalid LUMIN_MOON_WRAP_FLOOR; using 0.09");
                 }
-                return 0.25f;
+                return kMoonWrapFloor;
             }();
             lighting_shader->setFloat("u_moonWrapFloor", s_moon_wrap_floor);
         }

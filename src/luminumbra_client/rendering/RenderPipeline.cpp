@@ -1462,6 +1462,7 @@ RenderContext RenderPipeline::make_lighting_context(const Camera& camera) {
     ctx.sky_ambient_color = SurfaceSkyAmbient(m_skyAmbientColor, m_sunElevationRad);
     ctx.moon_light_dir = m_moonLightDir;
     ctx.moon_illumination = m_moonIllumination; //  rendering (): lunar phase / two night modes
+    ctx.volumetric_quality = m_volumetric_quality;
     ctx.moon_radiance = MoonKeyRadiance(m_moonRadiance, m_moonUpFactor);
     //  rendering: photo-mode manual EV OVERRIDES the auto exposure;
     // the -1 sentinel (photo mode inactive) selects it.: with
@@ -1532,6 +1533,12 @@ RenderContext RenderPipeline::make_skybox_context(const Camera& camera) {
     ctx.sun = m_sun;
     ctx.moon_direction = m_moonDirection;
     ctx.moon_illumination = m_moonIllumination;
+    ctx.volumetric_quality = m_volumetric_quality;
+    // Fade from the authored dusk exposure to the same night exposure as
+    // post. Otherwise post brightens a full moon and crushes the starlit sky.
+    ctx.exposure = glm::mix(PostPass::presented_exposure(ctx),
+                            m_frame_lighting_ctx.exposure,
+                            glm::smoothstep(.12f, .309017f, m_sun.direction.y));
     ctx.sky_day_factor = m_skyDayFactor;
     ctx.biome_tint = biome_tint();
     ctx.sky_lut_ready = m_sky_lut.ready();
@@ -3068,8 +3075,12 @@ void RenderPipeline::refresh_runtime_lighting() {
 
 std::size_t RenderPipeline::gather_lights(entt::registry& registry, const glm::vec3& camera_pos) {
     m_landmarks.clear();
-    if (m_authored_draws)
-        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos);
+    if (m_authored_draws) {
+        // Same dusk fade as the masked emission in lighting_pass.frag.
+        const float plant_gain =
+            m_bloom_quality >= 2 ? glm::smoothstep(.05f, .30f, m_sun.direction.y) : 0.f;
+        OfferAuthoredLights(m_landmarks, *m_authored_draws, camera_pos, plant_gain);
+    }
     auto view =
         registry
             .view<const Components::TransformComponent, const Components::PointLightComponent>();

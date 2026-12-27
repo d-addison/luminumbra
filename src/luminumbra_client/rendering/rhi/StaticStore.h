@@ -421,7 +421,11 @@ void draw_parameters(ProgramHandle program,
             const auto first = prepared.library ? prepared.library->first
                                                 : prepared.bindings.front().texture->first;
             set_uniform(program, "u_firstMip", static_cast<float>(first));
-            set_uniform(program, "u_glowResponse", Value(material.glow_response));
+            // static_asset.frag adds the base tag 1. Reserve 17 for living
+            // emission, outside both the response [1,2] and finish [256,+) ranges.
+            set_uniform(program,
+                        "u_glowResponse",
+                        material.living_glow ? 16.f : Value(material.glow_response));
             set_uniform(program, "u_metallicFactor", Value(material.metallic));
             set_uniform(program, "u_roughnessFactor", Value(material.roughness));
         }

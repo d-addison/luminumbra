@@ -6838,15 +6838,17 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
     def test_twilight_mist_density_retains_one_day_envelope(self):
         aerial = read(ROOT / "res/shaders/volumetric_lighting.frag")
         self.assertEqual(aerial.count("groundFog *= clamp(u_skyDayFactor, 0.0, 1.0);"), 1)
-        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"),
-                        aerial.index("fog = max(fog, clamp(groundFog"))
+        cap = aerial.index("groundFog = clamp(groundFog, 0.0, 0.55);")
+        self.assertLess(aerial.index("groundFog *= clamp(u_skyDayFactor"), cap)
+        self.assertLess(cap, aerial.index("fog = max(fog, groundFog);"))
+        self.assertLess(cap, aerial.index("float mistShare = clamp(groundFog /"))
 
     def test_lunar_fill_uses_the_shipping_terrain_and_foliage_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):
             shader = read(ROOT / "res/shaders" / path)
             scale = re.search(r"const float kMoonKeyScale = ([0-9.]+);", shader)
             self.assertIsNotNone(scale)
-            self.assertEqual(float(scale.group(1)), 0.16)
+            self.assertEqual(float(scale.group(1)), 0.26)
             self.assertIn("kMoonAlbedoDesaturation * moonAmbientWeight", shader)
         native = read(ROOT / "test/rendering/FarWorldFogGl_test.cpp")
         self.assertIn("ProductionMoonlitGroundIsDimAndKeepsMaterialChroma", native)
@@ -6857,6 +6859,13 @@ class DeferredRasterDiagnosticWiring(unittest.TestCase):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         sky = block(pipeline, "RenderContext RenderPipeline::make_skybox_context(")
         self.assertIn("ctx.moon_illumination = m_moonIllumination;", sky)
+        dome = read(CLIENT / "rendering/passes/SkyboxPass.cpp")
+        self.assertIn('setFloat("u_moonIllum", ctx.moon_illumination)', dome)
+        for stage in ("skybox", "lighting"):
+            context = block(pipeline, f"RenderContext RenderPipeline::make_{stage}_context(")
+            self.assertIn("ctx.volumetric_quality = m_volumetric_quality;", context)
+            upload = read(CLIENT / f"rendering/passes/{stage.title()}Pass.cpp")
+            self.assertIn('setInt("u_nightDetail", ctx.volumetric_quality > 0 ? 1 : 0)', upload)
 
     def test_lunar_albedo_retains_material_chroma_in_both_shipping_paths(self):
         for path in ("lighting_pass.frag", "foliage.frag"):

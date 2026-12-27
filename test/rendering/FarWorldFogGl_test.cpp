@@ -265,6 +265,92 @@ std::unique_ptr<Shader> DisplayShader(const char* fragment = "post.frag") {
     return post;
 }
 
+TEST_F(FarWorldFogGl, ValleyMistIntegratesOnlyTheVisiblePartOfTheLayer) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    program->setMat4("u_inverseProjection",
+                     glm::inverse(ReversedZPerspective(glm::radians(45.f), 1, .1f, 3200)));
+    program->setVec3("u_sunDirection", 1, 0, 0);
+    program->setFloat("u_sunCosZenith", 0);
+    program->setFloat("u_skyDayFactor", 1);
+    program->setFloat("u_aerialDensity", 0); // Isolate the shipping mist defaults.
+    Camera camera;
+    struct Ray {
+        float eye, end, distance, limit;
+    };
+    // Independently integrate the local profile by midpoint sampling. Cover
+    // level, barely sloped, reversed, clipped and saturated sightlines.
+    for (const Ray ray : {Ray{4, 4, 45, 1600},
+                          Ray{4, 4, 1000, 1600},
+                          Ray{17, 17, 100, 1600},
+                          Ray{17, 17.001f, 100, 1600},
+                          Ray{4, 64, 200, 1600},
+                          Ray{64, 4, 200, 1600},
+                          Ray{64, 4, 200, 100},
+                          Ray{4, 64, 200, 100},
+                          Ray{28, 36, 100, 1600}}) {
+        SCOPED_TRACE(::testing::Message() << ray.eye << " to " << ray.end << " at " << ray.distance
+                                          << " clipped to " << ray.limit);
+        const double distance = std::min(ray.distance, ray.limit);
+        constexpr int steps = 1024;
+        double column = 0;
+        for (int i = 0; i < steps; ++i) {
+            const double t = (i + .5) * distance / (steps * ray.distance);
+            const double y = ray.eye + t * (ray.end - ray.eye);
+            const double h = std::clamp((y - 8) / 18, 0., 1.);
+            column += (std::exp(-h) - std::exp(-1.)) / (1 - std::exp(-1.));
+        }
+        const double expected = std::min(.55, 1 - std::exp(-.0022 * distance * column / steps));
+        camera.Position.y = ray.eye;
+        program->setFloat("u_aerialMaxDistance", ray.limit);
+        for (const bool ladder : {false, true}) {
+            program->setInt("u_farWorldLadder", ladder ? 1 : 0);
+            const auto veil = HazeAt(*program, camera, ray.distance, ray.end);
+            EXPECT_NEAR(veil.a, expected, .0002);
+        }
+    }
+}
+
+TEST_F(FarWorldFogGl, DuskMistTurnsPeachTowardTheSunAndVioletAway) {
+    auto program = Production("volumetric_lighting.frag");
+    ASSERT_TRUE(program->IsValid());
+    auto& shader = *program;
+    shader.setMat4("u_inverseProjection",
+                   glm::inverse(ReversedZPerspective(glm::radians(45.f), 1, .1f, 3200)));
+    shader.setVec3("u_sunDirection", 1, 0, 0);
+    shader.setFloat("u_sunCosZenith", 0);
+    shader.setFloat("u_skyDayFactor", .34f);
+    shader.setFloat("u_aerialMaxDistance", 3000);
+    Input(shader,
+          "u_transmittanceLut",
+          GL_RGBA32F,
+          GL_RGBA,
+          std::vector<glm::vec4>(extent * extent, {1, .3f, .02f, 1}));
+    // A uniform grey sky isolates the directional grade from the LUT's own hue.
+    Camera camera;
+    camera.Position = {0, 4, 0};
+    camera.Yaw = 0;
+    const auto toward = HazeAt(shader, camera, 200, 4);
+    camera.Yaw = 180;
+    const auto away = HazeAt(shader, camera, 200, 4);
+    EXPECT_GT(toward.a, .1f);
+    EXPECT_NEAR(away.a, toward.a, .0001f);
+    EXPECT_GT(toward.r, toward.g);
+    EXPECT_GT(toward.g, toward.b);
+    EXPECT_GT(away.b, away.r);
+    EXPECT_GT(away.r, away.g);
+    EXPECT_GT(away.b, .35f);
+    EXPECT_LE(std::max(toward.r, away.b), .5501f);
+
+    // Above the layer the thin veil keeps more of the sky hue at long range.
+    camera.Position.y = 40;
+    const auto near_air = HazeAt(shader, camera, 200, 40);
+    const auto far_air = HazeAt(shader, camera, 2400, 40);
+    EXPECT_GT(far_air.a, near_air.a);
+    EXPECT_GT(far_air.b, far_air.g);
+    EXPECT_LT(far_air.b - far_air.g, near_air.b - near_air.g);
+}
+
 TEST_F(FarWorldFogGl, LowSunHazeKeepsTheSameGroundColourAcrossTheMistTop) {
     const auto sun = ComputeSunGeometry(.2f, -kSeasonalTiltAmplitude);
     SkyAtmosphereLut sky;
@@ -284,8 +370,8 @@ TEST_F(FarWorldFogGl, LowSunHazeKeepsTheSameGroundColourAcrossTheMistTop) {
     };
     for (const float distance : std::to_array({225.f, 350.f, 1000.f, 2000.f})) {
         SCOPED_TRACE(distance);
-        const auto below = HazeAt(*program, camera, distance, 59);
-        const auto above = HazeAt(*program, camera, distance, 71);
+        const auto below = HazeAt(*program, camera, distance, 15);
+        const auto above = HazeAt(*program, camera, distance, 27);
         EXPECT_GT(below.a, above.a);
         EXPECT_GT(above.a, 0.f);
         const auto soil = presented(below, .08f);
@@ -421,10 +507,10 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
                     const float luma =
                         glm::dot(glm::vec3(actual), glm::vec3(.2126f, .7152f, .0722f));
                     EXPECT_LE(luma, radiance + 2e-5f);
-                    const float ground_fog = ValleyMistDensity(500, density, 1, elevation, day);
-                    const float expected_alpha =
-                        std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f)) *
-                        AerialLitOpacity(radiance);
+                    const float ground_fog =
+                        std::min(ValleyMistDensity(500, density, 1, elevation, day), .55f);
+                    const float fog = std::max(1 - std::exp(-500 * .00045f), ground_fog);
+                    const float expected_alpha = fog * AerialLitOpacity(radiance);
                     EXPECT_NEAR(actual.a, expected_alpha, 2e-5f);
                     // Independent devel envelope: colour bounds alone cannot
                     // prevent a bright, opaque twilight veil. Red without the gate.
@@ -437,8 +523,6 @@ TEST_F(FarWorldFogGl, ProductionMistUsesSkyLightAndNightExtinctionIsNeutral) {
                     }
                     const auto mist = LitValleyMist(glm::vec3(radiance), glm::vec3(1));
                     // Mist supplies the colour in proportion to the opacity it supplies.
-                    const float fog =
-                        std::max(1 - std::exp(-500 * .00045f), std::min(ground_fog, .9f));
                     const auto expected_color = glm::mix(
                         glm::vec3(radiance), mist, std::clamp(ground_fog / fog, 0.0f, 1.0f));
                     for (int channel = 0; channel < 3; ++channel) {
@@ -538,6 +622,72 @@ TEST_F(FarWorldFogGl, ProductionNightRetainsOuterFadeAndFroxelOpacity) {
             }
         }
     }
+}
+
+TEST_F(FarWorldFogGl, LunarRimTracksPhaseAndOnlyLightsGrazingSilhouettes) {
+    auto shader = Production("lighting_pass.frag");
+    ASSERT_TRUE(shader->IsValid());
+    DiffuseGround(*shader);
+    // A completely rough receiver under an unobstructed moon. Isolate the
+    // extra radiance by subtracting the low-detail draw of the same surface.
+    Input(
+        *shader, "gMetallicAO", GL_RG32F, GL_RG, std::vector<glm::vec2>(extent * extent, {0, -2}));
+    shader->setVec3("u_sun.direction", 0, 1, 0);
+    shader->setVec3("u_sun.color", glm::vec3(0));
+    shader->setVec3("u_moonRadiance", MoonKeyRadiance({.40f, .52f, .92f}, .8f));
+    const auto rim = [&](glm::vec2 normal, float phase, float toward) {
+        Input(*shader,
+              "gNormalMaterial",
+              GL_RGBA32F,
+              GL_RGBA,
+              std::vector<glm::vec4>(extent * extent, glm::vec4(normal, 0, 0)));
+        shader->setVec3("u_moonDir", -toward, -.8f, 0);
+        shader->setFloat("u_moonIllum", phase);
+        shader->setInt("u_nightDetail", 0);
+        const auto base = Draw();
+        shader->setInt("u_nightDetail", 1);
+        return Draw() - base;
+    };
+    // Octahedral +X grazes the view along +Z. +Y is flat, +Z faces the eye.
+    const auto edge = rim({1, .5f}, 1, .6f);
+    EXPECT_GT(edge.r, .02f);
+    EXPECT_GT(edge.b, edge.g);
+    EXPECT_GT(edge.g, edge.r);
+    Near(rim({1, .5f}, .5f, .6f), .5f * edge, 1e-5f);
+    Near(rim({1, .5f}, 0, .6f), glm::vec4(0), 1e-6f);
+    Near(rim({1, .5f}, 1, -.6f), glm::vec4(0), 1e-6f);
+    Near(rim({.5f, 1}, 1, .6f), glm::vec4(0), 1e-6f);
+    Near(rim({.5f, .5f}, 1, .6f), glm::vec4(0), 1e-6f);
+}
+
+TEST_F(FarWorldFogGl, LivingMaskFadesWithDuskAndLeavesOrdinaryEmissionAlone) {
+    auto shader = Production("lighting_pass.frag");
+    ASSERT_TRUE(shader->IsValid());
+    DiffuseGround(*shader);
+    shader->setInt("u_authoredEnabled", 1);
+    shader->setVec3("u_sun.color", glm::vec3(0));
+    shader->setVec3("u_moonDir", 0, -1, 0);
+    shader->setFloat("u_moonIllum", 0);
+    Input(
+        *shader, "gMetallicAO", GL_RG32F, GL_RG, std::vector<glm::vec2>(extent * extent, {0, -2}));
+    const glm::vec3 teal(.36f, 1.53f, 1.44f);
+    const auto emission = [&](float tag, float down) {
+        shader->setVec3("u_sun.direction", std::sqrt(1 - down * down), down, 0);
+        const auto draw = [&](glm::vec3 mask) {
+            Input(*shader,
+                  "u_authoredSurface",
+                  GL_RGBA32F,
+                  GL_RGBA,
+                  std::vector<glm::vec4>(extent * extent, glm::vec4(mask, tag)));
+            return Draw();
+        };
+        const auto dark = draw(glm::vec3(0));
+        return draw(teal) - dark;
+    };
+    Near(emission(17, -.8f), glm::vec4(0));
+    Near(emission(17, .175f), glm::vec4(.5f * teal, 0));
+    Near(emission(17, .8f), glm::vec4(teal, 0));
+    Near(emission(1, -.8f), glm::vec4(teal, 0));
 }
 
 TEST_F(FarWorldFogGl, ProductionMoonlitGroundIsDimAndKeepsMaterialChroma) {
@@ -1275,7 +1425,7 @@ TEST_F(FarWorldFogGl, ProductionAerialMatchesCompleteCppCompositionAndRawRadialF
                             const double h = altitude == 0 ? 1 : 0;
                             const float analytic = static_cast<float>(
                                 std::max(1 - std::exp(-eval * density * mean),
-                                         std::min(1 - std::exp(-eval * ground_density * h), .9)));
+                                         std::min(1 - std::exp(-eval * ground_density * h), .55)));
                             shader.setInt("u_volumetricMode", 0);
                             shader.setInt("u_farWorldLadder", 0);
                             const auto legacy_analytic = Draw();
@@ -1390,9 +1540,8 @@ TEST_F(FarWorldFogGl, DuskAuditFogIsContinuousAcrossDistanceAndHeightBoundaries)
                     Near(samples[0], samples[1], .002f);
                     EXPECT_GT(samples[0].a, .01f); // A disabled/empty fog cannot pass.
                 }
-                // Smooth aerosol integration switches formula at |dh|=.001;
-                // valley mist clamps at its top (70 m) and bottom (18 m).
-                for (const float height : {10.300595f, 18.0f, 70.0f}) {
+                // Cross both horizontal limits and the bottom and top of the valley layer.
+                for (const float height : {10.300595f, 10.068595f, 8.f, 26.f}) {
                     SCOPED_TRACE(height);
                     std::array<glm::vec4, 2> samples{};
                     for (std::size_t side = 0; side < samples.size(); ++side) {

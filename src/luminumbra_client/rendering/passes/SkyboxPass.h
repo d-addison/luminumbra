@@ -96,6 +96,7 @@ private:
         glm::vec2 scroll;
         float coverage, variation, plane_height, shadow;
         glm::vec3 biome_tint;
+        bool night_detail;
         bool operator==(const DomeKey&) const = default;
     };
     std::optional<DomeKey> m_dome;

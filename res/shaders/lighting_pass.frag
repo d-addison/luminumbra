@@ -156,10 +156,9 @@ uniform vec3 u_moonDir;
 //  rendering: lunar illumination [0,1] -> the "two night modes". 1 = full
 // moon (bright, navigable night + crisp moon shadows); ~0 = new moon (dark, wants a torch).
 uniform float u_moonIllum = 1.0;
-// The moon wrap floor remains a supported photo-mode grading control. The
-// shipped 0.25 default keeps moonlit nights navigable; 0.0 selects a moodier,
-// floorless midnight without requiring a different shader build.
-uniform float u_moonWrapFloor = 0.25;
+// Photo mode may override the diffuse wrap independently of cast shadows.
+uniform float u_moonWrapFloor = 0.09;
+uniform int u_nightDetail = 0;
 //  rendering (, ): the moon's OWN radiance channel — the cool key
 // colour, set from C++ (RenderContext.moon_radiance) instead of a hardcoded shader const,
 // so the moon can be calibrated/tuned independently of the sun. Default == the prior
@@ -1091,16 +1090,12 @@ void main() {
         // peter-panning from the wider-spread night cascade, while still reading as
         // a directional shadow.
         float moonShadow = isFarSurface ? 1.0 : CalculateShadow(FragPos, Normal, L_moon, abs(viewPos.z));
-        //  rendering: the moon-shadow FLOOR scales with the lunar phase.
-        // A FULL moon throws PROPER, crisp cast shadows (floor ~0.25 -> shadows read as real
-        // directional contrast, DayZ bright-night feel); toward NEW moon the moon is too dim
-        // to cast hard shadow, so the floor lifts (~0.7) and shadows fade out gracefully
-        // rather than crushing the already-dark scene to black.
+        // Keep crisp cast shadows at full moon and soften them toward new moon.
         float moonShadowFloor = mix(0.70, 0.25, u_moonIllum);
         if (!isFarSurface) moonShadow = mix(moonShadowFloor, 1.0, moonShadow);
         // The CPU radiance includes horizon attenuation; apply lunar phase once.
         // Dim lunar irradiance preserves ground detail without a daylight wash.
-        const float kMoonKeyScale = 0.16;
+        const float kMoonKeyScale = 0.26;
         float moonKey = nightFactor * kMoonKeyScale * u_moonIllum * SUN_IRRADIANCE_SCALE;
         vec3 moonRadiance = u_moonRadiance * moonKey;
         // Wrapped Lambert softly fills camera-facing slopes and undersides;
@@ -1122,6 +1117,17 @@ void main() {
             moonLit = finishLight(L_moon,V,Normal,F0,moonAlbedo,Metallic,a2,k,moonRadiance) * moonShadow;
 #ifdef LUMIN_DIAG_CONTRIBUTIONS
             moonSpecular = diagnosticLightSpecular;
+#endif
+        }
+        if (u_nightDetail != 0 && moonAmbientWeight > 0.0) {
+            // Grazing light picks out upright silhouettes. Mask horizontal
+            // receivers so the entire ground plane cannot glow at the horizon.
+            float edge = 1.0 - min(abs(dot(Normal, V)), 1.0);
+            float side = 1.0 - abs(Normal.y);
+            float rim = pow(edge, 3.5) * side * max(0.0, lunarCosine + 0.35) * 0.22;
+            moonLit += moonRadiance * rim * moonShadow;
+#ifdef LUMIN_DIAG_CONTRIBUTIONS
+            moonSpecular += moonRadiance * rim;
 #endif
         }
         // Pull the lit result partway toward a cool grey (Purkinje shift),
@@ -1284,7 +1290,7 @@ void main() {
     if (u_staticStudio == 0 && moonAmbientWeight > 0.0) {
         float night = smoothstep(0.309017, 0.325568, u_sun.direction.y);
         float fill = dot(ambientDiffuse, vec3(0.2126, 0.7152, 0.0722));
-        const float knee = 0.036;
+        const float knee = 0.032;
         // Unit slope at the knee, approaching twice the knee at high fill.
         float excess = 1.0 - knee / max(fill, knee);
         ambientDiffuse *= 1.0 - night * excess * excess;
@@ -1377,6 +1383,9 @@ void main() {
     float response = authoredSurface.a < 256.0 ? clamp(authoredSurface.a - 1.0, 0.0, 1.0) : 0.0;
     vec3 authoredGlow = authored ? authoredSurface.rgb *
         (1.0 + response * clamp(aetherLocal, 0.0, 1.0) * u_authoredModulation) : vec3(0.0);
+    // StaticStore reserves tag 17 for plant masks. Only dusk controls their light.
+    if (authoredSurface.a == 17.0)
+        authoredGlow = authoredSurface.rgb * smoothstep(0.05, 0.30, u_sun.direction.y);
     vec3 color = ambient + Lo + crystalGlow + aetherGlow + markerGlow + authoredGlow;
 
 #ifdef LUMIN_DIAG_CONTRIBUTIONS

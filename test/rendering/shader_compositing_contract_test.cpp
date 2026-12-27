@@ -882,8 +882,8 @@ TEST(ShaderCompositingContract, SkyDomeKeepsTwilightGradientAndSmoothNightHorizo
 
     const auto floor = ExtractBlock(source, "vec3 nightSkyFloor(");
     ExpectContains(floor, "smoothstep(-0.35, 0.6, viewDir.y)");
-    ExpectContains(floor, "vec3(0.010, 0.020, 0.050)");
-    ExpectContains(floor, "vec3(0.004, 0.009, 0.028)");
+    ExpectContains(floor, "vec3(0.004, 0.009, 0.024)");
+    ExpectContains(floor, "vec3(0.0015, 0.004, 0.014)");
 
     const auto main = ExtractBlock(source, "void main()");
     EXPECT_EQ(source.find("vec3(0.006, 0.012, 0.03)"), std::string::npos);

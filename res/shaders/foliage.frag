@@ -364,12 +364,10 @@ void main() {
 
     // Share the deferred key's radiance and scale, including phase and elevation.
     // Dim lunar irradiance preserves ground detail without a daylight wash.
-    const float kMoonKeyScale = 0.16;
+    const float kMoonKeyScale = 0.26;
     float ndlMoon = max(dot(N, -normalize(u_moonDir)), 0.0);
-    // Wrap the moon Lambert a little (half-lit) so vertical blade backs aren't pure
-    // black under an overhead midnight moon; keep it dim. Blade albedo and the
-    // cool moon colour retain a muted green hue with a cool cast.
-    vec3 moonWrap = vec3(ndlMoon * 0.7 + 0.3);
+    // Match the terrain wrap on opaque blades. Thin leaves still transmit light.
+    vec3 moonWrap = vec3(ndlMoon * 0.6 + 0.09);
     if (page > 0 && share > 0.0) {
         float nlMoon = dot(leafNormal, -normalize(u_moonDir));
         moonWrap = mix(moonWrap, leafTint * scatterCosine(-nlMoon, 0.0), share);
