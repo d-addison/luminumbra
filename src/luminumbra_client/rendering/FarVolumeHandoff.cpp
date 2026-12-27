@@ -47,6 +47,9 @@ public:
     const World::FarFrozenObservation* observation() const noexcept {
         return image_.get();
     }
+    const std::shared_ptr<const World::FarFrozenObservation>& observation_handle() const noexcept {
+        return image_;
+    }
     std::uint64_t content_identity() const noexcept override {
         return water_.content_identity();
     }
@@ -104,12 +107,20 @@ bool Same(const FarVolumeWantedRequest& a, const FarVolumeWantedRequest& b) {
     return a.identity == b.identity && a.intent == b.intent &&
            a.build_headroom_bytes == b.build_headroom_bytes && a.water_bound == b.water_bound;
 }
+const HandoffWater* WaterBridge(const FarVolumeWantedRequest& wanted) noexcept {
+    return dynamic_cast<const HandoffWater*>(wanted.water.get());
+}
+std::shared_ptr<const World::FarFrozenObservation>
+ObservationHandle(const FarVolumeWantedRequest& wanted) noexcept {
+    const auto* water = WaterBridge(wanted);
+    return water ? water->observation_handle() : nullptr;
+}
 // A validated water bridge owns the exact image used for both meshes. Capture
 // returns that same image for an unchanged tile, even across publication serials.
 bool SameBuild(const FarVolumeWantedRequest& held, const FarHandoffTileInput& input) {
     if (!Same(held, input.wanted))
         return false;
-    const auto* water = dynamic_cast<const HandoffWater*>(held.water.get());
+    const auto* water = WaterBridge(held);
     return water && water->observation() == input.observation.get();
 }
 std::uint64_t UploadBytes(const FarVolumeQueueCompletion& completion) {
@@ -412,7 +423,11 @@ FarVolumeHandoff::HeldObservation(std::uint64_t world_epoch, const World::FarTil
     if (state_.world_epoch != world_epoch)
         return {};
     const auto* old = Find(key);
-    return old && old->target ? old->target->observation : nullptr;
+    if (!old)
+        return {};
+    if (old->target)
+        return old->target->observation;
+    return old->serving ? ObservationHandle(*old->serving) : nullptr;
 }
 FarVolumeAdmissionWork FarVolumeHandoff::AdmissionWork() const {
     CheckOwner();
@@ -455,7 +470,7 @@ FarWorldRefusal FarVolumeHandoff::ValidateInput(const FarHandoffManifest& manife
     const auto& identity = wanted.identity;
     const auto& key = identity.key;
     const auto& image = *input.observation;
-    const auto* water = dynamic_cast<const HandoffWater*>(wanted.water.get());
+    const auto* water = WaterBridge(wanted);
     if ((image.use() != World::FarFrozenUse::Committed &&
          image.use() != World::FarFrozenUse::SessionRender) ||
         image.durable_identity().state != World::FarEditedImageState::Committed ||
@@ -1687,6 +1702,8 @@ FarHandoffTileObservation FarVolumeHandoff::ObserveEntry(const Entry& entry) con
     result.serving = entry.serving;
     if (entry.target)
         result.target = entry.target->wanted;
+    result.serving_older_than_target =
+        entry.serving && entry.target && !SameBuild(*entry.serving, *entry.target);
     // Diagnostics are values, never additional immutable authority owners.
     if (result.serving)
         result.serving->water.reset();
@@ -1724,8 +1741,7 @@ FarHandoffTileObservation FarVolumeHandoff::ObserveEntry(const Entry& entry) con
     result.serving_gpu_bytes = entry.serving_pair.gpu_bytes();
     result.staged_gpu_bytes = entry.staged_pair.gpu_bytes();
     if (entry.serving) {
-        const auto* water = dynamic_cast<const HandoffWater*>(entry.serving->water.get());
-        if (water)
+        if (const auto* water = WaterBridge(*entry.serving))
             result.serving_source_payload_bytes = water->observation()->payload_bytes();
     }
     if (entry.target)

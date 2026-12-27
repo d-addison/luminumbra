@@ -1821,3 +1821,32 @@ TEST(FarWorldHandoffDiagnostics, DrawArtifactKeepsServingChildIdentitiesAndAttem
         EXPECT_EQ(json["draws"][0]["children"][i]["built_span"][1], 128 + i * 128);
     }
 }
+
+TEST(FarWorldHandoffDiagnostics, EqualIdentityStaleServingFlagSerializesAndResets) {
+    auto snapshot = std::make_unique<FarWorldHandoffDiagnosticSnapshot>();
+    snapshot->captured = true;
+    snapshot->state.world_epoch = 1;
+    snapshot->state.serving_serial = 1;
+    snapshot->state.target_serial = 2;
+    snapshot->tile_count = 1;
+    auto& tile = snapshot->tiles[0];
+    tile.key = {5, 0, 0};
+    auto& value = tile.observation;
+    auto& serving = value.serving.emplace();
+    auto& target = value.target.emplace();
+    serving.identity = target.identity = {1, 42, 0, tile.key, 1, 1};
+    value.serving_older_than_target = true;
+    EXPECT_TRUE(FarWorldHandoffDiagnosticJson(*snapshot)["tiles"][0]["serving_older_than_target"]
+                    .get<bool>());
+    // Clearing the stale flag after promotion restores current-serving diagnostics.
+    value.serving_older_than_target = false;
+    EXPECT_FALSE(FarWorldHandoffDiagnosticJson(*snapshot)["tiles"][0]["serving_older_than_target"]
+                     .get<bool>());
+    // Stale flag cannot report true without both serving and target present.
+    value.serving_older_than_target = true;
+    value.target.reset();
+    EXPECT_FALSE(FarWorldHandoffDiagnosticJson(*snapshot)["tiles"][0]["serving_older_than_target"]
+                     .get<bool>());
+    snapshot->Reset();
+    EXPECT_FALSE(snapshot->tiles[0].observation.serving_older_than_target);
+}
