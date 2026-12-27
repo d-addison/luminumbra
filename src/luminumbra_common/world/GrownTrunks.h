@@ -18,17 +18,28 @@ namespace Luminumbra::World {
 // Thinner stems stay passable, and so does every plant before it is mature.
 inline constexpr float kSolidStemRadius = 0.10f;
 
-// Ascending id. A wild tree is left out: its scenery tree has a trunk already. A plant that is
-// grazed below the drawn healthy form is passable until it has grown back.
+// Ordered by plant ID, then position and dimensions. Wild trees already have scenery trunks.
+// A plant grazed below the drawn healthy form is passable until it has grown back.
 [[nodiscard]] std::vector<GrownTrunk> GrownTrunks(const entt::registry& registry);
 
-// Keeps the grown plants of a world's solids equal to GrownTrunks(registry). Every refresh reads
-// every plant, so no system has to report a change, but only a plant that differs from the last
-// refresh gets a new trunk, and only its columns change. Owner thread only.
+// A refresh reads every plant but only makes changed trunks. Sessions do this once after
+// foliage publication. Between publications they can also flush individual edits. Owner thread.
 class GrownTrunkTracker {
 public:
     void Refresh(const entt::registry& registry, SceneSolids& solids);
-    // The next refresh builds everything again.
+    // The tracker must outlive this registry. Use patch/replace for in-place edits outside
+    // the publication pass so they reach the next collision barrier.
+    void Observe(entt::registry& registry);
+    // Publication writes component payloads directly. Its full pass also covers births and
+    // deaths, so the live registry's nonthrowing commit need not queue individual edits.
+    void RequireScan() noexcept {
+        m_scanPending = true;
+    }
+    [[nodiscard]] bool has_edits() const {
+        return m_revision && (m_scanPending || !m_edits.empty());
+    }
+    void Flush(const entt::registry& registry, SceneSolids& solids);
+    // Release the world's plant storage. The next refresh builds everything again.
     void Reset();
 
     // Totals since construction.
@@ -36,10 +47,12 @@ public:
         std::uint64_t trunks = 0;  // made from a plant
         std::uint64_t columns = 0; // changed
         std::uint64_t full = 0;    // refreshes that set every column
+        std::uint64_t scans = 0;   // full roster visits, including incremental refreshes
     };
     [[nodiscard]] const Work& work() const {
         return m_work;
     }
+    [[nodiscard]] std::size_t retained_bytes() const;
 
 private:
     // All that a trunk depends on, as bits. A plant without a trunk to make has the default.
@@ -63,10 +76,15 @@ private:
                                      const Components::PlantGenomeComponent& genome,
                                      std::uint8_t stage);
     Plant& Find(entt::entity entity);
-    void DropUnseen(std::vector<GrownTrunk>& gone);
+    void Changed(entt::registry& registry, entt::entity entity) noexcept;
+    void Remove(std::size_t index);
+    void Update(const entt::registry& registry, SceneSolids& solids, bool scan);
 
     std::vector<Plant> m_plants;
     std::vector<std::uint32_t> m_places; // in m_plants, by entity index
+    std::vector<GrownTrunk> m_gone, m_come;
+    std::vector<entt::entity> m_edits;
+    bool m_scanPending = false;
     std::uint64_t m_pass = 0;
     std::uint64_t m_revision = 0; // of the solids as this left them; 0 means build everything
     Work m_work;

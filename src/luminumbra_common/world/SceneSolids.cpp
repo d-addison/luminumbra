@@ -11,8 +11,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -34,20 +34,28 @@ int CellOf(int column) {
     return column >= 0 ? column / kCellColumns : -((-column + kCellColumns - 1) / kCellColumns);
 }
 
+bool ValidPosition(const glm::vec3& at) {
+    // ColumnOf converts to int and MakeLocal computes the column corner in integer metres.
+    const auto in_range = [](double value) {
+        return value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max();
+    };
+    return in_range(at.x) && std::isfinite(at.y) && in_range(at.z);
+}
+
 std::pair<int, int> ColumnOf(const glm::vec3& at) {
     return {static_cast<int>(std::floor(at.x / static_cast<float>(CHUNK_SIZE_X))),
             static_cast<int>(std::floor(at.z / static_cast<float>(CHUNK_SIZE_Z)))};
 }
 
 // Tells the owners of solids apart too. It never reaches a digest or a save.
-std::uint64_t NextRevision() {
+std::uint64_t NextRevision() noexcept {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return detail::NextGrownRevision(revision);
 }
 
-bool SamePose(const body::RockPose& a, const body::RockPose& b) {
-    return std::tie(a.id, a.shape, a.origin, a.yaw, a.scale, a.stretch) ==
-           std::tie(b.id, b.shape, b.origin, b.yaw, b.scale, b.stretch);
+auto PoseKey(const body::RockPose& pose) {
+    const auto& p = pose.origin;
+    return std::tie(pose.id, pose.shape, p.x, p.y, p.z, pose.yaw, pose.scale, pose.stretch);
 }
 
 void MakeLocal(body::RockPose& pose, const std::pair<int, int>& column) {
@@ -152,6 +160,17 @@ void AddBoulders(const Scenery& scenery,
 }
 } // namespace
 
+bool GrownTrunk::valid() const {
+    if (!ValidPosition(base) || !std::isfinite(radius) || radius <= 0 || !std::isfinite(height) ||
+        height <= 0)
+        return false;
+    const float denominator = kGrownHeight * radius;
+    if (!std::isfinite(denominator) || denominator <= 0)
+        return false;
+    const float stretch = height / denominator;
+    return std::isfinite(stretch) && stretch > 0;
+}
+
 std::array<glm::vec3, kBoulderPoints> BoulderPoints(std::size_t kind) {
     constexpr float t = 1.6180339887f;
     constexpr std::array<glm::vec3, kBoulderPoints> kCorners{{{-1, t, 0},
@@ -220,17 +239,21 @@ const Poses& SceneSolids::scenery(int x, int z) const {
             m_cells.clear();
             m_scenery.clear();
         }
+        // A retry after a failed terrain refit must never append a cell's sites twice.
+        std::map<Key, Poses> sites;
         for (auto pose : m_stands(cell.first, cell.second)) {
+            if (!ValidPosition(pose.origin))
+                continue;
             const auto column = ColumnOf(pose.origin);
             // Rounding can put a site on the far edge of its cell. No column draws it twice.
-            if (Key{CellOf(column.first), CellOf(column.second)} != cell ||
-                !std::isfinite(pose.origin.y))
+            if (Key{CellOf(column.first), CellOf(column.second)} != cell)
                 continue;
             MakeLocal(pose, column);
             pose.shape += m_first;
-            m_scenery[column].push_back(pose);
+            sites[column].push_back(pose);
         }
         m_cells.emplace(cell, true);
+        m_scenery.merge(sites);
     }
     const auto found = m_scenery.find({x, z});
     return found == m_scenery.end() ? kNone : found->second;
@@ -244,13 +267,14 @@ body::ColumnRocksPtr SceneSolids::column(int x, int z, const body::ColumnRocksPt
     auto& poses = solids->poses;
     if (rocks)
         poses = rocks->poses;
-    const auto append = [&](Poses more, std::size_t limit) {
-        std::ranges::sort(more, {}, &body::RockPose::id);
-        if (more.size() > limit)
-            more.resize(limit);
-        poses.insert(poses.end(), more.begin(), more.end());
+    const auto append = [&](std::span<const body::RockPose> more, std::size_t limit) {
+        const auto kept = more.first(std::min(more.size(), limit));
+        poses.insert(poses.end(), kept.begin(), kept.end());
     };
-    append(scenery(x, z), kMaxSceneryPerColumn);
+    auto sites = scenery(x, z);
+    std::ranges::sort(sites, {}, &body::RockPose::id);
+    append(sites, kMaxSceneryPerColumn);
+    // Grown columns already have their final order, including ties across the cut.
     if (const auto grown = m_grown_columns.find(key); grown != m_grown_columns.end())
         append(grown->second, kMaxGrownPerColumn);
     body::ColumnRocksPtr result;
@@ -268,60 +292,86 @@ body::ColumnRocksPtr SceneSolids::column(int x, int z, const body::ColumnRocksPt
 }
 
 body::RockPose SceneSolids::GrownPose(const GrownTrunk& trunk, Key column) const {
-    body::RockPose pose{trunk.id, m_grown_shape, trunk.base, 0, trunk.radius};
+    const body::RockPoseId id{trunk.id, body::RockPoseId::Source::Grown};
+    body::RockPose pose{id, m_grown_shape, trunk.base, 0, trunk.radius};
     pose.stretch = trunk.height / (kGrownHeight * trunk.radius);
     MakeLocal(pose, column);
     return pose;
 }
 
-void SceneSolids::SetGrown(std::vector<GrownTrunk> trunks) {
-    std::ranges::sort(trunks, {}, &GrownTrunk::id);
+void SceneSolids::SetGrown(const std::vector<GrownTrunk>& trunks) {
     std::map<Key, Poses> columns;
     for (const auto& trunk : trunks) {
+        if (!trunk.valid())
+            continue;
         const auto column = ColumnOf(trunk.base);
         columns[column].push_back(GrownPose(trunk, column));
     }
-    if (std::ranges::equal(columns, m_grown_columns, [](const auto& a, const auto& b) {
-            return a.first == b.first && std::ranges::equal(a.second, b.second, SamePose);
-        }))
+    for (auto& [column, poses] : columns)
+        std::ranges::sort(poses, {}, PoseKey);
+    if (columns == m_grown_columns)
         return;
     // A changed column is made again when somebody asks. An equal one keeps its digest.
     for (const auto* set : {&m_grown_columns, &columns})
         for (const auto& [column, poses] : *set)
             m_columns.erase(column);
-    m_grown_columns = std::move(columns);
+    m_grown_columns.swap(columns);
     m_grown_revision = NextRevision();
 }
 
 std::size_t SceneSolids::ChangeGrown(std::span<const GrownTrunk> gone,
                                      std::span<const GrownTrunk> come) {
-    std::set<Key> changed;
+    // Copy a column on its first edit. An empty staged column records a removal, so a
+    // later edit in the same batch cannot bring its original occupants back.
+    std::map<Key, Poses> staged;
     for (const auto& trunk : gone) {
+        if (!trunk.valid())
+            continue;
         const auto column = ColumnOf(trunk.base);
-        const auto grown = m_grown_columns.find(column);
-        if (grown == m_grown_columns.end())
+        auto edit = staged.find(column);
+        const bool first = edit == staged.end();
+        const auto grown = first ? m_grown_columns.find(column) : edit;
+        if (first && grown == m_grown_columns.end())
             continue;
-        auto& poses = grown->second;
-        const auto pose = std::ranges::find(poses, trunk.id, &body::RockPose::id);
-        if (pose == poses.end())
+        const auto& poses = grown->second;
+        const auto old = GrownPose(trunk, column);
+        const auto pose = std::ranges::lower_bound(poses, PoseKey(old), {}, PoseKey);
+        if (pose == poses.end() || *pose != old)
             continue;
-        poses.erase(pose);
-        if (poses.empty())
-            m_grown_columns.erase(grown);
-        changed.insert(column);
+        const auto index = pose - poses.begin();
+        if (first)
+            edit = staged.emplace(column, poses).first;
+        edit->second.erase(edit->second.begin() + index);
     }
     for (const auto& trunk : come) {
+        if (!trunk.valid())
+            continue;
         const auto column = ColumnOf(trunk.base);
-        auto& poses = m_grown_columns[column];
-        poses.insert(std::ranges::upper_bound(poses, trunk.id, {}, &body::RockPose::id),
-                     GrownPose(trunk, column));
-        changed.insert(column);
+        const auto pose = GrownPose(trunk, column);
+        const auto [edit, first] = staged.try_emplace(column);
+        auto& poses = edit->second;
+        if (first) {
+            if (const auto grown = m_grown_columns.find(column); grown != m_grown_columns.end())
+                poses = grown->second;
+        }
+        poses.insert(std::ranges::lower_bound(poses, PoseKey(pose), {}, PoseKey), pose);
     }
-    for (const auto& column : changed)
-        m_columns.erase(column);
-    if (!changed.empty())
+    // All allocations are complete. Both maps use the same allocator and integer keys.
+    const auto count = staged.size();
+    while (!staged.empty()) {
+        auto node = staged.extract(staged.begin());
+        m_columns.erase(node.key());
+        if (node.mapped().empty()) {
+            m_grown_columns.erase(node.key());
+        } else if (auto it = m_grown_columns.find(node.key()); it != m_grown_columns.end()) {
+            it->second.swap(node.mapped());
+        } else {
+            m_grown_columns.insert(std::move(node));
+        }
+    }
+    if (count != 0)
         m_grown_revision = NextRevision();
-    return changed.size();
+    return count;
 }
 
 SceneSolidSource WorldSceneSolids(SolidShapes kit) {

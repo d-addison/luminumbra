@@ -9,6 +9,7 @@
 #include "TreeTrunks.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,16 @@ class SHIELD_WorldSystem;
 }
 
 namespace Luminumbra::World {
+
+namespace detail {
+// Zero means a tracker needs a rebuild, including when the shared counter wraps.
+inline std::uint64_t NextGrownRevision(std::atomic<std::uint64_t>& counter) noexcept {
+    auto next = ++counter;
+    while (next == 0)
+        next = ++counter;
+    return next;
+}
+} // namespace detail
 
 inline constexpr std::size_t kBoulderKinds = 8;
 inline constexpr std::size_t kBoulderPoints = 12;
@@ -46,6 +57,7 @@ struct GrownTrunk {
     float radius = 0;
     float height = 0;
 
+    [[nodiscard]] bool valid() const;
     bool operator==(const GrownTrunk&) const = default;
 };
 
@@ -76,13 +88,17 @@ public:
 
     // Replaces the grown plants. Only the columns that change get a new digest, which is what
     // makes physics rebuild them.
-    void SetGrown(std::vector<GrownTrunk> trunks);
+    void SetGrown(const std::vector<GrownTrunk>& trunks);
     // The same for some of them. `gone` lists trunks as they were set. Returns how many
-    // columns changed; no other column is visited.
+    // columns changed. Visits only those columns and leaves the old state intact on failure.
     std::size_t ChangeGrown(std::span<const GrownTrunk> gone, std::span<const GrownTrunk> come);
     // Never 0. A new one after every change, and no two objects ever share one.
     [[nodiscard]] std::uint64_t grown_revision() const {
         return m_grown_revision;
+    }
+
+    [[nodiscard]] bool has_grown(int x, int z) const {
+        return m_grown_columns.contains({x, z});
     }
 
     // 0 without kit trees.
@@ -102,7 +118,7 @@ private:
     std::uint64_t m_kit_trunks = 0;
     Stands m_stands;
     std::uint64_t m_grown_revision = 0;
-    // Ascending id in each column.
+    // Ascending ID in each column, with pose values breaking ties.
     std::map<Key, std::vector<::luminumbra::body::RockPose>> m_grown_columns;
     mutable std::map<Key, std::vector<::luminumbra::body::RockPose>> m_scenery;
     mutable std::map<Key, bool> m_cells;

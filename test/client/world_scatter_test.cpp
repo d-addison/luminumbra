@@ -942,8 +942,9 @@ std::unique_ptr<SHIELD_WorldSystem> HillWorld(int seed) {
         nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), seed);
 }
 
-using RockKey = std::tuple<std::uint64_t, std::uint32_t, float>; // identity, shape, height
-constexpr int kRockCells = 2;                                    // each side of the origin
+// Identity, shape and height.
+using RockKey = std::tuple<luminumbra::body::RockPoseId, std::uint32_t, float>;
+constexpr int kRockCells = 2; // each side of the origin
 
 std::set<RockKey> DrawnRocks(const SHIELD_WorldSystem& world, const World::RockShapes& shapes) {
     auto params = SyntheticParams();

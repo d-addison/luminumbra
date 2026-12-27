@@ -616,6 +616,7 @@ add_executable(common_tests
     common/ActiveRegionTour_test.cpp
     common/SimulationIdentityAllocator_test.cpp
     common/PlantCreationIdentity_test.cpp
+    common/SceneSolidsAllocation_test.cpp
     common/ItemCatalogue_test.cpp
     common/GroundObjectStore_test.cpp
     common/WaterShare_test.cpp

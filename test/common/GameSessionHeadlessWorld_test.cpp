@@ -124,6 +124,7 @@
 #include "luminumbra_common/world/FarWantedSet.h"
 #include "luminumbra_common/world/FarWorldAuthorityProducer.h"
 #include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/SceneSolids.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "luminumbra_common/world/TerrainSpawn.h"
 #include "luminumbra_common/world/WorldStreamingState.h"
@@ -17053,15 +17054,26 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedCallbackAllocatorStopsTheFrameAfterF
     JobSystem jobs;
     jobs.startup(1);
     GameSession session{kLegacyCadenceProfile, GameSession::AuthorityProfileTestOnly{}};
+    session.SetSceneSolidSource([](const auto&) {
+        return std::make_shared<Luminumbra::World::SceneSolids>(
+            Luminumbra::World::SolidShapes{},
+            [](int, int) { return std::vector<luminumbra::body::RockPose>{}; });
+    });
     auto ledger = ScheduledFieldLedger(std::uint64_t{31}, {{kFieldOwner, RegionState::Active}});
     std::uint64_t identity = 0;
     ASSERT_TRUE(ledger.allocate_persistent_id(identity));
     ASSERT_NO_FATAL_FAILURE(ExhaustPersistentAllocator(ledger));
     ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
     const auto plant = ClockTestPlant(session.GetRegistry(), {32.0f, 0.0f, 32.0f}, identity);
+    auto& genome = session.GetRegistry().get<C::PlantGenomeComponent>(plant);
+    genome.genes[static_cast<std::size_t>(C::PlantGene::MaxScale)] = 1;
+    ASSERT_FALSE(session.GetWorldSystem()->collision_rocks(2, 2));
     int later_callbacks = 0;
     session.GetSimulationEventBus().subscribe([&](const auto&) {
         EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
+        auto& growth = session.GetRegistry().get<C::PlantGrowthComponent>(plant);
+        growth.species_id = 77;
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
         EXPECT_EQ(session.SpawnGroundObject(1, 32000, 0, 32000, 0, 0), 0u);
     });
     session.GetSimulationEventBus().subscribe([&](const auto&) { ++later_callbacks; });
@@ -17074,6 +17086,7 @@ TEST(GameSessionHeadlessWorldTest, ExhaustedCallbackAllocatorStopsTheFrameAfterF
     }
     EXPECT_EQ(session.GetSimulationTickCount(), 32u);
     EXPECT_EQ(session.GetFoliageRegistryPublications(), 1u);
+    EXPECT_TRUE(session.GetWorldSystem()->collision_rocks(2, 2));
     EXPECT_EQ(session.GetRegistry().get<C::PlantGrowthComponent>(plant).last_tick, 32u);
     EXPECT_EQ(session.GetActiveRegionLedger().next_persistent_id(),
               ActiveRegionLedger::kPersistentIdLimit);

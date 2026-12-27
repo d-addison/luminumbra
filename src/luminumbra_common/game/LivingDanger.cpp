@@ -154,6 +154,7 @@ void Resprout(entt::registry& registry, entt::entity plant) {
     growth.stress_points = 0;
     growth.quality = 100;
     growth.tended = 0;
+    registry.patch<PlantGrowthComponent>(plant);
     if (auto* crop = registry.try_get<CropLifecycleComponent>(plant))
         crop->ripe_ticks = 0;
     registry.remove<CombustibleComponent, PlantHealthComponent>(plant);

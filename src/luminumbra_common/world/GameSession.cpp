@@ -2529,6 +2529,10 @@ struct GameSession::SimulationSchedule {
                            module->owner,
                            current.session->m_numericSeed,
                            modules});
+                // A completion task can resprout a plant. Later tasks (including prop and
+                // projectile sweeps) read the world directly, without a host preflight.
+                if (phase == completion && current.session->m_grownTrunks.has_edits())
+                    current.session->PublishGrownTrunks();
             } else {
                 visitor(id);
             }
@@ -2914,6 +2918,7 @@ GameSession::~GameSession() {
     // Jobs can read world, water, weather and physics. Drain before member destruction.
     if (m_worldSystem)
         m_worldSystem->quiesce_streaming_jobs_for_save();
+    m_grownTrunks.RequireScan(); // Discard teardown notifications.
     // Component destructors and destruction signals borrow world and physics services.
     m_registry.clear();
     m_registry.on_destroy<Luminumbra::Components::CreaturePhysicsComponent>()
@@ -2949,6 +2954,7 @@ void GameSession::ResetWorldSystems() {
     m_worldUsable = false;
     if (m_worldSystem)
         m_worldSystem->quiesce_streaming_jobs_for_save();
+    m_grownTrunks.Reset();
     m_registry.clear();
     m_destruction.reset_world();
     // Keep dependencies alive through the world's final service fence.
@@ -4052,6 +4058,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                                                                      current_tick);
         using RegionStage = luminumbra::simulation::SimRegionStage;
 
+        m_grownTrunks.RequireScan();
+        // A fault can leave live changes behind, including a committed foliage roster.
+        // Serve that same roster to between-tick queries and to a restored world.
+        const auto finish_fault = [&] {
+            PublishGrownTrunks();
+            return i + 1;
+        };
         try {
             if (m_activeRegionsEnabled)
                 m_regionCompletedWork.clear();
@@ -4087,13 +4100,13 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 }
             });
             if (m_regionFault)
-                return i + 1;
+                return finish_fault();
             if (m_activeRegionsEnabled) {
                 PopulateActiveRegions();
                 schedule.Run(schedule.ground,
                              [&](std::string_view) { AdvanceGroundObjects(current_tick); });
                 if (m_regionFault)
-                    return i + 1;
+                    return finish_fault();
             }
 
             bool persistent_creatures = false;
@@ -4172,7 +4185,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                              foliage_step,
                              windXZ);
             if (m_regionFault)
-                return i + 1;
+                return finish_fault();
             RunWildlifeStages(current_tick,
                               budget,
                               foliage_registry,
@@ -4200,7 +4213,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 deliver_events();
             }
             if (m_regionFault)
-                return i + 1;
+                return finish_fault();
             schedule.Run(schedule.publication, [&](std::string_view id) {
                 if (id == "regions.consumers") {
                     if (m_activeRegionsEnabled) {
@@ -4228,6 +4241,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                     SettleWaterAuthority(defer_water_authority);
                 }
             }
+            // Commit and callbacks may have written the live roster even on a fault.
+            PublishGrownTrunks();
             if (m_regionFault) {
                 return i + 1;
             }
@@ -4266,19 +4281,28 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 }
             });
             if (m_regionFault)
-                return i + 1;
+                return finish_fault();
         } catch (const SessionFault& error) {
             LatchRegionFault(current_tick, error.what());
-            return i + 1;
+            return finish_fault();
         } catch (const std::exception& error) {
-            if (!m_activeRegionsEnabled)
+            if (!m_activeRegionsEnabled) {
+                PublishGrownTrunks();
                 throw;
+            }
             LatchRegionFault(current_tick, error.what());
-            return i + 1;
+            return finish_fault();
         } catch (...) {
-            if (!m_activeRegionsEnabled)
+            if (!m_activeRegionsEnabled) {
+                PublishGrownTrunks();
                 throw;
+            }
             LatchRegionFault(current_tick, "Unknown simulation consumer fault");
+            return finish_fault();
+        }
+        // Finish any outstanding work before admitting a further tick in this batch.
+        if (!RefreshGrownTrunks()) {
+            m_simulationClock.return_unconsumed_ticks(ticks_executed - i - 1);
             return i + 1;
         }
         if (FoliageStep::PauseBatch(*this, prior_clock, i + 1)) {
@@ -4625,6 +4649,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
     InstallRockField();
+    if (!RefreshGrownTrunks())
+        throw std::runtime_error("Could not initialize plant collisions");
     LUMINUMBRA_CORE_INFO("World system initialized for seed {}.", world_seed);
 
     // 2. Create the Water System
@@ -4884,8 +4910,10 @@ GameSession::PrepareWorldState(const WorldPreparationOptions& options,
 }
 
 void GameSession::InstallRockField() {
-    if (m_sceneSolidSource)
+    if (m_sceneSolidSource) {
         m_worldSystem->set_scene_solids(m_sceneSolidSource(*m_worldSystem));
+        m_grownTrunks.Observe(m_registry);
+    }
     if (!m_rockFieldSource)
         return;
     m_worldSystem->set_rock_field(m_rockFieldSource(*m_worldSystem));
@@ -4894,9 +4922,22 @@ void GameSession::InstallRockField() {
         m_metadata.rockKit = digest;
 }
 
-void GameSession::RefreshGrownTrunks() {
-    if (m_worldSystem && m_worldSystem->scene_solids())
-        m_grownTrunks.Refresh(m_registry, *m_worldSystem->scene_solids());
+bool GameSession::RefreshGrownTrunks() try {
+    if (!m_worldSystem || !m_worldSystem->scene_solids())
+        return true;
+    m_grownTrunks.Flush(m_registry, *m_worldSystem->scene_solids());
+    return !m_physicsSystem || m_physicsSystem->refresh_grown_collisions();
+} catch (const std::bad_alloc&) {
+    // Collision caches are retryable. The tracker forces a rebuild after a failed update,
+    // and the physics revision stays behind until every replacement shape is ready.
+    return false;
+}
+
+void GameSession::PublishGrownTrunks() {
+    // The tick has already written the live roster. Retry a transient refusal here,
+    // including on a fault exit. A persistent failure stays pending for the next barrier.
+    if (!RefreshGrownTrunks())
+        (void)RefreshGrownTrunks();
 }
 
 Vec3 GameSession::SpawnClearOfRocks(const Vec3& spawn) const {
@@ -6205,7 +6246,8 @@ void GameSession::StepHostPhysics() {
 bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
     // The roster's collision view is reserved here, before either host spends work;
     // a refusal leaves the tick unconsumed exactly like a refused legacy barrier.
-    RefreshGrownTrunks();
+    if (!RefreshGrownTrunks())
+        return false;
     return PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);
 }
 bool GameSession::PrepareLegacySimulationCollisions(std::uint64_t tick) {
@@ -10987,7 +11029,8 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     // including the interval between loading and the first simulation update.
     FoliageStep::Initialize(*this);
     m_grownTrunks.Reset();
-    RefreshGrownTrunks();
+    if (!RefreshGrownTrunks())
+        throw std::runtime_error("Could not restore plant collisions");
 
     // Commit the validated cursor only after every refusing load step passes.
     m_worldSystem->SetWaterSimWindowCursor(saved.water_sim_cursor);

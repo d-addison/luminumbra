@@ -1343,6 +1343,9 @@ public:
     [[nodiscard]] World::SceneSolids* scene_solids() const {
         return m_scene_solids.get();
     }
+    [[nodiscard]] std::uint64_t collision_grown_revision() const {
+        return m_scene_solids ? m_scene_solids->grown_revision() : 0;
+    }
     // Everything solid in the scenery of a column: kit rocks, boulders, trunks.
     [[nodiscard]] ::luminumbra::body::ColumnRocksPtr collision_rocks(i32 x, i32 z) const {
         auto rocks = m_rock_field ? m_rock_field->column(x, z) : nullptr;

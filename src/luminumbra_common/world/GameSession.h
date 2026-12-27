@@ -461,6 +461,9 @@ public:
     const World::GrownTrunkTracker::Work& grown_trunk_work() const {
         return m_grownTrunks.work();
     }
+    [[nodiscard]] std::size_t grown_trunk_storage_bytes() const {
+        return m_grownTrunks.retained_bytes();
+    }
     // Nonempty admitted snapshot state, including durable records outside initial
     // resident retention. Empty initial snapshots leave fresh-world boot enabled.
     bool RestoredWorldSnapshot() const {
@@ -1448,6 +1451,7 @@ private:
     std::filesystem::path m_restoredFrom;
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     Systems::DestructionSystem m_destruction;
+    World::GrownTrunkTracker m_grownTrunks; // outlives its registry listeners
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
@@ -1528,7 +1532,8 @@ private:
                                   std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
-    void RefreshGrownTrunks();
+    [[nodiscard]] bool RefreshGrownTrunks();
+    void PublishGrownTrunks();
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
@@ -1801,7 +1806,6 @@ private:
         luminumbra::core::SimulationClock::kCanonicalTickRateHz, 2u};
     luminumbra::simulation::OrderedEventBus m_simulationEventBus;
     std::shared_ptr<Systems::SHIELD_WorldSystem> m_worldSystem;
-    World::GrownTrunkTracker m_grownTrunks;
     std::unique_ptr<DrinkingPlaces> m_drinkingPlaces; // derived from the terrain, never saved
     std::unique_ptr<Systems::WaterSystem> m_waterSystem;
     std::unique_ptr<Systems::WindFieldSystem> m_windFieldSystem;

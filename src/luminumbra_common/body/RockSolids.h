@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <compare>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,13 +37,31 @@ struct RockShape {
     float height = 0.0f;
 };
 
+// Scenery hashes use all 64 bits. Keep their namespace separate from grown plant IDs.
+struct RockPoseId {
+    enum class Source : std::uint8_t {
+        Scenery,
+        Grown
+    };
+    std::uint64_t value;
+    Source source;
+
+    constexpr RockPoseId(std::uint64_t number, Source from = Source::Scenery)
+        : value(number)
+        , source(from) {}
+
+    friend constexpr auto operator<=>(const RockPoseId&, const RockPoseId&) = default;
+};
+
 struct RockPose {
-    std::uint64_t id = 0;
+    RockPoseId id = 0;
     std::uint32_t shape = 0;
     glm::vec3 origin{0.0f}; // part origin: X and Z relative to the column corner, Y absolute
     float yaw = 0.0f;       // radians, right-handed about +Y
     float scale = 1.0f;
     float stretch = 1.0f; // of the height, on top of the scale
+
+    bool operator==(const RockPose&) const = default;
 };
 
 struct ColumnRocks {

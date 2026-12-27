@@ -1,0 +1,278 @@
+#include "../support/GameSessionTestWorld.h"
+#include "../support/ScopedAllocationObserver.h"
+
+#include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/components/GrazeableComponent.h"
+#include "luminumbra_common/components/SimulationIdentityComponent.h"
+#include "luminumbra_common/foliage/SpeciesRegistry.h"
+#include "luminumbra_common/world/GrownTrunks.h"
+
+#include <entt/entt.hpp>
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <vector>
+
+namespace {
+namespace C = Luminumbra::Components;
+using Luminumbra::Test::ScopedAllocationObserver;
+using Luminumbra::World::GrownTrunk;
+using Luminumbra::World::GrownTrunkTracker;
+using Luminumbra::World::SceneSolids;
+
+std::vector<luminumbra::body::RockPose> Bare(int, int) {
+    return {};
+}
+
+entt::entity AddPlant(entt::registry& registry) {
+    const auto plant = registry.create();
+    registry.emplace<C::PlantTag>(plant);
+    registry.emplace<C::TransformComponent>(plant).position = {4, 8, 4};
+    registry.emplace<C::PlantGenomeComponent>(plant).genes.fill(1);
+    auto& growth = registry.emplace<C::PlantGrowthComponent>(plant);
+    growth.species_id = 77;
+    growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    return plant;
+}
+
+TEST(SceneSolidsAllocationTest, UnchangedPlantsDoNotAddAllocations) {
+    entt::registry registry;
+    SceneSolids solids({}, Bare);
+    GrownTrunkTracker tracker;
+    const auto add = [&](std::uint64_t id) {
+        const auto plant = AddPlant(registry);
+        registry.emplace<C::SimulationIdentityComponent>(plant).id = id;
+        return plant;
+    };
+    const auto allocations = [&] {
+        tracker.Refresh(registry, solids);
+        std::size_t calls = 0;
+        const ScopedAllocationObserver observer(
+            [](void* context) { ++*static_cast<std::size_t*>(context); }, &calls);
+        tracker.Refresh(registry, solids);
+        return calls;
+    };
+    add(1);
+    EXPECT_EQ(allocations(), 0u);
+    for (std::uint64_t id = 2; id <= 1024; ++id)
+        add(id);
+    EXPECT_EQ(allocations(), 0u);
+    EXPECT_EQ(tracker.work().trunks, 1024u);
+    for (std::uint64_t id = 1025; id <= 4096; id += 3) {
+        registry.get<C::PlantGrowthComponent>(add(id)).stage =
+            static_cast<std::uint8_t>(C::PlantStage::Juvenile);
+        registry.emplace<C::GrazeableComponent>(add(id + 1)).biomass = 0.5f;
+        registry.get<C::PlantGrowthComponent>(add(id + 2)).species_id =
+            luminumbra::foliage::WildTreeSpecies();
+    }
+    EXPECT_EQ(allocations(), 0u);
+    EXPECT_EQ(tracker.work().trunks, 1024u);
+    EXPECT_EQ(tracker.work().full, 1u);
+}
+
+void FailAfter(void* context) {
+    auto& remaining = *static_cast<std::size_t*>(context);
+    if (remaining == 0)
+        throw std::bad_alloc();
+    --remaining;
+}
+
+TEST(SceneSolidsAllocationTest, InterruptedChangesKeepEveryColumnAndItsRevision) {
+    const GrownTrunk moved{1, {4, 8, 4}, 0.2f, 3};
+    const GrownTrunk resized{2, {36, 8, 4}, 0.2f, 3};
+    const GrownTrunk kept{3, {40, 8, 4}, 0.2f, 3};
+    const GrownTrunk other{4, {52, 8, 4}, 0.2f, 3};
+    const std::array gone{moved, resized};
+    const std::array come{GrownTrunk{1, {20, 8, 4}, 0.2f, 3}, GrownTrunk{2, {36, 8, 4}, 0.2f, 4}};
+    const std::vector before{moved, resized, kept, other};
+    const std::vector after{come.front(), come.back(), kept, other};
+    bool completed = false;
+    // Fail each allocation in turn, including staging the second removal and the new column.
+    for (std::size_t failure = 0; failure < 64; ++failure) {
+        SCOPED_TRACE(failure);
+        SceneSolids solids({}, Bare);
+        solids.SetGrown(before);
+        const auto revision = solids.grown_revision();
+        const auto old = solids.column(0, 0, nullptr);
+        const auto pair = solids.column(2, 0, nullptr);
+        const auto untouched = solids.column(3, 0, nullptr);
+        ASSERT_TRUE(old && pair && untouched);
+        ASSERT_FALSE(solids.column(1, 0, nullptr));
+        auto remaining = failure;
+        try {
+            const ScopedAllocationObserver observer(FailAfter, &remaining);
+            solids.ChangeGrown(gone, come);
+            completed = true;
+        } catch (const std::bad_alloc&) {
+            EXPECT_EQ(solids.grown_revision(), revision);
+            EXPECT_EQ(solids.column(0, 0, nullptr), old);
+            EXPECT_FALSE(solids.column(1, 0, nullptr));
+            EXPECT_EQ(solids.column(2, 0, nullptr), pair);
+            // Equality checks the underlying map too, including any leaked empty entry.
+            solids.SetGrown(before);
+            EXPECT_EQ(solids.grown_revision(), revision);
+            EXPECT_EQ(solids.ChangeGrown(gone, come), 3u);
+        }
+        EXPECT_NE(solids.grown_revision(), revision);
+        EXPECT_FALSE(solids.column(0, 0, nullptr));
+        EXPECT_TRUE(solids.column(1, 0, nullptr));
+        EXPECT_NE(solids.column(2, 0, nullptr), pair);
+        EXPECT_EQ(solids.column(3, 0, nullptr), untouched);
+        const auto changed = solids.grown_revision();
+        solids.SetGrown(after);
+        EXPECT_EQ(solids.grown_revision(), changed);
+        if (completed) {
+            EXPECT_GT(failure, 1u);
+            break;
+        }
+    }
+    EXPECT_TRUE(completed);
+}
+
+TEST(SceneSolidsAllocationTest, FailedTrackerMoveRebuildsOnRetry) {
+    for (std::size_t failure = 0; failure < 64; ++failure) {
+        SCOPED_TRACE(failure);
+        entt::registry registry;
+        SceneSolids solids({}, Bare);
+        GrownTrunkTracker tracker;
+        const auto plant = AddPlant(registry);
+        tracker.Refresh(registry, solids);
+        const auto old = solids.column(0, 0, nullptr);
+        ASSERT_TRUE(old);
+        const auto revision = solids.grown_revision();
+        registry.get<C::TransformComponent>(plant).position.x = 20;
+        auto remaining = failure;
+        try {
+            const ScopedAllocationObserver observer(FailAfter, &remaining);
+            tracker.Refresh(registry, solids);
+        } catch (const std::bad_alloc&) {
+            EXPECT_EQ(solids.grown_revision(), revision);
+            EXPECT_EQ(solids.column(0, 0, nullptr), old);
+            EXPECT_FALSE(solids.column(1, 0, nullptr));
+            tracker.Flush(registry, solids);
+            EXPECT_EQ(tracker.work().full, 2u);
+            EXPECT_FALSE(solids.column(0, 0, nullptr));
+            EXPECT_TRUE(solids.column(1, 0, nullptr));
+            continue;
+        }
+        EXPECT_GT(failure, 1u);
+        EXPECT_FALSE(solids.column(0, 0, nullptr));
+        EXPECT_TRUE(solids.column(1, 0, nullptr));
+        return;
+    }
+    FAIL() << "The tracker move never completed";
+}
+
+TEST(SceneSolidsAllocationTest, AFailedCellReadCannotDuplicateSceneryOnRetry) {
+    const auto sites = [](int, int) {
+        return std::vector<luminumbra::body::RockPose>{{1, 0, {4, 8, 4}, 0, 1},
+                                                       {2, 0, {6, 8, 4}, 0, 1}};
+    };
+    const auto expected = SceneSolids({}, sites).column(0, 0, nullptr);
+    ASSERT_TRUE(expected);
+    for (std::size_t failure = 0; failure < 64; ++failure) {
+        SceneSolids solids({}, sites);
+        auto remaining = failure;
+        try {
+            const ScopedAllocationObserver observer(FailAfter, &remaining);
+            (void)solids.column(0, 0, nullptr);
+        } catch (const std::bad_alloc&) {
+            const auto retried = solids.column(0, 0, nullptr);
+            ASSERT_TRUE(retried);
+            EXPECT_EQ(retried->poses, expected->poses);
+            EXPECT_EQ(retried->digest, expected->digest);
+            continue;
+        }
+        EXPECT_GT(failure, 1u);
+        return;
+    }
+    FAIL() << "The cell read never completed";
+}
+
+TEST(SceneSolidsAllocationTest, AnUnrecordedEditFallsBackToScanningAtTheBarrier) {
+    GrownTrunkTracker tracker;
+    entt::registry registry;
+    tracker.Observe(registry);
+    SceneSolids solids({}, Bare);
+    const auto plant = AddPlant(registry);
+    tracker.Flush(registry, solids);
+    ASSERT_TRUE(solids.column(0, 0, nullptr));
+    const auto before = tracker.work();
+    std::size_t remaining = 0;
+    {
+        const ScopedAllocationObserver observer(FailAfter, &remaining);
+        registry.patch<C::TransformComponent>(plant,
+                                              [](auto& transform) { transform.position.x = 20; });
+    }
+    tracker.Flush(registry, solids);
+    EXPECT_EQ(tracker.work().scans, before.scans + 1);
+    EXPECT_FALSE(solids.column(0, 0, nullptr));
+    EXPECT_TRUE(solids.column(1, 0, nullptr));
+}
+
+TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaultingTheRegion) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    session.SetSceneSolidSource([](const auto&) {
+        return std::make_shared<SceneSolids>(Luminumbra::World::SolidShapes{}, Bare);
+    });
+    ASSERT_TRUE(session.CreateTransientWorld("Plants", "1337", "default"));
+    auto& registry = session.GetRegistry();
+    const auto plant = AddPlant(registry);
+    bool admitted = true;
+    std::size_t remaining = 0;
+    {
+        const ScopedAllocationObserver observer(FailAfter, &remaining);
+        admitted = session.PrepareSimulationCollisions(1);
+    }
+    EXPECT_FALSE(admitted);
+    EXPECT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetSimulationTickCount(), 0u);
+    EXPECT_FALSE(session.GetWorldSystem()->collision_rocks(0, 0));
+    ASSERT_TRUE(session.PrepareSimulationCollisions(1));
+    ASSERT_TRUE(session.GetWorldSystem()->collision_rocks(0, 0));
+    const auto before = session.grown_trunk_work();
+    struct Failure {
+        const GrownTrunkTracker::Work& work;
+        std::uint64_t scans;
+        bool armed = false;
+        bool fired = false;
+    } failure{session.grown_trunk_work(), before.scans};
+    session.GetSimulationEventBus().subscribe([&](const auto& event) {
+        if (event.topic == "move") {
+            registry.get<C::TransformComponent>(plant).position.x = 20;
+            failure.armed = true;
+        }
+    });
+    session.GetSimulationEventBus().publish(1, "move", "");
+    std::uint32_t advanced = 0;
+    {
+        const ScopedAllocationObserver observer(
+            [](void* context) {
+                auto& trigger = *static_cast<Failure*>(context);
+                if (trigger.armed && !trigger.fired && trigger.work.scans > trigger.scans) {
+                    trigger.fired = true;
+                    throw std::bad_alloc();
+                }
+            },
+            &failure);
+        advanced = session.TickSimulation(session.GetSimulationClock().fixed_dt());
+    }
+    EXPECT_EQ(advanced, 1u);
+    ASSERT_TRUE(failure.fired);
+    EXPECT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.grown_trunk_work().full, before.full + 1);
+    EXPECT_FALSE(session.GetWorldSystem()->collision_rocks(0, 0));
+    EXPECT_TRUE(session.GetWorldSystem()->collision_rocks(1, 0));
+    EXPECT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+}
+} // namespace

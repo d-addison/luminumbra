@@ -38,7 +38,9 @@ ColumnDigest(std::uint64_t shapes, std::span<const ::luminumbra::body::RockPose>
     SolidDigest digest;
     digest.fold(shapes);
     for (const auto& pose : poses) {
-        digest.fold(pose.id);
+        if (pose.id.source == ::luminumbra::body::RockPoseId::Source::Grown)
+            digest.fold(std::uint64_t{0x47524F574E}); // GROWN
+        digest.fold(pose.id.value);
         digest.fold(static_cast<std::uint64_t>(pose.shape));
         digest.fold(pose.origin);
         digest.fold(pose.yaw);
