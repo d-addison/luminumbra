@@ -99,7 +99,7 @@ struct LakeField::Shape {
 struct LakeField::Caches {
     RegionCache<Shape> shapes{kMaxCachedCells};
     RegionCache<std::shared_ptr<const Lake>> candidates{kMaxCachedCells};
-    RegionCache<Lakes> near{kMaxCachedCells};
+    RegionCache<Lakes> nearby{kMaxCachedCells};
 };
 
 bool LakeField::Lake::holds(std::int64_t node_x, std::int64_t node_z) const {
@@ -401,7 +401,7 @@ std::shared_ptr<const LakeField::Lakes> LakeField::LakesNear(std::int64_t cell_x
                                                              std::int64_t cell_z) const {
     const Key cell{cell_x, cell_z};
     std::shared_ptr<const Lakes> known;
-    if (m_caches->near.read(cell, [&](const auto& value) { known = value; }))
+    if (m_caches->nearby.read(cell, [&](const auto& value) { known = value; }))
         return known;
     // Cells that another thread is busy with come last, so that threads which need the same lakes
     // share the work. A given up cell asked for nothing that it does not need.
@@ -432,11 +432,11 @@ std::shared_ptr<const LakeField::Lakes> LakeField::LakesNear(std::int64_t cell_x
             lake->min_z <= first_z + kCellNodes && lake->min_z + lake->height > first_z)
             around->push_back(std::move(lake));
     }
-    return m_caches->near.insert(cell, around);
+    return m_caches->nearby.insert(cell, around);
 }
 
 bool LakeField::known(std::int64_t cell_x, std::int64_t cell_z) const {
-    return m_caches->near.contains({cell_x, cell_z});
+    return m_caches->nearby.contains({cell_x, cell_z});
 }
 
 std::optional<LakeField::Column> LakeField::At(const Lakes& lakes, float world_x, float world_z) {
@@ -497,7 +497,7 @@ LakeField::Memory LakeField::memory() const {
         if (lake)
             memory.bytes += sizeof(Lake) + lake->field.capacity() * sizeof(float);
     });
-    m_caches->near.for_each([&](const Lakes& lakes) {
+    m_caches->nearby.for_each([&](const Lakes& lakes) {
         ++memory.cells;
         memory.bytes += sizeof(lakes) + lakes.capacity() * sizeof(lakes.front());
     });

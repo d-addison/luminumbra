@@ -1292,8 +1292,9 @@ TEST(ClientBootPreparation, SavingAndStreamingAtEveryPauseLeaveASettledWorld) {
                     world->update(client.GetRegistry(), spawn, nullptr);
                 }
             }
-            if (between != Between::Streaming) // which may take away what was prepared
+            if (between != Between::Streaming) { // which may take away what was prepared
                 EXPECT_TRUE(steps.result());
+            }
         };
         finish(client.PrepareInitialSimulationSteps(1, 1, {}));
         finish(world->PresentInitialWaterNear(spawn, 1));

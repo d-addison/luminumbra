@@ -3375,10 +3375,12 @@ nlohmann::json HandoffTileDiagnosticJson(FarVolumeHandoff& owner, FarTileKey key
         const auto& slot = snapshot->tiles[i];
         if (slot.key != key)
             continue;
-        if (slot.observation.serving)
+        if (slot.observation.serving) {
             EXPECT_EQ(slot.observation.serving->water, nullptr);
-        if (slot.observation.target)
+        }
+        if (slot.observation.target) {
             EXPECT_EQ(slot.observation.target->water, nullptr);
+        }
         const auto json = FarWorldHandoffDiagnosticJson(*snapshot);
         EXPECT_EQ(json["tiles"][i]["serving_older_than_target"].get<bool>(),
                   slot.observation.serving_older_than_target);
@@ -6542,8 +6544,9 @@ TEST_F(FarSessionPublicationTest,
             regions, source, {2, 200'000, 20'000'000, 200'000, 64u * 1024u * 1024u}, pool, held);
         EXPECT_EQ(err, FarFrozenCaptureError::None);
         EXPECT_TRUE(held);
-        if (held && force_hash)
+        if (held && force_hash) {
             EXPECT_EQ(held->content_identity(), expected_hash);
+        }
         return held;
     };
     const auto stage_initial = [&](FarVolumeHandoff& owner,
