@@ -62,7 +62,7 @@
       "required": ["schema", "version", "item", "path", "path_version", "event"],
       "properties": {
         "schema": {"const": "golden_path.event"},
-        "version": {"const": 1},
+        "version": {"enum": [1, 2]},
         "item": {"$ref": "#/$defs/id"}, "path": {"$ref": "#/$defs/id"},
         "path_version": {"$ref": "#/$defs/hash"},
         "step": {"$ref": "#/$defs/id"},
@@ -95,6 +95,7 @@
           "properties": {
             "event": {"const": "gather"}, "step": {"const": "gather"},
             "for_step": {"$ref": "#/$defs/id"},
+            "base": {"type": "string", "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
             "entries": {"type": "array", "items": {"$ref": "#/$defs/context"}}
           }
         },

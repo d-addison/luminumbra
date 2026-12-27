@@ -21,18 +21,23 @@ Open `build/golden_path/reed/brief.md`. Before each assignment, the tool gathers
 existing work and records what to keep, reuse, change and find. Read those sources.
 For an ambiguous name, start with `--context survey.json` containing an array of
 `{"path":"data/common/foliage/scatter_set.json","decision":"keep","reason":"Preserve height."}`
-entries. Use a null path only for missing material. Discovery still supplements
-reviewed surveys, and curated survey decisions persist across restarts and downstream
+entries. Use a null path only for missing material. The files the search finds in the
+base are added to reviewed surveys, and curated survey decisions persist across restarts and downstream
 briefs alongside approved notes and explicit finding dispositions.
 
-A survey must name every file the search finds in the comparison base. That base is
-the merge base of the branch with `origin/devel` (or `origin/main`), or the commit given
-by `--base`; CI passes the merge base of the pull request. Files which the change adds
-afterwards are its own work and are not held against the survey. `next` and `check`
-judge the same way. When a survey is found to have missed work the base holds, for
-example after a rebase, `next` records a restart and surveys again; recorded work after
-that survey is kept in the journal but no longer counts. Outside a git checkout the files
-on disk now decide, for a survey nothing rests on.
+Each survey records the commit it was made against (`base`, a full commit id of this
+history; such a gather is a version 2 event). The base is the merge base of the branch
+with `origin/devel`, `origin/main`, `devel` or `main`, or the commit given by `--base`;
+without either, `next` stops with an error and never falls back to `HEAD`. The survey
+must name every file the search finds in that commit's tree, best four per source
+folder. `next` writes exactly that list and `check` demands exactly that list, from the
+recorded commit and from nothing else. A survey that was complete when it was written
+stays valid whatever lands later: the record landing, a newer `devel`, another base for
+`check --base`. Skipping the search, or leaving out a file the recorded base holds, is
+refused (`gather missed existing keep work`). A gather without a base (version 1) is
+refused as `gather missed a survey base`; `next` records a restart and surveys again,
+and the older events stay in the journal but no longer count. Naming an older ancestor
+as `--base` makes a weaker survey; review reads the recorded base.
 
 1. **Look.** The owner agrees on a reference PNG (at least 16 pixels on each side),
    dimensions, limits and a positive assembly byte budget (`max_bytes`). Copy

@@ -1,7 +1,6 @@
 """Game adapter. The journal and review loop have no catalogue dependencies."""
 
 import json
-from pathlib import Path
 import subprocess
 
 from .common import identifier, local, pairs, read, require
@@ -94,7 +93,6 @@ def history(root, base="HEAD^"):
     require(git("rev-parse", "--is-shallow-repository").strip() == "false",
             "full git history required")
     rev = git("rev-parse", "--verify", f"{base}^0").strip()
-    lengths = {}
     for name in git("ls-tree", "-r", "--name-only", rev, "--", f"{HOME}/records").splitlines():
         if name.endswith(".json"):
             prior = json.loads(git("show", f"{rev}:{name}"))
@@ -102,13 +100,9 @@ def history(root, base="HEAD^"):
             current = read(local(root, name))
             prefix = current.pop("events")[:len(events)]
             require(current == prior and prefix == events, f"history rewritten in {name}")
-            lengths[Path(name).stem] = len(events)
-    if git("ls-tree", "--name-only", rev, "--", LEGACY).strip():
-        prior_legacy = json.loads(git("show", f"{rev}:{LEGACY}"))
-    elif git("ls-tree", "--name-only", rev, "--", CATALOGUE).strip():
-        prior_legacy = [item["id"] for item in json.loads(git("show", f"{rev}:{CATALOGUE}"))["items"]]
-    else:
-        prior_legacy = []
+    # A base from before the legacy list was made has nothing the list could have grown from.
+    prior_legacy = (json.loads(git("show", f"{rev}:{LEGACY}"))
+                    if git("ls-tree", "--name-only", rev, "--", LEGACY).strip() else None)
     prior_markers = (json.loads(git("show", f"{rev}:{FINALS}"))
                      if git("ls-tree", "--name-only", rev, "--", FINALS).strip() else {})
     data_docs = []
@@ -122,8 +116,7 @@ def history(root, base="HEAD^"):
             cat_docs.append(pair)
             data_docs.append(pair)
     prior_finals = _finals_from(data_docs, prior_markers)
-    return dict(base=rev, legacy=prior_legacy, finals=prior_finals,
-                catalogues=_catalogues_from(cat_docs), events=lengths)
+    return dict(legacy=prior_legacy, finals=prior_finals, catalogues=_catalogues_from(cat_docs))
 
 
 def parent_history(root):
@@ -149,23 +142,18 @@ def finals(root):
 
 
 def check(root, previous=None):
-    base = None
     if isinstance(previous, dict):
-        base = previous.get("base")
         prev_legacy = previous.get("legacy")
         prev_finals = previous.get("finals", {})
         prev_catalogues = previous.get("catalogues")
-        prior_events = previous.get("events")
     elif previous is not None:
         prev_legacy = list(previous)
         prev_finals = {}
         prev_catalogues = None
-        prior_events = None
     else:
         prev_legacy = None
         prev_finals = {}
         prev_catalogues = None
-        prior_events = None
 
     catalogue = {item["id"]: item for item in read(local(root, CATALOGUE))["items"]}
     legacy = read(root / LEGACY)
@@ -193,16 +181,12 @@ def check(root, previous=None):
     journals = {}
     records_dir = root / HOME / "records"
     for path in sorted(records_dir.glob("*.json")) if records_dir.is_dir() else ():
-        journal = Journal(root, path.stem, base=base)
+        journal = Journal(root, path.stem)
         journals[path.stem] = journal
         if path.stem in legacy and journal.complete():
             failures.append(f"remove migrated item {path.stem} from legacy")
-        if prior_events is not None:
-            # A survey added by this change must have seen what the comparison base already
-            # held. Files this change adds are its own work, and `next` judges the same way.
-            for index, decision in journal.missed:
-                if index >= prior_events.get(path.stem, 0):
-                    failures.append(f"{path.stem} gather missed existing {decision} work")
+        for _, problem in journal.missed:
+            failures.append(f"{path.stem} gather missed {problem}")
     # An entry whose record was once accepted stays covered after the change which added it.
     for name, path in sorted(entries):
         if name in journals and journals[name].accepted_once():

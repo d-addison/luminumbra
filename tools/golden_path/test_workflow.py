@@ -18,7 +18,7 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci.ci_shell import bash_executable
-from tools.golden_path import brief, delivery, gate, loop, runner
+from tools.golden_path import brief, delivery, gate, loop, media, runner
 from tools.golden_path.__main__ import main
 from tools.golden_path.common import HERE, digest, read, save, sha
 from tools.golden_path.evidence import artifact
@@ -53,6 +53,7 @@ class Workflow(unittest.TestCase):
         save(self.root / gate.CATALOGUE, {"items": [{"id": "old", "fallback": "box"}]})
         save(self.root / gate.LEGACY, ["old"])
         save(self.root / gate.FINALS, {})
+        self.base = self.project()
         self.journal = start(self.root, "ivy", "plant").prepare()
         self.serial = 0
 
@@ -394,6 +395,7 @@ class Workflow(unittest.TestCase):
             "models": {"lynx": {"mesh": lmesh, "albedo": ltex}},
             "species": {"lynx": {"model": "lynx", "status": "final"}},
         })
+        self.commit(lmesh, ltex, self.binding)
         self.journal = start(self.root, "lynx", "animal").prepare()
         # Discovery itself now includes .ltex textures.
         gathered = {e["path"] for e in self.journal.events[0]["entries"] if e["path"]}
@@ -867,152 +869,184 @@ class Workflow(unittest.TestCase):
 
     def test_reviewed_missing_does_not_suppress_discovery_and_rejects_empty_gather(self):
         reviewed = [{"path": None, "decision": "missing", "reason": "No reference yet."}]
-        journal = start(self.root, "ivy-check", "plant").prepare(reviewed)
-        # A file which appears after the survey asks for a new survey. It must not stop
-        # the journal from loading, and nothing may be recorded on the old survey.
-        save(self.root / "data/ivy_check.json", {"id": "ivy-check"})
-        later = Journal(self.root, "ivy-check")
-        self.assertEqual(later.outdated, ((("look", None)), "existing work changed"))
-        with self.assertRaisesRegex(ValueError, "outdated evidence"):
-            later.record(self.file(self.receipt()))
-        again = later.prepare()
-        self.assertIsNone(again.outdated)
-        self.assertTrue(any(e["path"] == "data/ivy_check.json"
-                            for e in again.pending["entries"]))
-        self.assertEqual([e["event"] for e in again.events], ["gather", "restart", "gather"])
-        self.assertIsNone(Journal(self.root, "ivy-check").outdated)
-        self.assertEqual(journal.events[0]["entries"][0]["decision"], "missing")
-        journal2 = start(self.root, "ivy-check2", "plant")
         save(self.root / "data/ivy_check2.json", {"id": "ivy-check2"})
-        journal2 = journal2.prepare(reviewed)
-        self.assertEqual(journal2.events[0]["settings"], "reviewed+search")
-        self.assertTrue(any(e["path"] == "data/ivy_check2.json"
-                            for e in journal2.events[0]["entries"]))
+        self.commit("data/ivy_check2.json")
+        journal = start(self.root, "ivy-check2", "plant").prepare(reviewed)
+        self.assertEqual(journal.events[0]["settings"], "reviewed+search")
+        self.assertEqual(journal.events[0]["entries"][0]["decision"], "missing")
+        self.assertIn("data/ivy_check2.json", {e["path"] for e in journal.events[0]["entries"]})
         # Hand-crafting an evidence-free gather while a matching file exists is rejected.
-        empty = digest([])
-        fake_entries = [
-            dict(item="ivy", source="search", decision="keep", reason="Verified empty search.",
-                 path=None, sha256=empty),
-            dict(item="ivy", source="search", decision="reuse", reason="Verified empty search.",
-                 path=None, sha256=empty),
-            dict(item="ivy", source="search", decision="change", reason="No revision requested yet.",
-                 path=None, sha256=empty),
-            dict(item="ivy", source="path", decision="missing", reason="Still due for look: look",
-                 path=None, sha256=empty),
-        ]
-        raw = read(self.journal.file)
-        raw["events"] = [self.journal.gathered(("look", None), 1, fake_entries, WHEN, WHEN)]
-        save(self.journal.file, raw)
-        forged = Journal(self.root, "ivy")
+        forged = self.forge(self.journal, self.base)
         self.assertEqual(forged.outdated[1], "existing work changed")
-        with self.assertRaisesRegex(ValueError, "ivy gather missed existing keep work"):
-            gate.check(self.root, previous=dict(legacy=["old"], events={}))
+        self.assertIn("ivy gather missed existing keep work", self.gate_text())
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, encoding="utf-8").strip()
 
     def commit(self, *names, message="base"):
         """Commit files of the temporary project and return the commit id."""
-        def git(*args):
-            return subprocess.check_output(["git", *args], cwd=self.root, encoding="utf-8").strip()
-
         if not (self.root / ".git").exists():
-            git("init", "-q")
-            git("config", "user.name", "Test")
-            git("config", "user.email", "test@example.com")
-        git("add", "--", *names)
-        git("commit", "-q", "-m", message)
-        return git("rev-parse", "HEAD")
+            self.git("init", "-q", "-b", "main")
+            self.git("config", "user.name", "Test")
+            self.git("config", "user.email", "test@example.com")
+        self.git("add", "--", *names)
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
 
     def project(self):
         return self.commit(self.binding, gate.CATALOGUE, gate.LEGACY, gate.FINALS)
 
-    def gate_text(self, base, names=()):
-        previous = dict(legacy=["old"], events={}, base=base)
+    def landed(self, *names, message="lands in devel"):
+        """Files which reach the integration branch while the work stays on its own branch."""
+        self.git("checkout", "-q", "main")
+        tip = self.commit(*names, message=message)
+        self.git("checkout", "-q", "work")
+        self.git("merge", "-q", "--no-edit", "main")
+        return tip
+
+    def gate_text(self, previous=None):
+        """What the gate refuses, as text. The item `ivy` of the fixture is never complete."""
         with self.assertRaises(ValueError) as caught:
-            gate.check(self.root, previous=previous)
+            gate.check(self.root, previous or dict(legacy=["old"]))
         return str(caught.exception)
 
-    def test_files_the_change_adds_after_the_survey_are_its_own_work(self):
-        base = self.project()
-        self.journal = start(self.root, "reed2", "plant").prepare()
-        self.advance()
-        self.advance()
-        self.assertEqual(self.journal.events[0]["entries"][0]["path"], None)
-        # A kit part, a notes file and a data file arrive after the survey, as they do when
-        # the change delivers the item.
-        save(self.root / "parts-library/manifests/kit.json", {"parts": [{"id": "reed2-stem"}]})
-        save(self.root / "docs/reed2_notes.json", {"id": "reed2"})
-        save(self.root / "data/reed2.json", {"id": "reed2"})
-        journal = Journal(self.root, "reed2")
-        self.assertEqual((journal.outdated, journal.missed), (None, []))
-        self.assertEqual(journal.due()[0]["id"], "target")
-        before = len(journal.events)
-        # `next` takes it as it is, and so does the gate.
-        self.assertEqual([e["event"] for e in journal.prepare().events[before:]], ["gather"])
-        self.assertIn("reed2", self.command("next", "reed2"))
-        self.assertEqual(Journal(self.root, "reed2").events[before:][-1]["event"], "gather")
-        self.assertNotIn("restart", [e["event"] for e in Journal(self.root, "reed2").events])
-        self.assertNotIn("reed2", self.gate_text(base))
-        # The same files at the base are work the survey had to see.
-        later = self.commit("parts-library/manifests/kit.json", "docs/reed2_notes.json",
-                            "data/reed2.json", message="the files land")
-        stale = Journal(self.root, "reed2", base=later)
-        self.assertEqual(stale.outdated, (("look", None), "existing work changed"))
-        self.assertIn("reed2 gather missed existing keep work", self.gate_text(later))
+    def forge(self, journal, base, path=None, source="reviewed", rows=3):
+        """Replace a started journal by one hand-written gather which lists only `path`."""
+        item, empty = journal.item, digest([])
+        file = (path, sha(self.root / path)) if path else (None, empty)
+        entries = [dict(item=item, source=source if path else "search", decision=kind,
+                        reason="Looked at it.", path=file[0], sha256=file[1])
+                   for kind in ("keep", "reuse", "change", "keep")[:rows]]
+        entries.append(dict(item=item, source="path", decision="missing",
+                            reason="Still due for look: look", path=None, sha256=empty))
+        raw = read(journal.file)
+        raw["events"] = [journal.gathered(("look", None), 1, entries, WHEN, WHEN, base)]
+        save(journal.file, raw)
+        return Journal(self.root, item)
 
-    def test_a_survey_which_missed_work_in_the_base_is_redone_whatever_followed_it(self):
-        self.project()
-        self.journal = start(self.root, "reed3", "plant").prepare()
+    def test_a_survey_is_judged_by_the_commit_it_recorded_and_by_nothing_else(self):
+        self.git("checkout", "-q", "-b", "work")
+        self.journal = start(self.root, "reed2", "plant").prepare()
+        recorded = self.journal.events[0]["base"]
+        self.assertEqual((recorded, self.journal.events[0]["version"]), (self.base, 2))
         self.advance()
         self.advance()
         self.assertEqual(len(self.journal.done), 2)
-        save(self.root / "data/reed3.json", {"id": "reed3"})
-        base = self.commit("data/reed3.json", message="reed3 data lands first")
-        stale = Journal(self.root, "reed3", base=base)
-        self.assertEqual(stale.outdated, (("look", None), "existing work changed"))
-        self.assertIn("reed3 gather missed existing keep work", self.gate_text(base))
-        with self.assertRaisesRegex(ValueError, "outdated evidence"):
-            stale.record(self.binding)
-        fresh = stale.prepare()
-        self.assertEqual([e["event"] for e in fresh.events][-2:], ["restart", "gather"])
-        self.assertIn("data/reed3.json", {e["path"] for e in fresh.pending["entries"]})
-        # The recorded work stays in the journal; the new survey is judged like any other.
-        self.assertEqual(sum(e["event"] == "attempt" for e in fresh.events), 2)
-        again = Journal(self.root, "reed3", base=base)
-        self.assertEqual((again.outdated, again.missed, again.done), (None, [], {}))
-        self.assertNotIn("reed3 gather missed", self.gate_text(base))
-        # And `next` run with the same base ends in the same place.
-        self.assertEqual(len(Journal(self.root, "reed3", base=base).prepare().events),
-                         len(again.events))
+        # The change adds files of its own after the survey: its own work, not a miss.
+        save(self.root / "docs/reed2_notes.json", {"id": "reed2"})
+        save(self.root / "data/reed2.json", {"id": "reed2"})
+        own = Journal(self.root, "reed2")
+        self.assertEqual((own.outdated, own.missed, len(own.done)), (None, [], 2))
+        # Devel lands a file naming the item, a text mention and a better name, and the
+        # record lands too; the survey stays good against every base, for as long as it lives.
+        self.landed("data/reed2.json", message="a name hit")
+        save(self.root / "docs/mention.md", {"text": "see reed2"})
+        tip = self.landed("docs/mention.md", message="a text mention")
+        self.git("add", "--", "tools/golden_path/records/reed2.json")
+        self.git("commit", "-q", "-m", "the record lands")
+        for base in (None, tip, self.base):
+            again = Journal(self.root, "reed2", base=base)
+            self.assertEqual((again.outdated, again.missed, len(again.done)), (None, [], 2))
+        kinds = [event["event"] for event in Journal(self.root, "reed2").prepare().events]
+        self.assertEqual(kinds, [event["event"] for event in own.events] + ["gather"])
+        self.assertNotIn("reed2", self.gate_text())
+        for old in (self.base, tip):
+            self.assertNotIn("reed2", self.gate_text(gate.history(self.root, old)))
+        # `next` keeps the recorded survey; a newer survey records the newer base.
+        self.assertEqual(Journal(self.root, "reed2").events[0]["base"], self.base)
 
-    def test_the_survey_is_not_judged_against_files_which_pushed_it_to_its_limit(self):
-        self.project()
-        save(self.root / "data/reed4_old.json", {"id": "reed4"})
-        base = self.commit("data/reed4_old.json")
-        for number in range(1, 5):
-            save(self.root / f"data/reed4_{number}.json", {"id": "reed4"})
-        journal = start(self.root, "reed4", "plant").prepare()
-        listed = [e["path"] for e in journal.events[0]["entries"] if e["source"] == "data"]
-        self.assertEqual(len(listed), 4)
-        self.assertNotIn("data/reed4_old.json", listed)
-        self.assertEqual((Journal(self.root, "reed4", base=base).outdated, journal.missed), (None, []))
+    def test_next_never_writes_a_survey_the_check_then_refuses(self):
+        for name in "abcd":
+            save(self.root / f"data/reed7_{name}.json", {"id": "reed7"})
+        self.commit(*(f"data/reed7_{name}.json" for name in "abcd"))
+        self.git("checkout", "-q", "-b", "work")
+        # The change adds a file which ranks before the base files, and curated rows name one.
+        save(self.root / "data/reed7_0.json", {"id": "reed7"})
+        curated = [dict(path="data/reed7_a.json", decision="keep", reason="Looked at it.")]
+        journal = start(self.root, "reed7", "plant").prepare(curated)
+        listed = {row["path"] for row in journal.events[0]["entries"] if row["path"]}
+        self.assertEqual(listed, {f"data/reed7_{name}.json" for name in "abcd"})
+        self.assertEqual((journal.outdated, journal.missed), (None, []))
+        for _ in range(2):
+            journal = Journal(self.root, "reed7").prepare()
+        self.assertEqual([event["event"] for event in journal.events], ["gather"])
+        self.assertNotIn("reed7", self.gate_text())
 
-    def test_a_survey_of_reviewed_rows_alone_cannot_hide_existing_work(self):
-        self.project()
-        save(self.root / "data/reed5.json", {"id": "reed5"})
-        base = self.commit("data/reed5.json")
-        other = self.binding
-        rows = [dict(item="reed5", source="reviewed", decision=kind, reason="Looked at it.",
-                     path=other, sha256=sha(self.root / other))
-                for kind in ("keep", "reuse", "change")]
-        rows.append(dict(item="reed5", source="path", decision="missing",
-                         reason="Still due for look: look", path=None, sha256=digest([])))
-        journal = start(self.root, "reed5", "plant")
-        raw = read(journal.file)
-        raw["events"] = [journal.gathered(("look", None), 1, rows, WHEN, WHEN)]
-        save(journal.file, raw)
-        forged = Journal(self.root, "reed5", base=base)
-        self.assertEqual(forged.events[0]["settings"], "reviewed")
-        self.assertEqual(forged.outdated, (("look", None), "existing work changed"))
-        self.assertIn("reed5 gather missed existing keep work", self.gate_text(base))
+    def test_a_survey_which_lists_less_than_its_base_holds_is_refused(self):
+        self.git("checkout", "-q", "-b", "work")
+        cases = {"reedn": dict(), "reedo": dict(path=self.binding),
+                 "reedc": dict(path=self.binding, source="data", rows=4)}
+        for item in cases:
+            save(self.root / f"data/{item}.json", {"id": item})
+        tip = self.landed(*(f"data/{item}.json" for item in cases), message="the data lands first")
+        # Nothing listed, only unrelated files listed, or four unrelated rows claiming the
+        # folder: each leaves the keep work out.
+        for item, how in cases.items():
+            with self.subTest(item):
+                forged = self.forge(start(self.root, item, "plant"), tip, **how)
+                self.assertEqual(forged.outdated, (("look", None), "existing work changed"))
+                self.assertIn(f"{item} gather missed existing keep work", self.gate_text())
+                with self.assertRaisesRegex(ValueError, "outdated evidence"):
+                    forged.record(self.binding)
+        # The redone survey lists the file; the forged one stays in the journal.
+        redone = Journal(self.root, "reedn").prepare()
+        self.assertEqual([e["event"] for e in redone.events], ["gather", "restart", "gather"])
+        self.assertIn("data/reedn.json", {e["path"] for e in redone.pending["entries"]})
+        self.assertEqual((redone.outdated, redone.missed), (None, []))
+        # The restart is verified by what the first survey missed, and stays so once the
+        # record has landed.
+        self.git("add", "--", "tools/golden_path/records/reedn.json")
+        self.git("commit", "-q", "-m", "the record lands")
+        later = Journal(self.root, "reedn")
+        self.assertEqual((later.outdated, later.missed, len(later.events)), (None, [], 3))
+
+    def test_a_survey_must_name_a_base_of_this_history(self):
+        save(self.root / "data/reedx.json", {"id": "reedx"})
+        self.commit("data/reedx.json")
+        self.git("checkout", "-q", "-b", "work")
+        stranger = self.git("commit-tree", "-m", "elsewhere", self.git("rev-parse", "HEAD^{tree}"))
+        for name, base in (("a branch name", "main"), ("no such commit", "0" * 40),
+                           ("a commit of other history", stranger)):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "survey base"):
+                self.journal.gathered(("look", None), 1, self.journal.events[0]["entries"], WHEN, WHEN, base)
+        # The first format named no base and cannot be judged: it is redone, not trusted.
+        old = self.forge(start(self.root, "reedx", "plant"), None)
+        self.assertEqual((old.outdated, old.events[0]["version"], "base" in old.events[0]),
+                         ((("look", None), "existing work changed"), 1, False))
+        self.assertIn("reedx gather missed a survey base", self.gate_text())
+        fresh = old.prepare()
+        self.assertEqual((fresh.outdated, [e["event"] for e in fresh.events]),
+                         (None, ["gather", "restart", "gather"]))
+        self.assertEqual(fresh.events[2]["version"], 2)
+
+    def test_no_comparison_base_is_an_error_not_the_branch_itself(self):
+        repo = self.root / "lonely"
+        repo.mkdir()
+        for args in (("init", "-q", "-b", "side"), ("config", "user.name", "Test"),
+                     ("config", "user.email", "test@example.com")):
+            subprocess.check_output(["git", *args], cwd=repo)
+        (repo / "keep.txt").write_text("x", encoding="utf-8")
+        for args in (("add", "."), ("commit", "-q", "-m", "x")):
+            subprocess.check_output(["git", *args], cwd=repo)
+        save(repo / gate.CATALOGUE, {"items": []})
+        with self.assertRaisesRegex(ValueError, "no comparison base"):
+            start(repo, "reed8", "plant").prepare()
+        self.assertEqual(start(repo, "reed9", "plant", base="HEAD").prepare().events[0]["version"], 2)
+
+    def test_a_legacy_list_which_the_base_never_had_cannot_have_grown(self):
+        nothing = self.git("commit-tree", "-m", "before the golden path",
+                           self.git("hash-object", "-t", "tree", "/dev/null"))
+        self.assertIsNone(gate.history(self.root, nothing)["legacy"])
+        self.assertNotIn("legacy list grew", self.gate_text(gate.history(self.root, nothing)))
+        with self.assertRaisesRegex(ValueError, "legacy list grew"):
+            gate.check(self.root, dict(legacy=[]))
+
+    def test_a_picture_is_decoded_once_however_often_the_journal_is_replayed(self):
+        self.until("target")
+        with patch.object(media, "_lines", wraps=media._lines) as spy:
+            for _ in range(2):
+                self.assertIsNone(Journal(self.root, "ivy").outdated)
+        self.assertEqual(spy.call_count, 0)
 
     def test_git_history_and_trusted_base_ci_enforcement(self):
         script = workflow_golden_path_script()
@@ -1022,7 +1056,7 @@ class Workflow(unittest.TestCase):
         def git(*args, cwd=repo):
             return subprocess.check_output(["git", *args], cwd=cwd, encoding="utf-8")
 
-        git("init", "-q")
+        git("init", "-q", "-b", "main")
         git("config", "user.name", "Test")
         git("config", "user.email", "test@example.com")
         shutil.copytree(ROOT / "tools/golden_path", repo / "tools/golden_path",
@@ -1032,6 +1066,8 @@ class Workflow(unittest.TestCase):
         save(repo / gate.CATALOGUE, {"items": [{"id": "old", "fallback": "box"}]})
         save(repo / gate.LEGACY, ["old"])
         save(repo / gate.FINALS, {})
+        git("add", ".")
+        git("commit", "-q", "-m", "the project")
         start(repo, "ivy", "plant").prepare()
         git("add", ".")
         git("commit", "-q", "-m", "base")
@@ -1093,7 +1129,7 @@ class Workflow(unittest.TestCase):
         save(record, saved)
         git("add", "-A", cwd=repo4)
         git("commit", "-q", "-m", "restore", cwd=repo4)
-        self.assertEqual(gate.history(repo4, base_sha)["events"], dict(ivy=1))
+        gate.history(repo4, base_sha)
 
         # 3. Depth-1 shallow clone fails closed.
         shallow = self.root / "git-shallow"

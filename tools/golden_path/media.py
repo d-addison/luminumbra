@@ -88,11 +88,22 @@ def _unfiltered(raw, width, height, depth, channels):
     return b"".join(rows)
 
 
+_DECODED = {}
+
+
 def png_parts(data):
     """Validate a PNG; return its pixel count and a key for the picture itself.
 
     The key covers the header, palette, transparency and the decoded scanlines. Text and
-    other ancillary chunks, chunk sizes and compression level do not change it."""
+    other ancillary chunks, chunk sizes and compression level do not change it. A file is
+    decoded once per process: the answer is kept by the digest of its bytes."""
+    file_digest = hashlib.sha256(data).digest()
+    if file_digest not in _DECODED:
+        _DECODED[file_digest] = _decode(data)
+    return _DECODED[file_digest]
+
+
+def _decode(data):
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), "not a PNG")
     pos, pixels = 8, bytearray()
     picture = hashlib.sha256()

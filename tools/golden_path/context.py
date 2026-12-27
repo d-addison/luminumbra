@@ -1,6 +1,5 @@
 """Collect public inputs before issuing a task. Search only project source areas."""
 
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -30,55 +29,18 @@ def _hit(words, name, text):
     return None
 
 
-def _live_text(path):
-    if path.suffix.lower() in TEXT and path.stat().st_size <= MAX_TEXT:
-        return path.read_text(encoding="utf-8", errors="replace")
-    return None
+def matches(root, folder, item, tree, exclude=()):
+    """The nearest LIMIT files of `folder` in the commit `tree` which name the item.
 
-
-def _public(root, nearest):
-    for _, name in nearest:
+    Which files these are depends on that commit alone, never on the work tree or on later
+    commits. Of them only files which can be cited from `root` (public, present, not linked)
+    are returned: a file the change has removed cannot be listed."""
+    for _, name in tree.search(folder, item, exclude):
         try:
             local(root, name)
         except ValueError:
             continue
         yield name
-
-
-def matches(root, folder, item, exclude=(), tree=None):
-    """Existing files that name the item, nearest first, at most LIMIT.
-
-    With a `tree` the files and their text are those of that commit; only files which are
-    still present in `root` are returned."""
-    words = _words(item)
-    found = []
-    if tree is not None:
-        # Work which no longer says so would not be in a new survey either.
-        for name in _public(root, tree.search(folder, item, exclude)):
-            if _hit(words, name, _live_text(root / name)) is not None:
-                yield name
-        return
-    base = root / folder
-    if not base.is_dir():
-        return
-    for path in base.rglob("*"):
-        if path.suffix.lower() not in TEXT | BINARY or not path.is_file() or path.is_symlink():
-            continue
-        name = path.relative_to(root).as_posix()
-        if exclude and name.startswith(exclude):
-            continue
-        kind = _hit(words, path.name, _live_text(path))
-        if kind is not None:
-            found.append((kind, name))
-    yield from _public(root, sorted(found)[:LIMIT])
-
-
-def discover(root, item, sources, exclude=(), tree=None):
-    found = {"keep": [], "reuse": []}
-    for folder, decision in sources:
-        for name in matches(root, folder, item, exclude, tree):
-            found.setdefault(decision, []).append((Path(folder).name, name))
-    return found
 
 
 def _git(root, *args, data=None):
@@ -93,8 +55,8 @@ def _git(root, *args, data=None):
 
 
 def resolve_base(root, base=None):
-    """The commit a survey is judged against: the given one, else where this work branched
-    from the integration branch. None outside a git checkout."""
+    """The commit a new survey is judged against: the given one, else where this work
+    branched from the integration branch. There is no fallback: without one, fail."""
     if base is not None:
         rev = _git(root, "rev-parse", "--verify", "--quiet", f"{base}^0")
         require(rev, "unknown comparison base")
@@ -104,8 +66,17 @@ def resolve_base(root, base=None):
             point = _git(root, "merge-base", "HEAD", ref)
             if point:
                 return point.decode().strip()
-    head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD^0")
-    return head.decode().strip() if head else None
+    raise ValueError("no comparison base: name one with --base")
+
+
+def known_base(root, rev):
+    """A survey base is a full commit id of this history; a name could move."""
+    require(isinstance(rev, str) and re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", rev),
+            "a survey base is a full commit id")
+    require(_git(root, "cat-file", "-t", rev) == b"commit\n"
+            and _git(root, "merge-base", "--is-ancestor", rev, "HEAD") is not None,
+            "survey base is not a commit of this history")
+    return rev
 
 
 class Tree:
@@ -115,11 +86,11 @@ class Tree:
 
     def __init__(self, root, rev, folders):
         self.root = root
-        self.rev = rev
+        self.rev = known_base(root, rev)
         self.files = {}
-        self.events = {}
         self.found = {}
-        listing = _git(root, "ls-tree", "-r", "-z", "-l", rev, "--", *folders) or b""
+        listing = _git(root, "ls-tree", "-r", "-z", "-l", rev, "--", *folders)
+        require(listing is not None, "cannot read the survey base")
         wanted = []
         for row in listing.split(b"\0"):
             if not row:
@@ -134,7 +105,8 @@ class Tree:
                 wanted.append((name, blob))
         if wanted:
             out = _git(root, "cat-file", "--batch",
-                       data="".join(f"{blob}\n" for _, blob in wanted).encode()) or b""
+                       data="".join(f"{blob}\n" for _, blob in wanted).encode())
+            require(out is not None, "cannot read the survey base")
             pos = 0
             for name, _ in wanted:
                 end = out.index(b"\n", pos)
@@ -170,36 +142,18 @@ class Tree:
             self.found[key] = sorted(found)[:LIMIT]
         return self.found[key]
 
-    def recorded(self, record):
-        """How many journal events the commit already holds for this record file."""
-        if record not in self.events:
-            raw = _git(self.root, "show", f"{self.rev}:{record}")
-            try:
-                self.events[record] = len(json.loads(raw)["events"]) if raw else 0
-            except (ValueError, KeyError, TypeError):
-                self.events[record] = 0
-        return self.events[record]
 
-
-def survey_misses(root, item, entries, sources, exclude=(), tree=None):
+def survey_misses(root, item, entries, sources, exclude, tree):
     """Which kinds of existing work (keep, reuse) a survey does not list.
 
-    The survey must name everything the search would find. A folder whose rows already
-    reach the search limit is not judged: files added since may have pushed others out."""
+    The survey must name everything the search finds in the commit it was made against."""
     listed = {row["path"] for row in entries if row["path"]}
-    missed = set()
-    for folder, decision in sources:
-        if decision not in {"keep", "reuse"} or decision in missed:
-            continue
-        if sum(row["source"] == Path(folder).name for row in entries) >= LIMIT:
-            continue
-        if any(name not in listed for name in matches(root, folder, item, exclude, tree)):
-            missed.add(decision)
-    return sorted(missed)
+    return sorted({decision for folder, decision in sources if decision in {"keep", "reuse"}
+                   and any(name not in listed
+                           for name in matches(root, folder, item, tree, exclude))})
 
 
-def gather(root, item, step, previous, decisions, reviewed=(), changed=None, *,
-           sources=(), exclude=()):
+def gather(root, item, step, previous, decisions, reviewed, changed, *, tree, sources, exclude):
     entries = []
     seen = set()
 
@@ -223,7 +177,7 @@ def gather(root, item, step, previous, decisions, reviewed=(), changed=None, *,
         add("reviewed", row["decision"], note(row["reason"]), row["path"])
 
     for folder, decision in sources:
-        for name in matches(root, folder, item, exclude):
+        for name in matches(root, folder, item, tree, exclude):
             if name in seen:
                 continue
             reason = ("Inspect existing constraints." if decision == "keep"

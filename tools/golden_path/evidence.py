@@ -43,20 +43,10 @@ def identity(root, ref):
             path = local(root, ref["path"])
             data = path.read_bytes()
             if hashlib.sha256(data).hexdigest() == ref["sha256"]:
-                return "png:" + _picture(ref["sha256"], data)
+                return "png:" + png_parts(data)[1]
         except (OSError, ValueError, struct.error, zlib.error):
             pass
     return ref["sha256"]
-
-
-_PICTURES = {}
-
-
-def _picture(file_digest, data):
-    # Content-addressed by file digest, so a cached key can never describe another file.
-    if file_digest not in _PICTURES:
-        _PICTURES[file_digest] = png_parts(data)[1]
-    return _PICTURES[file_digest]
 
 
 def parts(data):

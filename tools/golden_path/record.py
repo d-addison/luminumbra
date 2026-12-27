@@ -71,7 +71,6 @@ class Journal:
         self.observed = {}
         self.restart_before = None
         self.missed = []
-        self._tree = False
         self._misses = {}
         self._sha = {}
         self.active = self.history()
@@ -85,36 +84,21 @@ class Journal:
     def refresh(self):
         return Journal(self.root, self.item, self.game, self.base)
 
-    def tree(self):
-        """The comparison base the surveys are judged against, or None outside git.
-
-        Work the change itself adds after a survey is its own work. Only what the base
-        already held must have been seen. Read on first use and kept for this journal."""
-        if self._tree is False:
-            rev = context.resolve_base(self.root, self.base)
-            self.base = rev or self.base
-            self._tree = (context.Tree.at(self.root, rev, [folder for folder, _ in
-                                                           self.game.sources]) if rev else None)
-        return self._tree
-
     def survey_misses(self, index):
-        """Kinds of existing work which the gather at `index` did not list.
+        """What the gather at `index` did not list of the work in the commit it recorded.
 
-        With a base, only gathers the base record does not already hold are judged, and the
-        answer is the same for `next` and the gate. Without git the files on disk now decide."""
+        The answer rests on the gather and its own base commit, so it is the same for
+        `next` and the gate, whatever lands in the integration branch afterwards. A gather
+        which recorded no base (the first format) cannot be judged and counts as missed."""
         if index not in self._misses:
             event = self.events[index]
-            tree = self.tree()
-            found = []
-            if tree is not None:
-                record = self.file.relative_to(self.root).as_posix()
-                if index >= tree.recorded(record):
-                    found = context.survey_misses(self.root, self.item, event["entries"],
-                                                  self.game.sources, self.exclude, tree)
+            if "base" not in event:
+                self._misses[index] = ["a survey base"]
             else:
-                found = context.survey_misses(self.root, self.item, event["entries"],
-                                              self.game.sources, self.exclude)
-            self._misses[index] = found
+                tree = context.Tree.at(self.root, event["base"],
+                                       [folder for folder, _ in self.game.sources])
+                self._misses[index] = [f"existing {kind} work" for kind in context.survey_misses(
+                    self.root, self.item, event["entries"], self.game.sources, self.exclude, tree)]
         return self._misses[index]
 
     def complete(self):
@@ -212,12 +196,15 @@ class Journal:
         last_decision = None
         for index, event in enumerate(self.events):
             kind = event["event"]
-            require(all(event[k] == v for k, v in self.event().items()), "bad event identity")
+            identity = self.event()
+            if kind == "gather" and "base" in event:
+                identity["version"] = 2
+            require(all(event[k] == v for k, v in identity.items()), "bad event identity")
             if kind == "gather":
                 key = (event["for_step"], event["part"])
                 counts[key] = counts.get(key, 0) + 1
                 expected = self.gathered(key, counts[key], event["entries"], event["started"],
-                                         event["ended"])
+                                         event["ended"], event.get("base"))
                 require(event == expected, "changed context or attempt number")
                 curated = [dict(path=row["path"], decision=row["decision"], reason=row["reason"])
                            for row in event["entries"] if row["source"] == "reviewed"]
@@ -264,14 +251,14 @@ class Journal:
                         by_reopen = cut == expected_cut
                 # A gather with no work after it holds nothing worth keeping.
                 by_pending = cut == active[-1]
-                by_missed = False
                 by_invalidation = False
                 if observed:
                     stale, _ = self._earliest_stale(active, observed)
                     by_invalidation = stale is not None and stale[0] == cut
+                by_missed = False
                 if not (by_decision or by_reopen or by_pending or by_invalidation):
-                    # A survey which missed work in the base is redone, whatever followed it.
-                    by_missed = self.tree() is not None and bool(self.survey_misses(cut))
+                    # A survey which missed work in its base is redone, whatever followed it.
+                    by_missed = bool(self.survey_misses(cut))
                 require(by_decision or by_reopen or by_pending or by_invalidation or by_missed,
                         "unverified restart")
                 active = active[:pos]
@@ -511,8 +498,8 @@ class Journal:
             if self.pending is None:
                 require(event["event"] == "gather" and event["for_step"] == step["id"]
                         and event["part"] == part, "gather missing or out of order")
-                if self.tree() is not None and self.survey_misses(index):
-                    # The survey missed work which the base holds: it is redone. Nothing
+                if self.survey_misses(index):
+                    # The survey missed work which its base holds: it is redone. Nothing
                     # recorded after it can be trusted to rest on the right context.
                     self.missed.extend((index, kind) for kind in self.survey_misses(index))
                     self.outdated = ((event["for_step"], event["part"]), "existing work changed")
@@ -532,16 +519,6 @@ class Journal:
                     "evidence disagrees with the journal")
             self.finish(step, part, event)
         self._retain(retained, len(self.events))
-        # Without git history, a survey which missed work that exists now is redone while
-        # nothing rests on it.
-        if (self.tree() is None and self.pending is not None and self.active and not self.outdated
-                and self.events[self.active[-1]] is self.pending):
-            last = self.active[-1]
-            self.missed.extend((last, kind) for kind in self.survey_misses(last))
-            if self.survey_misses(last):
-                self.outdated = ((self.pending["for_step"], self.pending["part"]),
-                                 "existing work changed")
-                self.restart_before = last
         self._check_finding_proofs()
 
     def observe(self, name):
@@ -563,7 +540,7 @@ class Journal:
         extra = dict(observed=self.observed) if self.observed else {}
         return self.event(event="restart", before=before, **extra)
 
-    def gathered(self, key, attempt, entries, started, ended):
+    def gathered(self, key, attempt, entries, started, ended, base):
         area_sources = {Path(folder).name for folder, _ in self.game.sources}
         has_reviewed = any(row["source"] == "reviewed" for row in entries)
         has_search = any(row["source"] == "search" or row["source"] in area_sources
@@ -579,10 +556,14 @@ class Journal:
                        media_type="application/octet-stream") for row in entries if row["path"]]
         outputs = [dict(role="context", path=self.file.relative_to(self.root).as_posix(),
                         media_type="application/json", sha256=digest(entries), field="entries")]
-        return self.event(event="gather", step="gather", for_step=key[0], part=key[1],
-                          attempt=attempt, entries=entries, inputs=inputs, outputs=outputs,
-                          started=timestamp(started), ended=timestamp(ended), exit_result=0,
-                          tool="gather", tool_version="1", settings=source)
+        event = self.event(event="gather", step="gather", for_step=key[0], part=key[1],
+                           attempt=attempt, entries=entries, inputs=inputs, outputs=outputs,
+                           started=timestamp(started), ended=timestamp(ended), exit_result=0,
+                           tool="gather", tool_version="1", settings=source)
+        if base is not None:
+            # Version 2 names the commit the survey was made against; version 1 does not.
+            event.update(version=2, base=context.known_base(self.root, base))
+        return event
 
     def _persisted_reviewed(self):
         rows = []
@@ -634,12 +615,14 @@ class Journal:
         started = now()
         key = (step["id"], part)
         review = [ref for ref in self.previous(key) if self.current(ref)]
+        self.base = context.resolve_base(self.root, self.base)
+        tree = context.Tree.at(self.root, self.base, [folder for folder, _ in self.game.sources])
         entries = context.gather(self.root, self.item, step, review, self.decisions,
-                                 reviewed, changed, sources=self.game.sources,
+                                 reviewed, changed, tree=tree, sources=self.game.sources,
                                  exclude=self.exclude)
         attempt = 1 + sum(e["event"] == "gather" and e["for_step"] == step["id"]
                           and e["part"] == part for e in self.events)
-        return self.append(self.gathered(key, attempt, entries, started, now()))
+        return self.append(self.gathered(key, attempt, entries, started, now(), self.base))
 
     def record(self, receipt_path):
         require(not self.outdated and not self.stale_findings,
