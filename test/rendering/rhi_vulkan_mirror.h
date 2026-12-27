@@ -146,8 +146,19 @@ protected:
         ASSERT_NE(name, 0u);
         const auto from = shape(name);
         ASSERT_TRUE(from.format);
-        if (from.format->blocks) {
-            // Only layered images are packed, and those always repeat and blend their levels.
+        // The game makes its material layers as layered images, which stay arrays even with one
+        // layer. A plain image with one layer would refuse to be sampled as an array.
+        GLint minify = 0;
+        GLfloat anisotropy = 1.0f;
+        glGetTextureParameteriv(name, GL_TEXTURE_MIN_FILTER, &minify);
+        // Asking a driver without the extension is an error that would fail every comparison.
+        if (glfwExtensionSupported("GL_ARB_texture_filter_anisotropic") == GLFW_TRUE ||
+            glfwExtensionSupported("GL_EXT_texture_filter_anisotropic") == GLFW_TRUE)
+            glGetTextureParameterfv(name, GL_TEXTURE_MAX_ANISOTROPY, &anisotropy);
+        const bool single_layer = from.target == GL_TEXTURE_2D_ARRAY && from.depth <= 1 &&
+                                  from.width == from.height && minify == GL_LINEAR_MIPMAP_LINEAR;
+        if (from.format->blocks || single_layer) {
+            // Layered images always repeat and blend their levels.
             ASSERT_EQ(from.width, from.height);
             Rhi::LayeredImage layered;
             layered.side = static_cast<unsigned>(from.width);
@@ -155,6 +166,7 @@ protected:
             layered.levels = static_cast<unsigned>(from.levels);
             layered.format = from.format->storage;
             layered.srgb_blocks = from.format->internal == GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM;
+            layered.anisotropic = anisotropy > 1.0f;
             ASSERT_TRUE(draws->images().create(handle, layered, label));
             refresh(handle);
             return;
@@ -184,7 +196,6 @@ protected:
         else
             desc.layers = static_cast<unsigned>(std::max(from.depth, 1));
         desc.format = from.format->storage;
-        const auto minify = parameter(GL_TEXTURE_MIN_FILTER);
         // The default filter without levels is incomplete on OpenGL. A pass that
         // only fetches or draws to such an image does not care, so read it plainly.
         desc.min_filter =
