@@ -748,10 +748,11 @@ TEST(PlaceArranger, ThingsOnAWorkTopRestOnIt) {
         }
         // A place without a work top has nothing to rest on; one with a work top must show things
         // on it.
-        if (work_tops > 0)
+        if (work_tops > 0) {
             EXPECT_GT(on_top, 0) << id << " has work tops with things on them";
-        else
+        } else {
             EXPECT_EQ(on_top, 0) << id;
+        }
     }
 }
 

@@ -808,7 +808,8 @@ TEST(FarWorldPositionContract, EveryGbufferDepthWriterConsumesTheSharedLadderPro
     ExpectContains(plant, "m_shader->setMat4(\"projection\", projection);");
     const auto pipeline = ReadShader("src/luminumbra_client/rendering/RenderPipeline.cpp");
     const auto stage = ExtractBlock(pipeline, "void RenderPipeline::execute_stage_gbuffer(");
-    ExpectContains(stage, "? gbuffer_ctx.gbuffer_projection");
+    ExpectContains(stage, "gbuffer_ctx.gbuffer_projection");
+    ExpectContains(stage, "if (!gbuffer_ctx.far_world_ladder)");
 }
 
 TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
@@ -818,7 +819,7 @@ TEST(ShaderCompositingContract, CloudAndAuroraGatesCoverTheFullStormSlab) {
     ExpectContains(source, "float lowCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tEnter)");
     ExpectContains(source, "float highCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tExit)");
     ExpectContains(source, "float toBase = cloudSlabBottom() - u_cloudEye.y;");
-    ExpectContains(source, "(cloudSlabTop() - u_cloudEye.y)");
+    ExpectContains(source, "cloudSlabTop() - u_cloudEye.y");
     ExpectContains(source, "vec3 p = u_cloudEye + viewDir * t;");
     ExpectContains(source, "vec3 deckBase = u_cloudEye + viewDir * deckDistance");
     ExpectContains(source, "midCov = max(midCov, max(lowCov, highCov))");

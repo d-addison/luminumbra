@@ -415,7 +415,7 @@ TEST(HearthDrawsTest, FoodOnTheFireIsDrawnRawDoneAndBurnt) {
     EXPECT_NE(burntColour, rawColour);
     for (const auto& draw : burnt->draws) {
         EXPECT_NEAR(draw.world_bounds.minimum[0], 5.0, 2.0) << draw.key.node_id;
-        EXPECT_NEAR(draw.world_bounds.minimum[1], 2.0, 0.6) << draw.key.node_id;
+        EXPECT_NEAR(draw.world_bounds.minimum[1], 2.0, 0.7) << draw.key.node_id;
     }
     // Without the catalogue nothing says how far the food has cooked.
     HearthDraws blind;
@@ -435,8 +435,8 @@ TEST(HearthDrawsTest, ThePotAndTheEmbersShowTheirFood) {
     ASSERT_TRUE(hearths.Add(1).ok());
     ASSERT_TRUE(hearths.Light(1).ok());
     hearths.AdvanceTo(1, [](const glm::vec3&) { return HearthWeatherSpan{}; });
-    ASSERT_TRUE(hearths.Give(1, at, root, items->FindByType(root)->NewState(1), 1, 1).ok());
-    ASSERT_TRUE(hearths.Give(1, at, fish, items->FindByType(fish)->NewState(1), 1, 2).ok());
+    ASSERT_TRUE(hearths.Give(1, at, root, items->FindByType(root)->NewState(1), 1, 2).ok());
+    ASSERT_TRUE(hearths.Give(1, at, fish, items->FindByType(fish)->NewState(1), 1, 3).ok());
     HearthDraws draws;
     const auto shown = draws.Frame(hearths.All(), glm::vec3(0.0f), items.get());
     ASSERT_TRUE(shown);

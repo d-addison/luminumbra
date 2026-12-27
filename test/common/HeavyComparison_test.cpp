@@ -748,34 +748,36 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
          [](GroundObject& o) {
              o.state.tool_serial = 11;
          }},
-        {"cell.serial",
+        {"cell_serial",
          [](GroundObject& o) {
              o.state.cell.serial = 13;
          }},
-        {"cell.charge",
+    });
+    const auto cell_mutations = std::to_array<Mutation>({
+        {"cell_charge",
          [](GroundObject& o) {
-             o.state.cell.serial = 13;
              o.state.cell.charge = 4;
          }},
-        {"cell.progress",
+        {"cell_progress",
          [](GroundObject& o) {
-             o.state.cell.serial = 13;
              o.state.cell.progress = 7;
          }},
-        {"cell.damaged",
+        {"cell_damaged",
          [](GroundObject& o) {
-             o.state.cell.serial = 13;
              o.state.cell.damaged = 1;
          }},
-        {"cell.last_turn_plus_one",
+        {"cell_last_turn_plus_one",
          [](GroundObject& o) {
-             o.state.cell.serial = 13;
              o.state.cell.last_turn_plus_one = 5;
          }},
     });
     // Pure store fixtures: no world boot, terrain generation, persistence IO or resim ticks.
     GroundObjectStore original;
     ASSERT_TRUE(original.insert(object));
+    GroundObject with_cell = object;
+    with_cell.state.cell.serial = 13;
+    GroundObjectStore cell_original;
+    ASSERT_TRUE(cell_original.insert(with_cell));
     for (bool active_regions : {false, true}) {
         SCOPED_TRACE(active_regions);
         HeavyHashes base = MakeBase(active_regions);
@@ -795,6 +797,23 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
             EXPECT_FALSE(AuthoritativeStateEqual(base, mutated));
             EXPECT_FALSE(AuthoritativeStateEqual(mutated, base));
             EXPECT_EQ(GroundObjectDifference(base, mutated),
+                      std::string("ground_objects[id=7].") + mutation.field);
+        }
+        HeavyHashes cell_base = MakeBase(active_regions);
+        cell_base.ground_objects = CaptureGroundObjects(cell_original);
+        for (const auto& mutation : cell_mutations) {
+            SCOPED_TRACE(mutation.field);
+            GroundObject changed = with_cell;
+            mutation.mutate(changed);
+            GroundObjectStore other;
+            ASSERT_TRUE(other.insert(changed));
+            HeavyHashes mutated = cell_base;
+            mutated.ground_objects = CaptureGroundObjects(other);
+            EXPECT_EQ(cell_base.ledger_bytes, mutated.ledger_bytes);
+            EXPECT_EQ(cell_base.world_hash, mutated.world_hash);
+            EXPECT_FALSE(AuthoritativeStateEqual(cell_base, mutated));
+            EXPECT_FALSE(AuthoritativeStateEqual(mutated, cell_base));
+            EXPECT_EQ(GroundObjectDifference(cell_base, mutated),
                       std::string("ground_objects[id=7].") + mutation.field);
         }
     }

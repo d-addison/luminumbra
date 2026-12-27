@@ -9,6 +9,10 @@
 namespace Luminumbra::TestSupport {
 inline entt::entity Hunter(world::GameSession& session,
                            const luminumbra::game::CreatureStrike& strike) {
+    auto& ledger = const_cast<world::ActiveRegionLedger&>(session.GetActiveRegionLedger());
+    if (strike.creature >= ledger.next_persistent_id()) {
+        (void)ledger.reserve_persistent_ids(strike.creature + 1);
+    }
     auto& registry = session.GetRegistry();
     const auto e = registry.create();
     registry.emplace<Components::SimulationIdentityComponent>(e).id = strike.creature;

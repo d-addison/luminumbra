@@ -191,9 +191,11 @@ TEST(PackMaking, AMadeToolStartsWholeAndFoodStartsItsClock) {
     ASSERT_EQ(luminumbra::game::Make(*Shipped(), Recipe("make-torch"), false, 900, store),
               MakeRefusal::None);
     EXPECT_EQ(ConditionOf(store, "torch"), 100);
-    for (const auto& stack : store.slots)
-        if (stack.item_id == "torch")
+    for (const auto& stack : store.slots) {
+        if (stack.item_id == "torch") {
             EXPECT_EQ(stack.state.made_tick, 0u);
+        }
+    }
 }
 
 TEST(PackRepair, ARepairGivesBackPointsAndUsesOneUnitOfItsMaterial) {

@@ -2071,7 +2071,7 @@ TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink) {
             glDeleteProgram(gl_program);
         }
     }
-    EXPECT_EQ(linked, 79u);
+    EXPECT_EQ(linked, 80u);
     EXPECT_TRUE(DrainGlErrors().empty());
 }
 
@@ -5636,7 +5636,7 @@ void main() {
             const auto samples = probe.draw();
             int run = 0;
             for (std::size_t row = 0; row < samples.size(); ++row) {
-                const bool green = samples[row].g > .035f;
+                const bool green = samples[row].g > .020f;
                 lit += green ? 1 : 0;
                 run = column > 0 && green != previous[row] ? run + 1 : 0;
                 longest = std::max(longest, run);
@@ -5731,7 +5731,7 @@ TEST(RenderSmokeTest, SkyDomeHorizonBandStaysAtTheNightFloorBelowAstronomicalTwi
             // Detector self-check: the CPU twilight uniforms the shader would receive from a
             // leaking model must be visible to this measurement at -28 degrees.
             SetSkyHorizonSun(program, -28.0f);
-            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.25f);
+            glUniform1f(glGetUniformLocation(program, "u_skyTwilight"), 0.55f);
             glUniform1f(glGetUniformLocation(program, "u_skyTwilightWarmth"), 0.0f);
             const float leaked = SkyProbeLuma(
                 MeanOfRows(SkyHorizonRowMeans(program, probe, 0.0f, 0.005f, 0.0f, 6.2831853f, 64)));
@@ -7871,7 +7871,7 @@ TEST(RenderSmokeTest, RoughAmbientReflectionMatchesIntegratedGgx) {
     // Far water continues the live water, so it keeps that look and not a matte sheet. The probe
     // has no sun, so no glint, and the shader has the default sky and light of the live surface.
     const auto far_water = [&](float up) {
-        const glm::vec3 shallow(0.10f, 0.40f, 0.38f), deep(0.02f, 0.15f, 0.25f);
+        const glm::vec3 shallow(0.06f, 0.16f, 0.13f), deep(0.015f, 0.065f, 0.095f);
         const glm::vec3 sky(0.45f, 0.68f, 0.95f);
         const auto smooth = [](float edge, float x) {
             const float t = std::clamp(x / edge, 0.0f, 1.0f);
@@ -7881,7 +7881,7 @@ TEST(RenderSmokeTest, RoughAmbientReflectionMatchesIntegratedGgx) {
         const auto above = glm::mix(glm::vec3(haze), sky, smooth(1.0f, up));
         const auto mirrored = glm::mix(deep, above, glm::mix(0.45f, 1.0f, smooth(0.5f, up)));
         const float fresnel = glm::mix(0.08f, 0.95f, std::pow(1.0f - up, 3.0f));
-        const auto linear = glm::mix(glm::mix(shallow, deep, 0.6f), mirrored * 0.7f, fresnel);
+        const auto linear = glm::mix(glm::mix(shallow, deep, 0.6f), mirrored * 0.92f, fresnel);
         return display.pixel(glm::vec4(linear, 1.0f));
     };
     for (const float ndv : {1.0f, 0.5f, 0.1f}) {

@@ -418,8 +418,9 @@ TEST_F(WildlifePresentation, GaitAndCallChangeWithTheSameWalkingAnimal) {
         const auto build = profile.At(age, life.lifespan_ticks);
         const auto heard = AnimalsHeard(registry, species, library, Vec3(0.0f));
         EXPECT_EQ(heard.size(), 1u);
-        if (!heard.empty())
+        if (!heard.empty()) {
             EXPECT_FLOAT_EQ(heard.front().voice, build.voice * 0.001f);
+        }
         const auto& mesh = registry.get<C::SkinnedMeshComponent>(animal);
         EXPECT_NEAR(glm::length(Vec3(mesh.drawOffset[1])), build.size * 0.001f, 1e-5f);
         EXPECT_FALSE(registry.get<AnimationPlayerComponent>(animal).palette.empty());

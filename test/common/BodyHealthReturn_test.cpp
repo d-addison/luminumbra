@@ -260,7 +260,8 @@ TEST_F(BodyHealthReturn, AThrownHitEndsTheProtectionOfTheThrower) {
     ASSERT_TRUE(Wait(30));
     ASSERT_GT(Health(1).safe_ticks, 100u);
     const Vec3 at{100.0f, ground + 0.6f, 108.5f};
-    const auto item = session->TakeGroundObject(session->SpawnGroundObject(7, at, 0, 0));
+    const auto stone = Shipped()->FindByContainerId("stone")->type;
+    const auto item = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
     if (!item)
         FAIL() << "the item is not there";
     ASSERT_TRUE(session->Thrown()->Launch(1, *item, {0, 500, 12'000}));

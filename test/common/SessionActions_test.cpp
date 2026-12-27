@@ -1073,20 +1073,21 @@ TEST_F(SessionToolsTest, ADiggingToolIsQuickerWearsAndStaysWhenWornOut) {
         return Wait(player) - session->GetSimulationTickCount();
     };
     for (const std::uint64_t player : {std::uint64_t{1}, std::uint64_t{2}}) {
-        const auto row = 104.0f;
-        ASSERT_EQ(Do(player, Kind::Dig, Ground(100.0f + 2.0f * float(player), row)), Result::Done);
+        // Use three mutually non-overlapping ground points (> 3 m dig radius apart and
+        // away from both players, well within the 7 m terrain reach).
+        const float px = player == 1 ? 100.0f : 102.0f;
+        const float side = player == 1 ? -1.0f : 1.0f;
+        ASSERT_EQ(Do(player, Kind::Dig, Ground(px + side * 4.0f, 100.0f)), Result::Done);
         const auto bare = ready(player);
         ASSERT_NO_FATAL_FAILURE(Put(player, 0, "digging_stick", 1));
-        ASSERT_EQ(Do(player, Kind::Dig, Ground(100.0f + 2.0f * float(player), row + 1.0f)),
-                  Result::Done);
+        ASSERT_EQ(Do(player, Kind::Dig, Ground(px + side * 2.5f, 103.0f)), Result::Done);
         const auto quick = ready(player);
         EXPECT_LT(quick, bare) << "a new digging stick is quicker than hands";
         const auto worn = Packs().Of(SessionBodyKey(player).id).slots[0];
         EXPECT_LT(worn.state.condition, 100) << "the stick wore";
 
         ASSERT_NO_FATAL_FAILURE(Put(player, 0, "digging_stick", 1, 0));
-        ASSERT_EQ(Do(player, Kind::Dig, Ground(100.0f + 2.0f * float(player), row + 2.0f)),
-                  Result::Done);
+        ASSERT_EQ(Do(player, Kind::Dig, Ground(px + side * 2.5f, 97.0f)), Result::Done);
         EXPECT_EQ(ready(player), bare) << "worn out, no better than hands";
         EXPECT_EQ(Packs().Of(SessionBodyKey(player).id).slots[0].item_id, "digging_stick")
             << "and still there";
@@ -1206,7 +1207,7 @@ protected:
         ASSERT_EQ(Ask("break-log"), Result::Done);
         ASSERT_EQ(InPack(1), (Counts{{"stick", 3}, {"stone", 1}}));
         ASSERT_EQ(Ask("peel-stick"), Result::Done);
-        ASSERT_EQ(InPack(1), (Counts{{"bark-strip", 2}, {"stick", 2}, {"stone", 1}}));
+        ASSERT_EQ(InPack(1), (Counts{{"bark_strip", 2}, {"stick", 2}, {"stone", 1}}));
         ASSERT_EQ(Ask("twist-fibre"), Result::Done);
         ASSERT_EQ(InPack(1), (Counts{{"fibre", 3}, {"stick", 2}, {"stone", 1}}));
     }
@@ -1223,7 +1224,7 @@ TEST_F(SessionFirstToolTest, OneLogFromAChestIsEnoughForAKnifeAndPeelingWithItIs
     const auto before = Packs().Of(SessionBodyKey(1).id);
     ASSERT_EQ(Ask("peel-stick-with-knife"), Result::Done);
     const auto quick = Wait(1) - session->GetSimulationTickCount();
-    EXPECT_EQ(InPack(1), (Counts{{"bark-strip", 2}, {"fibre", 2}, {"knife", 1}}));
+    EXPECT_EQ(InPack(1), (Counts{{"bark_strip", 2}, {"fibre", 2}, {"knife", 1}}));
     std::uint32_t before_condition = 0, after_condition = 0;
     for (const auto& stack : before.slots)
         before_condition += stack.item_id == "knife" ? stack.state.condition : 0u;
@@ -1329,6 +1330,9 @@ TEST_F(SessionActionsTest, AWaitingDropKeepsItsPlaceAgainstNewSpawns) {
         ASSERT_TRUE(Tick());
     }
     ASSERT_TRUE(full);
+    ASSERT_TRUE(session->TakeGroundObject(session->GetGroundObjects().objects().rbegin()->first));
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick());
     session->GetSimulationEventBus().publish(
         session->GetSimulationTickCount() + 2,
         "ground.spawned",
@@ -1476,9 +1480,8 @@ TEST_F(SessionActionsTest, CustodyFullQueueMakesBoundedProgressWithoutBlockingDe
     }
     ids.push_back(carried.id);
     for (const auto id : ids) {
-        const auto held = std::ranges::count_if(Hands(2).items, [&](const auto& slot) {
-            return slot && slot->id == id;
-        });
+        const auto held = std::ranges::count_if(
+            Hands(2).items, [&](const auto& slot) { return slot && slot->id == id; });
         EXPECT_EQ(std::ranges::count(remaining, id) + held + (ground.find(id) != nullptr), 1);
     }
 }
@@ -1728,11 +1731,13 @@ protected:
         return Drop(Ground(101.0f, 102.0f));
     }
     void RefuseLegacyCheckpoint(const char* reason) {
-        session->SetItems(items);
         ASSERT_EQ(items->FindByType(7), nullptr);
+        // Capture from the legacy producer before re-applying the installed catalogue.
+        session->SetItems(nullptr);
         RuntimeCheckpointReport report;
         std::string checkpoint;
         const auto captured = RuntimeCheckpoint::Capture(*session, report);
+        session->SetItems(items);
         ASSERT_TRUE(captured) << report.error;
         ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
         SessionPlayers joined;
@@ -1804,8 +1809,8 @@ TEST_F(HarvestedItemsTest, AnUnknownSlotRefusesTheSaveAndCheckpoint) {
         saved.members.members.push_back({.player = entry.player, .epoch = entry.epoch});
     std::string error;
     const auto text = EncodeSessionRecord(saved, SessionCredential{});
-    ASSERT_TRUE(AdmitSessionRecord(text, nullptr, error)) << error;
-    EXPECT_FALSE(AdmitSessionRecord(text, items.get(), error));
+    ASSERT_TRUE(AdmitSessionRecord(text, error, true, nullptr)) << error;
+    EXPECT_FALSE(AdmitSessionRecord(text, error, true, items.get()));
     EXPECT_NE(error.find("unknown carried item type"), std::string::npos) << error;
     ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("module restore refused: actions"));
     SessionPlayers reopened;
@@ -1826,8 +1831,8 @@ TEST_F(HarvestedItemsTest, AnUnknownWaitingDropRefusesTheSaveAndCheckpoint) {
     players.Save(record);
     const auto text = EncodeSessionRecord(record, SessionCredential{});
     std::string error;
-    ASSERT_TRUE(AdmitSessionRecord(text, nullptr, error)) << error;
-    EXPECT_FALSE(AdmitSessionRecord(text, items.get(), error));
+    ASSERT_TRUE(AdmitSessionRecord(text, error, true, nullptr)) << error;
+    EXPECT_FALSE(AdmitSessionRecord(text, error, true, items.get()));
     EXPECT_NE(error.find("unknown carried item type"), std::string::npos) << error;
     ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("module restore refused: actions"));
 }
@@ -2474,13 +2479,13 @@ TEST_F(SessionCookingTest, AVisitorFeedsTheFireFromThePackAndEveryRefusalKeepsTh
     ASSERT_NO_FATAL_FAILURE(Carry(2, "stone"));
     EXPECT_EQ(Tend(2, at, HearthAction::Give), Result::NotAccepted) << "a stone is no fuel or food";
     EXPECT_TRUE(Hands(2).items[0]) << "and it stays with the player";
-    ASSERT_NO_FATAL_FAILURE(Carry(1, "raw-fish"));
-    ASSERT_EQ(Count("raw-fish"), 1u);
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "wild-root"));
+    ASSERT_EQ(Count("wild-root"), 1u);
     const auto before = Fires().Find(1)->cook;
 
-    // The embers take roots only. Place 4 does not exist. Nothing but a give names a place, and
-    // nothing at all may sit in the bits above the place.
-    EXPECT_EQ(Tend(1, at, HearthAction::Give, 2), Result::NotAccepted);
+    // The spit takes fish only (refuses wild-root). Place 4 does not exist. Nothing but a give
+    // names a place, and nothing at all may sit in the bits above the place.
+    EXPECT_EQ(Tend(1, at, HearthAction::Give, 1), Result::NotAccepted);
     EXPECT_EQ(Tend(1, at, HearthAction::Give, luminumbra::game::kCookPlaces + 1),
               Result::Unsupported);
     EXPECT_EQ(Do(1, Kind::TendFire, at, Subject(1, HearthAction::Give) | 1u << 24),
@@ -2496,6 +2501,8 @@ TEST_F(SessionCookingTest, AVisitorFeedsTheFireFromThePackAndEveryRefusalKeepsTh
     slot->state = fresh;
     EXPECT_EQ(Fires().Find(1)->cook, before);
     ASSERT_TRUE(Hands(1).items[0]) << "a refusal keeps the food";
+    slot.reset();
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "raw-fish"));
     EXPECT_EQ(Count("raw-fish"), 1u);
 
     // The spit takes it, and the pack is empty.
@@ -2537,10 +2544,10 @@ TEST_F(SessionCookingTest, TwoPlayersGivingToTheSamePlaceInOneTickLoseAndDoubleN
     ASSERT_NO_FATAL_FAILURE(Hold(1, "raw-fish"));
     ASSERT_NO_FATAL_FAILURE(Hold(2, "raw-fish"));
     ASSERT_EQ(Count("raw-fish"), 2u);
-    // Both asked while the spit was free, so both are told yes; only one place is there.
+    // Both asked while the spit was free; only the accepted hand reservation settles as Done.
     ASSERT_NO_FATAL_FAILURE(BothAsk(at, Subject(1, HearthAction::Give, 1)));
     EXPECT_EQ(Hands(1).last_result, Result::Done);
-    EXPECT_EQ(Hands(2).last_result, Result::Done);
+    EXPECT_EQ(Hands(2).last_result, Result::Unavailable);
     for (int i = 0; i < 3; ++i)
         ASSERT_TRUE(Tick());
     EXPECT_EQ(Fires().Find(1)->cook[0].count, 1u);

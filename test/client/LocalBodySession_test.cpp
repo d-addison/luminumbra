@@ -695,9 +695,12 @@ TEST(LocalBodyHands, OnlyFreshUnconflictedGamepadPressesSpendSeeds) {
     EXPECT_EQ(step(true, false), 4);
     EXPECT_EQ(step(true, true), 3);
     EXPECT_EQ(step(true, false), 3);
-    luminumbra::core::SystemConfig saved;
-    saved.user().pad_binds["Pack"] = "RightBumper+Y";
-    pad.SetBindings(client::App::ResolvePadBindings(saved));
+    auto conflicting = Luminumbra::Client::Input::GamepadBindings::Defaults();
+    conflicting.Bind(InputAction::Pack, GamepadButton::Y, GamepadButton::RightBumper);
+    pad.SetBindings(conflicting);
+    // SetBindings quarantines buttons already held; release and re-press the modifier.
+    EXPECT_EQ(step(false, false), 3);
+    EXPECT_EQ(step(true, false), 3);
     EXPECT_EQ(step(true, true), 3);
     EXPECT_TRUE(host.DeviceHeld(InputAction::Pack));
     EXPECT_EQ(session.GetGroundObjects().size(), 2u);
@@ -1614,8 +1617,7 @@ public:
     bool SupportsActions() const override {
         return true;
     }
-    void Prepare(client::App::FigurePlay& play,
-                 luminumbra::animation::Pose&) const override {
+    void Prepare(client::App::FigurePlay& play, luminumbra::animation::Pose&) const override {
         ++preparations;
         play.actions = std::make_unique<client::App::ActionPlayback>();
     }
@@ -3252,33 +3254,36 @@ TEST(OwnBodyTest, PresentReloadAndResetSessionCleanlyTeardownSceneAndView) {
     EXPECT_EQ(livePlayers, 0u);
 
     // Another renderable frame on the same scene starts fresh at sequence 1 on the reloaded figure.
-    const auto reloaded = models.Acquire("fixture", client::CharacterRole::Player);
-    ASSERT_NE(reloaded, nullptr);
-    action.current = {"tool", "chop", 1};
-    action.progress = 0.60f;
-    own.Present(scene,
-                pipeline,
-                models,
-                "fixture",
-                *world.player(),
-                0.016f,
-                false,
-                client::CharacterRole::Player,
-                &action);
-    ASSERT_TRUE(own.Shown());
-    ASSERT_NE(pipeline.selected_body_view(), entt::entity{entt::null});
-    ASSERT_NE(own.Action(), nullptr);
-    EXPECT_EQ(own.Action()->count, 3u);
-    for (auto entity : scene.view<const anim::AnimationPlayerComponent>()) {
-        const auto& player = scene.get<const anim::AnimationPlayerComponent>(entity);
-        ASSERT_EQ(player.skeleton, &reloaded->skeleton());
-        EXPECT_EQ(player.skeleton->morph.count, reloaded->skeleton().morph.count);
-        ++livePlayers;
+    std::weak_ptr<const client::CharacterFigure> second;
+    {
+        const auto reloaded = models.Acquire("fixture", client::CharacterRole::Player);
+        ASSERT_NE(reloaded, nullptr);
+        second = reloaded;
+        action.current = {"tool", "chop", 1};
+        action.progress = 0.60f;
+        own.Present(scene,
+                    pipeline,
+                    models,
+                    "fixture",
+                    *world.player(),
+                    0.016f,
+                    false,
+                    client::CharacterRole::Player,
+                    &action);
+        ASSERT_TRUE(own.Shown());
+        ASSERT_NE(pipeline.selected_body_view(), entt::entity{entt::null});
+        ASSERT_NE(own.Action(), nullptr);
+        EXPECT_EQ(own.Action()->count, 3u);
+        for (auto entity : scene.view<const anim::AnimationPlayerComponent>()) {
+            const auto& player = scene.get<const anim::AnimationPlayerComponent>(entity);
+            ASSERT_EQ(player.skeleton, &reloaded->skeleton());
+            EXPECT_EQ(player.skeleton->morph.count, reloaded->skeleton().morph.count);
+            ++livePlayers;
+        }
+        EXPECT_EQ(livePlayers, 1u);
     }
-    EXPECT_EQ(livePlayers, 1u);
 
     // Hide also tears down entity and view before releasing a superseded figure.
-    std::weak_ptr<const client::CharacterFigure> second = reloaded;
     ASSERT_TRUE(models.ReloadPack(temp.path, errors)) << (errors.empty() ? "" : errors.front());
     EXPECT_FALSE(second.expired());
     own.Hide(scene, pipeline);

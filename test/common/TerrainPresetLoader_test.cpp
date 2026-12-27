@@ -364,6 +364,7 @@ TEST(TerrainPresetLoaderTest, SnapshotReaderSuppliesEveryDependencyAndRefusesPar
     const auto data_root = root / "data";
     // This revision-seven fixture reads only the historical table.
     fs::remove(data_root / "common/atlas_biomes.json");
+    fs::remove(data_root / "common/atlas_biomes_verdant.json");
     const auto species = data_root / "common/creatures/species/fixture.json";
     fs::create_directories(species.parent_path());
     {

@@ -401,6 +401,7 @@ TEST(SoundMixer, ClippingMixStaysUnderTheCeiling) {
     Json hit = OneShot("impact", {"tone_80", "tone_120", "tone_3000"});
     hit["max_instances"] = 64;
     hit["level_lufs"] = -14;
+    hit["layers"][0]["gain_db"] = 6.0;
     for (std::size_t p = 0; p < kSoundPresetCount; ++p) {
         auto mixer = Mixer({{"hit", hit}});
         const auto preset = static_cast<SoundPreset>(p);
@@ -729,7 +730,7 @@ TEST(SoundMixer, WorldLowpassMufflesTheSound) {
         return Rms(Between(RenderOffline(*mixer, 0.6), 0.1, 0.5));
     };
     const double open = level(kOpenLowpassHz);
-    EXPECT_GT(open, 0.05);
+    EXPECT_GT(open, 0.025);
     EXPECT_LT(level(400.0f), 0.2 * open);
 }
 

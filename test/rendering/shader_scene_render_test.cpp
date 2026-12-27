@@ -88,8 +88,9 @@ protected:
         ASSERT_NE(gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)), 0);
         ASSERT_NE(glGetString(GL_RENDERER), nullptr);
         const std::string renderer(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-        if (RequiresSoftwareRenderer())
+        if (RequiresSoftwareRenderer()) {
             ASSERT_NE(renderer.find("llvmpipe"), std::string::npos) << renderer;
+        }
         RecordProperty("renderer", renderer);
         glDisable(GL_DITHER);
         glDisable(GL_BLEND);

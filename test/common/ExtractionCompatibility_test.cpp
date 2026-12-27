@@ -179,12 +179,14 @@ void RecordPopulatedTick(Luminumbra::ExecutionTrace& trace, bool regions) {
             "agents.scent",
             "agents.locomotion"});
     record("Creatures",
-           {"creatures.brain",
+           {"hunters.decide",
+            "creatures.brain",
             "creatures.seek_mates",
             "creatures.steering",
             "creatures.survival",
             "creatures.physics",
             "needs.apply",
+            "health.apply",
             "bodies.step",
             "creatures.mating"});
     if (regions)
@@ -208,8 +210,10 @@ void RecordPopulatedTick(Luminumbra::ExecutionTrace& trace, bool regions) {
     record("Completion",
            {"danger.complete",
             "hearths.burn",
+            "hunters.after_step",
             "loose_props.step",
             "needs.advance",
+            "health.advance",
             "water.regional",
             "creatures.cleanup",
             "regions.complete",

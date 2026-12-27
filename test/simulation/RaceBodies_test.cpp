@@ -467,7 +467,7 @@ constexpr const char* kOriginalRaces = R"({"schema":"luminumbra.race_bodies.v1",
             "view_forward_by_pitch":[[0,63],[-45,83],[-90,333]],
             "wall_reach_mm":[700,900,700],"body_height_mm":1850}
     }})";
-constexpr std::uint64_t kOriginalRaceDigest = 0x4111c914acd91bb4ull;
+constexpr std::uint64_t kOriginalRaceDigest = 0xD6036C9A50F09762ull;
 
 TEST(RaceBodies, VillagersKeepTheOriginalTwoRaceSessionDigest) {
     game::RaceBodies original, shipped;

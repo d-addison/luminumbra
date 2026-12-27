@@ -369,8 +369,9 @@ TEST(BodySoundCourse, RecordedSupportAndStrideBoundariesOwnTheContactTick) {
         }
         EXPECT_GT(steps, 0);
         EXPECT_EQ(jumps, station.name == "flat" ? 1 : 0);
-        if (station.name == "flat" || station.name == "ledge")
+        if (station.name == "flat" || station.name == "ledge") {
             EXPECT_EQ(landings, 1);
+        }
     }
 }
 

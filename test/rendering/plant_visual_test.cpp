@@ -680,7 +680,7 @@ TEST_F(PlantVisualTest, ToggleLeavesFieldsGrazingAndReplayHashesIdentical) {
         reg.get<C::GrazeableComponent>(plant).biomass = 0.295f;
         reg.emplace<C::SoilFeederComponent>(plant);
         reg.emplace<C::WaterSourceComponent>(plant).output = 80;
-        const auto grazer = reg.create();
+        const auto grazer = Luminumbra::simulation::CreateSimulationParticipant(reg);
         auto& creature = reg.emplace<C::CreatureComponent>(grazer);
         creature.is_predator = false;
         creature.hunger = 0.8f;

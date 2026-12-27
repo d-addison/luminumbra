@@ -643,10 +643,11 @@ TEST_F(HudPadTest, SeedsPlantAndTendARipeCropAndTheHudFollowsTheLastDevice) {
     const auto crop = Farm::FarmingController::NearestPlant(registry, {100.0f, 0.0f, 97.0f}, 0.1f);
     ASSERT_TRUE(crop != entt::null);
     busy = false;
-    registry.patch<Components::PlantGrowthComponent>(crop, [](Components::PlantGrowthComponent& value) {
-        value.stage = static_cast<std::uint8_t>(Components::PlantStage::Mature);
-        value.stress_points = 1000;
-    });
+    registry.patch<Components::PlantGrowthComponent>(
+        crop, [](Components::PlantGrowthComponent& value) {
+            value.stage = static_cast<std::uint8_t>(Components::PlantStage::Mature);
+            value.stress_points = 1000;
+        });
     const auto& growth = registry.get<Components::PlantGrowthComponent>(crop);
     const auto before = growth.tended;
     press(Button::RightBumper, true);
@@ -1055,9 +1056,13 @@ TEST_F(HudKeyboardTest, TheDpadWalksThePlacesOfAChest) {
         EXPECT_EQ(app.hud.containerOpen, 0u);
         game_state->containerScreen.Leave(hands);
         requests.clear();
-        EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
-        EXPECT_TRUE(SampleDrop(GLFW_PRESS));
-        EXPECT_FALSE(SampleDrop(GLFW_RELEASE));
+        const auto host_drop = [&](int action) {
+            DropKey(action);
+            return host->Commands().TakeSeedDrops() == 1;
+        };
+        EXPECT_FALSE(host_drop(GLFW_RELEASE));
+        EXPECT_TRUE(host_drop(GLFW_PRESS));
+        EXPECT_FALSE(host_drop(GLFW_RELEASE));
     }
     bindings.localBody = nullptr;
 }

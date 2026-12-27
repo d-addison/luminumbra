@@ -12,6 +12,7 @@
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/net/SessionJoin.h"
 #include "luminumbra_common/persistence/ComponentMember.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/PlantDiseaseSystem.h"
@@ -326,18 +327,20 @@ void ResidentWorldTest::EditWiderThanTheRoute(bool fill) {
                 person.position_mm[0], person.position_mm[1], person.position_mm[2] + along};
             const auto ground = session->GroundBelowMm({at[0], at[1] + 12000, at[2]});
             ASSERT_TRUE(ground) << person.id;
-            if (fill)
+            if (fill) {
                 ASSERT_GT(*ground, at[1] + 200) << person.id << " " << along;
-            else
+            } else {
                 ASSERT_LT(*ground, at[1] - 200) << person.id << " " << along;
+            }
         }
         const auto ground = *TopGround(*session, person);
         const auto x = static_cast<float>(person.position_mm[0]) / 1000;
         const auto z = static_cast<float>(person.position_mm[2]) / 1000;
-        if (!fill)
+        if (!fill) {
             ASSERT_GT(static_cast<float>(ground) / 1000,
                       session->GetWorldSystem()->WaterLevelAt(x, z))
                 << "the hole must stay dry for the test to mean anything";
+        }
     }
     for (std::uint64_t i = 0; i < 2 * Residents::kRetryTicks; ++i)
         ASSERT_TRUE(Tick());
@@ -450,8 +453,9 @@ TEST_F(ResidentWorldTest, AnAnimalThatRunsAtAResidentIsStoppedBeforeIt) {
             return Support::AdvanceSession(game, bodies, crowd, record);
         };
         Run run;
-        if (!with_residents)
+        if (!with_residents) {
             EXPECT_TRUE(step({Support::Arrival(kOwn, Support::StandingEye(game, 100, 100))}));
+        }
         auto& registry = game.GetRegistry();
         const auto make = [&](float behind, bool predator) {
             const auto entity = registry.create();
@@ -611,6 +615,7 @@ TEST_F(ResidentWorldTest, ABodyThatCameToRestAgainstAnIdleResidentCanEnterTheWor
                                      static_cast<float>(state.position_mm[1]),
                                      static_cast<float>(state.position_mm[2])) /
                     1000.0f;
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
     std::string error;
     EXPECT_TRUE(session->ProbeBodySpawn(at + Luminumbra::Vec3(0.0f, 1.8f * 0.95f, 0.0f), error))
         << error;
@@ -726,8 +731,10 @@ TEST_F(ResidentWorldTest, IncompleteUnknownAndImpossibleRecordsAreRefusedBeforeP
     const auto save = root.path() / "bad";
     ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
     *block = bad;
-    const auto member = save / Luminumbra::Persistence::kComponentStatePath;
-    std::ofstream(member, std::ios::binary) << Luminumbra::EncodeComponentBlocks(blocks);
+    ASSERT_TRUE(Luminumbra::Persistence::WorldSaveService::write_member_bytes(
+        save,
+        Luminumbra::Persistence::kComponentStatePath,
+        Luminumbra::EncodeComponentBlocks(blocks)));
     SessionPlayers reader;
     auto loaded = Fresh(reader);
     ASSERT_NO_FATAL_FAILURE(BindOwners(*loaded, save));

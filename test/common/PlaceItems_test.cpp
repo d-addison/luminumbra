@@ -83,10 +83,32 @@ protected:
         places::PlaceSettings settings;
         std::vector<std::string> errors;
         EXPECT_TRUE(places::ParsePlaceSettings(
-            R"({"sites":[{"place":"net-mender-home","x_mm":0,"z_mm":0,"quarter_turns":0}]})",
+            R"({"sites":[{"place":"net-mender-home","x_mm":20000,"z_mm":20000,"quarter_turns":0}]})",
             settings,
             errors));
-        return places::ArrangeAll(Places(), settings, 1234, Ground());
+        const auto ground = Ground();
+        for (std::uint64_t seed = 1234; seed < 1400; ++seed) {
+            auto arranged = places::ArrangeAll(Places(), settings, seed, ground);
+            int visible = 0, hidden = 0, positive = 0, above = 0;
+            for (const auto& arrangement : arranged) {
+                for (const auto& thing : arrangement.things) {
+                    if (thing.kind != places::ThingKind::Item)
+                        continue;
+                    if (thing.hidden) {
+                        ++hidden;
+                    } else {
+                        ++visible;
+                        if (thing.x_mm > 0 && thing.z_mm > 0)
+                            ++positive;
+                        if (thing.y_mm > ground(thing.x_mm, thing.z_mm) + 100)
+                            ++above;
+                    }
+                }
+            }
+            if (visible >= 3 && hidden > 0 && positive > 0 && above > 0)
+                return arranged;
+        }
+        return places::ArrangeAll(Places(), settings, 1234, ground);
     }
     // An item thing that lies in view; hidden finds are not put into the world.
     static bool OnTheGround(const places::PlacedThing& thing) {

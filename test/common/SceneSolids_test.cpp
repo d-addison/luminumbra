@@ -427,7 +427,7 @@ TEST(SceneSolidsTest, DuplicateIdsAreRemovedByPoseAndInsertedInRebuildOrder) {
     // Removing a visible trunk promotes the next pose that was outside the cut.
     ASSERT_EQ(incremental.ChangeGrown(std::array{small}, {}), 1u);
     EXPECT_EQ(incremental.grown_change().bounds.size(), 2u); // removed and promoted
-    more.pop_back(); // the first entry before the reversal
+    more.pop_back();                                         // the first entry before the reversal
     full.SetGrown(more);
     const auto promoted = incremental.column(0, 0, nullptr);
     ASSERT_TRUE(promoted);
@@ -948,14 +948,15 @@ TEST(SceneSolidsTest, AnAnimalBoxedInByRockStillPromotesWhereASpotIsOnlyTakenByS
         if (x != 0 || z != 0)
             return poses;
         std::uint64_t id = 1;
-        for (int i = 1; i <= 15; ++i)
-            for (int j = 1; j <= 15; ++j) {
+        // 5x5 = 25 scaled trunks covering the full 16x16 column, within kMaxSceneryPerColumn (32).
+        for (const int i : {2, 5, 8, 11, 14})
+            for (const int j : {2, 5, 8, 11, 14}) {
                 const float px = static_cast<float>(i) + 0.5f, pz = static_cast<float>(j) + 0.5f;
                 poses.push_back({id++,
                                  SceneSolids::TreeShape(0),
                                  {px, world->GetTerrainHeightAt(px, pz), pz},
                                  0,
-                                 1});
+                                 3.0f});
             }
         return poses;
     }));
@@ -1829,8 +1830,8 @@ TEST_F(SolidSessionTest, PlantChangesKeepEveryWorldAlikeAndOneThatJoins) {
     }
     ASSERT_NO_FATAL_FAILURE(tick());
     const auto moved = GrownTrunks(a.GetRegistry());
-    ASSERT_TRUE(std::ranges::any_of(
-        moved, [&](const GrownTrunk& trunk) { return trunk.base == vacancy; }));
+    ASSERT_TRUE(
+        std::ranges::any_of(moved, [&](const GrownTrunk& trunk) { return trunk.base == vacancy; }));
 
     // An arrival will use the spot vacated by an unreported move between ticks.
     const Vec3 shift{0, 0, 2};
@@ -1888,8 +1889,9 @@ TEST_F(SolidSessionTest, PlantChangesKeepEveryWorldAlikeAndOneThatJoins) {
         ASSERT_TRUE(b.BodyRoster().Find(SessionBodyKey(1)));
         EXPECT_EQ(State(*host), State(*guest));
         EXPECT_EQ(State(*host), arrival->ledger.state());
-        if (i == 0)
+        if (i == 0) {
             EXPECT_LT(Side(State(*host), {feet, 0}), 0.1f);
+        }
         compare(c);
         ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(c));
         ASSERT_FALSE(Hash(c).empty());

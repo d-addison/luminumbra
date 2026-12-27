@@ -162,7 +162,7 @@ void CheckAdmission(Runner& runner, Peer& peer, const body::ContinuationPlan& sp
     EXPECT_EQ(identity.body_digest,
               "9aac3ae92129361bf3e46d213232354e911cc95d716803da6198efb3a2ebef3a");
     EXPECT_EQ(identity.module_digest,
-              "6a17541f71c42cbd38b796356a07008f0929f322f39698a1f0a2d781c6f0e91a");
+              "2f896a9ee192a6648a2332ac9e23cd6fac79632475823d4b87b4c23d86dd2115");
     EXPECT_EQ(identity.body_digest, spawn.profile->authority_sha256);
     EXPECT_EQ(identity.rig_digest, body::Sha256Hex(aim_fixture::kRig));
     EXPECT_EQ(identity.module_digest, body::ContinuationModuleDigest(spawn));
@@ -299,6 +299,7 @@ TEST(ServerWorldComponents, AttachedClientsReceiveWhatTheTickLeaves) {
         result.version = 1;
         result.required = true;
         result.state = &values;
+        result.max_record_bytes = ComponentCodec::kMaxRecordBytes;
         result.encode =
             [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
                 const auto& own = *static_cast<const Warmth*>(state);

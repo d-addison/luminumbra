@@ -22,12 +22,16 @@ using namespace Luminumbra::TestSupport::Health;
 
 class BodyHealthEdges : public BodyHealthWorld {
 protected:
+    static std::uint32_t StoneType() {
+        return Shipped()->FindByContainerId("stone")->type;
+    }
     // Fills the ground of the whole world, some way off.
     static void FillGround(GameSession& game, const std::function<bool()>& tick) {
         const Vec3 at = Support::StandingEye(game, 118.0f, 100.0f);
+        const auto stone = StoneType();
         for (int round = 0; round < 40; ++round) {
             bool any = false;
-            while (game.SpawnGroundObject(7, at, 0, 0) != 0)
+            while (game.SpawnGroundObject(stone, at, 0, 0) != 0)
                 any = true;
             if (!any)
                 return;
@@ -38,8 +42,9 @@ protected:
     void FillGround() {
         FillGround(*session, [&] { return Tick(); });
         ASSERT_FALSE(HasFatalFailure());
+        const auto stone = StoneType();
         while (session->SpawnGroundObject(
-                   7, Support::StandingEye(*session, 118.0f, 100.0f), 0, 0) != 0) {}
+                   stone, Support::StandingEye(*session, 118.0f, 100.0f), 0, 0) != 0) {}
     }
     std::vector<SessionInput> Guard(std::uint64_t player, bool raise) const {
         if (raise)
@@ -55,11 +60,11 @@ protected:
     void WearGuard(std::uint64_t player) {
         for (int i = 0; i < 12; ++i)
             ASSERT_TRUE(Tick({}, Guard(player, i == 0)));
-        for (int i = 0; i < 200 && State(player).stamina >= 400; ++i) {
+        for (int i = 0; i < 200 && State(player).stamina >= 360; ++i) {
             ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, Bite(player, 1000 + i)));
             ASSERT_TRUE(Tick({}, Guard(player, false)));
         }
-        ASSERT_LT(State(player).stamina, 400u);
+        ASSERT_LT(State(player).stamina, 360u);
         ASSERT_NE(Melee(player).guard, 0u);
         ASSERT_EQ(Melee(player).broken, 0u);
     }
@@ -408,7 +413,7 @@ TEST_F(BodyHealthEdges, FrontalHunterCannotReportARearHitToBypassGuard) {
 
 TEST_F(BodyHealthEdges, CaptureAndSaveRefusePendingStrikesAndWorldResetClearsThem) {
     const auto bite = Bite(2, 970);
-    (void)Support::Hunter(*session, bite);
+    const auto hunter = Support::Hunter(*session, bite);
     ASSERT_TRUE(session->StrikeAvatar(bite));
 
     // Capturing or saving before the queued strike executes must be refused so the
@@ -422,6 +427,7 @@ TEST_F(BodyHealthEdges, CaptureAndSaveRefusePendingStrikesAndWorldResetClearsThe
 
     // Once the tick executes the strike, capture succeeds and host/guest agree.
     ASSERT_TRUE(Tick());
+    session->GetRegistry().destroy(hunter);
     EXPECT_LT(Health(2).health, kFullHealth);
     EXPECT_FALSE(Snapshot().empty());
     ASSERT_NO_FATAL_FAILURE(Together(2));
@@ -445,13 +451,13 @@ TEST_F(BodyHealthEdges, StrikesOfOneTickMeetTheSameBodyInAnyOrder) {
     heavy.closing_mm_s = 9'000;
     const auto light = Bite(2, 902);
     ASSERT_NO_FATAL_FAILURE(Together(20, [&](int i, GameSession& host, GameSession& guest) {
-        if (i == 1) {
+        if (i == 0) {
             for (const auto& strike : {heavy, light})
                 EXPECT_TRUE(Luminumbra::TestSupport::VisitAndStrike(host, strike));
             for (const auto& strike : {light, heavy})
                 EXPECT_TRUE(Luminumbra::TestSupport::VisitAndStrike(guest, strike));
         }
-        if (i == 2) {
+        if (i == 1) {
             const auto& impacts = host.BodyCombat().impacts;
             EXPECT_EQ(impacts.size(), 2u);
             if (impacts.size() == 2) {
@@ -462,7 +468,7 @@ TEST_F(BodyHealthEdges, StrikesOfOneTickMeetTheSameBodyInAnyOrder) {
                 EXPECT_GT(impacts[1].damage, 0u);
             }
         }
-        return i < 2 ? Next({}, Guard(2, false)) : Next();
+        return i < 1 ? Next({}, Guard(2, false)) : Next();
     }));
 }
 
@@ -697,17 +703,32 @@ TEST_F(BodyHealthEdges, RepeatedDeadMovementPacketIsRefusedAfterReturn) {
     const auto packet = EncodeSessionIntents({&command, 1});
     ASSERT_TRUE(Tick({}, {{2, packet}}));
     ASSERT_FALSE(Health(2).down());
-    const auto returned_pos = State(2).position_mm;
     const auto returned_yaw = State(2).yaw;
 
-    // Replaying the identical packet on the post-return ticks must be refused.
-    ASSERT_TRUE(Tick({}, {{2, packet}}));
-    ASSERT_TRUE(Tick({}, {{2, packet}}));
+    // Replaying the identical packet on the post-return ticks must be refused: the returned
+    // body matches an identical peer that receives no input at all, down to position and velocity.
+    SessionPlayers control_players;
+    RuntimeCheckpointReport report;
+    const auto snapshot = Snapshot();
+    auto control = RuntimeCheckpoint::Restore(
+        snapshot,
+        Support::SessionBodyWorld(root.root_string(), jobs, control_players, {}, WithItems),
+        root.path(),
+        report);
+    ASSERT_TRUE(control) << report.error;
+    std::string error;
+    ASSERT_TRUE(control_players.BindRestored(control->session(), error)) << error;
+    for (int i = 0; i < 2; ++i) {
+        const auto empty = Next();
+        ASSERT_TRUE(Tick({}, {{2, packet}}));
+        ASSERT_TRUE(Support::AdvanceSession(
+            control->session(), control->avatars(), control_players, empty));
+    }
+    const auto& expected = control->session().BodyRoster().Find(SessionBodyKey(2))->ledger.state();
     EXPECT_EQ(State(2).yaw, returned_yaw);
-    EXPECT_EQ(State(2).velocity_mm_s[0], 0);
-    EXPECT_EQ(State(2).velocity_mm_s[2], 0);
-    EXPECT_EQ(State(2).position_mm[0], returned_pos[0]);
-    EXPECT_EQ(State(2).position_mm[2], returned_pos[2]);
+    EXPECT_EQ(State(2).velocity_mm_s, expected.velocity_mm_s);
+    EXPECT_EQ(State(2).position_mm, expected.position_mm);
+    EXPECT_EQ(State(2).ledger.last_command_sequence, command.command_sequence);
 
     // A fresh packet with a strictly higher command sequence is accepted normally.
     auto fresh_poll = SessionWalkInput(State(2), 1.0f, 0.0f);
@@ -851,7 +872,8 @@ TEST_F(BodyHealthEdges, LastTickLandingSettlesBothHandsAndPackBeforeReturn) {
 TEST_F(BodyHealthEdges, DepartureWithFullStoresKeepsEachItemThroughACheckpoint) {
     ASSERT_NO_FATAL_FAILURE(Equip(2));
     const auto hand = Hands(2).object.id;
-    const auto carried = session->SpawnGroundObject(7, avatars[1].position, 0, 0);
+    const auto stone = StoneType();
+    const auto carried = session->SpawnGroundObject(stone, avatars[1].position, 0, 0);
     ASSERT_NE(carried, 0u);
     const auto* object = session->GetGroundObjects().find(carried);
     ASSERT_NE(object, nullptr);
@@ -872,7 +894,7 @@ TEST_F(BodyHealthEdges, DepartureWithFullStoresKeepsEachItemThroughACheckpoint) 
     std::vector<GroundObject> throws;
     const auto at = Support::StandingEye(*session, 118, 100);
     for (std::size_t i = 0; i < ThrownItems::kMaxItems; ++i) {
-        auto item = session->TakeGroundObject(session->SpawnGroundObject(7, at, 0, 0));
+        auto item = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
         ASSERT_TRUE(item);
         throws.push_back(*item);
     }
@@ -949,6 +971,8 @@ TEST_F(BodyHealthEdges, RefusedDeparturesLeaveBothHandsIntact) {
 }
 
 TEST_F(BodyHealthEdges, RefusedDepartureDefersAndHostAdvancesToNextTick) {
+    session->GetWorldSystem()->EnsureSurfaceReadyNear(
+        avatars.front().position, session->GetPhysicsSystem(), 2, 2);
     SessionJoinLimits limits;
     limits.players = 4;
     WorldSessionHost host(*session, avatars, players, limits);
@@ -978,8 +1002,8 @@ TEST_F(BodyHealthEdges, RefusedDepartureDefersAndHostAdvancesToNextTick) {
     const auto held_id = session->HeldItemOf(SessionBodyKey(player))->id;
 
     const auto at = Support::StandingEye(*session, 118, 100);
-    ASSERT_NO_FATAL_FAILURE(FillGround(*session, pump));
-    while (session->SpawnGroundObject(7, at, 0, 0) != 0) {}
+    ASSERT_NO_FATAL_FAILURE(FillGround(*session, [&] { return HostTick(host); }));
+    while (session->SpawnGroundObject(StoneType(), at, 0, 0) != 0) {}
 
     const auto before = Everything(*session, &players);
     guest.client->Leave();
@@ -1011,6 +1035,8 @@ TEST_F(BodyHealthEdges, ConflictingDepartedPackRefusesSpawnAndHostAdvancesToNext
     ASSERT_EQ(session->Packs()->Pending().size(), 1u);
     EXPECT_TRUE(session->Packs()->Of(next_guest).slots.front().empty());
 
+    session->GetWorldSystem()->EnsureSurfaceReadyNear(
+        avatars.front().position, session->GetPhysicsSystem(), 2, 2);
     SessionJoinLimits limits;
     limits.players = 4;
     WorldSessionHost host(*session, avatars, players, limits);
@@ -1042,7 +1068,7 @@ TEST_F(BodyHealthEdges, DeparturesRespectPendingGroundNotifications) {
     ASSERT_NO_FATAL_FAILURE(Equip(2));
     ASSERT_FALSE(Snapshot().empty());
     const auto at = Support::StandingEye(*session, 118, 100);
-    while (session->SpawnGroundObject(7, at, 0, 0) != 0) {}
+    while (session->SpawnGroundObject(StoneType(), at, 0, 0) != 0) {}
     ASSERT_FALSE(session->CaptureGroundNotifications().events.empty());
     ASSERT_FALSE(Snapshot().empty());
     const auto before = Everything(*session);
@@ -1081,7 +1107,8 @@ TEST_F(BodyHealthEdges, FullGroundStorageSkipsTerrainSamplingForRetainedItemsAnd
     std::vector<GroundObject> items;
     items.reserve(64);
     for (std::size_t i = 0; i < 64; ++i) {
-        auto item = session->TakeGroundObject(session->SpawnGroundObject(7, at, 0, 1'000'000));
+        auto item =
+            session->TakeGroundObject(session->SpawnGroundObject(StoneType(), at, 0, 1'000'000));
         ASSERT_TRUE(item);
         items.push_back(*item);
     }
@@ -1145,7 +1172,16 @@ TEST_F(BodyHealthEdges, ANewPlayerNeverGetsTheWoundsOfAnOldOne) {
 TEST_F(BodyHealthEdges, AHandKeepsWhatAFullWorldCannotTake) {
     ASSERT_NO_FATAL_FAILURE(Equip(1));
     ASSERT_NO_FATAL_FAILURE(Equip(2));
+    const auto at = Support::StandingEye(*session, 118, 100);
+    std::vector<GroundObject> throws;
+    for (std::size_t i = 0; i < ThrownItems::kMaxItems; ++i) {
+        auto item = session->TakeGroundObject(session->SpawnGroundObject(StoneType(), at, 0, 0));
+        ASSERT_TRUE(item);
+        throws.push_back(*item);
+    }
     ASSERT_NO_FATAL_FAILURE(FillGround());
+    for (const auto& item : throws)
+        ASSERT_TRUE(session->Thrown()->Launch(2, item, {}));
     const auto before = Everything(*session);
     // One throws, and the other one dies.
     ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
@@ -1217,8 +1253,8 @@ TEST_F(BodyHealthEdges, ARestCountsForOneFire) {
 
 TEST_F(BodyHealthEdges, HealthAndFlightRecordsMustIncreaseStrictly) {
     for (int i = 0; i < 2; ++i) {
-        auto item = session->TakeGroundObject(
-            session->SpawnGroundObject(7, Support::StandingEye(*session, 118, 100), 0, 0));
+        auto item = session->TakeGroundObject(session->SpawnGroundObject(
+            StoneType(), Support::StandingEye(*session, 118, 100), 0, 0));
         ASSERT_TRUE(item);
         ASSERT_TRUE(session->Thrown()->Launch(1, *item, {}));
     }
@@ -1424,15 +1460,16 @@ TEST_F(AloneTest, ObjectBudgetAloneCanRefuseTheHandBeforeWriting) {
     ASSERT_NO_FATAL_FAILURE(Hold());
     const auto at = Support::StandingEye(*session, 118, 100);
     // Reserve valid identities first, then seed a store without generating spawn events.
+    const auto stone = Shipped()->FindByContainerId("stone")->type;
     std::vector<GroundObject> extra;
     for (int i = 0; i < 4; ++i) {
-        auto item = session->TakeGroundObject(session->SpawnGroundObject(7, at, 0, 0));
+        auto item = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
         ASSERT_TRUE(item);
         extra.push_back(*item);
     }
     for (int round = 0; round < 40; ++round) {
         bool any = false;
-        while (session->SpawnGroundObject(7, at, 0, 0) != 0)
+        while (session->SpawnGroundObject(stone, at, 0, 0) != 0)
             any = true;
         ASSERT_TRUE(Tick());
         if (!any)
@@ -1463,34 +1500,31 @@ TEST_F(AloneTest, ASaveThatCannotHoldTheHandFails) {
     ASSERT_NO_FATAL_FAILURE(Enter());
     ASSERT_NO_FATAL_FAILURE(Hold());
     ASSERT_TRUE(session->SaveWorld());
-    // What the world still has to tell about new items takes room in the save too. Each round
-    // ends with another rest of room, until one is too small for the item in the hand.
-    bool refused = false;
-    for (int round = 0; round < 60 && !refused; ++round) {
-        ASSERT_TRUE(Tick());
-        while (session->SpawnGroundObject(
-                   7, Support::StandingEye(*session, 118.0f, 100.0f), 0, 0) != 0) {}
-        const auto notifications = session->CaptureGroundNotifications();
-        ASSERT_FALSE(notifications.events.empty());
-        auto with_hand = session->GetGroundObjects();
-        ASSERT_TRUE(with_hand.fits_file_budget(notifications));
-        auto hand = *session->HeldItemOf(kMe);
-        hand.flags = GroundObject::kHeld;
-        ASSERT_TRUE(with_hand.insert(hand));
-        refused = !with_hand.fits_file_budget(notifications);
-        if (refused) {
-            const auto target = root.path() / "no-room";
-            WorldStateSaveReport report;
-            EXPECT_FALSE(session->SaveWorldStateTo(target, &report, true));
-            EXPECT_EQ(report.work, Luminumbra::Persistence::SaveWorkCounts{});
-            EXPECT_FALSE(std::filesystem::exists(target));
-            EXPECT_NE(session->HeldItemOf(kMe), nullptr);
-        }
-        const auto& items = session->GetGroundObjects().objects();
-        for (int i = 0; i < 40 && !items.empty(); ++i)
-            ASSERT_TRUE(session->TakeGroundObject(items.begin()->first));
-    }
-    ASSERT_TRUE(refused);
+    // What the world still has to tell about new items takes room in the save too. Normal
+    // spawns reserve space for the held item; seed one extra item directly so the store fits
+    // the notification budget alone, while adding the held item exceeds it.
+    const auto at = Support::StandingEye(*session, 118.0f, 100.0f);
+    const auto stone = Shipped()->FindByContainerId("stone")->type;
+    auto extra = session->TakeGroundObject(session->SpawnGroundObject(stone, at, 0, 0));
+    ASSERT_TRUE(extra);
+    ASSERT_TRUE(Tick());
+    while (session->SpawnGroundObject(stone, at, 0, 0) != 0) {}
+    const auto notifications = session->CaptureGroundNotifications();
+    ASSERT_FALSE(notifications.events.empty());
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    ASSERT_TRUE(ground.insert(*extra, 0));
+    ASSERT_TRUE(ground.fits_file_budget(notifications));
+    auto with_hand = ground;
+    auto hand = *session->HeldItemOf(kMe);
+    hand.flags = GroundObject::kHeld;
+    ASSERT_TRUE(with_hand.insert(hand));
+    ASSERT_FALSE(with_hand.fits_file_budget(notifications));
+    const auto target = root.path() / "no-room";
+    WorldStateSaveReport report;
+    EXPECT_FALSE(session->SaveWorldStateTo(target, &report, true));
+    EXPECT_EQ(report.work, Luminumbra::Persistence::SaveWorkCounts{});
+    EXPECT_FALSE(std::filesystem::exists(target));
+    EXPECT_NE(session->HeldItemOf(kMe), nullptr);
     ASSERT_TRUE(Tick());
     EXPECT_TRUE(session->SaveWorld()) << "with room for it again";
 }

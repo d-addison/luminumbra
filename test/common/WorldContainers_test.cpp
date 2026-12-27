@@ -2474,11 +2474,11 @@ TEST_F(WorldContainersTest, FoodGoesFromTheHandOntoTheFireAndAFailureLosesNothin
               HearthRefusal::NoHearth);
     EXPECT_NE(Held(1), nullptr);
 
-    // Without an explicit place it goes to the pot, which still takes half a stew.
+    // Without an explicit place it goes to the embers, which dry raw fish while the spit is busy.
     ASSERT_TRUE(fires->GiveFromHand(*session, key, 1, at, 0).ok());
     ASSERT_TRUE(Wait(2));
     EXPECT_EQ(Held(1), nullptr);
-    EXPECT_EQ(fires->Find(1)->cook[2].count, 1u);
+    EXPECT_EQ(fires->Find(1)->cook[1].count, 1u);
 
     // The last thing put on comes back to the free hand, as the food that went on.
     ASSERT_TRUE(fires->CollectToHand(*session, key, 1, at).ok());
@@ -2486,7 +2486,7 @@ TEST_F(WorldContainersTest, FoodGoesFromTheHandOntoTheFireAndAFailureLosesNothin
     ASSERT_NE(Held(1), nullptr);
     EXPECT_EQ(Held(1)->type, fish);
     EXPECT_EQ(fires->Find(1)->cook[0].count, 0u);
-    EXPECT_EQ(fires->Find(1)->cook[2].count, 1u);
+    EXPECT_EQ(fires->Find(1)->cook[1].count, 1u);
     EXPECT_TRUE(session->GetGroundObjects().objects().empty())
         << "one fish in the hand and one on the fire: none lies about";
 }

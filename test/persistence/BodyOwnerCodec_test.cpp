@@ -118,7 +118,7 @@ TEST(PlayerBodyContinuation, HeldItemKeepsSerialAndCellCharge) {
                   .charge = 0x2122,
                   .progress = 0x3132,
                   .damaged = 1,
-                  .last_turn_plus_one = 0x4142434445464748ULL};
+                  .last_turn_plus_one = 0x0041424344454648ULL};
     Scalar marked;
     ASSERT_TRUE(EncodeContinuation(input, version, marked.bytes, marked.size));
     constexpr std::size_t kExtension = 8 + 8 + 2 + 2 + 1 + 8;

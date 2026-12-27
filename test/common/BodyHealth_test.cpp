@@ -333,11 +333,13 @@ TEST_F(BodyHealthTest, GearIsNeverLostWhenTheWorldCannotHoldIt) {
     ASSERT_NO_FATAL_FAILURE(Kill(2));
     ASSERT_TRUE(Until([&] { return Health(2).gear == DeathGear::Settled; }, 30));
     EXPECT_EQ(all.All().size(), count);
-    EXPECT_EQ(session->Packs()->Of(SessionBodyKey(2).id).slots[0].count, 2u);
+    ASSERT_EQ(session->Packs()->Pending().size(), 1u);
+    EXPECT_EQ(session->Packs()->Pending().front().store.slots[0].count, 2u);
     EXPECT_EQ(Everything(*session), before) << "and the one in the hand is somewhere";
-    EXPECT_EQ(Carried(2) + session->GetGroundObjects().size(), 3u);
+    EXPECT_EQ(Carried(2) + session->GetGroundObjects().size(), 1u);
     ASSERT_TRUE(Until([&] { return !Health(2).down(); }));
-    EXPECT_EQ(session->Packs()->Of(SessionBodyKey(2).id).slots[0].count, 2u);
+    ASSERT_EQ(session->Packs()->Pending().size(), 1u);
+    EXPECT_EQ(session->Packs()->Pending().front().store.slots[0].count, 2u);
     EXPECT_EQ(Everything(*session), before);
 }
 

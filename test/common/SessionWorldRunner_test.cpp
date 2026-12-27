@@ -508,13 +508,14 @@ TEST_F(SessionPackTest, SavedItemsSurviveRecoveryAndHostReplacement) {
     auto& game = *host->Session();
     config.world_id = game.GetMetadata().worldId;
     const auto feet = host->Avatars().front().position;
-    const auto grip = game.SpawnGroundObject(7, feet, 0, 11);
+    const auto stone = game.Items()->FindByName("stone")->type;
+    const auto grip = game.SpawnGroundObject(stone, feet, 0, 11);
     ASSERT_TRUE(game.GiveGroundItem(SessionBodyKey(1), grip));
     ASSERT_NO_FATAL_FAILURE(Steps(3));
     ASSERT_NE(game.HeldItemOf(SessionBodyKey(1)), nullptr);
-    const auto ground = game.SpawnGroundObject(7, feet, 0, 22);
+    const auto ground = game.SpawnGroundObject(stone, feet, 0, 22);
     ASSERT_NE(ground, 0u);
-    const auto flight = game.SpawnGroundObject(7, feet, 0, 33);
+    const auto flight = game.SpawnGroundObject(stone, feet, 0, 33);
     const auto item = game.TakeGroundObject(flight);
     ASSERT_TRUE(item);
     ASSERT_TRUE(game.Thrown()->Launch(1, *item, {0, 4000, 1000}));
@@ -922,8 +923,9 @@ protected:
             epoch_hashes.push_back(Json::array());
             recording_after = active;
             // Input of the epoch before can never apply again, whatever it asks for.
-            if (index > 0)
+            if (index > 0) {
                 ASSERT_NO_FATAL_FAILURE(SendStale(guest->epoch() - 1, 5000));
+            }
             if (pause_ms > 0)
                 std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
             bool stale_sequence = false;
@@ -1851,9 +1853,8 @@ TEST_F(SessionWorldRunnerTest, SavedWheatSurvivesHostRestartWithoutItsProfile) {
     const auto player = guest->player();
     const auto wheat = luminumbra::foliage::SpeciesId16("wheat");
     ASSERT_TRUE(guest->Do(Kind::Plant, host->Avatars().back().position, wheat));
-    ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
-        return host->SessionActionState(player) != nullptr;
-    }));
+    ASSERT_NO_FATAL_FAILURE(
+        Steps(200, [&] { return host->SessionActionState(player) != nullptr; }));
     ASSERT_NE(host->SessionActionState(player), nullptr);
     const auto hands = *host->SessionActionState(player);
     ASSERT_EQ(hands.last_kind, Kind::Plant);

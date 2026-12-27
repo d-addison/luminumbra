@@ -440,8 +440,9 @@ TEST(BodyStepIsolation, AMotionFaultWithModulesButNoCheckpointStillIsolatesTheBo
         EXPECT_EQ(outcome->isolation,
                   posture_fault ? body::Isolation::Rolled : body::Isolation::Held);
         EXPECT_EQ(StateOf(registry, plan.victim).tick, 2U);
-        if (!posture_fault)
+        if (!posture_fault) {
             EXPECT_EQ(StateOf(registry, plan.victim).position_mm, begin);
+        }
     }
 }
 

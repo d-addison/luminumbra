@@ -148,8 +148,9 @@ TEST_F(PlayerChoicesScreenTest, OnlyWorldTypesWithAPresetAreOffered) {
         seen_marked = seen_marked || is_marked;
         const bool tagged = chip->GetInnerRML().find("preset-tag") != std::string::npos;
         EXPECT_EQ(tagged, is_marked) << id;
-        if (is_marked)
+        if (is_marked) {
             EXPECT_NE(chip->GetInnerRML().find("Experimental"), std::string::npos) << id;
+        }
     }
     EXPECT_FALSE(offered.contains("desert"));
     EXPECT_FALSE(offered.contains("frozen"));

@@ -144,10 +144,12 @@ protected:
     static std::map<std::uint64_t, decltype(Box::ItemState{}.cell)>
     CellsOf(const GameSession& game) {
         std::map<std::uint64_t, decltype(Box::ItemState{}.cell)> cells;
-        for (const auto& [name, state] : IndividualsOf(game))
-            if (state.cell.serial != 0)
+        for (const auto& [name, state] : IndividualsOf(game)) {
+            if (state.cell.serial != 0) {
                 EXPECT_TRUE(cells.emplace(state.cell.serial, state.cell).second)
                     << "cell " << state.cell.serial << " exists twice";
+            }
+        }
         return cells;
     }
     const GroundObject* Held(std::uint64_t player) const {
@@ -415,9 +417,11 @@ TEST_F(BodyPacksTest, AFullPackStillSwapsAndNeverEjectsIntoARefusedPlace) {
     const auto inside = CellState(71, 80, 6), spare = CellState(72, 15);
     HOLD_SPADE(70, inside.cell, 0);
     ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, spare));
-    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
-        if (slot != 4)
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot) {
+        if (slot != 4) {
             ASSERT_NO_FATAL_FAILURE(Give(1, slot, "log", 1));
+        }
+    }
     const auto cells = CellsOf(*session);
     ASSERT_EQ(cells.size(), 2u);
     const auto held = Held(1)->id;
@@ -798,9 +802,15 @@ TEST_F(BodyPacksTest, ALeftPackGoesOnceItIsEmptyAndClosed) {
 TEST_F(BodyPacksTest, AFullPackCanBeLeft) {
     std::size_t slot = 0;
     std::uint64_t serial = 100;
-    for (const auto& [type, id] : Shipped()->Types()) {
-        const auto* item = Shipped()->FindByType(type);
-        if (item && item->payload == 0 && slot < BodyPacks::kPlaces) {
+    // Place cells and socketed tools first so all shipped individual items fit in the pack.
+    for (const bool individual_only : {true, false}) {
+        for (const auto& [type, id] : Shipped()->Types()) {
+            const auto* item = Shipped()->FindByType(type);
+            if (!item || item->payload != 0 || slot >= BodyPacks::kPlaces)
+                continue;
+            const bool individual = item->cell || item->socket;
+            if (individual != individual_only)
+                continue;
             // Cells and socketed tools are individual items: each leaves with its own serial,
             // charge and installed cell.
             Box::ItemState state;
