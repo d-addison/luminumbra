@@ -1,0 +1,157 @@
+{
+ "schema": "luminumbra.hand_standard.v1",
+ "source": "Owner's shared hand standard of 27 Dec 2026 (issue #3053). Owner numbers: palm tolerance 10 %, round grips 22-45 mm, flat parts 3-12 mm, control reach 55-75 mm. Measured from the accepted Sen, Ilo and dipsnout hands (identical): grip point offset from the wrist and palm width 65.6 mm, in the forearm bone's own axes (see anatomical_frame). Digit places and directions (digits.*) are measured from those three hands and from lowhead (v1 and v2, identical to each other), in the palm frame: roots and directions of every digit of both sides. Proposed by the checker, not by the owner: grip position tolerance 5 mm, direction tolerance 5 degrees, hold_wrap_fraction (the holders must reach this fraction of the widest round grip's circumference), compare_slack (0.01 mm or degree, added to every limit for float32 files), item.* (section window, flat/round split), digits.* windows (the measured range of the roots widened by 6.5 mm = 10 % of the palm width, so no real hand is closer than that to a limit) and digits.*.direction_limit_deg (20 degrees; the measured digits lie within 11 degrees of the mean direction; the straight finger direction (0, -1, 0) is a second reference for fingers), digits.min_chord_share (0.8; the measured digits are 0.977 to 0.992), skin.* (reach_share 0.9, bind_tolerance_mm, min_triangles, reach_mm, weight_sum_tolerance), and the follower names hold_f1_1..3. Derived from owner numbers: the palm surface lies half the thinnest to half the widest round grip (11-22.5 mm) from the grip point.",
+ "joints": {
+  "forearm": "forearm_{side}",
+  "wrist": "hand_{side}",
+  "grip": "grip_{side}"
+ },
+ "joint_roles": {
+  "forearm": "The grip point and palm are measured against the forearm.",
+  "wrist": "The wrist is where the palm starts.",
+  "grip": "grip_r and grip_l are where every tool is held."
+ },
+ "anatomical_frame": {
+  "root": "base",
+  "forward": [
+   0,
+   0,
+   1
+  ],
+  "role": "y runs up the forearm along the forearm bone's long axis, z is the model root's forward axis taken across y, x completes the set. A forearm bone rolled about its length does not change it. The axes are the bone's own: the grip point is measured relative to the forearm bone as the rig has it, so a rig whose bone axes are tilted from the line forearm to wrist is a different hand and has to match the standard in those axes."
+ },
+ "groups": {
+  "thumb": {
+   "role": "The thumb side closes against the others."
+  },
+  "pointer": {
+   "role": "The pointer moves alone: buttons, triggers, latches, a pulled pin."
+  },
+  "hold": {
+   "role": "The holders stay closed around the grip while the pointer moves. Two groups are not enough."
+  }
+ },
+ "digits": {
+  "role": "Palm frame: origin at the standard grip point, x toward the side the digits close to (the left hand is mirrored in x), y up the forearm, z toward the thumb side. A graspable hand has its digit roots in a window of that frame (the fingers: pointer, holders, extra holders; and the thumb apart), each digit runs from its root to its third joint within direction_limit_deg of one of the directions of its kind (a slightly curled hand as measured, or straight down the forearm for fingers), and no digit is folded: its root-to-end distance is at least min_chord_share of its bone length. A tool needs a thumb, a pointer that works a control and one holder that stays closed (three digits), and the pointer and outermost holder roots span the standard palm width, because grip points and controls sit at fixed places. Everything else is free: more digits, their length (extra holders may be short), claws and the shape of the skin. The roots are ordered pointer, holders, extra holders from the thumb side, and the thumb lies on the pointer's side of the holders.",
+  "fingers": {
+   "root_mm": {
+    "x": [
+     -51.5,
+     -15.0
+    ],
+    "y": [
+     -17.5,
+     10.5
+    ],
+    "z": [
+     -33.5,
+     57.5
+    ]
+   },
+   "direction_limit_deg": 20,
+   "directions": [
+    [
+     0.4,
+     -0.9,
+     0.1
+    ],
+    [
+     0.0,
+     -1.0,
+     0.0
+    ]
+   ]
+  },
+  "thumb": {
+   "root_mm": {
+    "x": [
+     -23.0,
+     -4.0
+    ],
+    "y": [
+     52.0,
+     66.0
+    ],
+    "z": [
+     30.0,
+     55.0
+    ]
+   },
+   "direction_limit_deg": 20,
+   "directions": [
+    [
+     0.5,
+     -0.6,
+     0.6
+    ]
+   ]
+  },
+  "min_chord_share": 0.8
+ },
+ "legacy_names": {
+  "main": {
+   "pointer": "index",
+   "hold": "middle"
+  },
+  "followers": {
+   "hold": [
+    "ring"
+   ]
+  }
+ },
+ "grip_point": {
+  "offset_from_wrist_mm": [
+   28.3,
+   -91.7,
+   7.2
+  ],
+  "rotation_in_forearm": [
+   1,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0,
+   0,
+   1
+  ],
+  "position_tolerance_mm": 5,
+  "direction_tolerance_deg": 5
+ },
+ "palm": {
+  "width_mm": 65.6,
+  "tolerance": 0.1
+ },
+ "round_grip_mm": [
+  22,
+  45
+ ],
+ "flat_part_mm": [
+  3,
+  12
+ ],
+ "control_reach_mm": [
+  55,
+  75
+ ],
+ "hold_wrap_fraction": 0.5,
+ "skin": {
+  "bind_tolerance_mm": 0.5,
+  "min_triangles": 10,
+  "min_triangle_area_mm2": 0.001,
+  "reach_mm": 75,
+  "weight_sum_tolerance": 0.01,
+  "role": "The skin must be bound where the nodes put the joints (the hand is measured in the node pose). The mesh needs, for the palm and for each digit group, at least min_triangles triangles of real area on it; reach_share of the surface of a digit group lies within reach_mm of that digit's bones (claws and tufts beyond are free); the weights of every vertex add up to 1.",
+  "reach_share": 0.9
+ },
+ "item": {
+  "axis_radius_mm": 60,
+  "section_radius_mm": 50,
+  "flat_ratio": 1.5,
+  "ignore_prefixes": [
+   "Reference"
+  ]
+ },
+ "compare_slack": 0.01
+}
