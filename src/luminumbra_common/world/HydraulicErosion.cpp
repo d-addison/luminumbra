@@ -6,15 +6,12 @@
 
 namespace Luminumbra::World {
 
-// Deterministic thermal + hydraulic erosion. Each sweep propagates information
-// at most ONE cell (von-Neumann neighbours), so the interior is halo-independent
-// when halo >= iterations (see header). Pure IEEE +,-,*,/ ; no libm, no RNG.
-void BakeHydraulicErosion(const std::vector<float>& heights,
-                          int n,
-                          int halo,
-                          const HydroErosionParams& p,
-                          std::vector<float>& out_offset) {
-    assert(halo >= p.iterations && "halo must be >= iterations for halo-independence");
+std::size_t BakeHydraulicErosion(const std::vector<float>& heights,
+                                 int n,
+                                 int halo,
+                                 const HydroErosionParams& p,
+                                 std::vector<float>& out_offset) {
+    assert(halo >= p.iterations && "erosion requires at least one padding cell per sweep");
     const int m = n + 2 * halo;
     assert(static_cast<std::size_t>(m) * static_cast<std::size_t>(m) == heights.size());
 
@@ -34,11 +31,23 @@ void BakeHydraulicErosion(const std::vector<float>& heights,
     const int dx[4] = {-1, 1, 0, 0};
     const int dz[4] = {0, 0, -1, 1};
 
+    std::size_t visits = 0;
     for (int it = 0; it < p.iterations; ++it) {
+        // Work backwards from the crop. A hydraulic destination needs sources one
+        // cell away, whose choice of outlet reads another cell. Thermal transport
+        // into those surfaces depends only on each edge's two endpoints. Thus each
+        // remaining sweep needs at most three more rings. Preserve the original
+        // row-major accumulation order and the non-emitting outermost ring.
+        const int remaining = p.iterations - it - 1;
+        const int inset = std::max(0, halo - 3 * remaining);
+        const int thermal = std::max(1, inset - 3);
+        const int hydraulic = std::max(1, inset - 1);
+
         // --- THERMAL (talus) relaxation: mass-conserving downhill transport ---
         std::fill(dh.begin(), dh.end(), 0.0f);
-        for (int z = 1; z < m - 1; ++z) {
-            for (int x = 1; x < m - 1; ++x) {
+        for (int z = thermal; z < m - thermal; ++z) {
+            for (int x = thermal; x < m - thermal; ++x) {
+                ++visits;
                 const std::size_t c = idx(x, z);
                 for (int k = 0; k < 4; ++k) {
                     const std::size_t nb = idx(x + dx[k], z + dz[k]);
@@ -63,8 +72,9 @@ void BakeHydraulicErosion(const std::vector<float>& heights,
         std::fill(water_next.begin(), water_next.end(), 0.0f);
         std::fill(sed_next.begin(), sed_next.end(), 0.0f);
         std::fill(dh.begin(), dh.end(), 0.0f);
-        for (int z = 1; z < m - 1; ++z) {
-            for (int x = 1; x < m - 1; ++x) {
+        for (int z = hydraulic; z < m - hydraulic; ++z) {
+            for (int x = hydraulic; x < m - hydraulic; ++x) {
+                ++visits;
                 const std::size_t c = idx(x, z);
                 const float w = water[c];
                 // Lowest neighbour by surface (fixed tie-break = neighbour order).
@@ -125,6 +135,7 @@ void BakeHydraulicErosion(const std::vector<float>& heights,
                        static_cast<std::size_t>(x)] = off;
         }
     }
+    return visits;
 }
 
 } // namespace Luminumbra::World

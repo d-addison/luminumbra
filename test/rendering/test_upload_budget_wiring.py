@@ -2097,7 +2097,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("state.host.prepare(state.host.context, stream_wait_requested)", prepare)
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
-        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup,", prepare)
+        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup, before_copy, "
+                      "loading);", prepare)
         # Loading frames are cut short by time, benchmark warmup only by operations.
         self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")
@@ -2369,19 +2370,104 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("EXPECT_EQ(state_.live, 0u);", driver)
 
     def test_shutdown_joins_entry_worker_before_first_destructive_drain(self):
-        shutdown = self.main.split('trace_shutdown("query_cleanup_started");', 1)[1]
-        cancel = shutdown.index("world_entry.cancel();")
-        advance = shutdown.index("world_entry.advance(run_entry_stage, drain_entry);")
-        first_swap = shutdown.index("renderPipeline.prepare_world_swap();")
+        masked = re.sub(
+            r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+            lambda match: " " * len(match.group()), self.main, flags=re.S,
+        )
+        loop_open = masked.index("{", masked.index("while (!glfwWindowShouldClose(window))"))
+        depth = 1
+        pos = loop_open + 1
+        while depth:
+            depth += (masked[pos] == "{") - (masked[pos] == "}")
+            pos += 1
+        post_loop = self.main[pos:]
+        prep_join_pos = post_loop.index("if (entry_preparation.busy())")
+        prep_join = body(post_loop, "if (entry_preparation.busy())")
+        self.assertIn("entry_save_allowed = false;", prep_join)
+        self.assertLess(prep_join.index("entry_stop.request_stop();"),
+                        prep_join.index("entry_preparation.finish();"))
+        # Ownership restoration precedes diagnostics, rollback, saving and teardown.
+        profile_diag = post_loop.index("PROFILEFLY end")
+        scenario_diag = post_loop.index("scenario_runner->onShutdown();")
+        cancel = post_loop.index("world_entry.cancel();")
+        advance = post_loop.index("world_entry.advance(run_entry_stage, drain_entry);")
+        first_swap = post_loop.index("renderPipeline.prepare_world_swap();")
+        save_guard = post_loop.index("if (entry_save_allowed)")
+        save_call = post_loop.index("SaveSessionOnExit(")
+        world_clear = post_loop.index("world_system->clear_world(")
+        teardown = post_loop.index("startup.teardown_client(")
+        self.assertLess(prep_join_pos, profile_diag)
+        self.assertLess(prep_join_pos, scenario_diag)
+        self.assertLess(prep_join_pos, cancel)
         self.assertLess(cancel, advance)
         self.assertLess(advance, first_swap)
-        self.assertLess(advance, shutdown.index("DrainBackgroundWorldScan(jobSystem);"))
-        self.assertLess(advance, shutdown.index("DrainWorldDressing("))
+        self.assertLess(advance, post_loop.index("DrainBackgroundWorldScan(jobSystem);"))
+        self.assertLess(advance, post_loop.index("DrainWorldDressing("))
+        self.assertLess(advance, save_guard)
+        self.assertLess(save_guard, save_call)
+        self.assertLess(save_call, world_clear)
+        self.assertLess(world_clear, teardown)
         drain = body(self.main, "auto drain_entry =")
+        self.assertLess(drain.index("entry_stop.request_stop();"),
+                        drain.index("entry_preparation.poll()"))
+        self.assertLess(drain.index("entry_preparation.poll()"),
+                        drain.index("jobSystem.wait(entry_cpu_job);"))
         self.assertLess(drain.index("jobSystem.wait(entry_cpu_job);"),
                         drain.index("prepare_world_entry();"))
         self.assertLess(drain.index("jobSystem.wait(entry_cpu_job);"),
                         drain.index("renderPipeline.cancel_waterfall_adoption();"))
+        self.assertLess(drain.index("world->clear_world("),
+                        drain.index("entry_artifacts.rollback()"))
+        native = read(ROOT / "test/client/world_entry_test.cpp")
+        self.assertIn(
+            "TEST(WorldEntry, ShutdownWhilePreparationPendingStopsRestoresOwnershipBeforeRollbackAndTeardown)",
+            native)
+
+    def test_background_preparation_preserves_held_item_preload_cache(self):
+        prep = read(ROOT / "src/luminumbra_client/world/WorldEntryPreparation.h")
+        present = compact(body(prep, "bool session_present() const"))
+        self.assertEqual(present, "return static_cast<bool>(m_active) || busy();")
+        preload_pos = self.main.index("heldDraws.Preload(readItemModels);")
+        clear_pos = self.main.index("heldDraws.Clear();", preload_pos)
+        section = self.main[preload_pos:clear_pos]
+        self.assertIn("else if (!entry_preparation.session_present())", section)
+        self.assertNotIn("else if (!gameSession)", section)
+        kit_test = read(ROOT / "test/client/kit_browser_test.cpp")
+        self.assertIn("TEST(KitBrowser, ItemPreloadSurvivesBackgroundWorldEntryPreparation)",
+                      kit_test)
+
+    def test_hydraulic_erosion_counts_actual_loop_iterations_and_pins_full_reference(self):
+        erosion = read(ROOT / "src/luminumbra_common/world/HydraulicErosion.cpp")
+        self.assertNotIn("thermal_side * thermal_side", erosion)
+        self.assertNotIn("hydraulic_side * hydraulic_side", erosion)
+        thermal = body(erosion, "for (int z = thermal; z < m - thermal; ++z)")
+        hydraulic = body(erosion, "for (int z = hydraulic; z < m - hydraulic; ++z)")
+        self.assertIn("++visits;", thermal)
+        self.assertIn("++visits;", hydraulic)
+        self.assertLess(hydraulic.index("++visits;"), hydraulic.index("continue;"))
+        native = read(ROOT / "test/common/HydraulicErosion_test.cpp")
+        self.assertIn("ReferenceFullSweepBakeHydraulicErosion(", native)
+        self.assertIn("TEST(HydraulicErosion, CroppedSweepsSaveWorkAndMatchFullSweepReferenceBitForBit)",
+                      native)
+        self.assertIn("common/HydraulicErosion_test.cpp", read(ROOT / "test/CMakeLists.txt"))
+
+    def test_render_smoke_loading_drain_uses_deterministic_upload_clock(self):
+        manage = compact(body(self.pipeline, "void RenderPipeline::manage_mesh_gpu_resources("))
+        self.assertIn("if (m_upload_elapsed_clock) return m_upload_elapsed_clock();", manage)
+        peer = read(ROOT / "test/rendering/TerrainCullingTestPeer.h")
+        self.assertIn("static void SetUploadClock(", peer)
+        smoke = read(ROOT / "test/rendering/render_smoke_test.cpp")
+        reuse_test = body(smoke, "TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChanges)")
+        self.assertIn("TerrainCullingTestPeer::SetUploadClock(pipeline,", reuse_test)
+        self.assertLess(reuse_test.index("TerrainCullingTestPeer::SetUploadClock(pipeline,"),
+                        reuse_test.index("UploadPresentation::Loading"))
+        self.assertIn(
+            "TEST(RenderSmokeTest, LoadingUploadSettlementUsesDeterministicClockAndBoundsDelayedDrain)",
+            smoke)
+        refinement_test = read(ROOT / "test/rendering/NearTerrainRefinement_test.cpp")
+        yield_test = body(refinement_test,
+                          "TEST(NearTerrainUpload, LoadingLanesYieldAfterTheTimeBudgetAndResumeInOrder)")
+        self.assertIn("drain_terrain_uploads(", yield_test)
 
     def test_live_regeneration_retires_far_results_and_rebuilds_waterfalls(self):
         viewer = read(ROOT / "src/luminumbra_client/debug/WorldGenViewer.cpp")

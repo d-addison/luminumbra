@@ -23,6 +23,8 @@
 #include <ios>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -446,6 +448,50 @@ TEST(SurfaceWorkBudget, TallSurfaceRefusalRetainsUnpublishedPromotionBatch) {
     EXPECT_EQ(chunk->pending_lod.load(), -1);
     EXPECT_EQ(chunk->current_lod.load(), 0);
     EXPECT_EQ(chunk->mesh_version.load(), original_version + 1u);
+}
+
+TEST(SurfaceWorkBudget, RunStoppableBatchesHaltsBetweenJoinedSlices) {
+    std::vector<std::pair<std::size_t, std::size_t>> slices;
+    const auto all = budget::RunStoppableBatches(
+        200, 64, {}, [&](std::size_t begin, std::size_t end) { slices.emplace_back(begin, end); });
+    EXPECT_EQ(all, 200u);
+    ASSERT_EQ(slices.size(), 4u);
+    EXPECT_EQ(slices[0], (std::pair<std::size_t, std::size_t>{0u, 64u}));
+    EXPECT_EQ(slices[1], (std::pair<std::size_t, std::size_t>{64u, 128u}));
+    EXPECT_EQ(slices[2], (std::pair<std::size_t, std::size_t>{128u, 192u}));
+    EXPECT_EQ(slices[3], (std::pair<std::size_t, std::size_t>{192u, 200u}));
+
+    std::stop_source pre_stopped;
+    pre_stopped.request_stop();
+    std::size_t pre_calls = 0;
+    EXPECT_EQ(budget::RunStoppableBatches(
+                  200, 64, pre_stopped.get_token(), [&](std::size_t, std::size_t) { ++pre_calls; }),
+              0u);
+    EXPECT_EQ(pre_calls, 0u);
+
+    std::stop_source mid_stop;
+    slices.clear();
+    const auto partial = budget::RunStoppableBatches(
+        200, 64, mid_stop.get_token(), [&](std::size_t begin, std::size_t end) {
+            slices.emplace_back(begin, end);
+            mid_stop.request_stop();
+        });
+    EXPECT_EQ(partial, 64u);
+    ASSERT_EQ(slices.size(), 1u);
+    EXPECT_EQ(slices[0], (std::pair<std::size_t, std::size_t>{0u, 64u}));
+}
+
+TEST(SurfaceWorkBudget, NextStoppableBatchEndTakesTheRemainderAndNeverWraps) {
+    constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+    EXPECT_EQ(budget::NextStoppableBatchEnd(0, 200, 64, {}), std::optional<std::size_t>(64u));
+    EXPECT_EQ(budget::NextStoppableBatchEnd(192, 200, 64, {}), std::optional<std::size_t>(200u));
+    EXPECT_EQ(budget::NextStoppableBatchEnd(200, 200, 64, {}), std::nullopt);
+    EXPECT_EQ(budget::NextStoppableBatchEnd(0, 200, 0, {}), std::nullopt);
+    EXPECT_EQ(budget::NextStoppableBatchEnd(kMax - 1, kMax, 64, {}), std::optional<std::size_t>(kMax));
+    EXPECT_EQ(budget::NextStoppableBatchEnd(kMax, kMax, 64, {}), std::nullopt);
+    std::stop_source stopped;
+    stopped.request_stop();
+    EXPECT_EQ(budget::NextStoppableBatchEnd(0, 200, 64, stopped.get_token()), std::nullopt);
 }
 
 } // namespace

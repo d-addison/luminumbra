@@ -5876,6 +5876,8 @@ void RenderPipeline::manage_mesh_gpu_resources(const std::vector<ChunkMeshSnapsh
                   preparation_ms,
                   limits.milliseconds};
     const auto elapsed = [&] {
+        if (m_upload_elapsed_clock)
+            return m_upload_elapsed_clock();
         return preparation_ms +
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
                    .count();

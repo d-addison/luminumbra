@@ -6,9 +6,11 @@
 #include "rendering/rhi/gl/Resources.h"
 
 #include <algorithm>
+#include <functional>
 #include <glad/glad.h>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <utility>
 
 namespace Luminumbra::Rendering {
 
@@ -25,6 +27,10 @@ struct TerrainCullingTestPeer {
 
     static Rhi::GeometryHandle WaterGeometry(const RenderPipeline& pipeline, ChunkID id) {
         return pipeline.m_scene.water.at(id).geometry;
+    }
+
+    static void SetUploadClock(RenderPipeline& pipeline, std::function<double()> clock) {
+        pipeline.m_upload_elapsed_clock = std::move(clock);
     }
 
     // Seed the public tree bake hosts without starting the whole pipeline.

@@ -70,3 +70,32 @@ TEST(LoadingOverlay, WithContextBuildsOneWindow) {
     ASSERT_NE(window, nullptr);
     EXPECT_TRUE(window->Active);
 }
+
+TEST(LoadingOverlay, ActivityChangesWhileTheStageAndProgressAreFixed) {
+    ScopedImGuiContext context;
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280, 720);
+    io.DeltaTime = 0.25f;
+    unsigned char* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    int previous = 0;
+    bool changed = false;
+    for (int frame = 0; frame < 12; ++frame) {
+        ImGui::NewFrame();
+        ASSERT_TRUE(DrawLoadingOverlay("Preparing terrain", 0.8f, 8, 10));
+        const auto* window = ImGui::FindWindowByName("Loading");
+        ASSERT_NE(window, nullptr);
+        const int vertices = window->DrawList->VtxBuffer.Size;
+        // Ignore ImGui's initial hidden sizing frames.
+        if (frame >= 4) {
+            ASSERT_GT(vertices, 0);
+            changed = changed || vertices != previous;
+        }
+        previous = vertices;
+        ImGui::EndFrame();
+    }
+    EXPECT_TRUE(changed);
+}

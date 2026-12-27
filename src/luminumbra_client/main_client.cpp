@@ -201,6 +201,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "ui/core/UIDataStream.h"
 #include "ui/core/UIHotReload.h"
 #include "world/WorldEntry.h"
+#include "world/WorldEntryPreparation.h"
 #include "world/WorldPresentation.h"
 #include "world/WorldgenOverride.h"
 #include "world/WorldgenPreview.h"
@@ -3945,19 +3946,19 @@ int main(int argc, char* argv[]) {
     std::uint64_t world_scatter_generation = 0;
     // Settling an entered world, a part per frame so that the loading screen keeps moving. No other
     // code may advance or replace the world while this is unfinished.
-    std::optional<Luminumbra::Core::Steps> entry_preparation;
+    std::optional<Luminumbra::Core::Steps> entry_steps;
     // The result once it has ended, nothing before.
-    const auto advance_entry_preparation = [&]() -> std::optional<bool> {
+    const auto advance_entry_steps = [&]() -> std::optional<bool> {
         constexpr auto kPartOfAFrame = std::chrono::milliseconds(25);
         const auto until = std::chrono::steady_clock::now() + kPartOfAFrame;
-        entry_preparation->pump([&] { return std::chrono::steady_clock::now() >= until; });
-        if (!entry_preparation->finished())
+        entry_steps->pump([&] { return std::chrono::steady_clock::now() >= until; });
+        if (!entry_steps->finished())
             return std::nullopt;
-        const auto ended = std::exchange(entry_preparation, std::nullopt);
+        const auto ended = std::exchange(entry_steps, std::nullopt);
         return ended->result();
     };
     auto prepare_world_entry = [&]() {
-        entry_preparation.reset();
+        entry_steps.reset();
         renderPipeline.prepare_world_swap();
         DrainBackgroundWorldScan(jobSystem);
         DrainWorldDressing(jobSystem, s_worldDressing, s_worldDressingHandle);
@@ -4346,6 +4347,7 @@ int main(int argc, char* argv[]) {
     std::unique_ptr<Measurement::VerifiedSaveSnapshot> entry_load_snapshot;
     std::shared_ptr<Luminumbra::world::GameSession::WorldPreparation> entry_prepared_world;
     std::stop_source entry_stop;
+    Luminumbra::Client::WorldEntryPreparation entry_preparation(gameSession);
     Luminumbra::JobHandle entry_cpu_job;
     std::optional<Luminumbra::Rendering::WaterfallPass::PreparedGeometry> entry_geometry;
     std::string entry_worker_error;
@@ -5736,6 +5738,27 @@ int main(int argc, char* argv[]) {
         double phases = 0;
         double nested_foliage = 0;
     } entry_presentation_work;
+    // Share one time and count allowance across seed borders, water meshes and
+    // uncached scatter columns. These CPU steps consume no GPU bytes.
+    struct EntryPreparationBudget {
+        using Clock = std::chrono::steady_clock;
+        explicit EntryPreparationBudget(Luminumbra::Rendering::UploadLimits limits)
+            : budget(limits) {}
+
+        Luminumbra::Rendering::UploadBudget budget;
+        Clock::time_point start = Clock::now();
+        bool yielded = false;
+
+        bool operator()() {
+            const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start);
+            if (!budget.admits(0, elapsed.count())) {
+                yielded = true;
+                return false;
+            }
+            budget.charge(0, true);
+            return true;
+        }
+    };
     const auto world_presentation_step = [&] {
         const auto land = renderPipeline.far_land_preparation();
         return Luminumbra::Client::DescribeWorldPresentation(
@@ -5766,14 +5789,20 @@ int main(int argc, char* argv[]) {
         auto* world = gameSession->GetWorldSystem();
         Luminumbra::Client::WorldPresentationReadiness readiness;
         if (world && g_camera) {
+            EntryPreparationBudget work(Luminumbra::Rendering::kLoadingUploadLimits);
+            const auto yield_before_render = [&] {
+                const auto elapsed =
+                    std::chrono::steady_clock::now() - entry_presentation_started_at;
+                return work.yielded && elapsed < Luminumbra::Client::kWorldPresentationWallDeadline;
+            };
             if (!entry_water_prepared) {
                 Attribution::StageTimer water_timer(entry_presentation_work.water, true);
                 // Anchor on the spawn point, like the surface admission that loaded the
                 // band. This call never streams, so a camera elsewhere would miss chunks.
-                if (!entry_preparation)
-                    entry_preparation = world->PresentInitialWaterNear(
+                if (!entry_steps)
+                    entry_steps = world->PresentInitialWaterNear(
                         gameSession->GetMetadata().spawnPoint, presentation_radius());
-                const auto prepared = advance_entry_preparation();
+                const auto prepared = advance_entry_steps();
                 entry_water_prepared = prepared.value_or(false);
                 // The first draw is long too and gets a frame of its own.
                 if (!prepared || entry_water_prepared)
@@ -5788,9 +5817,12 @@ int main(int argc, char* argv[]) {
                                  renderPipeline,
                                  false,
                                  scatter_ms,
-                                 foliage_ms);
+                                 foliage_ms,
+                                 std::ref(work));
             entry_presentation_work.scatter += scatter_ms;
             entry_presentation_work.foliage += foliage_ms;
+            if (yield_before_render())
+                return true;
             auto* legacy = renderPipeline.legacy_far_compatibility();
             const bool diagnostics_enabled = legacy && legacy->coverage_diagnostics().enabled;
             if (legacy) {
@@ -5813,6 +5845,8 @@ int main(int argc, char* argv[]) {
                                                  g_camera->Position,
                                                  presentation_radius(),
                                                  entry_water_prepared);
+            if (work.yielded)
+                readiness.foliage = false;
             if (legacy) {
                 const auto& coverage = legacy->coverage_diagnostics();
                 const auto& far_stats = legacy->stats();
@@ -6022,25 +6056,25 @@ int main(int argc, char* argv[]) {
                    : WorldEntryResult::Pending;
     };
     auto prepare_entry_horizon = [&]() {
-        if (entry_horizon_prepared) {
+        if (entry_horizon_prepared)
             return WorldEntryResult::Complete;
-        }
         const bool capture_horizon = benchmark_v4 || runtime_boot_recorder.enabled() ||
                                      (scenario_config.active() && scenario_config.auto_enter_world);
-        if (gameSession->GetWorldSystem() && gameSession->GetPhysicsSystem()) {
-            if (!entry_preparation)
-                entry_preparation = gameSession->PrepareInitialSimulationSteps(
-                    capture_horizon ? scenario_config.horizon_radius : 12,
-                    capture_horizon ? scenario_config.collision_radius : 4,
-                    entry_stop.get_token());
-            const auto prepared = advance_entry_preparation();
-            if (!prepared)
-                return WorldEntryResult::Pending;
-            entry_horizon_prepared = *prepared;
-            return *prepared ? WorldEntryResult::Complete : WorldEntryResult::Failed;
-        }
-        entry_horizon_prepared = true;
-        return WorldEntryResult::Complete;
+        const auto result = entry_preparation.advance(
+            [surface = capture_horizon ? scenario_config.horizon_radius : 12,
+             collision = capture_horizon ? scenario_config.collision_radius : 4,
+             stop = entry_stop.get_token()](Luminumbra::world::GameSession& session) {
+                LUMIN_PROFILE_ZONE_N("Prepare initial simulation");
+                const auto start = std::chrono::steady_clock::now();
+                const bool ready = session.PrepareInitialSimulation(surface, collision, stop);
+                LUMINUMBRA_CORE_INFO("World entry stage: Prepare spawn horizon worker_ms={:.3f}",
+                                     std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count());
+                return ready;
+            });
+        entry_horizon_prepared = result == WorldEntryResult::Complete;
+        return result;
     };
     auto drain_entry = [&]() {
         const auto drain_started = std::chrono::steady_clock::now();
@@ -6048,10 +6082,12 @@ int main(int argc, char* argv[]) {
         // The worker owns references into the pass and world until completion.
         // Keep the existing reader drains before clearing/replacing either owner.
         entry_stop.request_stop();
+        if (entry_preparation.busy() && entry_preparation.poll() == WorldEntryResult::Pending)
+            return WorldEntryResult::Pending;
         jobSystem.wait(entry_cpu_job);
         entry_cpu_job = {};
         entry_prepared_world.reset();
-        entry_preparation.reset();
+        entry_steps.reset();
         if (gameSession->WorldRevision() != entry_world_revision) {
             prepare_world_entry();
             renderPipeline.cancel_waterfall_adoption();
@@ -6312,20 +6348,20 @@ int main(int argc, char* argv[]) {
                 break;
             case WorldEntryStage::GenerateChunks:
                 return dispatch_entry_chunks();
-            case WorldEntryStage::PrepareHorizon:
-                if (!entry_horizon_prepared) {
-                    if (prepare_entry_horizon() == WorldEntryResult::Failed) {
-                        refuse_world_entry("Surface preparation exceeds the supported work budget.",
-                                           false);
-                        return WorldEntryResult::Failed;
-                    }
-                    return WorldEntryResult::Pending;
+            case WorldEntryStage::PrepareHorizon: {
+                const auto horizon = prepare_entry_horizon();
+                if (horizon == WorldEntryResult::Pending)
+                    return horizon;
+                if (horizon == WorldEntryResult::Failed) {
+                    refuse_world_entry(entry_preparation.failure_message(), false);
+                    return WorldEntryResult::Failed;
                 }
                 // Stages run on the owner thread with the GL context current, like
                 // AdoptWaterfalls above. Build lazily created programs now instead of
                 // mid-frame on the first frame in the world.
                 renderPipeline.prewarm_lazy_programs();
                 break;
+            }
             case WorldEntryStage::Activate:
                 if (wait_for_world_presentation()) {
                     return WorldEntryResult::Pending;
@@ -6980,7 +7016,8 @@ int main(int argc, char* argv[]) {
         }
 
         serverBrowser.Poll(Luminumbra::Net::DiscoveryNowMs());
-        update_visit();
+        if (!entry_preparation.busy())
+            update_visit();
 
         const auto _rb_poll_t0 = std::chrono::steady_clock::now(); // always-on (runtime telemetry)
         const double poll_phases_before = Attribution::phase_total_ms();
@@ -7142,8 +7179,12 @@ int main(int argc, char* argv[]) {
                     legacy->set_coverage_diagnostics_enabled(true);
                 }
                 if (!entry_water_prepared) {
+                    EntryPreparationBudget work(Luminumbra::Rendering::kWaterUploadLimits);
                     entry_water_prepared = world->PrepareInitialWaterPresentationNear(
-                        gameSession->GetMetadata().spawnPoint, presentation_radius());
+                        gameSession->GetMetadata().spawnPoint,
+                        presentation_radius(),
+                        false,
+                        std::ref(work));
                 }
                 late_world_notice.observe(ObserveWorldPresentation(*world,
                                                                    renderPipeline,
@@ -7192,7 +7233,7 @@ int main(int argc, char* argv[]) {
                      hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
                     g_app.audio.world.handed.push_back(std::move(sound));
                 showHeld();
-            } else if (!gameSession) {
+            } else if (!entry_preparation.session_present()) {
                 hands.Forget();
                 heldDraws.Clear();
             }
@@ -7488,17 +7529,17 @@ int main(int argc, char* argv[]) {
                             g_app.loading.generation_dispatch_index,
                             g_app.loading.initial_chunks_to_load.size());
                     if (dispatched == Luminumbra::Client::WorldEntryResult::Complete) {
-                        const auto prepared = prepare_entry_horizon();
-                        if (prepared == Luminumbra::Client::WorldEntryResult::Pending)
+                        const auto horizon = prepare_entry_horizon();
+                        if (horizon == WorldEntryResult::Pending)
                             break;
-                        if (prepared == Luminumbra::Client::WorldEntryResult::Failed) {
+                        if (horizon == WorldEntryResult::Failed) {
+                            entry_save_allowed = false;
                             if (g_loading_visualizer)
                                 g_loading_visualizer->EndVisualization();
                             SetGameState(window, gameStateManager, GameState::MAIN_MENU);
                             if (g_uiManager)
                                 g_uiManager->RequestLoadDocument("main_menu.rml");
-                            refuse_world_entry(
-                                "Surface preparation exceeds the supported work budget.", false);
+                            refuse_world_entry(entry_preparation.failure_message(), false);
                             break;
                         }
                         const bool waiting = wait_for_world_presentation();
@@ -10949,6 +10990,12 @@ int main(int argc, char* argv[]) {
             }
         }
     }
+    // Shutdown diagnostics and the save path both need the session back.
+    if (entry_preparation.busy()) {
+        entry_save_allowed = false;
+        entry_stop.request_stop();
+        entry_preparation.finish();
+    }
     if (g_app.capture.frame_scan_active && !frame_scan_complete && exit_code == 0)
         capture_failure(g_app.capture.frame_scan_path, "frame_capture_incomplete");
     if (g_app.capture.survey_active && !survey_complete && exit_code == 0)
@@ -11064,7 +11111,7 @@ int main(int argc, char* argv[]) {
 
     trace_shutdown("world_readers_drain_started");
     // Same drain order as prepare_world_entry, with the far-LOD wait visible.
-    entry_preparation.reset();
+    entry_steps.reset();
     renderPipeline.prepare_world_swap();
     trace_shutdown("far_lod_drained");
     DrainBackgroundWorldScan(jobSystem);

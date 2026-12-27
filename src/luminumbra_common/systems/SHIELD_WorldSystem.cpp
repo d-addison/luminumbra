@@ -3167,7 +3167,7 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
                                                    int sample_step,
                                                    ColumnHeights& column) const {
     column = ColumnHeights{};
-    if (sample_step <= 1 || !m_params.rivers_enabled) {
+    if (sample_step <= 1) {
         return GetTerrainHeightAt(world_x, world_z);
     }
     const ShapedHeightSample shaped = ComputeShapedHeightSample(world_x, world_z);
@@ -3178,6 +3178,8 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
     column.final_height = shaped.final_height;
     column.island_applied = shaped.island_applied;
     column.valid = true;
+    if (!m_params.rivers_enabled)
+        return shaped.final_height;
     return CoarseHeightFromShaped(world_x, world_z, sample_step, shaped);
 }
 
@@ -5303,13 +5305,16 @@ bool SHIELD_WorldSystem::EnsureCollisionReadyNear(const Vec3& world_pos,
 
 bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                                              int surface_radius,
-                                                             bool initialize_capture_water) {
-    return PresentInitialWaterNear(world_pos, surface_radius, initialize_capture_water).run();
+                                                             bool initialize_capture_water,
+                                                             const std::function<bool()>& admit) {
+    return PresentInitialWaterNear(world_pos, surface_radius, initialize_capture_water, admit)
+        .run();
 }
 
 Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(Vec3 world_pos,
                                                         int surface_radius,
-                                                        bool initialize_capture_water) {
+                                                        bool initialize_capture_water,
+                                                        std::function<bool()> admit) {
     if (!m_water_system || m_durable_read_failed ||
         !World::SurfaceRadiiSupported(surface_radius, 0)) {
         co_return false;
@@ -5419,6 +5424,8 @@ Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(Vec3 world_pos,
             column_water_mesh_source(*chunks[index]).has_water_sim.load()) {
             continue;
         }
+        if (admit && !admit())
+            co_return false;
         co_yield Core::Steps::Pause{};
         Chunk seed(coords);
         m_water_system->InitializeGeneratedWater(seed);
@@ -5430,6 +5437,8 @@ Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(Vec3 world_pos,
         if (chunk->water_mesh_generated.load()) {
             continue;
         }
+        if (admit && !admit())
+            co_return false;
         co_yield Core::Steps::Pause{};
         // Capture inputs exactly like the asynchronous snapshot: the resident's
         // vertical ownership interval and the column's selected water source, so
@@ -5477,9 +5486,10 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                                                 PhysicsSystem* physics_system,
                                                 int surface_radius,
                                                 int collision_radius,
-                                                int render_lod0_radius) {
+                                                int render_lod0_radius,
+                                                const std::stop_token& stop) {
     return PrepareSurfaceNear(
-               world_pos, physics_system, surface_radius, collision_radius, render_lod0_radius)
+               world_pos, physics_system, surface_radius, collision_radius, render_lod0_radius, stop)
         .run();
 }
 
@@ -5487,13 +5497,14 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
                                                    PhysicsSystem* physics_system,
                                                    int surface_radius,
                                                    int collision_radius,
-                                                   int render_lod0_radius) {
+                                                   int render_lod0_radius,
+                                                   std::stop_token stop) {
     const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
     // Preserve the direct API's historical negative-to-zero normalization.
     const int radius = std::max(0, surface_radius);
     const int collision_range = std::max(0, collision_radius);
     const auto column_count = World::SurfaceColumnCount(static_cast<std::uint64_t>(radius));
-    if (m_durable_read_failed)
+    if (stop.stop_requested() || m_durable_read_failed)
         co_return false;
     if (!physics_system || !column_count ||
         !World::SurfaceRadiiSupported(radius, collision_range)) {
@@ -5576,6 +5587,8 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
                                }};
     wait_for_meshing_jobs();
     co_await SettleStreamingJobs();
+    if (stop.stop_requested())
+        co_return false;
 
     chunks_to_build.reserve(surface_capacity);
     chunks_to_consider_for_collision.reserve(surface_capacity);
@@ -5715,6 +5728,7 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
         });
     }
 
+    std::size_t completed_builds = 0;
     if (m_job_system && build_jobs.size() > 128u) {
         //  ( step 3 — the world-load hang ROOT FIX): the
         // load path never waits on one monolithic batch again. The build set
@@ -5735,17 +5749,17 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
                              batch_count);
         std::vector<Luminumbra::Job> sub_batch;
         sub_batch.reserve(kBootBuildSubBatch);
-        std::size_t completed = 0;
-        for (std::size_t begin = 0; begin < total_jobs; begin += kBootBuildSubBatch) {
-            const std::size_t end = std::min(begin + kBootBuildSubBatch, total_jobs);
+        std::size_t begin = 0;
+        while (const auto end =
+                   World::NextStoppableBatchEnd(begin, total_jobs, kBootBuildSubBatch, stop)) {
             sub_batch.assign(
                 std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(begin)),
-                std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(end)));
+                std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(*end)));
             const Luminumbra::JobHandle handle = m_job_system->dispatch_batch(sub_batch);
             const std::string phase =
                 "EnsureSurfaceReadyNear/surface-build batch " +
                 std::to_string(begin / kBootBuildSubBatch + 1) + "/" + std::to_string(batch_count) +
-                " (" + std::to_string(completed) + "/" + std::to_string(total_jobs) +
+                " (" + std::to_string(begin) + "/" + std::to_string(total_jobs) +
                 " built, near chunk " + std::to_string(center_chunk.x) + "," +
                 std::to_string(center_chunk.y) + "," + std::to_string(center_chunk.z) + ")";
             const JobsGuard running{*m_job_system, handle};
@@ -5753,19 +5767,37 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
                                        [&] {
                                            named_wait(phase, [&] { m_job_system->wait(handle); });
                                        }};
-            completed = end;
+            if (m_debug_surface_build_batch_observer)
+                m_debug_surface_build_batch_observer(*end, total_jobs);
+            begin = *end;
+            completed_builds = begin;
         }
     } else {
         for (auto& job : build_jobs) {
             co_yield Core::Steps::Pause{};
+            if (stop.stop_requested())
+                break;
             job();
+            ++completed_builds;
         }
     }
-    for (const auto& built : chunks_to_build) {
+    for (std::size_t i = 0; i < completed_builds; ++i) {
         co_yield Core::Steps::Pause{};
-        if (built.requires_generation)
-            publish_generated_column_span(*built.chunk);
+        if (chunks_to_build[i].requires_generation)
+            publish_generated_column_span(*chunks_to_build[i].chunk);
     }
+    auto cancel_incomplete = [&](std::size_t reset_end) {
+        for (std::size_t i = 0; i < reset_end; ++i) {
+            if (chunks_to_build[i].requires_generation)
+                invalidate_collision_samples(chunks_to_build[i].chunk->get_coords());
+            set_renderable_chunk_state(*chunks_to_build[i].chunk, ChunkState::Loading);
+        }
+        ++m_dirty_generation;
+        m_collision_pass_dirty = true;
+        return false;
+    };
+    if (stop.stop_requested())
+        co_return cancel_incomplete(completed_builds);
     LUMINUMBRA_CORE_INFO(
         "EnsureSurfaceReadyNear: surface ready (took {:.0f}ms)",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _esrn_t0)
@@ -5824,11 +5856,16 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
         }
     }
 
+    if (stop.stop_requested())
+        co_return cancel_incomplete(completed_builds);
+
     // All synchronous mesh and skirt writers have drained. Publish evidence on
     // the owner thread, against the exact version produced by those writers.
     for (const auto& built : chunks_to_build) {
         const auto& chunk = built.chunk;
         co_yield Core::Steps::Pause{};
+        if (stop.stop_requested())
+            co_return cancel_incomplete(chunks_to_build.size());
         if (built.requires_generation)
             invalidate_collision_samples(chunk->get_coords());
         const auto evidence = CaptureNearTerrainMeshEvidence(
@@ -5838,6 +5875,12 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
         chunk->near_terrain_snapshot.store(
             World::CompleteNearTerrainMeshSnapshot(*evidence, densities),
             std::memory_order_release);
+    }
+
+    if (stop.stop_requested()) {
+        ++m_dirty_generation;
+        m_collision_pass_dirty = true;
+        co_return false;
     }
 
     std::vector<Luminumbra::Chunk*> collision_batch;
@@ -5854,8 +5897,8 @@ Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
     std::size_t collision_count = 0;
     bool collision_refused = false;
     if (!collision_batch.empty()) {
-        collision_refused =
-            !co_await refresh_chunk_collisions(physics_system, collision_batch, &collision_count);
+        collision_refused = !co_await refresh_chunk_collisions(
+            physics_system, collision_batch, &collision_count, stop);
         for (Luminumbra::Chunk* chunk : collision_batch) {
             m_activation_index.observe_collision(*chunk);
         }
@@ -10145,20 +10188,26 @@ bool SHIELD_WorldSystem::build_generated_collision_layers(
 
 bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                                         std::span<Luminumbra::Chunk* const> chunks,
-                                                        std::size_t* succeeded_count) {
+                                                        std::size_t* succeeded_count,
+                                                        const std::stop_token& stop) {
     return refresh_chunk_collisions(
-               &physics_system, {chunks.begin(), chunks.end()}, succeeded_count)
+               &physics_system, {chunks.begin(), chunks.end()}, succeeded_count, stop)
         .run();
 }
 
 Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
                                                          std::vector<Luminumbra::Chunk*> chunks,
-                                                         std::size_t* succeeded_count) {
+                                                         std::size_t* succeeded_count,
+                                                         std::stop_token stop) {
     auto& physics_system = *physics;
+    if (stop.stop_requested())
+        co_return false;
     if (chunks.size() <= 1u || !m_job_system || physics_system.simulation_collisions_enabled() ||
         !physics_system.has_body_interface()) {
         bool all_ok = true;
         for (Luminumbra::Chunk* chunk : chunks) {
+            if (stop.stop_requested())
+                co_return false;
             if (replace_chunk_collision(physics_system, *chunk)) {
                 if (succeeded_count)
                     ++(*succeeded_count);
@@ -10193,6 +10242,8 @@ Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
     std::vector<BatchItem> items;
     std::vector<Luminumbra::Job> jobs;
     for (std::size_t offset = 0; offset < chunks.size(); offset += kMaxSubBatch) {
+        if (stop.stop_requested())
+            co_return false;
         const auto sub = std::span<Luminumbra::Chunk* const>(chunks).subspan(
             offset, std::min(kMaxSubBatch, chunks.size() - offset));
         items.clear();
@@ -10324,6 +10375,8 @@ Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
                                            m_job_system->wait(handle);
                                        }};
         }
+        if (stop.stop_requested())
+            co_return false;
 
         // Main thread in exact input order: update layer cache and publish
         // Jolt bodies so BodyID allocation order stays identical to serial builds.

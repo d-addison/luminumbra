@@ -2011,6 +2011,21 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertIn('workload_observation_json', writer)
         self.assertIn('{"settling_passes", reload_settling_passes}', self.main)
 
+    def test_entry_charges_uncached_scatter_to_the_water_budget_before_rendering(self):
+        update = block(self.main, "static void UpdateFoliageScatter(")
+        call = update.index("g_app.foliage.columns.update(")
+        self.assertIn("admit, need_water", compact(update[call:]))
+        preload = block(self.main, "auto wait_for_world_presentation =")
+        # The water part is pumped in slices and ends the frame, so the shared
+        # budget starts again for the scatter that follows it.
+        water = preload.index("PresentInitialWaterNear(")
+        scatter = preload.index("UpdateFoliageScatter(g_app,")
+        render = preload.index("renderPipeline.render_frame(")
+        self.assertRegex(preload[water:scatter],
+                         r"if \(!prepared \|\| entry_water_prepared\)\s*return true;")
+        self.assertIn("std::ref(work)", preload[scatter:render])
+        self.assertRegex(preload[scatter:render], r"if \(yield_before_render\(\)\)\s*return true;")
+
     def test_all_foliage_update_callers_supply_free_camera(self):
         calls = re.findall(r"UpdateFoliageScatter\(g_app,(.*?)\);", self.main, re.S)
         self.assertEqual(len(calls), 3)
@@ -2019,7 +2034,7 @@ class FrameAttributionWiring(unittest.TestCase):
         self.assertEqual(len(preload_calls), 1)
         self.assertEqual(compact(preload_calls[0]),
                          "root_dir, scenario_config, g_camera.get(), gameSession.get(), "
-                         "renderPipeline, false, scatter_ms, foliage_ms")
+                         "renderPipeline, false, scatter_ms, foliage_ms, std::ref(work)")
         gameplay_calls = [call for call in calls if call != preload_calls[0]]
         self.assertEqual(len(gameplay_calls), 2)
         for call in gameplay_calls:

@@ -395,8 +395,12 @@ Core::Steps GameSession::PrepareInitialSimulationSteps(int surface_radius,
     if (loaded)
         m_worldSystem->SetWaterBootPaused(true);
     if (!RestoredOwnerContinuation() &&
-        !co_await m_worldSystem->PrepareSurfaceNear(
-            m_metadata.spawnPoint, m_physicsSystem.get(), surface_radius, collision_radius)) {
+        !co_await m_worldSystem->PrepareSurfaceNear(m_metadata.spawnPoint,
+                                                    m_physicsSystem.get(),
+                                                    surface_radius,
+                                                    collision_radius,
+                                                    -1,
+                                                    stop)) {
         co_return false;
     }
     BootSettleStats stats;

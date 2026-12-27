@@ -868,6 +868,110 @@ NearTerrainUploadResult Prepare(NearTerrainRefinementCache& cache,
 }
 } // namespace
 
+TEST(NearTerrainUpload, LoadingLanesYieldAfterTheTimeBudgetAndResumeInOrder) {
+    // Exercise drain_terrain_uploads directly with both baseline and refinement
+    // queues under exhausted time and byte budgets.
+    {
+        UploadQueue<std::size_t> baseline;
+        UploadQueue<std::size_t> refinement;
+        baseline.refresh(0, 0);
+        baseline.refresh(1, 1);
+        refinement.refresh(2, 2);
+        refinement.refresh(3, 3);
+        const auto limits = upload_limits(UploadPresentation::Loading, false);
+        std::size_t next = 0;
+        const auto drain = [&](double elapsed) {
+            return drain_terrain_uploads(
+                baseline,
+                refinement,
+                [](std::size_t) { return std::size_t{1}; },
+                [&](std::size_t item) {
+                    EXPECT_EQ(item, next++);
+                    return true;
+                },
+                [elapsed] { return elapsed; },
+                UploadPresentation::Loading);
+        };
+        auto work = drain(limits.milliseconds);
+        EXPECT_EQ(work.attempts, 1u);
+        EXPECT_EQ(work.adopted, 1u);
+        EXPECT_EQ(baseline.size(), 1u);
+        EXPECT_EQ(refinement.size(), 2u);
+
+        work = drain(limits.milliseconds);
+        EXPECT_EQ(work.attempts, 1u);
+        EXPECT_EQ(work.adopted, 1u);
+        EXPECT_EQ(baseline.size(), 0u);
+        EXPECT_EQ(refinement.size(), 2u);
+
+        // Once baseline is empty, loading still admits one progress refinement.
+        work = drain(limits.milliseconds);
+        EXPECT_EQ(work.attempts, 1u);
+        EXPECT_EQ(work.adopted, 1u);
+        EXPECT_EQ(refinement.size(), 1u);
+
+        work = drain(0.0);
+        EXPECT_EQ(work.adopted, 1u);
+        EXPECT_EQ(refinement.size(), 0u);
+        EXPECT_EQ(next, 4u);
+
+        // Byte-budget exhaustion also stops after the single guaranteed progress attempt.
+        baseline.refresh(10, 10);
+        refinement.refresh(11, 11);
+        std::vector<std::size_t> byte_order;
+        work = drain_terrain_uploads(
+            baseline,
+            refinement,
+            [&](std::size_t) { return limits.bytes; },
+            [&](std::size_t item) {
+                byte_order.push_back(item);
+                return true;
+            },
+            [] { return 0.0; },
+            UploadPresentation::Loading);
+        EXPECT_EQ(work.attempts, 1u);
+        EXPECT_EQ(baseline.size(), 0u);
+        EXPECT_EQ(refinement.size(), 1u);
+        work = drain_terrain_uploads(
+            baseline,
+            refinement,
+            [&](std::size_t) { return limits.bytes; },
+            [&](std::size_t item) {
+                byte_order.push_back(item);
+                return true;
+            },
+            [] { return 0.0; },
+            UploadPresentation::Loading);
+        EXPECT_EQ(work.attempts, 1u);
+        EXPECT_EQ(refinement.size(), 0u);
+        EXPECT_EQ(byte_order, (std::vector<std::size_t>{10u, 11u}));
+    }
+
+    // Exercise the separate water lane under the same exhausted time budget.
+    {
+        UploadQueue<std::size_t> queue;
+        for (std::size_t i = 0; i < 3; ++i)
+            queue.refresh(i, i);
+        const auto limits = upload_limits(UploadPresentation::Loading, true);
+        std::size_t next = 0;
+        const auto drain = [&](double elapsed) {
+            return drain_uploads(
+                queue,
+                limits,
+                [](auto) { return std::size_t{1}; },
+                [&](auto item) {
+                    EXPECT_EQ(item, next++);
+                    return true;
+                },
+                [elapsed] { return elapsed; });
+        };
+        EXPECT_EQ(drain(limits.milliseconds).attempts, 1u);
+        EXPECT_EQ(queue.size(), 2u);
+        EXPECT_EQ(drain(0.0).adopted, 2u);
+        EXPECT_EQ(next, 3u);
+    }
+}
+
 TEST(NearTerrainUpload, LoadingAllowanceDrainsBothLanesAndRefinementInBoundedIterations) {
     UploadQueue<std::size_t> baseline;
     UploadQueue<std::size_t> refinement;
@@ -889,8 +993,8 @@ TEST(NearTerrainUpload, LoadingAllowanceDrainsBothLanesAndRefinementInBoundedIte
         return std::size_t{1024};
     };
     const auto elapsed = [] {
-        return 1000.0;
-    }; // preparation already exhausted gameplay time
+        return 4.0;
+    }; // Beyond gameplay time but within the loading allowance.
     for (std::size_t iteration = 0; iteration < backlog / 64; ++iteration) {
         const auto terrain_work = drain_terrain_uploads(
             baseline,
@@ -930,7 +1034,7 @@ TEST(NearTerrainUpload, LoadingAllowanceBoundsFailureRetriesAndHandlesEmptyQueue
         return std::size_t{1};
     };
     const auto elapsed = [] {
-        return 1000.0;
+        return 4.0;
     };
     auto work = drain_terrain_uploads(
         baseline,

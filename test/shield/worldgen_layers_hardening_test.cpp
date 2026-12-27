@@ -1161,6 +1161,27 @@ TEST(WorldgenHardening, ColumnHeightsHandedToTheLayerSampleChangeNoBit) {
     EXPECT_GT(valid_columns, 0u);
 }
 
+TEST(WorldgenHardening, UncachedCoarseColumnsWithoutRiversReuseTheShapedHeight) {
+    TerrainGenParams params = ArchipelagoParams();
+    params.rivers_enabled = false;
+    SHIELD_WorldSystem world(nullptr, nullptr, params, 1337);
+    for (const int step : {2, 4, 8}) {
+        for (const float x : {-32.0f, 0.0f, 96.0f}) {
+            SHIELD_WorldSystem::ColumnHeights column;
+            const float height = world.GetTerrainHeightAtCoarse(x, -64.0f, step, column);
+            ASSERT_TRUE(column.valid);
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(height),
+                      std::bit_cast<std::uint32_t>(world.GetTerrainHeightAt(x, -64.0f)));
+            const Vec3 pos(x, height - 0.1f - 0.25f, -64.0f);
+            const auto reference = world.SampleWorldGenLayers(pos);
+            const auto shared = world.SampleWorldGenLayers(pos, column);
+            EXPECT_EQ(reference.material, shared.material);
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(reference.final_density),
+                      std::bit_cast<std::uint32_t>(shared.final_density));
+        }
+    }
+}
+
 TEST(WorldgenHardening, CoarseHeightMatchesFineHeightForStepOne) {
     // GetTerrainHeightAtCoarse with sample_step 1 must be byte-identical to the
     // full-resolution GetTerrainHeightAt (documented contract; a divergence is a

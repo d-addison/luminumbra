@@ -883,20 +883,21 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         stages = body(source, "auto run_entry_stage =")
         refusal = stages.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertRegex(refusal, r"if \(prepare_entry_horizon\(\) == WorldEntryResult::Failed\) "
-                         r"\{[^}]*return WorldEntryResult::Failed;\s*\}\s*"
-                         r"return WorldEntryResult::Pending;")
+        self.assertRegex(refusal, r"const auto horizon = prepare_entry_horizon\(\);\s*"
+                         r"if \(horizon == WorldEntryResult::Pending\)\s*return horizon;\s*"
+                         r"if \(horizon == WorldEntryResult::Failed\) \{[^}]*"
+                         r"return WorldEntryResult::Failed;")
 
     def test_unfinished_preparation_ends_before_the_world_it_works_on(self):
         source = (ROOT / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
         self.assertRegex(body(source, "auto prepare_world_entry ="),
-                         r"^\{?\s*entry_preparation\.reset\(\);")
+                         r"^\{?\s*entry_steps\.reset\(\);")
         drain = body(source, "auto drain_entry =")
-        self.assertLess(drain.index("entry_preparation.reset();"), drain.index("clear_world("))
+        self.assertLess(drain.index("entry_steps.reset();"), drain.index("clear_world("))
         shutdown = source.split("// Same drain order as prepare_world_entry", 1)[1]
-        self.assertLess(shutdown.index("entry_preparation.reset();"), shutdown.index("clear_world("))
+        self.assertLess(shutdown.index("entry_steps.reset();"), shutdown.index("clear_world("))
         # It borrows the session, so it has to go first at the end of main too.
-        self.assertGreater(source.index("std::optional<Luminumbra::Core::Steps> entry_preparation;"),
+        self.assertGreater(source.index("std::optional<Luminumbra::Core::Steps> entry_steps;"),
                            source.index("std::make_unique<Luminumbra::world::GameSession>()"))
 
     def test_far_cache_drains_before_saves_cleanup_and_live_preset_changes(self):

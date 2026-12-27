@@ -38,6 +38,7 @@
 #include <set>
 #include <shared_mutex>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -729,8 +730,8 @@ public:
 
     // The shaped-height fields of one column. A caller that needs both the coarse height and the
     // layer sample of the SAME column (the coarse mesher: height first, then the vertex material)
-    // evaluates the shaped height once and hands the result to both. `valid` is false when the
-    // coarse call took the full-resolution path, which keeps no such fields.
+    // evaluates the shaped height once and hands the result to both. Only a step of one or
+    // smaller takes the full-resolution path without retaining the fields.
     struct ColumnHeights {
         float base_noise = 0.0f;
         float pre_island_height = 0.0f;
@@ -967,29 +968,35 @@ public:
                                 PhysicsSystem* physics_system,
                                 int surface_radius,
                                 int collision_radius,
-                                int render_lod0_radius = -1);
+                                int render_lod0_radius = -1,
+                                const std::stop_token& stop = {});
     // The same in parts, for a caller that must not wait. Paused, it relies on this world and the
     // physics system staying alive, on this thread, and on nobody streaming or digging: it owns
     // its chunks, so doing so is safe, but the surface would not be settled at the end. Until the
     // end a chunk may lack skirts or collision, so do not draw. Drop unfinished steps before
-    // clear_world.
+    // clear_world. A stop request ends it early, as it does the blocking call.
     Core::Steps PrepareSurfaceNear(Vec3 world_pos,
                                    PhysicsSystem* physics_system,
                                    int surface_radius,
                                    int collision_radius,
-                                   int render_lod0_radius = -1);
+                                   int render_lod0_radius = -1,
+                                   std::stop_token stop = {});
     // Entry/capture only, after terrain publication: mesh water in the existing surface band.
     // Fresh grids are temporary presentation inputs; authority, inventory and tick stay intact.
     // Refuses missing/unfinished terrain or partial saved grids. Bounded as surface admission.
     // Offline time-lapse modes may also seed live grids for their rain/drain setup;
     // this opt-in never steps water and must not be used for lockstep presentation.
+    // An optional admission callback bounds seed borders and scratch meshes per frame.
+    // On a yield, the next call revalidates the band and skips already published work.
     bool PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                              int surface_radius,
-                                             bool initialize_capture_water = false);
+                                             bool initialize_capture_water = false,
+                                             const std::function<bool()>& admit = {});
     // The same in parts, under the same rule as PrepareSurfaceNear.
     Core::Steps PresentInitialWaterNear(Vec3 world_pos,
                                         int surface_radius,
-                                        bool initialize_capture_water = false);
+                                        bool initialize_capture_water = false,
+                                        std::function<bool()> admit = {});
     const StreamingBudgetFrameStats& get_last_streaming_budget_stats() const {
         return m_last_streaming_budget_stats;
     }
@@ -1097,6 +1104,12 @@ public:
     // fill on every tick.
     void debug_set_streaming_radius_cap(int cap_chunks) {
         m_streaming_radius_cap = cap_chunks;
+    }
+    // Test-only hook invoked on the owner thread after each joined surface-build
+    // sub-batch (completed, total). Unset in production.
+    void
+    debug_set_surface_build_batch_observer(std::function<void(std::size_t, std::size_t)> observer) {
+        m_debug_surface_build_batch_observer = std::move(observer);
     }
 
     // Owner-thread rendering only. All residents prefer the complete Y=0
@@ -1731,6 +1744,7 @@ private:
     std::uint64_t m_last_serviced_generation = 0;
     std::function<void(const IVec3&)> m_voxelEditObserver;
     std::function<void(const IVec3&)> m_waterAuthorityObserver;
+    std::function<void(std::size_t, std::size_t)> m_debug_surface_build_batch_observer;
     struct ParkedChunk {
         std::shared_ptr<::Luminumbra::Chunk> chunk;
         std::size_t bytes = 0;
@@ -1852,11 +1866,13 @@ private:
         ::luminumbra::body::TerrainLayerPtr& layers) const;
     bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                         std::span<Luminumbra::Chunk* const> chunks,
-                                        std::size_t* succeeded_count = nullptr);
+                                        std::size_t* succeeded_count = nullptr,
+                                        const std::stop_token& stop = {});
     // The awaiting body or the blocking caller owns the chunks and the count until this has ended.
     Core::Steps refresh_chunk_collisions(PhysicsSystem* physics,
                                          std::vector<Luminumbra::Chunk*> chunks,
-                                         std::size_t* succeeded_count);
+                                         std::size_t* succeeded_count,
+                                         std::stop_token stop = {});
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds. Probes and regional reads skip that work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,

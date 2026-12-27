@@ -2224,7 +2224,7 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         self.assertIn("std::memory_order_acq_rel,std::memory_order_acquire));"
                       "notify_lifecycle_change();returntrue;", transition)
         self.assertIn("m_lifecycle_changes->take(m_pending_lifecycle)", self.index)
-        ready = cpp_block(self.world, "boolSHIELD_WorldSystem::EnsureSurfaceReadyNear(")
+        ready = cpp_block(self.world, "Core::StepsSHIELD_WorldSystem::PrepareSurfaceNear(")
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Meshing)", ready)
         self.assertIn("set_renderable_chunk_state(*chunk,ChunkState::Ready)", ready)
         worker = cpp_block(ready, "build_jobs.emplace_back([this,build_chunk,seed_inputs]()")
@@ -2232,7 +2232,8 @@ class StreamingLifecycleSourceContract(unittest.TestCase):
         # Collision publication refreshes the candidate index on the host thread,
         # after the workers finish; workers must still only enqueue state changes.
         self.assertEqual(ready.count("m_activation_index.observe_collision(*chunk);"), 1)
-        self.assertLess(ready.index("for(auto&job:build_jobs){job();}"),
+        self.assertLess(ready.index("for(auto&job:build_jobs){co_yieldCore::Steps::Pause{};"
+                                   "if(stop.stop_requested())break;job();++completed_builds;}"),
                         ready.index("m_activation_index.observe_collision(*chunk);"))
         collision = ready[ready.index("std::size_tcollision_count=0;"):]
         self.assertIn("m_activation_index.observe_collision(*chunk);", collision)

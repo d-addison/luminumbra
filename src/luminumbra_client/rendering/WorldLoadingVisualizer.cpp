@@ -125,7 +125,10 @@ bool DrawLoadingOverlay(const std::string& status_text,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove);
-    ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered), "World entry");
+    // Keep activity visible during a single long stage without inventing progress.
+    const int dots = static_cast<int>(std::fmod(ImGui::GetTime() * 2.0, 4.0));
+    ImGui::TextColored(
+        ImGui::GetStyleColorVec4(ImGuiCol_PlotLinesHovered), "World entry%.*s", dots, "...");
     const auto percent =
         std::to_string(static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f)) + "%";
     ImGui::SameLine(width - ImGui::GetStyle().WindowPadding.x -
