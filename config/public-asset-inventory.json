@@ -358,6 +358,76 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 1515,
+      "license": "MIT",
+      "path": "data/common/places/limits.json",
+      "sha256": "baff131bbbd3960b761d2bbc3cecbfe7a227cb00ce79cd7698d425574a6ebb11",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 4679,
+      "license": "MIT",
+      "path": "data/common/places/line-fitter-workshop.json",
+      "sha256": "2802114a33e8a449edfa5f24c8782c27b71866f1bddb7e68e6d1706632ab880e",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 5242,
+      "license": "MIT",
+      "path": "data/common/places/net-mender-home.json",
+      "sha256": "668bb1a9fe3c9f6f3c63d7af9bd0f22b21e4409e4569d8b6d125330bc581f103",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 5147,
+      "license": "MIT",
+      "path": "data/common/places/sifter-camp.json",
+      "sha256": "e58eee0f80da127a9f59ca7cb545b4f881e5c63073a18856efb2c86dca8095f2",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 11701,
+      "license": "MIT",
+      "path": "data/common/places/tables/camp.json",
+      "sha256": "a7082b1a840055acf6415c220ecb6384fb583f51ff189ee45be0f62eb7589b6c",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 14371,
+      "license": "MIT",
+      "path": "data/common/places/tables/home.json",
+      "sha256": "cff0aa044bb714f4c5faf31916eeb590919d448a8b72065e927874a38f2940a0",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 7167,
+      "license": "MIT",
+      "path": "data/common/places/tables/plants.json",
+      "sha256": "5bb3d99377504d714db6b8e4c66efbaf700e5da4ed4956416f8633463c0b0675",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 10996,
+      "license": "MIT",
+      "path": "data/common/places/tables/ruin.json",
+      "sha256": "f54f393565992997fffa89bfd1682227d373fda2560099cd02ae74a8063dee15",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 10767,
+      "license": "MIT",
+      "path": "data/common/places/tables/workshop.json",
+      "sha256": "ed80b01b3f6dd340f9108222d9eeb1a163cc76e98e78b7c47e13c84327e3d17c",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 5170,
+      "license": "MIT",
+      "path": "data/common/places/tide-mill-ruin.json",
+      "sha256": "1add8aefc98021258c34c1250a115faa3b0b40d3759765243f1da7790d4345e7",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 506,
       "license": "MIT",
       "path": "data/common/scenario/skinned_showcase_model.json",

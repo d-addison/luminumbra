@@ -776,6 +776,7 @@ add_executable(runtime_join_test
     common/SessionJoin_test.cpp
     common/BodyPacks_test.cpp
     common/WorldContainers_test.cpp
+    common/PlaceItems_test.cpp
     common/SessionDigest_test.cpp
     common/SessionJoinWorld_test.cpp
     common/SessionLink_test.cpp
@@ -4187,6 +4188,13 @@ target_compile_definitions(discovered_places_test PRIVATE
     LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 luminumbra_configure_first_party_target(discovered_places_test)
 
+add_executable(place_arranger_test common/PlaceArranger_test.cpp)
+target_include_directories(place_arranger_test PRIVATE ../src)
+target_link_libraries(place_arranger_test PRIVATE gtest_main luminumbra_common)
+target_compile_definitions(place_arranger_test PRIVATE
+    LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(place_arranger_test)
+
 add_executable(module_components_test common/ModuleComponents_test.cpp)
 target_include_directories(module_components_test PRIVATE ../src)
 target_link_libraries(module_components_test PRIVATE gtest_main luminumbra_common)
@@ -4689,6 +4697,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     simulated_trace_field_test
     explored_area_record_test
     discovered_places_test
+    place_arranger_test
     module_components_test
     hearths_test
     cooking_test
@@ -6201,6 +6210,30 @@ set_tests_properties(SkyAndPondCritique PROPERTIES LABELS "visual;critique" TIME
 add_test(NAME PlacementRepetition
     COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_placement_repetition.py)
 set_tests_properties(PlacementRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 30)
+
+# Places worth exploring (#3051): data validator and look-guide checker.
+add_test(NAME Places_validate_places
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/places/test_validate_places.py)
+set_tests_properties(Places_validate_places PROPERTIES LABELS "places;tools" TIMEOUT 60)
+add_test(NAME Places_check_places
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/places/test_check_places.py)
+set_tests_properties(Places_check_places PROPERTIES LABELS "places;tools" TIMEOUT 60)
+add_test(NAME Places_run_arrange_check
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/places/test_run_arrange_check.py)
+set_tests_properties(Places_run_arrange_check PROPERTIES LABELS "places;tools" TIMEOUT 60)
+add_test(NAME Places_check_start_landmarks
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/places/test_check_start_landmarks.py)
+set_tests_properties(Places_check_start_landmarks PROPERTIES LABELS "places;tools" TIMEOUT 60)
+add_test(NAME Places_example_data
+    COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/places/validate_places.py)
+set_tests_properties(Places_example_data PROPERTIES LABELS "places;tools" TIMEOUT 60)
+# The built arranger over every place, three kinds of ground and many seeds, run twice for determinism.
+if(TARGET luminumbra_places_arrange_dump)
+    add_test(NAME Places_arrange_sweep
+        COMMAND "${Python3_EXECUTABLE}" -I -B ${CMAKE_SOURCE_DIR}/tools/places/run_arrange_check.py
+            $<TARGET_FILE:luminumbra_places_arrange_dump> --seeds 60)
+    set_tests_properties(Places_arrange_sweep PROPERTIES LABELS "places;tools" TIMEOUT 300)
+endif()
 
 # Capture diagnostics need both image packages in the same interpreter.
 set(_vl_python "")

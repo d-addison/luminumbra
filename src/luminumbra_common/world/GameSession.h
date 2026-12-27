@@ -1407,6 +1407,15 @@ public:
                                     Vec3 position,
                                     std::uint32_t despawn_after,
                                     std::uint32_t payload);
+    // For a thing that a place put there on purpose. It never ages out, and it lies exactly at
+    // the given height (for example on a bench top) instead of settling onto the terrain below
+    // it. The height is saved and sent to joining players like any other. Same refusals and
+    // return value as SpawnGroundObject.
+    std::uint64_t SpawnPlacedGroundObject(std::uint32_t type,
+                                          std::int64_t x_mm,
+                                          std::int64_t y_mm,
+                                          std::int64_t z_mm,
+                                          std::uint32_t payload);
     // Digs or fills a sphere of ground and lets the objects on it settle again. False when
     // the ground is not available or stays as it was.
     bool EditTerrain(const Vec3& centre, float radius, bool fill);
@@ -1414,7 +1423,9 @@ public:
     // the record. Empty when there is no such object.
     [[nodiscard]] std::optional<GroundObject> TakeGroundObject(std::uint64_t id);
     // Puts a taken object back at its new position under its own id. It may lie down where a
-    // new one of its type could not be placed.
+    // new one of its type could not be placed. An object that never ages (a placed one) gets
+    // the catalogue's despawn_after and a fresh age here and in RestGroundObject, so once it
+    // has been in a hand it ages out like any dropped item.
     bool ReturnGroundObject(GroundObject object);
     // Whether something let go of here could come to rest and stay.
     [[nodiscard]] bool GroundTakesObjects(const std::array<std::int64_t, 3>& at_mm) const;
@@ -1959,7 +1970,18 @@ private:
     void SettleWaterAuthority(bool deferred);
     void RunRegionScheduler(std::uint64_t current_tick);
     std::optional<std::int64_t> GroundHeightMm(const GroundObject& object);
+    // The one rule for an item that a hand lets go of: a placed item (despawn_after 0) ages out
+    // like any dropped one. Used by PutGroundObject, which also takes a departing body's grip.
+    void AgeLikeDropped(GroundObject& object) const;
     bool PutGroundObject(GroundObject object);
+    std::uint64_t SpawnGroundObjectWithFlags(std::uint32_t type,
+                                             std::int64_t x_mm,
+                                             std::int64_t y_mm,
+                                             std::int64_t z_mm,
+                                             std::uint64_t despawn_after,
+                                             std::uint32_t payload,
+                                             std::uint16_t flags,
+                                             std::optional<Containers::ItemState> state);
     void AdvanceGroundObjects(std::uint64_t tick);
     // Stage existing field authority; publish only after the tick's consumers and work succeed.
     [[nodiscard]] std::optional<FieldPageState> PrepareScheduledFieldPages(std::uint64_t tick);

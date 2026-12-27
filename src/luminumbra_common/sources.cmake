@@ -160,6 +160,9 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/world/ExploredAreaRecord.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/DiscoveredPlaces.cpp
     ${CMAKE_CURRENT_LIST_DIR}/world/PlaceDiscovery.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceData.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceArranger.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/world/PlaceSettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/FarOverlaySave.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldClockAuthorityAdapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/persistence/WorldSaveService.cpp
@@ -274,6 +277,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/HarvestItems.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/PlaceItems.cpp
     game/ItemContainers.cpp
     game/CookingTable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp

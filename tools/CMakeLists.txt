@@ -200,6 +200,14 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
 
 if(NOT LUMINUMBRA_ENGINE_ONLY)
+# CPU-only arrangement of one place, checked by tools/places/check_places.py.
+add_executable(luminumbra_places_arrange_dump places_arrange_dump.cpp)
+target_include_directories(luminumbra_places_arrange_dump PRIVATE ../src)
+target_link_libraries(luminumbra_places_arrange_dump PRIVATE luminumbra_common)
+luminumbra_configure_first_party_target(luminumbra_places_arrange_dump)
+luminumbra_pin_fp_determinism(luminumbra_places_arrange_dump)
+luminumbra_baseline_startup("${CMAKE_CURRENT_SOURCE_DIR}/places_arrange_dump.cpp")
+
 # CPU-only station discovery uses the common query surface without a server lifecycle.
 add_executable(luminumbra_station_discovery station_discovery.cpp HydroDomain.cpp)
 target_link_libraries(luminumbra_station_discovery PRIVATE luminumbra_common)

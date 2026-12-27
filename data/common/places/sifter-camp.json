@@ -1,0 +1,51 @@
+{
+  "schema": "luminumbra.place.v1",
+  "id": "sifter-camp",
+  "region": "desert",
+  "kind": "camp",
+  "users": ["sand-sifter"],
+  "making_level": 1,
+  "extent_mm": [10000, 9000],
+  "spots": [
+    {"id": "trail-in", "kind": "path", "x_mm": -8000, "z_mm": 0, "yaw_deg": 90, "radius_mm": 1500, "groups": []},
+    {"id": "camp-fire", "kind": "fire", "x_mm": 0, "z_mm": -2500, "yaw_deg": 0, "radius_mm": 1200, "groups": [{"id": "fire-things", "tags": ["camp_fire"], "min": 6, "max": 8, "ring_min_mm": 300, "ring_max_mm": 1400}, {"id": "fire-old", "tags": ["camp_fire"], "min": 1, "max": 2, "ring_min_mm": 300, "ring_max_mm": 1400, "layers": ["past"]}]},
+    {"id": "sift-bench", "kind": "bench", "x_mm": -3500, "z_mm": 3000, "yaw_deg": 180, "radius_mm": 1800, "surface_mm": 600, "groups": [{"id": "sift-top", "tags": ["sift_work"], "min": 5, "max": 6, "ring_min_mm": 0, "ring_max_mm": 700, "on": "surface"}, {"id": "sift-floor", "tags": ["sift_work"], "min": 4, "max": 5, "ring_min_mm": 900, "ring_max_mm": 2000}]},
+    {"id": "sleep-corner", "kind": "bed", "x_mm": 4000, "z_mm": 2800, "yaw_deg": 90, "radius_mm": 1500, "groups": [{"id": "sleep-things", "tags": ["rest_gear"], "min": 5, "max": 7, "ring_min_mm": 500, "ring_max_mm": 1800}, {"id": "sleep-old", "tags": ["rest_gear"], "min": 1, "max": 2, "ring_min_mm": 500, "ring_max_mm": 1800, "layers": ["past"]}]},
+    {"id": "grain-store", "kind": "store", "x_mm": 3500, "z_mm": -3500, "yaw_deg": 0, "radius_mm": 1400, "groups": [{"id": "store-things", "tags": ["sift_work"], "min": 4, "max": 5, "ring_min_mm": 400, "ring_max_mm": 1500}, {"id": "store-camp", "tags": ["camp_fire"], "min": 2, "max": 3, "ring_min_mm": 400, "ring_max_mm": 1500}]},
+    {"id": "hook-anchor", "kind": "ruin_machine", "x_mm": -6000, "z_mm": -4500, "yaw_deg": 270, "radius_mm": 1500, "groups": [{"id": "anchor-things", "tags": ["anchor_work"], "min": 6, "max": 7, "ring_min_mm": 400, "ring_max_mm": 1700}]}
+  ],
+  "lines": [
+    {"id": "trail", "width_mm": 900, "points": [[-8000, 0], [-4500, 0], [-1500, -1500], [0, -1700]]},
+    {"id": "to-sift", "width_mm": 900, "points": [[-4500, 0], [-3500, 1500]]},
+    {"id": "to-anchor", "width_mm": 900, "points": [[-4500, 0], [-5800, -3200]]},
+    {"id": "to-sleep", "width_mm": 900, "points": [[0, -1700], [3500, 1500], [4000, 1600]]},
+    {"id": "to-store", "width_mm": 900, "points": [[0, -1700], [3000, -2700]]}
+  ],
+  "calm": [
+    {"id": "calm-west", "x_mm": -2000, "z_mm": -5500, "radius_mm": 1200},
+    {"id": "calm-north", "x_mm": 1000, "z_mm": 5500, "radius_mm": 1500}
+  ],
+  "hidden": [
+    {"id": "sand-buried-cache", "x_mm": 7500, "z_mm": -6500, "radius_mm": 700, "tags": ["hidden_find"], "min": 1, "max": 2},
+    {"id": "under-the-dune", "x_mm": -7500, "z_mm": 6500, "radius_mm": 700, "tags": ["hidden_find"], "min": 1, "max": 1},
+    {"id": "behind-the-grove", "x_mm": 6500, "z_mm": 6500, "radius_mm": 600, "tags": ["hidden_find"], "min": 1, "max": 1}
+  ],
+  "plant_groups": [
+    {"id": "shade-grove", "x_mm": 7000, "z_mm": 0, "radius_mm": 1800, "kinds": ["bell-pod-plant", "peg-pod-tree", "cupwort", "wild-root", "sun-gourd", "ground-cover", "fibre-plant"], "min": 9, "max": 11, "reactions": [{"kind": "harvested", "near": "grain-store", "radius_mm": 5000, "permille": 400}, {"kind": "climbing", "near": "sleep-corner", "radius_mm": 4500, "permille": 350}]},
+    {"id": "gourd-patch", "x_mm": -6500, "z_mm": 6500, "radius_mm": 1600, "kinds": ["sun-gourd", "glass-sedge", "wind-cushions", "ground-cover", "wild-root", "cupwort", "fibre-plant"], "min": 8, "max": 9, "reactions": [{"kind": "cut", "near": "sift-bench", "radius_mm": 5000, "permille": 300}, {"kind": "trampled", "near": "to-sift", "radius_mm": 3000, "permille": 500}]},
+    {"id": "trail-fringe", "x_mm": -7500, "z_mm": 3500, "radius_mm": 1500, "kinds": ["wild-root", "ground-cover", "cupwort", "wind-cushions", "bell-pod-plant", "glass-sedge"], "min": 6, "max": 7, "reactions": [{"kind": "trampled", "near": "trail", "radius_mm": 2500, "permille": 700}, {"kind": "drying", "near": "camp-fire", "radius_mm": 8000, "permille": 300}]}
+  ],
+  "wear": [
+    {"id": "soot-fire", "kind": "soot", "at": "camp-fire", "radius_mm": 1300, "strength": 210, "count": 3},
+    {"id": "stain-sift", "kind": "stain", "at": "sift-bench", "radius_mm": 1000, "strength": 130, "count": 2},
+    {"id": "trodden-trail", "kind": "trodden", "at": "trail", "radius_mm": 450, "strength": 190, "count": 6},
+    {"id": "trodden-sleep", "kind": "trodden", "at": "to-sleep", "radius_mm": 450, "strength": 150, "count": 4},
+    {"id": "dust-west", "kind": "dust", "at": "calm-west", "radius_mm": 1000, "strength": 170, "count": 3},
+    {"id": "dust-north", "kind": "dust", "at": "calm-north", "radius_mm": 1200, "strength": 150, "count": 3},
+    {"id": "mud-store", "kind": "mud", "at": "grain-store", "radius_mm": 800, "strength": 110, "count": 2}
+  ],
+  "views": [
+    {"id": "from-the-fire-side", "x_mm": -2000, "z_mm": -1000, "yaw_deg": 90, "fov_deg": 170, "range_mm": 12500, "plants": "required"},
+    {"id": "from-the-trail", "x_mm": -7000, "z_mm": 0, "yaw_deg": 90, "fov_deg": 170, "range_mm": 12000, "plants": "none"}
+  ]
+}

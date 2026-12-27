@@ -8232,6 +8232,27 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
                                              std::uint64_t despawn_after,
                                              std::uint32_t payload,
                                              std::optional<Containers::ItemState> state) {
+    return SpawnGroundObjectWithFlags(
+        type, x_mm, y_mm, z_mm, despawn_after, payload, 0, std::move(state));
+}
+
+std::uint64_t GameSession::SpawnPlacedGroundObject(std::uint32_t type,
+                                                   std::int64_t x_mm,
+                                                   std::int64_t y_mm,
+                                                   std::int64_t z_mm,
+                                                   std::uint32_t payload) {
+    return SpawnGroundObjectWithFlags(
+        type, x_mm, y_mm, z_mm, 0, payload, GroundObject::kSettled, std::nullopt);
+}
+
+std::uint64_t GameSession::SpawnGroundObjectWithFlags(std::uint32_t type,
+                                                      std::int64_t x_mm,
+                                                      std::int64_t y_mm,
+                                                      std::int64_t z_mm,
+                                                      std::uint64_t despawn_after,
+                                                      std::uint32_t payload,
+                                                      std::uint16_t flags,
+                                                      std::optional<Containers::ItemState> state) {
     if (!m_activeRegionsEnabled)
         return 0;
     if (despawn_after > std::numeric_limits<std::uint32_t>::max()) {
@@ -8260,6 +8281,7 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     if (definition && definition->kind == luminumbra::game::ItemKind::Tool) {
         candidate.despawn_after = 0;
     }
+    candidate.flags = flags; // kSettled keeps the given height (see SettleGroundObjectOnTerrain)
     if (!m_worldSystem || m_regionFault.has_value() ||
         m_groundObjects.size() >= GroundObjectStore::kMaxObjects ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
@@ -8279,7 +8301,9 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
             return 0;
         }
     }
-    const auto height = GroundHeightMm(candidate);
+    // A resting object keeps its height, so there is nothing to look up.
+    const auto height =
+        candidate.settled() ? std::optional<std::int64_t>{} : GroundHeightMm(candidate);
     if (m_regionFault.has_value())
         return 0;
     std::uint64_t id = 0;
@@ -8353,6 +8377,21 @@ bool GameSession::RestGroundObject(GroundObject object) {
     return PutGroundObject(object);
 }
 
+// An object that was placed on purpose never ages while it lies in its place (despawn_after is
+// 0). Once a hand has had it, it is an ordinary item again: it ages out like one that was
+// dropped. Every way an item leaves a hand and enters the ground store calls this: Return and
+// Rest through PutGroundObject, and so does a departing body's grip (SessionActions::Depart
+// returns it with ReturnGroundObject).
+void GameSession::AgeLikeDropped(GroundObject& object) const {
+    if (object.despawn_after != 0)
+        return;
+    const auto* definition = m_items ? m_items->FindByType(object.type) : nullptr;
+    if (definition && definition->despawn_after != 0) {
+        object.despawn_after = definition->despawn_after;
+        object.active_age = 0;
+    }
+}
+
 bool GameSession::PutGroundObject(GroundObject object) {
     if (m_groundObjects.size() >= GroundObjectStore::kMaxObjects || !m_activeRegionsEnabled ||
         !m_worldSystem || m_regionFault.has_value() ||
@@ -8360,6 +8399,7 @@ bool GameSession::PutGroundObject(GroundObject object) {
         !ValidItemAt(object, Items(), m_worldClock.tick())) {
         return false;
     }
+    AgeLikeDropped(object);
     const auto height = GroundHeightMm(object);
     if (m_regionFault.has_value() ||
         !m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object)))
