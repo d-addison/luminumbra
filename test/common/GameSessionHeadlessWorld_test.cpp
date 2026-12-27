@@ -22372,6 +22372,76 @@ TEST(SurfaceQuery, SuspendedSphereContinuationRetainsMotionAndActivity) {
     }
 }
 
+TEST(SurfaceQuery, SuspendedSleeperLosesTrunkSupportBeforeContinuationAndReadmission) {
+    namespace W = Luminumbra::World;
+    auto world = MakeSimulationCollisionWorld();
+    auto solids = std::make_shared<W::SceneSolids>(
+        W::SolidShapes{}, [](int, int) { return std::vector<luminumbra::body::RockPose>{}; });
+    world->set_scene_solids(solids);
+    const W::GrownTrunk support{1, {4, 8, 4}, 0.5f, 3};
+    const W::GrownTrunk untouched{2, {12, 8, 4}, 0.5f, 3};
+    solids->SetGrown({support, untouched});
+    PhysicsSystem source, restored;
+    source.startup();
+    source.set_world_system(world.get());
+    const auto sphere = source.create_dynamic_sphere({4, 11.3f, 4}, {}, 0.2f);
+    const auto other = source.create_dynamic_sphere({12, 11.3f, 4}, {}, 0.2f);
+    ASSERT_FALSE(sphere.IsInvalid());
+    ASSERT_FALSE(other.IsInvalid());
+    constexpr float dt = 1.0f / 60;
+    ASSERT_TRUE(source.prepare_simulation_collisions({}, 1));
+    for (int step = 0; step < 180; ++step)
+        source.update(dt);
+    ASSERT_FALSE(source.body_is_active(sphere));
+    ASSERT_FALSE(source.body_is_active(other));
+    const auto asleep = source.get_body_position(sphere);
+    ASSERT_NEAR(asleep.y, 11.2f, 0.1f);
+
+    // Fourteen disjoint rings leave no room for either sphere's column.
+    std::array<glm::vec3, 14> anchors{};
+    for (std::size_t i = 0; i < anchors.size(); ++i)
+        anchors[i] = {160.0f * static_cast<float>(i + 1), 8, 8};
+    ASSERT_TRUE(source.prepare_simulation_collisions(anchors, 2));
+    source.update(dt);
+    PhysicsSystem::BodyOwnerState waiting;
+    ASSERT_TRUE(source.capture_body_owner(sphere, waiting));
+    ASSERT_TRUE(waiting.suspended);
+    ASSERT_FALSE(waiting.was_active);
+    const auto visits = source.grown_collision_visits();
+    solids->SetGrown({untouched});
+    ASSERT_TRUE(source.refresh_grown_collisions());
+    EXPECT_EQ(source.grown_collision_visits(), visits);
+    source.update(dt);
+    ExpectPositionBits(source.get_body_position(sphere), asleep);
+    PhysicsSystem::BodySetState owners;
+    PhysicsSystem::SimulationTerrainState terrain;
+    ASSERT_TRUE(source.capture_body_owners(owners));
+    ASSERT_TRUE(source.capture_simulation_terrain(terrain));
+    ASSERT_EQ(owners.owners.size(), 2u);
+    EXPECT_TRUE(owners.owners[0].suspended);
+    EXPECT_TRUE(owners.owners[0].was_active);
+    EXPECT_TRUE(owners.owners[1].suspended);
+    EXPECT_FALSE(owners.owners[1].was_active);
+
+    restored.startup();
+    restored.set_world_system(world.get());
+    ASSERT_TRUE(restored.restore_simulation_terrain(terrain));
+    std::array<JPH::BodyID, 2> ids{};
+    ASSERT_TRUE(restored.restore_body_owners(owners, ids));
+    ASSERT_EQ(ids[0], sphere);
+    ASSERT_EQ(ids[1], other);
+    for (auto* physics : {&source, &restored}) {
+        ASSERT_TRUE(physics->prepare_simulation_collisions({}, 3));
+        physics->update(dt);
+        EXPECT_TRUE(physics->body_is_active(sphere));
+        EXPECT_FALSE(physics->body_is_active(other));
+        for (int step = 0; step < 60; ++step)
+            physics->update(dt);
+        EXPECT_LT(physics->get_body_position(sphere).y, 9);
+        EXPECT_NEAR(physics->get_body_position(other).y, 11.2f, 0.1f);
+    }
+}
+
 namespace {
 // Keep the bounded C2 scratch records off the Windows test thread's stack.
 struct ContinuationOwnerBuffers {

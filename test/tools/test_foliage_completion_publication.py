@@ -49,9 +49,11 @@ class FoliageCompletionPublication(unittest.TestCase):
                         publish.index("PreparePublication("))
         tick = function(source, "std::uint32_t GameSession::TickSimulation(")
         self.assertIn("PublishRegionConsumers(", tick)
-        self.assertRegex(tick, r"catch \(const std::exception& error\) \{ "
-                               r"if \(!m_activeRegionsEnabled\) throw; "
-                               r"LatchRegionFault\(current_tick, error\.what\(\)\);")
+        handler = function(tick[tick.index("PublishRegionConsumers("):],
+                           "catch (const std::exception& error)")
+        self.assertEqual(handler, "if (!m_activeRegionsEnabled) { "
+                         "if (!PublishGrownTrunks()) return i + 1; throw; } "
+                         "LatchRegionFault(current_tick, error.what()); return finish_fault();")
 
     def test_no_ledger_publisher_is_left_without_a_production_caller(self):
         src = ROOT / "src"

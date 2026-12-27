@@ -38,7 +38,13 @@ public:
     [[nodiscard]] bool has_edits() const {
         return m_revision && (m_scanPending || !m_edits.empty());
     }
+    // Only valid while the caller excludes unreported writes through borrowed components.
+    [[nodiscard]] bool Current(const SceneSolids& solids) const {
+        return m_revision == solids.grown_revision() && !has_edits();
+    }
     void Flush(const entt::registry& registry, SceneSolids& solids);
+    // A snapshot must describe the same geometry as the live solvers. Never consume edits.
+    [[nodiscard]] bool Matches(const entt::registry& registry, const SceneSolids& solids) const;
     // Release the world's plant storage. The next refresh builds everything again.
     void Reset();
 

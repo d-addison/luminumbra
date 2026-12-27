@@ -294,9 +294,11 @@ bool SessionPlayers::Change(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
+    const GameSession::PlantCollisionScope admission(session);
+    if (record.tick != session.GetSimulationTickCount() + 1 || !session.PreparePlantCollisions())
+        return false;
     m_actions.Begin();
-    if (record.tick != session.GetSimulationTickCount() + 1 ||
-        (!record.events.empty() && !Change(session, avatars, record)))
+    if (!record.events.empty() && !Change(session, avatars, record))
         return false;
     for (const auto& input : record.inputs) {
         if (input.player == kSessionCommandPlayer) {
@@ -358,6 +360,9 @@ bool FindSessionSpawn(GameSession& session,
     static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z);
     const auto* world = session.GetWorldSystem();
     if (!world || avatars.size() + taken.size() >= Systems::PhysicsSystem::kSimulationOwnerBudget)
+        return false;
+    const GameSession::PlantCollisionScope admission(session);
+    if (!session.PreparePlantCollisions())
         return false;
     std::string refused;
     const Vec3 centre =
@@ -467,6 +472,11 @@ Commands::Result WorldSessionHost::Submit(std::string_view line,
 bool WorldSessionHost::Open() {
     if (m_open)
         return m_applied;
+    // Poll may capture a checkpoint and BeginTick may choose spawn anchors. Guests
+    // enter the same tick through Apply before consuming those anchors.
+    const GameSession::PlantCollisionScope admission(m_session);
+    if (!m_session.PreparePlantCollisions())
+        return false;
     m_join.Poll();
     m_taken.clear();
     std::vector<Net::SessionInput> inputs;

@@ -1743,8 +1743,9 @@ bool PhysicsSystem::refresh_grown_collisions() try {
         if (change.published)
             *change.published = change.shape;
     }
-    if (!changes.empty())
-        wake_overlaps(sparse ? delta->bounds : recovery.bounds, 0.05f);
+    // The edit covers both ends of a move, even if neither has a terrain slot.
+    // An owner waiting outside this horizon can still lose its support there.
+    wake_overlaps(sparse ? delta->bounds : recovery.bounds, 0.05f);
     if (regional)
         terrain->grown_revision = revision;
     else
@@ -2945,6 +2946,19 @@ void PhysicsSystem::wake_overlaps(std::span<const body::RockBox> bounds, float m
         return left.GetIndexAndSequenceNumber() < right.GetIndexAndSequenceNumber();
     });
     const auto active_end = std::remove_if(bodies.ids.begin(), end, [this](JPH::BodyID id) {
+        if (m_simulation_collisions) {
+            auto& state = *m_simulation_collisions;
+            const auto slot = state.dynamic_slots[id.GetIndex()];
+            if (slot != 0) {
+                auto& owner = state.dynamic_owners[slot - 1];
+                if (owner.id == id && owner.suspended) {
+                    // This flag travels with the saved velocities. Only readmission
+                    // restores dynamic motion and can actually wake the body.
+                    owner.was_active = true;
+                    return true;
+                }
+            }
+        }
         return m_body_interface->GetMotionType(id) != JPH::EMotionType::Dynamic;
     });
     m_body_interface->ActivateBodies(bodies.ids.data(),

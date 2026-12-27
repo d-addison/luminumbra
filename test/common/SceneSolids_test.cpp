@@ -1275,6 +1275,68 @@ TEST_F(SolidSessionTest, ACrateInFlightReopensOnlyForNearbyGrowthOrFelling) {
     }
 }
 
+TEST_F(SolidSessionTest, CapturingOnOnePeerCannotRestartAnIslandBetweenEdits) {
+    struct Flight final : PropListener {
+        std::uint64_t island = 0;
+        void OnPropStep(const PropStepReport& step) override {
+            island = step.island;
+        }
+        void OnPropDamage(const PropDamageReport&) override {}
+    } first, second;
+    const auto tree = Lone(*host->session);
+    auto left = Open(PlantsOnly);
+    auto right = Open(PlantsOnly);
+    auto& a = *left->session;
+    auto& b = *right->session;
+    const auto far = tree.at + Vec3(100, 0, 0);
+    const auto plant_a = Plant(a.GetRegistry(), far, C::PlantStage::Fruiting);
+    const auto plant_b = Plant(b.GetRegistry(), far, C::PlantStage::Fruiting);
+    const auto id = LaunchCrate(*left, tree);
+    ASSERT_EQ(LaunchCrate(*right, tree), id);
+    a.Props()->SetListener(&first);
+    b.Props()->SetListener(&second);
+    ASSERT_TRUE(Tick(*left));
+    ASSERT_TRUE(Tick(*right));
+    ASSERT_EQ(a.Props()->Islands(), 1u);
+    ASSERT_EQ(b.Props()->Islands(), 1u);
+    const auto original = first.island;
+    ASSERT_NE(original, 0u);
+    ASSERT_EQ(second.island, original);
+    const auto move = [&](const Vec3& at) {
+        a.GetRegistry().get<C::TransformComponent>(plant_a).position = at;
+        b.GetRegistry().get<C::TransformComponent>(plant_b).position = at;
+    };
+    const auto revision = a.GetWorldSystem()->collision_grown_revision();
+    RuntimeCheckpointReport report;
+    move(tree.at);
+    // Even a refused export of this transient world must leave the solver alone.
+    EXPECT_FALSE(a.SaveWorldStateTo(root.path() / "pending", nullptr, true));
+    EXPECT_EQ(a.GetWorldSystem()->collision_grown_revision(), revision);
+    EXPECT_EQ(a.Props()->Islands(), 1u);
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(a, report));
+    EXPECT_EQ(report.error, "Checkpoint awaits plant publication");
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(a, report, {.bytes = 8}));
+    EXPECT_EQ(a.GetWorldSystem()->collision_grown_revision(), revision);
+    EXPECT_EQ(a.Props()->Islands(), 1u);
+    move(far);
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(a, report, {.bytes = 8}));
+    EXPECT_EQ(report.error, "Checkpoint byte limit");
+    ASSERT_TRUE(RuntimeCheckpoint::Capture(a, report)) << report.error;
+    EXPECT_EQ(a.GetWorldSystem()->collision_grown_revision(), revision);
+    for (int i = 0; i < 5; ++i) {
+        first.island = second.island = 0;
+        ASSERT_TRUE(Tick(*left));
+        ASSERT_TRUE(Tick(*right));
+        EXPECT_EQ(first.island, original);
+        EXPECT_EQ(second.island, original);
+        EXPECT_EQ(Support::Value(a.Props()->Find(id)), Support::Value(b.Props()->Find(id)));
+        EXPECT_EQ(State(*left), State(*right));
+        const auto hash = Hash(a);
+        ASSERT_FALSE(hash.empty());
+        EXPECT_EQ(hash, Hash(b));
+    }
+}
+
 TEST_F(SolidSessionTest, ReopeningWithoutSolidsReleasesAllPlantStorage) {
     auto& game = *host->session;
     Plant(game.GetRegistry(), {4, 8, 4}, C::PlantStage::Fruiting);
@@ -1283,6 +1345,58 @@ TEST_F(SolidSessionTest, ReopeningWithoutSolidsReleasesAllPlantStorage) {
     game.SetSceneSolidSource({});
     ASSERT_TRUE(game.CreateTransientWorld("Empty", "1337", "default"));
     EXPECT_EQ(game.grown_trunk_storage_bytes(), 0u);
+}
+
+TEST_F(SolidSessionTest, HostsShareOneEntryScanAcrossFramesRosterAndReadOnlyHooks) {
+    auto peer = Open(PlantsOnly);
+    auto& game = *peer->session;
+    ASSERT_TRUE(game.SimulationHostIntegrationEnabled());
+    auto& registry = game.GetRegistry();
+    const auto plant = Plant(registry, {4, 8, 4}, C::PlantStage::Fruiting);
+    unsigned calls = 0;
+    game.SetBodyTickHooks({.before = [&](std::uint64_t) { ++calls; },
+                           .after = [&](std::uint64_t) { ++calls; },
+                           .reads_plants_only = true});
+    const auto before = game.grown_trunk_work().scans;
+    constexpr auto frame = std::numeric_limits<std::uint64_t>::max();
+    ASSERT_TRUE(game.PrepareSimulationCollisions(frame));
+    ASSERT_TRUE(game.PrepareSimulationCollisions(frame));
+    EXPECT_EQ(game.grown_trunk_work().scans, before);
+    {
+        const GameSession::PlantCollisionScope admission(game);
+        ASSERT_TRUE(game.PreparePlantCollisions());
+        ASSERT_TRUE(Column(game, 0, 0));
+        Luminumbra::Net::SessionTickRecord record;
+        record.tick = 1;
+        record.events.push_back(Support::Arrival(1, Support::StandingEye(game, 100, 100)));
+        ASSERT_TRUE(peer->players.Apply(game, peer->avatars, record));
+        ASSERT_TRUE(game.PrepareSimulationCollisions(record.tick));
+        EXPECT_EQ(game.grown_trunk_work().scans, before + 1);
+        ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(game.GetRegionSchedulerFault());
+    }
+    EXPECT_EQ(calls, 2u);
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 2); // admission and foliage
+    game.SetBodyTickHooks({});
+    WorldSessionHost server(game, peer->avatars, peer->players, {});
+    const GameSession::PlantCollisionScope admission(game);
+    ASSERT_TRUE(server.Open());
+    ASSERT_TRUE(game.PrepareSimulationCollisions(2));
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 3);
+    registry.patch<C::TransformComponent>(plant, [](auto& t) { t.position.x = 36; });
+    ASSERT_TRUE(game.PrepareSimulationCollisions(2));
+    EXPECT_TRUE(Column(game, 2, 0));
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 3);
+    game.GetRegistry().get<C::TransformComponent>(plant).position.x = 20;
+    ASSERT_TRUE(game.PrepareSimulationCollisions(2));
+    EXPECT_FALSE(Column(game, 0, 0));
+    EXPECT_TRUE(Column(game, 1, 0));
+    EXPECT_FALSE(Column(game, 2, 0));
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 4);
+    ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_FALSE(game.GetRegionSchedulerFault());
+    server.Close();
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 5);
 }
 
 TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsAtPublication) {
@@ -1598,35 +1712,51 @@ TEST_F(SolidSessionTest, PlantChangesKeepEveryWorldAlikeAndOneThatJoins) {
     ASSERT_NO_FATAL_FAILURE(tick());
     change([&](entt::registry& registry) { registry.destroy(plant(registry, 3)); }); // dug out
     ASSERT_NO_FATAL_FAILURE(tick());
-    // Reuse the slot in a column where another plant already stands.
+    // Reuse the slot in the same column as another plant, clear of the boulder beside it.
     const Vec3 replacement{87, world.GetTerrainHeightAt(87, 5), 5};
+    const Vec3 vacancy{91, world.GetTerrainHeightAt(91, 9), 9};
+    const auto eye = Support::StandingEye(a, vacancy.x, vacancy.z);
+    const auto feet = eye - Vec3(0, 1.8f * 0.95f, 0);
+    ASSERT_FALSE(RockBlocks(world, feet, 0.3f));
     for (auto* session : {&a, &b}) {
         auto& registry = session->GetRegistry();
         const auto tree = Plant(registry, replacement, C::PlantStage::Fruiting);
-        session->GetSimulationEventBus().subscribe([session, tree](const auto& event) {
+        session->GetSimulationEventBus().subscribe([session, tree, vacancy](const auto& event) {
             if (event.topic == "move")
-                session->GetRegistry().get<C::TransformComponent>(tree).position.z = 9;
+                session->GetRegistry().get<C::TransformComponent>(tree).position = vacancy;
         });
         session->GetSimulationEventBus().publish(session->GetSimulationTickCount() + 1, "move", "");
     }
     ASSERT_NO_FATAL_FAILURE(tick());
     const auto moved = GrownTrunks(a.GetRegistry());
     ASSERT_TRUE(std::ranges::any_of(
-        moved, [](const GrownTrunk& trunk) { return trunk.base.x == 87 && trunk.base.z == 9; }));
+        moved, [&](const GrownTrunk& trunk) { return trunk.base == vacancy; }));
 
-    // A final unreported move between ticks must reach the host when it takes the
-    // checkpoint, even though the guest will only see it at the next tick barrier.
+    // An arrival will use the spot vacated by an unreported move between ticks.
+    const Vec3 shift{0, 0, 2};
+    ASSERT_TRUE(RockBlocks(world, feet, 0.3f));
+    ASSERT_TRUE(RockBlocks(*b.GetWorldSystem(), feet, 0.3f));
+    ASSERT_FALSE(RockBlocks(world, feet + shift, 0.3f));
     const auto before_capture = Column(a, 5, 0);
     ASSERT_TRUE(before_capture);
-    change([](entt::registry& registry) {
+    change([&](entt::registry& registry) {
         for (const auto entity : registry.view<const C::PlantTag, C::TransformComponent>()) {
             auto& at = registry.get<C::TransformComponent>(entity).position;
-            if (at.x == 87 && at.z == 9)
-                at.z = 11;
+            if (at == vacancy)
+                at += shift;
         }
     });
     RuntimeCheckpointReport report;
     std::string bytes, error;
+    EXPECT_FALSE(RuntimeCheckpoint::Capture(a, report));
+    EXPECT_EQ(report.error, "Checkpoint awaits plant publication");
+    EXPECT_EQ(Column(a, 5, 0), before_capture);
+    // The host opens the tick before polling for a checkpoint. The established guest
+    // enters it only on receiving the record, and the newcomer starts from the snapshot.
+    ASSERT_TRUE(a.PreparePlantCollisions());
+    ASSERT_FALSE(RockBlocks(world, feet, 0.3f));
+    ASSERT_TRUE(RockBlocks(world, feet + shift, 0.3f));
+    ASSERT_TRUE(RockBlocks(*b.GetWorldSystem(), feet, 0.3f));
     const auto frozen = RuntimeCheckpoint::Capture(a, report);
     ASSERT_TRUE(frozen) << report.error;
     EXPECT_NE(Column(a, 5, 0), before_capture);
@@ -1637,16 +1767,32 @@ TEST_F(SolidSessionTest, PlantChangesKeepEveryWorldAlikeAndOneThatJoins) {
         RuntimeCheckpoint::Restore(bytes, std::move(joined->session), root.path(), report);
     ASSERT_TRUE(world_joined) << report.error;
     auto& c = world_joined->session();
+    ASSERT_FALSE(RockBlocks(*c.GetWorldSystem(), feet, 0.3f));
+    ASSERT_TRUE(RockBlocks(*c.GetWorldSystem(), feet + shift, 0.3f));
     ASSERT_TRUE(joined->players.BindRestored(c, error)) << error;
     compare(c);
     ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(c));
     for (int i = 0; i < 5; ++i) {
         Luminumbra::Net::SessionTickRecord record;
         record.tick = c.GetSimulationTickCount() + 1;
-        ASSERT_NO_FATAL_FAILURE(tick());
+        if (i == 0)
+            record.events.push_back(Support::Arrival(1, eye));
+        ASSERT_TRUE(Tick(*host, record.events));
+        ASSERT_TRUE(Tick(*guest, record.events));
+        ASSERT_FALSE(RockBlocks(*b.GetWorldSystem(), feet, 0.3f));
+        ASSERT_NO_FATAL_FAILURE(same());
         ASSERT_TRUE(Support::AdvanceSession(c, world_joined->avatars(), joined->players, record));
+        const auto* arrival = c.BodyRoster().Find(SessionBodyKey(1));
+        ASSERT_TRUE(arrival);
+        ASSERT_TRUE(a.BodyRoster().Find(SessionBodyKey(1)));
+        ASSERT_TRUE(b.BodyRoster().Find(SessionBodyKey(1)));
+        EXPECT_EQ(State(*host), State(*guest));
+        EXPECT_EQ(State(*host), arrival->ledger.state());
+        if (i == 0)
+            EXPECT_LT(Side(State(*host), {feet, 0}), 0.1f);
         compare(c);
         ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(c));
+        ASSERT_FALSE(Hash(c).empty());
         ASSERT_EQ(Hash(c), Hash(a));
     }
 }
@@ -1698,6 +1844,16 @@ TEST_F(SolidSessionTest, ASaveGivesTheSameTrunksAfterALoad) {
 
     const auto save = root.path() / "plants";
     std::filesystem::create_directories(save);
+    auto& position = registry.get<C::TransformComponent>(plants[3]).position;
+    const auto published = position;
+    position.z += 2;
+    const auto spawn = session->GetMetadata().spawnPoint;
+    session->SetSpawnPoint(position);
+    EXPECT_EQ(session->GetMetadata().spawnPoint, spawn);
+    EXPECT_FALSE(session->SaveWorldStateTo(save, nullptr, true));
+    EXPECT_FALSE(session->StartAutosave());
+    EXPECT_EQ(Column(*session, 3, 0), saved_columns.back());
+    position = published;
     ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
     // Changes after the save must not survive the load.
     registry.destroy(plants[2]);

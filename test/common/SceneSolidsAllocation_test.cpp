@@ -267,7 +267,9 @@ void CheckPublicationFailures(unsigned failures) {
         std::uint64_t scans;
         bool armed = false;
         unsigned remaining;
-    } failure{session.grown_trunk_work(), before.scans, false, failures};
+        bool persistent;
+        unsigned further_refusals = 0;
+    } failure{session.grown_trunk_work(), before.scans, false, failures, failures == 2};
     session.GetSimulationEventBus().subscribe([&](const auto& event) {
         if (event.topic == "move") {
             registry.get<C::TransformComponent>(plant).position.x = 20;
@@ -277,12 +279,17 @@ void CheckPublicationFailures(unsigned failures) {
     });
     session.GetSimulationEventBus().publish(1, "move", "");
     std::uint32_t advanced = 0;
+    std::uint32_t subsequent = 1;
     {
         const ScopedAllocationObserver observer(
             [](void* context) {
                 auto& trigger = *static_cast<Failure*>(context);
+                if (trigger.persistent && trigger.remaining == 0) {
+                    ++trigger.further_refusals;
+                    throw std::bad_alloc();
+                }
                 if (trigger.armed && trigger.remaining && trigger.work.scans > trigger.scans) {
-                    // Fail once per attempt, never in the callback or the fault handler.
+                    // The callback itself completes before any refusal.
                     trigger.scans = trigger.work.scans;
                     --trigger.remaining;
                     throw std::bad_alloc();
@@ -290,12 +297,17 @@ void CheckPublicationFailures(unsigned failures) {
             },
             &failure);
         advanced = session.TickSimulation(session.GetSimulationClock().fixed_dt());
+        if (failure.persistent)
+            subsequent = session.TickSimulation(session.GetSimulationClock().fixed_dt());
     }
     EXPECT_EQ(advanced, 1u);
     ASSERT_EQ(failure.remaining, 0u);
     if (failures == 2) {
+        EXPECT_GT(failure.further_refusals, 0u);
+        EXPECT_EQ(subsequent, 0u);
         EXPECT_FALSE(consumer.called);
         ASSERT_TRUE(session.GetRegionSchedulerFault());
+        EXPECT_EQ(session.GetRegionSchedulerFault()->tick, 1u);
         EXPECT_FALSE(session.PrepareSimulationCollisions(2));
         EXPECT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 0u);
         EXPECT_FALSE(session.SaveWorldState());
@@ -320,51 +332,96 @@ TEST(SceneSolidsAllocationTest, RepeatedFailureStopsBeforeCompletionAndRefusesCa
     CheckPublicationFailures(2);
 }
 
-TEST(SceneSolidsAllocationTest, ARefusedSecondShapeLeavesBothBodiesIntactAndStopsTheWorld) {
+enum class Preflight { Regional, Legacy, LegacyBatch };
+
+void RefuseSecondShape(Preflight mode) {
     Luminumbra::TestSupport::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
     Luminumbra::world::GameSession session;
     session.SetRootPath(root.root_string());
     session.SetJobSystem(&jobs);
-    session.SetActiveRegionsEnabled(true);
+    const bool regional = mode == Preflight::Regional;
+    session.SetActiveRegionsEnabled(regional);
     session.SetSceneSolidSource([](const auto&) {
         return std::make_shared<SceneSolids>(Luminumbra::World::SolidShapes{}, Bare);
     });
     ASSERT_TRUE(session.CreateWorld("Plants", "1337", "default"));
+    auto& physics = *session.GetPhysicsSystem();
+    const auto dt = session.GetSimulationClock().fixed_dt();
+    if (regional) {
+        ASSERT_TRUE(session.SetHostSimulationAnchors(std::array{Luminumbra::Vec3(4, 8, 4)}));
+    } else {
+        ASSERT_EQ(session.TickSimulation(dt * 2), 2u);
+        ASSERT_EQ(session.GetSimulationTickCount(), 2u);
+        for (const int x : {0, 1}) {
+            Luminumbra::Chunk chunk(Luminumbra::IVec3(x, 0, 0));
+            chunk.heightmap_data.assign(luminumbra::body::kColumnSamples, 8.0f);
+            ASSERT_TRUE(physics.add_chunk_collision(chunk));
+        }
+    }
+    const auto completed = session.GetSimulationTickCount();
     auto& registry = session.GetRegistry();
     const auto plant = AddPlant(registry);
-    ASSERT_TRUE(session.SetHostSimulationAnchors(std::array{Luminumbra::Vec3(4, 8, 4)}));
-    ASSERT_TRUE(session.PrepareSimulationCollisions(1));
-    auto& physics = *session.GetPhysicsSystem();
+    auto& position = registry.get<C::TransformComponent>(plant).position;
+    position.y = 1000;
+    ASSERT_TRUE(session.PrepareSimulationCollisions(completed + 1));
+    const auto hit = [&](float x) {
+        return physics.audio_raycast({x - 1, 1001, 4}, {x + 1, 1001, 4}).hit;
+    };
+    ASSERT_TRUE(hit(4));
+    ASSERT_FALSE(hit(20));
     const auto published = physics.simulation_collision_hash();
-    registry.get<C::TransformComponent>(plant).position.x = 20;
+    position.x = 20;
     struct Failure {
         const Luminumbra::Systems::PhysicsSystem& physics;
         std::uint64_t next;
         unsigned remaining = 2;
+        unsigned further_refusals = 0;
     } failure{physics, physics.grown_collision_visits() + 2};
     bool admitted = true;
     {
         const ScopedAllocationObserver observer(
             [](void* context) {
                 auto& fail = *static_cast<Failure*>(context);
+                if (fail.remaining == 0) {
+                    ++fail.further_refusals;
+                    throw std::bad_alloc();
+                }
                 // Let the removal stage, then fail preparing the destination column.
-                if (fail.remaining && fail.physics.grown_collision_visits() == fail.next) {
+                if (fail.physics.grown_collision_visits() == fail.next) {
                     fail.next += 2;
                     --fail.remaining;
                     throw std::bad_alloc();
                 }
             },
             &failure);
-        admitted = session.PrepareSimulationCollisions(1);
+        admitted = mode == Preflight::LegacyBatch
+                       ? session.TickSimulation(dt * 3) != 0
+                       : session.PrepareSimulationCollisions(completed + 1);
     }
     ASSERT_EQ(failure.remaining, 0u);
+    EXPECT_GT(failure.further_refusals, 0u);
     EXPECT_FALSE(admitted);
+    EXPECT_TRUE(hit(4));
+    EXPECT_FALSE(hit(20));
     EXPECT_EQ(physics.simulation_collision_hash(), published);
     EXPECT_FALSE(physics.simulation_collisions_ready());
-    EXPECT_TRUE(session.GetRegionSchedulerFault());
+    ASSERT_TRUE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetRegionSchedulerFault()->tick, completed);
+    EXPECT_EQ(session.GetSimulationClock().tick_count(), completed);
+    EXPECT_EQ(session.TickSimulation(dt), 0u);
+    EXPECT_EQ(session.GetSimulationTickCount(), completed);
     EXPECT_FALSE(session.SaveWorldState());
     EXPECT_FALSE(session.CaptureAuthorityHashes().capture);
+}
+
+TEST(SceneSolidsAllocationTest, ARefusedSecondShapeLeavesBothBodiesIntactAndStopsTheWorld) {
+    RefuseSecondShape(Preflight::Regional);
+}
+
+TEST(SceneSolidsAllocationTest, LegacyRefitFailureKeepsTheLastCompletedTick) {
+    ASSERT_NO_FATAL_FAILURE(RefuseSecondShape(Preflight::Legacy));
+    ASSERT_NO_FATAL_FAILURE(RefuseSecondShape(Preflight::LegacyBatch));
 }
 } // namespace

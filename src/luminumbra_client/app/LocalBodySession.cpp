@@ -126,10 +126,9 @@ LocalBodySession::Create(world::GameSession& session,
         nullptr,
         LocalBindings());
     if (self->m_live)
-        session.SetBodyTickHooks({[self](std::uint64_t tick) { self->BeforeTick(tick); },
-                                  [self](std::uint64_t tick) {
-                                      self->AfterTick(tick);
-                                  }});
+        session.SetBodyTickHooks({.before = [self](std::uint64_t tick) { self->BeforeTick(tick); },
+                                  .after = [self](std::uint64_t tick) { self->AfterTick(tick); },
+                                  .reads_plants_only = true});
     return player;
 }
 

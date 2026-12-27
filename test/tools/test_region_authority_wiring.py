@@ -554,7 +554,7 @@ class RegionAuthorityWiring(unittest.TestCase):
                    "m_regionalFieldView = nullptr;")
         for before, after in zip(ordered, ordered[1:]):
             self.assertLess(tail.index(before), tail.index(after))
-        self.assertIn("if (m_regionFault) { return i + 1; } "
+        self.assertIn("if (!PublishGrownTrunks() || m_regionFault) { return i + 1; } "
                       "schedule.Run(schedule.completion,", tail)
         completion = function(tail, "schedule.Run(schedule.completion,")
         self.assertEqual(function(completion, 'if (id == "water.regional")'),

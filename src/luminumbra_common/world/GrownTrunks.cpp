@@ -204,6 +204,39 @@ void GrownTrunkTracker::Flush(const entt::registry& registry, SceneSolids& solid
         Update(registry, solids, false);
 }
 
+bool GrownTrunkTracker::Matches(const entt::registry& registry, const SceneSolids& solids) const {
+    if (m_revision != solids.grown_revision())
+        return false;
+    const auto plants = Plants(registry);
+    const TrunkIds ids(registry);
+    const auto* foods = registry.storage<C::GrazeableComponent>();
+    std::size_t matched = 0;
+    for (const auto entity : plants) {
+        const auto stage =
+            TrunkStage(foods, entity, plants.get<const C::PlantGrowthComponent>(entity));
+        if (!stage)
+            continue;
+        const auto index = static_cast<std::size_t>(entt::to_entity(entity));
+        const auto place = index < m_places.size() ? m_places[index] : m_plants.size();
+        const auto* old = place < m_plants.size() && m_plants[place].entity == entity
+                              ? &m_plants[place]
+                              : nullptr;
+        const auto& position = plants.get<const C::TransformComponent>(entity).position;
+        const auto& genome = plants.get<const C::PlantGenomeComponent>(entity);
+        const auto id = ids(entity);
+        if (!old || old->inputs != Read(id, position, genome, *stage)) {
+            const auto trunk = MakeTrunk(id, position, genome, *stage);
+            if (old ? trunk != old->trunk : trunk.has_value())
+                return false;
+        }
+        if (old && old->trunk)
+            ++matched;
+    }
+    // Also detect destruction, lost components and stems that stopped standing.
+    return matched == static_cast<std::size_t>(std::ranges::count_if(
+                          m_plants, [](const Plant& plant) { return plant.trunk.has_value(); }));
+}
+
 void GrownTrunkTracker::Update(const entt::registry& registry, SceneSolids& solids, bool scan) {
     const bool full = m_revision != solids.grown_revision();
     if (full)

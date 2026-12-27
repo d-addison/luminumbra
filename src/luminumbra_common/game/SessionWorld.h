@@ -105,8 +105,8 @@ private:
 // Chooses a place for a new player near the first avatar, or near the world spawn, whose
 // terrain is streamed and has collision, and where every world will admit a body. `taken`
 // holds places that were promised for the same tick. `anchor` is the standing eye. False while
-// there is no place. Changes nothing: work that only the host does to its world would make it
-// differ from the joined ones.
+// there is no place. All peers publish plants at tick entry. The host's subsequent
+// search leaves that shared world unchanged.
 [[nodiscard]] bool FindSessionSpawn(GameSession& session,
                                     std::span<const World::PlayerAvatar> avatars,
                                     std::span<const Vec3> taken,

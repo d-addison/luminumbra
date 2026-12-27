@@ -1478,6 +1478,7 @@ ServerTickReport ServerWorldRunner::RunFixedTicks(std::uint64_t tick_count,
             break;
         }
         // The players of a session act before anything reads the avatars for this tick.
+        const world::GameSession::PlantCollisionScope admission(*m_session);
         if (!OpenSessionTick()) {
             report.region_fault = true;
             report.region_fault_message = "Session tick refused";

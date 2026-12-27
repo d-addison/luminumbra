@@ -248,7 +248,7 @@ constexpr CheckpointMemberSlot kMembers[] = {
 void CaptureCheckpointEntities(GameSession& host,
                                CheckpointMembers& members,
                                CheckpointWriter& frames) {
-    const auto& registry = host.GetRegistry();
+    const auto& registry = std::as_const(host).GetRegistry();
     const auto& ledger = host.GetActiveRegionLedger();
     const auto& ground = host.GetGroundObjects();
     Ecs::EntityRegistrySnapshot plants;
@@ -302,7 +302,7 @@ void CaptureCheckpointEntities(GameSession& host,
         RequireCheckpoint(!registry.all_of<Destructible>(entity), "Ambiguous container ownership");
     const auto expected = plants.entities.size() + creatures.entities.size() +
                           containers.containers.size() + destructibles.size();
-    RequireCheckpoint(host.GetRegistry().storage<entt::entity>().free_list() == expected,
+    RequireCheckpoint(registry.storage<entt::entity>()->free_list() == expected,
                       "Unsupported checkpoint entity owner");
 }
 
@@ -580,7 +580,7 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
     const CheckpointTimer timer{report};
     try {
         RequireCheckpoint(Boundary(host), "Checkpoint requires a settled regional tick boundary");
-        RequireCheckpoint(host.PublishGrownTrunks(true), "Checkpoint plant collisions unavailable");
+        RequireCheckpoint(host.PlantCollisionsSettled(), "Checkpoint awaits plant publication");
         RequireCheckpoint(host.m_activeRegionLedger.header_tick() == host.GetSimulationTickCount(),
                           "Checkpoint ledger clock mismatch");
         RequireCheckpoint(limits.bytes <= Limits::kMaxBytes && limits.chunks <= Limits::kMaxChunks,
