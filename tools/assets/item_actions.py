@@ -11,9 +11,9 @@ from types import SimpleNamespace
 import numpy as np
 
 import action_set
-from item_geometry import (MAX_EXPANDED_BYTES, MAX_KEYS, MAX_TRANSFORM, Invalid, Pose, decode,
-                           displacement, identity, match_triangles, norm, require, rotation,
-                           skin_points, track)
+from item_geometry import (MAX_EXPANDED_BYTES, MAX_KEYS, MAX_TRANSFORM, Invalid, Pose,
+                           clip_windows, decode, displacement, identity, match_triangles, norm,
+                           require, rotation, skin_points, track)
 from item_limits import relative, sha
 from item_profiles import clips, markers, versioned
 
@@ -95,18 +95,21 @@ def _clip_header(data):
     require(len(data) >= 16, "truncated LANM header")
     magic, version, count, duration = struct.unpack_from("<4sIIf", data)
     require(magic == b"LANM" and version in (2, 3) and 0 < count <= 2048 and
-            np.isfinite(duration) and duration > 0,
+            np.isfinite(duration) and duration >= 0,
             "bad LANM header")
-    return version, count, duration
+    return version, count, float(duration)
 
 
-def decoded_tracks(skeleton, data):
+def decode_lanim(skeleton, data):
+    """Decode and validate an LANM v2/v3 clip matching AnimationRuntime.cpp."""
     version, count, duration = _clip_header(data)
     names = {identity(node): node for node in skeleton.nodes}
     require(len(names) == len(skeleton.nodes), "ambiguous joint identity")
     offset = 16
     result = {}
+    raw_tracks = []
     total = morph_count = 0
+    max_key = 0.0
     for _ in range(count):
         require(offset+20 <= len(data), "truncated LANM track")
         joint, target, n, size, mode = struct.unpack_from("<5I", data, offset)
@@ -137,11 +140,24 @@ def decoded_tracks(skeleton, data):
                 times[-1] <= duration, "invalid LANM keys")
         if target == 3:
             require(values.min() >= 0 and values.max() <= 1, "invalid morph weights")
+        max_key = max(max_key, float(times[-1]))
         result[key] = track(times, values, ("", "STEP", "LINEAR", "CUBICSPLINE")[mode],
                             target == 1)
+        raw_tracks.append(SimpleNamespace(
+            joint_hash=joint, target=target, mode=mode, times=times, values=values,
+        ))
     require(morph_count == int(version == 3), "wrong weights track count")
     require(offset == len(data), "trailing LANM bytes")
-    return result
+    require(abs(duration - max_key) <= 1e-6 * max(1.0, duration),
+            "LANM header duration disagrees with track keys")
+    return SimpleNamespace(
+        version=version, track_count=count, duration=duration, max_key=max_key,
+        tracks=result, raw_tracks=raw_tracks,
+    )
+
+
+def decoded_tracks(skeleton, data):
+    return decode_lanim(skeleton, data).tracks
 
 
 def body_palette(check, scene, bound):
@@ -161,25 +177,29 @@ def body_palette(check, scene, bound):
     return palette
 
 
-def compare_tracks(check, scene, pose, packed, mesh, palette):
-    """Rebuild the runtime pose with source item, helper and prop tracks intact."""
-    combined = {}
+def _compare_components(check, scene, pose, packed, mesh, palette, *, collect_combined=False):
+    combined = {} if collect_combined else None
     changed = mesh.defaults_changed
     times = pose.frames / pose.rate
     for key in sorted(packed.keys() | pose.tracks.keys()):
         node, path = key
         if key not in packed and node not in palette and not (
                 path == "weights" and node == mesh.morph_node):
-            combined[key] = pose.tracks[key]
+            if collect_combined:
+                combined[key] = pose.tracks[key]
             continue
         default = scene.trs[node][path]
         other = packed.get(key)
         t = times
         if other is not None:
-            combined[key] = other
+            if collect_combined:
+                combined[key] = other
             keys = other[0]
-            t = np.union1d(t, keys[(keys >= t[0]) & (keys <= t[-1])])
-            t = np.union1d(t, (t[1:]+t[:-1])/2)
+            extra = keys[(keys >= t[0]) & (keys <= t[-1])]
+            if len(extra):
+                merged = np.union1d(t, extra)
+                if len(merged) != len(t):
+                    t = np.union1d(merged, (merged[1:] + merged[:-1]) / 2)
         original = pose.tracks.get(key)
         a = original[1](t) if original else default
         b = other[1](t) if other else mesh.runtime.trs[node][path]
@@ -192,6 +212,13 @@ def compare_tracks(check, scene, pose, packed, mesh, palette):
         if error > .0002:
             check.fail("component error <= 0.0002", float(np.max(diff)), field=f"{node}.{path}",
                        part=node, cause="packed "+path, scope=check.c["inputs"]["manifest"])
+    return combined, changed
+
+
+def compare_tracks(check, scene, pose, packed, mesh, palette):
+    """Rebuild the runtime pose with source item, helper and prop tracks intact."""
+    combined, changed = _compare_components(check, scene, pose, packed, mesh, palette,
+                                            collect_combined=True)
     if changed:
         return Pose(mesh.runtime, check.clip, pose.rate, pose.frames[0], pose.frames[-1],
                     tracks=combined)
@@ -414,12 +441,13 @@ def decode_lmesh(data):
         t = np.array(rec[18:21], dtype=float)
         q = np.array(rec[21:25], dtype=float)
         s = np.array(rec[25:28], dtype=float)
-        qnorm = float(norm(q))
+        q_norm_sq = float(np.dot(q, q))
         require(np.isfinite(t).all() and np.isfinite(s).all() and
-                np.isfinite(q).all() and qnorm > 0, "invalid LMS2 joint pose")
+                np.isfinite(q).all() and abs(q_norm_sq - 1.0) <= 1e-4,
+                "invalid LMS2 joint pose")
         joints.append(SimpleNamespace(
             name_hash=name_hash, parent=parent, inv_bind=inv_bind,
-            t=t, q=q / qnorm, s=s,
+            t=t, q=q, s=s,
         ))
     lods = []
     if version in (2, 3):
@@ -654,38 +682,64 @@ def _morph_weights(values):
     return np.floor(values*255 + .5)/255
 
 
-def _check_surface_motion(check, mesh, scene, clip, packed):
-    """Compare the same corners throughout both clips on a common sampling grid."""
+def _check_clip_parity(check, mesh, scene, clip, clip_obj, palette):
+    """Compare components and deformed surfaces across the full clip on bounded intervals."""
+    packed = clip_obj.tracks
     original = scene.tracks(clip)
     require(not any((n, "weights") in original for n in mesh.lower_morphs),
             "independent body LOD morph track")
-    source = Pose(scene, clip, 240, tracks=original, extra_keys=(k for k, _ in packed.values()))
-    runtime = Pose(mesh.runtime, clip, 240, tracks=packed,
-                   extra_keys=(k for k, _ in original.values()))
-    require(np.array_equal(source.frames, runtime.frames), "inconsistent clip sampling")
-    if mesh.morph_node is None:
-        a = b = np.empty((len(source.frames), 0))
-    else:
-        a = _morph_weights(source.get(mesh.morph_node, "weights"))
-        b = _morph_weights(runtime.get(mesh.morph_node, "weights"))
-    # Limit temporary gathers independent of vertex and sample counts.
-    for actor, published in mesh.surfaces:
-        step = max(1, 65536 // max(len(actor), len(mesh.nodes)))
-        for start in range(0, len(source.frames), step):
-            frames = slice(start, start+step)
-            left = np.stack([source.world(n)[frames] for n in mesh.nodes], axis=1)
-            right = np.stack([runtime.world(n)[frames] for n in mesh.nodes], axis=1)
-            left = left @ mesh.actor_inverse
-            right = right @ mesh.inverse
-            for first in range(0, len(actor), 65536):
-                corners = slice(first, first+65536)
-                expected = _skin_surface(actor[corners], left, a[frames])
-                actual = _skin_surface(published[corners], right, b[frames])
-                error = float(abs(actual-expected).max())
-                if error > .0002:
-                    check.fail("posed body component error <= 0.0002", error,
-                               field=clip+".geometry", cause="published skin motion")
-                    return
+    source_max_key = max(float(t[-1]) for t, _ in original.values())
+    if abs(clip_obj.duration - source_max_key) > 1e-5 * max(1.0, source_max_key):
+        check.fail("duration matches reviewed animation", clip_obj.duration,
+                   field=clip+".duration", part=clip, cause="packed duration",
+                   scope=check.c["inputs"]["manifest"])
+    extra_packed = list(k for k, _ in packed.values())
+    extra_orig = list(k for k, _ in original.values())
+    keys = np.unique(np.concatenate([*extra_orig, *extra_packed]))
+    surface_failed = False
+    for lo, hi in clip_windows(keys, 240):
+        source = Pose(scene, clip, 240, lo, hi, tracks=original, extra_keys=extra_packed,
+                      whole_clip=True)
+        runtime = Pose(mesh.runtime, clip, 240, lo, hi, tracks=packed, extra_keys=extra_orig,
+                       whole_clip=True)
+        require(np.array_equal(source.frames, runtime.frames), "inconsistent clip sampling")
+        _compare_components(check, scene, source, packed, mesh, palette)
+        if surface_failed:
+            continue
+        if mesh.morph_node is None:
+            a = b = np.empty((len(source.frames), 0))
+        else:
+            a = _morph_weights(source.get(mesh.morph_node, "weights"))
+            b = _morph_weights(runtime.get(mesh.morph_node, "weights"))
+        # Limit temporary gathers independent of vertex and sample counts.
+        for actor, published, corner_chunks in mesh.surfaces:
+            if surface_failed:
+                break
+            step = max(1, 65536 // max(len(actor), len(mesh.nodes)))
+            for start in range(0, len(source.frames), step):
+                if surface_failed:
+                    break
+                frames = slice(start, start+step)
+                left = np.stack([source.world(n)[frames] for n in mesh.nodes], axis=1)
+                right = np.stack([runtime.world(n)[frames] for n in mesh.nodes], axis=1)
+                left = left @ mesh.actor_inverse
+                right = right @ mesh.inverse
+                same_weights = np.array_equal(a[frames], b[frames])
+                d_lin = float(np.sum(np.abs(right[..., :3, :3] - left[..., :3, :3]), axis=-1).max())
+                d_tr = float(np.abs(right[..., :3, 3] - left[..., :3, 3]).max())
+                for chunk_idx, first in enumerate(range(0, len(actor), 65536)):
+                    identical, max_coord = corner_chunks[chunk_idx]
+                    if identical and same_weights and d_lin * max_coord + d_tr <= 1e-6:
+                        continue
+                    corners = slice(first, first+65536)
+                    expected = _skin_surface(actor[corners], left, a[frames])
+                    actual = _skin_surface(published[corners], right, b[frames])
+                    error = float(abs(actual-expected).max())
+                    if error > .0002:
+                        check.fail("posed body component error <= 0.0002", error,
+                                   field=clip+".geometry", cause="published skin motion")
+                        surface_failed = True
+                        break
 
 
 def _check_bounds(mesh, level, palette, posed):
@@ -761,11 +815,28 @@ def _match_body(check, scene, mesh, joint_nodes, mesh_world):
             mesh.lower_morphs.update(morphs)
         elif morphs:
             mesh.morph_node = morphs[0]
-            binding = mesh.morph_node, len(defaults)
-            require(scene.morphs.get(mesh.morph_signature) == binding,
-                    "ambiguous published morph binding")
-            mesh.morphs[mesh.morph_signature] = binding
-        mesh.surfaces.append((source, published))
+            mesh_obj = scene.doc["meshes"][scene.nodes[mesh.morph_node]["mesh"]]
+            target_names = mesh_obj.get("extras", {}).get("targetNames")
+            require(isinstance(target_names, list) and len(target_names) == len(defaults) and
+                    len(set(target_names)) == len(target_names) and
+                    all(isinstance(t, str) and t.isascii() and t.isprintable() and
+                        t == t.strip() and 0 < len(t) < 64 for t in target_names),
+                    "invalid morph names")
+            actor_sig = identity("".join(t.ljust(64, "\0") for t in target_names))
+            require(actor_sig == mesh.morph_signature,
+                    "published mesh morph targets disagree with actor")
+            mesh.morphs[mesh.morph_signature] = mesh.morph_node, len(defaults)
+        corner_chunks = []
+        for first in range(0, len(source), 65536):
+            s_chunk = source[first:first+65536]
+            p_chunk = published[first:first+65536]
+            identical = np.array_equal(s_chunk, p_chunk)
+            max_coord = float(np.abs(s_chunk[:, :3]).max())
+            if s_chunk.shape[1] > 11:
+                deltas = s_chunk[:, 11:].reshape(len(s_chunk), -1, 6)
+                max_coord += float(np.abs(deltas[..., :3]).sum(axis=1).max())
+            corner_chunks.append((identical, max_coord))
+        mesh.surfaces.append((source, published, corner_chunks))
         weights = _morph_weights(defaults[None])
         posed = _skin_surface(published, palette, weights)
         expected = _skin_surface(source, actor_palette, weights)
@@ -859,6 +930,13 @@ def _verify_published_mesh(check, lmesh, doc, scene):
             required_joints.add(body_name)
     require(required_joints <= joint_set, "published mesh missing actor body joints")
     _match_body(check, scene, lmesh, joint_nodes, mesh_world)
+    indexed = lmesh.verts[lmesh.indices]
+    active_slots = set(np.unique(indexed["joints"][indexed["weights"] > 0]).tolist())
+    active_nodes = {joint_nodes[s] for s in active_slots}
+    for p in check.c["probes"].values():
+        node = p["node"]
+        if not (node in check.c["body_meshes"] and "skin" not in scene.nodes[node]):
+            require(node in active_nodes, "published mesh probe lost all skin influence")
     return joint_nodes
 
 
@@ -898,10 +976,145 @@ def _root_path_steps(action_path, loop, knots):
     return steps
 
 
-def _verify_root_paths(directory, stem, entries, doc, clip_hashes):
+def _llround(x):
+    return int(math.floor(x + 0.5)) if x >= 0 else -int(math.floor(-x + 0.5))
+
+
+def _wrap_angle(a):
+    two_pi = 2.0 * math.pi
+    a = math.fmod(a, two_pi)
+    if a > math.pi:
+        a -= two_pi
+    if a <= -math.pi:
+        a += two_pi
+    return a
+
+
+def _norm_quat(q):
+    n = math.sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3])
+    if not (n > 1e-12):
+        return (0.0, 0.0, 0.0, 1.0)
+    return (q[0]/n, q[1]/n, q[2]/n, q[3]/n)
+
+
+def _slerp_root(a, b, u):
+    d = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]
+    if d < 0.0:
+        b = (-b[0], -b[1], -b[2], -b[3])
+        d = -d
+    if d > 0.9995:
+        return _norm_quat((
+            a[0] + (b[0] - a[0])*u,
+            a[1] + (b[1] - a[1])*u,
+            a[2] + (b[2] - a[2])*u,
+            a[3] + (b[3] - a[3])*u,
+        ))
+    theta = math.acos(min(d, 1.0))
+    s = math.sin(theta)
+    wa = math.sin((1.0 - u) * theta) / s
+    wb = math.sin(u * theta) / s
+    return (wa*a[0] + wb*b[0], wa*a[1] + wb*b[1], wa*a[2] + wb*b[2], wa*a[3] + wb*b[3])
+
+
+def _sample_root_track(raw_track, t):
+    times = raw_track.times
+    values = raw_track.values
+    if t <= float(times[0]):
+        return values[0]
+    if t >= float(times[-1]):
+        return values[-1]
+    i = int(np.searchsorted(times, t, side="right")) - 1
+    a = values[i]
+    if raw_track.mode == 1:  # STEP
+        return a
+    b = values[i + 1]
+    u = (t - float(times[i])) / (float(times[i + 1]) - float(times[i]))
+    if len(a) == 3:
+        return np.array([a[c] + (b[c] - a[c]) * u for c in range(3)], dtype=float)
+    q = _slerp_root(tuple(float(x) for x in a), tuple(float(x) for x in b), u)
+    return np.array(q, dtype=float)
+
+
+def _check_residual_root_motion(clip_obj, joints, root_joint, loop):
+    """Enforce BodyRootPath::ExtractRootPath stripping invariants on a bound clip."""
+    require(0 <= root_joint < len(joints), "invalid root joint")
+    ancestors = []
+    at = joints[root_joint].parent
+    while at >= 0:
+        require(at < len(joints) and len(ancestors) <= len(joints), "malformed root ancestry")
+        ancestors.append(at)
+        at = joints[at].parent
+    ancestor_hashes = {joints[a].name_hash for a in ancestors}
+    linear = np.eye(3, dtype=float)
+    parent_q = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+    for a in reversed(ancestors):
+        j = joints[a]
+        q = np.array(_norm_quat(tuple(float(x) for x in j.q)), dtype=float)
+        local = rotation(q) * j.s
+        linear = linear @ local
+        parent_q = np.array(_norm_quat(tuple(_quat_mul(parent_q, q))), dtype=float)
+    scaled = clip_obj.duration * 30.0
+    ticks = _llround(scaled)
+    require(math.isfinite(scaled) and 1 <= ticks <= MAX_ROOT_PATH_TICKS and
+            abs(scaled - ticks) <= 1e-3,
+            "root-led clip duration must be 1..900 whole 30 Hz ticks")
+    trans_track = None
+    rot_track = None
+    root_hash = joints[root_joint].name_hash
+    for tr in clip_obj.raw_tracks:
+        if tr.target == 3:
+            continue
+        require(tr.joint_hash not in ancestor_hashes,
+                "root-led clip animates an ancestor of the root joint")
+        if tr.joint_hash != root_hash or tr.target == 2:
+            continue
+        require(tr.mode in (1, 2),
+                "root-led clip root translation and rotation must use LINEAR or STEP")
+        if tr.target == 0:
+            trans_track = tr
+        else:
+            rot_track = tr
+    t0 = _sample_root_track(trans_track, 0.0) if trans_track is not None else np.zeros(3)
+    if rot_track is not None:
+        r0 = np.array(_norm_quat(tuple(float(x) for x in _sample_root_track(rot_track, 0.0))))
+        q0 = _quat_mul(parent_q, r0)
+    else:
+        q0 = parent_q
+    q0_conj = np.array([-q0[0], -q0[1], -q0[2], q0[3]], dtype=float)
+    prev = (0, 0, 0, 0)
+    prev_angle = 0.0
+    yaw = 0.0
+    for k in range(1, ticks + 1):
+        t = k / 30.0
+        at_xyz = [0, 0, 0]
+        at_yaw = 0
+        if trans_track is not None:
+            v = _sample_root_track(trans_track, t)
+            m = linear @ (v - t0)
+            at_xyz = [_llround(float(m[c]) * 1000.0) for c in range(3)]
+        if rot_track is not None:
+            rk = np.array(_norm_quat(tuple(float(x) for x in _sample_root_track(rot_track, t))))
+            delta = _quat_mul(_quat_mul(parent_q, rk), q0_conj)
+            angle = _wrap_angle(2.0 * math.atan2(float(delta[1]), float(delta[3])))
+            yaw += _wrap_angle(angle - prev_angle)
+            prev_angle = angle
+            at_yaw = _llround(yaw * 180.0 / math.pi * 256.0)
+        require(all(abs(v) <= MAX_ROOT_PATH_MM for v in at_xyz) and
+                abs(at_yaw) <= MAX_ROOT_PATH_YAW,
+                "root-led clip exceeds root motion range")
+        step = (at_xyz[0] - prev[0], at_xyz[1] - prev[1],
+                at_xyz[2] - prev[2], at_yaw - prev[3])
+        require(step == (0, 0, 0, 0), "root-led clip retains residual root motion")
+        prev = (at_xyz[0], at_xyz[1], at_xyz[2], at_yaw)
+    if loop:
+        require(prev[3] == 0, "looping root-led clip has residual yaw")
+
+
+def _verify_root_paths(directory, stem, entries, doc, clip_hashes, lmesh, decoded_clips):
     require(isinstance(entries, list) and len(entries) <= MAX_ROOT_PATHS,
             "invalid root_paths list")
     action_paths = set(doc["authority"]["action_paths"])
+    root_joint = next((b["joint"] for b in doc["visual"]["bindings"] if b["role"] == 0), None)
     seen_actions, seen_clips = set(), set()
     for entry in entries:
         require(isinstance(entry, dict) and
@@ -932,9 +1145,12 @@ def _verify_root_paths(directory, stem, entries, doc, clip_hashes):
             clip_file = stem + clip + ".lanim"
             require(clip_file in clip_hashes, "root path clip missing from manifest")
             digest = clip_hashes[clip_file]
-            _, _, duration = _clip_header((directory / clip_file).read_bytes())
-            require(abs(duration*30 - len(expected_steps)) <= .001,
-                    "root path duration disagrees with bound clip")
+            clip_obj = decoded_clips.get(clip_file)
+            if clip_obj is not None:
+                require(abs(clip_obj.duration*30 - len(expected_steps)) <= .001,
+                        "root path duration disagrees with bound clip")
+                require(root_joint is not None, "missing root role binding")
+                _check_residual_root_motion(clip_obj, lmesh.joints, root_joint, defn["loop"])
         expected = dict(action_path=action_path, authority_sha256=doc["authority_sha256"],
                         clip=clip, clip_sha256=digest, loop=defn["loop"], schema=ROOT_PATH_SCHEMA,
                         steps=expected_steps, ticks=len(expected_steps))
@@ -1381,13 +1597,6 @@ def validate_manifest(check, document):
     joint_nodes = _verify_published_mesh(check, lmesh, doc, scene)
     stem = Path(mesh_entry["file"]).stem + "."
     clip_hashes = {entry["file"]: entry["sha256"] for entry in manifest["clips"]}
-    check.focus(filename, "root_paths", "publication")
-    require(isinstance(manifest["root_paths"], list), "invalid root_paths list")
-    for entry in manifest["root_paths"]:
-        require(isinstance(entry, dict) and entry.get("file") not in seen,
-                "duplicate kit file entry")
-        seen.add(entry.get("file"))
-    _verify_root_paths(directory, stem, manifest["root_paths"], doc, clip_hashes)
     check.focus(companion.path.as_posix(), "visual.bindings")
     used = {row[k] for row in document["entries"] for k in ("grip", "contact")}
     bound, role_nodes = companion_nodes(check, doc, scene, rig[1], joint_nodes, used)
@@ -1396,17 +1605,34 @@ def validate_manifest(check, document):
     check.equal(sorted(stem+n+".lanim" for n in expected), sorted(names),
                 field="clips", file=filename)
     palette = body_palette(check, scene, bound) | set(joint_nodes)
-    packed = {}
-    actions = {clip for _, _, _, clip in clips(c)}
+    decoded_clips = {}
     for name in names:
         child = directory / name
         check.focus(child.path.as_posix(), "tracks", "publication")
-        tracks = decoded_tracks(lmesh, child.read_bytes())
+        try:
+            decoded_clips[name] = decode_lanim(lmesh, child.read_bytes())
+        except check.errors as exc:
+            check.error(exc)
+    check.focus(filename, "root_paths", "publication")
+    require(isinstance(manifest["root_paths"], list), "invalid root_paths list")
+    for entry in manifest["root_paths"]:
+        require(isinstance(entry, dict) and entry.get("file") not in seen,
+                "duplicate kit file entry")
+        seen.add(entry.get("file"))
+    _verify_root_paths(directory, stem, manifest["root_paths"], doc, clip_hashes,
+                       lmesh, decoded_clips)
+    for name in names:
+        clip_obj = decoded_clips.get(name)
+        if clip_obj is None:
+            continue
+        child = directory / name
+        check.focus(child.path.as_posix(), "tracks", "publication")
         clip = name[len(stem):-len(".lanim")]
-        _check_surface_motion(check, lmesh, scene, clip, tracks)
-        if clip in actions:
-            packed[clip] = tracks
-    return directory, stem, rig, role_nodes, packed, lmesh, palette
+        try:
+            _check_clip_parity(check, lmesh, scene, clip, clip_obj, palette)
+        except check.errors as exc:
+            check.error(exc)
+    return directory, stem, rig, role_nodes, decoded_clips, lmesh, palette
 
 
 def pivot_frame(check, pose, part, active, frame):
@@ -1578,7 +1804,7 @@ def action_set_rule(check):
     if canonical(source) != canonical({k: v for k, v in document.items() if k != "manifest_sha256"}):
         check.fail("source matches published actions", "action metadata changed", field="entries")
     publication = validate_manifest(check, document)
-    directory, stem, (roles, sockets, allowed), role_nodes, packed, lmesh, palette = publication
+    directory, stem, (roles, sockets, allowed), role_nodes, decoded_clips, lmesh, palette = publication
     scene = check.scene("actor")
     families = {}
     rows = {}
@@ -1587,7 +1813,8 @@ def action_set_rule(check):
         require(set(row) == action_set.FIELDS and action_set.identifier(row["item"])
                 and action_set.identifier(row["action"]) and row["style"] in action_set.STYLES
                 and row["variant"] in action_set.VARIANTS, "unexpected action fields or family")
-        action_set.timeline(row, directory / (stem+row["clip"]+".lanim"))
+        clip_file = stem + row["clip"] + ".lanim"
+        action_set.timeline(row, directory / clip_file, clip=decoded_clips.get(clip_file))
         action_set.curves(row)
         grip = sockets[row["grip"]]
         require(grip["kind"] == "grip" and row["contact"] in sockets, "invalid action socket")
@@ -1657,12 +1884,14 @@ def action_set_rule(check):
                         require(len(at_hit) and np.allclose(
                             hits.setdefault(hit_key, at_hit), at_hit, atol=.0002),
                             "style hit frames disagree")
-            path = directory / (stem+clip+".lanim")
-            check.focus(path.path.as_posix(), "tracks", name)
-            runtime = compare_tracks(check, scene, pose, packed[clip], lmesh, palette)
-            if runtime is not None:
-                for measure in (contacts, holds, motion, props):
-                    check.focus(path.path.as_posix(), "tracks", name)
-                    measure(check, runtime, a, clip, check.item+".")
+            clip_obj = decoded_clips.get(stem + clip + ".lanim")
+            if clip_obj is not None:
+                path = directory / (stem+clip+".lanim")
+                check.focus(path.path.as_posix(), "tracks", name)
+                runtime = compare_tracks(check, scene, pose, clip_obj.tracks, lmesh, palette)
+                if runtime is not None:
+                    for measure in (contacts, holds, motion, props):
+                        check.focus(path.path.as_posix(), "tracks", name)
+                        measure(check, runtime, a, clip, check.item+".")
         except check.errors as exc:
             check.error(exc)

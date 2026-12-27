@@ -61,18 +61,23 @@ def curves(row):
         check(part["keys"], 2)
 
 
-def timeline(row, path):
+def timeline(row, path, *, clip=None):
     first, last, rate = row["first"], row["last"], row["rate"]
     require(all(type(i) is int for i in (first, last, rate)) and
             0 < rate <= 480 and 0 <= first < last <= 28800 and last - first <= 60 * rate,
             "invalid action rate or frame range")
-    with path.open("rb") as stream:
-        header = stream.read(16)
-    require(len(header) == 16, "truncated action clip")
-    magic, version, tracks, duration = struct.unpack("<4sIIf", header)
-    require(magic == b"LANM" and version in (2, 3) and tracks > 0 and
-            math.isfinite(duration) and duration * rate + 0.001 >= last,
-            "invalid action clip or range")
+    if clip is None:
+        with path.open("rb") as stream:
+            header = stream.read(16)
+        require(len(header) == 16, "truncated action clip")
+        magic, version, tracks, duration = struct.unpack("<4sIIf", header)
+        require(magic == b"LANM" and version in (2, 3) and tracks > 0 and
+                math.isfinite(duration) and duration * rate + 0.001 >= last,
+                "invalid action clip or range")
+    else:
+        require(clip.version in (2, 3) and clip.track_count > 0 and
+                math.isfinite(clip.duration) and clip.duration * rate + 0.001 >= last,
+                "invalid action clip or range")
     markers = row["markers"]
     require(isinstance(markers, list) and len(markers) <= 32, "invalid markers")
     previous = first

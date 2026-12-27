@@ -881,7 +881,9 @@ class Submission(Evidence):
             for level in (1, 0):
                 g["scenes"][0]["nodes"].append(len(g["nodes"]))
                 g["nodes"].append(dict(name="lod"+str(level), mesh=len(g["meshes"])))
-                extras = dict(body_lod=level, targetNames=["smile"])
+                extras = dict(targetNames=["smile"])
+                if level:
+                    extras["body_lod"] = level
                 prim = dict(attributes=dict(POSITION=0), targets=[dict(POSITION=0)])
                 g["meshes"].append(dict(extras=extras, primitives=[prim]))
         self.mutate_glb("hand.glb", levels)
@@ -893,6 +895,77 @@ class Submission(Evidence):
                 targetNames=[bad]))
             with self.assertRaises(Invalid):
                 Scene(path.read_bytes())
+
+    def test_morph_binding_traversal_order(self):
+        # Finding 6: lower-detail mesh visited before LOD0 omitting body_lod must pass.
+        author(self.root)
+        item_fixtures.skinned_hand(self.root)
+        raw = (self.root/"hand.glb").read_bytes()
+        size, = struct.unpack_from("<I", raw, 12)
+        g, blob = json.loads(raw[20:20+size]), bytearray(raw[28+size:])
+        skin_idx = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "Skin")
+        skin_node = g["nodes"][skin_idx]
+        skin_mesh = g["meshes"][skin_node["mesh"]]
+        g["meshes"][skin_node["mesh"]] = dict(skin_mesh, weights=[0, 0])
+        g["scenes"][0]["nodes"].remove(skin_idx)
+        body_meshes = []
+        for level in (1, 2, 3):
+            m_idx = len(g["meshes"])
+            extras = dict(skin_mesh["extras"], body_lod=level)
+            g["meshes"].append(dict(skin_mesh, extras=extras, weights=[0, 0]))
+            n_idx = len(g["nodes"])
+            name = f"Skin_lod{level}"
+            g["nodes"].append(dict(name=name, mesh=m_idx, skin=0))
+            g["scenes"][0]["nodes"].append(n_idx)
+            body_meshes.append(name)
+        # Visit LOD0 (omitting body_lod, defaulting to 0) LAST.
+        g["scenes"][0]["nodes"].append(skin_idx)
+        body_meshes.append("Skin")
+        item_fixtures.write_glb(self.root/"hand.glb", g, blob)
+        self.change(lambda c: c.update(body_meshes=body_meshes))
+
+        # Build matching 4-LOD LMS2 v3 mesh and companion visual LODs.
+        base = bytearray((self.root/"hand.lmesh").read_bytes())
+        v_count, i_count, j_count = struct.unpack_from("<3I", base, 8)
+        verts_raw = base[36:36 + 40*v_count]
+        lverts = bytearray(verts_raw)
+        for v in range(v_count):
+            off = 40*v + 32
+            j_old = lverts[off]
+            lverts[off:off+4] = bytes((1 if j_old in (1, 2) else 0, 0, 0, 0))
+            lverts[off+4:off+8] = bytes((255, 0, 0, 0))
+        lindices = struct.pack(f"<{i_count}I", *range(i_count))
+        mesh = bytearray(base)
+        struct.pack_into("<I", mesh, 4, 3)
+        mesh.extend(struct.pack("<II", 0, 4))  # role=0 (player), 4 levels
+        for _ in range(1, 4):
+            mesh.extend(struct.pack("<3I", 2, v_count, i_count))
+            mesh.extend(struct.pack("<2I", 0, 1))
+            mesh.extend(lverts)
+            mesh.extend(lindices)
+        mesh.extend(struct.pack("<I64sf64sf", 2, b"raise", 0.0, b"flex", 0.0))
+        raise_deltas = b"".join(struct.pack("<6f", 0, 0, .001 + .0001*i, 0, 0, 0) for i in range(9))
+        flex_deltas = b"".join(struct.pack("<6f", .002 + .0001*i, 0, 0, 0, .01 + .001*i, 0) for i in range(9))
+        for _ in range(4):  # LOD0 + 3 lower levels
+            mesh.extend(raise_deltas)
+            mesh.extend(flex_deltas)
+        (self.root/"hand.lmesh").write_bytes(mesh)
+
+        rig = load(self.root/"hand.body_rig.json")
+        rig["visual"]["lods"] = [
+            {"level": lvl, "remap": [0, 1, 1, 0], "retain": [0, 1]} for lvl in (1, 2, 3)
+        ]
+        self.publish_rig(rig)
+
+        signature = identity("raise".ljust(64, "\0")+"flex".ljust(64, "\0"))
+        clip = self.root/"hand.tap.lanim"
+        data = bytearray(clip.read_bytes())
+        struct.pack_into("<II", data, 4, 3, 2)
+        data.extend(struct.pack("<5I5f10f", signature, 3, 5, 2, 2, 0, 4/60, 8/60, 12/60, 20/60,
+                                1, 0, .5, .2, 0, 1, .5, .2, 1, 0))
+        clip.write_bytes(data)
+        self.refresh_clips()
+        self.assertEqual(self.result()["status"], "pass")
 
     def test_extended_influences(self):
         for component in (5121, 5123):
@@ -1135,6 +1208,8 @@ class Submission(Evidence):
         path = self.root/"hand.body_rig.manifest.json"
         manifest = load(path)
         manifest["source_sha256"] = digest(self.root/"hand.glb")
+        mesh_path = self.root/manifest["mesh"]["file"]
+        manifest["mesh"].update(sha256=digest(mesh_path), bytes=mesh_path.stat().st_size)
         for entry in manifest["clips"]:
             clip = self.root/entry["file"]
             entry.update(sha256=digest(clip), bytes=clip.stat().st_size)
@@ -1221,6 +1296,62 @@ class Submission(Evidence):
         rows = self.result("model.parts", code=1)["findings"]
         self.assertIn("transform outside physical precision range", [r["found"] for r in rows])
 
+    def _morph_tap_setup(self, *, normal_only=False, foreign=False):
+        author(self.root)
+        item_fixtures.skinned_hand(self.root)
+        if normal_only:
+            def zero_pos(g):
+                prim = g["meshes"][-1]["primitives"][0]
+                for target in prim["targets"]:
+                    acc = g["accessors"][target["POSITION"]]
+                    view = g["bufferViews"][acc["bufferView"]]
+                    # Zero position deltas in place via edit_scene.
+            raw = bytearray((self.root/"hand.glb").read_bytes())
+            size, = struct.unpack_from("<I", raw, 12)
+            g, blob = json.loads(raw[20:20+size]), bytearray(raw[28+size:])
+            for target in g["meshes"][-1]["primitives"][0]["targets"]:
+                acc = g["accessors"][target["POSITION"]]
+                view = g["bufferViews"][acc["bufferView"]]
+                blob[view["byteOffset"]:view["byteOffset"] + view["byteLength"]] = bytes(view["byteLength"])
+            g["meshes"][-1]["weights"] = [0, 0]
+            item_fixtures.write_glb(self.root/"hand.glb", g, blob)
+        else:
+            self.mutate_glb("hand.glb", lambda g: g["meshes"][-1].update(weights=[0, 0]))
+        mesh = bytearray((self.root/"hand.lmesh").read_bytes())
+        struct.pack_into("<I", mesh, 4, 3)
+        mesh.extend(struct.pack("<III64sf64sf", 0xffffffff, 1, 2, b"raise", 0, b"flex", 0))
+        if normal_only:
+            mesh.extend(struct.pack("<6f", 0, 0, 0, 0, 0, 0)*9)
+            for i in range(9):
+                mesh.extend(struct.pack("<6f", 0, 0, 0, 0, .01 + .001*i, 0))
+        else:
+            for i in range(9):
+                mesh.extend(struct.pack("<6f", 0, 0, .001 + .0001*i, 0, 0, 0))
+            for i in range(9):
+                mesh.extend(struct.pack("<6f", .002 + .0001*i, 0, 0, 0, .01 + .001*i, 0))
+        (self.root/"hand.lmesh").write_bytes(mesh)
+        signature = identity("raise".ljust(64, "\0")+"flex".ljust(64, "\0"))
+        clip = self.root/"hand.tap.lanim"
+        data = bytearray(clip.read_bytes())
+        struct.pack_into("<II", data, 4, 3, 2)
+        data.extend(struct.pack("<5I5f10f", signature, 3, 5, 2, 2, 0, 4/60, 8/60, 12/60, 20/60,
+                                1, 0, .5, .2, 0, 1, .5, .2, 1, 0))
+        clip.write_bytes(data)
+        actions = load(self.root/"hand.actions.json")
+        tap = [r for r in actions["entries"] if r["action"] == "tap"]
+        if foreign:
+            for row in tap:
+                row["item"] = "other"
+        else:
+            actions["entries"] = [r for r in actions["entries"] if r not in tap]
+        save(self.root/"hand.actions.json", actions)
+        self.change(lambda c: (c["actions"].pop("tap"),
+                               c["body_clips"].extend(r["clip"] for r in tap)))
+        self.refresh_clips()
+        self.publish_source()
+        self.change(lambda c: c.update(actions_source_sha256=digest(self.root/"hand.actions_source.json"),
+                                       actions_sha256=digest(self.root/"hand.actions.json")))
+
     def test_packed_body_and_foreign_clips(self):
         for foreign in (False, True):
             author(self.root)
@@ -1242,6 +1373,36 @@ class Submission(Evidence):
             rows = self.result("action.set", code=1)["findings"]
             self.assertTrue(any(r["file"] == path.name and r["field"] == "tracks" and
                                 "truncated LANM" in r["found"] for r in rows))
+
+        # Finding 3: component parity catches morph weight 0.2 -> 0.25 on idle/body and foreign
+        # clips, including normal-only morph targets and joint component errors.
+        for normal_only in (False, True):
+            for foreign in (False, True):
+                with self.subTest(normal_only=normal_only, foreign=foreign):
+                    self._morph_tap_setup(normal_only=normal_only, foreign=foreign)
+                    self.result("action.set", code=2)
+                    path = self.root/"hand.tap.lanim"
+                    raw = bytearray(path.read_bytes())
+                    # Flex weight at key 1 (0.2 -> 0.25): 4th float of 10-float weight array.
+                    struct.pack_into("<f", raw, len(raw) - 4*7, 0.25)
+                    path.write_bytes(raw)
+                    self.refresh_clips()
+                    rows = self.result("action.set", code=1)["findings"]
+                    self.assertTrue(any(r["field"] == "Skin.weights" and
+                                        r["expected"] == "component error <= 0.0002"
+                                        for r in rows), rows)
+
+        # Foreign clip with joint translation error must also fail component parity.
+        self._morph_tap_setup(normal_only=False, foreign=True)
+        path = self.root/"hand.tap.lanim"
+        raw = bytearray(path.read_bytes())
+        # First track is hand_r translation: 5 keys * 3 floats starting at offset 56.
+        struct.pack_into("<f", raw, 56 + 12, 0.0005)
+        path.write_bytes(raw)
+        self.refresh_clips()
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertTrue(any(r["field"] == "hand_r.translation" and
+                            r["expected"] == "component error <= 0.0002" for r in rows), rows)
 
     def publish_rig(self, rig):
         path = self.root/"hand.body_rig.json"
@@ -1913,6 +2074,221 @@ class Submission(Evidence):
             m["companion"].update(bytes=(self.root/"hand.body_rig.json").stat().st_size,
                                   sha256=digest(self.root/"hand.body_rig.json"))),
             "invalid companion schema")
+
+    def test_bound_clip_residual_root_motion(self):
+        # Finding 5: matching root translation added to actor and published tap after hit
+        # with ten-tick baked path and refreshed pins must fail residual root motion check.
+        rig = load(self.root/"hand.body_rig.json")
+        rig["authority"]["action_paths"] = [2]
+        rig_doc, rig_bytes = item_fixtures.assemble_companion(
+            rig["authority"], rig["visual"], rig["pins"])
+        (self.root/"hand.body_rig.json").write_bytes(rig_bytes)
+        manifest = load(self.root/"hand.body_rig.manifest.json")
+        manifest["companion"].update(
+            authority_sha256=rig_doc["authority_sha256"],
+            visual_sha256=rig_doc["visual_sha256"],
+            bytes=len(rig_bytes),
+            sha256=digest(self.root/"hand.body_rig.json"),
+        )
+        baked = {
+            "action_path": 2,
+            "authority_sha256": rig_doc["authority_sha256"],
+            "clip": "tap",
+            "clip_sha256": digest(self.root/"hand.tap.lanim"),
+            "loop": False,
+            "schema": "luminumbra.body_root_path.v1",
+            "steps": [[0, 0, 12, 0] for _ in range(10)],
+            "ticks": 10,
+        }
+        rp_path = self.root/"hand.root_path_2.json"
+        rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
+        manifest["root_paths"] = [{
+            "bytes": rp_path.stat().st_size,
+            "definition": {
+                "action_path": 2,
+                "clip": "tap",
+                "knots": [[0, 0, 0, 0, 0], [10, 0, 0, 120, 0]],
+                "loop": False,
+            },
+            "file": rp_path.name,
+            "sha256": digest(rp_path),
+        }]
+        # Add matching root translation to actor tap and published tap after frame 12.
+        def add_root_motion(g, vectors):
+            body = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "body")
+            anim = next(a for a in g["animations"] if a["name"] == "tap")
+            vals = vectors([[0, 0, z] for z in (0, 0, 0, 0, .12)])
+            anim["channels"].append(dict(sampler=len(anim["samplers"]),
+                                         target=dict(node=body, path="translation")))
+            anim["samplers"].append(dict(input=anim["samplers"][0]["input"], output=vals))
+
+        self.edit_scene("hand.glb", add_root_motion)
+        tap_path = self.root/"hand.tap.lanim"
+        data = bytearray(tap_path.read_bytes())
+        struct.pack_into("<I", data, 8, 2)
+        data.extend(struct.pack("<5I5f15f", identity("body"), 0, 5, 3, 2,
+                                0, 4/60, 8/60, 12/60, 20/60,
+                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .12))
+        tap_path.write_bytes(data)
+        baked["clip_sha256"] = digest(tap_path)
+        rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
+        manifest["root_paths"][0].update(bytes=rp_path.stat().st_size, sha256=digest(rp_path))
+        self.edit("hand.body_rig.manifest.json", lambda m: m.update(manifest))
+        self.refresh_clips()
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertTrue(any("residual root motion" in str(r["found"]) for r in rows), rows)
+
+        # CUBICSPLINE root track on a bound clip must also be refused.
+        data = bytearray((self.root/"hand.tap.lanim").read_bytes())
+        off = len(data) - (5*4 + 15*4) - 20
+        struct.pack_into("<5I", data, off, identity("body"), 0, 2, 3, 3)
+        data = data[:off + 20] + struct.pack("<2f18f", 0, 20/60, *([0.0]*18))
+        tap_path.write_bytes(data)
+        baked["clip_sha256"] = digest(tap_path)
+        rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
+        manifest["root_paths"][0].update(bytes=rp_path.stat().st_size, sha256=digest(rp_path))
+        self.edit("hand.body_rig.manifest.json", lambda m: m.update(manifest))
+        self.refresh_clips()
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertTrue(any("LINEAR or STEP" in str(r["found"]) for r in rows), rows)
+
+    def test_absolute_action_times_and_long_or_static_clips(self):
+        # Finding 4: 60 Hz action at frames 3660..3680 passes all 15 rules.
+        offset = 3660
+        times = [(offset + f) / 60 for f in (0, 4, 8, 12, 20)]
+        def shift_tap(g, vectors):
+            t_acc = vectors(times)
+            for anim in g["animations"]:
+                if anim["name"].startswith("tap"):
+                    for s in anim["samplers"]:
+                        s["input"] = t_acc
+        self.edit_scene("hand.glb", shift_tap)
+        for suffix in ("", "_upper", "_alt", "_alt_upper"):
+            p = self.root/f"hand.tap{suffix}.lanim"
+            raw = bytearray(p.read_bytes())
+            struct.pack_into("<f", raw, 12, times[-1])
+            struct.pack_into("<5f", raw, 36, *times)
+            p.write_bytes(raw)
+        c = load(self.root/"bell.json")
+        tap = c["actions"]["tap"]
+        for s, w in zip(tap["steps"], ([3660, 3664], [3664, 3670], [3670, 3680])):
+            s["window"] = w
+        tap["holds"][0]["window"] = [3660, 3680]
+        self._sync_bell_bindings(c)
+        actions = load(self.root/"hand.actions.json")
+        for row in actions["entries"]:
+            if row["action"] == "tap":
+                row.update(first=3660, last=3680, markers=[dict(frame=3664, kind="hit")])
+        save(self.root/"hand.actions.json", actions)
+        self.publish_source()
+        self.refresh_clips()
+        self.assertEqual(self.result()["status"], "pass")
+
+        # Single-key static body clip (t=0, duration=0) and 120s body clip pass.
+        def add_body_clips(g, vectors):
+            hand = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "hand_r")
+            g["animations"].append(dict(
+                name="idle_static",
+                channels=[dict(sampler=0, target=dict(node=hand, path="translation"))],
+                samplers=[dict(input=vectors([0.0]), output=vectors([[0, 0, 0]]))],
+            ))
+            g["animations"].append(dict(
+                name="idle_long",
+                channels=[dict(sampler=0, target=dict(node=hand, path="translation"))],
+                samplers=[dict(input=vectors([0.0, 90.0, 120.0]),
+                               output=vectors([[0, 0, 0], [0, 0, 0], [0, 0, 0]]))],
+            ))
+        self.edit_scene("hand.glb", add_body_clips)
+        (self.root/"hand.idle_static.lanim").write_bytes(
+            struct.pack("<4sIIf5If3f", b"LANM", 2, 1, 0.0, identity("hand_r"), 0, 1, 3, 2,
+                        0.0, 0.0, 0.0, 0.0))
+        (self.root/"hand.idle_long.lanim").write_bytes(
+            struct.pack("<4sIIf5I3f9f", b"LANM", 2, 1, 120.0, identity("hand_r"), 0, 3, 3, 2,
+                        0.0, 90.0, 120.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.change(lambda c: c.update(body_clips=["idle_static", "idle_long"]))
+        manifest = load(self.root/"hand.body_rig.manifest.json")
+        manifest["clips"].extend([
+            dict(file="hand.idle_static.lanim"), dict(file="hand.idle_long.lanim"),
+        ])
+        manifest["clips"].sort(key=lambda e: e["file"])
+        self.edit("hand.body_rig.manifest.json", lambda m: m.update(manifest))
+        self.refresh_clips()
+        self.assertEqual(self.result()["status"], "pass")
+
+        # Transform overflow at t=90s inside 120s clip is caught by bounded-interval validation.
+        def spike_long(g, vectors):
+            anim = next(a for a in g["animations"] if a["name"] == "idle_long")
+            anim["samplers"][0]["output"] = vectors([[0, 0, 0], [1e7, 0, 0], [0, 0, 0]])
+        self.edit_scene("hand.glb", spike_long)
+        raw = bytearray((self.root/"hand.idle_long.lanim").read_bytes())
+        struct.pack_into("<f", raw, 48 + 12, 1e7)
+        (self.root/"hand.idle_long.lanim").write_bytes(raw)
+        self.refresh_clips()
+        self.assertEqual(self.result("animation.clips", code=1)["rules"]["animation.clips"], "fail")
+        self.assertEqual(self.result("action.set", code=1)["rules"]["action.set"], "fail")
+
+    def test_body_clip_duration_parity(self):
+        # Finding 7: 1s idle clip with header duration changed to 2s must fail action.set.
+        def add_idle(g, vectors):
+            hand = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "hand_r")
+            g["animations"].append(dict(
+                name="idle",
+                channels=[dict(sampler=0, target=dict(node=hand, path="translation"))],
+                samplers=[dict(input=vectors([0.0, 1.0]),
+                               output=vectors([[0, 0, 0], [0, 0, 0]]))],
+            ))
+        self.edit_scene("hand.glb", add_idle)
+        idle_path = self.root/"hand.idle.lanim"
+        idle_path.write_bytes(struct.pack("<4sIIf5I2f6f", b"LANM", 2, 1, 1.0,
+                                          identity("hand_r"), 0, 2, 3, 2,
+                                          0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.change(lambda c: c.update(body_clips=["idle"]))
+        manifest = load(self.root/"hand.body_rig.manifest.json")
+        manifest["clips"].append(dict(file="hand.idle.lanim"))
+        manifest["clips"].sort(key=lambda e: e["file"])
+        self.edit("hand.body_rig.manifest.json", lambda m: m.update(manifest))
+        self.refresh_clips()
+        self.assertEqual(self.result()["status"], "pass")
+
+        # 1. Increase header duration from 1s to 2s while keys stay at [0, 1].
+        raw = bytearray(idle_path.read_bytes())
+        struct.pack_into("<f", raw, 12, 2.0)
+        idle_path.write_bytes(raw)
+        self.refresh_clips()
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertIn("LANM header duration disagrees with track keys", [r["found"] for r in rows])
+
+        # 2. Also add a held key at 2.0s so header matches keys, while actor idle ends at 1.0s.
+        idle_path.write_bytes(struct.pack("<4sIIf5I3f9f", b"LANM", 2, 1, 2.0,
+                                          identity("hand_r"), 0, 3, 3, 2,
+                                          0.0, 1.0, 2.0, *([0.0]*9)))
+        self.refresh_clips()
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertTrue(any(r["field"] == "idle.duration" and
+                            r["expected"] == "duration matches reviewed animation"
+                            for r in rows), rows)
+
+    def test_identical_batch_skips_skin_surface(self):
+        # Finding 9: skip _skin_surface when corners, palettes, and morph weights match.
+        from unittest.mock import patch
+        import item_actions
+
+        self._morph_tap_setup(normal_only=False, foreign=False)
+        with patch.object(item_actions, "_skin_surface",
+                          wraps=item_actions._skin_surface) as spy:
+            self.result("action.set", code=2)
+            # Only the 2 bind-pose calls in _match_body (published + source); 0 in clip parity.
+            self.assertEqual(spy.call_count, 2)
+
+        path = self.root/"hand.tap.lanim"
+        raw = bytearray(path.read_bytes())
+        struct.pack_into("<f", raw, len(raw) - 4*7, 0.25)
+        path.write_bytes(raw)
+        self.refresh_clips()
+        with patch.object(item_actions, "_skin_surface",
+                          wraps=item_actions._skin_surface) as spy:
+            self.result("action.set", code=1)
+            self.assertGreater(spy.call_count, 2)
 
     def _copy_case(self):
         dest = self.root/"case_copy"

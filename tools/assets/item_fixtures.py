@@ -572,8 +572,11 @@ def skinned_hand(root, *, publisher_source=None):
                  TEXCOORD_0=stream([[0, 0], [1, 0], [.5, 1]]*3, "VEC2"),
                  JOINTS_0=stream(joints, "VEC4", "u1"),
                  WEIGHTS_0=stream([[1, 0, 0, 0]]*9, "VEC4"))
-    targets = [dict(POSITION=stream([[0, 0, .001]]*9)),
-               dict(POSITION=stream([[.002, 0, 0]]*9), NORMAL=stream([[0, .01, 0]]*9))]
+    raise_pos = [[0, 0, .001 + .0001*i] for i in range(9)]
+    flex_pos = [[.002 + .0001*i, 0, 0] for i in range(9)]
+    flex_norm = [[0, .01 + .001*i, 0] for i in range(9)]
+    targets = [dict(POSITION=stream(raise_pos)),
+               dict(POSITION=stream(flex_pos), NORMAL=stream(flex_norm))]
     prim = dict(attributes=attrs, indices=stream(range(9), "SCALAR", "<u4"), targets=targets)
     mesh = dict(primitives=[prim], extras=dict(targetNames=["raise", "flex"]), weights=[1, 0])
     skin = len(doc["nodes"])

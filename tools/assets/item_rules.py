@@ -3,8 +3,8 @@
 import numpy as np
 
 from item_profiles import action_set_rule, adapter, clips
-from item_geometry import (MIN_AREA_MM2, MIN_WIDTH_MM, Invalid, Pose, Scene, displacement, norm,
-                           require, rotation, same_mesh, surface_size)
+from item_geometry import (MIN_AREA_MM2, MIN_WIDTH_MM, Invalid, Pose, Scene, clip_poses,
+                           displacement, norm, require, rotation, same_mesh, surface_size)
 
 
 def sources(check):
@@ -446,7 +446,8 @@ def model(check):
                 other.triangles(name)
         for clip, animation in other.animations.items():
             if any(ch["target"].get("node") in other.names for ch in animation["channels"]):
-                Pose(other, clip, c.get("service_rate", 240))
+                for _ in clip_poses(other, clip, c.get("service_rate", 240)):
+                    pass
     require(len(seen) == len(scene.doc["nodes"]), "unlisted model nodes")
     if "model_frame" in c:
         frame = c["model_frame"]
@@ -630,7 +631,9 @@ def inventory(check):
         for clip in sorted(scene.animations):
             check.focus(c["inputs"][role], "animations."+clip)
             try:
-                Pose(scene, clip, c.get("service_rate", 240) if role == "model" else 240)
+                rate = c.get("service_rate", 240) if role == "model" else 240
+                for _ in clip_poses(scene, clip, rate):
+                    pass
             except check.errors as exc:
                 check.error(exc)
     if "legacy" in c["inputs"]:

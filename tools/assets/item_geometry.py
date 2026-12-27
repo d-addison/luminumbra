@@ -142,28 +142,51 @@ def track(times, values, mode, quaternion):
         require(np.all(abs(norm(keys)**2 - 1) <= .001), "non-unit rotation key")
 
     def evaluate(t):
+        t = np.asarray(t, dtype=float)
+        if len(times) == 1:
+            result = np.broadcast_to(keys[0], (len(t), keys.shape[1])).copy()
+            require(np.isfinite(result).all(), "non-finite pose")
+            return result
+        before = t <= times[0]
+        after = t >= times[-1]
         left = np.maximum(0, np.searchsorted(times, t, side="right") - 1)
         right = np.minimum(left + 1, len(times) - 1)
         a, b = keys[left], keys[right]
         dt = (times[right] - times[left])[:, None]
         u = np.clip((t[:, None] - times[left, None]) / np.where(dt > 0, dt, 1), 0, 1)
         if mode == "STEP":
-            result = a
+            result = np.where(after[:, None], keys[-1], a)
         elif cubic:
             result = ((2*u - 3)*u*u + 1)*a + (3 - 2*u)*u*u*b
             result += dt*u*(u - 1)*((u - 1)*values[3*left + 2] + u*values[3*right])
+            if quaternion:
+                length = norm(result)
+                require(np.all(length > 1e-10), "singular quaternion")
+                interior = result / length[:, None]
+                result = np.where(before[:, None], keys[0],
+                                  np.where(after[:, None], keys[-1], interior))
         elif quaternion:
-            dot = (a*b).sum(axis=1, keepdims=True)
-            b = np.where(dot < 0, -b, b)
-            angle = np.arccos(np.clip(abs(dot), 0, 1))
-            result = np.where(angle < .001, a*(1-u) + b*u,
-                              np.sin(angle*(1-u))*a + np.sin(angle*u)*b)
+            # Match AnimationRuntime::SampleTrack / SlerpQuat: normalize endpoints for slerp,
+            # but preserve clamped endpoint keys and STEP keys without silent normalization.
+            qa = a / norm(a)[:, None]
+            qb = b / norm(b)[:, None]
+            dot = (qa*qb).sum(axis=1, keepdims=True)
+            qb = np.where(dot < 0, -qb, qb)
+            dot = np.minimum(np.abs(dot), 1.0)
+            nlerp = qa*(1-u) + qb*u
+            nlerp = nlerp / norm(nlerp)[:, None]
+            theta = np.arccos(dot)
+            slerp_mask = dot <= 0.9995
+            sin_theta = np.where(slerp_mask, np.sin(theta), 1.0)
+            slerp = (np.sin(theta*(1-u))*qa + np.sin(theta*u)*qb) / sin_theta
+            slerp_len = np.where(slerp_mask, norm(slerp)[:, None], 1.0)
+            slerp = slerp / slerp_len
+            interior = np.where(slerp_mask, slerp, nlerp)
+            result = np.where(before[:, None], keys[0],
+                              np.where(after[:, None], keys[-1], interior))
         else:
-            result = a + u*(b-a)
-        if quaternion:
-            length = norm(result)
-            require(np.all(length > 1e-10), "singular quaternion")
-            result = result / length[:, None]
+            result = np.where(before[:, None], keys[0],
+                              np.where(after[:, None], keys[-1], a + u*(b-a)))
         require(np.isfinite(result).all(), "non-finite pose")
         return result
 
@@ -416,7 +439,7 @@ class Scene:
                                     and t == t.strip() and 0 < len(t) < 64 for t in names),
                                 "invalid morph names")
                         signature = identity("".join(t.ljust(64, "\0") for t in names))
-                        if mesh["extras"].get("body_lod") == 0 or signature not in self.morphs:
+                        if mesh["extras"].get("body_lod", 0) == 0 or signature not in self.morphs:
                             self.morphs[signature] = name, width
             for child in n.get("children", []):
                 visit(child, name, world_m, depth+1)
@@ -724,20 +747,28 @@ class Scene:
 
 
 class Pose:
-    def __init__(self, scene, clip, rate, first=0, last=None, *, tracks=None, extra_keys=()):
+    def __init__(self, scene, clip, rate, first=0, last=None, *, tracks=None, extra_keys=(),
+                 whole_clip=False):
         self.scene = scene
         self.tracks = scene.tracks(clip) if tracks is None else tracks
         keys = np.unique(np.concatenate([t for t, _ in self.tracks.values()] + list(extra_keys)))
         if last is None:
             last = keys[-1] * rate
-        require(len(keys) <= MAX_KEYS and 0 < rate <= 480 and
-                first < last <= first + rate*60 and keys[-1]*rate >= last-.001,
-                "clip shorter than action or invalid range")
+        if whole_clip:
+            require(0 < rate <= 480 and 0 <= first <= last <= first + rate*60,
+                    "invalid clip range")
+        else:
+            require(len(keys) <= MAX_KEYS and 0 < rate <= 480 and
+                    first < last <= first + rate*60 and keys[-1]*rate >= last-.001,
+                    "clip shorter than action or invalid range")
         self.rate = rate
-        points = np.concatenate((keys*rate, np.arange(first, last, rate/240),
-                                 np.arange(first, last), [last]))
-        frames = np.unique(points[(points >= first) & (points <= last)])
-        self.frames = np.sort(np.concatenate((frames, (frames[:-1] + frames[1:]) / 2)))
+        if first == last:
+            self.frames = np.array([float(first)])
+        else:
+            points = np.concatenate((keys*rate, np.arange(first, last, rate/240),
+                                     np.arange(first, last), [last]))
+            frames = np.unique(points[(points >= first) & (points <= last)])
+            self.frames = np.sort(np.concatenate((frames, (frames[:-1] + frames[1:]) / 2)))
         require(len(self.frames) <= MAX_SAMPLES, "sampling limit")
         self.worlds, self.local = {}, {}
         self.bytes = 0
@@ -886,6 +917,38 @@ class Pose:
             if not len(local):
                 return np.array([np.inf])
         return distances(local, triangles) * 1000
+
+
+def clip_windows(keys, rate, end_time=None):
+    """Partition a whole clip into bounded intervals, handling single-key static channels."""
+    require(0 < rate <= 480, "invalid clip rate")
+    start = float(keys[0])
+    stop = float(keys[-1]) if end_time is None else max(float(keys[-1]), float(end_time))
+    lo_f, hi_f = start * rate, stop * rate
+    if hi_f <= lo_f:
+        yield lo_f, lo_f
+        return
+    max_span = 30.0 * rate
+    key_frames = keys * rate
+    cur = lo_f
+    while cur < hi_f:
+        nxt = min(hi_f, cur + max_span)
+        inside = key_frames[(key_frames > cur) & (key_frames <= nxt)]
+        if len(inside) > 20000:
+            nxt = float(inside[19999])
+        if nxt <= cur:
+            nxt = min(hi_f, cur + max_span)
+        yield cur, nxt
+        cur = nxt
+
+
+def clip_poses(scene, clip, rate, *, tracks=None, extra_keys=(), end_time=None):
+    """Yield Pose windows covering an entire clip without imposing the 60s action limit."""
+    tracks = scene.tracks(clip) if tracks is None else tracks
+    extra = list(extra_keys)
+    keys = np.unique(np.concatenate([t for t, _ in tracks.values()] + extra))
+    for lo, hi in clip_windows(keys, rate, end_time=end_time):
+        yield Pose(scene, clip, rate, lo, hi, tracks=tracks, extra_keys=extra, whole_clip=True)
 
 
 def distances(points, triangles):

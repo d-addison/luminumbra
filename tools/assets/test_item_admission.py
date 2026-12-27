@@ -698,8 +698,10 @@ class Admission(Evidence):
         mesh = bytearray((self.root/"hand.lmesh").read_bytes())
         struct.pack_into("<I", mesh, 4, 3)
         mesh.extend(struct.pack("<III64sf64sf", 0xffffffff, 1, 2, b"raise", default, b"flex", 0))
-        mesh.extend(struct.pack("<6f", 0, 0, .001, 0, 0, 0)*9)
-        mesh.extend(struct.pack("<6f", .002, 0, 0, 0, .01, 0)*9)
+        for i in range(9):
+            mesh.extend(struct.pack("<6f", 0, 0, .001 + .0001*i, 0, 0, 0))
+        for i in range(9):
+            mesh.extend(struct.pack("<6f", .002 + .0001*i, 0, 0, 0, .01 + .001*i, 0))
         signature = identity("raise".ljust(64, "\0")+"flex".ljust(64, "\0"))
         clip = self.root/"hand.tap.lanim"
         data = bytearray(clip.read_bytes())
@@ -717,11 +719,35 @@ class Admission(Evidence):
         mesh = self.morph_generation(1)
         self.result()
         # Move whole triangles and rotate their corners without changing the winding.
-        struct.pack_into("<9I", mesh, 36+9*40, 4, 5, 3, 6, 7, 8, 2, 0, 1)
+        perm = [4, 5, 3, 6, 7, 8, 2, 0, 1]
+        struct.pack_into("<9I", mesh, 36+9*40, *perm)
         self.publish_mesh(mesh)
         self.result()
+        # Coordinated vertex + delta reorder passes, whereas reordering only deltas must fail.
         original = self.morph_generation(0)
         self.result()
+        coordinated = bytearray(original)
+        verts_off = 36
+        deltas_off = len(coordinated) - 2 * 9 * 24
+        for dst, src in enumerate(perm):
+            coordinated[verts_off + 40*dst:verts_off + 40*(dst+1)] = original[
+                verts_off + 40*src:verts_off + 40*(src+1)]
+            for t in range(2):
+                off = deltas_off + t * 9 * 24
+                coordinated[off + 24*dst:off + 24*(dst+1)] = original[
+                    off + 24*src:off + 24*(src+1)]
+        struct.pack_into("<9I", coordinated, 36 + 9*40, *range(9))
+        self.publish_mesh(coordinated)
+        self.result()
+        detached = bytearray(original)
+        for dst, src in enumerate(perm):
+            for t in range(2):
+                off = deltas_off + t * 9 * 24
+                detached[off + 24*dst:off + 24*(dst+1)] = original[
+                    off + 24*src:off + 24*(src+1)]
+        self.publish_mesh(detached)
+        rows = self.result(code=1)["findings"]
+        self.assertTrue(any("morph deltas" in str(r["found"]) for r in rows), rows)
         for offset, error in ((-24, "morph deltas"), (-8, "morph deltas"),
                               (-2*9*24-4, "morph defaults")):
             with self.subTest(offset=offset):
@@ -817,6 +843,56 @@ class Admission(Evidence):
         struct.pack_into("<f", bad_joint, j2_t_off, 0.25)
         check_bad("hand.lmesh", bytes(bad_joint), "published mesh joint pose disagrees with actor",
                   refresh_companion_projection=True)
+
+    def test_probe_loses_published_skin_influence(self):
+        # Finding 1: thumb/palm weights 0.001/0.999 quantize to 0/255 in LMS2 while
+        # remaining positive in actor float weights.
+        mesh = self.morph_generation(0)
+        path = self.root/"hand.glb"
+        data = bytearray(path.read_bytes())
+        length, = struct.unpack_from("<I", data, 12)
+        g = json.loads(data[20:20+length])
+        attrs = g["meshes"][-1]["primitives"][0]["attributes"]
+        j_off = 28 + length + g["bufferViews"][g["accessors"][attrs["JOINTS_0"]]["bufferView"]]["byteOffset"]
+        w_off = 28 + length + g["bufferViews"][g["accessors"][attrs["WEIGHTS_0"]]["bufferView"]]["byteOffset"]
+        # joint_order = ["thumb_r", "hand_l", "body", "hand_r"] -> thumb_r=0, hand_r=3.
+        for i in range(3, 6):
+            data[j_off + 4*i:j_off + 4*(i+1)] = bytes((0, 3, 0, 0))
+            struct.pack_into("<4f", data, w_off + 16*i, 0.001, 0.999, 0.0, 0.0)
+        path.write_bytes(data)
+        # In LMS2, thumb_r is joint 2 and hand_r is joint 1; rounded weights are [0, 255, 0, 0].
+        for i in range(3, 6):
+            start = 36 + 40*i + 32
+            mesh[start:start+8] = bytes((2, 1, 0, 0, 0, 255, 0, 0))
+        self.publish_mesh(mesh)
+        self.result("rig.bindings", code=2)
+        rows = self.result(code=1)["findings"]
+        self.assertEqual({r["rule_id"] for r in rows}, {"action.set"})
+        self.assertIn("published mesh probe lost all skin influence",
+                      [r["found"] for r in rows])
+
+    def test_published_non_unit_bind_rotation(self):
+        # Finding 2: unbound thumb_r joint rotation [1, 0, 0, 1000000] with refreshed pins.
+        mesh = self.morph_generation(0)
+        j2_q_off = 36 + 40 * 9 + 4 * 9 + 112 * 2 + 84
+        struct.pack_into("<4f", mesh, j2_q_off, 1.0, 0.0, 0.0, 1000000.0)
+        self.publish_mesh(mesh, projection=True)
+        rows = self.result(code=1)["findings"]
+        self.assertIn("invalid LMS2 joint pose", [r["found"] for r in rows])
+        # Unnormalized STEP rotation key within glTF 1e-3 cannot pass component parity.
+        mesh = self.morph_generation(0)
+        clip = self.root/"hand.tap.lanim"
+        data = bytearray(clip.read_bytes())
+        # Append a STEP rotation track on thumb_r with non-unit quaternion [0, 0, 0, 1.0004].
+        struct.pack_into("<I", data, 8, 3)
+        data.extend(struct.pack("<5If4f", identity("thumb_r"), 1, 1, 4, 1, 0.0, 0.0, 0.0, 0.0, 1.0004))
+        clip.write_bytes(data)
+        self.edit("hand.body_rig.manifest.json", lambda m: [
+            e.update(bytes=len(data), sha256=digest(clip)) for e in m["clips"]
+            if e["file"] == clip.name])
+        self.publish_mesh(mesh)
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertTrue(any(r["field"] == "thumb_r.rotation" for r in rows), rows)
 
 
 if __name__ == "__main__":
