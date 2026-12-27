@@ -54,11 +54,10 @@ class ReviewPairs(unittest.TestCase):
         write_png(self.after.parent / "b.png", 2, 1, BLACK * 2)
         self.save(self.before, frame("west", "a.png"), frame("east", "b.png"))
         self.save(self.after, frame("east", "a.png"), frame("west", "b.png"))
-        with patch.object(flip_diff, "compare", wraps=flip_diff.compare) as compare:
+        with patch.object(review.kit_finish, "png", wraps=review.kit_finish.png) as decode:
             report = review.review_pairs(self.before, self.after, self.output)
-        self.assertEqual(compare.call_count, 2)
-        for call in compare.call_args_list:
-            self.assertEqual(call.kwargs["backend"], "stdlib")
+        self.assertEqual(decode.call_count, 4)
+        self.assertEqual(report["backend"], "stdlib")
         self.assertEqual(report["missing"], [])
         self.assertEqual([(r["key"], r["score"]) for r in report["frames"]],
                          [("west", 0.0), ("east", 0.0)])
@@ -86,6 +85,47 @@ class ReviewPairs(unittest.TestCase):
         sheet = (self.output / report["sheet"]).read_text(encoding="utf-8")
         self.assertIn("../detail &lt;L&gt;", sheet)
         self.assertIn(b64encode(heatmap.read_bytes()).decode("ascii"), sheet)
+
+    def test_capture_replacement_after_read_cannot_change_score_or_heatmap(self):
+        baseline = self.before.parent / "a.png"
+        candidate = self.after.parent / "b.png"
+        write_png(baseline, 1, 1, WHITE)
+        original = png_bytes(1, 1, BLACK)
+        self.save(self.before, frame("opening", baseline.name))
+        self.save(self.after, frame("opening", candidate.name))
+        read = Path.read_bytes
+
+        def replace_after_read(path):
+            data = read(path)
+            if path == candidate:
+                write_png(candidate, 1, 1, WHITE)
+            return data
+
+        for output in (None, self.output):
+            candidate.write_bytes(original)
+            with self.subTest(output=output), patch.object(Path, "read_bytes", replace_after_read):
+                report = review.review_pairs(self.before, self.after, output)
+                row, = report["frames"]
+                self.assertEqual(row["score"], 1)
+                self.assertEqual(read(candidate), read(baseline))
+                if output:
+                    self.assertEqual(flip_diff.load_rgb(output / row["heatmap"]), (1, 1, RED))
+                    sheet = (output / report["sheet"]).read_text(encoding="utf-8")
+                    self.assertIn(b64encode(original).decode("ascii"), sheet)
+
+    def test_rgb_snapshot_metric_matches_stdlib_for_partial_errors(self):
+        baseline = self.before.parent / "a.png"
+        candidate = self.after.parent / "b.png"
+        write_png(baseline, 3, 1, BLACK + RED + WHITE)
+        write_png(candidate, 3, 1, BLUE + WHITE + bytes([44, 113, 206]))
+        self.save(self.before, frame("opening", baseline.name))
+        self.save(self.after, frame("opening", candidate.name))
+        reference = self.root / "reference.png"
+        expected = flip_diff.compare(candidate, baseline, out_heatmap=reference, backend="stdlib")
+        row, = review.review_pairs(self.before, self.after, self.output)["frames"]
+        self.assertEqual(row["score"], expected["score"])
+        self.assertEqual(flip_diff.load_rgb(self.output / row["heatmap"]),
+                         flip_diff.load_rgb(reference))
 
     def test_cli_keeps_missing_slots_on_both_sides_without_scoring_them(self):
         for path in (self.before, self.after):
@@ -129,11 +169,11 @@ class ReviewPairs(unittest.TestCase):
         write_png(image, 1, 1, BLACK)
         first, last = frame("first", str(image)), frame("last", str(image))
         for field in ("camera_id", "light_id", "crop_id"):
-            with self.subTest(field=field), patch.object(flip_diff, "compare") as compare:
+            with self.subTest(field=field), patch.object(review.kit_finish, "png") as decode:
                 changed = {**last, field: "other"}
                 with self.assertRaisesRegex(ValueError, f"last.*{field}.*other"):
                     review.review_pairs(manifest("A", first, last), manifest("B", first, changed))
-                compare.assert_not_called()
+                decode.assert_not_called()
 
     def test_invalid_records_and_ambiguous_keys(self):
         item = frame("sample", "capture.png")
@@ -187,6 +227,41 @@ class ReviewPairs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output directory must be empty"):
             review.review_pairs(data, data, self.root)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_two_publishers_cannot_both_use_the_same_empty_directory(self):
+        self.output.mkdir()
+        image = self.root / "frame.png"
+        write_png(image, 1, 1, WHITE)
+        first = manifest("first", frame("opening", str(image)))
+        second = manifest("second", frame("closing", str(image)))
+        published, refused = [], []
+        iterdir = Path.iterdir
+        started = False
+
+        def publish(data):
+            try:
+                published.append(review.review_pairs(data, data, self.output))
+            except ValueError as error:
+                refused.append(str(error))
+
+        def interleave(path):
+            nonlocal started
+            entries = list(iterdir(path))
+            if path == self.output and not started:
+                # The first writer has already taken a snapshot of the directory.
+                started = True
+                publish(second)
+            return iter(entries)
+
+        with patch.object(Path, "iterdir", interleave):
+            publish(first)
+        self.assertEqual(len(published), 1)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(json.loads((self.output / "review.json").read_bytes()), published[0])
+        sheet = (self.output / "contact.html").read_text(encoding="utf-8")
+        self.assertIn(published[0]["frames"][0]["key"], sheet)
+        self.assertEqual({p.name for p in self.output.iterdir()},
+                         {"review.json", "contact.html", "heatmap-0001.png"})
 
     def test_alpha_is_ignored_in_scores_and_sheet(self):
         path = self.root / "transparent.png"

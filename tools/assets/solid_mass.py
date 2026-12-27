@@ -320,11 +320,14 @@ def solid_mass(
     follows kit_geometry.matrix, including translation in metres. Scale and shear
     are allowed. Reflections would reverse the winding and are refused.
     """
-    properties, _ = _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, frame)
+    properties, _, _ = _measure(
+        vertices, triangles, density_kg_m3, metres_per_unit, transform, frame
+    )
     return properties
 
 
-def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, frame, warnings=()):
+def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, frame, warnings=(),
+             *, translation=ZERO, assembly_origin=None):
     density = _positive(density_kg_m3, "density_kg_m3")
     scale = _positive(metres_per_unit, "metres_per_unit")
     if not isinstance(frame, str) or not frame.strip():
@@ -349,25 +352,33 @@ def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, fra
         raise ValueError("triangles overflowed the volume or first moment sum") from error
     volume = _positive(volume * det, "volume_m3")
     mass = _positive(density * volume, "mass_kg")
+    linear = tuple(m[i:12:4] for i in range(3))
     try:
-        center = tuple(
-            math.fsum((m[i + 12], _dot(m[i:12:4], origin), _dot(m[i:12:4], offset)))
-            for i in range(3)
+        terms = tuple(
+            (translation[i], m[i + 12], _dot(row, origin), _dot(row, offset))
+            for i, row in enumerate(linear)
+        )
+        center = tuple(map(math.fsum, terms))
+        # Use the first part's rounded center as a nearby shared origin. Include
+        # its rounding residual, just like every other part's, in the local sums.
+        if assembly_origin is None:
+            assembly_origin = center
+        relative = tuple(
+            math.fsum((*values, -base)) for values, base in zip(terms, assembly_origin)
         )
     except (ValueError, OverflowError) as error:
         raise ValueError("transform overflowed center_m") from error
     center = _vector(center, 3, "center_m")
     first_volume = _vector(tuple(x * volume for x in center), 3, "first_moment_m4")
     first_mass = _vector(tuple(x * mass for x in center), 3, "first_moment_kg_m")
-    linear = tuple(m[i:12:4] for i in range(3))
     centered = [_sub(v, offset) for v in local]
     inertia, surface = _inertia(centered, faces, linear, density, det)
-    warnings += _self_intersection(surface)
+    _check_intersections(surface)
     properties = MassProperties(
         frame, volume, mass, center, first_volume, first_mass,
         inertia, *_principal(inertia), warnings,
     )
-    return properties, surface
+    return properties, surface, relative
 
 
 def _bounds(points):
@@ -420,8 +431,8 @@ def _intersects(a, b, na, nb, eps):
     )
 
 
-def _self_intersection(surface: list[Triangle]) -> tuple[str, ...]:
-    """Sweep triangle bounds on the longest axis and report the first crossing."""
+def _check_intersections(surface: list[Triangle]) -> None:
+    """Sweep triangle bounds on the longest axis and refuse the first crossing."""
     boxes = [_bounds(t) for t in surface]
     normals = [
         _unit(_cross(_sub(b, a), _sub(c, a)), "triangle normal") for a, b, c in surface
@@ -439,9 +450,8 @@ def _self_intersection(surface: list[Triangle]) -> tuple[str, ...]:
             if any(end[k] < low[k] or high[k] < start[k] for k in range(3)):
                 continue
             if _intersects(surface[i], surface[j], normals[i], normals[j], eps):
-                return (f"surface self-intersection at triangles[{j}] and triangles[{i}]",)
+                raise ValueError(f"surface self-intersection at triangles[{j}] and triangles[{i}]")
         active.append(i)
-    return ()
 
 
 @dataclass
@@ -570,23 +580,14 @@ def _geometry(reader: Validator, node: dict):
     return vertices, faces, warnings
 
 
-def _combine(parts: list[Part], allowances: tuple[Allowance, ...], grip: Vec3):
-    bodies = [
-        (p.properties.mass_kg, p.properties.center_m, p.properties.inertia_kg_m2)
-        for p in parts
-    ]
-    bodies.extend((a.mass_kg, a.position_m, (ZERO, ZERO, ZERO)) for a in allowances)
-    mass = _positive(math.fsum(m for m, _, _ in bodies), "mass_kg")
-    origin = bodies[0][1]
-    # Keep offsets local so rounding a distant world-space center cannot
-    # change the parallel-axis terms or the lever arm about the grip.
-    local = [(m, _sub(p, origin), tensor) for m, p, tensor in bodies]
+def _combine(local: list[tuple[float, Vec3, Matrix3]], origin: Vec3, grip: Vec3):
+    mass = _positive(math.fsum(m for m, _, _ in local), "mass_kg")
     offset = tuple(
         math.fsum((m / mass) * p[i] for m, p, _ in local)
         for i in range(3)
     )
     center = tuple(x + d for x, d in zip(origin, offset))
-    arm = _sub(offset, _sub(grip, origin))
+    arm = tuple(math.fsum((x, d, -g)) for x, d, g in zip(origin, offset, grip))
     offsets = [(m, _sub(p, offset), tensor) for m, p, tensor in local]
 
     def entry(i, j):
@@ -661,7 +662,8 @@ def item_mass(
         grip_m = world[_node_index(nodes, world, grip_node)][12:15]
     grip = _vector(grip_m, 3, "grip_m")
 
-    measured, surfaces, warnings = [], [], []
+    measured, surfaces, warnings, local = [], [], [], []
+    origin = None
     for i, record in enumerate(parts):
         if not isinstance(record, dict) or record.keys() - {"node", "material", "transform"}:
             raise ValueError(f"parts[{i}] needs node, material and optional transform")
@@ -676,20 +678,28 @@ def item_mass(
         try:
             transform, _ = _affine(record.get("transform", IDENTITY))
             vertices, faces, notices = _geometry(reader, node)
-            props, surface = _measure(
-                vertices, faces, density, 1.0, mul(transform, world[index]), frame, notices
+            # Defer the placement translation so matrix multiplication cannot
+            # round away a small node translation before the common origin cancels.
+            placed = mul((*transform[:12], *ZERO, 1), world[index])
+            props, surface, relative = _measure(
+                vertices, faces, density, 1.0, placed, frame, notices,
+                translation=transform[12:15], assembly_origin=origin,
             )
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ValueError(f"{label}: {error}") from error
+        if origin is None:
+            origin = props.center_m
+        local.append((props.mass_kg, relative, props.inertia_kg_m2))
         measured.append(Part(index, name, material, density, props))
-        surfaces.append(_place(label, surface, props.center_m))
+        surfaces.append(_place(label, surface, relative))
         warnings.extend(f"{label}: {warning}" for warning in props.warnings)
 
     for a, b in combinations(surfaces, 2):
         warning = _overlap_warning(a, b, threshold)
         if warning:
             warnings.append(warning)
-    mass, center, tensor, arm = _combine(measured, points, grip)
+    local.extend((p.mass_kg, _sub(p.position_m, origin), (ZERO, ZERO, ZERO)) for p in points)
+    mass, center, tensor, arm = _combine(local, origin, grip)
     perpendicular = _cross(arm, axis)
     swing = _dot(axis, tuple(_dot(row, axis) for row in tensor))
     swing += mass * _dot(perpendicular, perpendicular)

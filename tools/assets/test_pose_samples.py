@@ -62,7 +62,7 @@ def skinned_fixture():
     builder = extend(doc, binary)
     doc["nodes"][0]["children"].extend(range(3, 9))
     doc["nodes"].extend({} for _ in range(6))
-    doc["nodes"][1]["rotation"] = [0, 0, 1, 0]
+    doc["nodes"][1]["rotation"] = [0, 0, math.sqrt(0.5), math.sqrt(0.5)]
     doc["nodes"][2]["translation"] = [100, 0, 0]
     identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
     inverse = identity * 8
@@ -72,11 +72,15 @@ def skinned_fixture():
         inverseBindMatrices=builder.accessor("f", inverse, "MAT4", 5126, count=8),
     )
     attrs = doc["meshes"][0]["primitives"][0]["attributes"]
-    for i, weights in enumerate(([25, 10, 10, 10], [10, 10, 10, 170])):
-        joints = list(range(4 * i, 4 * i + 4))
-        attrs[f"JOINTS_{i}"] = builder.accessor("H", joints * 3, "VEC4", 5123, count=3)
+    # The rotating joint has weight 1/3, 2/3 and 0, in different lanes.
+    for i, (joints, weights) in enumerate((
+        ([0, 1, 2, 3] * 3, [25, 10, 10, 10] * 3),
+        ([7, 4, 5, 6, 4, 5, 6, 7, 6, 7, 4, 5],
+         [85, 45, 40, 30, 10, 10, 10, 170, 100, 0, 50, 50]),
+    )):
+        attrs[f"JOINTS_{i}"] = builder.accessor("H", joints, "VEC4", 5123, count=3)
         attrs[f"WEIGHTS_{i}"] = builder.accessor(
-            "B", weights * 3, "VEC4", 5121, count=3, normalized=True
+            "B", weights, "VEC4", 5121, count=3, normalized=True
         )
     return doc, bytes(builder.binary)
 
@@ -194,15 +198,38 @@ class PoseSamplesTest(unittest.TestCase):
         self.doc, self.binary = skinned_fixture()
         for backend in (pose_samples.np, None):
             with self.subTest(backend=backend), patch.object(pose_samples, "np", backend):
-                frame = self.sample([0.5], [1, 0, 1], "Bite")["samples"][0]
-                a, b, duplicate = frame["points"]
-                self.assertEqual(a, duplicate)
-                # Local x is 1.125. Two thirds of the weight turn it to -1.125,
-                # and move y to 2 before the common half-metre root translation.
-                self.assertAlmostEqual(a["world_m"][0], -0.375)
-                self.assertAlmostEqual(a["world_m"][1], 0.5 + 4 / 3)
-                self.assertAlmostEqual(a["world_m"][2], -0.25)
-                self.assertAlmostEqual(b["world_m"][0], -0.125 / 3)
+                frame = self.sample([0.5], [1, 0, 2, 1], "Bite")["samples"][0]
+                points = frame["points"]
+                self.assertEqual(points[0], points[3])
+                # After morphing, the last joint maps (x,y) to (1-y,1+x).
+                # Blend per vertex, then add the common half-metre root motion.
+                expected = [(25 / 24, 23 / 12, -0.25), (5 / 12, 7 / 8, -0.25),
+                            (0.125, 1.5, -0.25)]
+                for point, want in zip(points[:3], expected, strict=True):
+                    for actual, value in zip(point["world_m"], want, strict=True):
+                        self.assertAlmostEqual(actual, value)
+
+    @unittest.skipIf(pose_samples.np is None, "requires NumPy")
+    def test_palette_gathers_are_bounded_even_with_multiple_influence_sets(self):
+        self.doc, self.binary = skinned_fixture()
+        vertices = [2, 1, 0, 1, 2]
+        with patch.object(pose_samples, "np", None):
+            expected = self.sample(vertices=vertices, clip=0)["samples"][0]["points"]
+        np = pose_samples.np
+        for limit in (16, 4):
+            with (
+                self.subTest(limit=limit),
+                patch.object(pose_samples, "MAX_BLEND_LANES", limit, create=True),
+                patch.object(np, "einsum", wraps=np.einsum) as blend,
+            ):
+                actual = self.sample(vertices=vertices, clip=0)["samples"][0]["points"]
+                gathers = [call.args[1] for call in blend.call_args_list
+                           if call.args[1].shape[-1] == 16]
+                self.assertTrue(gathers)
+                self.assertLessEqual(max(rows.size for rows in gathers), limit * 16)
+                np.testing.assert_allclose(
+                    [p["world_m"] for p in actual], [p["world_m"] for p in expected]
+                )
 
     def test_independent_clips_node_and_mesh_defaults_and_identity_bind(self):
         self.doc, self.binary = skinned_morph_document()
@@ -258,6 +285,62 @@ class PoseSamplesTest(unittest.TestCase):
             self.sample()
         animation["samplers"][0]["interpolation"] = "CUBICSPLINE"
         with self.assertRaisesRegex(GlbError, "output.*expected 6 keys"):
+            self.sample()
+
+    def test_compressed_position_without_fallback_is_not_an_implicit_zero(self):
+        encoding = "KHR_draco_mesh_compression"
+        self.doc["extensionsUsed"] = self.doc["extensionsRequired"] = [encoding]
+        primitive = self.doc["meshes"][0]["primitives"][0]
+        primitive["extensions"] = {encoding: {"bufferView": 0, "attributes": {"POSITION": 0}}}
+        position = self.doc["accessors"][0]
+        del position["bufferView"], position["byteOffset"]
+        with self.assertRaisesRegex(GlbError, encoding):
+            self.sample(vertices=[1, 2])
+        # Even if the exporter left the extension off the required list, the
+        # compressed attribute still has no usable fallback.
+        del self.doc["extensionsRequired"]
+        with self.assertRaisesRegex(GlbError, encoding):
+            self.sample(vertices=[1, 2])
+        position.update(bufferView=0, byteOffset=4)
+        point, = self.sample(vertices=[1])["samples"][0]["points"]
+        self.assertEqual(point["world_m"], [3, 0, 0])
+
+    def test_required_meshopt_encoding_refused_but_optional_fallback_readable(self):
+        self.doc["extensionsUsed"] = ["EXT_meshopt_compression"]
+        point, = self.sample(vertices=[1])["samples"][0]["points"]
+        self.assertEqual(point["world_m"], [3, 0, 0])
+        self.doc["extensionsRequired"] = self.doc["extensionsUsed"]
+        with self.assertRaisesRegex(GlbError, "EXT_meshopt_compression"):
+            self.sample()
+
+    def test_animation_count_checked_before_expanding_output(self):
+        output = self.doc["accessors"][3]
+        del output["bufferView"]
+        output["count"] = 2**32
+        with (
+            patch.object(pose_samples, "_expanded", side_effect=AssertionError("decoded output")),
+            self.assertRaisesRegex(GlbError, "output.*expected 2 keys"),
+        ):
+            self.sample()
+
+    def test_implicit_zero_expansion_is_bounded(self):
+        position = self.doc["accessors"][0]
+        del position["bufferView"], position["byteOffset"]
+        with patch.object(pose_samples, "MAX_EXPANDED_ROWS", 3, create=True):
+            position["count"] = 4
+            with self.assertRaisesRegex(GlbError, "POSITION.*expansion limit"):
+                self.sample()
+            position["count"] = 3
+            self.assertEqual(self.sample(vertices=[1])["samples"][0]["points"][0]["world_m"],
+                             [2, 0, 0])
+
+    def test_sparse_metadata_checked_before_base_decode(self):
+        self.doc["accessors"][0]["sparse"] = {"count": 4}
+        with (
+            patch.object(pose_samples.Validator, "read_accessor",
+                         side_effect=AssertionError("decoded base")),
+            self.assertRaisesRegex(GlbError, r"POSITION.*sparse\.count"),
+        ):
             self.sample()
 
     def test_reject_missing_or_ambiguous_binding(self):
@@ -370,6 +453,84 @@ class PoseSamplesTest(unittest.TestCase):
         self.binary = bytes(builder.binary)
         with self.assertRaisesRegex(GlbError, "WEIGHTS.*positive sum"):
             self.sample(clip="Bite")
+
+    def test_nonunit_rotation_key_refused_even_outside_sample_time(self):
+        for mode in ("STEP", "LINEAR", "CUBICSPLINE"):
+            self.doc, self.binary = fixture()
+            builder = extend(self.doc, self.binary)
+            keys = [[0, 0, 0, 1], [0, 0, 0, 2]]
+            if mode == "CUBICSPLINE":
+                keys = [row for q in keys for row in ([0] * 4, q, [0] * 4)]
+            flat = [value for key in keys for value in key]
+            rotation = builder.accessor("f", flat, "VEC4", 5126, count=len(keys))
+            self.binary = bytes(builder.binary)
+            animation = self.doc["animations"][0]
+            animation["channels"][0]["target"]["path"] = "rotation"
+            animation["samplers"][0].update(output=rotation, interpolation=mode)
+            with (self.subTest(mode=mode),
+                  self.assertRaisesRegex(GlbError, "output.*unit rotation")):
+                self.sample(times=[0])
+
+    def test_inverse_bind_must_be_nonsingular_relative_to_column_lengths(self):
+        for x, y, valid in ((0, 0, False), (1, 1e-14, False), (0, -1e-14, True)):
+            with self.subTest(x=x, y=y):
+                self.doc, self.binary = skinned_morph_document()
+                builder = extend(self.doc, self.binary)
+                bind = list(pose_samples.kit_geometry.IDENTITY) * 2
+                bind[4:6] = [x, y]
+                self.doc["skins"][0]["inverseBindMatrices"] = builder.accessor(
+                    "f", bind, "MAT4", 5126, count=2
+                )
+                self.binary = bytes(builder.binary)
+                if valid:
+                    self.assertEqual(self.sample(clip=0)["samples"][0]["points"][0]["world_m"],
+                                     [0.125, 0.5, -0.25])
+                else:
+                    with self.assertRaisesRegex(GlbError, "inverseBindMatrices.*singular"):
+                        self.sample(clip=0)
+
+    def test_joint_roots_must_agree_without_explicit_skeleton(self):
+        self.doc, self.binary = skinned_morph_document()
+        del self.doc["skins"][0]["skeleton"]
+        self.assertEqual(self.sample(clip=0)["node"], 2)
+        del self.doc["nodes"][0]["children"]
+        self.doc["scenes"][0]["nodes"].append(1)
+        with self.assertRaisesRegex(GlbError, "joints.*root"):
+            self.sample(clip=0)
+
+    def test_repeated_positive_joint_in_one_or_multiple_sets(self):
+        for slot in (0, 1):
+            self.doc, self.binary = skinned_fixture()
+            builder = extend(self.doc, self.binary)
+            attrs = self.doc["meshes"][0]["primitives"][0]["attributes"]
+            # Only vertex zero repeats joint zero with two positive weights.
+            joints = [0, 0, 2, 3] if slot == 0 else [0, 4, 5, 6]
+            rest = [0, 1, 2, 3] if slot == 0 else [4, 5, 6, 7]
+            attrs[f"JOINTS_{slot}"] = builder.accessor(
+                "B", joints + rest * 2, "VEC4", 5121, count=3
+            )
+            self.binary = bytes(builder.binary)
+            with self.subTest(slot=slot), self.assertRaisesRegex(GlbError, "vertex 0.*duplicate"):
+                self.sample(clip=0)
+
+    def test_skinned_gpu_instances_refused_even_with_placement_selected(self):
+        self.doc, self.binary = skinned_morph_document()
+        translations = self.doc["animations"][0]["samplers"][0]["output"]
+        self.doc["nodes"][2]["extensions"] = {
+            "EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": translations}}
+        }
+        with self.assertRaisesRegex(GlbError, "EXT_mesh_gpu_instancing.*skin"):
+            self.sample(clip=0, instance=1)
+
+    def test_nonunit_instance_rotation_is_refused(self):
+        builder = extend(self.doc, self.binary)
+        rotation = builder.accessor("f", [0, 0, 0, 2], "VEC4", 5126, count=1)
+        self.binary = bytes(builder.binary)
+        self.doc["nodes"][0]["extensions"] = {
+            "EXT_mesh_gpu_instancing": {"attributes": {"ROTATION": rotation}}
+        }
+        with self.assertRaisesRegex(GlbError, "EXT_mesh_gpu_instancing.*unit rotation"):
+            self.sample()
 
     def test_choose_gpu_instance_and_reject_matrix_animation(self):
         child = self.doc["nodes"][0]

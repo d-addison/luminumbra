@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from base64 import b64encode
+from contextlib import contextmanager
 from html import escape
 import json
 from pathlib import Path
@@ -40,6 +41,10 @@ from ppm_to_png import png_bytes
 SCHEMA = "luminumbra.review_frames.v1"
 VIEW = ("camera_id", "light_id", "crop_id")
 SIDES = ("baseline", "candidate")
+MAX_RGB_ERROR = 3 * 255
+# The stdlib metric has only 766 possible per-pixel errors.
+HEAT_COLORS = tuple(bytes(flip_diff._colormap(i / MAX_RGB_ERROR))
+                    for i in range(MAX_RGB_ERROR + 1))
 
 
 def _unique(fields):
@@ -114,23 +119,33 @@ def _pair(baseline, candidate):
     return rows, missing
 
 
-def _image(path, where, *, embed):
+def _image(path, where):
     try:
         width, height, channels, pixels = kit_finish.png(Path(path).read_bytes())
     except OSError as error:
         raise ValueError(f"{where} {path}: cannot read PNG: {error}") from error
     except (ValueError, struct.error, zlib.error) as error:
         raise ValueError(f"{where} {path}: invalid PNG: {error}") from error
-    if not embed:
-        return (width, height), None
-    # Encode just the measured RGB. Alpha, transparency chunks and colour profiles
-    # in the source PNG could otherwise change what the browser displays.
+    # Use only measured RGB for both the comparison and the sheet.
     if channels == 4:
         rgb = bytearray(width * height * 3)
         for channel in range(3):
             rgb[channel::3] = pixels[channel::4]
         pixels = rgb
-    return (width, height), png_bytes(width, height, pixels)
+    return (width, height), pixels
+
+
+def _compare(before, after, *, heatmap):
+    """Compute flip_diff's stdlib metric directly from the two decoded rasters."""
+    total = 0
+    colors = bytearray() if heatmap else None
+    for i in range(0, len(before), 3):
+        error = (abs(before[i] - after[i]) + abs(before[i + 1] - after[i + 1])
+                 + abs(before[i + 2] - after[i + 2]))
+        total += error
+        if colors is not None:
+            colors.extend(HEAT_COLORS[error])
+    return total / (len(before) * 255), colors
 
 
 def _measure(row, number, output):
@@ -140,23 +155,23 @@ def _measure(row, number, output):
     for side in SIDES:
         if row[side] is None:
             continue
-        extent, images[side] = _image(row[side], f"{where} {side}", embed=output is not None)
+        extent, images[side] = _image(row[side], f"{where} {side}")
         if size and size != extent:
             raise ValueError(f"{where}: size mismatch, baseline {size}, candidate {extent}")
         size = extent
     row["width"], row["height"] = size
     if len(images) == 2:
-        # Number by sheet position. A frame key is a label, never an output path.
-        heatmap = output / f"heatmap-{number:04d}.png" if output else None
-        try:
-            result = flip_diff.compare(row["candidate"], row["baseline"],
-                                       out_heatmap=heatmap, backend="stdlib")
-        except (ValueError, OSError, RuntimeError) as error:
-            raise ValueError(f"{where}: comparison failed: {error}") from error
-        row["score"] = result["score"]
-        if heatmap:
-            row["heatmap"] = heatmap.name
-            images["heatmap"] = heatmap.read_bytes()
+        row["score"], colors = _compare(images["baseline"], images["candidate"],
+                                        heatmap=output is not None)
+        if colors is not None:
+            images["heatmap"] = colors
+            # Number by sheet position. A frame key is a label, never an output path.
+            row["heatmap"] = f"heatmap-{number:04d}.png"
+    if output is not None:
+        for side, pixels in images.items():
+            images[side] = png_bytes(*size, pixels)
+        if row["heatmap"]:
+            (output / row["heatmap"]).write_bytes(images["heatmap"])
     return images
 
 
@@ -194,6 +209,28 @@ def _section(row, images):
     yield "</section>\n"
 
 
+@contextmanager
+def _stage_review(target):
+    target.mkdir(parents=True, exist_ok=True)
+    # Reserve before inspecting contents. A competing writer either sees the
+    # reservation or observes the completed review after its release.
+    reservation = target / ".review.lock"
+    try:
+        reservation.touch(exist_ok=False)
+    except FileExistsError as error:
+        raise ValueError(f"{target}: review output directory is in use") from error
+    try:
+        if any(path != reservation for path in target.iterdir()):
+            raise ValueError(f"{target}: review output directory must be empty")
+        with tempfile.TemporaryDirectory(dir=target) as work:
+            stage = Path(work)
+            yield stage
+            for file in sorted(stage.iterdir()):
+                file.rename(target / file.name)
+    finally:
+        reservation.unlink()
+
+
 def review_pairs(baseline, candidate, output=None):
     """Accept paths or manifest dicts (paths in dicts use the working directory).
 
@@ -212,13 +249,8 @@ def review_pairs(baseline, candidate, output=None):
             _measure(row, number, None)
         return report
 
-    target = Path(output)
-    target.mkdir(parents=True, exist_ok=True)
-    if any(target.iterdir()):
-        raise ValueError(f"{target}: review output directory must be empty")
     # Stage the files so a bad late frame cannot publish an incomplete review.
-    with tempfile.TemporaryDirectory(dir=target) as work:
-        stage = Path(work)
+    with _stage_review(Path(output)) as stage:
         with (stage / report["sheet"]).open("w", encoding="utf-8") as sheet:
             sheet.write(_HEADER)
             sheet.write(f"<header><div>Baseline · {escape(left)}</div>"
@@ -227,8 +259,6 @@ def review_pairs(baseline, candidate, output=None):
                 sheet.writelines(_section(row, _measure(row, number, stage)))
             sheet.write("</body></html>\n")
         (stage / "review.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        for file in sorted(stage.iterdir()):
-            file.rename(target / file.name)
     return report
 
 

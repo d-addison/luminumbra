@@ -61,6 +61,17 @@ class TurntableCases(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frames.*expected only.*azimuth.*got"):
             runner.run_cases(good, runner.turntable_findings, [case])
 
+    def test_view_types_checked_on_baseline_and_before_inferring_omission(self):
+        for field, value in (("azimuth", False), ("elevation", 15.0), ("rig", 0)):
+            data = capture()
+            data["frames"][0][field] = value
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, f"baseline.*{field}"):
+                    runner.run_turntable(data)
+                data["frames"].pop()
+                with self.assertRaisesRegex(ValueError, field):
+                    runner.turntable_findings(data)
+
     def test_incomparable_sequences_are_not_single_omissions(self):
         frames = capture()["frames"]
         for bad in ([frames[1], frames[0], *frames[2:]], [*frames[:-1], frames[0]],
@@ -130,6 +141,40 @@ class StructuredCases(unittest.TestCase):
         for result in (None, {}, ["id.required"]):
             with self.subTest(result=result), self.assertRaisesRegex(ValueError, "structured"):
                 runner.run_cases(self.good, lambda doc: result, [self.case])
+
+    def test_nested_location_checks_types_at_every_level(self):
+        location = {"path": ["frames", 0], "detail": {"row": [1]}}
+        case = replace(self.case, location=location)
+
+        def check(doc):
+            return [] if "id" in doc["items"][0] else [dict(self.error, location=actual)]
+
+        actual = deepcopy(location)
+        self.assertEqual(len(runner.run_cases(self.good, check, [case])), 1)
+        for actual in (dict(location, path=["frames", False]),
+                       dict(location, detail={"row": [1.0]}),
+                       dict(location, detail={"row": [True]})):
+            with self.subTest(actual=actual), self.assertRaisesRegex(ValueError, "expected only"):
+                runner.run_cases(self.good, check, [case])
+
+    def test_nested_type_change_is_a_real_edit(self):
+        case = replace(self.case, path=("items", 0), replacement={"id": [False]})
+
+        def check(doc):
+            return [self.error] if type(doc["items"][0]["id"][0]) is bool else []
+
+        pairs = runner.run_cases({"items": [{"id": [0]}]}, check, [case])
+        self.assertEqual(pairs[0]["mutation"], [self.error])
+
+    def test_numeric_mapping_keys_cannot_alias_boolean_keys(self):
+        case = replace(self.case, location={"rows": {0: "id"}})
+
+        def check(doc):
+            error = dict(self.error, location={"rows": {False: "id"}})
+            return [] if "id" in doc["items"][0] else [error]
+
+        with self.assertRaisesRegex(ValueError, "expected only"):
+            runner.run_cases(self.good, check, [case])
 
     def test_invalid_edits_and_missing_expectations_fail(self):
         for change, reason in (

@@ -31,6 +31,19 @@ class Case:
     replacement: Any = REMOVE
 
 
+def _same(left, right):
+    """Compare JSON recursively without treating booleans as integer indices."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if {(type(k), k) for k in left} != {(type(k), k) for k in right}:
+            return False
+        return all(_same(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(_same(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _edit(node, path, replacement):
     # Copy each ancestor so even fixtures with shared subobjects change in one place.
     key, *rest = path
@@ -45,7 +58,7 @@ def _edit(node, path, replacement):
         result[key] = _edit(node[key], rest, replacement)
     elif replacement is REMOVE:
         del result[key]
-    elif type(node[key]) is type(replacement) and node[key] == replacement:
+    elif _same(node[key], replacement):
         raise ValueError("replacement leaves the input unchanged")
     else:
         result[key] = replacement
@@ -63,13 +76,10 @@ def _findings(check, document, label):
 
 
 def _matches(case, finding):
-    location = finding.get("location")
     return (
         finding.get("severity") == "error"
         and finding.get("rule_id") == case.rule_id
-        and location == case.location
-        # Python considers False and the index 0 equal.
-        and all(type(location[key]) is type(value) for key, value in case.location.items())
+        and _same(finding.get("location"), case.location)
     )
 
 
@@ -126,6 +136,14 @@ def turntable_findings(capture):
     frames, size = capture["frames"], capture["width"]
     if type(size) is not int or size <= 0:
         raise ValueError("width must be a positive integer")
+    if not isinstance(frames, list):
+        raise ValueError("frames must be an array")
+    for i, frame in enumerate(frames):
+        if not isinstance(frame, dict):
+            raise ValueError(f"frames[{i}] must be an object")
+        for key, kind in (("rig", str), ("elevation", int), ("azimuth", int)):
+            if type(frame.get(key)) is not kind:
+                raise ValueError(f"frames[{i}].{key} must be {kind.__name__}")
     try:
         kit_turntable.check_frames(frames, size)
     except ValueError as error:

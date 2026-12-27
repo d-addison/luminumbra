@@ -6,6 +6,7 @@
 
 Indices refer to the exported node, primitive and POSITION rows, independent
 of triangle draw order. Multiple clips produce an ordered list of sample records.
+Sparse and implicit-zero accessors are limited to 4,194,304 rows each.
 """
 
 from __future__ import annotations
@@ -33,6 +34,14 @@ from validate_glb import GlbError, TYPE_WIDTHS, Validator, parse_glb_bytes
 SCHEMA = "luminumbra.pose_samples.v1"
 TRS = {"translation": (0, 0, 0), "rotation": (0, 0, 0, 1), "scale": (1, 1, 1)}
 NORMALIZED = (5120, 5121, 5122, 5123)
+DRACO = "KHR_draco_mesh_compression"
+UNSUPPORTED_GEOMETRY = {
+    DRACO, "EXT_meshopt_compression", "KHR_meshopt_compression", "KHR_mesh_quantization",
+}
+# Implicit rows have no corresponding binary span to bound the allocation.
+MAX_EXPANDED_ROWS = 4 * 1024 * 1024
+# One gathered 4x4 float64 matrix per influence, at most 8 MiB per batch.
+MAX_BLEND_LANES = 64 * 1024
 
 
 def _records(rows, where):
@@ -57,6 +66,8 @@ def _expanded(reader, accessor):
     count = accessor.get("count")
     if type(count) is not int or count < 1:
         raise GlbError("expected a positive accessor count")
+    if count > MAX_EXPANDED_ROWS:
+        raise GlbError(f"accessor exceeds expansion limit of {MAX_EXPANDED_ROWS} rows")
     base = dict(accessor)
     sparse = base.pop("sparse", None)
 
@@ -68,37 +79,36 @@ def _expanded(reader, accessor):
         except GlbError as error:
             raise GlbError(part.findings[-1]["message"]) from error
 
-    if "bufferView" in base:
-        rows = dense(base)
-    else:
-        if base.get("byteOffset", 0) != 0:
-            raise GlbError("byteOffset without a bufferView")
-        rows = [(0,) * TYPE_WIDTHS[base["type"]]] * count
-    if "sparse" not in accessor:
-        return rows
-    if not isinstance(sparse, dict):
-        raise GlbError("sparse: expected an object")
-    size = sparse.get("count")
-    indices, values = sparse.get("indices"), sparse.get("values")
-    if type(size) is not int or not 1 <= size <= count:
-        raise GlbError("sparse.count: expected a positive count within the accessor")
-    if not isinstance(indices, dict) or indices.get("componentType") not in (5121, 5123, 5125):
-        raise GlbError("sparse.indices: expected unsigned integer indices")
-    if not isinstance(values, dict):
-        raise GlbError("sparse.values: expected an object")
-    locations = dense(dict(indices, type="SCALAR", count=size, normalized=False))
-    changes = dense(dict(base, count=size, bufferView=values.get("bufferView"),
-                         byteOffset=values.get("byteOffset", 0)))
-    previous = -1
+    if "bufferView" not in base and base.get("byteOffset", 0) != 0:
+        raise GlbError("byteOffset without a bufferView")
+    locations, changes = (), ()
+    if "sparse" in accessor:
+        if not isinstance(sparse, dict):
+            raise GlbError("sparse: expected an object")
+        size = sparse.get("count")
+        indices, values = sparse.get("indices"), sparse.get("values")
+        if type(size) is not int or not 1 <= size <= count:
+            raise GlbError("sparse.count: expected a positive count within the accessor")
+        if not isinstance(indices, dict) or indices.get("componentType") not in (5121, 5123, 5125):
+            raise GlbError("sparse.indices: expected unsigned integer indices")
+        if not isinstance(values, dict):
+            raise GlbError("sparse.values: expected an object")
+        locations = dense(dict(indices, type="SCALAR", count=size, normalized=False))
+        previous = -1
+        for index, in locations:
+            if not previous < index < count:
+                raise GlbError("sparse.indices: expected strictly increasing indices in range")
+            previous = index
+        changes = dense(dict(base, count=size, bufferView=values.get("bufferView"),
+                             byteOffset=values.get("byteOffset", 0)))
+    rows = dense(base) if "bufferView" in base else [(0,) * TYPE_WIDTHS[base["type"]]] * count
     for (index,), change in zip(locations, changes):
-        if not previous < index < count:
-            raise GlbError("sparse.indices: expected strictly increasing indices in range")
         rows[index] = change
-        previous = index
     return rows
 
 
-def _read_rows(reader, index, kind, where, *, normalized=(), joints=False, count=None):
+def _read_rows(reader, index, kind, where, *, normalized=(), joints=False, count=None,
+               count_unit="rows"):
     accessors = reader.document["accessors"]
     accessor = accessors[_index(index, accessors, where)]
     where = f"{where} (accessors[{index}])"
@@ -113,7 +123,7 @@ def _read_rows(reader, index, kind, where, *, normalized=(), joints=False, count
     if type(component) is not int or not valid or accessor.get("type") != kind:
         raise GlbError(f"{where}: expected {label} {kind}")
     if count is not None and accessor.get("count") != count:
-        raise GlbError(f"{where}: expected {count} rows, got {accessor.get('count')}")
+        raise GlbError(f"{where}: expected {count} {count_unit}, got {accessor.get('count')}")
     try:
         if "sparse" in accessor or "bufferView" not in accessor:
             rows = _expanded(reader, accessor)
@@ -139,6 +149,31 @@ def _mesh(document, node):
             raise GlbError(f"{where}[{i}]: expected {width} morph targets")
         width = len(targets)
     return mesh, primitives, width
+
+
+def _check_fallbacks(accessors, primitive, where):
+    extensions = primitive.get("extensions", {})
+    if not isinstance(extensions, dict):
+        raise GlbError(f"{where}.extensions: expected an object")
+    if DRACO not in extensions:
+        return
+    extension = extensions[DRACO]
+    if not isinstance(extension, dict) or not isinstance(extension.get("attributes"), dict):
+        raise GlbError(f"{where}.{DRACO}: expected compressed attributes")
+    for name in extension["attributes"]:
+        if name == "POSITION" or name.startswith(("JOINTS_", "WEIGHTS_")):
+            slot = primitive["attributes"].get(name)
+            fallback = accessors[_index(slot, accessors, f"{where}.{DRACO}.{name}")]
+            if "bufferView" not in fallback and "sparse" not in fallback:
+                raise GlbError(f"{where}.{DRACO}: no fallback data for {name}")
+
+
+def _check_rotation(q, where):
+    norm_squared = sum(x * x for x in q)
+    if not norm_squared:
+        raise GlbError(f"{where}: zero rotation quaternion")
+    if abs(norm_squared - 1) > 1e-3:
+        raise GlbError(f"{where}: expected a unit rotation quaternion")
 
 
 def _tracks(reader, index):
@@ -177,23 +212,21 @@ def _tracks(reader, index):
             raise GlbError(f"{where}.input: CUBICSPLINE needs at least two keys")
         kind = {"rotation": "VEC4", "weights": "SCALAR"}.get(path, "VEC3")
         normalized = NORMALIZED if path in ("rotation", "weights") else ()
-        keys = _read_rows(reader, sampler.get("output"), kind, f"{where}.output ({path})",
-                          normalized=normalized)
         width = 1
         if path == "weights":
             _, _, width = _mesh(document, node)
             if not width:
                 raise GlbError(f"{where}: nodes[{node}] has no morph targets")
         expected = len(times) * (3 if cubic else 1) * width
-        if len(keys) != expected:
-            raise GlbError(f"{where}.output: expected {expected} keys, got {len(keys)}")
+        keys = _read_rows(reader, sampler.get("output"), kind, f"{where}.output ({path})",
+                          normalized=normalized, count=expected, count_unit="keys")
         if path == "weights":
             # Each cubic key is three successive vectors: incoming, value, outgoing.
             keys = [tuple(x for x, in keys[k:k + width]) for k in range(0, len(keys), width)]
         if path == "rotation":
-            rotations = keys[1::3] if cubic else keys
-            if any(not any(q) for q in rotations):
-                raise GlbError(f"{where}.output: zero rotation quaternion")
+            # Cubic tangents are derivatives, only the middle rows are rotations.
+            for k in range(1 if cubic else 0, len(keys), 3 if cubic else 1):
+                _check_rotation(keys[k], f"{where}.output[{k}]")
         tracks[node, path] = (times, keys, mode)
     return tracks
 
@@ -224,6 +257,8 @@ def _instance_matrix(reader, node, instance):
             raise GlbError(f"nodes[{node}]: no GPU instances")
         return None
     where = f"nodes[{node}].EXT_mesh_gpu_instancing"
+    if "skin" in reader.document["nodes"][node]:
+        raise GlbError(f"{where}: GPU instancing of skinned meshes is unsupported")
     extension = extensions["EXT_mesh_gpu_instancing"]
     attributes = extension.get("attributes") if isinstance(extension, dict) else None
     if not isinstance(attributes, dict) or not attributes:
@@ -244,8 +279,7 @@ def _instance_matrix(reader, node, instance):
             rows = _read_rows(reader, attributes[key], kind, f"{where}.{key}", count=count,
                               normalized=(5120, 5122) if path == "rotation" else ())
             trs[path] = rows[instance]
-    if not any(trs["rotation"]):
-        raise GlbError(f"{where}: zero rotation quaternion")
+    _check_rotation(trs["rotation"], where)
     return compose(trs["translation"], unit(trs["rotation"]), trs["scale"])
 
 
@@ -280,6 +314,16 @@ class _Skin:
     weights: list
 
 
+def _singular_bind(matrix):
+    # Compare against column lengths so changes of units and reflections are harmless.
+    a, b, c = matrix[:3]
+    d, e, f = matrix[4:7]
+    g, h, i = matrix[8:11]
+    det = a * (e * i - f * h) + b * (f * g - d * i) + c * (d * h - e * g)
+    scale = math.hypot(a, b, c) * math.hypot(d, e, f) * math.hypot(g, h, i)
+    return abs(det) <= 1e-12 * scale
+
+
 def _skin(reader, node, attributes, where, count, active, parents, ids):
     document = reader.document
     instance = document["nodes"][node]
@@ -301,18 +345,27 @@ def _skin(reader, node, attributes, where, count, active, parents, ids):
         raise GlbError(f"{label}.joints: duplicate joint")
     if "skeleton" in skin:
         root = _index(skin["skeleton"], document["nodes"], f"{label}.skeleton")
-        descendants = {root}
-        for i in active:
-            if parents.get(i) in descendants:
-                descendants.add(i)
-        if not descendants.issuperset(joints):
+    else:
+        root = joints[0]
+        while root in parents:
+            root = parents[root]
+    descendants = {root}
+    for i in active:
+        if parents.get(i) in descendants:
+            descendants.add(i)
+    if not descendants.issuperset(joints):
+        if "skeleton" in skin:
             raise GlbError(f"{label}.skeleton: nodes[{root}] must contain all joints")
+        raise GlbError(f"{label}.joints: joints must share a scene root")
     inverse = [kit_geometry.IDENTITY] * len(joints)
     if "inverseBindMatrices" in skin:
         name = f"{label}.inverseBindMatrices"
         inverse = _read_rows(reader, skin["inverseBindMatrices"], "MAT4", name)
         if len(inverse) < len(joints) or any(m[3::4] != (0, 0, 0, 1) for m in inverse):
             raise GlbError(f"{name}: expected an affine matrix for each of {len(joints)} joints")
+        for i, matrix in enumerate(inverse):
+            if _singular_bind(matrix):
+                raise GlbError(f"{name}[{i}]: singular inverse bind matrix")
 
     sets = []
     pending = {key for key in attributes if key.startswith(("JOINTS_", "WEIGHTS_"))}
@@ -338,6 +391,9 @@ def _skin(reader, node, attributes, where, count, active, parents, ids):
         if min(values) < 0 or total <= 0:
             raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected nonnegative weights "
                            "with a positive sum")
+        positive = [joint for joint, weight in zip(slots, values) if weight > 0]
+        if len(set(positive)) != len(positive):
+            raise GlbError(f"{where}.JOINTS at vertex {vertex}: duplicate positive influence")
         indices.append(slots)
         weights.append(tuple(x / total for x in values))
     return _Skin(joints, inverse, [indices[i] for i in ids], [weights[i] for i in ids])
@@ -389,9 +445,19 @@ def _points_numpy(positions, deltas, weights, skin, matrices):
     if skin is None:
         matrix = palette.reshape(4, 4)
         return points @ matrix[:3, :3] + matrix[3, :3]
-    blended = np.einsum("vki,vk->vi", palette[skin.indices], skin.weights)
-    columns = blended.reshape(-1, 4, 4)[:, :, :3]
-    return np.einsum("vji,vj->vi", columns[:, :3], points) + columns[:, 3]
+    result = np.empty_like(points, dtype=float)
+    lanes = skin.indices.shape[1]
+    batch_size = max(1, MAX_BLEND_LANES // lanes)
+    for start in range(0, len(points), batch_size):
+        batch = slice(start, start + batch_size)
+        # A single vertex with many attribute sets can itself exceed the budget.
+        blended = np.zeros((len(points[batch]), 16))
+        for first in range(0, lanes, MAX_BLEND_LANES):
+            part = batch, slice(first, first + MAX_BLEND_LANES)
+            blended += np.einsum("vki,vk->vi", palette[skin.indices[part]], skin.weights[part])
+        columns = blended.reshape(-1, 4, 4)[:, :, :3]
+        result[batch] = np.einsum("vji,vj->vi", columns[:, :3], points[batch]) + columns[:, 3]
+    return result
 
 
 def _sequence(values, name):
@@ -412,6 +478,12 @@ class PoseSampler:
         data = glb if isinstance(glb, bytes) else source.read_bytes()
         try:
             document, binary = parse_glb_bytes(data, json_loader=parse_json)
+            required = document.get("extensionsRequired", [])
+            if not isinstance(required, list) or not all(isinstance(x, str) for x in required):
+                raise GlbError("extensionsRequired: expected an array of names")
+            for name in required:
+                if name in UNSUPPORTED_GEOMETRY:
+                    raise GlbError(f"extensionsRequired: unsupported geometry encoding {name}")
             # Ordinary asset admission has narrower profiles than pose readback.
             self.reader = Validator(source, document, binary)
             nodes = _records(document.get("nodes"), "nodes")
@@ -428,6 +500,7 @@ class PoseSampler:
             attributes = row.get("attributes")
             if not isinstance(attributes, dict):
                 raise GlbError(f"{where}.attributes: expected an object")
+            _check_fallbacks(document["accessors"], row, where)
             self.accessor = attributes.get("POSITION")
             positions = _read_rows(self.reader, self.accessor, "VEC3",
                                    f"{where}.attributes.POSITION")

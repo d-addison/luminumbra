@@ -30,6 +30,7 @@ CUBE_FACES = (
 PYRAMID = ((0, 0, 0), (2, 0, 0), (2, 3, 0), (0, 3, 0), (0, 0, 4))
 PYRAMID_FACES = ((0, 2, 1), (0, 3, 2), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4))
 UNIT_CUBE = tuple(tuple(x / 100 for x in v) for v in CUBE_MM)
+CAP_FACES = CUBE_FACES[:2] + ((4, 5, 8), (5, 6, 8), (6, 7, 8), (7, 4, 8)) + CUBE_FACES[4:]
 
 
 def sphere_shell():
@@ -140,15 +141,14 @@ class SolidMassTests(MassAssertions):
     def test_concave_cap_subtracts_volume_and_moment(self):
         # Indent the top by 75 mm, removing a pyramid with one quarter of the mass.
         points = (*CUBE_MM, (0, 0, -25))
-        cap = ((4, 5, 8), (5, 6, 8), (6, 7, 8), (7, 4, 8))
-        faces = CUBE_FACES[:2] + cap + CUBE_FACES[4:]
-        result = solid_mass(points, faces, 1000, metres_per_unit=0.001)
+        result = solid_mass(points, CAP_FACES, 1000, metres_per_unit=0.001)
         self.assertAlmostEqual(result.mass_kg, 0.75, places=12)
         self.assertVector(result.center_m, (0, 0, -(0.05 - 0.075 / 4) / 3))
         self.assertEqual(result.warnings, ())
-        # Extending the cap through the opposite face preserves all face rings.
-        crossed = solid_mass((*CUBE_MM, (0, 0, -75)), faces, 1000, metres_per_unit=0.001)
-        self.assertIn("self-intersection", " ".join(crossed.warnings))
+
+    def test_cap_through_opposite_face_is_refused_despite_closed_face_rings(self):
+        with self.assertRaisesRegex(ValueError, r"self-intersection at triangles\["):
+            solid_mass((*CUBE_MM, (0, 0, -75)), CAP_FACES, 1000, metres_per_unit=0.001)
 
     def test_far_origin_baked_into_vertices(self):
         offset = (10**12, -(10**12), 2 * 10**12)
@@ -177,14 +177,14 @@ class SolidMassTests(MassAssertions):
             solid_mass(points, faces, 600)
 
 
-def cube_glb(path, *, collapsed=False):
+def cube_glb(path, *, collapsed=False, cube=UNIT_CUBE):
     """One cube split across indexed and unindexed draws, instanced under a parent."""
     builder = GlbBuilder()
-    vertices = [x for v in UNIT_CUBE for x in v]
+    vertices = [x for v in cube for x in v]
     indices = [i for f in CUBE_FACES[:6] for i in f]
     if collapsed:
         indices.extend((0, 1, 1))
-    soup = [x for f in CUBE_FACES[6:] for i in f for x in UNIT_CUBE[i]]
+    soup = [x for f in CUBE_FACES[6:] for i in f for x in cube[i]]
     pos = builder.accessor("f", vertices, "VEC3", 5126, count=8)
     idx = builder.accessor("H", indices, "SCALAR", 5123, count=len(indices))
     rest = builder.accessor("f", soup, "VEC3", 5126, count=len(soup) // 3)
@@ -266,6 +266,35 @@ class ItemMassTests(MassAssertions):
         self.assertTensor(result.inertia_kg_m2, diagonal(1 / 6, 13 / 6, 13 / 6))
         self.assertAlmostEqual(result.balance_distance_m, 1)
         self.assertAlmostEqual(result.swing_inertia_kg_m2, 13 / 6)
+
+    def test_subunit_centers_survive_distant_assembly_translation(self):
+        cube_glb(self.glb, cube=[(x + 0.5, y, z) for x, y, z in UNIT_CUBE])
+        shift = 2**52
+        first = dict(node="unit", material="light", transform=(*IDENTITY[:12], shift, 0, 0, 1))
+        self.item.pop("grip_node")
+        self.item.update(parts=[first], grip_m=(shift, 0, 0))
+        result = item_mass(**self.item)
+        self.assertAlmostEqual(result.balance_distance_m, 0.5)
+        self.assertAlmostEqual(result.swing_inertia_kg_m2, 5 / 12)
+
+        # Two adjacent cubes and a point mass on the shared face.
+        self.item["parts"].append(dict(first, transform=(*IDENTITY[:12], shift + 1, 0, 0, 1)))
+        self.item["allowances"] = [dict(mass_kg=1, position_m=(shift + 1, 0, 0))]
+        result = item_mass(**self.item)
+        self.assertEqual(result.warnings, ())
+        self.assertEqual(result.center_m, (shift + 1, 0, 0))
+        self.assertAlmostEqual(result.balance_distance_m, 1)
+        self.assertAlmostEqual(result.inertia_kg_m2[2][2], 5 / 6)
+        self.assertAlmostEqual(result.swing_inertia_kg_m2, 23 / 6)
+
+    def test_distant_placement_preserves_fractional_node_translation(self):
+        shift = 2**52
+        self.item.pop("grip_node")
+        self.item["parts"] = [dict(node=2, material="light",
+                                   transform=(*IDENTITY[:12], shift, 0, 0, 1))]
+        result = item_mass(**self.item, grip_m=(shift, 2, 0))
+        self.assertAlmostEqual(result.balance_distance_m, 0.5)
+        self.assertAlmostEqual(result.swing_inertia_kg_m2, 5 / 6 + 0.5)
 
     def test_sampled_overlap_threshold_containment_and_rotated_miss(self):
         first = {"node": "unit", "material": "light"}
@@ -397,6 +426,13 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(record["schema"], "luminumbra.solid_mass.v1")
         self.assertEqual(record["frame"], "local")
         self.assertAlmostEqual(record["mass_kg"], 32)
+
+    def test_deep_crossing_cannot_publish_negative_inertia(self):
+        part = dict(vertices=(*UNIT_CUBE, (0, 0, -2)), triangles=CAP_FACES, density_kg_m3=1)
+        result = self.run_tool(json.dumps(part))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("self-intersection", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_conflicting_density_is_refused(self):
         part = json.dumps(dict(vertices=PYRAMID, triangles=PYRAMID_FACES, density_kg_m3=4))
