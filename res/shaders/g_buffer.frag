@@ -16,6 +16,7 @@ uniform int u_surfaceMode;
 float diagnosticMip = -1.0;
 float diagnosticRasterDepth = 0.0;
 float diagnosticTerrainMips[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+vec3 diagnosticGrainMips[6];
 float diagnosticSandMip = 0.0;
 vec3 diagnosticUvMips = vec3(0.0);
 float diagnosticDensity = -128.0;
@@ -61,7 +62,7 @@ vec2 encode_octahedral(vec3 n) {
 //   row 0 (v=0.125): [metallic, roughness, ao, magical]
 //   row 1 (v=0.375): [texture_layer/255, normal_layer/255, tiling/64, has_texture]
 //   row 2 (v=0.625): [emissive_intensity/scale, albedo_scale, reserved] (emissive read by lighting)
-//   row 3 (v=0.875): [albedo_tint.rgb, reserved]  ( dusty-warm palette palette)
+//   row 3 (v=0.875): [albedo_tint.rgb, reserved]
 uniform sampler2D u_materialLUT;
 // single source of truth for the LUT row count. Row-center v-coords are
 // derived from it so a future row-count bump can't leave stale literals that
@@ -321,21 +322,10 @@ vec3 farTileLocal() {
     return mix(fs_in.FarTileLocalPos, a, constantAxis);
 }
 
-//  terrain visual-fidelity (visual-fidelity warm palette floor),: the 256px terrain
-// textures read muddy/low-contrast. Amplify the EXISTING high-frequency detail
-// (unsharp mask vs a mip-blurred base) so the surface de-muds + carries visible
-// detail, and boost normal-map strength so relief catches light. Mean-preserving
-// (no exposure shift); auto-fades at distance where the texture is minified
-// (sharp ~= blur), so it lifts the visible near/mid terrain. Cheap (3 extra
-// textureLod + a few mults).
-const float kDetailBlurLod = 3.0;   // mip level used as the unsharp low-freq base
-const float kDetailGain    = 1.4;   // high-freq amplification (>1 sharpens). Grass overhaul: lowered
-                                    // 2.2->1.4 so the terrain (esp. grass) stops reading as a wavy/liquid
-                                    // "algae" surface — softer relief, less amplified ripple..
-// NOTE: a normal-map strength boost was tried here and dropped — it amplifies a
-// pre-existing sky-ambient blue-speckle LIGHTING artifact on terrain facets without
-// adding meaningful detail (the albedo unsharp carries the gain). The speckle is a
-// separate lighting implementation note (terrain lighting contract).
+// Sharpen albedo against a local mip average. Extra normal strength caused
+// sky-lit speckles on facets, and higher albedo gain made grass look rippled.
+const float kDetailBlurLod = 3.0;
+const float kDetailGain = 1.4;
 
 // Vertex normals smooth across ridges; using them for projection gives cliffs
 // weight in the collapsed top-down projection and stretches its texels.
@@ -384,23 +374,26 @@ vec4 sampleTerrain(sampler2DArray image, vec3 uvw, vec2 dx, vec2 dy) {
     return textureGrad(image, uvw, dx * biasScale, dy * biasScale);
 }
 
-// Triplanar albedo sample from the terrain array, with unsharp detail amplification.
-vec3 triplanar_albedo(vec3 worldPos, vec3 weights, float layer, float scale, vec3 dx, vec3 dy) {
+// Rotate within each projection by 37 degrees. Rotating the whole world around
+// Y would collapse one of the two upright projections on some cliff faces.
+const mat2 grainRotation = mat2(0.798636, 0.601815, -0.601815, 0.798636);
+vec2 grainUv(vec2 p, float scale) {
+    return grainRotation * p * (3.13 * scale);
+}
+
+vec3 grainSample(vec2 p, vec2 dx, vec2 dy, float layer, float scale) {
+    return sampleTerrain(u_terrainTextures, vec3(grainUv(p, scale), layer),
+                         grainUv(dx, scale), grainUv(dy, scale)).rgb;
+}
+
+// Use the same high-frequency relief for the unsharp mask and the splat.
+vec3 triplanar_albedo(vec3 worldPos, vec3 weights, float layer, float scale, vec3 dx, vec3 dy,
+                      float grain, float share, uint materialId, out float relief) {
     vec2 uv_x = worldPos.zy * scale;
     vec2 uv_y = worldPos.xz * scale;
     vec2 uv_z = worldPos.xy * scale;
-    vec3 cx = sampleTerrain(u_terrainTextures, vec3(uv_x, layer), dx.zy * scale, dy.zy * scale).rgb;
-    vec3 cy = sampleTerrain(u_terrainTextures, vec3(uv_y, layer), dx.xz * scale, dy.xz * scale).rgb;
-    vec3 cz = sampleTerrain(u_terrainTextures, vec3(uv_z, layer), dx.xy * scale, dy.xy * scale).rgb;
-    vec3 sharp = cx * weights.x + cy * weights.y + cz * weights.z;
-    // Mip-blurred base for the unsharp mask (mean-preserving high-freq boost).
-    // Track the fragment's ACTUAL mip and keep the blur a fixed number of mips
-    // ABOVE it, instead of pinning the blur at kDetailBlurLod. Pinned, the sharp
-    // sample minified at distance until sharp~=blur and the detail gain collapsed
-    // -> flat plastic terrain at mid/far range. Tracking the mip preserves a
-    // constant sharp-vs-blur separation across the whole view distance, so surface
-    // detail survives to the horizon. Mean-preserving (unsharp), so the calibration
-    // luminance is unchanged near camera.
+    // Track each projection's actual mip. A fixed blur level would converge
+    // with the sharp sample at a distance and flatten the terrain.
     vec2 texSize = vec2(textureSize(u_terrainTextures, 0).xy);
     vec3 footprint = vec3(
         max(length(dx.zy * scale * texSize), length(dy.zy * scale * texSize)),
@@ -409,16 +402,60 @@ vec3 triplanar_albedo(vec3 worldPos, vec3 weights, float layer, float scale, vec
     vec3 baseLod = max(log2(max(footprint, vec3(1e-8))), vec3(0.0));
     // Keep the blur separated from the biased sharp sample.
     vec3 blurLod = baseLod + kDetailBlurLod + u_lodBias;
-    vec3 bx = textureLod(u_terrainTextures, vec3(uv_x, layer), blurLod.x).rgb;
+    // Omit four side taps on level land. Their combined weight is less
+    // than a tenth of one code value in the albedo attachment.
+    vec3 sharp = sampleTerrain(u_terrainTextures, vec3(uv_y, layer),
+                               dx.xz * scale, dy.xz * scale).rgb;
     vec3 by = textureLod(u_terrainTextures, vec3(uv_y, layer), blurLod.y).rgb;
-    vec3 bz = textureLod(u_terrainTextures, vec3(uv_z, layer), blurLod.z).rgb;
-    vec3 blur = bx * weights.x + by * weights.y + bz * weights.z;
+    vec3 blur = by;
 #ifdef LUMIN_DIAG_SURFACE
-    diagnosticCheck(vec4(bx, 0.0));
     diagnosticCheck(vec4(by, 0.0));
-    diagnosticCheck(vec4(bz, 0.0));
 #endif
-    return clamp(blur + (sharp - blur) * kDetailGain, 0.0, 1.0);
+    if (weights.y < 0.9999 || u_macroRockOverlay == 0) {
+        vec3 cx = sampleTerrain(u_terrainTextures, vec3(uv_x, layer),
+                                dx.zy * scale, dy.zy * scale).rgb;
+        vec3 cz = sampleTerrain(u_terrainTextures, vec3(uv_z, layer),
+                                dx.xy * scale, dy.xy * scale).rgb;
+        vec3 bx = textureLod(u_terrainTextures, vec3(uv_x, layer), blurLod.x).rgb;
+        vec3 bz = textureLod(u_terrainTextures, vec3(uv_z, layer), blurLod.z).rgb;
+        sharp = cx * weights.x + sharp * weights.y + cz * weights.z;
+        blur = bx * weights.x + by * weights.y + bz * weights.z;
+#ifdef LUMIN_DIAG_SURFACE
+        diagnosticCheck(vec4(bx, 0.0));
+        diagnosticCheck(vec4(bz, 0.0));
+#endif
+    }
+    vec3 albedo = clamp(blur + (sharp - blur) * kDetailGain, 0.0, 1.0);
+    relief = 0.0;
+    if (grain > 0.0) {
+        // The linear means of rock, turf and sand differ by a factor of five.
+        // Centre height at the local mip mean so dark turf can displace sand.
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        relief = clamp(dot(sharp - blur, luma) / max(dot(blur, luma), 0.04), -0.5, 0.5);
+
+        // Lane coverage, exposed rock and axis weights partition one pixel.
+        // At most two projections across all layers can exceed a third.
+        // On level ground require a majority, limiting the cost to one tap.
+        float cutoff = mix(0.334, 0.5, smoothstep(0.8, 0.99, weights.y));
+        vec3 w = smoothstep(vec3(cutoff), vec3(0.667), weights * share);
+        vec3 delta = vec3(0.0);
+        if (w.x > 0.0)
+            delta += w.x * (grainSample(worldPos.zy, dx.zy, dy.zy, layer, scale) - albedo);
+        if (w.y > 0.0)
+            delta += w.y * (grainSample(worldPos.xz, dx.xz, dy.xz, layer, scale) - albedo);
+        if (w.z > 0.0)
+            delta += w.z * (grainSample(worldPos.xy, dx.xy, dy.xy, layer, scale) - albedo);
+#ifdef LUMIN_DIAG_SURFACE
+        if (u_surfaceMode == 30) {
+            vec3 mips = diagnosticGrainMips[materialId];
+            if (w.x > 0.0) diagnosticRecordMip(mips.x);
+            if (w.y > 0.0) diagnosticRecordMip(mips.y);
+            if (w.z > 0.0) diagnosticRecordMip(mips.z);
+        }
+#endif
+        albedo += grain * delta;
+    }
+    return albedo;
 }
 
 // Triplanar tangent-space normal sample, reoriented to world space via the
@@ -451,11 +488,7 @@ float triplanar_roughness(vec3 worldPos, vec3 weights, float layer, float scale,
     float rx = sampleTerrain(u_terrainRoughness, vec3(uv_x, layer), dx.zy * scale, dy.zy * scale).r;
     float ry = sampleTerrain(u_terrainRoughness, vec3(uv_y, layer), dx.xz * scale, dy.xz * scale).r;
     float rz = sampleTerrain(u_terrainRoughness, vec3(uv_z, layer), dx.xy * scale, dy.xy * scale).r;
-    // Rock-speckle fix (render-only): the AmbientCG roughness plates carry a sparse
-    // scatter of near-zero (near-mirror) texels. At the noon sun those collapse GGX
-    // a2 -> ~0 and spike a pinpoint white specular highlight = the BRIGHT SPECKS on
-    // rock/terrain. Raise the floor to 0.35 (matte stone) so micro-variation survives
-    // (0.35..1.0) without the mirror spikes. Shared by all terrain mats (all matte). No world_hash.
+    // The floor prevents pinpoint GGX highlights on smooth rock at noon.
     return clamp(rx * weights.x + ry * weights.y + rz * weights.z, 0.35, 1.0);
 }
 
@@ -476,10 +509,27 @@ vec3 materialAlbedo(uint materialId) {
 // Evaluate one material before coverage blending, including its own calibration.
 void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfaceN,
                     inout vec3 worldN, out vec3 albedo, out float roughness,
-                    out float metallic, out float ao) {
+                    out float metallic, out float ao, float grain, float coverage,
+                    out float relief, out float rockShare) {
     float matIndex = float(materialId) / 255.0;
-    vec4 matProps = texture(u_materialLUT, vec2(matIndex, lutRowV(0)));
     vec4 texInfo = texture(u_materialLUT, vec2(matIndex, lutRowV(1)));
+    // Slope uses the interpolated normal to keep coverage continuous across
+    // triangles. The face normal below keeps the projections sharp on cliffs.
+    float geomSlope = worldN.y;
+    float rockW = 0.0;
+    if (u_macroRockOverlay == 1 && geomSlope < 0.89 && materialId >= 2u && materialId <= 4u) {
+        float jitter = (vnoise(worldPos * 0.05) - 0.5) * 0.18;
+        rockW = 1.0 - smoothstep(0.50 + jitter, 0.80 + jitter, geomSlope);
+        if (rockW == 1.0 && texInfo.a > 0.5) {
+            // No soil, grass or sand is visible. Evaluate only the Stone
+            // plate, leaving the caller's material byte and weather lane alone.
+            materialId = 1u;
+            matIndex = 1.0 / 255.0;
+            texInfo = texture(u_materialLUT, vec2(matIndex, lutRowV(1)));
+            rockW = 0.0;
+        }
+    }
+    vec4 matProps = texture(u_materialLUT, vec2(matIndex, lutRowV(0)));
     float albedoScale = texture(u_materialLUT, vec2(matIndex, lutRowV(2))).g;
     vec3 albedoTint = texture(u_materialLUT, vec2(matIndex, lutRowV(3))).rgb;
 #ifdef LUMIN_DIAG_SURFACE
@@ -491,6 +541,8 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     roughness = matProps.g;
     metallic = matProps.r;
     ao = matProps.b;
+    relief = 0.0;
+    rockShare = 0.0;
     if (texInfo.a <= 0.5) return;
     float texLayer = floor(texInfo.r * 255.0 + 0.5);
     float normLayer = floor(texInfo.g * 255.0 + 0.5);
@@ -506,23 +558,14 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
     diagnosticBadWeights = diagnosticBadWeights || any(lessThan(weights, vec3(0.0))) ||
         any(greaterThan(weights, vec3(1.0))) || abs(dot(weights, vec3(1.0)) - 1.0) > 0.001;
 #endif
-    // Coverage follows the interpolated terrain normal before normal mapping.
-    // A derivative face normal is constant per triangle: using it for slope
-    // reintroduces hard rock/sand edges even with blended material lanes.
-    // Keep that face normal for cliff projection above (avoids stretched texels).
-    float geomSlope = worldN.y; // up-facing-ness (1 flat, 0 vertical), pre normal-map
-    vec3 baseAlbedo = triplanar_albedo(worldPos, weights, texLayer, scale, dx, dy);
+    rockShare = materialId == 1u || materialId == 5u ? 1.0 : 0.0;
+    vec3 baseAlbedo = triplanar_albedo(worldPos, weights, texLayer, scale, dx, dy,
+                                      grain, coverage * (1.0 - rockW), materialId, relief);
     vec3 baseN      = triplanar_normal(worldPos, worldN, weights, normLayer, scale, dx, dy);
-    // terrain PBR roughness-map: per-texel roughness from the AmbientCG roughness map
-    // (replaces the flat per-material scalar). Falls back to the scalar when
-    // the map array is unavailable.
+    // Fall back to the authored roughness if the map array is unavailable.
     float baseRoughness = (u_terrainRoughnessValid == 1)
         ? triplanar_roughness(worldPos, weights, texLayer, scale, dx, dy): roughness;
-    // Grass and dry soil are matte. The Grass003 plate is a glossy wet-blade
-    // photo (median 0.29, three quarters of its texels under the 0.35 floor),
-    // so sunlit grass slopes rendered as white GGX blotches over the dark
-    // albedo. Their authored roughness (materials.json) is the floor; the plate
-    // only adds variation above it.
+    // Keep dry turf and soil matte. The bank and weather passes can wet them.
     if (materialId == 2u || materialId == 3u) baseRoughness = max(baseRoughness, roughness);
 
     if (materialId == 4u) {
@@ -533,51 +576,56 @@ void terrainSurface(uint materialId, vec3 worldPos, vec3 dx, vec3 dy, vec3 surfa
 #ifdef LUMIN_DIAG_SURFACE
         diagnosticRecordMip(diagnosticSandMip);
 #endif
-        baseAlbedo = mix(baseAlbedo, triplanar_albedo(detailPos, weights, texLayer, scale, detailDx, detailDy), detailWeight);
-        baseN = normalize(mix(baseN, triplanar_normal(detailPos, worldN, weights, normLayer, scale, detailDx, detailDy), detailWeight));
+        float unusedRelief;
+        baseAlbedo = mix(baseAlbedo, triplanar_albedo(detailPos, weights, texLayer, scale,
+                                                     detailDx, detailDy, 0.0, 0.0, materialId,
+                                                     unusedRelief), detailWeight);
+        vec3 detailN = triplanar_normal(detailPos, worldN, weights, normLayer, scale,
+                                        detailDx, detailDy);
+        baseN = normalize(mix(baseN, detailN, detailWeight));
         if (u_terrainRoughnessValid == 1) {
-            baseRoughness = mix(baseRoughness, triplanar_roughness(detailPos, weights, texLayer, scale, detailDx, detailDy), detailWeight);
+            float detailRoughness = triplanar_roughness(detailPos, weights, texLayer, scale,
+                                                        detailDx, detailDy);
+            baseRoughness = mix(baseRoughness, detailRoughness, detailWeight);
         }
     }
 
     // Calibrate each source before rock substitution and coverage blending.
     baseAlbedo *= albedoScale * albedoTint;
 
-    // Natural ground, including sand, exposes rock on steep faces. Flat sand
-    // keeps its calibrated reflectance. Jitter is bounded to +/-0.09, so slopes
-    // at or above 0.89 need no noise evaluation or additional texture samples.
-    if (u_macroRockOverlay == 1 && geomSlope < 0.89 && materialId >= 1u && materialId <= 4u) {
-        float jitter = (vnoise(worldPos * 0.05) - 0.5) * 0.18; // ~20 m break-up
-        float rockW = 1.0 - smoothstep(0.50 + jitter, 0.80 + jitter, geomSlope); // steep -> rock
-        if (rockW > 0.002) {
-            vec4 rockInfo = texture(u_materialLUT, vec2(1.0/255.0, lutRowV(1))); // Stone row 1
+    // Partial rock coverage needs a second calibrated surface.
+    if (rockW > 0.002) {
+        vec4 rockInfo = texture(u_materialLUT, vec2(1.0/255.0, lutRowV(1))); // Stone row 1
 #ifdef LUMIN_DIAG_SURFACE
-            diagnosticCheck(rockInfo);
-            diagnosticRecordMip(diagnosticTerrainMips[1]);
+        diagnosticCheck(rockInfo);
+        diagnosticRecordMip(diagnosticTerrainMips[1]);
 #endif
-            float rockTex   = floor(rockInfo.r * 255.0 + 0.5);
-            float rockNrm   = floor(rockInfo.g * 255.0 + 0.5);
-            float rockScale = 1.0 / max(rockInfo.b * 64.0, 0.0625);
-            vec3 rockAlbedo = triplanar_albedo(worldPos, weights, rockTex, rockScale, dx, dy);
-            float rockAlbedoScale = texture(u_materialLUT, vec2(1.0 / 255.0, lutRowV(2))).g;
-            vec3 rockAlbedoTint = texture(u_materialLUT, vec2(1.0 / 255.0, lutRowV(3))).rgb;
+        float rockTex   = floor(rockInfo.r * 255.0 + 0.5);
+        float rockNrm   = floor(rockInfo.g * 255.0 + 0.5);
+        float rockScale = 1.0 / max(rockInfo.b * 64.0, 0.0625);
+        float rockRelief;
+        vec3 rockAlbedo = triplanar_albedo(worldPos, weights, rockTex, rockScale, dx, dy,
+                                          grain, coverage * rockW, 1u, rockRelief);
+        relief = mix(relief, rockRelief, rockW);
+        rockShare = rockW;
+        float rockAlbedoScale = texture(u_materialLUT, vec2(1.0 / 255.0, lutRowV(2))).g;
+        vec3 rockAlbedoTint = texture(u_materialLUT, vec2(1.0 / 255.0, lutRowV(3))).rgb;
 #ifdef LUMIN_DIAG_SURFACE
-            diagnosticCheck(vec4(rockAlbedoScale, rockAlbedoTint));
+        diagnosticCheck(vec4(rockAlbedoScale, rockAlbedoTint));
 #endif
-            rockAlbedo *= rockAlbedoScale * rockAlbedoTint;
-            vec3 rockN      = triplanar_normal(worldPos, worldN, weights, rockNrm, rockScale, dx, dy);
-            baseAlbedo = mix(baseAlbedo, rockAlbedo, rockW);
-            baseN      = normalize(mix(baseN, rockN, rockW));
-            vec4 rockProps = texture(u_materialLUT, vec2(1.0 / 255.0, lutRowV(0)));
+        rockAlbedo *= rockAlbedoScale * rockAlbedoTint;
+        vec3 rockN      = triplanar_normal(worldPos, worldN, weights, rockNrm, rockScale, dx, dy);
+        baseAlbedo = mix(baseAlbedo, rockAlbedo, rockW);
+        baseN      = normalize(mix(baseN, rockN, rockW));
+        vec4 rockProps = texture(u_materialLUT, vec2(1.0 / 255.0, lutRowV(0)));
 #ifdef LUMIN_DIAG_SURFACE
-            diagnosticCheck(rockProps);
+        diagnosticCheck(rockProps);
 #endif
-            float rockRough = u_terrainRoughnessValid == 1
-                ? triplanar_roughness(worldPos, weights, rockTex, rockScale, dx, dy)
-                : rockProps.g;
-            baseRoughness = mix(baseRoughness, rockRough, rockW);
-            metallic = mix(metallic, rockProps.r, rockW);
-        }
+        float rockRough = u_terrainRoughnessValid == 1
+            ? triplanar_roughness(worldPos, weights, rockTex, rockScale, dx, dy)
+            : rockProps.g;
+        baseRoughness = mix(baseRoughness, rockRough, rockW);
+        metallic = mix(metallic, rockProps.r, rockW);
     }
     worldN = baseN;
     albedo = baseAlbedo;
@@ -601,14 +649,20 @@ float diagnosticTerrainMip(vec3 position, float scale) {
 }
 #ifdef LUMIN_DIAG_SURFACE
 void diagnosticQueryMips() {
-    // Six bounded material slots, three projections and at most three arrays per
-    // slot, plus sand detail and three UV arrays: <=66 LOD queries + seven LUT fetches.
+    // Six base slots, five rotated albedos, sand detail and three UV arrays.
     // Run before ALL discards and lane divergence; only consumed samples are recorded.
     for (int slot = 0; slot < 6; ++slot) {
         uint material = slot == 0 ? fs_in.MaterialID : uint(slot);
         vec4 info = texture(u_materialLUT, vec2(float(material) / 255.0, lutRowV(1)));
         float scale = 1.0 / max(info.b * 64.0, 0.0625);
         diagnosticTerrainMips[slot] = diagnosticTerrainMip(fs_in.WorldPos, scale);
+        if (slot > 0) {
+            float biased = scale * exp2(u_lodBias);
+            diagnosticGrainMips[slot] = vec3(
+                textureQueryLod(u_terrainTextures, grainUv(fs_in.WorldPos.zy, biased)).x,
+                textureQueryLod(u_terrainTextures, grainUv(fs_in.WorldPos.xz, biased)).x,
+                textureQueryLod(u_terrainTextures, grainUv(fs_in.WorldPos.xy, biased)).x);
+        }
     }
     vec4 sandInfo = texture(u_materialLUT, vec2(4.0 / 255.0, lutRowV(1)));
     float sandScale = 1.0 / max(sandInfo.b * 64.0, 0.0625);
@@ -619,6 +673,35 @@ void diagnosticQueryMips() {
                             textureQueryLod(u_staticSurface, uv).x);
 }
 #endif
+
+// GroundPatch::BankHeight stores the signed depth in the low byte of each
+// height. Gather preserves those bits, unlike linear filtering. Evaluate at the
+// visible surface before interpolation so the wet edge follows the mesh.
+float bankWetness(vec3 position, float distanceSquared) {
+    const float reach = 44.0;
+    if (distanceSquared >= reach * reach) return 0.0;
+    float side = float(textureSize(u_groundPatch, 0).x);
+    if (side != 2.0 * (reach + 4.0)) return 0.0;
+    // Gather between texel centres so sampler rounding cannot change which
+    // four cells participate when the fragment is exactly on a centre.
+    vec2 cell = position.xz - 0.5;
+    vec4 heights = textureGather(u_groundPatch, (floor(cell) + 1.0) / side, 3);
+#ifdef LUMIN_DIAG_SURFACE
+    diagnosticCheck(heights);
+#endif
+    uvec4 codes = floatBitsToUint(heights) & 255u;
+    if (all(equal(codes, uvec4(0u)))) return 0.0;
+    vec4 level = heights + (vec4(codes) - 48.0) / 64.0;
+    vec4 wet = clamp(level - position.y + 0.65, 0.0, 1.0);
+    // Ignore absent samples and caves underneath a wet surface.
+    wet *= 1.0 - smoothstep(vec4(1.5), vec4(2.5), heights - position.y);
+    wet = mix(vec4(0.0), wet, notEqual(codes, uvec4(0u)));
+    vec2 f = fract(cell);
+    vec2 rows = mix(wet.wx, wet.zy, f.x);
+    float fade = 1.0 - smoothstep(33.0 * 33.0, reach * reach, distanceSquared);
+    return mix(rows.x, rows.y, f.y) * fade;
+}
+
 void main()
 {
     vec3 worldDx = dFdx(fs_in.WorldPos), worldDy = dFdy(fs_in.WorldPos);
@@ -762,6 +845,7 @@ void main()
     vec3 worldN = normalize(fs_in.WorldNormal);
     float coverage = dot(fs_in.GroundWeights, vec4(1.0)) + fs_in.DeepslateWeight;
     bool naturalCoverage = coverage > 0.999 && fs_in.MaterialID >= 1u && fs_in.MaterialID <= 5u;
+    vec4 groundMix = vec4(0.0);
     float retentionMask = 1.0;
     bool textured = false;
     // Only authored tangent-space normal maps widen roughness for specular AA.
@@ -852,6 +936,20 @@ void main()
         textured = true;
     } else if ((texInfo.a > 0.5 || naturalCoverage) && u_forceFlat == 0) {
         vec3 geomN = worldN;
+        // The renderer supplies log2(internal width / output width). Low and
+        // Medium use 0.67 and 0.80. Keep the full detail at 0.85 and above.
+        float distanceSquared = dot(fs_in.FragPos, fs_in.FragPos);
+        float nearFade = 0.0;
+        float grain = 0.0;
+        if (u_macroRockOverlay == 1 && naturalCoverage && distanceSquared < 85.0 * 85.0) {
+            nearFade = smoothstep(0.81, 0.85, exp2(u_lodBias)) *
+                       (1.0 - smoothstep(65.0 * 65.0, 85.0 * 85.0, distanceSquared));
+            if (nearFade > 0.0) {
+                // One world-space field controls every lane, including exposed stone.
+                grain = nearFade * mix(0.18, 0.42, vnoise(fs_in.WorldPos * 0.29));
+            }
+        }
+        float rockShare = 0.0;
         if (naturalCoverage) {
             albedo = vec3(0.0);
             worldN = vec3(0.0);
@@ -875,27 +973,56 @@ void main()
                 }
                 coverage -= least;
             }
+            float total = 0.0;
             for (int lane = 0; lane < 5; ++lane) {
                 if (lane == omitted) continue;
                 float weight = lane < 4 ? fs_in.GroundWeights[lane] : fs_in.DeepslateWeight;
                 if (weight > 0.0) {
                     vec3 laneN = geomN;
                     vec3 laneAlbedo = vec3(0.7);
-                    float laneRoughness, laneMetallic, laneAO;
+                    float laneRoughness, laneMetallic, laneAO, relief, laneRock;
+                    float w = weight / coverage;
                     terrainSurface(uint(lane + 1), fs_in.WorldPos, worldDx, worldDy, surfaceN,
-                                   laneN, laneAlbedo, laneRoughness, laneMetallic, laneAO);
-                    float normalizedWeight = weight / coverage;
-                    albedo += laneAlbedo * normalizedWeight;
-                    worldN += laneN * normalizedWeight;
-                    roughness += laneRoughness * normalizedWeight;
-                    metallic += laneMetallic * normalizedWeight;
-                    ao += laneAO * normalizedWeight;
+                                   laneN, laneAlbedo, laneRoughness, laneMetallic, laneAO,
+                                   grain, w, relief, laneRock);
+                    // Limit positive relief at the very edge of a lane. Otherwise
+                    // the first nonzero coverage can jump straight to 17.5%.
+                    if (nearFade > 0.0) {
+                        w = max(w + min(w, 0.35 * nearFade * relief), 0.0);
+                        total += w;
+                        rockShare += laneRock * w;
+                    }
+                    albedo += laneAlbedo * w;
+                    worldN += laneN * w;
+                    roughness += laneRoughness * w;
+                    metallic += laneMetallic * w;
+                    ao += laneAO * w;
+                    groundMix[lane % 4] += w; // Deepslate has the Stone weather response.
                 }
             }
             worldN = normalize(worldN);
+            if (nearFade > 0.0) {
+                // At most four lanes lose at most 0.175 each. Use the same
+                // normalized weights for reflectance and weather retention.
+                float inverseTotal = 1.0 / max(total, 1e-5);
+                albedo *= inverseTotal;
+                roughness *= inverseTotal;
+                metallic *= inverseTotal;
+                ao *= inverseTotal;
+                groundMix *= inverseTotal;
+                if (rockShare > 0.0) {
+                    float strata = vnoise(fs_in.WorldPos * vec3(0.06, 0.35, 0.06));
+                    albedo *= 1.0 + (strata - 0.5) * 0.36 * nearFade * rockShare * inverseTotal;
+                }
+                float wet = bankWetness(fs_in.WorldPos, distanceSquared) * nearFade;
+                albedo *= mix(1.0, 0.58, wet);
+                roughness = mix(roughness, max(0.35, roughness * 0.52), wet);
+            }
         } else {
+            float unusedRelief;
             terrainSurface(fs_in.MaterialID, fs_in.WorldPos, worldDx, worldDy, surfaceN,
-                           worldN, albedo, roughness, metallic, ao);
+                           worldN, albedo, roughness, metallic, ao, 0.0, 1.0,
+                           unusedRelief, rockShare);
         }
         textured = true;
     }
@@ -984,10 +1111,9 @@ void main()
     }
     gAlbedoRoughness = vec4(albedo, roughness);
     if (fs_in.MaterialID != 200u) {
-        vec4 weights = fs_in.GroundWeights + vec4(fs_in.DeepslateWeight, 0.0, 0.0, 0.0);
         float side = (proceduralLeaf || u_staticDoubleSided == 1) && !gl_FrontFacing ? -1.0 : 1.0;
         applySurfaceWeather(gAlbedoRoughness, fs_in.WorldPos, side * normalize(fs_in.WorldNormal).y,
-                            ao, naturalCoverage ? u_surfaceGround * (weights / coverage) : u_surfaceResponse,
+                            ao, naturalCoverage ? u_surfaceGround * groundMix : u_surfaceResponse,
                             retentionMask, naturalCoverage);
     }
     if (u_mipDebug) {

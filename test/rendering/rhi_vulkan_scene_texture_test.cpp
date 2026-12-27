@@ -1,5 +1,6 @@
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_client/rendering/GBufferInstanceData.h"
+#include "luminumbra_client/rendering/GroundPatch.h"
 #include "luminumbra_client/rendering/PassShaderLayouts.h"
 #include "luminumbra_client/rendering/RenderContext.h"
 #include "luminumbra_client/rendering/TerrainLayers.h"
@@ -742,9 +743,14 @@ TEST_F(RhiVulkanSceneTexture, GrowsThePagesOfMovingModels) {
 }
 
 TEST_F(RhiVulkanSceneTexture, PlacesTheGroundUntilItIsReleased) {
+    using Luminumbra::Rendering::GroundPatch;
     using Rhi::ViewDimension;
     constexpr auto unit = Rhi::SceneTextures::kGroundPatchUnit;
-    const std::vector<glm::vec4> ground{{.1f, .2f, .3f, 4}, {.5f, .6f, .7f, 8}, {1, 0, 1, 0}, {}};
+    // A format conversion can preserve the apparent height but erase bank depth.
+    const std::vector<glm::vec4> ground{{.1f, .2f, .3f, GroundPatch::BankHeight(4, 4.25f)},
+                                        {.5f, .6f, .7f, GroundPatch::BankHeight(8, 7.75f)},
+                                        {1, 0, 1, GroundPatch::BankHeight(0, 0)},
+                                        {0, 0, 0, GroundPatch::unknown}};
     {
         const Rhi::DeviceScope scope(*draws);
         EXPECT_FALSE(textures->upload_ground_patch(ground, 3));
