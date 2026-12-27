@@ -526,9 +526,11 @@ bool ActionAccuracy(const anim::Skeleton& skeleton,
             return false;
         }
     }
-    // For linear tracks the pose difference is piecewise linear with its corners at the keys of
-    // either clip, so its extremes lie on a key. The grid above can step over a key that sits
-    // closer to its neighbours than 1/480 s; check every key inside the range as well.
+    // The grid above can step over a key that sits closer to its neighbours than 1/480 s, so
+    // every key of either clip inside the range is checked as well. This is exact only for a
+    // translation track on its own: its difference is piecewise linear with corners at the keys.
+    // Rotation tracks (slerp, then the chain of joints) and layer blends are not linear between
+    // keys, so for them the bound is still a sampled one.
     const float endTime = static_cast<float>(source.last) / rate;
     std::vector<float> keyTimes;
     for (const anim::AnimationClip* clip : {source.clip.get(), &decoded}) {

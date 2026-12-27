@@ -2646,3 +2646,43 @@ TEST(BodyShotSession, AWallStopsABodyThatWalksAtIt) {
     EXPECT_LT(wall.first, 0.7);   // halts short of the wall, built 0.7 m ahead of the body
     EXPECT_LT(wall.second, 0.05); // and stands there
 }
+
+// The owner hands its view to a plain callback, so no render pipeline is needed to see which
+// entity the callback names and when it runs.
+namespace {
+struct ViewCalls {
+    std::vector<entt::entity> owners;
+};
+void RecordView(void* target, entt::entity owner) {
+    static_cast<ViewCalls*>(target)->owners.push_back(owner);
+}
+} // namespace
+
+TEST(SceneSkeletonOwnerViews,
+     TheViewIsDetachedForTheEntityThatBoundItWhenTheViewChangesOrIsReleased) {
+    using Luminumbra::Client::App::SceneSkeletonOwner;
+    entt::registry scene;
+    luminumbra::animation::Skeleton skeleton;
+    const auto life = std::make_shared<int>(0);
+    ViewCalls first;
+    ViewCalls second;
+    const auto view = [&](ViewCalls& calls) {
+        return SceneSkeletonOwner::ViewDetach{life, &calls, &RecordView};
+    };
+    SceneSkeletonOwner owner;
+    const auto entity = owner.Bind(scene, "mesh", 0, &skeleton, nullptr, view(first));
+    // The same view again for the kept entity: nothing is detached.
+    EXPECT_EQ(owner.Bind(scene, "mesh", 0, &skeleton, nullptr, view(first)), entity);
+    EXPECT_TRUE(first.owners.empty());
+    // Another view for the kept entity: the old one is detached for that entity, once.
+    EXPECT_EQ(owner.Bind(scene, "mesh", 0, &skeleton, nullptr, view(second)), entity);
+    EXPECT_EQ(first.owners, std::vector<entt::entity>{entity});
+    EXPECT_TRUE(second.owners.empty());
+    // Release detaches the current view for the entity before the entity is destroyed.
+    owner.Release();
+    EXPECT_EQ(second.owners, std::vector<entt::entity>{entity});
+    EXPECT_EQ(first.owners.size(), 1u);
+    // A second release has nothing left to detach.
+    owner.Release();
+    EXPECT_EQ(second.owners.size(), 1u);
+}

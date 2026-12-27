@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -75,9 +76,85 @@ def check_basisu_pack(pack):
         raise BuildError(str(pack) + ' is not a Git object pack (it must start with PACK): ' + PACK_HELP)
 
 
+# After SIGTERM the command gets this long to finish its own cleanup (ninja forwards the
+# signal to its jobs and removes half-written outputs) before everything left is killed.
+TERM_GRACE_SECONDS = 5
+KILL_WAIT_SECONDS = 10
+
+
+def process_table():
+    """pid -> (ppid, session id, start time text, alive) of every process, from ps."""
+    listing = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,sid=,stat=,lstart='], capture_output=True,
+                             text=True, encoding='utf-8', errors='replace', timeout=60).stdout
+    table = {}
+    for line in listing.splitlines():
+        fields = line.split(None, 4)
+        if len(fields) == 5 and fields[0].isdigit() and fields[1].isdigit() and fields[2].isdigit():
+            table[int(fields[0])] = (int(fields[1]), int(fields[2]), fields[4], not fields[3].startswith('Z'))
+    return table
+
+
+def own_processes(root, table, known=()):
+    """Every live process that belongs to the command started as pid root: the members of the
+    session that start_new_session made (ninja puts each job in a group of its own, but not in
+    a session of its own), the descendants by parent links, and the processes found earlier
+    (known, as (pid, start time)) while they are still the same process. The command itself
+    must not have been waited for yet, so its pid, which names the session, cannot be reused."""
+    found = {pid: entry[2] for pid, entry in table.items() if entry[3] and (pid == root or entry[1] == root)}
+    for pid, start in known:
+        if pid in table and table[pid][2] == start and table[pid][3]:
+            found[pid] = start
+    grew = True
+    while grew:
+        grew = False
+        for pid, entry in table.items():
+            if entry[3] and pid not in found and entry[0] in found:
+                found[pid] = entry[2]
+                grew = True
+    return found
+
+
+def stop_command(process):
+    """Stop the command and everything it started, in whatever group, and nothing else: SIGTERM
+    first so that ninja and ctest can end their own jobs, then SIGKILL for what is still alive
+    after TERM_GRACE_SECONDS. Every signal goes to a process that was found to belong to the
+    command, after checking that its pid still has the start time it had when found."""
+    if os.name != 'posix':
+        # taskkill /T follows the child links of the tree; a console tool has no softer signal.
+        subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True, timeout=60)
+        process.kill()
+        return
+    found = {}
+    for sig, grace in ((signal.SIGTERM, TERM_GRACE_SECONDS), (signal.SIGKILL, KILL_WAIT_SECONDS)):
+        found = own_processes(process.pid, process_table(), found.items())
+        if not found:
+            if sig == signal.SIGTERM:
+                # Nothing listed: either the command is gone or this ps cannot report sessions.
+                # The group is all that is known then.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            return
+        table = process_table()
+        for pid, start in found.items():
+            entry = table.get(pid)
+            if entry and entry[2] == start and entry[3]:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+        end = time.monotonic() + grace
+        while time.monotonic() < end:
+            time.sleep(0.05)
+            found = own_processes(process.pid, process_table(), found.items())
+            if not found:
+                return
+
+
 def run_limited(argv, cwd, seconds):
-    """Run argv for at most seconds; on expiry stop the whole process group. Returns
-    (returncode, stdout, stderr), returncode None on expiry."""
+    """Run argv for at most seconds; on expiry stop the command and all it started (see
+    stop_command). Returns (returncode, stdout, stderr), returncode None on expiry."""
     options = {'start_new_session': True} if os.name == 'posix' else {}
     process = subprocess.Popen([str(x) for x in argv], cwd=cwd, text=True, encoding='utf-8', errors='replace',
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
@@ -85,12 +162,9 @@ def run_limited(argv, cwd, seconds):
         stdout, stderr = process.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
         try:
-            if os.name == 'posix':
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-        except OSError:
-            pass
+            stop_command(process)
+        except (OSError, subprocess.SubprocessError):
+            process.kill()
         try:
             stdout, stderr = process.communicate(timeout=60)
         except subprocess.TimeoutExpired:
@@ -168,8 +242,17 @@ def build(dependency_source, engine_commit, time_limit):
         target = deps / name
         source = dependency_source / (name + '-src')
         if not target.exists():
-            run(['git', 'clone', '--no-hardlinks', '--no-checkout', source, target])
-            run(['git', '-C', target, 'checkout', '--detach', commit])
+            # Made beside its final name and moved into place only when complete, so a limit
+            # that runs out during the clone leaves nothing that looks like a finished checkout.
+            partial = deps / (name + '.incomplete')
+            shutil.rmtree(partial, ignore_errors=True)
+            try:
+                run(['git', 'clone', '--no-hardlinks', '--no-checkout', source, partial])
+                run(['git', '-C', partial, 'checkout', '--detach', commit])
+            except BuildError:
+                shutil.rmtree(partial, ignore_errors=True)
+                raise
+            partial.rename(target)
         if run(['git', '-C', target, 'rev-parse', 'HEAD']) != commit or run(['git', '-C', target, 'status', '--porcelain']):
             run.fail('Dependency identity/cleanliness mismatch: ' + name)
         receipt['dependencies'][name] = commit

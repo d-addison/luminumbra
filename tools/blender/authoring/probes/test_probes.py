@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -782,24 +783,104 @@ class BuildToolsGuards(unittest.TestCase):
             self.assertIn("time limit", written["error"])
             self.assertIsNone(written["commands"][-1]["returncode"])
 
+    def alive(self, pid):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                               encoding="utf-8", timeout=60).stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    def pid_of(self, path):
+        for _ in range(100):
+            if path.exists() and path.read_text(encoding="utf-8"):
+                return int(path.read_text(encoding="utf-8"))
+            time.sleep(0.1)  # short-wait: pacing interval of a polling loop, not a limit
+        self.fail(f"{path.name} was never written: the host was too slow to start the command")
+
+    def assert_gone(self, *pids):
+        for _ in range(100):
+            if not any(self.alive(pid) for pid in pids):
+                return
+            time.sleep(0.1)  # short-wait: pacing interval of a polling loop, not a limit
+        self.fail("still running after the command was stopped: " + str([p for p in pids if self.alive(p)]))
+
     @unittest.skipUnless(os.name == "posix", "process groups")
-    def test_expiry_stops_the_command_and_its_children(self):
+    def test_expiry_stops_the_command_and_everything_it_started_and_nothing_else(self):
+        # Ninja gives every job a process group of its own, so a group signal misses them. The
+        # command starts: a child in its own group, a child in its own session, and a child that
+        # ignores SIGTERM. A bystander that the command did not start must survive.
+        child = ("import os,sys,time;{0};open(sys.argv[1],'w').write(str(os.getpid()));time.sleep(120)")
+        kinds = {"group": child.format("os.setpgid(0,0)"), "session": child.format("os.setsid()"),
+                 "deaf": child.format("os.setpgid(0,0);__import__('signal').signal(15,__import__('signal').SIG_IGN)")}
+        root_code = ("import subprocess,sys,time\n"
+                     "for name,code in {kinds!r}.items():\n"
+                     "    subprocess.Popen([sys.executable,'-c',code,sys.argv[1]+'/'+name])\n"
+                     "time.sleep(120)").format(kinds=kinds)
         with tempfile.TemporaryDirectory() as root:
-            marker = Path(root) / "child.pid"
-            script = ("import subprocess,sys,time;"
-                      "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
-                      "open(sys.argv[1],'w').write(str(c.pid));time.sleep(120)")
-            code, _, _ = build_tools.run_limited([sys.executable, "-c", script, marker], root, 5)  # short-wait: expiry is the behaviour under test
+            bystander = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(120)"],
+                                         start_new_session=True)
+            try:
+                with patch.object(build_tools, "TERM_GRACE_SECONDS", 1):
+                    code, _, _ = build_tools.run_limited([sys.executable, "-c", root_code, root], root, 6)  # short-wait: expiry is the behaviour under test
+                self.assertIsNone(code)
+                pids = [self.pid_of(Path(root) / name) for name in kinds]
+                self.assert_gone(*pids)
+                self.assertIsNone(bystander.poll(), "a process that the command did not start was killed")
+            finally:
+                bystander.kill()
+                bystander.wait(timeout=60)
+
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_expiry_asks_with_sigterm_before_it_kills(self):
+        # A command that can clean up after itself (ninja removes half-written outputs) must get the chance.
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root) / "cleaned-up"
+            script = ("import signal,sys,time\n"
+                      "def stop(*_):\n"
+                      "    open(sys.argv[1],'w').write('done')\n"
+                      "    sys.exit(0)\n"
+                      "signal.signal(signal.SIGTERM, stop)\n"
+                      "time.sleep(120)")
+            code, _, _ = build_tools.run_limited([sys.executable, "-c", script, marker], root, 4)  # short-wait: expiry is the behaviour under test
             self.assertIsNone(code)
-            pid = int(marker.read_text(encoding="utf-8"))
-            for _ in range(100):
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.1)
-            else:
-                self.fail("the grandchild of an expired command is still running")
+            self.assertEqual(marker.read_text(encoding="utf-8"), "done")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("ninja"), "needs ninja")
+    def test_expiry_stops_the_jobs_of_a_real_ninja_build(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "build.ninja").write_text(
+                "rule job\n  command = echo $$$$ > $out.pid; exec sleep 120\n"
+                "build a.stamp: job\nbuild b.stamp: job\ndefault a.stamp b.stamp\n", encoding="utf-8")
+            code, _, _ = build_tools.run_limited(["ninja", "-j2"], root, 4)  # short-wait: expiry is the behaviour under test
+            self.assertIsNone(code)
+            self.assert_gone(*[self.pid_of(Path(root) / (name + ".stamp.pid")) for name in ("a", "b")])
+
+    def test_a_limit_that_runs_out_during_a_clone_leaves_no_dependency_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo, commit = self.make_source(root, True)
+            deps = Path(root) / "deps"
+            deps.mkdir()
+            (deps / "basisu.pack").write_bytes(b"PACK" + bytes(64))
+            probe_root = Path(root) / "probe-root"
+            probe_root.mkdir()
+            leftover = probe_root / "dependencies" / "meshoptimizer.incomplete"
+            leftover.mkdir(parents=True)
+            (leftover / "stale").write_text("from an earlier run", encoding="utf-8")
+            real = build_tools.run_limited
+            seen = {}
+
+            def timed_out_clone(argv, cwd, seconds):
+                if "clone" in argv:
+                    seen["stale_present"] = (leftover / "stale").exists()
+                    Path(argv[-1]).mkdir()
+                    (Path(argv[-1]) / "half").write_text("x", encoding="utf-8")
+                    return None, "", ""
+                return real(argv, cwd, seconds)
+
+            with patch.object(build_tools, "ROOT", probe_root), patch.object(build_tools, "SOURCE", repo), \
+                    patch.object(build_tools, "run_limited", timed_out_clone):
+                with self.assertRaises(build_tools.BuildError):
+                    build_tools.build(deps, commit, 3600)
+            self.assertFalse(seen["stale_present"], "the folder of an earlier stopped clone was reused")
+            self.assertEqual(sorted(p.name for p in (probe_root / "dependencies").iterdir()), [])
 
     def test_missing_basisu_pack_is_refused_before_any_work(self):
         with tempfile.TemporaryDirectory() as root:
@@ -897,10 +978,12 @@ class StandaloneToolBuild(unittest.TestCase):
             # encoder and the action tool. The ctest TIMEOUT in test/CMakeLists.txt is larger.
             deadline = time.monotonic() + STANDALONE_TOTAL_SECONDS
             for step in (cmd, build_cmd, ctest_cmd):
-                done = subprocess.run(step, capture_output=True, text=True, encoding="utf-8",
-                                      errors="replace", timeout=max(1.0, deadline - time.monotonic()))
-                self.assertEqual(done.returncode, 0,
-                                 f"command failed: {step}\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
+                # run_limited stops the whole command on expiry, including the compile jobs.
+                returncode, stdout, stderr = build_tools.run_limited(
+                    step, None, max(1.0, deadline - time.monotonic()))
+                self.assertIsNotNone(returncode, f"time limit of {STANDALONE_TOTAL_SECONDS} s ran out in: {step}")
+                self.assertEqual(returncode, 0,
+                                 f"command failed: {step}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
 
 
 if __name__ == "__main__":
