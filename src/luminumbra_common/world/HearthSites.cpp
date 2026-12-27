@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 
 namespace Luminumbra::world {
 namespace {
@@ -30,6 +31,8 @@ struct Field {
     std::uint32_t HearthSiteRules::*member;
     std::uint32_t least, most;
 };
+// The woodpile of a hearth is the one limit on `logs`; Hearths::Place refuses more.
+constexpr auto kMostLogs = static_cast<std::uint32_t>(kWoodpileLogs);
 constexpr std::array<Field, 10> kFields{{
     {"min_distance_from_start_m", &HearthSiteRules::minDistanceFromStartM, 0, 1000},
     {"search_radius_m", &HearthSiteRules::searchRadiusM, 1, 1000},
@@ -40,7 +43,7 @@ constexpr std::array<Field, 10> kFields{{
     {"bank_min_height_cm", &HearthSiteRules::bankMinHeightCm, 0, 2000},
     {"bank_max_height_cm", &HearthSiteRules::bankMaxHeightCm, 1, 5000},
     {"max_slope_per_mille", &HearthSiteRules::maxSlopePerMille, 0, 2000},
-    {"logs", &HearthSiteRules::logs, 1, 24},
+    {"logs", &HearthSiteRules::logs, 1, kMostLogs},
 }};
 
 bool Wet(const HearthTerrain& terrain, float x, float z) {
@@ -85,6 +88,12 @@ bool Fits(const HearthSiteRules& rules, const HearthTerrain& terrain, float x, f
     return false;
 }
 
+// Sky openness reads the ground out to this far, every kSkyStepM, in the eight directions, from
+// this height over the bed.
+constexpr float kSkyReachM = 32.0f;
+constexpr float kSkyStepM = 2.0f;
+constexpr float kSkyEyeM = 1.0f;
+
 class SessionTerrain final : public HearthTerrain {
 public:
     explicit SessionTerrain(const Systems::SHIELD_WorldSystem& world)
@@ -119,7 +128,9 @@ bool HearthSiteRules::Parse(std::string_view bytes, HearthSiteRules& out, std::s
             const auto& value = document.at(field.key);
             if (!value.is_number_unsigned() || value.get<std::uint64_t>() < field.least ||
                 value.get<std::uint64_t>() > field.most)
-                throw std::invalid_argument(std::string(field.key) + " is out of range");
+                throw std::invalid_argument(std::string(field.key) + " is out of range (" +
+                                            std::to_string(field.least) + ".." +
+                                            std::to_string(field.most) + ")");
             rules.*(field.member) = value.get<std::uint32_t>();
         }
         if (rules.bankMinHeightCm >= rules.bankMaxHeightCm)
@@ -144,6 +155,26 @@ bool HearthSiteRules::Load(const std::filesystem::path& root,
     }
     std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     return Parse(bytes, out, error);
+}
+
+std::uint32_t HearthSkyOpenMilli(const HearthTerrain& terrain, float x, float z) {
+    const float eye = terrain.HeightAt(x, z) + kSkyEyeM;
+    float blocked = 0.0f;
+    for (const auto& d : kDirections) {
+        const float length = (d[0] != 0 && d[1] != 0) ? 1.41421356f : 1.0f;
+        float tallest = 0.0f; // the steepest rise of the horizon, rise over run
+        for (float run = kSkyStepM; run <= kSkyReachM; run += kSkyStepM) {
+            const float rise = terrain.HeightAt(x + run * static_cast<float>(d[0]) / length,
+                                                z + run * static_cast<float>(d[1]) / length) -
+                               eye;
+            tallest = std::max(tallest, rise / run);
+        }
+        // The share of the sky that this horizon hides, the sine of its angle. Only the four
+        // basic operations and a square root are used, which every machine rounds the same.
+        blocked += tallest / std::sqrt(1.0f + tallest * tallest);
+    }
+    const float open = 1.0f - blocked / static_cast<float>(kDirections.size());
+    return static_cast<std::uint32_t>(std::lround(std::clamp(open, 0.0f, 1.0f) * 1000.0f));
 }
 
 std::vector<glm::vec3> FindHearthSites(const HearthSiteRules& rules,
@@ -198,7 +229,9 @@ LayHearthSites(GameSession& session, const HearthSiteRules& rules, float startX,
     const SessionTerrain terrain(*world);
     std::size_t placed = 0;
     for (const auto& site : FindHearthSites(rules, terrain, startX, startZ))
-        placed += hearths->PlaceMeasured(site, rules.logs).ok() ? 1u : 0u;
+        placed += hearths->Place(site, HearthSkyOpenMilli(terrain, site.x, site.z), rules.logs).ok()
+                      ? 1u
+                      : 0u;
     return placed;
 }
 

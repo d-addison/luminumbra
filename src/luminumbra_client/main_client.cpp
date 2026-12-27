@@ -1456,7 +1456,8 @@ PlaceHearthAhead(Luminumbra::world::GameSession& session,
 }
 
 // Use the hearth in reach, and write the prompt for it. Returns whether one is in reach.
-// In a visited world the host decides. `body` and `hands` say what the player holds.
+// In a visited world the host decides. `body` and `hands` say what the player holds; in a
+// world of our own `body` is our avatar's id, which the item commands name.
 static bool HandleHearthVerbs(const PlayerVerbs& verbs,
                               double now,
                               Luminumbra::Client::VisitClient* visit,
@@ -1488,7 +1489,7 @@ static bool HandleHearthVerbs(const PlayerVerbs& verbs,
         const bool item_action = *action == Luminumbra::world::HearthAction::Give ||
                                  *action == Luminumbra::world::HearthAction::Collect;
         const auto result = verbs.session.SubmitCommand(
-            item_action ? App::HearthItemCommand(*hearth, *action, game.hearthUse.Place())
+            item_action ? App::HearthItemCommand(*hearth, *action, game.hearthUse.Place(), body)
                         : App::HearthCommand(offer.id, *action),
             {Luminumbra::Commands::EntryPoint::Shortcut,
              Luminumbra::Commands::Authority::Authoritative});
@@ -1978,8 +1979,13 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
         HandleVisitVerbs(verbs, *visit, ui, frame_seconds);
         return;
     }
-    const bool at_hearth = HandleHearthVerbs(
-        verbs, frame_seconds, nullptr, Luminumbra::Client::App::LoneAvatar(*gameSession), nullptr);
+    // The hearth acts for our own body, so that other avatars in the world do not stop it.
+    const bool at_hearth =
+        HandleHearthVerbs(verbs,
+                          frame_seconds,
+                          nullptr,
+                          Luminumbra::Client::App::LocalBodySession::PlayerKey().id,
+                          nullptr);
     using Luminumbra::Client::App::PropVerb;
     const bool at_prop =
         HandlePropVerbs(verbs,

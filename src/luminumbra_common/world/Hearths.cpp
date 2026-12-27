@@ -23,6 +23,8 @@ using Components::FuelLogFire;
 
 constexpr std::int32_t kMaxCoordinateMm = 2'000'000'000;
 constexpr float kMaxCoordinate = 2'000'000.0f; // metres
+// Body ids stay whole numbers in the float of a command line.
+constexpr float kMaxBodyId = 16'777'216.0f;
 constexpr std::uint32_t kMaxWindCmS = 100'000;
 constexpr std::size_t kRecordBytes =
     3 * 4 + 3 * 4                   // site and weather
@@ -312,6 +314,17 @@ Commands::Definition PlaceCommand(Hearths* hearths) {
     return command;
 }
 
+// The body named by a command: the avatar of that id, or else nobody.
+std::optional<::luminumbra::body::BodyKey> AvatarOf(const GameSession* session, float body) {
+    if (!session || body != std::floor(body))
+        return std::nullopt;
+    for (const auto& participant : session->BodyParticipants())
+        if (participant.key.kind == ::luminumbra::body::BodyKind::Avatar &&
+            static_cast<float>(participant.key.id) == body)
+            return participant.key;
+    return std::nullopt;
+}
+
 Commands::Result GiveExecute(void* state, const Commands::Invocation& invocation) {
     auto& own = *static_cast<Hearths*>(state);
     const auto number = [&](std::size_t i) {
@@ -322,9 +335,10 @@ Commands::Result GiveExecute(void* state, const Commands::Invocation& invocation
     if (id != std::floor(id) || place != std::floor(place))
         return {Commands::Status::InvalidInput, "The hearth id and the place are whole numbers"};
     return Report(own,
-                  own.GiveAlone(static_cast<std::uint32_t>(id),
-                                glm::vec3(number(2), number(3), number(4)) * 0.001f,
-                                static_cast<std::uint8_t>(place)));
+                  own.GiveFromAvatar(number(5),
+                                     static_cast<std::uint32_t>(id),
+                                     glm::vec3(number(2), number(3), number(4)) * 0.001f,
+                                     static_cast<std::uint8_t>(place)));
 }
 
 Commands::Result CollectExecute(void* state, const Commands::Invocation& invocation) {
@@ -336,17 +350,17 @@ Commands::Result CollectExecute(void* state, const Commands::Invocation& invocat
     if (id != std::floor(id))
         return {Commands::Status::InvalidInput, "The hearth id is a whole number"};
     return Report(own,
-                  own.CollectAlone(static_cast<std::uint32_t>(id),
-                                   glm::vec3(number(1), number(2), number(3)) * 0.001f));
+                  own.CollectForAvatar(number(4),
+                                       static_cast<std::uint32_t>(id),
+                                       glm::vec3(number(1), number(2), number(3)) * 0.001f));
 }
 
 Commands::Definition ItemCommand(Hearths* hearths, bool give) {
     using Commands::ArgumentType;
     Commands::Definition command;
     command.name = give ? "hearth.give" : "hearth.collect";
-    command.description =
-        give ? "Put what a lone player holds onto the fire at a place, in millimetres"
-             : "Take the dish of a hearth into the hand of a lone player";
+    command.description = give ? "Put what an avatar holds onto the fire at a place, in millimetres"
+                               : "Take the dish of a hearth into the hand of an avatar";
     command.arguments = {{.name = "id",
                           .type = ArgumentType::Float,
                           .minimum = 1.0f,
@@ -361,6 +375,9 @@ Commands::Definition ItemCommand(Hearths* hearths, bool give) {
                                      .type = ArgumentType::Float,
                                      .minimum = -static_cast<float>(kMaxCoordinateMm),
                                      .maximum = static_cast<float>(kMaxCoordinateMm)});
+    // Who acts: the id of the avatar's body. With several in the world a command must say.
+    command.arguments.push_back(
+        {.name = "body", .type = ArgumentType::Float, .minimum = 1.0f, .maximum = kMaxBodyId});
     command.authority = Commands::Authority::Authoritative;
     command.state = hearths;
     command.execute = give ? &GiveExecute : &CollectExecute;
@@ -397,26 +414,32 @@ std::size_t Hearth::PileLogs() const {
 
 std::string
 HearthTendCommand(std::uint32_t id, HearthAction action, const std::array<std::int32_t, 3>& at_mm) {
-    std::string line = "hearth.tend " + std::to_string(id) + ' ' +
-                       kActionNames.at(static_cast<std::size_t>(action));
+    const auto index = static_cast<std::size_t>(action);
+    if (index >= kActionNames.size())
+        return {};
+    std::string line = "hearth.tend " + std::to_string(id) + ' ' + kActionNames[index];
     for (const auto mm : at_mm)
         line += ' ' + std::to_string(mm);
     return line;
 }
 
-std::string
-HearthGiveCommand(std::uint32_t id, std::uint8_t place, const std::array<std::int32_t, 3>& at_mm) {
+std::string HearthGiveCommand(std::uint32_t id,
+                              std::uint8_t place,
+                              const std::array<std::int32_t, 3>& at_mm,
+                              std::uint64_t body) {
     std::string line = "hearth.give " + std::to_string(id) + ' ' + std::to_string(place);
     for (const auto mm : at_mm)
         line += ' ' + std::to_string(mm);
-    return line;
+    return line + ' ' + std::to_string(body);
 }
 
-std::string HearthCollectCommand(std::uint32_t id, const std::array<std::int32_t, 3>& at_mm) {
+std::string HearthCollectCommand(std::uint32_t id,
+                                 const std::array<std::int32_t, 3>& at_mm,
+                                 std::uint64_t body) {
     std::string line = "hearth.collect " + std::to_string(id);
     for (const auto mm : at_mm)
         line += ' ' + std::to_string(mm);
-    return line;
+    return line + ' ' + std::to_string(body);
 }
 
 std::string_view HearthRefusalText(const HearthResult& result) {
@@ -450,6 +473,8 @@ std::string_view HearthRefusalText(const HearthResult& result) {
             return "Nothing is cooking";
         case HearthRefusal::HandsFull:
             return "Your hands are full";
+        case HearthRefusal::FoodOnFire:
+            return "Take the food off the fire first";
         case HearthRefusal::NoPlayer:
             return "Nobody is here to do that";
         case HearthRefusal::NoCookingTable:
@@ -560,8 +585,12 @@ HearthResult Hearths::PlaceMeasured(const glm::vec3& position, std::size_t logs)
 }
 
 HearthResult Hearths::Remove(std::uint32_t id) {
-    if (std::erase_if(m_hearths, [&](const Hearth& hearth) { return hearth.id == id; }) == 0)
+    const auto* const hearth = Find(id);
+    if (!hearth)
         return {HearthRefusal::NoHearth};
+    if (std::ranges::any_of(hearth->cook, [](const CookPlace& place) { return place.count != 0; }))
+        return {HearthRefusal::FoodOnFire, {}, id};
+    std::erase_if(m_hearths, [&](const Hearth& other) { return other.id == id; });
     return {.id = id};
 }
 
@@ -848,37 +877,30 @@ HearthResult Hearths::CollectToHand(GameSession& session,
                                                   out.state);
     if (object == 0)
         return {HearthRefusal::PlaceBusy, {}, id};
+    // The hand takes one thing in a step, and only so many take things in one tick. If it
+    // cannot take this dish now, the dish goes again and stays on the fire.
+    if (!session.GiveGroundItem(owner, object)) {
+        static_cast<void>(session.TakeGroundObject(object));
+        return {HearthRefusal::HandsFull, {}, id};
+    }
     CookOutput again;
     if (!Collect(id, at, tick, again).ok() || again.type != out.type) {
-        // Cannot happen between the two calls; the dish stays lying by the fire.
+        // Cannot happen between the two calls. The dish goes, so the hand finds nothing to take.
+        static_cast<void>(session.TakeGroundObject(object));
         return {HearthRefusal::NothingCooking, {}, id};
     }
-    static_cast<void>(session.GiveGroundItem(owner, object));
     return {.id = id};
 }
 
-std::optional<::luminumbra::body::BodyKey> Hearths::Alone() const {
-    std::optional<::luminumbra::body::BodyKey> alone;
-    if (!m_session)
-        return alone;
-    for (const auto& participant : m_session->BodyParticipants()) {
-        if (participant.key.kind != ::luminumbra::body::BodyKind::Avatar)
-            continue;
-        if (alone)
-            return std::nullopt;
-        alone = participant.key;
-    }
-    return alone;
-}
-
-HearthResult Hearths::GiveAlone(std::uint32_t id, const glm::vec3& at, std::uint8_t place) {
-    const auto owner = Alone();
+HearthResult
+Hearths::GiveFromAvatar(float body, std::uint32_t id, const glm::vec3& at, std::uint8_t place) {
+    const auto owner = AvatarOf(m_session, body);
     return owner ? GiveFromHand(*m_session, *owner, id, at, place)
                  : HearthResult{HearthRefusal::NoPlayer};
 }
 
-HearthResult Hearths::CollectAlone(std::uint32_t id, const glm::vec3& at) {
-    const auto owner = Alone();
+HearthResult Hearths::CollectForAvatar(float body, std::uint32_t id, const glm::vec3& at) {
+    const auto owner = AvatarOf(m_session, body);
     return owner ? CollectToHand(*m_session, *owner, id, at)
                  : HearthResult{HearthRefusal::NoPlayer};
 }

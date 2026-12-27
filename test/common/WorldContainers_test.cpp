@@ -1579,4 +1579,60 @@ TEST_F(WorldContainersTest, ADoneDishComesIntoTheHandAsANewItem) {
     EXPECT_TRUE(session->GetGroundObjects().objects().empty());
 }
 
+TEST_F(WorldContainersTest, TheWorldsOwnPlayerGivesAndCollectsByCommandWithAnotherAvatarThere) {
+    using Luminumbra::world::HearthCollectCommand;
+    using Luminumbra::world::HearthGiveCommand;
+    using Luminumbra::world::HearthRefusal;
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    auto* fires = session->Fires();
+    ASSERT_NE(fires, nullptr);
+    const auto feet = session->BodyParticipantMotion(SessionBodyKey(1));
+    ASSERT_TRUE(feet);
+    ASSERT_TRUE(fires->Place(feet->position + Luminumbra::Vec3(2.0f, 0.0f, 0.0f), 1000, 3).ok());
+    const auto at = fires->Find(1)->Position();
+    const auto mm = fires->Find(1)->position_mm;
+    const auto fish = TypeOf("raw-fish");
+    const auto hold = [&](std::uint64_t player) {
+        ASSERT_NE(session->SpawnGroundObject(fish, feet->position, 0, 0), 0u);
+        ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(player),
+                                            session->GetGroundObjects().objects().rbegin()->first));
+        ASSERT_TRUE(Wait(2));
+        ASSERT_NE(Held(player), nullptr);
+    };
+    const auto submit = [&](const std::string& line) {
+        const auto sent = session->SubmitCommand(line,
+                                                 {Luminumbra::Commands::EntryPoint::Headless,
+                                                  Luminumbra::Commands::Authority::Authoritative,
+                                                  Luminumbra::Commands::Permission::Modify});
+        ASSERT_EQ(sent.status, Luminumbra::Commands::Status::Queued) << line;
+        ASSERT_TRUE(Wait(3));
+    };
+    ASSERT_NO_FATAL_FAILURE(hold(1));
+    ASSERT_NO_FATAL_FAILURE(hold(2));
+
+    // Each says which body it is, and each fish goes where its player asked.
+    ASSERT_NO_FATAL_FAILURE(submit(HearthGiveCommand(1, 0, mm, SessionBodyKey(1).id)));
+    ASSERT_NO_FATAL_FAILURE(submit(HearthGiveCommand(1, 2, mm, SessionBodyKey(2).id)));
+    EXPECT_EQ(fires->Find(1)->cook[0].count, 1u);
+    EXPECT_EQ(fires->Find(1)->cook[2].count, 1u);
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(Held(2), nullptr);
+
+    // The second player takes back what is on the fire, into its own hand only.
+    ASSERT_NO_FATAL_FAILURE(submit(HearthCollectCommand(1, mm, SessionBodyKey(2).id)));
+    EXPECT_EQ(Held(1), nullptr);
+    ASSERT_NE(Held(2), nullptr);
+
+    // Only a body that is an avatar of this world can act. The refusal changes nothing.
+    const auto cook = fires->Find(1)->cook;
+    const auto other = static_cast<float>(SessionBodyKey(2).id);
+    EXPECT_EQ(fires->GiveFromAvatar(other + 1000.0f, 1, at, 0).refusal, HearthRefusal::NoPlayer);
+    EXPECT_EQ(fires->GiveFromAvatar(other + 0.5f, 1, at, 0).refusal, HearthRefusal::NoPlayer);
+    EXPECT_EQ(fires->CollectForAvatar(other + 1000.0f, 1, at).refusal, HearthRefusal::NoPlayer);
+    EXPECT_EQ(fires->GiveFromAvatar(static_cast<float>(SessionBodyKey(1).id), 1, at, 0).refusal,
+              HearthRefusal::NeedsItem)
+        << "the first player is found, and holds nothing";
+    EXPECT_EQ(fires->Find(1)->cook, cook);
+}
+
 } // namespace

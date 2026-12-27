@@ -61,6 +61,9 @@ public:
                  std::string& error,
                  const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody());
     ~LocalBodySession();
+    // The key of the body that Create gives the local player in its world. Other avatars may
+    // share the world; this one is ours.
+    [[nodiscard]] static luminumbra::body::BodyKey PlayerKey();
     LocalBodySession(const LocalBodySession&) = delete;
     LocalBodySession& operator=(const LocalBodySession&) = delete;
 

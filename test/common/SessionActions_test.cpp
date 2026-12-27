@@ -20,6 +20,7 @@
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/Hearths.h"
 
+#include <entt/entt.hpp>
 #include <gtest/gtest.h>
 
 namespace {
@@ -1262,6 +1263,255 @@ TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
     EXPECT_EQ(Hands(1).last_result, Result::Done);
     EXPECT_NEAR(Food(1), 600'000, 1'000);
     EXPECT_EQ(copy->session().Needs()->Find(SessionBodyKey(1).id)->needs.food, Food(1));
+}
+
+// --- Food on the fire, for the players of a shared world ---
+
+class SessionCookingTest : public SessionEatingTest {
+protected:
+    static std::uint32_t Subject(std::uint32_t id, HearthAction action, std::uint32_t place = 0) {
+        return id | static_cast<std::uint32_t>(action) << 8 | place << 16;
+    }
+    std::uint32_t TypeOf(const char* name) const {
+        return items->FindByName(name)->type;
+    }
+    Hearths& Fires() const {
+        return *session->Fires();
+    }
+    // A hearth within reach of both players. Returns the place the actions aim at.
+    Vec3 Light() {
+        EXPECT_TRUE(Fires().Place(Ground(100.0f, 101.5f), 1000, 3).ok());
+        return Fires().Find(1)->Position();
+    }
+    Result Tend(std::uint64_t player,
+                const Vec3& at,
+                HearthAction action,
+                std::uint32_t place = 0,
+                std::uint32_t id = 1) {
+        return Do(player, Kind::TendFire, at, Subject(id, action, place));
+    }
+    // The thing in the body's hand, as a thrown or picked-up item is: it lies at the feet and
+    // the body takes it in its next step.
+    void Hold(std::uint64_t player, const char* name) {
+        const auto key = SessionBodyKey(player);
+        const auto feet = session->BodyParticipantMotion(key);
+        ASSERT_TRUE(feet);
+        const auto object = session->SpawnGroundObject(TypeOf(name), feet->position, 0, 0);
+        ASSERT_NE(object, 0u);
+        ASSERT_TRUE(session->GiveGroundItem(key, object));
+        ASSERT_TRUE(Tick());
+        ASSERT_TRUE(Tick());
+        ASSERT_NE(session->HeldItemOf(key), nullptr) << name;
+    }
+    // Every thing of this type: on the fire, carried, in the hand of a body or on the ground.
+    std::size_t Count(const char* name) const {
+        const auto type = TypeOf(name);
+        std::size_t count = 0;
+        for (const auto& hearth : Fires().All())
+            for (const auto& place : hearth.cook)
+                for (std::size_t i = 0; i < place.count; ++i)
+                    count += place.items[i].type == type ? 1u : 0u;
+        for (const std::uint64_t player : {1u, 2u})
+            if (const auto* hands = players.actions().Find(player))
+                for (const auto& carried : hands->items)
+                    count += carried && carried->type == type ? 1u : 0u;
+        for (const auto& held : session->BodyCustody())
+            count += held.retained && held.retained->type == type ? 1u : 0u;
+        for (const auto& [id, object] : session->GetGroundObjects().objects())
+            count += object.type == type ? 1u : 0u;
+        return count;
+    }
+    std::size_t OnGround() const {
+        return session->GetGroundObjects().objects().size();
+    }
+    // The heat that a place has had, set the quick way: through the record of the hearths.
+    void Heat(std::size_t place, std::uint32_t units) {
+        auto codec = Fires().Module().components.front();
+        std::vector<ComponentRecord> records;
+        const entt::registry none;
+        ASSERT_TRUE(codec.encode(&Fires(), none, records));
+        ASSERT_EQ(records.size(), 1u);
+        constexpr std::size_t kPlaceBytes = 1 + 4 + 4 * 12;
+        const std::size_t first =
+            records[0].bytes.size() - luminumbra::game::kCookPlaces * kPlaceBytes;
+        for (int i = 0; i < 4; ++i)
+            records[0].bytes[first + place * kPlaceBytes + 1 + i] =
+                static_cast<char>((units >> (8 * i)) & 0xff);
+        std::string reason;
+        ASSERT_TRUE(codec.validate(records, reason)) << reason;
+        entt::registry entities;
+        codec.decode(&Fires(), entities, records);
+    }
+    // Both ask in the very same tick, in this order.
+    void BothAsk(const Vec3& at, std::uint32_t subject) {
+        for (const std::uint64_t player : {1u, 2u})
+            while (const auto* hands = players.actions().Find(player)) {
+                if (session->GetSimulationTickCount() + 1 >= hands->ready_tick)
+                    break;
+                ASSERT_TRUE(Tick());
+            }
+        ASSERT_TRUE(Tick({},
+                         {{1, Input(1, Kind::TendFire, at, subject)},
+                          {2, Input(2, Kind::TendFire, at, subject)}}));
+    }
+};
+
+TEST_F(SessionCookingTest, AVisitorFeedsTheFireFromThePackAndEveryRefusalKeepsTheFoodWhereItWas) {
+    const auto at = Light();
+    EXPECT_EQ(Tend(1, at, HearthAction::Give), Result::NothingHeld);
+    ASSERT_NO_FATAL_FAILURE(Carry(2, "stone"));
+    EXPECT_EQ(Tend(2, at, HearthAction::Give), Result::NotAccepted) << "a stone is no fuel or food";
+    EXPECT_TRUE(Hands(2).items[0]) << "and it stays with the player";
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "raw-fish"));
+    ASSERT_EQ(Count("raw-fish"), 1u);
+    const auto before = Fires().Find(1)->cook;
+
+    // The embers take roots only. Place 4 does not exist. Nothing but a give names a place, and
+    // nothing at all may sit in the bits above the place.
+    EXPECT_EQ(Tend(1, at, HearthAction::Give, 2), Result::NotAccepted);
+    EXPECT_EQ(Tend(1, at, HearthAction::Give, luminumbra::game::kCookPlaces + 1),
+              Result::Unsupported);
+    EXPECT_EQ(Do(1, Kind::TendFire, at, Subject(1, HearthAction::Give) | 1u << 24),
+              Result::Unsupported);
+    EXPECT_EQ(Tend(1, at, HearthAction::Collect, 1), Result::Unsupported);
+    EXPECT_EQ(Tend(1, at, HearthAction::Give, 0, 2), Result::NothingThere) << "no hearth 2";
+    // Food from the future is as good as spoiled.
+    auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
+    ASSERT_TRUE(slot);
+    const auto fresh = slot->state;
+    slot->state.made_tick = session->GetSimulationTickCount() + 1000;
+    EXPECT_EQ(Tend(1, at, HearthAction::Give), Result::Spoiled);
+    slot->state = fresh;
+    EXPECT_EQ(Fires().Find(1)->cook, before);
+    ASSERT_TRUE(Hands(1).items[0]) << "a refusal keeps the food";
+    EXPECT_EQ(Count("raw-fish"), 1u);
+
+    // The spit takes it, and the pack is empty.
+    EXPECT_EQ(Tend(1, at, HearthAction::Give, 1), Result::Done);
+    EXPECT_FALSE(Hands(1).items[0]);
+    EXPECT_EQ(Fires().Find(1)->cook[0].count, 1u);
+    EXPECT_EQ(Count("raw-fish"), 1u);
+    // A second fish for the busy spit stays with the player.
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "raw-fish"));
+    EXPECT_EQ(Tend(1, at, HearthAction::Give, 1), Result::NoRoom);
+    ASSERT_TRUE(Hands(1).items[0]);
+    EXPECT_EQ(Count("raw-fish"), 2u);
+    EXPECT_EQ(Support::Value(Hands(1).items[0]).type, TypeOf("raw-fish"));
+}
+
+TEST_F(SessionCookingTest, WhatTheBodyHoldsGoesOntoTheFireBeforeWhatThePlayerCarries) {
+    const auto at = Light();
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "wild-root"));
+    ASSERT_NO_FATAL_FAILURE(Hold(1, "raw-fish"));
+    ASSERT_EQ(Tend(1, at, HearthAction::Give), Result::Done);
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(Fires().Find(1)->cook[0].count, 1u) << "the fish from the hand";
+    EXPECT_EQ(Fires().Find(1)->cook[1].count, 0u);
+    EXPECT_TRUE(Hands(1).items[0]) << "the root is still carried";
+    EXPECT_EQ(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+
+    // A hand that holds something the fire does not want does not stop what is carried.
+    ASSERT_NO_FATAL_FAILURE(Hold(1, "stone"));
+    ASSERT_EQ(Tend(1, at, HearthAction::Give), Result::Done);
+    EXPECT_EQ(Fires().Find(1)->cook[1].count, 1u) << "the root went to the embers";
+    EXPECT_FALSE(Hands(1).items[0]);
+    ASSERT_NE(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    EXPECT_EQ(session->HeldItemOf(SessionBodyKey(1))->type, TypeOf("stone"));
+}
+
+TEST_F(SessionCookingTest, TwoPlayersGivingToTheSamePlaceInOneTickLoseAndDoubleNothing) {
+    const auto at = Light();
+    ASSERT_NO_FATAL_FAILURE(Hold(1, "raw-fish"));
+    ASSERT_NO_FATAL_FAILURE(Hold(2, "raw-fish"));
+    ASSERT_EQ(Count("raw-fish"), 2u);
+    // Both asked while the spit was free, so both are told yes; only one place is there.
+    ASSERT_NO_FATAL_FAILURE(BothAsk(at, Subject(1, HearthAction::Give, 1)));
+    EXPECT_EQ(Hands(1).last_result, Result::Done);
+    EXPECT_EQ(Hands(2).last_result, Result::Done);
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Tick());
+    EXPECT_EQ(Fires().Find(1)->cook[0].count, 1u);
+    EXPECT_EQ(Count("raw-fish"), 2u) << "one fish is on the fire and the other was not lost";
+    const bool first = session->HeldItemOf(SessionBodyKey(1)) != nullptr;
+    const bool second = session->HeldItemOf(SessionBodyKey(2)) != nullptr;
+    EXPECT_NE(first, second) << "the one who came second keeps its fish in the hand";
+    EXPECT_EQ(OnGround(), 0u);
+}
+
+TEST_F(SessionCookingTest, APlayerWhoLeavesWithAFishOnItsWayToTheFireLosesNoFish) {
+    const auto at = Light();
+    ASSERT_NO_FATAL_FAILURE(Hold(1, "raw-fish"));
+    const auto key = SessionBodyKey(1);
+    ASSERT_TRUE(Fires().GiveFromHand(*session, key, 1, at, 1).ok()) << "queued, not yet done";
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    for (int i = 0; i < 6; ++i)
+        ASSERT_TRUE(Tick());
+    EXPECT_EQ(Count("raw-fish"), 1u) << "neither lost nor on the fire and the ground both";
+    EXPECT_EQ(session->HeldItemOf(key), nullptr);
+}
+
+TEST_F(SessionCookingTest, ADishWaitsOnTheFireWhileTheHandIsFullOrAlreadyTakingAnother) {
+    const auto at = Light();
+    ASSERT_TRUE(Fires().Give(1, at, TypeOf("raw-fish"), {}, 0, 1).ok());
+    ASSERT_TRUE(Fires().Give(1, at, TypeOf("wild-root"), {}, 0, 2).ok());
+    const auto& recipes = items->Cooking()->Recipes();
+    ASSERT_NO_FATAL_FAILURE(Heat(0, recipes[0].cook_units));
+    ASSERT_NO_FATAL_FAILURE(Heat(1, recipes[1].cook_units));
+    const auto cooked = Fires().Find(1)->cook;
+
+    // A full hand cannot take the dish, and the dish does not leave the fire.
+    ASSERT_NO_FATAL_FAILURE(Hold(2, "stone"));
+    EXPECT_EQ(Tend(2, at, HearthAction::Collect), Result::HandsFull);
+    EXPECT_EQ(Fires().Find(1)->cook, cooked);
+    EXPECT_EQ(OnGround(), 0u);
+    const auto lying = OnGround();
+
+    // The hand is free, but takes only one thing in a tick: the second dish stays on the
+    // fire instead of lying beside it as if it was taken.
+    const auto key = SessionBodyKey(1);
+    ASSERT_TRUE(Fires().CollectToHand(*session, key, 1, at).ok());
+    const auto second = Fires().CollectToHand(*session, key, 1, at);
+    EXPECT_EQ(second.refusal, HearthRefusal::HandsFull);
+    EXPECT_EQ(OnGround(), lying + 1) << "only the dish for the hand exists";
+    EXPECT_EQ(Fires().Find(1)->cook[0].count, 0u);
+    EXPECT_EQ(Fires().Find(1)->cook[1].count, 1u) << "the second dish never left the fire";
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_NE(session->HeldItemOf(key), nullptr);
+    EXPECT_EQ(session->HeldItemOf(key)->type, TypeOf("cooked-fish"));
+    EXPECT_EQ(OnGround(), lying);
+}
+
+TEST_F(SessionCookingTest, TwoPlayersCollectingTheSameDishInOneTickGetOneDish) {
+    const auto at = Light();
+    EXPECT_EQ(Tend(1, at, HearthAction::Collect), Result::NothingThere);
+    ASSERT_TRUE(Fires().Give(1, at, TypeOf("raw-fish"), {}, 0, 1).ok());
+    ASSERT_NO_FATAL_FAILURE(Heat(0, items->Cooking()->Recipes()[0].cook_units));
+    EXPECT_EQ(Tend(1, at, HearthAction::Collect, 0, 2), Result::NothingThere) << "no hearth 2";
+    ASSERT_NO_FATAL_FAILURE(BothAsk(at, Subject(1, HearthAction::Collect)));
+    EXPECT_EQ(Hands(1).last_result, Result::Done);
+    EXPECT_EQ(Hands(2).last_result, Result::NothingThere);
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Tick());
+    EXPECT_EQ(Count("cooked-fish"), 1u);
+    ASSERT_NE(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    EXPECT_EQ(session->HeldItemOf(SessionBodyKey(2)), nullptr);
+    EXPECT_EQ(Fires().Find(1)->cook[0], CookPlace{});
+}
+
+TEST_F(SessionCookingTest, ABurntDishComesOutAsBurntFood) {
+    const auto at = Light();
+    ASSERT_TRUE(Fires().Give(1, at, TypeOf("raw-fish"), {}, 0, 1).ok());
+    const auto& recipe = items->Cooking()->Recipes()[0];
+    ASSERT_NO_FATAL_FAILURE(Heat(0, recipe.cook_units + recipe.burn_units));
+    ASSERT_EQ(Tend(1, at, HearthAction::Collect), Result::Done);
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick());
+    ASSERT_NE(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    EXPECT_EQ(session->HeldItemOf(SessionBodyKey(1))->type, TypeOf("burnt-food"));
+    EXPECT_EQ(Count("cooked-fish"), 0u);
+    EXPECT_EQ(Fires().Find(1)->cook[0], CookPlace{});
 }
 
 } // namespace

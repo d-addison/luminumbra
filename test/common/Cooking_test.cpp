@@ -356,6 +356,34 @@ TEST_F(CookingHearthTest, TakingUncookedFoodBackGivesTheSameFoodAndKeepsItsAge) 
     EXPECT_EQ(hearths.Collect(1, kAt, tick, out).refusal, HearthRefusal::NothingCooking);
 }
 
+TEST_F(CookingHearthTest, AHearthWithFoodOnItCannotBeRemovedAndLosesNothing) {
+    Burn();
+    ASSERT_TRUE(Give(kFish).ok());
+    const auto before = Fire();
+    const auto refused = hearths.Remove(1);
+    EXPECT_EQ(refused.refusal, HearthRefusal::FoodOnFire);
+    EXPECT_FALSE(Luminumbra::world::HearthRefusalText(refused).empty());
+    ASSERT_NE(hearths.Find(1), nullptr) << "the fire went with its food";
+    EXPECT_EQ(Fire().cook, before.cook);
+    // With the food taken back, the hearth and its wood may go.
+    CookOutput out;
+    ASSERT_TRUE(hearths.Collect(1, kAt, tick, out).ok());
+    EXPECT_EQ(out.type, kFish);
+    EXPECT_TRUE(hearths.Remove(1).ok());
+    EXPECT_EQ(hearths.Find(1), nullptr);
+}
+
+TEST(HearthCommandTest, OnlyTheActionsOfTheHearthItselfHaveATendLine) {
+    using Luminumbra::world::HearthAction;
+    using Luminumbra::world::HearthTendCommand;
+    const std::array<std::int32_t, 3> at{1000, 2000, 3000};
+    EXPECT_EQ(HearthTendCommand(4, HearthAction::Light, at), "hearth.tend 4 light 1000 2000 3000");
+    // Give and Collect move an item and have their own command lines: asking for a tend line
+    // of them is answered with nothing, and does not throw.
+    EXPECT_EQ(HearthTendCommand(4, HearthAction::Give, at), "");
+    EXPECT_EQ(HearthTendCommand(4, HearthAction::Collect, at), "");
+}
+
 TEST_F(CookingHearthTest, ADishThatIsTakenLeavesAnEmptyPlaceAndNothingElseMoves) {
     Burn();
     ASSERT_TRUE(Give(kFish).ok());

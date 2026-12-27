@@ -54,7 +54,8 @@ the fire lets it go, and a full hand means the dish is put on the ground.
 - Changing what lies on a place starts its heat again. Taking back raw food gives the same
   food with its age.
 - A dish is a new item at the moment it is taken, so cooked food starts fresh and spoils
-  later than raw food (`items.json`).
+  later than raw food (`items.json`). This is by design: cooking is a change of item, not a
+  repair of the old one.
 - Rain weakens the fire and heavy rain puts it out within the rules of `FuelBedRules`; the
   food only has the heat of the fire that is left, and none once it is out.
 - Fire spread beyond the hearth is unchanged; the hearth only holds its own bed.

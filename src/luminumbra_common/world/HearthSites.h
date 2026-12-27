@@ -49,6 +49,12 @@ public:
     virtual float WaterLevelAt(float x, float z) const = 0;
 };
 
+// How open the sky is over a bed at (x, z), 0..1000, from the terrain alone: the horizon is
+// read in eight directions out to 32 m. Level ground gives 1000. It is a function of the
+// ground only, so every run and machine that has the same terrain gets the same number, which
+// does not depend on what has loaded around the site. Trees and props do not count.
+std::uint32_t HearthSkyOpenMilli(const HearthTerrain& terrain, float x, float z);
+
 // Nearest sites first, around `start`. Empty when the ground has no bank that fits.
 std::vector<glm::vec3> FindHearthSites(const HearthSiteRules& rules,
                                        const HearthTerrain& terrain,
@@ -56,7 +62,9 @@ std::vector<glm::vec3> FindHearthSites(const HearthSiteRules& rules,
                                        float startZ);
 
 // Finds sites on the session's own terrain and places a lit-ready hearth with `rules.logs`
-// logs at each. Returns how many were placed. Host only; a session without hearths gets none.
+// logs at each, with the sky openness of HearthSkyOpenMilli (never measured from collision,
+// which depends on what has loaded). Returns how many were placed. Host only; a session without
+// hearths gets none.
 std::size_t
 LayHearthSites(GameSession& session, const HearthSiteRules& rules, float startX, float startZ);
 

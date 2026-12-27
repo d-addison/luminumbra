@@ -186,10 +186,13 @@ std::string HearthCommand(std::uint32_t id, HearthAction action) {
     return name + std::to_string(id);
 }
 
-std::string HearthItemCommand(const Hearth& hearth, HearthAction action, std::uint8_t place) {
+std::string HearthItemCommand(const Hearth& hearth,
+                              HearthAction action,
+                              std::uint8_t place,
+                              std::uint64_t body) {
     return action == HearthAction::Give
-               ? world::HearthGiveCommand(hearth.id, place, hearth.position_mm)
-               : world::HearthCollectCommand(hearth.id, hearth.position_mm);
+               ? world::HearthGiveCommand(hearth.id, place, hearth.position_mm, body)
+               : world::HearthCollectCommand(hearth.id, hearth.position_mm, body);
 }
 
 std::string HearthPlaceCommand(const glm::vec3& at, float sky_open) {

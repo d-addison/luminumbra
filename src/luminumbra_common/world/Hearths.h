@@ -111,8 +111,9 @@ enum class HearthRefusal : std::uint8_t {
     GoneOff,        // give: the food is spoiled or from the future
     NothingCooking, // collect
     HandsFull,      // collect: the hand holds something
-    NoPlayer,       // give and collect for a player alone: nobody, or several, are here
+    NoPlayer,       // give and collect by body id: no avatar of that id is in the world
     NoCookingTable, // the world has no cooking table
+    FoodOnFire,     // remove: food still lies on a place, and removing would lose it
     Bed,            // the fuel bed refused; see HearthResult::bed
 };
 
@@ -134,14 +135,19 @@ struct CookOutput {
     bool dish = false;
 };
 
-// The command lines for a player alone in a world, as for Tend. Shared worlds use the session
-// action, which knows who asks.
-[[nodiscard]] std::string
-HearthGiveCommand(std::uint32_t id, std::uint8_t place, const std::array<std::int32_t, 3>& at_mm);
+// The command lines for a world's own player, as for Tend. They name the body that acts, so
+// they work with any number of avatars in the world. A world that has players of its own
+// (SessionPlayers) uses the session action, which knows who asks.
+[[nodiscard]] std::string HearthGiveCommand(std::uint32_t id,
+                                            std::uint8_t place,
+                                            const std::array<std::int32_t, 3>& at_mm,
+                                            std::uint64_t body);
 [[nodiscard]] std::string HearthCollectCommand(std::uint32_t id,
-                                               const std::array<std::int32_t, 3>& at_mm);
+                                               const std::array<std::int32_t, 3>& at_mm,
+                                               std::uint64_t body);
 
-// The command line for Hearths::Tend.
+// The command line for Hearths::Tend. Only the four actions the hearth itself does have one;
+// Give and Collect move an item and have their own lines (see above), so this returns "" for them.
 [[nodiscard]] std::string
 HearthTendCommand(std::uint32_t id, HearthAction action, const std::array<std::int32_t, 3>& at_mm);
 
@@ -186,6 +192,8 @@ public:
     // The same, but the end of the running tick measures the sky from the loaded collision.
     // For a command or a task before "hearths.burn".
     HearthResult PlaceMeasured(const glm::vec3& position, std::size_t logs);
+    // The hearth and the wood beside it go. Refused with FoodOnFire while any place holds
+    // food, so that no food is lost: collect it or take it back first.
     HearthResult Remove(std::uint32_t id);
     HearthResult Apply(std::uint32_t id, HearthAction action);
     // The same on a loose hearth, so that a copy answers whether an action is possible.
@@ -250,17 +258,19 @@ public:
                               std::uint32_t id,
                               const glm::vec3& at,
                               std::uint8_t place);
-    // What a place gives back, into the free hand of `owner`. It is taken off the fire only
-    // after it exists in the world, and it lies by the fire if the hand fills meanwhile.
+    // What a place gives back, into the free hand of `owner`. The dish exists in the world and is
+    // promised to the hand before the fire lets go of it. If the hand cannot take it in this
+    // step (HandsFull), nothing changes and the dish stays on the fire.
     HearthResult CollectToHand(GameSession& session,
                                const ::luminumbra::body::BodyKey& owner,
                                std::uint32_t id,
                                const glm::vec3& at);
 
-    // The same for the one player of a world: the body that is the only avatar. Refused with
-    // NoPlayer when nobody, or several, are there.
-    HearthResult GiveAlone(std::uint32_t id, const glm::vec3& at, std::uint8_t place);
-    HearthResult CollectAlone(std::uint32_t id, const glm::vec3& at);
+    // The same for the avatar whose body has this id, whoever else is in the world. These are
+    // what the commands hearth.give and hearth.collect run. NoPlayer when no avatar has it.
+    HearthResult
+    GiveFromAvatar(float body, std::uint32_t id, const glm::vec3& at, std::uint8_t place);
+    HearthResult CollectForAvatar(float body, std::uint32_t id, const glm::vec3& at);
 
     // --- Time ---
 
@@ -282,8 +292,6 @@ private:
     void MeasureSky(const std::function<std::uint32_t(const glm::vec3&)>& sky_open_milli);
 
     [[nodiscard]] const luminumbra::game::CookingTable* Table() const;
-
-    [[nodiscard]] std::optional<::luminumbra::body::BodyKey> Alone() const;
 
     std::vector<Hearth> m_hearths;
     // While its world is open.

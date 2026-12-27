@@ -313,12 +313,14 @@ TEST(HearthUseTest, AnEmptyHandTakesTheDishOffTheFireAndNamesIt) {
     EXPECT_EQ(OfferAt(hearth).other, HearthAction::PutOut);
 }
 
-TEST(HearthUseTest, TheCommandsForALoneWorldNameTheHearthAndThePlace) {
+TEST(HearthUseTest, TheCommandsForTheWorldsOwnPlayerNameTheHearthThePlaceAndTheBody) {
     const Hearth hearth = Lit(1, 1);
-    const auto give = HearthItemCommand(hearth, HearthAction::Give, 3);
+    const auto give = HearthItemCommand(hearth, HearthAction::Give, 3, 7);
     EXPECT_EQ(give.rfind("hearth.give 1 3 ", 0), 0u) << give;
-    const auto collect = HearthItemCommand(hearth, HearthAction::Collect, 0);
+    EXPECT_TRUE(give.ends_with(" 7")) << give;
+    const auto collect = HearthItemCommand(hearth, HearthAction::Collect, 0, 9);
     EXPECT_EQ(collect.rfind("hearth.collect 1 ", 0), 0u) << collect;
+    EXPECT_TRUE(collect.ends_with(" 9")) << collect;
 }
 
 } // namespace

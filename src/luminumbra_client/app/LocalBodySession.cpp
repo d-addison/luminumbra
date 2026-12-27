@@ -80,6 +80,10 @@ const body::BodyProfile& LocalBodySession::Profile() const {
     return *m_policy->profile;
 }
 
+luminumbra::body::BodyKey LocalBodySession::PlayerKey() {
+    return kLocalPlayer;
+}
+
 LocalBodySession::~LocalBodySession() {
     if (!m_live)
         return;

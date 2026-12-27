@@ -56,9 +56,12 @@ struct HearthOffer {
 // The command line for the session, such as "hearth.light 3". Give and Collect need the
 // hearth and the place: see HearthItemCommand.
 [[nodiscard]] std::string HearthCommand(std::uint32_t id, world::HearthAction action);
-// The command for Give and Collect, for a player alone in a world.
-[[nodiscard]] std::string
-HearthItemCommand(const world::Hearth& hearth, world::HearthAction action, std::uint8_t place);
+// The command for Give and Collect, for the world's own player. `body` is the id of that
+// player's body, so the command works with other avatars in the world too.
+[[nodiscard]] std::string HearthItemCommand(const world::Hearth& hearth,
+                                            world::HearthAction action,
+                                            std::uint8_t place,
+                                            std::uint64_t body);
 // Places a hearth with a full woodpile. `sky_open` is the open share of the sky, 0 to 1.
 [[nodiscard]] std::string HearthPlaceCommand(const glm::vec3& at, float sky_open);
 

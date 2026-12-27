@@ -1,4 +1,5 @@
 #include "world/HearthSites.h"
+#include "world/Hearths.h"
 
 #include <gtest/gtest.h>
 
@@ -11,7 +12,9 @@
 namespace {
 using Luminumbra::world::FindHearthSites;
 using Luminumbra::world::HearthSiteRules;
+using Luminumbra::world::HearthSkyOpenMilli;
 using Luminumbra::world::HearthTerrain;
+using Luminumbra::world::kWoodpileLogs;
 
 // A valley that runs along x = 0: a river bed 2 m under the water in the middle, banks that
 // rise to a flat plain, and (optionally) a cliff wall that is too steep to camp on.
@@ -144,6 +147,8 @@ TEST(HearthSitesTest, EachFaultOfTheRulesIsRefusedAndLeavesTheOutputAlone) {
     refused("{");
     refused(replaced("luminumbra.game.hearth_sites.v1", "luminumbra.game.hearth_sites.v2"));
     refused(replaced("\"logs\": 6", "\"logs\": 0"));
+    refused(replaced("\"logs\": 6", "\"logs\": " + std::to_string(kWoodpileLogs + 1)));
+    refused(replaced("\"logs\": 6", "\"logs\": 24"));
     refused(replaced("\"logs\": 6", "\"logs\": -1"));
     refused(replaced("\"logs\": 6", "\"logs\": 6.5"));
     refused(replaced("\"logs\": 6", "\"logs\": \"6\""));
@@ -158,5 +163,64 @@ TEST(HearthSitesTest, EachFaultOfTheRulesIsRefusedAndLeavesTheOutputAlone) {
     HearthSiteRules out = marker;
     EXPECT_TRUE(HearthSiteRules::Parse(good, out, error)) << error;
     EXPECT_NE(out.logs, 777u);
+}
+TEST(HearthSitesTest, LogsUpToTheWoodpileAreTakenAndMoreRefusedWithTheLimitNamed) {
+    std::string good;
+    {
+        const auto path =
+            std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / HearthSiteRules::kRelativePath;
+        std::ifstream file(path, std::ios::binary);
+        good.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }
+    auto with = [&](std::size_t logs) {
+        auto text = good;
+        const std::string from = "\"logs\": 6";
+        const auto at = text.find(from);
+        EXPECT_NE(at, std::string::npos);
+        text.replace(at, from.size(), "\"logs\": " + std::to_string(logs));
+        return text;
+    };
+    HearthSiteRules rules;
+    std::string error;
+    ASSERT_TRUE(HearthSiteRules::Parse(with(kWoodpileLogs), rules, error)) << error;
+    EXPECT_EQ(rules.logs, kWoodpileLogs);
+    ASSERT_FALSE(HearthSiteRules::Parse(with(kWoodpileLogs + 1), rules, error));
+    EXPECT_NE(error.find("logs"), std::string::npos) << error;
+    EXPECT_NE(error.find(std::to_string(kWoodpileLogs)), std::string::npos)
+        << "the refusal does not name the limit: " << error;
+}
+
+// Flat ground with a wall of some height from x = wallFrom on.
+class Plain final : public HearthTerrain {
+public:
+    float HeightAt(float x, float z) const override {
+        (void)z;
+        return x >= wallFrom ? wallHeight : 0.0f;
+    }
+    float WaterLevelAt(float, float) const override {
+        return -1000.0f;
+    }
+    float wallFrom = 1.0e9f;
+    float wallHeight = 0.0f;
+};
+
+TEST(HearthSitesTest, SkyOpennessIsWorkedOutFromTheGroundAlone) {
+    Plain open;
+    EXPECT_EQ(HearthSkyOpenMilli(open, 5.0f, 5.0f), 1000u);
+    // A wall 3 m high from 2 m to the east, the eye 1 m over the bed: the horizon rises with
+    // tan 1 straight east and tan 0.5 on the two east diagonals (their first sample over the
+    // wall is 4 m out), so the sky hidden is (sin 45 deg + 2 sin(atan 0.5)) / 8 = 0.2002.
+    Plain walled;
+    walled.wallFrom = 2.0f;
+    walled.wallHeight = 3.0f;
+    EXPECT_EQ(HearthSkyOpenMilli(walled, 0.0f, 0.0f), 800u);
+    EXPECT_EQ(HearthSkyOpenMilli(walled, 0.0f, 0.0f), 800u) << "the same ground, another number";
+    walled.wallHeight = 12.0f;
+    EXPECT_LT(HearthSkyOpenMilli(walled, 0.0f, 0.0f), 700u);
+}
+
+TEST(HearthSitesTest, TheValleyBankIsMoreOpenThanTheBed) {
+    const Valley valley;
+    EXPECT_GT(HearthSkyOpenMilli(valley, 20.0f, 0.0f), HearthSkyOpenMilli(valley, 0.0f, 0.0f));
 }
 } // namespace
