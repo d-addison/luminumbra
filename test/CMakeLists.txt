@@ -61,6 +61,11 @@ target_link_libraries(capture_profile_test_support PRIVATE
 luminumbra_configure_first_party_target(capture_profile_test_support)
 
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
+add_executable(particle_format_test authoring/particle_format_test.cpp)
+target_link_libraries(particle_format_test PRIVATE gtest_main luminumbra_particle_format)
+luminumbra_configure_first_party_target(particle_format_test)
+add_dependencies(particle_format_test lumfx)
+
 add_executable(lumpack_test ${LUMPACK_TEST_SOURCES})
 target_include_directories(lumpack_test PRIVATE ../src)
 target_link_libraries(lumpack_test PRIVATE gtest_main luminumbra_common nlohmann_json)
@@ -4395,6 +4400,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "-Wl,--export-dynamic-symbol=sem_destroy")
 endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME LumfxCli
+    COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/authoring/lumfx_cli.py"
+        "$<TARGET_FILE:lumfx>" "${CMAKE_SOURCE_DIR}/docs/schemas/particle-system.v1.schema.json"
+        "${CMAKE_BINARY_DIR}/generated/particles/ParticleSchema.h")
+set_tests_properties(LumfxCli PROPERTIES LABELS "authoring;tools" TIMEOUT 120)
 add_test(NAME JoltStartupPatchContract COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/ci/test_jolt_startup.py")
 set_tests_properties(JoltStartupPatchContract PROPERTIES LABELS "ci;tools" TIMEOUT 30)
@@ -4793,6 +4803,7 @@ set(LUMINUMBRA_GTEST_TARGETS
     rhi_backend_test
     rhi_vulkan_rewrite_test
     waterfall_visual_test
+    particle_format_test
     particle_determinism_test
     particle_motion_test
     far_lod_worker_test

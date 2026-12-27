@@ -49,9 +49,7 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/animation/BodyConstraints.cpp
 
     # Core
-    # Shared exact-byte SHA-256 for content and capture manifests.
     ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabAsset.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/authoring/PrefabDigest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/authoring/VariationSet.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mods/NativePluginLoader.h
@@ -60,7 +58,6 @@ set(COMMON_ENGINE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineContracts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EngineVersion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/EventBus.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/core/FilesystemPath.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsCapabilitySettings.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/GraphicsPresetClassifier.cpp
     ${CMAKE_CURRENT_LIST_DIR}/core/InstalledPacks.cpp

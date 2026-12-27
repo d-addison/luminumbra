@@ -1,0 +1,50 @@
+{
+  "schema": "luminumbra.particle_system.v1",
+  "id": "spray",
+  "units": {
+    "length": "m",
+    "time": "s",
+    "velocity": "m/s",
+    "acceleration": "m/s2",
+    "angle": "rad",
+    "color": "linear_rgb",
+    "up": "+Y"
+  },
+  "simulation_hz": 60,
+  "seed": 17,
+  "anchor": "origin",
+  "bounds_radius_m": 3,
+  "max_particles": 32,
+  "parameters": {
+    "strength": {"type": "float", "range": [0, 1], "default": 1},
+    "wind": {"type": "vec3", "default": [0, 0, 0]}
+  },
+  "emitters": [
+    {
+      "id": "drops",
+      "space": "world",
+      "max_particles": 32,
+      "modules": [
+        {
+          "op": "spawn",
+          "mode": "rate",
+          "per_second": 16,
+          "scale": "$strength",
+          "lifetime_s": [0.5, 1.5]
+        },
+        {"op": "shape", "kind": "disc", "radius_m": 0.08},
+        {"op": "velocity", "direction": [0, 1, 0], "speed_mps": [1, 2], "cone_rad": 0.4},
+        {"op": "force", "acceleration": [0, -3, 0]},
+        {"op": "wind", "value": "$wind", "response": 0.3},
+        {
+          "op": "life",
+          "id": "fade",
+          "size_m": [[0, 0.02], [1, 0.01]],
+          "opacity": [[0, 1], [0.75, 0.8], [1, 0]],
+          "color": [[0, [0.6, 0.8, 1]], [1, [0.4, 0.6, 1]]]
+        },
+        {"op": "render", "kind": "streak", "aspect": 2, "blend": "premultiplied"}
+      ]
+    }
+  ]
+}

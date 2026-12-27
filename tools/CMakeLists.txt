@@ -47,6 +47,40 @@ endif()
 
 option(LUMINUMBRA_BUILD_TOOLS "Build optional command-line content tools" OFF)
 if(LUMINUMBRA_BUILD_TOOLS OR BUILD_TESTING)
+    # Embed exact bytes, including CRLF, without raw delimiters or MSVC literal limits.
+    set(_particle_schema "${CMAKE_SOURCE_DIR}/docs/schemas/particle-system.v1.schema.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_particle_schema}")
+    file(READ "${_particle_schema}" _particle_hex HEX)
+    string(REPEAT "[0-9a-f]" 32 _particle_line)
+    string(REGEX REPLACE "(${_particle_line})" "\\1\n" _particle_hex "${_particle_hex}")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _particle_bytes "${_particle_hex}")
+    set(_particle_generated "${CMAKE_BINARY_DIR}/generated/particles")
+    file(MAKE_DIRECTORY "${_particle_generated}")
+    file(CONFIGURE OUTPUT "${_particle_generated}/ParticleSchema.h" CONTENT [=[
+#pragma once
+namespace Luminumbra::Authoring {
+inline constexpr unsigned char kParticleSchema[] = {
+@_particle_bytes@
+0};
+}
+]=] @ONLY)
+    add_library(luminumbra_particle_format STATIC
+        ../src/luminumbra_common/authoring/ParticleSystemData.cpp
+        ../src/luminumbra_common/authoring/ParticleBake.cpp)
+    target_include_directories(luminumbra_particle_format
+        PUBLIC "${CMAKE_SOURCE_DIR}/src" PRIVATE "${_particle_generated}")
+    target_link_libraries(luminumbra_particle_format
+        PUBLIC nlohmann_json::nlohmann_json luminumbra_file_support)
+    luminumbra_configure_first_party_target(luminumbra_particle_format)
+    luminumbra_pin_fp_determinism(luminumbra_particle_format)
+
+    add_executable(lumfx lumfx/main.cpp)
+    target_link_libraries(lumfx PRIVATE luminumbra_particle_format)
+    luminumbra_configure_first_party_target(lumfx)
+    if(MINGW)
+        target_link_options(lumfx PRIVATE -municode)
+    endif()
+
     add_executable(luminumbra_active_regions_bench active_regions_bench.cpp)
     target_include_directories(luminumbra_active_regions_bench PRIVATE "${CMAKE_SOURCE_DIR}/src")
     target_link_libraries(luminumbra_active_regions_bench PRIVATE luminumbra_common)

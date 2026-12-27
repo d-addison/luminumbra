@@ -21,6 +21,16 @@ add_executable(luminumbra_directory net/DirectoryMain.cpp)
 target_link_libraries(luminumbra_directory PRIVATE luminumbra_discovery)
 luminumbra_configure_first_party_target(luminumbra_directory)
 
+# Path containment and SHA-256 digests shared by the engine and standalone format libraries.
+add_library(luminumbra_file_support STATIC
+    authoring/PrefabDigest.cpp
+    core/FilesystemPath.cpp
+)
+target_include_directories(luminumbra_file_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(luminumbra_file_support PROPERTIES POSITION_INDEPENDENT_CODE ON)
+luminumbra_configure_first_party_target(luminumbra_file_support)
+luminumbra_pin_fp_determinism(luminumbra_file_support)
+
 # Ed25519 for mod package signatures and returning players; see vendor/monocypher/README.md.
 set(_monocypher "${CMAKE_SOURCE_DIR}/vendor/monocypher")
 add_library(luminumbra_monocypher OBJECT
@@ -201,6 +211,7 @@ target_link_libraries(luminumbra_engine PUBLIC
 )
 
 target_link_libraries(luminumbra_engine PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(luminumbra_engine PUBLIC luminumbra_file_support)
 
 # the TcpTransport (net/LockstepSession.cpp) uses winsock2 under _WIN32; link
 # ws2_32 where (and only where) the platform needs it. The gates/tests drive
