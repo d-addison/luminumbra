@@ -338,6 +338,10 @@ bool LiveCombat::KnownItem(const BodyKey& target) const {
     if (target.kind != BodyKind::Other)
         return false;
     return (m_world.ground && m_world.ground(target.id)) ||
+           (m_world.waiting &&
+            std::ranges::any_of(*m_world.waiting,
+                                [&](const auto& drop) { return drop.id == target.id; })) ||
+           std::ranges::find(m_world.held_props, target.id) != m_world.held_props.end() ||
            std::ranges::any_of(
                m_fighters, [&](const auto& fighter) { return fighter->hands.object == target; }) ||
            std::ranges::any_of(m_report.custody.transfers, [&](const auto& transfer) {
@@ -1064,7 +1068,7 @@ ReportMark MarkOf(CombatReport& report) {
             spent.size()};
 }
 
-template <typename T>
+template<typename T>
 void CutBack(std::vector<T>& list, std::size_t size) {
     if (list.size() > size)
         list.erase(list.begin() + static_cast<std::ptrdiff_t>(size), list.end());
@@ -1089,8 +1093,8 @@ std::function<void()> LiveCombat::Checkpoint(Fighter& fighter) {
     return [this, &fighter, saved = fighter, mark = MarkOf(m_report)] {
         fighter = saved;
         // Acquire spends the pickup budget outside the report: give back what the cut takes used.
-        for (auto at = m_report.taken.begin() + static_cast<std::ptrdiff_t>(
-                 std::min(mark.taken, m_report.taken.size()));
+        for (auto at = m_report.taken.begin() +
+                       static_cast<std::ptrdiff_t>(std::min(mark.taken, m_report.taken.size()));
              at != m_report.taken.end();
              ++at)
             if (!at->waiting)

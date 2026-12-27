@@ -175,8 +175,11 @@ public:
         const float pitch_to = m_pitch + (m_now.pitch - m_pitch) * kApproach;
         std::size_t begin = 0;
         if (m_cursor < 0.0) {
-            begin = std::min(kMixBlockFrames, static_cast<std::size_t>(std::ceil(-m_cursor)));
-            m_cursor = std::min(0.0, m_cursor + static_cast<double>(begin));
+            const auto wait = std::max<std::int64_t>(0, std::llround(-m_cursor));
+            begin = std::min(kMixBlockFrames, static_cast<std::size_t>(wait));
+            m_cursor = begin == static_cast<std::size_t>(wait)
+                           ? 0.0
+                           : std::min(0.0, m_cursor + static_cast<double>(begin));
         }
         const bool stereo = Stereo();
         if (begin < kMixBlockFrames) {

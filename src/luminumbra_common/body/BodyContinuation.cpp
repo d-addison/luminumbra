@@ -320,7 +320,9 @@ bool CommandLinks::Valid(const BodyEntry& owner, const BodyEdge& edge) const {
         return false;
     return std::ranges::any_of(custody,
                                [&](const auto& held) { return held.object.key == target; }) ||
-           (target.kind == BodyKind::Other && ground.find(target.id)) ||
+           (target.kind == BodyKind::Other &&
+            (ground.find(target.id) ||
+             (extra_target && extra_target(owner.ledger.state().key, target.id)))) ||
            (planned && std::ranges::any_of(plan->descriptors, [&](const auto& descriptor) {
                 return TraversalKey(descriptor.id) == target;
             }));

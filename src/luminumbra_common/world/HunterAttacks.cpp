@@ -977,23 +977,23 @@ ComponentCodec HunterAttacks::StrikeWaitCodec() {
 SessionModule HunterAttacks::Module() {
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.components = {Codec(), StrikeWaitCodec()};
-    module.tasks = {{.id = "hunters.decide",
-                     .phase = "Creatures",
-                     .before = {"creatures.brain"},
-                     .state = this,
-                     .run =
-                         [](void* state, const SessionTaskContext& context) {
-                             static_cast<HunterAttacks*>(state)->Decide(context.session,
-                                                                        context.tick);
-                         }},
-                    {.id = "hunters.after_step",
-                     .phase = "Completion",
-                     .state = this,
-                     .run = [](void* state, const SessionTaskContext& context) {
-                         static_cast<HunterAttacks*>(state)->AfterStep(context.session,
-                                                                       context.tick);
-                     }}};
+    module.tasks = {
+        {.id = "hunters.decide",
+         .phase = "Creatures",
+         .before = {"creatures.brain"},
+         .state = this,
+         .run =
+             [](void* state, const SessionTaskContext& context) {
+                 static_cast<HunterAttacks*>(state)->Decide(context.session, context.tick);
+             }},
+        {.id = "hunters.after_step",
+         .phase = "Completion",
+         .state = this,
+         .run = [](void* state, const SessionTaskContext& context) {
+             static_cast<HunterAttacks*>(state)->AfterStep(context.session, context.tick);
+         }}};
     // The components hold all state, and a checkpoint already carries those.
     module.checkpoint = SessionModuleState{.version = 1,
                                            .max_bytes = 1,

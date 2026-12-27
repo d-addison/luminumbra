@@ -161,10 +161,16 @@ bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool pe
         sn.scent_deposit = 0.5f;
         return !persistent || session.AdmitCreature(e);
     };
-    if (!pred(-6.0f, 9.0f) || !pred(6.0f, 9.0f))
+    // Keep the two predators in distinct 64 m wildlife squares (predators_per_square = 1)
+    // and split the six prey across those two squares (animals_per_square = 6).
+    if (!pred(-6.0f, 9.0f) || !pred(66.0f, 9.0f))
         return false;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (!prey(-7.0f + static_cast<float>(i) * 2.4f, -2.0f))
+            return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!prey(65.0f + static_cast<float>(i) * 2.4f, -2.0f))
             return false;
     }
     return true;

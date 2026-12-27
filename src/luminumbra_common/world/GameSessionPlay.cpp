@@ -55,6 +55,10 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
                                    std::string& error,
                                    const SessionPlayers* players) {
     for (const auto& [id, object] : ground.objects()) {
+        if (items && !items->FindByType(object.type)) {
+            error = "Unknown item type in ground objects.";
+            return false;
+        }
         if (!ValidItemAt(object, items, tick)) {
             error = "Invalid ground item for the saved clock or catalogue.";
             return false;
@@ -71,14 +75,22 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
                identities.insert(item.id).second &&
                Containers::ClaimSerials(item.state, next_id, tick, identities);
     };
-    if (players && !players->actions().CheckItems(admit)) {
-        error = "Invalid or duplicate visitor item.";
+    if (players && !players->actions().CheckItems([&](const GroundObject& item) {
+            return (!items || items->FindByType(item.type)) && admit(item);
+        })) {
+        error = "module restore refused: actions (unknown or duplicate visitor item)";
         return false;
     }
     for (const auto& held : custody) {
-        if (held.retained && !admit(*held.retained)) {
-            error = "Invalid or duplicate held item.";
-            return false;
+        if (held.retained) {
+            if (items && !items->FindByType(held.retained->type)) {
+                error = "Checkpoint refused: unknown held item type.";
+                return false;
+            }
+            if (!admit(*held.retained)) {
+                error = "Invalid or duplicate held item.";
+                return false;
+            }
         }
     }
     for (const auto& block : blocks) {
@@ -98,7 +110,15 @@ bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
         } else if (block.id == ThrownItems::kComponent) {
             for (const auto& record : block.records) {
                 ThrownItem thrown;
-                if (!ThrownItems::Decode(record, thrown) || !admit(thrown.item)) {
+                if (!ThrownItems::Decode(record, thrown)) {
+                    error = "Invalid or duplicate item in flight.";
+                    return false;
+                }
+                if (items && !items->FindByType(thrown.item.type)) {
+                    error = "Checkpoint refused: unknown thrown item type.";
+                    return false;
+                }
+                if (!admit(thrown.item)) {
                     error = "Invalid or duplicate item in flight.";
                     return false;
                 }
@@ -340,8 +360,8 @@ bool GameSession::PlaceLitHearth(const glm::vec3& position,
     return false;
 }
 
-std::optional<std::size_t>
-GameSession::LayRiversideHearths(const std::filesystem::path& data_root, std::string& error) {
+std::optional<std::size_t> GameSession::LayRiversideHearths(const std::filesystem::path& data_root,
+                                                            std::string& error) {
     HearthSiteRules site_rules;
     if (!HearthSiteRules::Load(data_root, site_rules, error))
         return std::nullopt;
@@ -389,9 +409,9 @@ struct Near {
 };
 
 Near GatherNear(GameSession& session, const Vec3& centre, float range) {
-    Near near;
+    Near nearby;
     if (const auto* containers = session.PlacedContainers())
-        near.boxes = containers->SolidBoxesNear(centre, range);
+        nearby.boxes = containers->SolidBoxesNear(centre, range);
     const entt::registry& registry = session.GetRegistry();
     const auto animals =
         registry.view<Components::CreatureComponent, Components::TransformComponent>();
@@ -401,9 +421,9 @@ Near GatherNear(GameSession& session, const Vec3& centre, float range) {
             std::abs(pos.x - centre.x) > range || std::abs(pos.z - centre.z) > range)
             continue;
         const auto* tier = registry.try_get<Components::CreatureCoarseComponent>(entity);
-        near.animals.push_back({pos, tier && tier->tier == Components::CreatureTier::Coarse});
+        nearby.animals.push_back({pos, tier && tier->tier == Components::CreatureTier::Coarse});
     }
-    return near;
+    return nearby;
 }
 
 // How a footing is found. Walk: within a step of where the resident stood. Place: the first
@@ -463,7 +483,7 @@ bool Footing(GameSession& session, Resident& next, Seat seat) {
 }
 
 // Nothing solid, no body and no animal where the resident stands.
-bool Clear(GameSession& session, const Resident& next, const Near& near) {
+bool Clear(GameSession& session, const Resident& next, const Near& nearby) {
     const auto feet = Feet(next);
     const auto touches = [&](const Vec3& low, const Vec3& high) {
         return feet.x + kRadiusM > low.x && feet.x - kRadiusM < high.x &&
@@ -478,7 +498,7 @@ bool Clear(GameSession& session, const Resident& next, const Near& near) {
                 return false;
         }
     }
-    for (const auto& box : near.boxes) {
+    for (const auto& box : nearby.boxes) {
         if (touches(box.low, box.high))
             return false;
     }
@@ -487,15 +507,15 @@ bool Clear(GameSession& session, const Resident& next, const Near& near) {
                 {&next, 1}, entry.ledger.state(), entry.shapes, body::kDistanceSlackMm))
             return false;
     }
-    for (const auto& animal : near.animals) {
+    for (const auto& animal : nearby.animals) {
         if (Residents::Blocks({&next, 1}, animal.position, animal.position, animal.distant))
             return false;
     }
     return true;
 }
 
-bool Settle(GameSession& session, Resident& next, Seat seat, const Near& near) {
-    return Footing(session, next, seat) && Clear(session, next, near);
+bool Settle(GameSession& session, Resident& next, Seat seat, const Near& nearby) {
+    return Footing(session, next, seat) && Clear(session, next, nearby);
 }
 
 } // namespace
@@ -572,11 +592,11 @@ void Residents::Pose(const Definition& def, const Site& site, Resident& person) 
 
 bool Residents::Place(GameSession& session) {
     const auto spawn = World::TerrainSpawn(*session.GetWorldSystem());
-    const auto near = GatherNear(session,
-                                 Vec3(spawn.x + static_cast<float>(m_offset[0]),
-                                      0.0f,
-                                      spawn.z + static_cast<float>(m_offset[1])),
-                                 m_reachM + static_cast<float>(kSiteRings * kSiteSpacing));
+    const auto nearby = GatherNear(session,
+                                   Vec3(spawn.x + static_cast<float>(m_offset[0]),
+                                        0.0f,
+                                        spawn.z + static_cast<float>(m_offset[1])),
+                                   m_reachM + static_cast<float>(kSiteRings * kSiteSpacing));
     for (int r = 0; r <= kSiteRings; ++r) {
         for (int z = -r; z <= r; ++z) {
             for (int x = -r; x <= r; ++x) {
@@ -589,13 +609,13 @@ bool Residents::Place(GameSession& session) {
                     Resident person;
                     person.idle_left = def.idle_ticks;
                     Pose(def, site, person);
-                    if (!Settle(session, person, Seat::Place, near))
+                    if (!Settle(session, person, Seat::Place, nearby))
                         break;
                     // Keep at least the beginning of each walk open.
                     Resident ahead = person;
                     ahead.progress = std::min(def.walk_ticks, 15u);
                     Pose(def, site, ahead);
-                    if (!Settle(session, ahead, Seat::Walk, near))
+                    if (!Settle(session, ahead, Seat::Walk, nearby))
                         break;
                     m_people.push_back(person);
                 }
@@ -627,7 +647,7 @@ void Residents::Advance(GameSession& session) {
     // Only gathered when something needs it: a resident that stands still on firm ground
     // asks for nothing, so a world of idle residents does no scan of the animals and containers.
     std::optional<Near> gathered;
-    const auto near = [&]() -> const Near& {
+    const auto nearby = [&]() -> const Near& {
         if (!gathered)
             gathered = GatherNear(session, Vec3(m_site[0], 0.0f, m_site[1]), m_reachM);
         return *gathered;
@@ -651,7 +671,7 @@ void Residents::Advance(GameSession& session) {
             if (Footing(session, now, Seat::Walk)) {
                 if (now.position_mm[1] == person.position_mm[1])
                     continue;
-                if (Clear(session, now, near()) && free_of_others(now)) {
+                if (Clear(session, now, nearby()) && free_of_others(now)) {
                     person.position_mm[1] = now.position_mm[1];
                     continue;
                 }
@@ -673,7 +693,7 @@ void Residents::Advance(GameSession& session) {
                 seat.returning =
                     progress == 0 ? false : (progress == def.walk_ticks ? true : person.returning);
                 Pose(def, m_site, seat);
-                if (!Settle(session, seat, Seat::Reseat, near()) || !free_of_others(seat))
+                if (!Settle(session, seat, Seat::Reseat, nearby()) || !free_of_others(seat))
                     continue;
                 person = seat;
                 person.idle_left = def.idle_ticks;
@@ -684,7 +704,7 @@ void Residents::Advance(GameSession& session) {
         Resident next = person;
         next.progress = person.returning ? person.progress - 1 : person.progress + 1;
         Pose(def, m_site, next);
-        if (Settle(session, next, Seat::Walk, near()) && free_of_others(next)) {
+        if (Settle(session, next, Seat::Walk, nearby()) && free_of_others(next)) {
             person = next;
             if (person.progress != 0 && person.progress != def.walk_ticks)
                 continue;
@@ -889,6 +909,7 @@ bool Residents::Register(SessionModuleHost& host,
     }
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.content_digest = m_digest;
     module.components = {Codec()};
     module.tasks = {{.id = "residents.step",

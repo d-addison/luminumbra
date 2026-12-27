@@ -63,6 +63,7 @@ struct CombatProp {
 struct CombatProps {
     std::vector<CombatProp> targets; // ascending by id
     std::vector<std::uint64_t> carriers;
+    std::vector<std::uint64_t> held_props;
 };
 
 // A held item that disappears in this step: eaten or put away, say. The rules
@@ -125,6 +126,7 @@ struct CombatWorld {
     std::span<const CombatProp> props;
     // The bodies that carry or drag a loose prop, besides what is in their hand.
     std::span<const std::uint64_t> carriers;
+    std::span<const std::uint64_t> held_props;
     // Skipped for a body that no longer holds that very item.
     std::span<const CombatSpend> spenders;
     std::span<const CombatGift> gifts;

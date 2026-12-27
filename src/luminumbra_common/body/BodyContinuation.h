@@ -4,6 +4,7 @@
 #include "body/HeldMotion.h"
 #include "world/GroundObjectStore.h"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,6 +67,8 @@ struct CommandLinks {
     const BodyRegistry& roster;
     std::span<const HeldContinuation> custody;
     const Luminumbra::world::GroundObjectStore& ground;
+    // Optional world-owned Other targets outside GroundObjectStore (waiting drops, held props).
+    std::function<bool(const BodyKey&, std::uint64_t)> extra_target{};
 
     [[nodiscard]] bool Owns(const BodyKey& key) const;
     [[nodiscard]] bool Valid(const BodyEntry& owner, const BodyEdge& edge) const;

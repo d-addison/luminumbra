@@ -142,8 +142,10 @@ luminumbra::game::CombatProps GameSession::PropsForCombat() const {
         const auto* entry = m_bodyRoster.Find(participant.key);
         if (!entry || !participant.biped || !participant.biped->arms)
             continue;
-        if (props->HeldBy(participant.key.id))
+        if (const auto held_prop = props->HeldBy(participant.key.id)) {
             out.carriers.push_back(participant.key.id);
+            out.held_props.push_back(held_prop->id);
+        }
         for (const auto& box :
              props->Boxes(Metres(entry->ledger.state().position_mm), kPropRangeM)) {
             const auto& solid = box.solid;
@@ -172,6 +174,25 @@ const std::deque<GroundObject>& GameSession::WaitingDrops() const {
     return m_sessionPlayers ? m_sessionPlayers->actions().WaitingDrops() : empty;
 }
 
+luminumbra::body::CommandLinks GameSession::BodyCommandLinks() const {
+    return {BodyPlan().get(),
+            m_bodyRoster,
+            m_bodyCustody,
+            m_groundObjects,
+            [this](const luminumbra::body::BodyKey& owner, std::uint64_t id) {
+                const auto& waiting = WaitingDrops();
+                if (std::ranges::any_of(waiting,
+                                        [id](const GroundObject& drop) { return drop.id == id; })) {
+                    return true;
+                }
+                if (const auto* props = Props()) {
+                    if (const auto held = props->HeldBy(owner.id); held && held->id == id)
+                        return true;
+                }
+                return false;
+            }};
+}
+
 std::size_t GameSession::GroundPickupRoom() const {
     if (m_regionFault)
         return 0;
@@ -198,6 +219,7 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     world.creatures = creatures;
     world.props = props.targets;
     world.carriers = props.carriers;
+    world.held_props = props.held_props;
     world.spenders = m_handSpends;
     world.gifts = m_handGifts;
     world.strikes = m_strikes;

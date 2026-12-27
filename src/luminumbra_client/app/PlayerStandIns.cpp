@@ -264,7 +264,11 @@ void PlayerStandIns::Show(entt::registry& scene,
             found->before = stand;
         found->since_tick = 0.0f;
     }
-    if (figure != found->binding.Owner() || !found->binding.Owns(scene)) {
+    const bool skeleton_changed =
+        figure && found->binding.Owns(scene) &&
+        scene.get<anim::AnimationPlayerComponent>(found->binding.Entity()).skeleton_owner !=
+            figure->SkeletonOwner();
+    if (figure != found->binding.Owner() || !found->binding.Owns(scene) || skeleton_changed) {
         Dress(scene, *found, figure);
     }
     found->seen = true;
@@ -420,7 +424,8 @@ void PlayerStandIns::Draw(entt::registry& scene,
     }
     player.stride =
         moving ? std::fmod(player.stride + speed * seconds / kStep * kPi, 2.0f * kPi) : 0.0f;
-    const float swing = std::sin(player.stride) * kFullSwing * (std::min)(speed / kSwingSpeed, 1.0f);
+    const float swing =
+        std::sin(player.stride) * kFullSwing * (std::min)(speed / kSwingSpeed, 1.0f);
 
     auto& box = scene.get<anim::AnimationPlayerComponent>(entity);
     box.pose = anim::MakeBindPose(*box.skeleton);

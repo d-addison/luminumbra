@@ -43,6 +43,8 @@ layout (location = 6) in float aRampIndex;
 
 // Four keys packed per channel, matching SeasonRamp::Pack.
 uniform uvec3 u_seasonRamps[256];
+const int COVER_PAGES = 16;
+uniform vec4 u_coverPage[COVER_PAGES * 3];
 
 uniform mat4  u_view;
 uniform mat4  u_projection;
@@ -142,7 +144,10 @@ void main() {
 
     // Settle the procedural blades into the turf as coverage falls. Preserve
     // the proportions and palette of textured cover and rigid ground clutter.
-    float settle = aColor.a > 0.5 && aRampIndex < 1024.0 ? 1.0 - fade : 0.0;
+    // A cover page without bound maps falls back to the procedural blade, matching foliage.frag.
+    int coverPage = int(clamp(floor(aRampIndex / 1024.0), 0.0, float(COVER_PAGES)));
+    bool hasCover = coverPage > 0 && u_coverPage[(coverPage - 1) * 3 + 2].z >= 0.5;
+    float settle = aColor.a > 0.5 && !hasCover ? 1.0 - fade : 0.0;
     float taper = 1.0 - 0.28 * settle;
     float vy = cornerY * aSize.y * taper;
     vec3 local = cardRight * (cornerX * aSize.x) + cardUp * vy;
@@ -157,7 +162,7 @@ void main() {
     vec3 worldPos = foliageSway(undisplaced, bend, swayScale, u_time);
     float prevDist = length(aPos - u_prevCameraPos);
     float prevT = (prevDist - u_fadeStart) / max(0.001, u_fadeEnd - u_fadeStart);
-    float prevSettle = aColor.a > 0.5 && aRampIndex < 1024.0 ? smoothstep(0.0, 1.0, prevT) : 0.0;
+    float prevSettle = aColor.a > 0.5 && !hasCover ? smoothstep(0.0, 1.0, prevT) : 0.0;
     float prevTaper = 1.0 - 0.28 * prevSettle;
     vec3 prevBase = aPos + cardRight * (cornerX * aSize.x)
                     + cardUp * (cornerY * aSize.y * prevTaper);

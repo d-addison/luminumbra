@@ -87,10 +87,11 @@ public:
     [[nodiscard]] static float
     Checked(const Json& value, const std::string& where, float low, float high) {
         const double number = value.is_number() ? value.get<double>() : NAN;
-        if (!(number >= low && number <= high))
+        const float result = static_cast<float>(number);
+        if (!std::isfinite(number) || !std::isfinite(result) || !(result >= low && result <= high))
             Fail(where,
                  "must be a number from " + std::to_string(low) + " to " + std::to_string(high));
-        return static_cast<float>(number);
+        return result;
     }
 
 private:

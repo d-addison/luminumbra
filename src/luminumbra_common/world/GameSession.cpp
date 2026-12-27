@@ -5412,7 +5412,17 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     TerrainGenParams params = preset.params;
     ClampTerrainParams(params);
 
+    const bool replacing_world = m_worldRevision > 0;
     ResetWorldSystems();
+    // Replacing a live session world clears dynamic avatars from the previous world's plan.
+    if (replacing_world && m_continuationOptions.body_plan &&
+        !m_continuationOptions.body_plan->player.valid() &&
+        !m_continuationOptions.body_plan->avatars.empty()) {
+        auto fresh_plan =
+            std::make_shared<body::ContinuationPlan>(*m_continuationOptions.body_plan);
+        fresh_plan->avatars.clear();
+        m_continuationOptions.body_plan = std::move(fresh_plan);
+    }
     // Modules outlive the world, so their values from the previous one must go.
     RegisteredComponents().Restore(m_registry, {});
     if (auto* hunters = Hunters())
@@ -7138,8 +7148,8 @@ void GameSession::StepHostPhysics() {
 bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
     // The roster's collision view is reserved here, before either host spends work;
     // a refusal leaves the tick unconsumed exactly like a refused legacy barrier.
-    const bool frame = SimulationHostIntegrationEnabled() &&
-                       tick == std::numeric_limits<std::uint64_t>::max();
+    const bool frame =
+        SimulationHostIntegrationEnabled() && tick == std::numeric_limits<std::uint64_t>::max();
     if (m_regionFault || (!frame && !PreparePlantCollisions()))
         return false;
     return PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);
@@ -8083,16 +8093,20 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
             m_bodyTrace.step_restarts += m_lastBodyStep.restarts;
             m_bodyTrace.contact_passes += m_lastBodyStep.contact_passes;
             // A refusal that repeats every tick is named once, not once per tick.
-            const LoggedRefusal now{true, m_lastBodyStep.reason, m_lastBodyStep.fault,
-                                    m_lastBodyStep.faulted};
+            const LoggedRefusal now{
+                true, m_lastBodyStep.reason, m_lastBodyStep.fault, m_lastBodyStep.faulted};
             if (!m_loggedRefusal.valid || m_loggedRefusal.reason != now.reason ||
                 m_loggedRefusal.fault != now.fault || !(m_loggedRefusal.faulted == now.faulted)) {
                 m_loggedRefusal = now;
                 ++m_bodyTrace.refusal_logs;
                 LUMINUMBRA_CORE_WARN(
                     "Body step {} refused: reason {}, fault {}, body kind {} id {} generation {}.",
-                    tick, static_cast<int>(now.reason), body::SweepFaultName(now.fault),
-                    static_cast<int>(now.faulted.kind), now.faulted.id, now.faulted.generation);
+                    tick,
+                    static_cast<int>(now.reason),
+                    body::SweepFaultName(now.fault),
+                    static_cast<int>(now.faulted.kind),
+                    now.faulted.id,
+                    now.faulted.generation);
             }
             return;
         }
@@ -8503,6 +8517,24 @@ bool GameSession::EditTerrain(const Vec3& centre, float radius, bool fill) {
     if (!m_worldSystem || !m_worldSystem->PrepareTerrainVoxelEdit(centre, radius) ||
         m_worldSystem->EditTerrainVoxel(centre, radius, fill, m_physicsSystem.get()) <= 0)
         return false;
+    if (m_waterSystem && m_worldSystem->durable_residency()) {
+        const IVec3 lo =
+            Systems::SHIELD_WorldSystem::world_to_chunk_coords(centre - Vec3(radius + 1.0f));
+        const IVec3 hi = Systems::SHIELD_WorldSystem::world_to_chunk_coords(centre + Vec3(radius));
+        if (lo.y <= 0 && hi.y >= 0) {
+            for (int cz = lo.z; cz <= hi.z; ++cz) {
+                for (int cx = lo.x; cx <= hi.x; ++cx) {
+                    const auto chunk = m_worldSystem->find_streamed_chunk({cx, 0, cz});
+                    if (chunk && chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited &&
+                        !chunk->has_water_authority() && !chunk->has_water_sim.load() &&
+                        !chunk->is_water_state_dirty() && chunk->water_revision() == 0 &&
+                        Persistence::HasValidWaterColumnState(*chunk)) {
+                        chunk->set_water_authority();
+                    }
+                }
+            }
+        }
+    }
     NotifyGroundObjectEdit(centre);
     return true;
 }
@@ -8542,7 +8574,8 @@ void GameSession::AgeLikeDropped(GroundObject& object) const {
     if (object.despawn_after != 0)
         return;
     const auto* definition = m_items ? m_items->FindByType(object.type) : nullptr;
-    if (definition && definition->despawn_after != 0) {
+    if (definition && definition->despawn_after != 0 &&
+        definition->Accepts(object.state, definition->despawn_after)) {
         object.despawn_after = definition->despawn_after;
         object.active_age = 0;
     }

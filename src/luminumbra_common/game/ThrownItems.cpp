@@ -246,7 +246,15 @@ ComponentCodec ThrownItems::Codec() {
             out.push_back({thrown.item.id, Encode(thrown)});
         return true;
     };
+    static constexpr auto ordered = [](std::span<const ComponentRecord> records) {
+        return std::ranges::adjacent_find(
+                   records, std::greater_equal<>{}, &ComponentRecord::entity) == records.end();
+    };
     codec.validate = [](std::span<const ComponentRecord> records, std::string& reason) {
+        if (!ordered(records)) {
+            reason = "component identities must be strictly increasing";
+            return false;
+        }
         ThrownItem thrown;
         Containers::ItemStore serials;
         if (records.size() <= kMaxItems && std::ranges::all_of(records, [&](const auto& record) {
@@ -264,6 +272,8 @@ ComponentCodec ThrownItems::Codec() {
     };
     codec.decode =
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+            if (!ordered(records))
+                return;
             auto& own = *static_cast<ThrownItems*>(state);
             own.m_items.clear();
             own.m_landed.clear();

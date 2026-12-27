@@ -1214,7 +1214,7 @@ public:
         std::uint64_t published_steps = 0;
         std::uint64_t refused_steps = 0;
         std::uint64_t isolated_bodies =
-            0; // bodies a published step ended alone after their own fault
+            0;                         // bodies a published step ended alone after their own fault
         std::uint64_t held_bodies = 0; // bodies a published step held in place (Held or Unproven)
         std::uint32_t max_held_ticks = 0; // the longest run of held ticks any body has had
         std::uint64_t step_restarts = 0;  // steps started over after a module fault
@@ -1294,9 +1294,7 @@ public:
     [[nodiscard]] const std::shared_ptr<const body::ContinuationPlan>& BodyPlan() const {
         return m_continuationOptions.body_plan;
     }
-    [[nodiscard]] body::CommandLinks BodyCommandLinks() const {
-        return {BodyPlan().get(), m_bodyRoster, m_bodyCustody, m_groundObjects};
-    }
+    [[nodiscard]] body::CommandLinks BodyCommandLinks() const;
     // The states of a composed body after each of `commands`, as if it were alone and the world
     // stood still. The first command is for the tick after the body's own, whatever tick it
     // names. Changes no simulation state. Shorter than `commands`, or empty, where the ground
