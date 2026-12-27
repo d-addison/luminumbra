@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:golden-path:item",
-  "description": "One ordered journal per item. Reconstruct current state by replaying its events. Version 1 files are never rewritten; version 2 adds the record of every node attempt and keeps fields it does not know.",
+  "$id": "urn:golden-path:item:v2",
+  "description": "One ordered journal per item. Reconstruct current state by replaying its events. Version 1 files are never rewritten; version 2 adds the record of every node attempt and keeps unknown object fields at every level. Event kinds and derived lists (inputs, proofs, findings) are closed until version is raised; readers must refuse unknown versions.",
   "type": "object",
   "required": [
     "schema",
@@ -235,7 +235,8 @@
           "$ref": "#/$defs/refs"
         },
         "input_hash": {
-          "$ref": "#/$defs/hash"
+          "$ref": "#/$defs/hash",
+          "description": "Lowercase hex SHA-256 of the canonical compact JSON (keys sorted lexicographically, separators ',' and ':', UTF-8, no NaN/Infinity) of the node's task object before input_hash is added."
         },
         "tool": {
           "$ref": "#/$defs/id"
@@ -290,7 +291,7 @@
           }
         },
         "program": {
-          "description": "What the node's program checked: its name, the count of items, and the files it read with their digests (a folder has the digest of its content). A change to one of them makes the node outdated.",
+          "description": "What the node's program checked: its name, the count of items, and the files it read with their digests (a folder has the digest of its content; UTF-8 text without NUL bytes is hashed with CRLF normalised to LF). For profile nodes, repo-wide reads count only while the item is in progress and redo the profile node alone (downstream nodes redo only if profile content changes); after owner acceptance only the item's own files can mark it outdated.",
           "type": "object",
           "required": [
             "program",
@@ -622,7 +623,7 @@
           }
         }
       ],
-      "description": "Version 1 events carry exactly the fields below (the reader refuses others); version 2 events keep fields this schema does not know, at every level."
+      "description": "Version 1 events carry exactly the fields below (the reader refuses others); version 2 events keep unknown object fields at every level, while event kinds and derived lists (inputs, proofs, findings) remain closed until version is raised."
     },
     "node_attempt": {
       "description": "What one attempt at one node cost and proved. Unknown fields are allowed and kept. Unknown amounts are null, never 0.",
@@ -784,6 +785,7 @@
           "$ref": "#/$defs/time"
         },
         "waiting_seconds": {
+          "description": "Elapsed waiting time in seconds, or null when unknown.",
           "type": [
             "number",
             "null"
@@ -791,6 +793,7 @@
           "minimum": 0
         },
         "tokens": {
+          "description": "Total model tokens used, or null when unknown.",
           "type": [
             "number",
             "null"
@@ -798,6 +801,7 @@
           "minimum": 0
         },
         "cost": {
+          "description": "Monetary cost in USD, or null when unknown.",
           "type": [
             "number",
             "null"
@@ -805,6 +809,7 @@
           "minimum": 0
         },
         "peak_memory": {
+          "description": "Peak resident memory in bytes, or null when unknown.",
           "type": [
             "number",
             "null"
@@ -985,7 +990,6 @@
             "path",
             "path_version",
             "skips",
-            "events",
             "events"
           ]
         }

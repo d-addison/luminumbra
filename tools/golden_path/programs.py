@@ -3,7 +3,9 @@ refuse. Each reads documents the node delivered, plus earlier results the journa
 
 Nothing here knows a game, an engine or a language: a program compares what the documents say."""
 
-from .common import digest, identifier, local, note, portable, read, require, sha
+from pathlib import Path
+
+from .common import digest, identifier, local, normalized_sha, note, portable, read, require, sha
 
 
 def document(journal, results, role):
@@ -145,7 +147,8 @@ def run(journal, results, role, failing):
     log = data.get("log")
     require(isinstance(log, dict) and set(log) == {"path", "sha256"}, "attach the log")
     path = local(journal.root, log["path"])
-    require(path.stat().st_size and sha(path) == log["sha256"], "the report or log is empty")
+    require(path.stat().st_size and log["sha256"] in (sha(path), normalized_sha(path)),
+            "the report or log is empty")
     require(type(data.get("exit_code")) is int and isinstance(data.get("command"), str)
             and data["command"].strip(), "record the command and its exit code")
     failures = data.get("failures", [])
@@ -176,7 +179,8 @@ def fold(name):
 def locked(rows, root):
     require(isinstance(rows, list) and rows, "list the locked tests")
     for row in rows:
-        require(sha(local(root, portable(row["path"]))) == row["sha256"],
+        path = local(root, portable(row["path"]))
+        require(row["sha256"] in (sha(path), normalized_sha(path)),
                 f"locked test {row['path']} has changed")
     return {fold(row["path"]) for row in rows}
 
@@ -231,20 +235,28 @@ REGISTRY = {name: value for name, value in dict(
     tests_needed=tests_needed, failing_run=failing_run, passing_run=passing_run,
     freeze_tests=freeze_tests, scope=scope, slices=slices, strength=strength).items()}
 
+# Programs that inspect only hash-pinned outputs and earlier journal documents; safe to re-run
+# at replay without touching live repository files.
+PURE = frozenset({"size", "crosscheck", "wiring", "savepath", "tests_needed", "strength", "slices"})
+
 
 def fingerprint(root, name):
-    """What a file, or a folder with everything in it, holds now: one digest, None if absent."""
-    path = root / portable(name)
+    """What a file, or a folder with everything in it, holds now: one digest, None if absent.
+    Text files are hashed with CRLF normalised to LF so checkouts across platforms agree."""
+    base = Path(root).resolve()
+    path = base / portable(name)
+    if path.resolve() != path:
+        return None
     if path.is_dir():
-        rows = [[file.relative_to(path).as_posix(), sha(file)]
-                for file in sorted(path.rglob("*")) if file.is_file() and not file.is_symlink()]
+        rows = [[file.relative_to(path).as_posix(), normalized_sha(file)]
+                for file in sorted(path.rglob("*"))
+                if file.is_file() and not file.is_symlink() and file.resolve() == file]
         return digest(rows)
-    return sha(path) if path.is_file() and not path.is_symlink() else None
+    return normalized_sha(path) if path.is_file() and not path.is_symlink() else None
 
 
-def reads(journal, step, results):
-    """The files, beyond the node's own outputs, which the program looked at. They are stored
-    with their digests so that a change makes the node outdated instead of the record unreadable."""
+def read_paths(journal, step, results):
+    """The sorted portable paths, beyond the node's own outputs, which the program looks at."""
     name = step.get("program")
     if name == "profile":
         from . import addons
@@ -255,8 +267,14 @@ def reads(journal, step, results):
         found = [row["path"] for row in document(journal, results, "locked_tests")["tests"]]
     else:
         return []
-    return [dict(path=portable(path), sha256=fingerprint(journal.root, path))
-            for path in sorted(set(map(portable, found)))]
+    return sorted(set(map(portable, found)))
+
+
+def reads(journal, step, results):
+    """The files, beyond the node's own outputs, which the program looked at. They are stored
+    with their digests so that a change makes the node outdated instead of the record unreadable."""
+    return [dict(path=path, sha256=fingerprint(journal.root, path))
+            for path in read_paths(journal, step, results)]
 
 
 def run_program(journal, step, task, results):

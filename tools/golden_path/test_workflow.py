@@ -1398,26 +1398,158 @@ class Workflow(unittest.TestCase):
         self.journal = start(self.root, item, "small")
         self.until(until)
 
+    def test_accepted_required_item_stays_complete_after_repo_wide_profile_source_changes(self):
+        # Populate realistic repo-wide profile sources before running the required plant item.
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "debug"}]})
+        (self.root / "CMakeLists.txt").write_text("set(CMAKE_CXX_STANDARD 20)\n", encoding="utf-8")
+        (self.root / ".github/workflows").mkdir(parents=True)
+        (self.root / ".github/workflows/ci.yml").write_text("runs: clang-18\n", encoding="utf-8")
+        (self.root / "include/luminumbra/core").mkdir(parents=True)
+        (self.root / "include/luminumbra/core/a.h").write_text("// header\n", encoding="utf-8")
+        (self.root / "tools/ci").mkdir(parents=True)
+        (self.root / "tools/ci/check_a.py").write_text("# check\n", encoding="utf-8")
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assertIn("1 required", self.command("check", code=0))
+        # Unrelated repo-wide edits to every profile source must not invalidate an accepted item.
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "release"}]})
+        (self.root / "CMakeLists.txt").write_text("set(CMAKE_CXX_STANDARD 23)\n", encoding="utf-8")
+        (self.root / ".github/workflows/ci.yml").write_text("runs: gcc-14\n", encoding="utf-8")
+        (self.root / "include/luminumbra/core/a.h").write_text("// changed\n", encoding="utf-8")
+        (self.root / "include/luminumbra/core/b.h").write_text("// added\n", encoding="utf-8")
+        (self.root / "tools/ci/check_b.py").write_text("# added\n", encoding="utf-8")
+        reloaded = Journal(self.root, "ivy")
+        self.assertIsNone(reloaded.outdated)
+        self.assertTrue(reloaded.complete())
+        self.assertIn("1 required", self.command("check", code=0))
+        # Changing the item's own file (its delivered profile document) still marks it outdated.
+        prof_path = reloaded.done["profile", None]["outputs"][0]["path"]
+        (self.root / prof_path).write_text('{"entries":{},"unknown":[]}\n', encoding="utf-8")
+        broken = Journal(self.root, "ivy")
+        self.assertEqual(broken.outdated, (("size", None), "project_profile changed"))
+        self.assertFalse(broken.complete())
+        self.assertIn("ivy has outdated evidence", self.command("check", code=1))
+
     def test_a_file_a_check_read_may_change_later_and_the_node_is_outdated_not_unreadable(self):
-        def preset():
-            save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "release"}]})
+        self.small_job("two", "accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        name = self.journal.done["check", None]["outputs"][0]["path"]
+        document = read(self.root / name)
+        (self.root / document["log"]["path"]).write_text("", encoding="utf-8")
+        journal = Journal(self.root, "two")
+        self.assertEqual(journal.outdated, (("check", None), "files it checked changed"))
+        self.assertFalse(journal.complete())
+        self.command("next", "two")
+        self.journal = Journal(self.root, "two")
+        self.assertEqual(self.journal.due()[0]["id"], "check")
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
 
-        def log():
-            name = self.journal.done["check", None]["outputs"][0]["path"]
-            document = read(self.root / name)
-            (self.root / document["log"]["path"]).write_text("", encoding="utf-8")
+    def test_in_progress_profile_source_change_redoes_profile_alone_unless_profile_content_changes(self):
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\n")
+        (self.root / "include/luminumbra/core").mkdir(parents=True)
+        (self.root / "include/luminumbra/core/a.h").write_bytes(b"// v1\n")
+        self.small_job("prog", "review")
+        self.journal = self.journal.prepare()  # leave gather(review) pending to exercise pending drop
+        self.assertEqual(self.journal.due()[0]["id"], "review")
+        change_ev = self.journal.done["change", None]
+        check_ev = self.journal.done["check", None]
 
-        for item, step, change in (("one", "profile", preset), ("two", "check", log)):
-            with self.subTest(step):
-                self.small_job(item, "accept")
-                self.advance()
-                self.assertTrue(self.journal.complete())
-                change()
-                journal = Journal(self.root, item)
-                self.assertEqual(journal.outdated, ((step, None), "files it checked changed"))
-                self.assertNotIn(item, self.command("check", code=1))  # only the fixture's own gap
-                self.command("next", item)
-                self.assertEqual(Journal(self.root, item).due()[0]["id"], step)
+        # 1. CRLF-only line ending change on text sources produces the same digest: not outdated.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\r\n")
+        (self.root / "include/luminumbra/core/a.h").write_bytes(b"// v1\r\n")
+        crlf_check = Journal(self.root, "prog")
+        self.assertIsNone(crlf_check.outdated)
+        self.assertEqual(crlf_check.due()[0]["id"], "review")
+
+        # 2. Comment/body edit changes source digest, but extracted profile content is identical:
+        #    profile alone is redone; change and check stay done without being redone.
+        (self.root / "CMakeLists.txt").write_bytes(b"# comment\nset(CMAKE_CXX_STANDARD 20)\n")
+        (self.root / "include/luminumbra/core/a.h").write_bytes(b"// v2 body edit\n")
+        stale = Journal(self.root, "prog")
+        self.assertEqual(stale.outdated, (("profile", None), "files it checked changed"))
+        self.assertEqual(stale.due()[0]["id"], "profile")
+        self.assertFalse(stale.complete())
+        self.command("next", "prog")
+        self.journal = Journal(self.root, "prog")
+        self.assertIsNone(self.journal.outdated)
+        self.assertEqual(self.journal.due()[0]["id"], "profile")
+        self.assertIn(("change", None), self.journal.done)
+        self.assertIn(("check", None), self.journal.done)
+        self.advance()  # record profile attempt 2 with unchanged content
+        self.assertIsNone(self.journal.outdated)
+        self.assertEqual(self.journal.due()[0]["id"], "review")
+        self.assertEqual(self.journal.done["change", None], change_ev)
+        self.assertEqual(self.journal.done["check", None], check_ev)
+        self.assertEqual(self.journal.tries["profile", None], 2)
+        self.assertEqual(self.journal.tries["change", None], 1)
+
+        # 3. Real profile content change (C++ standard 20 -> 23 and new header):
+        #    profile is redone first, then downstream nodes (change, check) are dropped and redone.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 23)\n")
+        (self.root / "include/luminumbra/core/b.h").write_bytes(b"// new header\n")
+        stale2 = Journal(self.root, "prog")
+        self.assertEqual(stale2.outdated, (("profile", None), "files it checked changed"))
+        self.command("next", "prog")
+        self.journal = Journal(self.root, "prog")
+        self.assertEqual(self.journal.due()[0]["id"], "profile")
+        self.advance()  # record profile attempt 3 with changed content
+        self.assertIsNone(self.journal.outdated)
+        self.assertIn(("size", None), self.journal.done)
+        self.assertIn(("profile", None), self.journal.done)
+        self.assertNotIn(("change", None), self.journal.done)
+        self.assertNotIn(("check", None), self.journal.done)
+        self.assertEqual(self.journal.due()[0]["id"], "change")
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assert_valid_schema(self.journal)
+        # After acceptance, another repo-wide edit leaves prog complete.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 26)\n")
+        self.assertTrue(Journal(self.root, "prog").complete())
+        self.assertIsNone(Journal(self.root, "prog").outdated)
+
+    def test_replay_rechecks_pure_programs_and_recorded_read_paths(self):
+        from tools.golden_path import programs
+
+        self.small_job("tamper", "check")
+        self.advance()  # complete check
+        raw = read(self.journal.file)
+
+        # 1. Tampered counted on a pure program (size) is caught on replay.
+        bad_count = json.loads(json.dumps(raw))
+        size_ev = next(e for e in bad_count["events"] if e.get("step") == "size")
+        size_ev["program"]["counted"] = 99
+        save(self.journal.file, bad_count)
+        with self.assertRaisesRegex(ValueError, "evidence disagrees with the journal"):
+            Journal(self.root, "tamper")
+
+        # 2. Stripped reads on a live-file program (profile or check) is caught on replay.
+        for step_name in ("profile", "check"):
+            with self.subTest(stripped_reads=step_name):
+                stripped = json.loads(json.dumps(raw))
+                ev = next(e for e in stripped["events"] if e.get("step") == step_name)
+                ev["program"]["reads"] = []
+                save(self.journal.file, stripped)
+                with self.assertRaisesRegex(ValueError, "the check of this node was not recorded"):
+                    Journal(self.root, "tamper")
+        save(self.journal.file, raw)
+        self.assertIsNone(Journal(self.root, "tamper").outdated)
+
+        # 3. A bogus job_size smuggled past a patched program is refused on replay with real program.
+        self.journal = start(self.root, "bogus", "small")
+        self.journal = self.journal.prepare()
+        rec = self.receipt()
+        size_path = self.root / rec["outputs"]["job_size"]["path"]
+        save(size_path, {"size": "bogus", "reason": ""})
+        rec["outputs"]["job_size"]["sha256"] = sha(size_path)
+        with patch.dict(programs.REGISTRY, {"size": lambda *a: 1}):
+            self.journal = self.journal.record(self.file(rec))
+        with self.assertRaisesRegex(ValueError, "size must be one of small"):
+            Journal(self.root, "bogus")
 
     def test_the_ladder_decides_which_kind_of_maker_may_answer_a_node(self):
         def fail(kind, n, **record):
@@ -1437,6 +1569,14 @@ class Workflow(unittest.TestCase):
             self.advance(kind="small_model")  # a rung which has been tried and failed
         self.advance(kind="large_model")
         self.assertEqual(self.journal.due()[0]["id"], "check")
+        # A refused submission (zero tests ran) is not recorded and does not advance the ladder.
+        bad = self.receipt(kind="program")
+        bad_path = self.root / bad["outputs"]["checks"]["path"]
+        save(bad_path, dict(read(bad_path), tests_run=0))
+        bad["outputs"]["checks"]["sha256"] = sha(bad_path)
+        with self.assertRaisesRegex(ValueError, "zero tests ran"):
+            self.journal.record(self.file(bad))
+        self.assertEqual(self.journal.fails.get(("check", None), 0), 0)
         # a node only a program may answer: used up after two failed rounds
         fail("program", 3)
         fail("program", 4)

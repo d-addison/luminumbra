@@ -81,6 +81,20 @@ def sha(path):
     return total.hexdigest()
 
 
+def normalized_sha(path):
+    """SHA-256 of `path`, normalizing CRLF to LF for UTF-8 text without NUL bytes.
+    Binary files are hashed over their exact bytes."""
+    data = path.read_bytes()
+    if b"\x00" not in data:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        else:
+            data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
 def atomic(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w",

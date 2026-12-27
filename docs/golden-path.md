@@ -138,7 +138,9 @@ without getting better, the method moves one rung up the ladder (program, small 
 model) and the goal is never lowered. The ladder is enforced when a receipt is recorded: the one
 who does the node (the maker, or the judge on independent work) must be of the kind of the
 current rung, a rung is never skipped or repeated, and when the ladder is used up only a
-`limit_reached` record is accepted.
+`limit_reached` record is accepted. A refused submission (one `record` rejects with an error) is
+not appended to the journal and does not advance the ladder; advancing to the next rung requires
+recording a failed attempt (`passed` false).
 
 `python3 -m tools.golden_path profile [--out FILE]` writes the project profile as JSON; every
 entry names its source file and what cannot be read is listed as unknown. `brief.md` gives each
@@ -149,24 +151,67 @@ event or socket that two sections state differently and any event without a send
 
 Every node attempt stores the node and attempt number with its parent, the result (`passed`,
 `failed`, `not_run`, `refused`, `limit_reached`) with a reason, the checksums of its inputs, the exact
-commit, maker and judge (never the same), start, end, waiting time, tokens, cost and peak memory
-(unknown is `null`, never 0), proof files with the number of items really checked (0 is never a pass)
-and findings. The receipt supplies it as a `record` block.
+commit, maker and judge (never the same), start, end, waiting time (`waiting_seconds`, in seconds),
+tokens (`tokens`, total model tokens), cost (`cost`, in USD) and peak memory (`peak_memory`, in
+bytes; unknown is `null`, never 0), proof files with the number of items really checked (0 is never
+a pass) and findings. The receipt supplies it as a `record` block.
 
-A program of a node (for example the profile check or a test run) runs once, when the work is
-recorded. The event stores its result and the files it read with their digests (`program.reads`;
-a folder has the digest of everything in it). Reading the journal again does not run the program;
-it compares those digests, so a later change to such a file makes that node *outdated* with the
-reason "files it checked changed" and the node is redone, instead of the record becoming
-unreadable. Paths a program receives (changed files, slices, locked tests) are normalised first;
-absolute paths, drives, backslashes and `..` are refused, and two spellings of a file (`./a`,
-other capitals) count as the same file.
+A program of a node (for example the profile check or a test run) runs when the work is recorded.
+Pure programs that inspect only hash-pinned documents (`size`, `crosscheck`, `wiring`, `savepath`,
+`tests_needed`, `strength`, `slices`) are re-run at replay so tampered documents or counts are
+refused. Live-file programs (`profile`, `failing_run`, `passing_run`, `freeze_tests`, `scope`)
+store their result and the files they read with digests (`program.reads`; a folder has the digest
+of everything in it, and UTF-8 text without NUL bytes is hashed after normalising CRLF to LF so
+Windows and Linux checkouts produce the same digest while binary files keep exact byte digests).
+Reading the journal again does not re-run live-file programs; replay verifies that the recorded
+`reads` path list matches the node's delivered document and compares those digests:
 
-Fields a newer writer adds survive at every level (event, `node_attempt`, `maker`, `judge`,
-`proofs`, `inputs`, `findings`): a reader compares only the fields it knows and rewrites the rest
-unchanged, and the schema does not close these objects. A version 1 record is read as it is and
-its attempts are derived in memory (`python3 -m tools.golden_path migrate ITEM` moves an item to
-version 2).
+- **Repo-wide profile sources** (`program: "profile"`, such as `.github/workflows/ci.yml`,
+  `CMakeLists.txt`, `include/luminumbra`, `tools/ci`) count **only until the item is accepted**.
+  Once owner `accept` is recorded, repo-wide profile sources are history and do not mark the
+  accepted item outdated; only the item's own files (receipts, outputs, binding, schemas, test
+  logs, locked tests) can mark an accepted item outdated.
+- **While an item is in progress**, a changed repo-wide profile source redoes the `profile` node
+  alone (without cutting downstream work). Downstream nodes that depend on `profile` are redone
+  **only if the newly recorded profile's content really changed**.
+- **Item-owned program reads** (test logs of `failing_run`/`passing_run` and locked tests of
+  `freeze_tests`) continue to count both before and after acceptance, making that node outdated
+  with `"files it checked changed"` instead of making the record unreadable.
+
+Paths a program receives (changed files, slices, locked tests) are normalised first; absolute
+paths, drives, backslashes and `..` are refused, and two spellings of a file (`./a`, other
+capitals) count as the same file.
+
+Fields a newer writer adds survive at every object level (header, event, `node_attempt`, `maker`,
+`judge`, `proofs[]` items, `inputs[]` items, `findings[]` items, `program`, `program.reads[]`
+items): a reader compares only the fields it knows and rewrites the rest unchanged, and the schema
+does not close these objects. Event kinds (`event`) and derived lists (`inputs`, `proofs`,
+`findings`) are closed until the header `version` is raised, and a reader must refuse any `version`
+it does not know. A version 1 record is read as it is and its attempts are derived in memory
+(`python3 -m tools.golden_path migrate ITEM` moves an item to version 2).
+
+### `input_hash` and external tools (contract v2)
+
+`input_hash` binds a receipt and its event to the exact task state. It is the lowercase hex
+SHA-256 of the canonical compact JSON (`sort_keys=True`, separators `(",", ":")`, UTF-8, no
+`NaN`/`Infinity`) of the task object before `input_hash` is added, with these exact keys:
+
+- Always: `item`, `step`, `part`, `attempt`, `path_version`, `context_hash` (canonical digest of
+  the pending `gather` event), `prior_hash` (canonical digest of the array of currently completed
+  events in completion order), `inputs`, `outputs` (with `component` or `assembly` resolved to the
+  path's delivery medium for `build` and `assemble`), `role`, `check`, `criteria`, `sample`, `flat`
+  (count of flat failed judge rounds; plus failed attempts of this node in version 2), and
+  `previous_method`.
+- For record version 2: `record` (`2`), `bar`, `patience`; `rung` when the step defines a `ladder`;
+  `facts` (the requested profile entries and contract sections) when the step defines `needs`.
+- For `budgets`: `max_bytes` from the accepted `look` event.
+
+External tools (such as Banso) may read version 1 and 2 journals safely by checking `schema`
+(`golden_path.item`) and `version` (`1` or `2`, refusing higher versions), ignoring unknown object
+fields, and treating event kinds and derived lists as closed. Writes must go through
+`python3 -m tools.golden_path` (`next` / `record`, supplying receipts) rather than appending
+journal events directly, until direct event writing is cross-tested against a second implementation
+of `input_hash`, `node_attempt` derivation, and `program.reads`.
 
 What the self-judging check cannot see: maker, judge and the receipt's `actor` are names which
 the writer declares; nothing authenticates them. The tool refuses a judge equal to the maker,

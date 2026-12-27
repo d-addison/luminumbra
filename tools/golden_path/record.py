@@ -81,9 +81,13 @@ class Journal:
         self.missed = []
         self._misses = {}
         self._sha = {}
+        self._read_sha = {}
+        self._profile_refresh = None
+        self._prior_profile = None
         self.active = self.history()
         self.replay()
         self._sha = None
+        self._read_sha = None
 
     def event(self, **data):
         return dict(schema="golden_path.event", version=self.version, item=self.item,
@@ -116,12 +120,24 @@ class Journal:
                     self.root, self.item, event["entries"], self.game.sources, self.exclude, tree)]
         return self._misses[index]
 
-    def complete(self):
-        if self.outdated or self.open or self.due():
-            return False
+    def _step(self, step_id):
+        return next(step for step in self.path["steps"] if step["id"] == step_id)
+
+    def _active_accepted(self, active):
+        return any(self.events[i]["event"] == "attempt" and self.events[i]["step"] == "accept"
+                   and self.events[i]["exit_result"] == 0
+                   and self.events[i]["approval"]["role"] == "owner"
+                   for i in active)
+
+    def _done_accepted(self):
         accepted = self.done.get(("accept", None))
         return (accepted is not None and accepted["exit_result"] == 0
                 and accepted["approval"]["role"] == "owner")
+
+    def complete(self):
+        if self.outdated or self.open or self.due():
+            return False
+        return self._done_accepted()
 
     def accepted_once(self):
         """The owner accepted this item at some time, whatever has changed since."""
@@ -160,15 +176,17 @@ class Journal:
             if ev["event"] == "gather":
                 starts.setdefault((ev["for_step"], ev["part"]), idx)
         steps = {step["id"]: step for step in self.path["steps"]}
+        accepted = self._active_accepted(active)
         best = None
         seen = {}
 
-        def stale(ref):
+        def stale(ref, *, read_file=False):
             if observed is not None:
                 return ref["path"] in observed and observed[ref["path"]] != ref["sha256"]
-            if self.current(ref):
+            if self.current_read(ref) if read_file else self.current(ref):
                 return False
-            seen[ref["path"]] = self.observe(ref["path"])
+            seen[ref["path"]] = (self.observe_read(ref["path"]) if read_file
+                                 else self.observe(ref["path"]))
             return True
 
         def consider(key, reason, changed=None):
@@ -190,9 +208,18 @@ class Journal:
                 key = (ev["step"], ev["part"])
                 if stale(ev["receipt"]):
                     consider(key, "receipt changed")
-                for ref in (ev.get("program") or {}).get("reads", []):
-                    if stale(ref):
-                        consider(key, "files it checked changed")
+                prog = ev.get("program") or {}
+                if prog.get("program") == "profile":
+                    # Repo-wide profile sources only count while in progress; in live mode
+                    # _check_profile_reads refreshes the profile node alone without restarting.
+                    if observed is not None and not accepted:
+                        for ref in prog.get("reads", []):
+                            if stale(ref, read_file=True):
+                                consider(key, "files it checked changed")
+                else:
+                    for ref in prog.get("reads", []):
+                        if stale(ref, read_file=True):
+                            consider(key, "files it checked changed")
                 for out in ev["outputs"] + ev.get("trials", []):
                     if stale(out):
                         impl = (out["path"] != ev["receipt"]["path"]
@@ -334,6 +361,8 @@ class Journal:
         return active
 
     def due(self):
+        if self._profile_refresh is not None:
+            return self._step(self._profile_refresh), None
         for step, part in loop.expand(self.path, self.parts, self.slices):
             if (step["id"], part) not in self.done:
                 return step, part
@@ -346,6 +375,8 @@ class Journal:
         finished = {"gather"} | {step["id"] for step in self.path["steps"]
                     if units[step.get("scope")]
                     and all((step["id"], unit) in self.done for unit in units[step.get("scope")])}
+        if self._profile_refresh is not None:
+            finished.discard(self._profile_refresh)
         rows = [step for step in self.path["steps"][1:]
                 if step["id"] not in finished and set(step["depends_on"]) <= finished]
         return ([step["id"] for step in rows if step["approve"] != "owner"],
@@ -420,15 +451,22 @@ class Journal:
             results.extend(self.game.validate(self.root, task, data))
         checked = None
         if not failed and step.get("program") is not None:
-            if stored is None:
+            if stored is None or step["program"] in programs.PURE:
                 checked = programs.run_program(self, step, task, results)
             else:
-                # Replaying judges from what was recorded; the files the check read are
-                # compared by digest in _earliest_stale, so a change there makes the node outdated.
+                # Replaying live-file programs judges from what was recorded; the files the check
+                # read are compared by digest instead of making the record unreadable.
                 checked = stored.get("program")
                 require(isinstance(checked, dict) and checked.get("program") == step["program"]
                         and type(checked.get("counted")) is int
-                        and isinstance(checked.get("reads"), list),
+                        and isinstance(checked.get("reads"), list)
+                        and all(isinstance(row, dict) and isinstance(row.get("path"), str)
+                                and (row.get("sha256") is None or (
+                                    isinstance(row.get("sha256"), str) and len(row["sha256"]) == 64
+                                    and not set(row["sha256"]) - set("0123456789abcdef")))
+                                for row in checked["reads"])
+                        and [row["path"] for row in checked["reads"]] == programs.read_paths(
+                            self, step, results),
                         "the check of this node was not recorded")
         counted = checked["counted"] if checked else None
         if step["id"] == "target" and not failed:
@@ -493,6 +531,31 @@ class Journal:
                         and judgment["output_hash"] in done_hashes):
                     del self.done[key]
 
+    def _profile_changed(self, prior, current):
+        old = next(out for out in prior["outputs"] if out["role"] == "project_profile")
+        new = next(out for out in current["outputs"] if out["role"] == "project_profile")
+        if old["sha256"] == new["sha256"]:
+            return False
+        return read(local(self.root, old["path"])) != read(local(self.root, new["path"]))
+
+    def _drop_after(self, step_id):
+        downstream = {step_id}
+        changed = True
+        while changed:
+            changed = False
+            for step in self.path["steps"]:
+                if step["id"] not in downstream and set(step["depends_on"]) & downstream:
+                    downstream.add(step["id"])
+                    changed = True
+        downstream.discard(step_id)
+        self.done = {k: v for k, v in self.done.items() if k[0] not in downstream}
+        self.rounds = {k: v for k, v in self.rounds.items() if k[0] not in downstream}
+        self.fails = {k: v for k, v in self.fails.items() if k[0] not in downstream}
+        if "split" in downstream:
+            self.parts = []
+        if "slices" in downstream:
+            self.slices = []
+
     def finish(self, step, part, result):
         key = (step["id"], part)
         self.pending = None
@@ -510,6 +573,12 @@ class Journal:
                 self.parts = result["parts"]
             if key == ("slices", None):
                 self.slices = result["slices"]
+            if (self._prior_profile is not None
+                    and key == (self._prior_profile["step"], self._prior_profile["part"])):
+                prior = self._prior_profile
+                self._prior_profile = None
+                if self._profile_changed(prior, result):
+                    self._drop_after(key[0])
 
     def _check_finding_proofs(self):
         remaining = []
@@ -540,6 +609,18 @@ class Journal:
                 if not self.outdated:
                     self.outdated = (("finding", finding["id"]), "finding proof changed")
 
+    def _check_profile_reads(self):
+        """While in progress, a changed repo-wide profile source redoes the profile node alone.
+        Once the owner accepts the item, repo-wide profile sources are history."""
+        if self.outdated or self.open or self._done_accepted():
+            return
+        for (step_id, part), ev in self.done.items():
+            if part is None and (ev.get("program") or {}).get("program") == "profile":
+                if any(not self.current_read(ref) for ref in ev["program"].get("reads", [])):
+                    self.outdated = ((step_id, None), "files it checked changed")
+                    self._profile_refresh = step_id
+                    return
+
     def replay(self):
         active_set = set(self.active)
         retained = [(i, self.events[i]) for i in range(self.since, len(self.events))
@@ -562,8 +643,14 @@ class Journal:
             require(self.due(), "extra events after acceptance")
             step, part = self.due()
             if self.pending is None:
-                require(event["event"] == "gather" and event["for_step"] == step["id"]
-                        and event["part"] == part, "gather missing or out of order")
+                if (event["event"] == "gather" and event["part"] is None
+                        and (event["for_step"], None) in self.done
+                        and self._step(event["for_step"]).get("program") == "profile"):
+                    step, part = self._step(event["for_step"]), None
+                    self._prior_profile = self.done.pop((step["id"], None))
+                else:
+                    require(event["event"] == "gather" and event["for_step"] == step["id"]
+                            and event["part"] == part, "gather missing or out of order")
                 if self.survey_misses(index):
                     # The survey missed work which its base holds: it is redone. Nothing
                     # recorded after it can be trusted to rest on the right context.
@@ -588,20 +675,35 @@ class Journal:
             self.finish(step, part, event)
         self._retain(retained, len(self.events))
         self._check_finding_proofs()
+        self._check_profile_reads()
 
     def observe(self, name):
         if self._sha is not None and name in self._sha:
             return self._sha[name]
         try:
-            digest_val = programs.fingerprint(self.root, name)
+            digest_val = sha(local(self.root, name))
         except (OSError, ValueError):
             digest_val = None
         if self._sha is not None:
             self._sha[name] = digest_val
         return digest_val
 
+    def observe_read(self, name):
+        if self._read_sha is not None and name in self._read_sha:
+            return self._read_sha[name]
+        try:
+            digest_val = programs.fingerprint(self.root, name)
+        except (OSError, ValueError):
+            digest_val = None
+        if self._read_sha is not None:
+            self._read_sha[name] = digest_val
+        return digest_val
+
     def current(self, ref):
         return self.observe(ref["path"]) == ref["sha256"]
+
+    def current_read(self, ref):
+        return self.observe_read(ref["path"]) == ref["sha256"]
 
     def restart(self, key):
         before = self.restart_before if self.restart_before is not None else self.starts[key]
@@ -665,9 +767,14 @@ class Journal:
                 events.append(self.event(event="reopen", id=finding["id"], evidence=new_ev,
                                          reason="finding proof changed"))
                 return self.append(*events).prepare(reviewed)
+        if self._profile_refresh is not None:
+            if self.pending is not None:
+                return self.append(self.event(event="restart", before=self.active[-1])).prepare(reviewed)
+            return self.gather((), None)
         if self.outdated:
             journal = self.append(self.restart(self.outdated[0]))
-            if self.changed_output and not journal.open and not journal.stale_findings:
+            if (self.changed_output and not journal.open and not journal.stale_findings
+                    and not journal._profile_refresh):
                 carry = reviewed or (journal._persisted_reviewed()
                                      if journal.due() and journal.due()[0]["id"] == "look" else ())
                 return journal.gather(carry, self.changed_output)

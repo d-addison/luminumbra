@@ -394,6 +394,38 @@ class CodeNodes(Documents):
         with self.assertRaisesRegex(ValueError, "supply the reason"):
             self.run_program("size", [self.put("job_size", dict(size="small", reason=""))])
 
+    def test_fingerprint_normalizes_crlf_for_text_preserves_binary_and_refuses_symlinks(self):
+        lf = self.root / "note.txt"
+        lf.write_bytes(b"line one\nline two\n")
+        expected = programs.fingerprint(self.root, "note.txt")
+        self.assertEqual(expected, sha(lf))
+        lf.write_bytes(b"line one\r\nline two\r\n")
+        self.assertEqual(programs.fingerprint(self.root, "note.txt"), expected)
+        # Folder fingerprint also matches across LF and CRLF text files.
+        folder = self.root / "hdr"
+        folder.mkdir()
+        (folder / "a.h").write_bytes(b"int a = 1;\n")
+        folder_lf = programs.fingerprint(self.root, "hdr")
+        (folder / "a.h").write_bytes(b"int a = 1;\r\n")
+        self.assertEqual(programs.fingerprint(self.root, "hdr"), folder_lf)
+        # Binary files keep exact byte digests (CRLF bytes are never stripped).
+        raw = self.root / "blob.bin"
+        raw.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01")
+        bin_crlf = programs.fingerprint(self.root, "blob.bin")
+        self.assertEqual(bin_crlf, sha(raw))
+        raw.write_bytes(b"\x89PNG\n\x1a\n\x00\x01")
+        self.assertNotEqual(programs.fingerprint(self.root, "blob.bin"), bin_crlf)
+        # Symlinked parent directory outside root is refused (returns None).
+        outside = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, outside, True)
+        (outside / "secret.txt").write_text("outside\n", encoding="utf-8")
+        try:
+            (self.root / "lnk").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            return
+        self.assertIsNone(programs.fingerprint(self.root, "lnk/secret.txt"))
+        self.assertIsNone(programs.fingerprint(self.root, "lnk"))
+
 
 class Profile(unittest.TestCase):
     def setUp(self):
