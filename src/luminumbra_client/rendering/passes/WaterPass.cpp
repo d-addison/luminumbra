@@ -213,10 +213,11 @@ WaterDrawStats WaterPass::execute(const RenderContext& ctx,
         draw_shader->setVec3(
             "u_sky_color",
             approximate_sky_reflection_color(ctx.sun.intensity, incident, ctx.sky_ambient_color));
-        draw_shader->setVec3("u_shallow_color", glm::vec3(0.10, 0.40, 0.38));
-        draw_shader->setVec3("u_deep_color", glm::vec3(0.02, 0.15, 0.25));
-        draw_shader->setFloat("u_water_depth_scaler", 0.2f);
-        draw_shader->setFloat("u_reflection_power", 0.7f);
+        // The far sheet uses the same tints and reflection gain in lighting_pass.frag.
+        draw_shader->setVec3("u_shallow_color", glm::vec3(0.06, 0.16, 0.13));
+        draw_shader->setVec3("u_deep_color", glm::vec3(0.015, 0.065, 0.095));
+        draw_shader->setFloat("u_water_depth_scaler", 0.45f);
+        draw_shader->setFloat("u_reflection_power", 0.92f);
     };
     const auto attribute = [](const WaterDrawItem& item) {
         if (auto* capture = GBufferDiagnosticCapture::Current()) {

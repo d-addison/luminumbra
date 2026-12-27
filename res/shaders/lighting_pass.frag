@@ -70,9 +70,9 @@ uniform vec3 u_aetherPolarityColorNeg = vec3(0.45, 0.30, 0.85); // Umbra pole
 uniform float u_snowCover = 0.0;
 
 // The colours WaterPass gives the live surface.
-const vec3 WATER_SHALLOW = vec3(0.10, 0.40, 0.38);
-const vec3 WATER_DEEP = vec3(0.02, 0.15, 0.25);
-const float WATER_REFLECTION = 0.7;
+const vec3 WATER_SHALLOW = vec3(0.06, 0.16, 0.13);
+const vec3 WATER_DEEP = vec3(0.015, 0.065, 0.095);
+const float WATER_REFLECTION = 0.92;
 
 // G-Buffer decoding functions
 vec2 octWrap(vec2 v) {

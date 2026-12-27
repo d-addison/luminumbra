@@ -622,6 +622,70 @@ TEST(WaterMotionGl, GerstnerWaveDisplacementAndCameraMotionMatchCpuReference) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(WaterMotionGl, ElevatedWaterKeepsItsSilhouetteAndMotionInStep) {
+    luminumbra_shieldrt::HiddenGlContext context("water-inland-swell");
+    ASSERT_TRUE(context.ready()) << context.error();
+    constexpr int size = 128;
+    WaterMotionFixtureHost host(size, size);
+    host.UploadMesh({-.25f, 0, -.25f, -.25f, 0, .25f, .25f, 0, .25f, .25f, 0, -.25f},
+                    {0, 1, 2, 0, 2, 3});
+
+    // Move the camera and the sheet together. Only the model translation changes
+    // the water level, so a fade based on chunk-local Y would give identical waves.
+    const auto projection = ReversedZOrtho(.5f, .5f, 10.f);
+    float ocean_motion = 0;
+    for (const float level : {0.f, .5f, 16.f}) {
+        SCOPED_TRACE(level);
+        const glm::vec3 center(0, level, 0);
+        const Camera camera(center + glm::vec3(0, 3, 4));
+        const auto view = glm::lookAt(camera.Position, center, glm::vec3(0, 1, 0));
+        const auto vp = projection * view;
+        auto input = host.BaseInput();
+        input.draw_items.front().model = glm::translate(glm::mat4(1), center);
+        float rise = 0;
+        for (const float time : {0.f, 1.f}) {
+            host.ClearTargets(0.f);
+            const auto ctx =
+                host.BaseContext(camera, view, projection, projection, vp, time, 0.f, true);
+            ASSERT_EQ(host.water.execute(ctx, input, camera, true).water_draws, 1u);
+            ASSERT_TRUE(host.water.motion_written());
+            const auto& mask = host.water.visibility_mask();
+            ASSERT_TRUE(mask.valid());
+            ASSERT_EQ(mask.width, size);
+            ASSERT_EQ(mask.height, size);
+            // Read the actual silhouette from the colour pass, in bottom-up rows.
+            float sum = 0;
+            int count = 0;
+            for (int y = 0; y < size; ++y) {
+                if (mask.pixels[static_cast<std::size_t>(y * size + size / 2)]) {
+                    sum += static_cast<float>(y);
+                    ++count;
+                }
+            }
+            ASSERT_GT(count, 0);
+            rise += (time == 0.f ? -sum : sum) / static_cast<float>(count);
+        }
+        const auto& gbuf = host.gbuffer.gbuffer();
+        const auto motion = ReadMotionTopDown(RenderProbe::Name(gbuf, gbuf.motion()), size, size);
+        const float dy = motion[(size / 2) * size + size / 2].y;
+        const WaterMotionParameters params{.unjittered_view_proj = vp,
+                                           .prev_view_proj = vp,
+                                           .time_seconds = 1.f,
+                                           .history_valid = true};
+        const auto expected = WaterMotionNdcToPixels(
+            ComputeWaterMotionNdc(center, glm::vec2(0), params), {size, size});
+        EXPECT_NEAR(dy, expected.y, .35f);
+        EXPECT_NEAR(rise, dy, 1.f) << "motion vectors left the visible surface";
+        if (level == 0.f) {
+            ASSERT_GT(dy, 6.f) << "the sea lost its swell";
+            ocean_motion = dy;
+        } else {
+            EXPECT_NEAR(dy / ocean_motion, level == .5f ? .59f : .18f, .04f);
+        }
+    }
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 // The ripples were sums of sines. From any height they drew evenly spaced bands across
 // the river. A band is light that changes along one direction and not across it.
 TEST(WaterMotionGl, RipplesDrawNoBandsAcrossTheWater) {
