@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -42,6 +43,15 @@ protected:
     std::vector<body::BodyEdge> Seal() {
         ++tick;
         return capture.Seal({1, body::BodyKey{body::BodyKind::Avatar, 7, 1}, 1, tick, tick}).edges;
+    }
+    static BodyHandsView Holds(std::uint32_t grab,
+                               std::uint32_t charge = 0,
+                               std::uint64_t item = 5,
+                               std::optional<std::uint32_t> local_grab = std::nullopt) {
+        BodyHandsView view{kHands, true, grab, charge};
+        view.local_grab = local_grab;
+        view.object = luminumbra::game::GroundItemKey(item);
+        return view;
     }
     static std::vector<body::BodyEdge> Only(std::vector<body::BodyEdge> edges, std::uint8_t space) {
         std::erase_if(edges, [&](const auto& edge) { return edge.verb_namespace != space; });
@@ -110,7 +120,7 @@ TEST_F(BodyHandsInputTest, DisconnectClosesThePadsTapGrabAfterRelease) {
     const auto start = Seal();
     ASSERT_EQ(start.size(), 1u);
     ASSERT_EQ(start.front().verb, body::verbs::kGrab);
-    capture.SetHands({kHands, true, start.front().sequence, 0});
+    capture.SetHands(Holds(start.front().sequence));
     frame.held.reset();
     frame.pressed.reset();
     capture.OnGamepadFrame(frame, 0.016);
@@ -217,7 +227,7 @@ TEST_F(BodyHandsInputTest, DisconnectDoesNotDropPackReplacementAfterPadsItemWasS
     const auto first = Seal();
     ASSERT_EQ(first.size(), 1u);
     ASSERT_EQ(first.front().verb, body::verbs::kGrab);
-    capture.SetHands({kHands, true, first.front().sequence, 0});
+    capture.SetHands(Holds(first.front().sequence));
 
     frame.held.reset();
     frame.pressed.reset();
@@ -226,7 +236,7 @@ TEST_F(BodyHandsInputTest, DisconnectDoesNotDropPackReplacementAfterPadsItemWasS
 
     // Stow item A, then take item B from the pack (which assigns kHeldBeforeFirstPress).
     capture.SetHands({kHands, false, 0, 0});
-    capture.SetHands({kHands, true, body::kHeldBeforeFirstPress, 0});
+    capture.SetHands(Holds(body::kHeldBeforeFirstPress, 0, 9));
     capture.OnGamepadFrame({}, 0.016);
     EXPECT_TRUE(Seal().empty());
 
@@ -239,12 +249,12 @@ TEST_F(BodyHandsInputTest, DisconnectDoesNotDropPackReplacementAfterPadsItemWasS
     const auto down =
         std::ranges::find(second, body::EdgeDirection::Down, &body::BodyEdge::direction);
     ASSERT_NE(down, second.end());
-    capture.SetHands({kHands, true, 77, 0, down->sequence, std::nullopt});
+    capture.SetHands(Holds(77, 0, 5, down->sequence));
     frame.held.reset();
     frame.pressed.reset();
     capture.OnGamepadFrame(frame, 0.016);
     ASSERT_TRUE(Seal().empty());
-    capture.SetHands({kHands, true, body::kHeldBeforeFirstPress, 0, 0u, std::nullopt});
+    capture.SetHands(Holds(body::kHeldBeforeFirstPress, 0, 9, 0u));
     capture.OnGamepadFrame({}, 0.016);
     EXPECT_TRUE(Seal().empty());
 }
@@ -258,7 +268,7 @@ TEST_F(BodyHandsInputTest, WithdrawingPendingDropKeepsPadsSealedGrabOwnership) {
     const auto start = Seal();
     ASSERT_EQ(start.size(), 1u);
     ASSERT_EQ(start.front().verb, body::verbs::kGrab);
-    capture.SetHands({kHands, true, start.front().sequence, 0});
+    capture.SetHands(Holds(start.front().sequence));
 
     frame.held.reset();
     frame.pressed.reset();
@@ -278,7 +288,7 @@ TEST_F(BodyHandsInputTest, WithdrawingPendingDropKeepsPadsSealedGrabOwnership) {
     ASSERT_TRUE(Seal().empty());
 
     capture.OnGate({true, 3});
-    capture.SetHands({kHands, true, start.front().sequence, 0});
+    capture.SetHands(Holds(start.front().sequence));
     capture.OnGamepadFrame({}, 0.016);
     const auto end = Seal();
     ASSERT_EQ(end.size(), 1u);
@@ -395,5 +405,109 @@ TEST_F(BodyHandsInputTest, ARestoredItemKeepsLaterNumbersAhead) {
     ASSERT_EQ(drop.size(), 1u);
     EXPECT_EQ(drop[0].addressed, 900u);
     EXPECT_GT(drop[0].sequence, 900u);
+}
+// What losing the pad may close, as one table: only the grab the pad took, while the hands still
+// hold the item that Down took. Every row starts from a fresh capture, so the pad's Down is
+// edge 1, which is also the number a pack transfer hands out (kHeldBeforeFirstPress).
+TEST(BodyHandsOwnership, LosingThePadClosesOnlyTheGrabItTook) {
+    constexpr std::uint32_t kOwn = 0xFFFFFF00u; // the number of the Down itself
+    constexpr std::uint64_t kTaken = 5;         // the item the Down asked for
+    constexpr std::uint64_t kOther = 9;
+    struct Hands {
+        bool holding = false;
+        std::uint32_t grab = 0;
+        std::uint64_t item = 0;
+        std::optional<std::uint32_t> local_grab = std::nullopt;
+    };
+    struct Row {
+        const char* name;
+        InputDevice owner;
+        std::vector<Hands> shown; // what the hands showed, one SetHands each, in order
+        bool closes;
+    };
+    const std::vector<Row> rows = {
+        {"pending, never shown", InputDevice::Pad, {}, true},
+        {"confirmed, same item", InputDevice::Pad, {{true, kOwn, kTaken}}, true},
+        {"confirmed, then empty", InputDevice::Pad, {{true, kOwn, kTaken}, {}}, false},
+        {"confirmed, then pack item with the oldest number across a skipped empty tick",
+         InputDevice::Pad,
+         {{true, kOwn, kTaken}, {true, body::kHeldBeforeFirstPress, kOther}},
+         false},
+        {"pending, then pack item with the oldest number",
+         InputDevice::Pad,
+         {{true, body::kHeldBeforeFirstPress, kOther}},
+         false},
+        {"confirmed, then the same item under another number",
+         InputDevice::Pad,
+         {{true, kOwn, kTaken}, {true, 500, kTaken}},
+         false},
+        {"remote pending, number mapped to the Down",
+         InputDevice::Pad,
+         {{true, 77, kTaken, kOwn}},
+         true},
+        {"remote confirmed",
+         InputDevice::Pad,
+         {{true, 77, kTaken, kOwn}, {true, 77, kTaken, kOwn}},
+         true},
+        {"remote pending, number never mapped", InputDevice::Pad, {{true, 77, kTaken, 0u}}, false},
+        {"remote confirmed, then another host number",
+         InputDevice::Pad,
+         {{true, 77, kTaken, kOwn}, {true, 78, kTaken, 0u}},
+         false},
+        {"a keyboard grab", InputDevice::Keyboard, {{true, kOwn, kTaken}}, false},
+    };
+    for (const Row& row : rows) {
+        SCOPED_TRACE(row.name);
+        BodyBindingConfig config;
+        config.tap_hands = true;
+        BodyCapture capture(config);
+        capture.OnFocus(true);
+        capture.OnGate({true, 1});
+        capture.SetHands({.module = kHands});
+        capture.SetTarget(luminumbra::game::GroundItemKey(kTaken), std::nullopt);
+        Input::GamepadFrame frame;
+        frame.connected = true;
+        capture.OnGamepadFrame(frame, 0.016);
+        if (row.owner == InputDevice::Pad) {
+            frame.held.set(static_cast<std::size_t>(InputAction::Grab));
+            frame.pressed = frame.held;
+            capture.OnGamepadFrame(frame, 0.016);
+            frame.held.reset();
+            frame.pressed.reset();
+            capture.OnGamepadFrame(frame, 0.016);
+        } else {
+            capture.OnKey(GLFW_KEY_5, GLFW_PRESS);
+            capture.OnKey(GLFW_KEY_5, GLFW_RELEASE);
+        }
+        std::uint32_t tick = 0;
+        const auto seal = [&] {
+            ++tick;
+            return capture.Seal({1, body::BodyKey{body::BodyKind::Avatar, 7, 1}, 1, tick, tick})
+                .edges;
+        };
+        const auto taken = seal();
+        ASSERT_EQ(taken.size(), 1u);
+        ASSERT_EQ(taken.front().verb, body::verbs::kGrab);
+        ASSERT_EQ(taken.front().sequence, body::kHeldBeforeFirstPress);
+        const auto number = [&](std::uint32_t value) {
+            return value == kOwn ? taken.front().sequence : value;
+        };
+        for (const Hands& shown : row.shown) {
+            BodyHandsView view{kHands, shown.holding, number(shown.grab), 0};
+            if (shown.local_grab)
+                view.local_grab = number(*shown.local_grab);
+            if (shown.holding)
+                view.object = luminumbra::game::GroundItemKey(shown.item);
+            capture.SetHands(view);
+        }
+        capture.OnGamepadFrame({}, 0.016); // the pad is gone
+        const auto after = seal();
+        const bool closed = std::ranges::any_of(after, [](const body::BodyEdge& edge) {
+            return edge.verb_namespace == body::verbs::kHandling &&
+                   edge.verb == body::verbs::kGrab && edge.direction == body::EdgeDirection::Up;
+        });
+        EXPECT_EQ(closed, row.closes);
+        EXPECT_EQ(after.size(), row.closes ? 1u : 0u);
+    }
 }
 } // namespace

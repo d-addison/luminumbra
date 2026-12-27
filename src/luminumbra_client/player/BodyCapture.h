@@ -23,6 +23,21 @@
 //  * A rebind releases the keyboard; a pad disconnect releases the pad. Neither withdraws
 //    edges that were already captured.
 //
+// What a cancellation or a lost device may act on (tap_hands). It acts on the grab or charge
+// its own press made, never on a later one:
+//
+//  * Grab (BodyCapture::ReconcileGrab): losing the pad closes only a grab the pad took, with
+//    one Up, and only while the hands still hold the item that Down took. That is the same
+//    host grab number and the same item, or, before the hands show it, the pending Down.
+//    This holds for a solo body and for a remote host (numbers tied back through
+//    BodyHandsView::local_grab), for a pack transfer (oldest number, other item), for a
+//    pending Down (an unsealed one is withdrawn with its owner entry) and for a sealed Down
+//    whose item has left. A keyboard or mouse grab is never closed by a pad. Putting down is
+//    always an edge addressed to the host's grab number.
+//  * Throw: a lost device, a closed gate or a menu cancels the charge its own Throw Down began
+//    (matched by capture-local or host number), never a later charge; the cancel is an edge
+//    addressed to the host's charge number.
+//
 // Capacity excess is refused visibly (Refused feedback, EdgeReason::Overflow); nothing is
 // evicted. Free camera and farming stay with their local owners: those
 // actions have no body meaning.
@@ -79,6 +94,9 @@ struct BodyHandsView {
     // Empty means host and capture share the same numbering; 0 means an unmapped remote edge.
     std::optional<std::uint32_t> local_grab = std::nullopt;
     std::optional<std::uint32_t> local_charge = std::nullopt;
+    // The held item (invalid when the hands are empty). A grab is told apart from a later one
+    // by its edge number and by this item, because a pack transfer reuses the oldest number.
+    luminumbra::body::BodyKey object;
 };
 
 class BodyCapture {
@@ -153,10 +171,14 @@ private:
         InputAction action = InputAction::Count;
     };
 
+    // A hold whose Down left and whose Up has not. For a tap grab it stays open while the item
+    // is carried. `device` is what may close it when that device is lost; it is retired
+    // (ReconcileGrab) as soon as the hands stop holding the item this Down took.
     struct OpenHold {
-        // Device ownership is retired once a confirmed tap-grabbed item leaves the hands.
         std::optional<InputDevice> device = std::nullopt;
-        std::uint32_t sequence = 0;
+        std::uint32_t sequence = 0; // capture-local Down sequence
+        std::optional<luminumbra::body::BodyKey> object = std::nullopt; // what the Down asked for
+        std::uint32_t host_grab = 0; // the host's number for it once the hands show it
     };
 
     struct HeldThrow {
@@ -174,6 +196,7 @@ private:
     void PressGrab(const BodyMotion& motion, InputDevice source);
     void EmitHand(InputAction action, luminumbra::body::HandVerb verb, std::uint32_t addressed);
     void CancelThrow(std::uint32_t sequence, std::uint32_t host_charge = 0);
+    void ReconcileGrab();
     void Neutralize(Scope scope, bool withdraw);
     void Feedback(BodyCaptureFeedbackKind kind,
                   InputAction action,
@@ -185,7 +208,6 @@ private:
     std::optional<luminumbra::body::BodyKey> m_target;
     std::optional<std::uint32_t> m_seat;
     BodyHandsView m_hands;
-    std::uint32_t m_confirmedGrab = 0; // host grab sequence once confirmed for the open tap-grab
     std::optional<HeldThrow> m_heldThrow;
     std::uint32_t m_cancelThrowsThrough = 0;      // withdraw cancels capture-local throws <= this
     std::vector<std::uint32_t> m_cancelledThrows; // capture-local Throw Down sequences

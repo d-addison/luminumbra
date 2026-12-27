@@ -81,22 +81,7 @@ void BodyCapture::SetHands(const BodyHandsView& hands) {
     if (!m_config.tap_hands)
         return;
 
-    const auto grab_index = static_cast<std::size_t>(InputAction::Grab);
-    if (m_open[grab_index] && m_open[grab_index]->device) {
-        if (m_confirmedGrab != 0) {
-            if (!hands.holding || hands.grab != m_confirmedGrab) {
-                m_open[grab_index]->device.reset();
-                m_confirmedGrab = 0;
-            }
-        } else if (hands.holding && hands.grab != 0) {
-            const std::uint32_t local_grab = hands.local_grab.value_or(hands.grab);
-            if (local_grab == m_open[grab_index]->sequence) {
-                m_confirmedGrab = hands.grab;
-            } else {
-                m_open[grab_index]->device.reset();
-            }
-        }
-    }
+    ReconcileGrab();
 
     if (m_endedCharge != 0 && (!hands.holding || hands.charge != m_endedCharge)) {
         std::erase(m_cancelledHostCharges, m_endedCharge);
@@ -139,6 +124,38 @@ void BodyCapture::SetHands(const BodyHandsView& hands) {
     EmitHand(InputAction::Throw,
              cancelled ? body::HandVerb::CancelCharge : body::HandVerb::Release,
              hands.charge);
+}
+
+// The one rule for what losing a device may close. A pad that took an item owns that grab, and
+// only that grab, for as long as the hands hold the item that Down took:
+//  * pending (the hands have not shown the item yet): the grab is still the pad's;
+//  * confirmed: the hands must still show the host's grab number AND the item the Down asked
+//    for. The number alone is not enough, because a pack transfer takes the oldest number and a
+//    remote poll can skip the tick in which the hands were empty;
+//  * a remote host's number is tied back to the Down through the host's renumbering. A number
+//    that was never mapped belongs to nobody here.
+// Once the item is not the one this Down took, the device no longer owns anything.
+void BodyCapture::ReconcileGrab() {
+    if (!m_config.tap_hands)
+        return;
+    auto& open = m_open[static_cast<std::size_t>(InputAction::Grab)];
+    if (!open || !open->device)
+        return;
+    const BodyHandsView& hands = m_hands;
+    const bool same_item = !open->object || *open->object == hands.object;
+    bool owned = true;
+    if (open->host_grab != 0) {
+        owned = hands.holding && hands.grab == open->host_grab && same_item;
+    } else if (hands.holding && hands.grab != 0) {
+        const std::uint32_t local_grab = hands.local_grab.value_or(hands.grab);
+        owned = local_grab == open->sequence && same_item;
+        if (owned)
+            open->host_grab = hands.grab;
+    }
+    if (!owned) {
+        open->device.reset();
+        open->host_grab = 0;
+    }
 }
 
 void BodyCapture::EmitHand(InputAction action, body::HandVerb verb, std::uint32_t addressed) {
@@ -351,9 +368,8 @@ void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion, InputDe
     if (spec->channel != body::VerbChannel::Control)
         m_lastDown = edge->sequence;
     if (spec->hold) {
-        m_open[static_cast<std::size_t>(action)] = OpenHold{source, edge->sequence};
-        if (action == InputAction::Grab)
-            m_confirmedGrab = 0;
+        m_open[static_cast<std::size_t>(action)] =
+            OpenHold{source, edge->sequence, edge->target, 0};
     }
     if (action == InputAction::Throw && !m_heldThrow &&
         m_latch.OwnedBy(source).test(static_cast<std::size_t>(InputAction::Throw))) {
@@ -367,8 +383,6 @@ void BodyCapture::EmitUp(InputAction action, const BodyMotion& motion) {
     if (!m_open[index])
         return;
     m_open[index].reset();
-    if (action == InputAction::Grab)
-        m_confirmedGrab = 0;
     std::optional<body::BodyEdge> edge = MakeBodyEdge(action, body::EdgeDirection::Up, motion);
     if (!edge)
         return;
@@ -392,11 +406,8 @@ void BodyCapture::Neutralize(Scope scope, bool withdraw) {
                 const body::VerbSpec* spec = module_edge ? nullptr : BodyVerbSpec(queued.action);
                 if (spec && spec->hold) {
                     ++withdrawn[index];
-                    if (m_open[index] && m_open[index]->sequence == queued.edge.sequence) {
+                    if (m_open[index] && m_open[index]->sequence == queued.edge.sequence)
                         m_open[index].reset();
-                        if (queued.action == InputAction::Grab)
-                            m_confirmedGrab = 0;
-                    }
                 }
                 if (!module_edge && queued.action == InputAction::Throw) {
                     std::erase(m_cancelledThrows, queued.edge.sequence);

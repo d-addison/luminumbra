@@ -763,6 +763,7 @@ TEST(BodyHostCutover, RemoteThrowCancelSurvivesKeyboardTapWithRenumberedEdges) {
 
     remote.polls.clear();
     hands.charge = 41;
+    hands.ticks = 1; // a charge always has its ticks
     ASSERT_NO_FATAL_FAILURE(step());
 
     std::vector<body::BodyEdge> module_edges;

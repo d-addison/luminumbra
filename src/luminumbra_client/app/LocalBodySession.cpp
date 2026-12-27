@@ -340,6 +340,7 @@ void LocalBodySession::Reach(const body::BodyState& state) {
     if (!feature || !body::BodyHands::Read(*m_policy->profile, state, hands))
         return;
     BodyHandsView view{feature->module, hands.object.valid(), hands.grab, hands.charge};
+    view.object = hands.object;
     if (m_remote) {
         const auto local_for = [&](std::uint32_t remote_seq) -> std::optional<std::uint32_t> {
             if (remote_seq == 0)
