@@ -5,6 +5,7 @@
 #include "luminumbra_common/components/GrazeableComponent.h"
 #include "luminumbra_common/core/CaptureContentPaths.h"
 #include "luminumbra_common/core/IntegerPrimitives.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/systems/PlantProcgen.h"
 #include "luminumbra_common/world/PlantCondition.h"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <exception>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -63,6 +65,7 @@ bool PlantVisuals::load(const std::filesystem::path& scatterSet) {
         lifeStages = std::move(rules);
         variants.clear();
         stageVariants.clear();
+        drop_plans();
         growing.clear();
         growthStreamsStale = false;
         return true;
@@ -140,10 +143,45 @@ void PlantVisuals::bind_variants(const WorldContentKit& kit,
     }
     variants = std::move(candidate);
     stageVariants = std::move(stageCandidate);
+    drop_plans();
     growing.clear();
     growthStreamsStale = false;
     for (auto& [id, plant] : applied)
         plant.previousLod = -1;
+}
+
+void PlantVisuals::PlanJob::Run(void* payload) {
+    auto& job = *static_cast<PlanJob*>(payload);
+    // A plan that nobody waits for any more is not made.
+    if (!job.cancelled.load(std::memory_order_acquire)) {
+        try {
+            std::vector<glm::vec3> incoming(job.next.vertices.size());
+            for (std::size_t i = 0; i < incoming.size(); ++i)
+                incoming[i] = job.next.vertices[i].pos;
+            static const std::vector<float> none;
+            job.plan = GrowthMotion::PlanGrowth(job.pose,
+                                                job.outgoingOrder,
+                                                incoming,
+                                                job.next.growthOrder ? *job.next.growthOrder : none,
+                                                job.backward,
+                                                job.next.scale);
+            job.computed = true;
+        } catch (const std::exception&) {
+            job.computed = false; // the plant takes its new model at once
+        }
+    }
+    job.finished.store(true, std::memory_order_release);
+}
+
+bool PlantVisuals::plan_finished(std::uint64_t plantId) const {
+    const auto ticket = planning.find(plantId);
+    return ticket != planning.end() && ticket->second.job->finished.load(std::memory_order_acquire);
+}
+
+void PlantVisuals::drop_plans() {
+    for (auto& [id, ticket] : planning)
+        ticket.job->cancelled.store(true, std::memory_order_release);
+    planning.clear();
 }
 
 namespace {
@@ -435,12 +473,11 @@ struct GrowthContext {
     float dt = -1.f;
     const glm::vec3* camera = nullptr;
     bool kernel = false;
-    // Points left to match this frame. A standalone host check measured 1.1 ms
-    // for 2000 points and 6.5 ms for 8000 (not in the game, not for every plant
-    // size). The frame budget keeps the main-thread cost near the first figure.
-    // A plant that does not fit in what is left waits for the next frame.
-    mutable std::size_t* budget = nullptr;
 };
+
+// Largest number of queued jobs the pool may hold when a plan is added. Past
+// it the plant takes its new model at once instead of waiting for the pool.
+constexpr std::size_t kPlanQueueLimit = 64;
 
 // Whether the new model has the same points as the one drawn, so a change of
 // stage has nothing to move. A colour change alone is not growth.
@@ -468,18 +505,30 @@ bool Withers(std::uint16_t from, std::uint16_t to) {
 }
 
 enum class GrowthStart {
-    Settled,
-    Wait
+    Settled, // the new model is shown now, with or without a growth
+    Planned  // the plan is being made: the plant keeps its old model
 };
+
+// Whether a change of this plant may be played as growth now.
+bool CanPlay(const PlantVisuals& visuals,
+             const PlantSnapshot& plant,
+             const GrowthContext& context) {
+    const bool near = context.camera && glm::distance(*context.camera, plant.position) <=
+                                            visuals.lifeStages.animateWithinMetres;
+    const bool room = visuals.growing.contains(plant.id) ||
+                      visuals.growing.size() < Rendering::Rhi::PlantDraw::kMaxChanges;
+    return context.dt >= 0.f && context.kernel && near && room && visuals.jobs;
+}
 
 // Starts, keeps or ends the growth of one plant whose model is replaced. The
 // pose on screen (the old model, or its growth in progress) is where the new
-// model's points start, so a stage change never jumps. `Wait` means the plant
-// should be tried again next frame, with the old model still in place.
+// model's points start, so a stage change never jumps. The matching is not done
+// here: it goes to a job with copies of what it needs, and the plant keeps its
+// old model until the plan is ready (`Planned`).
 GrowthStart BeginGrowth(PlantVisuals& visuals,
                         const PlantSnapshot& plant,
                         const PlantVisuals::LiveMesh& old,
-                        const PlantVisuals::LiveMesh& next,
+                        PlantVisuals::LiveMesh& next,
                         const GrowthContext& context) {
     namespace M = GrowthMotion;
     auto& growing = visuals.growing;
@@ -500,68 +549,110 @@ GrowthStart BeginGrowth(PlantVisuals& visuals,
     // change that is already playing goes on towards the same points.
     if (SamePoints(old, next))
         return sameModel || !had ? GrowthStart::Settled : stop();
-    const bool near = context.camera && glm::distance(*context.camera, plant.position) <=
-                                            visuals.lifeStages.animateWithinMetres;
-    const bool room = had || growing.size() < Rendering::Rhi::PlantDraw::kMaxChanges;
-    const bool eligible = context.dt >= 0.f && context.kernel && near && room && context.budget &&
-                          !old.vertices.empty() && !next.vertices.empty() &&
+    const bool eligible = CanPlay(visuals, plant, context) && !old.vertices.empty() &&
+                          !next.vertices.empty() &&
                           (!had || current->second.order.size() == old.vertices.size());
     if (!eligible)
         return stop();
-    // The match costs by the larger of the two models. A plant larger than a
-    // whole frame's budget would never fit, so it shows at once. One that fits
-    // a fresh frame but not what is left waits.
-    const auto cost = std::max(old.vertices.size(), next.vertices.size());
-    if (cost > PlantVisuals::kGrowthMatchBudget)
-        return stop();
-    if (cost > *context.budget)
-        return GrowthStart::Wait;
-    *context.budget -= cost;
+    if (visuals.planning.size() >= PlantVisuals::kPlansInFlight)
+        return GrowthStart::Planned; // all slots are taken; the plant is tried again
     const auto* before = had ? &current->second : nullptr;
     const auto count = old.vertices.size();
-    std::vector<glm::vec3> pose(count), local(count);
+    auto job = std::make_shared<PlantVisuals::PlanJob>();
+    job->pose.resize(count);
+    std::vector<glm::vec3> local(count);
     const glm::vec3 shift = old.root - next.root;
     for (std::size_t i = 0; i < count; ++i) {
         local[i] = old.vertices[i].pos;
-        pose[i] = (before ? M::Pose(local[i],
-                                    before->start.empty() ? M::CollapsedStart(local[i])
-                                                          : M::UnpackStart(before->start[i]),
-                                    before->order[i],
-                                    before->progress,
-                                    glm::vec3(0),
-                                    old.scale)
-                          : local[i] * old.scale) +
-                  shift;
+        job->pose[i] = (before ? M::Pose(local[i],
+                                         before->start.empty() ? M::CollapsedStart(local[i])
+                                                               : M::UnpackStart(before->start[i]),
+                                         before->order[i],
+                                         before->progress,
+                                         glm::vec3(0),
+                                         old.scale)
+                               : local[i] * old.scale) +
+                       shift;
     }
-    std::vector<float> outgoingOrder;
     if (before)
-        outgoingOrder = before->order;
+        job->outgoingOrder = before->order;
     else if (old.growthOrder && old.growthOrder->size() == count)
-        outgoingOrder = *old.growthOrder;
+        job->outgoingOrder = *old.growthOrder;
     else
-        outgoingOrder = M::HeightOrder(local);
-    std::vector<glm::vec3> incoming(next.vertices.size());
-    for (std::size_t i = 0; i < incoming.size(); ++i)
-        incoming[i] = next.vertices[i].pos;
-    static const std::vector<float> none;
-    auto plan = M::PlanGrowth(pose,
-                              outgoingOrder,
-                              incoming,
-                              next.growthOrder ? *next.growthOrder : none,
-                              Withers(old.stageKey, next.stageKey),
-                              next.scale);
+        job->outgoingOrder = M::HeightOrder(local);
+    job->backward = Withers(old.stageKey, next.stageKey);
+    const auto target = next.signature;
+    job->next = std::move(next);
+    if (!visuals.jobs->try_dispatch(PlantVisuals::PlanJob::Run, job, kPlanQueueLimit)) {
+        // The pool is full or closed: show the new model at once.
+        next = std::move(job->next);
+        return stop();
+    }
+    visuals.planning.insert_or_assign(plant.id,
+                                      PlantVisuals::PlanTicket{job, old.signature, target, had});
+    return GrowthStart::Planned;
+}
+
+enum class PlanState {
+    None,    // no plan for this change
+    Pending, // the plan is being made
+    Ready    // the plan is made and can be applied
+};
+
+// What the plan of this plant says about the change that the snapshot shows
+// now. A plan made for another change, or one that cannot play any more, is
+// dropped here, so the plant never takes it.
+PlanState CheckPlan(PlantVisuals& visuals,
+                    const PlantSnapshot& plant,
+                    const PlantVisuals::LiveMesh* old,
+                    std::uint64_t signature,
+                    const GrowthContext& context) {
+    const auto found = visuals.planning.find(plant.id);
+    if (found == visuals.planning.end())
+        return PlanState::None;
+    auto& ticket = found->second;
+    // The growth the plan started from must still be the one that plays.
+    const bool current = old && ticket.base == old->signature && ticket.target == signature &&
+                         ticket.grew == visuals.growing.contains(plant.id) &&
+                         CanPlay(visuals, plant, context);
+    if (!current) {
+        ticket.job->cancelled.store(true, std::memory_order_release);
+        visuals.planning.erase(found);
+        return PlanState::None;
+    }
+    return ticket.job->finished.load(std::memory_order_acquire) ? PlanState::Ready
+                                                                : PlanState::Pending;
+}
+
+// Takes the new model of a plant whose plan is ready, and starts its growth.
+PlantVisuals::LiveMesh TakePlan(PlantVisuals& visuals, const PlantSnapshot& plant) {
+    const auto ticket = visuals.planning.find(plant.id);
+    const auto job = std::move(ticket->second.job);
+    visuals.planning.erase(ticket);
+    auto next = std::move(job->next);
+    const auto current = visuals.growing.find(plant.id);
+    const bool valid = job->computed && job->plan.order.size() == next.vertices.size();
+    if (!valid) {
+        // No plan: the plant takes its new model at once.
+        if (current != visuals.growing.end()) {
+            visuals.growing.erase(current);
+            visuals.growthStreamsStale = true;
+        }
+        return next;
+    }
     PlantVisuals::Growth growth;
-    growth.order = std::move(plan.order);
-    growth.start = std::move(plan.start);
-    const auto life = static_cast<std::size_t>(next.stageKey >> 8);
-    growth.seconds = visuals.lifeStages.growSeconds[life];
-    growing.insert_or_assign(plant.id, std::move(growth));
+    growth.order = std::move(job->plan.order);
+    growth.start = std::move(job->plan.start);
+    growth.seconds = visuals.lifeStages.growSeconds[static_cast<std::size_t>(next.stageKey >> 8)];
+    visuals.growing.insert_or_assign(plant.id, std::move(growth));
     visuals.growthStreamsStale = true;
-    return GrowthStart::Settled;
+    return next;
 }
 
 // Merge in stable order, resuming at the first deferred ID. Reconcile against
 // this tick even when resuming so a harvested plant or stale band cannot return.
+// A plant whose plan is not ready is passed over, so it never holds up the ones
+// behind it.
 void ApplyChanges(PlantVisuals& visuals,
                   PlantProcgenPass& pass,
                   std::span<const PlantSnapshot> snapshot,
@@ -577,6 +668,11 @@ void ApplyChanges(PlantVisuals& visuals,
                     visuals.nextId = current->first;
                     return false;
                 }
+                if (const auto plan = visuals.planning.find(current->first);
+                    plan != visuals.planning.end()) {
+                    plan->second.job->cancelled.store(true, std::memory_order_release);
+                    visuals.planning.erase(plan);
+                }
                 if (visuals.growing.erase(current->first))
                     visuals.growthStreamsStale = true;
                 current = applied.erase(current);
@@ -586,6 +682,20 @@ void ApplyChanges(PlantVisuals& visuals,
             const auto shape = plant->shape();
             const auto signature = plant->signature(shape);
             const bool exists = current != end && current->first == plant->id;
+            const auto plan =
+                CheckPlan(visuals, *plant, exists ? &current->second : nullptr, signature, growth);
+            const bool rebuilt = exists && current->second.shape != shape;
+            // A plant that waits keeps its old model and costs nothing this frame.
+            if (plan == PlanState::Pending ||
+                (plan == PlanState::None && rebuilt &&
+                 visuals.planning.size() >= PlantVisuals::kPlansInFlight &&
+                 current->second.signature != signature &&
+                 current->second.stageKey != plant->stageKey() &&
+                 CanPlay(visuals, *plant, growth))) {
+                ++current;
+                ++plant;
+                continue;
+            }
             if (!exists || current->second.signature != signature) {
                 if (!pass.admit_plant_change()) {
                     visuals.nextId = plant->id;
@@ -602,13 +712,15 @@ void ApplyChanges(PlantVisuals& visuals,
                         mesh.root,
                         mesh.scale};
                 } else {
-                    auto next = Bake(*plant, shape);
-                    if (exists && BeginGrowth(visuals, *plant, current->second, next, growth) ==
-                                      GrowthStart::Wait) {
-                        // The old model stays up. This plant is the first one
-                        // of the next frame, which has the whole budget.
-                        visuals.nextId = plant->id;
-                        return false;
+                    auto next =
+                        plan == PlanState::Ready ? TakePlan(visuals, *plant) : Bake(*plant, shape);
+                    if (plan != PlanState::Ready && exists &&
+                        BeginGrowth(visuals, *plant, current->second, next, growth) ==
+                            GrowthStart::Planned) {
+                        // The old model stays up until the plan is ready.
+                        ++current;
+                        ++plant;
+                        continue;
                     }
                     applied.insert_or_assign(current, plant->id, std::move(next));
                     changes.rebuild = true;
@@ -706,8 +818,12 @@ void StepGrowth(ProcgenPlantState& state, PlantProcgenPass& pass, float dt) {
         visuals.growthStreamsStale = false;
         stats = {};
     };
-    for (auto& [id, growth] : visuals.growing)
-        growth.progress = std::min(1.f, growth.progress + std::max(dt, 0.f) / growth.seconds);
+    // A plant whose next change is being planned stands still, so the plan
+    // starts from the pose it is applied to.
+    for (auto& [id, growth] : visuals.growing) {
+        if (!visuals.planning.contains(id))
+            growth.progress = std::min(1.f, growth.progress + std::max(dt, 0.f) / growth.seconds);
+    }
     if (visuals.growthStreamsStale) {
         std::vector<float> order;
         std::vector<std::uint32_t> words;
@@ -826,12 +942,8 @@ std::size_t RebakeAllPlants(ProcgenPlantState& state,
         return 0;
     const auto snapshot = Snapshot(reg, state.live, sunDir, season, camera, lodView);
     Changes changes;
-    std::size_t budget = PlantVisuals::kGrowthMatchBudget;
-    ApplyChanges(state.live,
-                 *pp,
-                 snapshot,
-                 changes,
-                 {deltaSeconds, camera, pp->has_growth_kernel(), &budget});
+    ApplyChanges(
+        state.live, *pp, snapshot, changes, {deltaSeconds, camera, pp->has_growth_kernel()});
     const auto plants = Compose(state, pp, snapshot.size(), changes);
     StepGrowth(state, *pp, deltaSeconds);
     return plants;

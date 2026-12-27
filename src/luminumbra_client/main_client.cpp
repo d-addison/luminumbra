@@ -3839,6 +3839,9 @@ int main(int argc, char* argv[]) {
     };
     factory.release_session = [&] {
         prop_sounds.Attach(nullptr);
+        // No plan may be queued or applied after the pool stops.
+        g_procgen.live.drop_plans();
+        g_procgen.live.jobs = nullptr;
         gameSession.reset();
         jobSystem.shutdown();
     };
@@ -4113,8 +4116,11 @@ int main(int argc, char* argv[]) {
         timelapse_presentation_started_at = {};
         scenario_ready = false;
         release_player_controller();
+        // Plant growth plans of the world that ends are dropped, not applied.
+        g_procgen.live.drop_plans();
         g_procgen = {};
         g_procgen.live.load(FoliageDirectory(root_dir) / "scatter_set.json");
+        g_procgen.live.jobs = &jobSystem;
         g_app.worldDressing = {};
         g_app.foragers = {};
         g_app.kits.ResetWorld();

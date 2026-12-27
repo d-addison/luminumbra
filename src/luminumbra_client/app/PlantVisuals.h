@@ -6,12 +6,17 @@
 #include "rendering/passes/PlantProcgenPass.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace Luminumbra {
+class JobSystem;
+}
 
 namespace Luminumbra::Rendering {
 struct MeshPayload;
@@ -73,10 +78,48 @@ struct PlantVisuals {
         std::uint32_t orderFirst = 0;
         std::uint32_t startFirst = GrowthMotion::kNoStream;
     };
-    // Points of models that may be matched to the old ones in one frame. A
-    // change that does not fit in what is left waits for the next frame, and a
-    // plant with more points than this shows its new model at once.
-    static constexpr std::size_t kGrowthMatchBudget = 2000;
+    // The work that makes a Growth for one plant: the point matching of the old
+    // model against the new one. It runs on a job-system worker and reads only
+    // its own copies, so it never touches this object. The main thread reads the
+    // results only after `finished` is set.
+    struct PlanJob {
+        // Inputs, copied on the main thread.
+        std::vector<glm::vec3> pose; // the points on screen, relative to the new root
+        std::vector<float> outgoingOrder;
+        bool backward = false;
+        // The model the plant grows into. The plan is made for exactly this model.
+        LiveMesh next;
+        // Results.
+        GrowthMotion::Plan plan;
+        bool computed = false;
+        std::atomic<bool> cancelled{false};
+        std::atomic<bool> finished{false};
+        static void Run(void* payload);
+    };
+    // The plant keeps showing its old model while its plan is made, then takes
+    // the new model and the growth together. A ticket belongs to one change: the
+    // model on screen (`base`) and the model it grows into (`target`) are the
+    // signatures they were made from. A plant whose signatures no longer match
+    // has changed again, so the plan is dropped.
+    struct PlanTicket {
+        std::shared_ptr<PlanJob> job;
+        std::uint64_t base = 0;
+        std::uint64_t target = 0;
+        bool grew = false; // the plant was growing when the plan started
+    };
+    // At most this many plans run at once. A plant that finds them all taken
+    // keeps its old model and tries again next frame; the others go on.
+    static constexpr std::size_t kPlansInFlight = 4;
+    std::map<std::uint64_t, PlanTicket> planning;
+    // Where the plans run. Without it every stage change shows its new model at
+    // once. The owner clears it before the job system stops.
+    JobSystem* jobs = nullptr;
+    // Whether the plan of this plant has been made (or was refused).
+    bool plan_finished(std::uint64_t plantId) const;
+    // Drops every plan that has not been applied: a plan that is queued will not
+    // run, one that runs is discarded, and the plants keep the model on screen.
+    // The world calls this before it closes.
+    void drop_plans();
     std::map<std::uint64_t, Growth> growing;
     bool growthStreamsStale = false;
     struct GrowthStats {
