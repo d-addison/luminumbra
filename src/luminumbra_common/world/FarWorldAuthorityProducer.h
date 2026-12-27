@@ -139,7 +139,8 @@ public:
         FrozenResult result{};
         std::uint64_t work = 0;
         bool complete = false;
-        bool baking = false; // coverage only: the next row waits for workers
+        bool baking = false;       // coverage only: the next row waits for workers
+        std::uint64_t records = 0; // the part of `work` that only copied or hashed
     };
     // Complete closed lattice contributors, including the rectangular normal
     // halo. Invalid/excessive coordinates preserve output.

@@ -5,6 +5,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 #include "../core/JobSystem.h"
+#include "../core/Steps.h"
 #include "../world/ActivationResidencyIndex.h"
 #include "../world/BiomeTable.h"
 #include "../world/Chunk.h"
@@ -967,6 +968,16 @@ public:
                                 int surface_radius,
                                 int collision_radius,
                                 int render_lod0_radius = -1);
+    // The same in parts, for a caller that must not wait. Paused, it relies on this world and the
+    // physics system staying alive, on this thread, and on nobody streaming or digging: it owns
+    // its chunks, so doing so is safe, but the surface would not be settled at the end. Until the
+    // end a chunk may lack skirts or collision, so do not draw. Drop unfinished steps before
+    // clear_world.
+    Core::Steps PrepareSurfaceNear(Vec3 world_pos,
+                                   PhysicsSystem* physics_system,
+                                   int surface_radius,
+                                   int collision_radius,
+                                   int render_lod0_radius = -1);
     // Entry/capture only, after terrain publication: mesh water in the existing surface band.
     // Fresh grids are temporary presentation inputs; authority, inventory and tick stay intact.
     // Refuses missing/unfinished terrain or partial saved grids. Bounded as surface admission.
@@ -975,6 +986,10 @@ public:
     bool PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                              int surface_radius,
                                              bool initialize_capture_water = false);
+    // The same in parts, under the same rule as PrepareSurfaceNear.
+    Core::Steps PresentInitialWaterNear(Vec3 world_pos,
+                                        int surface_radius,
+                                        bool initialize_capture_water = false);
     const StreamingBudgetFrameStats& get_last_streaming_budget_stats() const {
         return m_last_streaming_budget_stats;
     }
@@ -1223,6 +1238,8 @@ public:
     // Settles the capped scheduler prefix, including budget-deferred requests,
     // promotion stages and hydro callbacks, for synchronous observations.
     void wait_for_streaming_jobs();
+    // The same in parts: stops wherever that function would wait for jobs.
+    Core::Steps SettleStreamingJobs();
     // Fence and publish admitted work, including both promotion stages, without
     // admitting budget-deferred requests. Used when replacing a worker dependency.
     void wait_for_admitted_streaming_jobs();
@@ -1836,6 +1853,10 @@ private:
     bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                         std::span<Luminumbra::Chunk* const> chunks,
                                         std::size_t* succeeded_count = nullptr);
+    // The awaiting body or the blocking caller owns the chunks and the count until this has ended.
+    Core::Steps refresh_chunk_collisions(PhysicsSystem* physics,
+                                         std::vector<Luminumbra::Chunk*> chunks,
+                                         std::size_t* succeeded_count);
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds. Probes and regional reads skip that work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,
@@ -2292,6 +2313,16 @@ private:
     // Owner-thread reset/teardown drains queued bakes before taking the epoch
     // exclusively or releasing this world. Never wait while holding the epoch.
     void wait_for_hydro_prefetch_jobs() const;
+    // Drops the bakes that have not started, like the wait. True while others still run.
+    bool hydro_prefetch_jobs_stopping() const;
+    void drop_waiting_ground_bakes() const; // needs m_hydro_prefetch_mutex
+    // Every lane of streaming jobs in the order in which they feed each other.
+    struct StreamingLane {
+        bool (*busy)(const SHIELD_WorldSystem& world);
+        void (*settle)(SHIELD_WorldSystem& world); // waits, then publishes
+    };
+    static std::span<const StreamingLane> streaming_lanes();
+    void observe_settled_streaming();
 
 public:
     // Bake the hydraulic-erosion regions covering a disc around (cx,cz) AHEAD of

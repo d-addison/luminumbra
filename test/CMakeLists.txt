@@ -522,6 +522,7 @@ add_executable(common_tests
     common/FarWorldCapturePlan_test.cpp
     common/FarDensityJobs_test.cpp
     common/GroundBakes_test.cpp
+    common/Steps_test.cpp
     common/FarFrozenObservation_test.cpp
     common/FarVolumeRuntime_test.cpp
     common/FarVolumeTierMemory_test.cpp

@@ -80,6 +80,8 @@ struct FarWorldRefreshWork {
     std::uint64_t source_read_bytes = 0, source_copied_bytes = 0, source_decode_work = 0;
     std::uint64_t capture_work = 0, admission_work = 0, admission_height_observations = 0;
     double source_ms = 0;
+    // Copied samples and hashed records of an admission, not part of admission_work.
+    std::uint64_t admission_records = 0;
 };
 struct FarWorldTileDiagnostic {
     World::FarBuildIdentity desired, built;

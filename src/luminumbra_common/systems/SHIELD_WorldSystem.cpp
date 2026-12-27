@@ -594,6 +594,15 @@ bool has_active_job(const JobHandle& handle) {
     return handle.counter && handle.counter->load(std::memory_order_acquire) > 0;
 }
 
+// Jobs that use the locals of steps have to end before those locals do.
+struct JobsGuard {
+    JobSystem& jobs;
+    const JobHandle& handle;
+    ~JobsGuard() {
+        jobs.wait(handle);
+    }
+};
+
 // LOD selection for a surface horizon ring. `lod0_radius` is the ring distance
 // (inclusive) that renders at full-SDF LOD0; rings beyond it fall to LOD1 then
 // LOD2 by the same 2/3-of-surface_radius threshold as before. Historically the
@@ -2139,6 +2148,23 @@ void SHIELD_WorldSystem::PrefetchHydroRegions(float cx, float cz, float radius_m
     }
 }
 
+// Planning asks again for far-land bakes that are dropped here, if it goes on.
+void SHIELD_WorldSystem::drop_waiting_ground_bakes() const {
+    for (const auto& key : m_ground_bakes) {
+        m_ground_bakes_open.erase(key);
+    }
+    m_ground_bakes.clear();
+}
+
+bool SHIELD_WorldSystem::hydro_prefetch_jobs_stopping() const {
+    const bool sampling = !m_far_density_jobs->Stop();
+    const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
+    const std::lock_guard<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
+    drop_waiting_ground_bakes();
+    return sampling || has_active_job(m_hydro_prefetch_handle) ||
+           !m_hydro_prefetch_inflight.empty() || m_ground_bake_runners != 0;
+}
+
 void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
     m_far_density_jobs->Drain();
     const std::lock_guard<std::mutex> dispatch_lock(m_hydro_prefetch_dispatch_mutex);
@@ -2147,11 +2173,7 @@ void SHIELD_WorldSystem::wait_for_hydro_prefetch_jobs() const {
     }
     m_hydro_prefetch_handle = {};
     std::unique_lock<std::mutex> prefetch_lock(m_hydro_prefetch_mutex);
-    // Far-land bakes that have not started are dropped; planning asks again if it goes on.
-    for (const auto& key : m_ground_bakes) {
-        m_ground_bakes_open.erase(key);
-    }
-    m_ground_bakes.clear();
+    drop_waiting_ground_bakes();
     m_hydro_prefetch_finished.wait(prefetch_lock, [this]() {
         return m_hydro_prefetch_inflight.empty() && m_ground_bake_runners == 0;
     });
@@ -5282,54 +5304,62 @@ bool SHIELD_WorldSystem::EnsureCollisionReadyNear(const Vec3& world_pos,
 bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                                              int surface_radius,
                                                              bool initialize_capture_water) {
+    return PresentInitialWaterNear(world_pos, surface_radius, initialize_capture_water).run();
+}
+
+Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(Vec3 world_pos,
+                                                        int surface_radius,
+                                                        bool initialize_capture_water) {
     if (!m_water_system || m_durable_read_failed ||
         !World::SurfaceRadiiSupported(surface_radius, 0)) {
-        return false;
+        co_return false;
     }
     // Preflight the entire bounded band before publishing any mesh. Never stream here:
     // the host and client must retain the inventory established by surface admission.
     for (const float component : {world_pos.x, world_pos.y, world_pos.z}) {
         if (!std::isfinite(component) ||
             std::abs(component) >= World::kFarVolumeExactCoordinateLimitMeters - 256) {
-            return false;
+            co_return false;
         }
     }
     const IVec3 center = world_to_chunk_coords(world_pos);
-    // Fixed storage: the checked surface admission bound includes vertical margins.
-    std::array<Chunk*, World::kMaxSurfaceChunks> chunks{};
+    // Fixed storage: the checked surface admission bound includes vertical margins. Owned here,
+    // so that a pause cannot outlive a chunk.
+    std::array<std::shared_ptr<Chunk>, World::kMaxSurfaceChunks> chunks{};
     std::size_t count = 0;
     std::size_t capacity = 0;
     for (int dz = -surface_radius; dz <= surface_radius; ++dz) {
         for (int dx = -surface_radius; dx <= surface_radius; ++dx) {
+            co_yield Core::Steps::Pause{};
             const auto span = column_surface_span(center.x + dx, center.z + dz);
             if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, capacity)) {
-                return false;
+                co_return false;
             }
             for (int y = span.min_y - 1; y <= span.max_y + 1; ++y) {
                 const auto it = m_streaming_state.chunks.find(
                     Chunk::calculate_id(IVec3(center.x + dx, y, center.z + dz)));
                 if (it == m_streaming_state.chunks.end() || !it->second) {
-                    return false;
+                    co_return false;
                 }
                 auto& chunk = *it->second;
                 if (chunk.get_state() != ChunkState::Ready || chunk.pending_lod.load() >= 0 ||
                     chunk.current_lod.load() < 0 || chunk.current_lod.load() > 2) {
-                    return false;
+                    co_return false;
                 }
                 if (chunk.has_water_sim.load()) {
                     const int resolution = chunk.current_water_resolution.load();
                     if (resolution < 4 || resolution > 32) {
-                        return false;
+                        co_return false;
                     }
                     const auto cells =
                         static_cast<std::size_t>(resolution) * static_cast<std::size_t>(resolution);
                     if (chunk.water_level_data.size() != cells ||
                         chunk.water_depth_mm.size() != cells) {
-                        return false;
+                        co_return false;
                     }
                 }
                 // At most 8192 pointers, including the surface band's vertical margins.
-                chunks[count++] = &chunk;
+                chunks[count++] = it->second;
             }
         }
     }
@@ -5340,8 +5370,9 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
     std::array<bool, World::kMaxSurfaceChunks> initialized_chunks{};
     if (initialize_capture_water) {
         for (std::size_t index = 0; index < count; ++index) {
-            auto* chunk = chunks[index];
+            auto* chunk = chunks[index].get();
             if (!chunk->has_water_sim.load()) {
+                co_yield Core::Steps::Pause{};
                 m_water_system->InitializeGeneratedWater(*chunk);
                 initialized_chunks[index] = true;
                 chunk->mark_water_state_dirty();
@@ -5388,16 +5419,18 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
             column_water_mesh_source(*chunks[index]).has_water_sim.load()) {
             continue;
         }
+        co_yield Core::Steps::Pause{};
         Chunk seed(coords);
         m_water_system->InitializeGeneratedWater(seed);
         m_generated_water_borders.emplace(key, capture_water_mesh_border(seed));
         refresh_column_water_mesh_border(*chunks[index]);
     }
     for (std::size_t index = 0; index < count; ++index) {
-        auto* chunk = chunks[index];
+        auto* chunk = chunks[index].get();
         if (chunk->water_mesh_generated.load()) {
             continue;
         }
+        co_yield Core::Steps::Pause{};
         // Capture inputs exactly like the asynchronous snapshot: the resident's
         // vertical ownership interval and the column's selected water source, so
         // stacked layers never each emit the column's whole surface.
@@ -5421,7 +5454,7 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         presentation.water_mesh_inputs_captured = true;
         World::MarchingCubes::GenerateWaterMesh(*m_water_system, *this, presentation);
         if (!presentation.water_mesh_generated.load()) {
-            return false;
+            co_return false;
         }
         // The scratch chunk is Unloaded, so the mesher did not notify. Water presence
         // selects water-only owners, so a flip must invalidate the cached view.
@@ -5437,7 +5470,7 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         chunk->water_mesh_version.fetch_add(1);
         chunk->water_mesh_generated.store(true, std::memory_order_release);
     }
-    return true;
+    co_return true;
 }
 
 bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
@@ -5445,16 +5478,26 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                                                 int surface_radius,
                                                 int collision_radius,
                                                 int render_lod0_radius) {
+    return PrepareSurfaceNear(
+               world_pos, physics_system, surface_radius, collision_radius, render_lod0_radius)
+        .run();
+}
+
+Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(Vec3 world_pos,
+                                                   PhysicsSystem* physics_system,
+                                                   int surface_radius,
+                                                   int collision_radius,
+                                                   int render_lod0_radius) {
     const Persistence::WorldSaveService::ChunkReadBatch durable_reads;
     // Preserve the direct API's historical negative-to-zero normalization.
     const int radius = std::max(0, surface_radius);
     const int collision_range = std::max(0, collision_radius);
     const auto column_count = World::SurfaceColumnCount(static_cast<std::uint64_t>(radius));
     if (m_durable_read_failed)
-        return false;
+        co_return false;
     if (!physics_system || !column_count ||
         !World::SurfaceRadiiSupported(radius, collision_range)) {
-        return false;
+        co_return false;
     }
 
     const IVec3 center_chunk = world_to_chunk_coords(world_pos);
@@ -5465,9 +5508,10 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::size_t surface_index = 0;
     for (int dz = -radius; dz <= radius; ++dz) {
         for (int dx = -radius; dx <= radius; ++dx) {
+            co_yield Core::Steps::Pause{};
             const auto span = column_surface_span(center_chunk.x + dx, center_chunk.z + dz);
             if (!World::AddSurfaceColumnChunks(span.min_y, span.max_y, surface_capacity))
-                return false;
+                co_return false;
             surface_spans[surface_index++] = span;
         }
     }
@@ -5495,9 +5539,9 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::vector<SurfaceHorizonChunk> chunks_to_consider_for_collision;
     std::array<std::size_t, 3> lod_counts{0u, 0u, 0u};
     if (surface_capacity > chunks_to_build.max_size())
-        return false;
+        co_return false;
     if (surface_capacity > chunks_to_consider_for_collision.max_size())
-        return false;
+        co_return false;
 
     // Diagnostic breadcrumbs ( implementation note): EnsureSurfaceReadyNear blocks on
     // three unbounded job waits during the interactive "CONSTRUCTING WORLD GEOMETRY"
@@ -5510,22 +5554,28 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     // collision-build batch below was wrapped, so a generation/meshing wedge still
     // hung silently). Observability only — hash-neutral, OFF in determinism gates.
     const bool job_watchdog = Luminumbra::Core::JobWatchdogEnabled();
-    LUMINUMBRA_CORE_INFO("EnsureSurfaceReadyNear: draining generation jobs (near {:.0f},{:.0f})...",
+    LUMINUMBRA_CORE_INFO("EnsureSurfaceReadyNear: draining streaming jobs (near {:.0f},{:.0f})...",
                          world_pos.x,
                          world_pos.z);
-    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
-                                          "EnsureSurfaceReadyNear/generation-drain",
-                                          [this]() { wait_for_generation_jobs(); });
+    // Publish staged sim truth and drain the stage-B render meshes too, so the surface band
+    // below observes fully settled chunks.
+    const auto named_wait = [job_watchdog](std::string phase, const auto& wait) {
+        Luminumbra::Core::WaitWithJobWatchdog(job_watchdog, std::move(phase), wait);
+    };
+    co_yield Core::Steps::Jobs{[this] { return !generation_jobs_active(); },
+                               [&] {
+                                   named_wait("EnsureSurfaceReadyNear/generation-drain",
+                                              [this] { wait_for_generation_jobs(); });
+                               }};
+    wait_for_generation_jobs();
     LUMINUMBRA_CORE_INFO("EnsureSurfaceReadyNear: draining meshing jobs...");
-    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
-                                          "EnsureSurfaceReadyNear/meshing-drain",
-                                          [this]() { wait_for_meshing_jobs(); });
-    // settle the two-stage promotion pipeline too (publish staged
-    // sim truth, dispatch + drain the stage-B render meshes) so the surface
-    // band below observes fully settled chunks, exactly as before the split.
-    Luminumbra::Core::WaitWithJobWatchdog(job_watchdog,
-                                          "EnsureSurfaceReadyNear/promotion-drain",
-                                          [this]() { wait_for_streaming_jobs(); });
+    co_yield Core::Steps::Jobs{[this] { return !meshing_jobs_active(); },
+                               [&] {
+                                   named_wait("EnsureSurfaceReadyNear/meshing-drain",
+                                              [this] { wait_for_meshing_jobs(); });
+                               }};
+    wait_for_meshing_jobs();
+    co_await SettleStreamingJobs();
 
     chunks_to_build.reserve(surface_capacity);
     chunks_to_consider_for_collision.reserve(surface_capacity);
@@ -5533,6 +5583,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     surface_index = 0;
     for (int dz = -radius; dz <= radius; ++dz) {
         for (int dx = -radius; dx <= radius; ++dx) {
+            co_yield Core::Steps::Pause{};
             const int chunk_x = center_chunk.x + dx;
             const int chunk_z = center_chunk.z + dz;
             // Full column surface span with the same +-1 stack
@@ -5555,7 +5606,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                     it = m_streaming_state.chunks.find(id);
                 }
                 if (m_durable_read_failed)
-                    return false;
+                    co_return false;
                 if (it == m_streaming_state.chunks.end()) {
                     auto chunk = std::make_shared<Luminumbra::Chunk>(coords);
                     invalidate_renderable_chunks();
@@ -5581,6 +5632,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     std::vector<Luminumbra::Job> build_jobs;
     build_jobs.reserve(chunks_to_build.size());
     for (SurfaceHorizonChunk& build_chunk : chunks_to_build) {
+        co_yield Core::Steps::Pause{};
         const auto& source = *build_chunk.chunk;
         build_chunk.requires_generation =
             (!source.sdf_data.empty() && source.sdf_data.size() != kFullSdfLattice) ||
@@ -5690,22 +5742,27 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
                 std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(begin)),
                 std::make_move_iterator(build_jobs.begin() + static_cast<std::ptrdiff_t>(end)));
             const Luminumbra::JobHandle handle = m_job_system->dispatch_batch(sub_batch);
-            std::string phase =
+            const std::string phase =
                 "EnsureSurfaceReadyNear/surface-build batch " +
                 std::to_string(begin / kBootBuildSubBatch + 1) + "/" + std::to_string(batch_count) +
                 " (" + std::to_string(completed) + "/" + std::to_string(total_jobs) +
                 " built, near chunk " + std::to_string(center_chunk.x) + "," +
                 std::to_string(center_chunk.y) + "," + std::to_string(center_chunk.z) + ")";
-            Luminumbra::Core::WaitWithJobWatchdog(
-                job_watchdog, std::move(phase), [this, &handle]() { m_job_system->wait(handle); });
+            const JobsGuard running{*m_job_system, handle};
+            co_yield Core::Steps::Jobs{[&handle] { return !has_active_job(handle); },
+                                       [&] {
+                                           named_wait(phase, [&] { m_job_system->wait(handle); });
+                                       }};
             completed = end;
         }
     } else {
         for (auto& job : build_jobs) {
+            co_yield Core::Steps::Pause{};
             job();
         }
     }
     for (const auto& built : chunks_to_build) {
+        co_yield Core::Steps::Pause{};
         if (built.requires_generation)
             publish_generated_column_span(*built.chunk);
     }
@@ -5732,6 +5789,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
             continue;
         }
 
+        co_yield Core::Steps::Pause{};
         const IVec3 coords = surface_chunk.chunk->get_coords();
         auto transition_faces = Luminumbra::World::MarchingCubes::kNoTransitionFaces;
         auto add_face_if_neighbor_is_finer =
@@ -5770,6 +5828,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     // the owner thread, against the exact version produced by those writers.
     for (const auto& built : chunks_to_build) {
         const auto& chunk = built.chunk;
+        co_yield Core::Steps::Pause{};
         if (built.requires_generation)
             invalidate_collision_samples(chunk->get_coords());
         const auto evidence = CaptureNearTerrainMeshEvidence(
@@ -5796,7 +5855,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     bool collision_refused = false;
     if (!collision_batch.empty()) {
         collision_refused =
-            !refresh_chunk_collisions_batch(*physics_system, collision_batch, &collision_count);
+            !co_await refresh_chunk_collisions(physics_system, collision_batch, &collision_count);
         for (Luminumbra::Chunk* chunk : collision_batch) {
             m_activation_index.observe_collision(*chunk);
         }
@@ -5821,7 +5880,7 @@ bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(const Vec3& world_pos,
     // gated collision scan to retry refusals and backfill out-of-range LOD0 chunks. Main-thread
     // store.
     m_collision_pass_dirty = true;
-    return !collision_refused;
+    co_return !collision_refused;
 }
 
 float SHIELD_WorldSystem::GetTerrainHeightAt(float world_x, float world_z) const {
@@ -9014,15 +9073,39 @@ IVec3 SHIELD_WorldSystem::world_to_chunk_coords(const Vec3& position) {
             chunk(position.z, CHUNK_SIZE_Z)};
 }
 
+std::span<const SHIELD_WorldSystem::StreamingLane> SHIELD_WorldSystem::streaming_lanes() {
+    using World = SHIELD_WorldSystem;
+    static constexpr StreamingLane meshing{
+        [](const World& world) { return world.meshing_jobs_active(); },
+        [](World& world) {
+            world.wait_for_meshing_jobs();
+        }};
+    static constexpr std::array lanes{
+        StreamingLane{[](const World& world) { return world.generation_jobs_active(); },
+                      [](World& world) {
+                          world.wait_for_generation_jobs();
+                      }},
+        StreamingLane{[](const World& world) { return world.hydro_prefetch_jobs_stopping(); },
+                      [](World& world) {
+                          world.wait_for_hydro_prefetch_jobs();
+                      }},
+        meshing, // publish any in-flight render meshes; frees the lanes
+        // publish staged sim truth + dispatch stage B
+        StreamingLane{[](const World& world) { return world.promotion_jobs_active(); },
+                      [](World& world) {
+                          world.wait_for_promotion_jobs();
+                      }},
+        meshing, // publish stage-B render meshes: same call, same tick
+    };
+    return lanes;
+}
+
 void SHIELD_WorldSystem::wait_for_admitted_streaming_jobs() {
     // Fence every admitted lane and publish both promotion stages before a
     // dependency can change. Budget-deferred descriptors hold no worker inputs
     // or dependency pointers; full synchronous observations settle those below.
-    wait_for_generation_jobs();
-    wait_for_hydro_prefetch_jobs();
-    wait_for_meshing_jobs();   // publish any in-flight render meshes; frees the lanes
-    wait_for_promotion_jobs(); // publish staged sim truth + dispatch stage B
-    wait_for_meshing_jobs();   // publish stage-B render meshes — same call, same tick
+    for (const auto& lane : streaming_lanes())
+        lane.settle(*this);
 }
 
 void SHIELD_WorldSystem::wait_for_streaming_jobs() {
@@ -9034,6 +9117,30 @@ void SHIELD_WorldSystem::wait_for_streaming_jobs() {
         dispatch_deferred_meshing();
         wait_for_admitted_streaming_jobs();
     }
+    observe_settled_streaming();
+}
+
+Core::Steps SHIELD_WorldSystem::SettleStreamingJobs() {
+    while (true) {
+        for (const auto& lane : streaming_lanes()) {
+            co_yield Core::Steps::Jobs{[this, &lane] { return !lane.busy(*this); },
+                                       [this, &lane] {
+                                           Luminumbra::Core::WaitWithJobWatchdog(
+                                               Luminumbra::Core::JobWatchdogEnabled(),
+                                               "SettleStreamingJobs",
+                                               [&] { lane.settle(*this); });
+                                       }};
+            lane.settle(*this);
+        }
+        if (!deferred_meshing_pending())
+            break;
+        dispatch_deferred_meshing();
+    }
+    observe_settled_streaming();
+    co_return true;
+}
+
+void SHIELD_WorldSystem::observe_settled_streaming() {
     // Observe publication after the fence, without another streaming/water
     // update or a resident-world scan. Repeated barriers preserve the backlog.
     m_streaming_telemetry_stats.last_queue_depth =
@@ -10039,6 +10146,15 @@ bool SHIELD_WorldSystem::build_generated_collision_layers(
 bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                                         std::span<Luminumbra::Chunk* const> chunks,
                                                         std::size_t* succeeded_count) {
+    return refresh_chunk_collisions(
+               &physics_system, {chunks.begin(), chunks.end()}, succeeded_count)
+        .run();
+}
+
+Core::Steps SHIELD_WorldSystem::refresh_chunk_collisions(PhysicsSystem* physics,
+                                                         std::vector<Luminumbra::Chunk*> chunks,
+                                                         std::size_t* succeeded_count) {
+    auto& physics_system = *physics;
     if (chunks.size() <= 1u || !m_job_system || physics_system.simulation_collisions_enabled() ||
         !physics_system.has_body_interface()) {
         bool all_ok = true;
@@ -10050,7 +10166,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
                 all_ok = false;
             }
         }
-        return all_ok;
+        co_return all_ok;
     }
 
     using Layers = ::luminumbra::body::TerrainLayers;
@@ -10077,7 +10193,8 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
     std::vector<BatchItem> items;
     std::vector<Luminumbra::Job> jobs;
     for (std::size_t offset = 0; offset < chunks.size(); offset += kMaxSubBatch) {
-        const auto sub = chunks.subspan(offset, std::min(kMaxSubBatch, chunks.size() - offset));
+        const auto sub = std::span<Luminumbra::Chunk* const>(chunks).subspan(
+            offset, std::min(kMaxSubBatch, chunks.size() - offset));
         items.clear();
         items.resize(sub.size());
         jobs.clear();
@@ -10201,7 +10318,11 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
         // construct Jolt shapes in parallel.
         if (!jobs.empty()) {
             const JobHandle handle = m_job_system->dispatch_batch(jobs, JobPriority::High);
-            m_job_system->wait(handle);
+            const JobsGuard running{*m_job_system, handle};
+            co_yield Core::Steps::Jobs{[&handle] { return !has_active_job(handle); },
+                                       [&] {
+                                           m_job_system->wait(handle);
+                                       }};
         }
 
         // Main thread in exact input order: update layer cache and publish
@@ -10256,7 +10377,7 @@ bool SHIELD_WorldSystem::refresh_chunk_collisions_batch(PhysicsSystem& physics_s
             }
         }
     }
-    return all_ok;
+    co_return all_ok;
 }
 
 bool SHIELD_WorldSystem::sample_simulation_collision(

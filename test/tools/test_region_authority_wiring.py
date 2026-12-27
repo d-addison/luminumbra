@@ -125,7 +125,7 @@ class RegionAuthorityWiring(unittest.TestCase):
         self.assertIn("ledger, m_shield_system->waterfall_crest_columns()", update)
         session = (ROOT / "src/luminumbra_common/world/GameSession.cpp").read_text(
             encoding="utf-8")
-        boot = function(session, "bool GameSession::SettleInitialSimulation(")
+        boot = function(session, "Core::Steps GameSession::SettleInitialSimulationSteps(")
         # One lambda selects with the crest list, so the boot set equals the per-tick set,
         # and a crest-free selection marks the columns that readiness requires.
         self.assertIn("SelectColumns( boot_anchors, {}, ledger, ws->waterfall_crest_columns())",

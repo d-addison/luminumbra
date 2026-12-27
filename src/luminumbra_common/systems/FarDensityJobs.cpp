@@ -205,4 +205,10 @@ void FarDensityJobs::Drain() {
     blocks_.clear();
     idle_.wait(lock, [this] { return runners_ == 0; });
 }
+
+bool FarDensityJobs::Stop() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    blocks_.clear();
+    return runners_ == 0;
+}
 } // namespace Luminumbra::Systems

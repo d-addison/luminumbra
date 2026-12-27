@@ -92,7 +92,8 @@ inline void capture_far_world_authority(FarFrameSample& sample,
                                                           work.capture_work,
                                                           work.admission_work,
                                                           work.admission_height_observations,
-                                                          work.source_ms};
+                                                          work.source_ms,
+                                                          work.admission_records};
     }
 }
 
@@ -104,6 +105,7 @@ inline nlohmann::json refresh_work_json(const std::optional<FarFrameSample::Refr
             {"source_decode_work", work->source_decode_work},
             {"capture_work", work->capture_work},
             {"admission_work", work->admission_work},
+            {"admission_records", work->admission_records},
             {"admission_height_observations", work->admission_height_observations},
             {"source_ms", work->source_ms}};
 }

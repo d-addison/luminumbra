@@ -1,17 +1,16 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
-#include <set>
-#include <shared_mutex>
 #include <span>
 #include <utility>
 #include <vector>
+
+#include "RegionCache.h"
 
 namespace Luminumbra::World {
 
@@ -83,9 +82,16 @@ public:
     struct Work {
         std::size_t noise_samples = 0;
         std::size_t ground_samples = 0;
+        std::size_t waits = 0; // times a thread had to wait for another one's lake
+    };
+    // Each of the three caches holds at most this many cells.
+    static constexpr std::size_t kMaxCachedCells = 4096;
+    struct Memory {
+        std::size_t shapes = 0, candidates = 0, cells = 0;
+        std::size_t bytes = 0;
     };
 
-    // warm: a field over the same noise, ground and parameters, whose finished lakes are kept.
+    // warm: a field over the same noise, ground and parameters, whose finished lakes are shared.
     LakeField(const Params& params,
               NoiseSampler noise,
               GroundSampler ground,
@@ -106,33 +112,32 @@ public:
     // Two lakes, or one lake and the bank of the other, share ground.
     static bool Touch(const Lake& a, const Lake& b);
     Work work() const;
+    Memory memory() const;
 
 private:
     struct Shape;
     using Key = std::pair<std::int64_t, std::int64_t>;
 
-    std::shared_ptr<const Shape> shape(Key cell) const;
-    std::shared_ptr<const Lake> candidate(Key cell) const;
-    std::shared_ptr<const Lake> lake(Key cell) const;
+    // Without `wait` these give up instead of waiting for an entry another thread is building:
+    // an empty answer, or a busy decision.
+    std::shared_ptr<const Shape> shape(Key cell, bool wait) const;
+    std::shared_ptr<const std::shared_ptr<const Lake>> candidate(Key cell, bool wait) const;
+    struct Decision {
+        bool busy = false;
+        std::shared_ptr<const Lake> lake;
+    };
+    Decision lake(Key cell, bool wait) const;
     Shape build_shape(Key cell) const;
     std::shared_ptr<const Lake> build_candidate(const Shape& shape) const;
 
     Params m_params;
     NoiseSampler m_noise;
     GroundSampler m_ground;
-    // One thread works out a missing entry; others that need it wait for that one. Shapes need no
-    // other entry and lakes need only shapes, so nobody waits in a circle.
-    template<typename Value, typename Build>
-    std::shared_ptr<const Value> once(std::map<Key, std::shared_ptr<const Value>>& entries,
-                                      std::set<Key>& building,
-                                      Key cell,
-                                      Build&& build) const;
-    mutable std::shared_mutex m_mutex;
-    mutable std::condition_variable_any m_built;
-    mutable std::set<Key> m_building_shapes, m_building_candidates;
-    mutable std::map<Key, std::shared_ptr<const Shape>> m_shapes;
-    mutable std::map<Key, std::shared_ptr<const Lake>> m_candidates;
-    mutable std::map<Key, std::shared_ptr<const Lakes>> m_near;
+    // One thread works out a missing entry. Shapes need no other entry and candidates need only
+    // shapes, so nobody waits in a circle.
+    struct Caches;
+    std::shared_ptr<Caches> m_caches;
+    mutable std::mutex m_work_mutex;
     mutable Work m_work;
 };
 

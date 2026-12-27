@@ -762,7 +762,7 @@ class UploadBudgetWiring(unittest.TestCase):
 
     def test_initial_water_presentation_initializes_the_band_before_ring_capture(self):
         world = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
-        prepare = compact(body(world, "bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear("))
+        prepare = compact(body(world, "Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear("))
         self.assertIn("if (initialize_capture_water)", prepare)
         initialize = body(prepare, "if (initialize_capture_water)")
         self.assertIn("for (std::size_t index = 0; index < count; ++index)", initialize)
@@ -915,10 +915,28 @@ class UploadBudgetWiring(unittest.TestCase):
                      "DirectWaterSelectionInvalidatesForDryAndInvalidGrids"):
             self.assertIn("TEST(AsyncWaterMeshing, " + name + ")", async_tests)
 
+    def test_only_the_loading_screen_gets_the_long_far_land_slice(self):
+        # Its 50 ms would be a visible hitch in play, where a pump gets 2 ms (#3004).
+        loading = "UploadPresentation::Loading"
+        preload = body(self.main, "auto wait_for_world_presentation =")
+        self.assertEqual(preload.count(loading), 1)
+        screens = ("main_client.cpp", "WorldgenPreview.cpp")  # the second draws the menu's card
+        for path in (ROOT / "src/luminumbra_client").rglob("*.cpp"):
+            passed = len(re.findall(re.escape(loading) + r"\s*\)", read(path)))
+            self.assertEqual(passed, int(path.name in screens), path)
+        pipeline = read(ROOT / "src/luminumbra_client/rendering/RenderPipeline.cpp")
+        self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", pipeline)
+        self.assertEqual(len(re.findall(r"controller->Pump\(", pipeline)), 1)
+        self.assertIn("warmup, before_copy, loading);", pipeline)
+        loading_state = self.main.index("case GameState::WORLD_LOADING:")
+        play = self.main.index("case GameState::IN_GAME:")
+        self.assertIn("wait_for_world_presentation()", self.main[loading_state:play])
+        self.assertNotIn("wait_for_world_presentation", self.main[play:])
+
     def test_world_presentation_blocks_both_entry_paths_and_timelapse(self):
         preload = body(self.main, "auto wait_for_world_presentation =")
         self.assertNotIn("world->update(", preload)
-        self.assertIn("PrepareInitialWaterPresentationNear(", preload)
+        self.assertIn("PresentInitialWaterNear(", preload)
         self.assertNotIn("TickSimulation(", preload)
         self.assertIn("ObserveWorldPresentation(", preload)
         self.assertIn("return entry_presentation_gate.waiting();", preload)
@@ -971,10 +989,13 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("scenario_ready = false;", activation)
         self.assertIn("scenario_ready = false;", body(self.main, "auto finish_world_entry ="))
         preload = body(self.main, "auto wait_for_world_presentation =")
-        self.assertLess(preload.index("PrepareInitialWaterPresentationNear("),
+        self.assertLess(preload.index("PresentInitialWaterNear("),
                         preload.index("renderPipeline.render_frame("))
+        # Half-prepared land is never drawn: nothing between the unfinished part and the draw.
+        self.assertRegex(compact(preload), r"entry_water_prepared = prepared\.value_or\(false\); "
+                         r"// [^\n]*?if \(!prepared \|\| entry_water_prepared\) return true; \}")
         common = read(ROOT / "src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
-        prepare = body(common, "bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(")
+        prepare = body(common, "Core::Steps SHIELD_WorldSystem::PresentInitialWaterNear(")
         self.assertNotIn("update_chunk_activation(", prepare)
         self.assertNotIn("TickSimulation(", prepare)
         self.assertIn("InitializeGeneratedWater(presentation)", prepare)
@@ -1647,7 +1668,7 @@ class UploadBudgetWiring(unittest.TestCase):
                         "kPackedMinY", "kPackedMaxY", "neighbour->has_terrain_authority()",
                         "neighbour->voxel_revision() != 0", "kFullSdfLattice", "kHeightmapCells"):
             self.assertIn(refusal, capture)
-        boot = body(world, "bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(")
+        boot = body(world, "Core::Steps SHIELD_WorldSystem::PrepareSurfaceNear(")
         self.assertLess(boot.index("chunk->near_terrain_snapshot.store({}"),
                         boot.index("chunk->mesh_version++"))
         boot_publish = body(boot, "for (const auto& built : chunks_to_build) {\n        const auto& chunk")

@@ -1915,8 +1915,10 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     input->current = FrozenContext::Current;
                     auto bounded = c.limits;
                     bounded.work = &c.work;
-                    if (!c.world_owner)
+                    if (!c.world_owner) {
                         bounded.frame_slice = nullptr;
+                        bounded.frame_work = nullptr;
+                    }
                     observation.Start(input, bounded, c.pool);
                     // Only the retained world path can batch a proven pristine
                     // tile. Water has its own independent layer resolution.
@@ -2137,6 +2139,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                     // a second producer pump around each scalar.
                     const auto captured = observation.Pump(budget - result.work, output);
                     result.work += captured.work;
+                    result.records += captured.records;
                     result.complete = captured.complete;
                     result.result.capture = captured.error;
                     if (captured.error == FarFrozenCaptureError::DeadlineExceeded ||
@@ -2155,6 +2158,8 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         break;
                     }
                     ++result.work;
+                    if (context->limits.frame_work)
+                        context->limits.frame_work->Spend(1, 0);
                 }
                 if (discovery) {
                     if (!FrozenContext::Current(context.get())) {

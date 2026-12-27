@@ -3,8 +3,10 @@
 #include "FarEditedBake.h"
 #include "FarVolume.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -188,6 +190,24 @@ private:
     const void* source_context_ = nullptr;
     bool deadline_exceeded_ = false, source_changed_ = false;
 };
+// What one frame may still do, counted in operations so that it does not depend
+// on any clock. Records are samples copied from a worker and scalars folded into
+// a fingerprint. Everything else, such as a density sample taken here, is full.
+struct FarFrozenFrameWork {
+    static constexpr auto kUnlimited = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t full = kUnlimited, records = kUnlimited;
+    bool Spent() const {
+        return full == 0 || records == 0;
+    }
+    void Spend(std::uint64_t work, std::uint64_t cheap) {
+        const auto take = [](std::uint64_t& left, std::uint64_t count) {
+            if (left != kUnlimited)
+                left -= std::min(left, count);
+        };
+        take(full, work - cheap);
+        take(records, cheap);
+    }
+};
 struct FarFrozenCaptureLimits {
     // Required finite caps; zero admits no work. Counts include rectangular halos
     // and worst-case callback invocations through every enabled override layer.
@@ -202,11 +222,15 @@ struct FarFrozenCaptureLimits {
     // Optional owner-held slice for resumable pumps. The controller rearms
     // this between frames. Yielding preserves the cursor and both hard clocks.
     const FarFrozenCaptureDeadline* frame_slice = nullptr;
+    // Optional owner-held allowance, rearmed like the slice. A pump yields once
+    // either count is spent, and no batch is larger than what is left.
+    FarFrozenFrameWork* frame_work = nullptr;
     bool ShouldYield() const {
-        return frame_slice && frame_slice->expired();
+        return (frame_work && frame_work->Spent()) || (frame_slice && frame_slice->expired());
     }
     bool ShouldYield(FarFrozenCaptureDeadline::Reading& reading) const {
-        return frame_slice && frame_slice->expired(reading);
+        return (frame_work && frame_work->Spent()) ||
+               (frame_slice && frame_slice->expired(reading));
     }
 };
 enum class FarFrozenCaptureError : std::uint8_t {
@@ -321,6 +345,7 @@ struct FarFrozenCapturePump {
     FarFrozenCaptureError error = FarFrozenCaptureError::None;
     std::uint64_t work = 0;
     bool complete = false;
+    std::uint64_t records = 0; // the part of `work` that only copied or hashed
 };
 struct FarFrozenCaptureInput {
     FarFrozenCaptureSource source;
@@ -368,9 +393,11 @@ private:
     // The same tile sampled ahead by workers, if it was. Owned like the row.
     Systems::FarDensityBlock* ahead_ = nullptr;
     const Systems::FarDensityJobs* ahead_jobs_ = nullptr;
-    FarFrozenCaptureError Step(std::uint64_t remaining, std::uint64_t& units);
+    FarFrozenCaptureError
+    Step(std::uint64_t remaining, std::uint64_t& units, std::uint64_t& records);
     FarFrozenCaptureError Column();
-    FarFrozenCaptureError Density(std::uint64_t remaining, std::uint64_t& units);
+    FarFrozenCaptureError
+    Density(std::uint64_t remaining, std::uint64_t& units, std::uint64_t& records);
     void HashStep();
     enum class Phase {
         Source,
