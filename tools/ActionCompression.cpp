@@ -526,6 +526,27 @@ bool ActionAccuracy(const anim::Skeleton& skeleton,
             return false;
         }
     }
+    // For linear tracks the pose difference is piecewise linear with its corners at the keys of
+    // either clip, so its extremes lie on a key. The grid above can step over a key that sits
+    // closer to its neighbours than 1/480 s; check every key inside the range as well.
+    const float endTime = static_cast<float>(source.last) / rate;
+    std::vector<float> keyTimes;
+    for (const anim::AnimationClip* clip : {source.clip.get(), &decoded}) {
+        for (const auto& track : clip->tracks) {
+            for (const float t : track.times) {
+                if (std::isfinite(t) && t >= start && t <= endTime) {
+                    keyTimes.push_back(t);
+                }
+            }
+        }
+    }
+    std::ranges::sort(keyTimes);
+    keyTimes.erase(std::unique(keyTimes.begin(), keyTimes.end()), keyTimes.end());
+    for (const float time : keyTimes) {
+        if (!check(time, time * rate, false)) {
+            return false;
+        }
+    }
     for (const auto& marker : source.markers) {
         const auto frame = static_cast<float>(marker.frame);
         if (!check(frame / rate, frame, marker.kind == anim::ActionEvent::Hit)) {

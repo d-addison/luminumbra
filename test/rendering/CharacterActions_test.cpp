@@ -1943,6 +1943,58 @@ TEST_F(CharacterActions, DenseReadbackRejectsSubframeDriftAndTightensTheHitToler
     EXPECT_NEAR(cubic.joints.front().rotation[1], 0.5f, 1e-5f);
 }
 
+TEST_F(CharacterActions, ReadbackChecksAKeyThatTheDenseGridStepsOver) {
+    anim::Skeleton skeleton;
+    skeleton.joints.resize(2);
+    skeleton.joints[0].nameHash = 1;
+    skeleton.joints[1].nameHash = 2;
+    skeleton.joints[1].parentIndex = 0;
+    skeleton.joints[1].bindPose.translation[2] = 0.3f;
+    auto clip = std::make_shared<anim::AnimationClip>();
+    clip->duration = 1;
+    anim::ActionClip row;
+    row.clip = clip;
+    row.rate = 59;
+    row.last = 59;
+    row.mask.weights = {1, 1};
+    auto decoded = *clip;
+    anim::ClipTrack spike;
+    spike.jointNameHash = 2;
+    spike.targetType = anim::AnimTargetType::Translation;
+    spike.interpolation = anim::AnimInterpolation::Linear;
+    // A 0.6 ms excursion between the 480 Hz samples at 0.5 s and 0.50208 s.
+    spike.times = {0, 0.5f, 0.5003f, 0.5006f, 1};
+    spike.componentCount = 3;
+    const auto bump = [&](float x) {
+        spike.values = {0, 0, 0.3f, 0, 0, 0.3f, x, 0, 0.3f, 0, 0, 0.3f, 0, 0, 0.3f};
+        decoded.tracks = {spike};
+    };
+    using Luminumbra::Authoring::ActionAccuracy;
+    bump(0.0009f);
+    EXPECT_TRUE(ActionAccuracy(skeleton, row, decoded, 1)) << "inside the one millimetre limit";
+    bump(0.002f);
+    EXPECT_FALSE(ActionAccuracy(skeleton, row, decoded, 1)) << "no grid sample lands on the key";
+}
+
+TEST_F(CharacterActions, CompactIdentityRefusesAnIdLongerThanAdmissionInsteadOfCuttingIt) {
+    const std::string longest(anim::kMaxActionIdBytes, 'a');
+    const std::string tooLong = longest + "b"; // shares its first 32 bytes with `longest`
+    App::CompactActionName name;
+    ASSERT_TRUE(name.Assign(longest));
+    EXPECT_EQ(name.View(), longest);
+    EXPECT_FALSE(name.Assign(tooLong));
+    EXPECT_TRUE(name.Empty()) << "a refused id leaves no prefix that could match another id";
+    App::CompactActionIdentity good;
+    good.Assign("tool", longest, 7);
+    ASSERT_TRUE(good.Valid());
+    App::CompactActionIdentity refused;
+    refused.Assign("tool", tooLong, 7);
+    EXPECT_FALSE(refused.Valid());
+    EXPECT_FALSE(refused.action == good.action);
+    refused.Assign(tooLong, "chop", 7);
+    EXPECT_FALSE(refused.Valid());
+}
+
 TEST_F(CharacterActions, ChecksScaledFinalHandAndArticulatedTipAfterGameplayMasking) {
     using Luminumbra::Authoring::ActionAccuracy;
     anim::Skeleton skeleton;

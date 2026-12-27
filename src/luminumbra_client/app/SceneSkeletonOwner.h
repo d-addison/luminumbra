@@ -24,10 +24,13 @@ public:
         entt::registry* registry = nullptr;
     };
 
+    // Takes the selected view away again. `owner` is the entity this owner bound: the callback
+    // clears the selection only while it still names that entity, so a view that another owner
+    // selected in the meantime stays.
     struct ViewDetach {
         std::weak_ptr<const void> token;
         void* target = nullptr;
-        void (*detach)(void*) = nullptr;
+        void (*detach)(void* target, entt::entity owner) = nullptr;
     };
 
     SceneSkeletonOwner() = default;
@@ -119,6 +122,11 @@ public:
         // Point the scene component at the new skeleton before dropping the previous owner.
         player.skeleton = skeleton;
         m_skeleton = skeleton;
+        // A bound entity that is kept still hands over its view: the old one is detached unless
+        // the new one is the same, so no selection outlives the call that made it.
+        if (m_view.detach && (m_view.target != view.target || m_view.detach != view.detach)) {
+            DetachView();
+        }
         m_view = std::move(view);
         m_owner = std::move(owner);
         return m_entity;
@@ -153,7 +161,7 @@ private:
         const auto token = std::move(m_view.token);
         m_view.token.reset();
         if (detach && target && !token.expired()) {
-            detach(target);
+            detach(target, m_entity);
         }
     }
 

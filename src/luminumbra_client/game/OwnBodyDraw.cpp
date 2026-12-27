@@ -30,9 +30,11 @@ bool Holds(const body::BodyState& state, const body::BodyProfile& profile) {
 // on a surface that stands more upright than a slope that can be walked.
 constexpr float kWallUprightNormalY = 0.5f;
 
-void DetachLocalBodyView(void* target) {
-    static_cast<Rendering::RenderPipeline*>(target)->select_body_view(
-        entt::null, nullptr, Rendering::BodyPass::Local);
+void DetachLocalBodyView(void* target, entt::entity owner) {
+    auto& pipeline = *static_cast<Rendering::RenderPipeline*>(target);
+    if (pipeline.selected_body_view() == owner) {
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
+    }
 }
 
 } // namespace
@@ -119,12 +121,12 @@ void OwnBody::Present(entt::registry& scene,
                       CharacterRole role,
                       const App::FigureAction* action) {
     const auto connection = App::BodyConnection::Of(player.State());
-    if ((m_session && m_session != &player) ||
+    if ((m_session && m_session != player.Instance()) ||
         (m_sceneOwner.Attached() && !m_sceneOwner.SameScene(scene)) ||
         (m_connection && *m_connection != connection)) {
         ResetSession();
     }
-    m_session = &player;
+    m_session = player.Instance();
     m_connection = connection;
     auto figure = models.Acquire(race, role);
     const auto& view = player.View();
@@ -151,9 +153,11 @@ void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
         m_play.cursor.skippedProgress = m_play.cursor.furthest;
         m_play.cursor.hidden = true;
     }
-    const bool wasAttached = m_sceneOwner.Attached();
+    const auto owner = m_sceneOwner.Entity();
     m_sceneOwner.Release();
-    if (wasAttached) {
+    // Release detaches through the view that Bind recorded; this covers a body shown before
+    // one was recorded, and still leaves another owner's selection alone.
+    if (owner != entt::null && pipeline.selected_body_view() == owner) {
         pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
     }
     (void)scene;

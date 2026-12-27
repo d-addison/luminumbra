@@ -16,6 +16,7 @@
 #include "session/ItemInSight.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
@@ -43,6 +44,11 @@ std::int32_t BodyYaw(float camera_yaw) {
     return (units % body::kYawUnitsPerTurn + body::kYawUnitsPerTurn) % body::kYawUnitsPerTurn;
 }
 
+std::uint64_t NextSessionInstance() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 } // namespace
 
 LocalBodySession::LocalBodySession(world::GameSession& session,
@@ -50,7 +56,8 @@ LocalBodySession::LocalBodySession(world::GameSession& session,
                                    std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
                                    const luminumbra::game::RaceBody& race,
                                    bool live)
-    : m_session(session)
+    : m_instance(NextSessionInstance())
+    , m_session(session)
     , m_camera(camera)
     , m_policy(std::move(policy))
     , m_race(race)

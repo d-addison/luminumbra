@@ -6503,24 +6503,38 @@ set_tests_properties(BodyAQualification.CaptureIndex PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)
-if(meshoptimizer_SOURCE_DIR AND stb_SOURCE_DIR AND entt_SOURCE_DIR AND
-   nlohmann_json_SOURCE_DIR AND glm_SOURCE_DIR)
-    set(_standalone_basisu_env "")
-    if(LUMINUMBRA_BASISU_PACK)
-        set(_standalone_basisu_env "LUMINUMBRA_BASISU_PACK=${LUMINUMBRA_BASISU_PACK}")
-    elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/basisu-2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f-src/transcoder/basisu_transcoder.cpp")
-        set(_standalone_basisu_env
-            "BASISU_SOURCE_DIR=${CMAKE_BINARY_DIR}/_deps/basisu-2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f-src")
-    endif()
-    if(_standalone_basisu_env)
-        add_test(NAME StandaloneAuthoringProcessor COMMAND "${Python3_EXECUTABLE}" -I -B
-            ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py StandaloneToolBuild)
-        set_tests_properties(StandaloneAuthoringProcessor PROPERTIES
-            LABELS "tools"
-            TIMEOUT 300
-            ENVIRONMENT
-                "LUMINUMBRA_STANDALONE_TOOL_TEST=1;LUMINUMBRA_STANDALONE_CMAKE=${CMAKE_COMMAND};LUMINUMBRA_STANDALONE_CTEST=${CMAKE_CTEST_COMMAND};LUMINUMBRA_STANDALONE_GENERATOR=${CMAKE_GENERATOR};LUMINUMBRA_STANDALONE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};LUMINUMBRA_STANDALONE_C_COMPILER=${CMAKE_C_COMPILER};LUMINUMBRA_STANDALONE_CXX_COMPILER=${CMAKE_CXX_COMPILER};LUMINUMBRA_STANDALONE_BUILD_TYPE=${CMAKE_BUILD_TYPE};LUMINUMBRA_STANDALONE_CONFIG=$<CONFIG>;FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER=${meshoptimizer_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_STB=${stb_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_ENTT=${entt_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=${nlohmann_json_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_GLM=${glm_SOURCE_DIR};${_standalone_basisu_env}")
-    endif()
+# Clean, offline configure + build of the standalone authoring tools. It runs in every
+# default ctest run where its inputs exist; otherwise it is registered as a skipped test
+# (ctest prints "Skipped" and the reason) and the configure log names the missing input.
+set(_standalone_skip "")
+set(_standalone_basisu_env "")
+if(NOT (meshoptimizer_SOURCE_DIR AND stb_SOURCE_DIR AND entt_SOURCE_DIR AND
+        nlohmann_json_SOURCE_DIR AND glm_SOURCE_DIR))
+    set(_standalone_skip "the dependency source directories (meshoptimizer, stb, entt, nlohmann_json, glm) are not all known to this configure")
+elseif(LUMINUMBRA_BASISU_PACK)
+    set(_standalone_basisu_env "LUMINUMBRA_BASISU_PACK=${LUMINUMBRA_BASISU_PACK}")
+elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/basisu-2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f-src/transcoder/basisu_transcoder.cpp")
+    set(_standalone_basisu_env
+        "BASISU_SOURCE_DIR=${CMAKE_BINARY_DIR}/_deps/basisu-2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f-src")
+else()
+    set(_standalone_skip "no Basis Universal input: set LUMINUMBRA_BASISU_PACK or deliver the pinned source into this build directory")
+endif()
+if(_standalone_skip)
+    message(STATUS "StandaloneAuthoringProcessor will be reported as skipped: ${_standalone_skip}")
+    add_test(NAME StandaloneAuthoringProcessor COMMAND "${Python3_EXECUTABLE}" -I -B -c
+        "raise SystemExit(print('SKIPPED: ' + __import__('sys').argv[1]) or 77)" "${_standalone_skip}")
+    set_tests_properties(StandaloneAuthoringProcessor PROPERTIES
+        LABELS "tools" SKIP_RETURN_CODE 77 TIMEOUT 60)
+else()
+    # The build compiles the full BasisU encoder and the action tool; the test's own limit
+    # for all three steps (STANDALONE_TOTAL_SECONDS in test_probes.py) stays below this.
+    add_test(NAME StandaloneAuthoringProcessor COMMAND "${Python3_EXECUTABLE}" -I -B
+        ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py StandaloneToolBuild)
+    set_tests_properties(StandaloneAuthoringProcessor PROPERTIES
+        LABELS "tools"
+        TIMEOUT 1800
+        ENVIRONMENT
+            "LUMINUMBRA_STANDALONE_TOOL_TEST=1;LUMINUMBRA_STANDALONE_CMAKE=${CMAKE_COMMAND};LUMINUMBRA_STANDALONE_CTEST=${CMAKE_CTEST_COMMAND};LUMINUMBRA_STANDALONE_GENERATOR=${CMAKE_GENERATOR};LUMINUMBRA_STANDALONE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};LUMINUMBRA_STANDALONE_C_COMPILER=${CMAKE_C_COMPILER};LUMINUMBRA_STANDALONE_CXX_COMPILER=${CMAKE_CXX_COMPILER};LUMINUMBRA_STANDALONE_BUILD_TYPE=${CMAKE_BUILD_TYPE};LUMINUMBRA_STANDALONE_CONFIG=$<CONFIG>;FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER=${meshoptimizer_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_STB=${stb_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_ENTT=${entt_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=${nlohmann_json_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_GLM=${glm_SOURCE_DIR};${_standalone_basisu_env}")
 endif()
 add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_text_encoding.py)

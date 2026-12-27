@@ -14,7 +14,7 @@ void OwnBody::ResetSession() {
     m_play = {};
     m_figure = nullptr;
     m_hand.reset();
-    m_session = nullptr;
+    m_session = 0;
     m_connection.reset();
     m_sceneOwner.Release();
 }

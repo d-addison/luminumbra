@@ -1,6 +1,7 @@
 """Contract and lifecycle checks; these do not qualify engine rendering."""
 from __future__ import annotations
 
+import argparse
 import copy
 import configparser
 import importlib
@@ -12,6 +13,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, MagicMock, patch
@@ -20,6 +22,7 @@ if sys.version_info >= (3, 11):  # tomllib is absent on the Python 3.10 floor
     import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import build_tools
 from common import atomic_json, canonical, digest, parse_json, read_json
 from compare_exports import compare
 from contracts import Refusal, graph_semantic_digest, project_path, validate_asset
@@ -716,6 +719,131 @@ class ImporterEvidence(unittest.TestCase):
             self.assertEqual((workspace.source / "file.txt").read_bytes(), after)
 
 
+class BuildToolsGuards(unittest.TestCase):
+    """build_tools.py: one limit for the whole build, early input checks, selectable source commit."""
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+                              encoding="utf-8", timeout=60).stdout.strip()
+
+    def make_source(self, root, with_actions):
+        repo = Path(root) / "source"
+        (repo / "tools").mkdir(parents=True)
+        (repo / "tools/asset_processor.cpp").write_text("int main() {}\n", encoding="utf-8")
+        if with_actions:
+            (repo / "tools/ActionCompression.cpp").write_text("// actions\n", encoding="utf-8")
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", ".")
+        self.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x")
+        return repo, self.git(repo, "rev-parse", "HEAD")
+
+    def build(self, root, repo, commit, deps):
+        probe_root = Path(root) / "probe-root"
+        probe_root.mkdir(exist_ok=True)
+        with patch.object(build_tools, "ROOT", probe_root), patch.object(build_tools, "SOURCE", repo):
+            try:
+                build_tools.build(deps, commit, 3600)
+            except build_tools.BuildError as error:
+                return probe_root, str(error)
+        self.fail("build_tools.build did not refuse")
+
+    def test_one_deadline_covers_every_command_and_expiry_is_reported(self):
+        # A fake clock: each command consumes its share of one budget and is handed what is left.
+        clock = [0.0]
+        granted = []
+
+        def fake_run(argv, cwd, seconds):
+            granted.append(seconds)
+            cost = int(argv[0])
+            if cost > seconds:
+                clock[0] += seconds
+                return None, "", ""
+            clock[0] += cost
+            return 0, "ok", ""
+
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "receipt.json"
+            receipt = {"commands": []}
+            with patch.object(build_tools, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                    patch.object(build_tools, "run_limited", fake_run):
+                runner = build_tools.Runner(Path(root), receipt, output, 100)
+                runner([40])
+                runner([40])
+                self.assertEqual(granted, [100, 60])
+                with self.assertRaises(build_tools.BuildError) as raised:
+                    runner([40])  # only 20 s of the shared budget remain
+                self.assertEqual(granted[-1], 20)
+                self.assertIn("--time-limit", str(raised.exception))
+                with self.assertRaises(build_tools.BuildError):
+                    runner([1])  # nothing left: refused without starting the command
+                self.assertEqual(len(granted), 3)
+            written = json.loads(output.read_text(encoding="utf-8"))
+            self.assertIs(written["passed"], False)
+            self.assertIn("time limit", written["error"])
+            self.assertIsNone(written["commands"][-1]["returncode"])
+
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_expiry_stops_the_command_and_its_children(self):
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root) / "child.pid"
+            script = ("import subprocess,sys,time;"
+                      "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
+                      "open(sys.argv[1],'w').write(str(c.pid));time.sleep(120)")
+            code, _, _ = build_tools.run_limited([sys.executable, "-c", script, marker], root, 5)  # short-wait: expiry is the behaviour under test
+            self.assertIsNone(code)
+            pid = int(marker.read_text(encoding="utf-8"))
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("the grandchild of an expired command is still running")
+
+    def test_missing_basisu_pack_is_refused_before_any_work(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo, commit = self.make_source(root, True)
+            deps = Path(root) / "deps"
+            deps.mkdir()
+            probe_root, message = self.build(root, repo, commit, deps)
+            self.assertIn("basisu.pack", message)
+            self.assertIn("pack-objects", message)
+            self.assertFalse((probe_root / "dependencies").exists())
+            (deps / "basisu.pack").write_bytes(b"not a pack, but long enough to pass a size check....")
+            self.assertIn("not a Git object pack", self.build(root, repo, commit, deps)[1])
+
+    def test_action_tools_are_reached_through_a_named_source_commit(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo, commit = self.make_source(root, True)
+            deps = Path(root) / "deps"
+            deps.mkdir()
+            self.assertNotEqual(commit, build_tools.PIN)
+            # A different commit is not rejected as "not the baseline": it proceeds to the pack check.
+            self.assertIn("basisu.pack", self.build(root, repo, commit, deps)[1])
+            # A commit other than the clone's HEAD is refused.
+            self.assertIn("clean clone at " + build_tools.PIN, self.build(root, repo, build_tools.PIN, deps)[1])
+            # A non-baseline commit without the action tools has nothing to add.
+            plain_root = Path(root) / "plain"
+            plain_root.mkdir()
+            plain, plain_commit = self.make_source(plain_root, False)
+            self.assertIn("no tools/ActionCompression.cpp", self.build(plain_root, plain, plain_commit, deps)[1])
+        for bad in ("main", "657c731f1", "657C731F19DB95B8B127BA418951ADB64483ADC3", commit[:-1]):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                build_tools.commit_argument(bad)
+        self.assertEqual(build_tools.commit_argument(commit), commit)
+
+    def test_unclean_clone_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            repo, commit = self.make_source(root, True)
+            (repo / "tools/asset_processor.cpp").write_text("int main() { return 1; }\n", encoding="utf-8")
+            (Path(root) / "deps").mkdir()
+            self.assertIn("clean clone", self.build(root, repo, commit, Path(root) / "deps")[1])
+
+
+STANDALONE_TOTAL_SECONDS = 1500
+
+
 class StandaloneToolBuild(unittest.TestCase):
     """Clean isolated CMake configure, build and AuthoringProcessorLinks check for CI/queue."""
 
@@ -765,9 +893,12 @@ class StandaloneToolBuild(unittest.TestCase):
             if config:
                 build_cmd += ["--config", config]
                 ctest_cmd += ["-C", config]
+            # One limit for the three steps together: the cold build compiles the full BasisU
+            # encoder and the action tool. The ctest TIMEOUT in test/CMakeLists.txt is larger.
+            deadline = time.monotonic() + STANDALONE_TOTAL_SECONDS
             for step in (cmd, build_cmd, ctest_cmd):
                 done = subprocess.run(step, capture_output=True, text=True, encoding="utf-8",
-                                      errors="replace", timeout=240)
+                                      errors="replace", timeout=max(1.0, deadline - time.monotonic()))
                 self.assertEqual(done.returncode, 0,
                                  f"command failed: {step}\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
 

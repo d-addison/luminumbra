@@ -78,16 +78,23 @@ struct ActionFrame : ActionCurves {
     }
 };
 
-// Fixed-capacity action/marker identifier (ActionSet validates id length <= 32).
-// Stored inline so identities and event schedules survive reloads, hides and
-// visitor budget eviction with zero heap allocations and zero ActionSet pins.
+// Fixed-capacity action/marker identifier. ActionSet admits ids of at most
+// kMaxActionIdBytes, so an admitted id always fits. Stored inline so identities and
+// event schedules survive reloads, hides and visitor budget eviction with zero heap
+// allocations and zero ActionSet pins. A longer value is refused (the name is left
+// empty, never cut short), because a prefix would match a different, shorter id.
 struct CompactActionName {
-    std::array<char, 32> bytes{};
+    std::array<char, luminumbra::animation::kMaxActionIdBytes> bytes{};
     std::uint8_t length = 0;
 
-    void Assign(std::string_view value) noexcept {
-        length = static_cast<std::uint8_t>(std::min(value.size(), bytes.size()));
+    bool Assign(std::string_view value) noexcept {
+        if (value.size() > bytes.size()) {
+            length = 0;
+            return false;
+        }
+        length = static_cast<std::uint8_t>(value.size());
         std::copy_n(value.data(), length, bytes.data());
+        return true;
     }
     void Clear() noexcept {
         length = 0;
@@ -113,10 +120,12 @@ struct CompactActionIdentity {
                 std::string_view a,
                 std::uint64_t seq,
                 bool isFull = false) noexcept {
-        item.Assign(i);
-        action.Assign(a);
         sequence = seq;
         full = isFull;
+        // A refused id makes the whole identity invalid (Valid() is false).
+        if (!item.Assign(i) || !action.Assign(a)) {
+            Clear();
+        }
     }
     void Clear() noexcept {
         item.Clear();

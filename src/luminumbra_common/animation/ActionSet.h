@@ -16,6 +16,8 @@
 namespace luminumbra::animation {
 
 inline constexpr size_t kMaxActionMarkers = 32;
+// Longest item, action, marker, pivot or clip identifier admitted by ActionSet.
+inline constexpr size_t kMaxActionIdBytes = 32;
 inline constexpr size_t kMaxActionPivots = 32;
 inline constexpr double kMinActionModelScale = 0.1;
 inline constexpr float kMaxActionModelScale = 10;

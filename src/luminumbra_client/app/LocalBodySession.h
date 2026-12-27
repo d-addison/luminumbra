@@ -16,6 +16,7 @@
 #include "player/LocalBodyHost.h"
 #include "session/RemoteBody.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -63,6 +64,12 @@ public:
     ~LocalBodySession();
     LocalBodySession(const LocalBodySession&) = delete;
     LocalBodySession& operator=(const LocalBodySession&) = delete;
+
+    // Unique among all sessions of this process and never reused, unlike the address: a
+    // session built where an earlier one stood still reads as another one.
+    [[nodiscard]] std::uint64_t Instance() const {
+        return m_instance;
+    }
 
     // Stable for the lifetime of this object. The input callbacks keep its address.
     [[nodiscard]] LocalBodyHost& Host() {
@@ -139,6 +146,7 @@ private:
     [[nodiscard]] bool SendRemote(const luminumbra::body::BodyIntentV1& intent);
     [[nodiscard]] float TickShare(float seconds);
 
+    std::uint64_t m_instance = 0;
     world::GameSession& m_session;
     Rendering::Camera& m_camera;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;

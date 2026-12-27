@@ -15,6 +15,7 @@
 #include <entt/entt.hpp>
 #include <glm/glm.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -111,7 +112,9 @@ private:
                    float seconds);
 
     App::SceneSkeletonOwner m_sceneOwner;
-    const App::LocalBodySession* m_session = nullptr;
+    // Which session the cached state belongs to, by its instance number: an address can be
+    // reused by the next session, the number cannot.
+    std::uint64_t m_session = 0;
     std::optional<App::BodyConnection> m_connection;
     const CharacterFigure* m_figure = nullptr;
     App::FigurePlay m_play;

@@ -47,7 +47,7 @@ void Fields(const Json& value, std::initializer_list<const char*> fields) {
 
 std::string Id(const Json& value) {
     auto id = value.get<std::string>();
-    Require(!id.empty() && id.size() <= 32 &&
+    Require(!id.empty() && id.size() <= kMaxActionIdBytes &&
                 std::ranges::all_of(id,
                                     [](char c) {
                                         return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
