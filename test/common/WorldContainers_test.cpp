@@ -1610,18 +1610,24 @@ TEST_F(WorldContainersTest, TheWorldsOwnPlayerGivesAndCollectsByCommandWithAnoth
     ASSERT_NO_FATAL_FAILURE(hold(1));
     ASSERT_NO_FATAL_FAILURE(hold(2));
 
-    // Each says which body it is, and each fish goes where its player asked.
+    // Each says which body it is, and each fish goes where its player asked: places are counted
+    // from 1, so 3 is the pot, which takes a fish alone, and 0 is any place (the spit is first).
     ASSERT_NO_FATAL_FAILURE(submit(HearthGiveCommand(1, 0, mm, SessionBodyKey(1).id)));
-    ASSERT_NO_FATAL_FAILURE(submit(HearthGiveCommand(1, 2, mm, SessionBodyKey(2).id)));
+    ASSERT_NO_FATAL_FAILURE(submit(HearthGiveCommand(1, 3, mm, SessionBodyKey(2).id)));
     EXPECT_EQ(fires->Find(1)->cook[0].count, 1u);
+    EXPECT_EQ(fires->Find(1)->cook[1].count, 0u);
     EXPECT_EQ(fires->Find(1)->cook[2].count, 1u);
     EXPECT_EQ(Held(1), nullptr);
     EXPECT_EQ(Held(2), nullptr);
 
-    // The second player takes back what is on the fire, into its own hand only.
+    // The second player takes back what is on the fire, into its own hand only. Both hands are
+    // empty now, so a fish in the hand afterwards can only have come from the fire.
     ASSERT_NO_FATAL_FAILURE(submit(HearthCollectCommand(1, mm, SessionBodyKey(2).id)));
     EXPECT_EQ(Held(1), nullptr);
     ASSERT_NE(Held(2), nullptr);
+    EXPECT_EQ(Held(2)->type, fish);
+    EXPECT_EQ(fires->Find(1)->cook[0].count, 0u) << "the first thing on the fire came back";
+    EXPECT_EQ(fires->Find(1)->cook[2].count, 1u) << "the pot is left alone";
 
     // Only a body that is an avatar of this world can act. The refusal changes nothing.
     const auto cook = fires->Find(1)->cook;
