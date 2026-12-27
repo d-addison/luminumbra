@@ -2145,8 +2145,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("if (!receipt_pending)", record)
         self.assertIn("receipt_pending = false;", record)
         for field in ("reads", "columns", "members", "compressed_bytes", "decoded_bytes",
-                      "source_ops", "planning_ops", "admission_ops", "height_samples",
-                      "density_samples", "water_samples", "source_frames",
+                      "source_ops", "planning_ops", "admission_ops", "admission_records",
+                      "height_samples", "density_samples", "water_samples", "source_frames",
                       "preparation_frames", "elapsed_ticks", "refusal", "source_error",
                       "capture_error"):
             self.assertIn(field + "={}", record)

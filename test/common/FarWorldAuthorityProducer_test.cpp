@@ -2799,6 +2799,197 @@ TEST_F(FarWorldFrozenComposeTest, PreparedTilesKeepTheirFingerprintsAndCounts) {
     }
 }
 
+TEST_F(FarWorldFrozenComposeTest, SeparateFrameWorkAllowancesKeepFullBatchesAndRespectBudget) {
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = true;
+    params.surface_breaks_enabled = true;
+    ASSERT_TRUE(Save{}.save_world(WorldStreamingState{}, root));
+    reads.members = 512;
+
+    JobSystem jobs;
+    jobs.startup(1);
+    world = std::make_shared<Systems::SHIELD_WorldSystem>(&jobs, nullptr, params, 1337);
+    policy.pristine_identity =
+        World::WorldFarVolumeIdentity(*world, policy.caves, policy.numeric, 4);
+    const auto memory = std::make_shared<World::FarVolumeMemoryPool>(std::uint64_t{128} << 20);
+    Producer session({512, 4u * 1024u * 1024u, 300'000, memory});
+    std::string error;
+    ASSERT_TRUE(session.admit_saved_source(root, reads, error)) << error;
+    ASSERT_TRUE(session.configure_capture({reads, 4, SourceCaptureClock()}));
+    const auto brick = std::int64_t(World::kFarTierTable[1].brick_edge_meters);
+    const World::FarVolumeRequest request{{2, 0, 0}, {-brick, brick}, policy.pristine_identity};
+    Save::AuthorityWindow window{};
+    ASSERT_TRUE(Producer::source_window(request.key, window));
+    ASSERT_TRUE(session.request_capture(std::span{&window, 1}));
+    for (int i = 0; i < 16 && !session.capture_status().latest_ready; ++i)
+        session.pump_capture();
+    ASSERT_TRUE(session.capture_status().latest_ready);
+
+    std::shared_ptr<const World::FarFrozenObservation> expected;
+    ASSERT_TRUE(session.compose_frozen(*world, request, policy, limits, pool, expected).ok());
+    ASSERT_TRUE(expected);
+
+    struct ProbeClock {
+        mutable std::uint64_t probes = 0;
+        static std::uint64_t Now(const void* ctx) noexcept {
+            ++static_cast<const ProbeClock*>(ctx)->probes;
+            return 0;
+        }
+    } clock;
+    const auto total_columns = 131u * 131u;
+    const auto total_density = total_columns * 11u;
+
+    // 1. Self-sampled Density with low records (1) keeps 32-wide batches, Hash with low full (1)
+    // keeps 64-wide batches, and total per-pump budget still caps both phases.
+    {
+        World::FarFrozenCaptureWork work({100'000, 2'000'000, 200'000});
+        World::FarFrozenFrameWork frame;
+        auto bounded = limits;
+        bounded.work = &work;
+        bounded.deadline = {ProbeClock::Now, &clock, 1};
+        bounded.frame_work = &frame;
+        ASSERT_TRUE(session.start_frozen(world, request, policy, bounded, pool).ok());
+        std::shared_ptr<const World::FarFrozenObservation> image;
+        while (work.counts().height == 0) {
+            frame = {};
+            ASSERT_TRUE(session.pump_frozen(1, image).result.ok());
+        }
+        frame = {};
+        ASSERT_TRUE(session.pump_frozen(total_columns - 1, image).result.ok());
+        // Without retained coverage columns, Column() and BaseWater() each charge one height.
+        ASSERT_EQ(work.counts().height, 2 * total_columns);
+        ASSERT_EQ(work.counts().density, 0u);
+
+        clock.probes = 0;
+        frame = {320, 1};
+        const auto dense = session.pump_frozen(100'000, image);
+        ASSERT_TRUE(dense.result.ok()) << int(dense.result.capture);
+        EXPECT_EQ(dense.work, 320u);
+        EXPECT_EQ(dense.records, 0u);
+        EXPECT_EQ(frame.full, 0u);
+        EXPECT_EQ(frame.records, 1u);
+        // 32-wide SIMD batches take ~53 probes; coupled 1-wide took ~961.
+        EXPECT_LT(clock.probes, 150u);
+
+        frame = {1000, 1000};
+        const auto capped_dense = session.pump_frozen(17, image);
+        ASSERT_TRUE(capped_dense.result.ok());
+        EXPECT_EQ(capped_dense.work, 17u);
+        EXPECT_EQ(capped_dense.records, 0u);
+
+        while (work.counts().density < total_density) {
+            frame = {};
+            ASSERT_TRUE(
+                session.pump_frozen(total_density - work.counts().density, image).result.ok());
+        }
+        ASSERT_EQ(work.counts().density, total_density);
+
+        clock.probes = 0;
+        frame = {1, 640};
+        const auto hashed = session.pump_frozen(100'000, image);
+        ASSERT_TRUE(hashed.result.ok()) << int(hashed.result.capture);
+        EXPECT_EQ(hashed.work, 640u);
+        EXPECT_EQ(hashed.records, 640u);
+        EXPECT_EQ(frame.full, 1u);
+        EXPECT_EQ(frame.records, 0u);
+        // 64-record hash batches take ~21 probes; coupled 1-wide took ~641.
+        EXPECT_LT(clock.probes, 100u);
+
+        frame = {1000, 1000};
+        const auto capped_hash = session.pump_frozen(17, image);
+        ASSERT_TRUE(capped_hash.result.ok());
+        EXPECT_EQ(capped_hash.work, 17u);
+        EXPECT_EQ(capped_hash.records, 17u);
+
+        while (session.frozen_active()) {
+            frame = {};
+            ASSERT_TRUE(session.pump_frozen(100'000, image).result.ok());
+        }
+        ASSERT_TRUE(image);
+        EXPECT_EQ(image->content_identity(), expected->content_identity());
+    }
+
+    // 2. Worker-copied Density with low full (1) keeps 32-wide copy batches.
+    {
+        const auto columns = session.retain_coverage_columns(world);
+        ASSERT_TRUE(columns);
+        ASSERT_TRUE(session.start_coverage(world, {request.key, {}}, policy, limits).ok());
+        World::FarVolumeRequest discovered;
+        while (session.frozen_active())
+            ASSERT_TRUE(session.pump_coverage(4096, discovered).result.ok());
+        session.prepare_frozen(world, std::span{&request, 1}, policy, limits);
+        // Drain the single worker deterministically so slab 0 is complete before Density().
+        jobs.shutdown();
+        jobs.startup(1);
+        ASSERT_GT(world->far_density_jobs().slabs_sampled(), 0u);
+
+        World::FarFrozenCaptureWork work({100'000, 2'000'000, 200'000});
+        World::FarFrozenFrameWork frame;
+        auto bounded = limits;
+        bounded.work = &work;
+        bounded.deadline = {ProbeClock::Now, &clock, 1};
+        bounded.frame_work = &frame;
+        ASSERT_TRUE(session.start_frozen(world, request, policy, bounded, pool).ok());
+        std::shared_ptr<const World::FarFrozenObservation> image;
+        while (work.counts().height == 0) {
+            frame = {};
+            ASSERT_TRUE(session.pump_frozen(1, image).result.ok());
+        }
+        frame = {};
+        ASSERT_TRUE(session.pump_frozen(total_columns - 1, image).result.ok());
+        ASSERT_EQ(work.counts().height, total_columns);
+        ASSERT_EQ(work.counts().density, 0u);
+
+        clock.probes = 0;
+        frame = {1, 320};
+        const auto copied = session.pump_frozen(100'000, image);
+        ASSERT_TRUE(copied.result.ok()) << int(copied.result.capture);
+        EXPECT_EQ(copied.work, 320u);
+        EXPECT_EQ(copied.records, 320u);
+        EXPECT_EQ(frame.full, 1u);
+        EXPECT_EQ(frame.records, 0u);
+        // 32-wide copy batches take ~53 probes; coupled 1-wide took ~961.
+        EXPECT_LT(clock.probes, 150u);
+
+        while (session.frozen_active()) {
+            frame = {};
+            ASSERT_TRUE(session.pump_frozen(100'000, image).result.ok());
+        }
+        ASSERT_TRUE(image);
+        EXPECT_EQ(image->content_identity(), expected->content_identity());
+    }
+    world.reset();
+}
+
+TEST_F(FarWorldFrozenComposeTest, NonYieldingCoverageAndSynchronousComposeDoNotSpendFrameWork) {
+    ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
+    World::FarFrozenFrameWork frame{10, 20};
+    auto bounded = limits;
+    bounded.frame_work = &frame;
+
+    ASSERT_TRUE(producer.start_coverage(world, {Request().key, {}}, policy, bounded).ok());
+    World::FarVolumeRequest discovered;
+    while (producer.frozen_active())
+        ASSERT_TRUE(producer.pump_coverage(4096, discovered).result.ok());
+    EXPECT_EQ(frame.full, 10u);
+    EXPECT_EQ(frame.records, 20u);
+
+    std::shared_ptr<const World::FarFrozenObservation> synced;
+    ASSERT_TRUE(producer.compose_frozen(*world, Request(), policy, bounded, pool, synced).ok());
+    ASSERT_TRUE(synced);
+    EXPECT_EQ(frame.full, 10u);
+    EXPECT_EQ(frame.records, 20u);
+
+    // Control: resumable owner-held capture does debit and yield on frame_work.
+    ASSERT_TRUE(producer.start_frozen(world, Request(), policy, bounded, pool).ok());
+    std::shared_ptr<const World::FarFrozenObservation> resumable;
+    const auto step = producer.pump_frozen(4096, resumable);
+    ASSERT_TRUE(step.result.ok());
+    EXPECT_EQ(step.work, 10u);
+    EXPECT_EQ(frame.full, 0u);
+    producer.cancel_frozen();
+}
+
 TEST_F(FarWorldFrozenComposeTest, ColdRowStopsAtSharedSampleLimit) {
     ASSERT_NO_FATAL_FAILURE(Capture(WorldStreamingState{}));
     std::shared_ptr<const World::FarFrozenObservation> output;

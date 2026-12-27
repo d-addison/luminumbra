@@ -3,7 +3,9 @@
 #include "luminumbra_common/systems/FarDensityJobs.h"
 #include "luminumbra_common/systems/FarDensityRow.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/FarFrozenObservation.h"
 #include "luminumbra_common/world/FarVolumeMemory.h"
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -25,6 +27,7 @@ using Systems::FarDensityGrid;
 using Systems::FarDensityJobs;
 using Systems::FarDensityRow;
 using Systems::SHIELD_WorldSystem;
+using TakeResult = FarDensityJobs::TakeResult;
 using Samples = std::vector<World::FarVolumeSample>;
 
 constexpr std::uint64_t kPool = 64u << 20;
@@ -70,19 +73,33 @@ std::shared_ptr<FarDensityBlock> Block(const SHIELD_WorldSystem& world,
 // Reads a tile the way a capture does: in order, sampling what no worker has finished.
 struct Reader {
     std::size_t sampled = 0, copied = 0;
-    Samples Read(const SHIELD_WorldSystem& world, const Tile& tile, FarDensityBlock* block) {
+    Samples Read(const SHIELD_WorldSystem& world,
+                 const Tile& tile,
+                 FarDensityBlock* block,
+                 const World::FarFrozenCaptureDeadline& deadline = {}) {
         const auto scope = world.acquire_worldgen_sample_scope();
         const auto [width, height, depth] = tile.grid.side;
         Samples all(tile.size());
+        World::FarFrozenCaptureWork work({0, tile.size(), 0}, nullptr, deadline);
         FarDensityRow row(world);
         for (std::size_t z = 0; z < depth; ++z)
             for (std::size_t y = 0; y < height; ++y)
                 for (std::size_t x = 0; x < width; x += FarDensityRow::kBatch) {
                     const auto count = std::min(FarDensityRow::kBatch, width - x);
                     const auto out = std::span(all).subspan((z * height + y) * width + x, count);
-                    if (block && world.far_density_jobs().Take(*block, x, y, z, out)) {
-                        ++copied;
-                        continue;
+                    auto taken = TakeResult::NotReady;
+                    if (block)
+                        taken = world.far_density_jobs().Take(*block, x, y, z, out, work);
+                    switch (taken) {
+                        case TakeResult::Copied:
+                            ++copied;
+                            continue;
+                        case TakeResult::Refused:
+                            ADD_FAILURE()
+                                << "Density batch refused at " << x << ", " << y << ", " << z;
+                            return {};
+                        case TakeResult::NotReady:
+                            break;
                     }
                     ++sampled;
                     row.Sample({tile.grid.origin.x + std::int64_t(x) * 8,
@@ -197,6 +214,45 @@ TEST(FarDensityJobs, PlanStartsTheRunnerLimitWithOneWake) {
     EXPECT_EQ(entered.load(), tile.grid.side[2]);
 }
 
+TEST(FarDensityJobs, ExpiredDeadlineLeavesReadyBatchUntouched) {
+    JobSystem jobs;
+    jobs.startup(1);
+    const SHIELD_WorldSystem world(&jobs, nullptr, Caves(), 1337);
+    const auto tile = MakeTile(world, 0);
+    const auto pool = std::make_shared<World::FarVolumeMemoryPool>(kPool);
+    const auto block = Block(world, tile, pool);
+    ASSERT_TRUE(block);
+    world.PlanFarDensity({&block, 1});
+    jobs.shutdown();
+    ASSERT_GT(world.far_density_jobs().slabs_sampled(), 0u);
+
+    // Finishing the last row would release the slab, so the same batch must still be readable.
+    Samples out(FarDensityRow::kBatch, World::FarVolumeSample{0.0f, 255});
+    const auto before = out;
+    const auto x = tile.grid.side[0] - out.size();
+    const auto y = tile.grid.side[1] - 1;
+    const World::FarFrozenCaptureWork::Counts limits{0, out.size(), 0};
+    const World::FarFrozenCaptureDeadline deadline{
+        [](const void*) noexcept -> std::uint64_t { return 1; }, nullptr, 1};
+    World::FarFrozenCaptureWork expired(limits, nullptr, deadline);
+    const auto& ahead = world.far_density_jobs();
+    EXPECT_EQ(ahead.Take(*block, x, y, 0, out, expired), TakeResult::Refused);
+    EXPECT_TRUE(expired.deadline_exceeded());
+    EXPECT_EQ(expired.counts().density, 0u);
+    EXPECT_EQ(out, before);
+
+    Reader reader;
+    EXPECT_NONFATAL_FAILURE(reader.Read(world, tile, block.get(), deadline),
+                            "Density batch refused at 0, 0, 0");
+    EXPECT_EQ(reader.sampled, 0u);
+    EXPECT_EQ(reader.copied, 0u);
+
+    World::FarFrozenCaptureWork allowed(limits);
+    EXPECT_EQ(ahead.Take(*block, x, y, 0, out, allowed), TakeResult::Copied);
+    EXPECT_EQ(allowed.counts().density, out.size());
+    EXPECT_NE(out, before);
+}
+
 TEST(FarDensityJobs, BusyWorkersDoNotHoldUpTheCaller) {
     std::promise<void> started, release;
     JobSystem jobs;
@@ -214,6 +270,8 @@ TEST(FarDensityJobs, BusyWorkersDoNotHoldUpTheCaller) {
     Reader reader;
     const auto read = reader.Read(world, tile, block.get());
     release.set_value();
+    EXPECT_TRUE(block);
+    EXPECT_GT(reader.sampled, 0u);
     EXPECT_EQ(reader.copied, 0u);
     EXPECT_TRUE(SameBits(read, Reader{}.Read(world, tile, nullptr)));
 }
@@ -239,6 +297,8 @@ TEST(FarDensityJobs, ACaptureCaughtUpWithTheWorkersCarriesOnItself) {
     Reader reader;
     const auto read = reader.Read(world, tile, block.get());
     release.set_value();
+    EXPECT_TRUE(block);
+    EXPECT_GT(reader.sampled, 0u);
     EXPECT_EQ(reader.copied, 0u);
     EXPECT_TRUE(SameBits(read, Reader{}.Read(world, tile, nullptr)));
     // It leaves alone the slabs the capture has begun.
@@ -298,7 +358,9 @@ TEST(FarDensityJobs, ABlockFromAnotherWorldgenIsNotUsed) {
         Eventually([&] { return world.far_density_jobs().slabs_sampled() == tile.grid.side[2]; }));
     world.set_seed(7331);
     Samples out(4);
-    EXPECT_FALSE(world.far_density_jobs().Take(*block, 0, 0, 0, out));
+    World::FarFrozenCaptureWork work({0, out.size(), 0});
+    EXPECT_EQ(world.far_density_jobs().Take(*block, 0, 0, 0, out, work), TakeResult::NotReady);
+    EXPECT_EQ(work.counts().density, 0u);
 }
 
 TEST(FarDensityJobs, DroppingATileOrTheWorldDropsWhatIsWaiting) {

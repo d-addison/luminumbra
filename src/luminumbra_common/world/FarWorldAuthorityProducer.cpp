@@ -1548,6 +1548,7 @@ struct FarWorldAuthorityProducer::FrozenContext {
 };
 struct FarWorldAuthorityProducer::FrozenComposition {
     std::shared_ptr<FrozenContext> context;
+    std::shared_ptr<const FarFrozenObservation> held;
     FarFrozenObservation::Capture observation;
     enum class Phase {
         Records,
@@ -1919,7 +1920,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         bounded.frame_slice = nullptr;
                         bounded.frame_work = nullptr;
                     }
-                    observation.Start(input, bounded, c.pool);
+                    observation.Start(input, bounded, c.pool, std::move(held));
                     // Only the retained world path can batch a proven pristine
                     // tile. Water has its own independent layer resolution.
                     const auto prepared =
@@ -2158,7 +2159,7 @@ struct FarWorldAuthorityProducer::FrozenComposition {
                         break;
                     }
                     ++result.work;
-                    if (context->limits.frame_work)
+                    if (!discovery && context->world_owner && context->limits.frame_work)
                         context->limits.frame_work->Spend(1, 0);
                 }
                 if (discovery) {
@@ -2258,14 +2259,16 @@ FarWorldAuthorityProducer::pump_coverage(std::uint64_t budget, FarVolumeRequest&
     return result;
 }
 
-FarWorldAuthorityProducer::FrozenResult FarWorldAuthorityProducer::compose_frozen(
-    const Systems::SHIELD_WorldSystem& world,
-    const FarVolumeRequest& request,
-    const FrozenPolicy& policy,
-    const FarFrozenCaptureLimits& limits,
-    const std::shared_ptr<FarVolumeMemoryPool>& pool,
-    std::shared_ptr<const FarFrozenObservation>& output) const {
+FarWorldAuthorityProducer::FrozenResult
+FarWorldAuthorityProducer::compose_frozen(const Systems::SHIELD_WorldSystem& world,
+                                          const FarVolumeRequest& request,
+                                          const FrozenPolicy& policy,
+                                          const FarFrozenCaptureLimits& limits,
+                                          const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                                          std::shared_ptr<const FarFrozenObservation>& output,
+                                          std::shared_ptr<const FarFrozenObservation> held) const {
     FrozenComposition composition;
+    composition.held = std::move(held);
     const auto start = composition.Start(impl_, world, {}, request, policy, limits, pool);
     if (!start.ok()) {
         return start;
@@ -2282,7 +2285,8 @@ FarWorldAuthorityProducer::FrozenResult FarWorldAuthorityProducer::start_frozen(
     const FarVolumeRequest& request,
     const FrozenPolicy& policy,
     const FarFrozenCaptureLimits& limits,
-    const std::shared_ptr<FarVolumeMemoryPool>& pool) {
+    const std::shared_ptr<FarVolumeMemoryPool>& pool,
+    std::shared_ptr<const FarFrozenObservation> held) {
     cancel_frozen();
     if (impl_->retired || !world) {
         return {Error::AuthorityUnavailable, FarFrozenCaptureError::None};
@@ -2290,6 +2294,7 @@ FarWorldAuthorityProducer::FrozenResult FarWorldAuthorityProducer::start_frozen(
     try {
         auto composition = std::allocate_shared<FrozenComposition>(
             FarVolumePoolAllocator<FrozenComposition>(memory_));
+        composition->held = std::move(held);
         const auto result = composition->Start(impl_, *world, world, request, policy, limits, pool);
         if (result.ok()) {
             impl_->frozen = std::move(composition);

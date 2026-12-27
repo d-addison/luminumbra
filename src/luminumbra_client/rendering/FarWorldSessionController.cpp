@@ -77,6 +77,8 @@ bool FarWorldSessionQualificationLimits::Complete() const noexcept {
         !Finite(operations_per_pump) ||
         (warmup_operations_per_pump && !Finite(warmup_operations_per_pump)) ||
         (live_ticks_per_pump && !Finite(live_ticks_per_pump)) ||
+        (live_admission_work_per_pump && !Finite(live_admission_work_per_pump)) ||
+        (live_admission_records_per_pump && !Finite(live_admission_records_per_pump)) ||
         (loading_ticks_per_pump && !Finite(loading_ticks_per_pump)) ||
         !Finite(sampling.max_bytes) || !Finite(sampling.max_height_samples) ||
         !Finite(sampling.max_density_samples) || !Finite(sampling.max_water_samples) ||

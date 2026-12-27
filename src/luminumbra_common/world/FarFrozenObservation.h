@@ -105,6 +105,8 @@ struct FarFrozenCaptureSource {
     FarFrozenWaterOverride parked_water, live_water;
     // Codec-validated tiles pinned to the same snapshot as committed.
     std::shared_ptr<const std::vector<FarOverlayTile>> overlays;
+    // Test-only override for verifying collision guards; production leaves unset.
+    std::optional<std::uint64_t> force_content_identity_for_testing;
 };
 
 // Closed, spacing-aligned finite support. Capture adds one sample on every axis
@@ -321,11 +323,13 @@ private:
         std::array<std::size_t, 3> side{};
         std::size_t column_offset = 0, sample_offset = 0;
         FarFrozenWaterBound water_bound;
+        bool operator==(const Grid& other) const noexcept;
     };
+    bool SameReuseHeader(const FarFrozenObservation& other) const noexcept;
     // Pool ownership outlives both the payload and its lease, including workers.
     std::shared_ptr<FarVolumeMemoryPool> pool_;
     FarVolumeMemoryLease lease_;
-    std::uint64_t identity_, pristine_identity_;
+    std::uint64_t identity_, base_identity_, pristine_identity_;
     FarEditedImageIdentity durable_;
     FarFrozenUse use_;
     FarCaveMode caves_;
@@ -364,10 +368,13 @@ public:
     Capture& operator=(const Capture&) = delete;
     // Start retains input without traversing it. limits.work and deadline clock
     // contexts, if supplied, must also be owned by input or outlive this cursor.
+    // Each fingerprint step also compares the corresponding held record. Only
+    // an exact match across the entire image can publish the held pointer.
     // Callbacks must not reenter Start, Pump or Cancel on this cursor.
     void Start(const std::shared_ptr<const FarFrozenCaptureInput>& input,
                const FarFrozenCaptureLimits& limits,
-               const std::shared_ptr<FarVolumeMemoryPool>& pool);
+               const std::shared_ptr<FarVolumeMemoryPool>& pool,
+               std::shared_ptr<const FarFrozenObservation> held = {});
     FarFrozenCapturePump Pump(std::uint64_t budget,
                               std::shared_ptr<const FarFrozenObservation>& output);
     void Cancel();
@@ -393,11 +400,15 @@ private:
     // The same tile sampled ahead by workers, if it was. Owned like the row.
     Systems::FarDensityBlock* ahead_ = nullptr;
     const Systems::FarDensityJobs* ahead_jobs_ = nullptr;
-    FarFrozenCaptureError
-    Step(std::uint64_t remaining, std::uint64_t& units, std::uint64_t& records);
+    FarFrozenCaptureError Step(std::uint64_t full_limit,
+                               std::uint64_t record_limit,
+                               std::uint64_t& units,
+                               std::uint64_t& records);
     FarFrozenCaptureError Column();
-    FarFrozenCaptureError
-    Density(std::uint64_t remaining, std::uint64_t& units, std::uint64_t& records);
+    FarFrozenCaptureError Density(std::uint64_t full_limit,
+                                  std::uint64_t record_limit,
+                                  std::uint64_t& units,
+                                  std::uint64_t& records);
     void HashStep();
     enum class Phase {
         Source,
@@ -415,6 +426,7 @@ private:
     FarFrozenCaptureLimits limits_{};
     std::shared_ptr<FarVolumeMemoryPool> pool_;
     std::shared_ptr<FarFrozenObservation> image_;
+    std::shared_ptr<const FarFrozenObservation> held_;
     std::optional<FarFrozenCaptureWork> work_;
     Phase phase_ = Phase::Source;
     bool session_edits_ = false, density_phase_ = false;

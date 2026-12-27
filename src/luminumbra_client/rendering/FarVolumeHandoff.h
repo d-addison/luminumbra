@@ -68,6 +68,8 @@ struct FarHandoffTileObservation {
     std::uint64_t serving_source_payload_bytes = 0, target_source_payload_bytes = 0;
     bool serving_water_complete = false, target_water_complete = false;
     bool serving_water_known_dry = false, target_water_known_dry = false;
+    // Observation-aware comparison recorded before stripping water handles.
+    bool serving_older_than_target = false;
     std::uint64_t serving_terrain_indices = 0, serving_water_indices = 0;
     std::uint64_t target_terrain_indices = 0, target_water_indices = 0;
 };
@@ -216,6 +218,8 @@ private:
     void CheckOwner() const;
     Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr);
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
+    std::shared_ptr<const World::FarFrozenObservation>
+    HeldObservation(std::uint64_t world_epoch, const World::FarTileKey& key) const;
     const FarVolumeUploadedTile* Pair(const Entry&, FarHandoffCoverageView) const;
     bool Covers(const Entry&, FarHandoffCoverageView) const;
     struct Admission;

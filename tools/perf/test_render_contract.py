@@ -279,8 +279,10 @@ class RenderContractTests(unittest.TestCase):
         counters = dict(source_read_bytes=11, source_copied_bytes=12, source_decode_work=13,
                         capture_work=14, admission_work=15, admission_height_observations=16)
         for work in (None, dict(counters, source_ms=1.25),
-                     dict.fromkeys((*counters, 'source_ms'), 0),
-                     dict(dict.fromkeys(counters, 2**64 - 1), source_ms=sys.float_info.max)):
+                     dict(counters, admission_records=17, source_ms=1.25),
+                     dict.fromkeys((*counters, 'admission_records', 'source_ms'), 0),
+                     dict(dict.fromkeys((*counters, 'admission_records'), 2**64 - 1),
+                          source_ms=sys.float_info.max)):
             data['far_world']['frames'][0]['refresh_work'] = work
             perf.validate_far_world_reporting(data, ladder_baseline=True)
         mutations = [dict(authority_kind='unknown'), dict(authority_kind=None),
@@ -300,6 +302,8 @@ class RenderContractTests(unittest.TestCase):
             incomplete = dict(counters, source_ms=0)
             del incomplete[key]
             mutations.append(dict(refresh_work=incomplete))
+        for value in (-1, 2**64, True, 1.5, None, '0'):
+            mutations.append(dict(refresh_work=dict(counters, source_ms=0, admission_records=value)))
         for value in (None, -1, float('nan'), float('inf'), 10**400, True, '0'):
             mutations.append(dict(refresh_work=dict(counters, source_ms=value)))
         for mutation in mutations:

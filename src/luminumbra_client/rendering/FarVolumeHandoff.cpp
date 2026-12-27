@@ -47,6 +47,9 @@ public:
     const World::FarFrozenObservation* observation() const noexcept {
         return image_.get();
     }
+    const std::shared_ptr<const World::FarFrozenObservation>& observation_handle() const noexcept {
+        return image_;
+    }
     std::uint64_t content_identity() const noexcept override {
         return water_.content_identity();
     }
@@ -103,6 +106,22 @@ constexpr auto kEmptyIndex = std::numeric_limits<std::size_t>::max();
 bool Same(const FarVolumeWantedRequest& a, const FarVolumeWantedRequest& b) {
     return a.identity == b.identity && a.intent == b.intent &&
            a.build_headroom_bytes == b.build_headroom_bytes && a.water_bound == b.water_bound;
+}
+const HandoffWater* WaterBridge(const FarVolumeWantedRequest& wanted) noexcept {
+    return dynamic_cast<const HandoffWater*>(wanted.water.get());
+}
+std::shared_ptr<const World::FarFrozenObservation>
+ObservationHandle(const FarVolumeWantedRequest& wanted) noexcept {
+    const auto* water = WaterBridge(wanted);
+    return water ? water->observation_handle() : nullptr;
+}
+// A validated water bridge owns the exact image used for both meshes. Capture
+// returns that same image for an unchanged tile, even across publication serials.
+bool SameBuild(const FarVolumeWantedRequest& held, const FarHandoffTileInput& input) {
+    if (!Same(held, input.wanted))
+        return false;
+    const auto* water = WaterBridge(held);
+    return water && water->observation() == input.observation.get();
 }
 std::uint64_t UploadBytes(const FarVolumeQueueCompletion& completion) {
     const auto& mesh = completion.mesh();
@@ -399,6 +418,17 @@ FarVolumeHandoff::Entry* FarVolumeHandoff::Find(const World::FarTileKey& key,
                                                 FarVolumeAdmissionWork* work) {
     return const_cast<Entry*>(std::as_const(*this).Find(key, work));
 }
+std::shared_ptr<const World::FarFrozenObservation>
+FarVolumeHandoff::HeldObservation(std::uint64_t world_epoch, const World::FarTileKey& key) const {
+    if (state_.world_epoch != world_epoch)
+        return {};
+    const auto* old = Find(key);
+    if (!old)
+        return {};
+    if (old->target)
+        return old->target->observation;
+    return old->serving ? ObservationHandle(*old->serving) : nullptr;
+}
 FarVolumeAdmissionWork FarVolumeHandoff::AdmissionWork() const {
     CheckOwner();
     return admission_work_;
@@ -410,7 +440,7 @@ const FarVolumeUploadedTile* FarVolumeHandoff::Pair(const Entry& entry,
     if (!entry.target)
         return nullptr;
     const auto& request = entry.target->wanted;
-    if (entry.serving && Same(*entry.serving, request) &&
+    if (entry.serving && SameBuild(*entry.serving, *entry.target) &&
         World::IsFarTileCovering(entry.serving_pair.Status(request.identity, request.intent)))
         return &entry.serving_pair;
     return &entry.staged_pair;
@@ -440,7 +470,7 @@ FarWorldRefusal FarVolumeHandoff::ValidateInput(const FarHandoffManifest& manife
     const auto& identity = wanted.identity;
     const auto& key = identity.key;
     const auto& image = *input.observation;
-    const auto* water = dynamic_cast<const HandoffWater*>(wanted.water.get());
+    const auto* water = WaterBridge(wanted);
     if ((image.use() != World::FarFrozenUse::Committed &&
          image.use() != World::FarFrozenUse::SessionRender) ||
         image.durable_identity().state != World::FarEditedImageState::Committed ||
@@ -456,7 +486,7 @@ FarWorldRefusal FarVolumeHandoff::ValidateInput(const FarHandoffManifest& manife
         return FarWorldRefusal::WaterUnavailable;
     if (image.memory_pool() != memory_.Pool(key.tier))
         return FarWorldRefusal::AdmissionFailed;
-    if (duplicate && (!old || !old->target || !Same(old->target->wanted, wanted)))
+    if (duplicate && (!old || !old->target || !SameBuild(old->target->wanted, input)))
         return FarWorldRefusal::InvalidRequests;
     if (old && old->history && old->history->identity == identity && !Same(*old->history, wanted))
         return FarWorldRefusal::InvalidRequests;
@@ -465,13 +495,6 @@ FarWorldRefusal FarVolumeHandoff::ValidateInput(const FarHandoffManifest& manife
         return FarWorldRefusal::InvalidRequests;
     if (old && old->serving && old->serving->identity == identity && !Same(*old->serving, wanted))
         return FarWorldRefusal::InvalidRequests;
-    if (duplicate) {
-        if (!old || !old->target)
-            return FarWorldRefusal::InvalidRequests;
-        if (old->target->observation != input.observation)
-            return FarWorldRefusal::InvalidRequests;
-        return FarWorldRefusal::None;
-    }
     return FarWorldRefusal::None;
 }
 FarWorldRefusal FarVolumeHandoff::ValidateResolved(const FarHandoffTileInput& input,
@@ -573,8 +596,13 @@ bool FarVolumeHandoff::StageSessionTarget(
             const auto pool =
                 std::shared_ptr<World::FarVolumeMemoryPool>(memory, memory->Pool(key.tier));
             std::shared_ptr<const World::FarFrozenObservation> image;
-            const auto result = producer.compose_frozen(
-                world, item.capture, policy, transaction_limits, pool, image);
+            const auto result = producer.compose_frozen(world,
+                                                        item.capture,
+                                                        policy,
+                                                        transaction_limits,
+                                                        pool,
+                                                        image,
+                                                        HeldObservation(world_epoch, key));
             if (!result.ok()) {
                 session_capture_failure_ = result;
                 if (result.source != World::FarWorldAuthorityProducer::Error::None) {
@@ -587,13 +615,6 @@ bool FarVolumeHandoff::StageSessionTarget(
             wanted.identity.bake_generation = source->committed.generation;
             wanted.identity.content_hash = image->content_identity();
             wanted.identity.cave_policy = static_cast<std::uint8_t>(policy.caves);
-            if (state_.world_epoch == world_epoch && state_.target_serial == source->serial) {
-                const auto* old = Find(key);
-                if (old && old->target &&
-                    old->target->observation->content_identity() == image->content_identity()) {
-                    image = old->target->observation;
-                }
-            }
             auto input = MakeFarHandoffTileInput(std::move(wanted), std::move(image));
             if (!input) {
                 return refuse(FarWorldRefusal::AdmissionFailed);
@@ -883,7 +904,12 @@ FarWorldRefusal FarVolumeHandoff::AdmissionStep(Admission& pending) {
             pending.producer->prepare_frozen(
                 pending.world, std::span(next).first(ahead), pending.policy, pending.limits);
             const auto result = pending.producer->start_frozen(
-                pending.world, item.capture, pending.policy, pending.limits, pool);
+                pending.world,
+                item.capture,
+                pending.policy,
+                pending.limits,
+                pool,
+                HeldObservation(pending.manifest.world_epoch, item_key));
             if (!result.ok()) {
                 session_capture_failure_ = result;
                 return FarWorldProducerRefusal(result);
@@ -1044,15 +1070,6 @@ FarHandoffAdmissionPump FarVolumeHandoff::PumpAdmission(std::uint64_t budget) {
             wanted.identity.bake_generation = pending.manifest.committed_generation;
             wanted.identity.content_hash = image->content_identity();
             wanted.identity.cave_policy = static_cast<std::uint8_t>(pending.policy.caves);
-            // An unchanged tile keeps its image, so a refresh does not hold it twice.
-            if (const auto* old = Find(wanted.identity.key); old && old->target) {
-                const auto& held = old->target->observation;
-                if (held->content_identity() == image->content_identity() &&
-                    held->durable_identity().generation == image->durable_identity().generation &&
-                    held->durable_identity().state == image->durable_identity().state &&
-                    held->use() == image->use())
-                    image = held;
-            }
             auto input = MakeFarHandoffTileInput(std::move(wanted), std::move(image));
             if (!input)
                 return refuse(FarWorldRefusal::AdmissionFailed);
@@ -1193,7 +1210,7 @@ bool FarVolumeHandoff::CommitTarget(const Admission& pending) {
                 if (input.wanted.identity.key != key)
                     return true;
                 const auto* entry = Find(key, &work);
-                return !entry || !entry->target || !Same(entry->target->wanted, input.wanted) ||
+                return !entry || !entry->target || !SameBuild(entry->target->wanted, input) ||
                        entry->eligibility == FarVolumeEligibility::RequestRejected;
             });
         for (std::size_t index = 0; index < tier.entries.size(); ++index) {
@@ -1243,7 +1260,7 @@ bool FarVolumeHandoff::CommitTarget(const Admission& pending) {
                 throw std::logic_error("Far-volume handoff missing admitted entry");
             entry = &tier.entries[cursor++];
         }
-        const bool same = entry->target && Same(entry->target->wanted, wanted);
+        const bool same = entry->target && SameBuild(entry->target->wanted, input);
         if (!same) {
             entry->completion.reset();
             entry->staged_pair = {};
@@ -1685,6 +1702,8 @@ FarHandoffTileObservation FarVolumeHandoff::ObserveEntry(const Entry& entry) con
     result.serving = entry.serving;
     if (entry.target)
         result.target = entry.target->wanted;
+    result.serving_older_than_target =
+        entry.serving && entry.target && !SameBuild(*entry.serving, *entry.target);
     // Diagnostics are values, never additional immutable authority owners.
     if (result.serving)
         result.serving->water.reset();
@@ -1722,8 +1741,7 @@ FarHandoffTileObservation FarVolumeHandoff::ObserveEntry(const Entry& entry) con
     result.serving_gpu_bytes = entry.serving_pair.gpu_bytes();
     result.staged_gpu_bytes = entry.staged_pair.gpu_bytes();
     if (entry.serving) {
-        const auto* water = dynamic_cast<const HandoffWater*>(entry.serving->water.get());
-        if (water)
+        if (const auto* water = WaterBridge(*entry.serving))
             result.serving_source_payload_bytes = water->observation()->payload_bytes();
     }
     if (entry.target)

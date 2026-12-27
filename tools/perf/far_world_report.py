@@ -34,6 +34,7 @@ MAX_BYTES = 64 * 1024 * 1024
 MAX_SAMPLES = 18000
 WORK = ('source_read_bytes', 'source_copied_bytes', 'source_decode_work',
         'capture_work', 'admission_work', 'admission_height_observations')
+OPTIONAL_WORK = ('admission_records',)
 PUBLICATION = ('world_epoch', 'committed_generation', 'target_serial', 'manifest_fingerprint')
 
 
@@ -165,6 +166,12 @@ def report_run(root, receipt, qualified_renderer):
         measurements[key] = (overlap, latency)
     require(measurements.keys() == works.keys(), 'missing publication refresh measurement')
     ordered = sorted(works)
+    work_keys = list(WORK)
+    for key in OPTIONAL_WORK:
+        if any(key in works[pub] for pub in ordered):
+            require(all(key in works[pub] for pub in ordered),
+                    f'inconsistent {key} presence across publications')
+            work_keys.append(key)
     pools = []
     for tier in range(5):
         observations = [row['snapshot']['tiers'][tier] for row in stations['stations']]
@@ -175,7 +182,7 @@ def report_run(root, receipt, qualified_renderer):
                 adapter=benchmark['adapter'],
                 evidence=dict(benchmark=benchmark_hash, stations=stations_hash, refresh=refresh_hash),
                 source_work={key: summarize([works[k][key] for k in ordered], 'bytes' if key.endswith('bytes') else 'operations')
-                             for key in WORK},
+                             for key in work_keys},
                 source_ms=summarize([works[k]['source_ms'] for k in ordered], 'ms'),
                 pool_peaks=pools, memory_sampling='asynchronous_diagnostic_not_atomic_admission',
                 gpu_bytes_kind='logical_stores',

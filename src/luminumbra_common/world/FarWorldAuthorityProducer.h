@@ -168,11 +168,13 @@ public:
     // performs one bounded heap operation, or advances observation by one unit.
     // No unit reads more than two shared nodes or invokes more than six samplers.
     // Optional transaction counters and clock contexts must outlive the cursor.
+    // Both composition paths can return a held image after comparing it during capture.
     FrozenResult start_frozen(const std::shared_ptr<const Systems::SHIELD_WorldSystem>& world,
                               const FarVolumeRequest& request,
                               const FrozenPolicy& policy,
                               const FarFrozenCaptureLimits& limits,
-                              const std::shared_ptr<FarVolumeMemoryPool>& pool);
+                              const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                              std::shared_ptr<const FarFrozenObservation> held = {});
     // Has workers sample the tiles that will be captured next, in capture order,
     // from their retained coverage columns. Optional: a capture samples whatever
     // was not prepared, with the same result. Replaces the earlier preparation.
@@ -261,7 +263,8 @@ public:
                                 const FrozenPolicy& policy,
                                 const FarFrozenCaptureLimits& limits,
                                 const std::shared_ptr<FarVolumeMemoryPool>& pool,
-                                std::shared_ptr<const FarFrozenObservation>& output) const;
+                                std::shared_ptr<const FarFrozenObservation>& output,
+                                std::shared_ptr<const FarFrozenObservation> held = {}) const;
 
 private:
     enum class PumpMode {
