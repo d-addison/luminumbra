@@ -1,5 +1,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 
+#include "luminumbra_common/core/StepMarker.h"
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -8,9 +10,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <future>
+#include <iostream>
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -19,6 +23,20 @@
 namespace {
 
 using namespace std::chrono_literals;
+
+TEST(StepMarkerClock, CombinesKernelAndUserTicksBeforeConvertingToNanoseconds) {
+    using namespace Luminumbra::Core;
+    EXPECT_EQ(ThreadTimeNs(1, UINT32_MAX, 2, 1), (4ULL << 32) * 100);
+    EXPECT_EQ(ThreadTimeNs(0, 12, 0, 45), 5700u);
+    EXPECT_EQ(ThreadTimeNs(UINT32_MAX, 1, 0, 0), 0u);
+    EXPECT_EQ(ThreadTimeNs(0, 1, UINT32_MAX, 0), 0u);
+    EXPECT_EQ(ThreadTimeDelta(900, 1200), 300u);
+    EXPECT_EQ(ThreadTimeDelta(0, 1200), 1200u);
+    EXPECT_EQ(ThreadTimeDelta(std::nullopt, 1200), 0u);
+    EXPECT_EQ(ThreadTimeDelta(10, std::nullopt), 0u);
+    EXPECT_EQ(ThreadTimeDelta(1200, 0), 0u);
+    EXPECT_EQ(ThreadTimeDelta(100, 99), 0u);
+}
 
 template<typename Predicate>
 bool WaitUntil(Predicate ready) {
@@ -32,7 +50,81 @@ bool WaitUntil(Predicate ready) {
     return true;
 }
 
+// The producer always hands work to a sleeping worker. Keep the wait for
+// acknowledgement out of the interval, and retain the raw tail for review.
+TEST(JobDispatchTiming, SleepingWorker) {
+    using Luminumbra::Core::StepMarkerLog;
+    const Luminumbra::Core::StepMarker marker("dispatch_probe", 0);
+    constexpr std::size_t samples = 4096;
+    struct Sample {
+        std::uint64_t wall;
+        std::uint64_t cpu;
+    };
+    const auto time_call = [](auto&& submit) {
+        const auto cpu = StepMarkerLog::ReadThreadCpuNs();
+        const auto start = StepMarkerLog::NowNs();
+        submit();
+        const auto wall = StepMarkerLog::NowNs() - start;
+        return Sample{wall,
+                      Luminumbra::Core::ThreadTimeDelta(cpu, StepMarkerLog::ReadThreadCpuNs())};
+    };
+    std::vector<Sample> control(samples), actual(samples);
+    // Minimal condition-variable control. The producer can only take the
+    // mutex after wait has atomically released it. No second notification
+    // can satisfy the predicate for the next iteration.
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::binary_semaphore ready(0);
+    bool pending = false;
+    std::thread worker([&] {
+        std::unique_lock lock(mutex);
+        for (std::size_t i = 0; i < samples; ++i) {
+            ready.release();
+            wake.wait(lock, [&] { return pending; });
+            pending = false;
+        }
+    });
+    for (auto& sample : control) {
+        ready.acquire();
+        sample = time_call([&] {
+            {
+                const std::lock_guard lock(mutex);
+                pending = true;
+            }
+            wake.notify_one();
+        });
+    }
+    worker.join();
+
+    std::atomic<std::size_t> completed{0};
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    const auto deadline = std::chrono::steady_clock::now() + 90s;
+    for (std::size_t i = 0; i < samples; ++i) {
+        while (completed.load() != i || jobs.get_runtime_stats().sleeping_workers != 1) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::yield();
+        }
+        actual[i] = time_call([&] { jobs.dispatch([&] { ++completed; }); });
+    }
+    jobs.shutdown();
+    ASSERT_EQ(completed.load(), samples);
+    if (!Luminumbra::Core::ReadEnvironment("LUMINUMBRA_DISPATCH_BENCH"))
+        return;
+    for (std::size_t i = 0; i < samples; ++i) {
+        std::cout << "dispatch_ns " << i << ' ' << control[i].wall << ' ' << control[i].cpu << ' '
+                  << actual[i].wall << ' ' << actual[i].cpu << '\n';
+    }
+}
+
 TEST(JobSystemWakeTest, ConcurrentDispatchersWakeEveryIdleRound) {
+#if defined(__SANITIZE_THREAD__)
+    std::cout << "thread_sanitizer active\n";
+#elif defined(__clang__)
+#if __has_feature(thread_sanitizer)
+    std::cout << "thread_sanitizer active\n";
+#endif
+#endif
     constexpr std::size_t kWorkers = 4;
     constexpr std::size_t kDispatchers = 8;
     constexpr std::size_t kRounds = 32;

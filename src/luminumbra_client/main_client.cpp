@@ -37,6 +37,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/InputCallbacks.h"
 #include "app/KitBrowserPanel.h"
 #include "app/KitGroundDraws.h"
+#include "app/ListeningTour.h"
 #include "app/LocalBodySession.h"
 #include "app/MenuScreens.h"
 #include "app/PlayerChoices.h"
@@ -2945,6 +2946,15 @@ int main(int argc, char* argv[]) {
 
     Rhi::WindowHost window_host;
     GLFWwindow* window = nullptr;
+    const auto tour_mode = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_LISTENING_TOUR");
+    if (tour_mode) {
+#if !defined(LUMINUMBRA_PACKAGED_RUNTIME)
+        return 2;
+#endif
+        if (!scenario_config.hidden_window || !scenario_config.audio_playback_enabled())
+            return 2;
+    }
+    Luminumbra::Client::ListeningTour tour;
     std::unique_ptr<Luminumbra::Client::IAudioManager> audioManager;
     std::unique_ptr<Luminumbra::Rendering::RenderPipeline> render_pipeline_owner;
     std::unique_ptr<Luminumbra::Client::WorldGenViewer> worldGenViewer;
@@ -3377,7 +3387,10 @@ int main(int argc, char* argv[]) {
             audioManager = Luminumbra::Client::CreateAudioManager(root_path_str);
             LUMINUMBRA_CORE_INFO("Audio playback enabled.");
         }
-        if (!audioManager->Init()) {
+        if (tour_mode) {
+            if (!tour.Start(*audioManager, root_dir))
+                return 2;
+        } else if (!audioManager->Init()) {
             LUMINUMBRA_CORE_WARN("Audio initialization failed; playback unavailable.");
         }
         audioManager->SetMasterVolume(
@@ -3871,6 +3884,15 @@ int main(int argc, char* argv[]) {
     LUMINUMBRA_CORE_INFO("Graphics backend requested={} effective={}",
                          Rhi::BackendName(boot.requested),
                          Rhi::BackendName(*boot.effective));
+    if (tour_mode) {
+        const bool played = tour.Play(*tour_mode, [&] {
+            glfwPollEvents();
+            return !glfwWindowShouldClose(window) &&
+                   glfwGetWindowAttrib(window, GLFW_VISIBLE) == GLFW_FALSE;
+        });
+        startup.teardown_client();
+        return played ? 0 : 2;
+    }
     auto& renderPipeline = *render_pipeline_owner;
     const auto& inputSettings = uiInputRouter.Contexts().Settings();
 

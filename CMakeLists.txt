@@ -539,6 +539,15 @@ if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_session_world PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
+  if(TARGET luminumbra_phonon)
+    install(FILES "$<TARGET_FILE:luminumbra_phonon>" DESTINATION bin)
+    install(FILES "${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa"
+            DESTINATION bin/steam-audio)
+    install(DIRECTORY "${LUMINUMBRA_STEAM_AUDIO_ROOT}/notices" DESTINATION bin/steam-audio)
+    if(NOT WIN32)
+      set_property(TARGET luminumbra_client_app APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    endif()
+  endif()
   # A packaged client refuses Vulkan without its compiled shaders.
   if(LUMINUMBRA_ENABLE_DILIGENT)
     install(FILES "${LUMINUMBRA_VULKAN_MODULES}" DESTINATION bin)

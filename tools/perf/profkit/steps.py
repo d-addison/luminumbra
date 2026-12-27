@@ -36,7 +36,7 @@ class Step:
 # parses as integers, so the shape alone does not catch it; these bounds do. They are far outside
 # anything a real step can reach and are deliberately generous, so a real line is never refused.
 _LABEL = re.compile(r"[A-Za-z0-9_.:+\-]{1,64}\Z")
-MAX_ID = 2 ** 22                     # a pid or tid: Linux's hard ceiling for kernel.pid_max (the header writes 0 elsewhere)
+MAX_ID = 2 ** 22                     # conservative portable bound based on Linux kernel.pid_max
 MAX_INDEX = (1 << 62) - 1            # WorldClock::kTickLimit is exclusive
 MAX_STEP_WALL_NS = 24 * 3600 * 10 ** 9   # a step longer than a day is a damaged number
 CPU_SLACK_NS = 1_000_000             # the thread clock is read just outside the steady clock's window; a real line has been seen 12 % over under load

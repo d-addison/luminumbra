@@ -1332,6 +1332,7 @@ luminumbra_configure_first_party_target(raster_reflections_test)
 
 # Render-owned history and reconstruction contracts need no client or graphics device.
 add_library(motion_fixture_support STATIC
+    rendering/motion_capture.h
     ../src/luminumbra_client/rendering/MotionFixtures.cpp
     ../src/luminumbra_client/rendering/GhostingMetrics.cpp)
 target_include_directories(motion_fixture_support PUBLIC ../src)
@@ -2246,7 +2247,10 @@ add_test(NAME glass-over-moving-object COMMAND glass_motion_test
     --gtest_filter=GlassMotion.GlassOverMovingObject)
 add_test(NAME glass-history-rejection COMMAND glass_motion_test
     --gtest_filter=GlassMotion.StableWeightAndRejectionAtOpaqueDepthEdges)
-set_tests_properties(glass-over-moving-object glass-history-rejection PROPERTIES TIMEOUT 30
+add_test(NAME temporal-reset-sequences COMMAND glass_motion_test
+    --gtest_filter=GlassMotion.HiddenResetSequences)
+set_tests_properties(glass-over-moving-object glass-history-rejection temporal-reset-sequences
+    PROPERTIES TIMEOUT 30
     RESOURCE_LOCK luminumbra_gl_context
     ENVIRONMENT "LUMINUMBRA_SHADER_CACHE=0;LIBGL_ALWAYS_SOFTWARE=1")
 
@@ -3822,6 +3826,29 @@ target_link_libraries(audio_physics_binding_test PRIVATE
 )
 
 find_package(Threads REQUIRED)
+
+add_test(NAME NativeMeasurements COMMAND "${Python3_EXECUTABLE}" -I -B
+    "${CMAKE_SOURCE_DIR}/tools/qualify/test_native_measurements.py")
+
+# Keep the wake reproduction small and instrument the actual pool, including
+# its IO workers, when checking races. Never link an uninstrumented engine copy.
+function(luminumbra_job_probe target)
+    add_executable(${target} EXCLUDE_FROM_ALL
+        common/JobSystem_test.cpp
+        ../src/luminumbra_common/core/JobSystem.cpp
+        ../src/luminumbra_common/core/IoExecutor.cpp
+        ../src/luminumbra_common/core/Log.cpp
+        ../src/luminumbra_common/core/BoundedConsoleSink.cpp)
+    target_include_directories(${target} PRIVATE ../src ../src/luminumbra_common ../include)
+    target_link_libraries(${target} PRIVATE gtest_main Threads::Threads spdlog::spdlog entt glm::glm)
+    luminumbra_configure_first_party_target(${target})
+endfunction()
+luminumbra_job_probe(job_dispatch_probe)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    luminumbra_job_probe(job_wake_tsan)
+    target_compile_options(job_wake_tsan PRIVATE -fsanitize=thread -fno-omit-frame-pointer -g)
+    target_link_options(job_wake_tsan PRIVATE -fsanitize=thread)
+endif()
 
 add_executable(local_capture_test client/local_capture_test.cpp)
 target_compile_definitions(local_capture_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")

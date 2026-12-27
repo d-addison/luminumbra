@@ -19,6 +19,8 @@ on:
       - 'test/audio/acoustic_*'
       - 'test/audio/diffuse_reverb*'
       - 'tools/audio/**'
+      - 'tools/qualify/native_*.py'
+      - 'tools/qualify/test_native_measurements.py'
 
 permissions:
   contents: read
@@ -89,3 +91,20 @@ jobs:
           cmake --build build/audio-qualification --config Release --parallel 2
       - name: Run the audio tests and the allocation and lock probes
         run: ctest --test-dir build/audio-qualification -C Release --output-on-failure
+      - name: Record and replay the real-time probe
+        run: |
+          directory=build/audio-qualification/bin
+          if [[ "${{ matrix.toolchain }}" == windows-msvc ]]; then directory+=/Release; fi
+          python -I -B tools/qualify/test_native_measurements.py
+          python -I -B tools/qualify/native_evidence.py capture acoustics --bin "$directory" \
+            --candidate "$GITHUB_SHA" --out build/probe
+          python -I -B tools/qualify/native_evidence.py check acoustics \
+            --candidate "$GITHUB_SHA" --out build/probe
+      - name: Preserve the probe and any failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audio-probe-${{ matrix.toolchain }}
+          path: |
+            build/probe
+            build/audio-qualification/Testing/Temporary/LastTest.log

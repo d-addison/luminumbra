@@ -74,6 +74,21 @@ with six concurrent processes in `tools/perf/test_step_marker_processes.py`, is 
 prevents it. Without markers (an older binary) the tool infers steps
 from gaps in the samples and says in the summary that this is unreliable.
 
+On Windows each marker carries the process and thread IDs and the sum of thread kernel
+and user time from `GetThreadTimes`. On Linux it uses `CLOCK_THREAD_CPUTIME_ID`. Both
+write nanoseconds. A zero delta can mean the clock did not advance during a short call.
+The reader treats it as unavailable. To collect producer timings and markers together,
+build `job_dispatch_probe` and run the following from a clean checkout in Bash.
+
+```sh
+python3 -I -B tools/qualify/native_evidence.py capture dispatch --bin build/release/bin \
+  --out build/dispatch --candidate "$(git rev-parse HEAD)"
+```
+
+Start on an idle host. The second pass loads all logical CPUs and ends the load after
+the probe exits. The report includes both the condition variable and the pool dispatch,
+with producer CPU, wall times and the count of calls taking at least 20 ms.
+
 ### Reading the summary
 
 `summary.txt` is written for a reader who does not know the code base. It gives:

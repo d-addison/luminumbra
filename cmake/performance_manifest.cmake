@@ -24,9 +24,17 @@ foreach(_luminumbra_option IN ITEMS
   endif()
 endforeach()
 
+execute_process(COMMAND git rev-parse HEAD
+  WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}"
+  OUTPUT_VARIABLE _luminumbra_source_sha OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT _luminumbra_source_sha MATCHES "^[0-9a-f]+$")
+  set(_luminumbra_source_sha "unknown")
+endif()
+
 file(WRITE "${CMAKE_BINARY_DIR}/performance-build.json"
   "{\n"
   "  \"schema\": \"luminumbra.performance_build.v1\",\n"
+  "  \"source_sha\": \"${_luminumbra_source_sha}\",\n"
   "  \"compiler\": {\n"
   "    \"id\": \"${CMAKE_CXX_COMPILER_ID}\",\n"
   "    \"version\": \"${CMAKE_CXX_COMPILER_VERSION}\",\n"

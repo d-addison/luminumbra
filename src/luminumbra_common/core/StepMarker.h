@@ -36,6 +36,23 @@
 
 namespace Luminumbra::Core {
 
+// FILETIME is a pair of 32-bit words in units of 100 ns. Keep the conversion
+// independent of the platform headers so both carry and overflow are testable.
+constexpr std::uint64_t ThreadTimeNs(std::uint32_t kernel_high,
+                                     std::uint32_t kernel_low,
+                                     std::uint32_t user_high,
+                                     std::uint32_t user_low) {
+    const auto kernel = (std::uint64_t{kernel_high} << 32) | kernel_low;
+    const auto user = (std::uint64_t{user_high} << 32) | user_low;
+    constexpr auto limit = UINT64_MAX / 100;
+    return kernel > limit || user > limit - kernel ? 0 : (kernel + user) * 100;
+}
+
+constexpr std::uint64_t ThreadTimeDelta(std::optional<std::uint64_t> start,
+                                        std::optional<std::uint64_t> end) {
+    return start && end && *end >= *start ? *end - *start : 0;
+}
+
 class StepMarkerLog {
 public:
     [[nodiscard]] static StepMarkerLog& Instance() {
@@ -97,15 +114,27 @@ public:
     }
 
     [[nodiscard]] static std::uint64_t ThreadCpuNs() {
+        return ReadThreadCpuNs().value_or(0);
+    }
+
+    // On a new thread a successful first reading can still be zero.
+    [[nodiscard]] static std::optional<std::uint64_t> ReadThreadCpuNs() {
 #if defined(__linux__)
         timespec now{};
         if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) {
-            return 0;
+            return std::nullopt;
         }
         return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ULL +
                static_cast<std::uint64_t>(now.tv_nsec);
+#elif defined(_WIN32)
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!::GetThreadTimes(::GetCurrentThread(), &created, &exited, &kernel, &user)) {
+            return std::nullopt;
+        }
+        return ThreadTimeNs(
+            kernel.dwHighDateTime, kernel.dwLowDateTime, user.dwHighDateTime, user.dwLowDateTime);
 #else
-        return 0;
+        return std::nullopt;
 #endif
     }
 
@@ -142,6 +171,8 @@ private:
     [[nodiscard]] static std::uint64_t ProcessId() {
 #if defined(__linux__)
         return static_cast<std::uint64_t>(::getpid());
+#elif defined(_WIN32)
+        return ::GetCurrentProcessId();
 #else
         return 0;
 #endif
@@ -149,6 +180,8 @@ private:
     [[nodiscard]] static std::uint64_t ThreadId() {
 #if defined(__linux__)
         return static_cast<std::uint64_t>(::syscall(SYS_gettid));
+#elif defined(_WIN32)
+        return ::GetCurrentThreadId();
 #else
         return 0;
 #endif
@@ -187,7 +220,7 @@ public:
         , m_index(index) {
         if (StepMarkerLog::Instance().Enabled()) {
             m_active = true;
-            m_cpu = StepMarkerLog::ThreadCpuNs();
+            m_cpu = StepMarkerLog::ReadThreadCpuNs();
             m_start = StepMarkerLog::NowNs();
         }
     }
@@ -196,8 +229,9 @@ public:
             return;
         }
         const auto end = StepMarkerLog::NowNs();
-        const auto cpu = StepMarkerLog::ThreadCpuNs();
-        StepMarkerLog::Instance().Write(m_label, m_index, m_start, end, cpu - m_cpu);
+        const auto cpu = StepMarkerLog::ReadThreadCpuNs();
+        StepMarkerLog::Instance().Write(
+            m_label, m_index, m_start, end, ThreadTimeDelta(m_cpu, cpu));
     }
     StepMarker(const StepMarker&) = delete;
     StepMarker& operator=(const StepMarker&) = delete;
@@ -206,7 +240,7 @@ private:
     const char* m_label;
     std::uint64_t m_index;
     std::uint64_t m_start = 0;
-    std::uint64_t m_cpu = 0;
+    std::optional<std::uint64_t> m_cpu;
     bool m_active = false;
 };
 

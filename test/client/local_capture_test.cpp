@@ -1,4 +1,5 @@
 #include "../support/ActiveRegionAcceptanceWorld.h"
+#include "core/Environment.h"
 #include "core/ModuleRegistry.h"
 #include "core/NvmlSampler.h"
 #include "debug/LocalCapture.h"
@@ -8,8 +9,10 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <limits>
 
 namespace {
@@ -297,6 +300,9 @@ TEST(GpuInspectionMetrics, RefusesAmbiguousOrUnrelatedBoard) {
 TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
     using Luminumbra::TestSupport::ActiveRegionAcceptanceWorld;
     using Luminumbra::TestSupport::SessionWorldHash;
+    using Clock = std::chrono::steady_clock;
+    const auto directory = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_INSPECTION_BENCH");
+    const int ticks = directory ? 30 : 3;
     std::vector<std::string> expected;
     for (int mode = 0; mode < 3; ++mode) {
         SCOPED_TRACE(mode);
@@ -327,12 +333,21 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
         }
         const auto initial = SessionWorldHash(session);
         Luminumbra::TestSupport::ClockTestPlant(session.GetRegistry(), {8, 20, 8});
-        for (std::uint64_t tick = 1; tick <= 3; ++tick) {
+        for (std::uint64_t tick = 1; tick <= static_cast<std::uint64_t>(ticks); ++tick) {
+            const auto start = Clock::now();
             ASSERT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
             ASSERT_FALSE(session.GetRegionSchedulerFault());
             ASSERT_EQ(session.GetSimulationTickCount(), tick);
+            const auto elapsed = [](Clock::time_point from) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - from)
+                    .count();
+            };
+            const auto simulation = elapsed(start);
             const auto before = SessionWorldHash(session);
             EXPECT_NE(before, initial);
+            const auto path = (directory ? fs::path(*directory) : world.path()) /
+                              ("frame-" + std::to_string(tick));
+            const auto tools = Clock::now();
             if (mode) {
                 ASSERT_TRUE(
                     PublishPerfHudInspector(console.Inspectors(), panel, {0.02, {}, {}, tick}));
@@ -344,18 +359,29 @@ TEST(InspectionAuthority, OffOpenAndRecordingMatchAtEachSimulationBoundary) {
                     ASSERT_TRUE(console.PublishCaptureContext(
                         "game", std::to_string(session.GetSimulationTickCount())));
                     LocalCapture capture;
-                    const auto path = world.path() / ("frame-" + std::to_string(tick));
+                    if (directory)
+                        frame.revision =
+                            Luminumbra::Core::ReadEnvironment("LUMINUMBRA_CANDIDATE").value_or("");
                     ASSERT_TRUE(capture.Begin(path, BundleMode::Private));
                     ASSERT_TRUE(capture.Finish(frame, console).success);
-                    EXPECT_TRUE(LocalCapture::Verify(path));
                 }
+            }
+            const auto overhead = elapsed(tools);
+            if (mode == 2) {
+                EXPECT_TRUE(LocalCapture::Verify(path));
+            }
+            if (directory) {
+                std::cout << "inspection_ns " << mode << ' ' << tick << ' ' << simulation << ' '
+                          << overhead << ' ' << before << '\n';
+            }
+            if (mode) {
                 EXPECT_EQ(before, expected.at(static_cast<std::size_t>(tick - 1)));
                 EXPECT_EQ(SessionWorldHash(session), before);
             } else {
                 expected.push_back(before);
             }
         }
-        EXPECT_EQ(draws, mode ? 3 : 0);
+        EXPECT_EQ(draws, mode ? ticks : 0);
         console.Shutdown();
     }
 }
