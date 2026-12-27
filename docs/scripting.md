@@ -193,7 +193,10 @@ their own components or that a command names. They keep no values outside compon
 one package, except names that start with `.`. Without the option, no package is loaded. A
 client needs the same packages as the server that it joins. A package holds:
 
-- `mod.json`, the mod manifest. Its `tier` must be `sim_script`. Its `dependencies` and
+- `mod.json`, the mod manifest. Its `tier` is `sim_script` for a package with at least one
+  script, or `sim_data` for a package that only adds components and has `"scripts": []`. Every
+  other tier is refused, as is a `sim_data` package with scripts and a `sim_data` package that
+  depends on a `sim_script` package. Both tiers get the same checks. Its `dependencies` and
   `load_order` decide the load order.
 - `scripts.json`, which names the other files. Paths are relative, use `/`, and cannot lead out
   of the package.

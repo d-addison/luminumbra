@@ -294,11 +294,6 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/ai/EcologyTuningConfig.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/components/AlarmComponents.h"
     ],
     [
@@ -359,22 +354,12 @@
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/systems/CreatureProcgen.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/systems/FarmingSystem.h"
     ],
     [
       "luminumbra_client_main",
       "src/luminumbra_client/main_client.cpp",
       "src/luminumbra_common/systems/PlantGrowthSystem.h"
-    ],
-    [
-      "luminumbra_client_main",
-      "src/luminumbra_client/main_client.cpp",
-      "src/luminumbra_common/systems/PlantProcgen.h"
     ],
     [
       "luminumbra_client_main",
