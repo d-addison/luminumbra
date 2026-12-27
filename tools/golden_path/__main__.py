@@ -24,6 +24,7 @@ def main(argv=None, root=ROOT):
     for name in ("start", "next", "record", "run", "migrate"):
         command = commands.add_parser(name)
         command.add_argument("item")
+        command.add_argument("--base")
         if name == "start":
             command.add_argument("kind")
             command.add_argument("--context")
@@ -52,9 +53,9 @@ def main(argv=None, root=ROOT):
                     source = (root / args.context).resolve()
                     require(source.is_relative_to(root), "use context from this repository")
                     reviewed = read(source)
-                journal = start(root, args.item, args.kind).prepare(reviewed)
+                journal = start(root, args.item, args.kind, base=args.base).prepare(reviewed)
             else:
-                journal = Journal(root, args.item)
+                journal = Journal(root, args.item, base=args.base)
             if args.action == "record":
                 journal = journal.record(args.receipt)
             elif args.action == "migrate":

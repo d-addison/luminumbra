@@ -1,12 +1,13 @@
 """Evidence is external. Reopen the files both on submission and on replay."""
 
+import hashlib
 import json
 import struct
 import wave
 import zlib
 
 from .common import fields, identifier, local, note, read, require, sha
-from .media import glb, png, wav
+from .media import glb, png, png_parts, wav
 
 
 def artifact(root, role, name, medium, *, measurement=None, checker=None):
@@ -32,6 +33,30 @@ def artifact(root, role, name, medium, *, measurement=None, checker=None):
             json.JSONDecodeError) as exc:
         raise ValueError(f"malformed {role}") from exc
     return {"role": role, "path": name, "sha256": sha(path), "media_type": medium}
+
+
+def identity(root, ref):
+    """What makes evidence the same evidence: a picture by its pixels, any other file by
+    its bytes. Reused where the file is gone or has changed: the recorded digest stands."""
+    if ref.get("media_type") == "image/png":
+        try:
+            path = local(root, ref["path"])
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() == ref["sha256"]:
+                return "png:" + _picture(ref["sha256"], data)
+        except (OSError, ValueError, struct.error, zlib.error):
+            pass
+    return ref["sha256"]
+
+
+_PICTURES = {}
+
+
+def _picture(file_digest, data):
+    # Content-addressed by file digest, so a cached key can never describe another file.
+    if file_digest not in _PICTURES:
+        _PICTURES[file_digest] = png_parts(data)[1]
+    return _PICTURES[file_digest]
 
 
 def parts(data):
@@ -68,9 +93,9 @@ def measurement(root, task, report, used, checker=None):
     ref = artifact(root, task["step"] + "_evidence", sample["path"],
                    "audio/wav" if audio else "image/png", measurement=sample["value"],
                    checker=checker)
-    require(ref["sha256"] == sample["sha256"] and ref["sha256"] not in used,
+    require(ref["sha256"] == sample["sha256"] and identity(root, ref) not in used,
             "wrong or repeated measurement evidence")
-    used.add(ref["sha256"])
+    used.add(identity(root, ref))
     return [ref]
 
 
@@ -81,7 +106,8 @@ def outputs(root, task, submission, receipt, checker=None, known=()):
     require(isinstance(provided, dict) and set(provided) == {
         role for role, medium in expected.items() if medium != "receipt"
     }, "supply exactly the requested outputs")
-    used = {item["sha256"] for item in task["inputs"]} | set(known)
+    used = {identity(root, item) for item in task["inputs"]} | {identity(root, ref)
+                                                                  for ref in known}
     for role, medium in expected.items():
         if medium == "receipt":
             results.append(dict(receipt, role=role))
@@ -90,8 +116,8 @@ def outputs(root, task, submission, receipt, checker=None, known=()):
         fields(entry, "path sha256")
         item = artifact(root, role, entry["path"], medium, checker=checker)
         require(item["sha256"] == entry["sha256"], f"wrong digest for {role}")
-        require(item["sha256"] not in used, f"repeated evidence for {role}")
-        used.add(item["sha256"])
+        require(identity(root, item) not in used, f"repeated evidence for {role}")
+        used.add(identity(root, item))
         if role.endswith("_report"):
             report = read(root / item["path"])
             require(report["passed"] is True and report["item"] == task["item"]

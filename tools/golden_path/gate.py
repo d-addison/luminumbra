@@ -149,7 +149,9 @@ def finals(root):
 
 
 def check(root, previous=None):
+    base = None
     if isinstance(previous, dict):
+        base = previous.get("base")
         prev_legacy = previous.get("legacy")
         prev_finals = previous.get("finals", {})
         prev_catalogues = previous.get("catalogues")
@@ -191,13 +193,13 @@ def check(root, previous=None):
     journals = {}
     records_dir = root / HOME / "records"
     for path in sorted(records_dir.glob("*.json")) if records_dir.is_dir() else ():
-        journal = Journal(root, path.stem)
+        journal = Journal(root, path.stem, base=base)
         journals[path.stem] = journal
         if path.stem in legacy and journal.complete():
             failures.append(f"remove migrated item {path.stem} from legacy")
         if prior_events is not None:
-            # Work found later is the journal's business. A survey added by this change
-            # must already have seen everything which exists.
+            # A survey added by this change must have seen what the comparison base already
+            # held. Files this change adds are its own work, and `next` judges the same way.
             for index, decision in journal.missed:
                 if index >= prior_events.get(path.stem, 0):
                     failures.append(f"{path.stem} gather missed existing {decision} work")

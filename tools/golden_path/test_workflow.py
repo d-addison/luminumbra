@@ -7,16 +7,18 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import wave
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci.ci_shell import bash_executable
-from tools.golden_path import brief, delivery, gate, runner
+from tools.golden_path import brief, delivery, gate, loop, runner
 from tools.golden_path.__main__ import main
 from tools.golden_path.common import HERE, digest, read, save, sha
 from tools.golden_path.evidence import artifact
@@ -352,6 +354,29 @@ class Workflow(unittest.TestCase):
         copy.write_bytes((self.root / shown["path"]).read_bytes())
         report = read(report_path)
         save(report_path, dict(report, measurement=dict(path=copy.name, sha256=shown["sha256"],
+                                                        checker="pixels", value=256)))
+        data["outputs"][role]["sha256"] = sha(report_path)
+        with self.assertRaisesRegex(ValueError, "repeated measurement evidence"):
+            self.journal.record(self.file(data))
+
+    def test_the_same_picture_in_other_bytes_cannot_serve_a_later_step(self):
+        self.until("motion")
+        self.advance()
+        shown = next(o for o in self.journal.done["motion", None]["outputs"]
+                     if o["role"] == "motion_evidence")
+        self.until("wear")
+        original = (self.root / shown["path"]).read_bytes()
+        end = len(original) - 12
+        again = original[:end] + struct.pack(">I", 4) + b"tEXt" + b"k\0v!" + struct.pack(
+            ">I", zlib.crc32(b"tEXt" + b"k\0v!")) + original[end:]
+        data = self.receipt()
+        role = next(name for name in data["outputs"] if name.endswith("_report"))
+        report_path = self.root / data["outputs"][role]["path"]
+        copy = self.root / "motion-again.png"
+        copy.write_bytes(again)
+        self.assertNotEqual(sha(copy), shown["sha256"])
+        report = read(report_path)
+        save(report_path, dict(report, measurement=dict(path=copy.name, sha256=sha(copy),
                                                         checker="pixels", value=256)))
         data["outputs"][role]["sha256"] = sha(report_path)
         with self.assertRaisesRegex(ValueError, "repeated measurement evidence"):
@@ -716,6 +741,24 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "change the method"):
             self.advance()
 
+    def test_failed_judgments_are_counted_in_order_when_a_proof_change_cuts_after_a_decision(self):
+        self.until("build")
+        criteria = self.journal.path["criteria"]
+        self.advance()
+        self.advance(scores=dict.fromkeys(criteria, 6))
+        self.advance(findings=[self.finding()])
+        proof = self.journal.open["travel"]["evidence"][0]["path"]
+        self.resolve("rejected", actor="reviewer", role="independent")
+        self.advance(scores=dict.fromkeys(criteria, 7))
+        (self.root / proof).write_bytes(b"replaced after the second review")
+        journal = Journal(self.root, "ivy").prepare()
+        self.assertIn("travel", journal.open)
+        totals = [sum(row["scores"].values()) for row in journal.rounds["build", "stem"]]
+        self.assertEqual(totals, [6 * len(criteria), 7 * len(criteria)])
+        # Rising scores are not a flat run: the order they happened in decides that.
+        self.assertEqual(loop.flat_rounds(journal.rounds["build", "stem"]), 0)
+        self.assertEqual(Journal(self.root, "ivy").outdated, None)
+
     def test_next_brief_survives_a_changed_review_receipt(self):
         self.until("build")
         for _ in range(2):
@@ -865,23 +908,111 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ivy gather missed existing keep work"):
             gate.check(self.root, previous=dict(legacy=["old"], events={}))
 
-    def test_file_added_after_work_began_does_not_brick_the_journal(self):
+    def commit(self, *names, message="base"):
+        """Commit files of the temporary project and return the commit id."""
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, encoding="utf-8").strip()
+
+        if not (self.root / ".git").exists():
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+        git("add", "--", *names)
+        git("commit", "-q", "-m", message)
+        return git("rev-parse", "HEAD")
+
+    def project(self):
+        return self.commit(self.binding, gate.CATALOGUE, gate.LEGACY, gate.FINALS)
+
+    def gate_text(self, base, names=()):
+        previous = dict(legacy=["old"], events={}, base=base)
+        with self.assertRaises(ValueError) as caught:
+            gate.check(self.root, previous=previous)
+        return str(caught.exception)
+
+    def test_files_the_change_adds_after_the_survey_are_its_own_work(self):
+        base = self.project()
         self.journal = start(self.root, "reed2", "plant").prepare()
         self.advance()
         self.advance()
         self.assertEqual(self.journal.events[0]["entries"][0]["path"], None)
+        # A kit part, a notes file and a data file arrive after the survey, as they do when
+        # the change delivers the item.
+        save(self.root / "parts-library/manifests/kit.json", {"parts": [{"id": "reed2-stem"}]})
+        save(self.root / "docs/reed2_notes.json", {"id": "reed2"})
         save(self.root / "data/reed2.json", {"id": "reed2"})
         journal = Journal(self.root, "reed2")
-        self.assertIsNone(journal.outdated)
+        self.assertEqual((journal.outdated, journal.missed), (None, []))
         self.assertEqual(journal.due()[0]["id"], "target")
         before = len(journal.events)
-        # The change which added the survey must have seen the file; a later change need not.
-        prior = dict(legacy=["old"], events=dict(ivy=1, reed2=before))
-        with self.assertRaises(ValueError) as later:
-            gate.check(self.root, previous=prior)
-        self.assertNotIn("reed2", str(later.exception))
-        with self.assertRaisesRegex(ValueError, "reed2 gather missed existing keep work"):
-            gate.check(self.root, previous=dict(prior, events=dict(ivy=1)))
+        # `next` takes it as it is, and so does the gate.
+        self.assertEqual([e["event"] for e in journal.prepare().events[before:]], ["gather"])
+        self.assertIn("reed2", self.command("next", "reed2"))
+        self.assertEqual(Journal(self.root, "reed2").events[before:][-1]["event"], "gather")
+        self.assertNotIn("restart", [e["event"] for e in Journal(self.root, "reed2").events])
+        self.assertNotIn("reed2", self.gate_text(base))
+        # The same files at the base are work the survey had to see.
+        later = self.commit("parts-library/manifests/kit.json", "docs/reed2_notes.json",
+                            "data/reed2.json", message="the files land")
+        stale = Journal(self.root, "reed2", base=later)
+        self.assertEqual(stale.outdated, (("look", None), "existing work changed"))
+        self.assertIn("reed2 gather missed existing keep work", self.gate_text(later))
+
+    def test_a_survey_which_missed_work_in_the_base_is_redone_whatever_followed_it(self):
+        self.project()
+        self.journal = start(self.root, "reed3", "plant").prepare()
+        self.advance()
+        self.advance()
+        self.assertEqual(len(self.journal.done), 2)
+        save(self.root / "data/reed3.json", {"id": "reed3"})
+        base = self.commit("data/reed3.json", message="reed3 data lands first")
+        stale = Journal(self.root, "reed3", base=base)
+        self.assertEqual(stale.outdated, (("look", None), "existing work changed"))
+        self.assertIn("reed3 gather missed existing keep work", self.gate_text(base))
+        with self.assertRaisesRegex(ValueError, "outdated evidence"):
+            stale.record(self.binding)
+        fresh = stale.prepare()
+        self.assertEqual([e["event"] for e in fresh.events][-2:], ["restart", "gather"])
+        self.assertIn("data/reed3.json", {e["path"] for e in fresh.pending["entries"]})
+        # The recorded work stays in the journal; the new survey is judged like any other.
+        self.assertEqual(sum(e["event"] == "attempt" for e in fresh.events), 2)
+        again = Journal(self.root, "reed3", base=base)
+        self.assertEqual((again.outdated, again.missed, again.done), (None, [], {}))
+        self.assertNotIn("reed3 gather missed", self.gate_text(base))
+        # And `next` run with the same base ends in the same place.
+        self.assertEqual(len(Journal(self.root, "reed3", base=base).prepare().events),
+                         len(again.events))
+
+    def test_the_survey_is_not_judged_against_files_which_pushed_it_to_its_limit(self):
+        self.project()
+        save(self.root / "data/reed4_old.json", {"id": "reed4"})
+        base = self.commit("data/reed4_old.json")
+        for number in range(1, 5):
+            save(self.root / f"data/reed4_{number}.json", {"id": "reed4"})
+        journal = start(self.root, "reed4", "plant").prepare()
+        listed = [e["path"] for e in journal.events[0]["entries"] if e["source"] == "data"]
+        self.assertEqual(len(listed), 4)
+        self.assertNotIn("data/reed4_old.json", listed)
+        self.assertEqual((Journal(self.root, "reed4", base=base).outdated, journal.missed), (None, []))
+
+    def test_a_survey_of_reviewed_rows_alone_cannot_hide_existing_work(self):
+        self.project()
+        save(self.root / "data/reed5.json", {"id": "reed5"})
+        base = self.commit("data/reed5.json")
+        other = self.binding
+        rows = [dict(item="reed5", source="reviewed", decision=kind, reason="Looked at it.",
+                     path=other, sha256=sha(self.root / other))
+                for kind in ("keep", "reuse", "change")]
+        rows.append(dict(item="reed5", source="path", decision="missing",
+                         reason="Still due for look: look", path=None, sha256=digest([])))
+        journal = start(self.root, "reed5", "plant")
+        raw = read(journal.file)
+        raw["events"] = [journal.gathered(("look", None), 1, rows, WHEN, WHEN)]
+        save(journal.file, raw)
+        forged = Journal(self.root, "reed5", base=base)
+        self.assertEqual(forged.events[0]["settings"], "reviewed")
+        self.assertEqual(forged.outdated, (("look", None), "existing work changed"))
+        self.assertIn("reed5 gather missed existing keep work", self.gate_text(base))
 
     def test_git_history_and_trusted_base_ci_enforcement(self):
         script = workflow_golden_path_script()

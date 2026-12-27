@@ -103,6 +103,328 @@
       "tool": "gather",
       "tool_version": "1",
       "settings": "reviewed"
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "fern",
+      "path": "plant",
+      "path_version": "fa51f220da23b0c73195bf641ed5dc9151e247bd80620f4d980cfdf5c9723ea2",
+      "event": "restart",
+      "before": 0
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "fern",
+      "path": "plant",
+      "path_version": "fa51f220da23b0c73195bf641ed5dc9151e247bd80620f4d980cfdf5c9723ea2",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 2,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Keep both heights of 0.28 m and 0.25 m, two detail levels and seasonal colour.",
+          "path": "data/common/foliage/scatter_set.json",
+          "sha256": "b7aa3a23dc47952a086b820dca9e304df0f70ba5d318473dd9fadd33d352f6e9"
+        },
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Keep the rustle linked to the shared forest sound.",
+          "path": "parts-library/manifests/atlas-fixture-v1.sound.json",
+          "sha256": "2c513e40c250c78a895cb59f0aa927f2c9f5590d2c04be270ecc186710a05e54"
+        },
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "change",
+          "reason": "Plan a close view to check frond joins on the near part before changing detail.",
+          "path": "parts-library/manifests/atlas-fixture-v1.json",
+          "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df"
+        },
+        {
+          "source": "reviewed",
+          "item": "fern",
+          "decision": "missing",
+          "reason": "A reviewed close reference is missing.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "data",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/common/atlas_biomes.json",
+          "sha256": "f65948fee65c0fa8eb240123e0f22c6f89137d0bd12eb3d3bcd7ebc3e4100005"
+        },
+        {
+          "source": "data",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/common/atlas_content.json",
+          "sha256": "70cab6f3c94cac26bb2431f821fa02ee836376f9fcd5520fa8795a68fad9a4a4"
+        },
+        {
+          "source": "data",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/common/biomes.json",
+          "sha256": "3e679f3c95fa2e164c8c74769099c8bf8908640c0861943ee1e83733501780a3"
+        },
+        {
+          "source": "docs",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/design/studio/studio-design.md",
+          "sha256": "4f8d281770e2bca0a7f4403a89584bca87392b432fa5df7c98a35e3ce7f2fe55"
+        },
+        {
+          "source": "docs",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/developer-console.md",
+          "sha256": "45b7b385fef4abf266f255a20459b3ec1ab88c89c6859bbfe35b427dc4eb850a"
+        },
+        {
+          "source": "docs",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/parts-library.md",
+          "sha256": "a2073a42c4099704f096493efc958a46336ae829b909a0dc5e47755d9f485813"
+        },
+        {
+          "source": "docs",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/plans/world-content-layers.md",
+          "sha256": "b4480aa496e32182613a3a0e476beb2ff39cbb0de39ca04df393dcb3fc033533"
+        },
+        {
+          "source": "tools",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/test_asset_kit.py",
+          "sha256": "e5c08ad7cba0037b6243adb91951e6186568a39e1ec721328981fb7d2ed6d7f7"
+        },
+        {
+          "source": "tools",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/test_cover_surface.py",
+          "sha256": "08e61830e0f9a8ce50893e4f097147049d1ac09a982edf29e2dfc1d24179a4e7"
+        },
+        {
+          "source": "tools",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/blender/test_kit_check.py",
+          "sha256": "b0fba95afefd2e95f94c25da509188bab24df90141a9fa6942d6bc317d2b990a"
+        },
+        {
+          "source": "tools",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/ci/test_engine_game_boundary.py",
+          "sha256": "72891f376419d51954a982b2c17cdc512f5edd50899010273b5643a45a40f104"
+        },
+        {
+          "source": "src",
+          "item": "fern",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_common/game/ItemCatalogue.h",
+          "sha256": "a016a44bc99a75467a6f06318324c521ac31af4d543f904973fe0486486871db"
+        },
+        {
+          "source": "fixtures",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/world_content/atlas_kit.json",
+          "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df"
+        },
+        {
+          "source": "fixtures",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/world_content/canopy.json",
+          "sha256": "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d"
+        },
+        {
+          "source": "fixtures",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/world_content/cultures.json",
+          "sha256": "f5058394201839dcf543f8e4f0c96fb097b3f2828641d2777ea8a5d79341f3e4"
+        },
+        {
+          "source": "fixtures",
+          "item": "fern",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/world_content/ecotope_pools.json",
+          "sha256": "0c894167c763d973621a9890367cadb17f024b2de41808372ab16c507b4602ce"
+        },
+        {
+          "source": "path",
+          "item": "fern",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/foliage/scatter_set.json",
+          "sha256": "b7aa3a23dc47952a086b820dca9e304df0f70ba5d318473dd9fadd33d352f6e9",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "parts-library/manifests/atlas-fixture-v1.sound.json",
+          "sha256": "2c513e40c250c78a895cb59f0aa927f2c9f5590d2c04be270ecc186710a05e54",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "parts-library/manifests/atlas-fixture-v1.json",
+          "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/atlas_biomes.json",
+          "sha256": "f65948fee65c0fa8eb240123e0f22c6f89137d0bd12eb3d3bcd7ebc3e4100005",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/atlas_content.json",
+          "sha256": "70cab6f3c94cac26bb2431f821fa02ee836376f9fcd5520fa8795a68fad9a4a4",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/biomes.json",
+          "sha256": "3e679f3c95fa2e164c8c74769099c8bf8908640c0861943ee1e83733501780a3",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/design/studio/studio-design.md",
+          "sha256": "4f8d281770e2bca0a7f4403a89584bca87392b432fa5df7c98a35e3ce7f2fe55",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/developer-console.md",
+          "sha256": "45b7b385fef4abf266f255a20459b3ec1ab88c89c6859bbfe35b427dc4eb850a",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/parts-library.md",
+          "sha256": "a2073a42c4099704f096493efc958a46336ae829b909a0dc5e47755d9f485813",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/plans/world-content-layers.md",
+          "sha256": "b4480aa496e32182613a3a0e476beb2ff39cbb0de39ca04df393dcb3fc033533",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/test_asset_kit.py",
+          "sha256": "e5c08ad7cba0037b6243adb91951e6186568a39e1ec721328981fb7d2ed6d7f7",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/test_cover_surface.py",
+          "sha256": "08e61830e0f9a8ce50893e4f097147049d1ac09a982edf29e2dfc1d24179a4e7",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/blender/test_kit_check.py",
+          "sha256": "b0fba95afefd2e95f94c25da509188bab24df90141a9fa6942d6bc317d2b990a",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/ci/test_engine_game_boundary.py",
+          "sha256": "72891f376419d51954a982b2c17cdc512f5edd50899010273b5643a45a40f104",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_common/game/ItemCatalogue.h",
+          "sha256": "a016a44bc99a75467a6f06318324c521ac31af4d543f904973fe0486486871db",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/world_content/atlas_kit.json",
+          "sha256": "d306d53e2d83aec67d964603f7171be6784bb1dbe5e1390c5480e6b3514358df",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/world_content/canopy.json",
+          "sha256": "a448afd8f6b196eb9d0c8b3ff7977bd23d60682258774188aab662d791e7e01d",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/world_content/cultures.json",
+          "sha256": "f5058394201839dcf543f8e4f0c96fb097b3f2828641d2777ea8a5d79341f3e4",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/world_content/ecotope_pools.json",
+          "sha256": "0c894167c763d973621a9890367cadb17f024b2de41808372ab16c507b4602ce",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/fern.json",
+          "media_type": "application/json",
+          "sha256": "526d72d7b6684dc814025522058458a5d22aada866522275534d0ccbc5b61a07",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T10:03:18+00:00",
+      "ended": "2026-12-27T10:03:23+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed+search"
     }
   ]
 }

@@ -31,18 +31,19 @@ def header(item, path):
                 ])
 
 
-def start(root, item, kind, game=GAME):
+def start(root, item, kind, game=GAME, base=None):
     dest = record_file(root, item, game)
     path = load(kind, game.paths)
     with exclusive(root / game.work, item):
         require(not dest.exists(), f"already started {item}")
         save(dest, dict(header(item, path), events=[]))
-    return Journal(root, item, game)
+    return Journal(root, item, game, base)
 
 
 class Journal:
-    def __init__(self, root, item, game=GAME):
+    def __init__(self, root, item, game=GAME, base=None):
         self.root = root
+        self.base = base
         self.game = game
         self.work = root / game.work
         self.exclude = game.exclude + (f"{game.records}/", f"{game.receipts}/")
@@ -70,6 +71,8 @@ class Journal:
         self.observed = {}
         self.restart_before = None
         self.missed = []
+        self._tree = False
+        self._misses = {}
         self._sha = {}
         self.active = self.history()
         self.replay()
@@ -80,7 +83,39 @@ class Journal:
                     path=self.path["id"], path_version=self.path["hash"], **data)
 
     def refresh(self):
-        return Journal(self.root, self.item, self.game)
+        return Journal(self.root, self.item, self.game, self.base)
+
+    def tree(self):
+        """The comparison base the surveys are judged against, or None outside git.
+
+        Work the change itself adds after a survey is its own work. Only what the base
+        already held must have been seen. Read on first use and kept for this journal."""
+        if self._tree is False:
+            rev = context.resolve_base(self.root, self.base)
+            self.base = rev or self.base
+            self._tree = (context.Tree.at(self.root, rev, [folder for folder, _ in
+                                                           self.game.sources]) if rev else None)
+        return self._tree
+
+    def survey_misses(self, index):
+        """Kinds of existing work which the gather at `index` did not list.
+
+        With a base, only gathers the base record does not already hold are judged, and the
+        answer is the same for `next` and the gate. Without git the files on disk now decide."""
+        if index not in self._misses:
+            event = self.events[index]
+            tree = self.tree()
+            found = []
+            if tree is not None:
+                record = self.file.relative_to(self.root).as_posix()
+                if index >= tree.recorded(record):
+                    found = context.survey_misses(self.root, self.item, event["entries"],
+                                                  self.game.sources, self.exclude, tree)
+            else:
+                found = context.survey_misses(self.root, self.item, event["entries"],
+                                              self.game.sources, self.exclude)
+            self._misses[index] = found
+        return self._misses[index]
 
     def complete(self):
         if self.outdated or self.open or self.due():
@@ -229,11 +264,15 @@ class Journal:
                         by_reopen = cut == expected_cut
                 # A gather with no work after it holds nothing worth keeping.
                 by_pending = cut == active[-1]
+                by_missed = False
                 by_invalidation = False
                 if observed:
                     stale, _ = self._earliest_stale(active, observed)
                     by_invalidation = stale is not None and stale[0] == cut
-                require(by_decision or by_reopen or by_pending or by_invalidation,
+                if not (by_decision or by_reopen or by_pending or by_invalidation):
+                    # A survey which missed work in the base is redone, whatever followed it.
+                    by_missed = self.tree() is not None and bool(self.survey_misses(cut))
+                require(by_decision or by_reopen or by_pending or by_invalidation or by_missed,
                         "unverified restart")
                 active = active[:pos]
                 last_decision = None
@@ -349,7 +388,7 @@ class Journal:
         if task["role"] == "independent":
             require(all(actor != result["approval"]["who"] for result in self.done.values()
                         if result["approval"]["role"] == "tool"), "reviewer is a producer")
-        earlier = {out["sha256"] for result in self.done.values() for out in result["outputs"]}
+        earlier = [out for result in self.done.values() for out in result["outputs"]]
         results = [] if failed else outputs(self.root, task, data, receipt,
                                             checker=self.game.check_artifact, known=earlier)
         if not failed:
@@ -458,7 +497,6 @@ class Journal:
             if ev["event"] == "gather":
                 self.starts.setdefault((ev["for_step"], ev["part"]), idx)
         stale, seen = self._earliest_stale(self.active)
-        discovered = None
         for pos, index in enumerate(self.active):
             if stale is not None and index == stale[0]:
                 _, cut_key, reason, changed = stale
@@ -473,21 +511,14 @@ class Journal:
             if self.pending is None:
                 require(event["event"] == "gather" and event["for_step"] == step["id"]
                         and event["part"] == part, "gather missing or out of order")
+                if self.tree() is not None and self.survey_misses(index):
+                    # The survey missed work which the base holds: it is redone. Nothing
+                    # recorded after it can be trusted to rest on the right context.
+                    self.missed.extend((index, kind) for kind in self.survey_misses(index))
+                    self.outdated = ((event["for_step"], event["part"]), "existing work changed")
+                    self.restart_before = index
+                    break
                 self.pending = event
-                listed = {entry["path"] for entry in event["entries"] if entry["path"]}
-                later_outputs = {out["path"] for later_idx in self.active[pos + 1:]
-                                 if self.events[later_idx]["event"] in {"attempt", "judge"}
-                                 for out in self.events[later_idx]["outputs"]
-                                 if out["role"] == "binding"}
-                for entry in event["entries"]:
-                    if (entry["source"] == "search" and entry["path"] is None
-                            and entry["decision"] in {"keep", "reuse"}):
-                        if discovered is None:
-                            discovered = context.discover(self.root, self.item, self.game.sources,
-                                                          self.exclude)
-                        if any(name not in listed and name not in later_outputs
-                               for _, name in discovered.get(entry["decision"], ())):
-                            self.missed.append((index, entry["decision"]))
                 continue
             require(event["event"] in {"attempt", "judge"}, "missing receipt")
             following = []
@@ -501,13 +532,16 @@ class Journal:
                     "evidence disagrees with the journal")
             self.finish(step, part, event)
         self._retain(retained, len(self.events))
-        # A survey that missed work which exists now is redone while nothing rests on it.
-        if (self.pending is not None and self.active and not self.outdated
-                and self.events[self.active[-1]] is self.pending
-                and any(index == self.active[-1] for index, _ in self.missed)):
-            self.outdated = ((self.pending["for_step"], self.pending["part"]),
-                             "existing work changed")
-            self.restart_before = self.active[-1]
+        # Without git history, a survey which missed work that exists now is redone while
+        # nothing rests on it.
+        if (self.tree() is None and self.pending is not None and self.active and not self.outdated
+                and self.events[self.active[-1]] is self.pending):
+            last = self.active[-1]
+            self.missed.extend((last, kind) for kind in self.survey_misses(last))
+            if self.survey_misses(last):
+                self.outdated = ((self.pending["for_step"], self.pending["part"]),
+                                 "existing work changed")
+                self.restart_before = last
         self._check_finding_proofs()
 
     def observe(self, name):

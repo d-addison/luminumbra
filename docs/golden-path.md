@@ -25,6 +25,15 @@ entries. Use a null path only for missing material. Discovery still supplements
 reviewed surveys, and curated survey decisions persist across restarts and downstream
 briefs alongside approved notes and explicit finding dispositions.
 
+A survey must name every file the search finds in the comparison base. That base is
+the merge base of the branch with `origin/devel` (or `origin/main`), or the commit given
+by `--base`; CI passes the merge base of the pull request. Files which the change adds
+afterwards are its own work and are not held against the survey. `next` and `check`
+judge the same way. When a survey is found to have missed work the base holds, for
+example after a rebase, `next` records a restart and surveys again; recorded work after
+that survey is kept in the journal but no longer counts. Outside a git checkout the files
+on disk now decide, for a survey nothing rests on.
+
 1. **Look.** The owner agrees on a reference PNG (at least 16 pixels on each side),
    dimensions, limits and a positive assembly byte budget (`max_bytes`). Copy
    `build/golden_path/reed/draft.json` to `docs/evidence/golden-path/reed/look.json`.
@@ -66,6 +75,9 @@ briefs alongside approved notes and explicit finding dispositions.
    containing the draft's `item`, `step` and `input_hash`, `assembly_sha256`,
    `observations`, `passed`, and a verified `measurement` (`path`, `sha256`,
    `checker` of `bytes`, `pixels` or `frames`, and the exact integer `value`).
+   An image is the same evidence as another when its decoded pixels (with size, palette
+   and transparency) are the same, whatever the file bytes, so re-encoding or adding
+   text chunks does not make it new evidence.
    The `budgets` check verifies the assembly size against the owner-approved `max_bytes`.
    The plant variation records why controller and hand checks are skipped.
 6. **Integrate and compare.** Supply the actual game file
@@ -123,6 +135,10 @@ A change to an approved look or target needs the owner. Editing an implementatio
 reopens its design step (even if the receipt changed at the same time). Changing a
 target reopens it and downstream work. Changing a finding's proof file invalidates
 its prior decision and reopens the finding on `next`.
+A restart which names the files it saw (`observed`) is checked for its shape and for the
+files it can explain the cut with. It cannot be checked against the disk later: a file put
+back, or rebuilt but not yet recorded, looks the same as one that never changed. Do not
+read it as proof that the change happened.
 The journal preserves earlier attempts. Current state comes from replay and file hashes.
 
 For automation, `run reed --command 'worker {role} {brief} {receipt}'` takes a

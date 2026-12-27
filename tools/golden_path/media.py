@@ -1,5 +1,6 @@
 """Check review media and binary assets before pinning them."""
 
+import hashlib
 import json
 import struct
 import wave
@@ -34,15 +35,11 @@ def glb(data):
     return total
 
 
-def _varies(raw, width, height, depth, channels):
-    """True when decoded pixels differ anywhere. Undo the row filters first: a flat image
-    is not flat in its filtered bytes."""
-    stride = len(raw) // height
+def _lines(raw, height, depth, channels, stride):
+    """Yield each scanline with its row filter undone."""
     unit = max(1, depth * channels // 8)
     size = stride - 1
-    whole = size if (width * depth * channels) % 8 == 0 else size - 1
     above = bytearray(size)
-    first = None
     for y in range(height):
         kind, line = raw[y * stride], bytearray(raw[y * stride + 1:(y + 1) * stride])
         for x in range(size):
@@ -60,17 +57,45 @@ def _varies(raw, width, height, depth, channels):
                 near = min((abs(guess - left), 0, left), (abs(guess - up), 1, up),
                            (abs(guess - corner), 2, corner))[2]
                 line[x] = (line[x] + near) & 255
+        yield line
+        above = line
+
+
+def _varies(raw, width, height, depth, channels):
+    """True when decoded pixels differ anywhere. Undo the row filters first: a flat image
+    is not flat in its filtered bytes."""
+    stride = len(raw) // height
+    unit = max(1, depth * channels // 8)
+    whole = stride - 1 if (width * depth * channels) % 8 == 0 else stride - 2
+    first = None
+    for line in _lines(raw, height, depth, channels, stride):
         body = bytes(line[:whole])
         if body != body[:unit] * (len(body) // unit) or (first is not None and body != first):
             return True
         first = body if first is None else first
-        above = line
     return False
 
 
-def png(data):
+def _unfiltered(raw, width, height, depth, channels):
+    """The decoded rows without their filter bytes or the unused bits of a short last byte."""
+    stride = len(raw) // height
+    spare = (width * depth * channels) % 8
+    keep = (0xFF << (8 - spare)) & 0xFF if spare else 0xFF
+    rows = []
+    for line in _lines(raw, height, depth, channels, stride):
+        line[-1] &= keep
+        rows.append(bytes(line))
+    return b"".join(rows)
+
+
+def png_parts(data):
+    """Validate a PNG; return its pixel count and a key for the picture itself.
+
+    The key covers the header, palette, transparency and the decoded scanlines. Text and
+    other ancillary chunks, chunk sizes and compression level do not change it."""
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), "not a PNG")
     pos, pixels = 8, bytearray()
+    picture = hashlib.sha256()
     while pos < len(data):
         size, tag = struct.unpack_from(">I4s", data, pos)
         end = pos + 8 + size
@@ -86,6 +111,8 @@ def png(data):
             channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[kind]
             stride = 1 + (w * depth * channels + 7) // 8
             require(h * stride <= 512 * 1024 * 1024, "review image too large")
+        if tag in {b"IHDR", b"PLTE", b"tRNS"}:
+            picture.update(tag + body)
         if tag == b"IDAT":
             pixels.extend(body)
         pos = end + 4
@@ -97,8 +124,13 @@ def png(data):
                     "invalid scanlines or truncated image")
             require(min(w, h) >= 16, "supply a review image at least 16 pixels on each side")
             require(_varies(raw, w, h, depth, channels), "no variation in image")
-            return w * h
+            picture.update(_unfiltered(raw, w, h, depth, channels))
+            return w * h, picture.hexdigest()
     raise ValueError("incomplete PNG")
+
+
+def png(data):
+    return png_parts(data)[0]
 
 
 def wav(path):

@@ -12,7 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.golden_path import context, delivery, loop
 from tools.golden_path.common import HERE, digest, local, note, read, save, sha
-from tools.golden_path.evidence import artifact, parts
+from tools.golden_path.evidence import artifact, identity, parts
+from tools.golden_path.media import png_parts
 from tools.golden_path.game import validate_glb_asset
 from tools.golden_path.path import load
 
@@ -90,6 +91,57 @@ class EvidenceTests(unittest.TestCase):
                                   measurement=256)["path"], file.name)
         with self.assertRaisesRegex(ValueError, "wrong measurement"):
             artifact(self.root, "view", file.name, "image/png", measurement=255)
+
+    def test_a_picture_is_the_same_picture_whatever_its_file_bytes(self):
+        width = height = 16
+        color = (7, 49, 91)
+        rows = [bytes(color) * (width - 1) + bytes((color[0] + 1,) + color[1:])] * height
+
+        def encode(rows, kind=0, text=False, pieces=1, level=6):
+            def chunk(tag, body):
+                return (struct.pack(">I", len(body)) + tag + body
+                        + struct.pack(">I", zlib.crc32(tag + body)))
+
+            lines, above = [], bytes(len(rows[0]))
+            for row in rows:
+                step = {0: lambda i: 0, 1: lambda i: row[i - 3] if i >= 3 else 0,
+                        2: lambda i: above[i]}[kind]
+                lines.append(bytes([kind]) + bytes((row[i] - step(i)) & 255
+                                                   for i in range(len(row))))
+                above = row
+            packed = zlib.compress(b"".join(lines), level)
+            cut = max(1, len(packed) // pieces)
+            idat = b"".join(chunk(b"IDAT", packed[i:i + cut]) for i in range(0, len(packed), cut))
+            header = struct.pack(">IIBBBBB", width, len(rows), 8, 2, 0, 0, 0)
+            return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                    + (chunk(b"tEXt", b"note\0same picture") if text else b"")
+                    + idat + chunk(b"IEND", b""))
+
+        original = encode(rows)
+        self.assertEqual(original, png_image(7))
+        key = png_parts(original)[1]
+        for name, data in dict(
+                text=encode(rows, text=True), sub=encode(rows, kind=1), up=encode(rows, kind=2),
+                chunked=encode(rows, pieces=5, level=0), packed=encode(rows, level=9)).items():
+            with self.subTest(name):
+                self.assertNotEqual(data, original)
+                self.assertEqual(png_parts(data), (width * height, key))
+        # Another picture is another picture, down to one pixel.
+        touched = [bytes((rows[0][0] ^ 1,)) + rows[0][1:]] + rows[1:]
+        self.assertNotEqual(png_parts(encode(touched, kind=1))[1], key)
+        self.assertNotEqual(png_parts(png_image(8))[1], key)
+        # Evidence is compared by that key, so a re-encoded picture is the same evidence.
+        first, second = self.root / "a.png", self.root / "b.png"
+        first.write_bytes(original)
+        second.write_bytes(encode(rows, kind=1, text=True))
+        ref = artifact(self.root, "view", first.name, "image/png")
+        other = artifact(self.root, "view", second.name, "image/png")
+        self.assertNotEqual(ref["sha256"], other["sha256"])
+        self.assertEqual(identity(self.root, ref), identity(self.root, other))
+        third = self.root / "c.png"
+        third.write_bytes(png_image(8))
+        self.assertNotEqual(identity(self.root, ref),
+                            identity(self.root, artifact(self.root, "view", third.name, "image/png")))
 
     def test_flat_image_is_rejected_whatever_the_row_filter(self):
         file = self.root / "view.png"

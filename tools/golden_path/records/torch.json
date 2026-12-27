@@ -94,6 +94,230 @@
       "tool": "gather",
       "tool_version": "1",
       "settings": "reviewed"
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "torch",
+      "path": "hand-item",
+      "path_version": "ac24d8158676239cbab79357f6de161848371f3183adc40d2fa00f1b998a206f",
+      "event": "restart",
+      "before": 0
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "torch",
+      "path": "hand-item",
+      "path_version": "ac24d8158676239cbab79357f6de161848371f3183adc40d2fa00f1b998a206f",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 2,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "torch",
+          "decision": "keep",
+          "reason": "Keep the wick anchor, 60 Hz simulation and ceiling of 92 particles.",
+          "path": "docs/schemas/particle-system.v1.schema.json",
+          "sha256": "10360096bb04beb72284d6c8d7d6967495281cd1fc752d6c78dbe75322296a25"
+        },
+        {
+          "source": "reviewed",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Reuse the torch part in the lights pool for the gear socket.",
+          "path": "test/fixtures/world_content/vignette_sets.json",
+          "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88"
+        },
+        {
+          "source": "reviewed",
+          "item": "torch",
+          "decision": "change",
+          "reason": "Extend the moving wick example with a held shape and grip clearance.",
+          "path": "docs/particle-systems.md",
+          "sha256": "0acc40a86a80d67814d268c81959f0500369c7ff9828167a5724e165e36e0e28"
+        },
+        {
+          "source": "reviewed",
+          "item": "torch",
+          "decision": "missing",
+          "reason": "No inventory row or approved whole reference yet.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "data",
+          "item": "torch",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/audio/sound_sources.json",
+          "sha256": "517fac8455418b3fc37d8c8b3754e22e91cca9cce2923b6f94d21a6f0991200a"
+        },
+        {
+          "source": "tools",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/blender/authoring/service/luminumbra_author/meshgen_contracts.py",
+          "sha256": "92d226ebc774b6b4d5750f27f10e7abb00a05f25e55ab776a3b851f7e3d3589d"
+        },
+        {
+          "source": "tools",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/blender/authoring/service/luminumbra_author/meshgen_provenance.py",
+          "sha256": "dcf0199ad5b3bca224e938536a3044b84c192c2cacb0a670ac9b5d33f075db0a"
+        },
+        {
+          "source": "tools",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/blender/authoring/service/luminumbra_author/schemas/meshgen.provenance.v2.schema.json",
+          "sha256": "5557eaaa110cd85aae4527f3209a7894878ba2bb9a18dfc872c54c3c8b6504fb"
+        },
+        {
+          "source": "tools",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/blender/authoring/service/tests/test_meshgen_contracts.py",
+          "sha256": "1df3b46cf0e85e465b7a1140c6de2484a40306141860ff51a389afb22a2db904"
+        },
+        {
+          "source": "src",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_client/rendering/RenderPipeline.h",
+          "sha256": "278b2ad16e9a06d698eba4c98032eaf8bdffa36d3ef9b598656219512fe99565"
+        },
+        {
+          "source": "src",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_client/rendering/TimeOfDayModel.h",
+          "sha256": "6a51e8b0a211603e231ba4ce98c43999b2f85f3c15cf34f853fe54cbe6f81dd0"
+        },
+        {
+          "source": "src",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_common/simulation/SimulationEventBus.cpp",
+          "sha256": "e5a72c2a4a9bd3a328b4cf34927595169d3eec314b4c724a71e94d6c219e8811"
+        },
+        {
+          "source": "src",
+          "item": "torch",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_common/systems/FireSpreadSystem.h",
+          "sha256": "749db54f805060e88fcf17e2394872679438bc7fe173d0754b8d8506171ab95e"
+        },
+        {
+          "source": "path",
+          "item": "torch",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "docs/schemas/particle-system.v1.schema.json",
+          "sha256": "10360096bb04beb72284d6c8d7d6967495281cd1fc752d6c78dbe75322296a25",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "test/fixtures/world_content/vignette_sets.json",
+          "sha256": "691d1e40a0c03072906899e94ada087a45b8d3bbe3dbe260d8c8481557cdfe88",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "docs/particle-systems.md",
+          "sha256": "0acc40a86a80d67814d268c81959f0500369c7ff9828167a5724e165e36e0e28",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/audio/sound_sources.json",
+          "sha256": "517fac8455418b3fc37d8c8b3754e22e91cca9cce2923b6f94d21a6f0991200a",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/blender/authoring/service/luminumbra_author/meshgen_contracts.py",
+          "sha256": "92d226ebc774b6b4d5750f27f10e7abb00a05f25e55ab776a3b851f7e3d3589d",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/blender/authoring/service/luminumbra_author/meshgen_provenance.py",
+          "sha256": "dcf0199ad5b3bca224e938536a3044b84c192c2cacb0a670ac9b5d33f075db0a",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/blender/authoring/service/luminumbra_author/schemas/meshgen.provenance.v2.schema.json",
+          "sha256": "5557eaaa110cd85aae4527f3209a7894878ba2bb9a18dfc872c54c3c8b6504fb",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/blender/authoring/service/tests/test_meshgen_contracts.py",
+          "sha256": "1df3b46cf0e85e465b7a1140c6de2484a40306141860ff51a389afb22a2db904",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_client/rendering/RenderPipeline.h",
+          "sha256": "278b2ad16e9a06d698eba4c98032eaf8bdffa36d3ef9b598656219512fe99565",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_client/rendering/TimeOfDayModel.h",
+          "sha256": "6a51e8b0a211603e231ba4ce98c43999b2f85f3c15cf34f853fe54cbe6f81dd0",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_common/simulation/SimulationEventBus.cpp",
+          "sha256": "e5a72c2a4a9bd3a328b4cf34927595169d3eec314b4c724a71e94d6c219e8811",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_common/systems/FireSpreadSystem.h",
+          "sha256": "749db54f805060e88fcf17e2394872679438bc7fe173d0754b8d8506171ab95e",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/torch.json",
+          "media_type": "application/json",
+          "sha256": "acc6e4703936017ebbe09825d005aa2542f4a4b0954e3a87af6f2140e62ee5d0",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T10:03:32+00:00",
+      "ended": "2026-12-27T10:03:34+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed+search"
     }
   ]
 }
