@@ -1,0 +1,1140 @@
+{
+  "schema": "golden_path.item",
+  "version": 1,
+  "item": "grovestrider",
+  "path": "animal",
+  "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+  "skips": [
+    {
+      "step": "controller",
+      "reason": "Autonomous movement."
+    },
+    {
+      "step": "hands",
+      "reason": "No held pose for a free animal."
+    }
+  ],
+  "events": [
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 1,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Keep the base colour and habitat range.",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Preserve the joint names and idle and walk clip bindings used across species.",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Reuse the diagonal foot pairs and their timed contact sounds.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "change",
+          "reason": "Review the box limbs against the agreed anatomy before changing shared geometry.",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "No approved matched reference or independent review yet.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "path",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/grovestrider.json",
+          "media_type": "application/json",
+          "sha256": "40778b583b40f405990b999ec20800194ba02da8ab9fed53ccf1934f6f5eefc9",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T07:27:03+00:00",
+      "ended": "2026-12-27T07:27:03+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed"
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "restart",
+      "before": 0
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 2,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Keep the base colour and habitat range.",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Preserve the joint names and idle and walk clip bindings used across species.",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Reuse the diagonal foot pairs and their timed contact sounds.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "change",
+          "reason": "Review the box limbs against the agreed anatomy before changing shared geometry.",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "No approved matched reference or independent review yet.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "data",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/common/archetypes/grovestrider.json",
+          "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2"
+        },
+        {
+          "source": "data",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gltf",
+          "sha256": "25817d82f5dad3700cf64504b712b3971b815091e2c84fd36d8442164737d054"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/character-assets.md",
+          "sha256": "f2ffea05dbf34cd8544c6f57929ccea89d24e3ff962f21a9e74d546a6c357a4b"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/creature-entities.md",
+          "sha256": "8b63c7c8132a37229481e5ae0ecc248eaa82e3c907ab94f00ed5797803a25b25"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/visual-catalog-runtime.md",
+          "sha256": "1f6c1826dc369f57db517d41793d196c7201abfc0fa8a47771c38276f05bda12"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/visual-catalog.json",
+          "sha256": "50a352e944ae44972169a4d76adcdf57f35028c97b7fd28fab31bada05ecac4d"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/test_validate_creature.py",
+          "sha256": "8a4ee324fd8d562546be84378c8d3775580de02fba6529da6452f74dd90cab0b"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/validate_creature.py",
+          "sha256": "ddfa6ad053991e2b2891ce076ecf49674c802734a1758f1818c78a5a7ca15c96"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/audio/sfx_manifest.json",
+          "sha256": "2f13f0b778e81ea03197beecf7d7a0a2c136220afb732bf357e8dbebc86d3516"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+          "sha256": "2278974f73e03d4cc352d0419b219b85076c5ebcb8c4d18515aca96227b27bb0"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_server/ServerWorldRunner.cpp",
+          "sha256": "ecce46730e2af7a939319dcb1d175d12a5ca76439e07d0b25f92fa620895ca27"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+          "sha256": "5a12b28bf538a965095000d893c39542192fb20c2bc2b17b8b2cd444a2e6a6b8"
+        },
+        {
+          "source": "fixtures",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/creatures/grovestrider_pose.json",
+          "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294"
+        },
+        {
+          "source": "fixtures",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/regional_population/distant_policy.json",
+          "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb"
+        },
+        {
+          "source": "config",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "config/game-asset-packs.json",
+          "sha256": "b61c50969d4253eeb387ea6b815a5378e82992cb9ec6fad4e360d74a80326d85"
+        },
+        {
+          "source": "config",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "config/public-asset-inventory.json",
+          "sha256": "c1a50294847151b4610b7491676fcd1d48fcb43028e91c86eeecca50e3251b49"
+        },
+        {
+          "source": "path",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/archetypes/grovestrider.json",
+          "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/models/creatures/grovestrider/grovestrider.gltf",
+          "sha256": "25817d82f5dad3700cf64504b712b3971b815091e2c84fd36d8442164737d054",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/character-assets.md",
+          "sha256": "f2ffea05dbf34cd8544c6f57929ccea89d24e3ff962f21a9e74d546a6c357a4b",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/creature-entities.md",
+          "sha256": "8b63c7c8132a37229481e5ae0ecc248eaa82e3c907ab94f00ed5797803a25b25",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/visual-catalog-runtime.md",
+          "sha256": "1f6c1826dc369f57db517d41793d196c7201abfc0fa8a47771c38276f05bda12",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/visual-catalog.json",
+          "sha256": "50a352e944ae44972169a4d76adcdf57f35028c97b7fd28fab31bada05ecac4d",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/test_validate_creature.py",
+          "sha256": "8a4ee324fd8d562546be84378c8d3775580de02fba6529da6452f74dd90cab0b",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/validate_creature.py",
+          "sha256": "ddfa6ad053991e2b2891ce076ecf49674c802734a1758f1818c78a5a7ca15c96",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/audio/sfx_manifest.json",
+          "sha256": "2f13f0b778e81ea03197beecf7d7a0a2c136220afb732bf357e8dbebc86d3516",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+          "sha256": "2278974f73e03d4cc352d0419b219b85076c5ebcb8c4d18515aca96227b27bb0",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_server/ServerWorldRunner.cpp",
+          "sha256": "ecce46730e2af7a939319dcb1d175d12a5ca76439e07d0b25f92fa620895ca27",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+          "sha256": "5a12b28bf538a965095000d893c39542192fb20c2bc2b17b8b2cd444a2e6a6b8",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/creatures/grovestrider_pose.json",
+          "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/regional_population/distant_policy.json",
+          "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "config/game-asset-packs.json",
+          "sha256": "b61c50969d4253eeb387ea6b815a5378e82992cb9ec6fad4e360d74a80326d85",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "config/public-asset-inventory.json",
+          "sha256": "c1a50294847151b4610b7491676fcd1d48fcb43028e91c86eeecca50e3251b49",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/grovestrider.json",
+          "media_type": "application/json",
+          "sha256": "e5eb8b35e5a44204d56fff3093fced46e4170773443058fdfd793af854cf4226",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T10:03:28+00:00",
+      "ended": "2026-12-27T10:03:30+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed+search"
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "restart",
+      "before": 2
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 2,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 3,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Keep the base colour and habitat range.",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Preserve the joint names and idle and walk clip bindings used across species.",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Reuse the diagonal foot pairs and their timed contact sounds.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "change",
+          "reason": "Review the box limbs against the agreed anatomy before changing shared geometry.",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "No approved matched reference or independent review yet.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "data",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/common/archetypes/grovestrider.json",
+          "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2"
+        },
+        {
+          "source": "data",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gltf",
+          "sha256": "25817d82f5dad3700cf64504b712b3971b815091e2c84fd36d8442164737d054"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/character-assets.md",
+          "sha256": "f2ffea05dbf34cd8544c6f57929ccea89d24e3ff962f21a9e74d546a6c357a4b"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/creature-entities.md",
+          "sha256": "8b63c7c8132a37229481e5ae0ecc248eaa82e3c907ab94f00ed5797803a25b25"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/visual-catalog-runtime.md",
+          "sha256": "1f6c1826dc369f57db517d41793d196c7201abfc0fa8a47771c38276f05bda12"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/visual-catalog.json",
+          "sha256": "50a352e944ae44972169a4d76adcdf57f35028c97b7fd28fab31bada05ecac4d"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/test_validate_creature.py",
+          "sha256": "8a4ee324fd8d562546be84378c8d3775580de02fba6529da6452f74dd90cab0b"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/validate_creature.py",
+          "sha256": "ddfa6ad053991e2b2891ce076ecf49674c802734a1758f1818c78a5a7ca15c96"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/audio/sfx_manifest.json",
+          "sha256": "2f13f0b778e81ea03197beecf7d7a0a2c136220afb732bf357e8dbebc86d3516"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+          "sha256": "2278974f73e03d4cc352d0419b219b85076c5ebcb8c4d18515aca96227b27bb0"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_server/ServerWorldRunner.cpp",
+          "sha256": "ecce46730e2af7a939319dcb1d175d12a5ca76439e07d0b25f92fa620895ca27"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+          "sha256": "5a12b28bf538a965095000d893c39542192fb20c2bc2b17b8b2cd444a2e6a6b8"
+        },
+        {
+          "source": "fixtures",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/creatures/grovestrider_pose.json",
+          "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294"
+        },
+        {
+          "source": "fixtures",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/regional_population/distant_policy.json",
+          "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb"
+        },
+        {
+          "source": "config",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "config/game-asset-packs.json",
+          "sha256": "b61c50969d4253eeb387ea6b815a5378e82992cb9ec6fad4e360d74a80326d85"
+        },
+        {
+          "source": "config",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "config/public-asset-inventory.json",
+          "sha256": "c1a50294847151b4610b7491676fcd1d48fcb43028e91c86eeecca50e3251b49"
+        },
+        {
+          "source": "path",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "8589a6b529310c32af03cb2edd70744f6048e7ae304c73d46960f8c0bf52040c",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/archetypes/grovestrider.json",
+          "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/models/creatures/grovestrider/grovestrider.gltf",
+          "sha256": "25817d82f5dad3700cf64504b712b3971b815091e2c84fd36d8442164737d054",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/character-assets.md",
+          "sha256": "f2ffea05dbf34cd8544c6f57929ccea89d24e3ff962f21a9e74d546a6c357a4b",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/creature-entities.md",
+          "sha256": "8b63c7c8132a37229481e5ae0ecc248eaa82e3c907ab94f00ed5797803a25b25",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/visual-catalog-runtime.md",
+          "sha256": "1f6c1826dc369f57db517d41793d196c7201abfc0fa8a47771c38276f05bda12",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/visual-catalog.json",
+          "sha256": "50a352e944ae44972169a4d76adcdf57f35028c97b7fd28fab31bada05ecac4d",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/test_validate_creature.py",
+          "sha256": "8a4ee324fd8d562546be84378c8d3775580de02fba6529da6452f74dd90cab0b",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/validate_creature.py",
+          "sha256": "ddfa6ad053991e2b2891ce076ecf49674c802734a1758f1818c78a5a7ca15c96",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/audio/sfx_manifest.json",
+          "sha256": "2f13f0b778e81ea03197beecf7d7a0a2c136220afb732bf357e8dbebc86d3516",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+          "sha256": "2278974f73e03d4cc352d0419b219b85076c5ebcb8c4d18515aca96227b27bb0",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_server/ServerWorldRunner.cpp",
+          "sha256": "ecce46730e2af7a939319dcb1d175d12a5ca76439e07d0b25f92fa620895ca27",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+          "sha256": "5a12b28bf538a965095000d893c39542192fb20c2bc2b17b8b2cd444a2e6a6b8",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/creatures/grovestrider_pose.json",
+          "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/regional_population/distant_policy.json",
+          "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "config/game-asset-packs.json",
+          "sha256": "b61c50969d4253eeb387ea6b815a5378e82992cb9ec6fad4e360d74a80326d85",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "config/public-asset-inventory.json",
+          "sha256": "c1a50294847151b4610b7491676fcd1d48fcb43028e91c86eeecca50e3251b49",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/grovestrider.json",
+          "media_type": "application/json",
+          "sha256": "e5eb8b35e5a44204d56fff3093fced46e4170773443058fdfd793af854cf4226",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T10:39:15+00:00",
+      "ended": "2026-12-27T10:39:17+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed+search",
+      "base": "75b1054508d350df5ab155c2c2e35a4fb506d6be"
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 1,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "restart",
+      "before": 4,
+      "observed": {
+        "data/common/creatures/species/grovestrider.json": "74bb630f12a2f3ef9493e0ad887fdf1ed276fbc0745cfe094bca34867e0f553f",
+        "docs/character-assets.md": "dd674608520ba1bfc1cf4aa1e2ccfe14be2853df8f3d2ff54ad61d9c4684378f",
+        "docs/creature-entities.md": "a28a3e803c75cc2acad4801d4514b8ae9ba0adea82c2237aa918e89542c42874",
+        "src/luminumbra_client/core/ScenarioRunnerDrive.cpp": "fc46dfb82332ff24c25fed00e678bfd740dbf731e13a8d9ee25967f33bdb7c01",
+        "src/luminumbra_server/ServerWorldRunner.cpp": "02cef2befabdd3ca4c346b47b8ef2dfa83fda36b14bf04e6d1e84a13eae8fee1",
+        "config/public-asset-inventory.json": "450619d68894a4a6cbbc7b02ead2c8ff9c375fea1c3e78a83bdd55a2e4f92de7"
+      }
+    },
+    {
+      "schema": "golden_path.event",
+      "version": 2,
+      "item": "grovestrider",
+      "path": "animal",
+      "path_version": "e7ff8e53651d20122e7b2fa9100850fe1b25ac9e22002772813f109e0599e763",
+      "event": "gather",
+      "step": "gather",
+      "for_step": "look",
+      "part": null,
+      "attempt": 4,
+      "entries": [
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Keep the base colour and habitat range.",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "74bb630f12a2f3ef9493e0ad887fdf1ed276fbc0745cfe094bca34867e0f553f"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Preserve the joint names and idle and walk clip bindings used across species.",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Reuse the diagonal foot pairs and their timed contact sounds.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "change",
+          "reason": "Review the box limbs against the agreed anatomy before changing shared geometry.",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2"
+        },
+        {
+          "source": "reviewed",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "No approved matched reference or independent review yet.",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        },
+        {
+          "source": "data",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/common/archetypes/grovestrider.json",
+          "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2"
+        },
+        {
+          "source": "data",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "data/models/creatures/grovestrider/grovestrider.gltf",
+          "sha256": "25817d82f5dad3700cf64504b712b3971b815091e2c84fd36d8442164737d054"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/character-assets.md",
+          "sha256": "dd674608520ba1bfc1cf4aa1e2ccfe14be2853df8f3d2ff54ad61d9c4684378f"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/creature-entities.md",
+          "sha256": "a28a3e803c75cc2acad4801d4514b8ae9ba0adea82c2237aa918e89542c42874"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/visual-catalog-runtime.md",
+          "sha256": "1f6c1826dc369f57db517d41793d196c7201abfc0fa8a47771c38276f05bda12"
+        },
+        {
+          "source": "docs",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "docs/visual-catalog.json",
+          "sha256": "50a352e944ae44972169a4d76adcdf57f35028c97b7fd28fab31bada05ecac4d"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/test_validate_creature.py",
+          "sha256": "8a4ee324fd8d562546be84378c8d3775580de02fba6529da6452f74dd90cab0b"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/assets/validate_creature.py",
+          "sha256": "ddfa6ad053991e2b2891ce076ecf49674c802734a1758f1818c78a5a7ca15c96"
+        },
+        {
+          "source": "tools",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "tools/audio/sfx_manifest.json",
+          "sha256": "2f13f0b778e81ea03197beecf7d7a0a2c136220afb732bf357e8dbebc86d3516"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_client/app/FrameAudio.cpp",
+          "sha256": "99712d4f103dbaf5c1cedfd29dff4bdbcefef248cbd7061b07fce5e090bd23bb"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+          "sha256": "fc46dfb82332ff24c25fed00e678bfd740dbf731e13a8d9ee25967f33bdb7c01"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_server/ServerWorldRunner.cpp",
+          "sha256": "02cef2befabdd3ca4c346b47b8ef2dfa83fda36b14bf04e6d1e84a13eae8fee1"
+        },
+        {
+          "source": "src",
+          "item": "grovestrider",
+          "decision": "reuse",
+          "reason": "Check for a shared implementation.",
+          "path": "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+          "sha256": "5a12b28bf538a965095000d893c39542192fb20c2bc2b17b8b2cd444a2e6a6b8"
+        },
+        {
+          "source": "fixtures",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/creatures/grovestrider_pose.json",
+          "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294"
+        },
+        {
+          "source": "fixtures",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "test/fixtures/regional_population/distant_policy.json",
+          "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb"
+        },
+        {
+          "source": "config",
+          "item": "grovestrider",
+          "decision": "keep",
+          "reason": "Inspect existing constraints.",
+          "path": "config/public-asset-inventory.json",
+          "sha256": "450619d68894a4a6cbbc7b02ead2c8ff9c375fea1c3e78a83bdd55a2e4f92de7"
+        },
+        {
+          "source": "path",
+          "item": "grovestrider",
+          "decision": "missing",
+          "reason": "Still due for look: look",
+          "path": null,
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      ],
+      "inputs": [
+        {
+          "role": "keep",
+          "path": "data/common/creatures/species/grovestrider.json",
+          "sha256": "74bb630f12a2f3ef9493e0ad887fdf1ed276fbc0745cfe094bca34867e0f553f",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/creatures/presentation.json",
+          "sha256": "551a65b6f6db18d2396d7210bda86cb8d028e9e68d787e31202019648a986479",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "data/models/creatures/grovestrider/grovestrider.gait.json",
+          "sha256": "256afd52ddcdf5b5a6d2c2ee26b37b40d7c51a133477bbc4a9c0dbc19b383d16",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "change",
+          "path": "tools/generate_grovestrider_gltf.py",
+          "sha256": "78c8b138155f41ea3b1346dd09668bc1046c9178b918e936082874e341ad8ac2",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/common/archetypes/grovestrider.json",
+          "sha256": "955c2aa937a97be093cfdd72d803ce83065423014627c2188f55f07613c8ebf2",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "data/models/creatures/grovestrider/grovestrider.gltf",
+          "sha256": "25817d82f5dad3700cf64504b712b3971b815091e2c84fd36d8442164737d054",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/character-assets.md",
+          "sha256": "dd674608520ba1bfc1cf4aa1e2ccfe14be2853df8f3d2ff54ad61d9c4684378f",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/creature-entities.md",
+          "sha256": "a28a3e803c75cc2acad4801d4514b8ae9ba0adea82c2237aa918e89542c42874",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/visual-catalog-runtime.md",
+          "sha256": "1f6c1826dc369f57db517d41793d196c7201abfc0fa8a47771c38276f05bda12",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "docs/visual-catalog.json",
+          "sha256": "50a352e944ae44972169a4d76adcdf57f35028c97b7fd28fab31bada05ecac4d",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/test_validate_creature.py",
+          "sha256": "8a4ee324fd8d562546be84378c8d3775580de02fba6529da6452f74dd90cab0b",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/assets/validate_creature.py",
+          "sha256": "ddfa6ad053991e2b2891ce076ecf49674c802734a1758f1818c78a5a7ca15c96",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "tools/audio/sfx_manifest.json",
+          "sha256": "2f13f0b778e81ea03197beecf7d7a0a2c136220afb732bf357e8dbebc86d3516",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_client/app/FrameAudio.cpp",
+          "sha256": "99712d4f103dbaf5c1cedfd29dff4bdbcefef248cbd7061b07fce5e090bd23bb",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_client/core/ScenarioRunnerDrive.cpp",
+          "sha256": "fc46dfb82332ff24c25fed00e678bfd740dbf731e13a8d9ee25967f33bdb7c01",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_server/ServerWorldRunner.cpp",
+          "sha256": "02cef2befabdd3ca4c346b47b8ef2dfa83fda36b14bf04e6d1e84a13eae8fee1",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "reuse",
+          "path": "src/luminumbra_server/modes/PopulatedContinuation.cpp",
+          "sha256": "5a12b28bf538a965095000d893c39542192fb20c2bc2b17b8b2cd444a2e6a6b8",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/creatures/grovestrider_pose.json",
+          "sha256": "32bb9bc7d3a569d65a880ac7d84ce90dcdf3bfaa045bed6fc75264ac96565294",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "test/fixtures/regional_population/distant_policy.json",
+          "sha256": "1c20379a27431536b0728e04c340257eb4212cf702f32a6ede97500b5ffc24cb",
+          "media_type": "application/octet-stream"
+        },
+        {
+          "role": "keep",
+          "path": "config/public-asset-inventory.json",
+          "sha256": "450619d68894a4a6cbbc7b02ead2c8ff9c375fea1c3e78a83bdd55a2e4f92de7",
+          "media_type": "application/octet-stream"
+        }
+      ],
+      "outputs": [
+        {
+          "role": "context",
+          "path": "tools/golden_path/records/grovestrider.json",
+          "media_type": "application/json",
+          "sha256": "339525578b89607b6094406e7d091444ea088cdab951f76f6eb1fdc71dd8c0b0",
+          "field": "entries"
+        }
+      ],
+      "started": "2026-12-27T15:17:56+00:00",
+      "ended": "2026-12-27T15:17:57+00:00",
+      "exit_result": 0,
+      "tool": "gather",
+      "tool_version": "1",
+      "settings": "reviewed+search",
+      "base": "206da0ada1a94c9ee5eb5dc653b995321900c021"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "version": 1, "id": "character", "extends": "base",
+  "focus": "Study anatomy, clothing layers, expressions and the skeleton across poses.",
+  "steps": [
+    {"id": "motion", "check": "Inspect rig deformation, gait, reach, ground contact and sockets."},
+    {"id": "wear", "check": "Check dirt, damage and recovery on skin and clothing."}
+  ]
+}

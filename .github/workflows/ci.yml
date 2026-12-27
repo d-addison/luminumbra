@@ -196,14 +196,56 @@ jobs:
           fi
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - name: Select pinned Linux toolchain
         shell: bash
         run: python3 -I -B tools/ci/image/runner.py select
       - name: Install standalone Python test dependencies
-        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' }}
         uses: ./tools/ci/packages
         with:
           list: apt/python.txt
+      - name: Check golden path records
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$(git rev-parse --is-shallow-repository)" != 'false' ]; then
+            echo "Golden path check requires full history." >&2
+            exit 1
+          fi
+          case "$CI_EVENT" in
+            pull_request|merge_group)
+              [ -n "$CI_BASE_SHA" ]
+              BASE=$(git merge-base "$CI_BASE_SHA" HEAD)
+              ;;
+            push)
+              if [ -n "$CI_BASE_SHA" ] && [ "$CI_BASE_SHA" != '0000000000000000000000000000000000000000' ]; then
+                BASE=$(git rev-parse --verify "${CI_BASE_SHA}^0")
+              else
+                BASE=$(git rev-parse --verify 'HEAD~1^0')
+              fi
+              ;;
+            *)
+              BASE=$(git rev-parse --verify 'HEAD~1^0')
+              ;;
+          esac
+          checker_entry=$(git ls-tree "$BASE" -- tools/golden_path/gate.py)
+          if [ -n "$checker_entry" ]; then
+            base_dir="$RUNNER_TEMP/golden-path-base"
+            rm -rf "$base_dir" "$base_dir.tar"
+            mkdir -p "$base_dir"
+            if [ -n "$(git ls-tree "$BASE" -- tools/blender)" ]; then
+              git archive --format=tar --output="$base_dir.tar" "$BASE" -- tools/golden_path tools/blender
+            else
+              git archive --format=tar --output="$base_dir.tar" "$BASE" -- tools/golden_path
+            fi
+            tar -xf "$base_dir.tar" -C "$base_dir"
+            python3 -I -B -c "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('tools.golden_path', run_name='__main__')" "$base_dir" check --root "$GITHUB_WORKSPACE" --base "$BASE"
+          else
+            python3 -B -m tools.golden_path check --root "$GITHUB_WORKSPACE" --base "$BASE"
+          fi
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2

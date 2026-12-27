@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "landscape",
+  "extends": "base",
+  "focus": "Check terrain continuity, material transitions, drainage and traversal at every scale.",
+  "steps": [
+    {"id": "motion", "check": "Walk the surface and check collision, slopes and moving cover."},
+    {"id": "first_use", "check": "Judge orientation and navigation on first approach."},
+    {
+      "id": "controller",
+      "skip": "No direct control of terrain."
+    },
+    {
+      "id": "hands",
+      "skip": "Terrain has no held pose."
+    },
+    {
+      "id": "wear",
+      "check": "Show erosion, surface disturbance and recovery."
+    }
+  ]
+}

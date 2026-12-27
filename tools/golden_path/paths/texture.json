@@ -1,0 +1,13 @@
+{
+  "version": 1, "id": "texture", "extends": "base",
+  "focus": "Split surface layers and compare texel scale, response to light, seams and mip levels.",
+  "steps": [
+    {"id": "motion", "check": "Inspect distortion, shimmer and transitions during motion."},
+    {"id": "sound", "skip": "A surface map produces no audio."},
+    {"id": "wear", "check": "Measure changes in roughness, colour and detail under wear."},
+    {"id": "controller", "skip": "A map has no controls."},
+    {"id": "hands", "skip": "A map has no held pose."},
+    {"id": "reaction", "check": "Compare wet, dry, lit and shaded response."},
+    {"id": "first_use", "check": "Check readability at first viewing distance."}
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "plant",
+  "extends": "base",
+  "focus": "Match leaf and bark variants, scale, seasonal colour, wind and ground contact.",
+  "steps": [
+    {"id": "motion", "check": "Inspect wind response, collision, flex and root stability."},
+    {"id": "first_use", "check": "Verify identification, approach and interaction at player height."},
+    {
+      "id": "controller",
+      "skip": "Rooted growth has no controller."
+    },
+    {
+      "id": "hands",
+      "skip": "This plant stays rooted."
+    },
+    {
+      "id": "wear",
+      "check": "Show damage, seasonal changes, grazing and regrowth."
+    }
+  ]
+}

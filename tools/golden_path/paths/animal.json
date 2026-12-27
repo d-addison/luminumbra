@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "animal",
+  "extends": "base",
+  "focus": "Check anatomy, gait, hearing, sight, responses and contact across terrain.",
+  "steps": [
+    {"id": "motion", "check": "Observe joints, foot contacts, collision and gait transitions."},
+    {"id": "first_use", "check": "Observe first encounter, readable signals and approach distance."},
+    {
+      "id": "controller",
+      "skip": "Autonomous movement."
+    },
+    {
+      "id": "hands",
+      "skip": "No held pose for a free animal."
+    },
+    {
+      "id": "wear",
+      "check": "Show condition, injury, recovery and their audible cues."
+    }
+  ]
+}

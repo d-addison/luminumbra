@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "id": "clothing",
+  "extends": "base",
+  "focus": "Check character anatomy, fit, seams, rig weights and clearance in layered poses.",
+  "steps": [
+    {
+      "id": "hands",
+      "check": "Verify dressing, reach and cuffs through hand poses."
+    }
+  ]
+}

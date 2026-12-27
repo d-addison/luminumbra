@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:golden-path:v1",
+  "type": "object",
+  "required": ["id", "version", "focus", "steps"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 1},
+    "id": {"$ref": "#/$defs/id"},
+    "extends": {"const": "base"},
+    "focus": {"type": "string", "minLength": 1},
+    "sample": {"enum": ["image/png", "audio/wav"]},
+    "criteria": {"type": "array", "minItems": 6, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "steps": {"type": "array", "items": {"$ref": "#/$defs/step"}}
+  },
+  "if": {"required": ["extends"]},
+  "else": {
+    "required": ["sample", "criteria"],
+    "properties": {
+      "steps": {
+        "minItems": 1,
+        "items": {"required": ["inputs", "outputs", "check", "approve", "feedback", "depends_on"]}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9]+([-_][a-z0-9]+)*$", "maxLength": 80},
+    "ids": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true},
+    "step": {
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "scope": {"const": "part"},
+        "depends_on": {"$ref": "#/$defs/ids"},
+        "inputs": {"$ref": "#/$defs/ids"},
+        "outputs": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/id"},
+          "additionalProperties": {
+            "enum": ["image/png", "audio/wav", "sample", "receipt", "application/octet-stream", "application/json"]
+          }
+        },
+        "check": {"type": "string", "minLength": 1},
+        "approve": {"enum": ["tool", "independent", "owner"]},
+        "feedback": {"$ref": "#/$defs/id"},
+        "skip": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}
