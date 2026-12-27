@@ -201,6 +201,11 @@ jobs:
       - name: Select pinned Linux toolchain
         shell: bash
         run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install standalone Python test dependencies
+        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' }}
+        uses: ./tools/ci/packages
+        with:
+          list: apt/python.txt
       - name: Check golden path records
         env:
           CI_EVENT: ${{ github.event_name }}
@@ -241,11 +246,6 @@ jobs:
           else
             python3 -B -m tools.golden_path check --root "$GITHUB_WORKSPACE" --base "$BASE"
           fi
-      - name: Install standalone Python test dependencies
-        if: ${{ env.CI_TOOLCHAIN_IMAGE == '' && (needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false') }}
-        uses: ./tools/ci/packages
-        with:
-          list: apt/python.txt
       - name: Run standalone Python contracts (including CTest-registered suites)
         if: ${{ needs.changes.outputs.needs_cpp == 'false' || needs.changes.outputs.needs_python != 'false' }}
         run: python3 -B tools/ci/ci_paths.py python-tests --jobs 2

@@ -74,14 +74,14 @@ def measurement(root, task, report, used, checker=None):
     return [ref]
 
 
-def outputs(root, task, submission, receipt, checker=None):
+def outputs(root, task, submission, receipt, checker=None, known=()):
     results = []
     expected = task["outputs"]
     provided = submission["outputs"]
     require(isinstance(provided, dict) and set(provided) == {
         role for role, medium in expected.items() if medium != "receipt"
     }, "supply exactly the requested outputs")
-    used = {item["sha256"] for item in task["inputs"]}
+    used = {item["sha256"] for item in task["inputs"]} | set(known)
     for role, medium in expected.items():
         if medium == "receipt":
             results.append(dict(receipt, role=role))

@@ -40,23 +40,6 @@ def start(root, item, kind, game=GAME):
     return Journal(root, item, game)
 
 
-def _event_refs(event):
-    for entry in event.get("entries", ()):
-        if entry.get("path"):
-            yield entry["path"], entry["sha256"]
-    for key in ("inputs", "outputs", "trials", "evidence"):
-        value = event.get(key)
-        if isinstance(value, list):
-            for ref in value:
-                if ref.get("path"):
-                    yield ref["path"], ref["sha256"]
-        elif isinstance(value, dict) and value.get("path"):
-            yield value["path"], value["sha256"]
-    receipt = event.get("receipt")
-    if isinstance(receipt, dict) and receipt.get("path"):
-        yield receipt["path"], receipt["sha256"]
-
-
 class Journal:
     def __init__(self, root, item, game=GAME):
         self.root = root
@@ -84,6 +67,9 @@ class Journal:
         self.reviewed = []
         self.starts = {}
         self.since = 0
+        self.observed = {}
+        self.restart_before = None
+        self.missed = []
         self._sha = {}
         self.active = self.history()
         self.replay()
@@ -102,6 +88,12 @@ class Journal:
         accepted = self.done.get(("accept", None))
         return (accepted is not None and accepted["exit_result"] == 0
                 and accepted["approval"]["role"] == "owner")
+
+    def accepted_once(self):
+        """The owner accepted this item at some time, whatever has changed since."""
+        return any(event["event"] == "attempt" and event["step"] == "accept"
+                   and event["exit_result"] == 0 and event["approval"]["role"] == "owner"
+                   for event in self.events)
 
     def migrate(self):
         path = load(self.path["id"], self.game.paths)
@@ -123,17 +115,11 @@ class Journal:
         return next((i for i in active if self.events[i].get("for_step") == key
                      and self.events[i]["part"] == part), None)
 
-    def _stale(self, ref, after_index=None):
-        if not self.current(ref):
-            return True
-        if after_index is not None:
-            for later in self.events[after_index + 1:]:
-                for path, digest_val in _event_refs(later):
-                    if path == ref["path"] and digest_val != ref["sha256"]:
-                        return True
-        return False
+    def _earliest_stale(self, active, observed=None):
+        """Find the earliest gather to redo and the changed files behind it.
 
-    def _earliest_stale(self, active, start_pos=0, after_index=None):
+        Live mode compares the files on disk. With `observed`, the files seen when a restart
+        was recorded decide, so later rebuilds or reverted files cannot unseat that restart."""
         starts = {}
         for idx in active:
             ev = self.events[idx]
@@ -141,6 +127,15 @@ class Journal:
                 starts.setdefault((ev["for_step"], ev["part"]), idx)
         steps = {step["id"]: step for step in self.path["steps"]}
         best = None
+        seen = {}
+
+        def stale(ref):
+            if observed is not None:
+                return ref["path"] in observed and observed[ref["path"]] != ref["sha256"]
+            if self.current(ref):
+                return False
+            seen[ref["path"]] = self.observe(ref["path"])
+            return True
 
         def consider(key, reason, changed=None):
             nonlocal best
@@ -150,19 +145,19 @@ class Journal:
             if best is None or (cand[0], cand[3] is None) < (best[0], best[3] is None):
                 best = cand
 
-        for idx in active[start_pos:]:
+        for idx in active:
             ev = self.events[idx]
             if ev["event"] == "gather":
                 key = (ev["for_step"], ev["part"])
                 for entry in ev["entries"]:
-                    if entry["path"] and self._stale(entry, after_index):
+                    if entry["path"] and stale(entry):
                         consider(key, "existing work changed")
             elif ev["event"] in {"attempt", "judge"}:
                 key = (ev["step"], ev["part"])
-                if self._stale(ev["receipt"], after_index):
+                if stale(ev["receipt"]):
                     consider(key, "receipt changed")
                 for out in ev["outputs"] + ev.get("trials", []):
-                    if self._stale(out, after_index):
+                    if stale(out):
                         impl = (out["path"] != ev["receipt"]["path"]
                                 and ev["step"] not in {"look", "split", "target"})
                         if impl:
@@ -172,9 +167,9 @@ class Journal:
                         else:
                             consider(key, f"{out['role']} changed")
                 for ref in ev["inputs"]:
-                    if ref["role"] == "schema" and self._stale(ref, after_index):
+                    if ref["role"] == "schema" and stale(ref):
                         consider(key, "schema changed")
-        return best
+        return best, seen
 
     def history(self):
         """A restart cuts only the active view. Preserve earlier evidence and decisions."""
@@ -209,8 +204,17 @@ class Journal:
                 last_decision = None
             elif kind == "restart":
                 cut = event["before"]
+                observed = event.get("observed")
+                expected = self.event(event="restart", before=cut)
+                if observed is not None:
+                    require(isinstance(observed, dict) and observed and all(
+                        isinstance(name, str) and (seen is None or (
+                            isinstance(seen, str) and len(seen) == 64
+                            and not set(seen) - set("0123456789abcdef")))
+                        for name, seen in observed.items()), "bad restart")
+                    expected = dict(expected, observed=observed)
                 require(cut in active and self.events[cut]["event"] == "gather"
-                        and event == self.event(event="restart", before=cut), "bad restart")
+                        and event == expected, "bad restart")
                 pos = active.index(cut)
                 by_decision = (last_decision is not None
                                and last_decision[1]["state"] != "rejected"
@@ -223,9 +227,14 @@ class Journal:
                         expected_cut = next((i for i in active if i > d_idx
                                              and self.events[i]["event"] == "gather"), None)
                         by_reopen = cut == expected_cut
-                stale = self._earliest_stale(active, start_pos=pos, after_index=index)
-                by_invalidation = stale is not None and stale[0] == cut
-                require(by_decision or by_reopen or by_invalidation, "unverified restart")
+                # A gather with no work after it holds nothing worth keeping.
+                by_pending = cut == active[-1]
+                by_invalidation = False
+                if observed:
+                    stale, _ = self._earliest_stale(active, observed)
+                    by_invalidation = stale is not None and stale[0] == cut
+                require(by_decision or by_reopen or by_pending or by_invalidation,
+                        "unverified restart")
                 active = active[:pos]
                 last_decision = None
             elif kind == "finding":
@@ -237,14 +246,21 @@ class Journal:
             elif kind == "reopen":
                 fid = event["id"]
                 prior = self.open.pop(fid, None)
+                prior_decision = None
                 if prior is None:
                     found = next(((i, pair) for i, pair in enumerate(self.decisions)
                                   if pair[0]["id"] == fid), None)
                     require(found is not None, "unknown finding to reopen")
                     idx_dec, (prior, _) = found
                     self.decisions.pop(idx_dec)
+                    prior_decision = self.decision_index[fid]
                 new_ev = event["evidence"]
+                require(prior_decision is None or not any(i > prior_decision for i in active),
+                        "reopen needs a restart first")
                 require(isinstance(new_ev, list) and len(new_ev) == len(prior["evidence"])
+                        and all(isinstance(r.get("sha256"), str) and len(r["sha256"]) == 64
+                                and not set(r["sha256"]) - set("0123456789abcdef")
+                                for r in new_ev)
                         and [r["path"] for r in new_ev] == [r["path"] for r in prior["evidence"]]
                         and any(a["sha256"] != b["sha256"]
                                 for a, b in zip(new_ev, prior["evidence"]))
@@ -318,7 +334,7 @@ class Journal:
         task["input_hash"] = digest(task)
         return task
 
-    def submit(self, receipt_path, ended):
+    def submit(self, receipt_path, ended, pinned=None):
         task = self.task()
         step, part = self.due()
         receipt = artifact(self.root, "receipt", receipt_path, "application/json")
@@ -333,8 +349,9 @@ class Journal:
         if task["role"] == "independent":
             require(all(actor != result["approval"]["who"] for result in self.done.values()
                         if result["approval"]["role"] == "tool"), "reviewer is a producer")
+        earlier = {out["sha256"] for result in self.done.values() for out in result["outputs"]}
         results = [] if failed else outputs(self.root, task, data, receipt,
-                                            checker=self.game.check_artifact)
+                                            checker=self.game.check_artifact, known=earlier)
         if not failed:
             results.extend(self.game.validate(self.root, task, data))
         if step["id"] == "target" and not failed:
@@ -363,31 +380,32 @@ class Journal:
                            ended=timestamp(ended), exit_result=int(failed), receipt=receipt,
                            approval=dict(who=actor, role=task["role"], when=timestamp(data["when"]),
                                          sha256=receipt["sha256"]), **details)
-        opened = [self.event(**row) for row in findings.opened(self.root, task, data, event)]
+        opened = [self.event(**row) for row in findings.opened(self.root, task, data, event, pinned)]
         return [event, *opened]
 
-    def _apply_retained_judgments(self, key, result, cut_failed):
-        step_id, part = key
-        if step_id not in {"build", "assemble"}:
-            return
-        target_key = ("target", part) if step_id == "build" else ("look", None)
-        if target_key not in self.done:
-            return
-        target_hash = self.done[target_key]["outputs"][0]["sha256"]
-        judge_step = "judge" if step_id == "build" else "judge_assembly"
-        done_hashes = {out["sha256"] for out in result["outputs"]}
-        existing = self.rounds.get(key, [])
-        for judgment in cut_failed:
-            if (judgment["step"] == judge_step and judgment["part"] == part
-                    and judgment["target_hash"] == target_hash):
-                if judgment not in existing:
-                    self.rounds.setdefault(key, []).append(judgment)
-                    existing = self.rounds[key]
-                asset_hash = judgment["inputs"][1]["sha256"]
-                if asset_hash in done_hashes and judgment["output_hash"] in done_hashes:
-                    self.done.pop(key, None)
+    def _retain(self, judgments, upto):
+        """Count failed judgments of work a restart cut, in the order they happened."""
+        while judgments and judgments[0][0] < upto:
+            _, judgment = judgments.pop(0)
+            part = judgment["part"]
+            if judgment["step"] == "judge":
+                key, target_key = ("build", part), ("target", part)
+            elif judgment["step"] == "judge_assembly":
+                key, target_key = ("assemble", part), ("look", None)
+            else:
+                continue
+            if (target_key not in self.done or judgment["target_hash"]
+                    != self.done[target_key]["outputs"][0]["sha256"]):
+                continue
+            self.rounds.setdefault(key, []).append(judgment)
+            result = self.done.get(key)
+            if result is not None:
+                done_hashes = {out["sha256"] for out in result["outputs"]}
+                if (judgment["inputs"][1]["sha256"] in done_hashes
+                        and judgment["output_hash"] in done_hashes):
+                    del self.done[key]
 
-    def finish(self, step, part, result, cut_failed=()):
+    def finish(self, step, part, result):
         key = (step["id"], part)
         self.pending = None
         if result["exit_result"]:
@@ -400,7 +418,6 @@ class Journal:
             self.done[key] = result
             if key == ("split", None):
                 self.parts = result["parts"]
-            self._apply_retained_judgments(key, result, cut_failed)
 
     def _check_finding_proofs(self):
         remaining = []
@@ -418,6 +435,8 @@ class Journal:
                                      if self.starts[name] < cut}
                         self.outdated = (ck, "finding proof changed")
                         self.changed_output = None
+                        self.observed = {}
+                        self.restart_before = None
                 elif not self.outdated:
                     self.outdated = (("finding", finding["id"]), "finding proof changed")
             else:
@@ -431,21 +450,23 @@ class Journal:
 
     def replay(self):
         active_set = set(self.active)
-        cut_failed = [self.events[i] for i in range(self.since, len(self.events))
-                      if i not in active_set and self.events[i]["event"] == "judge"
-                      and not self.events[i]["met"]]
+        retained = [(i, self.events[i]) for i in range(self.since, len(self.events))
+                    if i not in active_set and self.events[i]["event"] == "judge"
+                    and not self.events[i]["met"]]
         for idx in self.active:
             ev = self.events[idx]
             if ev["event"] == "gather":
                 self.starts.setdefault((ev["for_step"], ev["part"]), idx)
-        stale = self._earliest_stale(self.active)
+        stale, seen = self._earliest_stale(self.active)
         discovered = None
         for pos, index in enumerate(self.active):
             if stale is not None and index == stale[0]:
                 _, cut_key, reason, changed = stale
                 self.outdated = (cut_key, reason)
                 self.changed_output = changed
+                self.observed = seen
                 break
+            self._retain(retained, index)
             event = self.events[index]
             require(self.due(), "extra events after acceptance")
             step, part = self.due()
@@ -456,39 +477,57 @@ class Journal:
                 listed = {entry["path"] for entry in event["entries"] if entry["path"]}
                 later_outputs = {out["path"] for later_idx in self.active[pos + 1:]
                                  if self.events[later_idx]["event"] in {"attempt", "judge"}
-                                 for out in self.events[later_idx]["outputs"]}
+                                 for out in self.events[later_idx]["outputs"]
+                                 if out["role"] == "binding"}
                 for entry in event["entries"]:
                     if (entry["source"] == "search" and entry["path"] is None
                             and entry["decision"] in {"keep", "reuse"}):
                         if discovered is None:
                             discovered = context.discover(self.root, self.item, self.game.sources,
                                                           self.exclude)
-                        missed = [name for _, name in discovered.get(entry["decision"], ())
-                                  if name not in listed and name not in later_outputs]
-                        require(not missed,
-                                f"evidence-free gather missed existing {entry['decision']} work")
+                        if any(name not in listed and name not in later_outputs
+                               for _, name in discovered.get(entry["decision"], ())):
+                            self.missed.append((index, entry["decision"]))
                 continue
             require(event["event"] in {"attempt", "judge"}, "missing receipt")
-            expected = self.submit(event["receipt"]["path"], event["ended"])
+            following = []
+            for later in self.events[index + 1:]:
+                if later["event"] != "finding":
+                    break
+                following.extend(later["evidence"])
+            expected = self.submit(event["receipt"]["path"], event["ended"],
+                                   {ref["path"]: ref for ref in following})
             require(expected == self.events[index:index + len(expected)],
                     "evidence disagrees with the journal")
-            self.finish(step, part, event, cut_failed)
+            self.finish(step, part, event)
+        self._retain(retained, len(self.events))
+        # A survey that missed work which exists now is redone while nothing rests on it.
+        if (self.pending is not None and self.active and not self.outdated
+                and self.events[self.active[-1]] is self.pending
+                and any(index == self.active[-1] for index, _ in self.missed)):
+            self.outdated = ((self.pending["for_step"], self.pending["part"]),
+                             "existing work changed")
+            self.restart_before = self.active[-1]
         self._check_finding_proofs()
 
-    def current(self, ref):
-        name = ref["path"]
+    def observe(self, name):
         if self._sha is not None and name in self._sha:
-            return self._sha[name] == ref["sha256"]
+            return self._sha[name]
         try:
             digest_val = sha(local(self.root, name))
         except (OSError, ValueError):
             digest_val = None
         if self._sha is not None:
             self._sha[name] = digest_val
-        return digest_val == ref["sha256"]
+        return digest_val
+
+    def current(self, ref):
+        return self.observe(ref["path"]) == ref["sha256"]
 
     def restart(self, key):
-        return self.event(event="restart", before=self.starts[key])
+        before = self.restart_before if self.restart_before is not None else self.starts[key]
+        extra = dict(observed=self.observed) if self.observed else {}
+        return self.event(event="restart", before=before, **extra)
 
     def gathered(self, key, attempt, entries, started, ended):
         area_sources = {Path(folder).name for folder, _ in self.game.sources}
@@ -545,7 +584,7 @@ class Journal:
                 return self.append(*events).prepare(reviewed)
         if self.outdated:
             journal = self.append(self.restart(self.outdated[0]))
-            if self.changed_output and not journal.open:
+            if self.changed_output and not journal.open and not journal.stale_findings:
                 carry = reviewed or (journal._persisted_reviewed()
                                      if journal.due() and journal.due()[0]["id"] == "look" else ())
                 return journal.gather(carry, self.changed_output)
@@ -560,7 +599,8 @@ class Journal:
         step, part = self.due()
         started = now()
         key = (step["id"], part)
-        entries = context.gather(self.root, self.item, step, self.previous(key), self.decisions,
+        review = [ref for ref in self.previous(key) if self.current(ref)]
+        entries = context.gather(self.root, self.item, step, review, self.decisions,
                                  reviewed, changed, sources=self.game.sources,
                                  exclude=self.exclude)
         attempt = 1 + sum(e["event"] == "gather" and e["for_step"] == step["id"]

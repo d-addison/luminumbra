@@ -5,7 +5,9 @@ from pathlib import Path
 from .common import local, read, require, sha
 from .evidence import artifact
 
-ASSETS = {".glb", ".gltf", ".lmesh", ".lanim", ".ltex", ".wav", ".png", ".ogg", ".jpg"}
+ASSETS = {".glb", ".gltf", ".lmesh", ".lanim", ".ltex", ".wav", ".png", ".ogg", ".jpg", ".flac",
+          ".mp3"}
+COMPILED = (".lmesh", ".lanim", ".ltex", ".ogg", ".gltf", ".flac", ".mp3")
 MEDIA = {".json": "application/json", ".glb": "model/gltf-binary",
          ".png": "image/png", ".wav": "audio/wav"}
 
@@ -50,6 +52,34 @@ def kit(root, model, assembly):
     return [pins, manifest]
 
 
+def _manifests(root):
+    folder = root / "parts-library/manifests"
+    return sorted(folder.glob("*.json")) if folder.is_dir() else []
+
+
+def scattered(root, row, assembly):
+    """Pin the kit part and the kit sound a scatter profile names without a path."""
+    paths = []
+    if isinstance(row.get("part"), str):
+        holders = [file.stem for file in _manifests(root) if not file.name.endswith(".sound.json")
+                   and any(isinstance(part, dict) and part.get("id") == row["part"]
+                           for part in read(file).get("parts", ()))]
+        require(len(holders) <= 1, "ambiguous kit part")
+        if holders:
+            paths.extend(kit(root, f"{holders[0]}:{row['part']}", assembly))
+    if isinstance(row.get("sound_id"), str):
+        for file in _manifests(root):
+            if file.name.endswith(".sound.json") and any(
+                    isinstance(bound, dict) and bound.get("sound_id") == row["sound_id"]
+                    for bound in read(file).get("bindings", ())):
+                name = file.name[:-len(".sound.json")]
+                member = read(local(root, "parts-library/pins.json"))[name]["part_sound"]
+                require(member["sha256"] == sha(file) and member["size"] == file.stat().st_size,
+                        "wrong kit sound pin")
+                paths.extend(["parts-library/pins.json", f"parts-library/manifests/{file.name}"])
+    return paths
+
+
 def dependencies(root, item, binding, assembly, checker=None):
     document = read(local(root, binding))
     selected = [row for name, row in rows(document) if name == item]
@@ -66,6 +96,7 @@ def dependencies(root, item, binding, assembly, checker=None):
             paths.update(f"{folder}/{name}" for name in files(row["own"])
                          if (root / folder / name).is_file())
             row = {key: value for key, value in row.items() if key != "own"}
+        paths.update(scattered(root, row, assembly))
         paths.update(files(row))
 
     resolved = {}
@@ -93,13 +124,14 @@ def integration(root, task, receipt, checker=None):
             binding=binding["sha256"], capture=receipt["outputs"]["capture"]["sha256"],
             dependencies=pins), "capture must cover assembly, binding and dependencies")
     suffix = {"model/gltf-binary": ".glb", "image/png": ".png", "audio/wav": ".wav"}
-    direct = [value for name, value in pins.items() if name.endswith(suffix[assembly["media_type"]])]
+    direct = [value for name, value in pins.items()
+              if name.lower().endswith(suffix[assembly["media_type"]])]
     if direct:
         require(assembly["sha256"] in direct, "delivery differs from reviewed assembly")
     elif "parts-library/pins.json" not in pins:
         # Compiled assets and procedural game rows have different bytes from the source.
         compiled = {name: value for name, value in pins.items()
-                    if name.endswith((".lmesh", ".lanim", ".ltex", ".ogg", ".gltf"))}
+                    if name.lower().endswith(COMPILED)}
         require(receipt.get("conversion") == dict(source=assembly["sha256"],
                 outputs=compiled or {binding["path"]: binding["sha256"]}),
                 "supply the conversion from the reviewed assembly")

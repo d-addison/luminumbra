@@ -4,14 +4,17 @@ from .common import digest, fields, identifier, local, note, read, require, sha
 from .evidence import artifact
 
 
-def opened(root, task, receipt, source):
+def opened(root, task, receipt, source, pinned=None):
     rows = receipt.get("findings", [])
     require(isinstance(rows, list), "expected findings list")
     for row in rows:
         fields(row, "id what proof proposed_change affects")
         require(row["affects"] in {"look", "split", "target"}
                 and (row["affects"] != "target" or task["part"]), "name the affected design")
-        proof = artifact(root, "proof", row["proof"], "application/octet-stream")
+        # Replaying an opened finding keeps the proof as first seen; a later change to the
+        # file is judged by the journal, which can reopen the finding.
+        proof = (pinned or {}).get(row["proof"]) or artifact(
+            root, "proof", row["proof"], "application/octet-stream")
         yield dict(event="finding", id=identifier(row["id"]), state="open",
                    from_step=task["step"], part=task["part"], what=note(row["what"]),
                    reporter=receipt["actor"],

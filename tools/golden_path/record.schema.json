@@ -150,7 +150,13 @@
         },
         {
           "required": ["before"],
-          "properties": {"event": {"const": "restart"}, "before": {"type": "integer", "minimum": 0}}
+          "properties": {
+            "event": {"const": "restart"}, "before": {"type": "integer", "minimum": 0},
+            "observed": {
+              "type": "object", "minProperties": 1,
+              "additionalProperties": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
         }
       ],
       "unevaluatedProperties": false

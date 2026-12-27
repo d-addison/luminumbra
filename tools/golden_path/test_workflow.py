@@ -19,6 +19,7 @@ from tools.ci.ci_shell import bash_executable
 from tools.golden_path import brief, delivery, gate, runner
 from tools.golden_path.__main__ import main
 from tools.golden_path.common import HERE, digest, read, save, sha
+from tools.golden_path.evidence import artifact
 from tools.golden_path.game import CONTRACT, ROOT, Game
 from tools.golden_path.path import freeze, load
 from tools.golden_path.record import Journal, start
@@ -152,7 +153,7 @@ class Workflow(unittest.TestCase):
             direct = [v for k, v in pins.items() if k.endswith(suffix[assembly["media_type"]])]
             if not direct and "parts-library/pins.json" not in pins:
                 compiled = {k: v for k, v in pins.items()
-                            if k.endswith((".lmesh", ".lanim", ".ltex", ".ogg", ".gltf"))}
+                            if k.lower().endswith(delivery.COMPILED)}
                 data["conversion"] = dict(source=assembly["sha256"],
                                           outputs=compiled or {binding_ref["path"]: binding_ref["sha256"]})
         return dict(data, **changes)
@@ -243,6 +244,50 @@ class Workflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no evidence for data/common/items/items.json"):
             gate.check(self.root, previous=prev)
 
+    def test_catalogue_entry_with_a_record_stays_covered_after_the_adding_change(self):
+        # Entries of the creature catalogue are only new in the change which adds them.
+        save(self.root / "data/foliage.json", {"id": "ivy"})
+        save(self.root / gate.CREATURES, {"species": {"wolf": {"model": "wolf"}}})
+        self.binding = gate.CREATURES
+        self.journal = start(self.root, "wolf", "plant").prepare()
+        self.until(None)
+        adding = dict(legacy=["old"], finals={}, catalogues=set())
+        later = dict(adding, catalogues={("wolf", gate.CREATURES)})
+        for previous in (adding, later):
+            gate.check(self.root, previous=previous)
+        save(self.root / gate.CREATURES, {"species": {"wolf": {"model": "wolf", "scale": 2}}})
+        for name, previous in (("adding", adding), ("later", later)):
+            with self.subTest(change=name), self.assertRaisesRegex(
+                    ValueError, "wolf has outdated evidence"):
+                gate.check(self.root, previous=previous)
+
+    def test_unfinished_record_of_an_existing_entry_does_not_block_the_change(self):
+        save(self.root / "data/foliage.json", {"id": "ivy"})
+        save(self.root / gate.CREATURES, {"species": {"wolf": {"model": "wolf"}}})
+        start(self.root, "wolf", "plant").prepare()
+        previous = dict(legacy=["old"], finals={}, catalogues={("wolf", gate.CREATURES)})
+        gate.check(self.root, previous=previous)
+
+    def test_kit_manifest_entry_can_be_marked_final(self):
+        manifest = "parts-library/manifests/kit.json"
+        save(self.root / manifest, {"parts": [{"id": "cup"}]})
+        save(self.root / gate.FINALS, {"cup": manifest})
+        self.assertEqual(gate.finals(self.root)["cup"], manifest)
+        with self.assertRaisesRegex(ValueError, "cup has no record"):
+            gate.check(self.root, previous=dict(legacy=["old"], catalogues=set()))
+
+    def test_catalogue_item_needs_a_hand_item_record(self):
+        # A complete record of another kind can bind the catalogue file, but the catalogue's
+        # hand items are held to the hand-item contract.
+        save(self.root / "data/foliage.json", {"id": "ivy"})
+        save(self.root / gate.CATALOGUE, {"items": [
+            {"id": "old", "fallback": "box"}, {"id": "tool", "fallback": "box"}]})
+        self.binding = gate.CATALOGUE
+        self.journal = start(self.root, "tool", "plant").prepare()
+        self.until(None)
+        with self.assertRaisesRegex(ValueError, "tool requires a hand-item contract"):
+            gate.check(self.root, previous=dict(legacy=["old"], catalogues=set()))
+
     def test_catalogue_promotion_and_legacy_deletion(self):
         save(self.root / gate.LEGACY, [])
         with self.assertRaisesRegex(ValueError, "old has no record"):
@@ -293,6 +338,24 @@ class Workflow(unittest.TestCase):
                   if out["role"] == "motion_evidence")
         (self.root / ev["path"]).write_bytes(png_image(999))
         self.assertEqual(Journal(self.root, "ivy").outdated[0], ("look", None))
+
+    def test_evidence_of_an_earlier_step_cannot_serve_a_later_step(self):
+        self.until("motion")
+        self.advance()
+        shown = next(o for o in self.journal.done["motion", None]["outputs"]
+                     if o["role"] == "motion_evidence")
+        self.until("wear")
+        data = self.receipt()
+        role = next(name for name in data["outputs"] if name.endswith("_report"))
+        report_path = self.root / data["outputs"][role]["path"]
+        copy = self.root / "motion-again.png"
+        copy.write_bytes((self.root / shown["path"]).read_bytes())
+        report = read(report_path)
+        save(report_path, dict(report, measurement=dict(path=copy.name, sha256=shown["sha256"],
+                                                        checker="pixels", value=256)))
+        data["outputs"][role]["sha256"] = sha(report_path)
+        with self.assertRaisesRegex(ValueError, "repeated measurement evidence"):
+            self.journal.record(self.file(data))
 
     def test_delivered_dependencies_including_ltex_reopen_approval(self):
         (self.root / "data/models/creatures/lynx").mkdir(parents=True)
@@ -545,6 +608,184 @@ class Workflow(unittest.TestCase):
         self.assertFalse(self.journal.open)
         self.assert_valid_schema(self.journal)
 
+    def test_changed_proof_of_an_open_or_rejected_finding_reopens_it(self):
+        self.until("build")
+        self.advance(findings=[self.finding()])
+        proof_path = self.journal.open["travel"]["evidence"][0]["path"]
+        # Open: the attempt which raised the finding is still active.
+        (self.root / proof_path).write_bytes(b"replaced while open")
+        stale = Journal(self.root, "ivy")
+        self.assertEqual(stale.outdated[1], "finding proof changed")
+        with self.assertRaisesRegex(ValueError, "outdated evidence"):
+            stale.record(proof_path)
+        self.journal = stale.prepare()
+        self.assertEqual(self.journal.open["travel"]["evidence"][0]["sha256"],
+                         sha(self.root / proof_path))
+        self.resolve("rejected", actor="reviewer", role="independent")
+        # Rejected: the attempt stays active and later work follows the decision.
+        self.journal = self.journal.prepare()
+        (self.root / proof_path).write_bytes(b"replaced after rejection")
+        stale = Journal(self.root, "ivy")
+        self.assertEqual(stale.outdated[1], "finding proof changed")
+        self.journal = stale.prepare()
+        self.assertIn("travel", self.journal.open)
+        self.resolve("rejected", actor="reviewer", role="independent", reason="Still holds.")
+        self.assertIsNone(Journal(self.root, "ivy").outdated)
+        self.assert_valid_schema(self.journal)
+
+    def test_removed_proof_of_an_open_finding_is_reported_not_fatal(self):
+        self.until("build")
+        self.advance(findings=[self.finding()])
+        proof = self.root / self.journal.open["travel"]["evidence"][0]["path"]
+        original = proof.read_bytes()
+        proof.unlink()
+        stale = Journal(self.root, "ivy")
+        self.assertEqual(stale.outdated[1], "finding proof changed")
+        proof.write_bytes(original)
+        self.assertIsNone(Journal(self.root, "ivy").outdated)
+
+    def build_and_tamper_receipt(self):
+        self.until("judge")
+        self.advance()
+        build = next(e for e in self.journal.events
+                     if e["event"] == "attempt" and e["step"] == "build")
+        receipt = self.root / build["receipt"]["path"]
+        original = receipt.read_bytes()
+        receipt.write_bytes(b"{}")
+        return build, receipt, original
+
+    def test_rebuild_into_the_same_component_path_keeps_the_restart_valid(self):
+        build, _, _ = self.build_and_tamper_receipt()
+        component = next(o for o in build["outputs"] if o["role"] == "component")
+        self.journal = Journal(self.root, "ivy").prepare()
+        self.assertEqual(self.journal.due()[0]["id"], "build")
+        data = self.receipt()
+        (self.root / component["path"]).write_bytes(glb_mesh(777))
+        data["outputs"]["component"] = dict(path=component["path"],
+                                            sha256=sha(self.root / component["path"]))
+        self.journal = self.journal.record(self.file(data))
+        self.assertEqual(Journal(self.root, "ivy").due()[0]["id"], "judge")
+
+    def test_restart_stays_valid_after_the_changed_file_is_put_back(self):
+        _, receipt, original = self.build_and_tamper_receipt()
+        self.journal = Journal(self.root, "ivy").prepare()
+        receipt.write_bytes(original)
+        self.assertEqual(Journal(self.root, "ivy").due()[0]["id"], "build")
+
+    def test_restart_needs_the_files_it_names_to_explain_the_cut(self):
+        build, receipt, _ = self.build_and_tamper_receipt()
+        judge = next(e for e in self.journal.events if e["event"] == "judge")
+        self.journal = Journal(self.root, "ivy").prepare()
+        raw = read(self.journal.file)
+        index = next(i for i, e in enumerate(raw["events"]) if e["event"] == "restart")
+        seen = raw["events"][index]["observed"]
+        self.assertEqual(list(seen), [build["receipt"]["path"]])
+        forged = {
+            "unrelated file": {"proof-0.bin": "1" * 64},
+            "only a later step": {judge["receipt"]["path"]: "1" * 64},
+            "an earlier step too": dict(seen, **{self.journal.events[0]["entries"][0]["path"]
+                                                 or self.binding: "1" * 64}),
+            "no observation": None,
+        }
+        for name, observed in forged.items():
+            with self.subTest(name):
+                event = dict(raw["events"][index])
+                event.pop("observed")
+                if observed:
+                    event["observed"] = observed
+                events = list(raw["events"])
+                events[index] = event
+                save(self.journal.file, dict(raw, events=events))
+                with self.assertRaisesRegex(ValueError, "unverified restart"):
+                    Journal(self.root, "ivy")
+        save(self.journal.file, raw)
+        Journal(self.root, "ivy")
+
+    def test_cut_failed_judgments_still_count_when_the_whole_build_is_cut(self):
+        self.until("build")
+        for _ in range(4):
+            self.advance()
+            self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
+        first = next(e for e in self.journal.events
+                     if e["event"] == "attempt" and e["step"] == "build")
+        (self.root / first["receipt"]["path"]).write_bytes(b"{}")
+        restarted = Journal(self.root, "ivy").prepare()
+        self.assertEqual(restarted.task()["flat"], 3)
+        self.assertEqual(restarted.task()["previous_method"], "sculpt")
+        self.journal = restarted
+        with self.assertRaisesRegex(ValueError, "change the method"):
+            self.advance()
+
+    def test_next_brief_survives_a_changed_review_receipt(self):
+        self.until("build")
+        for _ in range(2):
+            self.advance()
+            self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
+        last_judge = next(e for e in reversed(self.journal.events) if e["event"] == "judge")
+        receipt = self.root / last_judge["receipt"]["path"]
+        for damage in (lambda: receipt.write_bytes(b"{}"), receipt.unlink):
+            with self.subTest(damage=damage):
+                damage()
+                restarted = Journal(self.root, "ivy").prepare()
+                text = (self.root / brief.write(restarted)).read_text(encoding="utf-8")
+                self.assertIn("its receipt changed or is missing", text)
+                self.assertTrue(all(row["path"] != last_judge["receipt"]["path"]
+                                    for row in restarted.pending["entries"]))
+
+    def test_reopen_must_follow_a_restart_and_carry_real_digests(self):
+        self.until("build")
+        self.advance(findings=[self.finding()])
+        proof_path = self.journal.open["travel"]["evidence"][0]["path"]
+        self.resolve("rejected", actor="reviewer", role="independent")
+        self.journal = self.journal.prepare()
+        (self.root / proof_path).write_bytes(b"replaced after rejection")
+        reopen = dict(event="reopen", id="travel", reason="finding proof changed",
+                      evidence=[artifact(self.root, "proof", proof_path,
+                                         "application/octet-stream")])
+        raw = read(self.journal.file)
+        cases = {
+            "no restart before it": dict(raw, events=raw["events"] + [self.journal.event(**reopen)]),
+            "digest is not a digest": dict(raw, events=raw["events"] + [
+                self.journal.event(**dict(reopen, evidence=[dict(reopen["evidence"][0],
+                                                                 sha256="not a digest")]))]),
+        }
+        for name, forged in cases.items():
+            with self.subTest(name):
+                save(self.journal.file, forged)
+                with self.assertRaisesRegex(ValueError, "invalid reopen|restart first"):
+                    Journal(self.root, "ivy")
+        save(self.journal.file, raw)
+
+    def test_stale_finding_is_reopened_before_a_changed_output_gather(self):
+        self.until("build")
+        self.advance(findings=[self.finding()])
+        proof_path = self.journal.open["travel"]["evidence"][0]["path"]
+        component = next(o for o in self.journal.done["build", "stem"]["outputs"]
+                         if o["role"] == "component")
+        self.resolve("rejected", actor="reviewer", role="independent")
+        self.journal = self.journal.prepare()
+        (self.root / proof_path).write_bytes(b"replaced after rejection")
+        (self.root / component["path"]).write_bytes(glb_mesh(555))
+        stale = Journal(self.root, "ivy")
+        self.assertTrue(stale.stale_findings and stale.outdated)
+        before = len(stale.events)
+        prepared = stale.prepare()
+        self.assertIn("travel", prepared.open)
+        self.assertEqual([e["event"] for e in prepared.events[before:]],
+                         ["restart", "reopen"])
+
+    def test_assembly_budget_must_be_a_positive_whole_number(self):
+        self.until("look")
+        data = self.receipt()
+        for limit in (0, -1, True, None, 8192.5, "8192"):
+            with self.subTest(limit=limit):
+                data["max_bytes"] = limit
+                with self.assertRaisesRegex(ValueError, "positive assembly byte budget"):
+                    self.journal.record(self.file(data))
+        data["max_bytes"] = 8192
+        self.journal.record(self.file(data))
+        self.assertEqual(Journal(self.root, "ivy").done["look", None]["max_bytes"], 8192)
+
     def test_owner_decision_after_a_second_earlier_change(self):
         self.until("build")
         self.advance(findings=[self.finding()])
@@ -584,8 +825,20 @@ class Workflow(unittest.TestCase):
     def test_reviewed_missing_does_not_suppress_discovery_and_rejects_empty_gather(self):
         reviewed = [{"path": None, "decision": "missing", "reason": "No reference yet."}]
         journal = start(self.root, "ivy-check", "plant").prepare(reviewed)
-        # Add matching file for ivy-check and start a fresh item to prove discovery supplements reviewed.
+        # A file which appears after the survey asks for a new survey. It must not stop
+        # the journal from loading, and nothing may be recorded on the old survey.
         save(self.root / "data/ivy_check.json", {"id": "ivy-check"})
+        later = Journal(self.root, "ivy-check")
+        self.assertEqual(later.outdated, ((("look", None)), "existing work changed"))
+        with self.assertRaisesRegex(ValueError, "outdated evidence"):
+            later.record(self.file(self.receipt()))
+        again = later.prepare()
+        self.assertIsNone(again.outdated)
+        self.assertTrue(any(e["path"] == "data/ivy_check.json"
+                            for e in again.pending["entries"]))
+        self.assertEqual([e["event"] for e in again.events], ["gather", "restart", "gather"])
+        self.assertIsNone(Journal(self.root, "ivy-check").outdated)
+        self.assertEqual(journal.events[0]["entries"][0]["decision"], "missing")
         journal2 = start(self.root, "ivy-check2", "plant")
         save(self.root / "data/ivy_check2.json", {"id": "ivy-check2"})
         journal2 = journal2.prepare(reviewed)
@@ -607,8 +860,28 @@ class Workflow(unittest.TestCase):
         raw = read(self.journal.file)
         raw["events"] = [self.journal.gathered(("look", None), 1, fake_entries, WHEN, WHEN)]
         save(self.journal.file, raw)
-        with self.assertRaisesRegex(ValueError, "evidence-free gather"):
-            Journal(self.root, "ivy")
+        forged = Journal(self.root, "ivy")
+        self.assertEqual(forged.outdated[1], "existing work changed")
+        with self.assertRaisesRegex(ValueError, "ivy gather missed existing keep work"):
+            gate.check(self.root, previous=dict(legacy=["old"], events={}))
+
+    def test_file_added_after_work_began_does_not_brick_the_journal(self):
+        self.journal = start(self.root, "reed2", "plant").prepare()
+        self.advance()
+        self.advance()
+        self.assertEqual(self.journal.events[0]["entries"][0]["path"], None)
+        save(self.root / "data/reed2.json", {"id": "reed2"})
+        journal = Journal(self.root, "reed2")
+        self.assertIsNone(journal.outdated)
+        self.assertEqual(journal.due()[0]["id"], "target")
+        before = len(journal.events)
+        # The change which added the survey must have seen the file; a later change need not.
+        prior = dict(legacy=["old"], events=dict(ivy=1, reed2=before))
+        with self.assertRaises(ValueError) as later:
+            gate.check(self.root, previous=prior)
+        self.assertNotIn("reed2", str(later.exception))
+        with self.assertRaisesRegex(ValueError, "reed2 gather missed existing keep work"):
+            gate.check(self.root, previous=dict(prior, events=dict(ivy=1)))
 
     def test_git_history_and_trusted_base_ci_enforcement(self):
         script = workflow_golden_path_script()
@@ -672,6 +945,24 @@ class Workflow(unittest.TestCase):
         push_res = run_step(repo2, "push", base_sha)
         self.assertNotEqual(push_res.returncode, 0, push_res.stdout + push_res.stderr)
         self.assertIn("missing or linked file", push_res.stderr)
+
+        # 2b. Rewriting an event already on the base is refused; appending one is not.
+        repo4 = self.root / "git-rewrite"
+        shutil.copytree(repo, repo4)
+        git("-c", "advice.detachedHead=false", "checkout", "-q", base_sha, cwd=repo4)
+        record = repo4 / "tools/golden_path/records/ivy.json"
+        saved = read(record)
+        saved["events"][0]["ended"] = "2030-01-01T00:00:00+00:00"
+        save(record, saved)
+        git("add", "-A", cwd=repo4)
+        git("commit", "-q", "-m", "rewrite", cwd=repo4)
+        with self.assertRaisesRegex(ValueError, "history rewritten in tools/golden_path/records/ivy.json"):
+            gate.history(repo4, base_sha)
+        saved["events"][0]["ended"] = read(repo / "tools/golden_path/records/ivy.json")["events"][0]["ended"]
+        save(record, saved)
+        git("add", "-A", cwd=repo4)
+        git("commit", "-q", "-m", "restore", cwd=repo4)
+        self.assertEqual(gate.history(repo4, base_sha)["events"], dict(ivy=1))
 
         # 3. Depth-1 shallow clone fails closed.
         shallow = self.root / "git-shallow"

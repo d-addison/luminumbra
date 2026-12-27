@@ -34,6 +34,40 @@ def glb(data):
     return total
 
 
+def _varies(raw, width, height, depth, channels):
+    """True when decoded pixels differ anywhere. Undo the row filters first: a flat image
+    is not flat in its filtered bytes."""
+    stride = len(raw) // height
+    unit = max(1, depth * channels // 8)
+    size = stride - 1
+    whole = size if (width * depth * channels) % 8 == 0 else size - 1
+    above = bytearray(size)
+    first = None
+    for y in range(height):
+        kind, line = raw[y * stride], bytearray(raw[y * stride + 1:(y + 1) * stride])
+        for x in range(size):
+            left = line[x - unit] if x >= unit else 0
+            up = above[x]
+            corner = above[x - unit] if x >= unit else 0
+            if kind == 1:
+                line[x] = (line[x] + left) & 255
+            elif kind == 2:
+                line[x] = (line[x] + up) & 255
+            elif kind == 3:
+                line[x] = (line[x] + (left + up) // 2) & 255
+            elif kind == 4:
+                guess = left + up - corner
+                near = min((abs(guess - left), 0, left), (abs(guess - up), 1, up),
+                           (abs(guess - corner), 2, corner))[2]
+                line[x] = (line[x] + near) & 255
+        body = bytes(line[:whole])
+        if body != body[:unit] * (len(body) // unit) or (first is not None and body != first):
+            return True
+        first = body if first is None else first
+        above = line
+    return False
+
+
 def png(data):
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), "not a PNG")
     pos, pixels = 8, bytearray()
@@ -62,6 +96,7 @@ def png(data):
                     and len(raw) == h * stride and max(raw[::stride]) <= 4,
                     "invalid scanlines or truncated image")
             require(min(w, h) >= 16, "supply a review image at least 16 pixels on each side")
+            require(_varies(raw, w, h, depth, channels), "no variation in image")
             return w * h
     raise ValueError("incomplete PNG")
 
@@ -80,5 +115,6 @@ def wav(path):
             changed |= block != first * n
             count -= n
         require(changed, "no variation in WAV")
-        require(sound.getnframes() * 100 >= sound.getframerate(), "supply at least 10 ms of WAV")
+        require(sound.getframerate() > 0 and sound.getnframes() * 100 >= sound.getframerate(),
+                "supply at least 10 ms of WAV")
         return sound.getnframes()

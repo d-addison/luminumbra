@@ -29,7 +29,7 @@ def sample(pixels, width=1, height=1):
 
 def png_image(seed=1, width=16, height=16):
     color = (seed % 251, (seed * 7) % 251, (seed * 13) % 251)
-    row = bytes([0]) + bytes(color) * width
+    row = bytes([0]) + bytes(color) * (width - 1) + bytes(((color[0] + 1) % 251,)) + bytes(color[1:])
     return sample(row * height, width=width, height=height)
 
 
@@ -90,6 +90,60 @@ class EvidenceTests(unittest.TestCase):
                                   measurement=256)["path"], file.name)
         with self.assertRaisesRegex(ValueError, "wrong measurement"):
             artifact(self.root, "view", file.name, "image/png", measurement=255)
+
+    def test_flat_image_is_rejected_whatever_the_row_filter(self):
+        file = self.root / "view.png"
+        pixel = bytes((9, 8, 7))
+
+        def encode(*rows):
+            return sample(b"".join(bytes([kind]) + row for kind, row in rows),
+                          width=16, height=len(rows))
+
+        flat = pixel * 16
+
+        def filtered(kind):
+            """Every row of the flat image, written with filter `kind`."""
+            rows, above = [], bytes(48)
+            for _ in range(16):
+                out = bytearray()
+                for x, value in enumerate(flat):
+                    left = flat[x - 3] if x >= 3 else 0
+                    up = above[x]
+                    corner = above[x - 3] if x >= 3 else 0
+                    guess = left + up - corner
+                    near = min((abs(guess - left), 0, left), (abs(guess - up), 1, up),
+                               (abs(guess - corner), 2, corner))[2]
+                    out.append((value - {0: 0, 1: left, 2: up, 3: (left + up) // 2,
+                                         4: near}[kind]) & 255)
+                rows.append((kind, bytes(out)))
+                above = flat
+            return encode(*rows)
+
+        # The same wash written with every row filter is still flat.
+        for name, kind in dict(none=0, sub=1, up=2, average=3, paeth=4).items():
+            with self.subTest(name):
+                file.write_bytes(filtered(kind))
+                with self.assertRaisesRegex(ValueError, "no variation in image"):
+                    artifact(self.root, "view", file.name, "image/png")
+        up = bytes(48)
+        # A single different pixel in the last row is enough, and rows may differ.
+        lone = flat[:-3] + bytes((9, 8, 99))
+        for name, data in {"last pixel": encode((0, flat), *[(2, up)] * 14, (0, lone)),
+                           "second row": encode((0, flat), (0, lone), *[(2, up)] * 14)}.items():
+            with self.subTest(name):
+                file.write_bytes(data)
+                self.assertEqual(artifact(self.root, "view", file.name, "image/png")["role"], "view")
+
+    def test_wav_header_with_no_sample_rate_is_rejected(self):
+        file = self.root / "view.wav"
+        with wave.open(str(file), mode="wb") as stream:
+            stream.setparams((1, 2, 44100, 0, "NONE", ""))
+            stream.writeframes(b"\x01\x00\x02\x00" * 2)
+        data = bytearray(file.read_bytes())
+        data[24:32] = bytes(8)
+        file.write_bytes(bytes(data))
+        with self.assertRaisesRegex(ValueError, "10 ms"):
+            artifact(self.root, "view", file.name, "audio/wav")
 
     def test_constant_multibyte_frames_and_short_wav_are_rejected(self):
         file = self.root / "view.wav"
@@ -232,6 +286,57 @@ class EvidenceTests(unittest.TestCase):
              {"items": [{"id": "cup", "render": {"model_id": "kit-v1:cup", "material_id": 0}}]})
         with self.assertRaisesRegex(ValueError, "kit differs from reviewed assembly"):
             delivery.dependencies(self.root, "cup", "data/items.json", assembly)
+
+    def kit_fixture(self, assembly):
+        manifest = self.root / "parts-library/manifests/kit-v1.json"
+        sounds = self.root / "parts-library/manifests/kit-v1.sound.json"
+        save(manifest, {"glbs": {"near.glb": assembly["sha256"]},
+                        "parts": [{"id": "cup", "lods": [{"level": 0, "glb": "near.glb"}]}]})
+        save(sounds, {"bindings": [{"sound_id": "sound_cup", "event": "tap"}]})
+        save(self.root / "parts-library/pins.json", {"kit-v1": {
+            "part_sound": {"sha256": sha(sounds), "size": sounds.stat().st_size},
+            "members": {"manifest.json": {"sha256": sha(manifest), "size": manifest.stat().st_size},
+                        "near.glb": {"sha256": assembly["sha256"]}}}})
+        return manifest, sounds
+
+    def test_delivery_pins_the_kit_a_model_id_or_a_scatter_profile_names(self):
+        (self.root / "cup.glb").write_bytes(glb_mesh(3))
+        assembly = artifact(self.root, "assembly", "cup.glb", "model/gltf-binary")
+        manifest, sounds = self.kit_fixture(assembly)
+        kit_paths = ["parts-library/manifests/kit-v1.json", "parts-library/pins.json"]
+        save(self.root / "data/items.json",
+             {"items": [{"id": "cup", "render": {"model_id": "kit-v1:cup"}}]})
+        refs = delivery.dependencies(self.root, "cup", "data/items.json", assembly)
+        self.assertEqual([r["path"] for r in refs], kit_paths)
+        # A profile names its kit part and sound without any path.
+        save(self.root / "data/scatter.json", {"cover": {"profiles": {
+            "cup": {"part": "cup", "sound_id": "sound_cup", "weight": 1}}}})
+        refs = delivery.dependencies(self.root, "cup", "data/scatter.json", assembly)
+        self.assertEqual([r["path"] for r in refs],
+                         ["parts-library/manifests/kit-v1.json",
+                          "parts-library/manifests/kit-v1.sound.json", "parts-library/pins.json"])
+        # Changing the kit's sound table changes the pin, and the wrong mesh is not the kit part.
+        sounds.write_bytes(sounds.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "wrong kit sound pin"):
+            delivery.dependencies(self.root, "cup", "data/scatter.json", assembly)
+        self.kit_fixture(assembly)
+        (self.root / "other.glb").write_bytes(glb_mesh(4))
+        other = artifact(self.root, "assembly", "other.glb", "model/gltf-binary")
+        with self.assertRaisesRegex(ValueError, "kit differs from reviewed assembly"):
+            delivery.dependencies(self.root, "cup", "data/scatter.json", other)
+
+    def test_delivery_resolves_sound_clips_in_any_case_and_byte_order_marks(self):
+        (self.root / "game-assets").mkdir()
+        for name in ("a.mp3", "b.FLAC"):
+            (self.root / "game-assets" / name).write_bytes(b"clip " + name.encode())
+        data = json.dumps({"events": {"tap": {"layers": [
+            {"clips": ["game-assets/a.mp3", "game-assets/b.FLAC"]}]}}}).encode()
+        (self.root / "data").mkdir()
+        (self.root / "data/sound_events.json").write_bytes(b"\xef\xbb\xbf" + data)
+        (self.root / "tap.wav").write_bytes(b"x")
+        refs = delivery.dependencies(self.root, "tap", "data/sound_events.json",
+                                     dict(sha256="0" * 64, media_type="audio/wav"))
+        self.assertEqual([r["path"] for r in refs], ["game-assets/a.mp3", "game-assets/b.FLAC"])
 
 
 if __name__ == "__main__":

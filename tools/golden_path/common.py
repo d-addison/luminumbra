@@ -51,7 +51,8 @@ def pairs(items):
 
 
 def read(path):
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=pairs)
+    # Game data written on Windows may start with a byte order mark.
+    return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=pairs)
 
 
 _COMPACT = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False).encode

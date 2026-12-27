@@ -92,9 +92,11 @@ def _notes(journal, task):
     rounds = journal.rounds.get((task["step"], task["part"]), [])
     if rounds:
         last = rounds[-1]
-        receipt = read(journal.root / last["receipt"]["path"])
+        # A review kept from cut work may have changed or gone since it was recorded.
+        said = (read(journal.root / last["receipt"]["path"])["notes"]
+                if journal.current(last["receipt"]) else "its receipt changed or is missing")
         scores = ", ".join(f"{k}={v}" for k, v in last["scores"].items())
-        lines.append(f"- latest review ({scores}): {receipt['notes']}")
+        lines.append(f"- latest review ({scores}): {said}")
     for finding, decision in journal.decisions:
         if task["part"] and finding["part"] not in (None, task["part"]):
             continue
