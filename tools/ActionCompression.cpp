@@ -76,7 +76,9 @@ bool TipFits(const anim::ActionClip& row,
              const anim::BodyQuat& a,
              const anim::BodyQuat& b,
              double scale,
-             double limit) {
+             double limit,
+             double minBaseScale = 1.0,
+             double maxBaseScale = 1.0) {
     // The item's dimensions are in metres. Its rigid basis strips the rig's scale.
     const auto left = anim::BodyQuatNormalize(a);
     const auto right = anim::BodyQuatNormalize(b);
@@ -84,8 +86,8 @@ bool TipFits(const anim::ActionClip& row,
         const auto offset = TipOffset(row, frame);
         const auto x = anim::BodyQuatRotate(left, offset);
         const auto y = anim::BodyQuatRotate(right, offset);
-        // The error is the norm of an affine function of model scale. Its maximum
-        // is at an endpoint, and the two contributions may cancel at either end.
+        // The error is the norm of an affine function of model * ancestor scale. Its
+        // maximum is at an endpoint, and the two contributions may cancel at either end.
         const auto fits = [&](double ratio) {
             std::array<double, 3> delta{};
             for (size_t c = 0; c < 3; ++c) {
@@ -93,12 +95,262 @@ bool TipFits(const anim::ActionClip& row,
             }
             return Length(delta) <= limit;
         };
-        return fits(1) && fits(std::min(anim::kMinActionModelScale / scale, 1.0));
+        const double lowScale = std::min(anim::kMinActionModelScale / scale, 1.0) * minBaseScale;
+        return fits(maxBaseScale) && fits(lowScale);
     }
     // Older sets have no blade geometry. Bound every direction within one metre of
     // the grip by the chord of the relative rotation plus the grip displacement.
     const auto turn = anim::BodyQuatMultiply(anim::BodyQuatConjugate(left), right);
-    return Length(grip) + 2 * Length({turn[0], turn[1], turn[2]}) <= limit;
+    return Length(grip) * maxBaseScale + 2 * Length({turn[0], turn[1], turn[2]}) <= limit;
+}
+
+// Exact minimum and maximum singular values of the upper-left 3x3 linear block of a
+// column-major 4x4 transform matrix (via eigenvalues of symmetric A^T A).
+std::pair<double, double> LinearScaleBounds(const float* m) {
+    const auto dotCol = [&](size_t a, size_t b) {
+        return static_cast<double>(m[4 * a + 0]) * m[4 * b + 0] +
+               static_cast<double>(m[4 * a + 1]) * m[4 * b + 1] +
+               static_cast<double>(m[4 * a + 2]) * m[4 * b + 2];
+    };
+    const double b00 = dotCol(0, 0);
+    const double b11 = dotCol(1, 1);
+    const double b22 = dotCol(2, 2);
+    const double b01 = dotCol(0, 1);
+    const double b02 = dotCol(0, 2);
+    const double b12 = dotCol(1, 2);
+    const double p1 = b01 * b01 + b02 * b02 + b12 * b12;
+    if (p1 <= 1e-18) {
+        const double lo = std::max(0.0, std::min({b00, b11, b22}));
+        const double hi = std::max(0.0, std::max({b00, b11, b22}));
+        return {std::sqrt(lo), std::sqrt(hi)};
+    }
+    const double q = (b00 + b11 + b22) / 3.0;
+    const double d0 = b00 - q;
+    const double d1 = b11 - q;
+    const double d2 = b22 - q;
+    const double p2 = d0 * d0 + d1 * d1 + d2 * d2 + 2.0 * p1;
+    const double p = std::sqrt(p2 / 6.0);
+    if (!(p > 0.0)) {
+        const double s = std::sqrt(std::max(0.0, q));
+        return {s, s};
+    }
+    const double invP = 1.0 / p;
+    const double c00 = d0 * invP;
+    const double c11 = d1 * invP;
+    const double c22 = d2 * invP;
+    const double c01 = b01 * invP;
+    const double c02 = b02 * invP;
+    const double c12 = b12 * invP;
+    const double det = c00 * (c11 * c22 - c12 * c12) - c01 * (c01 * c22 - c12 * c02) +
+                       c02 * (c01 * c12 - c11 * c02);
+    const double r = std::clamp(0.5 * det, -1.0, 1.0);
+    const double phi = std::acos(r) / 3.0;
+    const double eigMax = q + 2.0 * p * std::cos(phi);
+    const double eigMin = q + 2.0 * p * std::cos(phi + 2.0 * std::numbers::pi_v<double> / 3.0);
+    return {std::sqrt(std::max(0.0, eigMin)), std::sqrt(std::max(0.0, eigMax))};
+}
+
+bool SameRelevantBasePose(const anim::Pose& a,
+                          const anim::Pose& b,
+                          const anim::ActionClip& source) {
+    for (size_t j = 0; j < a.joints.size(); ++j) {
+        if (source.mask.weights[j] >= 1.0f) {
+            continue;
+        }
+        const auto& ja = a.joints[j];
+        const auto& jb = b.joints[j];
+        for (int c = 0; c < 3; ++c) {
+            if (std::abs(ja.translation[c] - jb.translation[c]) > 1e-6f ||
+                std::abs(ja.scale[c] - jb.scale[c]) > 1e-6f) {
+                return false;
+            }
+        }
+        for (int c = 0; c < 4; ++c) {
+            if (std::abs(ja.rotation[c] - jb.rotation[c]) > 1e-6f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+double PartialMaskExcursion(const anim::Pose& pose,
+                            const anim::Pose& bind,
+                            const anim::ActionClip& source) {
+    double total = 0.0;
+    for (size_t j = 0; j < pose.joints.size(); ++j) {
+        const float w = source.mask.weights[j];
+        if (!(w > 0.0f && w < 1.0f)) {
+            continue;
+        }
+        const auto& p = pose.joints[j];
+        const auto& b = bind.joints[j];
+        double dot = 0.0;
+        for (int c = 0; c < 4; ++c) {
+            dot += static_cast<double>(p.rotation[c]) * b.rotation[c];
+        }
+        total += 1.0 - std::min(1.0, std::abs(dot));
+        for (int c = 0; c < 3; ++c) {
+            total += std::abs(static_cast<double>(p.translation[c]) - b.translation[c]);
+            total += std::abs(static_cast<double>(p.scale[c]) - b.scale[c]);
+        }
+    }
+    return total;
+}
+
+struct MovementEnvelope {
+    std::vector<anim::Pose> bases; // independent phases + extremal poses across all movements
+    std::vector<double> minScale;  // conservative unmasked-ancestor min scale per joint
+    std::vector<double> maxScale;  // conservative unmasked-ancestor max scale per joint
+};
+
+MovementEnvelope AnalyzeMovements(const anim::Skeleton& skeleton,
+                                  const anim::ActionClip& source,
+                                  const anim::Pose& bind,
+                                  std::span<const anim::AnimationClip> movements) {
+    const size_t jointCount = skeleton.joints.size();
+    MovementEnvelope env;
+    env.minScale.assign(jointCount, 1.0);
+    env.maxScale.assign(jointCount, 1.0);
+    if (movements.empty()) {
+        return env;
+    }
+
+    // For each joint, find the deepest ancestor whose entire chain to the root is unmasked.
+    // A scale applied at that ancestor scales every descendant's displacement independently of
+    // phase.
+    std::vector<uint8_t> pureUnmasked(jointCount, 0);
+    std::vector<int> unmaskedAncestor(jointCount, -1);
+    std::vector<uint8_t> affectsMasked(jointCount, 0);
+    for (size_t j = 0; j < jointCount; ++j) {
+        const int parent = skeleton.joints[j].parentIndex;
+        const bool parentPure = parent < 0 || pureUnmasked[static_cast<size_t>(parent)] != 0;
+        if (parentPure && source.mask.weights[j] == 0.0f) {
+            pureUnmasked[j] = 1;
+            unmaskedAncestor[j] = static_cast<int>(j);
+        } else if (parent >= 0) {
+            unmaskedAncestor[j] = unmaskedAncestor[static_cast<size_t>(parent)];
+        }
+    }
+    for (size_t j = 0; j < jointCount; ++j) {
+        if (source.mask.weights[j] > 0.0f && unmaskedAncestor[j] >= 0) {
+            affectsMasked[static_cast<size_t>(unmaskedAncestor[j])] = 1;
+        }
+    }
+
+    std::vector<double> ancestorMin(jointCount, 1.0);
+    std::vector<double> ancestorMax(jointCount, 1.0);
+    std::vector<float> globals;
+    anim::Pose sample;
+    const auto addUniqueBase = [&](const anim::Pose& candidate) {
+        if (SameRelevantBasePose(candidate, bind, source)) {
+            return;
+        }
+        for (const auto& existing : env.bases) {
+            if (SameRelevantBasePose(candidate, existing, source)) {
+                return;
+            }
+        }
+        env.bases.push_back(candidate);
+    };
+
+    for (const auto& movement : movements) {
+        std::vector<float> phases;
+        phases.push_back(0.0f);
+        if (movement.duration > 0.0f) {
+            const uint32_t steps =
+                std::clamp(static_cast<uint32_t>(std::ceil(movement.duration * 120.0f)), 16u, 480u);
+            phases.reserve(steps + 32);
+            for (uint32_t i = 1; i <= steps; ++i) {
+                phases.push_back(movement.duration * static_cast<float>(i) /
+                                 static_cast<float>(steps));
+            }
+            for (const auto& track : movement.tracks) {
+                for (const float t : track.times) {
+                    if (std::isfinite(t)) {
+                        phases.push_back(std::clamp(t, 0.0f, movement.duration));
+                    }
+                }
+            }
+            std::ranges::sort(phases);
+            phases.erase(std::unique(phases.begin(),
+                                     phases.end(),
+                                     [](float a, float b) { return std::abs(a - b) <= 1e-6f; }),
+                         phases.end());
+        }
+
+        double bestMaxScale = 1.0;
+        double bestMinScale = 1.0;
+        double bestExcursion = 0.0;
+        anim::Pose maxScalePose = bind;
+        anim::Pose minScalePose = bind;
+        anim::Pose maxExcursionPose = bind;
+        bool hasMaxScale = false;
+        bool hasMinScale = false;
+        bool hasExcursion = false;
+
+        for (const float phase : phases) {
+            anim::SamplePoseInto(skeleton, movement, phase, sample);
+            anim::ComputeGlobalMatrices(skeleton, sample, globals);
+            for (size_t j = 0; j < jointCount; ++j) {
+                if (!affectsMasked[j]) {
+                    continue;
+                }
+                const auto [sMin, sMax] = LinearScaleBounds(&globals[j * 16]);
+                ancestorMin[j] = std::min(ancestorMin[j], sMin);
+                ancestorMax[j] = std::max(ancestorMax[j], sMax);
+                if (sMax > bestMaxScale + 1e-7) {
+                    bestMaxScale = sMax;
+                    maxScalePose = sample;
+                    hasMaxScale = true;
+                }
+                if (sMin < bestMinScale - 1e-7) {
+                    bestMinScale = sMin;
+                    minScalePose = sample;
+                    hasMinScale = true;
+                }
+            }
+            const double excursion = PartialMaskExcursion(sample, bind, source);
+            if (excursion > bestExcursion + 1e-7) {
+                bestExcursion = excursion;
+                maxExcursionPose = sample;
+                hasExcursion = true;
+            }
+        }
+
+        // Evaluate representative independent phases across the full gait cycle plus
+        // every exact scale and partial-mask extremum discovered above.
+        constexpr uint32_t kIndependentPhases = 4;
+        for (uint32_t i = 0; i < kIndependentPhases; ++i) {
+            const float phase = movement.duration > 0.0f
+                                    ? movement.duration * static_cast<float>(i) /
+                                          static_cast<float>(kIndependentPhases)
+                                    : 0.0f;
+            anim::SamplePoseInto(skeleton, movement, phase, sample);
+            addUniqueBase(sample);
+            if (movement.duration <= 0.0f) {
+                break;
+            }
+        }
+        if (hasMaxScale) {
+            addUniqueBase(maxScalePose);
+        }
+        if (hasMinScale) {
+            addUniqueBase(minScalePose);
+        }
+        if (hasExcursion) {
+            addUniqueBase(maxExcursionPose);
+        }
+    }
+
+    for (size_t j = 0; j < jointCount; ++j) {
+        if (unmaskedAncestor[j] >= 0) {
+            const auto a = static_cast<size_t>(unmaskedAncestor[j]);
+            env.minScale[j] = ancestorMin[a];
+            env.maxScale[j] = ancestorMax[a];
+        }
+    }
+    return env;
 }
 
 // Keep both neighbours of every anchor. In particular an off-grid hit between
@@ -196,12 +448,13 @@ bool ActionAccuracy(const anim::Skeleton& skeleton,
                     std::span<const anim::AnimationClip> movements) {
     if (!(modelScale > 0) || !std::isfinite(modelScale) || !source.clip || !source.rate ||
         source.first >= source.last || source.clip->duration != decoded.duration ||
+        source.mask.weights.size() != skeleton.joints.size() ||
         source.grip.joint >= skeleton.joints.size() ||
         source.contact.joint >= skeleton.joints.size()) {
         return false;
     }
     const auto bind = anim::MakeBindPose(skeleton);
-    anim::Pose gait;
+    const auto envelope = AnalyzeMovements(skeleton, source, bind, movements);
     anim::Pose sampleA;
     anim::Pose sampleB;
     anim::Pose a;
@@ -211,49 +464,55 @@ bool ActionAccuracy(const anim::Skeleton& skeleton,
     std::vector<float> right;
     anim::BodyModelPose modelA;
     anim::BodyModelPose modelB;
-    const auto fits = [&](const anim::Pose& x, const anim::Pose& y, float frame, bool hit) {
-        anim::ComputeGlobalMatrices(skeleton, x, left);
-        anim::ComputeGlobalMatrices(skeleton, y, right);
-        anim::ComputeBodyModelPose(skeleton, x, modelA);
-        anim::ComputeBodyModelPose(skeleton, y, modelB);
-        const double limit = hit ? 0.0005 : 0.001;
-        const auto delta = [&](size_t j, const anim::BodyVec3& offset) {
-            return Displacement(&left[j * 16], &right[j * 16], offset, modelScale);
-        };
-        for (size_t j = 0; j < x.joints.size(); ++j) {
-            if (!RotationFits(x.joints[j].rotation, y.joints[j].rotation) ||
-                !RotationFits(modelA.rotation[j].data(), modelB.rotation[j].data()) ||
-                !(Length(delta(j, {})) <= limit)) {
-                return false;
+    const auto fits =
+        [&](const anim::Pose& x, const anim::Pose& y, float frame, bool hit, bool useEnvelope) {
+            anim::ComputeGlobalMatrices(skeleton, x, left);
+            anim::ComputeGlobalMatrices(skeleton, y, right);
+            anim::ComputeBodyModelPose(skeleton, x, modelA);
+            anim::ComputeBodyModelPose(skeleton, y, modelB);
+            const double limit = hit ? 0.0005 : 0.001;
+            const auto delta = [&](size_t j, const anim::BodyVec3& offset) {
+                return Displacement(&left[j * 16], &right[j * 16], offset, modelScale);
+            };
+            for (size_t j = 0; j < x.joints.size(); ++j) {
+                const double scaleBound = useEnvelope ? envelope.maxScale[j] : 1.0;
+                if (!RotationFits(x.joints[j].rotation, y.joints[j].rotation) ||
+                    !RotationFits(modelA.rotation[j].data(), modelB.rotation[j].data()) ||
+                    !(Length(delta(j, {})) * scaleBound <= limit)) {
+                    return false;
+                }
             }
-        }
-        const auto joint = source.grip.joint;
-        const auto grip = delta(joint, source.grip.offset);
-        return Length(grip) <= limit &&
-               Length(delta(source.contact.joint, source.contact.offset)) <= limit &&
-               TipFits(source,
-                       frame,
-                       grip,
-                       modelA.rotation[joint],
-                       modelB.rotation[joint],
-                       modelScale,
-                       hit ? 0.001 : 0.002);
-    };
+            const auto joint = source.grip.joint;
+            const auto contactJoint = source.contact.joint;
+            const double gripMax = useEnvelope ? envelope.maxScale[joint] : 1.0;
+            const double gripMin = useEnvelope ? envelope.minScale[joint] : 1.0;
+            const double contactMax = useEnvelope ? envelope.maxScale[contactJoint] : 1.0;
+            const auto grip = delta(joint, source.grip.offset);
+            return Length(grip) * gripMax <= limit &&
+                   Length(delta(contactJoint, source.contact.offset)) * contactMax <= limit &&
+                   TipFits(source,
+                           frame,
+                           grip,
+                           modelA.rotation[joint],
+                           modelB.rotation[joint],
+                           modelScale,
+                           hit ? 0.001 : 0.002,
+                           gripMin,
+                           gripMax);
+        };
     const auto check = [&](float time, float frame, bool hit) {
         anim::SamplePoseInto(skeleton, *source.clip, time, sampleA);
         anim::SamplePoseInto(skeleton, decoded, time, sampleB);
-        const auto layered = [&](const anim::Pose& base) {
+        const auto layered = [&](const anim::Pose& base, bool useEnvelope) {
             return anim::ApplyActionLayer(source, base, sampleA, a, &scratch) &&
                    anim::ApplyActionLayer(source, base, sampleB, b, &scratch) &&
-                   fits(a, b, frame, hit);
+                   fits(a, b, frame, hit, useEnvelope);
         };
-        if (!fits(sampleA, sampleB, frame, hit) || !layered(bind)) {
+        if (!fits(sampleA, sampleB, frame, hit, false) || !layered(bind, true)) {
             return false;
         }
-        for (const auto& movement : movements) {
-            const float phase = movement.duration > 0 ? std::fmod(time, movement.duration) : 0;
-            anim::SamplePoseInto(skeleton, movement, phase, gait);
-            if (!layered(gait)) {
+        for (const auto& base : envelope.bases) {
+            if (!layered(base, false)) {
                 return false;
             }
         }

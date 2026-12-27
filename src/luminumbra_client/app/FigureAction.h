@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -18,7 +19,7 @@ inline constexpr std::size_t kActionBodyBudget = 10; // owner and nine visitors
 struct ActionIdentity {
     std::string_view item;
     std::string_view action;
-    std::uint64_t sequence = 0; // increasing per body, zero means absent
+    std::uint64_t sequence = 0; // increasing per connection, zero means absent
 };
 
 enum class ActionStop : std::uint8_t {
@@ -38,7 +39,10 @@ struct FigureAction {
     bool allowFull = false;
     bool committed = false;
     bool inHand = false;     // draw/stow custody is independent of animation progress
-    bool historical = false; // true on late-join or snapshot restore to skip elapsed markers
+    // One-shot restoration/late-join boundary: discards pending outgoing crossings and
+    // suppresses markers through the restored progress even on an unchanged sequence.
+    // Set false on subsequent live pictures.
+    bool historical = false;
     ActionStop stop = ActionStop::None;
     ActionIdentity accepted;
     // Optional normalized crossing times in authored marker order. Leave empty for
@@ -74,19 +78,213 @@ struct ActionFrame : ActionCurves {
     }
 };
 
-// The logical clock follows a body across model changes and visitor budget eviction.
-// Aliasing owners keep names valid until they can be resolved on the new generation.
-struct ActionCursor {
-    std::shared_ptr<const luminumbra::animation::ActionClip> current;
-    std::shared_ptr<const luminumbra::animation::ActionClip> queued;
-    std::uint64_t queuedSequence = 0;
+// Fixed-capacity action/marker identifier (ActionSet validates id length <= 32).
+// Stored inline so identities and event schedules survive reloads, hides and
+// visitor budget eviction with zero heap allocations and zero ActionSet pins.
+struct CompactActionName {
+    std::array<char, 32> bytes{};
+    std::uint8_t length = 0;
+
+    void Assign(std::string_view value) noexcept {
+        length = static_cast<std::uint8_t>(std::min(value.size(), bytes.size()));
+        std::copy_n(value.data(), length, bytes.data());
+    }
+    void Clear() noexcept {
+        length = 0;
+    }
+    [[nodiscard]] std::string_view View() const noexcept {
+        return {bytes.data(), length};
+    }
+    [[nodiscard]] bool Empty() const noexcept {
+        return length == 0;
+    }
+    friend bool operator==(const CompactActionName& a, const CompactActionName& b) noexcept {
+        return a.View() == b.View();
+    }
+};
+
+struct CompactActionIdentity {
+    CompactActionName item;
+    CompactActionName action;
     std::uint64_t sequence = 0;
-    std::size_t delivered = 0;
-    std::array<float, luminumbra::animation::kMaxActionMarkers> times{};
+    bool full = false;
+
+    void Assign(std::string_view i,
+                std::string_view a,
+                std::uint64_t seq,
+                bool isFull = false) noexcept {
+        item.Assign(i);
+        action.Assign(a);
+        sequence = seq;
+        full = isFull;
+    }
+    void Clear() noexcept {
+        item.Clear();
+        action.Clear();
+        sequence = 0;
+        full = false;
+    }
+    [[nodiscard]] bool Valid() const noexcept {
+        return sequence != 0 && !item.Empty() && !action.Empty();
+    }
+};
+
+struct ScheduledActionMarker {
+    std::uint32_t frame = 0;
+    luminumbra::animation::ActionEvent kind = luminumbra::animation::ActionEvent::Hit;
+    CompactActionName name;
+    float time = 0;
+    bool delivered = false;
+    bool deferred = false; // crossed previously while an earlier contact held the frame
+
+    [[nodiscard]] bool Matches(const luminumbra::animation::ActionMarker& marker) const noexcept {
+        return frame == marker.frame && kind == marker.kind && name.View() == marker.name;
+    }
+};
+
+// The logical clock and event queue follow a body across model reloads, hides and
+// visitor budget eviction without pinning any ActionSet generation.
+struct ActionCursor {
+    CompactActionIdentity currentId;
+    CompactActionIdentity queuedId;
+    std::uint64_t sequence = 0;
+    std::array<ScheduledActionMarker, luminumbra::animation::kMaxActionMarkers> schedule{};
+    std::size_t scheduleCount = 0;
     float progress = 0;
-    float furthest = 0; // remap a changed marker list even during a correction
+    float furthest = 0; // highest progress reached for `sequence` (including while excluded)
     float closing = -1;
-    bool evicted = false; // lost action slot or hidden; suppress elapsed markers on re-entry
+    // Exact sequence that ran while excluded from playback/rendering and its highest
+    // skipped progress. Suppresses only crossings on that excluded sequence; a fresh
+    // sequence arriving on the admission picture delivers all its markers normally.
+    std::uint64_t skippedSequence = 0;
+    float skippedProgress = 0;
+    // Set when hidden without observing incoming actions (standalone Hide).
+    bool hidden = false;
+
+    [[nodiscard]] bool HasQueued() const noexcept {
+        return queuedId.Valid();
+    }
+    [[nodiscard]] bool HasUndeliveredSchedule() const noexcept {
+        for (std::size_t i = 0; i < scheduleCount; ++i) {
+            if (!schedule[i].delivered) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void ClearSchedule() noexcept {
+        scheduleCount = 0;
+        closing = -1;
+    }
+    void ClearPendingClosing() noexcept {
+        for (std::size_t i = 0; i < scheduleCount; ++i) {
+            schedule[i].deferred = false;
+        }
+        closing = -1;
+    }
+    // Single restoration/suppression boundary: discards deferred crossings and marks
+    // every marker up to `watermark` delivered.
+    void SuppressThrough(float watermark) noexcept {
+        furthest = std::max(furthest, watermark);
+        closing = -1;
+        for (std::size_t i = 0; i < scheduleCount; ++i) {
+            schedule[i].deferred = false;
+            if (schedule[i].time <= furthest) {
+                schedule[i].delivered = true;
+            }
+        }
+    }
+    // Observe an action picture while excluded from playback buffers (over visitor budget
+    // or hidden): preserves compact current/accepted identities and tracks skipped progress
+    // for the genuinely excluded sequence without ever falsely evicting an idle body.
+    void ObserveExcluded(const FigureAction* input, bool lying) noexcept {
+        if (!input || !std::isfinite(input->progress) || lying ||
+            (input->stop != ActionStop::None &&
+             !(input->stop == ActionStop::Cancel && input->committed))) {
+            currentId.Clear();
+            queuedId.Clear();
+            ClearSchedule();
+            skippedSequence = 0;
+            skippedProgress = 0;
+            hidden = false;
+            return;
+        }
+        if (input->historical) {
+            ClearPendingClosing();
+            skippedSequence = 0;
+            skippedProgress = 0;
+            hidden = false;
+        }
+        const auto& id = input->current;
+        if (!id.sequence) {
+            currentId.Clear();
+            queuedId.Clear();
+            ClearSchedule();
+            skippedSequence = 0;
+            skippedProgress = 0;
+            hidden = false;
+            return;
+        }
+        if (id.sequence < sequence) {
+            queuedId.Clear();
+            return;
+        }
+        std::string_view item = id.item;
+        std::string_view action = id.action;
+        if (item.empty() && action.empty()) {
+            if (id.sequence == currentId.sequence && currentId.Valid()) {
+                item = currentId.item.View();
+                action = currentId.action.View();
+            } else if (id.sequence == queuedId.sequence && queuedId.Valid()) {
+                item = queuedId.item.View();
+                action = queuedId.action.View();
+            } else {
+                queuedId.Clear();
+                return;
+            }
+        } else if (item.empty() || action.empty()) {
+            queuedId.Clear();
+            return;
+        } else if ((id.sequence == currentId.sequence && currentId.Valid() &&
+                    (currentId.item.View() != item || currentId.action.View() != action)) ||
+                   (id.sequence == queuedId.sequence && queuedId.Valid() &&
+                    (queuedId.item.View() != item || queuedId.action.View() != action))) {
+            queuedId.Clear();
+            return;
+        }
+        const float clamped = std::clamp(input->progress, 0.0f, 1.0f);
+        if (id.sequence != sequence) {
+            sequence = id.sequence;
+            currentId.Assign(item, action, id.sequence, false);
+            queuedId.Clear();
+            ClearSchedule();
+            progress = clamped;
+            furthest = clamped;
+            skippedSequence = id.sequence;
+            skippedProgress = clamped;
+        } else {
+            currentId.Assign(item, action, id.sequence, currentId.full);
+            progress = clamped;
+            furthest = std::max(furthest, clamped);
+            skippedSequence = id.sequence;
+            skippedProgress = std::max(skippedProgress, furthest);
+            SuppressThrough(skippedProgress);
+        }
+        hidden = false;
+        if (!queuedId.Valid() && input->accepted.sequence > sequence &&
+            !input->accepted.item.empty() && !input->accepted.action.empty()) {
+            queuedId.Assign(
+                input->accepted.item, input->accepted.action, input->accepted.sequence, false);
+        }
+    }
+};
+
+struct BoundaryOffsetCarry {
+    luminumbra::animation::BodyVec3 direction{}; // unit model-space offset at transition cut
+    luminumbra::animation::BodyVec3 omega{};     // angular velocity of direction in model space
+    float length = 0;                            // authored offset length at cut
+    float lengthRate = 0;                        // radial velocity (0 for rigid bones)
+    bool active = false;
 };
 
 struct ActionPlayback {
@@ -99,6 +297,8 @@ struct ActionPlayback {
     const luminumbra::animation::ActionClip* previousCurveClip = nullptr;
     const luminumbra::animation::ActionClip* lastCurveClip = nullptr;
     std::uint32_t blendPivots = 0;
+    std::array<float, luminumbra::animation::kMaxActionPivots> blendPivotMin{};
+    std::array<float, luminumbra::animation::kMaxActionPivots> blendPivotMax{};
     float elapsed = 0;
     float duration = 0;
     float lastStep = 0;
@@ -111,6 +311,7 @@ struct ActionPlayback {
     luminumbra::animation::Pose origin;
     luminumbra::animation::Pose velocity; // rotation.xyz holds the angular velocity vector
     std::vector<luminumbra::animation::BodyQuat> arcs;
+    std::vector<BoundaryOffsetCarry> boundaryOffsets;
     std::vector<std::uint8_t> fading;
 
     void ResetTransient() {
@@ -127,6 +328,8 @@ struct ActionPlayback {
         previousCurveClip = nullptr;
         lastCurveClip = nullptr;
         blendPivots = 0;
+        blendPivotMin.fill(0.0f);
+        blendPivotMax.fill(0.0f);
         elapsed = 0;
         duration = 0;
         lastStep = 0;

@@ -6,6 +6,7 @@
 // Without an installed model nothing here does anything and the view stays as it was.
 
 #include "app/PlayerFigure.h"
+#include "app/SceneSkeletonOwner.h"
 #include "game/CharacterModels.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyState.h"
@@ -97,20 +98,22 @@ public:
                  const App::FigureAction* action = nullptr);
 
     [[nodiscard]] bool Shown() const {
-        return m_entity != entt::null;
+        return m_sceneOwner.Attached();
     }
 
 private:
-    // Whether the entity is still ours in this scene (a new world has its own entities).
-    [[nodiscard]] bool Owns(const entt::registry& scene) const;
+    void ShowOwned(entt::registry& scene,
+                   Rendering::RenderPipeline& pipeline,
+                   const CharacterFigure* figure,
+                   std::shared_ptr<const CharacterFigure> owner,
+                   const std::shared_ptr<const Rendering::BodyViewFrame>& host,
+                   const App::FigureMotion& motion,
+                   float seconds);
 
-    entt::entity m_entity = entt::null;
-    const entt::registry* m_scene = nullptr;
+    App::SceneSkeletonOwner m_sceneOwner;
     const App::LocalBodySession* m_session = nullptr;
-    std::optional<luminumbra::body::BodyKey> m_bodyKey;
-    const luminumbra::animation::Skeleton* m_skeleton = nullptr;
+    std::optional<App::BodyConnection> m_connection;
     const CharacterFigure* m_figure = nullptr;
-    std::shared_ptr<const CharacterFigure> m_presented;
     App::FigurePlay m_play;
     luminumbra::animation::Pose m_pose;
     std::optional<glm::dvec3> m_hand;

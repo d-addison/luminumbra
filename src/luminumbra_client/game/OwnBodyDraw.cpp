@@ -30,6 +30,11 @@ bool Holds(const body::BodyState& state, const body::BodyProfile& profile) {
 // on a surface that stands more upright than a slope that can be walked.
 constexpr float kWallUprightNormalY = 0.5f;
 
+void DetachLocalBodyView(void* target) {
+    static_cast<Rendering::RenderPipeline*>(target)->select_body_view(
+        entt::null, nullptr, Rendering::BodyPass::Local);
+}
+
 } // namespace
 
 bool OwnBody::WallAhead(const Systems::PhysicsSystem& physics,
@@ -55,13 +60,6 @@ bool OwnBody::WallAheadOf(const Systems::PhysicsSystem& physics,
     return hit.hit && !hit.dynamic_body && std::abs(hit.surface_normal.y) < kWallUprightNormalY;
 }
 
-bool OwnBody::Owns(const entt::registry& scene) const {
-    if (m_entity == entt::null || !scene.valid(m_entity))
-        return false;
-    const auto* player = scene.try_get<anim::AnimationPlayerComponent>(m_entity);
-    return player && m_skeleton && player->skeleton == m_skeleton;
-}
-
 App::FigureMotion
 OwnBody::MotionOf(const body::BodyState& state, const body::BodyProfile& profile, bool wall_ahead) {
     App::FigureMotion motion;
@@ -82,34 +80,33 @@ void OwnBody::Show(entt::registry& scene,
                    const std::shared_ptr<const Rendering::BodyViewFrame>& host,
                    const App::FigureMotion& motion,
                    float seconds) {
-    if (m_scene && m_scene != &scene) {
+    ShowOwned(scene, pipeline, figure, {}, host, motion, seconds);
+}
+
+void OwnBody::ShowOwned(entt::registry& scene,
+                        Rendering::RenderPipeline& pipeline,
+                        const CharacterFigure* figure,
+                        std::shared_ptr<const CharacterFigure> owner,
+                        const std::shared_ptr<const Rendering::BodyViewFrame>& host,
+                        const App::FigureMotion& motion,
+                        float seconds) {
+    if (m_sceneOwner.Attached() && !m_sceneOwner.SameScene(scene)) {
         ResetSession();
-        m_entity = entt::null;
-        m_skeleton = nullptr;
     }
-    m_scene = &scene;
     const auto frame = Dress(figure, host, motion, seconds);
     if (!frame) {
         Hide(scene, pipeline);
         return;
     }
-    if (!Owns(scene)) {
-        // The world this body was made in may be gone; its id can name something else here.
-        m_entity = scene.create();
-        scene.emplace<Components::TransformComponent>(m_entity);
-        scene.emplace<Components::SkinnedMeshComponent>(m_entity);
-        scene.emplace<anim::AnimationPlayerComponent>(m_entity);
-    }
-    auto& mesh = scene.get<Components::SkinnedMeshComponent>(m_entity);
-    mesh.meshPath = figure->mesh();
-    mesh.textureSet = figure->textureSet();
-    auto& player = scene.get<anim::AnimationPlayerComponent>(m_entity);
-    player.skeleton = &figure->skeleton();
-    m_skeleton = player.skeleton;
+    const App::SceneSkeletonOwner::ViewDetach detach{
+        pipeline.lifetime_token(), &pipeline, &DetachLocalBodyView};
+    const auto entity = m_sceneOwner.Bind(
+        scene, figure->mesh(), figure->textureSet(), &figure->skeleton(), std::move(owner), detach);
+    auto& player = scene.get<anim::AnimationPlayerComponent>(entity);
     player.pose = m_pose;
     player.palette = frame->palette;
-    scene.get<Components::TransformComponent>(m_entity).position = glm::vec3(frame->model[3]);
-    pipeline.select_body_view(m_entity, frame, Rendering::BodyPass::Local);
+    scene.get<Components::TransformComponent>(entity).position = glm::vec3(frame->model[3]);
+    pipeline.select_body_view(entity, frame, Rendering::BodyPass::Local);
 }
 
 void OwnBody::Present(entt::registry& scene,
@@ -121,47 +118,45 @@ void OwnBody::Present(entt::registry& scene,
                       bool wall_ahead,
                       CharacterRole role,
                       const App::FigureAction* action) {
-    if ((m_session && m_session != &player) || (m_scene && m_scene != &scene) ||
-        (m_bodyKey && *m_bodyKey != player.State().key)) {
-        if (m_scene == &scene) {
-            Hide(scene, pipeline);
-        } else {
-            m_entity = entt::null;
-            m_skeleton = nullptr;
-        }
+    const auto connection = App::BodyConnection::Of(player.State());
+    if ((m_session && m_session != &player) ||
+        (m_sceneOwner.Attached() && !m_sceneOwner.SameScene(scene)) ||
+        (m_connection && *m_connection != connection)) {
         ResetSession();
     }
-    m_scene = &scene;
     m_session = &player;
-    m_bodyKey = player.State().key;
+    m_connection = connection;
     auto figure = models.Acquire(race, role);
     const auto& view = player.View();
+    auto motion = MotionOf(player.State(), player.Profile(), wall_ahead);
     if (!figure || !view) {
         Hide(scene, pipeline);
+        m_play.cursor.ObserveExcluded(action, motion.lying);
         return;
     }
-    auto motion = MotionOf(player.State(), player.Profile(), wall_ahead);
     motion.action = action;
-    Show(scene, pipeline, figure.get(), view, motion, seconds);
-    m_presented = std::move(figure);
+    // Take the raw pointer first: argument evaluation order is unspecified, so the
+    // moved-from owner must not be read in the same call.
+    const CharacterFigure* const raw = figure.get();
+    ShowOwned(scene, pipeline, raw, std::move(figure), view, motion, seconds);
 }
 
 void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
     m_hand.reset();
     m_figure = nullptr;
     m_play.actions.reset();
-    m_play.cursor.current.reset();
-    m_play.cursor.queued.reset();
-    m_play.cursor.closing = -1;
-    m_play.cursor.evicted = true;
-    m_presented.reset();
-    if (m_entity == entt::null)
-        return;
-    pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
-    if (Owns(scene))
-        scene.destroy(m_entity);
-    m_entity = entt::null;
-    m_skeleton = nullptr;
+    m_play.cursor.ClearPendingClosing();
+    if (m_play.cursor.currentId.Valid()) {
+        m_play.cursor.skippedSequence = m_play.cursor.sequence;
+        m_play.cursor.skippedProgress = m_play.cursor.furthest;
+        m_play.cursor.hidden = true;
+    }
+    const bool wasAttached = m_sceneOwner.Attached();
+    m_sceneOwner.Release();
+    if (wasAttached) {
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
+    }
+    (void)scene;
 }
 
 } // namespace Luminumbra::Client

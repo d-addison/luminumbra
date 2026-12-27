@@ -90,10 +90,17 @@ AnimClipAsset Clip(float duration, std::vector<AnimTrack> tracks) {
     return clip;
 }
 
+// Rotation about +X (0), +Y (1), or +Z (2) as a quaternion (x, y, z, w).
+std::vector<float> AxisTurn(int axis, double degrees) {
+    const double h = degrees * 3.14159265358979323846 / 360.0;
+    std::vector<float> q{0.0f, 0.0f, 0.0f, static_cast<float>(std::cos(h))};
+    q[static_cast<size_t>(axis)] = static_cast<float>(std::sin(h));
+    return q;
+}
+
 // Yaw about +Y as a quaternion (x, y, z, w).
 std::vector<float> Yaw(double degrees) {
-    const double h = degrees * 3.14159265358979323846 / 360.0;
-    return {0.0f, static_cast<float>(std::sin(h)), 0.0f, static_cast<float>(std::cos(h))};
+    return AxisTurn(1, degrees);
 }
 
 std::vector<float> Concat(std::vector<float> a, const std::vector<float>& b) {
@@ -705,6 +712,32 @@ void WriteActionSources(const std::filesystem::path& dir, bool helper) {
         clips.push_back(std::move(swing));
     }
     clips.push_back({"return", {0, 1}, {}, Concat(Yaw(-60), Yaw(0))});
+    WriteRig(dir / "rig.gltf", rig, clips);
+    WriteText(dir / "rig.body_rig_source.json", rig.authored);
+}
+
+void WriteTiltedActionSources(const std::filesystem::path& dir, int axis) {
+    const auto rig = rigs::GenerateBiped();
+    std::vector<GltfClip> clips;
+    for (const auto* name : {"idle", "walk", "jog", "run", "crouch", "crouch_walk"}) {
+        clips.push_back({name, {0, 1}, {}, Concat(Yaw(0), Yaw(10))});
+    }
+    for (const bool animated : {false, true}) {
+        GltfClip swing;
+        swing.name = animated ? "expressive" : "swing";
+        for (int i = 0; i <= 60; ++i) {
+            const float time = static_cast<float>(i) / 60.0f;
+            swing.times.push_back(time);
+            swing.translation.insert(swing.translation.end(), {time, 0.95f, 0.0f});
+            // At time = 0.4, pelvis tilts 30 degrees; at hit time = 0.5, both styles match at 37.5
+            // degrees.
+            const auto rotation =
+                AxisTurn(axis, animated && i < 30 ? time * time * 150.0 : time * 75.0);
+            swing.rotation.insert(swing.rotation.end(), rotation.begin(), rotation.end());
+        }
+        clips.push_back(std::move(swing));
+    }
+    clips.push_back({"return", {0, 1}, {}, Concat(AxisTurn(axis, -30.0), AxisTurn(axis, 0.0))});
     WriteRig(dir / "rig.gltf", rig, clips);
     WriteText(dir / "rig.body_rig_source.json", rig.authored);
 }

@@ -4,6 +4,7 @@
 // the figure is made of boxes, like the one of the body view stage. It only reads the bodies.
 
 #include "PlayerFigure.h"
+#include "SceneSkeletonOwner.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyRegistry.h"
@@ -88,7 +89,8 @@ private:
     };
     struct Player {
         luminumbra::body::BodyKey key;
-        entt::entity entity = entt::null;
+        BodyConnection connection;
+        SceneSkeletonOwner binding;
         Stand before;
         Stand now;
         float since_tick = 0.0f;   // seconds
@@ -96,7 +98,6 @@ private:
         bool overhead = false;
         float stride = 0.0f; // radians
         bool seen = false;
-        std::shared_ptr<const PlayerFigure> figure; // null: the box figure
         FigurePlay play;
     };
     [[nodiscard]] static float GestureOf(const Player& player);

@@ -46,11 +46,15 @@ if(EXISTS "${ENGINE_SOURCE}/tools/ActionCompression.cpp")
         "${_stb_generated_headers}" "${_stb_dir}")
 
     add_library(probe_json INTERFACE)
-    if(FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON AND EXISTS "${FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON}")
+    if(FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON AND
+       (EXISTS "${FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON}/include/nlohmann/json.hpp" OR
+        EXISTS "${FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON}/single_include/nlohmann/json.hpp"))
         target_include_directories(probe_json SYSTEM INTERFACE
             "${FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON}/include"
             "${FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON}/single_include")
-    elseif(PROBE_ROOT AND EXISTS "${PROBE_ROOT}/dependencies/nlohmann_json")
+    elseif(PROBE_ROOT AND
+           (EXISTS "${PROBE_ROOT}/dependencies/nlohmann_json/include/nlohmann/json.hpp" OR
+            EXISTS "${PROBE_ROOT}/dependencies/nlohmann_json/single_include/nlohmann/json.hpp"))
         target_include_directories(probe_json SYSTEM INTERFACE
             "${PROBE_ROOT}/dependencies/nlohmann_json/include"
             "${PROBE_ROOT}/dependencies/nlohmann_json/single_include")
@@ -60,9 +64,9 @@ if(EXISTS "${ENGINE_SOURCE}/tools/ActionCompression.cpp")
     endif()
 
     add_library(probe_glm INTERFACE)
-    if(FETCHCONTENT_SOURCE_DIR_GLM AND EXISTS "${FETCHCONTENT_SOURCE_DIR_GLM}")
+    if(FETCHCONTENT_SOURCE_DIR_GLM AND EXISTS "${FETCHCONTENT_SOURCE_DIR_GLM}/glm/glm.hpp")
         target_include_directories(probe_glm SYSTEM INTERFACE "${FETCHCONTENT_SOURCE_DIR_GLM}")
-    elseif(PROBE_ROOT AND EXISTS "${PROBE_ROOT}/dependencies/glm")
+    elseif(PROBE_ROOT AND EXISTS "${PROBE_ROOT}/dependencies/glm/glm/glm.hpp")
         target_include_directories(probe_glm SYSTEM INTERFACE "${PROBE_ROOT}/dependencies/glm")
     else()
         find_package(glm REQUIRED)

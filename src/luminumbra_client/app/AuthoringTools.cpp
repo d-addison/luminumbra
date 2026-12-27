@@ -203,9 +203,9 @@ void AuthoringTools::Models() {
             const auto label = file.lexically_relative(a.root).generic_string();
             if (ImGui::Selectable(label.c_str())) {
                 a.model = label;
-                a.mesh = Rendering::MeshLoader::Read(file.string(), true);
+                a.mesh = Rendering::MeshLoader::Read(file, true);
                 if (!a.mesh)
-                    a.mesh = Rendering::MeshLoader::ReadSkinned(file.string());
+                    a.mesh = Rendering::MeshLoader::ReadSkinned(file);
                 a.model_error = a.mesh ? "" : "Cannot decode this mesh";
             }
         }
@@ -298,7 +298,7 @@ void AuthoringTools::Animations() {
             a.clip = {};
             a.rig = {};
             anim::AnimClipAsset source;
-            if (!anim::LoadAnimClipAsset(file.string(), source)) {
+            if (!anim::LoadAnimClipAsset(file, source)) {
                 a.animation_error = "Cannot decode animation";
                 continue;
             }
@@ -306,7 +306,7 @@ void AuthoringTools::Animations() {
             anim::SkinnedMeshAsset rig;
             auto mesh = file.stem();
             mesh.replace_extension(".lmesh");
-            if (anim::LoadSkinnedMeshAsset((file.parent_path() / mesh).string(), rig))
+            if (anim::LoadSkinnedMeshAsset(file.parent_path() / mesh, rig))
                 a.rig = anim::BuildSkeleton(rig);
             else
                 a.animation_error = "Skeleton unavailable. Install the matching skinned mesh.";

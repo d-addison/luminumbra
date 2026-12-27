@@ -53,6 +53,8 @@ struct ActionPivot {
     BodyVec3 axis{};
     bool translate = false;
     std::vector<std::array<float, 2>> keys; // frame, degrees or metres
+    float minValue = 0;                     // cached authored key minimum
+    float maxValue = 0;                     // cached authored key maximum
     [[nodiscard]] float Sample(float frame) const;
     friend bool operator==(const ActionPivot&, const ActionPivot&) = default;
 };

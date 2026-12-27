@@ -14,6 +14,21 @@
 
 namespace Luminumbra::Client::App {
 
+// Authoritative connection identity for action sequences and motion history.
+// Action sequences are monotonic per (key, session_epoch, control_epoch); changing
+// any field starts a fresh sequence space and clears prior history.
+struct BodyConnection {
+    luminumbra::body::BodyKey key;
+    std::uint32_t session_epoch = 0;
+    std::uint32_t control_epoch = 0;
+
+    [[nodiscard]] static constexpr BodyConnection
+    Of(const luminumbra::body::BodyState& state) noexcept {
+        return {state.key, state.session_epoch, state.control_epoch};
+    }
+    friend constexpr bool operator==(const BodyConnection&, const BodyConnection&) = default;
+};
+
 // How one player moves in one frame, read from the body.
 struct FigureMotion {
     float speed = 0.0f; // metres per second along the ground

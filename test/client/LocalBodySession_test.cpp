@@ -5,6 +5,7 @@
 // behind, steps in a scenario, or a sound consumer changes a tick. Green: the same input
 // gives the same world with and without a listener.
 
+#include "../authoring/GeneratedBodyRigs.h"
 #include "../support/GameSessionTestWorld.h"
 #include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
@@ -14,23 +15,30 @@
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
 #include "game/BipedRoster.h"
+#include "game/CharacterModels.h"
 #include "game/OwnBody.h"
 #include "game/PlayerRace.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/animation/SkinnedMeshFormat.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "player/BodyView.h"
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
+#include "rendering/Mesh.h"
+#include "rendering/RenderPipeline.h"
 #include <utility>
 
 #include <GLFW/glfw3.h>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -888,9 +896,6 @@ public:
         , m_scale(scale) {
         m_skeleton.joints.resize(2);
         m_skeleton.joints[1].parentIndex = 0;
-        m_clip = std::make_shared<luminumbra::animation::ActionClip>();
-        m_clip->markers = {{6, luminumbra::animation::ActionEvent::Sound},
-                           {30, luminumbra::animation::ActionEvent::Hit}};
     }
     const std::string& mesh() const override {
         return m_mesh;
@@ -918,43 +923,66 @@ public:
               luminumbra::animation::Pose& out) const override {
         last = motion;
         ++play.clip;
+        if (motion.action) {
+            ++posedActions;
+        }
         if (play.actions) {
             play.actions->output.count = 0;
             if (!motion.action) {
-                play.cursor.current.reset();
-                play.cursor.closing = -1;
-                play.cursor.evicted = false;
+                play.cursor.currentId.Clear();
+                play.cursor.ClearSchedule();
+                play.cursor.skippedSequence = 0;
+                play.cursor.skippedProgress = 0;
             } else {
                 const auto sequence = motion.action->current.sequence;
+                const bool skippedOutgoing = play.cursor.sequence != 0 &&
+                                             play.cursor.skippedSequence == play.cursor.sequence;
                 if (!sequence) {
-                    if (!play.cursor.evicted && play.cursor.current &&
-                        play.cursor.delivered < play.cursor.current->markers.size() &&
+                    if (!motion.action->historical && !skippedOutgoing &&
+                        play.cursor.HasUndeliveredSchedule() &&
                         std::max(play.cursor.closing, motion.action->previousProgress) >= 0.5f) {
                         play.actions->output.count = 1u;
-                        play.cursor.delivered = play.cursor.current->markers.size();
+                        play.cursor.SuppressThrough(1.0f);
                         play.actions->output.frame = 0.5f;
                     }
-                    play.cursor.current.reset();
-                    play.cursor.closing = -1;
-                    play.cursor.evicted = false;
+                    play.cursor.currentId.Clear();
+                    play.cursor.ClearSchedule();
+                    play.cursor.skippedSequence = 0;
+                    play.cursor.skippedProgress = 0;
                 } else {
                     const bool same = sequence == play.cursor.sequence;
-                    const bool suppress =
-                        play.cursor.evicted || (!same && motion.action->historical);
+                    const bool skippedThis =
+                        play.cursor.skippedSequence != 0 && play.cursor.skippedSequence == sequence;
+                    const float skippedAt = play.cursor.skippedProgress;
                     if (!same) {
                         play.cursor.sequence = sequence;
-                        play.cursor.delivered = 0u;
+                        play.cursor.furthest = 0;
+                        play.cursor.ClearSchedule();
                     }
-                    play.cursor.evicted = false;
-                    play.cursor.current = m_clip;
-                    if (suppress && motion.action->progress >= 0.5f) {
-                        play.cursor.delivered = 2u;
+                    play.cursor.skippedSequence = 0;
+                    play.cursor.skippedProgress = 0;
+                    play.cursor.currentId.Assign(
+                        motion.action->current.item, motion.action->current.action, sequence);
+                    if (play.cursor.scheduleCount == 0) {
+                        play.cursor.scheduleCount = 2;
+                        play.cursor.schedule[0] = {
+                            6, luminumbra::animation::ActionEvent::Sound, {}, 0.1f, false, false};
+                        play.cursor.schedule[1] = {
+                            30, luminumbra::animation::ActionEvent::Hit, {}, 0.5f, false, false};
                     }
+                    if (motion.action->historical) {
+                        play.cursor.SuppressThrough(
+                            std::max(play.cursor.furthest, motion.action->progress));
+                    } else if (skippedThis) {
+                        play.cursor.SuppressThrough(std::max(play.cursor.furthest, skippedAt));
+                    }
+                    play.cursor.furthest = std::max(play.cursor.furthest, motion.action->progress);
                     const bool crossed =
-                        play.cursor.delivered < 2u && motion.action->progress >= 0.5f;
+                        !play.cursor.schedule[1].delivered && motion.action->progress >= 0.5f;
                     play.actions->output.count = crossed ? 1u : 0u;
                     if (crossed) {
-                        play.cursor.delivered = 2u;
+                        play.cursor.schedule[0].delivered = true;
+                        play.cursor.schedule[1].delivered = true;
                     }
                     play.actions->output.frame = motion.action->progress;
                 }
@@ -964,6 +992,7 @@ public:
         out.joints[0].translation[0] = motion.speed;
     }
     mutable std::size_t preparations = 0;
+    mutable std::size_t posedActions = 0;
     mutable client::App::FigureMotion last;
 
 private:
@@ -971,7 +1000,6 @@ private:
     std::int32_t m_set;
     float m_scale;
     luminumbra::animation::Skeleton m_skeleton;
-    std::shared_ptr<luminumbra::animation::ActionClip> m_clip;
 };
 
 class OneFigure final : public client::App::PlayerFigureSource {
@@ -981,6 +1009,193 @@ public:
         return figure;
     }
 };
+
+class MutableRemoteBody final : public client::App::RemoteBody {
+public:
+    explicit MutableRemoteBody(const body::BodyState& initial)
+        : entry(initial, {}) {}
+    const body::BodyEntry* Body() const override {
+        return present ? &entry : nullptr;
+    }
+    bool Active() const override {
+        return true;
+    }
+    void Act(const body::PollInput&) override {}
+    std::uint32_t NextEdge() const override {
+        return 1;
+    }
+    Look Unapplied() const override {
+        return {};
+    }
+    void Replace(const body::BodyState& state) {
+        entry = body::BodyEntry(state, {});
+    }
+
+    body::BodyEntry entry;
+    bool present = true;
+};
+
+void WriteRealActionPack(const std::filesystem::path& dir, const std::string& race = "fixture") {
+    namespace anim = luminumbra::animation;
+    namespace fs = std::filesystem;
+    using Json = nlohmann::json;
+    fs::create_directories(dir);
+    const auto g = Luminumbra::TestRigs::GenerateBiped();
+    const auto nodesDoc = Json::parse(g.nodes);
+    std::vector<anim::Lms2Joint> joints(g.expandedNames.size());
+    for (std::size_t i = 0; i < g.expandedNames.size(); ++i) {
+        auto& joint = joints[i];
+        joint.nameHash = anim::HashJointName(g.expandedNames[i]);
+        joint.parentIndex = g.expandedParents[i];
+        for (const auto& node : nodesDoc) {
+            if (node.at("name") != g.expandedNames[i])
+                continue;
+            if (node.contains("translation")) {
+                for (int c = 0; c < 3; ++c)
+                    joint.localTranslation[c] = node.at("translation").at(c).get<float>();
+            }
+            if (node.contains("rotation")) {
+                for (int c = 0; c < 4; ++c)
+                    joint.localRotation[c] = node.at("rotation").at(c).get<float>();
+            }
+            break;
+        }
+    }
+    const auto hipsIt = std::ranges::find(g.expandedNames, "hips");
+    ASSERT_NE(hipsIt, g.expandedNames.end());
+    const auto hipsJoint = static_cast<std::uint8_t>(hipsIt - g.expandedNames.begin());
+    std::array<anim::SkinnedVertexData, 3> vertices{};
+    vertices[0] = {
+        {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}, {hipsJoint, 0, 0, 0}, {255, 0, 0, 0}};
+    vertices[1] = {
+        {0.1f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f}, {hipsJoint, 0, 0, 0}, {255, 0, 0, 0}};
+    vertices[2] = {
+        {0.0f, 0.1f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}, {hipsJoint, 0, 0, 0}, {255, 0, 0, 0}};
+    const std::array<std::uint32_t, 3> indices{0, 1, 2};
+    anim::Lms2Header meshHeader{};
+    meshHeader.vertexCount = static_cast<std::uint32_t>(vertices.size());
+    meshHeader.indexCount = static_cast<std::uint32_t>(indices.size());
+    meshHeader.jointCount = static_cast<std::uint32_t>(joints.size());
+    meshHeader.boundingSphere[1] = 1.0f;
+    meshHeader.boundingSphere[3] = 2.0f;
+    {
+        std::ofstream out(dir / "rig.lmesh", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&meshHeader), sizeof(meshHeader));
+        out.write(reinterpret_cast<const char*>(vertices.data()),
+                  static_cast<std::streamsize>(vertices.size() * sizeof(anim::SkinnedVertexData)));
+        out.write(reinterpret_cast<const char*>(indices.data()),
+                  static_cast<std::streamsize>(indices.size() * sizeof(std::uint32_t)));
+        out.write(reinterpret_cast<const char*>(joints.data()),
+                  static_cast<std::streamsize>(joints.size() * sizeof(anim::Lms2Joint)));
+        ASSERT_TRUE(out.good());
+    }
+    const auto writeClip = [&](const std::string& name, const std::array<float, 8>& values) {
+        anim::LanimHeader h{};
+        h.version = anim::kLanimVersion;
+        h.trackCount = 1;
+        h.duration = 1.0f;
+        anim::LanimTrackHeaderV2 th{};
+        th.track.jointNameHash = anim::HashJointName("hips");
+        th.track.targetType = static_cast<std::uint32_t>(anim::AnimTargetType::Rotation);
+        th.track.keyCount = 2;
+        th.track.componentCount = 4;
+        th.interpolation = static_cast<std::uint32_t>(anim::AnimInterpolation::Linear);
+        const std::array<float, 2> times{0.0f, 1.0f};
+        std::ofstream out(dir / ("rig." + name + ".lanim"), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&h), sizeof(h));
+        out.write(reinterpret_cast<const char*>(&th), sizeof(th));
+        out.write(reinterpret_cast<const char*>(times.data()), sizeof(times));
+        out.write(reinterpret_cast<const char*>(values.data()), sizeof(values));
+        ASSERT_TRUE(out.good());
+    };
+    const std::array<float, 8> walkValues{0, 0, 0, 1, 0, 0.0871557f, 0, 0.9961947f};
+    const std::array<float, 8> swingValues{0, 0, 0, 1, 0, 0.5f, 0, 0.8660254f};
+    const std::array<float, 8> returnValues{0, -0.5f, 0, 0.8660254f, 0, 0, 0, 1};
+    writeClip("idle", walkValues);
+    writeClip("walk", walkValues);
+    writeClip("swing", swingValues);
+    writeClip("expressive", swingValues);
+    writeClip("return", returnValues);
+
+    body::RigCompanion companion;
+    body::RigError rigError;
+    ASSERT_TRUE(body::CompileRigCompanion(g.authored, g.expandedPaths, joints, companion, rigError))
+        << rigError.rule << ": " << rigError.message;
+    {
+        std::ofstream out(dir / "rig.body_rig.json", std::ios::binary);
+        out.write(companion.bytes.data(), static_cast<std::streamsize>(companion.bytes.size()));
+        ASSERT_TRUE(out.good());
+    }
+    const auto fileEntry = [&](const std::string& name) {
+        std::ifstream in(dir / name, std::ios::binary);
+        const std::string bytes{std::istreambuf_iterator<char>(in), {}};
+        return body::RigGenerationFile{name, bytes.size(), body::Sha256Hex(bytes)};
+    };
+    const auto manifestBytes = body::BuildRigManifest(fileEntry("rig.lmesh"),
+                                                      {fileEntry("rig.idle.lanim"),
+                                                       fileEntry("rig.walk.lanim"),
+                                                       fileEntry("rig.swing.lanim"),
+                                                       fileEntry("rig.expressive.lanim"),
+                                                       fileEntry("rig.return.lanim")},
+                                                      fileEntry("rig.body_rig.json"),
+                                                      companion,
+                                                      body::Sha256Hex("fixture-source"),
+                                                      body::Sha256Hex("fixture-rig-source"));
+    {
+        std::ofstream out(dir / "rig.body_rig.manifest.json", std::ios::binary);
+        out << manifestBytes;
+        ASSERT_TRUE(out.good());
+    }
+    const auto base = Json::parse(R"({
+        "item":"tool","action":"chop","clip":"swing","rate":60,"first":0,"last":60,
+        "mask":{"spine":0.25,"chest":0.75,"upper_arm_r":1,"forearm_r":1,"hand_r":1},
+        "grip":"grip_r","contact":"grip_r","response":[20,4,0.03],
+        "markers":[{"frame":6,"kind":"sound"},{"frame":30,"kind":"hit"},
+                   {"frame":30,"kind":"flame"},{"frame":51,"kind":"link"}],
+        "pivots":[{"id":"hinge","parent":null,"axis":[0,0,1],"point_m":[0,0.1,0],
+                   "keys":[[0,0],[60,20]]}],
+        "camera":[[0,0,0,0],[30,1,0,0],[60,0,0,0]]
+    })");
+    Json actionsDoc = {{"schema", "luminumbra.actions.v1"},
+                       {"manifest_sha256", body::Sha256Hex(manifestBytes)},
+                       {"entries", Json::array()}};
+    for (const bool animated : {false, true}) {
+        for (const bool full : {false, true}) {
+            auto entry = base;
+            entry["style"] = animated ? "animated" : "realistic";
+            entry["variant"] = full ? "full" : "upper";
+            if (full)
+                entry["mask"] = "full";
+            if (animated)
+                entry["clip"] = "expressive";
+            actionsDoc["entries"].push_back(entry);
+            entry["action"] = "recover";
+            entry["clip"] = "return";
+            actionsDoc["entries"].push_back(entry);
+        }
+    }
+    const std::string actionsBytes = actionsDoc.dump();
+    {
+        std::ofstream out(dir / "rig.actions.json", std::ios::binary);
+        out << actionsBytes;
+        ASSERT_TRUE(out.good());
+    }
+    const Json packDoc = {
+        {"schema", client::kCharacterPackSchema},
+        {"race", race},
+        {"action_style", "realistic"},
+        {"clip_speeds_m_s", {{"walk", 1.25}}},
+        {"roles",
+         {{"player",
+           {{"kit", "rig.body_rig.manifest.json"},
+            {"actions",
+             {{"file", "rig.actions.json"}, {"sha256", body::Sha256Hex(actionsBytes)}}}}}}}};
+    {
+        std::ofstream out(dir / client::kCharacterPackFile, std::ios::binary);
+        out << packDoc.dump();
+        ASSERT_TRUE(out.good());
+    }
+}
 
 } // namespace
 
@@ -1007,8 +1222,11 @@ TEST(PlayerStandInsTest, BudgetsVisitorActionsAndKeepsEachBodySeparate) {
         return &input;
     });
     players.Update(scene, roster, kPlayer, 0.01f, 1.0f / 30);
-    EXPECT_EQ(requests, budget - 1);
+    // Compact action state is inspected for every visitor to track skipped progress and links,
+    // while playback buffer allocation and action posing stay strictly within budget - 1.
+    EXPECT_EQ(requests, budget);
     EXPECT_EQ(model.preparations, budget - 1);
+    EXPECT_EQ(model.posedActions, budget - 1);
     EXPECT_EQ(players.size(), budget);
     EXPECT_EQ(players.Action(kPlayer), nullptr);
     const body::BodyKey waiting{body::BodyKind::Avatar, budget + 1, 1};
@@ -1233,6 +1451,522 @@ TEST(PlayerStandInsTest, ReusesPlaybackBuffersAcrossSwingsWithinBudget) {
     EXPECT_EQ(model.preparations, budget + 1);
     ASSERT_NE(players.Action(v2), nullptr);
     EXPECT_EQ(players.Action(v2)->count, 1u);
+}
+
+TEST(OwnBodyTest, PresentReloadAndResetSessionCleanlyTeardownSceneAndView) {
+    namespace anim = luminumbra::animation;
+    namespace fs = std::filesystem;
+    struct TempDir {
+        fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("own_body_scene_");
+        ~TempDir() {
+            std::error_code ignore;
+            fs::remove_all(path, ignore);
+        }
+    } temp;
+    ASSERT_NO_FATAL_FAILURE(WriteRealActionPack(temp.path));
+    client::CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(temp.path, {}, errors)) << (errors.empty() ? "" : errors.front());
+
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    ASSERT_NE(world.player()->View(), nullptr);
+
+    Luminumbra::Rendering::RenderPipeline pipeline;
+    entt::registry scene;
+    client::OwnBody own;
+    client::App::FigureAction action;
+    action.current = {"tool", "chop", 25};
+    action.progress = 0.60f;
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *world.player(),
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &action);
+    ASSERT_TRUE(own.Shown());
+    ASSERT_NE(pipeline.selected_body_view(), entt::entity{entt::null});
+    ASSERT_NE(own.Action(), nullptr);
+    EXPECT_EQ(own.Action()->count, 3u);
+
+    std::weak_ptr<const client::CharacterFigure> superseded =
+        models.Acquire("fixture", client::CharacterRole::Player);
+    ASSERT_FALSE(superseded.expired());
+    ASSERT_TRUE(models.ReloadPack(temp.path, errors)) << (errors.empty() ? "" : errors.front());
+    // OwnBody is now the sole remaining owner of the superseded figure.
+    EXPECT_FALSE(superseded.expired());
+
+    // ResetSession must detach the selected view and destroy the scene entity BEFORE
+    // releasing the superseded figure so no live scene component keeps a dangling skeleton.
+    own.ResetSession();
+    EXPECT_TRUE(superseded.expired());
+    EXPECT_FALSE(own.Shown());
+    EXPECT_EQ(pipeline.selected_body_view(), entt::entity{entt::null});
+    std::size_t livePlayers = 0;
+    for (auto entity : scene.view<const anim::AnimationPlayerComponent>()) {
+        (void)entity;
+        ++livePlayers;
+    }
+    EXPECT_EQ(livePlayers, 0u);
+
+    // Another renderable frame on the same scene starts fresh at sequence 1 on the reloaded figure.
+    const auto reloaded = models.Acquire("fixture", client::CharacterRole::Player);
+    ASSERT_NE(reloaded, nullptr);
+    action.current = {"tool", "chop", 1};
+    action.progress = 0.60f;
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *world.player(),
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &action);
+    ASSERT_TRUE(own.Shown());
+    ASSERT_NE(pipeline.selected_body_view(), entt::entity{entt::null});
+    ASSERT_NE(own.Action(), nullptr);
+    EXPECT_EQ(own.Action()->count, 3u);
+    for (auto entity : scene.view<const anim::AnimationPlayerComponent>()) {
+        const auto& player = scene.get<const anim::AnimationPlayerComponent>(entity);
+        ASSERT_EQ(player.skeleton, &reloaded->skeleton());
+        EXPECT_EQ(player.skeleton->morph.count, reloaded->skeleton().morph.count);
+        ++livePlayers;
+    }
+    EXPECT_EQ(livePlayers, 1u);
+
+    // Hide also tears down entity and view before releasing a superseded figure.
+    std::weak_ptr<const client::CharacterFigure> second = reloaded;
+    ASSERT_TRUE(models.ReloadPack(temp.path, errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(second.expired());
+    own.Hide(scene, pipeline);
+    EXPECT_TRUE(second.expired());
+    EXPECT_FALSE(own.Shown());
+    EXPECT_EQ(pipeline.selected_body_view(), entt::entity{entt::null});
+    livePlayers = 0;
+    for (auto entity : scene.view<const anim::AnimationPlayerComponent>()) {
+        (void)entity;
+        ++livePlayers;
+    }
+    EXPECT_EQ(livePlayers, 0u);
+
+    // ResetSession when the originating scene is already gone invalidates handles without UB.
+    std::weak_ptr<const client::CharacterFigure> third =
+        models.Acquire("fixture", client::CharacterRole::Player);
+    {
+        entt::registry goneScene;
+        own.Present(goneScene,
+                    pipeline,
+                    models,
+                    "fixture",
+                    *world.player(),
+                    0.016f,
+                    false,
+                    client::CharacterRole::Player,
+                    &action);
+        ASSERT_TRUE(own.Shown());
+        ASSERT_NE(pipeline.selected_body_view(), entt::entity{entt::null});
+    }
+    ASSERT_TRUE(models.ReloadPack(temp.path, errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(third.expired());
+    own.ResetSession();
+    EXPECT_TRUE(third.expired());
+    EXPECT_FALSE(own.Shown());
+    EXPECT_EQ(pipeline.selected_body_view(), entt::entity{entt::null});
+
+    // PlayerStandIns::Forget on a still-live scene destroys visitor entities before releasing
+    // figures.
+    client::VisitorFigures visitors;
+    visitors.Use(&models, "fixture");
+    client::App::PlayerStandIns standIns;
+    standIns.UseFigures(&visitors);
+    body::BodyRegistry roster;
+    body::BodyState other;
+    other.key = {body::BodyKind::Avatar, 2, 1};
+    ASSERT_TRUE(roster.Add(body::BodyEntry(other, {})));
+    standIns.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    std::weak_ptr<const client::CharacterFigure> visitorFig =
+        models.Acquire("fixture", client::CharacterRole::Visitor);
+    ASSERT_TRUE(models.ReloadPack(temp.path, errors)) << (errors.empty() ? "" : errors.front());
+    EXPECT_FALSE(visitorFig.expired());
+    standIns.Forget();
+    EXPECT_TRUE(visitorFig.expired());
+    livePlayers = 0;
+    for (auto entity : scene.view<const anim::AnimationPlayerComponent>()) {
+        (void)entity;
+        ++livePlayers;
+    }
+    EXPECT_EQ(livePlayers, 0u);
+}
+
+TEST(BodyHostCutover, SameKeySameTickReconnectResetsOwnerAndVisitorEpochs) {
+    namespace fs = std::filesystem;
+    struct TempDir {
+        fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("epoch_reconnect_");
+        ~TempDir() {
+            std::error_code ignore;
+            fs::remove_all(path, ignore);
+        }
+    } temp;
+    ASSERT_NO_FATAL_FAILURE(WriteRealActionPack(temp.path));
+    client::CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(temp.path, {}, errors)) << (errors.empty() ? "" : errors.front());
+
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    body::BodyState ownerState = world.state();
+    ownerState.session_epoch = 1;
+    ownerState.control_epoch = 1;
+    MutableRemoteBody remote(ownerState);
+    Camera camera(glm::vec3(0.0f));
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    guest->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+
+    Luminumbra::Rendering::RenderPipeline pipeline;
+    entt::registry scene;
+    client::OwnBody own;
+    client::VisitorFigures visitors;
+    visitors.Use(&models, "fixture");
+    client::App::PlayerStandIns standIns;
+    standIns.UseFigures(&visitors);
+
+    const body::BodyKey visitorKey{body::BodyKind::Avatar, 2, 1};
+    body::BodyState visitorState;
+    visitorState.key = visitorKey;
+    visitorState.session_epoch = 1;
+    visitorState.control_epoch = 1;
+    visitorState.tick = 10;
+    visitorState.position_mm = {0, 0, 0};
+
+    body::BodyRegistry roster;
+    ASSERT_TRUE(roster.Add(body::BodyEntry(visitorState, {})));
+    client::App::FigureAction ownerAction;
+    ownerAction.current = {"tool", "chop", 25};
+    ownerAction.accepted = {"tool", "recover", 26};
+    ownerAction.progress = 0.60f;
+    client::App::FigureAction visitorAction = ownerAction;
+    standIns.UseActions([&](const body::BodyKey&) { return &visitorAction; });
+
+    // Establish sequence 25 and moving visitor motion on epoch (1, 1).
+    ASSERT_TRUE(guest->Follow());
+    guest->Present(0.016f);
+    ASSERT_NE(guest->View(), nullptr);
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *guest,
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &ownerAction);
+    ASSERT_NE(own.Action(), nullptr);
+    EXPECT_EQ(own.Action()->count, 3u);
+
+    standIns.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_NE(standIns.Action(visitorKey), nullptr);
+    EXPECT_EQ(standIns.Action(visitorKey)->count, 3u);
+    visitorState.tick = 11;
+    visitorState.position_mm = {1000, 0, 0};
+    ASSERT_TRUE(roster.Remove(visitorKey));
+    ASSERT_TRUE(roster.Add(body::BodyEntry(visitorState, {})));
+    standIns.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+
+    // Renew session_epoch with the EXACT SAME BodyKey and EXACT SAME tick (no ResetSession call).
+    // First confirm the old accepted follow-up {"", "", 26} was cleared on epoch renewal.
+    ownerState.session_epoch = 2;
+    remote.Replace(ownerState);
+    ASSERT_TRUE(guest->Follow());
+    guest->Present(0.016f);
+    ownerAction.current = {"", "", 26};
+    ownerAction.accepted = {};
+    ownerAction.progress = 0.10f;
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *guest,
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &ownerAction);
+    ASSERT_NE(own.Action(), nullptr);
+    EXPECT_EQ(own.Action()->clip, nullptr);
+
+    ownerAction.current = {"tool", "chop", 1};
+    ownerAction.progress = 0.60f;
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *guest,
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &ownerAction);
+    ASSERT_NE(own.Action(), nullptr);
+    ASSERT_NE(own.Action()->clip, nullptr);
+    EXPECT_EQ(own.Action()->count, 3u);
+
+    visitorState.session_epoch = 2;
+    visitorState.position_mm = {10000, 0, 0}; // same tick=11, new position on reconnect
+    ASSERT_TRUE(roster.Remove(visitorKey));
+    ASSERT_TRUE(roster.Add(body::BodyEntry(visitorState, {})));
+    visitorAction.current = {"", "", 26};
+    visitorAction.accepted = {};
+    visitorAction.progress = 0.10f;
+    standIns.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+    ASSERT_NE(standIns.Action(visitorKey), nullptr);
+    EXPECT_EQ(standIns.Action(visitorKey)->clip, nullptr);
+
+    visitorAction.current = {"tool", "chop", 1};
+    visitorAction.progress = 0.60f;
+    standIns.Update(scene, roster, kPlayer, 0.0f, 1.0f / 30.0f);
+    ASSERT_NE(standIns.Action(visitorKey), nullptr);
+    ASSERT_NE(standIns.Action(visitorKey)->clip, nullptr);
+    EXPECT_EQ(standIns.Action(visitorKey)->count, 3u);
+    // Visitor interpolation history reset immediately even though tick stayed at 11.
+    bool checkedVisitorPos = false;
+    for (auto entity : scene.view<const Luminumbra::Components::TransformComponent,
+                                  const Luminumbra::Components::SkinnedMeshComponent>()) {
+        if (entity == pipeline.selected_body_view())
+            continue;
+        EXPECT_NEAR(scene.get<const Luminumbra::Components::TransformComponent>(entity).position.x,
+                    10.0f,
+                    1e-3f);
+        checkedVisitorPos = true;
+    }
+    EXPECT_TRUE(checkedVisitorPos);
+
+    // Advance back to sequence 25, then renew control_epoch at the exact same key and tick.
+    ownerAction.current = {"tool", "chop", 25};
+    ownerAction.progress = 0.60f;
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *guest,
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &ownerAction);
+    ASSERT_EQ(own.Action()->count, 3u);
+    visitorAction.current = {"tool", "chop", 25};
+    visitorAction.progress = 0.60f;
+    standIns.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_EQ(standIns.Action(visitorKey)->count, 3u);
+
+    ownerState.control_epoch = 2;
+    remote.Replace(ownerState);
+    ASSERT_TRUE(guest->Follow());
+    guest->Present(0.016f);
+    ownerAction.current = {"tool", "chop", 1};
+    ownerAction.progress = 0.60f;
+    own.Present(scene,
+                pipeline,
+                models,
+                "fixture",
+                *guest,
+                0.016f,
+                false,
+                client::CharacterRole::Player,
+                &ownerAction);
+    ASSERT_NE(own.Action(), nullptr);
+    EXPECT_EQ(own.Action()->count, 3u);
+
+    visitorState.control_epoch = 2;
+    ASSERT_TRUE(roster.Remove(visitorKey));
+    ASSERT_TRUE(roster.Add(body::BodyEntry(visitorState, {})));
+    visitorAction.current = {"tool", "chop", 1};
+    visitorAction.progress = 0.60f;
+    standIns.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_NE(standIns.Action(visitorKey), nullptr);
+    EXPECT_EQ(standIns.Action(visitorKey)->count, 3u);
+}
+
+TEST(PlayerStandInsTest, BudgetEvictionPreservesFreshEventsCorrectionsAndAcceptedLinks) {
+    namespace fs = std::filesystem;
+    struct TempDir {
+        fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("standin_budget_");
+        ~TempDir() {
+            std::error_code ignore;
+            fs::remove_all(path, ignore);
+        }
+    } temp;
+    ASSERT_NO_FATAL_FAILURE(WriteRealActionPack(temp.path));
+    client::CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(temp.path, {}, errors)) << (errors.empty() ? "" : errors.front());
+
+    entt::registry scene;
+    body::BodyRegistry roster;
+    client::VisitorFigures visitors;
+    visitors.Use(&models, "fixture");
+    client::App::PlayerStandIns players;
+    players.UseFigures(&visitors);
+    constexpr auto budget = client::App::kActionBodyBudget;
+    for (std::uint64_t i = 2; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    const body::BodyKey slotOne{body::BodyKind::Avatar, 2, 1};
+    const body::BodyKey overflow{body::BodyKind::Avatar, budget + 1, 1};
+
+    client::App::FigureAction crowd;
+    crowd.current = {"tool", "chop", 1};
+    crowd.progress = 0.25f;
+    client::App::FigureAction candidate;
+    players.UseActions(
+        [&](const body::BodyKey& key) { return key == overflow ? &candidate : &crowd; });
+
+    // 1) Idle overflow visitor while all 9 visitor slots are full: when a slot opens on the
+    //    exact picture a fresh action first appears at 0.60 (no intervening idle frame), all
+    //    three initial markers (Sound, Hit, Flame) must fire.
+    candidate = {};
+    players.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    EXPECT_EQ(players.Action(overflow), nullptr);
+
+    ASSERT_TRUE(roster.Remove(slotOne));
+    candidate.current = {"tool", "chop", 1};
+    candidate.progress = 0.60f;
+    players.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_NE(players.Action(overflow), nullptr);
+    EXPECT_EQ(players.Action(overflow)->count, 3u);
+
+    // 2) Overflow reaches 0.80 while excluded (with accepted follow-up queued), then is
+    //    corrected back to 0.20 on readmission: Hit/Flame must NOT replay, Link still fires,
+    //    and the accepted sequence-only follow-up {"", "", 6} survives exclusion.
+    body::BodyRegistry fullRoster;
+    for (std::uint64_t i = 2; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(fullRoster.Add(body::BodyEntry(state, {})));
+    }
+    candidate.current = {"tool", "chop", 5};
+    candidate.accepted = {"tool", "recover", 6};
+    candidate.progress = 0.80f;
+    players.Update(scene, fullRoster, kPlayer, 0.016f, 1.0f / 30.0f);
+    EXPECT_EQ(players.Action(overflow), nullptr);
+
+    ASSERT_TRUE(fullRoster.Remove(slotOne));
+    candidate.accepted = {};
+    candidate.progress = 0.20f;
+    players.Update(scene, fullRoster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_NE(players.Action(overflow), nullptr);
+    EXPECT_EQ(players.Action(overflow)->count, 0u);
+    candidate.progress = 0.60f;
+    players.Update(scene, fullRoster, kPlayer, 0.016f, 1.0f / 30.0f);
+    EXPECT_EQ(players.Action(overflow)->count, 0u);
+    candidate.progress = 0.90f;
+    players.Update(scene, fullRoster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_EQ(players.Action(overflow)->count, 1u);
+    EXPECT_EQ(players.Action(overflow)->events[0].marker.kind,
+              luminumbra::animation::ActionEvent::Link);
+
+    // Accepted sequence-only follow-up {"", "", 6} resolves and delivers its fresh markers.
+    candidate.current = {"", "", 6};
+    candidate.progress = 0.60f;
+    players.Update(scene, fullRoster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_NE(players.Action(overflow), nullptr);
+    ASSERT_NE(players.Action(overflow)->clip, nullptr);
+    EXPECT_EQ(players.Action(overflow)->clip->name, "return");
+    EXPECT_EQ(players.Action(overflow)->count, 3u);
+}
+
+TEST(PlayerStandInsTest, CancellingVisitorHoldsSlotThroughRealFadeAndReleasesAfter) {
+    namespace fs = std::filesystem;
+    struct TempDir {
+        fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("standin_fade_");
+        ~TempDir() {
+            std::error_code ignore;
+            fs::remove_all(path, ignore);
+        }
+    } temp;
+    ASSERT_NO_FATAL_FAILURE(WriteRealActionPack(temp.path));
+    client::CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(temp.path, {}, errors)) << (errors.empty() ? "" : errors.front());
+
+    entt::registry scene;
+    body::BodyRegistry roster;
+    client::VisitorFigures visitors;
+    visitors.Use(&models, "fixture");
+    client::App::PlayerStandIns players;
+    players.UseFigures(&visitors);
+    constexpr auto budget = client::App::kActionBodyBudget;
+    for (std::uint64_t i = 2; i <= budget + 1; ++i) {
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, i, 1};
+        ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    }
+    const body::BodyKey cancelling{body::BodyKind::Avatar, 2, 1};
+    const body::BodyKey waiting{body::BodyKind::Avatar, budget + 1, 1};
+
+    client::App::FigureAction crowd;
+    crowd.current = {"tool", "chop", 1};
+    crowd.progress = 0.25f;
+    client::App::FigureAction cancelAction = crowd;
+    players.UseActions(
+        [&](const body::BodyKey& key) { return key == cancelling ? &cancelAction : &crowd; });
+
+    // All 9 visitor slots are occupied; waiting visitor 11 is excluded.
+    players.Update(scene, roster, kPlayer, 0.016f, 1.0f / 30.0f);
+    ASSERT_NE(players.Action(cancelling), nullptr);
+    EXPECT_EQ(players.Action(waiting), nullptr);
+
+    // Cancel visitor 2: real CharacterActions starts an 80 ms fade, keeping the slot through fade.
+    cancelAction.stop = client::App::ActionStop::Cancel;
+    players.Update(scene, roster, kPlayer, 0.02f, 1.0f / 30.0f);
+    ASSERT_NE(players.Action(cancelling), nullptr);
+    EXPECT_EQ(players.Action(waiting), nullptr);
+    players.Update(scene, roster, kPlayer, 0.02f, 1.0f / 30.0f);
+    ASSERT_NE(players.Action(cancelling), nullptr);
+    EXPECT_EQ(players.Action(waiting), nullptr);
+    // Advance past 80 ms fade completion: slot releases on the next frame and visitor 11 enters.
+    players.Update(scene, roster, kPlayer, 0.05f, 1.0f / 30.0f);
+    players.Update(scene, roster, kPlayer, 0.02f, 1.0f / 30.0f);
+    EXPECT_EQ(players.Action(cancelling), nullptr);
+    EXPECT_NE(players.Action(waiting), nullptr);
+}
+
+TEST(MeshLoaderTest, ReadsUtf8AdmittedSkinnedMeshPath) {
+    namespace fs = std::filesystem;
+    struct TempDir {
+        fs::path path = Luminumbra::TestSupport::CreateUniqueTempDirectory("utf8_mesh_");
+        ~TempDir() {
+            std::error_code ignore;
+            fs::remove_all(path, ignore);
+        }
+    } temp;
+    const fs::path utf8Dir = temp.path / Luminumbra::Filesystem::PathFromUtf8("\xC3\xA9_pack");
+    ASSERT_NO_FATAL_FAILURE(WriteRealActionPack(utf8Dir));
+    client::CharacterModels models;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(models.LoadPack(utf8Dir, {}, errors)) << (errors.empty() ? "" : errors.front());
+    const auto fig = models.Acquire("fixture", client::CharacterRole::Player);
+    ASSERT_NE(fig, nullptr);
+    EXPECT_NE(fig->mesh().find("\xC3\xA9_pack/"), std::string::npos);
+
+    // Exercise the renderer's exact UTF-8 key decoding and skinned mesh reader.
+    const fs::path resolved = Luminumbra::Rendering::ResolveMeshKeyPath(fig->mesh(), temp.path);
+    const auto byPath = Luminumbra::Rendering::MeshLoader::ReadSkinned(resolved);
+    ASSERT_NE(byPath, nullptr);
+    EXPECT_EQ(byPath->jointCount, fig->skeleton().joints.size());
+    EXPECT_EQ(byPath->resolvedPath, resolved);
+
+    const auto byKey = Luminumbra::Rendering::MeshLoader::ReadSkinned(fig->mesh());
+    ASSERT_NE(byKey, nullptr);
+    EXPECT_EQ(byKey->jointCount, fig->skeleton().joints.size());
 }
 
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told

@@ -14,10 +14,9 @@ void OwnBody::ResetSession() {
     m_play = {};
     m_figure = nullptr;
     m_hand.reset();
-    m_presented.reset();
-    m_scene = nullptr;
     m_session = nullptr;
-    m_bodyKey.reset();
+    m_connection.reset();
+    m_sceneOwner.Release();
 }
 
 std::shared_ptr<const Rendering::BodyViewFrame>

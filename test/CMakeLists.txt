@@ -6503,6 +6503,25 @@ set_tests_properties(BodyAQualification.CaptureIndex PROPERTIES TIMEOUT 30)
 add_test(NAME BlenderProbeContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py)
 set_tests_properties(BlenderProbeContract PROPERTIES TIMEOUT 60)
+if(meshoptimizer_SOURCE_DIR AND stb_SOURCE_DIR AND entt_SOURCE_DIR AND
+   nlohmann_json_SOURCE_DIR AND glm_SOURCE_DIR)
+    set(_standalone_basisu_env "")
+    if(LUMINUMBRA_BASISU_PACK)
+        set(_standalone_basisu_env "LUMINUMBRA_BASISU_PACK=${LUMINUMBRA_BASISU_PACK}")
+    elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/basisu-2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f-src/transcoder/basisu_transcoder.cpp")
+        set(_standalone_basisu_env
+            "BASISU_SOURCE_DIR=${CMAKE_BINARY_DIR}/_deps/basisu-2c65ed48a0b2f61991a62fe393e7c2aac7dfbce8f1b8253b2a1eee4178e13e4f-src")
+    endif()
+    if(_standalone_basisu_env)
+        add_test(NAME StandaloneAuthoringProcessor COMMAND "${Python3_EXECUTABLE}" -I -B
+            ${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py StandaloneToolBuild)
+        set_tests_properties(StandaloneAuthoringProcessor PROPERTIES
+            LABELS "tools"
+            TIMEOUT 300
+            ENVIRONMENT
+                "LUMINUMBRA_STANDALONE_TOOL_TEST=1;LUMINUMBRA_STANDALONE_CMAKE=${CMAKE_COMMAND};LUMINUMBRA_STANDALONE_CTEST=${CMAKE_CTEST_COMMAND};LUMINUMBRA_STANDALONE_GENERATOR=${CMAKE_GENERATOR};LUMINUMBRA_STANDALONE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};LUMINUMBRA_STANDALONE_C_COMPILER=${CMAKE_C_COMPILER};LUMINUMBRA_STANDALONE_CXX_COMPILER=${CMAKE_CXX_COMPILER};LUMINUMBRA_STANDALONE_BUILD_TYPE=${CMAKE_BUILD_TYPE};LUMINUMBRA_STANDALONE_CONFIG=$<CONFIG>;FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER=${meshoptimizer_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_STB=${stb_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_ENTT=${entt_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=${nlohmann_json_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_GLM=${glm_SOURCE_DIR};${_standalone_basisu_env}")
+    endif()
+endif()
 add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_text_encoding.py)
 set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)

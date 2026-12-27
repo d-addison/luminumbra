@@ -211,6 +211,14 @@ void ReadCurves(const Json& value, ActionClip& row, bool extended) {
         Require(std::abs(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] - 1) < 1e-4f,
                 "pivot needs unit axis");
         pivot.keys = Curve<2>(entry.at("keys"), row);
+        if (!pivot.keys.empty()) {
+            pivot.minValue = pivot.keys.front()[1];
+            pivot.maxValue = pivot.keys.front()[1];
+            for (const auto& key : pivot.keys) {
+                pivot.minValue = std::min(pivot.minValue, key[1]);
+                pivot.maxValue = std::max(pivot.maxValue, key[1]);
+            }
+        }
         row.pivots.push_back(std::move(pivot));
     }
     if (extended) {

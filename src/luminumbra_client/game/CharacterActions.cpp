@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -60,47 +61,96 @@ bool Scheduled(const FigureAction& input, const anim::ActionClip& clip) {
 
 // A retimed release still reaches the authored pose on its caller's hit frame.
 float ScheduledFrame(const ActionCursor& state, const anim::ActionClip& clip) {
-    if (clip.markers.empty()) {
+    if (clip.markers.empty() || state.scheduleCount != clip.markers.size()) {
         return clip.Frame(state.progress);
     }
     float start = 0;
     float frame = static_cast<float>(clip.first);
     for (std::size_t i = 0; i < clip.markers.size(); ++i) {
         const auto next = static_cast<float>(clip.markers[i].frame);
-        if (state.progress == state.times[i]) {
+        const float markerTime = state.schedule[i].time;
+        if (state.progress == markerTime) {
             return next;
         }
-        if (state.progress < state.times[i]) {
-            return std::lerp(frame, next, (state.progress - start) / (state.times[i] - start));
+        if (state.progress < markerTime) {
+            return std::lerp(frame, next, (state.progress - start) / (markerTime - start));
         }
-        start = state.times[i];
+        start = markerTime;
         frame = next;
     }
     return std::lerp(frame, static_cast<float>(clip.last), (state.progress - start) / (1 - start));
 }
 
+// Rebuild the cursor's inline event schedule for `clip`, remapping delivered and deferred
+// flags by marker identity across edited reloads and suppressing newly inserted earlier markers.
+void SyncSchedule(ActionCursor& cursor,
+                  const anim::ActionClip& clip,
+                  const FigureAction& input,
+                  bool sameSequence) {
+    const bool scheduled = Scheduled(input, clip);
+    std::array<App::ScheduledActionMarker, anim::kMaxActionMarkers> next{};
+    const std::size_t count = clip.markers.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& marker = clip.markers[i];
+        auto& dst = next[i];
+        dst.frame = marker.frame;
+        dst.kind = marker.kind;
+        dst.name.Assign(marker.name);
+        dst.time = scheduled ? input.eventTimes[i] : clip.Progress(marker.frame);
+        dst.delivered = false;
+        dst.deferred = false;
+        if (sameSequence) {
+            bool matched = false;
+            for (std::size_t j = 0; j < cursor.scheduleCount; ++j) {
+                if (cursor.schedule[j].Matches(marker)) {
+                    dst.delivered = cursor.schedule[j].delivered;
+                    dst.deferred = cursor.schedule[j].deferred;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched && dst.time <= cursor.furthest) {
+                dst.delivered = true;
+            }
+        }
+    }
+    cursor.schedule = next;
+    cursor.scheduleCount = count;
+}
+
 // Stop at the first crossed contact, including every event on that frame. A later
 // contact (even on a linked action) gets its own picture. These are visual cues only.
-bool Deliver(ActionCursor& cursor,
-             const anim::ActionClip& clip,
-             float progress,
-             App::ActionFrame& output) {
+bool DeliverSchedule(ActionCursor& cursor, float through, App::ActionFrame& output) {
     bool contact = false;
-    while (cursor.delivered < clip.markers.size() && cursor.times[cursor.delivered] <= progress) {
-        const auto& marker = clip.markers[cursor.delivered];
-        if (contact && static_cast<float>(marker.frame) != output.frame) {
-            cursor.closing = progress;
-            break;
+    bool hasDeferred = false;
+    for (std::size_t i = 0; i < cursor.scheduleCount; ++i) {
+        auto& entry = cursor.schedule[i];
+        if (entry.delivered) {
+            continue;
         }
-        if (marker.kind == anim::ActionEvent::Hit) {
+        if (!entry.deferred && entry.time > through) {
+            continue;
+        }
+        if (contact && static_cast<float>(entry.frame) != output.frame) {
+            entry.deferred = true;
+            hasDeferred = true;
+            continue;
+        }
+        if (entry.kind == anim::ActionEvent::Hit) {
             contact = true;
-            output.frame = static_cast<float>(marker.frame);
+            output.frame = static_cast<float>(entry.frame);
         }
-        auto& event = output.events[output.count++];
-        event.sequence = cursor.sequence;
-        event.marker = marker;
-        ++cursor.delivered;
+        if (output.count < output.events.size()) {
+            auto& event = output.events[output.count++];
+            event.sequence = cursor.sequence;
+            event.marker.frame = entry.frame;
+            event.marker.kind = entry.kind;
+            event.marker.name.assign(entry.name.View());
+        }
+        entry.delivered = true;
+        entry.deferred = false;
     }
+    cursor.closing = hasDeferred ? std::max(cursor.closing, through) : -1.0f;
     return contact;
 }
 
@@ -115,20 +165,31 @@ const anim::ActionClip* Select(anim::ActionStyle style,
     auto& output = state.output;
     output.count = 0;
     output.inHand = input ? input->inHand : motion.holding;
-    if (!input && !motion.lying && !cursor.evicted && cursor.current && cursor.closing >= 0) {
-        const auto& old = *cursor.current;
-        const auto* outgoing = set.Find(
-            old.item, old.action, style, old.full && CanPlantAction(motion.speed, false, true));
+    const bool outgoingSkipped =
+        cursor.hidden || (cursor.sequence != 0 && cursor.skippedSequence == cursor.sequence);
+
+    if (!input && !motion.lying && !outgoingSkipped && cursor.currentId.Valid() &&
+        cursor.closing >= 0) {
+        const auto* outgoing =
+            set.Find(cursor.currentId.item.View(),
+                     cursor.currentId.action.View(),
+                     style,
+                     cursor.currentId.full && CanPlantAction(motion.speed, false, true));
         const float close = cursor.closing;
         cursor.closing = -1;
-        if (outgoing && outgoing->markers == old.markers &&
-            Deliver(cursor, *outgoing, close, output)) {
+        if (DeliverSchedule(cursor, close, output) && outgoing) {
+            output.frame = std::clamp(output.frame,
+                                      static_cast<float>(outgoing->first),
+                                      static_cast<float>(outgoing->last));
             contact = true;
             retimedContact = true;
             return outgoing;
         }
-        cursor.current.reset();
-        cursor.queued.reset();
+        if (cursor.closing < 0) {
+            cursor.currentId.Clear();
+            cursor.queuedId.Clear();
+            cursor.ClearSchedule();
+        }
         return nullptr;
     }
     if (!input || !std::isfinite(input->progress) || motion.lying ||
@@ -137,89 +198,115 @@ const anim::ActionClip* Select(anim::ActionStyle style,
         if (input && input->stop == ActionStop::CustodyLost) {
             output.inHand = false;
         }
-        cursor.current.reset();
-        cursor.queued.reset();
-        cursor.closing = -1;
-        cursor.evicted = false;
+        cursor.currentId.Clear();
+        cursor.queuedId.Clear();
+        cursor.ClearSchedule();
+        cursor.skippedSequence = 0;
+        cursor.skippedProgress = 0;
+        cursor.hidden = false;
         return nullptr;
     }
     const auto& id = input->current;
     const bool full = CanPlantAction(motion.speed, motion.lying, input->allowFull);
-    if (!cursor.evicted && cursor.current && (id.sequence > cursor.sequence || !id.sequence)) {
-        cursor.closing = std::max(cursor.closing, input->previousProgress);
-        if (cursor.closing >= 0) {
-            const auto& old = *cursor.current;
-            const auto* outgoing = set.Find(old.item, old.action, style, old.full && full);
-            const float close = cursor.closing;
+
+    // One-shot restoration boundary: handled before closing delivery so no old effect
+    // or pending crossing from before restoration may play.
+    if (input->historical) {
+        cursor.ClearPendingClosing();
+        cursor.skippedSequence = 0;
+        cursor.skippedProgress = 0;
+        cursor.hidden = false;
+        if (!id.sequence) {
+            cursor.currentId.Clear();
+            cursor.queuedId.Clear();
+            cursor.ClearSchedule();
+            return nullptr;
+        }
+    }
+
+    if (!input->historical && !outgoingSkipped && cursor.currentId.Valid() &&
+        (id.sequence > cursor.sequence || !id.sequence)) {
+        const float close = std::max(cursor.closing, input->previousProgress);
+        if (close >= 0) {
+            const auto* outgoing = set.Find(cursor.currentId.item.View(),
+                                            cursor.currentId.action.View(),
+                                            style,
+                                            cursor.currentId.full && full);
             cursor.closing = -1;
-            if (outgoing && outgoing->markers == old.markers &&
-                Deliver(cursor, *outgoing, close, output)) {
+            if (DeliverSchedule(cursor, close, output) && outgoing) {
+                output.frame = std::clamp(output.frame,
+                                          static_cast<float>(outgoing->first),
+                                          static_cast<float>(outgoing->last));
                 contact = true;
                 retimedContact = true;
                 return outgoing;
             }
+            if (cursor.closing < 0 && !id.sequence) {
+                cursor.currentId.Clear();
+                cursor.ClearSchedule();
+            }
         }
     }
     if (!id.sequence || id.sequence < cursor.sequence) {
-        cursor.queued.reset();
+        cursor.queuedId.Clear();
         if (!id.sequence) {
-            cursor.current.reset();
-            cursor.evicted = false;
+            cursor.currentId.Clear();
+            cursor.ClearSchedule();
+            cursor.skippedSequence = 0;
+            cursor.skippedProgress = 0;
+            cursor.hidden = false;
         }
         return nullptr;
     }
-    const auto* queued = cursor.queuedSequence == id.sequence ? cursor.queued.get() : nullptr;
-    const auto* known = id.sequence == cursor.sequence ? cursor.current.get() : queued;
+    const App::CompactActionIdentity* known = nullptr;
+    if (id.sequence == cursor.sequence && cursor.currentId.Valid()) {
+        known = &cursor.currentId;
+    } else if (cursor.queuedId.Valid() && cursor.queuedId.sequence == id.sequence) {
+        known = &cursor.queuedId;
+    }
     const auto* clip = known && id.item.empty() && id.action.empty()
-                           ? set.Find(known->item, known->action, style, full)
+                           ? set.Find(known->item.View(), known->action.View(), style, full)
                            : set.Find(id.item, id.action, style, full);
-    if (!clip || (known && (known->item != clip->item || known->action != clip->action))) {
-        cursor.queued.reset();
+    if (!clip ||
+        (known && (known->item.View() != clip->item || known->action.View() != clip->action))) {
+        cursor.queuedId.Clear();
         return nullptr;
     }
     const bool sameSequence = id.sequence == cursor.sequence;
-    const bool evicted = cursor.evicted;
-    const bool historical = !sameSequence && input->historical;
-    const bool remap = sameSequence && known && known != clip && known->markers != clip->markers;
+    const bool skippedThis = cursor.skippedSequence != 0 && cursor.skippedSequence == id.sequence;
+    const bool wasHidden = cursor.hidden;
+    const float skippedWatermark = cursor.skippedProgress;
     if (!sameSequence) {
         cursor.sequence = id.sequence;
         cursor.furthest = 0;
-        cursor.delivered = 0;
-        cursor.queued.reset();
-        cursor.closing = -1;
+        cursor.ClearSchedule();
+        cursor.queuedId.Clear();
     }
-    cursor.evicted = false;
-    if (cursor.current.get() != clip) {
-        cursor.current = {state.generation, clip};
-    }
-    if (!cursor.queued && input->accepted.sequence > cursor.sequence) {
+    cursor.skippedSequence = 0;
+    cursor.skippedProgress = 0;
+    cursor.hidden = false;
+    cursor.currentId.Assign(clip->item, clip->action, id.sequence, clip->full);
+    if (!cursor.queuedId.Valid() && input->accepted.sequence > cursor.sequence) {
         const auto& next = input->accepted;
         if (const auto* accepted = set.Find(next.item, next.action, style, false)) {
-            cursor.queued = {state.generation, accepted};
-            cursor.queuedSequence = next.sequence;
+            cursor.queuedId.Assign(accepted->item, accepted->action, next.sequence, false);
         }
     }
-    const bool scheduled = Scheduled(*input, *clip);
-    for (std::size_t i = 0; i < clip->markers.size(); ++i) {
-        cursor.times[i] = scheduled ? input->eventTimes[i] : clip->Progress(clip->markers[i].frame);
-    }
+    SyncSchedule(cursor, *clip, *input, sameSequence);
     cursor.progress = std::clamp(input->progress, 0.0f, 1.0f);
     const float scheduledFrame = ScheduledFrame(cursor, *clip);
     output.frame = scheduledFrame;
-    if (historical || (evicted && (sameSequence || cursor.progress > 0)) || remap) {
-        const float history =
-            (historical || evicted) ? std::max(cursor.furthest, cursor.progress) : cursor.furthest;
-        cursor.delivered = 0;
-        cursor.closing = -1;
-        while (cursor.delivered < clip->markers.size() &&
-               cursor.times[cursor.delivered] <= history) {
-            ++cursor.delivered;
-        }
+    if (input->historical) {
+        cursor.SuppressThrough(std::max(cursor.furthest, cursor.progress));
+    } else if (wasHidden && (sameSequence || cursor.progress > 0)) {
+        cursor.SuppressThrough(std::max({cursor.furthest, skippedWatermark, cursor.progress}));
+    } else if (skippedThis) {
+        cursor.SuppressThrough(std::max(cursor.furthest, skippedWatermark));
     }
     cursor.furthest = std::max(cursor.furthest, cursor.progress);
     const float through = std::max(cursor.progress, cursor.closing);
     cursor.closing = -1;
-    contact = Deliver(cursor, *clip, through, output);
+    contact = DeliverSchedule(cursor, through, output);
     retimedContact = contact && std::abs(scheduledFrame - output.frame) > 1e-4f;
     return clip;
 }
@@ -331,6 +418,104 @@ void CarryLinear(const anim::JointPose& origin,
     }
 }
 
+glm::vec3 Translation(const anim::JointPose& pose) {
+    return {pose.translation[0], pose.translation[1], pose.translation[2]};
+}
+
+void StoreTranslation(anim::JointPose& joint, const glm::vec3& t) {
+    joint.translation[0] = t.x;
+    joint.translation[1] = t.y;
+    joint.translation[2] = t.z;
+}
+
+void CarryScale(const anim::JointPose& origin,
+                const anim::JointPose& velocity,
+                float seconds,
+                float weight,
+                anim::JointPose& target) {
+    if (seconds == 0) {
+        std::copy_n(origin.scale, 3, target.scale);
+        return;
+    }
+    for (int c = 0; c < 3; ++c) {
+        const float s = origin.scale[c] + velocity.scale[c] * seconds;
+        target.scale[c] = std::lerp(s, target.scale[c], weight);
+    }
+}
+
+void CaptureBoundaryOffset(const glm::quat& prevParentRot,
+                           const glm::vec3& prevLocal,
+                           const glm::quat& lastParentRot,
+                           const glm::vec3& lastLocal,
+                           float step,
+                           App::BoundaryOffsetCarry& carry) {
+    carry = {};
+    const glm::vec3 lastModel = lastParentRot * lastLocal;
+    const float lastLen = glm::length(lastModel);
+    if (!(lastLen > 1e-6f)) {
+        return;
+    }
+    const glm::vec3 uLast = lastModel / lastLen;
+    carry.direction = {uLast.x, uLast.y, uLast.z};
+    carry.length = lastLen;
+    carry.active = true;
+    if (step > 0.0f) {
+        const glm::vec3 prevModel = prevParentRot * prevLocal;
+        const float prevLen = glm::length(prevModel);
+        if (prevLen > 1e-6f) {
+            carry.lengthRate = (lastLen - prevLen) / step;
+            const glm::vec3 uPrev = prevModel / prevLen;
+            const glm::vec3 cross = glm::cross(uPrev, uLast);
+            const float sinAngle = glm::length(cross);
+            const float cosAngle = std::clamp(glm::dot(uPrev, uLast), -1.0f, 1.0f);
+            if (sinAngle > 1e-6f) {
+                const float angle = std::atan2(sinAngle, cosAngle);
+                const glm::vec3 omega = (cross / sinAngle) * (angle / step);
+                carry.omega = {omega.x, omega.y, omega.z};
+            }
+        }
+    }
+}
+
+glm::vec3 CarryBoundaryOffset(const App::BoundaryOffsetCarry& carry,
+                              const glm::quat& liveParentRot,
+                              const glm::vec3& targetLocal,
+                              float seconds,
+                              float weight) {
+    const glm::vec3 targetModel = liveParentRot * targetLocal;
+    const float targetLen = glm::length(targetModel);
+    if (!carry.active || !(targetLen > 1e-6f)) {
+        return targetLocal;
+    }
+    const glm::vec3 uOrigin(carry.direction[0], carry.direction[1], carry.direction[2]);
+    if (seconds == 0.0f) {
+        return glm::conjugate(liveParentRot) * (uOrigin * carry.length);
+    }
+    glm::vec3 uCarried = uOrigin;
+    const glm::vec3 omega(carry.omega[0], carry.omega[1], carry.omega[2]);
+    const float speed = glm::length(omega);
+    if (speed > 0.0f) {
+        uCarried = glm::normalize(glm::angleAxis(speed * seconds, omega / speed) * uOrigin);
+    }
+    const glm::vec3 uTarget = targetModel / targetLen;
+    const glm::vec3 cross = glm::cross(uCarried, uTarget);
+    const float sinAngle = glm::length(cross);
+    const float cosAngle = std::clamp(glm::dot(uCarried, uTarget), -1.0f, 1.0f);
+    glm::vec3 uBlended = uCarried;
+    if (sinAngle > 1e-6f) {
+        const float angle = std::atan2(sinAngle, cosAngle);
+        uBlended = glm::normalize(glm::angleAxis(weight * angle, cross / sinAngle) * uCarried);
+    } else if (cosAngle < 0.0f) {
+        const glm::vec3 ref = std::abs(uCarried.x) < 0.9f ? glm::vec3(1, 0, 0) : glm::vec3(0, 1, 0);
+        const glm::vec3 ortho = glm::normalize(glm::cross(uCarried, ref));
+        uBlended =
+            glm::normalize(glm::angleAxis(weight * std::numbers::pi_v<float>, ortho) * uCarried);
+    }
+    const float carriedLen = std::max(0.0f, carry.length + carry.lengthRate * seconds);
+    const float blendedLen = std::lerp(carriedLen, targetLen, weight);
+    return glm::conjugate(liveParentRot) * (uBlended * blendedLen);
+}
+
 void ModelRotations(const anim::Skeleton& skeleton, const anim::Pose& local, anim::Pose& model) {
     for (std::size_t j = 0; j < local.joints.size(); ++j) {
         const auto parent = static_cast<std::size_t>(skeleton.joints[j].parentIndex);
@@ -359,21 +544,13 @@ float PivotValue(const ActionCurves& curves, std::size_t index, bool translate) 
     return translate ? curves.pivotMetres[index] : curves.pivotDegrees[index];
 }
 
-std::pair<float, float> PivotRange(const anim::ActionPivot& pivot, float origin, float target) {
-    float lo = std::min({0.0f, origin, target});
-    float hi = std::max({0.0f, origin, target});
-    for (const auto& key : pivot.keys) {
-        lo = std::min(lo, key[1]);
-        hi = std::max(hi, key[1]);
-    }
-    return {lo, hi};
-}
-
 void CaptureCurves(ActionPlayback& state) {
     static_assert(anim::kMaxActionPivots <= 32);
     state.originCurves = {};
     state.curveVelocity = {};
     state.blendPivots = 0;
+    state.blendPivotMin.fill(0.0f);
+    state.blendPivotMax.fill(0.0f);
     for (std::size_t i = 0; i < state.originCurves.camera.size(); ++i) {
         state.originCurves.camera[i] = state.lastCurves.camera[i];
         state.curveVelocity.camera[i] =
@@ -385,6 +562,7 @@ void CaptureCurves(ActionPlayback& state) {
     if (!targetClip) {
         return;
     }
+    const bool toRest = state.output.clip == nullptr;
     for (std::size_t i = 0; i < targetClip->pivots.size(); ++i) {
         const auto& pivot = targetClip->pivots[i];
         const bool tr = pivot.translate;
@@ -399,6 +577,23 @@ void CaptureCurves(ActionPlayback& state) {
                     vel = (orig - PivotValue(state.previousCurves, *prevIdx, tr)) / state.lastStep;
                 }
             }
+            const auto& outgoingPivot = state.lastCurveClip->pivots[*lastIdx];
+            float lo = orig;
+            float hi = orig;
+            if (!pivot.keys.empty()) {
+                lo = std::min(lo, pivot.minValue);
+                hi = std::max(hi, pivot.maxValue);
+            }
+            if (!outgoingPivot.keys.empty()) {
+                lo = std::min(lo, outgoingPivot.minValue);
+                hi = std::max(hi, outgoingPivot.maxValue);
+            }
+            if (toRest || (pivot.keys.empty() && outgoingPivot.keys.empty())) {
+                lo = std::min(lo, 0.0f);
+                hi = std::max(hi, 0.0f);
+            }
+            state.blendPivotMin[i] = lo;
+            state.blendPivotMax[i] = hi;
         }
     }
 }
@@ -426,7 +621,8 @@ void BlendCurves(ActionPlayback& state, float weight) {
         auto& target = tr ? state.output.pivotMetres[i] : state.output.pivotDegrees[i];
         const float origin = PivotValue(state.originCurves, i, tr);
         const float vel = PivotValue(state.curveVelocity, i, tr);
-        const auto [lo, hi] = PivotRange(pivot, origin, target);
+        const float lo = std::min(state.blendPivotMin[i], target);
+        const float hi = std::max(state.blendPivotMax[i], target);
         const float carried = std::clamp(origin + vel * state.elapsed, lo, hi);
         target = std::clamp(std::lerp(carried, target, weight), lo, hi);
     }
@@ -469,6 +665,7 @@ void Transition(ActionPlayback& state,
             }
         }
         for (std::size_t j = 0; j < out.joints.size(); ++j) {
+            state.boundaryOffsets[j] = {};
             if (!state.fading[j]) {
                 continue;
             }
@@ -481,13 +678,21 @@ void Transition(ActionPlayback& state,
                           state.lastStep,
                           state.velocity.joints[j]);
             if (boundary) {
-                // Compensate a non-fading parent (e.g. pelvis returning to gait) in rotation
-                // only, while keeping bone offsets in joint-local space so bone lengths stay fixed.
+                // Compensate a non-fading parent (e.g. tilted pelvis returning to gait)
+                // in model-space rotation and arc-carried offset direction at authored length.
                 StoreRotation(state.origin.joints[j], Rotation(state.scratch.joints[j]));
                 CaptureRotation(Rotation(state.sample.joints[j]),
                                 Rotation(state.scratch.joints[j]),
                                 state.lastStep,
                                 state.velocity.joints[j].rotation);
+                if (parent < j) {
+                    CaptureBoundaryOffset(Rotation(state.sample.joints[parent]),
+                                          Translation(state.previous.joints[j]),
+                                          Rotation(state.scratch.joints[parent]),
+                                          Translation(state.last.joints[j]),
+                                          state.lastStep,
+                                          state.boundaryOffsets[j]);
+                }
             } else {
                 CaptureRotation(Rotation(state.previous.joints[j]),
                                 Rotation(state.last.joints[j]),
@@ -496,10 +701,11 @@ void Transition(ActionPlayback& state,
             }
         }
         if (clip) {
-            for (std::size_t i = cursor.delivered; i < clip->markers.size(); ++i) {
-                if (clip->markers[i].kind == anim::ActionEvent::Hit &&
-                    cursor.times[i] > cursor.progress) {
-                    const float remaining = (cursor.times[i] - cursor.progress) *
+            for (std::size_t i = 0; i < cursor.scheduleCount; ++i) {
+                if (!cursor.schedule[i].delivered &&
+                    cursor.schedule[i].kind == anim::ActionEvent::Hit &&
+                    cursor.schedule[i].time > cursor.progress) {
+                    const float remaining = (cursor.schedule[i].time - cursor.progress) *
                                             static_cast<float>(clip->last - clip->first) /
                                             static_cast<float>(clip->rate);
                     state.duration = std::min(state.duration, remaining);
@@ -534,11 +740,28 @@ void Transition(ActionPlayback& state,
                                                              targetModel);
                 StoreRotation(state.sample.joints[j], blendedModel);
                 StoreRotation(local, glm::normalize(glm::conjugate(parentRot) * blendedModel));
-                const auto rootTranslation = std::to_array(local.translation);
-                CarryLinear(
-                    state.origin.joints[j], state.velocity.joints[j], state.elapsed, weight, local);
-                if (j == root) {
-                    std::ranges::copy(rootTranslation, local.translation);
+                if (j != root && state.boundaryOffsets[j].active) {
+                    StoreTranslation(local,
+                                     CarryBoundaryOffset(state.boundaryOffsets[j],
+                                                         parentRot,
+                                                         Translation(local),
+                                                         state.elapsed,
+                                                         weight));
+                    CarryScale(state.origin.joints[j],
+                               state.velocity.joints[j],
+                               state.elapsed,
+                               weight,
+                               local);
+                } else {
+                    const auto rootTranslation = std::to_array(local.translation);
+                    CarryLinear(state.origin.joints[j],
+                                state.velocity.joints[j],
+                                state.elapsed,
+                                weight,
+                                local);
+                    if (j == root) {
+                        std::ranges::copy(rootTranslation, local.translation);
+                    }
                 }
             } else {
                 if (!ZeroVelocity(state.velocity.joints[j]) ||
@@ -609,6 +832,7 @@ void CharacterFigure::Prepare(App::FigurePlay& play, anim::Pose& out) const {
     }
     state.fading.resize(count);
     state.arcs.resize(count);
+    state.boundaryOffsets.resize(count);
     std::size_t longest = 0;
     for (const auto& clip : m_actions->clips) {
         for (const auto& marker : clip.markers) {

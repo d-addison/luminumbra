@@ -482,6 +482,10 @@ public:
     // Select the presented body for this view. A null frame clears the selection.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    [[nodiscard]] entt::entity selected_body_view() const;
+    [[nodiscard]] std::weak_ptr<const void> lifetime_token() const {
+        return m_lifetime;
+    }
 
     //   (ADDITIVE offscreen render-target redirect for the
     // create-world live preview diorama). When an offscreen target is set, the
@@ -2212,6 +2216,8 @@ private:
         size_t chunk_count = 0;
         bool valid = false;
     } m_terrainCullingCache;
+
+    std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 
 } // namespace Luminumbra::Rendering

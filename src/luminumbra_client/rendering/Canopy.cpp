@@ -2,6 +2,7 @@
 
 #include "ImpostorCoverage.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <nlohmann/json.hpp>
 
@@ -150,8 +151,9 @@ Canopy Canopy::Compile(std::string_view document,
                 continue;
             const auto stem = Id(stemOf.at(roles[j]));
             const auto path = directory / (stem + "_" + std::to_string(i) + ".lmesh");
-            auto payload = MeshLoader::Read(path.string());
-            Require(payload != nullptr, "missing " + path.filename().string());
+            auto payload = MeshLoader::Read(path);
+            Require(payload != nullptr,
+                    "missing " + Filesystem::GenericUtf8PathString(path.filename()));
             // Ignore mutable header bounds. The pinned sphere is checked
             // against every referenced vertex and shared by all roles.
             payload->boundingSphere = glm::vec4(tree.center, tree.radius);

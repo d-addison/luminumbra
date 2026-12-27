@@ -5238,6 +5238,10 @@ void RenderPipeline::select_body_view(entt::entity owner,
     m_gbuffer_pass->select_body_view(owner, std::move(frame), pass);
 }
 
+entt::entity RenderPipeline::selected_body_view() const {
+    return m_gbuffer_pass ? m_gbuffer_pass->selected_body_view() : entt::null;
+}
+
 LodView RenderPipeline::lod_view(const Camera& camera) const {
     const auto projection = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
                                                        static_cast<int>(m_screen_height));

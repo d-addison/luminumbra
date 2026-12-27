@@ -5,6 +5,7 @@
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <algorithm>
 #include <array>
@@ -108,12 +109,12 @@ bool PlayerStandIns::Prepare(const std::filesystem::path& directory, std::string
     // Room for a swung leg and a raised arm.
     if (directory.empty() ||
         !BoxFigure::Write(path, kBind, kParts, {0.0f, kHeight * 0.5f, 0.0f}, 1.4f) ||
-        !anim::LoadSkinnedMeshAsset(path.string(), loaded)) {
+        !anim::LoadSkinnedMeshAsset(path, loaded)) {
         error = "The figure for other players could not be written.";
         return false;
     }
     m_skeleton = anim::BuildSkeleton(loaded);
-    m_mesh = path.string();
+    m_mesh = Filesystem::GenericUtf8PathString(path);
     return true;
 }
 
@@ -174,19 +175,25 @@ void PlayerStandIns::Update(entt::registry& scene,
             return player.key == state.key;
         });
         const auto figure = m_figures ? m_figures->AcquireFigure(state.key) : nullptr;
+        const auto connection = BodyConnection::Of(state);
         if (found == m_players.end()) {
             if (!figure && m_mesh.empty())
                 continue;
             Player player;
             player.key = state.key;
+            player.connection = connection;
             player.before = player.now = Read(state, arms);
-            player.entity = scene.create();
-            scene.emplace<Components::TransformComponent>(player.entity);
-            scene.emplace<Components::SkinnedMeshComponent>(player.entity);
-            scene.emplace<anim::AnimationPlayerComponent>(player.entity);
             Dress(scene, player, figure);
             m_players.push_back(std::move(player));
             found = std::prev(m_players.end());
+        } else if (found->connection != connection) {
+            found->connection = connection;
+            found->before = found->now = Read(state, arms);
+            found->since_tick = 0.0f;
+            found->gesture_left = 0.0f;
+            found->overhead = false;
+            found->stride = 0.0f;
+            found->play = {};
         } else if (found->now.tick != state.tick) {
             found->before = found->now;
             found->now = Read(state, arms);
@@ -194,7 +201,7 @@ void PlayerStandIns::Update(entt::registry& scene,
                 found->before = found->now;
             found->since_tick = 0.0f;
         }
-        if (figure != found->figure) {
+        if (figure != found->binding.Owner() || !found->binding.Owns(scene)) {
             if (!figure && m_mesh.empty())
                 continue;
             Dress(scene, *found, figure);
@@ -204,46 +211,42 @@ void PlayerStandIns::Update(entt::registry& scene,
         auto& play = found->play;
         play.actionSlot = false;
         if (figure && figure->SupportsActions()) {
-            if (!remaining) {
-                play.cursor.evicted = true;
-                play.cursor.current.reset();
-                play.cursor.queued.reset();
-                play.cursor.closing = -1;
-                play.actions.reset();
-            } else {
-                action = m_actions ? m_actions(state.key) : nullptr;
-                const bool stopped =
-                    found->now.flat ||
-                    (action && (!std::isfinite(action->progress) ||
-                                (action->stop != ActionStop::None &&
-                                 !(action->stop == ActionStop::Cancel && action->committed))));
-                const bool active = action && action->current.sequence && !stopped;
-                const bool hasPendingMarkers =
-                    play.cursor.current &&
-                    play.cursor.delivered < play.cursor.current->markers.size();
-                const bool closing =
-                    hasPendingMarkers && !play.cursor.evicted && !stopped &&
-                    (action ? ((!action->current.sequence ||
-                                action->current.sequence > play.cursor.sequence) &&
-                               std::max(play.cursor.closing, action->previousProgress) >= 0)
-                            : play.cursor.closing >= 0);
-                const bool fading =
-                    play.actions && (play.actions->output.clip || play.actions->duration > 0);
-                if (active || closing || fading) {
+            action = m_actions ? m_actions(state.key) : nullptr;
+            const bool stopped =
+                found->now.flat ||
+                (action && (!std::isfinite(action->progress) ||
+                            (action->stop != ActionStop::None &&
+                             !(action->stop == ActionStop::Cancel && action->committed))));
+            const bool historical = action && action->historical;
+            const bool active = action && action->current.sequence &&
+                                action->current.sequence >= play.cursor.sequence && !stopped;
+            const bool hasPendingSchedule = play.cursor.HasUndeliveredSchedule();
+            const bool closing =
+                hasPendingSchedule && !historical && !stopped &&
+                play.cursor.skippedSequence != play.cursor.sequence &&
+                (action ? ((!action->current.sequence ||
+                            action->current.sequence > play.cursor.sequence) &&
+                           std::max(play.cursor.closing, action->previousProgress) >= 0)
+                        : play.cursor.closing >= 0);
+            const bool fading =
+                play.actions && (play.actions->output.clip || play.actions->duration > 0);
+            if (active || closing || fading) {
+                if (remaining) {
                     --remaining;
                     play.actionSlot = true;
                     if (!play.actions) {
-                        auto& model = scene.get<anim::AnimationPlayerComponent>(found->entity);
+                        auto& model =
+                            scene.get<anim::AnimationPlayerComponent>(found->binding.Entity());
                         figure->Prepare(play, model.pose);
                     }
                 } else {
-                    play.cursor.evicted = false;
-                    play.cursor.current.reset();
-                    play.cursor.queued.reset();
-                    play.cursor.closing = -1;
-                    if (play.actions) {
-                        play.actions->ResetTransient();
-                    }
+                    play.cursor.ObserveExcluded(action, found->now.flat);
+                    play.actions.reset();
+                }
+            } else {
+                play.cursor.ObserveExcluded(action, found->now.flat);
+                if (play.actions) {
+                    play.actions->ResetTransient();
                 }
             }
         } else {
@@ -254,11 +257,7 @@ void PlayerStandIns::Update(entt::registry& scene,
         }
         Draw(scene, *found, std::max(0.0f, seconds), tick_seconds, action);
     }
-    std::erase_if(m_players, [&](const Player& player) {
-        if (!player.seen)
-            scene.destroy(player.entity);
-        return !player.seen;
-    });
+    std::erase_if(m_players, [](const Player& player) { return !player.seen; });
     std::size_t retained = 0;
     for (const auto& player : m_players) {
         if (player.play.actions)
@@ -277,12 +276,11 @@ void PlayerStandIns::Update(entt::registry& scene,
 void PlayerStandIns::Dress(entt::registry& scene,
                            Player& player,
                            const std::shared_ptr<const PlayerFigure>& figure) const {
-    auto& mesh = scene.get<Components::SkinnedMeshComponent>(player.entity);
-    mesh.meshPath = figure ? figure->mesh() : m_mesh;
-    mesh.textureSet = figure ? figure->textureSet() : 0;
-    scene.get<anim::AnimationPlayerComponent>(player.entity).skeleton =
-        figure ? &figure->skeleton() : &m_skeleton;
-    player.figure = figure;
+    player.binding.Bind(scene,
+                        figure ? figure->mesh() : m_mesh,
+                        figure ? figure->textureSet() : 0,
+                        figure ? &figure->skeleton() : &m_skeleton,
+                        figure);
     player.play.ResetModel();
 }
 
@@ -297,10 +295,11 @@ void PlayerStandIns::Draw(entt::registry& scene,
 
     const auto& now = player.now;
     auto step = now.feet - player.before.feet;
-    auto& transform = scene.get<Components::TransformComponent>(player.entity);
+    const auto entity = player.binding.Entity();
+    auto& transform = scene.get<Components::TransformComponent>(entity);
     transform.position = player.before.feet + step * share;
     transform.rotation = glm::slerp(player.before.turn, now.turn, share);
-    const PlayerFigure* const figure = player.figure.get();
+    const PlayerFigure* const figure = player.binding.Owner().get();
     transform.scale =
         figure ? glm::vec3(figure->scale()) : glm::vec3(1.0f, now.crouched ? 0.72f : 1.0f, 1.0f);
     // A model lies down in its own clips; the box figure is laid on its front.
@@ -326,9 +325,8 @@ void PlayerStandIns::Draw(entt::registry& scene,
                                              transform.rotation,
                                              now.flat ? 2u : (now.crouched ? 1u : 0u));
         motion.pitch = now.pitch;
-        scene.get<Components::SkinnedMeshComponent>(player.entity).textureSet =
-            figure->textureSet();
-        auto& model = scene.get<anim::AnimationPlayerComponent>(player.entity);
+        scene.get<Components::SkinnedMeshComponent>(entity).textureSet = figure->textureSet();
+        auto& model = scene.get<anim::AnimationPlayerComponent>(entity);
         figure->Pose(motion, seconds, player.play, model.pose);
         anim::ComputeJointPalette(figure->skeleton(), model.pose, model.palette);
         return;
@@ -337,7 +335,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
         moving ? std::fmod(player.stride + speed * seconds / kStep * kPi, 2.0f * kPi) : 0.0f;
     const float swing = std::sin(player.stride) * kFullSwing * std::min(speed / kSwingSpeed, 1.0f);
 
-    auto& box = scene.get<anim::AnimationPlayerComponent>(player.entity);
+    auto& box = scene.get<anim::AnimationPlayerComponent>(entity);
     box.pose = anim::MakeBindPose(m_skeleton);
     Pitch(box.pose, kHead, now.flat ? -0.4f * kPi : -now.pitch);
     Pitch(box.pose, kLegA, swing);

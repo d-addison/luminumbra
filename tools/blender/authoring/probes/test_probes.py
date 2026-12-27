@@ -585,15 +585,38 @@ class ImporterEvidence(unittest.TestCase):
             self.assertTrue(records[name]["exact_repeat"])
         self.assertEqual(records["unknown_required_extension"]["findings"][0]["rule_id"], "extension.unsupported")
 
-    def test_standalone_tool_build_compiles_processor_directly_with_all_sources(self):
-        cmake = (Path(__file__).parent / "tool_build/CMakeLists.txt").read_text(encoding="utf-8")
-        basisu = (Path(__file__).parent / "tool_build/basisu.cmake").read_text(encoding="utf-8")
+    def test_standalone_tool_build_private_basisu_root_and_dependency_staging(self):
+        probes_dir = Path(__file__).parent
+        repo_root = probes_dir.parents[3]
+        cmake = (probes_dir / "tool_build/CMakeLists.txt").read_text(encoding="utf-8")
+        basisu = (probes_dir / "tool_build/basisu.cmake").read_text(encoding="utf-8")
+        builder = (probes_dir / "build_tools.py").read_text(encoding="utf-8")
+        git_lock = dict(
+            line.split("=", 1)
+            for line in (repo_root / "tools/ci/image/git.lock").read_text(encoding="utf-8").splitlines()
+            if "=" in line
+        )
         self.assertNotIn("ExternalProject_Add", cmake)
         self.assertNotIn("LUMINUMBRA_ENGINE_ONLY", cmake)
         self.assertIn("LANGUAGES C CXX", cmake)
         self.assertIn("AuthoringProcessorLinks", cmake)
+        # Never scavenge BasisU sources from another build directory.
+        self.assertNotIn("${ENGINE_SOURCE}/build", basisu)
+        self.assertIn('set(_probe_basisu_root "${CMAKE_BINARY_DIR}/basisu-source-root")', basisu)
+        self.assertIn("init", basisu)
+        self.assertIn("download", basisu)
+        self.assertIn("verify", basisu)
+        self.assertLess(basisu.index("if(LUMINUMBRA_BASISU_PACK)"),
+                        basisu.index("elseif(FETCHCONTENT_FULLY_DISCONNECTED)"))
         self.assertIn("basisu_transcoder", basisu)
         self.assertIn("basisu_encoder", basisu)
+        # build_tools.py stages GLM and JSON consistently with tool_build/CMakeLists.txt and git.lock.
+        self.assertIn(git_lock["glm"], builder)
+        self.assertIn(git_lock["nlohmann_json"], builder)
+        self.assertIn("LUMINUMBRA_BASISU_PACK", builder)
+        self.assertIn("AuthoringProcessorLinks", builder)
+        self.assertIn("nlohmann/json.hpp", cmake)
+        self.assertIn("glm/glm.hpp", cmake)
         for source in (
             "tools/asset_processor.cpp",
             "tools/ActionCompression.cpp",
@@ -624,6 +647,129 @@ class ImporterEvidence(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertIn(source, cmake)
+
+        # Exercise the real dependency_source.py ownership lifecycle against an existing
+        # CMake binary directory (old behavior refuses; private root init + download + verify succeeds).
+        import importlib.util
+        import zlib
+        dep_spec = importlib.util.spec_from_file_location(
+            "_probe_dep_source", repo_root / "tools/ci/dependency_source.py")
+        dep = importlib.util.module_from_spec(dep_spec)
+        dep_spec.loader.exec_module(dep)
+
+        def write_git_object(repo: Path, kind: str, payload: bytes) -> str:
+            raw = f"{kind} {len(payload)}\0".encode("ascii") + payload
+            oid = dep.hashlib.sha1(raw).hexdigest()
+            obj = repo / ".git/objects" / oid[:2] / oid[2:]
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            obj.write_bytes(zlib.compress(raw))
+            return oid
+
+        with tempfile.TemporaryDirectory(prefix="probe-basisu-root-") as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            repo.mkdir()
+            dep.git(repo, "init", "--template=")
+            before, after = b"old\n", b"new\n"
+            blob = write_git_object(repo, "blob", before)
+            tree = write_git_object(repo, "tree", b"100644 file.txt\0" + bytes.fromhex(blob))
+            commit = write_git_object(repo, "commit", (
+                f"tree {tree}\nauthor Fixture <fixture@example.invalid> 1 +0000\n"
+                "committer Fixture <fixture@example.invalid> 1 +0000\n\nfixture\n").encode("ascii"))
+            (repo / ".git/HEAD").write_bytes((commit + "\n").encode("ascii"))
+            dep.git(repo, "pack-objects", "--all", str(root / "offline"))
+            pack, = root.glob("offline-*.pack")
+            change = b"--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n"
+            patch_file = root / "fixture.patch"
+            patch_file.write_bytes(change)
+            pin = dep.BASISU._replace(
+                revision=commit, tree=tree, patch_sha=dep.digest(change), patch_size=len(change),
+                file_count=1, source_bytes=len(before), executable_count=0)
+            manifest = root / "manifest.json"
+            manifest.write_bytes(dep.encoded(dict(
+                schema=1, tree=tree, revision=commit, patch_sha256=pin.patch_sha,
+                source_identity=pin.source_id, file_count=1, pristine_bytes=len(before),
+                patched_bytes=len(after),
+                files={"file.txt": dict(mode="100644", blob=blob, size=len(before),
+                                        patched_size=len(after),
+                                        pristine_sha256=dep.digest(before),
+                                        patched_sha256=dep.digest(after))})))
+            spec = dep.Specification(manifest, patch_file, pin)
+
+            cmake_binary_dir = root / "cmake-build"
+            cmake_binary_dir.mkdir()
+            # Old behavior: downloading directly into already-created CMAKE_BINARY_DIR refuses.
+            with self.assertRaises((dep.Refusal, OSError)):
+                dep.Workspace(cmake_binary_dir, spec).download(pack)
+            with self.assertRaises(dep.Refusal):
+                dep.Workspace(cmake_binary_dir, spec).initialize()
+
+            # New behavior: initialize private root once, then download (pack) and verify.
+            private_root = cmake_binary_dir / "basisu-source-root"
+            workspace = dep.Workspace(private_root, spec)
+            workspace.initialize()
+            workspace.download(pack)
+            workspace.verify()
+            # Re-configure reuses the verified private root even when fully disconnected.
+            workspace.preflight(True)
+            workspace.verify()
+            self.assertEqual((workspace.source / "file.txt").read_bytes(), after)
+
+
+class StandaloneToolBuild(unittest.TestCase):
+    """Clean isolated CMake configure, build and AuthoringProcessorLinks check for CI/queue."""
+
+    def test_clean_isolated_configure_and_authoring_processor_links(self):
+        if os.environ.get("LUMINUMBRA_STANDALONE_TOOL_TEST") != "1":
+            self.skipTest("Set LUMINUMBRA_STANDALONE_TOOL_TEST=1 with isolated dependency paths")
+        probes_dir = Path(__file__).resolve().parent
+        repo_root = probes_dir.parents[3]
+        cmake_bin = os.environ.get("LUMINUMBRA_STANDALONE_CMAKE", "cmake")
+        ctest_bin = os.environ.get("LUMINUMBRA_STANDALONE_CTEST", "ctest")
+        with tempfile.TemporaryDirectory(prefix="standalone-processor-") as tmp:
+            build_dir = Path(tmp).resolve() / "build"
+            cmd = [
+                cmake_bin,
+                "-S", str(probes_dir / "tool_build"),
+                "-B", str(build_dir),
+                f"-DENGINE_SOURCE={repo_root}",
+                f"-DPython3_EXECUTABLE={sys.executable}",
+                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+            ]
+            if os.environ.get("LUMINUMBRA_STANDALONE_GENERATOR"):
+                cmd += ["-G", os.environ["LUMINUMBRA_STANDALONE_GENERATOR"]]
+            if os.environ.get("LUMINUMBRA_STANDALONE_MAKE_PROGRAM"):
+                cmd.append(f"-DCMAKE_MAKE_PROGRAM={os.environ['LUMINUMBRA_STANDALONE_MAKE_PROGRAM']}")
+            if os.environ.get("LUMINUMBRA_STANDALONE_C_COMPILER"):
+                cmd.append(f"-DCMAKE_C_COMPILER={os.environ['LUMINUMBRA_STANDALONE_C_COMPILER']}")
+            if os.environ.get("LUMINUMBRA_STANDALONE_CXX_COMPILER"):
+                cmd.append(f"-DCMAKE_CXX_COMPILER={os.environ['LUMINUMBRA_STANDALONE_CXX_COMPILER']}")
+            if os.environ.get("LUMINUMBRA_STANDALONE_BUILD_TYPE"):
+                cmd.append(f"-DCMAKE_BUILD_TYPE={os.environ['LUMINUMBRA_STANDALONE_BUILD_TYPE']}")
+            config = os.environ.get("LUMINUMBRA_STANDALONE_CONFIG", "")
+            for var in (
+                "FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER",
+                "FETCHCONTENT_SOURCE_DIR_STB",
+                "FETCHCONTENT_SOURCE_DIR_ENTT",
+                "FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON",
+                "FETCHCONTENT_SOURCE_DIR_GLM",
+                "LUMINUMBRA_BASISU_PACK",
+                "BASISU_SOURCE_DIR",
+            ):
+                val = os.environ.get(var, "")
+                if val:
+                    cmd.append(f"-D{var}={Path(val).as_posix()}")
+            build_cmd = [cmake_bin, "--build", str(build_dir), "--target", "asset_processor", "--parallel", "2"]
+            ctest_cmd = [ctest_bin, "--test-dir", str(build_dir), "-R", "^AuthoringProcessorLinks$",
+                         "--output-on-failure"]
+            if config:
+                build_cmd += ["--config", config]
+                ctest_cmd += ["-C", config]
+            for step in (cmd, build_cmd, ctest_cmd):
+                done = subprocess.run(step, capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", timeout=240)
+                self.assertEqual(done.returncode, 0,
+                                 f"command failed: {step}\nSTDOUT:\n{done.stdout}\nSTDERR:\n{done.stderr}")
 
 
 if __name__ == "__main__":

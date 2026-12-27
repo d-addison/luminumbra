@@ -5,6 +5,7 @@
 #include "game/CharacterModels.h"
 #include "game/OwnBody.h"
 #include "luminumbra_common/core/BoundedFile.h"
+#include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "player/BodyView.h"
 
@@ -34,10 +35,21 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 bool process_gltf_checked(const std::string& input_path, const std::string& output_path);
 
 namespace Luminumbra::BodyKitFixture {
 void WriteActionSources(const std::filesystem::path& dir, bool helper);
+void WriteTiltedActionSources(const std::filesystem::path& dir, int axis);
 }
 
 namespace {
@@ -103,16 +115,61 @@ glm::vec3 JointForward(const anim::Skeleton& skeleton, const anim::Pose& pose, s
     return {matrix[8], matrix[9], matrix[10]};
 }
 
-double ThreadNowMicros() {
-#if defined(__linux__) && defined(CLOCK_THREAD_CPUTIME_ID)
+#if defined(_WIN32) && !defined(__CYGWIN__)
+double CalibrateMicrosPerThreadCycle() {
+    double best = 0.0;
+    volatile std::uint64_t sink = 0;
+    for (int trial = 0; trial < 5; ++trial) {
+        ULONG64 c0 = 0;
+        ULONG64 c1 = 0;
+        if (!QueryThreadCycleTime(GetCurrentThread(), &c0)) {
+            return 0.0;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2)) {
+            for (int k = 0; k < 4096; ++k) {
+                sink = sink * 6364136223846793005ULL + 1ULL;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!QueryThreadCycleTime(GetCurrentThread(), &c1) || c1 <= c0) {
+            continue;
+        }
+        const double wallUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        const double ratio = wallUs / static_cast<double>(c1 - c0);
+        if (ratio > 0.0 && (best == 0.0 || ratio < best)) {
+            best = ratio;
+        }
+    }
+    return best;
+}
+#endif
+
+struct ThreadClockSample {
+    double micros = 0.0;
+    bool perThreadCpu = false;
+};
+
+ThreadClockSample ThreadNowMicros() {
+    // Check Win32 first so MinGW-w64 uses sub-nanosecond QueryThreadCycleTime instead of
+    // winpthreads' 15.6 ms GetThreadTimes CLOCK_THREAD_CPUTIME_ID wrapper.
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    static const double kMicrosPerCycle = CalibrateMicrosPerThreadCycle();
+    ULONG64 cycles = 0;
+    if (kMicrosPerCycle > 0.0 && QueryThreadCycleTime(GetCurrentThread(), &cycles)) {
+        return {static_cast<double>(cycles) * kMicrosPerCycle, true};
+    }
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
     timespec ts{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
-        return static_cast<double>(ts.tv_sec) * 1e6 + static_cast<double>(ts.tv_nsec) * 1e-3;
+        return {static_cast<double>(ts.tv_sec) * 1e6 + static_cast<double>(ts.tv_nsec) * 1e-3,
+                true};
     }
 #endif
-    return std::chrono::duration<double, std::micro>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return {std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count(),
+            false};
 }
 
 Json Actions() {
@@ -562,6 +619,12 @@ TEST_F(CharacterActions, LoadsUtf8ActionFilename) {
     EXPECT_NE(utf8Figure->Actions(), nullptr);
     EXPECT_NE(utf8Figure->mesh().find("\xC3\xA9_pack/"), std::string::npos);
     EXPECT_EQ(utf8Figure->mesh().find('\\'), std::string::npos);
+
+    // Extend through actual mesh opening via PathFromUtf8.
+    anim::SkinnedMeshAsset openedMesh;
+    ASSERT_TRUE(anim::LoadSkinnedMeshAsset(Luminumbra::Filesystem::PathFromUtf8(utf8Figure->mesh()),
+                                           openedMesh));
+    EXPECT_EQ(openedMesh.header.jointCount, utf8Figure->skeleton().joints.size());
 }
 
 TEST_F(CharacterActions, NamedSimultaneousContactsAndTranslatingParts) {
@@ -848,10 +911,59 @@ TEST_F(CharacterActions, OwnerAndVisitorHaveIndependentClocksAndAuthoritativeCus
     ASSERT_NE(lateJoin.Action(), nullptr);
     EXPECT_EQ(lateJoin.Action()->count, 0u);
     EXPECT_NEAR(lateJoin.Action()->frame, 36.0f, 1e-5f);
+    input.historical = false;
     input.progress = 0.9f;
     ASSERT_NE(lateJoin.Dress(figure, view, motion, 0.016f), nullptr);
     ASSERT_EQ(lateJoin.Action()->count, 1u);
     EXPECT_EQ(lateJoin.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+}
+
+TEST_F(CharacterActions, SnapshotRestorationDiscardsPendingCrossingsAndSuppressesSameSequence) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    // Restoring an existing sequence from 0.20 to 0.80 with historical=true must suppress
+    // elapsed hit/flame markers even without a sequence change, then deliver later live markers.
+    Player sameSeq;
+    sameSeq.Step(*figure, 0.20f, 0.016f);
+    ASSERT_EQ(sameSeq.play.Action()->count, 1u);
+    EXPECT_EQ(sameSeq.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+    sameSeq.input.historical = true;
+    sameSeq.Step(*figure, 0.80f, 0.016f);
+    EXPECT_EQ(sameSeq.play.Action()->count, 0u);
+    EXPECT_NEAR(sameSeq.play.Action()->frame, 48.0f, 1e-5f);
+    sameSeq.input.historical = false;
+    sameSeq.Step(*figure, 0.90f, 0.016f);
+    ASSERT_EQ(sameSeq.play.Action()->count, 1u);
+    EXPECT_EQ(sameSeq.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+
+    // Restoring across an outgoing sequence with previousProgress=1 must discard closing contacts.
+    Player outgoingToNew;
+    outgoingToNew.Step(*figure, 0.45f, 0.016f);
+    ASSERT_EQ(outgoingToNew.play.Action()->count, 1u);
+    outgoingToNew.input.current = {"tool", "recover", 2};
+    outgoingToNew.input.previousProgress = 1.0f;
+    outgoingToNew.input.historical = true;
+    outgoingToNew.Step(*figure, 0.80f, 0.016f);
+    EXPECT_EQ(outgoingToNew.play.Action()->count, 0u);
+    ASSERT_NE(outgoingToNew.play.Action()->clip, nullptr);
+    EXPECT_EQ(outgoingToNew.play.Action()->clip->name, "return");
+    EXPECT_NEAR(outgoingToNew.play.Action()->frame, 48.0f, 1e-5f);
+    outgoingToNew.input.previousProgress = -1.0f;
+    outgoingToNew.input.historical = false;
+    outgoingToNew.Step(*figure, 0.90f, 0.016f);
+    ASSERT_EQ(outgoingToNew.play.Action()->count, 1u);
+    EXPECT_EQ(outgoingToNew.play.Action()->events[0].sequence, 2u);
+    EXPECT_EQ(outgoingToNew.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+
+    // Restoring to idle with previousProgress=1 or after a held hit discards deferred markers too.
+    Player outgoingToIdle;
+    outgoingToIdle.Step(*figure, 1.0f, 0.016f);
+    ASSERT_EQ(outgoingToIdle.play.Action()->count, 3u);
+    outgoingToIdle.input.current = {};
+    outgoingToIdle.input.previousProgress = 1.0f;
+    outgoingToIdle.input.historical = true;
+    outgoingToIdle.Step(*figure, 0.0f, 0.016f);
+    EXPECT_EQ(outgoingToIdle.play.Action()->count, 0u);
+    EXPECT_EQ(outgoingToIdle.play.Action()->clip, nullptr);
 }
 
 TEST_F(CharacterActions, FirstActionDeliversAllEventsEvenWhenFirstPictureStartsPastMarkers) {
@@ -889,24 +1001,54 @@ TEST_F(CharacterActions, EvictionSuppressesElapsedEventsAcrossSameAndNewSequence
     visitor.Step(*figure, 1.0f, 0.1f);
     ASSERT_EQ(visitor.play.Action()->count, 1u);
 
-    // Evicted after sequence 1, re-admitted mid-way through sequence 5: no replay, no contact snap.
-    visitor.play.cursor.evicted = true;
+    // Idle while excluded never suppresses a fresh action arriving on the admission picture.
+    App::FigureAction idle;
+    visitor.play.cursor.ObserveExcluded(&idle, false);
+    visitor.play.actions.reset();
+    visitor.input.current = {"tool", "chop", 2};
+    visitor.Step(*figure, 0.60f, 0.01f);
+    ASSERT_NE(visitor.play.Action(), nullptr);
+    ASSERT_EQ(visitor.play.Action()->count, 3u);
+    EXPECT_EQ(visitor.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+    EXPECT_EQ(visitor.play.Action()->events[1].marker.kind, anim::ActionEvent::Hit);
+    EXPECT_EQ(visitor.play.Action()->events[2].marker.kind, anim::ActionEvent::Flame);
+
+    // Excluded while sequence 5 reaches 0.80, then corrected back to 0.20 on readmission:
+    // no contact replay when advancing past 0.50, while Link at 0.85 still fires.
+    App::FigureAction excluded;
+    excluded.current = {"tool", "chop", 5};
+    excluded.progress = 0.80f;
+    excluded.accepted = {"tool", "recover", 6};
+    visitor.play.cursor.ObserveExcluded(&excluded, false);
     visitor.play.actions.reset();
     visitor.input.current = {"tool", "chop", 5};
-    visitor.Step(*figure, 0.80f, 0.01f);
+    visitor.input.accepted = {};
+    visitor.Step(*figure, 0.20f, 0.01f);
     ASSERT_NE(visitor.play.Action(), nullptr);
     EXPECT_EQ(visitor.play.Action()->count, 0u);
-    EXPECT_NEAR(visitor.play.Action()->frame, 48.0f, 1e-5f);
+    visitor.Step(*figure, 0.60f, 0.01f);
+    EXPECT_EQ(visitor.play.Action()->count, 0u);
+    EXPECT_NEAR(visitor.play.Action()->frame, 36.0f, 1e-5f);
     visitor.Step(*figure, 0.90f, 0.01f);
     ASSERT_EQ(visitor.play.Action()->count, 1u);
     EXPECT_EQ(visitor.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
 
-    // Evicted mid-sequence on sequence 6 and re-admitted later in the same sequence: no hit replay.
-    visitor.input.current = {"tool", "chop", 6};
+    // Accepted sequence-only follow-up {"", "", 6} survived exclusion and fires fresh markers.
+    visitor.input.current = {"", "", 6};
+    visitor.Step(*figure, 0.60f, 0.01f);
+    ASSERT_NE(visitor.play.Action(), nullptr);
+    ASSERT_NE(visitor.play.Action()->clip, nullptr);
+    EXPECT_EQ(visitor.play.Action()->clip->name, "return");
+    EXPECT_EQ(visitor.play.Action()->count, 3u);
+
+    // Excluded mid-sequence on sequence 7 and readmitted at 0.80: no replay, no contact snap.
+    visitor.input.current = {"tool", "chop", 7};
     visitor.Step(*figure, 0.20f, 0.01f);
     ASSERT_EQ(visitor.play.Action()->count, 1u);
-    EXPECT_EQ(visitor.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
-    visitor.play.cursor.evicted = true;
+    excluded.current = {"tool", "chop", 7};
+    excluded.progress = 0.80f;
+    excluded.accepted = {};
+    visitor.play.cursor.ObserveExcluded(&excluded, false);
     visitor.play.actions.reset();
     visitor.Step(*figure, 0.80f, 0.01f);
     EXPECT_EQ(visitor.play.Action()->count, 0u);
@@ -990,6 +1132,64 @@ TEST_F(CharacterActions, ReloadOnClosingFrameAndNullNextInputDeliverAllDeferredE
     EXPECT_EQ(cancelled.play.Action()->count, 0u);
 }
 
+TEST_F(CharacterActions, EditedMarkerReloadPreservesClosingContactsAndDeferredLinks) {
+    ASSERT_NO_FATAL_FAILURE(Install());
+    const auto reloadWithEarlierSound = [&] {
+        auto document = Json::parse(Bytes(actions));
+        for (auto& row : document["entries"]) {
+            auto& markers = row["markers"];
+            markers.insert(markers.begin() + 1, Json{{"kind", "sound"}, {"frame", 15}});
+        }
+        Write(actions, document);
+        auto pack = Json::parse(Bytes(dir / kCharacterPackFile));
+        pack["roles"]["player"]["actions"]["sha256"] = body::Sha256Hex(Bytes(actions));
+        Write(dir / kCharacterPackFile, pack);
+        std::vector<std::string> errors;
+        if (!models.ReloadPack(dir, errors)) {
+            ADD_FAILURE() << (errors.empty() ? "reload failed" : errors.front());
+            return std::shared_ptr<const CharacterFigure>();
+        }
+        return models.Acquire("fixture", CharacterRole::Player);
+    };
+
+    // Case 1: at progress 0.45, insert an earlier sound in the reloaded pack and close with
+    // previousProgress=1.
+    Player closing;
+    closing.Step(*figure, 0.45f, 0.01f);
+    ASSERT_EQ(closing.play.Action()->count, 1u);
+    EXPECT_EQ(closing.play.Action()->events[0].marker.kind, anim::ActionEvent::Sound);
+
+    // Case 2: hold hit at progress 1.0 (deferring Link), then reload with edited markers.
+    Player deferred;
+    deferred.Step(*figure, 1.0f, 0.01f);
+    ASSERT_EQ(deferred.play.Action()->count, 3u);
+    EXPECT_FLOAT_EQ(deferred.play.Action()->frame, 30.0f);
+
+    const auto edited = reloadWithEarlierSound();
+    ASSERT_NE(edited, nullptr);
+
+    closing.input.current = {};
+    closing.input.previousProgress = 1.0f;
+    closing.Step(*edited, 0.0f, 0.01f);
+    ASSERT_NE(closing.play.Action(), nullptr);
+    ASSERT_EQ(closing.play.Action()->count, 2u);
+    EXPECT_EQ(closing.play.Action()->events[0].marker.kind, anim::ActionEvent::Hit);
+    EXPECT_EQ(closing.play.Action()->events[1].marker.kind, anim::ActionEvent::Flame);
+    EXPECT_FLOAT_EQ(closing.play.Action()->frame, 30.0f);
+
+    closing.motion.action = nullptr;
+    closing.Step(*edited, 0.0f, 0.01f);
+    ASSERT_NE(closing.play.Action(), nullptr);
+    ASSERT_EQ(closing.play.Action()->count, 1u);
+    EXPECT_EQ(closing.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+
+    deferred.motion.action = nullptr;
+    deferred.Step(*edited, 0.0f, 0.01f);
+    ASSERT_NE(deferred.play.Action(), nullptr);
+    ASSERT_EQ(deferred.play.Action()->count, 1u);
+    EXPECT_EQ(deferred.play.Action()->events[0].marker.kind, anim::ActionEvent::Link);
+}
+
 TEST_F(CharacterActions, SingleAcceptedLinkSpansSkippedEventsAndHonoursStops) {
     ASSERT_NO_FATAL_FAILURE(Install());
     Player player;
@@ -1042,12 +1242,12 @@ TEST_F(CharacterActions, SingleAcceptedLinkSpansSkippedEventsAndHonoursStops) {
         player.input.committed = reason != App::ActionStop::Cancel;
         player.input.accepted = {"tool", "chop", 3};
         player.Step(*figure, 0.3f, 0.01f);
-        ASSERT_NE(player.play.cursor.queued, nullptr);
+        ASSERT_TRUE(player.play.cursor.HasQueued());
         player.input.stop = reason;
         player.input.inHand = true;
         player.Step(*figure, 0.4f, 0.01f);
         EXPECT_EQ(linked.clip, nullptr);
-        EXPECT_EQ(player.play.cursor.queued, nullptr);
+        EXPECT_FALSE(player.play.cursor.HasQueued());
         if (reason == App::ActionStop::CustodyLost) {
             EXPECT_FALSE(linked.inHand);
         }
@@ -1305,6 +1505,95 @@ TEST_F(CharacterActions, FullToUpperAndCancelWhileWalkingKeepHeadAndOffHandConti
     }
 }
 
+TEST_F(CharacterActions, TiltedPelvisPitchAndRollTransitionsKeepGripAndHandsContinuous) {
+    for (const int axis : {0, 2}) {
+        SCOPED_TRACE(axis == 0 ? "pitch" : "roll");
+        Luminumbra::BodyKitFixture::WriteTiltedActionSources(dir, axis);
+        Write(dir / "rig.actions_source.json", Actions());
+        ASSERT_TRUE(Import());
+        Json role = {
+            {"kit", manifest.filename().string()},
+            {"actions",
+             {{"file", actions.filename().string()}, {"sha256", body::Sha256Hex(Bytes(actions))}}}};
+        Json pack = {
+            {"schema", kCharacterPackSchema},
+            {"race", "fixture"},
+            {"action_style", "realistic"},
+            {"clip_speeds_m_s", {{"walk", 1.25}, {"jog", 3.6}, {"run", 6}, {"crouch_walk", 1.8}}},
+            {"roles", {{"player", role}}}};
+        Write(dir / kCharacterPackFile, pack);
+        models.Clear();
+        std::vector<std::string> errors;
+        ASSERT_TRUE(models.LoadPack(dir, {}, errors)) << (errors.empty() ? "" : errors.front());
+        const auto loaded = models.Acquire("fixture", CharacterRole::Player);
+        ASSERT_NE(loaded, nullptr);
+        const auto& skeleton = loaded->skeleton();
+        const auto bind = anim::MakeBindPose(skeleton);
+        const auto hips = FindJoint(skeleton, "hips");
+        const auto spine = FindJoint(skeleton, "spine");
+        const auto head = FindJoint(skeleton, "head");
+        const auto handL = FindJoint(skeleton, "hand_l");
+
+        for (const bool cancel : {false, true}) {
+            SCOPED_TRACE(cancel ? "cancel" : "upper");
+            Player player;
+            player.input.allowFull = true;
+            const auto gripPoint = [&](float reach) {
+                return glm::vec3(loaded->HandFrame(player.pose).value() *
+                                 glm::vec4(0, 0, reach, 1));
+            };
+            constexpr float dt = 0.001f;
+            player.Step(*loaded, 0.4f - dt, 0);
+            const auto spineBefore = JointPosition(skeleton, player.pose, spine);
+            const auto handLBefore = JointPosition(skeleton, player.pose, handL);
+            const auto gripBefore = gripPoint(0);
+            const auto tipBefore = gripPoint(1);
+            player.Step(*loaded, 0.4f, dt);
+            // Confirm pelvis is tilted ~30 degrees before the cut.
+            ASSERT_GT(std::abs(player.pose.joints[hips].rotation[axis]), 0.25f);
+            const auto spineAt = JointPosition(skeleton, player.pose, spine);
+            const auto headAt = JointPosition(skeleton, player.pose, head);
+            const auto handLAt = JointPosition(skeleton, player.pose, handL);
+            const auto gripAt = gripPoint(0);
+            const auto tipAt = gripPoint(1);
+            const auto spineSpeed = (spineAt - spineBefore) / dt;
+            const auto handLSpeed = (handLAt - handLBefore) / dt;
+            const auto gripSpeed = (gripAt - gripBefore) / dt;
+            const auto tipSpeed = (tipAt - tipBefore) / dt;
+
+            // Start walking so pelvis snaps immediately back to gait while upper body fades.
+            player.motion.speed = 1.25f;
+            player.input.stop = cancel ? App::ActionStop::Cancel : App::ActionStop::None;
+            player.Step(*loaded, 0.4f, 0);
+            EXPECT_LT(std::abs(player.pose.joints[hips].rotation[axis]), 0.01f);
+            EXPECT_LT(glm::distance(JointPosition(skeleton, player.pose, spine), spineAt), 2e-5f);
+            EXPECT_LT(glm::distance(JointPosition(skeleton, player.pose, head), headAt), 2e-5f);
+            EXPECT_LT(glm::distance(JointPosition(skeleton, player.pose, handL), handLAt), 2e-5f);
+            EXPECT_LT(glm::distance(gripPoint(0), gripAt), 2e-5f);
+            EXPECT_LT(glm::distance(gripPoint(1), tipAt), 2e-5f);
+            AssertBoneLengthsConstant(skeleton, bind, player.pose);
+
+            constexpr float step = 0.0001f;
+            player.Step(*loaded, 0.4f + step, step);
+            EXPECT_LT(glm::distance((JointPosition(skeleton, player.pose, spine) - spineAt) / step,
+                                    spineSpeed),
+                      0.3f);
+            EXPECT_LT(glm::distance((JointPosition(skeleton, player.pose, handL) - handLAt) / step,
+                                    handLSpeed),
+                      0.3f);
+            EXPECT_LT(glm::distance((gripPoint(0) - gripAt) / step, gripSpeed), 0.3f);
+            EXPECT_LT(glm::distance((gripPoint(1) - tipAt) / step, tipSpeed), 0.3f);
+            AssertBoneLengthsConstant(skeleton, bind, player.pose);
+
+            for (int i = 1; i <= 9; ++i) {
+                player.Step(*loaded, 0.4f + static_cast<float>(i) * 0.01f, 0.01f);
+                AssertBoneLengthsConstant(skeleton, bind, player.pose);
+            }
+            EXPECT_EQ(player.play.actions->duration, 0);
+        }
+    }
+}
+
 TEST_F(CharacterActions, CurveTransitionsIsolateUnrelatedPivotsAndClampCameraAndStops) {
     ASSERT_NO_FATAL_FAILURE(Install());
     auto document = Json::parse(Bytes(actions));
@@ -1381,6 +1670,58 @@ TEST_F(CharacterActions, CurveTransitionsIsolateUnrelatedPivotsAndClampCameraAnd
         EXPECT_GE(frame.pivotMetres[1], -1e-6f) << i;
         EXPECT_LE(frame.pivotMetres[1], 0.02f + 1e-6f) << i;
     }
+
+    // Nonzero mechanical stops [10 mm, 20 mm] must never dip below 10 mm during an interruption
+    // between two matching actions on the same item, while cancelling still returns to rest (0).
+    for (auto& row : document["entries"]) {
+        row["item"] = "winch";
+        if (row.at("action") == "crank") {
+            row["pivots"] = {{{"id", "slide"},
+                              {"parent", nullptr},
+                              {"axis", {0, 0, 1}},
+                              {"point_m", {0, 0, 0}},
+                              {"motion", "translate"},
+                              {"keys", {{0, 0.02}, {2, 0.01}, {60, 0.01}}}}};
+        } else {
+            row["action"] = "hold";
+            row["pivots"] = {{{"id", "slide"},
+                              {"parent", nullptr},
+                              {"axis", {0, 0, 1}},
+                              {"point_m", {0, 0, 0}},
+                              {"motion", "translate"},
+                              {"keys", {{0, 0.01}, {60, 0.02}}}}};
+        }
+    }
+    Write(actions, document);
+    pack["roles"]["player"]["actions"]["sha256"] = body::Sha256Hex(Bytes(actions));
+    Write(dir / kCharacterPackFile, pack);
+    errors.clear();
+    ASSERT_TRUE(models.ReloadPack(dir, errors)) << (errors.empty() ? "" : errors.front());
+    const auto nonzero = models.Acquire("fixture", CharacterRole::Player);
+    ASSERT_NE(nonzero, nullptr);
+    const auto* crankClip =
+        nonzero->Actions()->Find("winch", "crank", anim::ActionStyle::Realistic, false);
+    ASSERT_NE(crankClip, nullptr);
+    ASSERT_EQ(crankClip->pivots.size(), 1u);
+    EXPECT_FLOAT_EQ(crankClip->pivots[0].minValue, 0.01f);
+    EXPECT_FLOAT_EQ(crankClip->pivots[0].maxValue, 0.02f);
+
+    Player stopCheck;
+    stopCheck.input.current = {"winch", "crank", 1};
+    stopCheck.Step(*nonzero, 1.0f / 60.0f, 0);
+    stopCheck.Step(*nonzero, 2.0f / 60.0f, 1.0f / 60.0f);
+    ASSERT_NEAR(stopCheck.play.Action()->pivotMetres[0], 0.01f, 1e-6f);
+    stopCheck.input.current = {"winch", "hold", 2};
+    for (int i = 0; i <= 16; ++i) {
+        stopCheck.Step(*nonzero, static_cast<float>(i) * 0.005f, i ? 0.005f : 0.0f);
+        const float value = stopCheck.play.Action()->pivotMetres[0];
+        EXPECT_GE(value, 0.01f - 1e-6f) << i;
+        EXPECT_LE(value, 0.02f + 1e-6f) << i;
+    }
+    stopCheck.input.stop = App::ActionStop::Cancel;
+    stopCheck.Step(*nonzero, 0.08f, 0.0f);
+    stopCheck.Step(*nonzero, 0.08f, 0.1f);
+    EXPECT_NEAR(stopCheck.play.Action()->pivotMetres[0], 0.0f, 1e-6f);
 }
 
 TEST_F(CharacterActions, InterruptingAfterHeldContactCatchUpProducesNoVelocitySpike) {
@@ -1670,6 +2011,33 @@ TEST_F(CharacterActions, ChecksScaledFinalHandAndArticulatedTipAfterGameplayMask
     gait.tracks.push_back(parent);
     EXPECT_FALSE(ActionAccuracy(skeleton, row, candidate, 2, {&gait, 1}));
 
+    // Independent gait phases: compression error occurs ONLY at action time 0.0 while
+    // movement scaling spikes to 2x at gait phase 0.5 (where fmod(0, 1) == 0 has scale 1x).
+    anim::AnimationClip pulsedCandidate = *original;
+    auto pulsedTrans = translation;
+    pulsedTrans.times = {0.0f, 0.2f, 1.0f};
+    pulsedTrans.values = {0.0004f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    pulsedCandidate.tracks.push_back(pulsedTrans);
+    auto pulsedRot = rotation;
+    pulsedRot.times = {0.0f, 0.2f, 1.0f};
+    pulsedRot.values = {0, 0.0007f, 0, 0.99999976f, 0, 0, 0, 1, 0, 0, 0, 1};
+    pulsedCandidate.tracks.push_back(pulsedRot);
+    auto pulsedCounter = pulsedRot;
+    pulsedCounter.jointNameHash = 1;
+    pulsedCounter.values[1] = -0.0007f;
+    pulsedCandidate.tracks.push_back(pulsedCounter);
+    anim::AnimationClip outOfPhaseGait = *original;
+    auto phasedScale = parent;
+    phasedScale.times = {0.0f, 0.5f, 1.0f};
+    phasedScale.values = {1, 1, 1, 2, 2, 2, 1, 1, 1};
+    outOfPhaseGait.tracks.push_back(phasedScale);
+    EXPECT_TRUE(ActionAccuracy(skeleton, row, pulsedCandidate, 2));
+    EXPECT_FALSE(ActionAccuracy(skeleton, row, pulsedCandidate, 2, {&outOfPhaseGait, 1}));
+
+    // Tighter candidate still passes across all independent gait phases.
+    pulsedCandidate.tracks[0].values[0] = 0.0001f;
+    EXPECT_TRUE(ActionAccuracy(skeleton, row, pulsedCandidate, 2, {&outOfPhaseGait, 1}));
+
     // At the largest scale the grip moves opposite to the blade. Smaller figures
     // lose that cancellation, even though every joint remains inside tolerance.
     row.pivots[0] = slide;
@@ -1686,7 +2054,56 @@ TEST_F(CharacterActions, ChecksScaledFinalHandAndArticulatedTipAfterGameplayMask
 
 TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget) {
     ASSERT_NO_FATAL_FAILURE(Install());
+    // Reload with dense multi-pivot curves (16 pivots x 481 keys = 7,696 keys) so
+    // the 10-body blend at frame 120 exercises O(1) cached pivot bounds rather than key scans.
+    {
+        auto document = Json::parse(Bytes(actions));
+        document["schema"] = "luminumbra.actions.v2";
+        Json denseKeys = Json::array();
+        for (int k = 0; k <= 480; ++k) {
+            denseKeys.push_back(Json::array({k, 10.0 + 10.0 * static_cast<double>(k) / 480.0}));
+        }
+        Json denseSlideKeys = Json::array();
+        for (int k = 0; k <= 480; ++k) {
+            denseSlideKeys.push_back(
+                Json::array({k, 0.01 + 0.01 * static_cast<double>(k) / 480.0}));
+        }
+        Json densePivots = Json::array();
+        for (int p = 0; p < 16; ++p) {
+            const bool slide = (p % 2) == 1;
+            densePivots.push_back({{"id", "p_" + std::to_string(p)},
+                                   {"parent", nullptr},
+                                   {"axis", {0, 0, 1}},
+                                   {"point_m", {0, 0.1, 0}},
+                                   {"motion", slide ? "translate" : "rotate"},
+                                   {"keys", slide ? denseSlideKeys : denseKeys}});
+        }
+        for (auto& row : document["entries"]) {
+            row["rate"] = 480;
+            row["first"] = 0;
+            row["last"] = 480;
+            row["markers"] = {{{"frame", 48}, {"kind", "sound"}},
+                              {{"frame", 240}, {"kind", "hit"}},
+                              {{"frame", 240}, {"kind", "flame"}},
+                              {{"frame", 408}, {"kind", "link"}}};
+            row["camera"] = {{0, 0, 0, 0}, {240, 1, 0, 0}, {480, 0, 0, 0}};
+            row["pivots"] = densePivots;
+            row["tip"] = {{"point_m", {0, 0, 0.5}}, {"pivot", nullptr}};
+        }
+        Write(actions, document);
+        auto pack = Json::parse(Bytes(dir / kCharacterPackFile));
+        pack["roles"]["player"]["actions"]["sha256"] = body::Sha256Hex(Bytes(actions));
+        Write(dir / kCharacterPackFile, pack);
+        std::vector<std::string> errors;
+        ASSERT_TRUE(models.ReloadPack(dir, errors)) << (errors.empty() ? "" : errors.front());
+        figure = models.Find("fixture", CharacterRole::Player);
+        ASSERT_NE(figure, nullptr);
+    }
     static_assert(App::kActionBodyBudget == 10);
+    const auto clockProbe = ThreadNowMicros();
+#if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && !defined(__CYGWIN__))
+    EXPECT_TRUE(clockProbe.perThreadCpu);
+#endif
     const auto measure = [&](bool armed) {
         OwnBody owner;
         auto host = std::make_shared<Luminumbra::Rendering::BodyViewFrame>();
@@ -1718,7 +2135,7 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
         {
             Luminumbra::TestSupport::AllocationScope counter;
             for (int i = 0; i < frames; ++i) {
-                const double begin = ThreadNowMicros();
+                const double begin = ThreadNowMicros().micros;
                 const auto start = counter.calls();
                 local.motion.speed = (i % 60 < 30) ? 1.25f : 6.0f;
                 local.input.current.sequence = i < 120 ? 1 : 2;
@@ -1735,7 +2152,7 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
                     anim::ComputeJointPalette(figure->skeleton(), player.pose, palettes[j]);
                     events += player.play.Action()->count;
                 }
-                micros[static_cast<std::size_t>(i)] = ThreadNowMicros() - begin;
+                micros[static_cast<std::size_t>(i)] = ThreadNowMicros().micros - begin;
             }
             allocations = counter.calls();
         }
@@ -1752,14 +2169,20 @@ TEST_F(CharacterActions, TenBodiesIncludeOwnerFrameAndPalettesInThePictureBudget
     };
     const double baseline = measure(false);
     const double equipped = measure(true);
+    RecordProperty("ten_body_clock_mode", clockProbe.perThreadCpu ? "thread_cpu" : "wall_fallback");
     RecordProperty("ten_body_unarmed_p99_us", std::to_string(baseline));
     RecordProperty("ten_body_equipped_p99_us", std::to_string(equipped));
     RecordProperty("ten_body_p99_delta_us", std::to_string(equipped - baseline));
-    EXPECT_LT(equipped, 8200.0);
+    const bool enforceTiming =
+        clockProbe.perThreadCpu ||
+        Luminumbra::Core::ReadEnvironment("LUMINUMBRA_PERF_WORKER").has_value();
+    if (enforceTiming) {
+        EXPECT_LT(equipped, 8200.0);
 #ifdef NDEBUG
-    EXPECT_LE(equipped - baseline, 140.0);
-    EXPECT_LE(equipped, 350.0);
+        EXPECT_LE(equipped - baseline, 140.0);
+        EXPECT_LE(equipped, 350.0);
 #endif
+    }
 }
 
 } // namespace
