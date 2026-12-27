@@ -53,8 +53,10 @@ public:
                                 std::shared_ptr<const SessionSeeds> seeds = {});
     // Names the host's own avatars and removes every later one. A saved world can hold avatars
     // of guests that nobody can return to, because it has no usable record of them.
-    [[nodiscard]] bool
-    AdoptHost(GameSession& session, std::vector<World::PlayerAvatar>& avatars, std::size_t own);
+    [[nodiscard]] bool AdoptHost(GameSession& session,
+                                 std::vector<World::PlayerAvatar>& avatars,
+                                 std::size_t own,
+                                 const SessionRecord* abandoned = nullptr);
     // Takes up the players of a saved world instead: the same avatars, bodies and items. The
     // bodies have their modules already. Changes nothing when the record does not fit them.
     [[nodiscard]] bool AdoptSaved(GameSession& session,
@@ -99,8 +101,11 @@ private:
                                        std::string& error) const;
     [[nodiscard]] bool Change(GameSession& session,
                               std::vector<World::PlayerAvatar>& avatars,
-                              const Net::SessionTickRecord& record);
+                              const Net::SessionTickRecord& record,
+                              bool retry_drops);
 
+    friend class RuntimeCheckpoint;
+    friend class GameSession;
     World::SessionRoster m_roster;
     SessionActions m_actions;
     std::shared_ptr<const luminumbra::game::BipedPolicy> m_policy;

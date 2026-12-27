@@ -140,8 +140,11 @@ struct OpResult {
                                     const ItemStore& store,
                                     const std::string& item_id,
                                     std::uint32_t count);
-[[nodiscard]] Refusal
-Insert(const OpContext& ctx, ItemStore& store, const std::string& item_id, std::uint32_t count);
+[[nodiscard]] Refusal Insert(const OpContext& ctx,
+                             ItemStore& store,
+                             const std::string& item_id,
+                             std::uint32_t count,
+                             ItemState state = {});
 
 // Pure validation: no state change and no event. The mutating verbs call these first, so the
 // context-action list shows exactly what the verb would do.

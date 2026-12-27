@@ -134,6 +134,7 @@ bool GameSession::ReadSavedBodyPlan(const std::filesystem::path& save_directory,
 bool GameSession::ChangeBodyOwners(
     const body::BodyOwnerChange& change,
     const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
+    std::map<std::uint64_t, GroundObject>& released,
     std::string& error) {
     const auto current = m_continuationOptions.body_plan;
     const auto refuse = [&error](const char* reason) {
@@ -149,13 +150,18 @@ bool GameSession::ChangeBodyOwners(
     auto roster = m_bodyRoster;
     auto custody = m_bodyCustody;
     auto participants = m_bodyParticipants;
-    std::vector<GroundObject> dropped;
+    std::map<std::uint64_t, GroundObject> departing;
     for (const auto& key : change.removed) {
+        std::vector<GroundObject> dropped;
         const auto found = std::ranges::find(participants, key, &BodyParticipant::key);
         if (found == participants.end() || found->entity != entt::null ||
             found->slot != body::kNoHostSlot ||
             !body::RemoveBodyOwner(*current->profile, key, roster, custody, dropped))
             return refuse("A departing body cannot be removed.");
+        if (dropped.size() > 1 ||
+            (!dropped.empty() && !departing.emplace(key.id, dropped.front()).second)) {
+            return refuse("A departing body has conflicting grips.");
+        }
         participants.erase(found);
     }
     for (const auto& reset : change.resets) {
@@ -191,18 +197,25 @@ bool GameSession::ChangeBodyOwners(
     auto bipeds = m_bipeds || change.added.empty()
                       ? nullptr
                       : std::make_unique<luminumbra::game::BipedRoster>();
-    // Nothing below can fail for the group. An item that finds no room is lost, as any other
-    // refused drop is, and equally in every world.
+    // Publish each grip to the same disposition as its owner's other inventory.
+    // Discard proposals only after the roster transaction can no longer refuse.
+    for (const auto& key : change.removed) {
+        CancelHandRequests(key);
+    }
+    released = std::move(departing);
     m_continuationOptions.body_plan = std::move(next);
     m_bodyRoster = std::move(roster);
     m_bodyCustody = std::move(custody);
     m_bodyParticipants = std::move(participants);
+    // The last avatar can leave during rehosting, before streaming runs again.
+    // A stationary, unattended host resumes at its origin on the same stream tick.
+    if (change.order.empty() && !change.removed.empty() && !m_ownerMovingAnchor &&
+        !m_ownerWaterSmoke) {
+        m_ownerAnchor = m_ownerOrigin;
+    }
     if (bipeds)
         m_bipeds = std::move(bipeds);
     m_bodyViewOwners.clear();
-    for (const auto& item : dropped)
-        if (m_groundObjects.insert(item) && !ActivateGroundRegion(item))
-            m_groundObjects.erase(item.id);
     error.clear();
     return true;
 }

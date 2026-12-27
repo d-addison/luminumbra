@@ -3,6 +3,7 @@
 
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
+#include "../support/StatefulItems.h"
 
 #include "luminumbra_common/body/IntentLedger.h"
 #include "luminumbra_common/components/PlantComponents.h"
@@ -11,13 +12,17 @@
 #include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/SessionRecord.h"
 #include "luminumbra_common/game/SettledEye.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/Hearths.h"
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -514,12 +519,19 @@ TEST_F(SessionActionsTest, AThrownItemFliesInAnArcAndLandsWhereItWasAimed) {
 }
 
 TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused) {
+    const auto items = Support::StatefulItems();
+    session->SetItems(items);
+    const auto made = session->GetSimulationTickCount();
     const auto at = Ground(101.0f, 102.0f);
-    ASSERT_NE(Drop(at), 0u);
+    const auto id = session->SpawnGroundObject(luminumbra::game::ItemTypeId("berries"), at, 0, 0);
+    ASSERT_NE(id, 0u);
     ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto carried = Support::Value(Hands(1).items.front());
+    EXPECT_EQ(carried.state.made_tick, made);
     ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 107.0f)), Result::Done);
     ASSERT_TRUE(Tick());
     ASSERT_EQ(Thrown().items().size(), 1u);
+    EXPECT_EQ(Thrown().items().front().item.state.made_tick, made);
 
     RuntimeCheckpointReport report;
     std::string checkpoint;
@@ -527,22 +539,26 @@ TEST_F(SessionActionsTest, AThrowGoesOnInACheckpointAndDamagedFlightsAreRefused)
     ASSERT_TRUE(captured) << report.error;
     ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
     SessionPlayers joined;
-    auto copy = RuntimeCheckpoint::Restore(
-        checkpoint,
-        Support::SessionBodyWorld(root.root_string(), jobs, joined, Species()),
-        root.path(),
-        report);
+    auto guest = Support::SessionBodyWorld(root.root_string(), jobs, joined, Species());
+    guest->SetItems(items);
+    auto copy = RuntimeCheckpoint::Restore(checkpoint, std::move(guest), root.path(), report);
     ASSERT_TRUE(copy) << report.error;
     std::string error;
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
     ASSERT_EQ(copy->session().Thrown()->items().size(), 1u);
+    EXPECT_EQ(copy->session().Thrown()->items().front().item.state.made_tick, made);
     for (int i = 0; i < 60; ++i) {
         const auto record = Next();
         ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
         ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
-        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << i;
+        const auto hash = players.Hash(*session);
+        ASSERT_TRUE(hash);
+        ASSERT_EQ(joined.Hash(copy->session()), hash) << i;
     }
     EXPECT_TRUE(copy->session().Thrown()->items().empty());
+    const auto* landed = copy->session().GetGroundObjects().find(id);
+    ASSERT_NE(landed, nullptr);
+    EXPECT_EQ(landed->state.made_tick, made);
     EXPECT_EQ(copy->session().GetGroundObjects().size(), session->GetGroundObjects().size());
 }
 
@@ -622,6 +638,7 @@ TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_EQ(static_cast<int>(Result::NotFood), 13);
     EXPECT_EQ(static_cast<int>(Result::NotOpen), 14);
     EXPECT_EQ(static_cast<int>(Result::NotHungry), 17);
+    EXPECT_EQ(static_cast<int>(Result::Spoiled), 18);
 }
 
 // A swing is body input, see test/common/LiveCombat_test.cpp. The old request must not push too.
@@ -653,6 +670,25 @@ TEST_F(SessionActionsTest, ADamagedActionDoesNothingAndNeverFailsATick) {
     trailing.push_back(0xFF);
     ASSERT_TRUE(Tick({}, {{1, trailing}}));
     EXPECT_EQ(Hands(1).last_result, Result::Done);
+}
+
+TEST_F(SessionActionsTest, EarlierActionRulesHaveADifferentJoinFingerprint) {
+    ASSERT_EQ(SessionActions::kStateVersion, 5u);
+    const auto current = RuntimeCheckpoint::Fingerprint(*session);
+    ASSERT_EQ(session->UnregisterModule("actions"), SessionModuleResult::Ok);
+    SessionModule earlier;
+    earlier.checkpoint =
+        SessionModuleState{.version = 4,
+                           .max_bytes = SessionActions::kMaxStateBytes,
+                           .state = &players,
+                           .capture = [](const void*, std::string&) { return true; },
+                           .restore =
+                               [](void*, std::string_view) {
+                                   return true;
+                               }};
+    ASSERT_EQ(session->RegisterModule("actions", std::move(earlier)), SessionModuleResult::Ok);
+    EXPECT_NE(RuntimeCheckpoint::Fingerprint(*session), current);
+    EXPECT_EQ(kSessionJoinVersion, 7u);
 }
 
 TEST_F(SessionActionsTest, ACheckpointContinuesWithTheSameHands) {
@@ -701,6 +737,262 @@ TEST_F(SessionActionsTest, ACheckpointContinuesWithTheSameHands) {
         << "a world that knows other species cannot continue this one";
 }
 
+TEST_F(SessionActionsTest, AtTheDepartureLimitAPickupCanRecoverAWaitingDrop) {
+    const auto at = Ground(101.0f, 102.0f);
+    const auto first = Drop(at);
+    ASSERT_NE(first, 0u);
+    auto drop = Support::Value(session->TakeGroundObject(first));
+    auto& actions = const_cast<SessionActions&>(players.actions());
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    std::string bytes;
+    actions.Capture(bytes);
+    SessionBytes::PutItem(bytes, drop);
+    for (std::size_t i = 1; i < SessionActions::kMaxOutstanding; ++i) {
+        ASSERT_TRUE(ledger.allocate_persistent_id(drop.id));
+        SessionBytes::PutItem(bytes, drop);
+    }
+    ASSERT_TRUE(actions.Restore(bytes));
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    do {
+        ASSERT_TRUE(ledger.allocate_persistent_id(drop.id));
+    } while (ground.insert(drop));
+    const auto full = ground.size();
+    ASSERT_GT(full, 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    EXPECT_EQ(Support::Value(Hands(1).items.front()).id, first);
+    EXPECT_EQ(ground.size(), full);
+    ASSERT_TRUE(actions.ItemsFit(*session));
+    ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 104.0f)), Result::Done);
+    ASSERT_EQ(Do(2, Kind::PickUp, at), Result::Done);
+    EXPECT_EQ(ground.size(), full - 1);
+    EXPECT_TRUE(actions.ItemsFit(*session));
+}
+
+TEST_F(SessionActionsTest, CustodyFullQueueMakesBoundedProgressWithoutBlockingDeparture) {
+    const auto at = Ground(101.0f, 102.0f);
+    ASSERT_NE(Drop(at), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto carried = Support::Value(Hands(1).items.front());
+    auto& actions = const_cast<SessionActions&>(players.actions());
+    std::string bytes;
+    actions.Capture(bytes);
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    std::vector<std::uint64_t> ids;
+    auto waiting = carried;
+    for (std::size_t i = 0; i < SessionActions::kMaxWaiting; ++i) {
+        ASSERT_TRUE(ledger.allocate_persistent_id(waiting.id));
+        ids.push_back(waiting.id);
+        SessionBytes::PutItem(bytes, waiting);
+    }
+    ASSERT_TRUE(actions.Restore(bytes));
+    ASSERT_TRUE(actions.ItemsFit(*session));
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    auto filler = carried;
+    filler.flags = GroundObject::kSettled;
+    do {
+        ASSERT_TRUE(ledger.allocate_persistent_id(filler.id));
+    } while (ground.insert(filler));
+    const auto full = ground.size();
+    ASSERT_GT(full, 2u);
+    ASSERT_TRUE(players.Apply(*session, avatars, Next({{SessionEventKind::Depart, 1, 1, {}}})));
+    EXPECT_EQ(players.roster().Find(1), nullptr);
+    EXPECT_EQ(actions.Find(1), nullptr);
+    actions.Capture(bytes);
+    ASSERT_EQ(bytes.size(), 12 + (ids.size() + 1) * SessionActions::kItemBytes);
+    std::size_t offset = 12;
+    const auto budget = SessionActions::kRetriesPerTick;
+    ASSERT_LT(budget, ids.size());
+    EXPECT_EQ(SessionBytes::GetItem(bytes, offset).id, ids.at(budget));
+    ASSERT_TRUE(actions.Restore(bytes));
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    // Make space for an object and its spawn notification through player input alone.
+    ASSERT_EQ(Do(2, Kind::PickUp, at), Result::Done);
+    ASSERT_EQ(Do(2, Kind::PickUp, at), Result::Done);
+    ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick());
+    EXPECT_GT(ground.size(), full - 2);
+    ASSERT_TRUE(actions.ItemsFit(*session));
+    actions.Capture(bytes);
+    offset = 12 + SessionActions::kPlayerBytes;
+    ASSERT_LT(bytes.size(), offset + (ids.size() + 1) * SessionActions::kItemBytes);
+    std::vector<std::uint64_t> remaining;
+    while (offset < bytes.size()) {
+        remaining.push_back(SessionBytes::GetItem(bytes, offset).id);
+    }
+    ids.push_back(carried.id);
+    for (const auto id : ids) {
+        const auto held = std::ranges::count_if(Hands(2).items, [&](const auto& slot) {
+            return slot && slot->id == id;
+        });
+        EXPECT_EQ(std::ranges::count(remaining, id) + held + (ground.find(id) != nullptr), 1);
+    }
+}
+
+TEST_F(SessionActionsTest, WaitingDropsDrainEightPerTickInSavedOrder) {
+    auto& actions = const_cast<SessionActions&>(players.actions());
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    auto item = Support::Value(session->TakeGroundObject(Drop(Ground(101.0f, 102.0f))));
+    ASSERT_TRUE(Tick());
+    std::string bytes;
+    actions.Capture(bytes);
+    std::vector<std::uint64_t> ids{item.id};
+    for (std::size_t i = 0; i < SessionActions::kMaxWaiting; ++i) {
+        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+        ids.push_back(item.id);
+    }
+    // The retry cursor can wrap, so sorting by id would change who gets room first.
+    std::rotate(ids.begin(), ids.begin() + 11, ids.end());
+    for (const auto id : ids) {
+        item.id = id;
+        SessionBytes::PutItem(bytes, item);
+    }
+    ASSERT_TRUE(actions.Restore(bytes));
+    const auto& ground = session->GetGroundObjects();
+    const auto before = ground.size();
+    constexpr std::size_t batch = 8;
+    for (std::size_t offset = 0; offset < ids.size(); offset += batch) {
+        ASSERT_TRUE(players.Apply(*session, avatars, Next()));
+        const auto end = std::min(ids.size(), offset + batch);
+        const auto events = session->CaptureGroundNotifications().events;
+        ASSERT_EQ(events.size(), end - offset);
+        for (std::size_t i = offset; i < end; ++i) {
+            const auto& event = events.at(i - offset);
+            EXPECT_EQ(event.topic, "ground.spawned");
+            EXPECT_TRUE(event.payload.starts_with(std::to_string(ids.at(i)) + ","));
+        }
+        ASSERT_EQ(ground.size(), before + end);
+        ASSERT_EQ(actions.WaitingDrops().size(), ids.size() - end);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            EXPECT_EQ(ground.find(ids.at(i)) != nullptr, i < end) << i;
+            if (i >= end) {
+                EXPECT_EQ(actions.WaitingDrops().at(i - end).id, ids.at(i));
+            }
+        }
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+    }
+    EXPECT_TRUE(actions.WaitingDrops().empty());
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(ground.size(), before + ids.size());
+}
+
+TEST_F(SessionActionsTest, CustodyOrphanActionsCannotReplaceCheckpointPlayers) {
+    const auto at = Ground(101.0f, 102.0f);
+    ASSERT_NE(Drop(at), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    auto& actions = const_cast<SessionActions&>(players.actions());
+    std::string bytes;
+    actions.Capture(bytes);
+    bytes.at(12) = 3; // The first player follows the seed digest and player count.
+    ASSERT_TRUE(actions.Restore(bytes));
+    ASSERT_NE(actions.Find(3), nullptr);
+    RuntimeCheckpointReport report;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string checkpoint;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto receiver = Support::SessionBodyWorld(root.root_string(), jobs, joined, Species());
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report));
+    EXPECT_TRUE(joined.roster().entries().empty());
+    EXPECT_EQ(joined.actions().Find(3), nullptr);
+}
+
+TEST_F(SessionActionsTest, MembershipMayKeepActionHistoryButNoVisitorItems) {
+    const auto at = Ground(101.0f, 102.0f);
+    ASSERT_NE(Drop(at), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    SessionRecord record;
+    players.Save(record);
+    std::string error;
+    EXPECT_FALSE(AdmitSessionRecord(EncodeSessionRecord(record, {}), error));
+    EXPECT_NE(error.find("legacy inline session inventory"), std::string::npos);
+    ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 104.0f)), Result::Done);
+    players.Save(record);
+    EXPECT_TRUE(AdmitSessionRecord(EncodeSessionRecord(record, {}), error)) << error;
+}
+
+TEST_F(SessionActionsTest, CustodySavedVisitorAndWaitingIdsMustPrecedeTheAllocator) {
+    const auto at = Ground(101.0f, 102.0f);
+    ASSERT_NE(Drop(at), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
+    ASSERT_TRUE(slot);
+    const auto carried = Support::Value(slot);
+    SessionRecord record;
+    for (const auto& entry : players.roster().entries()) {
+        record.members.members.push_back({.player = entry.player, .epoch = entry.epoch});
+    }
+    slot->id = session->GetActiveRegionLedger().next_persistent_id();
+    const auto future = Support::Value(slot);
+    players.Save(record);
+    SessionPlayers saved;
+    std::string error;
+    EXPECT_FALSE(saved.AdoptSaved(*session, avatars, record, error));
+    slot = carried;
+    players.Save(record);
+    SessionBytes::PutItem(record.actions, future);
+    EXPECT_FALSE(saved.AdoptSaved(*session, avatars, record, error));
+    EXPECT_TRUE(saved.roster().entries().empty());
+    players.Save(record);
+    EXPECT_TRUE(saved.AdoptSaved(*session, avatars, record, error)) << error;
+}
+
+TEST_F(SessionActionsTest, DepartureRetainsAnItemUntilGroundSpaceReturns) {
+    const auto at = Ground(101.0f, 102.0f);
+    Drop(at);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto carried = Support::Value(Hands(1).items.front());
+    // Fill only the store. Remove the temporary objects before advancing the world.
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    const auto before = ground;
+    auto filler = carried;
+    filler.id = 1'000'000;
+    while (ground.insert(filler)) {
+        ++filler.id;
+    }
+    ASSERT_GT(filler.id, 1'000'000u);
+    const auto depart = Next({{SessionEventKind::Depart, 1, 1, {}}});
+    ASSERT_TRUE(players.Apply(*session, avatars, depart));
+    ASSERT_EQ(ground.find(carried.id), nullptr);
+    ASSERT_EQ(players.actions().Find(1), nullptr);
+    std::string bytes;
+    players.actions().Capture(bytes);
+    SessionActions saved;
+    ASSERT_TRUE(saved.RestoreSaved(bytes));
+    ground = before;
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_TRUE(Tick());
+    const auto* returned = ground.find(carried.id);
+    ASSERT_NE(returned, nullptr);
+    EXPECT_EQ(returned->state, carried.state);
+    ASSERT_TRUE(session->TakeGroundObject(carried.id));
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(ground.find(carried.id), nullptr);
+    saved.RetryDrops(*session);
+    EXPECT_NE(ground.find(carried.id), nullptr);
+}
+
+TEST_F(SessionActionsTest, ACheckpointCannotGiveAGroundItemToAVisitorToo) {
+    const auto at = Ground(101.0f, 102.0f);
+    Drop(at);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto held = Support::Value(Hands(1).items.front());
+    ASSERT_TRUE(session->ReturnGroundObject(held));
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto receiver = Support::SessionBodyWorld(root.root_string(), jobs, joined, Species());
+    const auto copy =
+        RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report);
+    EXPECT_FALSE(copy);
+    EXPECT_TRUE(joined.roster().entries().empty());
+    EXPECT_EQ(joined.actions().Find(1), nullptr);
+}
+
 TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     const auto before = players.Hash(*session);
     ASSERT_EQ(Do(1, Kind::Equip, Ground(100.0f, 101.0f), 0), Result::NothingHeld);
@@ -733,11 +1025,15 @@ TEST_F(SessionActionsTest, HandsAreHashedAndDamagedHandsAreRefused) {
     EXPECT_FALSE(hands.Restore(damaged(kSecond, 1))) << "the same player twice";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 12, static_cast<char>(FirstUnknownKind()))))
         << "kind";
-    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::NotHungry) + 1)))
+    EXPECT_FALSE(hands.Restore(damaged(kFirst + 13, static_cast<char>(Result::Spoiled) + 1)))
         << "result";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 26, 4))) << "hand";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 2))) << "item flag";
     EXPECT_FALSE(hands.Restore(damaged(kFirst + 28, 0))) << "an item in an empty place";
+    constexpr auto kState =
+        kFirst + 29 + SessionActions::kItemBytes - Luminumbra::Containers::ItemState::kBytes;
+    EXPECT_FALSE(hands.Restore(damaged(kState, 101))) << "condition exceeds full";
+    EXPECT_FALSE(hands.Restore(damaged(kState + 1, 127))) << "made after pickup";
     auto twice = good;
     twice.replace(kSecond + 28,
                   1 + SessionActions::kItemBytes,
@@ -864,6 +1160,54 @@ protected:
     std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
 };
 
+TEST_F(SessionEatingTest, SavedVisitorItemsMustFitTheWorldBeforeAdoption) {
+    items = Support::StatefulItems();
+    session->SetItems(items);
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "berries"));
+    auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
+    ASSERT_TRUE(slot);
+    const auto item = Support::Value(slot);
+    SessionRecord record;
+    for (const auto& entry : players.roster().entries()) {
+        record.members.members.push_back({.player = entry.player, .epoch = entry.epoch});
+    }
+    SessionPlayers saved;
+    std::string error;
+    const auto restore = [&] {
+        players.Save(record);
+        return saved.AdoptSaved(*session, avatars, record, error);
+    };
+    slot->spawn_tick = session->GetSimulationTickCount() + 1;
+    slot->state.made_tick = slot->spawn_tick;
+    EXPECT_FALSE(restore());
+    slot = item;
+    slot->state = {.condition = 42};
+    EXPECT_FALSE(restore());
+    slot = item;
+    ASSERT_TRUE(session->ReturnGroundObject(item));
+    EXPECT_FALSE(restore());
+    EXPECT_TRUE(saved.roster().entries().empty());
+    EXPECT_EQ(saved.actions().Find(1), nullptr);
+    ASSERT_TRUE(session->TakeGroundObject(item.id));
+    EXPECT_TRUE(restore()) << error;
+}
+
+TEST_F(SessionEatingTest, CompositeIncludesTheVisitorBatchDate) {
+    items = Support::StatefulItems();
+    session->SetItems(items);
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "berries"));
+    const auto parts = Luminumbra::Persistence::AuthorityCaptureParts::Composite;
+    const auto fresh = session->CaptureAuthorityHashes({}, parts);
+    ASSERT_TRUE(fresh.capture);
+    auto& slot = const_cast<SessionHands&>(Hands(1)).items.front();
+    ASSERT_TRUE(slot);
+    ASSERT_GT(slot->state.made_tick, 0u);
+    --slot->state.made_tick;
+    const auto older = session->CaptureAuthorityHashes({}, parts);
+    ASSERT_TRUE(older.capture);
+    EXPECT_NE(fresh.capture->composite, older.capture->composite);
+}
+
 TEST_F(SessionEatingTest, AHungryPlayerEatsWhatItCarriesOnce) {
     EXPECT_EQ(Do(1, Kind::Eat, Eye(1)), Result::NothingHeld);
     ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
@@ -913,6 +1257,18 @@ TEST_F(SessionEatingTest, FoodInTheHandOfTheBodyIsEatenInTheSameTick) {
     EXPECT_NEAR(Food(1), 600'000, 1'000);
 }
 
+TEST_F(SessionEatingTest, CarriedFoodCannotBeEatenAfterItSpoils) {
+    items = Support::StatefulItems();
+    session->SetItems(items);
+    ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
+    ASSERT_NO_FATAL_FAILURE(Carry(1, "berries"));
+    const auto before = Hands(1).items;
+    ASSERT_TRUE(before.front());
+    ASSERT_EQ(Do(1, Kind::Eat, Eye(1)), Result::Spoiled);
+    EXPECT_EQ(Hands(1).items, before);
+    EXPECT_NEAR(Food(1), 200'000, 1'000);
+}
+
 TEST_F(SessionEatingTest, WhatIsNotFoodStaysInTheHand) {
     ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
     const auto stone = std::ranges::find_if(items->Types(), [&](const auto& entry) {
@@ -926,6 +1282,7 @@ TEST_F(SessionEatingTest, WhatIsNotFoodStaysInTheHand) {
 }
 
 TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
+    const auto made = session->GetSimulationTickCount();
     ASSERT_NO_FATAL_FAILURE(Carry(1, "cooked-fish"));
     ASSERT_NO_FATAL_FAILURE(SetFood(1, "0.2"));
     RuntimeCheckpointReport report;
@@ -948,6 +1305,10 @@ TEST_F(SessionEatingTest, ALoadedWorldAndTheLiveOneEatAlike) {
     ASSERT_TRUE(copy) << report.error;
     std::string error;
     ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    const auto* restored = joined.actions().Find(1);
+    ASSERT_NE(restored, nullptr);
+    const auto carried = Support::Value(restored->items.front());
+    EXPECT_EQ(carried.state.made_tick, made);
     for (int i = 0; i < 20; ++i) {
         const auto record = i == 10 ? Next({}, {{1, Input(1, Kind::Eat, Eye(1))}}) : Next();
         ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));

@@ -1,4 +1,5 @@
 #include "RuntimeCheckpoint.h"
+#include "SessionWorld.h"
 
 #include "../ai/CreatureBodyCodec.h"
 #include "../ai/CreaturePersistence.h"
@@ -944,29 +945,28 @@ void ReadCheckpointChunks(CheckpointReader& input,
     }
 }
 
-void RestoreWaterLevels(CheckpointReader& input,
-                        GameSession& session,
-                        RuntimeCheckpointReport& report) {
+using WaterLevels = std::vector<std::pair<ChunkID, std::vector<float>>>;
+
+WaterLevels ReadWaterLevels(CheckpointReader& input, RuntimeCheckpointReport& report) {
+    WaterLevels levels;
     const auto columns = input.count(report.chunks);
     std::optional<ChunkID> previous;
     for (std::size_t index = 0; index < columns; ++index) {
         const auto id = input.number();
         const auto cells = input.count(1024);
-        const auto chunk = session.GetWorldSystem()->find_streamed_chunk(Chunk::decode_id(id));
-        RequireCheckpoint(chunk && chunk->get_id() == id && cells > 0 &&
-                              chunk->water_depth_mm.size() == cells &&
-                              (!previous || id > *previous),
+        RequireCheckpoint(cells > 0 && (!previous || id > *previous),
                           "Invalid checkpoint water column");
         previous = id;
         RequireCheckpoint(cells * sizeof(float) <= Limits::kMaxBytes - report.captured_bytes,
                           "Checkpoint water byte limit");
         report.captured_bytes += cells * sizeof(float);
-        chunk->water_rest_level.resize(cells);
-        for (auto& level : chunk->water_rest_level) {
+        auto& column = levels.emplace_back(id, std::vector<float>(cells)).second;
+        for (auto& level : column) {
             level = std::bit_cast<float>(static_cast<std::uint32_t>(input.number(4)));
             RequireCheckpoint(std::isfinite(level), "Nonfinite checkpoint water level");
         }
     }
+    return levels;
 }
 } // namespace
 
@@ -1052,6 +1052,7 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
         RequireCheckpoint(metadata.at("presetIdentity") ==
                               P::StableChecksum(candidate->m_savedPresetJson),
                           "Checkpoint preset mismatch");
+        std::optional<SessionPlayers> staged;
         auto result = std::unique_ptr<RestoredCheckpointWorld>(new RestoredCheckpointWorld);
         result->m_session = std::move(candidate);
         auto& receiver = *result->m_session;
@@ -1077,46 +1078,71 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
             return GameSession::PrepareWorldState(
                 receiver.CaptureWorldPreparationOptions(), result->m_directory, stop);
         }();
-        if (!receiver.AdoptPreparedWorld(prepared))
-            throw std::runtime_error("Checkpoint adoption refused: " +
-                                     receiver.GetWorldOpenError());
-        const auto* restored = receiver.RestoredOwnerContinuation();
-        RequireCheckpoint(restored && restored->simulation_tick == report.tick &&
-                              receiver.GetSimulationTickCount() == report.tick &&
-                              Boundary(receiver) && Configuration(receiver) == config,
-                          "Checkpoint tick or owner mismatch");
-        RestoreWaterLevels(input, receiver, report);
+        auto water = ReadWaterLevels(input, report);
         auto modules = Modules(receiver, report.not_captured);
+        // These two codecs point into the caller's players, outside the isolated receiver.
+        // Decode into a private copy and publish only after the authority check.
+        auto* players = receiver.m_sessionPlayers;
+        if (players) {
+            staged.emplace(*players);
+            receiver.m_sessionPlayers = &*staged;
+        }
         RequireCheckpoint(input.count(kMaxModules) == modules.size(),
                           "Checkpoint module roster mismatch");
         std::vector<std::string> states;
         states.reserve(modules.size());
-        for (const auto& slot : modules) {
-            const auto& codec = slot.codec;
+        for (auto& slot : modules) {
+            auto& codec = slot.codec;
             RequireCheckpoint(input.field(Commands::Registry::MaxModuleName) == slot.owner,
                               "Checkpoint module roster mismatch");
             RequireCheckpoint(input.number(4) == codec.version && input.field(64) == slot.schedule,
                               "Incompatible checkpoint module: " + slot.owner);
             states.emplace_back(input.field(codec.max_bytes));
             report.captured_bytes += states.back().size();
+            if (players && staged &&
+                (codec.state == &players->m_roster || codec.state == &players->m_actions)) {
+                codec.state = codec.state == &players->m_roster
+                                  ? static_cast<void*>(&staged->m_roster)
+                                  : static_cast<void*>(&staged->m_actions);
+                RequireCheckpoint(codec.restore(codec.state, states.back()),
+                                  "Checkpoint module restore refused: " + slot.owner);
+                codec.restore = nullptr;
+            }
         }
         const auto& components = receiver.RegisteredComponents();
         std::string records;
+        std::vector<ComponentBlock> blocks;
         if (!components.empty()) {
             records = input.field(ComponentRegistry::kMaxBytes);
             report.captured_bytes += records.size();
-            std::vector<ComponentBlock> blocks;
             std::string error;
-            RequireCheckpoint(DecodeComponentBlocks(records, blocks, error) &&
-                                  components.Admit(blocks, error),
-                              "Checkpoint components refused: " + error);
-            components.Restore(receiver.m_registry, blocks);
+            if (!DecodeComponentBlocks(records, blocks, error) ||
+                !components.Admit(blocks, error)) {
+                throw std::runtime_error("Checkpoint components refused: " + error);
+            }
+        }
+        input.end();
+        if (!receiver.AdoptCheckpoint(prepared, std::move(blocks), report.tick)) {
+            throw std::runtime_error("Checkpoint adoption refused: " +
+                                     receiver.GetWorldOpenError());
+        }
+        const auto* restored = receiver.RestoredOwnerContinuation();
+        RequireCheckpoint(restored && restored->simulation_tick == report.tick &&
+                              receiver.GetSimulationTickCount() == report.tick &&
+                              Boundary(receiver) && Configuration(receiver) == config,
+                          "Checkpoint tick or owner mismatch");
+        for (auto& [id, levels] : water) {
+            const auto chunk = receiver.GetWorldSystem()->find_streamed_chunk(Chunk::decode_id(id));
+            RequireCheckpoint(chunk && chunk->get_id() == id &&
+                                  chunk->water_depth_mm.size() == levels.size(),
+                              "Invalid checkpoint water column");
+            chunk->water_rest_level = std::move(levels);
         }
         // The state of a module can name records, such as the props of a running tumble.
         for (std::size_t i = 0; i < modules.size(); ++i) {
             const auto& codec = modules[i].codec;
             std::string checked;
-            RequireCheckpoint(codec.restore(codec.state, states[i]) &&
+            RequireCheckpoint((!codec.restore || codec.restore(codec.state, states[i])) &&
                                   codec.capture(codec.state, checked) && checked == states[i],
                               "Checkpoint module restore refused: " + modules[i].owner);
         }
@@ -1128,7 +1154,6 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                     checked == records,
                 "Checkpoint component restore refused: " + error);
         }
-        input.end();
         receiver.m_replicatedSimulationAnchors = std::move(anchors);
         receiver.m_pendingLocalSimulationAnchor = local;
         receiver.m_traceMoverPrevious = std::move(observers);
@@ -1157,16 +1182,26 @@ RuntimeCheckpoint::Restore(std::string_view bytes,
                                             static_cast<std::uint32_t>(result->m_avatars.size()),
                                             restored->moving_anchor,
                                             restored->water_smoke);
+        if (staged) {
+            std::string reason;
+            if (!staged->BindRestored(receiver, reason)) {
+                throw std::runtime_error("Checkpoint players refused: " + reason);
+            }
+        }
         std::string exact;
         RequireCheckpoint(receiver.CaptureOwnerContinuation(exact) && exact == owners,
                           "Checkpoint physics verification failed");
         const auto verified =
             receiver.CaptureAuthorityHashes({}, P::AuthorityCaptureParts::Composite);
+        receiver.m_sessionPlayers = players;
         RequireCheckpoint(verified.capture.has_value() && verified.capture->composite == hash &&
                               !stop.stop_requested(),
                           "Checkpoint authority verification failed");
         report.authority_hash = hash;
         receiver.m_restoredFrom = result->m_directory;
+        if (players && staged) {
+            *players = std::move(*staged);
+        }
         return result;
     } catch (const std::exception& error) {
         report.error = error.what();

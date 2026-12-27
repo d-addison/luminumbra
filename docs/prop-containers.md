@@ -1,9 +1,9 @@
 # Placeable prop containers {#prop-containers}
 
 Containers give placeable props (chests, jars, baskets, racks, crates) an item
-store. The engine knows item ids, integer counts, per-item mass in grams,
-volume in millilitres and tags. The game builds the engine's `ItemTraitsTable`
-when it loads the item catalogue.
+store. The engine knows item ids, integer counts, condition, batch dates,
+per-item mass in grams, volume in millilitres and tags. The game builds the
+engine's `ItemTraitsTable` when it loads the item catalogue.
 
 The runtime is opt-in. A world with zero container components does no work,
 writes no save member, adds no authority hash bytes and sends no replication
@@ -25,9 +25,28 @@ under `src/luminumbra_common/containers/`.
 ## Catalogue items {#prop-containers-items}
 
 Each catalogue entry requires `mass_g` and `volume_ml` as unsigned 32-bit
-integers per unit. A `farming-seed` weighs 1 g and occupies 1 mL. Items have
-no tags and use `kMaxStackCount` as the per-slot ceiling. The container's
-mass and volume limits still apply to the whole store.
+integers per unit. A `farming-seed` weighs 1 g and occupies 1 mL. Each item
+can set its own `stack` ceiling up to `kMaxStackCount`. The container's mass
+and volume limits apply to the whole store.
+
+The optional `kind` defaults to `plain`. Tools and food require zero payload.
+
+- A `tool` takes one slot and starts at condition 100. Its `tool_action` names
+  the work it serves and `wear_per_use` is an integer from 1 to 100.
+  Optional `repair_material` names another catalogue item. A successful use
+  subtracts wear down to zero. Work speed ranges from half to full speed
+  in equal increments. A worn-out tool stays in the world.
+- A `food` item records the world tick when its batch was made, including
+  tick zero. Raw, cooked and dried `food_state` values require a positive
+  `keep_ticks` duration at 30 ticks per second. When the elapsed ticks reach
+  that duration, the food is spoiled and cannot be eaten. `spoils_into`
+  can name a spoiled catalogue item. Otherwise the same id represents the
+  spoiled batch. Burnt and spoiled states have no further transition.
+
+Freshness is computed on demand. A split copies the date. When two batches
+merge, the receiving stack keeps the older date so adding fresh food can
+never extend the life of an older batch. Any units left in the source keep
+their original date. Picking up or putting down a batch also keeps its date.
 
 Use `ItemDefinition::container_id` for stacks. For names starting with a
 letter, the game replaces each hyphen with an underscore, so `farming-seed`
@@ -102,7 +121,9 @@ names; this slice plays nothing.
 ## Persistence {#prop-containers-persistence}
 
 `SerializeContainerSnapshot` writes the canonical binary form `CTN1`
-(little-endian, ascending identity id, trailing FNV-1a checksum). Zero
+with format version 2 (little-endian, ascending identity id, trailing FNV-1a
+checksum). Each slot stores an unsigned byte of condition and an unsigned
+64-bit batch tick after the count. Older records are refused. Zero
 containers serialize to zero bytes. The same bytes are the canonical state of
 `ContainerAuthorityContributor`, so registering the contributor changes no hash
 until a container exists.
@@ -148,14 +169,12 @@ zero-container world hash goldens are unchanged.
 
 The composite world hash binds the canonical container state through
 `ContainerAuthorityContributor`. An empty registry contributes nothing, so the
-legacy bytes are preserved. `kAuthorityRulesRevision` moved from 18 to 19 for
-active-region sessions only (the scoped bump), so peers and recordings that
-disagree about container rules are refused. Sessions without active regions
-stay at revision 17.
+legacy bytes are preserved. Peers must agree on the authority rules and
+the content digest, which includes the catalogue and its container definitions.
 
 ## Replication {#prop-containers-replication}
 
-`ContainerReplication.h` is a standalone delta codec (`CNR1`). Each container
+`ContainerReplication.h` is a standalone delta codec (`CNR2`). Each container
 carries a `u32` revision that bumps on every authoritative change.
 `BuildContainerDelta` sends records whose revision differs from the client's
 acknowledged revision, sorted by id, under a record budget (default 64) and a
@@ -170,7 +189,7 @@ bytes, never milliseconds.
 Two frame kinds wrap the codec payloads in the usual envelope (type byte, `u32`
 length, payload), each bounded by `kMaxContainerFramePayloadBytes`:
 
-- `ContainerDelta` (server to client) holds the encoded `CNR1` delta, which
+- `ContainerDelta` (server to client) holds the encoded `CNR2` delta, which
   carries the server tick.
 - `ContainerAck` (client to server) holds `CNA1`, the revisions the client has
   applied.

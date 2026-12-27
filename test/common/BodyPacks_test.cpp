@@ -6,12 +6,15 @@
 #include "luminumbra_common/containers/ContainerOps.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
+#include "luminumbra_common/game/SessionInput.h"
+#include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/WorldContainers.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
 
 namespace {
@@ -262,6 +265,73 @@ TEST_F(BodyPacksTest, TheHandJoinsTheLeftPackOnlyWhenThePlaceExpires) {
     EXPECT_EQ(Everything(*session), before);
 }
 
+TEST_F(BodyPacksTest, FullStoresKeepDepartingItemsAndFlights) {
+    const auto* log = Shipped()->FindByContainerId("log");
+    ASSERT_NE(log, nullptr);
+    const auto at = avatars.front().position;
+    const auto spawn = [&] {
+        return session->SpawnGroundObject(log->type, at, log->despawn_after, log->payload);
+    };
+    const auto belt = spawn();
+    ASSERT_NE(belt, 0u);
+    SessionTickRecord pick;
+    pick.tick = session->GetSimulationTickCount() + 1;
+    const auto aim = Support::Value(SessionActionAim(at));
+    const SessionAction action{1, SessionActionKind::PickUp, aim, 0};
+    pick.inputs.push_back({1, JoinSessionInput(action, {})});
+    ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, pick));
+    ASSERT_NE(players.actions().Find(1), nullptr);
+    ASSERT_EQ(Support::Value(players.actions().Find(1)->items.front()).id, belt);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 1));
+    const PackRequest hold{PackAct::Hold, 0, 0, ContainerItemTag("log")};
+    ASSERT_EQ(Do(1, hold), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    const auto grip = Held(1)->id;
+    const auto stack = Shipped()->FindByContainerId("stone")->stack;
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
+        ASSERT_NO_FATAL_FAILURE(Give(1, slot, "stone", stack));
+    ASSERT_NO_FATAL_FAILURE(Give(2, 0, "log", 1));
+    ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 1, 1, {}}}));
+    const auto flight = Support::Value(session->TakeGroundObject(spawn()));
+    auto& thrown = *session->Thrown();
+    ASSERT_TRUE(thrown.Launch(1, flight, {0, -1000, 0}));
+
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    const auto before = ground;
+    auto filler = flight;
+    filler.flags = GroundObject::kSettled;
+    do {
+        ASSERT_TRUE(ledger.allocate_persistent_id(filler.id));
+    } while (ground.insert(filler));
+    ASSERT_EQ(Packs().Use(SessionBodyKey(2), hold), Result::Unavailable);
+    ASSERT_EQ(Place(2, 0).count, 1u);
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    for (std::uint64_t i = 0; i <= ThrownItems::kMaxTicks; ++i)
+        thrown.Step(*session, session->GetSimulationTickCount() + i);
+    ASSERT_EQ(Left(*session).size(), 1u);
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(players.actions().Find(1), nullptr);
+    ASSERT_EQ(session->WaitingDrops().size(), 2u);
+    for (const auto id : {belt, grip}) {
+        EXPECT_EQ(std::ranges::count(session->WaitingDrops(), id, &GroundObject::id), 1);
+        EXPECT_EQ(ground.find(id), nullptr);
+    }
+    ASSERT_TRUE(thrown.Flies(flight.id));
+    EXPECT_EQ(ground.find(flight.id), nullptr);
+    ASSERT_TRUE(players.actions().ItemsFit(*session));
+
+    ground = before;
+    ASSERT_TRUE(Wait(2));
+    EXPECT_TRUE(session->WaitingDrops().empty());
+    EXPECT_TRUE(thrown.items().empty());
+    for (const auto id : {belt, grip, flight.id})
+        EXPECT_NE(ground.find(id), nullptr);
+    const auto counts = Everything(*session);
+    EXPECT_EQ(counts.at("log"), 4u);
+    EXPECT_EQ(counts.at("stone"), BodyPacks::kPlaces * stack);
+}
+
 TEST_F(BodyPacksTest, WhatFindsNoRoomInTheLeftPackLiesOnTheGround) {
     ASSERT_NO_FATAL_FAILURE(Give(1, 0, "log", 1));
     ASSERT_EQ(Do(1, {PackAct::Hold, 0, 0, ContainerItemTag("log")}), Result::Done);
@@ -402,11 +472,11 @@ TEST(BodyPacksRecordTest, ImpossibleRecordsAreRefused) {
     ASSERT_TRUE(codec.encode(codec.state, registry, records));
     ASSERT_EQ(records.size(), 1u);
     std::string reason;
-    EXPECT_TRUE(codec.validate(records, reason)) << reason;
+    EXPECT_TRUE(codec.validate_with_state(codec.state, records, reason)) << reason;
     const auto refused = [&](auto change) {
         auto bad = records;
         change(bad.front());
-        return !codec.validate(bad, reason);
+        return !codec.validate_with_state(codec.state, bad, reason);
     };
     EXPECT_TRUE(refused([](auto& record) { record.entity = 0; }));
     EXPECT_TRUE(refused([](auto& record) { record.bytes.pop_back(); }));
@@ -414,6 +484,7 @@ TEST(BodyPacksRecordTest, ImpossibleRecordsAreRefused) {
     EXPECT_TRUE(refused([](auto& record) { record.bytes[0] = 0; })) << "an item without a count";
     EXPECT_TRUE(refused([](auto& record) { record.bytes[3] = 127; })) << "far too many";
     EXPECT_TRUE(refused([](auto& record) { record.bytes[5] = ' '; })) << "no item name";
+    EXPECT_TRUE(refused([](auto& record) { record.bytes.at(8) = 101; })) << "bad condition";
     pack.slots[0] = {};
     ASSERT_TRUE(packs.Set(1, pack));
     EXPECT_TRUE(packs.All().empty()) << "an empty pack needs no record";

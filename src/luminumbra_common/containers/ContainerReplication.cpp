@@ -4,11 +4,12 @@
 #include "ContainerOps.h"
 
 #include <algorithm>
+#include <string_view>
 
 namespace Luminumbra::Containers {
 namespace {
 using Luminumbra::Components::SimulationIdentityComponent;
-constexpr char kMagic[4] = {'C', 'N', 'R', '1'};
+constexpr std::string_view kMagic = "CNR2";
 constexpr char kAckMagic[4] = {'C', 'N', 'A', '1'};
 
 void PutU(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
@@ -18,8 +19,9 @@ void PutU(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned bytes) {
 
 std::size_t EncodedSize(const ContainerReplState& state) {
     std::size_t size = 8 + 2 + state.definition_id.size() + 1 + 1 + 2 + 4 + 2;
-    for (const auto& stack : state.slots)
-        size += 2 + stack.item_id.size() + 4;
+    for (const auto& stack : state.slots) {
+        size += 2 + stack.item_id.size() + 4 + ItemState::kBytes;
+    }
     return size;
 }
 
@@ -130,6 +132,8 @@ std::vector<std::uint8_t> EncodeContainerDelta(const ContainerDeltaMsg& msg) {
             PutU(out, stack.item_id.size(), 2);
             out.insert(out.end(), stack.item_id.begin(), stack.item_id.end());
             PutU(out, stack.count, 4);
+            PutU(out, stack.state.condition, 1);
+            PutU(out, stack.state.made_tick, 8);
         }
     }
     for (const std::uint64_t id : msg.removed)
@@ -137,7 +141,9 @@ std::vector<std::uint8_t> EncodeContainerDelta(const ContainerDeltaMsg& msg) {
     return out;
 }
 
-bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDeltaMsg& out) {
+bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame,
+                          ContainerDeltaMsg& out,
+                          const ItemTraitsTable* items) {
     if (frame.empty()) {
         out = {};
         return true;
@@ -148,10 +154,10 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDelta
     std::string magic;
     ContainerDeltaMsg msg;
     std::uint64_t changed = 0, removed = 0;
-    if (!in.Str(magic, 4) || magic != std::string(kMagic, 4) || !in.U(msg.server_tick, 8) ||
-        !in.U(changed, 2) || !in.U(removed, 2) || changed + removed == 0 ||
-        changed + removed > kMaxReplRecords)
+    if (!in.Str(magic, 4) || magic != kMagic || !in.U(msg.server_tick, 8) || !in.U(changed, 2) ||
+        !in.U(removed, 2) || changed + removed == 0 || changed + removed > kMaxReplRecords) {
         return false;
+    }
     for (std::uint64_t i = 0; i < changed; ++i) {
         ContainerReplState state;
         std::uint64_t def_len = 0, lid = 0, locked = 0, settle = 0, revision = 0, slots = 0;
@@ -173,6 +179,21 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame, ContainerDelta
                 (item_len != 0 && !IsValidId(stack.item_id)))
                 return false;
             stack.count = static_cast<std::uint32_t>(count);
+            std::uint64_t condition = 0;
+            if (!in.U(condition, 1) || !in.U(stack.state.made_tick, 8)) {
+                return false;
+            }
+            stack.state.condition = static_cast<std::uint8_t>(condition);
+            if (!stack.ValidState() || stack.state.made_tick > msg.server_tick) {
+                return false;
+            }
+            if (items && !stack.empty()) {
+                const auto* traits = items->Find(stack.item_id);
+                if (!traits || stack.count > traits->max_stack ||
+                    !stack.state.Fits(traits->state_kind)) {
+                    return false;
+                }
+            }
         }
         msg.changed.push_back(std::move(state));
     }

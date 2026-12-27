@@ -63,8 +63,8 @@ protected:
         jobs.startup(1);
     }
 
-    std::unique_ptr<GameSession> Fresh(SessionPlayers& players) {
-        return Support::SessionBodyWorld(root.root_string(), jobs, players);
+    std::unique_ptr<GameSession> Fresh(SessionPlayers& players, bool persistent = false) {
+        return Support::SessionBodyWorld(root.root_string(), jobs, players, {}, {}, persistent);
     }
 
     std::unique_ptr<GameSession> FoliageSource(const Support::HeadlessRoot& directory,

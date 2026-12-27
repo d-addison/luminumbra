@@ -14,7 +14,9 @@
 
 namespace Luminumbra::world {
 namespace {
-constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kVersion = 2;
+// The saved inventory layout is independent of the checkpoint's simulation rules.
+constexpr std::uint32_t kInventoryVersion = 3;
 constexpr std::size_t kMemberBytes = 8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential> +
                                      std::tuple_size_v<Net::SessionIdentity> + 4;
 constexpr std::size_t kMaxBytes = 4 + 8 + 4 + 8 + 4 + Net::kMaxSessionPlayers * kMemberBytes + 4 +
@@ -103,6 +105,17 @@ std::optional<std::string> FromHex(std::string_view text) {
     return bytes;
 }
 
+std::string Finish(std::string bytes) {
+    Put(bytes, Digest(bytes));
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const char byte : bytes) {
+        text += kDigits[static_cast<std::uint8_t>(byte) >> 4];
+        text += kDigits[static_cast<std::uint8_t>(byte) & 15];
+    }
+    return text;
+}
+
 bool ReadMembers(Reader& in, Net::SessionSavedMembers& members) {
     std::uint32_t count = 0;
     if (!in.Get(members.next_player) || !in.Get(count) || count > Net::kMaxSessionPlayers)
@@ -157,43 +170,105 @@ std::string EncodeSessionRecord(const SessionRecord& record, const Net::SessionC
         Put(bytes, static_cast<std::uint32_t>(part->size()));
         bytes += *part;
     }
-    Put(bytes, Digest(bytes));
-    std::string text;
-    text.reserve(bytes.size() * 2);
-    for (const char byte : bytes) {
-        text += kDigits[static_cast<std::uint8_t>(byte) >> 4];
-        text += kDigits[static_cast<std::uint8_t>(byte) & 15];
-    }
-    return text;
+    return Finish(std::move(bytes));
 }
 
-SessionRecordStatus DecodeSessionRecord(std::string_view text,
-                                        const Net::SessionCredential& secret,
-                                        SessionRecord& record) {
+std::string EncodeSessionInventory(const SessionRecord& record) {
+    if (record.roster.empty() || record.roster.size() > World::SessionRoster::kMaxStateBytes ||
+        record.actions.empty() || record.actions.size() > SessionActions::kMaxStateBytes) {
+        return {};
+    }
+    std::string bytes;
+    Put(bytes, kInventoryVersion);
+    Put(bytes, static_cast<std::uint32_t>(record.roster.size()));
+    bytes += record.roster;
+    Put(bytes, static_cast<std::uint32_t>(record.actions.size()));
+    bytes += record.actions;
+    return Finish(std::move(bytes));
+}
+
+bool DecodeSessionInventory(std::string_view text, SessionRecord& record) {
     const auto bytes = FromHex(text);
-    if (!bytes || bytes->size() < 8)
-        return SessionRecordStatus::Damaged;
+    if (!bytes || bytes->size() < 8) {
+        return false;
+    }
+    Reader in(*bytes);
+    std::uint32_t version = 0;
+    std::uint64_t digest = 0;
+    SessionRecord inventory;
+    if (!in.Get(version) || version != kInventoryVersion ||
+        !in.Text(World::SessionRoster::kMaxStateBytes, inventory.roster) ||
+        !in.Text(SessionActions::kMaxStateBytes, inventory.actions) || inventory.roster.empty() ||
+        inventory.actions.empty() || !in.Get(digest) || !in.done() ||
+        digest != Digest(std::string_view(*bytes).substr(0, bytes->size() - 8))) {
+        return false;
+    }
+    record = std::move(inventory);
+    return true;
+}
+
+namespace {
+bool ReadRecord(std::string_view text, SessionRecord& next, std::array<std::uint8_t, 8>& host) {
+    const auto bytes = FromHex(text);
+    if (!bytes || bytes->size() < 8) {
+        return false;
+    }
     const auto body = std::string_view(*bytes).substr(0, bytes->size() - 8);
     std::uint64_t digest = 0;
     Reader tail(std::string_view(*bytes).substr(body.size()));
-    if (!tail.Get(digest) || digest != Digest(body))
-        return SessionRecordStatus::Damaged;
+    if (!tail.Get(digest) || digest != Digest(body)) {
+        return false;
+    }
 
     Reader in(body);
     std::uint32_t version = 0;
     std::string_view mark;
-    if (!in.Get(version) || version != kVersion || !in.Take(8, mark))
-        return SessionRecordStatus::Damaged;
-    const auto own_mark = HostMark(secret);
-    if (!std::equal(mark.begin(), mark.end(), own_mark.begin(), [](char a, std::uint8_t b) {
-            return static_cast<std::uint8_t>(a) == b;
-        }))
-        return SessionRecordStatus::OtherHost;
+    if (!in.Get(version) || version != kVersion || !in.Take(host.size(), mark)) {
+        return false;
+    }
+    std::ranges::transform(mark, host.begin(), [](char byte) {
+        return static_cast<std::uint8_t>(byte);
+    });
+    return in.Get(next.own) && ReadMembers(in, next.members) &&
+           in.Text(World::SessionRoster::kMaxStateBytes, next.roster) &&
+           in.Text(SessionActions::kMaxStateBytes, next.actions) && in.done();
+}
+} // namespace
+
+bool AdmitSessionRecord(std::string_view text, std::string& error, bool adopting_players) {
+    SessionRecord record;
+    std::array<std::uint8_t, 8> mark{};
+    SessionActions actions;
+    if (!ReadRecord(text, record, mark) ||
+        (!record.actions.empty() && !actions.RestoreSaved(record.actions))) {
+        error = "The saved record of the session players is damaged";
+        return false;
+    }
+    // Current hosts can still write action history here when nobody carries anything.
+    if (!adopting_players && actions.HasItems()) {
+        error = "This save contains legacy inline session inventory and needs host adoption.";
+        return false;
+    }
+    return true;
+}
+
+SessionRecordStatus DecodeSessionRecord(std::string_view text,
+                                        const Net::SessionCredential& secret,
+                                        SessionRecord& record,
+                                        SessionRecord* abandoned) {
     SessionRecord next;
-    if (!in.Get(next.own) || !ReadMembers(in, next.members) ||
-        !in.Text(World::SessionRoster::kMaxStateBytes, next.roster) ||
-        !in.Text(SessionActions::kMaxStateBytes, next.actions) || !in.done())
+    std::array<std::uint8_t, 8> mark{};
+    if (!ReadRecord(text, next, mark)) {
         return SessionRecordStatus::Damaged;
+    }
+    if (mark != HostMark(secret)) {
+        if (abandoned) {
+            *abandoned = {};
+            abandoned->roster = std::move(next.roster);
+            abandoned->actions = std::move(next.actions);
+        }
+        return SessionRecordStatus::OtherHost;
+    }
     record = std::move(next);
     return SessionRecordStatus::Ok;
 }

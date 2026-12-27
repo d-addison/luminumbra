@@ -225,10 +225,11 @@ needs no installed bundle. Admission without a parts library refuses every
 render reference. The developer [kit browser](@ref developer-kit-browser)
 uses the same join to place a selected prop.
 
-Four more fields of an item are optional. `sound` names its physical material, `fallback`
+An item can also carry optional fields. `sound` names its physical material, `fallback`
 names how it looks while no model is installed, `food_milli` (1 to 1000) is the food that
 eating it gives, in thousandths of a full stomach, and `stack` is how many of it share one
-place of a pack or a container (without it, there is no practical limit).
+place of a pack or a container. See [Catalogue items](@ref prop-containers-items)
+for the rules on tool wear, food storage and stacking.
 
 ## Session kit residency {#parts-kit-residency}
 

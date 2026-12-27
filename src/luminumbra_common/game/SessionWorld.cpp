@@ -11,7 +11,6 @@
 #include "../systems/SHIELD_WorldSystem.h"
 #include "../world/BodyPacks.h"
 #include "../world/Chunk.h"
-#include "../world/LooseProps.h"
 #include "../world/TerrainSpawn.h"
 #include "BipedRoster.h"
 
@@ -101,8 +100,17 @@ bool SessionPlayers::Register(GameSession& session,
         return false;
     m_policy = std::move(policy);
     m_actions.SetSeeds(std::move(seeds));
+    auto module = StateModule(m_actions);
+    module.state = this;
+    module.start = [](void* state, GameSession& world, ModuleRegistry&) noexcept {
+        world.m_sessionPlayers = static_cast<SessionPlayers*>(state);
+        return true;
+    };
+    module.stop = [](void*, GameSession& world) noexcept {
+        world.m_sessionPlayers = nullptr;
+    };
     return session.RegisterModule("players", StateModule(m_roster)) == SessionModuleResult::Ok &&
-           session.RegisterModule("actions", StateModule(m_actions)) == SessionModuleResult::Ok;
+           session.RegisterModule("actions", std::move(module)) == SessionModuleResult::Ok;
 }
 
 void SessionPlayers::SetRaces(std::shared_ptr<const luminumbra::game::RaceBodies> races) {
@@ -120,40 +128,76 @@ void SessionPlayers::SetHostCharacter(std::string character) {
 
 bool SessionPlayers::AdoptHost(GameSession& session,
                                std::vector<World::PlayerAvatar>& avatars,
-                               std::size_t own) {
+                               std::size_t own,
+                               const SessionRecord* abandoned) {
     const auto plan = session.BodyPlan();
-    if (!m_roster.entries().empty() || avatars.size() < own ||
+    if (!m_roster.entries().empty() || m_actions.HasItems() || avatars.size() < own ||
         avatars.size() > Net::kMaxSessionPlayers || !plan || plan->avatars.size() != avatars.size())
         return false;
+    // Build the replacement privately. A refused roster must not publish any
+    // recovered slots or leave them available to a second adoption attempt.
+    auto staged = *this;
+    SessionActions recovered;
+    if (abandoned) {
+        World::SessionRoster previous;
+        if (!previous.Restore(abandoned->roster) || !BodiesMatch(session, previous) ||
+            !recovered.RestoreSaved(abandoned->actions) || !recovered.OwnersFit(previous) ||
+            !recovered.ItemsFit(session)) {
+            return false;
+        }
+        staged.m_actions.m_waiting = std::move(recovered.m_waiting);
+    }
     Net::SessionTickRecord record;
     record.tick = session.GetSimulationTickCount() + 1;
     for (std::size_t i = 0; i < avatars.size(); ++i) {
-        // A later avatar only needs a name until it departs below.
-        if (!m_roster.Adopt(i + 1,
-                            static_cast<std::uint32_t>(i),
-                            plan->avatars[i],
-                            i < own ? Admit(m_host_character) : std::string{}) ||
-            (i < own && plan->avatars[i] != World::SessionBodyKey(i + 1)))
+        const auto& key = plan->avatars.at(i);
+        const auto player = i + 1;
+        if ((i < own && key != World::SessionBodyKey(player)) ||
+            !staged.m_roster.Adopt(player,
+                                   static_cast<std::uint32_t>(i),
+                                   key,
+                                   i < own ? Admit(m_host_character) : std::string{})) {
             return false;
-        if (i >= own)
-            record.events.push_back({Net::SessionEventKind::Depart, i + 1, 0, {}});
+        }
+        const auto* hands = recovered.Find(key.id);
+        if (i >= own) {
+            // Give the old visitor a temporary name for the usual departure path.
+            if (hands) {
+                staged.m_actions.m_players.emplace(player, *hands);
+            }
+            record.events.push_back({Net::SessionEventKind::Depart, player, 0, {}});
+        } else if (hands) {
+            // This body stays. Its previous input history cannot follow it.
+            for (const auto& slot : hands->items) {
+                if (slot) {
+                    staged.m_actions.QueueDrop(*slot, avatars.at(i).position);
+                }
+            }
+        }
     }
     if (!record.events.empty()) {
-        if (!Change(session, avatars, record))
+        if (!staged.Change(session, avatars, record, false)) {
             return false;
+        }
     } else {
         session.ConfigureOwnerContinuation(
             avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     }
+    m_actions = std::move(staged.m_actions);
+    m_roster = std::move(staged.m_roster);
     // Players that join get the next numbers. None may find the pack of somebody from before.
-    if (auto* const packs = session.Packs(); packs && !avatars.empty()) {
+    if (auto* const packs = session.Packs()) {
+        const auto position =
+            avatars.empty() ? session.GetMetadata().spawnPoint : avatars.front().position;
         std::vector<std::uint64_t> strangers;
-        for (const auto& pack : packs->All())
-            if (std::ranges::none_of(m_roster.entries(),
-                                     [&](const auto& entry) { return entry.body.id == pack.body; }))
+        for (const auto& pack : packs->All()) {
+            if (!m_roster.Find(pack.body)) {
                 strangers.push_back(pack.body);
-        for (const auto body : strangers)
-            packs->PutDown(body, avatars.front().position);
+            }
+        }
+        for (const auto body : strangers) {
+            packs->PutDown(body, position);
+        }
     }
     return true;
 }
@@ -165,8 +209,11 @@ bool SessionPlayers::BodiesMatch(GameSession& session, const World::SessionRoste
            session.BodyRoster().size() == entries.size() &&
            std::ranges::all_of(entries, [&](const auto& entry) {
                const auto* body = session.BodyRoster().Find(entry.body);
-               return plan->avatars[entry.avatar] == entry.body && body &&
-                      (entry.epoch == 0 || body->ledger.state().session_epoch == entry.epoch);
+               return entry.avatar < plan->avatars.size() &&
+                      entry.body == World::SessionBodyKey(entry.player) &&
+                      plan->avatars.at(entry.avatar) == entry.body && body &&
+                      (entry.epoch == 0 ? !entry.suspended && entry.player == entry.avatar + 1
+                                        : body->ledger.state().session_epoch == entry.epoch);
            });
 }
 
@@ -210,8 +257,9 @@ bool SessionPlayers::AdoptSaved(GameSession& session,
         }
         return BodiesMatch(session, roster);
     };
-    if (!m_roster.entries().empty() || !roster.Restore(record.roster) ||
-        !actions.RestoreSaved(record.actions) || actions.ItemsAreElsewhere(session) || !fits()) {
+    if (!m_roster.entries().empty() || m_actions.HasItems() || !roster.Restore(record.roster) ||
+        !actions.RestoreSaved(record.actions) || !actions.OwnersFit(roster) ||
+        !actions.ItemsFit(session) || !fits()) {
         error = "The saved session players do not belong to the bodies of this world.";
         return false;
     }
@@ -237,12 +285,15 @@ bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
         error = "The restored bodies do not belong to the restored players.";
         return false;
     }
-    if (m_actions.ItemsAreElsewhere(session)) {
-        error = "A restored player carries an item that is also somewhere else.";
+    if (!m_actions.OwnersFit(m_roster) || !m_actions.ItemsFit(session)) {
+        error = "A restored player carries an invalid or duplicate item.";
         return false;
     }
     for (const auto& entry : entries) {
-        if (!session.ComposeBiped(entry.body, m_policy)) {
+        const auto* participant = session.FindBodyParticipant(entry.body);
+        if (!participant || !m_policy ||
+            (participant->biped ? participant->biped != m_policy
+                                : !session.ComposeBiped(entry.body, m_policy))) {
             error = "A restored body does not fit its policy.";
             return false;
         }
@@ -252,58 +303,43 @@ bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
 
 bool SessionPlayers::Change(GameSession& session,
                             std::vector<World::PlayerAvatar>& avatars,
-                            const Net::SessionTickRecord& record) {
+                            const Net::SessionTickRecord& record,
+                            bool retry_drops) {
     luminumbra::body::BodyOwnerChange change;
     World::SessionRoster next;
     std::string error;
     if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next) ||
         !CheckCharacters(next, error))
         return false;
-    std::vector<std::pair<std::uint64_t, Vec3>> departed;
-    std::vector<std::pair<std::uint64_t, Vec3>> gone;
-    // In the hands of those whose place expired. Whoever leaves by choice lets go of theirs.
-    std::vector<std::pair<std::uint64_t, Luminumbra::world::GroundObject>> held;
-    for (const auto& event : record.events) {
-        const auto* entry = m_roster.Find(event.player);
-        if (event.kind == Net::SessionEventKind::Depart && entry &&
-            entry->avatar < avatars.size()) {
-            departed.emplace_back(event.player, avatars[entry->avatar].position);
-            gone.emplace_back(entry->body.id, avatars[entry->avatar].position);
-            // A body found in a save has no epoch: its player had no place any more.
-            if (!entry->suspended && entry->epoch != 0)
-                continue;
-            for (const auto& item : session.BodyCustody())
-                if (item.object.parent == entry->body && item.retained)
-                    held.emplace_back(entry->body.id, *item.retained);
-            if (const auto* hands = m_actions.Find(event.player))
-                for (const auto& item : hands->items)
-                    if (item)
-                        held.emplace_back(entry->body.id, *item);
-        }
-    }
+    std::map<std::uint64_t, GroundObject> released;
     std::vector<World::PlayerAvatar> projected;
     projected.reserve(change.order.size());
-    if (!session.ChangeBodyOwners(change, m_policy, error)) {
+    if (!session.ChangeBodyOwners(change, m_policy, released, error)) {
         LUMINUMBRA_CORE_ERROR("Session players refused at tick {}: {}", record.tick, error);
         return false;
+    }
+    // Only an accepted tick retries older drops, ahead of any new departures.
+    if (retry_drops) {
+        m_actions.RetryDrops(session);
     }
     for (const auto& key : change.order)
         projected.push_back(
             World::ProjectBodyAvatar(static_cast<std::uint32_t>(projected.size()),
                                      session.BodyRoster().Find(key)->ledger.state()));
+    for (const auto& event : record.events) {
+        if (event.kind != Net::SessionEventKind::Depart) {
+            continue;
+        }
+        // Plan verified each departing owner. The old avatar order is still intact.
+        const auto& entry = *m_roster.Find(event.player);
+        const auto grip = released.find(entry.body.id);
+        m_actions.Depart(session,
+                         entry,
+                         avatars.at(entry.avatar).position,
+                         grip == released.end() ? nullptr : &grip->second);
+    }
     avatars = std::move(projected);
     m_roster = std::move(next);
-    for (const auto& [player, position] : departed)
-        m_actions.Depart(session, player, position);
-    if (auto* const packs = session.Packs())
-        for (const auto& [body, item] : held)
-            packs->Collect(body, item);
-    for (const auto& [body, position] : gone) {
-        if (auto* const props = session.Props())
-            props->Drop(body);
-        if (auto* const packs = session.Packs())
-            packs->PutDown(body, position);
-    }
     session.ConfigureOwnerContinuation(
         avatars, static_cast<std::uint32_t>(avatars.size()), false, false);
     return true;
@@ -312,9 +348,14 @@ bool SessionPlayers::Change(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
-    if (record.tick != session.GetSimulationTickCount() + 1 ||
-        (!record.events.empty() && !Change(session, avatars, record)))
+    if (record.tick != session.GetSimulationTickCount() + 1) {
         return false;
+    }
+    if (record.events.empty()) {
+        m_actions.RetryDrops(session);
+    } else if (!Change(session, avatars, record, true)) {
+        return false;
+    }
     m_actions.Begin();
     for (const auto& input : record.inputs) {
         if (input.player == kSessionCommandPlayer) {

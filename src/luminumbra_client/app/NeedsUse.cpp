@@ -49,21 +49,22 @@ FoodAtHand(const world::GameSession& session, std::uint64_t id, const world::Ses
     const auto* own = OwnBody(session, id);
     if (!own)
         return std::nullopt;
-    const auto edible = [&](std::uint32_t type) -> std::optional<std::string> {
-        if (session.MayEat(own->key, type) != world::SessionActionResult::Done)
-            return std::nullopt;
-        std::string name = session.Items()->FindByType(type)->id;
-        std::ranges::replace(name, '-', ' ');
-        return name;
-    };
-    for (const auto& held : session.BodyCustody())
-        if (held.object.parent == own->key && held.retained)
-            if (auto name = edible(held.retained->type))
-                return name;
-    if (!hands)
+    using Result = world::SessionActionResult;
+    const auto* item = session.HeldItemOf(own->key);
+    auto verdict = item ? session.MayEat(own->key, item->type, item->state) : Result::NotFood;
+    if (verdict == Result::NotFood && hands) {
+        const auto& carried = hands->items.at(hands->in_hand);
+        if (carried) {
+            item = &*carried;
+            verdict = session.MayEat(own->key, item->type, item->state);
+        }
+    }
+    if (!item || verdict != Result::Done) {
         return std::nullopt;
-    const auto& carried = hands->items[hands->in_hand];
-    return carried ? edible(carried->type) : std::nullopt;
+    }
+    std::string name = session.Items()->FindByType(item->type)->id;
+    std::ranges::replace(name, '-', ' ');
+    return name;
 }
 
 std::string EatPrompt(std::string_view food, std::string_view use_key) {

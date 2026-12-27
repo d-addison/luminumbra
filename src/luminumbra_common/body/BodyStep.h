@@ -220,6 +220,9 @@ struct StepHooks {
     // Resolve attachment changes against the roster's settled transforms.
     std::function<SweepFault(BodyState&, SweepShapeSet&)> attachments;
     std::function<SweepFault(std::span<ContactBody>, BodyKey&)> contacts;
+    // After all refusal gates, commit hand destinations. True restores an attachment
+    // in its existing fixed-size module and requests a fresh publication digest.
+    std::function<bool(BodyState&, SweepShapeSet&)> commit_attachments;
 };
 
 struct BodyPublication {

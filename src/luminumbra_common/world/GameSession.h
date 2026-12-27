@@ -59,7 +59,8 @@
 
 namespace Luminumbra::Containers {
 struct ContainerTables;
-}
+class ItemTraitsTable;
+} // namespace Luminumbra::Containers
 
 namespace Luminumbra::World {
 class FarWorldAuthorityProducer;
@@ -206,6 +207,7 @@ struct Hearth;
 class LooseProps;
 class BodyNeedsModule;
 class BodyPacks;
+class SessionPlayers;
 class WorldContainers;
 enum class SessionActionResult : std::uint8_t;
 class ThrownItems;
@@ -290,12 +292,12 @@ public:
                                     bool moving_anchor,
                                     bool water_smoke);
     void SetOwnerContinuationAnchor(const Vec3& origin, const Vec3& anchor, std::uint64_t tick);
-    // Text about the players of a hosted session, asked for on the owner thread with every save
-    // that also writes the avatars. Empty text, or no function, removes an earlier one.
+    // A hosted save writes membership with the avatars. An empty result refuses the save.
+    // Clear the callback to remove earlier membership.
     void SetSessionRecord(std::function<std::string()> record);
     // Const owner-thread diagnostic using the same bounded capture as explicit saves.
     // Refusal leaves bytes unchanged; call only between completed simulation ticks.
-    bool CaptureOwnerContinuation(std::string& bytes) const;
+    bool CaptureOwnerContinuation(std::string& bytes, std::string* refusal = nullptr) const;
     const Persistence::OwnerContinuation* RestoredOwnerContinuation() const;
     // Runner boot reserves this storage through SetReplicatedSimulationAnchors.
     void SetOwnerContinuationSimulationAnchors(std::span<const Vec3> anchors);
@@ -394,6 +396,7 @@ public:
         bool owner_water_smoke = false;
         // Definition and item tables the container member is validated against.
         std::shared_ptr<const Containers::ContainerTables> container_tables;
+        std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
         RockFieldSource rock_fields{};
         SceneSolidSource scene_solids{};
         bool rock_kit_required = false;
@@ -484,6 +487,8 @@ public:
 
     // Single-flight, owner-thread API. Poll returns no value while the writer is busy
     // or idle. Explicit saves drain before observing the destination.
+    // Check only when an automatic save is due. A deferral leaves the request pending.
+    [[nodiscard]] bool AutosaveDeferred();
     bool StartAutosave();
     [[nodiscard]] bool AutosavePending() const;
     [[nodiscard]] bool AutosaveReady() const;
@@ -953,6 +958,10 @@ public:
     [[nodiscard]] const GroundObjectStore& GetGroundObjects() const {
         return m_groundObjects;
     }
+    // A waiting drop is already counted against the departure limit. It can
+    // move directly to a hand even when no more ground items can be taken.
+    [[nodiscard]] const std::deque<GroundObject>& WaitingDrops() const;
+    [[nodiscard]] std::size_t GroundPickupRoom() const;
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
@@ -1220,6 +1229,7 @@ public:
     // avatars and ConfigureOwnerContinuation afterwards.
     bool ChangeBodyOwners(const body::BodyOwnerChange& change,
                           const std::shared_ptr<const luminumbra::game::BipedPolicy>& policy,
+                          std::map<std::uint64_t, GroundObject>& released,
                           std::string& error);
     // Names the bodies of a captured owner state in the plan of this session, before that state
     // is adopted. For a headless plan. False leaves the plan as it is.
@@ -1270,13 +1280,23 @@ public:
     // step keeps its item.
     using SpentItem = std::function<void(const GroundObject&)>;
     bool SpendHeldItem(const body::BodyKey& owner, SpentItem then);
+    // A destination that can refuse. Only a successful transfer empties the hand.
+    using ItemDestination = std::function<bool(const GroundObject&)>;
+    bool TransferHeldItem(const body::BodyKey& owner, ItemDestination accept);
     // Eats the item in the hand: it leaves the world and its food counts in this tick's body
     // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
-    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner);
-    // Eats an item of this type at once. The caller has it and takes it away on Done.
-    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner, std::uint32_t type);
-    // Done when the body could eat an item of this type now.
-    [[nodiscard]] SessionActionResult MayEat(const body::BodyKey& owner, std::uint32_t type) const;
+    [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner,
+                                                  std::optional<std::uint64_t> tick = std::nullopt);
+    // The caller takes the item away on Done. Decide freshness at the time of the request.
+    [[nodiscard]] SessionActionResult EatItem(const body::BodyKey& owner,
+                                              std::uint32_t type,
+                                              Containers::ItemState state,
+                                              std::optional<std::uint64_t> tick = std::nullopt);
+    [[nodiscard]] SessionActionResult
+    MayEat(const body::BodyKey& owner,
+           std::uint32_t type,
+           Containers::ItemState state,
+           std::optional<std::uint64_t> tick = std::nullopt) const;
     // Puts an item that lies on the ground into a free hand in this tick's body step,
     // from any distance. The same rules as for SpendHeldItem. The item keeps lying
     // where it is when the hand cannot take it.
@@ -1323,7 +1343,8 @@ public:
                                     std::int64_t y_mm,
                                     std::int64_t z_mm,
                                     std::uint64_t despawn_after,
-                                    std::uint32_t payload);
+                                    std::uint32_t payload,
+                                    std::optional<Containers::ItemState> state = std::nullopt);
     std::uint64_t SpawnGroundObject(std::uint32_t type,
                                     Vec3 position,
                                     std::uint32_t despawn_after,
@@ -1414,6 +1435,15 @@ public:
     [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
         return m_items.get();
     }
+    // The container traits of the items of this world. Null without items.
+    [[nodiscard]] const Luminumbra::Containers::ItemTraitsTable* ItemContainerTraits() const;
+    // The container traits of the item catalogue installed under root. Empty without a catalogue
+    // (then error stays empty) or when it is refused (then error says why).
+    [[nodiscard]] static std::optional<Luminumbra::Containers::ItemTraitsTable>
+    InstalledItemContainerTraits(const std::filesystem::path& root, std::string& error);
+    [[nodiscard]] static bool ValidItemAt(const GroundObject& object,
+                                          const luminumbra::game::ItemCatalogue* items,
+                                          std::uint64_t tick);
     // The fires of this world, by ascending id. Empty without the play modules.
     [[nodiscard]] std::span<const Hearth> PlacedHearths() const;
     // What players have thrown and still flies. Null without the play modules.
@@ -1510,7 +1540,23 @@ private:
     struct SimulationSchedule;
     struct PlayModules;
     const AuthorityProfileOptions m_authorityProfile;
+    friend class SessionPlayers;
+    friend class SessionActions;
+    SessionPlayers* m_sessionPlayers = nullptr; // while the actions module is registered
     std::shared_ptr<const luminumbra::game::ItemCatalogue> m_items;
+    static bool AdmitItemRecords(std::span<const ComponentBlock> blocks,
+                                 std::span<const body::HeldContinuation> custody,
+                                 const GroundObjectStore& ground,
+                                 const luminumbra::game::ItemCatalogue* items,
+                                 std::uint64_t tick,
+                                 std::uint64_t next_id,
+                                 std::set<std::uint64_t>& identities,
+                                 std::string& error,
+                                 const SessionPlayers* players);
+    bool AdoptCheckpoint(const std::shared_ptr<WorldPreparation>& prepared,
+                         std::vector<ComponentBlock> components,
+                         std::uint64_t tick);
+    [[nodiscard]] std::string CarriedItems() const;
     std::shared_ptr<PlayModules> m_playModules; // the schedule calls into it
     std::unique_ptr<SimulationSchedule> m_simulationSchedule;
     Commands::Registry m_simulationCommands;
@@ -1567,8 +1613,10 @@ private:
     struct SaveSnapshot;
     struct PendingAutosave;
     std::unique_ptr<PendingAutosave> m_autosave;
+    bool m_autosaveDeferred = false;
     void DrainAutosave();
     struct SaveCompletion;
+    bool CaptureSaveOwners(std::optional<std::string>& owner) const;
     bool CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion, bool detached);
     static bool SavedPresetCompatible(const std::filesystem::path& save_dir,
                                       const std::string& canonical);
@@ -1741,6 +1789,11 @@ private:
                         body::RestoredBodies& out,
                         std::string& error);
     body::BodyRegistry m_bodyRoster;
+    // Exactly one store owns each item: ground, flight, grip, visitor slot, pack, placed
+    // container or pending placement. A request, reservation or staged copy owns nothing.
+    // Ownership changes only at commit: the destination accepts (including consumption)
+    // and the source retires together. Refusal keeps the source. Settle hand requests
+    // before saving or disposing of a body, then commit one disposition per body.
     std::vector<body::HeldContinuation> m_bodyCustody;
     static bool StageBodyOwners(Systems::PhysicsSystem& physics,
                                 const Persistence::OwnerContinuation& record,
@@ -1760,7 +1813,8 @@ private:
     luminumbra::game::CombatReport m_bodyCombat;
     // The requests of this tick, and what follows each of them.
     std::vector<luminumbra::game::CombatSpend> m_handSpends;
-    std::vector<SpentItem> m_handSpendFollowUps;
+    std::vector<ItemDestination> m_handSpendFollowUps;
+    std::vector<body::BodyKey> m_meals;
     std::vector<luminumbra::game::CombatGift> m_handGifts;
     std::vector<CombatEvents> m_combatLog;
     std::uint64_t m_combatSerial = 0;
@@ -1770,14 +1824,15 @@ private:
     [[nodiscard]] luminumbra::game::CombatWorld
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                 const luminumbra::game::CombatProps& props) const;
-    void ApplySpent(std::uint64_t tick);
+    std::vector<body::BodyKey> ApplyHands(const luminumbra::game::CombatReport& report);
+    [[nodiscard]] bool HandsSettled() const;
+    void ClearHandRequests();
+    void CancelHandRequests(const body::BodyKey& owner);
     void ApplyToProps(const luminumbra::game::CombatReport& report);
     void ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick);
-    void PutDown(GroundObject object, const body::SweepPose& at);
-    // False when it fell at the hand instead of flying.
-    bool Release(GroundObject object, const body::CustodyEvent& event, const body::BodyKey& owner);
-    void DropHeldItems(const body::BodyKey& owner);
-    [[nodiscard]] GroundObjectStore GroundObjectsToSave() const;
+    bool Release(GroundObject object, body::CustodyEvent& event);
+    bool DropHeldItems(const body::BodyKey& owner);
+    [[nodiscard]] bool GroundObjectsToSave(GroundObjectStore& store) const;
     void HoldUnsteppedBipeds(std::uint64_t tick);
     bool PrepareLegacySimulationCollisions(std::uint64_t tick);
     bool PrepareBodyRosterView(std::uint64_t tick);

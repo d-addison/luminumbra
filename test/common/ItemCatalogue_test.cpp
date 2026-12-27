@@ -1,9 +1,11 @@
+#include "../support/OptionalValue.h"
 #include "../support/UniqueTempPath.h"
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/ItemContainers.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -107,6 +109,176 @@ TEST(ItemCatalogueTest, ShippedItemsHaveASoundAFallbackAndTheAgreedFood) {
     }
     EXPECT_NE(items->Digest(), 0u);
 }
+Json StatefulDocument() {
+    auto document = CatalogueDocument();
+    auto tool = CatalogueItem("hatchet");
+    tool.update({{"kind", "tool"},
+                 {"tool_action", "chop"},
+                 {"wear_per_use", 7},
+                 {"repair_material", "stone"}});
+    auto dried = CatalogueItem("jerky");
+    dried.update({{"kind", "food"},
+                  {"food_state", "dried"},
+                  {"keep_ticks", 2'160'000},
+                  {"spoils_into", "spoiled-food"},
+                  {"food_milli", 100}});
+    auto spoiled = CatalogueItem("spoiled-food");
+    spoiled.update({{"kind", "food"}, {"food_state", "spoiled"}});
+    auto& rows = document.at("items");
+    rows.push_back(tool);
+    rows.push_back(dried);
+    rows.push_back(spoiled);
+    rows.push_back(CatalogueItem("stone"));
+    return document;
+}
+
+TEST(ItemCatalogueTest, OnlySuccessfulUsesWearOneToolAndItStillWorksAtZero) {
+    using luminumbra::game::AfterUse;
+    using luminumbra::game::WorkSpeedMilli;
+    ItemCatalogue catalogue;
+    std::string error;
+    auto document = StatefulDocument();
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto* tool = catalogue.FindByName("hatchet");
+    ASSERT_NE(tool, nullptr);
+    EXPECT_EQ(tool->kind, luminumbra::game::ItemKind::Tool);
+    EXPECT_EQ(tool->tool_action, "chop");
+    EXPECT_EQ(tool->repair_material, "stone");
+    EXPECT_EQ(tool->stack, 1u);
+    auto state = tool->NewState(60);
+    EXPECT_EQ(state.condition, 100);
+    EXPECT_EQ(state.made_tick, 0u);
+    EXPECT_EQ(AfterUse(*tool, state, false), state);
+    state = AfterUse(*tool, state, true);
+    EXPECT_EQ(state.condition, 93);
+    EXPECT_EQ(AfterUse(*tool, state, false), state);
+    EXPECT_EQ(tool->NewState(61).condition, 100);
+    state.condition = 6;
+    state = AfterUse(*tool, state, true);
+    EXPECT_EQ(state.condition, 0);
+    EXPECT_EQ(AfterUse(*tool, state, true), state);
+    EXPECT_EQ(WorkSpeedMilli(0), 500u);
+    EXPECT_EQ(WorkSpeedMilli(50), 750u);
+    EXPECT_EQ(WorkSpeedMilli(100), 1000u);
+    EXPECT_EQ(WorkSpeedMilli(101), 1000u);
+
+    const auto digest = catalogue.Digest();
+    document.at("items").at(1).at("wear_per_use") = 8;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    EXPECT_NE(catalogue.Digest(), digest);
+}
+
+TEST(ItemCatalogueTest, FoodChangesAtTheExactExpiryTickWithoutChangingItsBatch) {
+    using luminumbra::game::FoodState;
+    using Luminumbra::TestSupport::Value;
+    const auto root = Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT);
+    std::string error;
+    const auto items = ItemCatalogue::Installed(root, error);
+    ASSERT_NE(items, nullptr) << error;
+    const std::map<std::string, std::uint32_t> lifetimes{{"raw-fish", 108'000},
+                                                         {"berries", 162'000},
+                                                         {"garden-greens", 216'000},
+                                                         {"wild-root", 432'000},
+                                                         {"cooked-fish", 540'000}};
+    constexpr std::uint64_t made = 5'000'000'000;
+    for (const auto& [name, ticks] : lifetimes) {
+        SCOPED_TRACE(name);
+        const auto* item = items->FindByName(name);
+        ASSERT_NE(item, nullptr);
+        const auto batch = item->NewState(made);
+        ASSERT_EQ(batch.made_tick, made);
+        const auto fresh = Value(item->FoodAt(batch, made + ticks - 1));
+        EXPECT_EQ(fresh.state, name == "cooked-fish" ? FoodState::Cooked : FoodState::Raw);
+        const auto expired = Value(item->FoodAt(batch, made + ticks));
+        EXPECT_EQ(expired.state, FoodState::Spoiled);
+        EXPECT_EQ(expired.id, name);
+        EXPECT_TRUE(item->Spoiled(item->NewState(0), ticks));
+    }
+    constexpr auto plain = std::to_array<const char*>({"log", "stone", "farming-seed"});
+    for (const auto* name : plain) {
+        const auto* item = items->FindByName(name);
+        ASSERT_NE(item, nullptr);
+        EXPECT_EQ(item->NewState(made), C::ItemState{});
+        EXPECT_FALSE(item->FoodAt({}, made));
+    }
+
+    ItemCatalogue catalogue;
+    auto document = StatefulDocument();
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto* dried = catalogue.FindByName("jerky");
+    ASSERT_NE(dried, nullptr);
+    const auto fresh = Value(dried->FoodAt({}, 20 * 3600 * 30 - 1));
+    const auto expired = Value(dried->FoodAt({}, 20 * 3600 * 30));
+    EXPECT_EQ(fresh.state, FoodState::Dried);
+    EXPECT_EQ(expired.state, FoodState::Spoiled);
+    EXPECT_EQ(expired.id, "spoiled-food");
+    const auto* spoiled = catalogue.FindByName(expired.id);
+    ASSERT_NE(spoiled, nullptr);
+    EXPECT_TRUE(spoiled->Spoiled(spoiled->NewState(made), made));
+    EXPECT_EQ(luminumbra::game::AfterUse(*dried, {}, true), C::ItemState{});
+    const auto digest = catalogue.Digest();
+    document.at("items").at(2).at("keep_ticks") = 1;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    EXPECT_NE(catalogue.Digest(), digest);
+}
+
+TEST(ItemCatalogueTest, BurntFoodHasNoFurtherTransition) {
+    auto document = StatefulDocument();
+    auto& row = document.at("items").at(2);
+    row.at("food_state") = "burnt";
+    row.erase("keep_ticks");
+    row.erase("spoils_into");
+    ItemCatalogue catalogue;
+    std::string error;
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto* burnt = catalogue.FindByName("jerky");
+    ASSERT_NE(burnt, nullptr);
+    const auto status = Luminumbra::TestSupport::Value(burnt->FoodAt({}, 9'000'000));
+    EXPECT_EQ(status.state, luminumbra::game::FoodState::Burnt);
+}
+
+TEST(ItemCatalogueTest, RejectsBadKindsBoundsAndReferencesTransactionally) {
+    ItemCatalogue catalogue;
+    std::string error;
+    const auto document = StatefulDocument();
+    ASSERT_TRUE(ItemCatalogue::parse(Bytes(document), catalogue, error)) << error;
+    const auto digest = catalogue.Digest();
+    const auto refuse = [&](std::size_t index, const char* key, const Json& value) {
+        auto bad = document;
+        auto& row = bad.at("items").at(index);
+        if (value.is_null()) {
+            row.erase(key);
+        } else {
+            row[key] = value;
+        }
+        EXPECT_FALSE(ItemCatalogue::parse(Bytes(bad), catalogue, error)) << row.dump();
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(catalogue.Digest(), digest);
+    };
+    refuse(0, "kind", "seed");
+    refuse(0, "wear_per_use", 1);
+    refuse(1, "stack", 2);
+    refuse(1, "food_milli", 1);
+    refuse(1, "tool_action", nullptr);
+    refuse(1, "tool_action", "Bad action");
+    refuse(1, "repair_material", "hatchet");
+    refuse(1, "repair_material", "unknown");
+    refuse(1, "wear_per_use", 0);
+    refuse(1, "wear_per_use", 101);
+    refuse(1, "wear_per_use", 2.5);
+    refuse(2, "food_state", "frozen");
+    refuse(2, "food_state", "burnt");
+    refuse(2, "keep_ticks", nullptr);
+    refuse(2, "keep_ticks", 0);
+    refuse(2, "keep_ticks", -1);
+    refuse(2, "keep_ticks", 4'294'967'296ULL);
+    refuse(2, "spoils_into", "stone");
+    refuse(2, "spoils_into", "unknown");
+    refuse(2, "payload", 1);
+    refuse(3, "food_milli", 1);
+    refuse(3, "keep_ticks", 2);
+}
+
 TEST(ItemCatalogueTest, SoundFallbackAndFoodAreOptionalAndStrict) {
     ItemCatalogue catalogue;
     std::string error;

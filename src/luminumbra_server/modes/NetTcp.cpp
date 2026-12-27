@@ -299,13 +299,14 @@ int RunNetJoin(const ServerCliOptions& options) {
     Luminumbra::Net::AdmittedReplicationTransport gate(
         transport, Luminumbra::Net::ReplicationAdmissionRole::Joiner, hello, 0);
     gate.AllowHostLoading();
-    if (!AwaitBodyAdmission(gate, RuntimeBodyIdentityFrom(options), [] {})) {
+    std::optional<Luminumbra::Containers::ItemTraitsTable> traits;
+    if (!AwaitBodyAdmission(gate, RuntimeBodyIdentityFrom(options, traits), [] {})) {
         transport.Close();
         return 1;
     }
     LUMINUMBRA_CORE_INFO("net-join: player {} connected over TCP.", player_id);
 
-    Luminumbra::Net::ReplicationClient client(player_id, &gate);
+    Luminumbra::Net::ReplicationClient client(player_id, &gate, traits ? &*traits : nullptr);
     client.EnableBody();
     Luminumbra::Server::ServerMovementSender movement;
 

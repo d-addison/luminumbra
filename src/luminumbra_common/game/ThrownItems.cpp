@@ -80,8 +80,10 @@ std::string Encode(const ThrownItem& thrown) {
     return bytes;
 }
 
+} // namespace
+
 // False for every record that no throw makes.
-bool Decode(const ComponentRecord& record, ThrownItem& thrown) {
+bool ThrownItems::Decode(const ComponentRecord& record, ThrownItem& thrown) {
     using namespace SessionBytes;
     if (record.bytes.size() != ThrownItems::kRecordBytes)
         return false;
@@ -96,11 +98,17 @@ bool Decode(const ComponentRecord& record, ThrownItem& thrown) {
            std::ranges::all_of(thrown.velocity_mm_s,
                                [](auto speed) { return speed >= -kFastest && speed <= kFastest; });
 }
-} // namespace
 
 bool ThrownItems::Register(SessionModuleHost& session, std::string& error) {
     SessionModule module;
     module.state = this;
+    module.start = [](void* state, GameSession& world, ModuleRegistry&) noexcept {
+        static_cast<ThrownItems*>(state)->m_session = &world;
+        return true;
+    };
+    module.stop = [](void* state, GameSession&) noexcept {
+        static_cast<ThrownItems*>(state)->m_session = nullptr;
+    };
     module.components = {Codec()};
     // A sweep takes the collision view of the bodies, so everything that reads that view comes
     // first: this follows the last core task, and ready tasks run in the order of their ids.
@@ -160,9 +168,12 @@ bool ThrownItems::Launch(std::uint64_t player,
     ThrownItem thrown{.item = item, .player = player};
     thrown.item.flags = 0;
     // What the codec refuses must not start to fly.
-    if (m_items.size() >= kMaxItems || player == 0 || !GroundObjectStore::valid(thrown.item) ||
-        Flies(item.id))
+    const auto* catalogue = m_session ? m_session->Items() : nullptr;
+    const auto tick = m_session ? m_session->GetSimulationTickCount() : WorldClock::kTickLimit;
+    if (m_items.size() >= kMaxItems || player == 0 || Flies(item.id) ||
+        !GameSession::ValidItemAt(thrown.item, catalogue, tick)) {
         return false;
+    }
     for (std::size_t axis = 0; axis < 3; ++axis)
         thrown.velocity_mm_s[axis] = std::clamp(velocity_mm_s[axis], -kFastest, kFastest);
     // Restored items come back in this order, and the order decides who finds room first.

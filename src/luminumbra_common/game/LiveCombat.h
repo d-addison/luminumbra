@@ -9,8 +9,11 @@
 #include "world/GroundObjectStore.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -87,12 +90,16 @@ struct CombatWorld {
     // Skipped for a body that no longer holds that very item.
     std::span<const CombatSpend> spenders;
     std::span<const CombatGift> gifts;
+    // Ground claims and gifts spend the same budget. Waiting drops already have a slot.
+    const std::deque<Luminumbra::world::GroundObject>* waiting = nullptr;
+    std::size_t take_limit = (std::numeric_limits<std::size_t>::max)();
 };
 
 struct CombatTake {
     body::BodyKey owner;
     std::uint64_t object = 0;
     std::uint32_t sequence = 0;
+    bool waiting = false;
 };
 
 struct CombatCarry {
@@ -178,9 +185,11 @@ public:
     [[nodiscard]] body::SweepFault
     Attachments(Fighter& fighter, body::BodyState& state, body::SweepShapeSet& shapes);
     void Contacts(std::span<body::ContactBody> roster);
+    bool KeepHeld(body::BodyState& state, body::SweepShapeSet& shapes, CombatReport& out);
 
 private:
     [[nodiscard]] Fighter* Find(const body::BodyKey& key);
+    [[nodiscard]] bool Acquire(Fighter& fighter, const CombatTake& take);
     [[nodiscard]] body::LegalityVerdict Claim(Fighter& fighter, const body::BodyEdge& edge);
     [[nodiscard]] body::LegalityVerdict Handle(Fighter& fighter, const body::BodyEdge& edge);
     void Release(Fighter& fighter, const body::BodyState& state, body::SweepShapeSet& shapes);
@@ -192,6 +201,8 @@ private:
     CombatWorld m_world;
     LiveEffects m_effects;
     std::vector<std::unique_ptr<Fighter>> m_fighters;
+    // Keep contact traversal in join order and index lookups independently.
+    std::vector<Fighter*> m_byKey;
     CombatReport m_report;
 };
 

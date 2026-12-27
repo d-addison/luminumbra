@@ -39,7 +39,7 @@ void Put(std::span<std::uint8_t> bytes,
 // wire tag. Freeze both precision tags, both kinds and the trailing checksum.
 std::vector<std::uint8_t> Frozen(bool wide, bool avatar) {
     std::vector<std::uint8_t> bytes(331);
-    Put(bytes, 0, wide ? 0x10003u : 3u);
+    Put(bytes, 0, wide ? 0x10004u : 4u);
     Put(bytes, 4, 315);
     bytes[8] = avatar ? 1 : 2;
     for (auto offset : {13u, 47u}) {
@@ -57,8 +57,8 @@ std::vector<std::uint8_t> Frozen(bool wide, bool avatar) {
     bytes[293] = 150;
     Put(bytes,
         323,
-        wide ? (avatar ? 0xc2244894760a4f76ULL : 0x0d7c760da4d34707ULL)
-             : (avatar ? 0x2f8ad44d00b28775ULL : 0x146dc009b9e50b88ULL),
+        wide ? (avatar ? 0x2585d9037024c72bULL : 0x542577c20dcf1ddaULL)
+             : (avatar ? 0xd5865d29d112b3a4ULL : 0x0f35e8aa9f784ee1ULL),
         8);
     return bytes;
 }
@@ -85,19 +85,19 @@ TEST(PlayerBodyContinuation, OrientedBoxScalar) {
 }
 
 TEST(PlayerBodyContinuation, Scalars) {
-    static_assert(Scalar::kControllerVersion == 3 && Scalar::kLegacyControllerVersion == 1);
+    static_assert(Scalar::kControllerVersion == 4 && Scalar::kLegacyControllerVersion == 1);
     static_assert(P::WorldSaveService::kTerrainGenerationRevision == 1 &&
                   P::WorldSaveService::kContainerVersion == 2 &&
                   P::WorldSaveService::kIndexedMetadataVersion == 3);
     const auto version = Scalar::ControllerVersion(true);
-    ASSERT_EQ(version, Scalar::ControllerVersion(false) + 2);
+    ASSERT_EQ(version, Scalar::ControllerVersion(false) + 3);
     for (auto kind : {ControllerKind::Player, ControllerKind::Avatar}) {
         auto input = Sample(kind);
         Scalar state;
         ASSERT_TRUE(EncodeContinuation(input, version, state.bytes, state.size));
         const auto bytes = std::span(state.bytes).first(state.size);
         EXPECT_EQ(std::vector<std::uint8_t>(bytes.begin(), bytes.end()),
-                  Frozen(version > 3, kind == ControllerKind::Avatar));
+                  Frozen(version > Scalar::kControllerVersion, kind == ControllerKind::Avatar));
         BodyContinuation actual;
         W::ControllerDescriptor descriptor;
         ASSERT_TRUE(W::DescribeController(state, descriptor, &actual));

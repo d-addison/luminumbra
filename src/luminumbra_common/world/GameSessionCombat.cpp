@@ -8,14 +8,17 @@
 #include "../components/SimulationIdentityComponent.h"
 #include "../core/Log.h"
 #include "../game/BipedRoster.h"
+#include "../game/SessionWorld.h"
 #include "../game/ThrownItems.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "LooseProps.h"
+#include "WorldContainers.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <utility>
@@ -143,16 +146,29 @@ luminumbra::game::CombatProps GameSession::PropsForCombat() const {
     return out;
 }
 
+const std::deque<GroundObject>& GameSession::WaitingDrops() const {
+    static const std::deque<GroundObject> empty;
+    return m_sessionPlayers ? m_sessionPlayers->actions().WaitingDrops() : empty;
+}
+
+std::size_t GameSession::GroundPickupRoom() const {
+    return m_sessionPlayers ? m_sessionPlayers->actions().AcquisitionRoom(*this)
+                            : (std::numeric_limits<std::size_t>::max)();
+}
+
 luminumbra::game::CombatWorld
 GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                          const luminumbra::game::CombatProps& props) const {
     luminumbra::game::CombatWorld world;
     // A world without active regions could not give the item back.
-    if (m_activeRegionsEnabled)
+    if (m_activeRegionsEnabled) {
+        world.take_limit = GroundPickupRoom();
+        world.waiting = &WaitingDrops();
         world.ground = [this](std::uint64_t id) -> std::optional<GroundObject> {
             const auto* found = m_groundObjects.find(id);
             return found ? std::optional(*found) : std::nullopt;
         };
+    }
     world.creatures = creatures;
     world.props = props.targets;
     world.carriers = props.carriers;
@@ -161,28 +177,47 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     return world;
 }
 
-void GameSession::PutDown(GroundObject object, const body::SweepPose& at) {
-    object.x_mm = at.position_mm[0];
-    object.y_mm = at.position_mm[1];
-    object.z_mm = at.position_mm[2];
-    if (!ReturnGroundObject(object))
-        LUMINUMBRA_CORE_WARN("The dropped item {} found no place in the world.", object.id);
+bool GameSession::HandsSettled() const {
+    const auto* boxes = PlacedContainers();
+    return m_handSpends.empty() && m_handSpendFollowUps.empty() && m_handGifts.empty() &&
+           m_meals.empty() && (!boxes || !boxes->HasReservations());
 }
 
-bool GameSession::Release(GroundObject object,
-                          const body::CustodyEvent& event,
-                          const body::BodyKey& owner) {
-    auto* const thrown = Thrown();
-    if (event.thrown && thrown) {
-        object.x_mm = event.destination.position_mm[0];
-        object.y_mm = event.destination.position_mm[1];
-        object.z_mm = event.destination.position_mm[2];
-        if (thrown->Launch(owner.id, object, event.velocity_mm_s))
-            return true;
+void GameSession::CancelHandRequests(const body::BodyKey& owner) {
+    std::erase(m_meals, owner);
+    std::erase_if(m_handGifts, [&](const auto& gift) { return gift.owner == owner; });
+    const auto spend =
+        std::ranges::find(m_handSpends, owner, &luminumbra::game::CombatSpend::owner);
+    if (spend != m_handSpends.end()) {
+        const auto offset = spend - m_handSpends.begin();
+        m_handSpendFollowUps.erase(m_handSpendFollowUps.begin() + offset);
+        m_handSpends.erase(spend);
     }
-    // Too many items are in the air. This one falls where it was let go.
-    PutDown(object, event.destination);
-    return false;
+    if (auto* boxes = PlacedContainers()) {
+        boxes->CancelReservation(owner);
+    }
+}
+
+void GameSession::ClearHandRequests() {
+    m_handSpends.clear();
+    m_handSpendFollowUps.clear();
+    m_handGifts.clear();
+    m_meals.clear();
+    if (auto* boxes = PlacedContainers()) {
+        boxes->ClearReservations();
+    }
+}
+
+bool GameSession::Release(GroundObject object, body::CustodyEvent& event) {
+    object.x_mm = event.destination.position_mm[0];
+    object.y_mm = event.destination.position_mm[1];
+    object.z_mm = event.destination.position_mm[2];
+    auto* const thrown = Thrown();
+    if (event.thrown && thrown && thrown->Launch(event.owner.id, object, event.velocity_mm_s)) {
+        return true;
+    }
+    event.thrown = false;
+    return ReturnGroundObject(object);
 }
 
 void GameSession::ApplyToProps(const luminumbra::game::CombatReport& report) {
@@ -212,22 +247,34 @@ void GameSession::ApplyToProps(const luminumbra::game::CombatReport& report) {
 }
 
 bool GameSession::SpendHeldItem(const body::BodyKey& owner, SpentItem then) {
+    return TransferHeldItem(owner, [then = std::move(then)](const GroundObject& item) {
+        if (then) {
+            then(item);
+        }
+        return true;
+    });
+}
+
+bool GameSession::TransferHeldItem(const body::BodyKey& owner, ItemDestination accept) {
     const auto item = std::ranges::find_if(
         m_bodyCustody, [&](const auto& held) { return held.object.parent == owner; });
-    if (item == m_bodyCustody.end() || !item->retained ||
+    if (!accept || item == m_bodyCustody.end() || !item->retained ||
         std::ranges::find(m_handSpends, owner, &luminumbra::game::CombatSpend::owner) !=
-            m_handSpends.end())
+            m_handSpends.end()) {
         return false;
+    }
     m_handSpends.push_back({owner, item->object.key});
-    m_handSpendFollowUps.push_back(std::move(then));
+    m_handSpendFollowUps.push_back(std::move(accept));
     return true;
 }
 
 bool GameSession::GiveGroundItem(const body::BodyKey& owner, std::uint64_t object) {
     if (!m_groundObjects.find(object) || HeldItemOf(owner) ||
+        m_handGifts.size() >= GroundPickupRoom() ||
         std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
-            m_handGifts.end())
+            m_handGifts.end()) {
         return false;
+    }
     m_handGifts.push_back({owner, object});
     return true;
 }
@@ -241,44 +288,19 @@ const GroundObject* GameSession::HeldItemOf(const body::BodyKey& owner) const {
     return retained ? &*retained : nullptr;
 }
 
-void GameSession::ApplySpent(std::uint64_t tick) {
-    for (auto& spent : m_bodyCombat.spent) {
-        const auto item = std::ranges::find_if(
-            m_bodyCustody, [&](const auto& held) { return held.object.key == spent.object; });
-        if (item == m_bodyCustody.end()) {
-            LUMINUMBRA_CORE_ERROR("The spent item {} of body {} was in no hand at tick {}.",
-                                  spent.object.id,
-                                  spent.owner.id,
-                                  tick);
-            continue;
-        }
-        spent.item = item->retained;
-        m_bodyCustody.erase(item);
-        const auto request =
-            std::ranges::find(m_handSpends, spent.owner, &luminumbra::game::CombatSpend::owner);
-        const auto& then =
-            m_handSpendFollowUps[static_cast<std::size_t>(request - m_handSpends.begin())];
-        if (then && spent.item)
-            then(*spent.item);
-    }
-    if (!m_bodyCombat.spent.empty())
-        m_combatLog.back().report.spent = m_bodyCombat.spent;
-}
-
-void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
+std::vector<body::BodyKey> GameSession::ApplyHands(const luminumbra::game::CombatReport& report) {
+    std::vector<body::BodyKey> refused;
     m_bodyCombat = report;
-    if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty() ||
-        !report.prop_releases.empty() || !report.spent.empty()) {
-        constexpr std::size_t kLoggedTicks = 64;
-        if (m_combatLog.size() == kLoggedTicks)
-            m_combatLog.erase(m_combatLog.begin());
-        m_combatLog.push_back({++m_combatSerial, tick, report});
-    }
     for (const auto& take : report.taken) {
         const auto* participant = FindBodyParticipant(take.owner);
-        const auto object = TakeGroundObject(take.object);
         const auto* biped = participant && participant->biped ? &*participant->biped : nullptr;
-        if (!biped || !biped->arms || !object) {
+        if (!biped || !biped->arms) {
+            continue;
+        }
+        const auto object = take.waiting && m_sessionPlayers
+                                ? m_sessionPlayers->m_actions.TakeWaitingDrop(take.object)
+                                : TakeGroundObject(take.object);
+        if (!object) {
             LUMINUMBRA_CORE_ERROR("The item {} left the world before it was taken.", take.object);
             continue;
         }
@@ -289,29 +311,78 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
         return std::ranges::find_if(m_bodyCustody,
                                     [&](const auto& item) { return item.object.key == key; });
     };
-    for (const auto& carry : report.carried) {
-        if (const auto item = held(carry.object); item != m_bodyCustody.end()) {
-            item->object.pose = carry.pose;
-            item->object.velocity_mm_s = carry.velocity_mm_s;
+    // Commit each destination before releasing custody. A refused transfer leaves the
+    // original grip in the publication and emits no release or consumption event.
+    const auto transfer = [&](const body::BodyKey& key, auto accept) {
+        const auto item = held(key);
+        if (item == m_bodyCustody.end() || (item->retained && !accept(*item->retained))) {
+            return false;
+        }
+        m_bodyCustody.erase(item);
+        return true;
+    };
+    m_bodyCombat.custody.transfers.clear();
+    for (auto event : report.custody.transfers) {
+        const auto place = [&](const GroundObject& item) {
+            return Release(item, event);
+        };
+        if (transfer(event.object, place)) {
+            m_bodyCombat.custody.transfers.push_back(event);
+        } else {
+            refused.push_back(event.owner);
         }
     }
-    for (std::size_t i = 0; i < report.custody.transfers.size(); ++i) {
-        const auto& event = report.custody.transfers[i];
-        const auto item = held(event.object);
-        if (item == m_bodyCustody.end())
-            continue;
-        const auto object = item->retained;
-        const auto owner = item->object.parent;
-        m_bodyCustody.erase(item);
-        // What fell at the hand was no throw to those who watch and listen.
-        if (object && !Release(*object, event, owner) && event.thrown)
-            m_combatLog.back().report.custody.transfers[i].thrown = false;
+    m_bodyCombat.spent.clear();
+    // The body report follows body order. Resolve the destinations in request order.
+    auto* boxes = PlacedContainers();
+    for (std::size_t index = 0; index < m_handSpends.size(); ++index) {
+        const auto owner = m_handSpends.at(index).owner;
+        const auto found =
+            std::ranges::find(report.spent, owner, &luminumbra::game::CombatSpent::owner);
+        if (found != report.spent.end()) {
+            auto spent = *found;
+            if (transfer(spent.object, [&](const GroundObject& item) {
+                    spent.item = item;
+                    return m_handSpendFollowUps.at(index)(item);
+                })) {
+                m_bodyCombat.spent.push_back(spent);
+            } else {
+                refused.push_back(spent.owner);
+            }
+        }
+        if (boxes) {
+            boxes->CommitPacksAfter(owner);
+        }
     }
-    ApplySpent(tick);
     // Records are saved in the order of their items, not in the order of pick-up.
     std::ranges::sort(m_bodyCustody, [](const auto& a, const auto& b) {
         return body::CompareKeys(a.object.key, b.object.key) < 0;
     });
+    std::ranges::sort(refused,
+                      [](const auto& a, const auto& b) { return body::CompareKeys(a, b) < 0; });
+    return refused;
+}
+
+void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std::uint64_t tick) {
+    for (const auto& carry : report.carried) {
+        const auto item = std::ranges::lower_bound(
+            m_bodyCustody,
+            carry.object,
+            [](const auto& a, const auto& b) { return body::CompareKeys(a, b) < 0; },
+            [](const auto& held) { return held.object.key; });
+        if (item != m_bodyCustody.end() && item->object.key == carry.object) {
+            item->object.pose = carry.pose;
+            item->object.velocity_mm_s = carry.velocity_mm_s;
+        }
+    }
+    if (!report.taken.empty() || !report.custody.transfers.empty() || !report.impacts.empty() ||
+        !report.prop_releases.empty() || !report.spent.empty()) {
+        constexpr std::size_t kLoggedTicks = 64;
+        if (m_combatLog.size() == kLoggedTicks) {
+            m_combatLog.erase(m_combatLog.begin());
+        }
+        m_combatLog.push_back({++m_combatSerial, tick, report});
+    }
     ApplyToProps(report);
     for (const auto& impact : report.impacts) {
         const auto& target = impact.id.target;
@@ -333,28 +404,49 @@ void GameSession::ApplyCombat(const luminumbra::game::CombatReport& report, std:
     }
 }
 
-void GameSession::DropHeldItems(const body::BodyKey& owner) {
-    std::vector<body::HeldContinuation> dropped;
-    std::erase_if(m_bodyCustody, [&](const auto& item) {
-        if (item.object.parent != owner)
-            return false;
-        dropped.push_back(item);
+bool GameSession::DropHeldItems(const body::BodyKey& owner) {
+    if (std::ranges::find(m_handSpends, owner, &luminumbra::game::CombatSpend::owner) !=
+            m_handSpends.end() ||
+        std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
+            m_handGifts.end() ||
+        std::ranges::find(m_meals, owner) != m_meals.end()) {
+        return false;
+    }
+    const auto held = [&](const auto& item) {
+        return item.object.parent == owner;
+    };
+    const auto grip = std::ranges::find_if(m_bodyCustody, held);
+    if (grip == m_bodyCustody.end()) {
         return true;
-    });
-    for (const auto& item : dropped)
-        if (item.retained)
-            PutDown(*item.retained, item.object.pose);
+    }
+    if (std::ranges::count_if(m_bodyCustody, held) != 1) {
+        return false;
+    }
+    if (grip->retained) {
+        auto item = *grip->retained;
+        const auto& at = grip->object.pose.position_mm;
+        item.x_mm = at[0];
+        item.y_mm = at[1];
+        item.z_mm = at[2];
+        if (!ReturnGroundObject(item)) {
+            return false;
+        }
+    }
+    m_bodyCustody.erase(grip);
+    return true;
 }
 
-GroundObjectStore GameSession::GroundObjectsToSave() const {
-    GroundObjectStore store = m_groundObjects;
+bool GameSession::GroundObjectsToSave(GroundObjectStore& store) const {
+    store = m_groundObjects;
     // A full owner record holds the hands itself. Other saves remember only where
     // the player stood, so the item waits there with a mark.
-    if (m_continuationOptions.body_plan)
-        return store;
+    if (m_continuationOptions.body_plan) {
+        return true;
+    }
     for (const auto& item : m_bodyCustody) {
-        if (!item.retained)
+        if (!item.retained) {
             continue;
+        }
         auto object = *item.retained;
         const auto* entry = m_bodyRoster.Find(item.object.parent);
         const auto& at = entry ? entry->ledger.state().position_mm : item.object.pose.position_mm;
@@ -362,10 +454,12 @@ GroundObjectStore GameSession::GroundObjectsToSave() const {
         object.y_mm = at[1];
         object.z_mm = at[2];
         object.flags = GroundObject::kHeld;
-        if (!store.insert(object))
-            LUMINUMBRA_CORE_WARN("The held item {} could not be saved.", object.id);
+        if (!m_activeRegionsEnabled || !store.insert(object)) {
+            LUMINUMBRA_CORE_ERROR("Save refused. Cannot store held item {}.", object.id);
+            return false;
+        }
     }
-    return store;
+    return true;
 }
 
 bool GameSession::RestoreHeldItem(const luminumbra::game::BipedPolicy& policy,

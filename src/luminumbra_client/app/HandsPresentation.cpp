@@ -7,6 +7,7 @@
 #include "rendering/Camera.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 #include <utility>

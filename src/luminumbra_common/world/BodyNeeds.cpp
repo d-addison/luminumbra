@@ -205,7 +205,7 @@ Commands::Definition SetCommand(BodyNeedsModule* own) {
 
 // For a player alone in a world. Players of a shared world act through SessionActions,
 // which knows who asks.
-Commands::Result EatHeld(GameSession* session) {
+Commands::Result EatHeld(GameSession* session, std::uint64_t tick) {
     std::optional<body::BodyKey> alone;
     if (session)
         for (const auto& participant : session->BodyParticipants())
@@ -216,13 +216,15 @@ Commands::Result EatHeld(GameSession* session) {
             }
     if (!alone)
         return {Commands::Status::Unavailable, "Nobody is here to eat"};
-    switch (session->EatHeldItem(*alone)) {
+    switch (session->EatHeldItem(*alone, tick)) {
         case SessionActionResult::Done:
             return {Commands::Status::Ok, "Eaten"};
         case SessionActionResult::NothingHeld:
             return {Commands::Status::Failed, "There is nothing in your hand"};
         case SessionActionResult::NotFood:
             return {Commands::Status::Failed, "You cannot eat that"};
+        case SessionActionResult::Spoiled:
+            return {Commands::Status::Failed, "That food has spoiled"};
         case SessionActionResult::NotHungry:
             return {Commands::Status::Failed, "You are not hungry"};
         default:
@@ -518,8 +520,8 @@ SessionModule BodyNeedsModule::Module() {
     eat.description = "Eat the food in your hand";
     eat.authority = Commands::Authority::Authoritative;
     eat.state = this;
-    eat.execute = [](void* state, const Commands::Invocation&) {
-        return EatHeld(static_cast<BodyNeedsModule*>(state)->m_session);
+    eat.execute = [](void* state, const Commands::Invocation& call) {
+        return EatHeld(static_cast<BodyNeedsModule*>(state)->m_session, call.tick);
     };
     module.commands.push_back(std::move(eat));
     return module;

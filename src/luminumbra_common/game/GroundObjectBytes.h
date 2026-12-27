@@ -13,7 +13,7 @@
 
 namespace Luminumbra::world::SessionBytes {
 
-inline constexpr std::size_t kItemBytes = 58;
+inline constexpr std::size_t kItemBytes = 58 + Containers::ItemState::kBytes;
 
 template<std::unsigned_integral T, typename Output>
 void Put(Output& out, T value) {
@@ -30,6 +30,15 @@ T Get(const Input& in, std::size_t& at) {
     return static_cast<T>(value);
 }
 
+inline void PutState(std::string& out, Containers::ItemState state) {
+    Put(out, state.condition);
+    Put(out, state.made_tick);
+}
+
+inline Containers::ItemState GetState(std::string_view in, std::size_t& at) {
+    return {Get<std::uint8_t>(in, at), Get<std::uint64_t>(in, at)};
+}
+
 inline void PutItem(std::string& out, const GroundObject& item) {
     Put(out, item.id);
     Put(out, item.type);
@@ -41,6 +50,7 @@ inline void PutItem(std::string& out, const GroundObject& item) {
     Put(out, item.despawn_after);
     Put(out, item.payload);
     Put(out, item.flags);
+    PutState(out, item.state);
 }
 
 inline GroundObject GetItem(std::string_view in, std::size_t& at) {
@@ -55,6 +65,7 @@ inline GroundObject GetItem(std::string_view in, std::size_t& at) {
     item.despawn_after = Get<std::uint32_t>(in, at);
     item.payload = Get<std::uint32_t>(in, at);
     item.flags = Get<std::uint16_t>(in, at);
+    item.state = GetState(in, at);
     return item;
 }
 

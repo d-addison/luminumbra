@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../containers/ItemState.h"
 #include "ActiveRegionLedger.h"
 #include "simulation/SimulationEventBus.h"
 
@@ -42,6 +43,7 @@ struct GroundObject {
     std::uint32_t despawn_after = 0;
     std::uint32_t payload = 0;
     std::uint16_t flags = 0;
+    Containers::ItemState state{};
     [[nodiscard]] bool settled() const {
         return (flags & kSettled) != 0;
     }
@@ -60,11 +62,12 @@ public:
     static constexpr std::int64_t kMaxCoordinateMm = 16'777'216'000;
     static constexpr std::int64_t kMaxVerticalMm = 1'048'576'000;
     static constexpr std::int64_t kRegionSizeMm = 512'000;
-    static constexpr const char* kSchema = "luminumbra.ground_objects.v1";
+    static constexpr const char* kSchema = "luminumbra.ground_objects.v2";
     static constexpr const char* kRelativePath = "chunks/region/ground-objects.json";
 
     // id != 0, type != 0, coordinates in range (see above), flags only kSettled and kHeld, and
-    // (despawn_after == 0 or active_age < despawn_after).
+    // (despawn_after == 0 or active_age < despawn_after). State must be valid and the
+    // item cannot have been made after it appeared on the ground.
     [[nodiscard]] static bool valid(const GroundObject& object);
     // floor(x_mm / 512000), floor(z_mm / 512000) with integer arithmetic.
     [[nodiscard]] static RegionKey region_of(const GroundObject& object);
@@ -131,13 +134,12 @@ public:
 
     // Canonical file bytes. Empty string when objects and notification state are empty.
     // Format, exactly (no whitespace other than the single trailing newline):
-    //   {"schema":"luminumbra.ground_objects.v1","objects":[{"id":N,"type":N,"x_mm":N,
+    //   {"schema":"luminumbra.ground_objects.v2","objects":[{"id":N,"type":N,"x_mm":N,
     //   "y_mm":N,"z_mm":N,"spawn_tick":N,"active_age":N,"despawn_after":N,"payload":N,
-    //   "flags":N},...]}\n
+    //   "condition":N,"made_tick":N,"flags":N},...]}\n
     // (the example is wrapped; the real output is one line). Objects ascend by id.
     // Optional notifications add "notifications":{"next_sequence":N,"events":[...]} to
     // the envelope. Events ascend by sequence and contain tick, lane, sequence, topic, payload.
-    // With empty notification state, legacy bytes are unchanged.
     // Notifications with non-UTF-8 payloads are left out of the bytes and counted in
     // rejected_payloads so the writer can refuse the save; other failures throw.
     [[nodiscard]] std::string serialize(const GroundNotifications& notifications = {},
@@ -158,12 +160,13 @@ public:
                       GroundNotifications* notifications = nullptr);
 
     // Hash text. Empty string when the store is empty, otherwise
-    // "ground_objects:v1:" + region_bytes of every object, i.e. objects_bytes(all).
+    // "ground_objects:v2:" + region_bytes of every object, i.e. objects_bytes(all).
     [[nodiscard]] std::string canonical_bytes() const;
     // Empty string when the region has no objects; otherwise the per-object text of the region's
     // objects in id order: for each object
     // "<id>,<type>,<x_mm>,<y_mm>,<z_mm>,<spawn_tick>,<active_age>,<despawn_after>,<payload>,
-    // <flags>;" (one line, decimal, no spaces). Used by the region digest projection.
+    // <condition>,<made_tick>,<flags>;" (one line, decimal, no spaces).
+    // Used by the region digest projection.
     [[nodiscard]] std::string region_bytes(RegionKey key) const;
 
 private:

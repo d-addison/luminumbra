@@ -5,6 +5,7 @@
 #include "luminumbra_client/world/WorldEntryPreparation.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/game/KitItemPlacement.h"
+#include "luminumbra_common/game/SessionActions.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
 #include "world/GroundObjectStore.h"
 
@@ -12,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <future>
 #include <glm/ext/matrix_clip_space.hpp>
@@ -966,6 +968,134 @@ TEST(KitBrowser, ItemPreloadSurvivesBackgroundWorldEntryPreparation) {
     frame_step();
     EXPECT_EQ(listed, 2);
     EXPECT_EQ(lookups, 2);
+}
+
+TEST(KitBrowser, WaitingDropsLeaveRoomForGroundItemsAndSettleAsFound) {
+    static_assert(Client::App::KitGroundDraws::kMaxWaiting ==
+                  world::SessionActions::kMaxOutstanding);
+    KitBrowser browser;
+    Load(browser);
+    const auto cup = browser.Part("salvage-v1", "tin_cup", browser.Kits().at("salvage-v1").pin);
+    ASSERT_TRUE(cup && cup->draws);
+    ASSERT_FALSE(cup->draws->draws.empty());
+    Client::App::HeldDraws items([&](std::uint32_t) { return cup; });
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    ASSERT_TRUE(ground.insert({.id = 1, .type = 7, .x_mm = -1000}));
+    ASSERT_TRUE(ground.insert({.id = 2, .type = 7, .x_mm = 100000}));
+    std::deque<world::GroundObject> waiting;
+    for (std::size_t i = 0; i < world::SessionActions::kMaxOutstanding; ++i) {
+        waiting.push_back({.id = i + 3,
+                           .type = 7,
+                           .x_mm = static_cast<std::int64_t>(i),
+                           .flags = world::GroundObject::kSettled});
+    }
+    ASSERT_GE(waiting.size(), Client::App::HeldDraws::kMaxLying);
+    const auto show = [&](double x) {
+        items.Update({}, placed);
+        items.Lay(ground, {x, 0.0, 0.0}, placed, waiting);
+        return placed.Snapshot(&ground);
+    };
+    const auto full = show(0.0);
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->draws.size(), (waiting.size() + 1) * cup->draws->draws.size());
+    EXPECT_EQ(placed.size(), 1u);
+    EXPECT_NE(placed.Tracked(1), nullptr);
+    const auto retry = waiting.front();
+    EXPECT_EQ(placed.Tracked(retry.id), nullptr);
+    EXPECT_FALSE(placed.Material(retry.id).empty());
+
+    // Waiting presentation stays bounded even if a caller supplies more entries.
+    waiting.push_back({.id = waiting.size() + 3,
+                       .type = 7,
+                       .x_mm = static_cast<std::int64_t>(waiting.size()),
+                       .flags = world::GroundObject::kSettled});
+    EXPECT_EQ(show(0.0), full);
+    waiting.pop_back();
+
+    ASSERT_TRUE(ground.insert(retry));
+    waiting.pop_front();
+    const auto settled = show(0.0);
+    ASSERT_TRUE(settled);
+    EXPECT_EQ(settled->draws.size(), full->draws.size());
+    ASSERT_NE(placed.Tracked(retry.id), nullptr);
+    EXPECT_TRUE(placed.Tracked(retry.id)->found);
+    EXPECT_TRUE(placed.TakeLandings().empty());
+
+    const auto far = show(100.0);
+    ASSERT_TRUE(far);
+    EXPECT_EQ(far->draws.size(), cup->draws->draws.size());
+    EXPECT_EQ(placed.size(), 1u);
+    EXPECT_EQ(placed.Tracked(retry.id), nullptr);
+    EXPECT_NE(placed.Tracked(2), nullptr);
+
+    // Closing the world forgets the waiting drops that are still shown, material included.
+    ASSERT_TRUE(show(0.0));
+    ASSERT_FALSE(waiting.empty());
+    const auto shown = waiting.front().id;
+    ASSERT_FALSE(placed.Material(shown).empty());
+    EXPECT_FALSE(placed.Snapshot(nullptr));
+    EXPECT_TRUE(placed.Material(shown).empty());
+    EXPECT_FALSE(placed.Snapshot(&ground));
+}
+
+TEST(KitBrowser, WaitingDrawsChangeOnlyWithTheVisibleDrops) {
+    Client::App::HeldDraws items({});
+    Client::App::KitGroundDraws placed;
+    world::GroundObjectStore ground;
+    std::deque<world::GroundObject> waiting{{.id = 4, .type = 7, .x_mm = 2000},
+                                            {.id = 2, .type = 7, .x_mm = 2000},
+                                            {.id = 3, .type = 7, .x_mm = 52000}};
+    const auto show = [&](double x) {
+        items.Lay(ground, {x, 0.0, 0.0}, placed, waiting);
+        return placed.Snapshot(&ground);
+    };
+    const auto first = show(0.0);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->draws.size(), 1u);
+    EXPECT_EQ(first->draws.front().key.instance_id, "ground_2");
+    EXPECT_NEAR(first->draws.front().world_bounds.minimum[1], 0.0, 1e-6);
+    std::ranges::rotate(waiting, waiting.begin() + 1);
+    EXPECT_EQ(show(1.0), first);
+    waiting.back().id = 5; // Still behind the lower id.
+    EXPECT_EQ(show(1.0), first);
+
+    // Changing the ordinary ground list must leave the cached waiting list intact.
+    ASSERT_TRUE(ground.insert({.id = 1, .type = 7}));
+    const auto both = show(1.0);
+    ASSERT_TRUE(both);
+    EXPECT_EQ(both->draws.size(), 2u);
+    ASSERT_TRUE(ground.erase(1));
+    EXPECT_EQ(show(1.0), first);
+    items.Update({{.id = 6, .type = 7, .position = {0.0, 1.0, 0.0}}}, placed);
+    const auto moving = items.AddTo(show(1.0));
+    ASSERT_TRUE(moving);
+    ASSERT_EQ(moving->draws.size(), 2u);
+    items.Update({{.id = 6, .type = 7, .position = {1.0, 1.0, 0.0}}}, placed);
+    EXPECT_EQ(items.AddTo(show(1.0)), moving);
+    EXPECT_EQ(moving->draws.front().model, first->draws.front().model);
+    EXPECT_DOUBLE_EQ(moving->draws.back().model[12], 1.0);
+
+    waiting.pop_front();
+    const auto next = show(1.0);
+    ASSERT_TRUE(next);
+    EXPECT_NE(next, first);
+    ASSERT_EQ(next->draws.size(), 1u);
+    EXPECT_EQ(next->draws.front().key.instance_id, "ground_5");
+    waiting.back().x_mm = 3000;
+    const auto moved = show(1.0);
+    ASSERT_TRUE(moved);
+    ASSERT_EQ(moved->draws.size(), 1u);
+    EXPECT_DOUBLE_EQ(moved->draws.front().model[12], 3.0);
+    const auto nearer = show(5.0);
+    ASSERT_TRUE(nearer);
+    EXPECT_EQ(nearer->draws.size(), 2u);
+    // Closing the world forgets the waiting draws that are still shown, not only the ones that
+    // went out of range.
+    EXPECT_FALSE(placed.Snapshot(nullptr));
+    EXPECT_FALSE(placed.Snapshot(&ground));
+    ASSERT_TRUE(show(5.0));
+    EXPECT_FALSE(show(-50.0));
 }
 
 TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {

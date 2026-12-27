@@ -27,7 +27,6 @@ namespace body = luminumbra::body;
 using Containers::ContainerComponent;
 using Containers::Refusal;
 
-constexpr std::int32_t kMaxCoordinateMm = 2'000'000'000;
 constexpr std::size_t kRecordBytes = 8 + 2 * 4 + 3 * 4 + 1;
 constexpr std::uint64_t kPlacingTicks = 30;
 // Around a container, so that it never appears inside of anybody.
@@ -76,7 +75,8 @@ const char* Decode(const ComponentRecord& record, PlacedContainer& placed) {
         return "container identity out of range";
     const auto axis = [&](std::int32_t& value) {
         value = static_cast<std::int32_t>(static_cast<std::uint32_t>(Get(bytes, at, 4)));
-        return value >= -kMaxCoordinateMm && value <= kMaxCoordinateMm;
+        return value >= -WorldContainers::kMaxCoordinateMm &&
+               value <= WorldContainers::kMaxCoordinateMm;
     };
     if (!std::ranges::all_of(placed.site, axis) || !std::ranges::all_of(placed.position_mm, axis))
         return "container position out of range";
@@ -122,11 +122,12 @@ double LevelDistance(const Walker& walker, const PlacedContainer& placed) {
 }
 
 // The hand as a store of one place, with an item in it or without.
-Containers::ItemStore Hand(const std::string& item = {}) {
+Containers::ItemStore Hand(const std::string& item = {}, Containers::ItemState state = {}) {
     constexpr auto kAny = std::uint64_t{std::numeric_limits<std::uint32_t>::max()};
     auto hand = Containers::MakeStore(1, kAny, kAny);
-    if (!item.empty())
-        hand.slots[0] = {item, 1};
+    if (!item.empty()) {
+        hand.slots.front() = {item, 1, state};
+    }
     return hand;
 }
 
@@ -357,7 +358,7 @@ WorldContainers::Choices(const body::BodyKey& key, const PlacedContainer& placed
         return {};
     const auto* held = m_session->HeldItemOf(key);
     const auto* item = held ? m_session->Items()->FindByType(held->type) : nullptr;
-    auto hand = Hand(item ? item->container_id : std::string());
+    auto hand = item ? Hand(item->container_id, held->state) : Hand();
     auto actor = ActorOf(*walker);
     actor.inventory = &hand;
     return Containers::ListContextActions(Context(nullptr), *state, actor);
@@ -392,7 +393,7 @@ ContainerAnswer WorldContainers::Use(const body::BodyKey& key, const ContainerRe
                        Containers::CheckClose(Context(nullptr), *state, ActorOf(other)) !=
                            Refusal::OutOfReach;
             });
-            if (!open || shared)
+            if (!open || shared || m_reserved.contains(placed->identity))
                 return ContainerAnswer::Done;
             return AnswerOf(
                 Containers::Close(Context(&m_events), placed->identity, *state, actor).refusal);
@@ -414,6 +415,9 @@ ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
                                       ContainerComponent& state,
                                       Containers::Actor actor,
                                       const ContainerRequest& request) {
+    // An earlier hand still settles its deposit here; the stacks may change under this one.
+    if (m_reserved.contains(placed.identity))
+        return ContainerAnswer::Unavailable;
     const auto* props = m_session->Props();
     if (m_session->HeldItemOf(key) || (props && props->HeldBy(key.id)))
         return ContainerAnswer::HandsFull;
@@ -422,20 +426,112 @@ ContainerAnswer WorldContainers::Take(const body::BodyKey& key,
     if (const auto refusal = Containers::CheckTake(Context(nullptr), state, actor, request.slot, 1);
         refusal != Refusal::None)
         return AnswerOf(refusal);
-    const auto* item =
-        m_session->Items()->FindByContainerId(state.store.slots[request.slot].item_id);
+    const auto& stack = state.store.slots.at(request.slot);
+    const auto* item = m_session->Items()->FindByContainerId(stack.item_id);
     if (!item || ContainerItemTag(item->container_id) != request.item)
         return ContainerAnswer::NothingThere;
-    // First the thing itself: when the world has no place for it, the container keeps it.
-    const auto object = m_session->SpawnGroundObject(
-        item->type, actor.x_mm, actor.y_mm, actor.z_mm, item->despawn_after, item->payload);
+    auto after = state;
+    Containers::ContainerEventStream events;
+    const auto take =
+        Containers::Take(Context(&events), placed.identity, after, actor, request.slot, 1);
+    if (!take.ok()) {
+        return AnswerOf(take.refusal);
+    }
+    // Publish the staged withdrawal only after the ground accepts the item.
+    const auto object = m_session->SpawnGroundObject(item->type,
+                                                     actor.x_mm,
+                                                     actor.y_mm,
+                                                     actor.z_mm,
+                                                     item->despawn_after,
+                                                     item->payload,
+                                                     stack.state);
     if (object == 0)
         return ContainerAnswer::Unavailable;
-    if (!Containers::Take(Context(&m_events), placed.identity, state, actor, request.slot, 1).ok())
-        LUMINUMBRA_CORE_ERROR("Container {} kept an item that was taken.", placed.id);
+    state = std::move(after);
+    for (auto& event : events.Drain()) {
+        m_events.Push(std::move(event));
+    }
     // A hand that something else fills in this step leaves it at the feet.
     static_cast<void>(m_session->GiveGroundItem(key, object));
     return ContainerAnswer::Done;
+}
+
+void WorldContainers::CancelReservation(const body::BodyKey& owner) {
+    for (auto& [id, requests] : m_reserved) {
+        std::erase_if(requests, [&](const auto& request) { return request.owner == owner; });
+    }
+    std::erase_if(m_reserved, [](const auto& entry) { return entry.second.empty(); });
+}
+
+// Replay promises over the current chest without exposing any of them as a source.
+bool WorldContainers::Reserve(std::uint64_t identity, Containers::ItemStore& store) const {
+    const auto found = m_reserved.find(identity);
+    if (found == m_reserved.end()) {
+        return true;
+    }
+    return std::ranges::all_of(found->second, [&](const auto& request) {
+        const auto& item = request.item;
+        return Containers::Insert(Context(nullptr), store, item.item_id, item.count, item.state) ==
+               Refusal::None;
+    });
+}
+
+std::optional<bool> WorldContainers::PackDepositResult(const body::BodyKey& owner) const {
+    for (const auto& [identity, requests] : m_reserved) {
+        for (const auto& request : requests) {
+            if (request.pack && request.owner == owner) {
+                return request.pack->committed;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool WorldContainers::Deposit(std::uint64_t identity, const Reservation& request) {
+    if (!request.pack) {
+        return false;
+    }
+    const auto& deposit = *request.pack;
+    const auto* placed = Find(deposit.id);
+    auto* state = placed && placed->identity == identity ? Mutable(*placed) : nullptr;
+    auto* packs = m_session->Packs();
+    if (!state || !packs) {
+        return false;
+    }
+    auto pack = packs->Of(request.owner.id);
+    const auto& source = pack.slots.at(deposit.slot);
+    if (source.item_id != request.item.item_id || source.state != request.item.state ||
+        source.count < request.item.count) {
+        return false;
+    }
+    auto actor = deposit.actor;
+    actor.inventory = &pack;
+    auto after = *state;
+    Containers::ContainerEventStream events;
+    const auto move =
+        Containers::Put(Context(&events), identity, after, actor, deposit.slot, request.item.count);
+    if (!move.ok() || !packs->Set(request.owner.id, pack)) {
+        return false;
+    }
+    *state = std::move(after);
+    for (auto& event : events.Drain()) {
+        event.verb = Containers::Verb::Transfer;
+        m_events.Push(std::move(event));
+    }
+    return true;
+}
+
+void WorldContainers::CommitPacksAfter(const body::BodyKey& owner) {
+    for (auto& [identity, requests] : m_reserved) {
+        bool follows = false;
+        for (auto& request : requests) {
+            if (!request.pack) {
+                follows = request.owner == owner;
+            } else if (follows) {
+                request.pack->committed = Deposit(identity, request);
+            }
+        }
+    }
 }
 
 ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
@@ -446,32 +542,35 @@ ContainerAnswer WorldContainers::Store(const body::BodyKey& key,
     if (!held)
         return ContainerAnswer::NothingHeld;
     const auto* item = m_session->Items()->FindByType(held->type);
-    // A container counts things and keeps nothing else about them.
+    // Stacks preserve condition and batch date but cannot hold arbitrary payloads.
     if (!item || held->payload != item->payload || item->payload != 0)
         return ContainerAnswer::Refused;
-    auto hand = Hand(item->container_id);
+    auto hand = Hand(item->container_id, held->state);
     actor.inventory = &hand;
-    if (const auto refusal = Containers::CheckPut(Context(nullptr), state, actor, 0, 1);
-        refusal != Refusal::None)
-        return AnswerOf(refusal);
-    const auto put = [this, id = placed.id, name = item->container_id, actor](
-                         const GroundObject& spent) mutable {
-        auto rest = Hand(name);
-        actor.inventory = &rest;
-        const auto* place = Find(id);
-        auto* now = place ? Mutable(*place) : nullptr;
-        if (now && Containers::Put(Context(&m_events), place->identity, *now, actor, 0, 1).ok())
-            return;
-        // Somebody else took the last room in the same step.
-        auto back = spent;
-        back.x_mm = actor.x_mm;
-        back.y_mm = actor.y_mm;
-        back.z_mm = actor.z_mm;
-        if (!m_session->ReturnGroundObject(back))
-            LUMINUMBRA_CORE_WARN("The item {} found no place in the world.", back.id);
-    };
-    return m_session->SpendHeldItem(key, put) ? ContainerAnswer::Done
-                                              : ContainerAnswer::Unavailable;
+    // Later commands in this batch must see the space already promised to other hands.
+    auto reserved = state;
+    if (!Reserve(placed.identity, reserved.store)) {
+        return ContainerAnswer::NoRoom;
+    }
+    const auto move = Containers::Put(Context(nullptr), placed.identity, reserved, actor, 0, 1);
+    if (!move.ok()) {
+        return AnswerOf(move.refusal);
+    }
+    actor.inventory = nullptr;
+    const auto put =
+        [this, id = placed.id, identity = placed.identity, name = item->container_id, actor](
+            const GroundObject& spent) mutable {
+            auto rest = Hand(name, spent.state);
+            actor.inventory = &rest;
+            const auto* place = Find(id);
+            auto* now = place && place->identity == identity ? Mutable(*place) : nullptr;
+            return now && Containers::Put(Context(&m_events), identity, *now, actor, 0, 1).ok();
+        };
+    if (!m_session->TransferHeldItem(key, put)) {
+        return ContainerAnswer::Unavailable;
+    }
+    m_reserved[placed.identity].push_back({key, {item->container_id, 1, held->state}});
+    return ContainerAnswer::Done;
 }
 
 ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
@@ -480,14 +579,22 @@ ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
                                               Containers::Actor actor,
                                               const ContainerRequest& request) {
     auto* const packs = m_session->Packs();
-    if (!packs)
+    if (!packs || PackDepositResult(key).has_value()) {
         return ContainerAnswer::Unavailable;
+    }
     auto pack = packs->Of(key.id);
     actor.inventory = &pack;
     const auto before = state;
     const bool puts = request.act == ContainerAct::PutFromPack;
+    if (!puts && m_reserved.contains(placed.identity)) {
+        return ContainerAnswer::Unavailable;
+    }
     const auto& from = puts ? pack.slots : state.store.slots;
-    const auto& into = puts ? state.store : pack;
+    auto available = state;
+    if (puts && !Reserve(placed.identity, available.store)) {
+        return ContainerAnswer::NoRoom;
+    }
+    const auto& into = puts ? available.store : pack;
     // One sound for a whole armful.
     Containers::ContainerEventStream moves;
     const auto quiet = Context(nullptr), loud = Context(&moves);
@@ -495,10 +602,21 @@ ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
         const auto count = Containers::RoomFor(quiet, into, from[slot].item_id, from[slot].count);
         // Without room this asks for one, to learn the reason.
         const auto wanted = (std::max)(count, 1u);
-        const auto refusal = puts ? Containers::CheckPut(quiet, state, actor, slot, wanted)
+        const auto refusal = puts ? Containers::CheckPut(quiet, available, actor, slot, wanted)
                                   : Containers::CheckTake(quiet, state, actor, slot, wanted);
-        if (refusal != Refusal::None)
+        if (refusal != Refusal::None) {
             return refusal;
+        }
+        if (puts && m_reserved.contains(placed.identity)) {
+            // The earlier hand may fill a stack. Keep the batch in its pack until
+            // that hand has settled so the same stack gets the same date.
+            auto item = from.at(slot);
+            item.count = wanted;
+            actor.inventory = nullptr;
+            m_reserved.at(placed.identity)
+                .push_back({key, std::move(item), PackDeposit{placed.id, slot, actor}});
+            return Refusal::None;
+        }
         return (puts ? Containers::Put(loud, placed.identity, state, actor, slot, wanted)
                      : Containers::Take(loud, placed.identity, state, actor, slot, wanted))
             .refusal;
@@ -624,7 +742,7 @@ void WorldContainers::Step(std::uint64_t tick) {
     const auto walkers = Walkers(*m_session);
     for (const auto& placed : m_placed) {
         auto* const state = states.at(placed.identity);
-        if (state->lid != Containers::LidState::Open)
+        if (state->lid != Containers::LidState::Open || m_reserved.contains(placed.identity))
             continue;
         const bool used = std::ranges::any_of(walkers, [&](const Walker& walker) {
             return Containers::CheckClose(Context(nullptr), *state, ActorOf(walker)) !=
@@ -636,10 +754,21 @@ void WorldContainers::Step(std::uint64_t tick) {
                 Containers::Close(Context(&m_events), placed.identity, *state, nobody));
     }
     Containers::TickContainers(m_session->GetRegistry(), Context(&m_events));
+    const auto previous = m_placed.size();
     RemoveEmptyPacks();
-    if (tick % kPlacingTicks == 0)
+    const auto remaining = m_placed.size();
+    if (auto* packs = m_session->Packs()) {
+        packs->RetryPlacement();
+    }
+    if (tick % kPlacingTicks == 0) {
         PlaceNearPlayers();
-    PublishSolids();
+    }
+    // Entity erasure can move component storage. Rebuild only after structural changes.
+    if (remaining != previous || remaining != m_placed.size()) {
+        PublishSolids(States());
+    } else {
+        PublishSolids(states);
+    }
 }
 
 void WorldContainers::PlaceNearPlayers() {
@@ -699,15 +828,18 @@ void WorldContainers::PlaceNearPlayers() {
                 for (const auto& loot : rule.loot) {
                     const auto count = loot.min + static_cast<std::uint32_t>(
                                                       rng.next_u64() % (loot.max - loot.min + 1u));
-                    if (count != 0)
-                        state->store.slots[slot++] = Containers::ItemStack{loot.item, count};
+                    const auto* item = m_session->Items()->FindByContainerId(loot.item);
+                    if (count != 0 && item) {
+                        state->store.slots.at(slot++) = {loot.item, count, item->NewState(m_tick)};
+                    }
                 }
             }
         }
     }
 }
 
-void WorldContainers::PublishSolids() {
+void WorldContainers::PublishSolids(
+    const std::unordered_map<std::uint64_t, ContainerComponent*>& states) {
     auto* physics = m_session->GetPhysicsSystem();
     if (!physics)
         return;
@@ -720,11 +852,13 @@ void WorldContainers::PublishSolids() {
                 return LevelDistance(walker, placed) <= kPlacingRange;
             }))
             continue;
-        const auto* state = StateOf(placed);
-        const auto* shape = BodyOf(placed);
+        const auto* state = states.at(placed.identity);
+        const auto found = m_catalogue->bodies.find(state->definition_id);
         // A left pack appears where somebody may stand, so it stops nobody.
-        if (!state || !shape || state->definition_id == kLeftPack)
+        if (found == m_catalogue->bodies.end() || state->definition_id == kLeftPack) {
             continue;
+        }
+        const auto* shape = &found->second;
         glm::vec3 half(static_cast<float>(shape->half_mm[0]),
                        static_cast<float>(shape->half_mm[1]),
                        static_cast<float>(shape->half_mm[2]));
@@ -769,6 +903,7 @@ ComponentCodec WorldContainers::Codec() {
     codec.decode =
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
             auto& own = *static_cast<WorldContainers*>(state);
+            own.ClearReservations();
             own.m_placed.clear();
             own.m_unfit.clear();
             static_cast<void>(own.m_events.Drain());

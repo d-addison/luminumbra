@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -51,16 +52,18 @@ std::string SerializeNotification(const luminumbra::simulation::SimulationEvent&
     }
 }
 
-constexpr const char* kObjectKeys[] = {"id",
-                                       "type",
-                                       "x_mm",
-                                       "y_mm",
-                                       "z_mm",
-                                       "spawn_tick",
-                                       "active_age",
-                                       "despawn_after",
-                                       "payload",
-                                       "flags"};
+constexpr auto kObjectKeys = std::to_array<const char*>({"id",
+                                                         "type",
+                                                         "x_mm",
+                                                         "y_mm",
+                                                         "z_mm",
+                                                         "spawn_tick",
+                                                         "active_age",
+                                                         "despawn_after",
+                                                         "payload",
+                                                         "condition",
+                                                         "made_tick",
+                                                         "flags"});
 
 std::int32_t FloorRegion(std::int64_t value) {
     std::int64_t quotient = value / kRegionMm;
@@ -76,7 +79,8 @@ std::string ObjectText(const GroundObject& object) {
            std::to_string(object.x_mm) + ',' + std::to_string(object.y_mm) + ',' +
            std::to_string(object.z_mm) + ',' + std::to_string(object.spawn_tick) + ',' +
            std::to_string(object.active_age) + ',' + std::to_string(object.despawn_after) + ',' +
-           std::to_string(object.payload) + ',' + std::to_string(object.flags) + ';';
+           std::to_string(object.payload) + ',' + std::to_string(object.state.condition) + ',' +
+           std::to_string(object.state.made_tick) + ',' + std::to_string(object.flags) + ';';
 }
 
 void AppendField(std::string& out, const char* name, const std::string& value) {
@@ -132,9 +136,16 @@ std::size_t GroundObjectStore::ReservedBytes(GroundObject object) {
     object.active_age = std::numeric_limits<std::uint32_t>::max();
     object.y_mm = -GroundObjectStore::kMaxVerticalMm + 1;
     object.flags |= GroundObject::kSettled;
-    // ObjectText has ten punctuation bytes; JSON has 104 (keys, quotes, braces,
-    // colons and separators). Reserve the per-object array comma as well.
-    return ObjectText(object).size() + 95;
+    // ObjectText already has one separator per field. Add braces, quoted keys and
+    // colons. The final separator reserves the array comma.
+    constexpr auto overhead = [] {
+        std::size_t bytes = 2;
+        for (const auto* key : kObjectKeys) {
+            bytes += std::string_view(key).size() + 3;
+        }
+        return bytes;
+    }();
+    return ObjectText(object).size() + overhead;
 }
 
 // True when `after` differs from `before` only in y_mm and the kSettled bit, and is still valid.
@@ -144,12 +155,15 @@ bool GroundObjectStore::OnlySettleChanged(const GroundObject& before, const Grou
            after.z_mm == before.z_mm && after.spawn_tick == before.spawn_tick &&
            after.active_age == before.active_age && after.despawn_after == before.despawn_after &&
            after.payload == before.payload && ((after.flags ^ before.flags) & kOtherFlags) == 0 &&
-           GroundObjectStore::valid(after);
+           after.state == before.state && GroundObjectStore::valid(after);
 }
 
 bool GroundObjectStore::valid(const GroundObject& object) {
     constexpr std::int64_t kMax = kMaxCoordinateMm;
     if (object.id == 0 || object.id >= ActiveRegionLedger::kPersistentIdLimit || object.type == 0) {
+        return false;
+    }
+    if (!object.state.Valid() || object.state.made_tick > object.spawn_tick) {
         return false;
     }
     if ((object.flags &
@@ -289,6 +303,10 @@ std::string GroundObjectStore::serialize(const GroundNotifications& notification
         out += ',';
         AppendField(out, "payload", std::to_string(object.payload));
         out += ',';
+        AppendField(out, "condition", std::to_string(object.state.condition));
+        out += ',';
+        AppendField(out, "made_tick", std::to_string(object.state.made_tick));
+        out += ',';
         AppendField(out, "flags", std::to_string(object.flags));
         out += '}';
     }
@@ -380,7 +398,7 @@ bool GroundObjectStore::parse(std::string_view bytes,
             GroundObject object;
             std::uint64_t type = 0;
             std::uint64_t payload = 0;
-            std::uint64_t flags = 0;
+            std::uint64_t flags = 0, condition = 0;
             std::uint64_t active_age = 0, despawn_after = 0;
             const bool numbers =
                 ReadUnsigned(entry, "id", kU64Max, object.id) &&
@@ -396,6 +414,8 @@ bool GroundObjectStore::parse(std::string_view bytes,
                              despawn_after) &&
                 ReadUnsigned(
                     entry, "payload", std::numeric_limits<std::uint32_t>::max(), payload) &&
+                ReadUnsigned(entry, "condition", 100, condition) &&
+                ReadUnsigned(entry, "made_tick", object.spawn_tick, object.state.made_tick) &&
                 ReadUnsigned(entry, "flags", std::numeric_limits<std::uint16_t>::max(), flags);
             if (!numbers) {
                 error = "ground objects: non-integer or out-of-range field";
@@ -406,6 +426,7 @@ bool GroundObjectStore::parse(std::string_view bytes,
             object.despawn_after = static_cast<std::uint32_t>(despawn_after);
             object.payload = static_cast<std::uint32_t>(payload);
             object.flags = static_cast<std::uint16_t>(flags);
+            object.state.condition = static_cast<std::uint8_t>(condition);
 
             if (!valid(object)) {
                 error = "ground objects: invalid object";
@@ -486,7 +507,7 @@ std::string GroundObjectStore::canonical_bytes() const {
     if (m_objects.empty()) {
         return {};
     }
-    std::string out = "ground_objects:v1:";
+    std::string out = "ground_objects:v2:";
     for (const auto& entry : m_objects) {
         out += ObjectText(entry.second);
     }

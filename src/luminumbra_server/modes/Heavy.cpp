@@ -113,7 +113,9 @@ nlohmann::json HeavyHashJson(const HeavyHashes& h) {
                                   {"active_age", object.active_age},
                                   {"despawn_after", object.despawn_after},
                                   {"payload", object.payload},
-                                  {"flags", object.flags}});
+                                  {"flags", object.flags},
+                                  {"condition", object.state.condition},
+                                  {"made_tick", object.state.made_tick}});
     }
     nlohmann::json result{
         {"world_hash", h.world_hash},

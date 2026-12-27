@@ -27,11 +27,11 @@ GroundObject MakeObject(std::uint64_t id, std::int64_t x = 0, std::int64_t z = 0
 std::string ObjectJson(std::uint64_t id) {
     return "{\"id\":" + std::to_string(id) +
            ",\"type\":1,\"x_mm\":0,\"y_mm\":0,\"z_mm\":0,\"spawn_tick\":0,\"active_age\":0,"
-           "\"despawn_after\":0,\"payload\":0,\"flags\":0}";
+           "\"despawn_after\":0,\"payload\":0,\"condition\":100,\"made_tick\":0,\"flags\":0}";
 }
 
 std::string FileJson(const std::string& objects) {
-    return std::string("{\"schema\":\"luminumbra.ground_objects.v1\",\"objects\":[") + objects +
+    return std::string("{\"schema\":\"luminumbra.ground_objects.v2\",\"objects\":[") + objects +
            "]}\n";
 }
 
@@ -317,6 +317,32 @@ TEST(GroundObjectStoreTest, SerializeParseRoundTrip) {
     EXPECT_EQ(parsed.serialize(), bytes);
 }
 
+TEST(GroundObjectStoreTest, ItemStateIsSavedHashedAndChecked) {
+    auto tool = MakeObject(1);
+    auto batch = MakeObject(2);
+    batch.spawn_tick = 5'000'000'000;
+    GroundObjectStore original;
+    ASSERT_TRUE(original.insert(tool));
+    ASSERT_TRUE(original.insert(batch));
+    tool.state.condition = 42;
+    batch.state.made_tick = batch.spawn_tick - 10;
+    GroundObjectStore changed;
+    ASSERT_TRUE(changed.insert(tool));
+    ASSERT_TRUE(changed.insert(batch));
+    EXPECT_NE(original.canonical_bytes(), changed.canonical_bytes());
+    EXPECT_NE(original.region_bytes({0, 0}), changed.region_bytes({0, 0}));
+
+    GroundObjectStore restored;
+    std::string error;
+    ASSERT_TRUE(GroundObjectStore::parse(changed.serialize(), 3, restored, error)) << error;
+    EXPECT_EQ(restored.objects(), changed.objects());
+    const auto bytes = FileJson(ObjectJson(1));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"condition\":100", "\"condition\":101")));
+    EXPECT_TRUE(RefusedUntouched(Replace(bytes, "\"made_tick\":0", "\"made_tick\":1")));
+    const auto old = Replace(bytes, "\"condition\":100,\"made_tick\":0,", "");
+    EXPECT_TRUE(RefusedUntouched(Replace(old, "objects.v2", "objects.v1")));
+}
+
 TEST(GroundObjectStoreTest, WorstCaseRecordsRoundTripUnderFileCap) {
     GroundObjectStore store;
     std::uint64_t admitted = 0;
@@ -328,6 +354,7 @@ TEST(GroundObjectStoreTest, WorstCaseRecordsRoundTripUnderFileCap) {
         object.y_mm = -GroundObjectStore::kMaxVerticalMm + 1;
         object.z_mm = -kMax + 1;
         object.spawn_tick = kU64Max;
+        object.state.made_tick = WorldClock::kTickLimit - 1;
         object.active_age = std::numeric_limits<std::uint32_t>::max() - 1;
         object.despawn_after = std::numeric_limits<std::uint32_t>::max();
         object.payload = std::numeric_limits<std::uint32_t>::max();
@@ -358,7 +385,7 @@ TEST(GroundObjectStoreTest, ParseAcceptsCanonicalFormat) {
 TEST(GroundObjectStoreTest, ParseRefusesAndLeavesOutUntouched) {
     const std::string good = FileJson(ObjectJson(1));
 
-    EXPECT_TRUE(RefusedUntouched(Replace(good, "v1", "v2")));
+    EXPECT_TRUE(RefusedUntouched(Replace(good, "v2", "v1")));
     EXPECT_TRUE(RefusedUntouched(Replace(good, "{\"schema\"", "{\"extra\":1,\"schema\"")));
     EXPECT_TRUE(RefusedUntouched(Replace(good, ",\"objects\":[", "}")));
     EXPECT_TRUE(RefusedUntouched(Replace(good, ",\"flags\":0}", "}")));
@@ -531,9 +558,9 @@ TEST(GroundObjectStoreTest, AgeRegionDoesNotCallSettleForSettledObjects) {
 TEST(GroundObjectStoreTest, CanonicalBytesEmptyAndStable) {
     GroundObjectStore store;
     ASSERT_TRUE(store.insert(MakeObject(1, 0, 0)));
-    EXPECT_EQ(store.canonical_bytes(), "ground_objects:v1:1,1,0,0,0,0,0,0,0,0;");
+    EXPECT_EQ(store.canonical_bytes(), "ground_objects:v2:1,1,0,0,0,0,0,0,0,100,0,0;");
     EXPECT_EQ(store.canonical_bytes(), store.canonical_bytes());
-    EXPECT_EQ(store.region_bytes(RegionKey{0, 0}), "1,1,0,0,0,0,0,0,0,0;");
+    EXPECT_EQ(store.region_bytes(RegionKey{0, 0}), "1,1,0,0,0,0,0,0,0,100,0,0;");
     EXPECT_EQ(store.region_bytes(RegionKey{5, 5}), "");
     EXPECT_EQ(store.serialize(), FileJson(ObjectJson(1)));
 }
@@ -680,13 +707,16 @@ struct DirectSettlement {
         if (mode == 2) {
             ++object.payload;
         }
+        if (mode == 3) {
+            --object.state.condition;
+        }
         return true;
     }
 };
 } // namespace
 
 TEST(GroundObjectStoreTest, ConcreteSettlementNeedsNoCopyAndVisitsOnlyUnsettledOwnedObjects) {
-    for (const int mode : {0, 1, 2}) {
+    for (const int mode : {0, 1, 2, 3}) {
         SCOPED_TRACE(mode);
         GroundObjectStore store;
         auto settled = MakeObject(2);
@@ -712,6 +742,7 @@ TEST(GroundObjectStoreTest, ConcreteSettlementNeedsNoCopyAndVisitsOnlyUnsettledO
         EXPECT_EQ(live->active_age, 1u);
         EXPECT_EQ(live->y_mm, mode == 1 ? 10 : 0);
         EXPECT_EQ(live->payload, 0u);
+        EXPECT_EQ(live->state.condition, 100);
         EXPECT_EQ(live->settled(), mode == 1);
         const auto* other = store.find(4);
         ASSERT_NE(other, nullptr);

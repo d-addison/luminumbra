@@ -9,9 +9,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,9 +24,14 @@ namespace luminumbra::foliage {
 struct SpeciesTemplate;
 }
 
+namespace luminumbra::game {
+struct CombatReport;
+}
+
 namespace Luminumbra::world {
 
 class GameSession;
+class WorldContainers;
 
 // The species that the players of a session can plant.
 struct SessionSeeds;
@@ -35,10 +43,15 @@ LoadSessionSeeds(const std::filesystem::path& directory);
 
 class SessionActions {
 public:
-    static constexpr std::uint32_t kStateVersion = 1;
+    static constexpr std::uint32_t kStateVersion = 5;
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
-    static constexpr std::size_t kMaxStateBytes = 12 + Net::kMaxSessionPlayers * kPlayerBytes;
+    static constexpr std::size_t kMaxWaiting = Net::kMaxSessionPlayers * (kSessionCarriedItems + 1);
+    // Waiting drops, visitor slots and real grips share this departure capacity.
+    static constexpr std::size_t kMaxOutstanding = kMaxWaiting * 2;
+    static constexpr std::size_t kMaxStateBytes =
+        12 + Net::kMaxSessionPlayers * kPlayerBytes + kMaxOutstanding * kItemBytes;
+    static constexpr std::size_t kRetriesPerTick = 8;
 
     using Player = SessionHands;
 
@@ -63,10 +76,18 @@ public:
                std::uint64_t player,
                std::uint64_t tick,
                const SessionAction& action);
-    // True when an item that a player carries also flies, or is in a hand of a body.
-    [[nodiscard]] bool ItemsAreElsewhere(const GameSession& session) const;
-    // The player is gone. What it carried lies where it stood.
-    void Depart(GameSession& session, std::uint64_t player, const Vec3& position);
+    // Check the candidate inventory against the incoming world before publishing it.
+    [[nodiscard]] bool ItemsFit(const GameSession& session) const;
+    [[nodiscard]] bool CheckItems(const std::function<bool(const GroundObject&)>& fits) const;
+    void AppendItems(std::string& bytes) const;
+    // Keep custody until there is room on the ground, even across a save.
+    void RetryDrops(GameSession& session);
+    [[nodiscard]] const std::deque<GroundObject>& WaitingDrops() const {
+        return m_waiting;
+    }
+    [[nodiscard]] std::optional<GroundObject> TakeWaitingDrop(std::uint64_t id);
+    [[nodiscard]] bool HasItems() const;
+    [[nodiscard]] bool OwnersFit(const World::SessionRoster& roster) const;
 
     // Null until the player's first action.
     [[nodiscard]] const Player* Find(std::uint64_t player) const;
@@ -83,6 +104,23 @@ public:
     [[nodiscard]] bool RestoreSaved(std::string_view bytes);
 
 private:
+    friend class SessionPlayers;
+    friend class GameSession;
+    [[nodiscard]] std::size_t AcquisitionRoom(const GameSession& session) const;
+    struct PendingDeed {
+        SessionDeed deed;
+        std::uint32_t sequence;
+        std::size_t before;
+        luminumbra::body::BodyKey owner;
+    };
+    void Settle(const luminumbra::game::CombatReport& committed, const WorldContainers* boxes);
+    void QueueDrop(GroundObject item, const Vec3& position);
+    void Depart(GameSession& session,
+                const World::SessionRoster::Entry& entry,
+                const Vec3& position,
+                const GroundObject* grip);
+    std::vector<PendingDeed> m_pending;
+    std::deque<GroundObject> m_waiting;
     std::shared_ptr<const SessionSeeds> m_seeds;
     std::shared_ptr<const luminumbra::game::RaceBodies> m_races;
     std::map<std::uint64_t, Player> m_players;

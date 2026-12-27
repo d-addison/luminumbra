@@ -2110,12 +2110,17 @@ void ServerWorldRunner::ServiceAutosave(ServerTickReport& report, std::uint64_t 
 std::size_t ServerWorldRunner::SaveFullSnapshot() {
     // write the FULL in-memory streamed-chunk set (not dirty-gated) so
     // a loaded session can adopt exactly this set. Reuses WorldSaveService.
-    if (!m_booted || !m_session || !m_session->GetWorldSystem() ||
-        !m_session->IsSimulationTickBoundary()) {
+    if (!m_booted || !m_session || !m_session->GetWorldSystem()) {
+        LUMINUMBRA_CORE_ERROR("SaveFullSnapshot failed: world unavailable");
+        return 0;
+    }
+    if (!m_session->IsSimulationTickBoundary()) {
+        LUMINUMBRA_CORE_ERROR("SaveFullSnapshot failed: simulation tick in progress");
         return 0;
     }
     const std::filesystem::path save_dir = m_session->GetWorldSaveDir();
     if (save_dir.empty()) {
+        LUMINUMBRA_CORE_ERROR("SaveFullSnapshot failed: no persistent world is open");
         return 0;
     }
     ServerTickReport completed;
@@ -2180,7 +2185,7 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
         // never-edited world writes no chunk snapshot).
         world::WorldStateSaveReport save_report;
         const bool owes_save = !m_session->GetWorldSaveDir().empty();
-        m_shutdownResult.save_failed = !m_session->SaveWorldState(&save_report) && owes_save;
+        m_shutdownResult.save_failed = owes_save && !m_session->SaveWorldState(&save_report);
         if (const auto& fault = m_session->GetRegionSchedulerFault()) {
             m_shutdownResult.fault_message = fault->message;
         }
@@ -2188,10 +2193,11 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
             *shutdown_save_report = save_report;
         }
         LUMINUMBRA_CORE_INFO(
-            "ServerWorldRunner: shutdown save - {} chunks total, {} dirty, saved={}",
+            "ServerWorldRunner: shutdown save - {} chunks total, {} dirty, saved={}{}",
             save_report.chunks_total,
             save_report.chunks_dirty,
-            save_report.saved);
+            save_report.saved,
+            m_shutdownResult.save_failed ? ", shutdown save failed" : "");
     }
 
     m_replication = {};

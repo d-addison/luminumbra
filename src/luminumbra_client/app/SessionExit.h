@@ -28,7 +28,7 @@ void PollSessionFault(world::GameSession& session, RequestQuit request_quit) {
 inline bool SaveSessionWhenDue(world::GameSession* session, bool persistence_allowed) {
     return persistence_allowed && session &&
            (session->PersistenceSaveRequested() || session->PersistenceAutosaveDue()) &&
-           session->SaveWorldState();
+           !session->AutosaveDeferred() && session->SaveWorldState();
 }
 
 // The client drains world readers before calling this and clears the world
@@ -44,6 +44,8 @@ void SaveSessionOnExit(world::GameSession* session,
         update_spawn();
         if (session->SaveWorld())
             mark_saved();
+        else if (!session->GetWorldSaveDir().empty())
+            LUMINUMBRA_CORE_WARN("The world could not be saved on exit.");
     }
 }
 

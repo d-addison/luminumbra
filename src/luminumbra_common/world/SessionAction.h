@@ -72,6 +72,7 @@ enum class SessionActionResult : std::uint8_t {
     NoRoom = 15,      // in the container or the pack
     NotAccepted = 16, // the container or the pack does not take such an item
     NotHungry = 17,
+    Spoiled = 18,
 };
 
 inline constexpr std::size_t kSessionActionBytes = 21;

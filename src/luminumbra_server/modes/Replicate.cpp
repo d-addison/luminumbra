@@ -103,7 +103,8 @@ int RunReplicate(const ServerCliOptions& options) {
     }
     if (!runner.AttachClient(/*client_id=*/1, &host_gate))
         return 1;
-    Luminumbra::Net::ReplicationClient client(/*player_id=*/1, &join_gate);
+    Luminumbra::Net::ReplicationClient client(
+        /*player_id=*/1, &join_gate, runner.Session()->ItemContainerTraits());
     client.EnableBody();
     client.PumpInbound(); // the reliable control setup
     Luminumbra::Server::ServerMovementSender movement;

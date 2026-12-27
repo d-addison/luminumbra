@@ -1,6 +1,6 @@
-#include "../core/Log.h"
 #include "../game/ItemCatalogue.h"
 #include "../game/ItemContainers.h"
+#include "../game/SessionWorld.h"
 #include "../game/ThrownItems.h"
 #include "BodyNeeds.h"
 #include "BodyPacks.h"
@@ -13,10 +13,95 @@
 
 #include <algorithm>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 
 namespace Luminumbra::world {
+
+bool GameSession::ValidItemAt(const GroundObject& object,
+                              const luminumbra::game::ItemCatalogue* items,
+                              std::uint64_t tick) {
+    const auto* item = items ? items->FindByType(object.type) : nullptr;
+    // Engine objects without a catalogue entry have no game-specific traits.
+    return GroundObjectStore::valid(object) && object.spawn_tick <= tick &&
+           (!item || item->Accepts(object.state, object.despawn_after));
+}
+
+bool GameSession::AdmitItemRecords(std::span<const ComponentBlock> blocks,
+                                   std::span<const body::HeldContinuation> custody,
+                                   const GroundObjectStore& ground,
+                                   const luminumbra::game::ItemCatalogue* items,
+                                   std::uint64_t tick,
+                                   std::uint64_t next_id,
+                                   std::set<std::uint64_t>& identities,
+                                   std::string& error,
+                                   const SessionPlayers* players) {
+    for (const auto& [id, object] : ground.objects()) {
+        if (!ValidItemAt(object, items, tick)) {
+            error = "Invalid ground item for the saved clock or catalogue.";
+            return false;
+        }
+    }
+    const auto admit = [&](const GroundObject& item) {
+        return item.id < next_id && ValidItemAt(item, items, tick) &&
+               identities.insert(item.id).second;
+    };
+    if (players && !players->actions().CheckItems(admit)) {
+        error = "Invalid or duplicate visitor item.";
+        return false;
+    }
+    for (const auto& held : custody) {
+        if (held.retained && !admit(*held.retained)) {
+            error = "Invalid or duplicate held item.";
+            return false;
+        }
+    }
+    for (const auto& block : blocks) {
+        if (block.id == BodyPacks::kComponent) {
+            const auto* traits = items ? &items->ContainerTraits() : nullptr;
+            for (const auto& record : block.records) {
+                if (!BodyPacks::Admit(record, traits, tick, error)) {
+                    return false;
+                }
+            }
+        } else if (block.id == ThrownItems::kComponent) {
+            for (const auto& record : block.records) {
+                ThrownItem thrown;
+                if (!ThrownItems::Decode(record, thrown) || !admit(thrown.item)) {
+                    error = "Invalid or duplicate item in flight.";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+std::string GameSession::CarriedItems() const {
+    std::string bytes;
+    std::vector<const body::HeldContinuation*> hands;
+    for (const auto& held : m_bodyCustody) {
+        if (held.retained) {
+            hands.push_back(&held);
+        }
+    }
+    std::ranges::sort(hands, [](const auto* left, const auto* right) {
+        return body::CompareKeys(left->object.parent, right->object.parent) < 0;
+    });
+    for (const auto* held : hands) {
+        const auto& owner = held->object.parent;
+        bytes.push_back('H');
+        SessionBytes::Put(bytes, static_cast<std::uint8_t>(owner.kind));
+        SessionBytes::Put(bytes, owner.id);
+        SessionBytes::Put(bytes, owner.generation);
+        SessionBytes::PutItem(bytes, *held->retained);
+    }
+    if (m_sessionPlayers) {
+        m_sessionPlayers->actions().AppendItems(bytes);
+    }
+    return bytes;
+}
 
 struct GameSession::PlayModules {
     Hearths hearths;
@@ -60,6 +145,17 @@ void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue
         SetContainerTables(m_items->Containers()->tables);
 }
 
+const Luminumbra::Containers::ItemTraitsTable* GameSession::ItemContainerTraits() const {
+    return m_items ? &m_items->ContainerTraits() : nullptr;
+}
+
+std::optional<Luminumbra::Containers::ItemTraitsTable>
+GameSession::InstalledItemContainerTraits(const std::filesystem::path& root, std::string& error) {
+    if (const auto items = luminumbra::game::ItemCatalogue::Installed(root, error))
+        return items->ContainerTraits();
+    return std::nullopt;
+}
+
 WorldContainers* GameSession::PlacedContainers() const {
     return m_playModules ? &m_playModules->containers : nullptr;
 }
@@ -76,44 +172,66 @@ const BodyNeedsModule* GameSession::Needs() const {
     return m_playModules ? &m_playModules->needs : nullptr;
 }
 
-SessionActionResult GameSession::MayEat(const body::BodyKey& owner, std::uint32_t type) const {
+SessionActionResult GameSession::MayEat(const body::BodyKey& owner,
+                                        std::uint32_t type,
+                                        Containers::ItemState state,
+                                        std::optional<std::uint64_t> at) const {
     using Result = SessionActionResult;
     const auto* items = Items();
     const auto* item = items ? items->FindByType(type) : nullptr;
-    if (!item || item->food_milli == 0)
-        return Result::NotFood;
-    const auto* person = m_playModules ? m_playModules->needs.Find(owner.id) : nullptr;
-    if (!person)
+    const auto tick = at.value_or(GetSimulationTickCount());
+    if (state.made_tick > tick || !state.Valid() || (item && !item->Accepts(state, 0))) {
         return Result::Unavailable;
+    }
+    if (item && item->Spoiled(state, tick)) {
+        return Result::Spoiled;
+    }
+    if (!item || item->food_milli == 0) {
+        return Result::NotFood;
+    }
+    const auto* person = m_playModules ? m_playModules->needs.Find(owner.id) : nullptr;
+    if (!person || std::ranges::find(m_meals, owner) != m_meals.end()) {
+        return Result::Unavailable;
+    }
     return BodyNeedsRules::Hungry(person->needs) ? Result::Done : Result::NotHungry;
 }
 
-SessionActionResult GameSession::EatItem(const body::BodyKey& owner, std::uint32_t type) {
-    const auto may = MayEat(owner, type);
-    if (may != SessionActionResult::Done)
+SessionActionResult GameSession::EatItem(const body::BodyKey& owner,
+                                         std::uint32_t type,
+                                         Containers::ItemState state,
+                                         std::optional<std::uint64_t> tick) {
+    const auto may = MayEat(owner, type, state, tick);
+    if (may != SessionActionResult::Done) {
         return may;
-    const std::uint32_t food = Items()->FindByType(type)->food_milli * (kFullNeed / 1000);
-    return m_playModules->needs.Eat(owner.id, food) ? SessionActionResult::Done
-                                                    : SessionActionResult::Unavailable;
+    }
+    const auto food = Items()->FindByType(type)->food_milli * (kFullNeed / 1000);
+    if (!m_playModules->needs.Eat(owner.id, food)) {
+        return SessionActionResult::Unavailable;
+    }
+    m_meals.push_back(owner);
+    return SessionActionResult::Done;
 }
 
-SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner) {
+SessionActionResult GameSession::EatHeldItem(const body::BodyKey& owner,
+                                             std::optional<std::uint64_t> tick) {
     using Result = SessionActionResult;
-    const auto held = std::ranges::find_if(
-        m_bodyCustody, [&](const auto& item) { return item.object.parent == owner; });
-    if (held == m_bodyCustody.end())
+    const auto* held = HeldItemOf(owner);
+    if (!held) {
         return Result::NothingHeld;
-    const auto& retained = held->retained;
-    if (!retained)
-        return Result::NothingHeld;
-    const auto may = MayEat(owner, retained->type);
-    if (may != Result::Done)
+    }
+    const auto may = MayEat(owner, held->type, held->state, tick);
+    if (may != Result::Done) {
         return may;
-    const bool spent = SpendHeldItem(owner, [this, owner](const GroundObject& item) {
-        if (EatItem(owner, item.type) != Result::Done)
-            LUMINUMBRA_CORE_WARN("Body {} could not eat item {}.", owner.id, item.id);
-    });
-    return spent ? Result::Done : Result::Unavailable;
+    }
+    // Reserve the meal at the request tick. The hand clears only if feeding succeeds.
+    const auto food = Items()->FindByType(held->type)->food_milli * (kFullNeed / 1000);
+    if (!TransferHeldItem(owner, [this, owner, food](const GroundObject&) {
+            return m_playModules->needs.Eat(owner.id, food);
+        })) {
+        return Result::Unavailable;
+    }
+    m_meals.push_back(owner);
+    return Result::Done;
 }
 
 LooseProps* GameSession::Props() const {

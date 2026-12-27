@@ -56,6 +56,8 @@ const char* Refusal(Kind kind, Result result) {
             return "You carry nothing.";
         case Result::NotFood:
             return "That is not food.";
+        case Result::Spoiled:
+            return "That food has spoiled.";
         case Result::NotHungry:
             return "You are not hungry.";
         case Result::NoSeeds:

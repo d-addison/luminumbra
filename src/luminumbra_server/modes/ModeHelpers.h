@@ -29,4 +29,5 @@ bool ResolveNetworkClientPort(std::uint16_t base_port,
                               std::uint16_t& out_port);
 // The body offer of a joiner with these options. Empty when it cannot make one.
 std::optional<Luminumbra::Net::BodyWireIdentity>
-RuntimeBodyIdentityFrom(const ServerCliOptions& options);
+RuntimeBodyIdentityFrom(const ServerCliOptions& options,
+                        std::optional<Luminumbra::Containers::ItemTraitsTable>& traits);

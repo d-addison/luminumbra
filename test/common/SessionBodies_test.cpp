@@ -68,6 +68,15 @@ protected:
 TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
     ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0))})));
     ASSERT_TRUE(Advance(Next({}, {{1, Walk(1, 1, 0)}})));
+    auto& actions = const_cast<Luminumbra::world::SessionActions&>(players.actions());
+    const auto id = session->SpawnGroundObject(7, avatars.front().position, 0, 0);
+    ASSERT_NE(id, 0u);
+    const auto waiting = session->TakeGroundObject(id);
+    ASSERT_TRUE(waiting);
+    std::string bytes;
+    actions.Capture(bytes);
+    Luminumbra::world::SessionBytes::PutItem(bytes, *waiting);
+    ASSERT_TRUE(actions.Restore(bytes));
     const auto before = Support::SessionState(*session, players);
     const auto good = Support::Arrival(2, Place(1));
     auto buried = Place(2);
@@ -95,6 +104,7 @@ TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
         SCOPED_TRACE(i);
         EXPECT_FALSE(players.Apply(*session, avatars, Next(refused[i])));
         EXPECT_EQ(Support::SessionState(*session, players), before);
+        EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
         EXPECT_EQ(avatars.size(), 1u);
     }
     auto late = Next({good});
@@ -103,6 +113,8 @@ TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
     EXPECT_EQ(Support::SessionState(*session, players), before);
 
     ASSERT_TRUE(Advance(Next({good})));
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_FALSE(actions.HasItems());
     EXPECT_EQ(session->BodyRoster().size(), 2u);
     // One player leaves in the tick in which one waits and two others arrive.
     ASSERT_TRUE(Advance(Next({{Kind::Depart, 1, 1, {}},
@@ -384,11 +396,31 @@ TEST_F(SessionBodiesTest, ACheckpointCannotGiveAPlayerALockedRace) {
                                    Support::SessionBodyWorld(root.root_string(), jobs, joined),
                                    root.path(),
                                    report);
-    ASSERT_TRUE(world) << report.error;
-    std::string error;
-    EXPECT_FALSE(joined.BindRestored(world->session(), error));
-    EXPECT_NE(error.find("ilo"), std::string::npos) << error;
-    EXPECT_NE(error.find("not selectable"), std::string::npos) << error;
+    // The restore binds the staged players itself, so a locked race refuses it as a whole.
+    EXPECT_FALSE(world);
+    EXPECT_NE(report.error.find("ilo"), std::string::npos) << report.error;
+    EXPECT_NE(report.error.find("not selectable"), std::string::npos) << report.error;
+    EXPECT_TRUE(joined.roster().entries().empty());
+}
+
+TEST_F(SessionBodiesTest, CustodyCheckpointRejectsMismatchedEpochBeforePublication) {
+    ASSERT_TRUE(Advance(Next({Support::Arrival(66, Place(0))})));
+    auto& roster = const_cast<SessionRoster&>(players.roster());
+    std::string bytes;
+    roster.Capture(bytes);
+    // Count, player and avatar precede the little-endian epoch.
+    bytes.at(16) = 2;
+    ASSERT_TRUE(roster.Restore(bytes));
+    ASSERT_EQ(roster.Find(66)->epoch, 2u);
+    RuntimeCheckpointReport report;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string checkpoint;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto receiver = Support::SessionBodyWorld(root.root_string(), jobs, joined);
+    EXPECT_FALSE(RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report));
+    EXPECT_TRUE(joined.roster().entries().empty());
 }
 
 TEST_F(SessionBodiesTest, ACheckpointWithMovingAndWaitingBodiesContinuesAlike) {

@@ -91,6 +91,7 @@ public:
     static constexpr std::string_view kComponent = "engine.container_place";
     static constexpr std::uint32_t kComponentVersion = 1;
     static constexpr std::size_t kMaxContainers = 4095;
+    static constexpr std::int32_t kMaxCoordinateMm = 2'000'000'000;
     // The part in containers.json that holds the pack of a player who left for good.
     static constexpr std::string_view kLeftPack = "dropped_pack";
     // How near a player comes before the container of a structure is put there.
@@ -133,6 +134,19 @@ public:
     std::uint32_t LeavePack(const Containers::ItemStore& pack,
                             const std::array<std::int64_t, 3>& feet_mm);
 
+    [[nodiscard]] bool HasReservations() const {
+        return !m_reserved.empty();
+    }
+    void CancelReservation(const luminumbra::body::BodyKey& owner);
+    // Resolve the pack deposits queued between this hand and the next one.
+    void CommitPacksAfter(const luminumbra::body::BodyKey& owner);
+    // Absent for an immediate action. A reserved deposit succeeds only at commit.
+    [[nodiscard]] std::optional<bool>
+    PackDepositResult(const luminumbra::body::BodyKey& owner) const;
+    void ClearReservations() {
+        m_reserved.clear();
+    }
+
     // What happened since the last call, for ears and eyes.
     [[nodiscard]] std::vector<Containers::ContainerEvent> DrainEvents() {
         return m_events.Drain();
@@ -159,7 +173,9 @@ private:
     void Step(std::uint64_t tick);
     void PlaceNearPlayers();
     void RemoveEmptyPacks();
-    void PublishSolids();
+    void
+    PublishSolids(const std::unordered_map<std::uint64_t, Containers::ContainerComponent*>& states);
+    [[nodiscard]] bool Reserve(std::uint64_t identity, Containers::ItemStore& store) const;
     void SupplyFrame(const PlacedContainer& placed, Containers::ContainerComponent& state) const;
     ComponentCodec Codec();
     SessionModule Module();
@@ -173,6 +189,19 @@ private:
     int m_unfitSeed = 0;
     std::vector<luminumbra::body::SolidKey> m_solids;
     Containers::ContainerEventStream m_events;
+    struct PackDeposit {
+        std::uint32_t id;
+        std::uint32_t slot;
+        Containers::Actor actor;
+        bool committed = false;
+    };
+    struct Reservation {
+        luminumbra::body::BodyKey owner;
+        Containers::ItemStack item;
+        std::optional<PackDeposit> pack = std::nullopt;
+    };
+    bool Deposit(std::uint64_t identity, const Reservation& request);
+    std::unordered_map<std::uint64_t, std::vector<Reservation>> m_reserved;
     std::uint64_t m_tick = 0;
 };
 

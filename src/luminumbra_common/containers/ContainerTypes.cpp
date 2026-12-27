@@ -115,6 +115,7 @@ bool ItemTraitsTable::Add(std::string id, ItemTraits traits, std::string& error)
         return false;
     }
     if (traits.max_stack == 0 || traits.max_stack > kMaxStackCount ||
+        (traits.state_kind == ItemStateKind::Condition && traits.max_stack != 1) ||
         traits.tags.size() > kMaxTags) {
         error = "item stack limit or tag count out of range: " + id;
         return false;

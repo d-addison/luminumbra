@@ -21,6 +21,7 @@
 #include "luminumbra_common/components/MigratoryComponents.h"
 #include "luminumbra_common/components/PlantComponents.h"
 #include "luminumbra_common/core/DeterministicMath.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/simulation/SimBudgetTelemetry.h"
 #include "luminumbra_common/world/ActiveRegionLedger.h"
 #include "luminumbra_common/world/WorldClock.h"
@@ -31,6 +32,7 @@
 #include <ios>
 #include <memory>
 #include <optional>
+#include <spdlog/sinks/ostream_sink.h>
 
 #include <algorithm>
 #include <array>
@@ -9377,10 +9379,34 @@ namespace Luminumbra::world {
 
 class GameSessionGroundMetadataTest : public testing::Test {
 protected:
+    static std::string RuntimeEcology(GameSession& session) {
+        return session.CaptureRuntimeHashes(true, false, P::AuthoritySubHashMask::All, nullptr)
+            .ecology;
+    }
+
     static bool ReconcileMetadata(GameSession& session, const fs::path& save_dir) {
         return session.ReconcileWorldStateMetadataTo(save_dir);
     }
 };
+
+TEST_F(GameSessionGroundMetadataTest, CustodyEmptyHandsKeepTheLegacyEcologyHash) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    ASSERT_TRUE(session.CreateWorld("Empty hands", "1337", "default"));
+    const auto save = session.GetWorldSaveDir();
+    auto metadata = nlohmann::json::parse(ReadClockTestFile(save / "world_info.json"));
+    WorldClock(12345, WorldCalendar::Legacy()).write_metadata(metadata);
+    ASSERT_TRUE(P::WorldSaveService::save_metadata(metadata.dump(), save));
+    ASSERT_TRUE(session.LoadWorldStateFrom(save));
+    ASSERT_TRUE(session.BodyCustody().empty());
+    // Pin the actual composite input, including any extra fold after the clock.
+    EXPECT_EQ(RuntimeEcology(session), "9b7d0612513877a2");
+}
 
 TEST_F(GameSessionGroundMetadataTest, GroundMetadataSaveCommitsOneGeneration) {
     const HeadlessRoot root;
@@ -19750,6 +19776,75 @@ TEST(GameSessionHeadlessWorldTest, FoliageFaultRefusesExpiredHistoryBeforeThawIs
     EXPECT_EQ(SavedPresetTestDiskBytes(session.GetWorldSaveDir()), disk);
     ASSERT_TRUE(session.AdoptPreparedWorld(loadable));
     EXPECT_FALSE(session.GetRegionSchedulerFault());
+}
+
+class ScopedSessionLog {
+public:
+    ScopedSessionLog() {
+        m_sink->set_pattern("%l %v");
+        Log::GetDispatcherSink()->Attach(m_sink);
+    }
+    ~ScopedSessionLog() {
+        Log::GetDispatcherSink()->Detach(m_sink);
+    }
+    std::string str() const {
+        return m_output.str();
+    }
+
+private:
+    std::ostringstream m_output;
+    const spdlog::sink_ptr m_sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(m_output);
+};
+
+TEST(GameSessionHeadlessWorldTest, PendingFoliageDefersAutosavesOnce) {
+    const HeadlessRoot root;
+    JobSystem jobs;
+    jobs.startup(1);
+    GameSession session;
+    constexpr std::uint64_t start = 1;
+    constexpr std::uint64_t tick = start + GameSession::kAutosaveTicks;
+    auto ledger = ScheduledFieldLedger(start, {{kFieldOwner, RegionState::Active}});
+    std::uint64_t id = 0;
+    ASSERT_TRUE(ledger.allocate_persistent_id(id));
+    ASSERT_NO_FATAL_FAILURE(LoadScheduledFieldFixture(session, root, jobs, ledger, {}));
+    ASSERT_TRUE(session.SaveWorld());
+    ASSERT_FALSE(session.PersistenceAutosaveDue());
+    // Advance the clock without publishing foliage or resetting the owner's first active tick.
+    ASSERT_NO_FATAL_FAILURE(WriteFoliageRecoveryReference(
+        session.GetWorldSaveDir(), session.GetActiveRegionLedger(), WorldClock(tick), {}));
+    ASSERT_TRUE(session.LoadWorldState()) << session.GetWorldOpenError();
+    session.SetReplicatedSimulationAnchors({});
+    ASSERT_TRUE(session.PersistenceAutosaveDue());
+    ASSERT_FALSE(session.AutosaveDeferred());
+    auto& registry = session.GetRegistry();
+    const auto plant = ClockTestPlant(registry, {8, 0, 8}, id);
+    registry.patch<C::PlantGrowthComponent>(
+        plant, [tick](auto& growth) { growth.planted_tick = growth.last_tick = tick; });
+
+    // The first check of the pending plant also emits the one deferral message.
+    const ScopedSessionLog output;
+    ASSERT_TRUE(session.AutosaveDeferred());
+    for (int frame = 0; frame < 4; ++frame) {
+        ASSERT_FALSE(Luminumbra::Client::SaveSessionWhenDue(&session, true));
+        ASSERT_FALSE(session.StartAutosave());
+        ASSERT_FALSE(session.AutosavePending());
+        ASSERT_TRUE(session.PersistenceAutosaveDue());
+    }
+    const auto automatic = output.str();
+    EXPECT_FALSE(session.SaveWorldState());
+    const auto explicit_save = output.str();
+    Luminumbra::Client::SaveSessionOnExit(&session, true, [] {}, [] { ADD_FAILURE(); });
+    const std::string deferred = "info Autosave deferred";
+    EXPECT_NE(automatic.find(deferred), std::string::npos);
+    EXPECT_EQ(automatic.find(deferred), automatic.rfind(deferred));
+    const std::string refused = "World save refused (foliage updates are still pending)";
+    EXPECT_EQ(automatic.find(refused), std::string::npos);
+    EXPECT_NE(explicit_save.find(refused), std::string::npos);
+    EXPECT_NE(output.str().find(refused, explicit_save.size()), std::string::npos);
+    EXPECT_NE(output.str().find("could not be saved on exit"), std::string::npos);
+    registry.destroy(plant);
+    EXPECT_TRUE(Luminumbra::Client::SaveSessionWhenDue(&session, true));
+    EXPECT_FALSE(session.PersistenceAutosaveDue());
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageBetweenTickPlantsCannotSaveExpiredOwnerHistory) {

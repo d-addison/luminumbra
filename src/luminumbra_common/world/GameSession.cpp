@@ -12,7 +12,9 @@
 #include "../core/Profiler.h"
 #include "../core/SystemConfig.h"
 #include "../game/BipedRoster.h"
+#include "../game/ItemCatalogue.h"
 #include "../game/RuntimeCheckpoint.h"
+#include "../game/SessionWorld.h"
 #include "../persistence/DestructionPersistence.h"
 #include "../persistence/PublicationFilesystem.h"
 #include "../persistence/SimulationPendingState.h"
@@ -660,6 +662,12 @@ struct GameSession::LoadedWorldState {
     WorldStreamingState chunks;
     std::vector<IVec3> durable_inventory;
     WorldClock clock;
+    std::uint64_t item_tick = 0;
+    bool checkpoint = false;
+    bool AdmitItems(const luminumbra::game::ItemCatalogue* items,
+                    const SessionPlayers* players,
+                    std::set<std::uint64_t>& identities,
+                    std::string& error) const;
     std::shared_ptr<const Systems::WeatherSchedule> weather_schedule;
     std::unique_ptr<Systems::WeatherSystem> weather_system;
     std::uint64_t weather_schedule_tick = 0;
@@ -2741,6 +2749,7 @@ GameSession::WorldPreparationOptions GameSession::CaptureWorldPreparationOptions
             .owner_moving_anchor = m_ownerMovingAnchor,
             .owner_water_smoke = m_ownerWaterSmoke,
             .container_tables = m_containerTables,
+            .items = m_items,
             .rock_fields = m_rockFieldSource,
             .scene_solids = m_sceneSolidSource,
             .rock_kit_required = m_rockKitRequired,
@@ -2780,7 +2789,7 @@ bool GameSession::AdoptPreparedWorld(const std::shared_ptr<WorldPreparation>& pr
     if (options.root_path != m_rootPath || options.configured_save_root != GetSaveRootPath() ||
         options.required_assets != m_requiredClientAssets ||
         options.content_roots != m_contentRoots || options.components != RegisteredComponents() ||
-        options.fractures != m_destruction.fracture_library() ||
+        options.items != m_items || options.fractures != m_destruction.fracture_library() ||
         options.active_regions != m_activeRegionsEnabled ||
         options.regional_water != RegionalWaterEnabled() ||
         options.aether_state != m_aetherStateEnabled ||
@@ -3539,6 +3548,7 @@ void GameSession::ResetBodyRoster() {
     m_bodyParticipants.clear();
     m_bodyRoster = {};
     m_bodyCustody.clear();
+    ClearHandRequests();
     m_bodyCombat = {};
     m_combatLog.clear();
     m_lastBodyStep = {};
@@ -3603,6 +3613,7 @@ void GameSession::ResetWorldSystems() {
     m_restoredWorldSnapshot = false;
     m_preparedInitialChunks.reset();
     m_lastSaveTick = -1;
+    m_autosaveDeferred = false;
     m_lastSaveMs = 0.0;
     m_saveFailures = 0;
     m_lastSaveFailureTick = -1;
@@ -5620,6 +5631,20 @@ bool GameSession::AdoptLoadedWorld(WorldPreparation& prepared) {
     return true;
 }
 
+namespace {
+bool RefuseWorldSave(std::string_view reason, std::span<const std::string> errors = {}) {
+    std::string message(reason);
+    for (const auto& error : errors) {
+        message += ' ';
+        message += error;
+    }
+    std::ranges::replace(message, '\n', ' ');
+    std::ranges::replace(message, '\r', ' ');
+    LUMINUMBRA_CORE_ERROR("World save refused ({})", message);
+    return false;
+}
+} // namespace
+
 bool GameSession::ClockConfigurationCompatible(const fs::path& save_dir, bool regions) {
     // An interrupted save may have left uncommitted clock-bearing metadata: recover before reading
     // the clock so the compatibility verdict describes the committed snapshot.
@@ -5629,16 +5654,17 @@ bool GameSession::ClockConfigurationCompatible(const fs::path& save_dir, bool re
     if (!save_dir.empty() && !Persistence::SaveTransaction::active_for(save_dir) &&
         Persistence::recover_pending_journal(save_dir, &recovery_errors) ==
             Persistence::RecoveryOutcome::Failed) {
-        for (const std::string& error : recovery_errors)
-            LUMINUMBRA_CORE_ERROR("World save recovery failed: {}", error);
-        return false;
+        return RefuseWorldSave("journal recovery failed", recovery_errors);
     }
     WorldClock clock;
     bool required = false;
     std::optional<WorldCalendar> render_calendar;
-    const bool valid = Persistence::WorldSaveService::read_clock_metadata(
-        save_dir, clock, required, nullptr, nullptr, &render_calendar);
-    return valid && (!required || regions);
+    if (!Persistence::WorldSaveService::read_clock_metadata(
+            save_dir, clock, required, &recovery_errors, nullptr, &render_calendar))
+        return RefuseWorldSave("cannot read the destination clock", recovery_errors);
+    if (required && !regions)
+        return RefuseWorldSave("the destination requires active regions");
+    return true;
 }
 
 void GameSession::RunRegionScheduler(std::uint64_t current_tick) {
@@ -7193,7 +7219,9 @@ bool GameSession::RemoveBodyParticipant(const body::BodyKey& key) {
     const BodyParticipant participant = *it;
     const body::BodyEntry* entry = m_bodyRoster.Find(key);
     const Vec3 feet = entry ? MillimetresToMetres(entry->ledger.state().position_mm) : Vec3(0.0f);
-    DropHeldItems(key);
+    if (!DropHeldItems(key)) {
+        return false;
+    }
     m_bodyParticipants.erase(it);
     m_bodyRoster.Remove(key);
     if (participant.slot != body::kNoHostSlot && m_physicsSystem) {
@@ -7517,9 +7545,10 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
         m_bodyTickHooks.before(tick);
     }
     StepReadyBodies(tick, admission);
-    m_handSpends.clear();
-    m_handSpendFollowUps.clear();
-    m_handGifts.clear();
+    if (m_sessionPlayers) {
+        m_sessionPlayers->m_actions.Settle(m_bodyCombat, PlacedContainers());
+    }
+    ClearHandRequests();
     HoldUnsteppedBipeds(tick);
     if (m_bodyTickHooks.after) {
         m_bodyTickHooks.after(tick);
@@ -7643,8 +7672,19 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         return body::DefaultPoseDigest(key, state, boundary);
     };
 
+    std::optional<std::vector<body::BodyKey>> refused;
     if (m_bipeds) {
         m_bipeds->Bind(hooks);
+        hooks.commit_attachments = [&](body::BodyState& state, body::SweepShapeSet& shapes) {
+            if (!refused) {
+                refused = ApplyHands(m_bipeds->combat());
+            }
+            const auto less = [](const auto& a, const auto& b) {
+                return body::CompareKeys(a, b) < 0;
+            };
+            return std::ranges::binary_search(*refused, state.key, less) &&
+                   m_bipeds->KeepHeld(state, shapes, m_bodyCombat);
+        };
     }
     m_lastBodyStep = body::StepBodies(m_bodyRoster, tick, hooks);
     if (m_bipeds) {
@@ -7666,7 +7706,7 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         (m_bodyTrace.publication_hash ^ body::HashPublications(m_lastBodyStep.published)) *
         1099511628211ull;
     if (m_bipeds) {
-        ApplyCombat(m_bipeds->combat(), tick);
+        ApplyCombat(m_bodyCombat, tick);
     }
     // One settled commit, mirrored once per body in key order.
     for (const body::BodyPublication& publication : m_lastBodyStep.published) {
@@ -7868,7 +7908,8 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
                                              std::int64_t y_mm,
                                              std::int64_t z_mm,
                                              std::uint64_t despawn_after,
-                                             std::uint32_t payload) {
+                                             std::uint32_t payload,
+                                             std::optional<Containers::ItemState> state) {
     if (!m_activeRegionsEnabled)
         return 0;
     if (despawn_after > std::numeric_limits<std::uint32_t>::max()) {
@@ -7886,10 +7927,21 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     candidate.spawn_tick = tick;
     candidate.despawn_after = static_cast<std::uint32_t>(despawn_after);
     candidate.payload = payload;
+    // A new ground id need not mean a new item. Taking a batch from storage keeps its date.
+    const auto* catalogue = Items();
+    const auto* definition = catalogue ? catalogue->FindByType(type) : nullptr;
+    if (state) {
+        candidate.state = *state;
+    } else if (definition) {
+        candidate.state = definition->NewState(tick);
+    }
+    if (definition && definition->kind == luminumbra::game::ItemKind::Tool) {
+        candidate.despawn_after = 0;
+    }
     if (!m_worldSystem || m_regionFault.has_value() ||
         m_groundObjects.size() >= GroundObjectStore::kMaxObjects ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
-        !GroundObjectStore::valid(candidate)) {
+        !ValidItemAt(candidate, catalogue, tick)) {
         ++m_regionInputRejections.ground_spawns;
         return 0;
     }
@@ -7978,10 +8030,12 @@ bool GameSession::RestGroundObject(GroundObject object) {
 }
 
 bool GameSession::PutGroundObject(GroundObject object) {
-    if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
+    if (m_groundObjects.size() >= GroundObjectStore::kMaxObjects || !m_activeRegionsEnabled ||
+        !m_worldSystem || m_regionFault.has_value() ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
-        !GroundObjectStore::valid(object))
+        !ValidItemAt(object, Items(), m_worldClock.tick())) {
         return false;
+    }
     const auto height = GroundHeightMm(object);
     if (m_regionFault.has_value() ||
         !m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object)))
@@ -8178,6 +8232,7 @@ void GameSession::RecordPersistenceSaveOutcome(bool ok,
     if (m_worldSystem)
         m_worldSystem->note_persistence_outcome(ok);
     if (ok) {
+        m_autosaveDeferred = false;
         m_lastSaveTick = static_cast<std::int64_t>(saved_tick);
         m_lastSaveMs = elapsed_ms;
         m_lastSaveFailureTick = -1;
@@ -8461,6 +8516,9 @@ GameSession::CaptureRuntimeHashes(bool want_composite,
         runtime.ecology = authority.FoldEcology(luminumbra::ai::ComputeEcologySubHash(m_registry));
         runtime.plant = ComputePlantSubHash();
         runtime.containers = Containers::CanonicalContainerState(m_registry);
+        if (const auto carried = CarriedItems(); !carried.empty()) {
+            runtime.ecology = Persistence::StableChecksum(runtime.ecology + "|carried:" + carried);
+        }
         runtime.trace_fields = Persistence::SerializeTraceField(m_traceField);
         if (!m_registry.view<const Components::DestructibleComponent>().empty())
             runtime.destruction = std::to_string(m_destruction.state_hash(m_registry, 0));
@@ -8561,9 +8619,7 @@ bool CopyDurableRegionsForSave(const std::vector<IVec3>& inventory,
         }
     }
     if (!copied) {
-        for (const auto& error : copy_errors)
-            LUMINUMBRA_CORE_ERROR("World save-as failed: {}", error);
-        return false;
+        return RefuseWorldSave("cannot copy durable regions", copy_errors);
     }
     return true;
 }
@@ -8585,18 +8641,12 @@ public:
     bool Start() {
         std::vector<std::string> errors;
         if (Persistence::recover_pending_journal(m_save_dir, &errors) ==
-            Persistence::RecoveryOutcome::Failed) {
-            Log(errors);
-            return false;
-        }
-        if (!m_facts.validate(&errors)) {
-            Log(errors);
-            return false;
-        }
-        if (!m_transaction.begin(&errors)) {
-            Log(errors);
-            return false;
-        }
+            Persistence::RecoveryOutcome::Failed)
+            return RefuseWorldSave("journal recovery failed", errors);
+        if (!m_facts.validate(&errors))
+            return RefuseWorldSave("invalid destination snapshot", errors);
+        if (!m_transaction.begin(&errors))
+            return RefuseWorldSave("cannot begin snapshot transaction", errors);
         return true;
     }
 
@@ -8604,19 +8654,13 @@ public:
         std::vector<std::string> errors;
         if (!Persistence::WorldSaveService::finalize_indexed_envelope(m_save_dir, &errors) ||
             !m_transaction.commit(&errors)) {
-            Log(errors);
-            return false;
+            return RefuseWorldSave("cannot commit snapshot transaction", errors);
         }
         m_facts.run_deferred();
         return true;
     }
 
 private:
-    static void Log(const std::vector<std::string>& errors) {
-        for (const std::string& error : errors)
-            LUMINUMBRA_CORE_ERROR("World save transaction failed: {}", error);
-    }
-
     // Declared in this order so the transaction (which rolls back) is destroyed before the facts.
     Persistence::WorldSaveService::SaveFactsScope m_facts;
     Persistence::SaveTransaction m_transaction;
@@ -8807,7 +8851,7 @@ void GameSession::DisableFarWorldAuthorityProducer() {
 bool GameSession::SaveWorld() {
     DrainAutosave();
     if (m_transientWorld || m_metadata.worldId.empty())
-        return false;
+        return RefuseWorldSave("no persistent world is open");
     return SaveWorldStateToImpl(GetWorldSaveDir(), nullptr, false, true);
 }
 
@@ -8827,7 +8871,9 @@ bool GameSession::ReconcileWorldStateMetadataTo(const fs::path& save_dir,
     // This session operation may create a new metadata-only destination.
     std::error_code directory_error;
     Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
-    return !directory_error && Persistence::WorldSaveService::save_metadata(bytes, save_dir);
+    if (directory_error)
+        return RefuseWorldSave(directory_error.message());
+    return Persistence::WorldSaveService::save_metadata(bytes, save_dir);
 }
 
 bool GameSession::SavedPresetCompatible(const std::filesystem::path& save_dir,
@@ -8893,23 +8939,23 @@ bool PersistSavedPreset(const fs::path& save_dir,
                         const std::string& canonical,
                         Persistence::CreatedWorldArtifacts* artifacts = nullptr) {
     if (canonical.empty())
-        return false;
+        return RefuseWorldSave("missing world preset");
     try {
         const auto path = save_dir / "preset.json";
         nlohmann::json preset;
         bool missing = false;
         if (!Persistence::ReadSavedJson(
                 path, Persistence::SavedInputLimits::kPresetBytes, preset, missing, false))
-            return false;
+            return RefuseWorldSave("cannot read the destination preset");
         if (!missing)
-            return preset.dump() == canonical;
+            return preset.dump() == canonical || RefuseWorldSave("destination preset changed");
         if (canonical.size() >= Persistence::SavedInputLimits::kPresetBytes ||
             !Persistence::SavedInputLimits::JsonDepthAllowed(canonical))
-            return false;
+            return RefuseWorldSave("world preset exceeds saved input limits");
         return Persistence::WorldSaveService::write_file_durably(
             path, canonical + "\n", nullptr, artifacts);
-    } catch (const std::exception&) {
-        return false;
+    } catch (const std::exception& error) {
+        return RefuseWorldSave(error.what());
     }
 }
 } // namespace
@@ -8917,39 +8963,44 @@ bool PersistSavedPreset(const fs::path& save_dir,
 bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
                                       Persistence::CreatedWorldArtifacts* artifacts,
                                       const std::string* owner_bytes) const {
-    if (FoliageStep::PersistencePending(*this) || !IsSimulationTickBoundary() || save_dir.empty() ||
-        ((m_transientWorld || m_metadata.worldId.empty()) &&
-         (m_activeRegionsEnabled || !m_renderCalendar)) ||
-        !m_worldUsable)
-        return false;
+    if (!m_worldUsable || save_dir.empty())
+        return RefuseWorldSave("world or metadata destination unavailable");
+    if (!HandsSettled())
+        return RefuseWorldSave("item transfers are still pending");
+    if (FoliageStep::PersistencePending(*this))
+        return RefuseWorldSave("foliage updates are still pending");
+    if (!IsSimulationTickBoundary())
+        return RefuseWorldSave("simulation tick in progress");
+    if ((m_transientWorld || m_metadata.worldId.empty()) &&
+        (m_activeRegionsEnabled || !m_renderCalendar))
+        return RefuseWorldSave("metadata requires a persistent world");
     if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
         LUMINUMBRA_CORE_ERROR("{}", error);
         return false;
     }
-    if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled) ||
-        !SavedPresetCompatible(save_dir))
+    if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled))
         return false;
+    if (!SavedPresetCompatible(save_dir))
+        return RefuseWorldSave("incompatible destination preset or identity");
     std::string bytes;
     if (!PrepareWorldMetadataTo(save_dir, true, bytes, owner_bytes))
         return false;
-    if (!Persistence::WorldSaveService::validate_save(save_dir))
-        return false;
+    std::vector<std::string> errors;
+    if (!Persistence::WorldSaveService::validate_save(save_dir, &errors))
+        return RefuseWorldSave("invalid destination snapshot", errors);
     std::error_code directory_error;
     Persistence::PublicationFilesystem::create_directories(save_dir, directory_error);
     if (directory_error)
+        return RefuseWorldSave(directory_error.message());
+    GroundObjectStore ground;
+    if (!GroundObjectsToSave(ground) ||
+        !PersistSavedPreset(save_dir, m_savedPresetJson, artifacts)) {
         return false;
-    if (!PersistSavedPreset(save_dir, m_savedPresetJson, artifacts))
-        return false;
+    }
     if (m_activeRegionsEnabled) {
         const auto notifications = CaptureGroundNotifications();
         return Persistence::WorldSaveService::save_metadata_active_regions_and_ground_objects(
-            bytes,
-            m_activeRegionLedger,
-            GroundObjectsToSave(),
-            notifications,
-            save_dir,
-            nullptr,
-            artifacts);
+            bytes, m_activeRegionLedger, ground, notifications, save_dir, nullptr, artifacts);
     }
     return Persistence::WorldSaveService::save_metadata(bytes, save_dir, nullptr, artifacts);
 }
@@ -8977,6 +9028,7 @@ struct GameSession::SaveMetadata {
     std::optional<std::size_t> cursor;
     nlohmann::json destructibles = nlohmann::json::object();
     std::string session_record;
+    std::string session_inventory;
 
     bool Capture(const GameSession& session, const std::string* owner_bytes);
     bool PrepareWorldMetadataTo(const fs::path& save_dir,
@@ -8987,6 +9039,9 @@ struct GameSession::SaveMetadata {
 
 bool GameSession::SaveMetadata::Capture(const GameSession& session,
                                         const std::string* owner_bytes) {
+    if (!session.HandsSettled()) {
+        return RefuseWorldSave("item transfers are still pending");
+    }
     m_metadata = session.m_metadata;
     m_numericSeed = session.m_numericSeed;
     m_activeRegionsEnabled = session.m_activeRegionsEnabled;
@@ -9003,22 +9058,39 @@ bool GameSession::SaveMetadata::Capture(const GameSession& session,
                  ? session.m_worldSystem->CheckedWaterSimWindowCursor(session.m_waterSystem.get())
                  : std::nullopt;
     if (!cursor) {
-        return false;
+        return RefuseWorldSave("water scheduler is detached or replaced");
     }
-    if (owner_bytes && session.m_sessionRecord)
+    if (owner_bytes && session.m_sessionRecord) {
         session_record = session.m_sessionRecord();
+        if (session_record.empty()) {
+            return RefuseWorldSave("cannot encode session membership");
+        }
+    }
+    if (session.m_sessionPlayers && session.m_sessionPlayers->actions().HasItems()) {
+        if (!owner_bytes) {
+            return RefuseWorldSave("session inventory requires an owner continuation");
+        }
+        SessionRecord inventory;
+        session.m_sessionPlayers->Save(inventory);
+        session_inventory = EncodeSessionInventory(inventory);
+        if (session_inventory.empty()) {
+            return RefuseWorldSave("cannot encode session inventory");
+        }
+    }
     spawn = session.m_metadata.spawnPoint;
     const auto& plan = session.m_continuationOptions.body_plan;
     write_spawn = plan && plan->player.valid() && !owner_bytes && !session.m_bodyRoster.empty();
     if (write_spawn && plan && !plan->noclip) {
         const auto* player = session.m_bodyRoster.Find(plan->player);
         if (!player)
-            return false;
+            return RefuseWorldSave("player body missing from spawn snapshot");
         spawn = World::ProjectBodyAvatar(0, player->ledger.state()).position;
         spawn.y += 1.8f * 0.95f;
     }
-    return Persistence::write_destructibles(
-        destructibles, session.m_registry, session.m_destruction.fracture_library());
+    if (!Persistence::write_destructibles(
+            destructibles, session.m_registry, session.m_destruction.fracture_library()))
+        return RefuseWorldSave("cannot encode destructibles");
+    return true;
 }
 
 bool GameSession::PrepareWorldMetadataTo(const fs::path& save_dir,
@@ -9035,7 +9107,7 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
                                                        std::string& bytes,
                                                        const std::string* owner_bytes) const {
     if (!cursor)
-        return false;
+        return RefuseWorldSave("missing water simulation cursor");
     // Regions-off saves have no regional clock. Without a weather schedule they
     // record the tick their wind, weather and Aether fields had reached, so a
     // reload can re-derive them. Owner saves carry their own continuation.
@@ -9062,20 +9134,20 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
               !ValidateWorldSeedMetadata(owner_metadata).empty() ||
               !ValidateTerrainMesherRevisionMetadata(owner_metadata).empty() ||
               !ValidateRockKitMetadata(owner_metadata).empty()))) {
-            return false;
+            return RefuseWorldSave("invalid destination world metadata");
         }
         if (!owner_metadata_missing && owner_metadata.contains("seed")) {
             const auto& seed_text = owner_metadata.at("seed").get_ref<const std::string&>();
             // Empty legacy seed text requests randomness; it cannot identify an
             // existing destination deterministically.
             if (seed_text.empty()) {
-                return false;
+                return RefuseWorldSave("destination has no reproducible seed");
             }
             const auto seed = owner_metadata.contains("seedConversionVersion")
                                   ? owner_metadata.at("resolvedSeed").get<std::uint32_t>()
                                   : ResolveWorldSeed(seed_text, 0);
             if (seed != m_numericSeed) {
-                return false;
+                return RefuseWorldSave("destination seed differs from this world");
             }
         }
     }
@@ -9085,10 +9157,10 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
         if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
                                         Persistence::SavedInputLimits::kMetadataBytes,
                                         existing,
-                                        missing) ||
-            (!missing && existing.contains("owner_continuation"))) {
-            return false;
-        }
+                                        missing))
+            return RefuseWorldSave("cannot read destination metadata");
+        if (!missing && existing.contains("owner_continuation"))
+            return RefuseWorldSave("cannot overwrite an exact owner save without its owners");
     }
     const bool transient_owners = owner_bytes && m_transientWorld && !detached;
     if ((!full_metadata && !m_activeRegionsEnabled && !m_renderCalendar && !m_weatherSchedule) ||
@@ -9103,7 +9175,7 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
                                                metadata,
                                                missing) ||
                    (!missing && (!metadata.is_object() || !Persistence::AdmitMetadata(metadata)))) {
-            return false;
+            return RefuseWorldSave("invalid destination metadata");
         }
         if (missing && cursor.value() == 0 && !owner_bytes && !write_spawn &&
             destructibles.empty()) {
@@ -9153,6 +9225,10 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
         if (owner_bytes) {
             metadata["owner_continuation"] = *owner_bytes;
             // It names the owners of these avatars, so the two always change together.
+            metadata.erase(kSessionInventoryKey);
+            if (!session_inventory.empty()) {
+                metadata[kSessionInventoryKey] = session_inventory;
+            }
             metadata.erase(Persistence::kSessionPlayersKey);
             if (!session_record.empty())
                 metadata[Persistence::kSessionPlayersKey] = session_record;
@@ -9165,13 +9241,12 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
             metadata["weatherScheduleAnchor"] = {anchor.x, anchor.y, anchor.z};
         }
         if (!Persistence::BoundedJsonDump(
-                metadata, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4) ||
-            !Persistence::WorldSaveService::admit_metadata_bytes(bytes)) {
+                metadata, Persistence::SavedInputLimits::kMetadataBytes, bytes, 4)) {
             LUMINUMBRA_CORE_ERROR(
                 "Saved-input admission refused: metadata exceeds 2 MiB compatibility limit.");
             return false;
         }
-        return true;
+        return Persistence::WorldSaveService::admit_metadata_bytes(bytes);
     }
     // Using nlohmann::json for robust saving
     nlohmann::json metadata_json = {
@@ -9222,6 +9297,9 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
     }
     if (owner_bytes) {
         metadata_json["owner_continuation"] = *owner_bytes;
+        if (!detached && !session_inventory.empty()) {
+            metadata_json[kSessionInventoryKey] = session_inventory;
+        }
         if (!detached && !session_record.empty())
             metadata_json[Persistence::kSessionPlayersKey] = session_record;
     }
@@ -9593,15 +9671,14 @@ bool GameSession::SaveWorldState(WorldStateSaveReport* report) {
     DrainAutosave();
     ResetSaveWork(report);
     if (FoliageStep::PersistencePending(*this)) {
-        return false;
+        return RefuseWorldSave("foliage updates are still pending");
     }
     if (report) {
         *report = {};
     }
     const fs::path save_dir = GetWorldSaveDir();
     if (save_dir.empty()) {
-        // No active world session; nothing to persist.
-        return false;
+        return RefuseWorldSave("no persistent world is open");
     }
     return SaveWorldStateTo(save_dir, report);
 }
@@ -9848,7 +9925,7 @@ bool PublishEntityMembers(const std::filesystem::path& save_dir,
 bool RuntimeCheckpoint::Boundary(const GameSession& session) {
     return session.m_worldUsable && session.m_worldSystem && session.m_waterSystem &&
            session.m_activeRegionsEnabled && session.RegionalWaterEnabled() &&
-           session.IsSimulationTickBoundary() && !session.m_regionFault &&
+           session.IsSimulationTickBoundary() && session.HandsSettled() && !session.m_regionFault &&
            !session.m_regionalFieldView && !session.m_scentRecenterPending &&
            session.m_regionCompletedWork.empty() &&
            session.m_simulationClock.accumulator() == 0.0 &&
@@ -9939,7 +10016,25 @@ struct GameSession::SaveSnapshot : SaveMetadata {
                const SaveCompletion* completion = nullptr) const;
 };
 
+bool GameSession::CaptureSaveOwners(std::optional<std::string>& owner) const {
+    if (m_continuationOptions.owner_continuation) {
+        std::string reason;
+        if (!CaptureOwnerContinuation(owner.emplace(), &reason))
+            return RefuseWorldSave(reason);
+    } else if (const auto& plan = m_continuationOptions.body_plan) {
+        if (!m_bodyCustody.empty())
+            return RefuseWorldSave("a spawn-only save cannot preserve held items");
+        if (BodyContinuationIdentity().empty())
+            return RefuseWorldSave("missing body continuation identity");
+        if (!body::CanSaveSpawn(*plan, m_bodyRoster))
+            return RefuseWorldSave("the current body state cannot be restored from spawn");
+    }
+    return true;
+}
+
 bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion, bool detached) {
+    if (!HandsSettled())
+        return RefuseWorldSave("item transfers are still pending");
     // Both callers quiesce streaming before taking save ownership. Publish no pending jobs.
     m_worldSystem->sync_water_authority();
     const bool full_snapshot = snapshot.full_snapshot;
@@ -9979,6 +10074,9 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         return false;
     }
 
+    if (!GroundObjectsToSave(snapshot.m_groundObjects)) {
+        return false;
+    }
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
                 m_simulationEventBus, m_energyFieldState.get(), snapshot.pending_bytes))
@@ -9987,7 +10085,6 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         if (!m_regionDurableDirectory.empty() && m_regionDurableDirectory != snapshot.save_dir)
             snapshot.inventory = m_worldSystem->durable_chunk_inventory();
         snapshot.m_activeRegionLedger = m_activeRegionLedger;
-        snapshot.m_groundObjects = GroundObjectsToSave();
         snapshot.notifications = CaptureGroundNotifications();
         snapshot.m_fieldPages = m_fieldPages;
     }
@@ -10075,10 +10172,14 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     Persistence::WorldSaveService::SaveFactsScope save_facts(save_dir);
     if (energy)
         Persistence::WorldSaveService::reclaim_file_staging(save_dir / "aether_state.efs");
-    if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled) ||
-        !Persistence::WorldSaveService::validate_save(save_dir) ||
-        !SavedPresetCompatible(save_dir, m_savedPresetJson) ||
-        !ComponentsCompatible(save_dir, components))
+    if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled))
+        return false;
+    std::vector<std::string> errors;
+    if (!Persistence::WorldSaveService::validate_save(save_dir, &errors))
+        return RefuseWorldSave("invalid destination snapshot", errors);
+    if (!SavedPresetCompatible(save_dir, m_savedPresetJson))
+        return RefuseWorldSave("incompatible destination preset or identity");
+    if (!ComponentsCompatible(save_dir, components))
         return false;
 
     const auto* owner_record = owner ? &*owner : nullptr;
@@ -10097,8 +10198,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     std::error_code target_path_error;
     const auto target_directory = Filesystem::WeaklyCanonicalPath(save_dir, target_path_error);
     if (target_path_error)
-        return false;
-    std::vector<std::string> errors;
+        return RefuseWorldSave(target_path_error.message());
     std::error_code source_path_error;
     const auto source_directory =
         Filesystem::WeaklyCanonicalPath(m_regionDurableDirectory, source_path_error);
@@ -10128,14 +10228,13 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         write_fields = !input.missing();
     }
     if (!PrepareWorldMetadataTo(
-            save_dir, write_metadata && !m_transientWorld, metadata_bytes, owner_record) ||
-        !prepared_plants.prepare(plant_snapshot, &errors) ||
+            save_dir, write_metadata && !m_transientWorld, metadata_bytes, owner_record))
+        return false;
+    if (!prepared_plants.prepare(plant_snapshot, &errors) ||
         (write_fields && !prepared_fields.prepare(m_fieldPages, &errors)) ||
         (write_chunks &&
          !prepared_chunks.prepare(state, save_dir, !full_snapshot && has_snapshot, &errors))) {
-        for (const auto& error : errors)
-            LUMINUMBRA_CORE_ERROR("World state admission refused: {}", error);
-        return false;
+        return RefuseWorldSave("cannot prepare snapshot members", errors);
     }
     PreparedSessionEnergy prepared_energy;
     if (!PrepareSessionEnergy(energy ? &*energy : nullptr,
@@ -10169,9 +10268,8 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
             return false;
     }
 
-    if (m_activeRegionsEnabled && !m_regionDurableDirectory.empty() &&
-        (source_path_error || target_path_error)) {
-        return false;
+    if (m_activeRegionsEnabled && !m_regionDurableDirectory.empty() && source_path_error) {
+        return RefuseWorldSave(source_path_error.message());
     }
     if (retarget &&
         !CopyDurableRegionsForSave(inventory, state, m_regionDurableDirectory, save_dir)) {
@@ -10179,11 +10277,11 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
     }
 
     if (retarget && write_chunks && !prepared_chunks.prepare(state, save_dir, false, &errors))
-        return false;
+        return RefuseWorldSave("cannot prepare exported chunks", errors);
     if (prepared_energy.state.has_value()) {
         if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir);
             transaction && !transaction->protect({"aether_state.efs"}, &errors))
-            return false;
+            return RefuseWorldSave("cannot protect energy state", errors);
     }
     if (!ProtectEntityMembers(save_dir,
                               remove_creatures,
@@ -10198,7 +10296,7 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
         !ProtectExploredAreaMember(save_dir, remove_explored, explored_bytes, &errors) ||
         !ProtectDiscoveredPlacesMember(save_dir, remove_discovered, discovered_bytes, &errors) ||
         !ProtectComponentMember(save_dir, remove_components, component_bytes, &errors))
-        return false;
+        return RefuseWorldSave("cannot protect snapshot members", errors);
     bool ok = true;
     if (write_chunks)
         ok = prepared_chunks.publish(&errors);
@@ -10254,11 +10352,13 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
                 *synchronous->m_energyFieldState = std::move(*prepared_energy.state);
         }
     }
+    if (!ok)
+        return RefuseWorldSave("cannot publish snapshot members", errors);
     // A newly embedded preset is outside the snapshot member format. Retain
     // its creation identity until the enclosing transaction commits, so a later
     // refusal removes only this call's file and never a substituted occupant.
     std::shared_ptr<Persistence::CreatedWorldArtifacts> preset_artifacts;
-    if (ok && m_activeRegionsEnabled && write_metadata && !m_transientWorld) {
+    if (m_activeRegionsEnabled && write_metadata && !m_transientWorld) {
         preset_artifacts = std::shared_ptr<Persistence::CreatedWorldArtifacts>(
             new Persistence::CreatedWorldArtifacts,
             [](Persistence::CreatedWorldArtifacts* artifacts) {
@@ -10269,40 +10369,40 @@ bool GameSession::SaveSnapshot::Write(WorldStateSaveReport* report,
             });
         try {
             preset_artifacts->bind_existing_root(save_dir);
-            ok = PersistSavedPreset(save_dir, m_savedPresetJson, preset_artifacts.get());
+            if (!PersistSavedPreset(save_dir, m_savedPresetJson, preset_artifacts.get()))
+                return false;
         } catch (const std::exception& error) {
-            LUMINUMBRA_CORE_ERROR("{}", error.what());
-            ok = false;
+            return RefuseWorldSave(error.what());
         }
-        if (ok) {
-            if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
-                transaction->defer_until_commit(
-                    [artifacts = preset_artifacts] { artifacts->release(); });
-            else
-                preset_artifacts->release();
-        }
+        if (auto* transaction = Persistence::SaveTransaction::active_for(save_dir))
+            transaction->defer_until_commit(
+                [artifacts = preset_artifacts] { artifacts->release(); });
+        else
+            preset_artifacts->release();
     }
-    if (ok && synchronous && (m_transientWorld || !canonical_save)) {
+    if (synchronous && (m_transientWorld || !canonical_save)) {
         // Exports can create a destination or reconcile a different world's identity.
         ok = write_metadata && !m_transientWorld
                  ? synchronous->SaveWorldMetadataTo(save_dir, nullptr, owner_record)
                  : synchronous->ReconcileWorldStateMetadataTo(save_dir, owner_record);
-    } else if (ok && !metadata_bytes.empty()) {
+    } else if (!metadata_bytes.empty()) {
         // Both canonical paths publish exactly the metadata admitted before chunk encoding.
         const bool full = write_metadata || m_renderCalendar || m_weatherSchedule;
-        if (full)
-            ok = ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled) &&
-                 SavedPresetCompatible(save_dir, m_savedPresetJson) &&
-                 Persistence::WorldSaveService::validate_save(save_dir) &&
-                 PersistSavedPreset(save_dir, m_savedPresetJson);
-        if (ok && m_activeRegionsEnabled)
+        if (full) {
+            if (!ClockConfigurationCompatible(save_dir, m_activeRegionsEnabled))
+                return false;
+            if (!SavedPresetCompatible(save_dir, m_savedPresetJson))
+                return RefuseWorldSave("incompatible destination preset or identity");
+            if (!Persistence::WorldSaveService::validate_save(save_dir) ||
+                !PersistSavedPreset(save_dir, m_savedPresetJson))
+                return false;
+        }
+        if (m_activeRegionsEnabled)
             ok = Persistence::WorldSaveService::save_metadata_active_regions_and_ground_objects(
                 metadata_bytes, m_activeRegionLedger, m_groundObjects, notifications, save_dir);
-        else if (ok)
+        else
             ok = Persistence::WorldSaveService::save_metadata(metadata_bytes, save_dir);
     }
-    for (const auto& error : errors)
-        LUMINUMBRA_CORE_ERROR("World state save failed: {}", error);
     if (!ok)
         return false;
 
@@ -10327,30 +10427,25 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
                                        bool write_metadata) {
     DrainAutosave();
     ResetSaveWork(report);
-    if (!m_worldUsable || FoliageStep::PersistencePending(*this) || !m_worldSystem ||
-        !m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get())) {
-        return false;
-    }
+    if (!m_worldUsable || !m_worldSystem)
+        return RefuseWorldSave("world unavailable");
+    if (FoliageStep::PersistencePending(*this))
+        return RefuseWorldSave("foliage updates are still pending");
+    if (!m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get()))
+        return RefuseWorldSave("water scheduler is detached or replaced");
     if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
         LUMINUMBRA_CORE_ERROR("{}", error);
         return false;
     }
     // Drain before lending session state to the worker: a one-worker pool must
     // never wait for generation queued behind its own save job. Do not publish.
-    if (m_worldSystem) {
-        m_worldSystem->quiesce_streaming_jobs_for_save();
-    }
+    m_worldSystem->quiesce_streaming_jobs_for_save();
     const auto& plan = m_continuationOptions.body_plan;
-    if (plan && !m_continuationOptions.owner_continuation &&
-        (!IsSimulationTickBoundary() || !m_bodyCustody.empty() ||
-         BodyContinuationIdentity().empty() || !body::CanSaveSpawn(*plan, m_bodyRoster)))
+    if ((plan || m_continuationOptions.owner_continuation) && !IsSimulationTickBoundary())
+        return RefuseWorldSave("simulation tick in progress");
+    std::optional<std::string> owner;
+    if (!CaptureSaveOwners(owner))
         return false;
-    std::string owner_bytes;
-    if (m_continuationOptions.owner_continuation &&
-        (!m_worldUsable || !m_worldSystem || !IsSimulationTickBoundary() ||
-         !CaptureOwnerContinuation(owner_bytes))) {
-        return false;
-    }
     full_snapshot = full_snapshot || m_continuationOptions.owner_continuation;
     write_metadata = write_metadata || m_continuationOptions.owner_continuation || plan;
     const auto save = [&]() {
@@ -10370,11 +10465,16 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         if (report) {
             *report = result;
         }
-        if (!IsSimulationTickBoundary() || !m_worldUsable || !m_worldSystem || save_dir.empty() ||
-            target_path_error ||
-            (m_activeRegionsEnabled && (m_transientWorld || m_metadata.worldId.empty()))) {
-            return false;
-        }
+        if (!IsSimulationTickBoundary())
+            return RefuseWorldSave("simulation tick in progress");
+        if (!m_worldUsable || !m_worldSystem)
+            return RefuseWorldSave("world unavailable");
+        if (save_dir.empty())
+            return RefuseWorldSave("empty save destination");
+        if (target_path_error)
+            return RefuseWorldSave(target_path_error.message());
+        if (m_activeRegionsEnabled && (m_transientWorld || m_metadata.worldId.empty()))
+            return RefuseWorldSave("active regions require a persistent world");
 
         struct SaveOutcome {
             GameSession& session;
@@ -10425,8 +10525,7 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
         snapshot.canonical_save = canonical_save;
         snapshot.full_snapshot = full_snapshot;
         snapshot.write_metadata = write_metadata;
-        if (m_continuationOptions.owner_continuation)
-            snapshot.owner.emplace(std::move(owner_bytes));
+        snapshot.owner = std::move(owner);
         SaveCompletion completion;
         outcome.accepted =
             CaptureSave(snapshot, completion, false) && snapshot.Write(report, this, &completion);
@@ -10461,11 +10560,25 @@ bool GameSession::AutosaveReady() const {
            m_autosave->writer.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
 }
 
+bool GameSession::AutosaveDeferred() {
+    const bool pending = FoliageStep::PersistencePending(*this);
+    if (pending && !m_autosaveDeferred)
+        LUMINUMBRA_CORE_INFO("Autosave deferred while foliage updates are pending.");
+    m_autosaveDeferred = pending;
+    return pending;
+}
+
 bool GameSession::StartAutosave() {
-    if (m_autosave || !m_worldUsable || !m_worldSystem || !IsSimulationTickBoundary() ||
-        FoliageStep::PersistencePending(*this) || GetWorldSaveDir().empty() ||
-        Persistence::detail::CurrentThreadOwnsSaveTransaction())
+    if (m_autosave)
+        return RefuseWorldSave("autosave already running");
+    if (!m_worldUsable || !m_worldSystem || GetWorldSaveDir().empty())
+        return RefuseWorldSave("no persistent world is open for autosave");
+    if (!IsSimulationTickBoundary())
+        return RefuseWorldSave("simulation tick in progress");
+    if (AutosaveDeferred())
         return false;
+    if (Persistence::detail::CurrentThreadOwnsSaveTransaction())
+        return RefuseWorldSave("cannot start autosave inside a save transaction");
 
     auto pending = std::make_unique<PendingAutosave>();
     pending->previously_paused =
@@ -10478,13 +10591,8 @@ bool GameSession::StartAutosave() {
         const auto& plan = m_continuationOptions.body_plan;
         snapshot->write_metadata = m_activeRegionsEnabled || snapshot->full_snapshot || plan;
         m_worldSystem->quiesce_streaming_jobs_for_save();
-        const bool ready =
-            snapshot->full_snapshot
-                ? CaptureOwnerContinuation(snapshot->owner.emplace())
-                : !plan || (m_bodyCustody.empty() && !BodyContinuationIdentity().empty() &&
-                            body::CanSaveSpawn(*plan, m_bodyRoster));
         bool captured = false;
-        if (ready) {
+        if (CaptureSaveOwners(snapshot->owner)) {
             const Persistence::WorldSaveService::SaveOwnership ownership;
             captured = CaptureSave(*snapshot, pending->completion, true);
         }
@@ -10800,6 +10908,25 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
         error = "Saved-input admission refused: unreadable owner metadata.";
         return false;
     }
+    // Both inventory layouts need the host to adopt the entire saved roster.
+    // In-place loads and checkpoints do not run OpenSessionRecord.
+    const bool adopting_players =
+        resetting_clock && options.body_plan && options.body_plan->takes_saved_avatars;
+    const auto players = metadata.find(Persistence::kSessionPlayersKey);
+    if (players != metadata.end()) {
+        const auto record = players->is_string()
+                                ? std::string_view(players->get_ref<const std::string&>())
+                                : std::string_view{};
+        if (!AdmitSessionRecord(record, error, adopting_players)) {
+            input_refused = true;
+            return false;
+        }
+    }
+    if (!missing && metadata.contains(kSessionInventoryKey) && !adopting_players) {
+        input_refused = true;
+        error = "Saved-input admission refused: session inventory needs host adoption.";
+        return false;
+    }
     if (!missing &&
         !Persistence::read_destructibles(metadata, options.fractures, destructibles, error)) {
         // Only consult installed kits when this host has not registered a saved set yet.
@@ -10854,29 +10981,37 @@ bool GameSession::LoadedWorldState::FinishBodyAdmission(const WorldPreparationOp
     }
     if (!body_owners)
         return false;
-    // Retained items temporarily leave the ground store but keep their
-    // persistent ID. No other saved participant can own the same ID.
-    for (const auto& held : body_owners->custody) {
-        if (!held.retained)
-            continue;
-        const auto id = held.retained->id;
-        if (id >= plants.next_id ||
-            std::any_of(plants.entities.begin(),
-                        plants.entities.end(),
-                        [id](const auto& plant) { return plant.entity_id == id; }) ||
-            std::any_of(creatures.entities.begin(),
-                        creatures.entities.end(),
-                        [id](const auto& creature) { return creature.id == id; })) {
-            error = "Saved-input admission refused: conflicting retained object ID.";
-            return false;
-        }
-    }
     for (const auto& entry : body_owners->roster.entries()) {
         const auto i = body_participants.size();
         body_participants.push_back(
             {.key = entry.ledger.state().key, .load = body_owners->loads.at(i)});
     }
     return true;
+}
+
+bool GameSession::LoadedWorldState::AdmitItems(const luminumbra::game::ItemCatalogue* items,
+                                               const SessionPlayers* players,
+                                               std::set<std::uint64_t>& identities,
+                                               std::string& error) const {
+    for (const auto& plant : plants.entities) {
+        identities.insert(plant.entity_id);
+    }
+    for (const auto& creature : creatures.entities) {
+        identities.insert(creature.id);
+    }
+    for (const auto& container : containers.containers) {
+        identities.insert(container.id);
+    }
+    for (const auto& [id, object] : ground_objects.objects()) {
+        identities.insert(id);
+    }
+    std::span<const body::HeldContinuation> custody;
+    if (body_owners) {
+        custody = body_owners->custody;
+    }
+    const auto cursor = ledger ? ledger->next_persistent_id() : plants.next_id;
+    return AdmitItemRecords(
+        components, custody, ground_objects, items, item_tick, cursor, identities, error, players);
 }
 
 bool GameSession::ReadPreparedContainers(const fs::path& save_dir,
@@ -11223,20 +11358,27 @@ bool GameSession::ReadPreparedWorldState(
         error = "Incompatible configuration: regional energy state requires sim.aether_state.";
         return false;
     }
+    const auto tick_base =
+        state.continuation       ? state.continuation->simulation_tick
+        : options.active_regions ? state.clock.tick()
+        : state.weather_schedule ? state.weather_schedule_tick
+        : state.legacy_ambient_tick != 0
+            ? state.legacy_ambient_tick
+            : (resetting_clock || options.weather_schedule ? 0 : options.simulation_tick);
+    state.item_tick = tick_base;
+    for (const auto& container : state.containers.containers) {
+        for (const auto& stack : container.state.store.slots) {
+            if (stack.state.made_tick > tick_base) {
+                state.input_refused = true;
+                error = "Saved-input admission refused: future batch in a container.";
+                return false;
+            }
+        }
+    }
     if (options.aether_state) {
         if (cancelled())
             return false;
         const Persistence::SavedInputFile input(save_dir / "aether_state.efs");
-        const auto tick_base =
-            state.continuation ? state.continuation->simulation_tick
-            : options.active_regions
-                ? state.clock.tick()
-                : (state.weather_schedule ? state.weather_schedule_tick
-                                          : (state.legacy_ambient_tick != 0
-                                                 ? state.legacy_ambient_tick
-                                                 : (resetting_clock || options.weather_schedule
-                                                        ? std::uint64_t{0}
-                                                        : options.simulation_tick)));
         // Only the synchronous snapshot wrapper supplies existing energy. Worker
         // preparation passes nullptr and never reads a live session object.
         // Regional absence always denotes the default two channels.
@@ -11424,6 +11566,11 @@ bool GameSession::ReadPreparedWorldState(
         state.input_refused = true;
         return false;
     }
+    std::set<std::uint64_t> identities;
+    if (!state.AdmitItems(options.items.get(), nullptr, identities, error)) {
+        state.input_refused = true;
+        return false;
+    }
     if (!AdoptFrozenProjection(state, save_dir, stop, error)) {
         state.input_refused = true;
         return false;
@@ -11431,9 +11578,36 @@ bool GameSession::ReadPreparedWorldState(
     return !cancelled();
 }
 
+bool GameSession::AdoptCheckpoint(const std::shared_ptr<WorldPreparation>& prepared,
+                                  std::vector<ComponentBlock> components,
+                                  std::uint64_t tick) {
+    if (prepared && prepared->ready) {
+        auto& saved = prepared->loaded;
+        if (!saved.continuation || saved.item_tick != tick) {
+            m_worldOpenError = "Checkpoint tick or owner mismatch";
+            return false;
+        }
+        // Checkpoint components travel separately from the other world members.
+        // Join them to the candidate so every item is admitted before publication.
+        saved.components = std::move(components);
+        saved.checkpoint = true;
+    }
+    return AdoptPreparedWorld(prepared);
+}
+
 // Full opening replaces the world. Only in-session adoption has live residents
 // outside the saved roster, or a newer allocator cursor which must survive.
 bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
+    if (!HandsSettled() || (!saved.body_owners && !m_bodyCustody.empty()) ||
+        (!saved.checkpoint && m_sessionPlayers && m_sessionPlayers->actions().HasItems())) {
+        m_worldOpenError = "Cannot replace only part of the current item custody.";
+        return false;
+    }
+    // Check against the incoming cursor before reconciling it with the live allocator.
+    std::set<std::uint64_t> ids;
+    if (!saved.AdmitItems(Items(), m_sessionPlayers, ids, m_worldOpenError)) {
+        return false;
+    }
     const auto next = std::max(saved.plants.next_id, m_activeRegionLedger.next_persistent_id());
     const auto refuse = [this]() {
         m_worldOpenError = "Corrupt plant authority: conflicting participant identity or capacity.";
@@ -11441,17 +11615,6 @@ bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
     };
     if (saved.ledger && !saved.ledger->reserve_persistent_ids(next))
         return refuse();
-    std::set<std::uint64_t> ids;
-    for (const auto& plant : saved.plants.entities)
-        ids.insert(plant.entity_id);
-    for (const auto& creature : saved.creatures.entities)
-        ids.insert(creature.id);
-    for (const auto& entry : saved.ground_objects.objects())
-        ids.insert(entry.first);
-    if (saved.body_owners)
-        for (const auto& held : saved.body_owners->custody)
-            if (held.retained && !ids.insert(held.retained->id).second)
-                return refuse();
     for (const auto entity : m_registry.view<const Components::SimulationIdentityComponent>()) {
         // Live containers are reconciled against the saved container snapshot on adoption.
         if (m_registry.all_of<Components::PlantTag>(entity) ||
@@ -11482,6 +11645,7 @@ bool GameSession::AdmitRosterReplacement(LoadedWorldState& saved) {
 }
 
 void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState& saved) {
+    ClearHandRequests();
     DisableFarWorldAuthorityProducer();
     if (saved.owner_physics) {
         m_worldSystem->quiesce_streaming_jobs_for_save();
@@ -12308,20 +12472,26 @@ bool GameSession::StageBodyOwners(Systems::PhysicsSystem& physics,
         plan, group, record.simulation_tick, identity, ground, scratch, error, joining);
 }
 
-bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
-    if (!m_physicsSystem) {
+bool GameSession::CaptureOwnerContinuation(std::string& bytes, std::string* refusal) const {
+    const auto refuse = [refusal](std::string_view reason) {
+        if (refusal)
+            *refusal = reason;
         return false;
-    }
+    };
+    if (!HandsSettled())
+        return refuse("item transfers are still pending");
+    if (!m_physicsSystem)
+        return refuse("missing physics system");
     Persistence::OwnerContinuation record;
     if (!m_worldSystem ||
         !m_worldSystem->capture_resident_chunk_ids(record.resident_chunks,
                                                    Persistence::kOwnerContinuationResidentChunks)) {
-        return false;
+        return refuse("cannot capture the resident chunk list");
     }
     for (const auto id : record.resident_chunks) {
         const auto chunk = m_worldSystem->find_streamed_chunk(Chunk::decode_id(id));
         if (!chunk || !CompleteContinuationChunk(*chunk)) {
-            return false;
+            return refuse("missing or partial resident chunk");
         }
     }
     if (!m_activeRegionsEnabled && !m_weatherSchedule) {
@@ -12329,11 +12499,11 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             m_weatherSystem->last_tick() != GetSimulationTickCount() ||
             m_windFieldSystem->last_tick() != GetSimulationTickCount() ||
             m_aetherFieldSystem->last_tick() != GetSimulationTickCount()) {
-            return false;
+            return refuse("ambient fields have not reached the simulation tick");
         }
         record.ambient.emplace();
         if (!m_weatherSystem->CaptureContinuation(*m_windFieldSystem, *record.ambient)) {
-            return false;
+            return refuse("cannot capture ambient weather and wind");
         }
     }
     record.world_seed = m_numericSeed;
@@ -12357,14 +12527,14 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             m_bodyRoster.size() != owners ||
             (m_ownerRosterCount && *m_ownerRosterCount != plan->avatars.size()) ||
             (m_ownerAvatarSources && m_ownerAvatarSources->size() != plan->avatars.size()))
-            return false;
+            return refuse("body roster or controllers do not match the owner plan");
         if (m_bodyCustody.size() > m_bodyRoster.size())
-            return false;
+            return refuse("more grips than body owners");
         std::set<std::uint64_t> retained;
         for (const auto& held : m_bodyCustody) {
             if (held.retained && (held.retained->id >= m_activeRegionLedger.next_persistent_id() ||
                                   !retained.insert(held.retained->id).second))
-                return false;
+                return refuse("unallocated or duplicate held item");
         }
         if (!retained.empty()) {
             const auto identities =
@@ -12372,28 +12542,28 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
             for (const auto entity : identities)
                 if (retained.contains(
                         identities.get<const Components::SimulationIdentityComponent>(entity).id))
-                    return false;
+                    return refuse("held item identity also belongs to a live entity");
         }
         for (const auto& participant : m_bodyParticipants)
             if (participant.entity != entt::null || participant.slot != body::kNoHostSlot ||
                 !m_bodyRoster.Find(participant.key))
-                return false;
+                return refuse("unbound or externally controlled body participant");
         if (local) {
             record.player.emplace();
             record.player->anchor = World::ProjectBodyAvatar(0, local->ledger.state()).position;
             if (!CapturePlayerOwner(record.player->state))
-                return false;
+                return refuse("cannot capture the local player controller");
         }
         for (std::size_t i = 0; i < plan->avatars.size(); ++i) {
             const auto* avatar = m_bodyRoster.Find(plan->avatars[i]);
             if (!avatar)
-                return false;
+                return refuse("missing avatar body");
             const auto projected = m_ownerAvatarSources
                                        ? (*m_ownerAvatarSources)[i]
                                        : World::ProjectBodyAvatar(static_cast<std::uint32_t>(i),
                                                                   avatar->ledger.state());
             if (!CaptureAvatarOwner(projected, i, record.avatars.emplace_back()))
-                return false;
+                return refuse("cannot capture an avatar controller");
         }
         body::RestoredBodies scratch;
         std::string error;
@@ -12404,39 +12574,40 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
                              m_groundObjects,
                              scratch,
                              error,
-                             false) ||
-            scratch.custody.size() != m_bodyCustody.size())
-            return false;
+                             false))
+            return refuse(error);
+        if (scratch.custody.size() != m_bodyCustody.size())
+            return refuse("restored grips differ from live custody");
     } else {
         if (!m_bodyRoster.empty())
-            return false;
+            return refuse("body roster has no continuation plan");
         const auto roster_size = m_ownerAvatarSources ? m_ownerAvatarSources->size() : 0;
         if (m_physicsSystem->avatar_character_slot_count() != roster_size) {
-            return false;
+            return refuse("avatar controllers do not match the live roster");
         }
         if (m_ownerAvatarSources) {
             if (m_ownerAvatarSources->size() > Systems::PhysicsSystem::kMaxRestoredAvatars ||
                 (m_ownerRosterCount && m_ownerAvatarSources->size() != *m_ownerRosterCount)) {
-                return false;
+                return refuse("invalid avatar roster size");
             }
             for (std::size_t i = 0; i < m_ownerAvatarSources->size(); ++i) {
                 World::PlayerAvatarOwnerState avatar;
                 if (!CaptureAvatarOwner((*m_ownerAvatarSources)[i], i, avatar)) {
-                    return false;
+                    return refuse("cannot capture an avatar controller");
                 }
                 record.avatars.push_back(avatar);
             }
         } else if (m_restoredOwnerContinuation) {
             // Unbound callers must bind their live projections before saving moving owners.
             if (!m_restoredOwnerContinuation->avatars.empty()) {
-                return false;
+                return refuse("restored avatars have no live binding");
             }
         }
     }
     Systems::PhysicsSystem::BodySetState body_set;
     if (!m_physicsSystem->capture_body_owners(body_set) ||
         !m_physicsSystem->capture_simulation_terrain(record.simulation_terrain)) {
-        return false;
+        return refuse("cannot capture physics bodies or terrain");
     }
     record.slot_count = body_set.slot_count;
     record.free_slots = std::move(body_set.free_slots);
@@ -12461,22 +12632,24 @@ bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
         record.player.emplace();
         record.player->anchor = m_physicsSystem->get_player_position();
         if (!CapturePlayerOwner(record.player->state)) {
-            return false;
+            return refuse("cannot capture the local player controller");
         }
     }
     if (!m_worldSystem) {
-        return false;
+        return refuse("missing world system");
     }
     std::vector<std::pair<ChunkID, JPH::BodyID>> terrain;
     if (!m_physicsSystem->capture_chunk_collision_owners(terrain)) {
-        return false;
+        return refuse("cannot capture chunk collision owners");
     }
     record.terrain.reserve(terrain.size());
     for (const auto& [chunk_id, body] : terrain) {
         record.terrain.push_back(
             {.chunk_id = chunk_id, .body_id = body.GetIndexAndSequenceNumber()});
     }
-    return Persistence::EncodeOwnerContinuation(record, bytes);
+    if (!Persistence::EncodeOwnerContinuation(record, bytes))
+        return refuse("invalid or oversized owner continuation");
+    return true;
 }
 
 namespace {
@@ -12549,7 +12722,7 @@ public:
     }
     bool SaveFullSnapshotTo(const std::filesystem::path& save_dir) override {
         if (m_mutable == nullptr) {
-            return false;
+            return RefuseWorldSave("read-only session");
         }
         WorldStateSaveReport report;
         return m_mutable->SaveWorldStateTo(save_dir, &report, /*full_snapshot=*/true) &&

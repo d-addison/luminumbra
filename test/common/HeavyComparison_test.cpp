@@ -683,12 +683,14 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
                                   active_age,
                                   despawn_after,
                                   payload,
-                                  flags] = object;
+                                  flags,
+                                  state] = object;
+    [[maybe_unused]] const auto& [condition, made_tick] = state;
     struct Mutation {
         const char* field;
         void (*mutate)(GroundObject&);
     };
-    const std::array<Mutation, 10> mutations{{
+    const auto mutations = std::to_array<Mutation>({
         {"id",
          [](GroundObject& o) {
              ++o.id;
@@ -729,7 +731,15 @@ TEST(HeavyComparison, EveryDurableGroundObjectFieldMutatesAndCompares) {
          [](GroundObject& o) {
              o.flags = 0;
          }},
-    }};
+        {"condition",
+         [](GroundObject& o) {
+             o.state.condition = 37;
+         }},
+        {"made_tick",
+         [](GroundObject& o) {
+             o.state.made_tick = 9;
+         }},
+    });
     // Pure store fixtures: no world boot, terrain generation, persistence IO or resim ticks.
     GroundObjectStore original;
     ASSERT_TRUE(original.insert(object));
