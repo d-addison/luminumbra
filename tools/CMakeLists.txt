@@ -178,6 +178,10 @@ luminumbra_pin_fp_determinism(kit_lod)
 
 add_executable(asset_processor
     asset_processor.cpp
+    ActionCompression.cpp
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/ActionSet.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/AnimationRuntime.cpp"
+    "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyPose.cpp"
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/materials/PhysicalMaterial.cpp"
     morph_asset_processor.cpp
     "${CMAKE_SOURCE_DIR}/src/luminumbra_common/animation/BodyRootPath.cpp"
@@ -197,7 +201,8 @@ target_include_directories(asset_processor SYSTEM PRIVATE
 )
 # Vendor headers are SYSTEM includes: third-party code (stb, meshoptimizer)
 # is not held to the project's -Werror warning policy.
-target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer stb_headers nlohmann_json::nlohmann_json)
+target_link_libraries(asset_processor PRIVATE kit_lod kit_finish luminumbra_matlib meshoptimizer
+    stb_headers nlohmann_json::nlohmann_json entt)
 
 if(NOT LUMINUMBRA_ENGINE_ONLY)
 # CPU-only arrangement of one place, checked by tools/places/check_places.py.

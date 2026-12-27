@@ -80,6 +80,7 @@ void CharacterPreview::Hide() {
     if (m_entity != entt::null && m_scene.valid(m_entity))
         m_scene.destroy(m_entity);
     m_entity = entt::null;
+    m_figure.reset();
     m_play = {};
 }
 
@@ -88,25 +89,29 @@ void CharacterPreview::Show(std::string_view race) {
 }
 
 const CharacterFigure* CharacterPreview::Select(std::string_view race) {
-    const auto* figure =
-        m_models && !race.empty() ? m_models->Find(race, CharacterRole::Visitor) : nullptr;
+    // The role other players are seen in: the head is there.
+    auto figure =
+        m_models && !race.empty() ? m_models->Acquire(race, CharacterRole::Visitor) : nullptr;
     if (Showing() && race == m_race && figure &&
         m_scene.get<anim::AnimationPlayerComponent>(m_entity).skeleton_owner ==
-            figure->SkeletonOwner())
-        return figure;
+            figure->SkeletonOwner()) {
+        m_figure = std::move(figure);
+        return m_figure.get();
+    }
     Hide();
     m_race = std::string(race);
     m_spin.Reset();
     if (!figure)
         return nullptr;
+    m_figure = std::move(figure);
     m_entity = m_scene.create();
     m_scene.emplace<Components::TransformComponent>(m_entity);
     auto& mesh = m_scene.emplace<Components::SkinnedMeshComponent>(m_entity);
-    mesh.meshPath = figure->mesh();
-    mesh.textureSet = figure->textureSet();
+    mesh.meshPath = m_figure->mesh();
+    mesh.textureSet = m_figure->textureSet();
     auto& player = m_scene.emplace<anim::AnimationPlayerComponent>(m_entity);
-    player.BindSkeleton(figure->SkeletonOwner());
-    return figure;
+    player.BindSkeleton(m_figure->SkeletonOwner());
+    return m_figure.get();
 }
 
 void CharacterPreview::Advance(float seconds) {

@@ -22,6 +22,7 @@ bool ValidId(std::string_view id) {
 // A file inside the pack: relative, forward slashes, nothing that climbs out.
 bool InsidePack(const std::string& path) {
     if (path.empty() || path.size() > 200 || path.front() == '/' ||
+        path.find('\0') != std::string::npos ||
         path.find('\\') != std::string::npos || path.find(':') != std::string::npos)
         return false;
     std::size_t start = 0;
@@ -130,7 +131,7 @@ bool ParseCharacterPack(std::string_view text,
     CharacterPack parsed;
     for (const auto& [key, value] : root.items()) {
         if (key != "schema" && key != "race" && key != "roles" && key != "scale" &&
-            key != "clip_speeds_m_s")
+            key != "clip_speeds_m_s" && key != "action_style")
             errors.push_back("unknown field " + key);
     }
     if (!root.contains("race") || !root["race"].is_string() ||
@@ -140,10 +141,19 @@ bool ParseCharacterPack(std::string_view text,
         parsed.race = root["race"].get<std::string>();
     if (root.contains("scale")) {
         const auto& scale = root["scale"];
-        if (!scale.is_number() || scale.get<double>() < 0.1 || scale.get<double>() > 10.0)
+        if (!scale.is_number() ||
+            scale.get<double>() < luminumbra::animation::kMinActionModelScale ||
+            scale.get<double>() > luminumbra::animation::kMaxActionModelScale)
             errors.push_back("scale must be between 0.1 and 10");
         else
             parsed.scale = scale.get<float>();
+    }
+    if (root.contains("action_style")) {
+        if (root.at("action_style") == "animated") {
+            parsed.action_style = luminumbra::animation::ActionStyle::Animated;
+        } else if (root.at("action_style") != "realistic") {
+            errors.emplace_back("action_style must be realistic or animated");
+        }
     }
     if (root.contains("clip_speeds_m_s"))
         ReadClipSpeeds(root["clip_speeds_m_s"], parsed.clip_speeds, errors);
@@ -163,13 +173,28 @@ bool ParseCharacterPack(std::string_view text,
             const std::string where = "roles." + name;
             for (const auto& [field, ignored] : entry.items()) {
                 if (field != "kit" && field != "albedo" && field != "normal" && field != "orm" &&
-                    field != "head_hidden" && field != "hand")
+                    field != "head_hidden" && field != "hand" && field != "actions")
                     errors.push_back("unknown field " + where + "." + field);
             }
             ReadPath(entry, "kit", where, files.kit, errors);
             ReadPath(entry, "albedo", where, files.albedo, errors);
             ReadPath(entry, "normal", where, files.normal, errors);
             ReadPath(entry, "orm", where, files.orm, errors);
+            if (entry.contains("actions")) {
+                const auto& pin = entry.at("actions");
+                if (!pin.is_object() || pin.size() != 2 || !pin.contains("file") ||
+                    !pin.contains("sha256") || !pin.at("sha256").is_string()) {
+                    errors.push_back(where + ".actions needs file and sha256");
+                } else {
+                    ReadPath(pin, "file", where + ".actions", files.actions, errors);
+                    files.actions_sha256 = pin.at("sha256").get<std::string>();
+                    if (files.actions_sha256.size() != 64 ||
+                        files.actions_sha256.find_first_not_of("0123456789abcdef") !=
+                            std::string::npos) {
+                        errors.push_back(where + ".actions needs a lowercase sha256");
+                    }
+                }
+            }
             if (files.albedo.empty() && !(files.normal.empty() && files.orm.empty()))
                 errors.push_back(where + " names a normal or orm map but no albedo");
             ReadHeadHidden(entry, where, files.head_hidden, errors);

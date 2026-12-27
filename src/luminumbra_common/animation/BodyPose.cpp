@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -296,7 +297,8 @@ bool EvaluateBodyLayers(const Pose& base,
                         std::span<const BodyPoseLayer> layers,
                         Pose& out,
                         BodyLayerCounts* counts,
-                        std::string* error) {
+                        std::string* error,
+                        Pose* scratch) {
     if (counts) {
         counts->attempted += layers.size();
         counts->peak = std::max<uint64_t>(counts->peak, layers.size());
@@ -335,7 +337,15 @@ bool EvaluateBodyLayers(const Pose& base,
         }
     }
 
-    Pose result = base;
+    if (scratch && (scratch == &base || scratch == &out ||
+                    std::ranges::any_of(layers, [scratch](const BodyPoseLayer& layer) {
+                        return scratch == layer.pose || scratch == layer.reference;
+                    }))) {
+        return refuse("layer scratch must be separate from inputs and output");
+    }
+    std::optional<Pose> temporary;
+    Pose& result = scratch ? *scratch : temporary.emplace();
+    result = base;
     for (const BodyPoseLayer& layer : layers) {
         const float layerWeight = std::clamp(layer.weight, 0.0f, 1.0f);
         for (size_t j = 0; j < count; ++j) {
@@ -398,7 +408,8 @@ bool EvaluateBodyLayers(const Pose& base,
         return refuse("layered pose is not finite");
     if (counts)
         counts->accepted += layers.size();
-    out = std::move(result);
+    out.joints.swap(result.joints);
+    out.morphWeights.swap(result.morphWeights);
     return true;
 }
 

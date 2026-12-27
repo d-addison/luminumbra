@@ -18,6 +18,7 @@
 #include "session/ItemInSight.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
@@ -56,6 +57,11 @@ bool Near(const body::BodyState& before, const body::BodyState& after) {
     }
     return true;
 }
+
+std::uint64_t NextSessionInstance() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 } // namespace
 
 LocalBodySession::LocalBodySession(world::GameSession& session,
@@ -63,7 +69,8 @@ LocalBodySession::LocalBodySession(world::GameSession& session,
                                    std::shared_ptr<const luminumbra::game::BipedPolicy> policy,
                                    const luminumbra::game::RaceBody& race,
                                    bool live)
-    : m_session(session)
+    : m_instance(NextSessionInstance())
+    , m_session(session)
     , m_camera(camera)
     , m_policy(std::move(policy))
     , m_race(race)
@@ -208,7 +215,8 @@ bool LocalBodySession::Follow() {
 void LocalBodySession::ShowRemote(const body::BodyState& state) {
     const auto* predicted = m_remote->Predicted();
     const auto& shown = predicted ? *predicted : state;
-    const bool close = state.session_epoch == m_current.session_epoch && Near(m_current, shown);
+    const bool close = state.session_epoch == m_current.session_epoch &&
+                       state.control_epoch == m_current.control_epoch && Near(m_current, shown);
     m_previous = close ? m_current : shown;
     m_current = shown;
     GatherCover();

@@ -1,4 +1,5 @@
 #include "app/WildlifeLibrary.h"
+#include "luminumbra_common/core/FilesystemPath.h"
 
 #include <algorithm>
 #include <cctype>
@@ -484,10 +485,12 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         bool good = true;
         const auto check = [&](bool found, const std::string& file) {
             if (!found)
-                errors.push_back("cannot load " + (root / file).string());
+                errors.push_back("cannot load " + Filesystem::GenericUtf8PathString(
+                                                      root / Filesystem::PathFromUtf8(file)));
             good = good && found;
         };
-        check(anim::LoadSkinnedMeshAsset((root / model.mesh).string(), meshes[i]), model.mesh);
+        check(anim::LoadSkinnedMeshAsset(root / Filesystem::PathFromUtf8(model.mesh), meshes[i]),
+              model.mesh);
         if (good) {
             const auto& mesh = meshes[i];
             const auto role = mesh.role < anim::kSkinRoles.size() ? anim::kSkinRoles[mesh.role]
@@ -496,15 +499,20 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
                       mesh.joints.size() <= anim::kSkinBoneCaps.front(),
                   model.mesh);
         }
-        check(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
-        check(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
+        check(anim::LoadAnimClipAsset(root / Filesystem::PathFromUtf8(model.idle_clip), idle),
+              model.idle_clip);
+        check(anim::LoadAnimClipAsset(root / Filesystem::PathFromUtf8(model.walk_clip), walk),
+              model.walk_clip);
         if (good) {
             rigs[i] = std::make_shared<GaitRig>(GaitRig{
                 anim::BuildSkeleton(meshes[i]), anim::BuildClip(idle), anim::BuildClip(walk), {}});
             for (const auto& [name, file] : model.clips) {
                 anim::AnimClipAsset asset;
-                if (!anim::LoadAnimClipAsset((root / file).string(), asset)) {
-                    errors.push_back("cannot load " + (root / file).string() + "; leaving it out");
+                if (!anim::LoadAnimClipAsset(root / Filesystem::PathFromUtf8(file), asset)) {
+                    errors.push_back(
+                        "cannot load " +
+                        Filesystem::GenericUtf8PathString(root / Filesystem::PathFromUtf8(file)) +
+                        "; leaving it out");
                     continue;
                 }
                 auto& flight = rigs[i]->flight;

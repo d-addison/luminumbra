@@ -169,6 +169,7 @@ TEST(GroundCoverContract, CoarseRocksKeepClosedHullsAndBushesKeepLeavesAtEveryDi
     const auto bushes = ExtractBlock(source, "void BuildProcgenBushPalette(");
     ASSERT_FALSE(rocks.empty());
     ASSERT_FALSE(bushes.empty());
+    ExpectContains(bushes, "rp.register_procgen_mesh(base, mesh(0));");
     for (int lod = 1; lod <= 3; ++lod) {
         const auto call = "rp.register_procgen_mesh(base + \".lod" + std::to_string(lod) + "\", ";
         ExpectContains(

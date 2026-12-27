@@ -42,6 +42,7 @@
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
 #include "stb_image_resize2.h"
 
+#include "ActionCompression.h"
 #include "KitGlassImport.h"
 #include "kit/KitFinish.h"
 #include "kit/KitLibrary.h"
@@ -57,6 +58,7 @@
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "luminumbra_common/authoring/WearBake.h"
+#include "luminumbra_common/core/BoundedFile.h"
 
 using Vertex = Luminumbra::Kit::LodVertex;
 
@@ -1229,15 +1231,10 @@ struct RigImport {
 
 constexpr uintmax_t kMaxRigSourceBytes = 4u << 20;
 
-bool ReadWholeFile(const std::filesystem::path& path, std::string& out) {
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec || size > (512u << 20))
-        return false;
-    std::ifstream in(path, std::ios::binary);
-    out.assign(static_cast<size_t>(size), '\0');
-    in.read(out.data(), static_cast<std::streamsize>(size));
-    return in.good() || (size == 0 && in.eof());
+bool ReadWholeFile(const std::filesystem::path& path,
+                   std::string& out,
+                   uintmax_t limit = 512u << 20) {
+    return Luminumbra::Filesystem::ReadBoundedFile(path, limit, out);
 }
 
 bool PrepareRigImport(const std::string& input_path,
@@ -1252,7 +1249,7 @@ bool PrepareRigImport(const std::string& input_path,
     if (!std::filesystem::exists(source, ec))
         return !ec || ImportError("rig.source", "Cannot inspect the rig source.");
     std::string text;
-    if (std::filesystem::file_size(source, ec) > kMaxRigSourceBytes || !ReadWholeFile(source, text))
+    if (!ReadWholeFile(source, text, kMaxRigSourceBytes))
         return ImportError("rig.source", "The rig source cannot be read or exceeds 4 MiB.");
     std::vector<std::string> paths;
     for (size_t i = 0; i < jointNames.size(); ++i) {
@@ -1346,12 +1343,69 @@ bool PrepareRootPaths(const std::string& output_path,
     return true;
 }
 
+std::string ActionClipName(const PreparedClip& clip, const std::string& stem) {
+    const auto file = std::filesystem::path(clip.path).filename().string();
+    return file.substr(stem.size() + 1, file.size() - stem.size() - 7);
+}
+
+anim::ActionSet StageActions(const std::string& text,
+                             const std::string& stem,
+                             const RigImport& rig,
+                             const anim::Skeleton& skeleton,
+                             std::vector<PreparedClip>& clips,
+                             std::vector<anim::AnimationClip>& movements) {
+    std::vector<anim::NamedActionSource> sources;
+    for (const auto& clip : clips) {
+        sources.push_back({ActionClipName(clip, stem), &clip.asset});
+    }
+    auto actions = anim::ReadActionSet(text, {}, rig.companion, skeleton, sources);
+    constexpr auto bases = std::to_array<std::string_view>(
+        {"idle", "walk", "jog", "run", "crouch", "crouch_walk", "crawl", "grip", "wall_pull"});
+    for (const auto& source : sources) {
+        if (std::ranges::find(bases, source.name) != bases.end()) {
+            movements.push_back(anim::BuildClip(*source.asset));
+            anim::BindClip(skeleton, movements.back());
+        }
+    }
+    for (auto& clip : clips) {
+        const auto name = ActionClipName(clip, stem);
+        // A baked root path already pins its stripped LANM bytes.
+        if (std::ranges::find(rig.rootPaths, name, &luminumbra::body::RootPathSourceEntry::clip) ==
+            rig.rootPaths.end()) {
+            Luminumbra::Authoring::ReduceActionKeys(skeleton, actions, name, clip.asset, movements);
+        }
+    }
+    return actions;
+}
+
+void VerifyActions(const anim::ActionSet& actions,
+                   const std::filesystem::path& stage,
+                   const std::string& stem,
+                   const anim::Skeleton& skeleton,
+                   std::span<const anim::AnimationClip> movements) {
+    for (const auto& row : actions.clips) {
+        anim::AnimClipAsset readback;
+        const auto path = stage / (stem + "." + row.name + ".lanim");
+        if (!anim::LoadAnimClipAsset(path, readback, skeleton.joints.size())) {
+            throw std::invalid_argument("cannot read staged action: " + row.name);
+        }
+        auto decoded = anim::BuildClip(readback);
+        anim::BindClip(skeleton, decoded);
+        if (!Luminumbra::Authoring::ActionAccuracy(
+                skeleton, row, decoded, anim::kMaxActionModelScale, movements)) {
+            throw std::invalid_argument("action readback exceeds tolerance: " + row.name);
+        }
+    }
+}
+
 template<typename WriteMesh>
 bool PublishRigGeneration(const std::string& input_path,
                           const std::string& output_path,
                           const RigImport& rig,
                           const std::vector<PreparedClip>& clips,
                           const std::vector<StagedRootPath>& rootPaths,
+                          const std::string& actionText,
+                          const std::vector<Lms2Joint>& joints,
                           const WriteMesh& writeMesh) {
     namespace fs = std::filesystem;
     using luminumbra::body::RigGenerationFile;
@@ -1384,6 +1438,19 @@ bool PublishRigGeneration(const std::string& input_path,
         return fail("generation.write", "Cannot stage the mesh.");
     names.push_back(meshName);
     std::vector<PreparedClip> staged = clips;
+    anim::ActionSet actions;
+    std::vector<anim::AnimationClip> movements;
+    anim::Skeleton skeleton;
+    if (!actionText.empty()) {
+        anim::SkinnedMeshAsset binding;
+        binding.joints = joints;
+        skeleton = anim::BuildSkeleton(binding);
+        try {
+            actions = StageActions(actionText, stem, rig, skeleton, staged, movements);
+        } catch (const std::exception& e) {
+            return fail("action.source", e.what());
+        }
+    }
     for (auto& clip : staged) {
         const std::string name = fs::path(clip.path).filename().string();
         clip.path = (stage / name).string();
@@ -1443,6 +1510,27 @@ bool PublishRigGeneration(const std::string& input_path,
         out.close();
         if (!out)
             return fail("generation.write", "Cannot stage the manifest.");
+    }
+    if (!actions.clips.empty()) {
+        try {
+            VerifyActions(actions, stage, stem, skeleton, movements);
+            auto document = nlohmann::json::parse(actionText);
+            document["manifest_sha256"] = luminumbra::body::Sha256Hex(manifest);
+            const auto bytes = document.dump();
+            if (bytes.size() > kMaxRigSourceBytes) {
+                return fail("action.write", "Compiled action set exceeds 4 MiB.");
+            }
+            const auto name = stem + ".actions.json";
+            std::ofstream out(stage / name, std::ios::binary);
+            out << bytes;
+            out.close();
+            if (!out) {
+                return fail("action.write", "Cannot stage the action set.");
+            }
+            names.push_back(name);
+        } catch (const std::exception& e) {
+            return fail("action.readback", e.what());
+        }
     }
     names.push_back(manifestName);
 
@@ -2010,6 +2098,18 @@ bool process_skinned_gltf(cgltf_data* data,
     if (!PrepareRootPaths(output_path, rig, joints, clips, rootPaths)) {
         return false;
     }
+    const std::filesystem::path actionPath = OutputStem(input_path) + ".actions_source.json";
+    std::string actionText;
+    std::error_code actionError;
+    if (std::filesystem::exists(actionPath, actionError)) {
+        if (!rig.enabled || !ReadWholeFile(actionPath, actionText, kMaxRigSourceBytes) ||
+            actionText.empty()) {
+            return ImportError("action.source", "Actions need a rig and a readable source.");
+        }
+    }
+    if (actionError) {
+        return ImportError("action.source", "Cannot inspect action source.");
+    }
 
     const auto writeMesh = [&](const std::string& path) {
         std::ofstream outFile(path, std::ios::binary);
@@ -2045,7 +2145,8 @@ bool process_skinned_gltf(cgltf_data* data,
     };
 
     if (rig.enabled) {
-        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths, writeMesh)) {
+        if (!PublishRigGeneration(input_path, output_path, rig, clips, rootPaths,
+                                  actionText, joints, writeMesh)) {
             return false;
         }
     } else {

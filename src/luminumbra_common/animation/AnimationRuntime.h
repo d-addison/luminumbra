@@ -54,6 +54,7 @@ struct ClipTrack {
     AnimInterpolation interpolation = AnimInterpolation::LegacyLinear;
     std::vector<float> times;  // ascending keyframe times (seconds)
     std::vector<float> values; // keyCount * componentCount; cubic uses triples
+    int32_t jointIndex = -1;   // optional cache for a clip bound to a known skeleton
 };
 
 struct AnimationClip {
@@ -64,6 +65,8 @@ struct AnimationClip {
 // Conversions from the on-disk LMS2/.lanim assets.
 Skeleton BuildSkeleton(const SkinnedMeshAsset& asset);
 AnimationClip BuildClip(const AnimClipAsset& asset);
+// Resolve track names once for frequently sampled visual clips.
+void BindClip(const Skeleton& skeleton, AnimationClip& clip);
 
 // Pure: the skeleton's bind-local pose.
 Pose MakeBindPose(const Skeleton& skeleton);
@@ -72,10 +75,13 @@ Pose MakeBindPose(const Skeleton& skeleton);
 // Joints without a track keep their bind-local pose. Keyframes interpolate
 // according to their interpolation mode. Legacy clips retain quaternion nlerp.
 Pose SamplePose(const Skeleton& skeleton, const AnimationClip& clip, float time);
+void SamplePoseInto(const Skeleton& skeleton, const AnimationClip& clip, float time, Pose& pose);
 
 // Pure: per-joint blend of two same-size poses. alpha = 0 returns a,
 // alpha = 1 returns b. Translations/scales lerp, rotations nlerp.
 Pose BlendPoses(const Pose& a, const Pose& b, float alpha);
+// May reuse either input as output.
+void BlendPosesInto(const Pose& a, const Pose& b, float alpha, Pose& out);
 
 // Joint palette for GPU skinning: per joint a column-major 4x4 matrix
 // global(joint) * inverseBind(joint), flattened to 16 floats each. Parents
@@ -95,6 +101,8 @@ void NlerpRotation(const float a[4], const float b[4], float u, float out[4]);
 void ComputeGlobalMatrices(const Skeleton& skeleton,
                            const Pose& pose,
                            std::vector<float>& outGlobals);
+// Only the path to one socket, without a temporary palette.
+bool ComputeJointMatrix(const Skeleton& skeleton, const Pose& pose, size_t joint, float out[16]);
 
 // FNV-1a 64-bit checksum over the exact float bit patterns. Used by the
 // pose-determinism gate (identical expectation in debug and release).

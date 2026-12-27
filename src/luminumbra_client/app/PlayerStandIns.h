@@ -5,6 +5,7 @@
 
 #include "FigureEntity.h"
 #include "PlayerFigure.h"
+#include "SceneSkeletonOwner.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
 #include "luminumbra_common/body/BodyRegistry.h"
@@ -58,6 +59,12 @@ public:
     void UseWallProbe(WallProbe probe) {
         m_wall = std::move(probe);
     }
+    using ActionSource =
+        std::function<const FigureAction*(const luminumbra::body::BodyKey&)>;
+    void UseActions(ActionSource source) {
+        m_actions = std::move(source);
+    }
+    [[nodiscard]] const ActionFrame* Action(const luminumbra::body::BodyKey& key) const;
 
     // Shows every player in `roster` except `own`, between their last two committed ticks.
     // Call it once per frame after the ticks. With `arms`, the profile of the players, the right
@@ -107,7 +114,8 @@ private:
     };
     struct Player {
         luminumbra::body::BodyKey key;
-        FigureEntity entity;
+        BodyConnection connection;
+        SceneSkeletonOwner binding;
         Stand before;
         Stand now;
         float since_tick = 0.0f;   // seconds
@@ -124,21 +132,26 @@ private:
                       const luminumbra::body::BodyProfile* arms);
     void Show(entt::registry& scene,
               const luminumbra::body::BodyKey& key,
+              const BodyConnection& connection,
               const Stand& stand,
-              const PlayerFigure* figure,
+              const std::shared_ptr<const PlayerFigure>& figure,
               float seconds,
-              float tick_seconds);
+              float tick_seconds,
+              std::size_t* remaining_actions = nullptr);
     void Retire();
     void Draw(entt::registry& scene,
               Player& player,
-              const PlayerFigure* figure,
               float seconds,
-              float tick_seconds) const;
+              float tick_seconds,
+              const FigureAction* action) const;
 
-    void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;
+    void Dress(entt::registry& scene,
+               Player& player,
+               const std::shared_ptr<const PlayerFigure>& figure) const;
 
     const PlayerFigureSource* m_figures = nullptr;
     WallProbe m_wall;
+    ActionSource m_actions;
     std::string m_mesh;
     std::shared_ptr<const luminumbra::animation::Skeleton> m_skeleton;
     std::vector<Player> m_players;

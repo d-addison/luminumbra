@@ -1465,7 +1465,7 @@ struct MeshInventoryEvents {
     }
 };
 struct MeshReadTask {
-    std::string path;
+    std::filesystem::path path;
     bool skinned = false;
     bool started = false; // owner-thread only
     std::unique_ptr<MeshPayload> payload;
@@ -1503,7 +1503,7 @@ struct GBufferPass::MeshPreparation {
     struct Pending {
         std::string key;
         bool skinned;
-        std::string path;
+        std::filesystem::path path;
         std::shared_ptr<MeshReadTask> task;
     };
     JobSystem* jobs = nullptr;
@@ -1798,7 +1798,7 @@ void GBufferPass::request_mesh(const std::string& key,
         return;
     }
     auto& preparation = *m_mesh_preparation;
-    preparation.pending.push_back({key, skinned, (root_path / key).string(), {}});
+    preparation.pending.push_back({key, skinned, ResolveMeshKeyPath(key, root_path), {}});
     cache.emplace(key, nullptr);
 }
 

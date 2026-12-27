@@ -139,6 +139,9 @@ public:
     // The selected owner uses the presented frame in place of its entity pose.
     void
     select_body_view(entt::entity owner, std::shared_ptr<const BodyViewFrame> frame, BodyPass pass);
+    [[nodiscard]] entt::entity selected_body_view() const {
+        return m_bodyFrame ? m_bodyOwner : entt::null;
+    }
     bool aiming_down_sights() const;
     bool has_body_caster() const {
         return m_bodyCaster != nullptr;

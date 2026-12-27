@@ -7,6 +7,7 @@
 
 #include "app/FigureEntity.h"
 #include "app/PlayerFigure.h"
+#include "app/SceneSkeletonOwner.h"
 #include "game/CharacterModels.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
@@ -18,10 +19,10 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <vector>
 
 namespace Luminumbra::Client::App {
 class LocalBodySession;
@@ -57,6 +58,9 @@ public:
     // Where the hand socket is in the world, after the last Dress that made a frame.
     [[nodiscard]] const std::optional<glm::dvec3>& Hand() const {
         return m_hand;
+    }
+    [[nodiscard]] const App::ActionFrame* Action() const {
+        return m_figure ? m_play.Action() : nullptr;
     }
 
     // Only a figure with the rig that produced this palette can supply the mounts.
@@ -96,10 +100,12 @@ public:
               const std::shared_ptr<const Rendering::BodyViewFrame>& host,
               const App::FigureMotion& motion,
               float seconds,
-              const luminumbra::body::BodyKey& key);
+              const luminumbra::body::BodyKey& key = {});
     void Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline);
     // Clears local body state and unselects the view when the previous scene is already gone.
     void Forget(Rendering::RenderPipeline& pipeline);
+    // Clears action clock and cached figure/session ownership when leaving a world or session.
+    void ResetSession();
 
     // True when solid ground or a wall stands close ahead of the body at chest height: one short
     // ray, so call it once a frame at most. Bodies and loose objects do not count.
@@ -125,17 +131,18 @@ public:
                  const App::LocalBodySession& player,
                  float seconds,
                  bool wall_ahead = false,
-                 CharacterRole role = CharacterRole::Player);
+                 CharacterRole role = CharacterRole::Player,
+                 const App::FigureAction* action = nullptr);
 
     [[nodiscard]] bool Shown() const {
-        return m_entity.Get() != entt::null;
+        return m_sceneOwner.Attached();
     }
     [[nodiscard]] bool ShownIn(const entt::registry& scene) const {
         return ShownIn(scene, m_key);
     }
     [[nodiscard]] bool ShownIn(const entt::registry& scene,
                                const luminumbra::body::BodyKey& key) const {
-        return m_entity.Matches(scene, key);
+        return m_sceneOwner.Owns(scene) && m_key == key;
     }
 
 private:
@@ -147,13 +154,26 @@ private:
                                           const luminumbra::body::BodyState& state) {
         return App::FigureTorso::Rigid(root, state.posture == 1, Flat(state));
     }
+    void ShowOwned(entt::registry& scene,
+                   Rendering::RenderPipeline& pipeline,
+                   const CharacterFigure* figure,
+                   std::shared_ptr<const CharacterFigure> owner,
+                   const std::shared_ptr<const Rendering::BodyViewFrame>& host,
+                   const App::FigureMotion& motion,
+                   float seconds,
+                   const luminumbra::body::BodyKey& key = {});
 
-    App::FigureEntity m_entity;
+    App::SceneSkeletonOwner m_sceneOwner;
+    // Which session the cached state belongs to, by its instance number: an address can be
+    // reused by the next session, the number cannot.
+    std::uint64_t m_session = 0;
+    std::optional<App::BodyConnection> m_connection;
     luminumbra::body::BodyKey m_key;
+    const CharacterFigure* m_figure = nullptr;
     std::shared_ptr<const luminumbra::animation::Skeleton> m_skeleton;
+    std::vector<float> m_palette;
     App::FigurePlay m_play;
     luminumbra::animation::Pose m_pose;
-    std::vector<float> m_palette;
     std::optional<glm::dvec3> m_hand;
 };
 

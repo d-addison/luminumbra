@@ -139,7 +139,8 @@ struct RigGeneration {
 // clips must load, and the companion must verify against the mesh. Reads only; never repairs.
 bool VerifyRigGeneration(const std::filesystem::path& manifestPath,
                          RigGeneration& out,
-                         RigError& error);
+                         RigError& error,
+                         animation::AnimDecodeBudget clipBudget = {});
 
 std::string Sha256Hex(std::string_view bytes);
 

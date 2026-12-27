@@ -3832,6 +3832,8 @@ int main(int argc, char* argv[]) {
         g_app.audio.Reset(audioManager.get());
         envAudio->ResetAtmosphere();
         renderPipeline.set_biome_atmosphere({});
+        if (g_app.hud.game)
+            g_app.hud.game->ownBody.ResetSession();
         look_follower.restart();
         renderPipeline.set_look(look_follower.update({}, 0.0));
         look_follower.restart();

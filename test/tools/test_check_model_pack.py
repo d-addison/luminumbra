@@ -85,6 +85,119 @@ class CheckModelPack(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn(text, out)
 
+    def test_actions_require_matching_rig_timeline_and_variants(self):
+        character(self.dir)
+        manifest_path = self.dir / "tall.body_rig.manifest.json"
+        pack_path = self.dir / "character.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        companion = {
+            "authority": {
+                "roles": [{"id": "root", "parent": -1}, {"id": "palm", "parent": 0},
+                          {"id": "foot", "parent": 0}],
+                "chains": [{"support": True, "roles": [2]}],
+                "sockets": [{"id": "grip_r", "kind": "grip", "role": 1}],
+            },
+            "visual": {"bindings": [{"role": i, "joint": i} for i in range(3)]},
+        }
+        manifest["companion"] = put(self.dir, "tall.body_rig.json", json.dumps(companion).encode())
+        clip = struct.pack("<4sIIf5I4f", b"LANM", 2, 1, 1.0, 1, 0, 1, 3, 2, 0, 0, 0, 0)
+        manifest["clips"].append(put(self.dir, "tall.chop.lanim", clip))
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        pack = json.loads(pack_path.read_bytes())
+        entries = [
+            dict(item="tool", action="chop", style=style, variant=variant, clip="chop",
+                 rate=60, first=0, last=60, grip="grip_r", contact="grip_r",
+                 mask={"palm": 1} if variant == "upper" else "full",
+                 markers=[{"kind": "sound", "frame": 5}, {"kind": "hit", "frame": 31}],
+                 camera=[], response=[1, 1, 0.1], pivots=[])
+            for style in ("realistic", "animated") for variant in ("upper", "full")
+        ]
+        actions = {"schema": "luminumbra.actions.v1", "entries": entries,
+                   "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest()}
+
+        def publish(document, style="animated"):
+            pin = put(self.dir, "actions.json", json.dumps(document).encode())
+            del pin["bytes"]
+            pack["roles"]["player"]["actions"] = pin
+            pack["action_style"] = style
+            pack_path.write_text(json.dumps(pack), encoding="utf-8")
+
+        publish(actions)
+        code, output = run("character", self.dir)
+        self.assertEqual(code, 0, output)
+        (self.dir / "actions.json").write_bytes(b"changed")
+        self.expect_error("action hash", "character", self.dir)
+        publish(actions, "unknown")
+        self.expect_error("action_style", "character", self.dir)
+        publish(dict(actions, manifest_sha256="0" * 64))
+        self.expect_error("stale action", "character", self.dir)
+        publish(dict(actions, entries=entries[:-1]))
+        self.expect_error("missing action variant", "character", self.dir)
+        for change, message in [
+            ({"mask": {"foot": 1, "palm": 1}}, "mask"),
+            ({"mask": {"root": 0.1, "palm": 1}}, "mask"),
+            ({"mask": {"palm": True}}, "mask"),
+            ({"contact": "missing"}, "socket"),
+            ({"clip": "absent"}, "missing action clip"),
+            ({"last": 61}, "range"),
+            ({"rate": False}, "rate"),
+            ({"markers": entries[0]["markers"][::-1]}, "unordered"),
+            ({"markers": [{"kind": "hit", "frame": 32}]}, "timing"),
+            ({"pivots": [dict(id="part", parent="part", keys=[], axis=[0, 1, 0],
+                              point_m=[0, 0, 0])]}, "pivot cycle"),
+            ({"camera": [[7, 0, 0, 2]]}, "camera limit"),
+        ]:
+            with self.subTest(change=change):
+                publish(dict(actions, entries=[dict(entries[0], **change), *entries[1:]]))
+                self.expect_error(message, "character", self.dir)
+
+        named = [{"frame": 31, "kind": "hit", "name": name} for name in ("blade", "haft")]
+        button = dict(id="button", motion="translate", axis=[0, 0, 1], point_m=[0, 0, 0],
+                      parent=None, keys=[[0, 0], [31, 0.01]])
+        hinge_explicit = dict(id="hinge", motion="rotate", axis=[0, 1, 0], point_m=[0, 0, 0],
+                              parent=None, keys=[[0, 0], [31, 15]])
+        hinge_default = {k: v for k, v in hinge_explicit.items() if k != "motion"}
+        rows = [dict(row, markers=named,
+                     pivots=[hinge_explicit if row["variant"] == "upper" else hinge_default, button],
+                     tip={"point_m": [0, 0, 1], "pivot": "button"}) for row in entries]
+        extended = dict(actions, schema="luminumbra.actions.v2", entries=rows)
+        publish(extended)
+        code, output = run("character", self.dir)
+        self.assertEqual(code, 0, output)
+        for change, message in [
+            ({"markers": [named[0], named[0]]}, "duplicate marker"),
+            ({"markers": ["not_an_object"]}, "invalid marker"),
+            ({"pivots": [dict(button, motion="stretch")]}, "pivot motion"),
+            ({"pivots": ["not_an_object"]}, "invalid pivot"),
+            ({"tip": "not_an_object"}, "item tip"),
+            ({"tip": {"point_m": [0, 0, 1], "pivot": "missing"}}, "item tip"),
+        ]:
+            with self.subTest(change=change):
+                publish(dict(extended, entries=[dict(rows[0], **change), *rows[1:]]))
+                self.expect_error(message, "character", self.dir)
+
+        publish([])
+        self.expect_error("invalid action schema", "character", self.dir)
+        publish(dict(extended, entries=["not_an_object"]))
+        self.expect_error("unexpected or missing action fields", "character", self.dir)
+
+        # Pin every malformed clip, manifest and action set so only decoding can reject it.
+        for data, message in [
+            (clip[:16], "truncated action clip"),
+            (clip[:-1], "truncated action clip"),
+            (clip + b"x", "action clip tail"),
+            (clip[:32] + struct.pack("<I", 7) + clip[36:], "action track"),
+            (clip[:36] + struct.pack("<f", 1.5) + clip[40:], "key time"),
+            (clip[:-4] + struct.pack("<f", float("nan")), "key value"),
+            (clip[:8] + struct.pack("<I", 2) + clip[12:] + clip[16:], "action track"),
+        ]:
+            with self.subTest(message=message, size=len(data)):
+                manifest["clips"][-1] = put(self.dir, "tall.chop.lanim", data)
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+                publish(dict(actions, manifest_sha256=digest))
+                self.expect_error(message, "character", self.dir)
+
     def test_a_complete_character_pack_passes_and_names_what_is_missing(self) -> None:
         character(self.dir)
         races = ROOT / "data/common/game/races.json"

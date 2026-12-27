@@ -210,6 +210,51 @@ class CharacterKit(unittest.TestCase):
             (self.root / name).write_bytes(b"x")
         self.assertEqual(kit.staged_clips(self.root, "lowhead"), ["crouch_walk", "idle"])
 
+    def test_action_pin_follows_only_the_verified_mesh_reorder(self):
+        def put(name, data):
+            (self.root / name).write_bytes(data)
+            return {"file": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+        companion = {"authority": {"roles": [{"id": "base"}, {"id": "palm"}], "chains": [],
+                                   "sockets": [{"id": "carry", "role": 1, "kind": "grip"}]},
+                     "visual": {"bindings": [{"role": 0}, {"role": 1}]}}
+        clip = struct.pack("<4sIIf5I4f", b"LANM", 2, 1, 1, 1, 0, 1, 3, 2, 0, 0, 0, 0)
+        manifest = {"mesh": put("rig.lmesh", b"old"),
+                    "companion": put("rig.body_rig.json", json.dumps(companion).encode()),
+                    "clips": [put("rig.move.lanim", clip)]}
+        old = put("rig.body_rig.manifest.json", json.dumps(manifest).encode())["sha256"]
+        document = {"schema": "luminumbra.actions.v1", "entries": [
+            dict(action="use", item="tool", clip="move", style=style, variant=variant,
+                 mask={"palm": 1} if variant == "upper" else "full",
+                 grip="carry", contact="carry", rate=60, first=1, last=60, markers=[],
+                 pivots=[], camera=[], response=[0, 0, 0])
+            for style in ("realistic", "animated") for variant in ("upper", "full")
+        ]}
+        source = self.root / "rig.actions_source.json"
+        source.write_text(json.dumps(document), encoding="utf-8")
+        compiled = dict(document, manifest_sha256=old)
+        put("rig.actions.json", json.dumps(compiled).encode())
+        put("rig.lmesh", b"reordered")
+        kit.refresh_manifest_mesh(self.root, "rig")
+        publish = kit.action_set.publish
+        with self.assertRaisesRegex(ValueError, "stale"):
+            publish(self.root, "rig", source, "0" * 64, "carry")
+        with self.assertRaisesRegex(ValueError, "socket"):
+            publish(self.root, "rig", source, old, "missing")
+        pin = publish(self.root, "rig", source, old, "carry")
+        installed = (self.root / pin["file"]).read_bytes()
+        self.assertEqual(hashlib.sha256(installed).hexdigest(), pin["sha256"])
+        actual = hashlib.sha256((self.root / "rig.body_rig.manifest.json").read_bytes()).hexdigest()
+        self.assertNotEqual(actual, old)
+        self.assertEqual(json.loads(installed)["manifest_sha256"], actual)
+        put("rig.actions.json", json.dumps(compiled).encode())
+        put("rig.move.lanim", b"changed")
+        with self.assertRaisesRegex(ValueError, "hash"):
+            publish(self.root, "rig", source, old, "carry")
+        put("rig.actions.json", b"[]")
+        with self.assertRaisesRegex(ValueError, "schema"):
+            publish(self.root, "rig", source, old, "carry")
+
     def build_with(self, rig_speeds, clips, race="lowhead"):
         """A whole build with a stand-in asset processor that writes the scattered test mesh."""
         recipe = kit.load_recipe(race)

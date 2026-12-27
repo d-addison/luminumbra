@@ -37,6 +37,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import action_set  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 RECIPES = Path(__file__).resolve().parent / "character_kits"
 PACK_SCHEMA = "luminumbra.character_pack.v1"
@@ -363,6 +366,11 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
     recipe = load_recipe(race)
     stem = recipe["name"]
     glb = source / recipe["glb"]
+    actions = glb.with_suffix(".actions_source.json")
+    has_actions = actions.is_file()
+    style = recipe.get("action_style", "realistic")
+    if style not in action_set.STYLES:
+        raise SystemExit("action_style must be realistic or animated")
     rig = rig_source or source / recipe["rig_source"]
     for needed in (glb, rig):
         if not needed.is_file():
@@ -380,6 +388,8 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         work = Path(tempfile.mkdtemp(prefix=".src-", dir=out.parent))
         try:
             shutil.copyfile(glb, work / f"{stem}.glb")
+            if has_actions:
+                shutil.copyfile(actions, work / f"{stem}.actions_source.json")
             correct_rig_source(rig, work / f"{stem}.body_rig_source.json", recipe.get("rig_corrections", []))
             run([str(processor), str(work / f"{stem}.glb"), str(stage / f"{stem}.lmesh"), "--skinned-morph"])
         finally:
@@ -391,6 +401,7 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
         mesh = read_lmesh(stage / f"{stem}.lmesh")
         hide = recipe.get("hide_joint", recipe["head_joint"])
         hide_first(stage / f"{stem}.lmesh", hide)
+        previous = action_set.digest(stage / f"{stem}.body_rig.manifest.json") if has_actions else ""
         refresh_manifest_mesh(stage, stem)
         mesh = read_lmesh(stage / f"{stem}.lmesh")
         ranges = head_ranges(mesh, hide)
@@ -399,11 +410,15 @@ def build(race: str, source: Path, out: Path, processor: Path, rig_source: Path 
                   **{kind: f"{stem}_{kind}.ktx2" for kind in ("albedo", "normal", "orm") if kind in maps},
                   "head_hidden": [{"first": r["first"], "count": r["count"]} for r in ranges],
                   "hand": recipe["hand"]}
+        if previous:
+            player["actions"] = action_set.publish(stage, stem, actions, previous, player["hand"])
         rig_speeds = clip_speeds_of(json.loads(rig.read_text(encoding="utf-8")), f"{stem}: ")
         speeds = pack_clip_speeds(rig_speeds, staged_clips(stage, stem), f"{stem}: ")
         pack = {"schema": PACK_SCHEMA, "race": race, "scale": recipe.get("scale", 1.0),
                 CLIP_SPEEDS_KEY: speeds,
                 "roles": {"player": player, "visitor": {k: v for k, v in player.items() if k != "head_hidden"}}}
+        if previous:
+            pack["action_style"] = style
         (stage / "character.json").write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
         for level, r in enumerate(ranges):
             print(f"detail {level}: head triangles {r['head']}, hidden run {r['covered']} "

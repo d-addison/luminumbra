@@ -30,6 +30,13 @@ bool Holds(const body::BodyState& state, const body::BodyProfile& profile) {
 // on a surface that stands more upright than a slope that can be walked.
 constexpr float kWallUprightNormalY = 0.5f;
 
+void DetachLocalBodyView(void* target, entt::entity owner) {
+    auto& pipeline = *static_cast<Rendering::RenderPipeline*>(target);
+    if (pipeline.selected_body_view() == owner) {
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
+    }
+}
+
 } // namespace
 
 bool OwnBody::WallAhead(const Systems::PhysicsSystem& physics,
@@ -77,25 +84,36 @@ void OwnBody::Show(entt::registry& scene,
                    const App::FigureMotion& motion,
                    float seconds,
                    const body::BodyKey& key) {
-    if (!ShownIn(scene, key))
-        Forget(pipeline);
+    ShowOwned(scene, pipeline, figure, {}, host, motion, seconds, key);
+}
+
+void OwnBody::ShowOwned(entt::registry& scene,
+                        Rendering::RenderPipeline& pipeline,
+                        const CharacterFigure* figure,
+                        std::shared_ptr<const CharacterFigure> owner,
+                        const std::shared_ptr<const Rendering::BodyViewFrame>& host,
+                        const App::FigureMotion& motion,
+                        float seconds,
+                        const body::BodyKey& key) {
+    if (m_sceneOwner.Attached() && (!m_sceneOwner.SameScene(scene) || m_key != key)) {
+        ResetSession();
+    }
     const auto frame = Dress(figure, host, motion, seconds);
     if (!frame) {
         Hide(scene, pipeline);
         return;
     }
-    if (!Shown()) {
-        m_key = key;
-        m_entity.Create(scene, key);
-    }
-    const auto entity = m_entity.Get();
-    auto& mesh = scene.get<Components::SkinnedMeshComponent>(entity);
-    mesh.meshPath = figure->mesh();
-    mesh.textureSet = figure->textureSet();
+    m_key = key;
+    const App::SceneSkeletonOwner::ViewDetach detach{
+        pipeline.lifetime_token(), &pipeline, &DetachLocalBodyView};
+    const auto entity = m_sceneOwner.Bind(
+        scene, figure->mesh(), figure->textureSet(), &figure->skeleton(), std::move(owner), detach);
     auto& player = scene.get<anim::AnimationPlayerComponent>(entity);
-    player.BindSkeleton(figure->SkeletonOwner());
+    if (!player.skeleton_owner) {
+        player.BindSkeleton(figure->SkeletonOwner());
+    }
     player.pose = m_pose;
-    player.palette = m_palette;
+    player.palette = frame->palette;
     scene.patch<Components::TransformComponent>(
         entity, [&](auto& transform) { transform.position = glm::vec3(frame->model[3]); });
     pipeline.select_body_view(entity, frame, Rendering::BodyPass::Local);
@@ -108,20 +126,29 @@ void OwnBody::Present(entt::registry& scene,
                       const App::LocalBodySession& player,
                       float seconds,
                       bool wall_ahead,
-                      CharacterRole role) {
-    const auto* figure = models.Find(race, role);
+                      CharacterRole role,
+                      const App::FigureAction* action) {
+    const auto connection = App::BodyConnection::Of(player.State());
+    if ((m_session && m_session != player.Instance()) ||
+        (m_sceneOwner.Attached() && !m_sceneOwner.SameScene(scene)) ||
+        (m_connection && *m_connection != connection)) {
+        ResetSession();
+    }
+    m_session = player.Instance();
+    m_connection = connection;
+    auto figure = models.Acquire(race, role);
     const auto& view = player.View();
+    auto motion = MotionOf(player.State(), player.Profile(), wall_ahead);
     if (!figure || !view) {
         Hide(scene, pipeline);
+        m_play.cursor.ObserveExcluded(action, motion.lying);
         return;
     }
-    Show(scene,
-         pipeline,
-         figure,
-         view,
-         MotionOf(player.State(), player.Profile(), wall_ahead),
-         seconds,
-         player.State().key);
+    motion.action = action;
+    // Take the raw pointer first: argument evaluation order is unspecified, so the
+    // moved-from owner must not be read in the same call.
+    const CharacterFigure* const raw = figure.get();
+    ShowOwned(scene, pipeline, raw, std::move(figure), view, motion, seconds, player.State().key);
 }
 
 void OwnBody::Hide(entt::registry&, Rendering::RenderPipeline& pipeline) {
@@ -129,14 +156,25 @@ void OwnBody::Hide(entt::registry&, Rendering::RenderPipeline& pipeline) {
 }
 
 void OwnBody::Forget(Rendering::RenderPipeline& pipeline) {
-    if (m_key.valid())
-        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
-    m_entity.Retire();
     m_key = {};
     m_hand.reset();
+    m_figure = nullptr;
     m_skeleton.reset();
     m_palette.clear();
-    m_play = {};
+    m_play.actions.reset();
+    m_play.cursor.ClearPendingClosing();
+    if (m_play.cursor.currentId.Valid()) {
+        m_play.cursor.skippedSequence = m_play.cursor.sequence;
+        m_play.cursor.skippedProgress = m_play.cursor.furthest;
+        m_play.cursor.hidden = true;
+    }
+    const auto owner = m_sceneOwner.Entity();
+    m_sceneOwner.Release();
+    // Release detaches through the view that Bind recorded; this covers a body shown before
+    // one was recorded, and still leaves another owner's selection alone.
+    if (owner != entt::null && pipeline.selected_body_view() == owner) {
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
+    }
 }
 
 } // namespace Luminumbra::Client

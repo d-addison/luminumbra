@@ -386,6 +386,68 @@ stand-ins and the own view has no body.
 - The manifest of an installed pack is its own digest; the files it lists are
   still checked. A pack that cannot be used is reported at start and skipped.
 
+### Optional held actions
+
+Put `<model>.actions_source.json` beside the GLB or glTF. Its two fields are
+`"schema": "luminumbra.actions.v1"` and `entries`, an array of up to 256 rows.
+For each item and action, supply both `realistic` and `animated` styles, each with an
+`upper` and a `full` variant. The character recipe's `action_style` selects one style
+for all roles and defaults to `realistic`. A single upper row looks like this.
+
+```json
+{
+  "item": "tool", "action": "chop", "style": "realistic", "variant": "upper",
+  "clip": "swing", "rate": 60, "first": 0, "last": 60,
+  "mask": {"spine": 0.25, "chest": 0.75, "upper_arm_r": 1, "forearm_r": 1, "hand_r": 1},
+  "grip": "grip_r", "contact": "grip_r",
+  "markers": [{"kind": "sound", "frame": 6}, {"kind": "hit", "frame": 30},
+              {"kind": "link", "frame": 51}],
+  "pivots": [{"id": "hinge", "parent": null, "axis": [0, 0, 1], "point_m": [0, 0.1, 0],
+              "keys": [[0, 0], [60, 20]]}],
+  "camera": [[0, 0, 0, 0], [30, 1, 0, 0], [60, 0, 0, 0]],
+  "response": [20, 4, 0.03]
+}
+```
+
+- Name the clip as exported. Frames are absolute in that clip, inclusive, at `rate` frames
+  per second. All four rows share timing, up to 32 ordered `hit`, `link`, `sound` or `flame`
+  markers, sockets and pivots. Different events can share a frame. At every hit, the two
+  styles of each variant must place the grip and contact frames identically.
+- Use the rig's bound socket IDs. The grip must match the role's `hand`. For `upper`, give
+  the rig's role IDs weights above zero through one. Give the grip role weight one and omit
+  the root, support chains and their ancestors. Unmapped children inherit their parent's
+  weight. For `full`, set `mask` to `"full"`. Movement keeps control of root translation.
+- Up to three pivots can rotate around unit axes through points in metres. List parents
+  first. A null parent means item space. Keys hold frame and angle in degrees. Camera keys
+  hold frame, pitch, yaw and roll in degrees. Curves interpolate linearly. Empty arrays
+  disable curves. Response holds stiffness, damping and the displacement limit in metres.
+- The processor checks decoded motion against imported motion at 480 Hz and at every
+  marker. It publishes `<model>.actions.json` with the generation's `manifest_sha256`.
+  The character compiler updates that digest after reordering head triangles and writes
+  the action file's relative `file` and `sha256` in each role's `actions` object. Omitting
+  that object leaves the role on its ordinary movement clips.
+
+### Named contacts and moving item parts
+
+Use `luminumbra.actions.v2` for items with an explicit tip, named markers or sliding parts.
+Every entry adds a `tip` such as `{"point_m":[0,0,1],"pivot":"blade"}`. Give the rest
+point in metres relative to the grip. Set `pivot` to the carrying part or `null` for a
+rigid item. The model scale moves the grip. The held item keeps its own dimensions.
+
+- Give simultaneous hits different names, such as `{"frame":30,"kind":"hit","name":"edge"}`
+  and `{"frame":30,"kind":"hit","name":"haft"}`. Names are optional. Each combination of
+  frame, kind and name must be unique. These markers drive presentation only.
+- List up to 32 pivots, parents first. The optional `motion` defaults to `"rotate"`.
+  Use `"translate"` for a button or slide. Its key values are distances along the unit
+  axis in metres. Keep markers, pivots and the tip identical across variants and styles.
+
+The processor compares the final joint and socket positions and the articulated tip over
+the allowed model scales, with the action applied to the bind pose and movement clips.
+Joint and socket errors can reach 1 mm and the tip error can reach 2 mm. At hits these
+limits halve. For v1 the processor bounds motion within one metre of the grip in every
+direction. Use v2 for longer items. Character packs have a 256 MiB budget for decoded
+animation tracks and key data across roles, including staged and bound copies.
+
 ## Textures of moving models
 
 People, animals and the player's own body use the same three textures: `albedo` (sRGB),

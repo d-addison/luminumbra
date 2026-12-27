@@ -75,6 +75,15 @@ inline constexpr float kMaxClipRate = 2.5f;
 // Below this a body is standing still.
 inline constexpr float kStillSpeed = 0.15f;
 
+[[nodiscard]] constexpr bool CanPlantAction(float speed, bool lying, bool permitted) {
+    return permitted && !lying && speed < kStillSpeed;
+}
+
+[[nodiscard]] constexpr bool IsStepCycle(Move move) {
+    return move == Move::Walk || move == Move::Jog || move == Move::Run ||
+           move == Move::CrouchWalk;
+}
+
 [[nodiscard]] Move ChooseMove(const MoveInput& input, const MoveSpeeds& speeds);
 
 // The nearest move whose clip `has`, going from `wanted` down to idle. Empty when even idle is
