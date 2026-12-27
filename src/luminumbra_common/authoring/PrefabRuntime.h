@@ -19,13 +19,13 @@ struct PrefabBounds {
 };
 
 struct PrefabMesh {
-    std::vector<std::uint8_t>
-        bytes; // Validated, owned LMSH or LMS3 snapshot; no later disk access.
+    std::vector<std::uint8_t> bytes; // Validated static snapshot, no later disk access.
     PrefabBounds bounds;
     std::uint32_t vertex_count = 0;
     std::uint32_t index_count = 0;
-    bool has_wear = false; // LMS3: four wear bytes per vertex follow the indices.
-    bool has_wind = false; // LMS5: four wind bytes per vertex follow the indices.
+    bool has_wear = false;   // LMS3: four wear bytes per vertex follow the indices.
+    bool has_wind = false;   // LMS5 and LMS6 have a wind tuple per vertex after the indices.
+    bool has_growth = false; // LMS6 has a growth order per vertex after wind.
 };
 
 struct PrefabTexture {

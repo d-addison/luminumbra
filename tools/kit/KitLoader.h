@@ -29,7 +29,7 @@ Json LoadRig(Bytes input);
 // Mesh index and primitive index address immutable local streams. Nodes
 // instance these meshes without transforming or welding their vertices.
 struct Draw {
-    std::vector<float> positions, normals, uv, weights, mask;
+    std::vector<float> positions, normals, uv, weights, mask, growthOrder;
     std::vector<std::uint32_t> joints, indices;
 };
 struct Piece {

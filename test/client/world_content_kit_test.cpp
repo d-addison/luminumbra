@@ -85,9 +85,11 @@ WorldContentKit AdmitSnapshot(const fs::path& directory,
     const auto doc = Json::parse(manifest);
     const auto& parts = doc.at("parts");
     if (doc.at("schema") == "luminumbra.asset_kit.v2" &&
-        std::all_of(
-            parts.begin(), parts.end(), [](const Json& part) { return part.at("kind") == "prop"; }))
+        std::all_of(parts.begin(), parts.end(), [](const Json& part) {
+            return part.at("kind") == "prop" || part.contains("plant_growth");
+        })) {
         return LoadAssetKit(manifest, glbs, expected, options);
+    }
     return LoadWorldContentKit(Read(root / "data/common/atlas_biomes.json"),
                                Read(root / "data/common/atlas_content.json"),
                                manifest,
@@ -430,6 +432,9 @@ TEST_F(WorldContentKitTest, PlantGrowthPreservesAdultAndAdvisesAfterMerge) {
     EXPECT_EQ(plant.stages.back().lodGlbs.at(0), "dead.glb");
     const auto& adult = plant.stages.at(2);
     EXPECT_EQ(adult.closeupTriangles, 16000U);
+    EXPECT_EQ(part.TriangleLimit(0), 16000U);
+    EXPECT_EQ(part.TriangleLimit(1), 7200U);
+    EXPECT_TRUE(ValidatePlantMember(text, "old.glb", glbs.at("old.glb")));
     EXPECT_EQ(adult.closeupReason, "Visible forks");
     EXPECT_EQ(part.lodGlbs, adult.lodGlbs);
     EXPECT_EQ(part.maxDeviationM, adult.maxDeviationM);
@@ -1417,10 +1422,18 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("part sound digest mismatch");
                 audioBindings =
                     LoadPartSounds(kit, sidecar, Read(root / "data/audio/sfx_main.bank.json"));
+                if (audioBindings.empty()) {
+                    throw std::invalid_argument("prop audio comes from physical materials");
+                }
                 std::cout << "Resolved " << audioBindings.size() << " sound bindings\n";
-                testing::GTEST_FLAG(filter) = "PartAudio.*";
-                if (RUN_ALL_TESTS() != 0)
-                    return 1;
+                // The Atlas mixer fixture requires both contact and foliage bindings.
+                // Standalone plants have only scatter sounds, checked by LoadPartSounds.
+                if (!kit.biomes.empty()) {
+                    testing::GTEST_FLAG(filter) = "PartAudio.*";
+                    if (RUN_ALL_TESTS() != 0) {
+                        return 1;
+                    }
+                }
             }
             std::cout << "Admitted " << kit.kitId << " (" << kit.parts.size() << " parts, "
                       << kit.biomes.size() << " biomes)\n";

@@ -518,12 +518,53 @@ class PlantGrowthTests(unittest.TestCase):
             self.assertIsNone(reason, f"accepted a broken kit: {reason}")
             self.assertEqual(messages, [warning] if warning else [])
 
+    def test_standalone_plant_admission(self):
+        if not CHECKER:
+            self.skipTest("needs --checker")
+        (self.root / "plain.glb").unlink()
+        glbs = {p.name: ak.sha256_hex(p.read_bytes()) for p in self.root.glob("*.glb")}
+        doc = dict(schema=ak.SCHEMA_V2, kit_id="garden", material_version=1, acoustic_version=1,
+                   parts=[self.part], glbs=glbs, species_variants={"oak_1": ["oak_1"]})
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        (self.root / "manifest.json").write_bytes(raw)
+        run = subprocess.run([CHECKER, "--admit", self.root, ak.sha256_hex(raw)],
+                             text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Admitted garden", run.stdout)
+
     def test_growing_and_non_growing(self):
         self.compare()
         self.growth["grows"] = False
         self.write_stages()
         self.compare()
         self.model(grows=True)
+        self.compare("young_1.glb: plant.order_forbidden")
+
+    def test_growth_order_escapes_scoped_to_stage_members(self):
+        self.growth["grows"] = False
+        self.write_stages()
+        plain = self.root / "plain.glb"
+        doc, binary = make_document(skinned=False)
+        doc["asset"]["extras"] = {"otherauthor": "x"}
+        write_glb(plain, doc, binary)
+        plain.write_bytes(plain.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.compare()
+
+        stage = self.root / "young_1.glb"
+        self.model(edit=lambda model, _: model["asset"]["extras"].update(otherauthor="x"))
+        stage.write_bytes(stage.read_bytes().replace(b"otherauthor", br"\u0061uthor"))
+        self.compare("young_1.glb: glb.escaped_key")
+        self.model(edit=lambda model, _: model["accessors"][0].update(type="otherVEC3"))
+        stage.write_bytes(stage.read_bytes().replace(b"otherVEC3", br"\u0056EC3"))
+        self.compare("young_1.glb: glb.escaped_value")
+
+    def test_growth_order_forbidden_on_plain_and_shared_members(self):
+        plain = self.root / "plain.glb"
+        original = plain.read_bytes()
+        plain.write_bytes((self.root / "sprout_0.glb").read_bytes())
+        self.compare("plain.glb: plant.order_forbidden")
+        plain.write_bytes(original)
+        self.doc["parts"][0]["lods"][0]["glb"] = "young_1.glb"
         self.compare("young_1.glb: plant.order_forbidden")
 
     def test_manifest(self):
@@ -589,10 +630,13 @@ class PlantGrowthTests(unittest.TestCase):
     def test_growth_accessors(self):
         for change, reason in [
             ({"type": "VEC2"}, "plant.order_format"),
+            ({"type": 1}, "plant.order_format"),
             ({"componentType": 5125}, "plant.order_format"),
+            ({"componentType": 5126.0}, "plant.order_format"),
             ({"normalized": True}, "plant.order_normalized"),
             ({"normalized": 0}, "plant.order_normalized"),
             ({"count": 3}, "plant.order_count"),
+            ({"count": True}, "plant.order_count"),
             ({"byteOffset": 8}, "accessor.data"),
             ({"sparse": {}}, "accessor.sparse"),
         ]:

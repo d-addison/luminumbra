@@ -9,7 +9,7 @@ from pathlib import Path
 import struct
 
 from kit_contract import MIB, Refusal, integer, number, parse, require
-from validate_glb import COMPONENTS, TYPE_WIDTHS, Validator, parse_glb_bytes
+from validate_glb import COMPONENTS, TYPE_WIDTHS, GlbProfileError, Validator, parse_glb_bytes
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 
@@ -149,6 +149,15 @@ def indexed_triangles(doc):
     return total
 
 
+def ensure_prefab_scene(doc):
+    """Make the importer's mesh-only and implicit-root scenes explicit for prefab planning."""
+    if not doc.get("scenes"):
+        if not doc.get("nodes"):
+            doc["nodes"] = [{"mesh": i} for i in range(len(doc["meshes"]))]
+        children = {i for node in doc["nodes"] for i in node.get("children", [])}
+        doc["scenes"] = [{"nodes": [i for i in range(len(doc["nodes"])) if i not in children]}]
+
+
 @dataclass
 class PlantModel:
     triangles: int
@@ -201,10 +210,18 @@ def plant_bounds(validator, grows):
     return size(*bounds[0]), size(*bounds[1])
 
 
+def parse_member(data, grows=None):
+    try:
+        return parse_glb_bytes(data, grows=grows,
+                               json_loader=lambda text: parse(text, "glb.invalid"))
+    except GlbProfileError as error:
+        raise Refusal(error.rule) from error
+
+
 def plant_model(name, data, growth, library):
     import matlib
 
-    doc, binary = parse_glb_bytes(data, json_loader=lambda text: parse(text, "glb.invalid"))
+    doc, binary = parse_member(data, growth["grows"])
     length = struct.unpack_from("<I", data, 12)[0]
     require(length % 4 == len(data) % 4 == 0
             and struct.unpack_from("<I", data, 20 + length)[0] == len(data) - length - 28
@@ -255,7 +272,7 @@ def plant_matches(previous, initial):
     return low <= high
 
 
-def preflight(data):
+def preflight(data, grows=None):
     """Bound all decoded lanes before the SDK validator populates its cache."""
     require(len(data) <= 256 * MIB, "file.limit")
     length = struct.unpack_from("<I", data, 12)[0]
@@ -267,7 +284,7 @@ def preflight(data):
         and b"\0" not in data[20 : 20 + length],
         "glb.invalid",
     )
-    doc, binary = parse_glb_bytes(data, json_loader=lambda s: parse(s, "glb.invalid"))
+    doc, binary = parse_member(data, grows)
     require(
         integer(doc["buffers"][0]["byteLength"]) and len(data) - 28 - length - len(binary) < 4, "glb.invalid"
     )
@@ -455,10 +472,24 @@ def sdk_piece(doc, binary, morph, library=None, grows=None):
             values = validator.read_accessor(index)
             budget -= len(values) * len(values[0])
             require(budget >= 0, "piece.limit")
-            pack = struct.Struct("<" + ("I" if slot in (3, 4) else "f") * len(values[0])).pack
+            unsigned = slot == 3 or (slot == 4 and "JOINTS_0" in attrs)
+            pack = struct.Struct("<" + ("I" if unsigned else "f") * len(values[0])).pack
             for lanes in values:
                 h.update(pack(*lanes))
         pos = validator.read_accessor(inputs[0])
+        if "_GROWTH_ORDER" in attrs:
+            index = attrs["_GROWTH_ORDER"]
+            order = doc["accessors"][index]
+            require(order["type"] == "SCALAR" and order["componentType"] == 5126
+                    and not order.get("normalized"), "accessor.format")
+            require(order["count"] == len(pos), "attribute.count")
+            budget -= len(pos)
+            require(budget >= 0, "piece.limit")
+            for vertex, (value,) in enumerate(validator.read_accessor(index)):
+                if not math.isfinite(value):
+                    raise Refusal("accessor.non_finite", vertex=vertex)
+                require(0 <= value <= 1, "plant.order_range", vertex=vertex)
+                h.update(struct.pack("<f", value))
         draws[mesh].append(
             {
                 "vertices": len(pos),

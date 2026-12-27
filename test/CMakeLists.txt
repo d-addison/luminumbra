@@ -1162,7 +1162,8 @@ set_tests_properties(AudioDependencyRecord AudioDependencyGate SteamAudioStaging
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
 add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B
-    "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lods.py" --processor "$<TARGET_FILE:asset_processor>")
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lods.py" --processor "$<TARGET_FILE:asset_processor>"
+    --checker "$<TARGET_FILE:world_content_kit_test>")
 add_test(NAME WorldContentKitMaterialLibrary COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_matlib.py" --processor "$<TARGET_FILE:asset_processor>")
 if(TARGET luminumbra_render_static AND UNIX AND NOT APPLE)

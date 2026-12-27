@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <bit>
 #include <fstream>
 #include <span>
@@ -333,6 +334,36 @@ TEST_F(StaticSceneTest, TheAuthoredGrainReachesTheRenderDescription) {
         material["grain"] = wrong;
         EXPECT_THROW(loaded(), std::runtime_error) << wrong;
     }
+}
+
+TEST_F(StaticSceneTest, GrowthOrderFollowsWindAndRequiresAnExactTrailer) {
+    auto& mesh = files.at(kMesh);
+    mesh.at(3) = '6';
+    constexpr auto wind = std::to_array<std::uint8_t>({0, 0, 0, 4, 17, 3, 8, 7, 255, 0, 2, 1});
+    mesh.insert(mesh.end(), wind.begin(), wind.end());
+    for (const auto value : std::to_array<float>({0.f, .375f, 1.f})) {
+        Unsigned(mesh, std::bit_cast<std::uint32_t>(value));
+    }
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    manifest["outputs"][kMesh]["format"] = "LMS6";
+    Publish();
+    StaticScene scene;
+    scene.Replace(
+        "plant", StaticPrefab::Load(project.string(), kGeneration, digest), kStaticIdentity, 0);
+    const auto snapshot = scene.Snapshot();
+    ASSERT_FALSE(snapshot->draws.empty());
+    const auto& decoded = *snapshot->draws.front().mesh;
+    ASSERT_EQ(decoded.wind.size(), 3u);
+    EXPECT_EQ(decoded.wind.at(1), std::to_array<std::uint8_t>({17, 3, 8, 7}));
+    EXPECT_EQ(decoded.growth_order, (std::vector<float>{0.f, .375f, 1.f}));
+    EXPECT_TRUE(decoded.wear.empty());
+    mesh.back() = 0x40; // Changes the last order from 1 to 4.
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
+    mesh.pop_back();
+    Publish();
+    EXPECT_THROW(Load(), std::runtime_error);
 }
 
 TEST_F(StaticSceneTest, WearBytesAndResolvedKnobsReachTheRenderDescription) {

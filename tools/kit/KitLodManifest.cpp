@@ -13,6 +13,14 @@
 #include <iostream>
 #include <map>
 #include <stdexcept>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace Luminumbra::Kit {
 namespace {
@@ -24,6 +32,20 @@ using Client::App::LoadAssetKit;
 using Client::App::WorldContentKit;
 using Payloads = std::map<std::string, std::vector<std::uint8_t>>;
 
+void ReportError(std::string_view error) {
+    std::cerr << error << '\n';
+    if (error.find("plant.order_compressed") != std::string_view::npos) {
+        std::cerr << "Keep growing stages uncompressed in one embedded GLB buffer without "
+                     "EXT_meshopt_compression.\n";
+    } else if (error.find("glb.escaped_") != std::string_view::npos) {
+        std::cerr << "Write plant property names and semantic values literally.\n";
+    } else if (error.find("plant.order_") != std::string_view::npos) {
+        std::cerr << "Only plant_growth with grows: true requires _GROWTH_ORDER on every "
+                     "primitive. Supply one unnormalized FLOAT SCALAR per POSITION, "
+                     "finite and in [0, 1]. Omit it everywhere else.\n";
+    }
+}
+
 std::vector<std::uint8_t> Read(const fs::path& path) {
     const auto size = fs::file_size(path);
     std::vector<std::uint8_t> bytes(size);
@@ -32,6 +54,62 @@ std::vector<std::uint8_t> Read(const fs::path& path) {
         !in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)))
         throw std::runtime_error("kit.lod.read: " + path.string());
     return bytes;
+}
+
+void CheckDirect(const fs::path& path) {
+#ifdef _WIN32
+    // NTFS junctions are reparse points, too.
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        throw std::invalid_argument("kit.lod.link");
+    }
+#else
+    if (fs::is_symlink(path)) {
+        throw std::invalid_argument("kit.lod.link");
+    }
+#endif
+}
+
+fs::path PlantMemberPath(const fs::path& root, const fs::path& input) {
+    // Identify the ancestor by directory identity, even if the caller used
+    // different drive or parent casing. Inspect links before resolving them.
+    fs::path member;
+    auto current = fs::absolute(input);
+    for (;;) {
+        CheckDirect(current);
+        if (fs::equivalent(current, root)) {
+            break;
+        }
+        const auto leaf = current.filename();
+        if (current == current.root_path() || leaf == "..") {
+            throw std::invalid_argument("GLB is missing from the kit inventory " + input.string());
+        }
+        if (leaf != ".") {
+            member = member.empty() ? leaf : leaf / member;
+        }
+        current = current.parent_path();
+    }
+#ifdef _WIN32
+    // Kit inventory names admit only lowercase ASCII. Confirm the spelling
+    // still addresses the same file on case-sensitive Windows directories.
+    auto name = member.generic_string();
+    for (auto& c : name) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    member = name;
+    auto declared = root;
+    for (const auto& component : member) {
+        declared /= component;
+        CheckDirect(declared);
+    }
+#endif
+    const auto resolved = fs::canonical(input);
+    if (!fs::is_regular_file(resolved) || !fs::equivalent(root / member, resolved)) {
+        throw std::invalid_argument("kit.lod.inventory");
+    }
+    return member;
 }
 
 // Use the v2 entry point and its canonical pin. Inventory comes from the verified
@@ -45,8 +123,7 @@ WorldContentKit Load(const fs::path& source,
     std::string manifest;
     std::uintmax_t remaining = 512u * 1024u * 1024u;
     for (const auto& entry : fs::recursive_directory_iterator(source)) {
-        if (entry.is_symlink())
-            throw std::invalid_argument("kit.lod.link");
+        CheckDirect(entry.path());
         if (entry.is_directory())
             continue;
         if (!entry.is_regular_file() || entry.file_size() > remaining)
@@ -71,9 +148,10 @@ Json CompilePart(const Payloads& payloads,
                  const fs::path& destination,
                  const std::string& id,
                  const KitPart& part,
-                 MeshCompiler compile) {
-    if (!part.prop.has_value() || part.prop->morph)
-        throw std::invalid_argument("kit.lod.static: expected a static prop " + id);
+                 const MeshCompiler& compile) {
+    if (!part.plantGrowth && (!part.prop || part.prop->morph)) {
+        throw std::invalid_argument("kit.lod.static: expected a static prop or plant " + id);
+    }
 
     // Authored levels are a validated contiguous prefix. Never attempt to
     // simplify to their budgets, even speculatively, or fall back on a bad GLB.
@@ -96,6 +174,7 @@ Json CompilePart(const Payloads& payloads,
             authored.firstGenerated = authored.levels.size();
             auto& job = level ? authored : build;
             job.source = payloads.at(glb);
+            job.streams.growth = part.plantGrowth && part.plantGrowth->grows;
             if (!compile(glb, path.string(), true, &job))
                 throw std::invalid_argument("kit.lod.compile: " + glb);
             if (level && authored.authoredWind != build.authoredWind)
@@ -135,13 +214,40 @@ Json CompilePart(const Payloads& payloads,
 }
 } // namespace
 
+bool LoadPlantMember(const std::string& input,
+                     const std::string& manifest,
+                     std::vector<std::uint8_t>& storage,
+                     LodBuild& build) try {
+    CheckDirect(manifest);
+    const auto documentPath = fs::canonical(manifest);
+    const auto root = documentPath.parent_path();
+    const auto name = PlantMemberPath(root, input);
+    const auto document = Read(documentPath);
+    storage = Read(root / name);
+    build.streams.growth = Client::App::ValidatePlantMember(
+        {reinterpret_cast<const char*>(document.data()), document.size()},
+        name.generic_string(),
+        storage);
+    build.source = storage;
+    return true;
+} catch (const std::exception& error) {
+    ReportError(error.what());
+    return false;
+}
+
 bool CompileKit(const std::string& source,
                 const std::string& destination,
                 const std::string& pin,
                 const std::string& registry,
-                MeshCompiler compile) try {
+                bool withLibrary,
+                const MeshCompiler& compile) try {
     Payloads payloads;
     const auto kit = Load(source, pin, registry, payloads);
+    if (withLibrary && std::ranges::none_of(kit.parts, [](const auto& entry) {
+            return entry.second.plantGrowth.has_value();
+        })) {
+        throw std::invalid_argument("--kit-manifest with --matlib requires plant_growth");
+    }
     fs::create_directories(destination);
     if (!fs::is_empty(destination))
         throw std::invalid_argument("kit.lod.output: use a fresh directory");
@@ -156,7 +262,7 @@ bool CompileKit(const std::string& source,
         throw std::runtime_error("kit.lod.write: cannot write compiled manifest");
     return true;
 } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
+    ReportError(error.what());
     return false;
 }
 } // namespace Luminumbra::Kit

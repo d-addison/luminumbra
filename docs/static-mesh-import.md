@@ -23,17 +23,25 @@ optional per-vertex baked wear channel described [below](@ref static-mesh-wear).
 MASK, BLEND and emissive materials use LMS4 (`--bake-wear` cannot be combined
 with an LMS4 material/glass trailer).
 
-Static `--kit` geometry with [wind weights](@ref prop-kit-wind) uses LMS5.
+Static `--kit` geometry with [wind weights](@ref prop-kit-wind) alone uses LMS5.
 The index buffer is followed by four normalized bytes per vertex for trunk,
 branch, flutter and phase. The exact length is `28 + 36 * vertices + 4 * indices`.
 The wind and baked wear formats have distinct magic values and cannot be
 combined in a single mesh.
 
+For [visibly growing plants](@ref prop-kit-plant-growth), LMS6 adds one
+little-endian binary32 growth order per vertex after the entire wind
+stream. The first float is at byte `28 + 36 * vertices + 4 * indices`.
+The exact length is `28 + 40 * vertices + 4 * indices`. Readers reject
+nonfinite values and values outside [0, 1]. The 32-byte vertex records,
+index offsets and wind tuples are unchanged. Models without growth order
+keep their original format and bytes.
+
 LMS4 retains the 28-byte header and LMSH geometry offsets. A 40-byte record
 after the indices holds a 32-bit alpha mode (0 OPAQUE, 1 MASK, 2 BLEND) and
 nine floats for base RGBA, cutoff, linear emissive RGB and intensity in [0, 8]
 without clipping the RGB factor. Static prefabs store materials and textures
-separately from shared LMSH/LMS3 geometry. For a standalone kit with distinct
+separately from shared LMSH, LMS3, LMS5 or LMS6 geometry. For a standalone kit with distinct
 materials, compile each draw with `--kit --primitive N`. Combined multi-material
 geometry, wind, wear and library meshes retain their external material bindings.
 

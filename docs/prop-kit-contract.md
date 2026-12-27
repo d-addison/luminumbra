@@ -567,6 +567,10 @@ and remove all animation clips from static parts. Skinned parts can carry clips.
 
 ### Compressed kit geometry {#prop-kit-meshopt}
 
+Keep stages with `grows: true` uncompressed in one embedded GLB buffer.
+The release bundle tool copies these members byte for byte. The following
+compression rules apply to other kit geometry.
+
 The `kit` and `morph` profiles accept `EXT_meshopt_compression` and
 `KHR_mesh_quantization`. Declare both in `extensionsUsed` when using both.
 Quantization must also appear in `extensionsRequired`. Put all stored bytes
@@ -1157,9 +1161,9 @@ Producers can embed material maps using
 Basis Universal (`KHR_texture_basisu`) is also admitted and is transcoded at
 load. The asset processor emits either form per
 kit or per texture, and admission checks that the stored format matches the
-declared map kind. Meshes may use `EXT_meshopt_compression` with
-`KHR_mesh_quantization`. Draco is not admitted. PNG and uncompressed GLB
-buffers stay admitted.
+declared map kind. Except for growing stages, meshes may use
+`EXT_meshopt_compression` with `KHR_mesh_quantization`. Draco is not admitted.
+PNG and uncompressed GLB buffers stay admitted.
 
 ### LOD error and switch distances {#prop-kit-lod-error}
 
@@ -1322,13 +1326,13 @@ that sways with the canopy follows the same rule; only wood with all-zero
 
 The static kit profile accepts `_WIND` among underscore-prefixed attributes.
 Only [growing stage models](@ref prop-kit-plant-growth) also accept
-`_GROWTH_ORDER` during kit admission. When wind is present, every primitive
+`_GROWTH_ORDER` during kit admission and compilation. When wind is present, every primitive
 must supply one normalized unsigned-byte tuple per `POSITION`.
 Kit admission and manifest compilation check all authored levels of each
 part together. A single-file validation checks only that GLB. Skinned
 meshes and morph targets use separate profiles.
 
-`asset_processor --kit` writes wind-bearing static geometry as `LMS5`.
+`asset_processor --kit` writes wind-bearing static geometry without growth order as `LMS5`.
 The 28-byte header, 32-byte vertices and 32-bit indices use the `LMSH`
 offsets. Immediately after the indices come four unsigned bytes per compiled
 vertex in RGBA order. Welding includes those bytes. Without `_WIND`, an
@@ -1342,7 +1346,7 @@ flutter use A as a fraction of a full cycle. Zero RGB anchors the vertex
 even with nonzero A. The motion vector uses the same deformation at the
 previous frame time. Meshes without a stream retain their procedural sway
 and draw strength. Canopy level digests include the wind bytes after each
-role’s indices when present.
+role’s indices when present, followed by its growth bytes when present.
 
 ### Plant life stages {#prop-kit-plant-growth}
 
@@ -1392,12 +1396,33 @@ placement and the actual root contact visually.
 Every primitive at every level must carry [wind](@ref prop-kit-wind),
 including on a dead plant. Use zero weights for a rigid plant. Export
 static indexed triangles without joints, skins, animation or morph targets.
+In every GLB named by `plant_growth` or carrying `_GROWTH_ORDER`, write
+property names and semantic strings such as `SCALAR` literally. Reserve
+JSON escapes for descriptive `generator` and `copyright` values.
 
 * With `grows: true`, every primitive also needs one `_GROWTH_ORDER` value
   per `POSITION`. Export glTF `SCALAR`, `FLOAT` (5126), unnormalized.
   Every value must be finite and in the inclusive range 0 to 1.
+  Use one embedded GLB buffer without `EXT_meshopt_compression`. The checker,
+  compiler and browser reject this extension even for indices alone, views
+  with embedded fallbacks or a declaration without a compressed view.
+  The geometry encoder refuses growing stages.
 * With `grows: false`, omit `_GROWTH_ORDER` on all five models and all
   their levels. These plants still have distinct stage models.
+
+For single-file compilation use `--kit --plant-manifest manifest.json`.
+The processor checks the selected member's path, digest and declaration
+and validates every primitive, including those omitted by `--primitive`.
+Sharing a growth-bearing GLB with any part that lacks `grows: true` is
+invalid. Run whole-kit admission to check the other stages and budgets.
+See [authoring plant stages](@ref parts-plant-growth) for the commands.
+
+Growing meshes use `LMS6`. The header, vertices, indices and wind offsets
+match `LMS5`. A contiguous stream of little-endian 32-bit floats follows
+the last wind tuple in compiled vertex order. Welding compares growth
+order as well as wind. Each generated LOD copies both values from the
+vertices it keeps. Even an all-zero growth stream is present in full.
+The stream is available to CPU readers and does not change drawing.
 
 | Stage | LOD0 triangles | Maximum LOD0 GLB | LOD1 | LOD2 | LOD3 | LOD4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

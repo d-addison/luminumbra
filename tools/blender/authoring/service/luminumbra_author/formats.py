@@ -194,11 +194,13 @@ def skin_morphs(reader, vertices):
 def mesh_info(data):
     reader = Reader(data)
     magic, = reader.take("4s")
-    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4", b"LMS5"), "output.format", "Unknown mesh format.")
+    require(magic in (b"LMSH", b"LMS2", b"LMS3", b"LMS4", b"LMS5", b"LMS6"),
+            "output.format", "Unknown mesh format.")
     skinned = magic == b"LMS2"
     # LMS3 is LMSH plus four wear bytes per vertex after the indices.
-    # LMS5 uses the same offsets for the normalized four-byte wind stream.
-    vertex_trailer = magic in (b"LMS3", b"LMS5")
+    # LMS6 follows the LMS5 wind stream with one float per compiled vertex.
+    growth = magic == b"LMS6"
+    vertex_trailer = growth or magic in (b"LMS3", b"LMS5")
     # LMS4 is LMSH plus a 40-byte material record plus optional KTX1 bindings and GLS1 optics.
     material = magic == b"LMS4"
     if skinned:
@@ -211,7 +213,7 @@ def mesh_info(data):
     finite(sphere)
     require(sphere[3] >= 0 and vertices > 0 and indices > 0 and indices % 3 == 0,
             "output.mesh", "Invalid mesh counts or bounding sphere.")
-    vertex_bytes = 40 if skinned else 36 if vertex_trailer else 32
+    vertex_bytes = 40 if skinned or growth else 36 if vertex_trailer else 32
     size = vertices * vertex_bytes + indices * 4 + joints * 112 + (40 if material else 0)
     mapped = material and len(data) - reader.at - size in (16, 72)
     if mapped:
@@ -234,6 +236,11 @@ def mesh_info(data):
         require(reader.take("I")[0] < vertices, "output.index", "Mesh index is out of bounds.")
     for _ in range(vertices if vertex_trailer else 0):
         reader.take("4B")
+    if growth:
+        for _ in range(vertices):
+            value, = reader.take("f")
+            require(math.isfinite(value) and 0 <= value <= 1, "output.growth",
+                    "Expected finite growth order in [0, 1].")
     if material:
         mode, *factors, intensity = reader.take("I9f")
         require(mode <= 2 and all(0 <= x <= 1 for x in factors) and 0 <= intensity <= 8,

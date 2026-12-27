@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/authoring/KitJson.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "luminumbra_common/authoring/StaticPropLod.h"
 #include "luminumbra_common/core/JsonCompare.h"
 #include "luminumbra_common/destruction/FractureSet.h"
@@ -22,6 +23,13 @@ namespace Luminumbra::Client::App {
 std::size_t KitPart::TriangleLimit(std::size_t level) const {
     constexpr std::array<std::size_t, 4> placed{12000, 7200, 4200, 2400};
     constexpr std::array<std::size_t, 4> inHand{30000, 18000, 10500, 6000};
+    if (level == 0 && plantGrowth) {
+        for (const auto& stage : plantGrowth->stages) {
+            if (stage.stage == "adult") {
+                return stage.closeupTriangles.value_or(placed.front());
+            }
+        }
+    }
     if (level == 4)
         return 600;
     return (held ? inHand : placed).at(level) * (hero ? 2U : 1U);
@@ -712,7 +720,8 @@ PlantPrimitive ReadPlantPrimitive(const DetailGlb& glb, const Json& row, bool gr
             grows ? "plant.order_missing" : "plant.order_forbidden");
     if (grows) {
         const auto& order = Accessor(glb.doc, attrs.at("_GROWTH_ORDER"));
-        Require(order.value("type", "") == "SCALAR" && order.contains("componentType") &&
+        Require(order.contains("type") && order.at("type") == "SCALAR" &&
+                    order.contains("componentType") &&
                     order.at("componentType").is_number_unsigned() &&
                     order.at("componentType") == 5126,
                 "plant.order_format");
@@ -720,11 +729,13 @@ PlantPrimitive ReadPlantPrimitive(const DetailGlb& glb, const Json& row, bool gr
             const auto& flag = order.at("normalized");
             Require(flag.is_boolean() && !flag.get<bool>(), "plant.order_normalized");
         }
-        Require(Index(order.at("count")) == count, "plant.order_count");
+        Require(order.contains("count") && order.at("count").is_number_unsigned() &&
+                    order.at("count") == count,
+                "plant.order_count");
         const auto stream = Stream(glb, order, 1, 4);
         for (std::size_t i = 0; i < count; ++i) {
-            const double value = stream.Float(i);
-            Require(std::isfinite(value) && value >= 0 && value <= 1, "plant.order_range");
+            Require(Authoring::ValidGrowthOrder(static_cast<float>(stream.Float(i))),
+                    "plant.order_range");
         }
         result.order = stream;
     }
@@ -946,6 +957,14 @@ PlantModel ReadPlant(Bytes bytes, const std::string& name, const KitPlantGrowth&
     const auto& doc = glb.doc;
     PlantModel model;
     try {
+        const std::string_view text(reinterpret_cast<const char*>(bytes.data() + 20),
+                                    Word(bytes, 12));
+        if (const auto* rule = Authoring::KitJson::PlantEscapeError(text)) {
+            throw std::invalid_argument(rule);
+        }
+        if (growth.grows) {
+            Require(Authoring::KitJson::UncompressedPlant(doc), "plant.order_compressed");
+        }
         Require(bytes.size() % 4 == 0 && Word(bytes, 12) % 4 == 0 &&
                     doc.at("asset").at("version") == "2.0" && doc.at("buffers").is_array() &&
                     doc.at("buffers").size() == 1 && !doc.at("buffers").front().contains("uri"),
@@ -1264,7 +1283,7 @@ Findings KitWarnings(const WorldContentKit& kit,
     return findings;
 }
 
-std::vector<KitLibrarySlot> InspectGlb(Bytes bytes, KitGlbUsage& usage) {
+std::vector<KitLibrarySlot> InspectGlb(Bytes bytes, KitGlbUsage& usage, bool& hasGrowth) {
     usage.glbBytes = bytes.size();
     // Opaque inventory members have no GLB material table. Geometry and scene
     // validation remain with the kit profile and the native importer.
@@ -1278,6 +1297,12 @@ std::vector<KitLibrarySlot> InspectGlb(Bytes bytes, KitGlbUsage& usage) {
     while (text.ends_with('\0'))
         text.remove_suffix(1);
     const auto document = Parse(text);
+    hasGrowth = Authoring::KitJson::HasGrowthOrder(document);
+    if (hasGrowth) {
+        if (const auto* rule = Authoring::KitJson::PlantEscapeError(text)) {
+            throw std::invalid_argument(rule);
+        }
+    }
     if (document.contains("images")) {
         const auto bin = bytes.subspan(20 + length);
         Require(bin.size() >= 8 && Word(bin, 4) == 0x004e4942 && Word(bin, 0) == bin.size() - 8,
@@ -1378,7 +1403,7 @@ void LoadParts(WorldContentKit& kit,
     Require(files.is_object() && !files.empty() &&
                 (!glbs || files.size() + sidecars.size() == glbs->size()),
             "GLB inventory mismatch");
-    Names fileNames;
+    Names fileNames, withGrowth, withoutGrowth;
     for (const auto& [name, digest] : files.items()) {
         Require(GlbPath(name), "invalid GLB name " + name);
         if (glbs) {
@@ -1386,7 +1411,11 @@ void LoadParts(WorldContentKit& kit,
             Require(it != glbs->end() && !it->second.empty() && digest == Sha256(it->second),
                     "GLB digest mismatch " + name);
             KitGlbUsage usage;
-            auto slots = InspectGlb(it->second, usage);
+            bool hasGrowth = false;
+            auto slots = InspectGlb(it->second, usage, hasGrowth);
+            if (hasGrowth) {
+                withGrowth.insert(name);
+            }
             kit.glbUsage.emplace(name, usage);
             if (options.hasMacroTint) {
                 for (auto& slot : slots)
@@ -1441,7 +1470,14 @@ void LoadParts(WorldContentKit& kit,
         const KitLods reader{v2, files, usedFiles, lodFiles};
         reader.Load(part.at("lods"), id, entry);
         if (part.contains("plant_growth")) {
-            entry.plantGrowth = LoadPlantGrowth(part, id, reader);
+            auto growth = LoadPlantGrowth(part, id, reader);
+            auto& members = growth.grows ? withGrowth : withoutGrowth;
+            for (const auto& stage : growth.stages) {
+                members.insert(stage.lodGlbs.begin(), stage.lodGlbs.end());
+            }
+            entry.plantGrowth = std::move(growth);
+        } else {
+            withoutGrowth.insert(entry.lodGlbs.begin(), entry.lodGlbs.end());
         }
         if (prop) {
             entry.prop = LoadProp(part.at("prop"), options, fileNames);
@@ -1459,6 +1495,11 @@ void LoadParts(WorldContentKit& kit,
     for (const auto& name : fractureFiles)
         Require(!lodFiles.contains(name), "fracture GLB is also a LOD " + name);
     Require(usedFiles.size() == files.size(), "unused GLB");
+    // A shared GLB must be legal for every use, even in a manifest-only check.
+    for (const auto& name : withGrowth) {
+        Require(!withoutGrowth.contains(name) && !fractureFiles.contains(name),
+                name + ": plant.order_forbidden");
+    }
     LoadFractures(kit, sidecars, glbs, fractureFiles.size());
     if (v2 && glbs) {
         CheckDetails(parts, kit, *glbs);
@@ -1593,13 +1634,41 @@ WorldContentKit LoadWorldContentKit(std::string_view atlas,
     throw std::invalid_argument(e.what());
 }
 
-void ValidateAssetKitManifest(std::string_view manifest) try {
+static WorldContentKit ParseAssetKitManifest(std::string_view manifest) try {
     WorldContentKit kit;
     LoadParts(kit, Parse(manifest), nullptr, {[](std::string_view) {
                   return true;
               }});
+    return kit;
 } catch (const Json::exception& e) {
     throw std::invalid_argument(e.what());
+}
+
+void ValidateAssetKitManifest(std::string_view manifest) {
+    (void)ParseAssetKitManifest(manifest);
+}
+
+bool ValidatePlantMember(std::string_view manifest, const std::string& name, Bytes bytes) {
+    const auto kit = ParseAssetKitManifest(manifest);
+    Require(kit.glbDigests.contains(name), "GLB is missing from the kit inventory " + name);
+    Require(kit.glbDigests.at(name) == Sha256(bytes), "GLB digest mismatch " + name);
+    std::optional<bool> grows;
+    for (const auto& item : kit.parts) {
+        const auto& growth = item.second.plantGrowth;
+        if (!growth) {
+            continue;
+        }
+        for (const auto& stage : growth->stages) {
+            if (std::ranges::find(stage.lodGlbs, name) != stage.lodGlbs.end()) {
+                (void)ReadPlant(bytes, name, *growth);
+                grows = growth->grows;
+            }
+        }
+    }
+    if (!grows.has_value()) {
+        throw std::invalid_argument(name + ": expected a plant_growth stage model");
+    }
+    return *grows;
 }
 
 std::string AssetKitDigest(std::string_view manifest) try {

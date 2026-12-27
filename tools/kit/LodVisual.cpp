@@ -1,6 +1,8 @@
 #include "LodVisual.h"
 
+#include "luminumbra_common/authoring/StaticMeshFormat.h"
 #include "rendering/MeshLod.h"
+#include "rendering/static_scene/MaterialLibrary.h"
 #include <luminumbra/rendering/StaticRenderer.h>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -43,15 +46,16 @@ Generated(const std::filesystem::path& work, const Json& row, const StaticDrawSn
     const auto path = work / row.at("mesh").get<std::string>();
     std::ifstream stream(path, std::ios::binary);
     stream.exceptions(std::ios::badbit | std::ios::failbit);
-    std::array<std::uint32_t, 7> header{};
-    stream.read(reinterpret_cast<char*>(header.data()), sizeof(header));
-    const auto count = header[1];
-    if (!count || count > 4'000'000 || header[2] != row.at("triangles").get<std::size_t>() * 3 ||
-        !header[2] || header[2] > 12'000'000) {
+    Authoring::LMeshHeader header{};
+    stream.read(reinterpret_cast<char*>(&header), sizeof(header));
+    const auto count = header.vertexCount;
+    const auto indices = header.indexCount;
+    if (!count || count > 4'000'000 || indices != row.at("triangles").get<std::size_t>() * 3 ||
+        !indices || indices > 12'000'000) {
         throw std::runtime_error("invalid generated mesh extent");
     }
-    // Both LMSH and LMS5 store eight floats per vertex before the indices.
-    // The optional wind trailer is inactive in the still studio scene.
+    // LMSH, LMS5 and LMS6 share the same geometry offsets. Wind and growth
+    // streams after the indices are inactive in the still studio scene.
     static_assert(sizeof(StaticVertex) == 32);
     std::vector<StaticVertex> vertices(count);
     stream.read(reinterpret_cast<char*>(vertices.data()),
@@ -60,7 +64,7 @@ Generated(const std::filesystem::path& work, const Json& row, const StaticDrawSn
     std::uint32_t cursor = 0;
     for (const auto& range : row.at("draws")) {
         const auto end = range.at("index_end").get<std::uint32_t>();
-        if (end <= cursor || end > header[2] || end % 3 != 0) {
+        if (end <= cursor || end > indices || end % 3 != 0) {
             throw std::runtime_error("invalid generated draw range");
         }
         auto mesh = std::make_shared<StaticMesh>();
@@ -98,8 +102,19 @@ Generated(const std::filesystem::path& work, const Json& row, const StaticDrawSn
         draw.normal = {1, 0, 0, 0, 1, 0, 0, 0, 1};
         cursor = end;
     }
-    if (cursor != header[2]) {
+    if (cursor != indices) {
         throw std::runtime_error("incomplete generated mesh");
+    }
+    if (header.magic == Authoring::kLMeshGrowthMagic) {
+        stream.seekg(static_cast<std::streamoff>(sizeof(Authoring::WindWeights) * count),
+                     std::ios::cur);
+        std::vector<float> orders(count);
+        stream.read(reinterpret_cast<char*>(orders.data()),
+                    static_cast<std::streamsize>(sizeof(float) * count));
+        if (!std::ranges::all_of(orders, Authoring::ValidGrowthOrder) ||
+            stream.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("invalid generated growth stream");
+        }
     }
     return scene;
 }
@@ -311,15 +326,33 @@ void CompareLods(const std::string& root, const std::filesystem::path& work) {
                                                first.at("detail_tier") == "hero");
     const Camera camera{glm::make_vec3(sphere.data()), sphere[3], limit};
     Rendering::StaticRenderer renderer(root, true);
-    const auto base = Authored(first);
+    std::optional<MaterialLibrary> library;
+    const auto load = [&](const Json& row) -> Snapshot {
+        if (!row.contains("bindings")) {
+            return Authored(row);
+        }
+        if (!library) {
+            const auto& pack = job.at("matlib");
+            library = MaterialLibrary::Load(pack.at("directory").get<std::string>(),
+                                            pack.at("pin").get<std::string>(),
+                                            pack.at("registry").get<std::string>());
+        }
+        auto scene = std::make_shared<StaticDrawSnapshot>();
+        scene->draws = library->LoadPart(work / row.at("mesh").get<std::string>(),
+                                         "part",
+                                         row.at("bindings").get<std::string>());
+        return scene;
+    };
+    const auto base = load(first);
     Json report{{"height", kSize},
                 {"fov_y_deg", 60},
                 {"pixel_limit", limit},
                 {"rgb_mae_limit", limit * kRgbPerPixel}};
     for (std::size_t i = 1; i < rows.size(); ++i) {
         const auto& row = rows.at(i);
-        const auto lod =
-            row.at("generated").get<bool>() ? Generated(work, row, *base) : Authored(row);
+        const auto lod = row.at("generated").get<bool>() && !row.contains("bindings")
+                             ? Generated(work, row, *base)
+                             : load(row);
         report["levels"].push_back(camera.Compare(renderer, base, lod, row));
     }
     std::ofstream output;

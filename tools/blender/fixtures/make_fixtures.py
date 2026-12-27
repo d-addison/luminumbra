@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -151,6 +152,38 @@ def write_glb(path: Path, document: dict[str, Any], binary: bytes) -> None:
     data.extend(struct.pack("<II", len(binary), BIN_CHUNK))
     data.extend(binary)
     path.write_bytes(data)
+
+
+def write_garden(directory: Path, document: dict[str, Any], binary: bytes,
+                 adult_order: float = 0.25) -> Path:
+    """Stage a static triangle with strided growth and a canonical inventory."""
+    doc = copy.deepcopy(document)
+    builder = GlbBuilder()
+    builder.binary.extend(binary)
+    builder.views = doc["bufferViews"]
+    builder.accessors = doc["accessors"]
+    attrs = doc["meshes"][0]["primitives"][0]["attributes"]
+    attrs["_WIND"] = builder.accessor("B", [0] * 12, "VEC4", 5121, count=3, normalized=True)
+    attrs["_GROWTH_ORDER"] = builder.accessor("f", [-2, 0, -2, 0, -2, 1], "SCALAR", 5126, count=3)
+    builder.accessors[-1]["byteOffset"] = 4
+    builder.views[-1]["byteStride"] = 8
+    stages, pins = [], {}
+    for stage in ("sprout", "young", "adult", "old", "dead"):
+        path = directory / f"{stage}.glb"
+        struct.pack_into("<f", builder.binary, builder.views[-1]["byteOffset"] + 12,
+                         adult_order if stage == "adult" else 0.25)
+        write_glb(path, doc, bytes(builder.binary))
+        pins[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        stages.append(dict(stage=stage, lods=[dict(level=0, glb=path.name)]))
+    growth = dict(schema="luminumbra.plant_growth.v1", root=[0, 0, 0], up="+Y",
+                  texture_page="leaves", grows=True, stages=stages)
+    part = dict(id="leaf", kind="scatter", sound_id="rustle", plant_growth=growth,
+                lods=stages[2]["lods"])
+    kit = dict(schema="luminumbra.asset_kit.v2", kit_id="garden", material_version=1,
+               acoustic_version=1, parts=[part], species_variants={"leaf": ["leaf"]}, glbs=pins)
+    manifest = directory / "manifest.json"
+    manifest.write_bytes(json.dumps(kit, sort_keys=True, separators=(",", ":")).encode())
+    return manifest
 
 
 def generate(output_dir: Path) -> dict[str, str]:

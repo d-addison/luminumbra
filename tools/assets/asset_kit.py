@@ -418,6 +418,30 @@ def part_files(part):
         yield fracture, None
 
 
+def plant_members(parts):
+    """Return the declaration for each stage GLB and reject incompatible shared uses."""
+    if not any("plant_growth" in part for part in parts):
+        return {}
+    plants = {}
+    ordinary = set()
+    for part in parts:
+        growth = part.get("plant_growth")
+        for name, _ in part_files(part):
+            if growth is None:
+                ordinary.add(name)
+            else:
+                require(plants.setdefault(name, growth["grows"]) == growth["grows"],
+                        f"{name}: plant.order_forbidden")
+    for name in sorted(ordinary.intersection(plants)):
+        require(not plants[name], f"{name}: plant.order_forbidden")
+    return plants
+
+
+def has_growth_order(doc):
+    return any("_GROWTH_ORDER" in row.get("attributes", {})
+               for mesh in doc.get("meshes", []) for row in mesh.get("primitives", []))
+
+
 def library_usage(parts, slots, library):
     """Join physical slots and count each untinted material once per part across strips and LODs."""
     counts = Counter()
@@ -500,7 +524,7 @@ def check_plant_members(parts, read, library, warning_sink):
     return {key[0]: model for key, (model, _) in models.items()}
 
 
-def check_library_parts(parts, glbs, library, v2, warning_sink=None):
+def check_library_parts(parts, glbs, library, v2, warning_sink=None, *, processor=None):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
     from kit_geometry import indexed_triangles, texture_edge
 
@@ -521,7 +545,10 @@ def check_library_parts(parts, glbs, library, v2, warning_sink=None):
                     continue
                 import matlib
                 from validate_glb import Validator, parse_glb_bytes
-                doc, binary = parse_glb_bytes(data)
+                # The inventory pins the encoded bytes. Only mixed deliveries need
+                # kit decoding here, after the stages passed their own buffer checks.
+                doc, binary = parse_glb_bytes(data, kit=bool(plants), processor=processor)
+                require(not has_growth_order(doc), f"{name}: plant.order_forbidden")
                 rows = doc.get("materials", [])
                 bound = matlib.references(rows)
                 has_custom_attr = any(
@@ -535,6 +562,8 @@ def check_library_parts(parts, glbs, library, v2, warning_sink=None):
                 )
                 if bound or (level is not None and has_custom_attr) or body:
                     validator = Validator(Path(name), doc, binary, "kit", library)
+                    if plants:
+                        validator.processor = processor
                     validator.validate()
                     if validator.findings:
                         raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
@@ -573,6 +602,7 @@ def load_manifest(
     strict: bool = False,
     admission: str = "mod",
     warning_sink: list[str] | None = None,
+    processor: Path | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed manifest. Returns a summary used by the bundle merge.
 
@@ -657,6 +687,7 @@ def load_manifest(
     for name in sorted(fracture_files):
         require(name not in lod_files, f"fracture GLB is also a LOD {name}")
     require(len(used) == len(files), "unused GLB")
+    plant_members(parts)
     require(len(sidecars) == len(fracture_files), "fracture sidecar inventory mismatch")
     for glb in sorted(fracture_files):
         name = glb[:-4] + ".fracture.json"
@@ -667,7 +698,7 @@ def load_manifest(
             check_fracture_bytes(name, glbs.get(name, b""), pin, files[glb])
     counts = Counter()
     if glbs is not None:
-        counts = check_library_parts(parts, glbs, library, v2, warning_sink)
+        counts = check_library_parts(parts, glbs, library, v2, warning_sink, processor=processor)
     try:
         messages = kit_contract.variant_warnings(manifest, strict)
     except kit_contract.Refusal as error:

@@ -144,10 +144,28 @@ previous size. Prefer a change out of view when possible.
 
 Run `python3 tools/assets/asset_kit.py manifest.json --glb-dir KIT` with the
 directory holding the pinned GLBs. Omitting `--glb-dir` checks the manifest
-and inventory references alone. The kit loader currently admits the five
-chains and keeps drawing the adult. Growth reveal and compilation of the
-new stream are separate work. The standalone kit profile has no
-`grows` declaration and will reject the extra attribute.
+and inventory references alone. To compile one stage, give the processor
+the manifest that declares the GLB. For example, from the engine root
+with an existing output directory, run
+
+```sh
+asset_processor export/young.glb build/preview/young.lmesh --kit \
+  --plant-manifest export/manifest.json
+```
+
+The input path relative to the manifest directory must name a stage LOD
+and the input bytes must match its inventory digest. Add `--emit-lods` to
+preview generated levels from a stage's LOD0. Plain `--kit` has no growth
+declaration and refuses `_GROWTH_ORDER`. The parts library supplies the
+manifest for each stage automatically. For bundles of static props and
+staged plants, `--kit-manifest` checks the full inventory and compiles the
+part's usual LOD rows, which describe the adult for a plant. The client
+still draws the adult without a growth reveal.
+
+For library materials pass `--matlib DIR SHA256 REGISTRY` to both `fetch`
+and `admit`. For a standalone plant bundle with a pinned sound sidecar,
+give `admit` the `world_content_kit_test` executable via `--checker` to
+validate the scatter bindings against the sound bank.
 
 ## Living plant variants
 
@@ -700,8 +718,9 @@ python3 -I -B tools/assets/meshopt_bundle.py atlas-fixture-v1 build/candidate.zi
 ```
 
 The tool verifies the source ZIP, every member and the committed manifest.
-It encodes each distinct part once, updates the manifest's GLB digests,
-validates and compiles the candidate parts and checks the resulting ZIP
+It copies growing stages and fracture meshes byte for byte and encodes
+each other distinct part once. It updates the manifest's GLB digests,
+validates and compiles the encoded parts and checks the resulting ZIP
 against the reported member sizes and SHA-256 values. The JSON report also
 gives the before and after byte counts and SHA-256 of the new ZIP. Keep
 the original delivery. The tool creates a new file and never writes to the
@@ -876,7 +895,7 @@ asset_processor part.glb build/preview/part.lmesh --kit --emit-lods \
   --matlib "$lib" "$pin" "$registry"
 ```
 
-Distribute each LMSH mesh with its own `.lmesh.matlib.json` companion,
+Distribute each LMSH, LMS5 or LMS6 library mesh with its own `.lmesh.matlib.json` companion,
 including pairs such as `part.lod2.lmesh` and `part.lod2.lmesh.matlib.json`.
 All levels share the library digest and ordered material and strip references.
 Each `luminumbra.matlib.draws.v2` companion records its own mesh digest and

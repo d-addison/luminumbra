@@ -207,7 +207,9 @@ def native_load(executable, kind, data):
 
 
 def piece(data, profile, native, *, detail=False, library=None, slots=None, grows=None):
-    doc, binary = preflight(data)
+    doc, binary = preflight(data, grows)
+    if grows is None:
+        require(not asset_kit.has_growth_order(doc), "plant.order_forbidden")
     morph = profile == "static_morph"
     rows = doc.get("materials", [])
     if matlib.references(rows):
@@ -419,12 +421,7 @@ def admit(args, tmp, warnings, advisories):
     assets = {}
     slots = {}
     total = 0
-    plants = {}
-    if v2:
-        for part in doc["parts"]:
-            if "plant_growth" in part:
-                for name, _ in asset_kit.part_files(part):
-                    plants[name] = part["plant_growth"]["grows"]
+    plants = asset_kit.plant_members(doc["parts"]) if v2 else {}
 
     def read_member(path):
         nonlocal total

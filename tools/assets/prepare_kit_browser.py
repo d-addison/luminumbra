@@ -12,12 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts_library as parts
 import asset_kit
 import kit_finish
+import kit_geometry
 import matlib
 from luminumbra_author.contracts import GENERATION, MAX_OUTPUT, Refusal, canonical, digest, file_digest, parse_json
 from luminumbra_author.formats import FINISH_EXTENSIONS, has_kit_finishes, mesh_info, texture_info
 from luminumbra_author import kit_finish_glass as glass
 from luminumbra_author.prefab import PrefabPlan, encode_glb
-from validate_glb import parse_glb, report_for_path
+from validate_glb import parse_glb, parse_glb_bytes, report_for_path
 
 
 REGISTRY = parts.ROOT / "data/common/physical_materials.json"
@@ -39,13 +40,13 @@ def stage_library(cache, directory, pin):
     return pin, entries
 
 
-def compile_library_lod(source, expected, processor, cache, pin, materials):
+def compile_library_lod(source, expected, processor, cache, pin, materials, context):
     # The native importer bakes scene transforms and preserves primitive ranges.
     with tempfile.TemporaryDirectory(dir=cache) as work:
         output = Path(work) / "output"
         output.mkdir()
         mesh = output / "part.lmesh"
-        subprocess.run([processor, source, mesh, "--kit", "--matlib",
+        subprocess.run([processor, source, mesh, "--kit", *context, "--matlib",
                         cache / "matlib" / pin, pin, REGISTRY], check=True)
         if file_digest(source) != expected:
             raise ValueError("kit input changed during compilation")
@@ -88,18 +89,42 @@ def fit_static_profile(document):
             document[key] = [name for name in document[key] if name not in dropped - kept]
 
 
-def compile_lod(source, expected, processor, processor_digest, cache, morph, pack=None, world=False):
+def plant_draws(document, plan):
+    """Map prefab mesh tasks to global primitive numbers in the original member."""
+    result = {}
+    offset = 0
+    for index, mesh in enumerate(document["meshes"]):
+        for number, draw in enumerate(plan.meshes.get(f"asset_{index}", ())):
+            textures = plan.materials[draw["material"]]["textures"]
+            uv = next(iter(textures.values()))["coordinates"]["set"] if textures else 0
+            result[draw["file"]] = ["--primitive", str(offset + number), "--prefab-uv", str(uv)]
+        offset += len(mesh["primitives"])
+    return result
+
+
+def compile_lod(source, expected, processor, processor_digest, cache, morph, pack=None, world=False,
+                *, grows=None, manifest=None):
     """Use the native kit check, then the static prefab profile for material draws.
 
     A world pack keeps glass, emission and finish layers, and drops the vertex streams that the
     static layout cannot hold. The developer browser shows the core PBR channels only.
     """
-    report, status = report_for_path(source, profile="morph" if morph else "kit", matlib=pack)
+    context = ["--plant-manifest", manifest] if grows is not None else []
+    decoder = processor if manifest is not None else None
+    report, status = report_for_path(source, profile="morph" if morph else "kit", matlib=pack,
+                                     processor=decoder, grows=grows)
     if status:
         raise ValueError(f"{source.name}: {report['findings']}")
-    document, binary = parse_glb(source)
+    if manifest is not None and grows is None:
+        # An ordinary LOD alongside plant stages can use compressed geometry.
+        document, binary = parse_glb_bytes(source.read_bytes(), kit=True, processor=processor)
+    else:
+        document, binary = parse_glb(source)
     if matlib.references(document.get("materials")):
-        return compile_library_lod(source, expected, processor, cache, pack[0], document["materials"])
+        return compile_library_lod(source, expected, processor, cache, pack[0],
+                                   document["materials"], context)
+    if grows:
+        kit_geometry.ensure_prefab_scene(document)
     # Correlation IDs are local to one immutable GLB. The producer need not
     # export Blender authoring-service metadata. Keep separate material slots.
     finishes = {"default": kit_finish.TABLE["default"]}
@@ -114,7 +139,7 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
     with tempfile.TemporaryDirectory(dir=cache) as work:
         stage = Path(work)
         checked = stage / ("checked.lmorph" if morph else "checked.lmesh")
-        subprocess.run([processor, source, checked, "--kit"], check=True)
+        subprocess.run([processor, source, checked, "--kit", *context], check=True)
         if file_digest(source) != expected:
             raise ValueError("kit input changed during compilation")
         used = {primitive.get("material") for mesh in document["meshes"]
@@ -125,6 +150,13 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
             return {"unsupported": "Requires a morph or skinned preview", "finishes": finishes}
         if "glass" in finishes.values() and not world:
             return {"unsupported": "Glass requires a transparent kit mesh draw", "finishes": finishes}
+        if grows:
+            # Plan only the prefab hierarchy, materials and tasks here. The native
+            # compiler reads each local mesh from the original pinned plant below.
+            for model in document["meshes"]:
+                for primitive in model["primitives"]:
+                    for channel in ("_GROWTH_ORDER", "COLOR_0", "TANGENT"):
+                        primitive["attributes"].pop(channel, None)
         # The browser owns the core PBR channels. Finish classes survive separately,
         # including when an optional finish extension is used.
         if world:
@@ -140,20 +172,28 @@ def compile_lod(source, expected, processor, processor_digest, cache, morph, pac
         except Refusal as error:
             return {"unsupported": str(error), "finishes": finishes}
         finishes = {key: finishes[key] for key in plan.materials}
+        draws = plant_draws(document, plan) if grows else {}
         outputs = stage / "outputs"
         outputs.mkdir()
         entries = {}
         remaining = MAX_OUTPUT
         for name, task in plan.tasks.items():
             mesh = task["kind"] == "mesh"
-            path = stage / ("part.glb" if mesh else "map.image")
-            path.write_bytes(encode_glb(task["payload"], plan.binary) if mesh else task["payload"])
-            subprocess.run([processor, path, outputs / name, *task["arguments"]], check=True)
+            if mesh and grows:
+                subprocess.run([processor, source, outputs / name, "--kit", *context, *draws[name]],
+                               check=True)
+            else:
+                path = stage / ("part.glb" if mesh else "map.image")
+                payload = encode_glb(task["payload"], plan.binary) if mesh else task["payload"]
+                path.write_bytes(payload)
+                subprocess.run([processor, path, outputs / name, *task["arguments"]], check=True)
             remaining -= (outputs / name).stat().st_size
             if remaining < 0:
                 raise ValueError("Compiled kit LOD exceeds the static prefab budget")
             data = (outputs / name).read_bytes()
             info = mesh_info(data) if mesh else texture_info(data)
+            if mesh and grows and info["format"] != "LMS6":
+                raise ValueError("Compiled plant draw lost its growth order")
             info.pop("joint_ids", None)
             entries[name] = dict(info, sha256=digest(data))
         descriptor = canonical(plan.description)
@@ -222,15 +262,18 @@ def prepare(library, installed, cache, processor, material_library=None, *, worl
         parts.acquire.verify_install(source, pin["members"])
         manifest = parse_json((source / parts.MANIFEST).read_bytes())
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, source),
-                                asset_kit.material_ids(REGISTRY), pack)
+                                asset_kit.material_ids(REGISTRY), pack, processor=processor)
+        plants = asset_kit.plant_members(manifest["parts"])
+        plant_manifest = source / parts.MANIFEST if plants else None
         for part in manifest["parts"]:
             for lod in part["lods"]:
                 name = lod["glb"]
                 expected = manifest["glbs"][name]
                 if expected not in compiled:
                     morph = part.get("prop", {}).get("morph", False)
-                    compiled[expected] = compile_lod(source / name, expected, processor,
-                                                     processor_digest, cache, morph, pack, world)
+                    compiled[expected] = compile_lod(
+                        source / name, expected, processor, processor_digest, cache, morph,
+                        pack, world, grows=plants.get(name), manifest=plant_manifest)
             name = part.get("prop", {}).get("fracture")
             if name:
                 expected = manifest["glbs"][name]

@@ -13,7 +13,7 @@
 namespace Luminumbra::Kit {
 namespace {
 static_assert(MESHOPTIMIZER_VERSION == 220, "Review the kit LOD version and byte vector");
-static_assert(sizeof(LodVertex) == 36);
+static_assert(sizeof(LodVertex) == 40);
 
 // Projected diameter in pixels at each nominal switch. The first entry is
 // the full-resolution reference. Triangle percentages are acceptance limits.
@@ -47,6 +47,41 @@ Edges Boundary(std::span<const std::uint32_t> indices) {
     return edges;
 }
 
+std::vector<unsigned char> BoundaryLocks(const Edges& boundary, std::size_t count) {
+    std::vector<unsigned char> locks(count);
+    for (const auto& edge : boundary) {
+        locks[edge.first.first] = locks[edge.first.second] = 1;
+    }
+    return locks;
+}
+
+std::size_t SimplifyLocked(std::span<const LodVertex> vertices,
+                           std::span<const std::uint32_t> indices,
+                           std::span<const unsigned char> locks,
+                           std::span<std::uint32_t> output,
+                           std::size_t target,
+                           float limit,
+                           unsigned options,
+                           float& error) {
+    // Border locking alone cannot distinguish both sides of a split seam.
+    options |= meshopt_SimplifyLockBorder | meshopt_SimplifySparse;
+    return meshopt_simplifyWithAttributes(output.data(),
+                                          indices.data(),
+                                          indices.size(),
+                                          vertices.front().pos,
+                                          vertices.size(),
+                                          sizeof(LodVertex),
+                                          vertices.front().norm,
+                                          sizeof(LodVertex),
+                                          kAttributeWeights.data(),
+                                          kAttributeWeights.size(),
+                                          locks.data(),
+                                          target,
+                                          limit,
+                                          options,
+                                          &error);
+}
+
 struct Mesh {
     std::vector<LodVertex> vertices;
     std::vector<std::uint32_t> indices;
@@ -77,7 +112,7 @@ Draw Weld(std::span<const LodVertex> vertices,
         index -= static_cast<std::uint32_t>(vertexStart);
 
     // Weld complete attribute tuples within this draw. UV islands, hard normals,
-    // wind phases and adjacent material draws must remain independent.
+    // wind phases, growth orders and adjacent material draws must remain independent.
     std::vector<unsigned int> remap(vertices.size());
     const auto count = meshopt_generateVertexRemap(remap.data(),
                                                    local.data(),
@@ -90,9 +125,7 @@ Draw Weld(std::span<const LodVertex> vertices,
         draw.vertices.data(), vertices.data(), vertices.size(), sizeof(LodVertex), remap.data());
     meshopt_remapIndexBuffer(local.data(), local.data(), local.size(), remap.data());
     draw.boundary = Boundary(local);
-    draw.locks.resize(count);
-    for (const auto& edge : draw.boundary)
-        draw.locks[edge.first.first] = draw.locks[edge.first.second] = 1;
+    draw.locks = BoundaryLocks(draw.boundary, count);
     return draw;
 }
 
@@ -103,31 +136,20 @@ bool Simplify(const Draw& draw, double limit, Step& step) {
     if (remaining < 0)
         return false;
     step.indices.resize(source.indices.size());
-    // The pinned API provides absolute error and border locking. It predates
-    // ErrorClamped and Permissive. Also lock split edges in attribute space.
-    constexpr unsigned options =
-        meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder | meshopt_SimplifySparse;
     // Let error stop simplification, keeping at least one triangle per draw.
     // If a weighted quadric underestimates surface drift, tighten the request
     // against the same input. Never accumulate a rejected attempt.
     double target = remaining;
     for (int attempt = 0; attempt < 8; ++attempt) {
         float cost = 0;
-        const auto count = meshopt_simplifyWithAttributes(step.indices.data(),
-                                                          source.indices.data(),
-                                                          source.indices.size(),
-                                                          vertices.front().pos,
-                                                          vertices.size(),
-                                                          sizeof(LodVertex),
-                                                          vertices.front().norm,
-                                                          sizeof(LodVertex),
-                                                          kAttributeWeights.data(),
-                                                          kAttributeWeights.size(),
-                                                          draw.locks.data(),
-                                                          3,
-                                                          static_cast<float>(target),
-                                                          options,
-                                                          &cost);
+        const auto count = SimplifyLocked(vertices,
+                                          source.indices,
+                                          draw.locks,
+                                          step.indices,
+                                          3,
+                                          static_cast<float>(target),
+                                          meshopt_SimplifyErrorAbsolute,
+                                          cost);
         if (!std::isfinite(cost) || cost < 0) {
             std::cerr << "kit.lod.budget: invalid collapse cost\n";
             return false;
@@ -214,6 +236,21 @@ bool GenerateLevel(
 }
 } // namespace
 
+bool SimplifyGrowth(std::span<const LodVertex> vertices,
+                    std::span<const std::uint32_t> indices,
+                    std::size_t target,
+                    std::vector<std::uint32_t>& result,
+                    float& error) {
+    // The budget path has already welded complete tuples. Retain the indexed
+    // boundaries on both sides of each split, just as for generated levels.
+    const auto boundary = Boundary(indices);
+    const auto locks = BoundaryLocks(boundary, vertices.size());
+    result.resize(indices.size());
+    const auto count = SimplifyLocked(vertices, indices, locks, result, target, 0.10f, 0, error);
+    result.resize(count);
+    return count > 0 && std::isfinite(error) && error >= 0 && Boundary(result) == boundary;
+}
+
 std::array<float, 4> StaticMeshSphere(std::span<const LodVertex> vertices,
                                       std::span<const std::uint32_t> indices) {
     // Match the compiled header exactly, ignoring unused GLB vertices.
@@ -279,7 +316,7 @@ bool GenerateLods(const std::string& basePath,
         if (surface.maps.roles)
             surface.maps.generated_level = static_cast<std::uint32_t>(level);
         if (!WriteStaticMesh(
-                path, meshes[level].vertices, meshes[level].indices, build.windStream, surface))
+                path, meshes[level].vertices, meshes[level].indices, build.streams, surface))
             return false;
         std::cout << "LOD" << level << ": " << build.levels[level].triangles << " triangles, error "
                   << build.levels[level].maxDeviationM << " m\n";

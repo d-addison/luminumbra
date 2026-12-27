@@ -5,9 +5,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
-
-from common import ROOT, SOURCE, PIN, canonical, digest, file_digest, module
-from fixtures import builder, cases, IDENTITY
+import sys
 
 
 def multiply(a, b):
@@ -35,7 +33,18 @@ def bounds(positions):
             'max': [max(p[i] for p in positions) for i in range(3)]}
 
 
+def static_readback(data):
+    from luminumbra_author.formats import mesh_info
+
+    info = mesh_info(data)
+    points = [struct.unpack_from('<3f', data, 28 + i*32) for i in range(info['vertices'])]
+    return dict(vertices=info['vertices'], triangles=info['triangles'], compiled_bounds=bounds(points))
+
+
 def main():
+    from common import ROOT, SOURCE, PIN, file_digest, module
+    from fixtures import builder, cases, IDENTITY
+
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     run = ROOT / 'evidence' / ('compiled-readback-' + stamp)
     run.mkdir(parents=True)
@@ -80,10 +89,8 @@ def main():
                   'validator_findings': validator.findings,
                   'material_alpha_modes': [m.get('alphaMode', 'OPAQUE') for m in document.get('materials', [])]}
         data = output.read_bytes()
-        if data[:4] in (b'LMSH', b'LMS3', b'LMS4'):
-            count, indices = struct.unpack_from('<II', data, 4)
-            points = [struct.unpack_from('<3f', data, 28 + i*32) for i in range(count)]
-            record.update(vertices=count, triangles=indices//3, compiled_bounds=bounds(points))
+        if data[:4] in (b'LMSH', b'LMS3', b'LMS4', b'LMS5', b'LMS6'):
+            record.update(static_readback(data))
             world_points = []
             def walk(index, parent):
                 node = document['nodes'][index]
@@ -163,4 +170,5 @@ def main():
 
 
 if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
     main()
