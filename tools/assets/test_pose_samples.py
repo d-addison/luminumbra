@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -438,10 +440,10 @@ class PoseSamplesTest(unittest.TestCase):
         self.doc["meshes"][0]["primitives"][0]["targets"] = [
             {"POSITION": first + i} for i in range(4)
         ]
-        # POSITION (9 lanes) + 3 targets (27 lanes) = 36 > 30 lanes.
+        # 2 selected vertices (6 lanes) + 2 retained targets (12) + 3rd target (9 + 6) = 33 > 30.
         with patch.object(pose_samples, "MAX_DECODED_LANES", 30, create=True):
             with self.assertRaisesRegex(GlbError, r"targets\[2\].POSITION.*limit"):
-                self.sample(vertices=[0])
+                self.sample(vertices=[0, 1])
 
     def test_sparse_metadata_checked_before_base_decode(self):
         self.doc["accessors"][0]["sparse"] = {"count": 4}
@@ -523,6 +525,43 @@ class PoseSamplesTest(unittest.TestCase):
             self.assertEqual(list(points[0]), [2, 0, 0])
             self.assertEqual(list(points[-1]), [62, 0, 0])
 
+    def test_dense_morphs_release_source_rows_and_share_repeated_selections(self):
+        # 100,000 vertices x 60 distinct dense morph targets = 18.3M source + 18.3M selected;
+        # releasing each source accessor after selection keeps live lanes <= 18.6M < 32M.
+        count = 100_000
+        builder = extend(self.doc, self.binary)
+        primitive = self.doc["meshes"][0]["primitives"][0]
+        primitive["attributes"]["POSITION"] = builder.accessor(
+            "f", [0] * (3 * count), "VEC3", 5126, count=count
+        )
+        delta = builder.accessor("f", [1, 0, 0] + [0] * (3 * count - 3), "VEC3", 5126, count=count)
+        primitive["targets"] = []
+        self.doc["nodes"][0]["weights"] = [1] * 60
+        for _ in range(60):
+            idx = len(builder.accessors)
+            builder.accessors.append(dict(builder.accessors[delta]))
+            primitive["targets"].append({"POSITION": idx})
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        sampler = pose_samples.PoseSampler(self.path)
+        self.assertEqual(sampler.reader.lanes, 61 * 3 * count)
+        self.assertEqual(sampler.reader.cache, {})
+        (_, points), = sampler.frames(0, [.5])
+        self.assertEqual(list(points[0]), [62, 0, 0])
+        self.assertEqual(list(points[-1]), [2, 0, 0])
+
+        # Repeated dense morph accessors retain one shared selection and work with scalar path.
+        primitive["targets"] = [{"POSITION": delta} for _ in range(4)]
+        self.doc["nodes"][0]["weights"] = [1] * 4
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        for backend in (pose_samples.np, None):
+            with self.subTest(backend=backend), patch.object(pose_samples, "np", backend):
+                shared = pose_samples.PoseSampler(self.path)
+                self.assertEqual(len({id(rows) for rows in shared.deltas.values()}), 1)
+                self.assertEqual(shared.reader.lanes, 2 * 3 * count)
+                (_, pts), = shared.frames(0, [.5])
+                self.assertEqual(list(pts[0]), [6, 0, 0])
+                self.assertEqual(list(pts[-1]), [2, 0, 0])
+
     def test_successive_clips_release_decoded_rotation_data(self):
         builder = extend(self.doc, self.binary)
         times = builder.accessor("f", range(9), "SCALAR", 5126, count=9)
@@ -567,6 +606,69 @@ class PoseSamplesTest(unittest.TestCase):
             second.close()
             point, = sampler.sample(1, [0])["samples"][0]["points"]
             self.assertEqual(point["world_m"], [3, 0, 0])
+
+    def test_concurrent_iterators_serialize_cache_ownership(self):
+        builder = extend(self.doc, self.binary)
+        times = builder.accessor("f", range(10), "SCALAR", 5126, count=10)
+        output = builder.accessor("f", [1, 0, 0] * 10, "VEC3", 5126, count=10)
+        self.doc["animations"] = [{
+            "samplers": [{"input": times, "output": output}],
+            "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+        }]
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        sampler = pose_samples.PoseSampler(self.path, [0])
+        orig_decode = sampler.reader._decode
+        decode_calls = []
+
+        def slow_decode(accessor, where):
+            decode_calls.append(where)
+            time.sleep(0.02)
+            return orig_decode(accessor, where)
+
+        sampler.reader._decode = slow_decode
+        barrier = threading.Barrier(2)
+        overlap = threading.Barrier(2)
+        results = [None, None]
+        errors = []
+
+        def worker(slot):
+            try:
+                barrier.wait(timeout=5)
+                it = sampler.frames(0, [0, 1])
+                try:
+                    first = list(next(it)[1][0])
+                    overlap.wait(timeout=5)
+                    second = list(next(it)[1][0])
+                    results[slot] = [first, second]
+                finally:
+                    it.close()
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [[[2, 0, 0], [2, 0, 0]], [[2, 0, 0], [2, 0, 0]]])
+        # Input and output accessors were each decoded once across both threads.
+        self.assertEqual(len(decode_calls), 2)
+        self.assertEqual(sampler.reader.cache, {})
+        self.assertEqual(sampler.reader.lanes, 3)
+
+        # Interleaved close across two threads leaves remaining iterator intact and leaks nothing.
+        it0 = sampler.frames(0, [0, 1])
+        it1 = sampler.frames(0, [0, 1])
+        next(it0)
+        next(it1)
+        t_close = threading.Thread(target=it0.close)
+        t_close.start()
+        t_close.join(timeout=5)
+        self.assertEqual(list(it1[0] for it1 in [next(it1)]), [1])
+        it1.close()
+        self.assertEqual(sampler.reader.cache, {})
+        self.assertEqual(sampler.reader.lanes, 3)
 
     def test_reject_missing_or_ambiguous_binding(self):
         with self.assertRaisesRegex(GlbError, "clip.*nonempty"):

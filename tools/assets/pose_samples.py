@@ -19,6 +19,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import threading
 
 try:
     import numpy as np
@@ -64,6 +65,7 @@ class _Reader:
         self.source, self.document, self.binary = source, document, binary
         self.cache = {}
         self.lanes = self.expanded = 0
+        self.lock = threading.RLock()
 
     def reserve(self, lanes, where):
         if self.lanes + lanes > MAX_DECODED_LANES:
@@ -71,13 +73,15 @@ class _Reader:
         self.lanes += lanes
 
     def release(self, indices):
-        for index in indices:
-            entry = self.cache[index]
-            entry.users -= 1
-            if not entry.users:
-                self.lanes -= entry.lanes
-                self.expanded -= entry.expanded
-                del self.cache[index]
+        if not indices:
+            return
+        with self.lock:
+            for index in indices:
+                entry = self.cache[index]
+                entry.users -= 1
+                if not entry.users:
+                    self.lanes -= entry.lanes
+                    del self.cache[index]
 
     def dense(self, accessor):
         # Validator checks byte ranges, stride and normalization. Its private
@@ -390,21 +394,26 @@ def _instance_matrix(reader, node, instance):
     _index(instance, range(count), f"{where}: select an instance")
     trs = TRS.copy()
     rotation_component = 5126
-    for path in TRS:
-        key = path.upper()
-        if key in attributes:
-            kind = "VEC4" if path == "rotation" else "VEC3"
-            rows = _read_rows(reader, attributes[key], kind, f"{where}.{key}", count=count,
-                              normalized=(5120, 5122) if path == "rotation" else ())
-            trs[path] = rows[instance]
-            if path == "rotation":
-                rotation_component = accessors[attributes[key]]["componentType"]
+    used = set()
+    try:
+        for path in TRS:
+            key = path.upper()
+            if key in attributes:
+                kind = "VEC4" if path == "rotation" else "VEC3"
+                rows = _read_rows(reader, attributes[key], kind, f"{where}.{key}", count=count,
+                                  normalized=(5120, 5122) if path == "rotation" else (),
+                                  used=used)
+                trs[path] = rows[instance]
+                if path == "rotation":
+                    rotation_component = accessors[attributes[key]]["componentType"]
+    finally:
+        reader.release(used)
     _check_rotation(trs["rotation"], where, rotation_component)
     trs["rotation"] = unit(trs["rotation"])
     return compose(trs["translation"], trs["rotation"], trs["scale"])
 
 
-def _morphs(reader, node, mesh, primitive, where, width, count):
+def _morphs(reader, node, mesh, primitive, where, width, count, ids):
     document = reader.document
     defaults = [0] * width
     for name, row in ((f"meshes[{mesh}]", document["meshes"][mesh]),
@@ -417,6 +426,7 @@ def _morphs(reader, node, mesh, primitive, where, width, count):
             ):
                 raise GlbError(f"{name}.weights: expected {width} finite morph weights")
     deltas = {}
+    selections = {}
     for i, target in enumerate(primitive.get("targets", [])):
         label = f"{where}.targets[{i}]"
         if not target:
@@ -424,8 +434,16 @@ def _morphs(reader, node, mesh, primitive, where, width, count):
         # A normal-only or tangent-only target still occupies a weight slot.
         if "POSITION" in target:
             slot = target["POSITION"]
-            _read_rows(reader, slot, "VEC3", f"{label}.POSITION", count=count)
-            deltas[i] = slot
+            if slot in selections:
+                deltas[i] = selections[slot]
+                continue
+            used = set()
+            try:
+                _read_rows(reader, slot, "VEC3", f"{label}.POSITION", count=count, used=used)
+                selected = _delta(reader, slot, ids, f"{label}.POSITION")
+            finally:
+                reader.release(used)
+            selections[slot] = deltas[i] = selected
     return defaults, deltas
 
 
@@ -491,69 +509,79 @@ def _skin(reader, node, attributes, where, count, active, parents, ids):
                 raise GlbError(f"{name}[{i}]: singular inverse bind matrix")
 
     sets = []
-    pending = {key for key in attributes if key.startswith(("JOINTS_", "WEIGHTS_"))}
-    while pending or not sets:
-        j, w = f"JOINTS_{len(sets)}", f"WEIGHTS_{len(sets)}"
-        if j not in pending or w not in pending:
-            raise GlbError(f"{where}: skin requires paired {j} and {w} attributes")
-        pending.difference_update((j, w))
-        indices = _read_rows(reader, attributes[j], "VEC4", f"{where}.{j}",
-                             joints=True, count=count)
-        weights = _read_rows(reader, attributes[w], "VEC4", f"{where}.{w}",
-                             normalized=(5121, 5123), count=count)
-        sets.append((indices, weights))
+    skin_used = set()
+    try:
+        pending = {key for key in attributes if key.startswith(("JOINTS_", "WEIGHTS_"))}
+        while pending or not sets:
+            j, w = f"JOINTS_{len(sets)}", f"WEIGHTS_{len(sets)}"
+            if j not in pending or w not in pending:
+                raise GlbError(f"{where}: skin requires paired {j} and {w} attributes")
+            pending.difference_update((j, w))
+            indices = _read_rows(reader, attributes[j], "VEC4", f"{where}.{j}",
+                                 joints=True, count=count, used=skin_used)
+            weights = _read_rows(reader, attributes[w], "VEC4", f"{where}.{w}",
+                                 normalized=(5121, 5123), count=count, used=skin_used)
+            sets.append((indices, weights))
 
-    def influences(vertex):
-        for joint_rows, weight_rows in sets:
-            for joint, weight in zip(joint_rows[vertex], weight_rows[vertex]):
-                if joint >= len(joints):
-                    raise GlbError(f"{where}.JOINTS at vertex {vertex}: joint index outside {label}")
-                if weight < 0:
-                    raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected nonnegative weights")
-                if weight:
-                    yield joint, weight
+        def influences(vertex):
+            for joint_rows, weight_rows in sets:
+                for joint, weight in zip(joint_rows[vertex], weight_rows[vertex]):
+                    if joint >= len(joints):
+                        raise GlbError(
+                            f"{where}.JOINTS at vertex {vertex}: joint index outside {label}"
+                        )
+                    if weight < 0:
+                        raise GlbError(
+                            f"{where}.WEIGHTS at vertex {vertex}: expected nonnegative weights"
+                        )
+                    if weight:
+                        yield joint, weight
 
-    # Validate every vertex, retaining no unselected rows or zero-weight lanes.
-    selected = ids if isinstance(ids, range) else set(ids)
-    width = 0
-    for vertex in range(count):
-        positive = set()
-        for joint, _ in influences(vertex):
-            if joint in positive:
-                raise GlbError(f"{where}.JOINTS at vertex {vertex}: duplicate positive influence")
-            positive.add(joint)
-        if not positive:
-            raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected a positive sum")
-        if vertex in selected:
-            width = max(width, len(positive))
+        # Validate every vertex, retaining no unselected rows or zero-weight lanes.
+        selected = ids if isinstance(ids, range) else set(ids)
+        width = 0
+        for vertex in range(count):
+            positive = set()
+            for joint, _ in influences(vertex):
+                if joint in positive:
+                    raise GlbError(
+                        f"{where}.JOINTS at vertex {vertex}: duplicate positive influence"
+                    )
+                positive.add(joint)
+            if not positive:
+                raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected a positive sum")
+            if vertex in selected:
+                width = max(width, len(positive))
 
-    storage = f"{where}.skin influences"
-    if np is None:
-        indices, weights = [], []
-    else:
-        reader.reserve(2 * len(ids) * width, storage)
-        indices = np.zeros((len(ids), width), dtype=np.intp)
-        weights = np.zeros((len(ids), width), dtype=float)
-    for i, vertex in enumerate(ids):
-        slots, values = zip(*influences(vertex))
-        total = sum(values)
-        normalized = tuple(x / total for x in values)
+        storage = f"{where}.skin influences"
         if np is None:
-            reader.reserve(2 * len(slots), storage)
-            indices.append(slots)
-            weights.append(normalized)
+            indices, weights = [], []
         else:
-            indices[i, :len(slots)] = slots
-            weights[i, :len(slots)] = normalized
+            reader.reserve(2 * len(ids) * width, storage)
+            indices = np.zeros((len(ids), width), dtype=np.intp)
+            weights = np.zeros((len(ids), width), dtype=float)
+        for i, vertex in enumerate(ids):
+            slots, values = zip(*influences(vertex))
+            total = sum(values)
+            normalized = tuple(x / total for x in values)
+            if np is None:
+                reader.reserve(2 * len(slots), storage)
+                indices.append(slots)
+                weights.append(normalized)
+            else:
+                indices[i, :len(slots)] = slots
+                weights[i, :len(slots)] = normalized
+    finally:
+        reader.release(skin_used)
     return _Skin(joints, inverse, indices, weights)
 
 
-def _delta(reader, index, ids):
+def _delta(reader, index, ids, label=None):
     """Gather one morph selection per accessor, keeping sparse morphs sparse."""
     entry = reader.cache[index]
     if "delta" not in entry.prepared:
         rows = entry.rows
-        where = f"accessors[{index}] selected deltas"
+        where = f"{label or f'accessors[{index}]'} selected deltas"
         if isinstance(rows, _Sparse):
             # Output indices, not vertex IDs: a selection can repeat a vertex.
             if isinstance(ids, range):
@@ -600,18 +628,19 @@ def _points_python(positions, deltas, weights, skin, matrices):
         if weights[slot]:
             for i, delta in zip(indices, rows):
                 points[i] = [x + weights[slot] * d for x, d in zip(points[i], delta)]
-    result = []
     for i, point in enumerate(points):
         if skin is None:
-            result.append(transform(matrices[0], point))
+            points[i] = transform(matrices[0], point)
             continue
-        world = [0.0, 0.0, 0.0]
+        wx = wy = wz = 0.0
         for joint, weight in zip(skin.indices[i], skin.weights[i]):
             if weight:
-                posed = transform(matrices[joint], point)
-                world = [x + weight * y for x, y in zip(world, posed)]
-        result.append(world)
-    return result
+                px, py, pz = transform(matrices[joint], point)
+                wx += weight * px
+                wy += weight * py
+                wz += weight * pz
+        points[i] = [wx, wy, wz]
+    return points
 
 
 def _points_numpy(positions, deltas, weights, skin, matrices):
@@ -685,30 +714,39 @@ class PoseSampler:
             _check_fallbacks(document["accessors"], row, where)
             self.accessor = attributes.get("POSITION")
             label = f"{where}.attributes.POSITION"
-            positions = _read_rows(self.reader, self.accessor, "VEC3", label)
-            if vertex_ids is None:
-                self.reader.reserve(3 * len(positions), label)
-                self.ids = range(len(positions))
-            else:
-                self.ids = []
-                for i, v in enumerate(_sequence(vertex_ids, "vertex_ids")):
-                    vertex = _index(v, positions, f"vertex_ids[{i}] (POSITION {self.accessor})")
-                    self.reader.reserve(3, label)
-                    self.ids.append(vertex)
-            if not self.ids:
-                raise GlbError("vertex_ids: expected at least one POSITION index")
-            self.defaults, deltas = _morphs(self.reader, self.node, self.mesh, row, where,
-                                            width, len(positions))
-            self.skin = _skin(self.reader, self.node, attributes, where, len(positions),
+            pos_used = set()
+            try:
+                positions = _read_rows(self.reader, self.accessor, "VEC3", label, used=pos_used)
+                count = len(positions)
+                if vertex_ids is None:
+                    self.ids = range(count)
+                else:
+                    self.ids = []
+                    for i, v in enumerate(_sequence(vertex_ids, "vertex_ids")):
+                        vertex = _index(v, positions, f"vertex_ids[{i}] (POSITION {self.accessor})")
+                        self.ids.append(vertex)
+                if not self.ids:
+                    raise GlbError("vertex_ids: expected at least one POSITION index")
+                retained = 3 * len(self.ids)
+                # Release dense source rows before charging retained selections so
+                # selecting the whole mesh never pays twice for POSITION.
+                if not isinstance(positions, _Sparse):
+                    self.positions = [positions[i] for i in self.ids]
+                    self.reader.release(pos_used)
+                    pos_used.clear()
+                    self.reader.reserve(retained, label)
+                else:
+                    self.reader.reserve(retained, label)
+                    self.positions = [positions[i] for i in self.ids]
+                if np is not None:
+                    self.positions = np.asarray(self.positions, dtype=float)
+            finally:
+                self.reader.release(pos_used)
+            self.defaults, self.deltas = _morphs(
+                self.reader, self.node, self.mesh, row, where, width, count, self.ids
+            )
+            self.skin = _skin(self.reader, self.node, attributes, where, count,
                               active, parents, self.ids)
-            self.positions = [positions[i] for i in self.ids]
-            if np is not None:
-                self.positions = np.asarray(self.positions, dtype=float)
-            self.deltas = {slot: _delta(self.reader, index, self.ids)
-                           for slot, index in deltas.items()}
-            # Only inverse binds are used directly from the original rows.
-            self.reader.release([index for index, entry in self.reader.cache.items()
-                                 if not self.skin or entry.rows is not self.skin.inverse])
 
             # scene() visits parents first. Retain shared ancestors only once,
             # including non-joint transforms between bones.
@@ -735,7 +773,8 @@ class PoseSampler:
         """Yield (seconds, world positions in metres) as NumPy arrays or lists."""
         used = set()
         try:
-            tracks = _tracks(self.reader, self._animation(clip), used)
+            with self.reader.lock:
+                tracks = _tracks(self.reader, self._animation(clip), used)
             yield from self._frames(tracks, times_s)
         finally:
             self.reader.release(used)

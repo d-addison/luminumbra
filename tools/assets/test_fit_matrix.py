@@ -1,9 +1,11 @@
 """Sampled clearance, contact, load support and bad input, with a small animated GLB."""
 
 from copy import deepcopy
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -318,6 +320,48 @@ class FitTests(unittest.TestCase):
                     self.assertEqual(row["gravity"][0]["reaction_n"], 0)
                     self.assertEqual(row["gravity"][0]["reason"], "no_inward_pull")
 
+    def test_translated_outward_marker_does_not_manufacture_pressure_support(self):
+        data = fixture()
+        del data["regions"]["surface"]["normal"]
+        data["regions"]["surface"]["outward"] = "axis"
+        data["pairs"]["padding"].update(
+            probes={"tip": 300}, min_mm=0, max_mm=5, contact_mm=4, min_area_mm2=250
+        )
+        data["pairs"].pop("fastener")
+        data["loads"]["payload"].update(mode="press", max_torque_nm=.001)
+        points = {
+            "surface": [1, 0, 0], "axis": [1.001, .001, 0],
+            "tip": [1, 0, 0], "pivot": [.9, -.1, 0], "center": [1, 0, 0],
+        }
+        for sample in data["samples"].values():
+            sample["points_m"] = deepcopy(points)
+        row = only_candidate(data)
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["gravity"][0]["reaction_n"], 0)
+        self.assertEqual(row["gravity"][0]["reason"], "no_inward_pull")
+
+    def test_mount_rotation_preserves_rounding_allowance(self):
+        data = fixture()
+        data["pairs"].pop("fastener")
+        data["mount"] = {"origin": "m_orig", "x": "m_x", "xy": "m_xy"}
+        data["offsets_m"] = {"local": [.1, .1, 0]}
+        data["loads"]["payload"].update(mode="hang", max_torque_nm=0)
+        points = {
+            "surface": [0, 0, 0], "tip": [0, 0, .004], "edge": [0, 0, .002],
+            "m_orig": [1, 0, 0], "m_x": [1.001, .001, 0], "m_xy": [1, .2, 0],
+            "pivot": [0, .2, 0], "center": [0, 0, 0],
+        }
+        for sample in data["samples"].values():
+            sample["points_m"] = deepcopy(points)
+        row = only_candidate(data)
+        self.assertEqual(row["status"], "feasible")
+        self.assertIsNone(row["gravity"][0]["reason"])
+        # A genuine 0.01 mm lateral offset still fails the zero torque limit.
+        data["samples"]["down"]["points_m"]["center"][0] = 1e-5
+        blocked = only_candidate(data)
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["worst"]["reason"], "excess_torque")
+
     def test_load_can_hang_then_press(self):
         data = fixture()
         data["loads"]["payload"]["mode"] = "either"
@@ -512,6 +556,275 @@ class FitTests(unittest.TestCase):
         fastener = next(m for m in row["measurements"] if m["pair"] == "fastener")
         self.assertIn("min_mm", fastener["violations"])
         self.assertEqual(row["gravity"][0]["reason"], "excess_torque")
+
+    def test_one_probe_tolerance_never_conceals_another_probe_violation(self):
+        far_x = float(2**34)
+        data = fixture()
+        data["regions"]["box"] = {"kind": "box", "center": "box_c", "half_m": [.1, .1, .1]}
+        data["pairs"] = {
+            "bearing": {
+                "region": "box", "probes": {"x_probe": 200, "y_probe": 0},
+                "min_mm": 0, "max_mm": 1, "contact_mm": 1, "min_area_mm2": 100,
+            }
+        }
+        data["loads"]["payload"].update(pair="bearing", mode="hang", max_torque_nm=.1)
+        points = {
+            "box_c": [far_x, 0, 0],
+            "x_probe": [far_x + .101, 0, 0],
+            "y_probe": [far_x, .101001, 0],
+            "pivot": [0, .2, 0], "center": [0, 0, 0],
+        }
+        for sample in data["samples"].values():
+            sample["points_m"] = deepcopy(points)
+        row = only_candidate(data)
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["worst"]["rule"], "max_mm")
+        self.assertIn("max_mm", row["measurements"][0]["violations"])
+        # Without the Y violation, the far-origin X probe within tolerance passes.
+        for sample in data["samples"].values():
+            sample["points_m"]["y_probe"][1] = .101
+        self.assertEqual(only_candidate(data)["status"], "feasible")
+        # Symmetrically, an inner-limit violation on Y cannot be masked by X's tolerance.
+        data["pairs"]["bearing"]["min_mm"] = 1
+        for sample in data["samples"].values():
+            sample["points_m"]["y_probe"][1] = .100999
+        row = only_candidate(data)
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("min_mm", row["measurements"][0]["violations"])
+
+    def test_sparse_track_coverage_and_missing_aliases(self):
+        builder = GlbBuilder()
+        pos = builder.accessor("f", [0, .03, 0, 1, 1, 1], "VEC3", 5126, count=2)
+        times = builder.accessor("f", [float(i) for i in range(50)], "SCALAR", 5126, count=50)
+        keys = builder.accessor("f", [0, 0, 0] * 50, "VEC3", 5126, count=50)
+        doc = {
+            "asset": {"version": "2.0"}, "buffers": [{}],
+            "bufferViews": builder.views, "accessors": builder.accessors,
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": pos}}]}],
+            "animations": [{
+                "name": "spin", "samplers": [{"input": times, "output": keys}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+            }],
+        }
+        with tempfile.TemporaryDirectory(dir=HERE) as temp:
+            path = Path(temp) / "sparse_track.glb"
+            write_glb(path, doc, bytes(builder.binary))
+            record = pose_samples.sample_pose(path, "spin", list(range(50)), [1])
+        # Vertex 1 is observed in each sample; vertex 0 (with positive-area aliases) is absent.
+        vertices = {f"v{i}": i for i in range(2000)}
+        vertices.update({"tip": 0, "edge": 0, "fastener": 1})
+        data = {
+            "schema": fit.SCHEMA,
+            "offsets_m": {"original": [0, 0, 0]},
+            "poses": {f"p{i}": {"clip": "spin", "time_s": i} for i in range(50)},
+            "regions": {
+                "surface": {"kind": "plane", "origin": "surface", "normal": [0, 0, 1]},
+                "seat": {"kind": "box", "center": "seat", "half_m": [.1, .025, .1]},
+            },
+            "pairs": {
+                "padding": {"probes": {"tip": 60, "edge": 60}, "region": "surface",
+                            "min_mm": 0, "max_mm": 5, "contact_mm": 4, "min_area_mm2": 50},
+                "fastener": {"probes": {"fastener": 0}, "region": "seat", "min_mm": 0},
+            },
+            "loads": {
+                "hold": {"pair": "fastener", "mode": "hang", "mass_kg": 1,
+                         "max_torque_nm": 1, "anchor": "anchor", "balance": "balance"},
+            },
+            "samples": {f"p{i}": {"points_m": {"surface": [0, 0, 0], "seat": [0, 0, 0],
+                                               "anchor": [0, 1, 0], "balance": [0, 0, 0]}}
+                        for i in range(50)},
+            "tracks": [{"record": record, "vertices": vertices}],
+        }
+        result = fit.fit_matrix(data)
+        self.assertEqual(result["status"], "unknown")
+        # Verify bindings are only registered for observed vertices, not all 2000 x 50 pairs.
+        pose_bindings = {key: {} for key in data["poses"]}
+        timeline = {((0, "spin"), float(i)): f"p{i}" for i in range(50)}
+        points = {key: {} for key in data["poses"]}
+        fit._track(data["tracks"][0], "tracks[0]", timeline, points, {}, pose_bindings, {})
+        self.assertEqual(sum(len(b) for b in pose_bindings.values()), 50)
+
+    def test_randomised_bounds_against_exact_fractions(self):
+        def fvec(v):
+            return [float(x) for x in v]
+
+        def q_basis(qw, qx, qy, qz):
+            n2 = Fraction(qw * qw + qx * qx + qy * qy + qz * qz)
+            s = Fraction(2) / n2
+            xx, yy, zz = qx * qx * s, qy * qy * s, qz * qz * s
+            xy, xz, yz = qx * qy * s, qx * qz * s, qy * qz * s
+            wx, wy, wz = qw * qx * s, qw * qy * s, qw * qz * s
+            bx = (1 - (yy + zz), xy + wz, xz - wy)
+            by = (xy - wz, 1 - (xx + zz), yz + wx)
+            bz = (xz + wy, yz - wx, 1 - (xx + yy))
+            return bx, by, bz
+
+        def frac_sub(a, b):
+            return tuple(x - y for x, y in zip(a, b))
+
+        def frac_add(a, b):
+            return tuple(x + y for x, y in zip(a, b))
+
+        def frac_dot(a, b):
+            return sum(x * y for x, y in zip(a, b))
+
+        def frac_cross(a, b):
+            return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+        def check_bound_vec(bvec, exact_vec, label):
+            for b, exact in zip(bvec, exact_vec):
+                self.assertLessEqual(Fraction(b.lo), exact, label)
+                self.assertGreaterEqual(Fraction(b.hi), exact, label)
+
+        rng = random.Random(3046)
+        origins = [
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(100), Fraction(-50), Fraction(25)),
+            (Fraction(2**20), Fraction(-2**19), Fraction(2**18)),
+            (Fraction(2**34), Fraction(0), Fraction(0)),
+            (Fraction(2**34), Fraction(-2**34), Fraction(2**30)),
+        ]
+        scales = [Fraction(1, 10000), Fraction(1, 1000), Fraction(1, 10), Fraction(1)]
+        for trial in range(60):
+            origin = origins[trial % len(origins)]
+            # Mix precision across coordinates on every third trial.
+            if trial % 3 == 2:
+                origin = (origin[0], Fraction(rng.randint(-5, 5), 10), Fraction(0))
+            while True:
+                q = tuple(rng.randint(-5, 5) for _ in range(4))
+                if any(q):
+                    break
+            bx, by, bz = q_basis(*q)
+            alpha = scales[trial % len(scales)]
+            beta = scales[(trial // 4) % len(scales)]
+            gamma = Fraction(rng.randint(-3, 3), 10) * beta
+            m_orig = origin
+            m_x = frac_add(origin, tuple(alpha * c for c in bx))
+            m_xy = frac_add(origin, frac_add(tuple(gamma * c for c in bx),
+                                             tuple(beta * c for c in by)))
+            offset = tuple(Fraction(rng.randint(-200, 200), 1000) for _ in range(3))
+            shift_exact = tuple(
+                bx[i] * offset[0] + by[i] * offset[1] + bz[i] * offset[2]
+                for i in range(3)
+            )
+            # Outward plane marker along an independent rational unit vector.
+            while True:
+                qn = tuple(rng.randint(-4, 4) for _ in range(4))
+                if any(qn):
+                    break
+            n_exact, _, _ = q_basis(*qn)
+            p_orig = frac_add(origin, tuple(Fraction(rng.randint(-5, 5), 10) for _ in range(3)))
+            p_out = frac_add(p_orig, tuple(alpha * c for c in n_exact))
+            probe_local = tuple(Fraction(rng.randint(-50, 50), 100) for _ in range(3))
+            probe = frac_add(p_orig, probe_local)
+            anchor = frac_add(origin, (Fraction(rng.randint(-5, 5), 10),
+                                       Fraction(1, 2),
+                                       Fraction(rng.randint(-5, 5), 10)))
+            # Zero-torque balance directly below anchor after exact shift.
+            balance = frac_sub(anchor, (shift_exact[0], shift_exact[1] + Fraction(1, 5), shift_exact[2]))
+
+            data = {
+                "schema": fit.SCHEMA,
+                "mount": {"origin": "m_orig", "x": "m_x", "xy": "m_xy"},
+                "offsets_m": {"cand": fvec(offset)},
+                "poses": {"p0": {"clip": "c", "time_s": 0}},
+                "regions": {
+                    "plane": {"kind": "plane", "origin": "p_orig", "outward": "p_out"},
+                    "box": {"kind": "box", "center": "p_orig", "half_m": [.1, .1, .1]},
+                },
+                "pairs": {
+                    "pad": {"region": "plane", "probes": {"probe": 300},
+                            "min_mm": -1000, "max_mm": 1000, "contact_mm": 1000, "min_area_mm2": 100},
+                    "clearance": {"region": "box", "probes": {"probe": 0}, "min_mm": -1000},
+                },
+                "loads": {
+                    "hang": {"pair": "pad", "mode": "hang", "mass_kg": 2,
+                             "max_torque_nm": 0, "anchor": "anchor", "balance": "balance"},
+                },
+                "samples": {"p0": {"points_m": {
+                    "m_orig": fvec(m_orig), "m_x": fvec(m_x), "m_xy": fvec(m_xy),
+                    "p_orig": fvec(p_orig), "p_out": fvec(p_out),
+                    "probe": fvec(probe), "anchor": fvec(anchor), "balance": fvec(balance),
+                }}},
+            }
+            frame = {k: tuple(v) for k, v in data["samples"]["p0"]["points_m"].items()}
+            shift_b = fit._shift(data, frame, tuple(data["offsets_m"]["cand"]), "samples.p0")
+            check_bound_vec(shift_b, shift_exact, f"trial {trial} shift")
+            normal_b = fit._normal(data["regions"]["plane"], frame, "plane.normal")
+            check_bound_vec(normal_b, n_exact, f"trial {trial} normal")
+            rel_exact = frac_add(probe_local, shift_exact)
+            gap_exact_mm = frac_dot(rel_exact, n_exact) * 1000
+            gap_b = fit._b_mul(fit._dot_b(
+                fit._local_offset(fit._b_vec(frame["probe"]), fit._b_vec(frame["p_orig"]),
+                                  shift_b, "probe"),
+                normal_b, "probe"), fit._MM_PER_M_B, "probe")
+            self.assertLessEqual(Fraction(gap_b.lo), gap_exact_mm, f"trial {trial} gap")
+            self.assertGreaterEqual(Fraction(gap_b.hi), gap_exact_mm, f"trial {trial} gap")
+            # Inclusive zero torque hang must stay feasible despite far origin / near-degenerate mount.
+            res = fit.fit_matrix(data)
+            self.assertEqual(res["status"], "feasible", f"trial {trial}: {res['worst']}")
+
+            # Exact parallel contact offset and outward normal must never manufacture support.
+            press_probe = frac_add(anchor, frac_sub(tuple(Fraction(1, 5) * c for c in n_exact), shift_exact))
+            press_data = deepcopy(data)
+            press_data["samples"]["p0"]["points_m"]["probe"] = fvec(press_probe)
+            press_data["samples"]["p0"]["points_m"]["balance"] = fvec(
+                frac_add(anchor, (Fraction(1, 10), Fraction(0), Fraction(0)))
+            )
+            press_data["pairs"]["pad"].update(min_mm=-10000, max_mm=10000, contact_mm=10000)
+            press_data["loads"]["hang"].update(mode="press", max_torque_nm=.001)
+            press_res = fit.fit_matrix(press_data)
+            self.assertEqual(press_res["status"], "blocked", f"trial {trial} press")
+            self.assertEqual(press_res["candidates"][0]["gravity"][0]["reaction_n"], 0, f"trial {trial}")
+            self.assertEqual(press_res["candidates"][0]["gravity"][0]["reason"], "no_inward_pull")
+
+            # Check box signed distance bound against exact rational distance.
+            box_center = fit._b_vec(frame["p_orig"])
+            box_half = fit._b_vec(data["regions"]["box"]["half_m"])
+            box_rel = fit._local_offset(fit._b_vec(frame["probe"]), box_center, shift_b, "box")
+            sides_b = [fit._b_sub(fit._b_abs(x), h, "box") for x, h in zip(box_rel, box_half)]
+            box_dist_b = fit._b_mul(
+                fit._Bound(
+                    fit._box_signed(*(s.val for s in sides_b)),
+                    max(0.0, fit._box_signed(*(s.val for s in sides_b)) - fit._down(fit._box_signed(*(s.lo for s in sides_b)))),
+                    max(0.0, fit._up(fit._box_signed(*(s.hi for s in sides_b))) - fit._box_signed(*(s.val for s in sides_b))),
+                ),
+                fit._MM_PER_M_B, "box",
+            )
+            half_exact = (Fraction(1, 10), Fraction(1, 10), Fraction(1, 10))
+            sides_exact = [abs(r) - h for r, h in zip(rel_exact, half_exact)]
+            if max(sides_exact) <= 0:
+                box_exact_mm = max(sides_exact) * 1000
+                self.assertLessEqual(Fraction(box_dist_b.lo), box_exact_mm, f"trial {trial} box in")
+                self.assertGreaterEqual(Fraction(box_dist_b.hi), box_exact_mm, f"trial {trial} box in")
+            else:
+                box_sq_exact = sum(max(Fraction(0), s) ** 2 for s in sides_exact) * (1000 ** 2)
+                self.assertLessEqual(Fraction(max(0.0, box_dist_b.lo)) ** 2, box_sq_exact, f"trial {trial} box out")
+                self.assertGreaterEqual(Fraction(box_dist_b.hi) ** 2, box_sq_exact, f"trial {trial} box out")
+
+            # Mixed precision box: one far-origin X probe within tolerance + local Y violation must block.
+            box_data = {
+                "schema": fit.SCHEMA,
+                "offsets_m": {"orig": [0, 0, 0]},
+                "poses": {"p0": {"clip": "c", "time_s": 0}},
+                "regions": {"box": {"kind": "box", "center": "c", "half_m": [.1, .1, .1]}},
+                "pairs": {"b": {
+                    "region": "box", "probes": {"x": 200, "y": 0},
+                    "min_mm": 0, "max_mm": 1, "contact_mm": 1, "min_area_mm2": 100,
+                }},
+                "loads": {
+                    "h": {"pair": "b", "mode": "hang", "mass_kg": 1, "max_torque_nm": 1,
+                          "anchor": "a", "balance": "bal"},
+                },
+                "samples": {"p0": {"points_m": {
+                    "c": [float(2**34), 0, 0],
+                    "x": [float(Fraction(2**34) + Fraction(101, 1000)), 0, 0],
+                    "y": [float(2**34), float(Fraction(101001, 1000000)), 0],
+                    "a": [0, 1, 0], "bal": [0, 0, 0],
+                }}},
+            }
+            self.assertEqual(fit.fit_matrix(box_data)["status"], "blocked")
 
     def test_finite_area_sum_overflow_names_field_and_exits_cleanly(self):
         data = fixture()
