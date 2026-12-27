@@ -1045,9 +1045,11 @@ def python_xvfb_commands(source):
 def cmake_xvfb_commands(source):
     # add_test COMMAND argv is flat in this tree. Match only registrations,
     # never a wrapper's --xvfb argument or a find_program declaration alone.
-    source = re.sub(r"(?m)#.*$", "", source)
-    for match in re.finditer(r"\badd_test\s*\(([^)]*)\)", source, re.IGNORECASE):
-        tokens = shlex.split(match[1])
+    from test_containment_link_closure import cmake_commands
+    for command_name, body in cmake_commands(source):
+        if command_name != "add_test":
+            continue
+        tokens = shlex.split(body)
         if not tokens:
             continue
         index = tokens.index("COMMAND") + 1 if "COMMAND" in tokens else 1

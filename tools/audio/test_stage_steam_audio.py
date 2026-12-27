@@ -200,7 +200,9 @@ def verify_audio_project(files, label, *, shipped_directory=None):
     if not consumers:
         raise ValueError(f"{label}: expected Steam Audio consumers")
     direct = transitive_consumers(declared, links, {AUDIO_LIBRARY},
-                                  without={(ENGINE_OBJECTS, AUDIO_LIBRARY)})
+                                  without={(ENGINE_OBJECTS, AUDIO_LIBRARY),
+                                           (ENGINE_OBJECTS, "luminumbra_audio"),
+                                           ("luminumbra_client", "luminumbra_audio")})
     explicit = set(direct)
     if shipped_directory:
         explicit |= {name for name in consumers if declared[name].startswith(shipped_directory)}

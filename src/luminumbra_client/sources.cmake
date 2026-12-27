@@ -19,7 +19,7 @@ if(NOT TARGET luminumbra_cloth)
         ${CMAKE_CURRENT_LIST_DIR}/rendering/cloth/ClothPresentation.cpp)
     target_include_directories(luminumbra_cloth PUBLIC ${CMAKE_CURRENT_LIST_DIR}/..)
     target_link_libraries(luminumbra_cloth PUBLIC glm::glm
-        PRIVATE nlohmann_json::nlohmann_json luminumbra_profiler)
+        PRIVATE nlohmann_json::nlohmann_json luminumbra_profiler luminumbra_engine)
     luminumbra_configure_first_party_target(luminumbra_cloth)
     luminumbra_pin_fp_determinism(luminumbra_cloth)
 endif()
