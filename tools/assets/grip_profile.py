@@ -480,13 +480,15 @@ def _close(profile, mount, points, ids, chain, steps, low, path):
         guard = _contact(profile, mount, guards, moved, path)[0] if guards else math.inf
         return min(guard, gap - max(0, low)), gap, vertex, fraction, guard
 
-    best = trial(0)
+    best = trial(0.0)
+    sampled = [0.0]
     if best[0] >= 0:
         for step in range(1, steps + 1):
-            current = trial(step / steps)
+            fraction = step / steps
+            current = trial(fraction)
             if current[0] < 0:
                 # Refine the first blocked step from the clear side only.
-                left, right = (step - 1) / steps, step / steps
+                left, right = (step - 1) / steps, fraction
                 for _ in range(24):
                     mid = (left + right) / 2
                     candidate = trial(mid)
@@ -494,12 +496,16 @@ def _close(profile, mount, points, ids, chain, steps, low, path):
                         right = mid
                     else:
                         left = mid
+                        sampled.append(mid)
                         if candidate[1] < best[1]:
                             best = candidate
                 break
+            sampled.append(fraction)
             if current[1] < best[1]:
                 best = current
-    return best
+    accepted = {f for f in sampled if f <= best[3]}
+    accepted.add(best[3])
+    return best, accepted
 
 
 def solve_bends(hold, hand, solver):
@@ -526,13 +532,15 @@ def solve_bends(hold, hand, solver):
     spacing = _positive(solver["spacing_mm"], "solver.spacing_mm")
     points = _points(solver["points"], "solver.points", "wrist_m")
     chains, proposals = {}, {}
+    fractions = set()
     for name, ids in pads.items():
         path = "solver.fingers." + name
         chain = _chain(fingers[name], ids, points, path)
         chains[name] = chain
         low, high = limits[name]
-        best = _close(profile, mount, points, ids, chain, steps, low, path)
+        best, accepted = _close(profile, mount, points, ids, chain, steps, low, path)
         margin, gap, vertex, fraction, guard = best
+        fractions.update(accepted)
         proposals[name] = {
             "status": "pass" if margin >= 0 and gap <= high else "fail",
             "gap_mm": gap, "vertex": vertex, "fraction": fraction,
@@ -545,20 +553,22 @@ def solve_bends(hold, hand, solver):
     if any(p["status"] == "fail" for p in proposals.values()):
         result["reason"] = "no clear contact within limits along sampled bends"
         return result
-    # Each chain stops at its proposed fraction. Reuse exactly the safe
-    # prefix sampled above, including the refined last step.
+    # Each chain stops at its proposed fraction. Check all fingers together at
+    # the union of every sampled fraction on every accepted path, including
+    # refinement samples and each finger's stopping fraction.
     closest = math.inf
-    for i in range(steps + 1):
+    for i, sample_fraction in enumerate(sorted(fractions)):
         previous = {}
         for name, ids in pads.items():
-            fraction = min(i / steps, proposals[name]["fraction"])
+            fraction = min(sample_fraction, proposals[name]["fraction"])
             moved = _pose(points, ids, chains[name], fraction)
             for other, probes in previous.items():
                 distance = min(math.dist(p, q) for p in moved.values() for q in probes.values())
                 closest = min(closest, distance)
                 if distance * 1000 < spacing:
                     result.update(reason="solver.spacing_mm violated", step=i,
-                                  pair=[other, name], distance_mm=distance * 1000)
+                                  fraction=sample_fraction, pair=[other, name],
+                                  distance_mm=distance * 1000)
                     return result
             previous[name] = moved
     if math.isfinite(closest):
@@ -591,7 +601,7 @@ def main(argv=None):
         result = action(doc["hold"], doc["hand"], doc[key])
         print(json.dumps(result, allow_nan=False, sort_keys=True, separators=(",", ":")))
         return 0 if result["status"] == "pass" else 1
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         print(f"grip_profile: {error}", file=sys.stderr)
         return 2
 

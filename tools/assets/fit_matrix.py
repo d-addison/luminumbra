@@ -42,6 +42,7 @@ import sys
 SCHEMA = "fit_matrix.v1"
 COVERAGE = "Samples are not continuous clearance. Movement is between adjacent samples per clip."
 BEARING = ("max_mm", "contact_mm", "min_area_mm2")
+ROUNDOFF = 1e-12
 
 
 def _name(value, field):
@@ -88,8 +89,10 @@ def _vector(value, field, *, positive=False):
     return tuple(_number(x, f"{field}[{i}]", positive=positive) for i, x in enumerate(value))
 
 
-def _unit(v, field):
+def _unit(v, field, *, scale=0.0):
     length = _number(math.hypot(*v), field, positive=True)
+    if scale and length <= ROUNDOFF * scale:
+        raise ValueError(f"{field}: degenerate direction")
     return tuple(x / length for x in v)
 
 
@@ -119,7 +122,19 @@ def _clip(value, field):
     return _name(value, field)
 
 
-def _track(track, field, timeline, points):
+def _pose_clip(pose, field):
+    clip = _clip(pose["clip"], f"{field}.clip")
+    if "animation" in pose:
+        animation = pose["animation"]
+        if type(animation) is not int or animation < 0:
+            raise ValueError(f"{field}.animation: expected a nonnegative index")
+        if type(clip) is int and clip != animation:
+            raise ValueError(f"{field}.animation: disagrees with clip {clip}")
+        return animation, clip
+    return (clip if type(clip) is int else None), clip
+
+
+def _track(track, field, timeline, points, clip_animations, pose_bindings):
     """Join a sampler record by identity. Missing times or vertices stay absent."""
     if __package__:
         from .pose_samples import SCHEMA as pose_schema
@@ -143,16 +158,32 @@ def _track(track, field, timeline, points):
         index = record.get(key, 0)
         if type(index) is not int or index < 0:
             raise ValueError(f"{field}.{key}: expected a nonnegative index")
-    clip = _clip(record["clip"], f"{field}.clip")
+    animation, clip = _pose_clip(record, field)
+    source = (record["node"], record["mesh"], record["primitive"],
+              record["position_accessor"], record.get("instance"))
     if not isinstance(record["samples"], list) or not record["samples"]:
         raise ValueError(f"{field}.samples: expected a nonempty array")
+    visited = set()
     for i, row in enumerate(record["samples"]):
         here = f"{field}.samples[{i}]"
         _fields(row, here, ("time_s", "points"))
         t = _number(row["time_s"], f"{here}.time_s", low=0)
-        if (clip, t) not in timeline:
-            raise ValueError(f"{here}.time_s: no pose for clip {clip!r} at {t}s")
-        frame = points[timeline[clip, t]]
+        if ((animation, clip), t) in timeline:
+            pose_id = timeline[(animation, clip), t]
+        elif type(clip) is str and ((None, clip), t) in timeline:
+            if clip in clip_animations and clip_animations[clip] != animation:
+                raise ValueError(
+                    f"{field}.animation: ambiguous clip {clip!r} mixes animations "
+                    f"{clip_animations[clip]} and {animation}"
+                )
+            clip_animations[clip] = animation
+            pose_id = timeline[(None, clip), t]
+        else:
+            raise ValueError(
+                f"{here}.time_s: no pose for clip {clip!r} (animation {animation}) at {t}s"
+            )
+        visited.add(pose_id)
+        frame = points[pose_id]
         if not isinstance(row["points"], list) or not row["points"]:
             raise ValueError(f"{here}.points: expected a nonempty array")
         by_vertex = {}
@@ -168,6 +199,8 @@ def _track(track, field, timeline, points):
                 if name in frame:
                     raise ValueError(f"{here}.points: duplicate point {name!r}")
                 frame[name] = by_vertex[index]
+                pose_bindings[pose_id][name] = (source, index, by_vertex[index])
+    return names, visited
 
 
 def _inputs(data):
@@ -185,14 +218,23 @@ def _inputs(data):
                for k, v in _map(data["offsets_m"], "offsets_m").items()}
     poses = _map(data["poses"], "poses")
     timeline = {}
+    clip_modes = {}
     for key, pose in poses.items():
         field = f"poses.{key}"
-        _fields(pose, field, ("clip", "time_s"))
-        clip = _clip(pose["clip"], f"{field}.clip")
+        _fields(pose, field, ("clip", "time_s"), ("animation",))
+        clip_id = _pose_clip(pose, field)
+        animation, clip = clip_id
+        if type(clip) is str:
+            has_anim = animation is not None
+            if clip in clip_modes and clip_modes[clip] != has_anim:
+                raise ValueError(
+                    f"{field}.animation: inconsistent animation identity for clip {clip!r}"
+                )
+            clip_modes[clip] = has_anim
         t = _number(pose["time_s"], f"{field}.time_s", low=0)
-        if (clip, t) in timeline:
+        if (clip_id, t) in timeline:
             raise ValueError(f"{field}.time_s: duplicate time in clip {clip!r}")
-        timeline[clip, t] = key
+        timeline[clip_id, t] = key
 
     regions = _map(data["regions"], "regions")
     pairs = _map(data["pairs"], "pairs")
@@ -270,6 +312,11 @@ def _check_loads(loads, pairs, regions, poses):
             raise ValueError(f"{field}.mode: expected hang, press or either")
 
 
+def _in_contact_band(low, high, contact, scale=0.0):
+    tol = ROUNDOFF * scale
+    return low <= contact + tol and high >= -contact - tol
+
+
 def _points(data, poses, timeline):
     points = {key: {} for key in poses}
     for key, sample in _map(data.get("samples", {}), "samples", empty=True).items():
@@ -290,39 +337,98 @@ def _points(data, poses, timeline):
             _fields(row, label, required, ("min_at", "max_at") if bearing else ("min_at",))
             low = _number(row["min_mm"], f"{label}.min_mm")
             if bearing:
-                _number(row["max_mm"], f"{label}.max_mm", low=low)
-                _number(row["area_mm2"], f"{label}.area_mm2", low=0)
+                high = _number(row["max_mm"], f"{label}.max_mm", low=low)
+                area = _number(row["area_mm2"], f"{label}.area_mm2", low=0)
+                contact = pair["contact_mm"]
+                if area > 0 and not _in_contact_band(
+                    low, high, contact, max(abs(low), abs(high), contact)
+                ):
+                    raise ValueError(
+                        f"{label}.area_mm2: positive area with distance [{low}, {high}] "
+                        f"outside contact band [-{contact}, {contact}]"
+                    )
             for attr in ("min_at", "max_at"):
                 if attr in row:
                     _name(row[attr], f"{label}.{attr}")
     tracks = data.get("tracks", [])
     if not isinstance(tracks, list):
         raise ValueError("tracks: expected an array")
+    clip_animations = {}
+    pose_bindings = {key: {} for key in poses}
+    track_maps = []
     for i, track in enumerate(tracks):
-        _track(track, f"tracks[{i}]", timeline, points)
+        track_maps.append(_track(track, f"tracks[{i}]", timeline, points,
+                                 clip_animations, pose_bindings))
+    _check_track_bindings(data["pairs"], poses, track_maps, pose_bindings)
     return points
 
 
-def _place(data, frame, offset, moving, field):
-    """Move gear probes and balance points together, leaving the supports fixed."""
+def _check_track_bindings(pairs, poses, track_maps, pose_bindings):
+    for pair_name, pair in pairs.items():
+        positive = [probe for probe, area in pair.get("probes", {}).items() if area > 0]
+        if len(positive) < 2:
+            continue
+        pair_poses = set(pair.get("poses", poses))
+        for names, visited in track_maps:
+            if not (visited & pair_poses):
+                continue
+            by_vertex = {}
+            for probe in positive:
+                if probe in names:
+                    vertex = names[probe]
+                    if vertex in by_vertex:
+                        raise ValueError(
+                            f"pairs.{pair_name}.probes: duplicate positive-area binding to "
+                            f"tracked vertex {vertex} ({by_vertex[vertex]!r} and {probe!r})"
+                        )
+                    by_vertex[vertex] = probe
+        for pose_id in pair_poses:
+            seen = {}
+            bound = pose_bindings[pose_id]
+            for probe in positive:
+                if probe in bound:
+                    key = bound[probe]
+                    if key in seen:
+                        raise ValueError(
+                            f"pairs.{pair_name}.probes: duplicate positive-area binding to "
+                            f"tracked vertex {key[1]} ({seen[key]!r} and {probe!r})"
+                        )
+                    seen[key] = probe
+
+
+def _shift(data, frame, offset, field):
+    """Resolve an offset into world coordinates for this pose."""
     if "mount" in data:
         mount = data["mount"]
         origin = frame[mount["origin"]]
-        x = _unit(_sub(frame[mount["x"]], origin), field + ".mount.x")
-        z = _unit(_cross(x, _sub(frame[mount["xy"]], origin)), field + ".mount.xy")
+        x_pt, xy_pt = frame[mount["x"]], frame[mount["xy"]]
+        vx = _sub(x_pt, origin)
+        x_scale = max(math.hypot(*origin), math.hypot(*x_pt))
+        x = _unit(vx, field + ".mount.x", scale=x_scale)
+        vxy = _sub(xy_pt, origin)
+        xy_len = _number(math.hypot(*vxy), field + ".mount.xy", positive=True)
+        x_len = math.hypot(*vx)
+        xy_scale = max(math.hypot(*origin), math.hypot(*xy_pt), xy_len)
+        z_scale = max(xy_scale, xy_len * (x_scale / x_len))
+        z = _unit(_cross(x, vxy), field + ".mount.xy", scale=z_scale)
         offset = tuple(_dot(row, offset) for row in zip(x, _cross(z, x), z))
-    if not any(offset):
+    return offset
+
+
+def _place(frame, shift, moving, field):
+    """Move gear probes and balance points together, leaving the supports fixed."""
+    if not any(shift):
         return frame
     placed = frame.copy()
     for name in sorted(moving.intersection(frame)):
-        placed[name] = tuple(_number(p + d, f"{field}.{name}") for p, d in zip(frame[name], offset))
+        placed[name] = tuple(_number(p + d, f"{field}.{name}") for p, d in zip(frame[name], shift))
     return placed
 
 
 def _movement(poses, points):
     clips = {}
     for key, pose in poses.items():
-        clips.setdefault(pose["clip"], []).append((pose["time_s"], key))
+        clips.setdefault(_pose_clip(pose, f"poses.{key}"), []).append((pose["time_s"], key))
     best = None
     for frames in clips.values():
         frames.sort()
@@ -334,82 +440,126 @@ def _movement(poses, points):
                     best = {"mm": distance, "point": name, "from": a, "to": b,
                             "clip": poses[a]["clip"], "from_s": poses[a]["time_s"],
                             "to_s": poses[b]["time_s"]}
+                    if "animation" in poses[a]:
+                        best["animation"] = poses[a]["animation"]
     return best
 
 
 def _normal(region, points, field):
     if "outward" in region:
-        return _unit(_sub(points[region["outward"]], points[region["origin"]]), field)
+        origin, outward = points[region["origin"]], points[region["outward"]]
+        return _unit(_sub(outward, origin), field,
+                     scale=max(math.hypot(*origin), math.hypot(*outward)))
     return _unit(region["normal"], field)
 
 
-def _measure(pair, region, points, placed, field):
+def _local_offset(point, origin, shift=(0.0, 0.0, 0.0)):
+    return tuple(math.fsum((p, -o, d)) for p, o, d in zip(point, origin, shift))
+
+
+def _measure(pair, region, points, shift, field):
     """Signed distance to a local tangent plane or the full exterior/interior of a box."""
     if region["kind"] == "plane":
-        origin = points[region["origin"]]
+        ref = points[region["origin"]]
         normal = _normal(region, points, field + ".normal")
+        extra_m = 0.0
 
         def signed(p):
-            return _dot(_sub(p, origin), normal)
+            return _dot(_local_offset(p, ref, shift), normal)
     else:
-        center = points[region["center"]]
+        ref = points[region["center"]]
+        extra_m = math.hypot(*region["half_m"])
 
         def signed(p):
-            d = [abs(x - y) - h for x, y, h in zip(p, center, region["half_m"])]
+            rel = _local_offset(p, ref, shift)
+            d = [abs(x) - h for x, h in zip(rel, region["half_m"])]
             return math.hypot(*(max(0, x) for x in d)) + min(0, max(d))
 
+    ref_m = max(math.hypot(*ref), math.hypot(*shift), extra_m)
     gaps = {}
+    gap_scales = {}
     cells = []
     for name, area in sorted(pair["probes"].items()):
-        point = placed[name]
+        point = points[name]
         gap = _number(signed(point) * 1000, f"{field}.probes.{name}")
+        scale_mm = max(1000.0 * max(math.hypot(*point), ref_m), abs(gap))
         gaps[name] = gap
-        if area and "contact_mm" in pair and abs(gap) <= pair["contact_mm"]:
+        gap_scales[name] = scale_mm
+        if area and "contact_mm" in pair and _in_contact_band(
+            gap, gap, pair["contact_mm"], max(scale_mm, pair["contact_mm"])
+        ):
             cells.append((point, area))
     near = min(gaps, key=gaps.get)
     row = {"min_mm": gaps[near], "min_at": near}
-    centroid = None
+    scales = {"min_mm": gap_scales[near]}
     if "max_mm" in pair:
         far = max(gaps, key=gaps.get)
-        area = _number(sum(a for _, a in cells), f"{field}.area_mm2")
+        area = _number(math.fsum(a for _, a in cells), f"{field}.area_mm2")
         row.update(max_mm=gaps[far], max_at=far, area_mm2=area)
-        if area:
-            centroid = tuple(sum(p[i] * (a / area) for p, a in cells) for i in range(3))
-    return row, centroid
+        scales["max_mm"] = gap_scales[far]
+    return row, cells, scales
 
 
-def _gravity(load, points, placed, region, row, centroid, field):
+def _gravity(load, points, shift, region, row, cells, field):
     anchor = points[load["anchor"]]
-    lever = _sub(placed[load["balance"]], anchor)
+    balance = points[load["balance"]]
+    lever = _local_offset(balance, anchor, shift)
+    lever_scale = max(math.hypot(*anchor), math.hypot(*balance),
+                      math.hypot(*shift), math.hypot(*lever))
+    lever_tol = ROUNDOFF * lever_scale
     weight = _number(load["mass_kg"] * 9.80665, field + ".mass_kg", positive=True)
     torque = _cross(lever, (0, -weight, 0))
     magnitude = _number(math.hypot(*torque), field + ".torque_nm")
+    base_torque_scale = max(load["max_torque_nm"], magnitude, weight * lever_scale)
     mode = load["mode"]
     if mode == "either":
-        mode = "hang" if lever[1] < 0 and magnitude <= load["max_torque_nm"] else "press"
+        mode = ("hang" if lever[1] < -lever_tol
+                and magnitude <= load["max_torque_nm"] + ROUNDOFF * base_torque_scale
+                else "press")
     residual = torque
     reaction = 0.0
+    arm_length = 0.0
     reason = None
     if mode == "hang":
-        if lever[1] >= 0:
+        if lever[1] >= -lever_tol:
             reason = "not_below_anchor"
     else:
         normal = _normal(region, points, field + ".normal")
-        if region["kind"] == "recorded":
-            centroid = points[region["origin"]]
         if not row["area_mm2"]:
             reason = "no_contact"
         else:
+            if region["kind"] == "recorded":
+                support = points[region["origin"]]
+                contact_offset = _sub(support, anchor)
+                arm_scale = max(math.hypot(*anchor), math.hypot(*support),
+                                math.hypot(*contact_offset))
+            else:
+                # Compute weighted contact offset relative to the anchor to preserve precision.
+                total_area = math.fsum(a for _, a in cells)
+                rel_cells = [(_local_offset(p, anchor, shift), a) for p, a in cells]
+                contact_offset = tuple(
+                    math.fsum(d[i] * a for d, a in rel_cells) / total_area for i in range(3)
+                )
+                arm_scale = max(
+                    math.hypot(*anchor), math.hypot(*shift),
+                    *(math.hypot(*p) for p, _ in cells),
+                    *(math.hypot(*d) for d, _ in rel_cells),
+                )
             # Minimize |torque + force * arm| with a compressive reaction only.
-            arm = _cross(_sub(centroid, anchor), normal)
-            length2 = _number(_dot(arm, arm), field + ".moment_arm")
-            if length2:
-                reaction = max(0, _number(-_dot(torque, arm) / length2, field + ".reaction_n"))
+            arm = _cross(contact_offset, normal)
+            arm_length = _number(math.hypot(*arm), field + ".moment_arm")
+            if arm_length > ROUNDOFF * arm_scale:
+                pull = -_dot(torque, arm)
+                pull_tol = ROUNDOFF * max(magnitude, weight * lever_scale) * arm_length
+                length2 = _number(_dot(arm, arm), field + ".moment_arm")
+                if length2 and pull > pull_tol:
+                    reaction = _number(pull / length2, field + ".reaction_n")
             if not reaction:
                 reason = "no_inward_pull"
             residual = tuple(t + reaction * a for t, a in zip(torque, arm))
     moment = _number(math.hypot(*residual), field + ".residual_nm")
-    if moment > load["max_torque_nm"] and reason is None:
+    torque_tol = ROUNDOFF * max(base_torque_scale, reaction * arm_length)
+    if moment > load["max_torque_nm"] + torque_tol and reason is None:
         reason = "excess_torque"
     return {"mode": mode, "weight_n": weight, "torque_nm": magnitude, "reaction_n": reaction,
             "residual_nm": moment, "max_torque_nm": load["max_torque_nm"], "reason": reason}
@@ -426,7 +576,8 @@ def _candidate(data, points, name, offset):
     peak = 0.0
     for pose, frame in points.items():
         try:
-            placed[pose] = _place(data, frame, offset, moving, f"samples.{pose}")
+            shift = _shift(data, frame, offset, f"samples.{pose}")
+            placed[pose] = _place(frame, shift, moving, f"samples.{pose}")
         except KeyError as error:
             placed[pose] = {}
             for label, pair in data["pairs"].items():
@@ -446,10 +597,11 @@ def _candidate(data, points, name, offset):
                     missing.append(dict(where, field=f"samples.{pose}.measurements.{label}",
                                         reason="unmeasured offset" if any(offset) else "absent"))
                     continue
-                row, centroid = measured[label], None
+                row, cells = measured[label], []
+                scales = {"min_mm": abs(row["min_mm"]), "max_mm": abs(row.get("max_mm", 0.0))}
             else:
                 try:
-                    row, centroid = _measure(pair, region, frame, placed[pose], field)
+                    row, cells, scales = _measure(pair, region, frame, shift, field)
                 except KeyError as error:
                     missing.append(dict(where, field=f"samples.{pose}.points_m.{error.args[0]}"))
                     continue
@@ -460,22 +612,26 @@ def _candidate(data, points, name, offset):
                 checks.append(("max_mm", row["max_mm"] - pair["max_mm"]))
                 peak = max(peak, abs(row["min_mm"]), abs(row["max_mm"]))
                 shortage = pair["min_area_mm2"] - row["area_mm2"]
-                if shortage > 0:
+                area_tol = ROUNDOFF * max(pair["min_area_mm2"], row["area_mm2"])
+                if shortage > area_tol:
                     violations.append("min_area_mm2")
                     findings.append((2, shortage, dict(where, **row, rule="min_area_mm2",
                                                        limit=pair["min_area_mm2"])))
             for rule, excess in checks:
                 _number(excess, field + "." + rule)
-                if excess > 0:
+                tol = ROUNDOFF * max(scales[rule], abs(pair[rule]))
+                violated = excess > tol
+                if violated:
                     violations.append(rule)
                 finding = dict(where, **row, rule=rule, limit=pair[rule])
-                findings.append((3 if excess > 0 else 0, excess, finding))
+                findings.append((3 if violated else 0, excess if violated else min(excess, 0.0),
+                                 finding))
             rows.append(dict(where, **row, violations=violations))
             for key, load in data["loads"].items():
                 if load["pair"] != label:
                     continue
                 try:
-                    result = _gravity(load, frame, placed[pose], region, row, centroid,
+                    result = _gravity(load, frame, shift, region, row, cells,
                                       field + "." + key)
                 except KeyError as error:
                     missing.append(dict(where, load=key,

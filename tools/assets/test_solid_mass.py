@@ -150,6 +150,22 @@ class SolidMassTests(MassAssertions):
         with self.assertRaisesRegex(ValueError, r"self-intersection at triangles\["):
             solid_mass((*CUBE_MM, (0, 0, -75)), CAP_FACES, 1000, metres_per_unit=0.001)
 
+    def test_valid_thin_solid_is_not_refused_as_self_intersecting(self):
+        thin = 1e-12
+        transform = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, thin, 0, 0, 0, 0, 1)
+        by_transform = solid_mass(UNIT_CUBE, CUBE_FACES, 1000, transform=transform)
+        self.assertAlmostEqual(by_transform.volume_m3, thin, delta=1e-24)
+        self.assertAlmostEqual(by_transform.mass_kg, 1000 * thin, delta=1e-21)
+        self.assertAlmostEqual(by_transform.inertia_kg_m2[2][2], 1000 * thin / 6, delta=1e-22)
+
+        thin_vertices = [(x, y, z * thin) for x, y, z in UNIT_CUBE]
+        by_vertices = solid_mass(thin_vertices, CUBE_FACES, 1000)
+        self.assertAlmostEqual(by_vertices.volume_m3, thin, delta=1e-24)
+        self.assertAlmostEqual(by_vertices.mass_kg, 1000 * thin, delta=1e-21)
+        self.assertAlmostEqual(by_vertices.inertia_kg_m2[2][2], 1000 * thin / 6, delta=1e-22)
+        with self.assertRaisesRegex(ValueError, r"self-intersection at triangles\["):
+            solid_mass((*thin_vertices, (0, 0, -0.75 * thin)), CAP_FACES, 1000)
+
     def test_far_origin_baked_into_vertices(self):
         offset = (10**12, -(10**12), 2 * 10**12)
         points = [tuple(x + t for x, t in zip(p, offset)) for p in CUBE_MM]
@@ -296,6 +312,41 @@ class ItemMassTests(MassAssertions):
         self.assertAlmostEqual(result.balance_distance_m, 0.5)
         self.assertAlmostEqual(result.swing_inertia_kg_m2, 5 / 6 + 0.5)
 
+    def test_distant_parent_hierarchy_preserves_small_child_translation(self):
+        builder = GlbBuilder()
+        vertices = [x for v in UNIT_CUBE for x in v]
+        indices = [i for f in CUBE_FACES for i in f]
+        pos = builder.accessor("f", vertices, "VEC3", 5126, count=8)
+        idx = builder.accessor("H", indices, "SCALAR", 5123, count=len(indices))
+        shift = float(2**43)
+        delta = float(2**-10)
+        q = math.sqrt(0.5)
+        document = {
+            "asset": {"version": "2.0"},
+            "scenes": [{"nodes": [0, 2]}],
+            "nodes": [
+                {"name": "parent", "translation": [shift, 0, 0], "children": [1]},
+                {"name": "child", "mesh": 0, "translation": [delta, 0, 0]},
+                {"name": "rot_parent", "translation": [shift, shift, 0],
+                 "rotation": [0, 0, q, q], "children": [3]},
+                {"name": "rot_child", "mesh": 0, "translation": [delta, 0, 0]},
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": pos}, "indices": idx}]}],
+            "accessors": builder.accessors,
+            "bufferViews": builder.views,
+            "buffers": [{}],
+        }
+        path = self.glb.with_name("distant_hierarchy.glb")
+        write_glb(path, document, bytes(builder.binary))
+        for grip, part in (("parent", "child"), ("rot_parent", "rot_child")):
+            with self.subTest(grip=grip, part=part):
+                result = item_mass(
+                    path, [{"node": part, "material": "unit"}], {"unit": 1.0},
+                    grip_node=grip, swing_axis=[0, 0, 1],
+                )
+                self.assertAlmostEqual(result.balance_distance_m, delta, places=15)
+                self.assertAlmostEqual(result.swing_inertia_kg_m2, 1 / 6 + delta * delta, places=15)
+
     def test_sampled_overlap_threshold_containment_and_rotated_miss(self):
         first = {"node": "unit", "material": "light"}
         second = dict(first, transform=(*IDENTITY[:12], 0.75, 0, 0, 1))
@@ -439,6 +490,9 @@ class CommandLineTests(unittest.TestCase):
         result = self.run_tool(part[:-1] + ', "density_kg_m3": 2}')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("duplicate field density_kg_m3", result.stderr)
+        deep = self.run_tool("[" * 12000 + "]" * 12000)
+        self.assertEqual(deep.returncode, 2)
+        self.assertNotIn("Traceback", deep.stderr)
         self.assertEqual(result.stdout, "")
 
 

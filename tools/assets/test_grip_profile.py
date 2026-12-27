@@ -226,6 +226,10 @@ class HoldTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("hold.fps", bad.stderr)
         self.assertIn("duplicate", run('{"schema":1,"schema":2}').stderr)
+        deep = run("[" * 12000 + "]" * 12000)
+        self.assertEqual(deep.returncode, 2)
+        self.assertNotIn("Traceback", deep.stderr)
+        self.assertIn("grip_profile:", deep.stderr)
 
 
 def closure():
@@ -254,16 +258,49 @@ class BendTests(unittest.TestCase):
 
     def test_two_moving_links_and_pad_clearance(self):
         data = closure()
-        # Both links have the same pivot so their bends add.
-        chain = data["solver"]["fingers"]["a"]
-        chain[0]["bend_deg"] = 30
-        chain.append(dict(chain[0], bend_deg=50))
+        # Distinct pivots and noncommuting axes: proximal +Y around origin (60 deg),
+        # distal +X around (0, 0.03, 0) (90 deg). Applying distal then proximal maps
+        # (0, 0.03, 0.03) to (0.03 cos(b) sin(a), 0.03 (1 - sin(b)), 0.03 cos(b) cos(a)).
+        def expected_point(fraction):
+            a = math.radians(60 * fraction)
+            b = math.radians(90 * fraction)
+            return (0.03 * math.cos(b) * math.sin(a),
+                    0.03 * (1 - math.sin(b)),
+                    0.03 * math.cos(b) * math.cos(a))
+
+        lo, hi = 0.0, 1.0
+        for _ in range(64):
+            mid = (lo + hi) / 2
+            _, y, z = expected_point(mid)
+            if math.hypot(y, z) - 0.02 > 0.0002:
+                lo = mid
+            else:
+                hi = mid
+        expected_fraction = lo
+        expected_pos = expected_point(expected_fraction)
+
+        data["solver"]["fingers"]["a"] = [
+            {"pivot_m": [0, 0, 0], "axis": [0, 1, 0], "bend_deg": 60, "guards": []},
+            {"pivot_m": [0, .03, 0], "axis": [1, 0, 0], "bend_deg": 90, "guards": []},
+        ]
+        # A stationary probe 3 mm off the independently calculated stopping point
+        # certifies all three 3D coordinates, not just the radial gap.
+        marker = [expected_pos[0] + 0.003, expected_pos[1], expected_pos[2]]
+        data["solver"]["points"].append({"vertex": 8, "wrist_m": marker})
+        data["solver"]["fingers"]["b"] = [
+            {"pivot_m": [0, 0, 0], "axis": [1, 0, 0], "bend_deg": 0, "guards": []}
+        ]
+        data["hand"]["pads"]["b"] = [8]
         data["hold"]["limits_mm"]["a"] = [.2, .3]
+        data["hold"]["limits_mm"]["b"] = [.1, .3]
         result = solve_bends(**data)
         self.assertEqual(result["status"], "pass")
         a = result["pads"]["a"]
         self.assertAlmostEqual(a["gap_mm"], .2, places=5)
-        self.assertAlmostEqual(a["bends_deg"][1] / a["bends_deg"][0], 5 / 3)
+        self.assertAlmostEqual(a["fraction"], expected_fraction, places=6)
+        self.assertAlmostEqual(a["bends_deg"][0], 60 * expected_fraction, places=4)
+        self.assertAlmostEqual(a["bends_deg"][1], 90 * expected_fraction, places=4)
+        self.assertAlmostEqual(result["min_spacing_mm"], 3.0, places=4)
 
     def test_unreachable_blocked_and_initial_crossing(self):
         data = closure()
@@ -302,6 +339,28 @@ class BendTests(unittest.TestCase):
         self.assertEqual(result["status"], "fail")
         self.assertEqual(result["step"], 4)
         self.assertLess(result["distance_mm"], 1e-8)
+
+    def test_finger_spacing_checks_refinement_positions(self):
+        data = closure()
+        solver = data["solver"]
+        solver["steps"] = 6
+        # At 45 degrees (the first refinement midpoint between 30 and 60 deg),
+        # pad "a" passes directly through this stationary pad "b".
+        solver["points"].append({"vertex": 8, "wrist_m": [0, 0.00878679656, 0.02121320344]})
+        solver["fingers"]["b"] = [dict(solver["fingers"]["a"][0], bend_deg=0)]
+        data["hand"]["pads"]["b"] = [8]
+        data["hold"]["limits_mm"]["b"] = [0, 5]
+        result = solve_bends(**data)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["reason"], "solver.spacing_mm violated")
+        self.assertEqual(result["pair"], ["a", "b"])
+        self.assertLess(result["distance_mm"], 1e-6)
+        # Move pad "b" 2.5 mm away along X: now passes, and min_spacing_mm must
+        # reflect the 45-degree refinement position (~2.5 mm), not 30 or 51 deg (>3.9 mm).
+        solver["points"][1]["wrist_m"][0] = 0.0025
+        passed = solve_bends(**data)
+        self.assertEqual(passed["status"], "pass")
+        self.assertAlmostEqual(passed["min_spacing_mm"], 2.5, places=5)
 
     def test_bad_solver_input(self):
         for key, value in (("axis", [0, 0, 0]), ("pivot_m", [0, math.inf, 0]),

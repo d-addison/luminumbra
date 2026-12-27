@@ -117,6 +117,32 @@ class FitTests(unittest.TestCase):
         data["tracks"][0]["record"]["samples"].pop(0)
         self.assertEqual(only_candidate(data)["status"], "unknown")
 
+    def test_duplicate_positive_area_binding_to_same_tracked_vertex_rejected(self):
+        data = fixture()
+        record = animated_point()
+        for sample in data["samples"].values():
+            del sample["points_m"]["tip"]
+            del sample["points_m"]["edge"]
+            sample["points_m"]["surface"] = [0, .03, 0]
+        data["regions"]["surface"]["normal"] = [0, 1, 0]
+        data["pairs"]["padding"].update(
+            probes={"tip": 60, "edge": 60}, min_mm=-15, max_mm=15,
+            contact_mm=15, min_area_mm2=100,
+        )
+        data["tracks"] = [{"record": record, "vertices": {"tip": 0, "edge": 0}}]
+        with self.assertRaisesRegex(ValueError, "duplicate.*vertex 0"):
+            fit.fit_matrix(data)
+        # Splitting the same tracked vertex across two tracks is also rejected.
+        data["tracks"] = [
+            {"record": deepcopy(record), "vertices": {"tip": 0}},
+            {"record": deepcopy(record), "vertices": {"edge": 0}},
+        ]
+        with self.assertRaisesRegex(ValueError, "duplicate.*vertex 0"):
+            fit.fit_matrix(data)
+        # A zero-area probe sharing the vertex does not double-count area.
+        data["pairs"]["padding"].update(probes={"tip": 60, "edge": 0}, min_area_mm2=50)
+        self.assertEqual(only_candidate(data)["status"], "feasible")
+
     def test_must_share_one_offset_across_poses(self):
         data = fixture()
         data["offsets_m"]["in"] = [0, 0, -.003]
@@ -151,6 +177,17 @@ class FitTests(unittest.TestCase):
         points["side"] = [0, 1, 0]
         with self.assertRaisesRegex(ValueError, "mount.xy"):
             fit.fit_matrix(data)
+        # Collinear non-axis-aligned markers must be rejected even when cross
+        # product rounding is nonzero.
+        for shift in ([0, 0, 0], [100, 100, 100]):
+            with self.subTest(collinear_shift=shift):
+                points["surface"] = list(shift)
+                points["side"] = [s + d for s, d in zip(shift, (.1, .2, .3))]
+                points["pivot"] = [s + d for s, d in zip(shift, (.2, .4, .6))]
+                with self.assertRaisesRegex(ValueError, "mount.xy"):
+                    fit.fit_matrix(data)
+        points["surface"] = [0, 0, 0]
+        points["pivot"] = [0, .2, 0]
         del points["side"]
         self.assertEqual(only_candidate(data)["status"], "unknown")
 
@@ -215,18 +252,60 @@ class FitTests(unittest.TestCase):
     def test_pressure_must_oppose_gravity_at_actual_contact(self):
         data = fixture()
         data["loads"]["payload"].update(mode="press", max_torque_nm=.001)
+        # Unequal areas (300 and 100 mm^2) at distinct tangential positions have
+        # weighted centroid (0, -0.10) instead of plane origin (0, 0), giving
+        # moment arm 0.30 m about pivot (0, 0.20, 0) instead of 0.20 m.
         for sample in data["samples"].values():
+            sample["points_m"]["tip"] = [.04, -.16, .004]
+            sample["points_m"]["edge"] = [-.12, .08, .002]
             sample["points_m"]["center"] = [0, 0, .1]
         row = only_candidate(data)
         self.assertEqual(row["status"], "feasible")
-        self.assertAlmostEqual(row["gravity"][0]["reaction_n"], 9.80665)
+        self.assertAlmostEqual(row["gravity"][0]["reaction_n"], 2 * 9.80665 / 3)
         points = data["samples"]["down"]["points_m"]
+        # Losing contact at "edge" shifts the centroid tangentially to "tip"
+        # (x = +0.04 m), creating an uncanceled Y torque even though area (300) suffices.
+        points["edge"][2] = .005
+        self.assertEqual(only_candidate(data)["worst"]["reason"], "excess_torque")
+        points["edge"][2] = .002
         points["center"][2] = -.1
         self.assertEqual(only_candidate(data)["worst"]["reason"], "no_inward_pull")
         points["center"] = [.1, 0, .1]
         self.assertEqual(only_candidate(data)["worst"]["reason"], "excess_torque")
         points["tip"][2] = points["edge"][2] = .005
         self.assertEqual(only_candidate(data)["gravity"][1]["reason"], "no_contact")
+
+    def test_zero_moment_arm_is_not_manufactured_by_rounding(self):
+        data = fixture()
+        data["pairs"]["padding"]["probes"] = {"tip": 100, "edge": 400}
+        data["loads"]["payload"].update(mode="press", max_torque_nm=.001)
+        base = {
+            "surface": [0, 0, 0], "tip": [-.08, 0, 0], "edge": [.02, 0, 0],
+            "pivot": [0, 0, 0], "center": [0, 0, -.175], "fastener": [0, .03, 0],
+            "seat": [0, 0, 0],
+        }
+        for shift in ([0, 0, 0], [0, .1, 0], [100, .1, 0]):
+            shifted = {k: [a + b for a, b in zip(v, shift)] for k, v in base.items()}
+            for sample in data["samples"].values():
+                sample["points_m"] = deepcopy(shifted)
+            with self.subTest(shift=shift):
+                row = only_candidate(data)
+                self.assertEqual(row["status"], "blocked")
+                self.assertEqual(row["gravity"][0]["reaction_n"], 0)
+                self.assertEqual(row["gravity"][0]["reason"], "no_inward_pull")
+        # Same check with an upward normal so X rounding creates a tiny arm along Z.
+        data["regions"]["surface"]["normal"] = [0, 1, 0]
+        for center_x in (-.175, .175):
+            base["center"] = [center_x, 0, 0]
+            for shift in ([0, 0, 0], [100, .1, 0]):
+                shifted = {k: [a + b for a, b in zip(v, shift)] for k, v in base.items()}
+                for sample in data["samples"].values():
+                    sample["points_m"] = deepcopy(shifted)
+                with self.subTest(upward_shift=shift, center_x=center_x):
+                    row = only_candidate(data)
+                    self.assertEqual(row["status"], "blocked")
+                    self.assertEqual(row["gravity"][0]["reaction_n"], 0)
+                    self.assertEqual(row["gravity"][0]["reason"], "no_inward_pull")
 
     def test_load_can_hang_then_press(self):
         data = fixture()
@@ -254,6 +333,92 @@ class FitTests(unittest.TestCase):
         data["samples"]["down"]["points_m"]["fastener"][0] = 5
         self.assertIsNone(fit.fit_matrix(data)["largest_step"])
 
+    def test_same_named_animations_cannot_combine_into_a_feasible_pose(self):
+        builder = GlbBuilder()
+        pos = builder.accessor("f", [0, 0, 0, 0, 0, .004], "VEC3", 5126, count=2)
+        times = builder.accessor("f", [0], "SCALAR", 5126, count=1)
+        still = builder.accessor("f", [0, 0, 0], "VEC3", 5126, count=1)
+        shifted = builder.accessor("f", [0, 0, -.004], "VEC3", 5126, count=1)
+        doc = {
+            "asset": {"version": "2.0"}, "buffers": [{}],
+            "bufferViews": builder.views, "accessors": builder.accessors,
+            "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": pos}}]}],
+            "animations": [
+                {"name": "shift", "samplers": [{"input": times, "output": still}],
+                 "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]},
+                {"name": "shift", "samplers": [{"input": times, "output": shifted}],
+                 "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]},
+            ],
+        }
+        with tempfile.TemporaryDirectory(dir=HERE) as temp:
+            path = Path(temp) / "dup_clips.glb"
+            write_glb(path, doc, bytes(builder.binary))
+            rec0 = pose_samples.sample_pose(path, 0, [0], [0, 1])
+            rec1 = pose_samples.sample_pose(path, 1, [0], [0, 1])
+        self.assertEqual((rec0["animation"], rec0["clip"]), (0, 0))
+        self.assertEqual((rec1["animation"], rec1["clip"]), (1, 1))
+
+        base = {
+            "schema": fit.SCHEMA,
+            "offsets_m": {"original": [0, 0, 0]},
+            "poses": {"p": {"clip": "shift", "time_s": 0}},
+            "regions": {"surface": {"kind": "plane", "origin": "surface", "normal": [0, 0, 1]}},
+            "pairs": {"padding": {"probes": {"tip": 300}, "region": "surface",
+                                  "min_mm": 0, "max_mm": 1, "contact_mm": 1, "min_area_mm2": 100}},
+            "loads": {"payload": {"pair": "padding", "mode": "hang", "mass_kg": 1,
+                                  "max_torque_nm": .1, "anchor": "pivot", "balance": "center"}},
+            "samples": {"p": {"points_m": {"pivot": [0, .2, 0], "center": [0, 0, 0]}}},
+        }
+        # Even if records carry the same ambiguous clip name with different animation
+        # indices, fit_matrix must reject joining them onto one pose.
+        forged0 = dict(rec0, clip="shift")
+        forged1 = dict(rec1, clip="shift")
+        bad = deepcopy(base)
+        bad["tracks"] = [
+            {"record": forged0, "vertices": {"surface": 0}},
+            {"record": forged1, "vertices": {"tip": 1}},
+        ]
+        with self.assertRaisesRegex(ValueError, "animation"):
+            fit.fit_matrix(bad)
+
+        # Explicitly naming both animation index and clip name keeps them separate.
+        separate = deepcopy(base)
+        separate["poses"] = {
+            "p0": {"clip": "shift", "animation": 0, "time_s": 0},
+            "p1": {"clip": "shift", "animation": 1, "time_s": 0},
+        }
+        separate["samples"] = {
+            "p0": {"points_m": {"pivot": [0, .2, 0], "center": [0, 0, 0]}},
+            "p1": {"points_m": {"pivot": [0, .2, 0], "center": [0, 0, 0]}},
+        }
+        separate["tracks"] = [
+            {"record": forged0, "vertices": {"surface": 0, "tip": 1}},
+            {"record": forged1, "vertices": {"surface": 0, "tip": 1}},
+        ]
+        result = fit.fit_matrix(separate)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIsNone(result["largest_step"])
+        self.assertTrue(all(abs(row["min_mm"] - 4) < 1e-6
+                            for row in result["candidates"][0]["measurements"]))
+
+        # Numeric clip indices from pose_samples also stay distinct when joined.
+        numeric = deepcopy(separate)
+        numeric["poses"] = {
+            "p0": {"clip": 0, "time_s": 0},
+            "p1": {"clip": 1, "time_s": 0},
+        }
+        numeric["tracks"] = [
+            {"record": rec0, "vertices": {"surface": 0, "tip": 1}},
+            {"record": rec1, "vertices": {"surface": 0, "tip": 1}},
+        ]
+        self.assertEqual(fit.fit_matrix(numeric)["status"], "blocked")
+        # A numeric clip index that disagrees with its animation index is rejected.
+        mismatched = deepcopy(numeric)
+        mismatched["tracks"][0]["record"] = dict(rec0, animation=1)
+        with self.assertRaisesRegex(ValueError, "animation"):
+            fit.fit_matrix(mismatched)
+
     def test_recorded_regions_are_not_extrapolated(self):
         data = fixture()
         data["regions"]["surface"] = {"kind": "recorded"}
@@ -271,6 +436,55 @@ class FitTests(unittest.TestCase):
         data["samples"]["up"]["measurements"]["padding"]["area_mm2"] = math.inf
         with self.assertRaisesRegex(ValueError, "area_mm2"):
             fit.fit_matrix(data)
+
+    def test_recorded_bearing_rejects_positive_area_outside_contact_band(self):
+        data = fixture()
+        data["regions"]["surface"] = {"kind": "recorded", "origin": "surface", "normal": [0, 0, 1]}
+        del data["pairs"]["padding"]["probes"]
+        data["pairs"]["padding"].update(contact_mm=1, max_mm=5, min_area_mm2=100)
+        data["loads"]["payload"].update(mode="press", max_torque_nm=.001)
+        for sample in data["samples"].values():
+            sample["points_m"]["center"] = [0, 0, .1]
+            sample["measurements"] = {"padding": {"min_mm": 4, "max_mm": 4, "area_mm2": 200}}
+        with self.assertRaisesRegex(ValueError, "area_mm2.*contact"):
+            fit.fit_matrix(data)
+        for sample in data["samples"].values():
+            sample["measurements"]["padding"] = {"min_mm": -4, "max_mm": -2, "area_mm2": 200}
+        with self.assertRaisesRegex(ValueError, "area_mm2.*contact"):
+            fit.fit_matrix(data)
+        # Zero area outside the contact band is valid input and blocks both bearing and press.
+        for sample in data["samples"].values():
+            sample["measurements"]["padding"] = {"min_mm": 4, "max_mm": 4, "area_mm2": 0}
+        row = only_candidate(data)
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["gravity"][0]["reason"], "no_contact")
+
+    def test_inclusive_contact_and_torque_limits_tolerate_world_position_roundoff(self):
+        data = fixture()
+        data["pairs"]["padding"].update(
+            probes={"tip": 300}, min_mm=0, max_mm=1, contact_mm=1, min_area_mm2=250
+        )
+        base = {
+            "surface": [0, 0, 0], "tip": [0, 0, .001], "pivot": [0, .2, 0],
+            "center": [0, 0, .1], "fastener": [0, .03, 0], "seat": [0, 0, 0],
+        }
+        data["loads"]["payload"].update(mode="press", max_torque_nm=0)
+        for shift in ([0, 0, 0], [0, 0, .1], [100, -50, .1]):
+            shifted = {k: [a + b for a, b in zip(v, shift)] for k, v in base.items()}
+            for sample in data["samples"].values():
+                sample["points_m"] = deepcopy(shifted)
+            with self.subTest(shift=shift):
+                row = only_candidate(data)
+                self.assertEqual(row["status"], "feasible")
+                padding = next(m for m in row["measurements"] if m["pair"] == "padding")
+                self.assertEqual(padding["area_mm2"], 300)
+                self.assertEqual(padding["violations"], [])
+                self.assertIsNone(row["gravity"][0]["reason"])
+        # A genuine 0.001 mm violation past 1 mm still blocks.
+        for sample in data["samples"].values():
+            sample["points_m"] = deepcopy(base)
+            sample["points_m"]["tip"][2] = .001001
+        self.assertEqual(only_candidate(data)["status"], "blocked")
 
     def test_invalid_fields_are_named(self):
         cases = [

@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from itertools import combinations
 import json
 import math
@@ -39,7 +40,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blender"))
-from kit_geometry import IDENTITY, mul, scene  # noqa: E402
+from kit_geometry import IDENTITY, matrix, scene  # noqa: E402
 from validate_glb import Validator, parse_glb_bytes  # noqa: E402
 
 Vec3 = tuple[float, float, float]
@@ -305,6 +306,49 @@ def _affine(transform):
     return m, det
 
 
+def _linear(m: Sequence[float]) -> Matrix3:
+    return tuple(m[i:12:4] for i in range(3))
+
+
+def _from_linear(m: Matrix3) -> tuple[float, ...]:
+    return (
+        m[0][0], m[1][0], m[2][0], 0.0,
+        m[0][1], m[1][1], m[2][1], 0.0,
+        m[0][2], m[1][2], m[2][2], 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+
+
+def _mat3_mul(a: Matrix3, b: Matrix3) -> Matrix3:
+    return tuple(
+        tuple(_dot(row, (b[0][j], b[1][j], b[2][j])) for j in range(3))
+        for row in a
+    )
+
+
+def _mat3_vec(m: Matrix3, v: Vec3) -> Vec3:
+    return tuple(_dot(row, v) for row in m)
+
+
+def _hierarchy(nodes, parent, active):
+    """Preserve per-level hierarchy translation terms without rounding them together."""
+    linear: dict[int, Matrix3] = {}
+    terms: dict[int, tuple[Vec3, ...]] = {}
+    for i in active:
+        local = matrix(nodes[i])
+        l_local = _linear(local)
+        t_local = local[12:15]
+        if i in parent:
+            p = parent[i]
+            linear[i] = _mat3_mul(linear[p], l_local)
+            step = _mat3_vec(linear[p], t_local)
+            terms[i] = (*terms[p], step) if any(step) else terms[p]
+        else:
+            linear[i] = l_local
+            terms[i] = (t_local,) if any(t_local) else ()
+    return linear, terms
+
+
 def solid_mass(
     vertices: Iterable[Sequence[float]],
     triangles: Iterable[Sequence[int]],
@@ -320,14 +364,14 @@ def solid_mass(
     follows kit_geometry.matrix, including translation in metres. Scale and shear
     are allowed. Reflections would reverse the winding and are refused.
     """
-    properties, _, _ = _measure(
+    properties, _, _, _ = _measure(
         vertices, triangles, density_kg_m3, metres_per_unit, transform, frame
     )
     return properties
 
 
 def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, frame, warnings=(),
-             *, translation=ZERO, assembly_origin=None):
+             *, translations=(ZERO,), assembly_origin=None):
     density = _positive(density_kg_m3, "density_kg_m3")
     scale = _positive(metres_per_unit, "metres_per_unit")
     if not isinstance(frame, str) or not frame.strip():
@@ -352,19 +396,20 @@ def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, fra
         raise ValueError("triangles overflowed the volume or first moment sum") from error
     volume = _positive(volume * det, "volume_m3")
     mass = _positive(density * volume, "mass_kg")
-    linear = tuple(m[i:12:4] for i in range(3))
+    linear = _linear(m)
     try:
         terms = tuple(
-            (translation[i], m[i + 12], _dot(row, origin), _dot(row, offset))
+            (*(t[i] for t in translations), m[i + 12], _dot(row, origin), _dot(row, offset))
             for i, row in enumerate(linear)
         )
         center = tuple(map(math.fsum, terms))
-        # Use the first part's rounded center as a nearby shared origin. Include
-        # its rounding residual, just like every other part's, in the local sums.
+        # Retain exact additive translation terms for the shared origin so large
+        # parent or placement offsets cancel before rounding.
         if assembly_origin is None:
-            assembly_origin = center
+            assembly_origin = terms
         relative = tuple(
-            math.fsum((*values, -base)) for values, base in zip(terms, assembly_origin)
+            math.fsum((*values, *(-x for x in base)))
+            for values, base in zip(terms, assembly_origin)
         )
     except (ValueError, OverflowError) as error:
         raise ValueError("transform overflowed center_m") from error
@@ -373,12 +418,12 @@ def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, fra
     first_mass = _vector(tuple(x * mass for x in center), 3, "first_moment_kg_m")
     centered = [_sub(v, offset) for v in local]
     inertia, surface = _inertia(centered, faces, linear, density, det)
-    _check_intersections(surface)
+    _check_intersections(local, faces)
     properties = MassProperties(
         frame, volume, mass, center, first_volume, first_mass,
         inertia, *_principal(inertia), warnings,
     )
-    return properties, surface, relative
+    return properties, surface, relative, terms
 
 
 def _bounds(points):
@@ -391,65 +436,99 @@ def _edges(triangle):
     return (a, b), (b, c), (c, a)
 
 
-def _segment_hit(p, q, triangle, normal, eps):
-    """Clip a segment against the triangle plane and its three edge half-planes."""
-    dp = _dot(normal, _sub(p, triangle[0]))
-    dq = _dot(normal, _sub(q, triangle[0]))
-    if min(dp, dq) > eps or max(dp, dq) < -eps:
+def _qvec(v: Vec3) -> tuple[Fraction, Fraction, Fraction]:
+    return Fraction(v[0]), Fraction(v[1]), Fraction(v[2])
+
+
+def _segment_hit_exact(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool:
+    """Exact rational segment-triangle intersection predicate."""
+    qp, qq, qa, qb, qc = map(_qvec, (p, q, a, b, c))
+    normal = _cross(_sub(qb, qa), _sub(qc, qa))
+    dp = _dot(normal, _sub(qp, qa))
+    dq = _dot(normal, _sub(qq, qa))
+    if (dp > 0 and dq > 0) or (dp < 0 and dq < 0):
         return False
-    if max(abs(dp), abs(dq)) > eps:
-        # A transverse segment has only one candidate. For coplanar
-        # segments retain the whole interval, including either endpoint.
-        t = min(1.0, max(0.0, dp / (dp - dq)))
-        p = q = tuple(x + t * (y - x) for x, y in zip(p, q))
-    lo, hi = 0.0, 1.0
-    for a, b in _edges(triangle):
-        inward = _cross(normal, _sub(b, a))
-        limit = -eps * math.hypot(*inward)
-        x, y = _dot(inward, _sub(p, a)), _dot(inward, _sub(q, a))
-        if max(x, y) < limit:
+    if dp != dq:
+        t = dp / (dp - dq)
+        hit = tuple(u + t * (v - u) for u, v in zip(qp, qq))
+        for u, v in ((qa, qb), (qb, qc), (qc, qa)):
+            if _dot(_cross(normal, _sub(v, u)), _sub(hit, u)) < 0:
+                return False
+        return True
+    lo, hi = Fraction(0), Fraction(1)
+    for u, v in ((qa, qb), (qb, qc), (qc, qa)):
+        inward = _cross(normal, _sub(v, u))
+        x = _dot(inward, _sub(qp, u))
+        y = _dot(inward, _sub(qq, u))
+        if x < 0 and y < 0:
             return False
-        if x < limit:
-            lo = max(lo, (x - limit) / (x - y))
-        elif y < limit:
-            hi = min(hi, (x - limit) / (x - y))
+        if x < 0:
+            lo = max(lo, x / (x - y))
+        elif y < 0:
+            hi = min(hi, x / (x - y))
     return lo <= hi
 
 
-def _intersects(a, b, na, nb, eps):
-    shared = [p for p in a if p in b]
+def _segment_hit(p: Vec3, q: Vec3, triangle: Triangle, raw_normal: Vec3, area_scale: float) -> bool:
+    """Reject clearly separated segments in float, then decide borderline cases exactly."""
+    a, b, c = triangle
+    pa, qa = _sub(p, a), _sub(q, a)
+    dp, dq = _dot(raw_normal, pa), _dot(raw_normal, qa)
+    err_p = area_scale * math.hypot(*pa) * 1e-12
+    err_q = area_scale * math.hypot(*qa) * 1e-12
+    if err_p > 0 and err_q > 0 and ((dp > err_p and dq > err_q) or (dp < -err_p and dq < -err_q)):
+        return False
+    return _segment_hit_exact(p, q, a, b, c)
+
+
+def _intersects(
+    points: list[Vec3], fa: Face, fb: Face,
+    na: Vec3, nb: Vec3, scale_a: float, scale_b: float,
+) -> bool:
+    shared = [v for v in fa if v in fb]
     if len(shared) == 2:
         # Oriented neighbours can intersect off their common edge only if
         # folded back onto the same side of the edge in the same plane.
-        other = next(p for p in b if p not in shared)
-        return _dot(na, nb) < 0 and abs(_dot(na, _sub(other, shared[0]))) <= eps
+        bound = scale_a * scale_b * 1e-12
+        if bound > 0 and _dot(na, nb) > bound:
+            return False
+        qa, qb, qc = (_qvec(points[v]) for v in fa)
+        qd, qe, qf = (_qvec(points[v]) for v in fb)
+        ena = _cross(_sub(qb, qa), _sub(qc, qa))
+        enb = _cross(_sub(qe, qd), _sub(qf, qd))
+        if _dot(ena, enb) >= 0:
+            return False
+        other = _qvec(points[next(v for v in fb if v not in shared)])
+        return _dot(ena, _sub(other, _qvec(points[shared[0]]))) == 0
+    ta = (points[fa[0]], points[fa[1]], points[fa[2]])
+    tb = (points[fb[0]], points[fb[1]], points[fb[2]])
     # With a shared vertex a crossing must reach an opposite edge.
     return any(
-        _segment_hit(p, q, target, normal, eps)
-        for source, target, normal in ((a, b, nb), (b, a, na))
-        for p, q in _edges(source) if p not in shared and q not in shared
+        _segment_hit(points[u], points[v], target, normal, area_scale)
+        for source, target, normal, area_scale in ((fa, tb, nb, scale_b), (fb, ta, na, scale_a))
+        for u, v in _edges(source) if u not in shared and v not in shared
     )
 
 
-def _check_intersections(surface: list[Triangle]) -> None:
-    """Sweep triangle bounds on the longest axis and refuse the first crossing."""
-    boxes = [_bounds(t) for t in surface]
-    normals = [
-        _unit(_cross(_sub(b, a), _sub(c, a)), "triangle normal") for a, b, c in surface
-    ]
+def _check_intersections(points: list[Vec3], faces: list[Face]) -> None:
+    """Sweep untransformed local triangle bounds and refuse the first crossing."""
+    tris = [(points[a], points[b], points[c]) for a, b, c in faces]
+    boxes = [_bounds(t) for t in tris]
+    normals = [_cross(_sub(b, a), _sub(c, a)) for a, b, c in tris]
+    scales = [math.hypot(*_sub(b, a)) * math.hypot(*_sub(c, a)) for a, b, c in tris]
     lo, hi = _bounds(p for box in boxes for p in box)
     span = _sub(hi, lo)
     axis = max(range(3), key=span.__getitem__)
-    eps = span[axis] * 1e-12
     active = []
-    for i in sorted(range(len(surface)), key=lambda i: boxes[i][0][axis]):
+    for i in sorted(range(len(faces)), key=lambda i: boxes[i][0][axis]):
         low, high = boxes[i]
         active = [j for j in active if boxes[j][1][axis] >= low[axis]]
         for j in active:
             start, end = boxes[j]
             if any(end[k] < low[k] or high[k] < start[k] for k in range(3)):
                 continue
-            if _intersects(surface[i], surface[j], normals[i], normals[j], eps):
+            if _intersects(points, faces[i], faces[j],
+                           normals[i], normals[j], scales[i], scales[j]):
                 raise ValueError(f"surface self-intersection at triangles[{j}] and triangles[{i}]")
         active.append(i)
 
@@ -580,14 +659,21 @@ def _geometry(reader: Validator, node: dict):
     return vertices, faces, warnings
 
 
-def _combine(local: list[tuple[float, Vec3, Matrix3]], origin: Vec3, grip: Vec3):
+def _combine(
+    local: list[tuple[float, Vec3, Matrix3]],
+    origin_terms: tuple[tuple[float, ...], ...],
+    grip_terms: tuple[tuple[float, ...], ...],
+):
     mass = _positive(math.fsum(m for m, _, _ in local), "mass_kg")
     offset = tuple(
         math.fsum((m / mass) * p[i] for m, p, _ in local)
         for i in range(3)
     )
-    center = tuple(x + d for x, d in zip(origin, offset))
-    arm = tuple(math.fsum((x, d, -g)) for x, d, g in zip(origin, offset, grip))
+    center = _vector(tuple(math.fsum((*xs, d)) for xs, d in zip(origin_terms, offset)), 3, "center_m")
+    arm = tuple(
+        math.fsum((*xs, d, *(-g for g in gs)))
+        for xs, d, gs in zip(origin_terms, offset, grip_terms)
+    )
     offsets = [(m, _sub(p, offset), tensor) for m, p, tensor in local]
 
     def entry(i, j):
@@ -655,15 +741,20 @@ def item_mass(
     reader = Validator(path, doc, binary)
     try:
         nodes = doc["nodes"]
-        _, world = scene(doc)
+        parent, world = scene(doc)
+        node_linear, node_terms = _hierarchy(nodes, parent, world)
     except (KeyError, IndexError, TypeError, AttributeError) as error:
         raise ValueError(f"invalid GLB scene ({error})") from error
     if grip_node is not None:
-        grip_m = world[_node_index(nodes, world, grip_node)][12:15]
-    grip = _vector(grip_m, 3, "grip_m")
+        grip_index = _node_index(nodes, world, grip_node)
+        grip_terms = tuple(tuple(t[i] for t in node_terms[grip_index]) for i in range(3))
+        grip = _vector(tuple(map(math.fsum, grip_terms)), 3, "grip_m")
+    else:
+        grip = _vector(grip_m, 3, "grip_m")
+        grip_terms = tuple((x,) for x in grip)
 
     measured, surfaces, warnings, local = [], [], [], []
-    origin = None
+    origin_terms = None
     for i, record in enumerate(parts):
         if not isinstance(record, dict) or record.keys() - {"node", "material", "transform"}:
             raise ValueError(f"parts[{i}] needs node, material and optional transform")
@@ -678,17 +769,22 @@ def item_mass(
         try:
             transform, _ = _affine(record.get("transform", IDENTITY))
             vertices, faces, notices = _geometry(reader, node)
-            # Defer the placement translation so matrix multiplication cannot
-            # round away a small node translation before the common origin cancels.
-            placed = mul((*transform[:12], *ZERO, 1), world[index])
-            props, surface, relative = _measure(
+            # Defer both placement and hierarchy translations so large parent or
+            # placement offsets cannot round away small child offsets before cancellation.
+            t_linear = _linear(transform)
+            placed = _from_linear(_mat3_mul(t_linear, node_linear[index]))
+            part_terms = (
+                transform[12:15],
+                *(_mat3_vec(t_linear, step) for step in node_terms[index]),
+            )
+            props, surface, relative, terms = _measure(
                 vertices, faces, density, 1.0, placed, frame, notices,
-                translation=transform[12:15], assembly_origin=origin,
+                translations=part_terms, assembly_origin=origin_terms,
             )
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
             raise ValueError(f"{label}: {error}") from error
-        if origin is None:
-            origin = props.center_m
+        if origin_terms is None:
+            origin_terms = terms
         local.append((props.mass_kg, relative, props.inertia_kg_m2))
         measured.append(Part(index, name, material, density, props))
         surfaces.append(_place(label, surface, relative))
@@ -698,8 +794,12 @@ def item_mass(
         warning = _overlap_warning(a, b, threshold)
         if warning:
             warnings.append(warning)
-    local.extend((p.mass_kg, _sub(p.position_m, origin), (ZERO, ZERO, ZERO)) for p in points)
-    mass, center, tensor, arm = _combine(local, origin, grip)
+    local.extend((
+        p.mass_kg,
+        tuple(math.fsum((p.position_m[i], *(-x for x in origin_terms[i]))) for i in range(3)),
+        (ZERO, ZERO, ZERO),
+    ) for p in points)
+    mass, center, tensor, arm = _combine(local, origin_terms, grip_terms)
     perpendicular = _cross(arm, axis)
     swing = _dot(axis, tuple(_dot(row, axis) for row in tensor))
     swing += mass * _dot(perpendicular, perpendicular)
@@ -740,7 +840,7 @@ def main() -> None:
         else:
             result = solid_mass(**part)
         output = json.dumps(asdict(result), allow_nan=False)
-    except (OSError, TypeError, ValueError, OverflowError) as error:
+    except (OSError, TypeError, ValueError, OverflowError, RecursionError) as error:
         parser.error(f"{args.part}: {error}")
     print(output)
 

@@ -334,6 +334,48 @@ class PoseSamplesTest(unittest.TestCase):
             self.assertEqual(self.sample(vertices=[1])["samples"][0]["points"][0]["world_m"],
                              [2, 0, 0])
 
+    def test_repeated_implicit_morph_targets_reuse_one_expansion(self):
+        self.doc["accessors"].append({"componentType": 5126, "count": 3, "type": "VEC3"})
+        implicit = len(self.doc["accessors"]) - 1
+        primitive = self.doc["meshes"][0]["primitives"][0]
+        primitive["targets"] = [{"POSITION": implicit} for _ in range(128)]
+        write_glb(self.path, self.doc, self.binary)
+        with (
+            patch.object(pose_samples, "MAX_EXPANDED_ROWS", 3, create=True),
+            patch.object(pose_samples, "_expanded", wraps=pose_samples._expanded) as expand,
+        ):
+            sampler = pose_samples.PoseSampler(self.path, vertex_ids=[0])
+            self.assertEqual(expand.call_count, 1)
+            self.assertEqual(len({id(rows) for rows in sampler.deltas.values()}), 1)
+            point, = sampler.sample("move", [0.5])["samples"][0]["points"]
+            self.assertEqual(point["world_m"], [2, 0, 0])
+
+    def test_aggregate_accessor_budget_bounds_distinct_implicit_and_dense_accessors(self):
+        # Two distinct implicit morph accessors individually fit in 4 rows,
+        # but together require 6 > 4 rows.
+        first = len(self.doc["accessors"])
+        self.doc["accessors"].extend([
+            {"componentType": 5126, "count": 3, "type": "VEC3"},
+            {"componentType": 5126, "count": 3, "type": "VEC3"},
+        ])
+        primitive = self.doc["meshes"][0]["primitives"][0]
+        primitive["targets"] = [{"POSITION": first}, {"POSITION": first + 1}]
+        with patch.object(pose_samples, "MAX_EXPANDED_ROWS", 4, create=True):
+            with self.assertRaisesRegex(GlbError, r"targets\[1\].POSITION.*expansion limit"):
+                self.sample(vertices=[0])
+        # Distinct dense accessors aliasing the same bufferView also share one total file budget.
+        self.doc, self.binary = fixture()
+        pos_copy = copy.deepcopy(self.doc["accessors"][0])
+        first = len(self.doc["accessors"])
+        self.doc["accessors"].extend(copy.deepcopy(pos_copy) for _ in range(4))
+        self.doc["meshes"][0]["primitives"][0]["targets"] = [
+            {"POSITION": first + i} for i in range(4)
+        ]
+        # POSITION (9 lanes) + 3 targets (27 lanes) = 36 > 30 lanes.
+        with patch.object(pose_samples, "MAX_DECODED_LANES", 30, create=True):
+            with self.assertRaisesRegex(GlbError, r"targets\[2\].POSITION.*limit"):
+                self.sample(vertices=[0])
+
     def test_sparse_metadata_checked_before_base_decode(self):
         self.doc["accessors"][0]["sparse"] = {"count": 4}
         with (
@@ -352,6 +394,10 @@ class PoseSamplesTest(unittest.TestCase):
         self.doc["animations"].append(copy.deepcopy(animation))
         with self.assertRaisesRegex(GlbError, "move.*found 2"):
             self.sample()
+        first = self.sample(clip=0)
+        second = self.sample(clip=1)
+        self.assertEqual((first["animation"], first["clip"]), (0, 0))
+        self.assertEqual((second["animation"], second["clip"]), (1, 1))
         self.doc["animations"].pop()
         animation["channels"].append(copy.deepcopy(animation["channels"][0]))
         with self.assertRaisesRegex(GlbError, r"channels\[1\].*duplicate translation"):
@@ -531,6 +577,48 @@ class PoseSamplesTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(GlbError, "EXT_mesh_gpu_instancing.*unit rotation"):
             self.sample()
+
+    def test_byte_quantized_rotations_accepted_and_normalized(self):
+        # Signed normalized byte quarter-turn (0, 0, 90, 90) has squared norm ~1.004402.
+        # 1. Animation rotation keys
+        builder = extend(self.doc, self.binary)
+        anim_rot = builder.accessor(
+            "b", [0, 0, 0, 127, 0, 0, 90, 90], "VEC4", 5120, count=2, normalized=True
+        )
+        self.binary = bytes(builder.binary)
+        animation = self.doc["animations"][0]
+        animation["channels"][0]["target"]["path"] = "rotation"
+        animation["samplers"][0]["output"] = anim_rot
+        point, = self.sample(times=[1], vertices=[1])["samples"][0]["points"]
+        # Node 0 has translation [10, 0, 0], parent node 1 has [1, 0, 0];
+        # vertex 1 is (1, 0, 0), rotated +90 deg around Z -> (0, 1, 0) + (11, 0, 0).
+        for actual, want in zip(point["world_m"], (11.0, 1.0, 0.0), strict=True):
+            self.assertAlmostEqual(actual, want, places=6)
+
+        # 2. Rigid GPU instance rotation
+        self.doc, self.binary = fixture()
+        builder = extend(self.doc, self.binary)
+        inst_rot = builder.accessor("b", [0, 0, 90, 90], "VEC4", 5120, count=1, normalized=True)
+        bad_rot = builder.accessor("b", [0, 0, 91, 91], "VEC4", 5120, count=1, normalized=True)
+        self.binary = bytes(builder.binary)
+        self.doc["nodes"][0]["extensions"] = {
+            "EXT_mesh_gpu_instancing": {"attributes": {"ROTATION": inst_rot}}
+        }
+        point, = self.sample(times=[0], vertices=[1])["samples"][0]["points"]
+        # At t=0 animated translation is (0, 0, 0), parent is (1, 0, 0), rotated (1, 0, 0) -> (1, 1, 0).
+        for actual, want in zip(point["world_m"], (1.0, 1.0, 0.0), strict=True):
+            self.assertAlmostEqual(actual, want, places=6)
+
+        # Out-of-quantization-band byte rotation is still rejected.
+        self.doc["nodes"][0]["extensions"]["EXT_mesh_gpu_instancing"]["attributes"]["ROTATION"] = bad_rot
+        with self.assertRaisesRegex(GlbError, "EXT_mesh_gpu_instancing.*unit rotation"):
+            self.sample(times=[0], vertices=[1])
+        # The same squared norm stored as unquantized float is still rejected.
+        float_bad = builder.accessor("f", [0, 0, 90 / 127, 90 / 127], "VEC4", 5126, count=1)
+        self.binary = bytes(builder.binary)
+        self.doc["nodes"][0]["extensions"]["EXT_mesh_gpu_instancing"]["attributes"]["ROTATION"] = float_bad
+        with self.assertRaisesRegex(GlbError, "EXT_mesh_gpu_instancing.*unit rotation"):
+            self.sample(times=[0], vertices=[1])
 
     def test_choose_gpu_instance_and_reject_matrix_animation(self):
         child = self.doc["nodes"][0]
