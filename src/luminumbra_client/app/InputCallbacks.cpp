@@ -12,6 +12,7 @@
 #include "core/RuntimeScenarioConfig.h" // window-mode helpers
 #include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
+#include "input/PlayerKeyScopes.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "player/BodyCapture.h"
 #include "player/LocalBodyHost.h"

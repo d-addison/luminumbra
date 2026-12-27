@@ -16,6 +16,7 @@
 #include "debug/DeveloperConsole.h"
 #include "input/GamepadGate.h"
 #include "input/GamepadInput.h"
+#include "input/PlayerKeyScopes.h"
 #include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/core/SystemConfig.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -84,6 +85,7 @@ protected:
         initial.control_epoch = 1;
         player_ = std::make_unique<Client::LocalBodyHost>(*camera_, initial);
 
+        console_.Initialize({});
         bindings_.app = &app_;
         bindings_.router = &router_;
         bindings_.developerConsole = &console_;
@@ -326,8 +328,8 @@ TEST_F(PlayerChoicesTest, DamagedBindingsAreRepairedBeforeEditingAndSwapsSurvive
     EXPECT_EQ(Client::ResolvePlayerKeys(config_), keys);
     EXPECT_EQ(Client::ResolveMouseButtons(config_), mouse);
     bridge_.BeginRebind("Aim");
-    Key(GLFW_KEY_F9);
-    EXPECT_EQ(player_->key(InputAction::Aim), GLFW_KEY_F9);
+    Key(GLFW_KEY_F12);
+    EXPECT_EQ(player_->key(InputAction::Aim), GLFW_KEY_F12);
     EXPECT_EQ(player_->key(InputAction::Reload), GLFW_KEY_4);
     EXPECT_EQ(BindMouseButton(config_, InputAction::Jump, Client::kNoMouseButton), "");
     EXPECT_EQ(Client::ResolveMouseButtons(config_)[At(InputAction::Crouch)],
@@ -369,6 +371,15 @@ TEST_F(PlayerChoicesTest, BindingStatusKeepsKeyboardAndMouseWarningsAlongsideRep
 }
 
 TEST_F(PlayerChoicesTest, ShutterCannotTakeAscentButCanShareASeparateJumpKey) {
+    EXPECT_EQ(PlayerKeyScopes(Client::kInputActionDefs[At(InputAction::Jump)]),
+              static_cast<unsigned>(Client::Debug::Gameplay));
+    EXPECT_EQ(PlayerKeyScopes(Client::kInputActionDefs[At(InputAction::Screenshot)]),
+              static_cast<unsigned>(Client::Debug::FreeCamera));
+    EXPECT_EQ(PlayerKeyScopes(Client::kInputActionDefs[At(InputAction::NoclipUp)]),
+              static_cast<unsigned>(Client::Debug::Gameplay) |
+                  static_cast<unsigned>(Client::Debug::FreeCamera));
+    EXPECT_EQ(PlayerKeyScopes(Client::kInputActionDefs[At(InputAction::ToggleNoclip)]), 0u);
+
     bridge_.BeginRebind("Screenshot");
     Key(GLFW_KEY_SPACE);
     EXPECT_NE(app_.hud.rebindStatus.find("swim or fly up"), std::string::npos);
@@ -378,17 +389,44 @@ TEST_F(PlayerChoicesTest, ShutterCannotTakeAscentButCanShareASeparateJumpKey) {
     EXPECT_FALSE(config_.user().keybinds.contains("Screenshot"));
     EXPECT_EQ(Client::ResolvePlayerKeys(config_)[At(InputAction::Screenshot)], GLFW_KEY_ENTER);
 
+    // Live developer bindings reserve F8 (client.settings) across gameplay and free camera.
     bridge_.BeginRebind("NoclipUp");
     Key(GLFW_KEY_F8);
+    EXPECT_NE(app_.hud.rebindStatus.find("developer shortcut"), std::string::npos);
+    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_SPACE);
+    EXPECT_FALSE(config_.user().keybinds.contains("NoclipUp"));
+
+    bridge_.BeginRebind("Screenshot");
+    Key(GLFW_KEY_F8);
+    EXPECT_NE(app_.hud.rebindStatus.find("developer shortcut"), std::string::npos);
+    EXPECT_EQ(player_->key(InputAction::Screenshot), GLFW_KEY_ENTER);
+
+    // Scope-specific developer bindings block only overlapping scopes.
+    bridge_.BeginRebind("Screenshot");
+    Key(GLFW_KEY_BACKSLASH);
+    EXPECT_NE(app_.hud.rebindStatus.find("developer shortcut"), std::string::npos);
+    EXPECT_EQ(player_->key(InputAction::Screenshot), GLFW_KEY_ENTER);
+    bridge_.BeginRebind("NoclipUp");
+    Key(GLFW_KEY_LEFT_BRACKET);
+    EXPECT_NE(app_.hud.rebindStatus.find("developer shortcut"), std::string::npos);
+    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_SPACE);
+    bridge_.BeginRebind("Screenshot");
+    Key(GLFW_KEY_LEFT_BRACKET);
+    EXPECT_TRUE(app_.hud.rebindStatus.empty());
+    EXPECT_EQ(player_->key(InputAction::Screenshot), GLFW_KEY_LEFT_BRACKET);
+
+    bridge_.BeginRebind("NoclipUp");
+    Key(GLFW_KEY_F12);
+    EXPECT_TRUE(app_.hud.rebindStatus.empty());
     bridge_.BeginRebind("Screenshot");
     Key(GLFW_KEY_SPACE);
     EXPECT_TRUE(app_.hud.rebindStatus.empty());
-    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_F8);
+    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_F12);
     EXPECT_EQ(player_->key(InputAction::Screenshot), player_->key(InputAction::Jump));
     bridge_.BeginRebind("NoclipUp");
     Key(GLFW_KEY_SPACE);
     EXPECT_NE(app_.hud.rebindStatus.find("screenshot"), std::string::npos);
-    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_F8);
+    EXPECT_EQ(player_->key(InputAction::NoclipUp), GLFW_KEY_F12);
 }
 
 TEST(PlayerChoicesRules, EveryKeyPairAgreesAcrossCaptureLoadingAndSettings) {
@@ -480,8 +518,8 @@ TEST_F(PlayerChoicesTest, NonPrintingKeysHaveReadableLabels) {
     EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_KP_ENTER), "Keypad Enter");
     EXPECT_EQ(KeyDisplayLabel(GLFW_KEY_KP_3), "Keypad 3");
     bridge_.BeginRebind("Interact");
-    Key(GLFW_KEY_F8);
-    EXPECT_EQ(ActionPrompt(app_.hud, *player_, InputAction::Interact), "F8");
+    Key(GLFW_KEY_F12);
+    EXPECT_EQ(ActionPrompt(app_.hud, *player_, InputAction::Interact), "F12");
 }
 
 TEST_F(PlayerChoicesTest, AMouseButtonInUseIsRefusedAndNamed) {
@@ -632,7 +670,7 @@ TEST_F(PlayerChoicesTest, WorldAndPauseTransitionsDisarmCaptures) {
     SetGameState(window_, states, GameState::MAIN_MENU);
     EXPECT_EQ(router_.NavigationOwner(), InputOwner::RmlUi);
     EXPECT_EQ(app_.hud.rebindCaptureAction, -1);
-    Key(GLFW_KEY_F8);
+    Key(GLFW_KEY_F12);
     EXPECT_TRUE(config_.user().keybinds.empty());
     EXPECT_TRUE(config_.user().pad_binds.empty());
 }

@@ -57,20 +57,87 @@ void BodyCapture::SetTarget(std::optional<body::BodyKey> target,
     m_seat = seat;
 }
 
+void BodyCapture::CancelThrow(std::uint32_t sequence, std::uint32_t host_charge) {
+    constexpr std::size_t kMaxCancelledThrows = 64;
+    if (sequence != 0 && std::find(m_cancelledThrows.begin(), m_cancelledThrows.end(), sequence) ==
+                             m_cancelledThrows.end()) {
+        if (m_cancelledThrows.size() == kMaxCancelledThrows)
+            m_cancelledThrows.erase(m_cancelledThrows.begin());
+        m_cancelledThrows.push_back(sequence);
+    }
+    if (host_charge != 0 &&
+        std::find(m_cancelledHostCharges.begin(), m_cancelledHostCharges.end(), host_charge) ==
+            m_cancelledHostCharges.end()) {
+        if (m_cancelledHostCharges.size() == kMaxCancelledThrows)
+            m_cancelledHostCharges.erase(m_cancelledHostCharges.begin());
+        m_cancelledHostCharges.push_back(host_charge);
+    }
+}
+
 void BodyCapture::SetHands(const BodyHandsView& hands) {
     // A visited host answers later. Ask again only when the answer is long overdue.
     constexpr int kRetryTicks = 30;
     m_hands = hands;
-    if (!m_config.tap_hands || !hands.holding || !hands.charge)
+    if (!m_config.tap_hands)
         return;
+
+    const auto grab_index = static_cast<std::size_t>(InputAction::Grab);
+    if (m_open[grab_index] && m_open[grab_index]->device) {
+        if (m_confirmedGrab != 0) {
+            if (!hands.holding || hands.grab != m_confirmedGrab) {
+                m_open[grab_index]->device.reset();
+                m_confirmedGrab = 0;
+            }
+        } else if (hands.holding && hands.grab != 0) {
+            const std::uint32_t local_grab = hands.local_grab.value_or(hands.grab);
+            if (local_grab == m_open[grab_index]->sequence) {
+                m_confirmedGrab = hands.grab;
+            } else {
+                m_open[grab_index]->device.reset();
+            }
+        }
+    }
+
+    if (m_endedCharge != 0 && (!hands.holding || hands.charge != m_endedCharge)) {
+        std::erase(m_cancelledHostCharges, m_endedCharge);
+        if (m_endedLocalCharge != 0)
+            std::erase(m_cancelledThrows, m_endedLocalCharge);
+        m_endedCharge = 0;
+        m_endedLocalCharge = 0;
+        m_endedTicks = 0;
+    }
+
+    if (!hands.holding || !hands.charge)
+        return;
+
+    const std::uint32_t local_charge = hands.local_charge.value_or(hands.charge);
+    if (m_heldThrow && m_heldThrow->host_charge == 0 && local_charge != 0 &&
+        m_heldThrow->sequence == local_charge) {
+        m_heldThrow->host_charge = hands.charge;
+    }
+
     if (m_endedCharge == hands.charge && ++m_endedTicks < kRetryTicks)
         return;
-    if (m_active.test(static_cast<std::size_t>(InputAction::Throw)) && !m_dropThrow)
+
+    const bool cancelled =
+        std::find(m_cancelledHostCharges.begin(), m_cancelledHostCharges.end(), hands.charge) !=
+            m_cancelledHostCharges.end() ||
+        (local_charge != 0 &&
+         (local_charge <= m_cancelThrowsThrough ||
+          std::find(m_cancelledThrows.begin(), m_cancelledThrows.end(), local_charge) !=
+              m_cancelledThrows.end()));
+    const bool active_throw =
+        m_active.test(static_cast<std::size_t>(InputAction::Throw)) && m_heldThrow &&
+        ((m_heldThrow->host_charge != 0 && m_heldThrow->host_charge == hands.charge) ||
+         (local_charge != 0 && m_heldThrow->sequence == local_charge));
+    if (active_throw && !cancelled)
         return;
+
     m_endedCharge = hands.charge;
+    m_endedLocalCharge = local_charge;
     m_endedTicks = 0;
     EmitHand(InputAction::Throw,
-             m_dropThrow ? body::HandVerb::CancelCharge : body::HandVerb::Release,
+             cancelled ? body::HandVerb::CancelCharge : body::HandVerb::Release,
              hands.charge);
 }
 
@@ -236,8 +303,6 @@ void BodyCapture::Update(InputDevice source, const BodyActionSet& pressed) {
             if (pressed.test(i))
                 PressGrab(motion, source);
         } else if (!spec->hold) {
-            if (action == InputAction::Throw && pressed.test(i))
-                m_dropThrow = false;
             if (pressed.test(i))
                 EmitDown(action, motion, source);
         } else if (next.test(i) && !m_active.test(i)) {
@@ -247,6 +312,10 @@ void BodyCapture::Update(InputDevice source, const BodyActionSet& pressed) {
         }
     }
     m_active = next;
+    if (m_heldThrow &&
+        !m_latch.OwnedBy(m_heldThrow->device).test(static_cast<std::size_t>(InputAction::Throw))) {
+        m_heldThrow.reset();
+    }
 }
 
 void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion, InputDevice source) {
@@ -281,8 +350,15 @@ void BodyCapture::EmitDown(InputAction action, const BodyMotion& motion, InputDe
     m_queue.push_back({*edge, action});
     if (spec->channel != body::VerbChannel::Control)
         m_lastDown = edge->sequence;
-    if (spec->hold)
-        m_open[static_cast<std::size_t>(action)] = source;
+    if (spec->hold) {
+        m_open[static_cast<std::size_t>(action)] = OpenHold{source, edge->sequence};
+        if (action == InputAction::Grab)
+            m_confirmedGrab = 0;
+    }
+    if (action == InputAction::Throw && !m_heldThrow &&
+        m_latch.OwnedBy(source).test(static_cast<std::size_t>(InputAction::Throw))) {
+        m_heldThrow = HeldThrow{source, edge->sequence, 0};
+    }
     Feedback(BodyCaptureFeedbackKind::Pending, action, edge->sequence);
 }
 
@@ -291,6 +367,8 @@ void BodyCapture::EmitUp(InputAction action, const BodyMotion& motion) {
     if (!m_open[index])
         return;
     m_open[index].reset();
+    if (action == InputAction::Grab)
+        m_confirmedGrab = 0;
     std::optional<body::BodyEdge> edge = MakeBodyEdge(action, body::EdgeDirection::Up, motion);
     if (!edge)
         return;
@@ -301,19 +379,40 @@ void BodyCapture::EmitUp(InputAction action, const BodyMotion& motion) {
 
 void BodyCapture::Neutralize(Scope scope, bool withdraw) {
     if (withdraw) {
-        m_dropThrow = true;
-        BodyActionSet withdrawn;
+        if (m_nextSequence > 1)
+            m_cancelThrowsThrough = std::max(m_cancelThrowsThrough, m_nextSequence - 1);
+        if (m_hands.holding && m_hands.charge != 0)
+            CancelThrow(0, m_hands.charge);
+        std::array<unsigned, kInputActionCount> withdrawn{};
         std::deque<Queued> kept;
         for (const Queued& queued : m_queue) {
             const auto index = static_cast<std::size_t>(queued.action);
             if (queued.edge.direction == body::EdgeDirection::Down) {
-                withdrawn.set(index);
-                m_open[index].reset();
+                const bool module_edge = queued.edge.verb_namespace == body::verbs::kModule;
+                const body::VerbSpec* spec = module_edge ? nullptr : BodyVerbSpec(queued.action);
+                if (spec && spec->hold) {
+                    ++withdrawn[index];
+                    if (m_open[index] && m_open[index]->sequence == queued.edge.sequence) {
+                        m_open[index].reset();
+                        if (queued.action == InputAction::Grab)
+                            m_confirmedGrab = 0;
+                    }
+                }
+                if (!module_edge && queued.action == InputAction::Throw) {
+                    std::erase(m_cancelledThrows, queued.edge.sequence);
+                    if (m_heldThrow && m_heldThrow->sequence == queued.edge.sequence)
+                        m_heldThrow.reset();
+                } else if (module_edge && queued.action == InputAction::Throw &&
+                           m_endedCharge != 0 && queued.edge.addressed == m_endedCharge) {
+                    m_endedCharge = 0;
+                    m_endedLocalCharge = 0;
+                    m_endedTicks = 0;
+                }
                 if (m_lastDown == queued.edge.sequence)
                     m_lastDown.reset();
                 Feedback(BodyCaptureFeedbackKind::Withdrawn, queued.action, queued.edge.sequence);
-            } else if (withdrawn.test(index)) {
-                withdrawn.reset(index); // its Down never left; drop the pair
+            } else if (withdrawn[index] > 0) {
+                --withdrawn[index]; // its Down never left; drop the pair
             } else {
                 kept.push_back(queued); // the sealed Down still needs its Up
             }
@@ -321,8 +420,10 @@ void BodyCapture::Neutralize(Scope scope, bool withdraw) {
         m_queue = std::move(kept);
     }
     const auto release = [&](InputDevice device) {
-        if (m_latch.OwnedBy(device).test(static_cast<std::size_t>(InputAction::Throw)))
-            m_dropThrow = true;
+        if (m_heldThrow && m_heldThrow->device == device) {
+            CancelThrow(m_heldThrow->sequence, m_heldThrow->host_charge);
+            m_heldThrow.reset();
+        }
         m_latch.Clear(device);
     };
     if (scope != Scope::Pad) {
@@ -347,7 +448,7 @@ void BodyCapture::Neutralize(Scope scope, bool withdraw) {
     // its device should also close holds that outlived the physical press.
     if (scope == Scope::Pad) {
         for (std::size_t i = 0; i < m_open.size(); ++i) {
-            if (m_open[i] == InputDevice::Pad)
+            if (m_open[i] && m_open[i]->device == InputDevice::Pad)
                 EmitUp(static_cast<InputAction>(i), {});
         }
     }

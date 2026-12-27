@@ -116,7 +116,12 @@ TEST_F(BodyHandsInputTest, DisconnectClosesThePadsTapGrabAfterRelease) {
     capture.OnGamepadFrame(frame, 0.016);
     ASSERT_TRUE(Seal().empty());
     capture.OnGate({false, 2});
-    capture.OnGamepadFrame(frame.ConnectionOnly(), 0.016);
+    Input::GamepadFrame stale = frame;
+    stale.move_x = 0.75f;
+    stale.look_y = -0.5f;
+    stale.held.set(static_cast<std::size_t>(InputAction::Jump));
+    stale.pressed.set(static_cast<std::size_t>(InputAction::Jump));
+    capture.OnGamepadFrame(stale.ConnectionOnly(), 0.016);
     ASSERT_TRUE(Seal().empty());
     capture.OnGate({true, 3});
     capture.OnGamepadFrame({}, 0.016);
@@ -124,6 +129,168 @@ TEST_F(BodyHandsInputTest, DisconnectClosesThePadsTapGrabAfterRelease) {
     ASSERT_EQ(end.size(), 1u);
     EXPECT_EQ(end.front().verb, body::verbs::kGrab);
     EXPECT_EQ(end.front().direction, body::EdgeDirection::Up);
+    capture.OnGamepadFrame({}, 0.016);
+    EXPECT_TRUE(Seal().empty());
+}
+
+TEST_F(BodyHandsInputTest, ConnectionOnlyDropsStaleControlsWhileKeepingConnectionEvents) {
+    Input::GamepadFrame stale;
+    stale.connected = true;
+    stale.connected_event = true;
+    stale.disconnected_event = false;
+    stale.move_x = 0.75f;
+    stale.move_y = -0.5f;
+    stale.look_x = 0.4f;
+    stale.look_y = -0.25f;
+    stale.left_trigger = 0.8f;
+    stale.right_trigger = 0.6f;
+    stale.lean = -0.35f;
+    stale.held.set(static_cast<std::size_t>(InputAction::Guard));
+    stale.held.set(static_cast<std::size_t>(InputAction::Jump));
+    stale.pressed.set(static_cast<std::size_t>(InputAction::Jump));
+    stale.pressed.set(static_cast<std::size_t>(InputAction::Grab));
+
+    const auto connected = stale.ConnectionOnly();
+    EXPECT_TRUE(connected.connected);
+    EXPECT_TRUE(connected.connected_event);
+    EXPECT_FALSE(connected.disconnected_event);
+    EXPECT_FLOAT_EQ(connected.move_x, 0.0f);
+    EXPECT_FLOAT_EQ(connected.move_y, 0.0f);
+    EXPECT_FLOAT_EQ(connected.look_x, 0.0f);
+    EXPECT_FLOAT_EQ(connected.look_y, 0.0f);
+    EXPECT_FLOAT_EQ(connected.left_trigger, 0.0f);
+    EXPECT_FLOAT_EQ(connected.right_trigger, 0.0f);
+    EXPECT_FLOAT_EQ(connected.lean, 0.0f);
+    EXPECT_TRUE(connected.held.none());
+    EXPECT_TRUE(connected.pressed.none());
+
+    // Deliver while gameplay is open: retaining any stale control would leak into the intent.
+    capture.OnGamepadFrame(connected, 0.016);
+    EXPECT_TRUE(capture.Active().none());
+    EXPECT_EQ(capture.PendingLook().yaw, 0);
+    EXPECT_EQ(capture.PendingLook().pitch, 0);
+    ++tick;
+    const auto intent =
+        capture.Seal({1, body::BodyKey{body::BodyKind::Avatar, 7, 1}, 1, tick, tick});
+    EXPECT_TRUE(intent.edges.empty());
+    EXPECT_EQ(intent.held, std::uint64_t{0});
+    EXPECT_EQ(intent.pace, std::uint16_t{0});
+    EXPECT_EQ(intent.look_yaw, 0);
+    EXPECT_EQ(intent.look_pitch, 0);
+    for (const auto axis : intent.axes)
+        EXPECT_EQ(axis, 0);
+
+    stale.connected = false;
+    stale.connected_event = false;
+    stale.disconnected_event = true;
+    const auto disconnected = stale.ConnectionOnly();
+    EXPECT_FALSE(disconnected.connected);
+    EXPECT_FALSE(disconnected.connected_event);
+    EXPECT_TRUE(disconnected.disconnected_event);
+    EXPECT_FLOAT_EQ(disconnected.move_x, 0.0f);
+    EXPECT_FLOAT_EQ(disconnected.move_y, 0.0f);
+    EXPECT_FLOAT_EQ(disconnected.look_x, 0.0f);
+    EXPECT_FLOAT_EQ(disconnected.look_y, 0.0f);
+    EXPECT_FLOAT_EQ(disconnected.left_trigger, 0.0f);
+    EXPECT_FLOAT_EQ(disconnected.right_trigger, 0.0f);
+    EXPECT_FLOAT_EQ(disconnected.lean, 0.0f);
+    EXPECT_TRUE(disconnected.held.none());
+    EXPECT_TRUE(disconnected.pressed.none());
+
+    stale.connected = true;
+    stale.connected_event = true;
+    stale.disconnected_event = true;
+    const auto both = stale.ConnectionOnly();
+    EXPECT_TRUE(both.connected);
+    EXPECT_TRUE(both.connected_event);
+    EXPECT_TRUE(both.disconnected_event);
+    EXPECT_TRUE(both.held.none());
+    EXPECT_TRUE(both.pressed.none());
+}
+
+TEST_F(BodyHandsInputTest, DisconnectDoesNotDropPackReplacementAfterPadsItemWasStowed) {
+    Input::GamepadFrame frame;
+    frame.connected = true;
+    frame.held.set(static_cast<std::size_t>(InputAction::Grab));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto first = Seal();
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_EQ(first.front().verb, body::verbs::kGrab);
+    capture.SetHands({kHands, true, first.front().sequence, 0});
+
+    frame.held.reset();
+    frame.pressed.reset();
+    capture.OnGamepadFrame(frame, 0.016);
+    ASSERT_TRUE(Seal().empty());
+
+    // Stow item A, then take item B from the pack (which assigns kHeldBeforeFirstPress).
+    capture.SetHands({kHands, false, 0, 0});
+    capture.SetHands({kHands, true, body::kHeldBeforeFirstPress, 0});
+    capture.OnGamepadFrame({}, 0.016);
+    EXPECT_TRUE(Seal().empty());
+
+    // Also cover a remote-numbered pickup replaced without an intermediate empty-hand report.
+    capture.SetHands({kHands, false, 0, 0});
+    frame.held.set(static_cast<std::size_t>(InputAction::Grab));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto second = Only(Seal(), body::verbs::kHandling);
+    const auto down =
+        std::ranges::find(second, body::EdgeDirection::Down, &body::BodyEdge::direction);
+    ASSERT_NE(down, second.end());
+    capture.SetHands({kHands, true, 77, 0, down->sequence, std::nullopt});
+    frame.held.reset();
+    frame.pressed.reset();
+    capture.OnGamepadFrame(frame, 0.016);
+    ASSERT_TRUE(Seal().empty());
+    capture.SetHands({kHands, true, body::kHeldBeforeFirstPress, 0, 0u, std::nullopt});
+    capture.OnGamepadFrame({}, 0.016);
+    EXPECT_TRUE(Seal().empty());
+}
+
+TEST_F(BodyHandsInputTest, WithdrawingPendingDropKeepsPadsSealedGrabOwnership) {
+    Input::GamepadFrame frame;
+    frame.connected = true;
+    frame.held.set(static_cast<std::size_t>(InputAction::Grab));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto start = Seal();
+    ASSERT_EQ(start.size(), 1u);
+    ASSERT_EQ(start.front().verb, body::verbs::kGrab);
+    capture.SetHands({kHands, true, start.front().sequence, 0});
+
+    frame.held.reset();
+    frame.pressed.reset();
+    capture.OnGamepadFrame(frame, 0.016);
+    ASSERT_TRUE(Seal().empty());
+
+    // Queue an addressed Drop and withdraw it by opening a menu before sealing.
+    frame.held.set(static_cast<std::size_t>(InputAction::Grab));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    (void)capture.TakeFeedback();
+    capture.OnGate({false, 2});
+    const auto feedback = capture.TakeFeedback();
+    EXPECT_NE(
+        std::ranges::find(feedback, BodyCaptureFeedbackKind::Withdrawn, &BodyCaptureFeedback::kind),
+        feedback.end());
+    ASSERT_TRUE(Seal().empty());
+
+    capture.OnGate({true, 3});
+    capture.SetHands({kHands, true, start.front().sequence, 0});
+    capture.OnGamepadFrame({}, 0.016);
+    const auto end = Seal();
+    ASSERT_EQ(end.size(), 1u);
+    EXPECT_EQ(end.front().verb, body::verbs::kGrab);
+    EXPECT_EQ(end.front().direction, body::EdgeDirection::Up);
+
+    // Withdrawing an unsealed pickup Down itself still clears ownership before disconnect.
+    capture.SetHands({kHands, false, 0, 0});
+    capture.OnGamepadFrame(frame, 0.016);
+    capture.OnGate({false, 4});
+    ASSERT_TRUE(Seal().empty());
+    capture.OnGate({true, 5});
     capture.OnGamepadFrame({}, 0.016);
     EXPECT_TRUE(Seal().empty());
 }
@@ -153,6 +320,72 @@ TEST_F(BodyHandsInputTest, DisconnectCancelsOnlyThePadsChargedThrow) {
     capture.OnGamepadFrame({}, 0.016);
     capture.SetHands({kHands, true, 40, key.front().sequence});
     EXPECT_TRUE(Seal().empty());
+}
+
+TEST_F(BodyHandsInputTest, KeyboardThrowBeforeHostReplyDoesNotUndoPadCancel) {
+    capture.SetHands({kHands, true, 40, 0});
+    Input::GamepadFrame frame;
+    frame.connected = true;
+    frame.held.set(static_cast<std::size_t>(InputAction::Throw));
+    frame.pressed = frame.held;
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto pad_throw = Seal();
+    ASSERT_EQ(pad_throw.size(), 1u);
+    ASSERT_EQ(pad_throw.front().verb, body::verbs::kThrow);
+
+    // Disconnect while charging, then tap keyboard Throw before the host answers.
+    capture.OnGamepadFrame({}, 0.016);
+    Tap(GLFW_KEY_3);
+    const auto key_tap = Seal();
+    ASSERT_EQ(key_tap.size(), 1u);
+    EXPECT_EQ(key_tap.front().verb, body::verbs::kThrow);
+
+    capture.SetHands({kHands, true, 40, pad_throw.front().sequence});
+    const auto cancel = Only(Seal(), body::verbs::kModule);
+    ASSERT_EQ(cancel.size(), 1u);
+    EXPECT_EQ(cancel.front().verb, static_cast<std::uint8_t>(body::HandVerb::CancelCharge));
+    EXPECT_EQ(cancel.front().addressed, pad_throw.front().sequence);
+
+    // Holding keyboard Throw across the delayed reply still cancels the pad charge immediately,
+    // while keeping the keyboard's own throw alive once the host starts it.
+    capture.SetHands({kHands, true, 40, 0});
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto pad_second = Seal();
+    ASSERT_EQ(pad_second.size(), 1u);
+    capture.OnGamepadFrame({}, 0.016);
+    capture.OnKey(GLFW_KEY_3, GLFW_PRESS);
+    const auto key_hold = Seal();
+    ASSERT_EQ(key_hold.size(), 1u);
+
+    capture.SetHands({kHands, true, 40, pad_second.front().sequence});
+    const auto second_cancel = Only(Seal(), body::verbs::kModule);
+    ASSERT_EQ(second_cancel.size(), 1u);
+    EXPECT_EQ(second_cancel.front().verb, static_cast<std::uint8_t>(body::HandVerb::CancelCharge));
+    EXPECT_EQ(second_cancel.front().addressed, pad_second.front().sequence);
+
+    capture.SetHands({kHands, true, 40, key_hold.front().sequence});
+    EXPECT_TRUE(Only(Seal(), body::verbs::kModule).empty());
+    capture.OnKey(GLFW_KEY_3, GLFW_RELEASE);
+    capture.SetHands({kHands, true, 40, key_hold.front().sequence});
+    const auto release = Only(Seal(), body::verbs::kModule);
+    ASSERT_EQ(release.size(), 1u);
+    EXPECT_EQ(release.front().verb, static_cast<std::uint8_t>(body::HandVerb::Release));
+    EXPECT_EQ(release.front().addressed, key_hold.front().sequence);
+
+    // Remote hosts assign their own charge number; local_charge ties it back to the cancelled
+    // press.
+    capture.SetHands({kHands, true, 40, 0});
+    capture.OnGamepadFrame(frame, 0.016);
+    const auto pad_remote = Seal();
+    ASSERT_EQ(pad_remote.size(), 1u);
+    capture.OnGamepadFrame({}, 0.016);
+    Tap(GLFW_KEY_3);
+    ASSERT_EQ(Seal().size(), 1u);
+    capture.SetHands({kHands, true, 40, 205, std::nullopt, pad_remote.front().sequence});
+    const auto remote_cancel = Only(Seal(), body::verbs::kModule);
+    ASSERT_EQ(remote_cancel.size(), 1u);
+    EXPECT_EQ(remote_cancel.front().verb, static_cast<std::uint8_t>(body::HandVerb::CancelCharge));
+    EXPECT_EQ(remote_cancel.front().addressed, 205u);
 }
 
 TEST_F(BodyHandsInputTest, ARestoredItemKeepsLaterNumbersAhead) {

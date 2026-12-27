@@ -389,7 +389,7 @@ TEST_F(InputCaptureOneShotTest, FreeCameraTakesTheViewWithoutMovingOrTurningTheP
         Key(key, GLFW_RELEASE);
     };
     config_.user().mouse_sensitivity = 0.5f;
-    config_.user().keybinds["NoclipUp"] = GLFW_KEY_F8;
+    config_.user().keybinds["NoclipUp"] = GLFW_KEY_F12;
     config_.user().keybinds["Screenshot"] = player_->key(InputAction::Jump);
     player_->ApplyKeyBindings(config_);
     ASSERT_EQ(player_->key(InputAction::Screenshot), player_->key(InputAction::Jump));

@@ -685,6 +685,98 @@ TEST(BodyHostCutover, RemoteBodyShowsItsPrediction) {
     EXPECT_GT(remote.polls.size(), sent);
 }
 
+TEST(BodyHostCutover, RemoteThrowCancelSurvivesKeyboardTapWithRenumberedEdges) {
+    class RemoteHandsBody final : public client::App::RemoteBody {
+    public:
+        explicit RemoteHandsBody(const body::BodyState& initial)
+            : entry_(std::in_place, initial, body::SweepShapeSet{}) {}
+
+        void Set(const body::BodyState& state) {
+            entry_.emplace(state, body::SweepShapeSet{});
+        }
+        const body::BodyEntry* Body() const override {
+            return entry_ ? &*entry_ : nullptr;
+        }
+        bool Active() const override {
+            return true;
+        }
+        void Act(const body::PollInput& poll) override {
+            polls.push_back(poll);
+            next += static_cast<std::uint32_t>(poll.edges.size());
+        }
+        std::uint32_t NextEdge() const override {
+            return next;
+        }
+        Look Unapplied() const override {
+            return {};
+        }
+
+        std::uint32_t next = 41;
+        std::vector<body::PollInput> polls;
+
+    private:
+        std::optional<body::BodyEntry> entry_;
+    };
+
+    PlayedWorld world;
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(2);
+    body::BodyState state = world.state();
+    body::HandState hands;
+    hands.object = {body::BodyKind::Other, 9, 1};
+    hands.grab = body::kHeldBeforeFirstPress;
+    ASSERT_TRUE(body::BodyHands::Write(world.player()->Profile(), hands, state));
+
+    RemoteHandsBody remote(state);
+    Camera camera(glm::vec3(0.0f));
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(world.session(), camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    luminumbra::core::SystemConfig config;
+    guest->Host().ApplyKeyBindings(config);
+    guest->Host().OnGate({.gameplay_allowed = true, .revision = 1});
+
+    const auto step = [&] {
+        ++state.tick;
+        ASSERT_TRUE(body::BodyHands::Write(guest->Profile(), hands, state));
+        remote.Set(state);
+        ASSERT_TRUE(guest->Follow());
+    };
+
+    ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_EQ(remote.next, 41u);
+
+    client::Input::GamepadFrame pad;
+    pad.connected = true;
+    pad.held.set(static_cast<std::size_t>(InputAction::Throw));
+    pad.pressed = pad.held;
+    guest->Host().ApplyGamepadFrame(pad, 0.016);
+    ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_EQ(remote.next, 42u);
+
+    // Disconnect while charging, then tap keyboard Throw before the remote host confirms edge 41.
+    guest->Host().ApplyGamepadFrame({}, 0.016);
+    guest->Host().ProcessKeyInput(guest->Host().key(InputAction::Throw), GLFW_PRESS);
+    guest->Host().ProcessKeyInput(guest->Host().key(InputAction::Throw), GLFW_RELEASE);
+    ASSERT_NO_FATAL_FAILURE(step());
+    ASSERT_EQ(remote.next, 43u);
+
+    remote.polls.clear();
+    hands.charge = 41;
+    ASSERT_NO_FATAL_FAILURE(step());
+
+    std::vector<body::BodyEdge> module_edges;
+    for (const auto& poll : remote.polls) {
+        for (const auto& edge : poll.edges) {
+            if (edge.verb_namespace == body::verbs::kModule)
+                module_edges.push_back(edge);
+        }
+    }
+    ASSERT_EQ(module_edges.size(), 1u);
+    EXPECT_EQ(module_edges.front().verb, static_cast<std::uint8_t>(body::HandVerb::CancelCharge));
+    EXPECT_EQ(module_edges.front().addressed, 41u);
+}
+
 // The spawn reads the live ground. An anchor a little inside it is lifted, open
 // air is legal.
 TEST(BodyHostCutover, SpawnPlace) {

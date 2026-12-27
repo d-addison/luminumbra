@@ -95,6 +95,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "game/WildlifePresentation.h"
 #include "input/GamepadGate.h"
 #include "input/GlfwGamepadBackend.h"
+#include "input/PlayerKeyScopes.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h" // species metadata for interactive spawning
 #include "luminumbra_common/ai/EcologyTuningConfig.h"     //  resolve sim.ecology brain tuning
 #include "luminumbra_common/ai/SimTuningConfig.h" // full-control: resolve per-system creature tuning

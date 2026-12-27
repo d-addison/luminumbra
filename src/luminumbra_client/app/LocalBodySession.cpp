@@ -339,7 +339,21 @@ void LocalBodySession::Reach(const body::BodyState& state) {
     body::HandState hands;
     if (!feature || !body::BodyHands::Read(*m_policy->profile, state, hands))
         return;
-    m_host->SetHands({feature->module, hands.object.valid(), hands.grab, hands.charge});
+    BodyHandsView view{feature->module, hands.object.valid(), hands.grab, hands.charge};
+    if (m_remote) {
+        const auto local_for = [&](std::uint32_t remote_seq) -> std::optional<std::uint32_t> {
+            if (remote_seq == 0)
+                return std::nullopt;
+            for (auto it = m_remoteEdges.rbegin(); it != m_remoteEdges.rend(); ++it) {
+                if (it->second == remote_seq)
+                    return it->first;
+            }
+            return std::uint32_t{0};
+        };
+        view.local_grab = local_for(hands.grab);
+        view.local_charge = local_for(hands.charge);
+    }
+    m_host->SetHands(view);
     std::optional<body::BodyKey> target;
     const auto* props = m_session.Props();
     if (const auto carried = props ? props->HeldBy(kLocalPlayer.id) : std::nullopt) {

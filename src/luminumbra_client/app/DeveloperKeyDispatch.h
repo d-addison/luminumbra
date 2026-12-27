@@ -2,15 +2,8 @@
 
 #include "app/UiInputRouter.h"
 #include "debug/DeveloperConsole.h"
-#include "player/InputActions.h"
 
 namespace Luminumbra::Client::App {
-// Both sides of a rebind must reserve the same developer shortcut scopes.
-[[nodiscard]] constexpr unsigned PlayerKeyScopes(const InputActionDef& def) {
-    return ((def.key_modes & KeyMode::Play) ? Debug::Gameplay : 0u) |
-           ((def.key_modes & KeyMode::Camera) ? Debug::FreeCamera : 0u);
-}
-
 // Dispatch resolved developer shortcuts after UI ownership is refreshed. The caller
 // handles capture, toggle and escape routes, then refreshes ownership after dispatch.
 inline KeyRoute DispatchDeveloperKey(Debug::DeveloperConsole* console,

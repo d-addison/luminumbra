@@ -75,6 +75,10 @@ struct BodyHandsView {
     bool holding = false;
     std::uint32_t grab = 0;   // the edge that took the item
     std::uint32_t charge = 0; // the edge that began the throw, or 0
+    // Capture-local edge numbers when a remote host renumbered them.
+    // Empty means host and capture share the same numbering; 0 means an unmapped remote edge.
+    std::optional<std::uint32_t> local_grab = std::nullopt;
+    std::optional<std::uint32_t> local_charge = std::nullopt;
 };
 
 class BodyCapture {
@@ -149,6 +153,18 @@ private:
         InputAction action = InputAction::Count;
     };
 
+    struct OpenHold {
+        // Device ownership is retired once a confirmed tap-grabbed item leaves the hands.
+        std::optional<InputDevice> device = std::nullopt;
+        std::uint32_t sequence = 0;
+    };
+
+    struct HeldThrow {
+        InputDevice device = InputDevice::Keyboard;
+        std::uint32_t sequence = 0;    // capture-local Throw Down sequence
+        std::uint32_t host_charge = 0; // host charge sequence once confirmed
+    };
+
     [[nodiscard]] BodyActionSet KeyboardHeld() const;
     [[nodiscard]] BodyActionSet MouseHeld() const;
     [[nodiscard]] BodyMotion Motion(const BodyActionSet& active) const;
@@ -157,6 +173,7 @@ private:
     void EmitUp(InputAction action, const BodyMotion& motion);
     void PressGrab(const BodyMotion& motion, InputDevice source);
     void EmitHand(InputAction action, luminumbra::body::HandVerb verb, std::uint32_t addressed);
+    void CancelThrow(std::uint32_t sequence, std::uint32_t host_charge = 0);
     void Neutralize(Scope scope, bool withdraw);
     void Feedback(BodyCaptureFeedbackKind kind,
                   InputAction action,
@@ -168,9 +185,14 @@ private:
     std::optional<luminumbra::body::BodyKey> m_target;
     std::optional<std::uint32_t> m_seat;
     BodyHandsView m_hands;
-    std::uint32_t m_endedCharge = 0; // the charge that a release or cancel already named
-    int m_endedTicks = 0;            // ticks since then
-    bool m_dropThrow = false;        // control was lost since the last throw press
+    std::uint32_t m_confirmedGrab = 0; // host grab sequence once confirmed for the open tap-grab
+    std::optional<HeldThrow> m_heldThrow;
+    std::uint32_t m_cancelThrowsThrough = 0;      // withdraw cancels capture-local throws <= this
+    std::vector<std::uint32_t> m_cancelledThrows; // capture-local Throw Down sequences
+    std::vector<std::uint32_t> m_cancelledHostCharges; // host charges cancelled before resolution
+    std::uint32_t m_endedCharge = 0;      // host charge that a release or cancel already named
+    std::uint32_t m_endedLocalCharge = 0; // capture-local sequence of m_endedCharge
+    int m_endedTicks = 0;                 // ticks since then
 
     std::vector<int> m_downKeys; // keys pressed while open and not yet released
     BodyMouseMap m_mouse = DefaultMouseButtons();
@@ -184,7 +206,7 @@ private:
     BodyToggleLatch m_latch;
     BodyActionSet m_active;
     // A tap-to-grab Down can stay open after its physical button is up.
-    std::array<std::optional<InputDevice>, kInputActionCount> m_open{};
+    std::array<std::optional<OpenHold>, kInputActionCount> m_open{};
     std::size_t m_paceLevel = kBodyDefaultPaceLevel;
     BodyLookAccumulator m_look;
 
