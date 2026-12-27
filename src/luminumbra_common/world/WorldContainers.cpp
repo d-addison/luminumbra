@@ -246,41 +246,32 @@ std::optional<Spot> SpotBeside(const Systems::SHIELD_WorldSystem& world,
     return std::nullopt;
 }
 
-// The generated river water of the world, where its lakes are already known. A look at a point
-// whose lakes are not known yet is no answer at all: `ready` turns false, and the caller tries
-// again in a later pass instead of deciding that there is no water.
+// The generated river water of the world. GeneratedWaterAt and GetTerrainHeightAt compute lakes
+// deterministically on demand, so the answer depends only on the seed and coordinates, never on
+// which cells a machine happens to have cached.
 struct RiverView {
     const Systems::SHIELD_WorldSystem& world;
-    bool ready = true;
 
     // Water of a river stands above the ground here.
-    bool Wet(float x, float z) {
-        if (!world.LakesReadyAt(x, z)) {
-            ready = false;
-            return false;
-        }
+    bool Wet(float x, float z) const {
         const auto water = world.GeneratedWaterAt(x, z);
         return water.source == Systems::SHIELD_WorldSystem::WaterSource::River &&
                water.level > world.GetTerrainHeightAt(x, z);
     }
     // No water of any kind stands above the ground here.
-    bool Dry(float x, float z) {
-        if (!world.LakesReadyAt(x, z)) {
-            ready = false;
-            return false;
-        }
+    bool Dry(float x, float z) const {
         return world.GeneratedWaterAt(x, z).level <= world.GetTerrainHeightAt(x, z);
     }
 };
 
 // The one place of a waterside cell, or none. The seed and the cell decide and nothing else: not
-// which player came near first, from where, or what has been dug or flooded since.
+// which player came near first, from where, what is cached, or what has been dug or flooded since.
 BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
                     const luminumbra::game::ContainerBank& rule,
                     std::int32_t cell_x,
                     std::int32_t cell_z,
                     Spot& found) {
-    RiverView water{world};
+    const RiverView water{world};
     const std::int64_t per = rule.cell_m / rule.probe_m;
     auto rng = luminumbra::core::DeterministicRng::for_module(
         static_cast<std::uint64_t>(world.get_seed()),
@@ -297,11 +288,8 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
         const auto at = (first + n) % (per * per);
         const int px = cell_x + static_cast<int>(at % per) * static_cast<int>(rule.probe_m);
         const int pz = cell_z + static_cast<int>(at / per) * static_cast<int>(rule.probe_m);
-        if (!water.Wet(static_cast<float>(px) + 0.5f, static_cast<float>(pz) + 0.5f)) {
-            if (!water.ready)
-                return BankSearch::NotReady;
+        if (!water.Wet(static_cast<float>(px) + 0.5f, static_cast<float>(pz) + 0.5f))
             continue;
-        }
         ++searched;
         // Out from the water: the nearest dry, level place with river water within reach.
         for (int ring = 1; ring <= static_cast<int>(rule.search_m); ++ring) {
@@ -321,26 +309,14 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
                     z >= static_cast<float>(cell_z + static_cast<int>(rule.cell_m)))
                     continue;
                 const auto low = LevelGround(world, x, z);
-                if (!low)
-                    continue;
-                // A candidate whose lakes are not known yet is no answer: skipping it would let a
-                // later candidate win and the place would depend on how warm the cache happens to
-                // be.
-                const bool dry = water.Dry(x, z);
-                if (!water.ready)
-                    return BankSearch::NotReady;
-                if (!dry)
+                if (!low || !water.Dry(x, z))
                     continue;
                 // Facing +Z, +X, -Z, -X: the first of them with the river in reach.
                 constexpr std::array<std::array<int, 2>, 4> kFacing{
                     {{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
                 for (std::uint8_t turn = 0; turn < 4; ++turn) {
-                    const bool wet = water.Wet(x + static_cast<float>(kFacing[turn][0] * reach),
-                                               z + static_cast<float>(kFacing[turn][1] * reach));
-                    // Same rule for the facings: a cold one never lets a later one answer.
-                    if (!water.ready)
-                        return BankSearch::NotReady;
-                    if (wet) {
+                    if (water.Wet(x + static_cast<float>(kFacing[turn][0] * reach),
+                                  z + static_cast<float>(kFacing[turn][1] * reach))) {
                         found = Spot{{static_cast<std::int32_t>(Millimetres(x)),
                                       static_cast<std::int32_t>(Millimetres(*low)),
                                       static_cast<std::int32_t>(Millimetres(z))},
@@ -351,7 +327,7 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
             }
         }
     }
-    return water.ready ? BankSearch::None : BankSearch::NotReady;
+    return BankSearch::None;
 }
 
 constexpr std::array<const char*, 7> kActNames{
@@ -1241,7 +1217,7 @@ void WorldContainers::PlaceNearPlayers() {
                                    static_cast<std::int32_t>(cz * size)}});
         }
     }
-    m_bankLookups.BeginPass(m_tick);
+    m_bankLookups.BeginPass();
     for (const auto& kind : cells) {
         if (m_unfit.contains(kind) || StandsAt(kind))
             continue;
@@ -1251,15 +1227,11 @@ void WorldContainers::PlaceNearPlayers() {
             continue;
         auto found = m_banks.find(kind);
         if (found == m_banks.end()) {
-            if (!m_bankLookups.May(kind))
+            if (!m_bankLookups.May())
                 continue;
             Spot spot;
             const auto result = FindBank(*world, *rule, kind.second[0], kind.second[1], spot);
-            if (result == BankSearch::NotReady) {
-                m_bankLookups.NotReady(kind);
-                continue;
-            }
-            m_bankLookups.Decided(kind);
+            m_bankLookups.Decided();
             found =
                 m_banks
                     .emplace(kind,

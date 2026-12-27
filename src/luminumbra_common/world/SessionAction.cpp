@@ -179,6 +179,7 @@ bool DecodeActionFields(std::span<const std::uint8_t> bytes, SessionAction& acti
 } // namespace
 
 bool DecodeSessionAction(std::span<const std::uint8_t> bytes, SessionAction& action) {
+    action = {};
     if (bytes.size() != kSessionActionBytes || !DecodeActionFields(bytes, action))
         return false;
     if (GuardedSessionAction(action.kind)) {
@@ -212,6 +213,7 @@ EncodeGuardedSessionAction(const SessionAction& action, const SessionGuard& guar
 bool DecodeGuardedSessionAction(std::span<const std::uint8_t> bytes,
                                 SessionAction& action,
                                 SessionGuard& guard) {
+    action = {};
     guard = {};
     if (bytes.size() != kGuardedSessionActionBytes ||
         !DecodeActionFields(bytes.first(kSessionActionBytes), action))

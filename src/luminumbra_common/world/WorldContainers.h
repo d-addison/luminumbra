@@ -43,8 +43,7 @@ namespace Luminumbra::world {
 // The place of a waterside cell. The cell's origin and the seed decide it and nothing else.
 enum class BankSearch : std::uint8_t {
     Found,
-    None,
-    NotReady // the lakes here are not known yet; ask again later
+    None
 };
 struct BankPlace {
     std::array<std::int32_t, 3> position_mm{}; // the middle of its underside
@@ -56,43 +55,27 @@ struct BankPlace {
                                        std::int32_t cell_z,
                                        BankPlace& found);
 
-// Which waterside cells one pass looks at. The work of a pass is bounded by the cells that were
-// decided (found a place or found none). A cell whose lakes are not known yet is no decision: it
-// uses nothing of that budget and is asked again only after a short wait, so cells that are
-// waiting never keep the cells behind them from their turn.
+// Bounds how many waterside cells one placing pass decides. Only limits per-pass work; it never
+// changes which place a cell gets.
 class BankLookups {
 public:
-    using Key = std::pair<std::string, std::array<std::int32_t, 2>>;
-    // Decided cells per pass, and ticks until a cell that was not ready is asked again. Both only
-    // bound the work; neither changes which place a cell has.
     static constexpr std::size_t kDecidedPerPass = 2;
-    static constexpr std::uint64_t kRetryTicks = 20;
 
-    void BeginPass(std::uint64_t tick) {
-        m_tick = tick;
+    void BeginPass() {
         m_decided = 0;
     }
-    [[nodiscard]] bool May(const Key& cell) const {
-        const auto waiting = m_waiting.find(cell);
-        return m_decided < kDecidedPerPass &&
-               (waiting == m_waiting.end() || m_tick >= waiting->second);
+    [[nodiscard]] bool May() const {
+        return m_decided < kDecidedPerPass;
     }
-    void Decided(const Key& cell) {
+    void Decided() {
         ++m_decided;
-        m_waiting.erase(cell);
-    }
-    void NotReady(const Key& cell) {
-        m_waiting[cell] = m_tick + kRetryTicks;
     }
     void Clear() {
-        m_waiting.clear();
         m_decided = 0;
     }
 
 private:
-    std::uint64_t m_tick = 0;
     std::size_t m_decided = 0;
-    std::map<Key, std::uint64_t> m_waiting; // cell -> first tick at which it may be asked again
 };
 
 struct PlacedContainer {

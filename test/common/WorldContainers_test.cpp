@@ -20,7 +20,6 @@
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
-#include "luminumbra_common/world/LakeField.h"
 #include "luminumbra_common/world/PlaceDiscovery.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "luminumbra_common/world/WorldContainers.h"
@@ -28,7 +27,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <functional>
 #include <map>
 #include <set>
@@ -805,13 +803,21 @@ TEST_F(ItemStateWorldTest, CustodyFlightMustPrecedeTheCursorAndAvoidContainerIds
     const auto cursor = session->GetActiveRegionLedger().next_persistent_id();
     const auto occupied = Boxes().Find(chest)->identity;
     const auto baseline = root.path() / "flight-valid";
+    std::string good_components, error;
+    ASSERT_TRUE(session->RegisteredComponents().Encode(
+        session->GetRegistry(), Luminumbra::ComponentScope::All, good_components, error))
+        << error;
     ASSERT_TRUE(session->SaveWorldStateTo(baseline, nullptr, true));
+    // Control: the unmodified component bytes written through the same helper open cleanly.
+    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+        baseline, Luminumbra::Persistence::kComponentStatePath, good_components));
+    ASSERT_TRUE(session->LoadWorldStateFrom(baseline)) << session->GetWorldOpenError();
     for (const auto conflict : {cursor, occupied}) {
         auto& flight = const_cast<ThrownItem&>(session->Thrown()->items().front());
         flight.item.id = conflict;
         const auto refused_save = root.path() / ("flight-refused-" + std::to_string(conflict));
         EXPECT_FALSE(session->SaveWorldStateTo(refused_save, nullptr, true));
-        std::string bytes, error;
+        std::string bytes;
         ASSERT_TRUE(session->RegisteredComponents().Encode(
             session->GetRegistry(), Luminumbra::ComponentScope::All, bytes, error))
             << error;
@@ -819,9 +825,14 @@ TEST_F(ItemStateWorldTest, CustodyFlightMustPrecedeTheCursorAndAvoidContainerIds
         ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
             baseline, Luminumbra::Persistence::kComponentStatePath, bytes));
         EXPECT_FALSE(session->LoadWorldStateFrom(baseline));
+        EXPECT_NE(session->GetWorldOpenError().find("item in flight"), std::string::npos)
+            << session->GetWorldOpenError();
         ASSERT_FALSE(session->Thrown()->items().empty());
         EXPECT_EQ(session->Thrown()->items().front().item.id, id);
     }
+    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+        baseline, Luminumbra::Persistence::kComponentStatePath, good_components));
+    ASSERT_TRUE(session->LoadWorldStateFrom(baseline)) << session->GetWorldOpenError();
 }
 
 TEST_F(ItemStateWorldTest, FuturePackRefusalLeavesTheLiveWorldIntact) {
@@ -893,30 +904,53 @@ TEST_F(ItemStateWorldTest, FlightsCannotBeFromTheFutureOrAlsoOnTheGround) {
     const auto id = session->SpawnGroundObject(type, 100000, 90000, 100000, 0, 0);
     ASSERT_NE(id, 0u);
     const auto item = *session->GetGroundObjects().find(id);
-    const auto ground_bytes =
-        session->GetGroundObjects().serialize(session->CaptureGroundNotifications());
-    ASSERT_FALSE(ground_bytes.empty());
+    // Serialize without pending notifications so only the ground object id is injected.
+    const auto duplicate_ground = session->GetGroundObjects().serialize();
+    ASSERT_FALSE(duplicate_ground.empty());
     ASSERT_TRUE(session->Thrown()->Launch(1, item, {}));
     const auto duplicate = root.path() / "duplicate";
     EXPECT_FALSE(session->SaveWorldStateTo(duplicate, nullptr, true))
         << "saving refuses an item that is both flying and on the ground";
     ASSERT_TRUE(session->TakeGroundObject(id));
+
+    // A non-clashing ground object with its own id serves as the positive control.
+    const auto other_id = session->SpawnGroundObject(type, 102000, 90000, 100000, 0, 0);
+    ASSERT_NE(other_id, 0u);
+    const auto control_ground = session->GetGroundObjects().serialize();
+    ASSERT_FALSE(control_ground.empty());
+    ASSERT_TRUE(session->TakeGroundObject(other_id));
+
     ASSERT_TRUE(session->SaveWorldStateTo(duplicate, nullptr, true));
-    // Re-introduce the same item into the saved ground file so opening must refuse the duplicate.
     ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
-        duplicate, GroundObjectStore::kRelativePath, ground_bytes));
+        duplicate, GroundObjectStore::kRelativePath, control_ground));
+    ASSERT_TRUE(session->LoadWorldStateFrom(duplicate)) << session->GetWorldOpenError();
+    ASSERT_TRUE(session->TakeGroundObject(other_id));
+
+    // Re-introduce the flying item's id into the saved ground file so opening must refuse it.
+    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+        duplicate, GroundObjectStore::kRelativePath, duplicate_ground));
     EXPECT_FALSE(session->LoadWorldStateFrom(duplicate));
+    EXPECT_NE(session->GetWorldOpenError().find("item in flight"), std::string::npos)
+        << session->GetWorldOpenError();
     EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
     ASSERT_FALSE(session->Thrown()->items().empty());
 
     const auto future = root.path() / "future-flight";
+    std::string good_components, error;
+    ASSERT_TRUE(session->RegisteredComponents().Encode(
+        session->GetRegistry(), Luminumbra::ComponentScope::All, good_components, error))
+        << error;
     ASSERT_TRUE(session->SaveWorldStateTo(future, nullptr, true));
+    ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
+        future, Luminumbra::Persistence::kComponentStatePath, good_components));
+    ASSERT_TRUE(session->LoadWorldStateFrom(future)) << session->GetWorldOpenError();
+
     auto& flight = const_cast<ThrownItem&>(session->Thrown()->items().front());
     ++flight.item.spawn_tick;
     flight.item.state.made_tick = flight.item.spawn_tick;
     EXPECT_FALSE(session->SaveWorldStateTo(root.path() / "future-flight-refused", nullptr, true))
         << "saving refuses a flight from the future";
-    std::string components, error;
+    std::string components;
     ASSERT_TRUE(session->RegisteredComponents().Encode(
         session->GetRegistry(), Luminumbra::ComponentScope::All, components, error))
         << error;
@@ -925,6 +959,8 @@ TEST_F(ItemStateWorldTest, FlightsCannotBeFromTheFutureOrAlsoOnTheGround) {
     ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
         future, Luminumbra::Persistence::kComponentStatePath, components));
     EXPECT_FALSE(session->LoadWorldStateFrom(future));
+    EXPECT_NE(session->GetWorldOpenError().find("item in flight"), std::string::npos)
+        << session->GetWorldOpenError();
     EXPECT_EQ(session->Thrown()->items().front().item.state, item.state);
 }
 
@@ -1626,20 +1662,16 @@ TEST_F(WorldContainersTest, ARuinGetsOneRackAndRecoveredItemsAndKeepsItsOldDraws
 // place that is found is dry, level and within reach of river water on the side that it faces.
 TEST_F(WorldContainersTest, AWatersidePlaceDependsOnTheSeedAndTheCellAlone) {
     const auto& world = *session->GetWorldSystem();
+    ASSERT_TRUE(world.get_params().lakes_enabled);
+    ASSERT_FALSE(world.LakesReadyAt(0.5f, 0.5f)) << "starts with a cold lake cache";
     const auto& rule = Shipped()->Containers()->banks.front();
     const std::int32_t size = static_cast<std::int32_t>(rule.cell_m);
-    // Warm the lakes across the 24 by 24 grid and its margin before asking for banks.
-    for (std::int32_t x = -13 * size; x <= 13 * size; x += size)
-        for (std::int32_t z = -13 * size; z <= 13 * size; z += size)
-            (void)world.GetTerrainHeightAt(static_cast<float>(x) + 0.5f,
-                                           static_cast<float>(z) + 0.5f);
-    ASSERT_TRUE(world.LakesReadyAt(0.5f, 0.5f));
     struct Cell {
         std::int32_t x = 0, z = 0;
         BankPlace place;
     };
     std::vector<Cell> found;
-    std::size_t none = 0, waiting = 0;
+    std::size_t none = 0;
     for (std::int32_t cx = -12; cx < 12; ++cx) {
         for (std::int32_t cz = -12; cz < 12; ++cz) {
             Cell cell{cx * size, cz * size, {}};
@@ -1650,15 +1682,11 @@ TEST_F(WorldContainersTest, AWatersidePlaceDependsOnTheSeedAndTheCellAlone) {
                 case BankSearch::None:
                     ++none;
                     break;
-                case BankSearch::NotReady:
-                    ++waiting;
-                    break;
             }
         }
     }
-    EXPECT_EQ(waiting, 0u) << "every lake of the warmed grid must be ready";
     ASSERT_FALSE(found.empty()) << "no cell of a 24 by 24 grid has a bank; " << none
-                                << " have none, " << waiting << " wait for their lakes";
+                                << " have none";
     std::array<std::array<float, 2>, 4> facing{{{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
     for (auto cell = found.rbegin(); cell != found.rend(); ++cell) {
         // Asked again, after others, in the opposite order: the same answer.
@@ -1686,33 +1714,38 @@ TEST_F(WorldContainersTest, AWatersidePlaceDependsOnTheSeedAndTheCellAlone) {
     }
 }
 
-// The place of a river wheel must not depend on how many lakes the world has already worked out.
-// A lake that is not known yet is "not yet", never "no water here": a cell answers either "not yet"
-// or exactly what it answers once every lake around it is known, and never another place.
-//
-// Two parts. First every cell of a grid is asked in a world that knows nothing yet: lakes must be
-// on, and some cells must wait. Then the lakes of a block are worked out one at a time, and each
-// time the bank cells at the edge of the block just worked out are asked, where a candidate or the
-// water in reach belongs to the lake next door that may still be unknown. Last, the whole block is
-// known and every cell is asked again in the opposite order: nothing that was answered may change.
+// The place of a river wheel is a pure function of the seed and the cell: a cold world with no
+// cached lakes and a pre-warmed world answer every cell of a 24 by 24 grid identically, in any
+// order.
 TEST_F(WorldContainersTest, AWatersidePlaceIsTheSameWhetherTheLakesAreColdOrWarm) {
-    const auto& world = *session->GetWorldSystem();
-    ASSERT_TRUE(world.get_params().lakes_enabled) << "without lakes nothing is ever cold";
+    const auto& cold_world = *session->GetWorldSystem();
+    ASSERT_TRUE(cold_world.get_params().lakes_enabled) << "without lakes nothing is ever cold";
+    ASSERT_FALSE(cold_world.LakesReadyAt(0.5f, 0.5f));
+    ASSERT_FALSE(cold_world.LakesReadyAt(1024.5f, -1024.5f));
+
+    SessionPlayers warm_players;
+    const auto warm_session =
+        Support::SessionBodyWorld(root.root_string(), jobs, warm_players, {}, WithItems);
+    const auto& warm_world = *warm_session->GetWorldSystem();
+    ASSERT_TRUE(warm_world.get_params().lakes_enabled);
+
     const auto& rule = Shipped()->Containers()->banks.front();
     const std::int32_t size = static_cast<std::int32_t>(rule.cell_m);
-    constexpr std::int32_t kLakeCell = Luminumbra::World::LakeField::kCellM;
-    ASSERT_EQ(kLakeCell % size, 0) << "a bank cell lies inside one lake cell";
-    const std::int32_t per_lake = kLakeCell / size;
+    for (std::int32_t x = -13 * size; x <= 13 * size; x += size)
+        for (std::int32_t z = -13 * size; z <= 13 * size; z += size)
+            (void)warm_world.GetTerrainHeightAt(static_cast<float>(x) + 0.5f,
+                                                static_cast<float>(z) + 0.5f);
+    ASSERT_TRUE(warm_world.LakesReadyAt(0.5f, 0.5f));
+    ASSERT_TRUE(warm_world.LakesReadyAt(1024.5f, -1024.5f));
 
     using Key = std::pair<std::int32_t, std::int32_t>;
     struct Answer {
-        BankSearch found = BankSearch::NotReady;
+        BankSearch found = BankSearch::None;
         BankPlace place;
     };
-    const auto ask = [&](const Key& cell) {
+    const auto ask = [&](const Luminumbra::Systems::SHIELD_WorldSystem& w, const Key& cell) {
         Answer answer;
-        answer.found =
-            FindRiverBank(world, rule, cell.first * size, cell.second * size, answer.place);
+        answer.found = FindRiverBank(w, rule, cell.first * size, cell.second * size, answer.place);
         return answer;
     };
     const auto same = [](const Answer& a, const Answer& b) {
@@ -1721,86 +1754,138 @@ TEST_F(WorldContainersTest, AWatersidePlaceIsTheSameWhetherTheLakesAreColdOrWarm
                                                  a.place.quarter_turns == b.place.quarter_turns));
     };
 
-    // Part 1: the very first questions of this world.
-    std::map<Key, Answer> cold;
-    std::size_t waiting = 0;
-    for (std::int32_t cx = -12; cx < 12; ++cx) {
-        for (std::int32_t cz = -12; cz < 12; ++cz) {
-            cold[{cx, cz}] = ask({cx, cz});
-            waiting += cold[{cx, cz}].found == BankSearch::NotReady;
+    std::map<Key, Answer> cold_answers;
+    for (std::int32_t cx = -12; cx < 12; ++cx)
+        for (std::int32_t cz = -12; cz < 12; ++cz)
+            cold_answers[{cx, cz}] = ask(cold_world, {cx, cz});
+
+    std::size_t found = 0;
+    for (auto it = cold_answers.rbegin(); it != cold_answers.rend(); ++it) {
+        const auto warm_answer = ask(warm_world, it->first);
+        const auto cold_again = ask(cold_world, it->first);
+        EXPECT_TRUE(same(it->second, warm_answer))
+            << "cell " << it->first.first << "," << it->first.second
+            << " differed between cold and pre-warmed worlds";
+        EXPECT_TRUE(same(it->second, cold_again))
+            << "cell " << it->first.first << "," << it->first.second
+            << " changed once its own lakes were warm";
+        found += it->second.found == BankSearch::Found;
+    }
+    EXPECT_GT(found, 0u) << "the grid has river banks";
+}
+
+// A host whose lakes at a river cell are already warm and a newly joined guest whose lake cache is
+// cold place the same river wheel on the exact same tick and keep identical world hashes every
+// tick.
+TEST_F(WorldContainersTest, AHostAndAColdJoinerPlaceTheSameRiverWheelOnTheSameTick) {
+    const auto& host_world = *session->GetWorldSystem();
+    ASSERT_TRUE(host_world.get_params().lakes_enabled);
+    const auto& rule = Shipped()->Containers()->banks.front();
+    const std::int32_t size = static_cast<std::int32_t>(rule.cell_m);
+
+    // Collect river bank cells on the host; querying them warms the host's lake cache there while
+    // a newly joined guest starts with a cold lake cache.
+    constexpr std::array<std::array<float, 2>, 4> kFacing{{{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
+    struct Target {
+        std::array<std::int32_t, 2> site{};
+        BankPlace place;
+    };
+    std::vector<Target> candidates;
+    for (std::int32_t cx = -12; cx < 12 && candidates.size() < 16; ++cx) {
+        for (std::int32_t cz = -12; cz < 12 && candidates.size() < 16; ++cz) {
+            BankPlace place;
+            if (FindRiverBank(host_world, rule, cx * size, cz * size, place) == BankSearch::Found)
+                candidates.push_back(Target{{cx * size, cz * size}, place});
         }
     }
-    ASSERT_GT(waiting, 0u) << "every lake of the grid was known before the first question";
+    ASSERT_FALSE(candidates.empty()) << "world has river banks";
+    ASSERT_TRUE(Wait(10));
 
-    // Part 2: the lakes of a block of lake cells, one after the other. Bank cells at the edge of
-    // the lake cell just worked out are asked at once, then again when the block is complete.
-    constexpr std::int32_t kFrom = -4, kTo = 4;
-    std::map<Key, Answer> early;
-    std::size_t early_waiting = 0, early_decided = 0;
-    for (std::int32_t lx = kFrom; lx < kTo; ++lx) {
-        for (std::int32_t lz = kFrom; lz < kTo; ++lz) {
-            (void)world.GetTerrainHeightAt(static_cast<float>(lx * kLakeCell + kLakeCell / 2),
-                                           static_cast<float>(lz * kLakeCell + kLakeCell / 2));
-            for (std::int32_t i = 0; i < per_lake; ++i) {
-                for (std::int32_t j = 0; j < per_lake; ++j) {
-                    if (i != 0 && j != 0 && i != per_lake - 1 && j != per_lake - 1)
-                        continue;
-                    const Key cell{lx * per_lake + i, lz * per_lake + j};
-                    const auto answer = ask(cell);
-                    early[cell] = answer;
-                    (answer.found == BankSearch::NotReady ? early_waiting : early_decided) += 1;
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(
+        checkpoint,
+        Support::SessionBodyWorld(root.root_string(), jobs, joined, {}, WithItems),
+        root.path(),
+        report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+
+    // Pick a candidate bank with clear arrival ground on the host; refused arrivals leave the host
+    // untouched, and the guest stays completely cold until the accepted arrival tick is applied.
+    std::optional<Target> chosen;
+    std::optional<SessionTickRecord> arrived;
+    for (const auto& candidate : candidates) {
+        const float bx = static_cast<float>(candidate.place.position_mm[0]) * 0.001f;
+        const float bz = static_cast<float>(candidate.place.position_mm[2]) * 0.001f;
+        if (!host_world.LakesReadyAt(bx, bz) ||
+            copy->session().GetWorldSystem()->LakesReadyAt(bx, bz))
+            continue;
+        for (const float away : {4.0f, 8.0f, 16.0f}) {
+            for (const auto& dir : kFacing) {
+                const float ax = bx + dir[0] * away;
+                const float az = bz + dir[1] * away;
+                const float h = host_world.GetTerrainHeightAt(ax, az);
+                if (h < Luminumbra::SEA_LEVEL || host_world.GeneratedWaterAt(ax, az).level > h)
+                    continue;
+                const auto record =
+                    Next({Support::Arrival(1, Support::StandingEye(*session, ax, az))});
+                if (Support::AdvanceSession(*session, avatars, players, record)) {
+                    chosen = candidate;
+                    arrived = record;
+                    break;
                 }
             }
+            if (arrived)
+                break;
         }
+        if (arrived)
+            break;
     }
-    // The block and the ring of cells around it (a water look reaches a few metres over its edge).
-    for (std::int32_t x = (kFrom - 1) * kLakeCell; x <= (kTo + 1) * kLakeCell; x += size)
-        for (std::int32_t z = (kFrom - 1) * kLakeCell; z <= (kTo + 1) * kLakeCell; z += size)
-            (void)world.GetTerrainHeightAt(static_cast<float>(x) + 0.5f,
-                                           static_cast<float>(z) + 0.5f);
-    for (std::int32_t x = kFrom * kLakeCell; x < kTo * kLakeCell; x += kLakeCell)
-        ASSERT_TRUE(world.LakesReadyAt(static_cast<float>(x) + 0.5f, 0.5f));
+    ASSERT_TRUE(chosen && arrived) << "found a river bank with clear arrival ground";
+    const auto bank_site = chosen->site;
+    const auto bank_place = chosen->place;
+    const float bx = static_cast<float>(bank_place.position_mm[0]) * 0.001f;
+    const float bz = static_cast<float>(bank_place.position_mm[2]) * 0.001f;
+    ASSERT_TRUE(host_world.LakesReadyAt(bx, bz)) << "host is warm at the chosen bank";
+    ASSERT_FALSE(copy->session().GetWorldSystem()->LakesReadyAt(bx, bz))
+        << "guest stays cold at the bank until the shared arrival tick";
+    ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, *arrived));
+    ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << "tick " << arrived->tick;
+    ASSERT_TRUE(std::ranges::equal(copy->session().PlacedContainers()->All(), Boxes().All()))
+        << "tick " << arrived->tick;
 
-    // Every cell, last first: what was decided in either part is what the warm world decides.
-    std::size_t found = 0, compared = 0;
-    const auto check = [&](const std::map<Key, Answer>& before, const char* part) {
-        for (auto it = before.rbegin(); it != before.rend(); ++it) {
-            const auto after = ask(it->first);
-            ASSERT_NE(after.found, BankSearch::NotReady)
-                << part << ": cell " << it->first.first << "," << it->first.second
-                << " still waits";
-            if (it->second.found == BankSearch::NotReady)
-                continue;
-            ++compared;
-            found += it->second.found == BankSearch::Found;
-            EXPECT_TRUE(same(it->second, after))
-                << part << ": cell " << it->first.first << "," << it->first.second
-                << " was answered " << static_cast<int>(it->second.found) << " with its lakes cold"
-                << " and " << static_cast<int>(after.found) << " with them known";
-        }
+    const auto step_both = [&] {
+        const auto record = Next();
+        ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << "tick " << record.tick;
+        ASSERT_TRUE(std::ranges::equal(copy->session().PlacedContainers()->All(), Boxes().All()))
+            << "tick " << record.tick;
     };
-    // Cells of part 1 outside the block keep their lakes only if they were warmed on the way; ask
-    // only those that are inside it.
-    std::map<Key, Answer> grid;
-    for (const auto& [key, answer] : cold)
-        if (key.first >= kFrom * per_lake && key.first < kTo * per_lake &&
-            key.second >= kFrom * per_lake && key.second < kTo * per_lake)
-            grid[key] = answer;
-    ASSERT_NO_FATAL_FAILURE(check(grid, "cold grid"));
-    ASSERT_NO_FATAL_FAILURE(check(early, "block edges"));
-    EXPECT_GT(found, 0u) << "no compared cell has a bank";
-    EXPECT_GT(compared, 0u) << "every early answer was 'not yet'";
-    RecordProperty("cold_grid_waiting", static_cast<int>(waiting));
-    RecordProperty("block_edge_waiting", static_cast<int>(early_waiting));
-    RecordProperty("block_edge_decided", static_cast<int>(early_decided));
-    std::printf("[ lakes ] cold grid: %zu of %zu wait; block edges: %zu waited, %zu decided; "
-                "compared %zu, banks %zu\n",
-                waiting,
-                cold.size(),
-                early_waiting,
-                early_decided,
-                compared,
-                found);
+    for (int i = 0; i < 40; ++i)
+        ASSERT_NO_FATAL_FAILURE(step_both());
+
+    const auto find_wheel = [&](const GameSession& game) -> std::optional<PlacedContainer> {
+        for (const auto& placed : game.PlacedContainers()->All()) {
+            const auto* state = game.PlacedContainers()->StateOf(placed);
+            if (placed.site == bank_site && state && state->definition_id == "river_wheel")
+                return placed;
+        }
+        return std::nullopt;
+    };
+    const auto host_wheel = find_wheel(*session);
+    const auto guest_wheel = find_wheel(copy->session());
+    ASSERT_TRUE(host_wheel) << "host placed the river wheel";
+    ASSERT_TRUE(guest_wheel) << "joiner placed the river wheel";
+    EXPECT_EQ(host_wheel->position_mm, bank_place.position_mm);
+    EXPECT_EQ(host_wheel->quarter_turns, bank_place.quarter_turns);
+    EXPECT_EQ(*guest_wheel, *host_wheel);
 }
 
 // A ruin whose chest the world cannot stock (no identities are left for its cells) is refused as
@@ -1841,51 +1926,32 @@ TEST_F(WorldContainersTest, ASiteThatCannotBeStockedSpendsNothingAndEndsNothing)
     EXPECT_EQ(Everything(*session), before) << "no cell or tool was made";
 }
 
-// Waterside cells whose lakes are not known yet use none of a pass's lookups, so the cells behind
-// them are decided, and they are asked again after a wait instead of in every pass.
-TEST(BankLookupsTest, CellsThatAreNotReadyNeverKeepOthersFromTheirTurn) {
-    using Key = BankLookups::Key;
-    std::vector<Key> cells;
-    for (std::int32_t i = 0; i < 9; ++i)
-        cells.push_back({"river_wheel", {i * 128, 0}});
-    const auto ready = [](std::size_t i) {
-        return i >= 6;
-    }; // the first six wait for their lakes
-    std::set<std::size_t> decided;
+// One placing pass decides at most kDecidedPerPass waterside cells; later passes decide the rest
+// in order.
+TEST(BankLookupsTest, APassBoundsDecidedCellsAndLetsLaterPassesFinish) {
     BankLookups lookups;
-    const auto pass = [&](std::uint64_t tick) {
-        lookups.BeginPass(tick);
-        std::size_t looked = 0, got = 0;
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            if (decided.contains(i) || !lookups.May(cells[i]))
-                continue;
-            ++looked;
-            if (!ready(i)) {
-                lookups.NotReady(cells[i]);
-                continue;
-            }
-            lookups.Decided(cells[i]);
-            decided.insert(i);
-            ++got;
+    std::size_t decided = 0;
+    const auto pass = [&] {
+        lookups.BeginPass();
+        std::size_t ran = 0;
+        while (decided < 5 && lookups.May()) {
+            lookups.Decided();
+            ++decided;
+            ++ran;
         }
-        return std::pair{looked, got};
+        return ran;
     };
-    // Six cells wait in front of three that are ready: the budget of the pass is for the ready
-    // ones.
-    const auto first = pass(100);
-    EXPECT_EQ(first.second, BankLookups::kDecidedPerPass);
-    EXPECT_EQ(first.first, 6 + BankLookups::kDecidedPerPass);
-    EXPECT_TRUE(decided.contains(6) && decided.contains(7)) << "the first ready cells, in order";
-    // The next ticks ask nothing of the waiting cells, and the last ready cell gets its turn.
-    const auto next = pass(101);
-    EXPECT_EQ(next.first, 1u);
-    EXPECT_TRUE(decided.contains(8));
-    EXPECT_EQ(pass(100 + BankLookups::kRetryTicks - 1).first, 0u) << "still waiting";
-    // After the wait they are asked again, each once.
-    EXPECT_EQ(pass(100 + BankLookups::kRetryTicks).first, 6u);
-    // A new world forgets all waiting.
+    EXPECT_EQ(pass(), BankLookups::kDecidedPerPass);
+    EXPECT_EQ(pass(), BankLookups::kDecidedPerPass);
+    EXPECT_EQ(pass(), 1u);
+    EXPECT_EQ(decided, 5u);
+    EXPECT_FALSE(lookups.May() == false && decided < 5);
+    lookups.BeginPass();
+    lookups.Decided();
+    lookups.Decided();
+    EXPECT_FALSE(lookups.May());
     lookups.Clear();
-    EXPECT_EQ(pass(100 + BankLookups::kRetryTicks + 1).first, 6u);
+    EXPECT_TRUE(lookups.May());
 }
 
 TEST_F(WorldContainersTest, AnItemGoesFromTheChestToTheHandAndBack) {
