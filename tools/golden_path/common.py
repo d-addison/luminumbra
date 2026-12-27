@@ -44,6 +44,17 @@ def local(root, name):
     return path
 
 
+def portable(name):
+    """One spelling of a repository-relative path, or a refusal: no absolute path, no drive,
+    no backslash, no `..`; `.` and doubled slashes are dropped."""
+    require(isinstance(name, str) and name and "\\" not in name and not name.startswith("/")
+            and not re.match(r"[A-Za-z]:", name) and name.isprintable(),
+            "use a public repository-relative path")
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    require(parts and ".." not in parts, "use a public repository-relative path")
+    return "/".join(parts)
+
+
 def pairs(items):
     result = dict(items)
     require(len(items) == len(result), "duplicate key in JSON")

@@ -17,13 +17,15 @@ USAGE = ("waiting_seconds", "tokens", "cost", "peak_memory")
 FIELDS = ("node", "part", "number", "parent", "result", "reason", "limit", "inputs", "commit",
           "maker", "judge", "started", "ended", "waiting_seconds", "tokens", "cost",
           "peak_memory", "proofs", "findings")
+RUNG_KIND = dict(program="program", small="small_model", large="large_model")
 COMMIT = re.compile(r"^([a-f0-9]{40}|[a-f0-9]{64})$")
 
 
 def party(value, what):
     require(isinstance(value, dict) and set(value) >= {"kind", "name", "version"}
             and value["kind"] in KINDS, f"{what} is a program or a model: kind, name and version")
-    return dict(kind=value["kind"], name=identifier(value["name"]), version=note(value["version"]))
+    return dict(value, kind=value["kind"], name=identifier(value["name"]),
+                version=note(value["version"]))
 
 
 def amount(value, what):
@@ -35,8 +37,8 @@ def amount(value, what):
 def finding(row):
     require(isinstance(row, dict) and row.get("severity") in SEVERITIES
             and row.get("state") in STATES, "a finding has id, severity, place and state")
-    out = dict(id=identifier(row.get("id")), severity=row["severity"], place=note(row.get("place")),
-               state=row["state"], reason=None)
+    out = dict(row, id=identifier(row.get("id")), severity=row["severity"],
+               place=note(row.get("place")), state=row["state"], reason=None)
     if row["state"] == "closed":
         out["reason"] = note(row.get("reason"))
     return out
@@ -49,7 +51,7 @@ def blank():
                 usage=dict.fromkeys(USAGE), checked={}, findings=[])
 
 
-def build(task, number, parent, data, proofs, passed, started, ended, counted=None):
+def build(task, number, parent, data, proofs, passed, started, ended, counted=None, actor=None):
     """The record of this attempt. `data` is the `record` block of the receipt; `counted` is
     the number of items a program of the node really checked, which overrides any claim."""
     require(isinstance(data, dict), "the receipt needs its attempt record")
@@ -69,6 +71,21 @@ def build(task, number, parent, data, proofs, passed, started, ended, counted=No
         judge = party(judge, "judge")
         require((judge["kind"], judge["name"]) != (maker["kind"], maker["name"]),
                 "a judge cannot judge their own work")
+    doer = judge if task["role"] == "independent" else maker
+    if actor is not None:
+        require(doer is not None and doer["name"] == actor,
+                "the record names the one who signed the receipt as "
+                + ("judge" if task["role"] == "independent" else "maker"))
+        require(maker["name"] != actor or task["role"] != "independent",
+                "a judge cannot judge their own work")
+    if "rung" in task:
+        if task["rung"] is None:
+            require(result == "limit_reached",
+                    "the ladder is used up: record result limit_reached or change the path")
+        else:
+            require(doer is not None and doer["kind"] == RUNG_KIND[task["rung"]],
+                    f"this round is for {task['rung']}: a rung is left only after "
+                    f"{task['patience']} flat rounds, and never skipped")
     usage = data.get("usage", {})
     require(isinstance(usage, dict) and set(usage) <= set(USAGE), "unknown usage field")
     checked = data.get("checked", {})
@@ -116,9 +133,13 @@ def check(block):
                 "a judge cannot judge their own work")
 
 
-def known(event, other):
-    """The fields of `event` which `other` also has: unknown fields of newer writers are ignored."""
-    return {key: value for key, value in event.items() if key in other}
+def known(value, other):
+    """`value` as an older reader sees it: only the fields `other` has, at every level."""
+    if isinstance(value, dict) and isinstance(other, dict):
+        return {key: known(item, other[key]) for key, item in value.items() if key in other}
+    if isinstance(value, list) and isinstance(other, list) and len(value) == len(other):
+        return [known(item, match) for item, match in zip(value, other)]
+    return value
 
 
 def migrate(events):

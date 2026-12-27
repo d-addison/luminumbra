@@ -94,16 +94,19 @@ class PathRules(Folder):
                 with self.assertRaisesRegex(ValueError, message):
                     load(kind, self.paths)
 
-    def test_every_path_resolves_with_the_four_stops_and_a_stored_reason_for_each_skip(self):
+    def test_a_skipped_node_leaves_no_step_which_waits_for_it(self):
+        skipped = 0
         for kind in PATHS:
             path = load(kind)
+            kept = {step["id"] for step in path["steps"]}
+            for key, reason in path["skips"].items():
+                skipped += 1
+                self.assertTrue(reason.strip(), key)
+                self.assertNotIn(key, kept)
             with self.subTest(kind):
-                owners = {step["stop"] for step in path["steps"] if step["approve"] == "owner"}
-                self.assertLessEqual(owners, {"direction", "target", "playable", "finished"})
-                self.assertIn("finished", owners)
-                for key, reason in path.get("skipped", {}).items():
-                    self.assertTrue(reason.strip(), key)
-
+                for step in path["steps"]:
+                    self.assertLessEqual(set(step["depends_on"]), kept, step["id"])
+        self.assertGreater(skipped, 0)
 
 class Tracks(unittest.TestCase):
     def test_a_picture_job_has_no_engine_game_or_code_nodes(self):
@@ -327,6 +330,37 @@ class CodeNodes(Documents):
         self.assertEqual(self.run_program(
             "scope", [self.put("scope_report", dict(changed=["src/a.cpp"]))], part="one"), 1)
 
+    def test_another_spelling_of_a_path_is_the_same_file_or_is_refused(self):
+        frozen = self.file()
+        name = frozen["path"]
+        slices = dict(slices=[dict(id="one", files=["src/a.cpp", name]),
+                              dict(id="two", files=["src/b.cpp"])])
+        self.done("slices", "slices", slices)
+        self.done("freeze_tests", "locked_tests", dict(tests=[dict(frozen)]), part="one")
+        cases = (
+            ("a dot in the path", f"./{name}", "a frozen test was changed"),
+            ("a detour through a folder", f"src/../{name}", "repository-relative"),
+            ("capital letters", name.upper(), "a frozen test was changed"),
+            ("a doubled slash", f"src//b.cpp", "files outside the slice"),
+            ("a dot before another slice's file", "src/./b.cpp", "files outside the slice"),
+            ("a backslash", "src\\a.cpp", "repository-relative"),
+            ("an absolute path", "/etc/passwd", "repository-relative"),
+            ("a drive", "C:/work/a.cpp", "repository-relative"),
+            ("a parent folder", "../a.cpp", "repository-relative"),
+        )
+        for case, changed, message in cases:
+            with self.subTest(case), self.assertRaisesRegex(ValueError, message):
+                self.run_program("scope", [self.put("scope_report", dict(changed=[changed]))],
+                                 part="one")
+        self.assertEqual(self.run_program(
+            "scope", [self.put("scope_report", dict(changed=["src/./a.cpp"]))], part="one"), 1)
+        rows = [dict(id="one", files=["src/a.cpp"]), dict(id="two", files=["src/./A.cpp"])]
+        with self.assertRaisesRegex(ValueError, "belongs to slices one and two"):
+            self.run_program("slices", [self.put("slices", dict(slices=rows))])
+        with self.assertRaisesRegex(ValueError, "repository-relative"):
+            self.run_program("slices", [self.put("slices", dict(
+                slices=[dict(id="one", files=["../outside.cpp"])]))])
+
     def test_a_locked_test_whose_content_changed_is_refused(self):
         locked = self.file()
         (self.root / locked["path"]).write_text("a weaker test\n", encoding="utf-8")
@@ -439,7 +473,7 @@ class Records(unittest.TestCase):
         return dict(base, **fields)
 
     def build(self, data, passed=True, counted=None):
-        task = dict(step="check", part=None, inputs=[], outputs=dict(report="application/json"))
+        task = dict(step="check", part=None, role="tool", inputs=[], outputs=dict(report="application/json"))
         proofs = [dict(role="report", path="r.json", sha256="1" * 64),
                   dict(role="receipt", path="x.json", sha256="2" * 64)]
         return attempts.build(task, 1, None, data, proofs, passed, "2026-12-27T10:00:00Z",

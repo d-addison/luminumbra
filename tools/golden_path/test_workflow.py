@@ -93,6 +93,7 @@ class Workflow(unittest.TestCase):
         return name
 
     def receipt(self, **changes):
+        kind, edits = changes.pop("kind", None), changes.pop("record", {})
         self.journal = self.journal.prepare()
         task = self.journal.task()
         data = brief.form(task)
@@ -163,8 +164,8 @@ class Workflow(unittest.TestCase):
                 data["conversion"] = dict(source=assembly["sha256"],
                                           outputs=compiled or {binding_ref["path"]: binding_ref["sha256"]})
         if "record" in data:
-            data["record"] = self.attempt(task, actor, changes.get("outputs", data["outputs"]),
-                                           passed=changes.get("passed", True))
+            data["record"] = dict(self.attempt(task, actor, changes.get("outputs", data["outputs"]),
+                                               passed=changes.get("passed", True), kind=kind), **edits)
         return dict(data, **changes)
 
     def head(self):
@@ -178,9 +179,11 @@ class Workflow(unittest.TestCase):
             return "1" * 40
         return ref
 
-    def attempt(self, task, actor, outputs, passed=True):
-        """The record of an attempt: independent work is judged by its reviewer."""
-        who = dict(kind="large_model", name=actor, version="1")
+    def attempt(self, task, actor, outputs, passed=True, kind=None):
+        """The record of an attempt: independent work is judged by its reviewer. Unless told
+        otherwise the maker is of the kind the ladder asks for in this round."""
+        rungs = dict(program="program", small="small_model", large="large_model")
+        who = dict(kind=kind or rungs.get(task.get("rung"), "large_model"), name=actor, version="1")
         maker = dict(kind="program", name="maker", version="1") if task["role"] == "independent" else who
         return dict(result="passed" if passed else "failed", reason="Checked against the brief.",
                     limit=None, commit=self.head(), maker=maker,
@@ -191,7 +194,8 @@ class Workflow(unittest.TestCase):
     def document(self, role, task):
         """The JSON a generic node delivers, valid for its program."""
         if role == "job_size":
-            return dict(size="normal", reason="A new item with a visible result.")
+            return dict(size=self.journal.path.get("sizes", ["normal"])[0] if "sizes" in self.journal.path else "normal",
+                        reason="A new item with a visible result.")
         if role == "project_profile":
             return addons.PROFILE.build(self.root)
         if role == "contracts":
@@ -199,6 +203,10 @@ class Workflow(unittest.TestCase):
                 sections=dict(mechanism=dict(emits=["use"], terms=dict(use="button"), units=dict(span="mm")),
                               motion=dict(handles=["use"], terms=dict(use="button"), units=dict(span="mm"))),
                 events=[dict(id="use", sender="mechanism", receivers=["motion"])])
+        if role == "checks":
+            log = self.file(b"3 tests passed\n", ".log")
+            return dict(tests_run=3, exit_code=0, command="run the tests",
+                        log=dict(path=log, sha256=sha(self.root / log)))
         if role == "saved_path":
             return dict(path_version=self.journal.path["hash"],
                         nodes=[step["id"] for step in self.journal.path["steps"]][:-1],
@@ -609,8 +617,8 @@ class Workflow(unittest.TestCase):
         return dict(id="travel", what="Contact clips.", proof=self.file(b"contact trace"),
                     proposed_change="Move the join.", affects=affects)
 
-    def resolve(self, state, actor="owner", role="owner", reason="Clearance measured."):
-        finding = self.journal.open["travel"]
+    def resolve(self, state, actor="owner", role="owner", reason="Clearance measured.", name="travel"):
+        finding = self.journal.open[name]
         data = dict(finding_hash=digest(finding), actor=actor, role=role, when=WHEN,
                     state=state, reason=reason)
         self.journal = self.journal.record(self.file(data))
@@ -1339,27 +1347,104 @@ class Workflow(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.journal.record(self.file(data))
         self.until("judge")
-        data = self.receipt()
-        data["record"]["judge"] = dict(data["record"]["maker"])
-        with self.assertRaisesRegex(ValueError, "judge their own work"):
-            self.journal.record(self.file(data))
+        cases = (
+            ("the judge is the maker", lambda r: r.update(judge=dict(r["maker"])), "judge their own work"),
+            ("the maker is declared under the reviewer's name, of another kind",
+             lambda r: r.update(maker=dict(r["judge"], kind="program")), "judge their own work"),
+            ("no judge is named for independent work", lambda r: r.update(judge=None),
+             "signed the receipt as judge"),
+            ("another name is signed for the judge", lambda r: r["judge"].update(name="somebody"),
+             "signed the receipt as judge"),
+        )
+        for name, edit, message in cases:
+            with self.subTest(name):
+                data = self.receipt()
+                edit(data["record"])
+                with self.assertRaisesRegex(ValueError, message):
+                    self.journal.record(self.file(data))
 
-    def test_what_a_newer_writer_added_survives_the_next_record(self):
+    def test_what_a_newer_writer_added_survives_at_every_level(self):
         self.until("look")
         data = self.receipt()
         data["record"]["tool_trace"] = {"calls": 3}
+        data["record"]["maker"]["build"] = "b7"
+        data["record"]["findings"] = [dict(id="spot", severity="low", place="the edge", state="open",
+                                           ticket="T-9")]
         self.journal = self.journal.record(self.file(data))
-        header = read(self.journal.file)
-        header["newer_field"] = {"keep": True}
-        save(self.journal.file, header)
+        stored = read(self.journal.file)
+        first = next(event for event in stored["events"] if "node_attempt" in event)
+        first["node_attempt"]["proofs"][0]["media"] = "text"
+        first["node_attempt"]["inputs"][0]["origin"] = "other"
+        first["node_attempt"]["judge"] = None
+        first["outputs"][0]["origin"] = "other tool"
+        first["inputs"][0]["origin"] = "other tool"
+        stored["newer_field"] = {"keep": True}
+        save(self.journal.file, stored)
         self.journal = Journal(self.root, "ivy")
         self.advance()
-        stored = read(self.journal.file)
-        self.assertEqual(stored["newer_field"], {"keep": True})
-        blocks = [event["node_attempt"] for event in stored["events"] if "node_attempt" in event]
+        rewritten = read(self.journal.file)
+        self.assertEqual(rewritten["newer_field"], {"keep": True})
+        blocks = [event["node_attempt"] for event in rewritten["events"] if "node_attempt" in event]
         self.assertEqual(blocks[0]["tool_trace"], {"calls": 3})
+        self.assertEqual(blocks[0]["maker"]["build"], "b7")
+        self.assertEqual(blocks[0]["findings"][0]["ticket"], "T-9")
+        self.assertEqual(blocks[0]["proofs"][0]["media"], "text")
         self.assertEqual([block["number"] for block in blocks if block["node"] == "look"], [1])
         self.assert_valid_schema(self.journal)
+
+    def small_job(self, item, until):
+        """A small job, recorded as far as the node `until`; the profile reads a preset file."""
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "debug"}]})
+        self.journal = start(self.root, item, "small")
+        self.until(until)
+
+    def test_a_file_a_check_read_may_change_later_and_the_node_is_outdated_not_unreadable(self):
+        def preset():
+            save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "release"}]})
+
+        def log():
+            name = self.journal.done["check", None]["outputs"][0]["path"]
+            document = read(self.root / name)
+            (self.root / document["log"]["path"]).write_text("", encoding="utf-8")
+
+        for item, step, change in (("one", "profile", preset), ("two", "check", log)):
+            with self.subTest(step):
+                self.small_job(item, "accept")
+                self.advance()
+                self.assertTrue(self.journal.complete())
+                change()
+                journal = Journal(self.root, item)
+                self.assertEqual(journal.outdated, ((step, None), "files it checked changed"))
+                self.assertNotIn(item, self.command("check", code=1))  # only the fixture's own gap
+                self.command("next", item)
+                self.assertEqual(Journal(self.root, item).due()[0]["id"], step)
+
+    def test_the_ladder_decides_which_kind_of_maker_may_answer_a_node(self):
+        def fail(kind, n, **record):
+            self.advance(kind=kind, passed=False, outputs={}, record=record,
+                         findings=[dict(self.finding("look"), id=f"spot{n}")])
+            if not record:
+                self.resolve("rejected", actor="reviewer", role="independent", name=f"spot{n}")
+
+        self.small_job("lad", "change")  # the ladder of this node: small model, then large model
+        for case, kind in (("a program has no turn here", "program"),
+                           ("the large model may not skip the small one", "large_model")):
+            with self.subTest(case), self.assertRaisesRegex(ValueError, "this round is for small"):
+                self.advance(kind=kind)
+        fail("small_model", 1)
+        fail("small_model", 2)
+        with self.assertRaisesRegex(ValueError, "this round is for large"):
+            self.advance(kind="small_model")  # a rung which has been tried and failed
+        self.advance(kind="large_model")
+        self.assertEqual(self.journal.due()[0]["id"], "check")
+        # a node only a program may answer: used up after two failed rounds
+        fail("program", 3)
+        fail("program", 4)
+        with self.assertRaisesRegex(ValueError, "ladder is used up"):
+            self.advance(kind="program")
+        fail("program", 5, result="limit_reached", limit="two rounds")
+        self.assertEqual(self.journal.due()[0]["id"], "check")
+        self.assertEqual(self.journal.tries["check", None], 3)
 
 
 if __name__ == "__main__":

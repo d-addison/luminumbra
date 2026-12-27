@@ -190,6 +190,9 @@ class Journal:
                 key = (ev["step"], ev["part"])
                 if stale(ev["receipt"]):
                     consider(key, "receipt changed")
+                for ref in (ev.get("program") or {}).get("reads", []):
+                    if stale(ref):
+                        consider(key, "files it checked changed")
                 for out in ev["outputs"] + ev.get("trials", []):
                     if stale(out):
                         impl = (out["path"] != ev["receipt"]["path"]
@@ -395,7 +398,7 @@ class Journal:
         task["input_hash"] = digest(task)
         return task
 
-    def submit(self, receipt_path, ended, pinned=None):
+    def submit(self, receipt_path, ended, pinned=None, stored=None):
         task = self.task()
         step, part = self.due()
         receipt = artifact(self.root, "receipt", receipt_path, "application/json")
@@ -415,7 +418,19 @@ class Journal:
                                             checker=self.game.check_artifact, known=earlier)
         if not failed:
             results.extend(self.game.validate(self.root, task, data))
-        counted = None if failed else programs.run_program(self, step, task, results)
+        checked = None
+        if not failed and step.get("program") is not None:
+            if stored is None:
+                checked = programs.run_program(self, step, task, results)
+            else:
+                # Replaying judges from what was recorded; the files the check read are
+                # compared by digest in _earliest_stale, so a change there makes the node outdated.
+                checked = stored.get("program")
+                require(isinstance(checked, dict) and checked.get("program") == step["program"]
+                        and type(checked.get("counted")) is int
+                        and isinstance(checked.get("reads"), list),
+                        "the check of this node was not recorded")
+        counted = checked["counted"] if checked else None
         if step["id"] == "target" and not failed:
             require(all(row["outputs"][0]["sha256"] != results[0]["sha256"]
                         for (key, _), row in self.done.items() if key == "target"),
@@ -439,11 +454,13 @@ class Journal:
             details["slices"] = [row["id"] for row in
                                  read(self.root / results[0]["path"])["slices"]]
         if self.version == 2:
+            if checked:
+                details["program"] = checked
             number = self.tries.get((step["id"], part), 0)
             details["node_attempt"] = attempts.build(
                 task, number + 1, number or None, data.get("record"),
                 [*results, dict(role="receipt", path=receipt["path"], sha256=receipt["sha256"])],
-                not failed, self.pending["ended"], timestamp(ended), counted)
+                not failed, self.pending["ended"], timestamp(ended), counted, actor)
         event = self.event(event=kind, step=step["id"], part=part, attempt=task["attempt"],
                            inputs=task["inputs"], input_hash=task["input_hash"], outputs=results,
                            tool=identifier(data["tool"]), tool_version=note(data["version"]),
@@ -563,13 +580,10 @@ class Journal:
                     break
                 following.extend(later["evidence"])
             expected = self.submit(event["receipt"]["path"], event["ended"],
-                                   {ref["path"]: ref for ref in following})
+                                   {ref["path"]: ref for ref in following}, stored=event)
             stored = self.events[index:index + len(expected)]
             if self.version == 2:
                 stored = [attempts.known(row, new) for row, new in zip(stored, expected)]
-                for row, new in zip(stored, expected):
-                    if "node_attempt" in new:
-                        row["node_attempt"] = attempts.known(row["node_attempt"], new["node_attempt"])
             require(expected == stored, "evidence disagrees with the journal")
             self.finish(step, part, event)
         self._retain(retained, len(self.events))
@@ -579,7 +593,7 @@ class Journal:
         if self._sha is not None and name in self._sha:
             return self._sha[name]
         try:
-            digest_val = sha(local(self.root, name))
+            digest_val = programs.fingerprint(self.root, name)
         except (OSError, ValueError):
             digest_val = None
         if self._sha is not None:

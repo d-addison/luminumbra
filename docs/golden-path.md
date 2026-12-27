@@ -135,7 +135,10 @@ has no creative node and a picture-only path has no engine node.
 There are four owner stops: direction, target/contract, first playable, finished result.
 A node which does not depend on a waiting owner node stays runnable. When a node fails twice
 without getting better, the method moves one rung up the ladder (program, small model, large
-model) and the goal is never lowered.
+model) and the goal is never lowered. The ladder is enforced when a receipt is recorded: the one
+who does the node (the maker, or the judge on independent work) must be of the kind of the
+current rung, a rung is never skipped or repeated, and when the ladder is used up only a
+`limit_reached` record is accepted.
 
 `python3 -m tools.golden_path profile [--out FILE]` writes the project profile as JSON; every
 entry names its source file and what cannot be read is listed as unknown. `brief.md` gives each
@@ -148,9 +151,29 @@ Every node attempt stores the node and attempt number with its parent, the resul
 `failed`, `not_run`, `refused`, `limit_reached`) with a reason, the checksums of its inputs, the exact
 commit, maker and judge (never the same), start, end, waiting time, tokens, cost and peak memory
 (unknown is `null`, never 0), proof files with the number of items really checked (0 is never a pass)
-and findings. The receipt supplies it as a `record` block. Fields a newer writer adds survive a
-rewrite; a version 1 record is read as it is and its attempts are derived in memory
-(`python3 -m tools.golden_path migrate ITEM` moves an item to version 2).
+and findings. The receipt supplies it as a `record` block.
+
+A program of a node (for example the profile check or a test run) runs once, when the work is
+recorded. The event stores its result and the files it read with their digests (`program.reads`;
+a folder has the digest of everything in it). Reading the journal again does not run the program;
+it compares those digests, so a later change to such a file makes that node *outdated* with the
+reason "files it checked changed" and the node is redone, instead of the record becoming
+unreadable. Paths a program receives (changed files, slices, locked tests) are normalised first;
+absolute paths, drives, backslashes and `..` are refused, and two spellings of a file (`./a`,
+other capitals) count as the same file.
+
+Fields a newer writer adds survive at every level (event, `node_attempt`, `maker`, `judge`,
+`proofs`, `inputs`, `findings`): a reader compares only the fields it knows and rewrites the rest
+unchanged, and the schema does not close these objects. A version 1 record is read as it is and
+its attempts are derived in memory (`python3 -m tools.golden_path migrate ITEM` moves an item to
+version 2).
+
+What the self-judging check cannot see: maker, judge and the receipt's `actor` are names which
+the writer declares; nothing authenticates them. The tool refuses a judge equal to the maker,
+requires independent work to name a judge who is the one who signed the receipt, and refuses a
+reviewer who produced an earlier node. It cannot know that two names are one person or one model,
+and it does not read the changed-file lists of a code node from git: they are the maker's claim,
+checked only against the slice and the locked tests.
 
 ## Tests worth having
 

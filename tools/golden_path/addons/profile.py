@@ -26,7 +26,7 @@ def text(root, name):
 
 def files(root, folder, pattern):
     base = Path(root) / folder
-    return sorted(str(path.relative_to(root)) for path in base.glob(pattern)) if base.is_dir() else []
+    return sorted(path.relative_to(root).as_posix() for path in base.glob(pattern)) if base.is_dir() else []
 
 
 def presets(root):
@@ -69,7 +69,7 @@ def public_headers(root):
         return None
     value = {}
     for folder in sorted(path for path in base.iterdir() if path.is_dir()):
-        value[folder.name] = sorted(str(path.relative_to(root)) for path in folder.rglob("*.h"))
+        value[folder.name] = sorted(path.relative_to(root).as_posix() for path in folder.rglob("*.h"))
     return value, [INCLUDE]
 
 
@@ -136,6 +136,11 @@ def build(root):
         else:
             entries[name] = dict(value=found[0], source=found[1])
     return dict(entries=entries, unknown=unknown)
+
+
+def reads(doc):
+    """Every file or folder which a delivered profile names as a source."""
+    return sorted({item for entry in doc["entries"].values() for item in entry["source"]})
 
 
 def verify(root, doc):

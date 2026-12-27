@@ -35,7 +35,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "required": [
           "step",
           "reason"
@@ -82,7 +81,6 @@
     },
     "artifact": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "role",
         "path",
@@ -116,7 +114,6 @@
     },
     "approval": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "who",
         "role",
@@ -144,7 +141,6 @@
     },
     "context": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "source",
         "item",
@@ -291,6 +287,50 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/id"
+          }
+        },
+        "program": {
+          "description": "What the node's program checked: its name, the count of items, and the files it read with their digests (a folder has the digest of its content). A change to one of them makes the node outdated.",
+          "type": "object",
+          "required": [
+            "program",
+            "counted",
+            "reads"
+          ],
+          "properties": {
+            "program": {
+              "$ref": "#/$defs/id"
+            },
+            "counted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reads": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "sha256"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_.][^\\\\]*$"
+                  },
+                  "sha256": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/hash"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -556,7 +596,6 @@
           }
         }
       ],
-      "unevaluatedProperties": false,
       "allOf": [
         {
           "if": {
@@ -582,7 +621,8 @@
             ]
           }
         }
-      ]
+      ],
+      "description": "Version 1 events carry exactly the fields below (the reader refuses others); version 2 events keep fields this schema does not know, at every level."
     },
     "node_attempt": {
       "description": "What one attempt at one node cost and proved. Unknown fields are allowed and kept. Unknown amounts are null, never 0.",

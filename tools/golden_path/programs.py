@@ -3,7 +3,7 @@ refuse. Each reads documents the node delivered, plus earlier results the journa
 
 Nothing here knows a game, an engine or a language: a program compares what the documents say."""
 
-from .common import identifier, local, note, read, require, sha
+from .common import digest, identifier, local, note, portable, read, require, sha
 
 
 def document(journal, results, role):
@@ -168,12 +168,17 @@ def passing_run(journal, task, results):
     return run(journal, results, results[0]["role"], False)
 
 
+def fold(name):
+    """The key two spellings of one file share, also on a file system which ignores case."""
+    return portable(name).casefold()
+
+
 def locked(rows, root):
     require(isinstance(rows, list) and rows, "list the locked tests")
     for row in rows:
-        require(sha(local(root, row["path"])) == row["sha256"],
+        require(sha(local(root, portable(row["path"]))) == row["sha256"],
                 f"locked test {row['path']} has changed")
-    return {row["path"] for row in rows}
+    return {fold(row["path"]) for row in rows}
 
 
 def freeze_tests(journal, task, results):
@@ -186,9 +191,10 @@ def scope(journal, task, results):
     allowed = next(row for row in slices if row["id"] == task["part"])
     frozen = locked(earlier(journal, "freeze_tests", "locked_tests", task["part"])["tests"],
                     journal.root)
-    changed = names(data.get("changed"), "changed")
+    changed = {fold(name): name for name in names(data.get("changed"), "changed")}
     require(not frozen & set(changed), "a frozen test was changed")
-    outside = sorted(set(changed) - set(names(allowed["files"], "files")))
+    own = {fold(name) for name in names(allowed["files"], "files")}
+    outside = sorted(name for key, name in changed.items() if key not in own)
     require(not outside, "files outside the slice: " + ", ".join(outside))
     return len(changed)
 
@@ -202,6 +208,7 @@ def slices(journal, task, results):
         identifier(row["id"])
         for name in names(row["files"], "files") or [None]:
             require(name is not None, f"slice {row['id']} has no files")
+            name = fold(name)
             require(owner.setdefault(name, row["id"]) == row["id"],
                     f"file {name} belongs to slices {owner[name]} and {row['id']}")
     require(len({row["id"] for row in rows}) == len(rows), "slice ids repeat")
@@ -225,6 +232,37 @@ REGISTRY = {name: value for name, value in dict(
     freeze_tests=freeze_tests, scope=scope, slices=slices, strength=strength).items()}
 
 
-def run_program(journal, step, task, results):
+def fingerprint(root, name):
+    """What a file, or a folder with everything in it, holds now: one digest, None if absent."""
+    path = root / portable(name)
+    if path.is_dir():
+        rows = [[file.relative_to(path).as_posix(), sha(file)]
+                for file in sorted(path.rglob("*")) if file.is_file() and not file.is_symlink()]
+        return digest(rows)
+    return sha(path) if path.is_file() and not path.is_symlink() else None
+
+
+def reads(journal, step, results):
+    """The files, beyond the node's own outputs, which the program looked at. They are stored
+    with their digests so that a change makes the node outdated instead of the record unreadable."""
     name = step.get("program")
-    return REGISTRY[name](journal, task, results) if name is not None else None
+    if name == "profile":
+        from . import addons
+        found = addons.PROFILE.reads(document(journal, results, "project_profile"))
+    elif name in ("failing_run", "passing_run"):
+        found = [document(journal, results, results[0]["role"])["log"]["path"]]
+    elif name == "freeze_tests":
+        found = [row["path"] for row in document(journal, results, "locked_tests")["tests"]]
+    else:
+        return []
+    return [dict(path=portable(path), sha256=fingerprint(journal.root, path))
+            for path in sorted(set(map(portable, found)))]
+
+
+def run_program(journal, step, task, results):
+    """The count the program checked and what it read, or None for a node without one."""
+    name = step.get("program")
+    if name is None:
+        return None
+    return dict(program=name, counted=REGISTRY[name](journal, task, results),
+                reads=reads(journal, step, results))
