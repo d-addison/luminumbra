@@ -501,6 +501,45 @@ TEST_F(LiveLadderWater, SignificantChangePacesSourcePlanningAndAdmission) {
     EXPECT_EQ(UploadHashes(), hashes);
 }
 
+TEST_F(LiveLadderWater, OnlyLoadingUsesTheFiftyMillisecondSlice) {
+    ASSERT_EQ(limits.ticks_per_second, 1000u);
+    ASSERT_EQ(limits.loading_ticks_per_pump, 50u);
+    ASSERT_EQ(limits.live_ticks_per_pump, 2u);
+    ASSERT_NO_FATAL_FAILURE(StepWater(100));
+    // Each step also probes the transaction deadline, so the synthetic clock
+    // advances even during benchmark warmup. Start on a millisecond boundary.
+    const auto elapsed = [&](bool warmup, bool loading) {
+        ticks += (probes_per_ms - ticks % probes_per_ms) % probes_per_ms;
+        const auto start = ticks;
+        const auto work = controller.work().capture_work + controller.work().admission_work;
+        EXPECT_NE(controller.Pump(++frame, warmup, {}, loading), Controller::Phase::Refused);
+        EXPECT_GT(controller.work().capture_work + controller.work().admission_work, work);
+        return ticks - start;
+    };
+    for (const auto phase : {Controller::Phase::Planning, Controller::Phase::Admission}) {
+        clock_step = 0;
+        for (unsigned i = 0; i < 128 && controller.phase() != phase; ++i)
+            ASSERT_NE(controller.Pump(++frame, true), Controller::Phase::Refused);
+        ASSERT_EQ(controller.phase(), phase);
+
+        // Change modes on the same cursor. A repeated frame cannot rearm it.
+        clock_step = 4;
+        const auto loading = elapsed(true, true);
+        EXPECT_GE(loading, 50 * probes_per_ms);
+        EXPECT_LE(loading, 51 * probes_per_ms);
+        ASSERT_EQ(controller.phase(), phase);
+        const auto spent = ticks;
+        EXPECT_EQ(controller.Pump(frame, false), phase);
+        EXPECT_EQ(ticks, spent);
+
+        const auto live_cost = elapsed(false, false);
+        EXPECT_GE(live_cost, 2 * probes_per_ms);
+        EXPECT_LE(live_cost, 3 * probes_per_ms);
+        ASSERT_EQ(controller.phase(), phase);
+        EXPECT_GT(elapsed(true, false), 51 * probes_per_ms);
+    }
+}
+
 // Behind the loading screen a pump may take many operations, but not more time
 // than the screen can go without a frame (#2979).
 TEST_F(LiveLadderWater, LoadingPumpsYieldOnTimeAndUploadTheSameTiles) {

@@ -5,6 +5,7 @@
 #include "luminumbra_client/app/ProfileFlyGround.h"
 #include "luminumbra_client/rendering/FrameCpuSteps.h"
 #include "luminumbra_client/world/WorldEntry.h"
+#include "luminumbra_client/world/WorldEntryPreparation.h"
 #include "luminumbra_client/world/WorldPresentation.h"
 #include "luminumbra_common/core/FilesystemPath.h"
 #include "luminumbra_common/core/JobSystem.h"
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -268,6 +270,126 @@ static_assert(PresentationViewsShareDeadline());
 
 TEST(WorldPresentation, FinalCameraNeedsFreshFramesWithinTheOriginalDeadline) {
     EXPECT_TRUE(PresentationViewsShareDeadline());
+}
+
+TEST(WorldEntry, PendingPreparationOwnsTheSessionAndDoesNotBlockCancellation) {
+    Luminumbra::Client::ActiveSession active;
+    active = std::make_unique<Luminumbra::world::GameSession>();
+    auto* original = active.get();
+    const auto frame_thread = std::this_thread::get_id();
+    std::stop_source stop;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> calls = 0;
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+    const auto work = [&](Luminumbra::world::GameSession& session) {
+        ++calls;
+        EXPECT_EQ(&session, original);
+        EXPECT_NE(std::this_thread::get_id(), frame_thread);
+        EXPECT_EQ(released.wait_for(5s), std::future_status::ready);
+        return !stop.stop_requested();
+    };
+    EXPECT_EQ(preparation.advance(work), WorldEntryResult::Pending);
+    stop.request_stop();
+    for (int frame = 0; frame < 5; ++frame) {
+        EXPECT_EQ(preparation.advance(work), WorldEntryResult::Pending);
+        EXPECT_FALSE(active);
+    }
+    release.set_value();
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_EQ(active.get(), original);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(preparation.advance([](auto&) -> bool { throw std::runtime_error("refused"); }),
+              WorldEntryResult::Pending);
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_EQ(active.get(), original);
+    EXPECT_EQ(preparation.failure_message(), "refused");
+    EXPECT_EQ(preparation.advance([](auto&) { return false; }), WorldEntryResult::Pending);
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_NE(preparation.failure_message(), "refused");
+}
+
+TEST(WorldEntry, BackgroundSettlementMatchesSynchronousBootWithOneJobWorker) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    const auto create = [&] {
+        auto session = std::make_unique<Luminumbra::world::GameSession>();
+        session->SetRootPath(root.root_string());
+        session->SetJobSystem(&jobs);
+        return session;
+    };
+    auto reference = create();
+    ASSERT_TRUE(reference->CreateTransientWorld("Presentation", "1337", "default"));
+    reference->GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    ASSERT_TRUE(reference->PrepareInitialSimulation(0, 0));
+    const auto hash = Luminumbra::TestSupport::SessionWorldHash(*reference);
+    const auto water = reference->GetWorldSystem()->debug_water_state_hash();
+    Luminumbra::Client::ActiveSession active;
+    active = create();
+    ASSERT_TRUE(active->CreateTransientWorld("Presentation", "1337", "default"));
+    active->GetWorldSystem()->debug_set_streaming_radius_cap(1);
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+    const auto prepare = [](auto& session) {
+        return session.PrepareInitialSimulation(0, 0);
+    };
+    ASSERT_EQ(preparation.advance(prepare), WorldEntryResult::Pending);
+    auto result = WorldEntryResult::Pending;
+    while (result == WorldEntryResult::Pending) {
+        ASSERT_FALSE(active);
+        result = preparation.advance(prepare);
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(result, WorldEntryResult::Complete);
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->GetWorldClock().tick(), 0u);
+    const auto passes =
+        reference->GetWorldSystem()->get_streaming_telemetry_stats().frames_observed;
+    ASSERT_GT(passes, 0u);
+    EXPECT_EQ(active->GetWorldSystem()->get_streaming_telemetry_stats().frames_observed, passes);
+    EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(*active), hash);
+    EXPECT_EQ(active->GetWorldSystem()->debug_water_state_hash().hash, water.hash);
+    for (int tick = 0; tick < 3; ++tick) {
+        ASSERT_EQ(reference->TickSimulation(reference->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_EQ(active->TickSimulation(active->GetSimulationClock().fixed_dt()), 1u);
+        EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(*active),
+                  Luminumbra::TestSupport::SessionWorldHash(*reference));
+    }
+}
+
+TEST(WorldPresentation, WaterMeshesResumeWithinTheFrameAllowance) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    const auto preset = std::filesystem::path("worlds/atlas/presets/archipelago.json");
+    std::filesystem::copy_file(std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / preset,
+                               root.path() / preset);
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("Water", "1337", "archipelago"));
+    const auto spawn = session.GetMetadata().spawnPoint;
+    auto* world = session.GetWorldSystem();
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), 1, 1));
+    const auto hash = Luminumbra::TestSupport::SessionWorldHash(session);
+    const auto chunks = world->snapshot_streamed_chunks();
+    ASSERT_GT(chunks.size(), 1u);
+    for (const auto& chunk : chunks)
+        chunk->water_mesh_generated.store(false);
+    bool ready = false;
+    std::size_t frames = 0;
+    while (!ready && frames < 2 * chunks.size() + 1) {
+        std::size_t attempts = 0;
+        ready = world->PrepareInitialWaterPresentationNear(
+            spawn, 1, false, [&] { return ++attempts <= 1; });
+        ASSERT_LE(attempts, 2u);
+        ++frames;
+    }
+    ASSERT_TRUE(ready);
+    EXPECT_GE(frames, chunks.size());
+    for (const auto& chunk : chunks)
+        EXPECT_TRUE(chunk->water_mesh_generated.load());
+    EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(session), hash);
 }
 
 TEST(WorldPresentation, EmptyPublishedTerrainAndWaterPreparationPreserveAuthority) {

@@ -2,14 +2,16 @@
 //
 // Pins the three load-bearing properties before this feeds a world_hash bump:
 //   1. DETERMINISM: same input + params -> bit-identical offset.
-//   2. HALO-INDEPENDENCE (the brief's #1 risk): the cropped interior offset is
-//      byte-identical whether baked with halo == iterations+8 or iterations+16,
-//      because each sweep propagates information at most one cell.
+//   2. The reference slope has identical offsets for both tested halo widths.
+//      On irregular ground, compare crops of the same padded grid so the
+//      two runs see exactly the same boundary conditions.
 //   3. The kernel produces non-trivial, bounded relief on steep terrain.
 
 #include "gtest/gtest.h"
 
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 #include "world/HydraulicErosion.h"
@@ -52,6 +54,41 @@ TEST(HydraulicErosion, IsDeterministic) {
     BakeHydraulicErosion(heights, n, halo, params, b);
     ASSERT_EQ(a.size(), b.size());
     EXPECT_EQ(a, b) << "erosion bake is non-deterministic";
+}
+
+TEST(HydraulicErosion, CroppedSweepsSaveWorkAndMatchTheWiderBakeBitForBit) {
+    // Use the very same padded input in both calls. Asking for more output around the
+    // region forces the second bake to retain the neighbours skipped by the first.
+    for (const int iterations : {1, 4, 9, 10, 24}) {
+        HydroErosionParams params;
+        params.iterations = iterations;
+        constexpr int n = 64;
+        constexpr int extra = 8;
+        const int halo = iterations + extra;
+        const int side = n + 2 * halo;
+        auto heights = BuildHeights(n, halo);
+        // Irregular slopes and pits right through the crop boundary.
+        std::uint32_t state = 1337;
+        for (auto& height : heights) {
+            state = state * 1664525u + 1013904223u;
+            height += static_cast<float>(state >> 24) * 0.125f;
+        }
+        std::vector<float> cropped, wider;
+        const auto visits = BakeHydraulicErosion(heights, n, halo, params, cropped);
+        constexpr int wide = n + 2 * extra;
+        const auto more = BakeHydraulicErosion(heights, wide, iterations, params, wider);
+        EXPECT_LT(visits, more);
+        EXPECT_LE(more, static_cast<std::size_t>(2 * iterations * (side - 2) * (side - 2)));
+        ASSERT_EQ(cropped.size(), n * n);
+        ASSERT_EQ(wider.size(), wide * wide);
+        for (std::size_t z = 0; z < n; ++z) {
+            for (std::size_t x = 0; x < n; ++x) {
+                ASSERT_EQ(std::bit_cast<std::uint32_t>(cropped[z * n + x]),
+                          std::bit_cast<std::uint32_t>(wider[(z + extra) * wide + x + extra]))
+                    << iterations << " sweeps at " << x << ", " << z;
+            }
+        }
+    }
 }
 
 TEST(HydraulicErosion, InteriorIsHaloIndependent) {

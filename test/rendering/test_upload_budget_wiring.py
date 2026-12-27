@@ -2052,7 +2052,8 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("state.host.prepare(state.host.context, stream_wait_requested)", prepare)
         self.assertIn("state.controller->Request(state.wanted)", prepare)
         self.assertIn("state.host.benchmark_warmup && state.host.benchmark_warmup()", prepare)
-        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup,", prepare)
+        self.assertIn("state.controller->Pump(m_far_world_frame + 1, warmup, before_copy, "
+                      "loading);", prepare)
         # Loading frames are cut short by time, benchmark warmup only by operations.
         self.assertIn("const bool loading = presentation == UploadPresentation::Loading;", prepare)
         frame = body(self.pipeline, "void RenderPipeline::render_frame(")

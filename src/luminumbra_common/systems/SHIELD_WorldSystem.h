@@ -728,8 +728,8 @@ public:
 
     // The shaped-height fields of one column. A caller that needs both the coarse height and the
     // layer sample of the SAME column (the coarse mesher: height first, then the vertex material)
-    // evaluates the shaped height once and hands the result to both. `valid` is false when the
-    // coarse call took the full-resolution path, which keeps no such fields.
+    // evaluates the shaped height once and hands the result to both. Only a step of one or
+    // smaller takes the full-resolution path without retaining the fields.
     struct ColumnHeights {
         float base_noise = 0.0f;
         float pre_island_height = 0.0f;
@@ -972,9 +972,12 @@ public:
     // Refuses missing/unfinished terrain or partial saved grids. Bounded as surface admission.
     // Offline time-lapse modes may also seed live grids for their rain/drain setup;
     // this opt-in never steps water and must not be used for lockstep presentation.
+    // An optional admission callback bounds seed borders and scratch meshes per frame.
+    // On a yield, the next call revalidates the band and skips already published work.
     bool PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                              int surface_radius,
-                                             bool initialize_capture_water = false);
+                                             bool initialize_capture_water = false,
+                                             const std::function<bool()>& admit = {});
     const StreamingBudgetFrameStats& get_last_streaming_budget_stats() const {
         return m_last_streaming_budget_stats;
     }

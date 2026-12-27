@@ -3145,7 +3145,7 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
                                                    int sample_step,
                                                    ColumnHeights& column) const {
     column = ColumnHeights{};
-    if (sample_step <= 1 || !m_params.rivers_enabled) {
+    if (sample_step <= 1) {
         return GetTerrainHeightAt(world_x, world_z);
     }
     const ShapedHeightSample shaped = ComputeShapedHeightSample(world_x, world_z);
@@ -3156,6 +3156,8 @@ float SHIELD_WorldSystem::GetTerrainHeightAtCoarse(float world_x,
     column.final_height = shaped.final_height;
     column.island_applied = shaped.island_applied;
     column.valid = true;
+    if (!m_params.rivers_enabled)
+        return shaped.final_height;
     return CoarseHeightFromShaped(world_x, world_z, sample_step, shaped);
 }
 
@@ -5281,7 +5283,8 @@ bool SHIELD_WorldSystem::EnsureCollisionReadyNear(const Vec3& world_pos,
 
 bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_pos,
                                                              int surface_radius,
-                                                             bool initialize_capture_water) {
+                                                             bool initialize_capture_water,
+                                                             const std::function<bool()>& admit) {
     if (!m_water_system || m_durable_read_failed ||
         !World::SurfaceRadiiSupported(surface_radius, 0)) {
         return false;
@@ -5388,6 +5391,8 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
             column_water_mesh_source(*chunks[index]).has_water_sim.load()) {
             continue;
         }
+        if (admit && !admit())
+            return false;
         Chunk seed(coords);
         m_water_system->InitializeGeneratedWater(seed);
         m_generated_water_borders.emplace(key, capture_water_mesh_border(seed));
@@ -5398,6 +5403,8 @@ bool SHIELD_WorldSystem::PrepareInitialWaterPresentationNear(const Vec3& world_p
         if (chunk->water_mesh_generated.load()) {
             continue;
         }
+        if (admit && !admit())
+            return false;
         // Capture inputs exactly like the asynchronous snapshot: the resident's
         // vertical ownership interval and the column's selected water source, so
         // stacked layers never each emit the column's whole surface.

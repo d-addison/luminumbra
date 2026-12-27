@@ -868,6 +868,31 @@ NearTerrainUploadResult Prepare(NearTerrainRefinementCache& cache,
 }
 } // namespace
 
+TEST(NearTerrainUpload, LoadingLanesYieldAfterTheTimeBudgetAndResumeInOrder) {
+    for (const bool water : {false, true}) {
+        UploadQueue<std::size_t> queue;
+        for (std::size_t i = 0; i < 3; ++i)
+            queue.refresh(i, i);
+        const auto limits = upload_limits(UploadPresentation::Loading, water);
+        std::size_t next = 0;
+        const auto drain = [&](double elapsed) {
+            return drain_uploads(
+                queue,
+                limits,
+                [](auto) { return std::size_t{1}; },
+                [&](auto item) {
+                    EXPECT_EQ(item, next++);
+                    return true;
+                },
+                [elapsed] { return elapsed; });
+        };
+        EXPECT_EQ(drain(limits.milliseconds).attempts, 1u);
+        EXPECT_EQ(queue.size(), 2u);
+        EXPECT_EQ(drain(0.0).adopted, 2u);
+        EXPECT_EQ(next, 3u);
+    }
+}
+
 TEST(NearTerrainUpload, LoadingAllowanceDrainsBothLanesAndRefinementInBoundedIterations) {
     UploadQueue<std::size_t> baseline;
     UploadQueue<std::size_t> refinement;
@@ -889,8 +914,8 @@ TEST(NearTerrainUpload, LoadingAllowanceDrainsBothLanesAndRefinementInBoundedIte
         return std::size_t{1024};
     };
     const auto elapsed = [] {
-        return 1000.0;
-    }; // preparation already exhausted gameplay time
+        return 4.0;
+    }; // Beyond gameplay time but within the loading allowance.
     for (std::size_t iteration = 0; iteration < backlog / 64; ++iteration) {
         const auto terrain_work = drain_terrain_uploads(
             baseline,
@@ -930,7 +955,7 @@ TEST(NearTerrainUpload, LoadingAllowanceBoundsFailureRetriesAndHandlesEmptyQueue
         return std::size_t{1};
     };
     const auto elapsed = [] {
-        return 1000.0;
+        return 4.0;
     };
     auto work = drain_terrain_uploads(
         baseline,

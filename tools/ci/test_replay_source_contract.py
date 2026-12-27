@@ -353,10 +353,17 @@ class ReplaySourceContract(unittest.TestCase):
             "auto start_world_creation =", 1)[0]
         staged = main.split("auto prepare_entry_horizon =", 1)[1].split(
             "auto drain_entry =", 1)[0]
-        for entry in (startup, staged):
-            self.assertIn("gameSession->PrepareInitialSimulation(", entry)
-            self.assertNotIn("EnsureSurfaceReadyNear(", entry)
+        self.assertIn("gameSession->PrepareInitialSimulation(", startup)
+        self.assertNotIn("EnsureSurfaceReadyNear(", startup + staged)
+        self.assertIn("entry_preparation.advance(", staged)
+        self.assertIn("session.PrepareInitialSimulation(", staged)
+        self.assertNotIn("gameSession->PrepareInitialSimulation(", staged)
+        self.assertNotIn(".finish()", staged)
         self.assertIn("entry_stop.get_token()", staged)
+        drain = main.split("auto drain_entry =", 1)[1].split("auto return_entry_to_menu =", 1)[0]
+        self.assertLess(drain.index("entry_stop.request_stop()"),
+                        drain.index("entry_preparation.poll()"))
+        self.assertLess(drain.index("entry_preparation.poll()"), drain.index("world->clear_world("))
         driver = read_source("src/luminumbra_client/core/scenarios/NetworkedSessionDriver.cpp")
         self.assertLess(driver.index("host_session->PrepareInitialSimulation("),
                         driver.index("Luminumbra::Replay::CaptureReplayHeader("))
@@ -1021,22 +1028,26 @@ class ReplaySourceContract(unittest.TestCase):
                          r'[^;]*, 4, 2\)\)\s*\{[^}]*return 2;')
         horizon = main.split("auto prepare_entry_horizon =", 1)[1].split(
             "auto drain_entry =", 1)[0]
-        self.assertRegex(horizon, r'entry_horizon_prepared = gameSession->'
-                         r'PrepareInitialSimulation\(\s*'
-                         r'capture_horizon \? scenario_config.horizon_radius : 12,\s*'
-                         r'capture_horizon \? scenario_config.collision_radius : 4,\s*'
-                         r'entry_stop.get_token\(\)\);\s*'
-                         r'return entry_horizon_prepared;')
+        self.assertIn("surface = capture_horizon ? scenario_config.horizon_radius : 12", horizon)
+        self.assertIn("collision = capture_horizon ? scenario_config.collision_radius : 4", horizon)
+        self.assertIn("stop = entry_stop.get_token()", horizon)
+        self.assertIn("session.PrepareInitialSimulation(surface, collision, stop)", horizon)
+        self.assertIn("entry_horizon_prepared = result == WorldEntryResult::Complete;", horizon)
         staged = main.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertRegex(staged, r'if \(!prepare_entry_horizon\(\)\)\s*\{\s*'
+        self.assertRegex(staged, r'const auto horizon = prepare_entry_horizon\(\);\s*'
+                         r'if \(horizon == WorldEntryResult::Pending\)\s*return horizon;\s*'
+                         r'if \(horizon == WorldEntryResult::Failed\)\s*\{\s*'
                          r'refuse_world_entry\([^;]*;\s*return WorldEntryResult::Failed;')
         loading = main.split("case GameState::WORLD_LOADING: {", 1)[1].split(
             "case GameState::IN_GAME:", 1)[0]
-        self.assertRegex(loading, r'if \(!prepare_entry_horizon\(\)\)\s*\{[\s\S]*'
+        self.assertRegex(loading, r'const auto horizon = prepare_entry_horizon\(\);\s*'
+                         r'if \(horizon == WorldEntryResult::Pending\)\s*break;\s*'
+                         r'if \(horizon == WorldEntryResult::Failed\)\s*\{\s*'
+                         r'entry_save_allowed = false;[\s\S]*'
                          r'refuse_world_entry\([^;]*;\s*break;')
         self.assertIn('g_uiManager->RequestLoadDocument("main_menu.rml");', loading)
-        self.assertLess(loading.index("if (!prepare_entry_horizon())"),
+        self.assertLess(loading.index("if (horizon == WorldEntryResult::Failed)"),
                         loading.index("activate_loaded_world();"))
         backdrop = main.split('CreateTransientWorld("Menu Vista"', 1)[1].split(
             "int exit_code = 0;", 1)[0]

@@ -883,7 +883,9 @@ static_assert(!WindowsDirectoryRecordFits(1024, 68, 2, maximum, 8));
         stages = body(source, "auto run_entry_stage =")
         refusal = stages.split("case WorldEntryStage::PrepareHorizon:", 1)[1].split(
             "case WorldEntryStage::Activate:", 1)[0]
-        self.assertRegex(refusal, r"if \(!prepare_entry_horizon\(\)\) \{[^}]*"
+        self.assertRegex(refusal, r"const auto horizon = prepare_entry_horizon\(\);\s*"
+                         r"if \(horizon == WorldEntryResult::Pending\)\s*return horizon;\s*"
+                         r"if \(horizon == WorldEntryResult::Failed\) \{[^}]*"
                          r"return WorldEntryResult::Failed;")
 
     def test_far_cache_drains_before_saves_cleanup_and_live_preset_changes(self):

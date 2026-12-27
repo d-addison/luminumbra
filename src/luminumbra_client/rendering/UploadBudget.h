@@ -36,10 +36,9 @@ enum class UploadPresentation {
     Loading
 };
 
-// At most 64 indivisible attempts per lane and iteration, even after expensive
-// preparation. The existing size checks still precede every payload allocation.
-// This progress allowance applies only behind the world-entry presentation gate.
-inline constexpr UploadLimits kLoadingUploadLimits{64 * 1024 * 1024, 64, 64, 16.0};
+// Allow one indivisible attempt for progress, then enforce time and byte limits
+// even behind the loading screen. Fast lanes can still drain 64 attempts.
+inline constexpr UploadLimits kLoadingUploadLimits{64 * 1024 * 1024, 64, 1, 16.0};
 static_assert(kLoadingUploadLimits.valid());
 
 constexpr UploadLimits upload_limits(UploadPresentation presentation, bool water) {
