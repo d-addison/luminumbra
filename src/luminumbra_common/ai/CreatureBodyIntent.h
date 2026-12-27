@@ -42,9 +42,12 @@ inline void BlendCreatureSurvivalWishes(entt::registry& registry,
     }
 }
 
-// Called in body-key order after all wish modifiers and eligibility checks.
-[[nodiscard]] inline bool
-SubmitCreatureIntent(entt::registry& registry, entt::entity e, body::BodyEntry& entry) {
+// Called in body-key order after all wish modifiers and eligibility checks. The wish is an adult
+// velocity; `speed_scale` is the stage speed (1 when growth is not simulated).
+[[nodiscard]] inline bool SubmitCreatureIntent(entt::registry& registry,
+                                               entt::entity e,
+                                               body::BodyEntry& entry,
+                                               float speed_scale = 1.0f) {
     auto* source = registry.try_get<BodyWishSource>(e);
     if (!source || !source->profile)
         return true;
@@ -54,8 +57,8 @@ SubmitCreatureIntent(entt::registry& registry, entt::entity e, body::BodyEntry& 
         return false;
     }
     return SubmitBodyWish(*source,
-                          creature->wish_x,
-                          creature->wish_z,
+                          creature->wish_x * speed_scale,
+                          creature->wish_z * speed_scale,
                           creature->eaten,
                           registry.try_get<body::NavigationFollower>(e),
                           entry);

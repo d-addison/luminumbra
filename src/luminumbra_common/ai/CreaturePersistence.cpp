@@ -2,6 +2,7 @@
 #include "CreatureBehaviours.h"
 #include "CreatureBodyCodec.h"
 #include "CreatureReproductionSystem.h"
+#include "CreatureSquare.h"
 
 #include "InstinctPlanner.h"
 #include "StimulusChannels.h"
@@ -1391,6 +1392,38 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
         return a.id < b.id;
     });
     return snapshot;
+}
+
+std::optional<CreatureRecordPlace> CreatureRecordPlaceOf(const CreatureRecord& record) {
+    try {
+        const auto data = [&](const char* name) -> const Json& {
+            return record.components.at(name).at("data");
+        };
+        const auto scalar = [](const Json& json) {
+            return std::bit_cast<float>(json.get<std::uint32_t>());
+        };
+        CreatureRecordPlace place;
+        const auto& coarse = data("Coarse");
+        if (coarse.at("tier").get<std::uint8_t>() ==
+            static_cast<std::uint8_t>(C::CreatureTier::Coarse)) {
+            place.square = DistantPolicy::SquareAt(coarse.at("x_mm").get<std::int64_t>(),
+                                                   coarse.at("z_mm").get<std::int64_t>());
+        } else {
+            const auto& at = data("Transform");
+            place.square =
+                SquareOfPosition(scalar(at.at("position_x")), scalar(at.at("position_z")));
+        }
+        const auto& creature = data("Creature");
+        place.predator = creature.at("is_predator").get<bool>();
+        const bool eaten = creature.at("eaten").get<bool>();
+        const bool dead =
+            record.components.contains("Mortal") &&
+            record.components.at("Mortal").at("data").at("dead").get<std::uint8_t>() != 0;
+        place.living = !eaten && !dead;
+        return place;
+    } catch (const Json::exception&) {
+        return std::nullopt;
+    }
 }
 
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {

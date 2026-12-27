@@ -74,6 +74,7 @@ CreatureFlightStats RunCreatureFlightOnTick(
     const FlightTerrain& terrain,
     const CreatureTickAdmission* admission = nullptr,
     bool stable_identity = false,
-    const std::function<bool(entt::entity, const ::Luminumbra::Vec3&)>& move = {});
+    const std::function<bool(entt::entity, const ::Luminumbra::Vec3&)>& move = {},
+    bool natural_lives = false);
 
 } // namespace luminumbra::ai

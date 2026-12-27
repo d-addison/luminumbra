@@ -275,6 +275,22 @@ void DistantPolicy::Leave(DistantPopulation& counts, SquareKey square, bool pred
     load.predators -= predator ? 1 : 0;
 }
 
+bool DistantPolicy::TryAddAnimal(DistantPopulation& counts,
+                                 std::uint16_t species,
+                                 std::int32_t x,
+                                 std::int32_t z,
+                                 SquareKey square,
+                                 bool predator,
+                                 bool living) const {
+    if (living && !SquareOpen(counts, square, predator))
+        return false;
+    if (!TryAdd(counts, species, x, z))
+        return false;
+    if (living)
+        Arrive(counts, square, predator);
+    return true;
+}
+
 Json DistantPolicy::Document() const {
     Json rows = Json::object();
     for (const auto& [id, entry] : m_entries) {

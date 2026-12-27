@@ -231,17 +231,30 @@ public:
         }
         A::CreatureTickAdmission admission;
         admission.Capture(registry, {}, &ledger);
-        A::RunCreatureBrainSystemOnTick(
-            registry, dt, ecology, nullptr, 0.0f, 0.0f, 0.0f, true, &Species(), &admission, true);
+        A::RunCreatureBrainSystemOnTick(registry,
+                                        dt,
+                                        ecology,
+                                        nullptr,
+                                        0.0f,
+                                        0.0f,
+                                        0.0f,
+                                        true,
+                                        &Species(),
+                                        &admission,
+                                        true,
+                                        {},
+                                        lives.NaturalLifetimes());
         A::RunMateSeekingOnTick(registry, lives, &admission, true, &Species());
         for (const auto e : registry.view<C::CreaturePhysicsComponent>()) {
             const auto& creature = registry.get<C::CreatureComponent>(e);
             if (A::DecompIsDead(registry, e))
                 continue;
             const auto& owner = registry.get<C::CreatureRegionComponent>(e);
-            const auto stay = [dt](float from, float wish, std::int32_t region) {
+            // A wish is an adult velocity; the stage speed is applied here, as in a session.
+            const float stage = A::GrowthSpeedOf(registry, e, &Species(), lives.NaturalLifetimes());
+            const auto stay = [dt, stage](float from, float wish, std::int32_t region) {
                 const float low = static_cast<float>(region) * 512.0f;
-                return std::clamp(from + wish * dt, low + 1.0f, low + 511.0f);
+                return std::clamp(from + wish * stage * dt, low + 1.0f, low + 511.0f);
             };
             auto& at = registry.get<C::TransformComponent>(e).position;
             at.x = stay(at.x, creature.wish_x, owner.owner_x);
@@ -260,6 +273,14 @@ public:
         A::RunHerdAlarmOnTick(registry, dt, &admission);
         A::RunDecompositionOnTick(registry, tick, &admission);
         A::CleanupNewbornCarcasses(registry);
+        // Animals born in a real tick take their owner and first tier the way a session gives them.
+        const bool bounded = m_policy->Bounds().has_value();
+        A::AttachNewbornOwnership(registry, tick, [&](entt::entity e) {
+            adopted.insert(e);
+            if (bounded)
+                A::DemoteToCoarse(registry.get<C::CreatureCoarseComponent>(e),
+                                  registry.get<C::TransformComponent>(e).position);
+        });
         for (const auto e : registry.view<C::CreatureCoarseComponent>(
                  entt::exclude<C::CreaturePhysicsComponent>)) {
             if (registry.get<C::CreatureCoarseComponent>(e).tier == C::CreatureTier::Full)
@@ -272,6 +293,7 @@ public:
     entt::registry registry;
     W::ActiveRegionLedger ledger;
     std::uint64_t tick = 0;
+    std::set<entt::entity> adopted; // born in a real tick, given their owner after the births
 
 private:
     void Settle(W::RegionKey key,
@@ -459,7 +481,8 @@ TEST(AnimalPopulation, YoungFollowOnlyALivingParentUntilMaturity) {
         r.get<C::CreatureComponent>(child) = {};
         r.get<C::CreatureComponent>(child).species_id = kind->species_id();
         r.get<C::TransformComponent>(child).position = Vec3(0.0f);
-        A::RunCreatureBrainSystemOnTick(r, 1.0f / 30, {}, nullptr, 0, 0, 0, true, &world.Species());
+        A::RunCreatureBrainSystemOnTick(
+            r, 1.0f / 30, {}, nullptr, 0, 0, 0, true, &world.Species(), nullptr, false, {}, true);
         return r.get<C::TransformComponent>(child).position.x;
     };
     genes.parent = parent;
@@ -477,6 +500,130 @@ TEST(AnimalPopulation, YoungFollowOnlyALivingParentUntilMaturity) {
     const auto alone = step();
     genes.parent = parent;
     EXPECT_FLOAT_EQ(step(), alone);
+}
+
+// A growing animal and its parent, and one tick of the brain with or without finite lives.
+struct YoungAndParent {
+    Wildlife world{"default", 1, 1};
+    entt::registry r;
+    entt::entity parent = entt::null, child = entt::null;
+    const A::CreatureSpecies* kind = nullptr;
+
+    YoungAndParent() {
+        kind = world.Species().FindByName("grovestrider");
+        parent = r.create();
+        child = r.create();
+        for (auto e : {parent, child}) {
+            r.emplace<C::CreatureComponent>(e).species_id = kind->species_id();
+            r.emplace<C::TransformComponent>(e).position = Vec3(0.0f);
+            r.emplace<C::MortalComponent>(e).lifespan_ticks = 10000;
+        }
+        r.emplace<C::CreatureGenomeComponent>(child).parent = parent;
+        r.get<C::TransformComponent>(parent).position.x = 40.0f;
+    }
+    void Tick(bool natural_lives) {
+        A::RunCreatureBrainSystemOnTick(r,
+                                        1.0f / 30,
+                                        {},
+                                        nullptr,
+                                        0,
+                                        0,
+                                        0,
+                                        true,
+                                        &world.Species(),
+                                        nullptr,
+                                        false,
+                                        {},
+                                        natural_lives);
+    }
+    void Age(std::uint32_t ticks) {
+        r.get<C::MortalComponent>(child).age_ticks = ticks;
+    }
+};
+
+TEST(AnimalPopulation, FinitelyLivedGrowthLeavesTheHistoricalSimulationAlone) {
+    // Without finite lives there is no growth: a young animal moves as an adult does and does not
+    // run to its parent, so a world recorded before growth existed replays the same.
+    YoungAndParent young, adult;
+    ASSERT_TRUE(young.kind->growth);
+    adult.Age(adult.kind->growth->Maturity(10000));
+    young.r.get<C::CreatureGenomeComponent>(young.child).parent = entt::null;
+    adult.r.get<C::CreatureGenomeComponent>(adult.child).parent = entt::null;
+    young.Tick(false);
+    adult.Tick(false);
+    const auto moved = young.r.get<C::TransformComponent>(young.child).position;
+    EXPECT_EQ(moved, adult.r.get<C::TransformComponent>(adult.child).position);
+    EXPECT_NE(moved, Vec3(0.0f));
+    EXPECT_FLOAT_EQ(A::GrowthSpeedOf(young.r, young.child, &young.world.Species(), false), 1.0f);
+    EXPECT_LT(A::GrowthSpeedOf(young.r, young.child, &young.world.Species(), true), 1.0f);
+    // With a parent in view the animal still has no reason to turn toward it.
+    YoungAndParent with_parent, alone;
+    alone.r.get<C::CreatureGenomeComponent>(alone.child).parent = entt::null;
+    with_parent.Tick(false);
+    alone.Tick(false);
+    EXPECT_EQ(with_parent.r.get<C::TransformComponent>(with_parent.child).position,
+              alone.r.get<C::TransformComponent>(alone.child).position);
+}
+
+TEST(AnimalPopulation, TheBrainHandsOverAnAdultVelocityAndTheMotionHostScalesItOnce) {
+    YoungAndParent young, adult;
+    adult.Age(adult.kind->growth->Maturity(10000));
+    for (auto* each : {&young, &adult}) {
+        each->r.get<C::CreatureGenomeComponent>(each->child).parent = entt::null;
+        each->r.emplace<C::CreaturePhysicsComponent>(each->child); // a character integrates it
+        each->Tick(true);
+    }
+    const auto& y = young.r.get<C::CreatureComponent>(young.child);
+    const auto& a = adult.r.get<C::CreatureComponent>(adult.child);
+    ASSERT_NE(a.wish_x, 0.0f);
+    EXPECT_FLOAT_EQ(y.wish_x, a.wish_x);
+    EXPECT_FLOAT_EQ(y.wish_z, a.wish_z);
+    const float stage = A::GrowthSpeedOf(young.r, young.child, &young.world.Species(), true);
+    EXPECT_LT(stage, 1.0f);
+    EXPECT_FLOAT_EQ(
+        A::GrowthSpeedOf(adult.r, adult.child, &adult.world.Species(), true),
+        adult.kind->growth->At(adult.r.get<C::MortalComponent>(adult.child).age_ticks, 10000)
+                .speed /
+            1000.0f);
+}
+
+TEST(AnimalPopulation, ARunningYoungAnimalGainsNoRestWhileItFollowsItsParent) {
+    YoungAndParent world;
+    auto& creature = world.r.get<C::CreatureComponent>(world.child);
+    creature.energy = 0.02f; // tired enough to sleep
+    creature.hunger = 0.95f; // hungry enough to graze
+    world.Tick(true);
+    const auto& after = world.r.get<C::CreatureComponent>(world.child);
+    EXPECT_GT(world.r.get<C::TransformComponent>(world.child).position.x, 0.0f);
+    EXPECT_EQ(after.last_action, static_cast<int>(A::CreatureAction::Wander));
+    EXPECT_LT(after.energy, 0.02f) << "moving never rests";
+    EXPECT_GE(after.hunger, 0.95f) << "moving never feeds";
+}
+
+TEST(AnimalPopulation, AStrikeCapsuleFollowsTheGrowthBodyThePhysicsAvatarHas) {
+    Wildlife world("default", 1, 1);
+    const auto* kind = world.Species().FindByName("grovestrider");
+    ASSERT_NE(kind, nullptr);
+    ASSERT_TRUE(kind->growth);
+    C::MortalComponent life;
+    life.lifespan_ticks = 10000;
+    std::uint32_t last_mass = 0;
+    for (const auto age : {0u, kind->growth->Maturity(life.lifespan_ticks), 9999u}) {
+        life.age_ticks = age;
+        const auto pose = A::SimGrowthOf(true, kind, &life);
+        ASSERT_NE(pose.eye_mm, 0);
+        const auto capsule = A::GrowthCapsuleOf(pose, 1.0, 40000.0);
+        EXPECT_EQ(capsule.height_mm, pose.height_mm) << age;
+        EXPECT_EQ(capsule.radius_mm, pose.radius_mm) << age;
+        EXPECT_GT(capsule.mass_g, 0u) << age;
+        if (age == 0) {
+            last_mass = capsule.mass_g;
+        } else if (age == kind->growth->Maturity(life.lifespan_ticks)) {
+            EXPECT_GT(capsule.mass_g, last_mass) << "an adult weighs more than a young animal";
+        }
+    }
+    // Without finite lives the pose is the neutral one and nothing changes.
+    EXPECT_EQ(A::SimGrowthOf(false, kind, &life).eye_mm, 0);
 }
 
 TEST(AnimalPopulation, DistantGrowthUsesElapsedAgeAndReservesPredatorSquares) {
@@ -517,6 +664,58 @@ TEST(AnimalPopulation, DistantGrowthUsesElapsedAgeAndReservesPredatorSquares) {
         pair, policy, counts, [](auto, auto, auto, auto&) { return false; }));
     ASSERT_TRUE(A::coarse_detail::PlaceBirth(pair, policy, counts, {}));
     EXPECT_EQ(A::DistantPolicy::SquareAt(pair.x_mm, pair.z_mm), (A::SquareKey{1, 0}));
+}
+
+// Animals born in a real tick and animals born in a distant step must both end a tick owned by a
+// region, in a tier, with the parent their growth asks them to follow.
+TEST(AnimalPopulation, BirthsInBothTiersKeepOwnershipTierAndParent) {
+    auto lives = ShippedLives();
+    for (auto* ticks : {&lives.maturity_ticks,
+                        &lives.cooldown_ticks,
+                        &lives.lifespan_min_ticks,
+                        &lives.lifespan_max_ticks})
+        *ticks /= kCompression;
+    const auto ecology = ShippedEcology();
+    Wildlife wildlife("default", 1337, 1);
+    ASSERT_TRUE(wildlife.Policy().Bounds());
+    std::set<entt::entity> known;
+    std::size_t real = 0, distant = 0, followed_real = 0, followed_distant = 0;
+    for (int step = 0; step < 6000 && (!followed_real || !followed_distant); ++step) {
+        wildlife.StepBoth(lives, ecology);
+        auto& r = wildlife.registry;
+        for (const auto e : r.view<C::CreatureComponent, A::ReproductionBorn>()) {
+            if (!known.insert(e).second)
+                continue;
+            const bool real_tick = wildlife.adopted.contains(e);
+            ++(real_tick ? real : distant);
+            ASSERT_TRUE((r.all_of<C::CreatureRegionComponent,
+                                  C::CreatureCoarseComponent,
+                                  C::SimulationIdentityComponent>(e)))
+                << (real_tick ? "real tick" : "distant step");
+            const auto& owner = r.get<C::CreatureRegionComponent>(e);
+            EXPECT_EQ(owner.persistent_id, r.get<C::SimulationIdentityComponent>(e).id);
+            const auto key =
+                W::ActiveRegionLedger::region_at(r.get<C::TransformComponent>(e).position);
+            EXPECT_EQ((W::RegionKey{owner.owner_x, owner.owner_z}), key);
+            if (real_tick) {
+                EXPECT_EQ(r.get<C::CreatureCoarseComponent>(e).tier, C::CreatureTier::Coarse)
+                    << "bounded wildlife starts a newborn in the distant tier";
+            }
+            const auto* kind = wildlife.Species().Find(r.get<C::CreatureComponent>(e).species_id);
+            if (!kind || !kind->growth || !kind->growth->follow_m)
+                continue;
+            const auto parent = r.get<C::CreatureGenomeComponent>(e).parent;
+            ASSERT_TRUE(parent != entt::null && r.valid(parent))
+                << (real_tick ? "real tick" : "distant step");
+            EXPECT_EQ(r.get<C::CreatureComponent>(parent).species_id,
+                      r.get<C::CreatureComponent>(e).species_id);
+            ++(real_tick ? followed_real : followed_distant);
+        }
+    }
+    EXPECT_GT(real, 0u) << "no birth in a real tick";
+    EXPECT_GT(distant, 0u) << "no birth in a distant step";
+    EXPECT_GT(followed_real, 0u);
+    EXPECT_GT(followed_distant, 0u);
 }
 
 TEST(AnimalPopulation, BirthsStopWhenARegionIsFull) {

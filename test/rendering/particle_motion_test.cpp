@@ -886,6 +886,7 @@ TEST(ParticleMotionGl, FullCatalogueRepeatsPixelForPixel) {
     }
     struct Frame {
         std::uint64_t descriptors, instances, pixels;
+        std::size_t bound, retired; // the anchors the pass holds, and those it released this frame
         bool operator==(const Frame&) const = default;
     };
     const auto run = [](std::uint64_t world_seed) {
@@ -909,10 +910,12 @@ TEST(ParticleMotionGl, FullCatalogueRepeatsPixelForPixel) {
                                     static_cast<GLsizeiptr>(bytes),
                                     records.data());
             constexpr auto basis = Luminumbra::Core::kFnv1a64StandardBasis;
-            frames.push_back({rig.pass.emitter_descriptor_hash(),
-                              Luminumbra::Core::Fnv1a64(records.data(), bytes, basis),
-                              Luminumbra::Core::Fnv1a64(
-                                  pixels.data(), pixels.size() * sizeof(glm::vec4), basis)});
+            frames.push_back(
+                {rig.pass.emitter_descriptor_hash(),
+                 Luminumbra::Core::Fnv1a64(records.data(), bytes, basis),
+                 Luminumbra::Core::Fnv1a64(pixels.data(), pixels.size() * sizeof(glm::vec4), basis),
+                 rig.pass.anchor_stats().bound,
+                 rig.pass.anchor_stats().retired});
             EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR)) << frame;
         }
         return frames;
@@ -923,6 +926,13 @@ TEST(ParticleMotionGl, FullCatalogueRepeatsPixelForPixel) {
     ASSERT_EQ(first.size(), 120u);
     ASSERT_EQ(first.size(), second.size());
     ASSERT_EQ(first.size(), other.size());
+    // The walker's dust stops being offered at frame 100. The descriptor projection ignores
+    // anchor binding, so the transition is asserted on the binding itself.
+    for (std::size_t i = 1; i < first.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(first.at(i).retired, i == 100 ? 1u : 0u);
+        EXPECT_EQ(first.at(i).bound, first.at(1).bound - (i >= 100 ? 1u : 0u));
+    }
     for (std::size_t i = 0; i < first.size(); ++i) {
         SCOPED_TRACE(i);
         EXPECT_EQ(first.at(i), second.at(i));

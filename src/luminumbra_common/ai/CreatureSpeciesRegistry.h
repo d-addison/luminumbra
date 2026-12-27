@@ -33,6 +33,8 @@
 
 #include "nlohmann/json.hpp"
 
+#include <entt/entity/registry.hpp>
+
 #include "../components/CreatureComponents.h"
 #include "../components/MortalComponents.h"
 #include "../core/FilesystemPath.h"
@@ -93,6 +95,31 @@ struct CreatureSpecies {
     if (!species || !species->growth || !life || life->lifespan_ticks == kEndlessLifespan)
         return {};
     return species->growth->At(life->age_ticks, life->lifespan_ticks);
+}
+
+// The body an animal has inside the simulation. Growth is simulated only in worlds whose
+// animals live natural lifetimes (`ReproductionTuning::NaturalLifetimes`); every other world
+// keeps its fixed adults, so recorded worlds replay as they were.
+[[nodiscard]] inline GrowthPose
+SimGrowthOf(bool natural_lives, const CreatureSpecies* species, const Comp::MortalComponent* life) {
+    return natural_lives ? GrowthOf(species, life) : GrowthPose{};
+}
+
+// The strike capsule of an animal with a growth body: the dimensions its physics avatar has, and a
+// mass that grows with its volume. `scale` is the animal's own size gene, `adult_mass_g` the mass
+// of an average adult.
+struct GrowthCapsule {
+    std::int32_t height_mm = 0;
+    std::int32_t radius_mm = 0;
+    std::uint32_t mass_g = 0;
+};
+
+[[nodiscard]] inline GrowthCapsule
+GrowthCapsuleOf(const GrowthPose& pose, double scale, double adult_mass_g) {
+    const double size = pose.size / 1000.0;
+    return {pose.height_mm,
+            pose.radius_mm,
+            static_cast<std::uint32_t>(std::lround(adult_mass_g * scale * size * size * size))};
 }
 
 inline bool ParseGrowth(const nlohmann::json& row, GrowthProfile& output) {
@@ -416,5 +443,21 @@ public:
 private:
     std::vector<CreatureSpecies> m_species;
 };
+
+// How fast an animal moves compared with its adult self, as a multiplier. Motion hosts apply it
+// once, to the final wish velocity, after every steering source has contributed.
+[[nodiscard]] inline float GrowthSpeedOf(const entt::registry& registry,
+                                         entt::entity entity,
+                                         const CreatureSpeciesRegistry* species,
+                                         bool natural_lives) {
+    if (!natural_lives || !species)
+        return 1.0f;
+    const auto* creature = registry.try_get<Comp::CreatureComponent>(entity);
+    if (!creature)
+        return 1.0f;
+    const auto pose = GrowthOf(species->Find(creature->species_id),
+                               registry.try_get<Comp::MortalComponent>(entity));
+    return static_cast<float>(pose.speed) / 1000.0f;
+}
 
 } // namespace luminumbra::ai

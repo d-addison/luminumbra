@@ -211,7 +211,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
     const CreatureSpeciesRegistry* species = nullptr,
     const CreatureTickAdmission* admission = nullptr,
     bool stable_identity = false,
-    const std::function<void(entt::entity, const ::Luminumbra::Vec3&)>& move = {}) {
+    const std::function<void(entt::entity, const ::Luminumbra::Vec3&)>& move = {},
+    bool natural_lives = false) {
     CreatureBrainStats stats;
     auto view = reg.view<Comp::CreatureComponent, Comp::TransformComponent>();
 
@@ -242,9 +243,9 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         const auto& c = view.get<Comp::CreatureComponent>(e);
         const auto* kind = species ? species->Find(c.species_id) : nullptr;
         const auto* life = reg.try_get<Comp::MortalComponent>(e);
-        const auto pose = GrowthOf(kind, life);
+        const auto pose = SimGrowthOf(natural_lives, kind, life);
         float dx = 0, dz = 0;
-        if (kind && kind->growth && kind->growth->follow_m && life &&
+        if (natural_lives && kind && kind->growth && kind->growth->follow_m && life &&
             kind->growth->Stage(life->age_ticks, life->lifespan_ticks) == LifeStage::Young) {
             const auto* genes = reg.try_get<Comp::CreatureGenomeComponent>(e);
             if (genes && reg.valid(genes->parent)) {
@@ -490,8 +491,10 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             reg.valid(te) && !reg.all_of<BodyWishSource>(te) &&
             !reg.get<Comp::CreatureComponent>(te).eaten) {
             reg.get<Comp::CreatureComponent>(te).eaten = true;
-            if (auto* mortal = reg.try_get<Comp::MortalComponent>(te))
-                mortal->dead = 1;
+            if (natural_lives) {
+                if (auto* mortal = reg.try_get<Comp::MortalComponent>(te))
+                    mortal->dead = 1;
+            }
             cr.hunger = utility_clamp01(cr.hunger - tuning.catch_satiation);
         }
 
@@ -532,8 +535,18 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
 
         const CreatureSpecies* species_definition =
             species ? species->Find(cr.species_id) : nullptr;
-        const CreatureAction act = DecideCreatureAction(
+        CreatureAction act = DecideCreatureAction(
             s, species_definition ? species_definition->brain : CreatureBrainParams{});
+        // A young animal that has strayed from its parent runs to it. Following takes the place
+        // of every action that would otherwise keep it still, so nothing that needs standing
+        // still (resting, grazing, sleeping) is gained while it moves. Fleeing, hunting and
+        // drinking keep their own heading.
+        const auto& family = snap[selfIdx];
+        const bool follows = (family.parent_x != 0 || family.parent_z != 0) &&
+                             (act == CreatureAction::Wander || act == CreatureAction::Graze ||
+                              act == CreatureAction::Rest || act == CreatureAction::Sleep);
+        if (follows)
+            act = CreatureAction::Wander;
         cr.last_action = static_cast<int>(act);
 
         float dirx = 0.0f, dirz = 0.0f;
@@ -637,8 +650,7 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         }
 
         // Steer before either the direct integrator or the physics bridge consumes the wish.
-        const auto& family = snap[selfIdx];
-        if (act != CreatureAction::Flee && (family.parent_x != 0 || family.parent_z != 0)) {
+        if (follows) {
             adirx = family.parent_x;
             adirz = family.parent_z;
         }
@@ -652,10 +664,14 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
         } else if (len > 1.0e-5f) {
             const float inv = 1.0f / len;
             // the starving move at up to half pace (sprint included).
+            // The wish is an adult velocity. The motion host that moves the animal applies its
+            // growth once, to the final velocity, after pack, migration, territory and survival
+            // have added to it; a body-driven animal is scaled when its intent is submitted.
+            const float stage = snap[selfIdx].speed / 1000.0f;
             const float speed =
                 ((act == CreatureAction::Flee || act == CreatureAction::Hunt) ? cr.move_speed * 1.5f
                                                                               : cr.move_speed) *
-                starve_degrade * (snap[selfIdx].speed * 0.001f);
+                starve_degrade;
             cr.wish_x = adirx * inv * speed;
             cr.wish_z = adirz * inv * speed;
             if (!body_input)
@@ -668,8 +684,8 @@ inline CreatureBrainStats RunCreatureBrainSystemOnTick(
             if (!body_input && !reg.all_of<Comp::CreaturePhysicsComponent>(e) &&
                 !Comp::CreatureIsAirborne(reg.try_get<Comp::CreatureFlightComponent>(e))) {
                 auto proposed = tf.position;
-                proposed.x += cr.wish_x * dt;
-                proposed.z += cr.wish_z * dt;
+                proposed.x += cr.wish_x * stage * dt;
+                proposed.z += cr.wish_z * stage * dt;
                 if (move) {
                     move(e, proposed);
                 } else {

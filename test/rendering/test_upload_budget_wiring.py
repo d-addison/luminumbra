@@ -380,8 +380,15 @@ class UploadBudgetWiring(unittest.TestCase):
         rebind = compact(body(particles, "void ParticlePass::bind_waterfall_frame("))
         self.assertIn("emitter.waterfall_site = spray.index;", rebind)
         self.assertIn("emitter.spawn_scale = spray.live * intensity / emitter.baked_intensity;", rebind)
-        self.assertIn("particle.alive && retire[particle.emitter_index]", rebind)
-        self.assertIn("release_slot(slot);", rebind)
+        # One sweep of the ring however many sites retire, shared with the anchor path.
+        self.assertIn("retire_emitters_particles(retire);", rebind)
+        sweep = compact(body(particles, "void ParticlePass::retire_emitters_particles("))
+        self.assertIn("particle.alive && retire[particle.emitter_index]", sweep)
+        self.assertIn("release_slot(slot);", sweep)
+        anchors = compact(body(read(RENDERING / "passes/ParticleAnchors.cpp"),
+                               "void ParticlePass::bind_effect_anchors("))
+        self.assertIn("retire_emitters_particles(retire);", anchors)
+        self.assertNotIn("retire_emitter_particles(", anchors)
         self.assertNotIn("spawn_rate =", rebind)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):

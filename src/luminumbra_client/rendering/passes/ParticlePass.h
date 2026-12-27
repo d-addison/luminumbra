@@ -438,6 +438,8 @@ private:
                                        const EffectAnchor& anchor);
     void spawn_from_emitter(ActiveEmitter& emitter, float dt);
     void retire_emitter_particles(uint32_t emitter_index);
+    // Removes the live particles of every flagged emitter in one sweep of the ring.
+    void retire_emitters_particles(const std::array<bool, kMaxEmitters>& retire);
     void retire_switched_precipitation();
     //  spawn a small splash burst at world_pos using the registered
     // splash template emitter (no-op when none registered). Render-only.

@@ -470,7 +470,8 @@ CreatureFlightStats RunCreatureFlightOnTick(entt::registry& registry,
                                             const FlightTerrain& terrain,
                                             const CreatureTickAdmission* admission,
                                             bool stable_identity,
-                                            const Move& move) {
+                                            const Move& move,
+                                            bool natural_lives) {
     CreatureFlightStats stats;
     if (species == nullptr || !(dt > 0.0f))
         return stats;
@@ -505,7 +506,7 @@ CreatureFlightStats RunCreatureFlightOnTick(entt::registry& registry,
         auto& tf = registry.get<Comp::TransformComponent>(entity);
         const auto* clock = registry.try_get<Comp::CircadianComponent>(entity);
         auto flight = *kind->flight;
-        const float speed_scale = GrowthOf(kind, mortal).speed * 0.001f;
+        const float speed_scale = SimGrowthOf(natural_lives, kind, mortal).speed / 1000.0f;
         flight.cruise_speed_mps *= speed_scale;
         flight.flee_speed_mps *= speed_scale;
         Flyer a{flight,

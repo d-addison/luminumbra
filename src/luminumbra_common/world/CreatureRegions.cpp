@@ -31,14 +31,12 @@ namespace C = Components;
 
 luminumbra::ai::GrowthPose BodyPose(const entt::registry& registry,
                                     entt::entity entity,
-                                    const luminumbra::ai::CreatureSpeciesRegistry* species) {
+                                    const luminumbra::ai::CreatureSpeciesRegistry* species,
+                                    bool natural_lives) {
     const auto id = registry.get<C::CreatureComponent>(entity).species_id;
-    return luminumbra::ai::GrowthOf(species ? species->Find(id) : nullptr,
-                                    registry.try_get<C::MortalComponent>(entity));
-}
-
-std::int64_t Millimetres(float metres) {
-    return static_cast<std::int64_t>(std::floor(static_cast<double>(metres) * 1000.0));
+    return luminumbra::ai::SimGrowthOf(natural_lives,
+                                       species ? species->Find(id) : nullptr,
+                                       registry.try_get<C::MortalComponent>(entity));
 }
 
 bool NearPlayer(const Vec3& at, const Vec3& player) {
@@ -49,10 +47,7 @@ bool NearPlayer(const Vec3& at, const Vec3& player) {
 }
 
 void Demote(C::CreatureCoarseComponent& coarse, const Vec3& position) {
-    coarse.tier = C::CreatureTier::Coarse;
-    coarse.x_mm = Millimetres(position.x);
-    coarse.y_mm = Millimetres(position.y);
-    coarse.z_mm = Millimetres(position.z);
+    luminumbra::ai::DemoteToCoarse(coarse, position);
 }
 } // namespace
 
@@ -161,7 +156,10 @@ void GameSession::PopulateActiveRegions() {
                     m_registry,
                     created.back(),
                     true,
-                    BodyPose(m_registry, created.back(), m_speciesTable.get()));
+                    BodyPose(m_registry,
+                             created.back(),
+                             m_speciesTable.get(),
+                             m_reproductionTuning.NaturalLifetimes()));
             }
             ledger.commit_activation(key, next, [&] {
                 m_simulationEventBus.publish(tick, topic, std::move(*payload), -1);
@@ -214,11 +212,25 @@ bool GameSession::AdmitCreature(entt::entity entity) {
         if (!ActiveRegionLedger::valid_anchor(at))
             return false;
         const auto owner = ActiveRegionLedger::region_at(at);
-        if (!m_distantPolicy->TryAdd(
-                counts, m_registry.get<C::CreatureComponent>(current).species_id, owner.x, owner.z))
+        const auto& resident = m_registry.get<C::CreatureComponent>(current);
+        if (!m_distantPolicy->TryAddAnimal(counts,
+                                           resident.species_id,
+                                           owner.x,
+                                           owner.z,
+                                           luminumbra::ai::CreatureSquare(m_registry, current),
+                                           resident.is_predator,
+                                           !CreatureIsDead(current)))
             return false;
     }
-    if (!m_distantPolicy->TryAdd(counts, species, key.x, key.z))
+    // The animal stands where its position says, whichever tier it is admitted into.
+    const auto& admitted = m_registry.get<C::CreatureComponent>(entity);
+    if (!m_distantPolicy->TryAddAnimal(counts,
+                                       species,
+                                       key.x,
+                                       key.z,
+                                       luminumbra::ai::SquareOfPosition(position.x, position.z),
+                                       admitted.is_predator,
+                                       !CreatureIsDead(entity)))
         return false;
     std::uint64_t id = 0;
     if (!m_activeRegionLedger.allocate_creature_id(key, m_distantPolicy->Identity(), id))
@@ -239,18 +251,10 @@ void GameSession::SyncCreatureRegions() {
     // Mating assigns IDs in mother order. Attach owners only after the birth pass
     // has finished so newborns never consume a pre-birth region window.
     if (!m_creatureOwners.empty()) {
-        for (const auto entity :
-             m_registry.view<luminumbra::ai::ReproductionBorn, C::SimulationIdentityComponent>(
-                 entt::exclude<C::CreatureRegionComponent>)) {
-            const auto id = m_registry.get<C::SimulationIdentityComponent>(entity).id;
-            const auto key = ActiveRegionLedger::region_at(
-                m_registry.get<C::TransformComponent>(entity).position);
-            m_registry.emplace<C::CreatureRegionComponent>(
-                entity, id, key.x, key.z, m_worldClock.tick());
-            m_registry.emplace<C::CreatureCoarseComponent>(entity);
+        luminumbra::ai::AttachNewbornOwnership(m_registry, m_worldClock.tick(), [&](auto entity) {
             if (m_distantPolicy && m_distantPolicy->Bounds())
                 EnterCoarseSimulation(entity);
-        }
+        });
     }
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
@@ -296,11 +300,12 @@ void GameSession::SyncCreatureRegions() {
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
         const auto record = records.find({owner.owner_x, owner.owner_z});
-        luminumbra::ai::MirrorCreatureBody(m_registry,
-                                           entity,
-                                           record != records.end() &&
-                                               record->second.state != RegionState::Frozen,
-                                           BodyPose(m_registry, entity, m_speciesTable.get()));
+        luminumbra::ai::MirrorCreatureBody(
+            m_registry,
+            entity,
+            record != records.end() && record->second.state != RegionState::Frozen,
+            BodyPose(
+                m_registry, entity, m_speciesTable.get(), m_reproductionTuning.NaturalLifetimes()));
     }
 }
 
@@ -339,14 +344,31 @@ void CaptureNeeds(entt::registry& registry,
     }
 }
 
+Vec3 RestoredPosition(const entt::registry& registry,
+                      entt::entity entity,
+                      const C::CreatureCoarseComponent& state) {
+    const auto& owner = registry.get<C::CreatureRegionComponent>(entity);
+    return {coarse::Metres(state.x_mm, owner.owner_x),
+            static_cast<float>(static_cast<double>(state.y_mm) / 1000),
+            coarse::Metres(state.z_mm, owner.owner_z)};
+}
+
+// Where a distant animal stands once it is fully simulated again: its saved millimetre place,
+// moved clear of any rock or trunk it walked into. Limits are judged at this place, never at the
+// one it leaves.
+Vec3 PromotedPosition(const entt::registry& registry,
+                      entt::entity entity,
+                      const C::CreatureCoarseComponent& state,
+                      const Systems::SHIELD_WorldSystem* world) {
+    const auto place = RestoredPosition(registry, entity, state);
+    return world ? World::AnimalGroundClearOfSolids(*world, place).value_or(place) : place;
+}
+
 void RestoreFull(entt::registry& registry,
                  entt::entity entity,
                  const C::CreatureCoarseComponent& state) {
-    const auto& owner = registry.get<C::CreatureRegionComponent>(entity);
     registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
-        transform.position = {coarse::Metres(state.x_mm, owner.owner_x),
-                              static_cast<float>(static_cast<double>(state.y_mm) / 1000),
-                              coarse::Metres(state.z_mm, owner.owner_z)};
+        transform.position = RestoredPosition(registry, entity, state);
     });
     const auto pressure = [](std::uint32_t value) {
         return static_cast<float>(value) / coarse::kPpm;
@@ -426,7 +448,11 @@ void GameSession::AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& 
 // The animals that must stay coarse because the players near them already have as many
 // active animals around them as the policy allows. Those already active keep their place, then
 // the nearest go first. An animal near several players must fit every one of them.
-std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> anchors) {
+//
+// A distant animal is judged where it would stand once promoted (`promoted` keeps that place for
+// the promotion that follows), because that is where it would count against the players.
+std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> anchors,
+                                                        std::map<entt::entity, Vec3>& promoted) {
     std::set<entt::entity> crowded;
     const auto& bounds = m_distantPolicy->Bounds();
     if (!bounds)
@@ -446,13 +472,32 @@ std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> an
                 RegionState::Active ||
             CreatureIsDead(entity))
             continue;
-        const auto& position = m_registry.get<C::TransformComponent>(entity).position;
-        Candidate candidate{m_registry.get<C::CreatureCoarseComponent>(entity).tier ==
-                                C::CreatureTier::Coarse,
-                            kNear * kNear,
-                            owner.persistent_id,
+        const auto& coarse_state = m_registry.get<C::CreatureCoarseComponent>(entity);
+        const bool waiting = coarse_state.tier == C::CreatureTier::Coarse;
+        Vec3 position = m_registry.get<C::TransformComponent>(entity).position;
+        if (waiting) {
+            // The moved-clear search reaches a few metres, so only an animal within that reach
+            // of a player's circle can end up inside it.
+            const auto saved = RestoredPosition(m_registry, entity, coarse_state);
+            const bool close = std::ranges::any_of(anchors, [&](const Vec3& anchor) {
+                if (!ActiveRegionLedger::valid_anchor(anchor))
+                    return false;
+                const double dx = static_cast<double>(saved.x) - anchor.x;
+                const double dz = static_cast<double>(saved.z) - anchor.z;
+                constexpr double kReach = kNear + 12.0;
+                return dx * dx + dz * dz <= kReach * kReach;
+            });
+            if (close) {
+                ++m_wildlifePromotionPlaces;
+                position =
+                    promoted
+                        .try_emplace(
                             entity,
-                            {}};
+                            PromotedPosition(m_registry, entity, coarse_state, m_worldSystem.get()))
+                        .first->second;
+            }
+        }
+        Candidate candidate{waiting, kNear * kNear, owner.persistent_id, entity, {}};
         for (std::size_t i = 0; i < anchors.size(); ++i) {
             if (!ActiveRegionLedger::valid_anchor(anchors[i]))
                 continue;
@@ -489,7 +534,8 @@ std::set<entt::entity> GameSession::CrowdedOutCreatures(std::span<const Vec3> an
 
 void GameSession::AdvanceCreatureRegions() {
     const auto anchors = SimulationAnchors();
-    const auto crowded = CrowdedOutCreatures(anchors);
+    std::map<entt::entity, Vec3> promoted;
+    const auto crowded = CrowdedOutCreatures(anchors, promoted);
     std::vector<luminumbra::ai::CreatureOwnerCandidate> nearby;
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
@@ -507,7 +553,8 @@ void GameSession::AdvanceCreatureRegions() {
     // An animal that finds no free owner stays distant and asks again on the next tick.
     const auto planned =
         luminumbra::ai::PlanCreatureOwners(m_registry, nearby, FreeOwners(anchors));
-    const std::set<entt::entity> owners(planned.begin(), planned.end());
+    std::set<entt::entity> owners(planned.begin(), planned.end());
+    ReservePromotions(owners, promoted);
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
         const auto& record = m_activeRegionLedger.records().at({owner.owner_x, owner.owner_z});
@@ -520,16 +567,74 @@ void GameSession::AdvanceCreatureRegions() {
         if (full && state.tier == C::CreatureTier::Coarse) {
             RestoreFull(m_registry, entity, state);
             RestoreFlightAltitude(entity);
-            // Distant animals walk without collision, so one can arrive inside a trunk.
+            // Distant animals walk without collision, so one can arrive inside a trunk. The
+            // place was found, and its square reserved, before any animal was promoted.
+            const auto place = promoted.find(entity);
             m_registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
-                auto& place = transform.position;
-                place = World::AnimalGroundClearOfSolids(*m_worldSystem, place).value_or(place);
+                if (place != promoted.end())
+                    transform.position = place->second;
             });
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
             EnterCoarseSimulation(entity);
         }
         state.transition = C::CreatureTransition::None;
+    }
+}
+
+// Promotes only the animals whose final place has room. The squares are counted once, from the
+// living animals as they stand now, and the candidates are taken in persistent-ID order so every
+// run reserves the same places. An animal that finds its square full stays distant and asks again.
+// `promoted` ends holding the final place of every animal that stays in `owners`.
+void GameSession::ReservePromotions(std::set<entt::entity>& owners,
+                                    std::map<entt::entity, Vec3>& promoted) {
+    std::vector<entt::entity> arriving;
+    for (const auto entity : owners)
+        if (m_registry.get<C::CreatureCoarseComponent>(entity).tier == C::CreatureTier::Coarse)
+            arriving.push_back(entity);
+    if (arriving.empty())
+        return;
+    std::sort(arriving.begin(), arriving.end(), [&](entt::entity a, entt::entity b) {
+        return m_registry.get<C::CreatureRegionComponent>(a).persistent_id <
+               m_registry.get<C::CreatureRegionComponent>(b).persistent_id;
+    });
+    for (const auto entity : arriving) {
+        auto place = promoted.find(entity);
+        if (place == promoted.end()) {
+            ++m_wildlifePromotionPlaces;
+            place =
+                promoted
+                    .emplace(entity,
+                             PromotedPosition(m_registry,
+                                              entity,
+                                              m_registry.get<C::CreatureCoarseComponent>(entity),
+                                              m_worldSystem.get()))
+                    .first;
+        }
+    }
+    if (!m_distantPolicy->Bounds())
+        return;
+    luminumbra::ai::DistantPopulation census;
+    for (const auto other : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
+        ++m_wildlifeCensusVisits;
+        if (!CreatureIsDead(other))
+            m_distantPolicy->Arrive(census,
+                                    luminumbra::ai::CreatureSquare(m_registry, other),
+                                    m_registry.get<C::CreatureComponent>(other).is_predator);
+    }
+    for (const auto entity : arriving) {
+        const auto& place = promoted.at(entity);
+        const auto from = luminumbra::ai::CreatureSquare(m_registry, entity);
+        const auto into = luminumbra::ai::SquareOfPosition(place.x, place.z);
+        if (CreatureIsDead(entity) || from == into)
+            continue;
+        const bool hunts = m_registry.get<C::CreatureComponent>(entity).is_predator;
+        if (!m_distantPolicy->SquareOpen(census, into, hunts)) {
+            owners.erase(entity);
+            continue;
+        }
+        m_distantPolicy->Leave(census, from, hunts);
+        m_distantPolicy->Arrive(census, into, hunts);
     }
 }
 
@@ -592,7 +697,8 @@ GameSession::PrepareCreatureControllers(const luminumbra::ai::CreatureTickAdmiss
     for (const auto entity : controllers) {
         const auto& position = m_registry.get<C::TransformComponent>(entity).position;
         const auto& state = m_registry.get<C::CreatureLocomotionStateComponent>(entity);
-        const auto pose = BodyPose(m_registry, entity, m_speciesTable.get());
+        const auto pose = BodyPose(
+            m_registry, entity, m_speciesTable.get(), m_reproductionTuning.NaturalLifetimes());
         if (const auto* motor = m_registry.try_get<C::CreaturePhysicsComponent>(entity);
             motor && motor->radius_mm == pose.radius_mm && motor->height_mm == pose.height_mm) {
             m_physicsSystem->reset_creature_avatar(
@@ -659,6 +765,7 @@ bool GameSession::MayRoam(entt::entity entity,
                           CreatureCounts& counts) {
     if (!m_distantPolicy->Bounds() || CreatureIsDead(entity))
         return true;
+    ++m_wildlifeMovementProbes;
     // Admission filled the players' places before movement. Take a census once per
     // player on the first attempted entry and adjust it only on successful moves.
     if (from.x != to.x || from.z != to.z) {
@@ -674,6 +781,7 @@ bool GameSession::MayRoam(entt::entity entity,
                 count = 0;
                 for (const auto other :
                      m_registry.view<C::CreatureCoarseComponent, C::CreatureRegionComponent>()) {
+                    ++m_wildlifeCensusVisits;
                     const auto& owner = m_registry.get<C::CreatureRegionComponent>(other);
                     const auto key = RegionKey{owner.owner_x, owner.owner_z};
                     if (m_registry.get<C::CreatureCoarseComponent>(other).tier ==
@@ -695,12 +803,14 @@ bool GameSession::MayRoam(entt::entity entity,
         if (!counts.squares) {
             auto& census = counts.squares.emplace();
             for (const auto other :
-                 m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>())
+                 m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
+                ++m_wildlifeCensusVisits;
                 if (!CreatureIsDead(other))
                     m_distantPolicy->Arrive(
                         census,
                         luminumbra::ai::CreatureSquare(m_registry, other),
                         m_registry.get<C::CreatureComponent>(other).is_predator);
+            }
         }
         if (!m_distantPolicy->SquareOpen(*counts.squares, square, creature.is_predator))
             return false;
@@ -730,6 +840,7 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
         // in the stable participant order of each movement lane.
         if (counts.regions.empty()) {
             for (const auto other : m_registry.view<C::CreatureRegionComponent>()) {
+                ++m_wildlifeCensusVisits;
                 const auto& record = m_registry.get<C::CreatureRegionComponent>(other);
                 ++counts.regions[{record.owner_x, record.owner_z}];
             }
@@ -793,8 +904,11 @@ void GameSession::StepCreatureControllers(std::span<const entt::entity> controll
                 state.grounded);
             continue;
         }
+        // The wish is an adult velocity; the stage speed is applied here, once.
+        const float stage = luminumbra::ai::GrowthSpeedOf(
+            m_registry, entity, m_speciesTable.get(), m_reproductionTuning.NaturalLifetimes());
         m_physicsSystem->step_creature_avatar(handle,
-                                              {creature.wish_x, creature.wish_z},
+                                              {creature.wish_x * stage, creature.wish_z * stage},
                                               static_cast<float>(m_simulationClock.fixed_dt()));
         const auto position = m_physicsSystem->get_avatar_position(handle);
         const auto velocity = m_physicsSystem->get_avatar_velocity(handle);
@@ -837,7 +951,8 @@ void GameSession::StepCreatureFlight(luminumbra::ai::CreatureTickAdmission* admi
                                             terrain,
                                             admission,
                                             persistent,
-                                            move);
+                                            move,
+                                            m_reproductionTuning.NaturalLifetimes());
 }
 
 void GameSession::RestoreFlightAltitude(entt::entity entity) {

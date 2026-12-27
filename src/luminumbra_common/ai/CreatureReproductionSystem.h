@@ -348,9 +348,8 @@ RunMateSeekingOnTick(entt::registry& reg,
         const float dx = mx - self.x, dz = mz - self.z;
         const float d = dm::Sqrt(dx * dx + dz * dz);
         if (d > tuning.courtship_radius && d > 1.0e-5f) {
-            const auto* kind = species ? species->Find(cr.species_id) : nullptr;
-            const auto pose = GrowthOf(kind, reg.try_get<Comp::MortalComponent>(self.e));
-            const float inv = cr.move_speed * (pose.speed * 0.001f) / d;
+            // Adult velocity: the motion host applies the stage speed once, like every other wish.
+            const float inv = cr.move_speed / d;
             cr.wish_x = dx * inv; // steer toward the mate (overrides the brain's wander)
             cr.wish_z = dz * inv;
         } else {

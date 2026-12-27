@@ -651,15 +651,21 @@ void ParticlePass::retire_switched_precipitation() {
 }
 
 void ParticlePass::retire_emitter_particles(uint32_t emitter_index) {
-    // The ring is bounded by kMaxInstances; scan only once per type switch.
+    std::array<bool, kMaxEmitters> retire{};
+    retire[emitter_index] = true;
+    retire_emitters_particles(retire);
+}
+
+void ParticlePass::retire_emitters_particles(const std::array<bool, kMaxEmitters>& retire) {
+    // One sweep of the ring however many emitters retire; it is bounded by kMaxInstances.
     for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
         auto& particle = m_particles[slot];
-        if (particle.alive && particle.emitter_index == emitter_index) {
+        if (particle.alive && retire[particle.emitter_index]) {
             release_slot(slot);
             --m_live_count;
         }
     }
-    // Prepared instance records may still contain the retired precipitation.
+    // Prepared instance records may still contain the retired particles.
     m_frame_instance_count = 0;
 }
 
@@ -747,14 +753,7 @@ void ParticlePass::bind_waterfall_frame(std::span<const Falls::Spray> selected) 
         }
     }
     if (purge) {
-        for (std::size_t slot = 0; slot < m_particles.size(); ++slot) {
-            auto& particle = m_particles[slot];
-            if (particle.alive && retire[particle.emitter_index]) {
-                release_slot(slot);
-                --m_live_count;
-            }
-        }
-        m_frame_instance_count = 0;
+        retire_emitters_particles(retire);
     }
     std::size_t next = 0;
     for (auto& emitter : m_active_emitters) {

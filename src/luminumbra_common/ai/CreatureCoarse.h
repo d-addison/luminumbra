@@ -467,7 +467,8 @@ inline CreatureBirth Inherit(const Pair& pair,
     birth.species_id = mother.species;
     if (mother.elapsed)
         InheritLife(registry, mother.entity, LivesOf(tuning, definition), rng.next_u64(), birth);
-    if (mother.elapsed && definition->growth && definition->growth->follow_m)
+    if (mother.elapsed && definition->growth && definition->growth->follow_m &&
+        tuning.NaturalLifetimes())
         birth.parent = mother.entity;
     birth.x = Metres(pair.x_mm, key.x);
     birth.y = pair.y;
@@ -475,6 +476,40 @@ inline CreatureBirth Inherit(const Pair& pair,
     return birth;
 }
 } // namespace coarse_detail
+
+// Hands an animal to the distant tier at the place it stands, in millimetres.
+inline void DemoteToCoarse(Luminumbra::Components::CreatureCoarseComponent& coarse,
+                           const Luminumbra::Vec3& position) {
+    const auto millimetres = [](float metres) {
+        return static_cast<std::int64_t>(std::floor(static_cast<double>(metres) * 1000.0));
+    };
+    coarse.tier = Luminumbra::Components::CreatureTier::Coarse;
+    coarse.x_mm = millimetres(position.x);
+    coarse.y_mm = millimetres(position.y);
+    coarse.z_mm = millimetres(position.z);
+}
+
+// Gives every animal born in a fully simulated tick the ownership of the region it was born in,
+// the same way for the session and for anything that drives births without one. A newborn takes
+// its region only after the birth pass, so it never uses a window from before its birth.
+// `settle` runs for each one, after its components exist, and decides its first tier.
+template<class Settle>
+std::size_t AttachNewbornOwnership(entt::registry& registry, std::uint64_t tick, Settle&& settle) {
+    namespace C = Luminumbra::Components;
+    std::vector<entt::entity> newborns;
+    for (const auto entity : registry.view<ReproductionBorn, C::SimulationIdentityComponent>(
+             entt::exclude<C::CreatureRegionComponent>))
+        newborns.push_back(entity);
+    for (const auto entity : newborns) {
+        const auto id = registry.get<C::SimulationIdentityComponent>(entity).id;
+        const auto key = Luminumbra::world::ActiveRegionLedger::region_at(
+            registry.get<C::TransformComponent>(entity).position);
+        registry.emplace<C::CreatureRegionComponent>(entity, id, key.x, key.z, tick);
+        registry.emplace<C::CreatureCoarseComponent>(entity);
+        settle(entity);
+    }
+    return newborns.size();
+}
 
 // Read only the sealed roster. Workers touch disjoint integer projections.
 // The session thread owns pairing, capacity reservations, EnTT and the allocator.
@@ -528,7 +563,8 @@ inline void StepCoarseCreatures(entt::registry& registry,
             const auto* life = registry.try_get<C::MortalComponent>(e);
             auto step = Project(registry, e, policy, LivesOf(tuning, kind, life), ledger);
             if (step.elapsed)
-                step.distance = step.distance * GrowthOf(kind, life).speed / 1000;
+                step.distance =
+                    step.distance * SimGrowthOf(tuning.NaturalLifetimes(), kind, life).speed / 1000;
             steps.push_back(std::move(step));
         }
         ++updates[{owner.owner_x, owner.owner_z}];
@@ -542,7 +578,7 @@ inline void StepCoarseCreatures(entt::registry& registry,
             !registry.valid(genome->parent) || DecompIsDead(registry, genome->parent))
             continue;
         const auto* kind = species.Find(step.species);
-        if (!kind || !kind->growth || !kind->growth->follow_m)
+        if (!kind || !kind->growth || !kind->growth->follow_m || !tuning.NaturalLifetimes())
             continue;
         const auto& at = registry.get<C::TransformComponent>(genome->parent).position;
         const auto dx = static_cast<std::int64_t>(at.x * 1000.0) - step.next.x_mm;

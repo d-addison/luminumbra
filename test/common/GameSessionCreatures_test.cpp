@@ -1352,4 +1352,93 @@ TEST(GameSessionCreatures, AFleeingAnimalDoesNotEnterAFullSquare) {
             EXPECT_GT(x, 64.f);
     }
 }
+// Counts what movement does on top of admission: probes of attempted moves and the visits of every
+// census it takes. Each is bounded by the roster and the players, not by how often animals move.
+TEST(GameSessionCreatures, WildlifeMovementWorkIsBoundedByRosterAndPlayersWhileAnimalsMove) {
+    CreatureWorld world;
+    world.founders = Json::array();
+    world.limit = 64;
+    world.bounds = Bounds(6, 24);
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    game.PinActiveRegion(origin, true);
+    auto& registry = game.GetRegistry();
+    std::size_t roster = 0;
+    // Each animal stands beside the edge of its square, so any step can enter the next one.
+    for (int x = 0; x < 8; ++x)
+        for (int z = 0; z < 8; ++z) {
+            const auto e = world.Add({63.9f + 64.f * x, 100, 63.9f + 64.f * z});
+            registry.get<C::CreatureComponent>(e).move_speed = 6;
+            ++roster;
+        }
+    const std::vector<Vec3> players{{140, 100, 140}, {372, 100, 372}};
+    game.SetReplicatedSimulationAnchors(players);
+    std::size_t probes = 0, visits = 0;
+    for (int i = 0; i < 60; ++i) {
+        ASSERT_NO_FATAL_FAILURE(Tick(game)) << i;
+        // One probe per attempted move, at most one move for each animal.
+        EXPECT_LE(game.WildlifeMovementProbes(), roster) << i;
+        // One count of the squares, one of the regions and one per player.
+        EXPECT_LE(game.WildlifeCensusVisits(), roster * (2 + players.size())) << i;
+        // Admission checks stay at one per animal and player.
+        EXPECT_LE(game.WildlifeDistanceChecks(), roster * players.size()) << i;
+        probes += game.WildlifeMovementProbes();
+        visits += game.WildlifeCensusVisits();
+    }
+    EXPECT_GT(probes, 0u) << "the animals never tried to move";
+    EXPECT_GT(visits, 0u) << "no move ever needed a census";
+}
+
+TEST(GameSessionCreatures, AWaitingAnimalIsJudgedWhereItWouldStandAndOnlyNearAPlayer) {
+    CreatureWorld world;
+    world.founders = Json::array();
+    world.bounds = Bounds(8, 1);
+    ASSERT_NO_FATAL_FAILURE(world.Start(512));
+    auto& game = world.game;
+    game.PinActiveRegion(origin, true);
+    // The player's circle holds one active animal. The first animal stands at the player, the
+    // second just inside the circle, the third just outside it.
+    const std::array<float, 3> at{200.f, 295.9f, 296.5f};
+    std::array<entt::entity, 3> animals{};
+    auto& registry = game.GetRegistry();
+    for (std::size_t i = 0; i < animals.size(); ++i) {
+        animals.at(i) = world.Add({at.at(i), 100, 10});
+        const auto& position = registry.get<C::TransformComponent>(animals.at(i)).position;
+        auto& coarse = registry.get<C::CreatureCoarseComponent>(animals.at(i));
+        coarse.tier = CreatureTier::Coarse;
+        coarse.x_mm = std::llround(position.x * 1000);
+        coarse.y_mm = std::llround(position.y * 1000);
+        coarse.z_mm = std::llround(position.z * 1000);
+    }
+    game.SetReplicatedSimulationAnchors({{200, 100, 10}});
+    ASSERT_NO_FATAL_FAILURE(Tick(game));
+    std::string tiers;
+    for (const auto e : animals)
+        tiers += registry.get<C::CreatureCoarseComponent>(e).tier == CreatureTier::Full ? 'F' : 'c';
+    EXPECT_EQ(tiers, "FcF");
+    // A place is only worked out for an animal that is near a player or about to be promoted.
+    EXPECT_LE(game.WildlifePromotionPlaces(), animals.size());
+}
+
+TEST(GameSessionCreatures, AnAnimalCannotBeAdmittedIntoAFullSquare) {
+    CreatureWorld world;
+    world.founders = Json::array();
+    world.bounds = Bounds(1, 8);
+    ASSERT_NO_FATAL_FAILURE(world.Start());
+    auto& game = world.game;
+    auto& registry = game.GetRegistry();
+    world.Add({10, 100, 10});
+    const auto crowd = [&](Vec3 position) {
+        const auto e = registry.create();
+        registry.emplace<C::TransformComponent>(e).position = position;
+        registry.emplace<C::CreatureComponent>(e).species_id = C::CreatureSpeciesId16("deer");
+        return e;
+    };
+    const auto same = crowd({20, 100, 20});
+    EXPECT_FALSE(game.AdmitCreature(same));
+    EXPECT_FALSE(registry.all_of<C::CreatureRegionComponent>(same));
+    const auto other = crowd({90, 100, 20});
+    EXPECT_TRUE(game.AdmitCreature(other));
+}
+
 } // namespace
