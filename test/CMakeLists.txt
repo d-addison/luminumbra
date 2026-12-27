@@ -305,6 +305,7 @@ add_executable(client_body_kit_test
     ../src/luminumbra_common/mods/PackageIdentity.cpp
     ../src/luminumbra_common/net/SessionJoinProtocol.cpp)
 target_include_directories(client_body_kit_test PRIVATE ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_compile_definitions(client_body_kit_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
 target_link_libraries(client_body_kit_test PRIVATE gtest_main nlohmann_json glm::glm entt asset_import_test_support)
 luminumbra_configure_first_party_target(client_body_kit_test)
 luminumbra_pin_fp_determinism(client_body_kit_test)
@@ -6193,6 +6194,11 @@ if(_vl_python)
     add_test(NAME GroundTextureGenerator
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_ground_textures.py)
     set_tests_properties(GroundTextureGenerator PROPERTIES LABELS "tools" TIMEOUT 300)
+    # A generated figure with one clothing fault at a time: each must turn its own check red.
+    add_test(NAME CharacterLookCheck
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_character_look_check.py)
+    set_tests_properties(CharacterLookCheck PROPERTIES LABELS "tools" TIMEOUT 300
+        ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     add_test(NAME CaptureRepetition
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/test_capture_repetition.py)
     set_tests_properties(CaptureRepetition PROPERTIES LABELS "visual;critique" TIMEOUT 60)

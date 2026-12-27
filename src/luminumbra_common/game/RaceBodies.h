@@ -6,7 +6,7 @@
 // Two groups, with different reach:
 //  - View (eye height, how far forward of the body centre the eye sits) moves the camera and
 //    the drawn eye. It also decides where an action ray starts, see SettledEye.h, so every
-//    machine of a session has to read the same table (RaceBodies::Digest).
+//    machine of a session has to agree on the selectable rows (RaceBodies::SessionDigest).
 //  - Build (stance heights, stride, gait speeds) feeds the simulated body through
 //    CompileRaceBiped. Peers must compile the same values, so changing one of these in the
 //    shipped table is an authority change.
@@ -113,8 +113,11 @@ public:
     // text, so that spacing and notes do not matter. Two machines that read the same
     // table give the same number, on any platform. Zero for an empty table.
     [[nodiscard]] std::uint64_t Digest() const;
+    // The same encoding and order, restricted to races that players can use.
+    [[nodiscard]] std::uint64_t SessionDigest() const;
 
 private:
+    [[nodiscard]] std::uint64_t DigestRows(bool players_only) const;
     std::vector<RaceBody> m_races;
 };
 

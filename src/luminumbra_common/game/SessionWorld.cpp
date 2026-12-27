@@ -170,6 +170,18 @@ bool SessionPlayers::BodiesMatch(GameSession& session, const World::SessionRoste
            });
 }
 
+bool SessionPlayers::CheckCharacters(const World::SessionRoster& roster, std::string& error) const {
+    for (const auto& entry : roster.entries()) {
+        // A roster from before races has no character. A recorded choice must still be playable.
+        if (entry.character.empty() || (m_races && m_races->Find(entry.character).selectable))
+            continue;
+        error = "Player " + std::to_string(entry.player) + " has race '" + entry.character +
+                "', which is not selectable in this world.";
+        return false;
+    }
+    return true;
+}
+
 bool SessionPlayers::AdoptSaved(GameSession& session,
                                 const std::vector<World::PlayerAvatar>& avatars,
                                 const SessionRecord& record,
@@ -203,6 +215,8 @@ bool SessionPlayers::AdoptSaved(GameSession& session,
         error = "The saved session players do not belong to the bodies of this world.";
         return false;
     }
+    if (!CheckCharacters(roster, error))
+        return false;
     m_roster = std::move(roster);
     m_actions = std::move(actions);
     session.ConfigureOwnerContinuation(
@@ -217,6 +231,8 @@ void SessionPlayers::Save(SessionRecord& record) const {
 
 bool SessionPlayers::BindRestored(GameSession& session, std::string& error) {
     const auto& entries = m_roster.entries();
+    if (!CheckCharacters(m_roster, error))
+        return false;
     if (!BodiesMatch(session, m_roster)) {
         error = "The restored bodies do not belong to the restored players.";
         return false;
@@ -240,7 +256,8 @@ bool SessionPlayers::Change(GameSession& session,
     luminumbra::body::BodyOwnerChange change;
     World::SessionRoster next;
     std::string error;
-    if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next))
+    if (avatars.size() != m_roster.entries().size() || !m_roster.Plan(record, change, next) ||
+        !CheckCharacters(next, error))
         return false;
     std::vector<std::pair<std::uint64_t, Vec3>> departed;
     std::vector<std::pair<std::uint64_t, Vec3>> gone;
@@ -295,10 +312,10 @@ bool SessionPlayers::Change(GameSession& session,
 bool SessionPlayers::Apply(GameSession& session,
                            std::vector<World::PlayerAvatar>& avatars,
                            const Net::SessionTickRecord& record) {
-    m_actions.Begin();
     if (record.tick != session.GetSimulationTickCount() + 1 ||
         (!record.events.empty() && !Change(session, avatars, record)))
         return false;
+    m_actions.Begin();
     for (const auto& input : record.inputs) {
         if (input.player == kSessionCommandPlayer) {
             if (input.bytes.size() <= kCommandHeader ||

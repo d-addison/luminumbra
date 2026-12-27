@@ -111,9 +111,9 @@ public:
         return m_figures.size();
     }
     [[nodiscard]] const CharacterFigure* Find(std::string_view race, CharacterRole role) const;
-    // The race of the first pack, by name, or empty.
+    // The first installed selectable race, or empty when unnamed visitors keep the box.
     [[nodiscard]] std::string FirstRace() const {
-        return m_figures.empty() ? std::string{} : m_figures.front().race;
+        return m_first_selectable;
     }
     // The texture files of every figure, in the order of their sets, to append after the
     // sets already loaded: `first` is the index the first of them gets.
@@ -146,6 +146,7 @@ private:
     };
     std::vector<Entry> m_figures;
     std::vector<TextureFiles> m_textures;
+    std::string m_first_selectable;
 };
 
 // Which model each other player is drawn with: the one of the race said for them, else of

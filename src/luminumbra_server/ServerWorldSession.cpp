@@ -95,8 +95,8 @@ bool ServerWorldRunner::PrepareSession() {
         std::vector<std::string> problems;
         auto races =
             luminumbra::game::LoadRaceBodies(std::filesystem::path(m_config.root_path), problems);
-        // Peers with another table would drift apart, so the checkpoint fingerprint names it.
-        m_session->SetGameTablesDigest(races->Digest());
+        // Only races that can enter the roster affect the checkpoint fingerprint.
+        m_session->SetGameTablesDigest(races->SessionDigest());
         m_parts->players.SetRaces(std::move(races));
         for (const auto& problem : problems)
             LUMINUMBRA_CORE_ERROR("Race bodies: {}", problem);
@@ -362,7 +362,6 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
     SyncSessionOwners();
     m_streamingAnchors.reserve(Systems::PhysicsSystem::kMaxRestoredAvatars);
     const auto* continuation = m_session->RestoredOwnerContinuation();
-    m_booted = true;
     if (!continuation) {
         m_bootError = "The checkpoint has no owner state";
         return false;
@@ -374,6 +373,7 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
     m_ownerStreamTick = continuation->stream_tick;
     m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
     m_session->GetWorldSystem()->debug_set_streaming_radius_cap(m_config.test_streaming_radius_cap);
+    m_booted = true;
     return true;
 }
 

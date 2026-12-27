@@ -196,7 +196,7 @@ std::size_t CharacterModels::Load(const fs::path& root,
 }
 
 bool CharacterModels::LoadPack(const fs::path& directory,
-                               const luminumbra::game::RaceBodies&,
+                               const luminumbra::game::RaceBodies& races,
                                std::vector<std::string>& errors) {
     const std::string name = directory.filename().string();
     CharacterPack pack;
@@ -331,6 +331,8 @@ bool CharacterModels::LoadPack(const fs::path& directory,
     for (auto& entry : made)
         m_figures.push_back(std::move(entry));
     m_textures = std::move(textures);
+    if (m_first_selectable.empty() && races.Find(pack.race).selectable)
+        m_first_selectable = pack.race;
     return true;
 }
 

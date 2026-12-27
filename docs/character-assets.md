@@ -542,9 +542,9 @@ pictures.
   before a wall and never lies inside or behind one; where the cover cannot be read it stays on
   the axis. The reach is measured from that point and, so that leaning or looking down gains
   nothing, also from the axis point at the stance's eye height with only the stance's level
-  forward added to the limit. All machines must read the same `races.json`: its digest
-  (`RaceBodies::Digest`) is part of the runtime checkpoint fingerprint, and a peer with another
-  table is refused with both digests named. Walk and run eye
+  forward added to the limit. All machines must agree on the selectable rows of `races.json`.
+  Their digest (`RaceBodies::SessionDigest`) is part of the runtime checkpoint fingerprint.
+  `RaceBodies::Digest` includes the villagers as well for diagnostics. Walk and run eye
   heights of a clip (Lowhead 1411 and 1350) are not read: the camera holds the standing eye
   and the hidden head moves under it.
 - **Head ranges**: the `player` role's `head_hidden` lists the hidden triangles (the head and
@@ -584,8 +584,26 @@ same skeleton: point `--source` at the new folder and, when that folder has no r
   where a `stance` clip is missing. The eye is then measured in the idle, crouch and crawl clips
   and printed beside `races.json`; `--eye-tolerance-mm N` makes a larger difference exit 3.
 - The test `CharacterModelsTest.EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead`
-  reads the Lowhead and Dipsnout packs from `LUMINUMBRA_GAME_ROOT` (or the working folder) and
-  skips when none is installed.
+  generates player and visitor figures for Lowhead, Dipsnout, Sen and Ilo. It also checks
+  any of those packs installed under `LUMINUMBRA_GAME_ROOT` or the working folder.
+
+#### Checking the clothes of a delivered model
+
+`python3 -I -B tools/assets/character_look_check.py <figure>.glb` plays every clip at 60 frames a
+second and fails when a coat or cape corner jumps. The limit comes from the limb under the cloth
+and from its free swing, never from the cloth's own movement. Joints that begin with `skirt_` or
+`hem_` are a coat and those that begin with `cape_` a cape. Each group needs vertices with
+at least half their weight on its joints and clips to sample. Without either group, the command
+needs explicit checks. It uses the mesh tagged `body_lod` 0 or a single standalone untagged
+mesh. It samples LINEAR and STEP keys, including morph weights, and reports unsupported
+interpolation or missing samples as errors.
+
+With `--parts <figure>.parts.json --checks tools/assets/character_looks/<race>.json` it also runs
+the limits kept for that figure: feet on the floor, limbs passing through the coat, spots showing
+through it, a crest in one piece, and so on. The head of the tool lists the kinds and the layout of
+the parts file, which is made with the GLB and, like it, is not committed. Give a new figure its
+own limits file. A kind that no existing limits file uses is worth a fault of its own in
+`tools/assets/test_character_look_check.py`, which shows that each check turns red on a bad figure.
 
 ### Animals
 
@@ -647,3 +665,5 @@ rides in the player's activation event and stays in the session's player roster,
 a returning player and a saved session show the same body. A guest uses the race the host gave
 it, not the one it asked for. Reach and aim start at that race's eye height on the host and on
 every guest; capsule, speeds, stride and the spawn anchor are the same for every race.
+Saved rosters, checkpoints and activations must name selectable races. Empty entries from older
+sessions still use the default body. A host that refuses a saved race leaves the save intact.

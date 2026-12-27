@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <utility>
 
@@ -320,7 +321,17 @@ bool RaceBodies::Has(std::string_view id) const {
 }
 
 std::uint64_t RaceBodies::Digest() const {
-    if (m_races.empty())
+    return DigestRows(false);
+}
+
+std::uint64_t RaceBodies::SessionDigest() const {
+    return DigestRows(true);
+}
+
+std::uint64_t RaceBodies::DigestRows(bool players_only) const {
+    const auto count = players_only ? std::ranges::count(m_races, true, &RaceBody::selectable)
+                                    : std::ssize(m_races);
+    if (count == 0)
         return 0;
     // FNV-1a over fixed-width little-endian values; text is hashed with its length.
     std::uint64_t hash = 0xcbf29ce484222325ull;
@@ -336,8 +347,10 @@ std::uint64_t RaceBodies::Digest() const {
         for (const char c : value)
             byte(static_cast<std::uint8_t>(c));
     };
-    number(static_cast<std::int64_t>(m_races.size()));
+    number(static_cast<std::int64_t>(count));
     for (const auto& race : m_races) {
+        if (players_only && !race.selectable)
+            continue;
         text(race.id);
         number(race.eye_height_mm);
         number(race.view_forward_mm);

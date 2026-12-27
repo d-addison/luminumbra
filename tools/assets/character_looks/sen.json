@@ -1,0 +1,8 @@
+{
+  "schema": "luminumbra.character_looks.v1",
+  "checks": [
+    {"name": "crawl on flat ground", "kind": "ground", "clip": "crawl", "frames": 16, "below_cm": 1.0, "above_cm": 1.2},
+    {"name": "crest is one piece", "kind": "outline", "clip": "idle", "parts": ["quill"], "body": ["head"], "less_than_cm": 1.2},
+    {"name": "trousers between top and belt, crawl", "kind": "bare_band", "clip": "crawl", "frames": 4, "parts": ["leggings"], "cover": ["skirt"], "around": ["strap"], "band_cm": 27, "less_than_cm2": 12}
+  ]
+}

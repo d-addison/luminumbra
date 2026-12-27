@@ -905,7 +905,7 @@ public:
     // when they join.
     [[nodiscard]] std::uint64_t RockKitDigest() const;
     // A hash of the game data tables that every peer of one world must share, such as the race
-    // bodies (RaceBodies::Digest); 0 without any. It is part of the runtime checkpoint
+    // bodies (RaceBodies::SessionDigest), or 0 without any. It is part of the runtime checkpoint
     // configuration, so that peers with other tables refuse each other with a reason.
     void SetGameTablesDigest(std::uint64_t digest) {
         m_gameTablesDigest = digest;

@@ -9,11 +9,11 @@
 #include "game/CharacterPreview.h"
 #include "game/OwnBody.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/core/Environment.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "player/BodyView.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
@@ -449,8 +449,10 @@ constexpr const char* kTesterSpeeds = R"("clip_speeds_m_s":{"walk":1.25,"run":6.
 void InstallTester(const fs::path& root,
                    const std::string& fields = {},
                    const std::string& speeds = kTesterSpeeds,
-                   const std::vector<std::string>& clips = {"idle", "walk", "run"}) {
-    const auto pack = root / kCharacterPacksDirectory / "tester";
+                   const std::vector<std::string>& clips = {"idle", "walk", "run"},
+                   const std::string& race = "tester",
+                   bool with_visitor = false) {
+    const auto pack = root / kCharacterPacksDirectory / race;
     fs::create_directories(pack);
     Luminumbra::BodyKitFixture::WriteBipedSources(pack, clips);
     testing::internal::CaptureStderr();
@@ -458,9 +460,12 @@ void InstallTester(const fs::path& root,
     (void)testing::internal::GetCapturedStderr();
     fs::remove(pack / "rig.gltf");
     fs::remove(pack / "rig.body_rig_source.json");
+    constexpr const char* kVisitor =
+        R"(,"visitor":{"kit":"rig.body_rig.manifest.json","hand":"grip_r"})";
     Write(pack / kCharacterPackFile,
-          R"({"schema":"luminumbra.character_pack.v1","race":"tester",)" + speeds +
-              R"("roles":{"player":{"kit":"rig.body_rig.manifest.json")" + fields + "}}}");
+          R"({"schema":"luminumbra.character_pack.v1","race":")" + race + R"(",)" + speeds +
+              R"("roles":{"player":{"kit":"rig.body_rig.manifest.json")" + fields + "}" +
+              (with_visitor ? kVisitor : "") + "}}");
 }
 
 TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
@@ -469,7 +474,11 @@ TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
 
     CharacterModels models;
     std::vector<std::string> errors;
-    ASSERT_EQ(models.Load(temp.path(), luminumbra::game::RaceBodies{}, errors), 1u)
+    luminumbra::game::RaceBodies table;
+    ASSERT_TRUE(table.Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"tester":{"selectable":true}}})",
+        errors));
+    ASSERT_EQ(models.Load(temp.path(), table, errors), 1u)
         << (errors.empty() ? "" : errors.front());
     EXPECT_EQ(models.FirstRace(), "tester");
     const auto* figure = models.Find("tester", CharacterRole::Visitor);
@@ -498,9 +507,48 @@ TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
     VisitorFigures visitors;
     visitors.Use(&models, "");
     const luminumbra::body::BodyKey key{luminumbra::body::BodyKind::Avatar, 3, 1};
-    EXPECT_EQ(visitors.FigureFor(key), figure) << "the first installed race is the default";
+    EXPECT_EQ(visitors.FigureFor(key), figure) << "the first selectable pack is the default";
     visitors.SetRace(key, "nobody");
     EXPECT_EQ(visitors.FigureFor(key), nullptr) << "an uninstalled race stays a box";
+}
+
+TEST(CharacterModelsTest, PacksNamedForTheVillagersLoadWithTheShippedTable) {
+    const TempDir temp;
+    luminumbra::game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(LUMINUMBRA_SOURCE_ROOT, errors));
+    for (const std::string race : {"sen", "ilo"}) {
+        ASSERT_TRUE(table.Has(race));
+        InstallTester(temp.path(), {}, kTesterSpeeds, {"idle", "walk", "run"}, race);
+    }
+    CharacterModels models;
+    ASSERT_EQ(models.Load(temp.path(), table, errors), 2u)
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_TRUE(errors.empty());
+    for (const std::string race : {"sen", "ilo"}) {
+        const auto* figure = models.Find(race, CharacterRole::Visitor);
+        ASSERT_NE(figure, nullptr) << race;
+        EXPECT_TRUE(figure->Has(Move::Walk)) << race;
+        EXPECT_FALSE(figure->mesh().empty()) << race;
+    }
+    EXPECT_EQ(models.Find("nobody", CharacterRole::Visitor), nullptr);
+    VisitorFigures visitors;
+    visitors.Use(&models, "");
+    const luminumbra::body::BodyKey key{luminumbra::body::BodyKind::Avatar, 3, 1};
+    EXPECT_EQ(visitors.FigureFor(key), nullptr);
+    InstallTester(temp.path(), {}, kTesterSpeeds, {"idle", "walk", "run"}, "lowhead");
+    CharacterModels mixed;
+    ASSERT_EQ(mixed.Load(temp.path(), table, errors), 3u);
+    visitors.Use(&mixed, "");
+    const auto* lowhead = mixed.Find("lowhead", CharacterRole::Visitor);
+    ASSERT_NE(lowhead, nullptr);
+    EXPECT_EQ(visitors.FigureFor(key), lowhead);
+    visitors.SetRace(key, "ilo");
+    const auto* ilo = mixed.Find("ilo", CharacterRole::Visitor);
+    ASSERT_NE(ilo, nullptr);
+    EXPECT_EQ(visitors.FigureFor(key), ilo);
+    visitors.SetRace(key, "dipsnout");
+    EXPECT_EQ(visitors.FigureFor(key), nullptr);
 }
 
 // A kit's clips play at the speed the pack says they were authored at, not at the body's gait
@@ -617,48 +665,69 @@ TEST(CharacterModelsTest, AClipWithoutAuthoredSpeedRefusesThePack) {
     }
 }
 
-// The compiled packs are not part of the repository. Where they are installed
-// (tools/assets/character_kit.py lowhead|dipsnout ...) the game root is the folder named by
-// LUMINUMBRA_GAME_ROOT, or the working folder; elsewhere the test says so and skips.
-TEST(CharacterModelsTest, EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead) {
-    const char* named = std::getenv("LUMINUMBRA_GAME_ROOT");
-    const fs::path root = named ? fs::path(named) : fs::current_path();
-    std::vector<std::string> races;
-    for (const char* race : {"lowhead", "dipsnout"})
-        if (fs::exists(root / kCharacterPacksDirectory / race / kCharacterPackFile))
-            races.emplace_back(race);
-    if (races.empty())
-        GTEST_SKIP() << "no Lowhead or Dipsnout pack installed below " << root.string();
-
-    CharacterModels models;
-    std::vector<std::string> errors;
-    // One figure for the player role (head hidden) and one for the visitor of each race.
-    ASSERT_EQ(models.Load(root, luminumbra::game::RaceBodies{}, errors), 2u * races.size())
-        << (errors.empty() ? "" : errors.front());
-    for (const auto& race : races) {
-        for (const auto role :
-             {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager}) {
-            const auto* figure = models.Find(race, role);
-            ASSERT_NE(figure, nullptr) << race << " " << RoleName(role);
-            for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move) {
-                if (static_cast<Move>(move) == Move::Jog)
-                    continue; // optional
-                EXPECT_TRUE(figure->Has(static_cast<Move>(move)))
-                    << race << " " << kMoveClips[move];
-            }
+void CheckPackFigures(const CharacterModels& models, const std::string& race) {
+    SCOPED_TRACE(race);
+    const auto* own = models.Find(race, CharacterRole::Player);
+    const auto* other = models.Find(race, CharacterRole::Visitor);
+    ASSERT_NE(own, nullptr);
+    ASSERT_NE(other, nullptr);
+    EXPECT_NE(own, other);
+    EXPECT_EQ(models.Find(race, CharacterRole::Villager), other);
+    EXPECT_EQ(other->HeadHidden(0).count, 0u) << "other players keep their heads";
+    for (const auto* figure : {own, other}) {
+        EXPECT_FALSE(figure->mesh().empty());
+        const auto pose = luminumbra::animation::MakeBindPose(figure->skeleton());
+        EXPECT_TRUE(figure->HandFrame(pose).has_value());
+        for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move) {
+            if (static_cast<Move>(move) == Move::Jog)
+                continue;
+            EXPECT_TRUE(figure->Has(static_cast<Move>(move))) << kMoveClips[move];
         }
-        const auto* own = models.Find(race, CharacterRole::Player);
-        ASSERT_NE(own, nullptr);
-        const auto head = own->HeadHidden(0);
+    }
+}
+
+// Always exercise both roles on generated kits. Also check any locally installed deliveries.
+TEST(CharacterModelsTest, EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead) {
+    const TempDir temp;
+    luminumbra::game::RaceBodies table;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(table.Read(LUMINUMBRA_SOURCE_ROOT, errors));
+    const std::vector<std::string> races{"lowhead", "dipsnout", "sen", "ilo"};
+    const std::vector<std::string> clips{
+        "idle", "walk", "run", "crouch", "crouch_walk", "crawl", "grip", "wall_pull"};
+    for (const auto& race : races) {
+        ASSERT_TRUE(table.Has(race)) << race;
+        InstallTester(temp.path(),
+                      R"(,"hand":"grip_r","head_hidden":[{"first":0,"count":3}])",
+                      R"("clip_speeds_m_s":{"walk":1.25,"run":6,"crouch_walk":1.8,"crawl":0.9},)",
+                      clips,
+                      race,
+                      true);
+    }
+    CharacterModels generated;
+    ASSERT_EQ(generated.Load(temp.path(), table, errors), 2u * races.size())
+        << (errors.empty() ? "" : errors.front());
+    EXPECT_TRUE(errors.empty());
+    for (const auto& race : races) {
+        ASSERT_NO_FATAL_FAILURE(CheckPackFigures(generated, race));
+        EXPECT_EQ(generated.Find(race, CharacterRole::Player)->HeadHidden(0), (IndexRange{0, 3}));
+    }
+
+    const auto named = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_GAME_ROOT");
+    const fs::path root = named ? fs::path(*named) : fs::current_path();
+    for (const auto& race : races) {
+        const auto pack = root / kCharacterPacksDirectory / race;
+        if (!fs::exists(pack / kCharacterPackFile))
+            continue;
+        CharacterModels installed;
+        ASSERT_TRUE(installed.LoadPack(pack, table, errors))
+            << (errors.empty() ? "" : errors.front());
+        ASSERT_EQ(installed.size(), 2u);
+        ASSERT_NO_FATAL_FAILURE(CheckPackFigures(installed, race));
+        const auto head = installed.Find(race, CharacterRole::Player)->HeadHidden(0);
         EXPECT_EQ(head.first % 3, 0u) << race;
         EXPECT_GE(head.count, 3u * 5000u)
             << race << ": the head and what hangs from it is thousands of triangles";
-        EXPECT_TRUE(
-            own->HandFrame(luminumbra::animation::MakeBindPose(own->skeleton())).has_value())
-            << race << ": the pack names a hand socket the kit has";
-        const auto* other = models.Find(race, CharacterRole::Visitor);
-        ASSERT_NE(other, nullptr);
-        EXPECT_EQ(other->HeadHidden(0).count, 0u) << "other players keep their heads";
     }
 }
 

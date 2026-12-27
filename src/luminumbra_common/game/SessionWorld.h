@@ -95,6 +95,8 @@ public:
 
 private:
     [[nodiscard]] static bool BodiesMatch(GameSession& session, const World::SessionRoster& roster);
+    [[nodiscard]] bool CheckCharacters(const World::SessionRoster& roster,
+                                       std::string& error) const;
     [[nodiscard]] bool Change(GameSession& session,
                               std::vector<World::PlayerAvatar>& avatars,
                               const Net::SessionTickRecord& record);
