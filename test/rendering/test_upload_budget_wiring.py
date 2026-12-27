@@ -61,6 +61,16 @@ class UploadBudgetWiring(unittest.TestCase):
         cls.terrain = read(RENDERING / "rhi/gl/TerrainPool.cpp")
         cls.main = read(ROOT / "src/luminumbra_client/main_client.cpp")
 
+    def test_profile_flight_declares_its_own_gate_and_not_developer_mode(self):
+        # Without this a --profile-fly run keeps a standing camera and the moving-hitch gate
+        # still passes on its markers. The declaration is its own, so the player's free flight
+        # stays closed without --developer.
+        self.assertIn("DeclareProfileFlight(g_app.capture.profile_fly_seconds > 0.0)", self.main)
+        session = read(ROOT / "src/luminumbra_client/app/LocalBodySession.cpp")
+        self.assertIn("LocalProfileFlightPermitted()", session)
+        developer = re.search(r"DeclareDeveloperMode\(([^;]*)\);", self.main).group(1)
+        self.assertNotIn("profile", developer)
+
     def test_waterfall_survey_observes_baked_sites_and_actual_submissions(self):
         survey = read(RENDERING / "SceneSurvey.cpp")
         self.assertEqual(survey.count("DetectWaterfalls("), 0)

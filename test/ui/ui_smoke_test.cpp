@@ -2159,6 +2159,7 @@ TEST(UiSmokeTest, AuthoredRmlDocumentsLoadAndExposeRequiredElements) {
           "setting_audio_master",
           "setting_audio_sfx",
           "setting_audio_music",
+          "setting_audio_ambient",
           "apply_settings_btn",
           "back_btn",
           "vsync_toggle",
@@ -2501,6 +2502,7 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
         float audio_master = 1.0f;
         float audio_sfx = 1.0f;
         float audio_music = 1.0f;
+        float audio_ambient = 1.0f;
         int save_count = 0;
     } model;
 
@@ -2571,6 +2573,12 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
     };
     sb.SetAudioMusic = [&](float v) {
         model.audio_music = v;
+    };
+    sb.GetAudioAmbient = [&] {
+        return model.audio_ambient;
+    };
+    sb.SetAudioAmbient = [&](float v) {
+        model.audio_ambient = v;
     };
     sb.Save = [&] {
         ++model.save_count;
@@ -2662,6 +2670,11 @@ TEST(UiSmokeTest, SettingsScreenRoundTripsThroughTheBridge) {
 
     change_control("setting_audio_master", "0.4");
     EXPECT_NEAR(model.audio_master, 0.4f, 1e-4f);
+    // The ambient level is its own slider: it moves only the ambient value.
+    change_control("setting_audio_ambient", "0.3");
+    EXPECT_NEAR(model.audio_ambient, 0.3f, 1e-4f);
+    EXPECT_NEAR(model.audio_music, 1.0f, 1e-4f);
+    EXPECT_NEAR(model.audio_sfx, 1.0f, 1e-4f);
 
     // Apply & Save flushes every control then persists via Save.
     EXPECT_EQ(model.save_count, 0);
@@ -3064,12 +3077,14 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     int audio_set_calls = 0;
     int save_calls = 0;
     Luminumbra::Client::SettingsBridge bridge;
-    bridge.GetAudioMaster = bridge.GetAudioMusic = bridge.GetAudioSfx = [] {
-        return 1.0f;
-    };
-    bridge.SetAudioMaster = bridge.SetAudioMusic = bridge.SetAudioSfx = [&](float) {
-        ++audio_set_calls;
-    };
+    bridge.GetAudioMaster = bridge.GetAudioMusic = bridge.GetAudioSfx =
+        bridge.GetAudioAmbient = [] {
+            return 1.0f;
+        };
+    bridge.SetAudioMaster = bridge.SetAudioMusic = bridge.SetAudioSfx =
+        bridge.SetAudioAmbient = [&](float) {
+            ++audio_set_calls;
+        };
     bridge.Save = [&] {
         ++save_calls;
         return true;
@@ -3109,7 +3124,10 @@ TEST(UiSmokeTest, DisabledAudioShowsStatusAndPreservesSavedVolumes) {
     ASSERT_NE(status, nullptr);
     EXPECT_NE(status->GetInnerRML().find("Audio playback disabled or unavailable."),
               std::string::npos);
-    for (const char* id : {"setting_audio_master", "setting_audio_music", "setting_audio_sfx"}) {
+    for (const char* id : {"setting_audio_master",
+                           "setting_audio_music",
+                           "setting_audio_sfx",
+                           "setting_audio_ambient"}) {
         auto* control = dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById(id));
         ASSERT_NE(control, nullptr);
         EXPECT_TRUE(control->HasAttribute("disabled"));
@@ -3161,7 +3179,8 @@ TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
 
     using Luminumbra::Client::UI::Value;
     float master = 0.5f;
-    std::string preset = "natural";
+    std::string preset = "stylised_readable";
+    bool doppler = false;
     Luminumbra::Client::SettingsBridge bridge;
     bridge.GetAudioMaster = [&] {
         return master;
@@ -3173,6 +3192,10 @@ TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
         .read = [&](const std::string&) -> Value { return preset; },
         .write = [&](const std::string&,
                      const Value& next) { preset = std::get<std::string>(next); },
+        .unavailable = {}};
+    bridge.fields["setting_audio_doppler"] = {
+        .read = [&](const std::string&) -> Value { return doppler; },
+        .write = [&](const std::string&, const Value& next) { doppler = std::get<bool>(next); },
         .unavailable = {}};
     bridge.fields["setting_audio_output"] = {
         .read = [](const std::string&) -> Value { return std::string("speakers"); },
@@ -3203,8 +3226,12 @@ TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
     EXPECT_FALSE(disabled("setting_audio_master"));
     EXPECT_TRUE(disabled("setting_audio_output"));
     EXPECT_EQ(text("setting_audio_output_value"), "No headphone sound");
-    choose("setting_audio_preset", "night");
-    EXPECT_EQ(preset, "night");
+    choose("setting_audio_preset", "cinematic");
+    EXPECT_EQ(preset, "cinematic");
+    // Doppler is a setting of its own: it starts off and the page can turn it on.
+    EXPECT_FALSE(doppler);
+    choose("setting_audio_doppler", "on");
+    EXPECT_TRUE(doppler);
 
     // The device goes away while the screen is open: say why, and take no edits.
     audio.reason = "The audio device was disconnected";
@@ -3213,10 +3240,13 @@ TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
     EXPECT_EQ(text("setting_audio_master_value"), "The audio device was disconnected");
     EXPECT_TRUE(disabled("setting_audio_master"));
     EXPECT_TRUE(disabled("setting_audio_preset"));
+    EXPECT_TRUE(disabled("setting_audio_doppler"));
     EXPECT_EQ(ui.AudioControlsState().disabled, 3u);
-    choose("setting_audio_preset", "clear");
+    choose("setting_audio_doppler", "off");
+    EXPECT_TRUE(doppler); // A disabled control takes no edit.
+    choose("setting_audio_preset", "stylised_readable");
     choose("setting_audio_master", "0.1");
-    EXPECT_EQ(preset, "night");
+    EXPECT_EQ(preset, "cinematic");
     EXPECT_FLOAT_EQ(master, 0.5f);
 
     // It comes back: the controls work again and show what is in effect.
@@ -3230,9 +3260,27 @@ TEST(UiSmokeTest, SoundSettingsFollowTheDeviceWhileOpen) {
     auto* shown =
         dynamic_cast<Rml::ElementFormControl*>(settings->GetElementById("setting_audio_preset"));
     ASSERT_NE(shown, nullptr);
-    EXPECT_EQ(shown->GetValue(), "night");
+    EXPECT_EQ(shown->GetValue(), "cinematic");
     ui.Shutdown();
     audio.Shutdown();
+}
+
+// Catches a hand-written mix list on the settings screen drifting from the one list the mixer
+// and saved settings use: the screen offers exactly those names, labelled, and starts on the
+// default.
+TEST(UiSmokeTest, SettingsScreenOffersTheMixPresetsOfTheOneList) {
+    namespace presets = luminumbra::core::mix_presets;
+    const auto parameters = Luminumbra::Client::App::SettingsParameters();
+    const auto it = std::ranges::find_if(
+        parameters, [](const auto& p) { return p.id == "setting_audio_preset"; });
+    ASSERT_NE(it, parameters.end());
+    ASSERT_EQ(it->choices.size(), presets::kList.size());
+    ASSERT_EQ(it->choice_labels.size(), presets::kList.size());
+    for (std::size_t i = 0; i < presets::kList.size(); ++i) {
+        EXPECT_EQ(it->choices[i], presets::kList[i].name);
+        EXPECT_EQ(it->choice_labels[i], presets::kList[i].label);
+    }
+    EXPECT_EQ(std::get<std::string>(it->initial), presets::EntryOf(presets::kDefault).name);
 }
 
 // The cinematic redesign's custom widgets are FUNCTIONAL (not just decorative): the vsync

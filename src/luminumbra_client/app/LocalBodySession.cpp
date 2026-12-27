@@ -1,5 +1,6 @@
 #include "app/LocalBodySession.h"
 
+#include "app/DeveloperMode.h"
 #include "luminumbra_common/animation/RigCompanion.h"
 #include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyContinuation.h"
@@ -129,7 +130,7 @@ LocalBodySession::Create(world::GameSession& session,
     player->m_host = std::make_unique<LocalBodyHost>(
         camera,
         self->m_current,
-        NoclipAccess{[] { return true; },
+        NoclipAccess{[] { return LocalNoclipPermitted(); },
                      self->m_policy->stances.sets[0],
                      [self](const auto& pose, auto& scene, auto& work) {
                          return self->Gather(pose, scene, work);
@@ -138,6 +139,9 @@ LocalBodySession::Create(world::GameSession& session,
                      [self](const glm::vec3& feet) {
                          const auto* physics = self->m_session.GetPhysicsSystem();
                          return physics ? physics->feet_clear_of_rocks(feet) : feet;
+                     },
+                     [] {
+                         return LocalProfileFlightPermitted();
                      }},
         nullptr,
         LocalBindings(player->Profile()));

@@ -36,13 +36,9 @@ public:
     virtual void Process(StereoMix mix) noexcept = 0;
 };
 
-enum class SoundPreset : std::uint8_t {
-    Natural = 0, // The balance of the accepted listening demo.
-    Clear,       // Ambience and music further back, so actions and speech stand out.
-    Night,       // Quieter, with loud moments held closer to calm ones.
-    Count,
-};
-inline constexpr std::size_t kSoundPresetCount = static_cast<std::size_t>(SoundPreset::Count);
+// The presets are the list in luminumbra_common/core/MixPresets.h.
+using SoundPreset = MixPresetId;
+inline constexpr std::size_t kSoundPresetCount = luminumbra::core::mix_presets::kCount;
 
 struct SoundPresetMix {
     std::string_view name;
@@ -55,6 +51,8 @@ struct SoundPresetMix {
 
 [[nodiscard]] const SoundPresetMix& PresetMix(SoundPreset preset) noexcept;
 [[nodiscard]] std::optional<SoundPreset> FindSoundPreset(std::string_view name) noexcept;
+
+inline constexpr float kMaxStartDelayS = 0.5f;
 
 struct SoundHandle {
     std::uint64_t value = 0;
@@ -70,6 +68,9 @@ struct SoundState {
     SoundParameters parameters{1.0f, 0.0f, 0.0f, 0.0f}; // See SoundParameter.
     float gain_db = 0.0f;
     float pitch = 1.0f;
+    // Muffling the world itself puts on this sound, such as the walls and air a thunder clap
+    // passed through. Added to what the event's own curves and the spatializer do.
+    float lowpass_hz = kOpenLowpassHz;
 };
 
 struct SoundRequest {
@@ -78,6 +79,12 @@ struct SoundRequest {
     // Nonzero: identifies one world happening. A second request with the same id
     // (a server confirmation, a replayed prediction) stays silent.
     std::uint64_t event_id = 0;
+    // Seconds until the sound starts, at most kMaxStartDelayS. Exact to the sample, which a
+    // request made on a game update is not.
+    float delay_s = 0.0f;
+    // A reflection of a sound that already started. It does not count against the event's
+    // instance limit or its minimum interval; the voice budget and bus caps still hold.
+    bool echo = false;
 };
 
 struct SoundMixerConfig {
@@ -137,6 +144,10 @@ public:
     void SetBusGain(MixBus bus, float gain);
     void SetPreset(SoundPreset preset);
     void SetHeadphones(bool headphones);
+    // Pitch change of moving sources and a moving listener (see DopplerShift.h). Off by
+    // default. Moving without a jump only: a teleport, ResetWorld or a new world adds none.
+    void SetDoppler(bool on);
+    [[nodiscard]] bool Doppler() const noexcept;
     [[nodiscard]] bool HasHeadphoneMode() const noexcept;
 
     // Once per game update, after the calls above.

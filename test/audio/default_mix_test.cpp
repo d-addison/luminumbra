@@ -223,7 +223,7 @@ TEST(DefaultMix, EveryPresetReachesItsTargetWithoutTheKnownFaults) {
     }
 }
 
-TEST(DefaultMix, NaturalPresetSitsWhereTheAcceptedDemoSat) {
+TEST(DefaultMix, ReadablePresetSitsWhereTheAcceptedDemoSat) {
     struct Segment {
         const char* name;
         double from, to;
@@ -235,7 +235,7 @@ TEST(DefaultMix, NaturalPresetSitsWhereTheAcceptedDemoSat) {
                                         {"cave walk", 62, 71, -30.3, -25.6},
                                         {"cave hits", 76, 82, -26.6, -22.3}};
     for (const bool cave : {false, true}) {
-        const Scene scene = Render(SoundPreset::Natural, Events(), cave);
+        const Scene scene = Render(SoundPreset::StylisedReadable, Events(), cave);
         for (const Segment& segment : segments) {
             const auto at = [](double s) {
                 return static_cast<std::size_t>(s * 48'000.0) * 2;
@@ -252,7 +252,7 @@ TEST(DefaultMix, NaturalPresetSitsWhereTheAcceptedDemoSat) {
 
 TEST(DefaultMix, ChecksCatchTheFaultsTheOwnerHeard) {
     {
-        const Scene scene = Render(SoundPreset::Natural, Events(), true, 14.0f);
+        const Scene scene = Render(SoundPreset::StylisedReadable, Events(), true, 14.0f);
         const MixReport report = CheckMix(scene.audio, Timeline());
         SCOPED_TRACE(Describe(report, scene.audio));
         EXPECT_TRUE(Has(report, "storm loud for too long"));
@@ -262,7 +262,7 @@ TEST(DefaultMix, ChecksCatchTheFaultsTheOwnerHeard) {
         Json events = Events();
         events["wind"]["layers"][0]["synth"]["low_hz"] = 25;
         events["wind"]["layers"][0]["synth"]["high_hz"] = 90;
-        const Scene scene = Render(SoundPreset::Natural, events);
+        const Scene scene = Render(SoundPreset::StylisedReadable, events);
         const MixReport report = CheckMix(scene.audio, Timeline());
         SCOPED_TRACE(Describe(report, scene.audio));
         EXPECT_TRUE(Has(report, "too much low end"));
@@ -271,7 +271,7 @@ TEST(DefaultMix, ChecksCatchTheFaultsTheOwnerHeard) {
         Json events = Events();
         events["step"]["layers"][0]["synth"] = {{"kind", "impact"},
                                                 {"modes", {{{"hz", 600}, {"decay_s", 0.12}}}}};
-        const Scene scene = Render(SoundPreset::Natural, events);
+        const Scene scene = Render(SoundPreset::StylisedReadable, events);
         const MixReport report = CheckMix(scene.audio, Timeline());
         SCOPED_TRACE(Describe(report, scene.audio));
         EXPECT_TRUE(Has(report, "footsteps knock"));

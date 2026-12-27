@@ -162,6 +162,10 @@ public:
     }
     bool SetSoundPreset(const std::string& name) override;
     void SetHeadphones(bool headphones) override;
+    void SetDoppler(bool on) override {
+        m_doppler = on;
+        ApplySoundLevels();
+    }
     bool SetListening(const std::string& choice) override;
     bool HasHeadphoneMode() const override {
         return m_sounds && m_sounds->HasHeadphoneMode();
@@ -237,6 +241,10 @@ public:
                          float ground_y,
                          const glm::vec3& listener,
                          double elapsed_seconds) override;
+    [[nodiscard]] std::optional<Audio::ThunderCue>
+    PlanThunder(const Systems::StrikeEvent& strike,
+                float ground_y,
+                const glm::vec3& listener) const override;
     void PlayMusic(const AudioEventID& musicEventID) override;
     void StopMusic() override;
 
@@ -420,8 +428,9 @@ private:
     SpatializerFactory m_makeSpatializer;
     WorldFollower m_followWorld;
     void FollowOutputDevice();
-    Audio::SoundPreset m_soundPreset = Audio::SoundPreset::Natural;
+    Audio::SoundPreset m_soundPreset = luminumbra::core::mix_presets::kDefault;
     bool m_headphones = false;
+    bool m_doppler = false;
     bool m_headphonesFollowDevice = false;
     std::unordered_map<AudioEventID, AudioEventDefinition> m_eventDefinitions;
 

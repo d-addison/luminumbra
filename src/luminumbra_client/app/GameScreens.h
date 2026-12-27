@@ -1,4 +1,5 @@
 #pragma once
+#include "luminumbra_common/core/MixPresets.h"
 #include "player/BindingRules.h"
 #include "ui/ScreenText.h"
 #include "ui/core/ScreenRegistry.h"
@@ -19,6 +20,23 @@ inline UI::Parameter Choice(std::string id,
             "",
             restart,
             std::move(choices)};
+}
+
+// The mix presets of luminumbra_common/core/MixPresets.h, each under its own name.
+inline UI::Parameter MixPresetChoice() {
+    namespace presets = luminumbra::core::mix_presets;
+    std::vector<std::string> names;
+    std::vector<std::string> labels;
+    for (const auto& entry : presets::kList) {
+        names.emplace_back(entry.name);
+        labels.emplace_back(entry.label);
+    }
+    auto choice = Choice("setting_audio_preset",
+                         "Mix",
+                         std::string(presets::EntryOf(presets::kDefault).name),
+                         std::move(names));
+    choice.choice_labels = std::move(labels);
+    return choice;
 }
 
 inline std::vector<UI::Parameter>
@@ -86,12 +104,14 @@ SettingsParameters(const std::vector<UI::Language>& languages = {}) {
     page("audio",
          {{"setting_audio_master", "Master volume", 1.0, 0, 1, 0.01},
           {"setting_audio_music", "Music", 1.0, 0, 1, 0.01},
+          {"setting_audio_ambient", "Ambient", 1.0, 0, 1, 0.01},
           {"setting_audio_sfx", "Sound effects", 1.0, 0, 1, 0.01},
           Choice("setting_audio_output",
                  "Listening on",
                  "automatic",
                  {"automatic", "speakers", "headphones"}),
-          Choice("setting_audio_preset", "Loudness", "natural", {"natural", "clear", "night"})});
+          MixPresetChoice(),
+          {"setting_audio_doppler", "Doppler (pitch of moving sounds)", false}});
     auto death_cost =
         Choice("setting_death_cost", "When you die", "drop", {"drop", "keep", "lose"});
     death_cost.choice_labels = {

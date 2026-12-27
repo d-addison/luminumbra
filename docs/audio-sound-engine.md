@@ -58,7 +58,7 @@ footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
 | Cave mouth, doorway | The same loops: `cover` lowers their highs and draws them towards the opening | Direction in which the surroundings are most open. `ShelterGlide` lets cover change by the metre walked, never at once |
 | Falling fast | `body_air_rush` | Air speed |
-| Thunder | `thunder_near`, `thunder_far` | Each strike, after its travel time, also when lightning is not drawn |
+| Thunder | `thunder_near`, `thunder_far` | Each strike, also when lightning is not drawn, as `ThunderPropagation` plans it for the listener: the clap after its travel time at the level and muffling of what stands between, then up to three reflections, each its own request (`delay_s`, `echo`) so the event's instance limit and minimum interval do not drop them. The generated-thunder backend walks the same plan |
 | Digging | The ground's `impact` event | Each cut the player makes |
 | Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
 | Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
@@ -157,9 +157,13 @@ In the demo, cave reverb was between -24 and -27 LUFS and added 4 to 5 LU to the
 
 | Preset | Scene average | Loudest 5 seconds | True peak | Use |
 |---|---|---|---|---|
-| `natural` | -25.5 LUFS | -21 LUFS | -1.3 dB | The demo's balance |
-| `clear` | -25.5 LUFS | -21 LUFS | -1.3 dB | Actions and speech in front |
-| `night` | -32.5 LUFS | -28 LUFS | -6 dB | Quiet, with fewer loud moments |
+| `stylised_readable` | -25.5 LUFS | -21 LUFS | -1.3 dB | The demo's balance (the default) |
+| `cinematic` | -29.5 LUFS | -25 LUFS | -1.5 dB | More music and ambience, less interface (output gain -4.32 dB: -4 dB under the default, less the +0.32 dB its bus trims add on six equal stems; the scene value is not yet measured) |
+
+The names, labels and per-bus trims live in one list, `luminumbra_common/core/MixPresets.h`.
+The mixer, the voice policy, saved settings and the settings screen all read that list.
+Saved names from earlier versions (`natural`, `clear`, `night`) move to the nearest preset when
+settings load.
 
 `default_mix_test.cpp` renders a scene without a device and checks these numbers.
 
@@ -192,6 +196,14 @@ through the same request functions, mixer and spatializer the game uses, without
 distance level and Doppler. The spatializer applies everything the air and the
 surroundings do, including the loss of high notes over distance.
 
+Doppler is a setting on the audio page and is off until chosen. When on, the mixer follows
+each placed sound and the listener from one update to the next and sets the sound's pitch
+from the speed along the line between them (speed of sound 343 m/s). The change is held
+between 0.8 and 1.25. A step of more than 120 m/s in one update is a jump (a teleport, a
+respawn, a new world), not motion, and gives no pitch change; so does a world reset. All
+of it is worked out on the control thread; the audio thread only smooths the pitch it is
+given. Sounds that are not placed in the world are never shifted.
+
 The game uses `AcousticSpatializer`: terrain between the sound and the listener, traced
 reverb, and measured head filters on headphones when Steam Audio and its filter file are
 beside the program. `UseTerrainAcoustics` in `AudioManagerFactory.h` connects it.
@@ -207,7 +219,11 @@ Losing the device does not stop the game or the mixer. The output keeps trying t
 default device again, and follows a new device or sample rate without a restart. Until then,
 the settings screen gives the reason and disables the sound controls.
 
-Settings store `listening` (`automatic`) and `preset` (`natural`) under `user.audio`.
+The settings screen has a level for each of master, music, ambient and sound effects. The ambient
+level (`user.audio.ambient`, 0 to 1, default 1 = as authored) scales only the ambient bus; sound
+effects still scale it as before.
+
+Settings store `listening` (`automatic`) and `preset` (`stylised_readable`) under `user.audio`.
 `automatic` uses headphone sound when the device's name says headset, headphones or
 earbuds, and follows a change of device. A name that does not say, or a jack shared with
 speakers, counts as speakers. `speakers` and `headphones` are fixed choices.

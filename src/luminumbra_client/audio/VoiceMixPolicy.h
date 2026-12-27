@@ -24,6 +24,7 @@
 // state or world_hash.
 
 #include "audio/MixerModel.h"
+#include "luminumbra_common/core/MixPresets.h"
 
 #include <algorithm>
 #include <array>
@@ -833,14 +834,14 @@ private:
 // Named mix presets: stylised_readable and cinematic.
 // ---------------------------------------------------------------------------
 
-enum class MixPresetId : std::uint8_t {
-    StylisedReadable = 0,
-    Cinematic,
-};
+// The list of presets is luminumbra_common/core/MixPresets.h; this is the policy's reading of it.
+using MixPresetId = luminumbra::core::mix_presets::Id;
+static_assert(luminumbra::core::mix_presets::kBusCount == kMixBusCount);
 
 struct MixPreset {
-    MixPresetId id = MixPresetId::StylisedReadable;
-    std::string_view name = "stylised_readable";
+    MixPresetId id = luminumbra::core::mix_presets::kDefault;
+    std::string_view name =
+        luminumbra::core::mix_presets::EntryOf(luminumbra::core::mix_presets::kDefault).name;
     // Per-bus trim in dB, indexed by MixBus.
     std::array<float, kMixBusCount> bus_trim_db{};
     // Per-trigger ducking rules, indexed by DuckTrigger.
@@ -856,20 +857,14 @@ struct MixPreset {
     VoiceBudgetConfig voice_budget{};
 };
 
-// `stylised_readable`: foregrounds dialogue, gameplay SFX, events, and UI with
-// tighter ducking, faster limiter recovery, and a brighter -14.0 dBFS target.
+// `stylised_readable`: the accepted balance of the buses, with tight ducking so dialogue,
+// events and UI stay readable, faster limiter recovery, and a brighter -14.0 dBFS target.
 inline MixPreset MakeStylisedReadablePreset() {
     MixPreset preset;
-    preset.id = MixPresetId::StylisedReadable;
-    preset.name = "stylised_readable";
-    preset.bus_trim_db = {
-        -6.0f, // Music: kept tucked below gameplay cues
-        -9.0f, // Ambient: clean, unobtrusive bed
-        -1.5f, // Sfx: crisp, readable feedback
-        0.0f,  // Events: prominent world cues
-        -2.0f, // Ui: clear interaction feedback
-        1.5f,  // Dialogue: front and center
-    };
+    const auto& entry = luminumbra::core::mix_presets::EntryOf(MixPresetId::StylisedReadable);
+    preset.id = entry.id;
+    preset.name = entry.name;
+    preset.bus_trim_db = entry.bus_trim_db;
     preset.duck_rules[TriggerIndex(DuckTrigger::Dialogue)] = DuckRule{
         .attack_seconds = 0.025f,
         .release_seconds = 0.45f,
@@ -895,8 +890,8 @@ inline MixPreset MakeStylisedReadablePreset() {
     preset.limiter_release_ms = 60.0f;
     preset.integrated_loudness_target_dbfs = -14.0f;
     // Reference sum of 6 orthogonal -20 dBFS stems after bus trims is
-    // -13.842 dBFS; -0.16 dB aligns it to -14.0 dBFS.
-    preset.master_trim_db = -0.16f;
+    // -12.218 dBFS; -1.78 dB aligns it to -14.0 dBFS.
+    preset.master_trim_db = -1.78f;
     preset.voice_budget = VoiceBudgetConfig{
         .global_max_voices = 32,
         .bus_max_voices = {2, 6, 14, 4, 4, 2},
@@ -909,16 +904,10 @@ inline MixPreset MakeStylisedReadablePreset() {
 // for wider dynamic range.
 inline MixPreset MakeCinematicPreset() {
     MixPreset preset;
-    preset.id = MixPresetId::Cinematic;
-    preset.name = "cinematic";
-    preset.bus_trim_db = {
-        -2.0f, // Music: fuller score presence
-        -4.0f, // Ambient: immersive world bed
-        -3.0f, // Sfx: balanced within the scene
-        1.0f,  // Events: dramatic impact
-        -6.0f, // Ui: restrained and diegetic
-        0.0f,  // Dialogue: natural dynamic anchor
-    };
+    const auto& entry = luminumbra::core::mix_presets::EntryOf(MixPresetId::Cinematic);
+    preset.id = entry.id;
+    preset.name = entry.name;
+    preset.bus_trim_db = entry.bus_trim_db;
     preset.duck_rules[TriggerIndex(DuckTrigger::Dialogue)] = DuckRule{
         .attack_seconds = 0.045f,
         .release_seconds = 0.90f,
@@ -944,8 +933,8 @@ inline MixPreset MakeCinematicPreset() {
     preset.limiter_release_ms = 120.0f;
     preset.integrated_loudness_target_dbfs = -18.0f;
     // Reference sum of 6 orthogonal -20 dBFS stems after bus trims is
-    // -13.936 dBFS; -4.06 dB aligns it to -18.0 dBFS.
-    preset.master_trim_db = -4.06f;
+    // -11.899 dBFS; -6.10 dB aligns it to -18.0 dBFS.
+    preset.master_trim_db = -6.10f;
     preset.voice_budget = VoiceBudgetConfig{
         .global_max_voices = 64,
         .bus_max_voices = {4, 14, 26, 10, 6, 4},
@@ -959,20 +948,18 @@ inline MixPreset GetMixPreset(MixPresetId id) {
             return MakeStylisedReadablePreset();
         case MixPresetId::Cinematic:
             return MakeCinematicPreset();
+        case MixPresetId::Count:
+            break;
     }
     return MakeStylisedReadablePreset();
 }
 
 inline bool FindMixPresetByName(std::string_view name, MixPreset& out_preset) {
-    if (name == "stylised_readable") {
-        out_preset = MakeStylisedReadablePreset();
-        return true;
-    }
-    if (name == "cinematic") {
-        out_preset = MakeCinematicPreset();
-        return true;
-    }
-    return false;
+    const auto id = luminumbra::core::mix_presets::Find(name);
+    if (!id)
+        return false;
+    out_preset = GetMixPreset(*id);
+    return true;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+#include "audio/DopplerShift.h"
 #include "audio/LoudnessMeter.h"
 #include "audio/MasterChain.h"
 #include "audio/OfflineSoundRender.h"
@@ -11,6 +12,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <numbers>
 #include <set>
@@ -488,7 +490,7 @@ TEST(SoundMixer, AudioThreadNeverAllocatesWhileTheGameKeepsChangingEverything) {
         mixer->Sustain(2, At(*mixer, "wind"));
         if (i % 700 == 0)
             mixer->ResetWorld();
-        mixer->SetPreset(static_cast<SoundPreset>(i / 100 % 3));
+        mixer->SetPreset(static_cast<SoundPreset>(i / 100 % kSoundPresetCount));
         mixer->Update(0.016f);
     }
     stop = true;
@@ -640,4 +642,258 @@ TEST(SoundMixer, ReverbSendMakesUpForDistanceUpToFourTimes) {
     EXPECT_NEAR(send(3.0f, 1.0), 3.0f, 1e-3f);
     EXPECT_NEAR(send(30.0f, 1.0), 4.0f, 1e-4f);
     EXPECT_NEAR(send(3.0f, 0.5), 1.5f, 1e-3f);
+}
+
+namespace {
+Json Flat(Json event) {
+    event["spatial"] = false;
+    return event;
+}
+std::size_t FirstSound(std::span<const float> audio) {
+    for (std::size_t i = 0; i < audio.size(); ++i)
+        if (std::abs(audio[i]) > 1e-4f)
+            return i / 2;
+    return audio.size() / 2;
+}
+} // namespace
+
+// Fault: a request made on a game update starts on that update's block edge, so a sound due
+// part-way through a block is up to a block early or late.
+TEST(SoundMixer, DelayedStartIsExactToTheSample) {
+    const auto firstFrame = [](float delay_s) {
+        auto mixer = Mixer({{"hit", Flat(OneShot("impact", {"tone_1000"}))}});
+        SoundRequest request = At(*mixer, "hit");
+        request.delay_s = delay_s;
+        EXPECT_TRUE(mixer->Play(request));
+        return FirstSound(RenderOffline(*mixer, 0.8));
+    };
+    EXPECT_EQ(firstFrame(0.1234f) - firstFrame(0.0f), 5'923u); // floor(0.1234 * 48000)
+    // Past the limit it is held to it, and a bad value does not start the sound at once.
+    EXPECT_EQ(firstFrame(5.0f) - firstFrame(0.0f), 24'000u);
+    EXPECT_EQ(firstFrame(std::nanf("")), firstFrame(0.0f));
+}
+
+// Fault: the reflections of a clap are held to the event's instance limit and its minimum
+// interval, which drop them.
+TEST(SoundMixer, EchoesAreNotHeldToTheEventsOwnLimits) {
+    const auto play = [](bool echo) {
+        Json event = Flat(OneShot("impact", {"tone_1000"}));
+        event["max_instances"] = 1;
+        event["min_interval_s"] = 1.0;
+        auto mixer = Mixer({{"clap", event}});
+        SoundRequest request = At(*mixer, "clap");
+        EXPECT_TRUE(mixer->Play(request));
+        for (std::uint64_t i = 1; i <= 3; ++i) {
+            request.event_id = i;
+            request.echo = echo;
+            request.delay_s = 0.1f * static_cast<float>(i);
+            (void)mixer->Play(request);
+        }
+        return mixer->Counters();
+    };
+    EXPECT_EQ(play(true).started, 4u);
+    EXPECT_EQ(play(true).too_soon, 0u);
+    EXPECT_EQ(play(true).refused, 0u);
+    // The same requests that are not echoes are the limits' to refuse.
+    EXPECT_EQ(play(false).started, 1u);
+    EXPECT_EQ(play(false).too_soon, 3u);
+}
+
+// Fault: reflections of an earlier clap count against the event's instance limit, so the next
+// (quieter) clap finds the limit full of echoes and is refused.
+TEST(SoundMixer, EchoesDoNotUseUpTheEventsInstanceLimit) {
+    Json event = Flat(OneShot("impact", {"tone_1000"}));
+    event["max_instances"] = 2;
+    auto mixer = Mixer({{"clap", event}});
+    SoundRequest echo = At(*mixer, "clap");
+    echo.echo = true;
+    for (std::uint64_t i = 1; i <= 3; ++i) {
+        echo.event_id = i;
+        echo.delay_s = 0.5f * static_cast<float>(i);
+        EXPECT_TRUE(mixer->Play(echo));
+    }
+    SoundRequest clap = At(*mixer, "clap");
+    clap.state.gain_db = -20.0f; // Quieter than the echoes still waiting.
+    EXPECT_TRUE(mixer->Play(clap));
+    EXPECT_EQ(mixer->Counters().refused, 0u);
+    EXPECT_EQ(mixer->Counters().started, 4u);
+}
+
+// Fault: the muffling the world puts on a sound (walls and air between) is not applied.
+TEST(SoundMixer, WorldLowpassMufflesTheSound) {
+    const auto level = [](float lowpass_hz) {
+        auto mixer = Mixer({{"hit", Flat(OneShot("impact", {"tone_6000"}))}});
+        SoundRequest request = At(*mixer, "hit");
+        request.state.lowpass_hz = lowpass_hz;
+        EXPECT_TRUE(mixer->Play(request));
+        return Rms(Between(RenderOffline(*mixer, 0.6), 0.1, 0.5));
+    };
+    const double open = level(kOpenLowpassHz);
+    EXPECT_GT(open, 0.05);
+    EXPECT_LT(level(400.0f), 0.2 * open);
+}
+
+// Catches a second preset table drifting from the one list: every listed name must find its
+// preset in the live mixer, and the mixer's own table must carry the same name and bus trims.
+TEST(SoundPresets, TheLiveMixerUsesTheOneListOfPresets) {
+    namespace presets = luminumbra::core::mix_presets;
+    ASSERT_EQ(kSoundPresetCount, presets::kList.size());
+    for (const auto& entry : presets::kList) {
+        const auto found = FindSoundPreset(entry.name);
+        ASSERT_TRUE(found.has_value()) << entry.name;
+        EXPECT_EQ(*found, entry.id);
+        const SoundPresetMix& mix = PresetMix(*found);
+        EXPECT_EQ(mix.name, entry.name);
+        EXPECT_EQ(mix.bus_trim_db, entry.bus_trim_db) << entry.name;
+    }
+    EXPECT_FALSE(FindSoundPreset("natural").has_value()); // Old names are moved when settings load.
+    EXPECT_FALSE(FindSoundPreset("night").has_value());
+}
+
+// Fault: a preset's loudness target is set from its output gain alone, so the gain its own bus
+// trims add is left in (the cinematic target was -4 dB with +0.32 dB of trims on top). On the six
+// equal reference stems of the mix policy, the target step from the default preset must equal the
+// output gain plus what the trims add.
+TEST(SoundPresets, TheTargetStepIncludesWhatTheBusTrimsAdd) {
+    const auto trim_offset_db = [](const SoundPresetMix& mix) {
+        double power = 0.0;
+        for (const float trim : mix.bus_trim_db)
+            power += std::pow(10.0, trim / 10.0);
+        return 10.0 * std::log10(power / static_cast<double>(mix.bus_trim_db.size()));
+    };
+    const SoundPresetMix& base = PresetMix(SoundPreset::StylisedReadable);
+    for (std::size_t p = 0; p < kSoundPresetCount; ++p) {
+        const SoundPresetMix& mix = PresetMix(static_cast<SoundPreset>(p));
+        const double step = mix.output_gain_db + trim_offset_db(mix) - trim_offset_db(base);
+        EXPECT_NEAR(step, mix.target_lufs - base.target_lufs, 0.01) << mix.name;
+        EXPECT_NEAR(step, mix.max_5s_lufs - base.max_5s_lufs, 0.01) << mix.name;
+    }
+}
+
+namespace {
+
+// A steady 4 kHz bed that spreads in the room, so its pitch can be read from the zero crossings.
+Json SteadyTone() {
+    return {{"role", "wind"},
+            {"min_distance_m", 10.0},
+            {"max_distance_m", 200.0},
+            {"layers", {{{"clips", {"bed_4000"}}, {"loop", true}}}}};
+}
+// Rising zero crossings of the mixed channels: cycles per second when divided by the seconds.
+double Crossings(std::span<const float> stereo) {
+    double count = 0.0;
+    // Left plus right, so a hard pan cannot empty the signal.
+    const auto mono = [&](std::size_t frame) {
+        return stereo[frame * 2] + stereo[frame * 2 + 1];
+    };
+    for (std::size_t i = 1; i < stereo.size() / 2; ++i)
+        if (mono(i - 1) < 0.0f && mono(i) >= 0.0f)
+            count += 1.0;
+    return count;
+}
+// Plays the bed with the source at `source(t)` and the listener at `listener(t)`.
+std::vector<float> RenderMoving(bool doppler,
+                                double seconds,
+                                const std::function<glm::vec3(double)>& source,
+                                const std::function<glm::vec3(double)>& listener,
+                                bool zero_length_update = false) {
+    auto mixer = Mixer({{"tone", SteadyTone()}});
+    mixer->SetDoppler(doppler);
+    return RenderOffline(*mixer, seconds, [&](double t) {
+        ListenerPose pose;
+        pose.position = listener(t);
+        mixer->SetListener(pose);
+        mixer->Sustain(1, At(*mixer, "tone", source(t)));
+        if (zero_length_update) // A paused or first frame: no time passes.
+            mixer->Update(0.0f);
+    });
+}
+
+} // namespace
+
+// Fault: the pitch does not follow a source that closes on the listener, follows it the wrong
+// way, or changes while the setting is off.
+TEST(SoundMixerDoppler, ASourceClosingOnTheListenerRisesInPitchOnlyWhenOn) {
+    const auto source = [](double t) {
+        return glm::vec3(40.0 - 30.0 * t, 0.0, 0.0); // 30 m/s toward the listener at the origin
+    };
+    const auto still = [](double) {
+        return glm::vec3(0.0);
+    };
+    const double expected = 4000.0 * 343.0 / (343.0 - 30.0);
+    const auto hz = [&](bool on) {
+        return Crossings(Between(RenderMoving(on, 1.0, source, still), 0.4, 0.9)) / 0.5;
+    };
+    EXPECT_NEAR(hz(true), expected, 0.012 * expected);
+    EXPECT_NEAR(hz(false), 4000.0, 0.012 * 4000.0);
+    // Leaving lowers it.
+    const auto leaving = [](double t) {
+        return glm::vec3(10.0 + 30.0 * t, 0.0, 0.0);
+    };
+    const double lowered =
+        Crossings(Between(RenderMoving(true, 1.0, leaving, still), 0.4, 0.9)) / 0.5;
+    EXPECT_NEAR(lowered, 4000.0 * 343.0 / (343.0 + 30.0), 0.012 * 4000.0);
+}
+
+// Fault: an update that lets no time pass (a paused frame) resets the pitch to 1 and moves the
+// remembered positions on, so every following update measures no motion and the sound loses its
+// Doppler shift for as long as such updates keep coming.
+TEST(SoundMixerDoppler, AnUpdateOfNoDurationDoesNotEraseTheMotion) {
+    const auto source = [](double t) {
+        return glm::vec3(40.0 - 30.0 * t, 0.0, 0.0);
+    };
+    const auto still = [](double) {
+        return glm::vec3(0.0);
+    };
+    const double expected = 4000.0 * 343.0 / (343.0 - 30.0);
+    const double hz =
+        Crossings(Between(RenderMoving(true, 1.0, source, still, true), 0.4, 0.9)) / 0.5;
+    EXPECT_NEAR(hz, expected, 0.012 * expected);
+}
+
+// Fault: a listener walking toward a fixed source is not heard as moving.
+TEST(SoundMixerDoppler, AListenerWalkingTowardASourceHearsItHigher) {
+    const auto source = [](double) {
+        return glm::vec3(40.0, 0.0, 0.0);
+    };
+    const auto walking = [](double t) {
+        return glm::vec3(30.0 * t, 0.0, 0.0);
+    };
+    const double hz = Crossings(Between(RenderMoving(true, 1.0, source, walking), 0.4, 0.9)) / 0.5;
+    EXPECT_NEAR(hz, 4000.0 * (343.0 + 30.0) / 343.0, 0.012 * 4000.0);
+}
+
+// Fault: a teleport or a new world is a speed of thousands of metres a second, which bends the
+// sound for several updates. The cycles of the 0.1 s after the jump must be the plain ones.
+TEST(SoundMixerDoppler, ATeleportOfTheListenerAddsNoPitchChange) {
+    const auto source = [](double) {
+        return glm::vec3(60.0, 0.0, 0.0);
+    };
+    const auto jumping = [](double t) {
+        return t < 0.5 ? glm::vec3(0.0) : glm::vec3(45.0, 0.0, 0.0);
+    };
+    const auto cycles = Crossings(Between(RenderMoving(true, 1.0, source, jumping), 0.5, 0.6));
+    EXPECT_NEAR(cycles, 400.0, 2.0);
+}
+
+// The ratio itself: bounded, silent for a jump, and the right sign.
+TEST(SoundMixerDoppler, TheRatioIsBoundedAndIgnoresJumps) {
+    const glm::vec3 zero(0.0f);
+    const glm::vec3 far(100.0f, 0.0f, 0.0f);
+    // 30 m/s closing: 343 / 313.
+    EXPECT_NEAR(
+        DopplerRatio(zero, zero, far, far - glm::vec3(0.3f, 0, 0), 0.01f), 343.0f / 313.0f, 1e-4f);
+    EXPECT_LT(DopplerRatio(zero, zero, far, far + glm::vec3(0.3f, 0, 0), 0.01f), 1.0f);
+    // Across the line: no change.
+    EXPECT_NEAR(DopplerRatio(zero, zero, far, far + glm::vec3(0, 0.3f, 0), 0.01f), 1.0f, 1e-3f);
+    // Jumps and bad numbers: exactly 1.
+    EXPECT_EQ(DopplerRatio(zero, glm::vec3(50.0f, 0, 0), far, far, 0.01f), 1.0f);
+    EXPECT_EQ(DopplerRatio(zero, zero, far, far - glm::vec3(5.0f, 0, 0), 0.01f), 1.0f);
+    EXPECT_EQ(DopplerRatio(zero, zero, far, far - glm::vec3(0.3f, 0, 0), 0.0f), 1.0f);
+    EXPECT_EQ(DopplerRatio(zero, zero, far, glm::vec3(std::nanf(""), 0, 0), 0.01f), 1.0f);
+    // At the limit of what counts as motion it still stays inside the bounds.
+    const float fast = kMaxDopplerSpeed * 0.01f;
+    const float top = DopplerRatio(zero, zero, far, far - glm::vec3(fast, 0, 0), 0.01f);
+    EXPECT_LE(top, kMaxDopplerRatio);
+    EXPECT_GE(top, 1.0f);
 }

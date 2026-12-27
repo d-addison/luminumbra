@@ -6,6 +6,7 @@
 // docs/audio-sound-engine.md lists the event names.
 
 #include "audio/SoundMixer.h"
+#include "audio/ThunderPropagation.h"
 #include "luminumbra/core/Types.h"
 
 #include <array>
@@ -46,6 +47,8 @@ struct WorldSound {
     SoundState state{};
     std::uint64_t event_id = 0; // One happening; see SoundRequest.
     std::uint64_t sustain = 0;  // Nonzero: lasts while it is requested every frame.
+    float delay_s = 0.0f;       // Starts this long after it is requested; see SoundRequest.
+    bool echo = false;          // A reflection of a sound already sent; see SoundRequest.
 };
 
 // The physical material ID of a terrain surface. It may be missing from
@@ -171,6 +174,11 @@ struct StrikeHeard {
     float distance_m = 0.0f;
 };
 [[nodiscard]] WorldSound ThunderSound(const StrikeHeard& strike);
+// Every arrival of a strike (see ArrivalsOf): the clap itself and each reflection, each with its
+// own delay since the flash, level and muffling. The mixer already attenuates by distance from
+// the strike's place, so only what the strike's surroundings add is carried in the gain.
+[[nodiscard]] std::vector<WorldSound> ThunderSounds(const StrikeHeard& strike,
+                                                    const ThunderArrivals& arrivals);
 
 // --- Fire -------------------------------------------------------------------
 

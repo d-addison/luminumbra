@@ -91,9 +91,11 @@ struct UserSettings {
     float audio_master = 1.0f;
     float audio_sfx = 1.0f;
     float audio_music = 1.0f;
+    float audio_ambient = 1.0f; // the ambient bus (wind, rain, water, biome beds); 1 = as authored
     // automatic (from the output device), speakers or headphones
     std::string audio_listening = "automatic";
-    std::string audio_preset = "natural"; // natural, clear or night
+    std::string audio_preset = "stylised_readable"; // a name in core/MixPresets.h
+    bool audio_doppler = false;                     // pitch change of moving sounds and listener
     // controls: logical InputAction name -> GLFW key code. Ordered for deterministic save.
     std::map<std::string, int> keybinds;
     // Changed controls only: action name -> mouse button (-1 = none), and action name ->

@@ -106,7 +106,7 @@ TEST_F(SoundEngineWiring, EventsFromTheDataFileReachTheOutput) {
 
     // The night preset lowers the same scene.
     const double again = Level(harness, 3.0, blow);
-    ASSERT_TRUE(harness.Manager().SetSoundPreset("night"));
+    ASSERT_TRUE(harness.Manager().SetSoundPreset("cinematic"));
     EXPECT_FALSE(harness.Manager().SetSoundPreset("loudest"));
     EXPECT_LT(Level(harness, 3.0, blow), again * 0.8);
 
@@ -114,6 +114,34 @@ TEST_F(SoundEngineWiring, EventsFromTheDataFileReachTheOutput) {
     EXPECT_LT(Level(harness, 6.0, [] {}), 1e-4);
     EXPECT_TRUE(harness.Shutdown());
     EXPECT_EQ(harness.Manager().Sounds(), nullptr);
+}
+
+// Catches an ambient level that is stored but never reaches the mixer's ambient bus, or one that
+// also turns down other buses: wind (ambient) follows it, the interface click does not.
+TEST_F(SoundEngineWiring, TheAmbientLevelTurnsDownOnlyTheAmbientBus) {
+    HeadlessAudioHarness harness(root);
+    ASSERT_TRUE(harness.LoadWithMaster("bank.json"));
+    auto& sounds = *harness.Manager().Sounds();
+    const auto wind = Request(sounds, "wind");
+    const auto click = Request(sounds, "click");
+    const auto blow = [&] {
+        sounds.Sustain(1, wind);
+    };
+    const auto tap = [&] {
+        sounds.Sustain(2, click);
+    };
+    const double wind_full = Level(harness, 3.0, blow);
+    const double click_full = Level(harness, 3.0, tap);
+    ASSERT_GT(wind_full, 0.01);
+    ASSERT_GT(click_full, 0.01);
+
+    harness.Manager().SetBusVolume(BusId::Ambient, 0.5f);
+    EXPECT_NEAR(Level(harness, 3.0, blow) / wind_full, 0.5, 0.05);
+    EXPECT_NEAR(Level(harness, 3.0, tap) / click_full, 1.0, 0.05);
+    harness.Manager().SetBusVolume(BusId::Ambient, 0.0f);
+    EXPECT_LT(Level(harness, 1.0, blow), 1e-4);
+    EXPECT_GT(Level(harness, 1.0, tap), 0.01);
+    EXPECT_TRUE(harness.Shutdown());
 }
 
 TEST_F(SoundEngineWiring, NewWorldEndsTheOldSoundsAndItsEventIds) {

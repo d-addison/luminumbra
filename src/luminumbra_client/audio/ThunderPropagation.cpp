@@ -189,11 +189,28 @@ ThunderCue ComputeStrikeThunder(const Systems::StrikeEvent& strike,
     auto cue =
         ComputeThunderCue({strike.world_x, ground_y, strike.world_z}, listener, materials, raycast);
     const float strength = ThunderCueGain(strike.magnitude, 0.0f);
+    cue.strength = strength;
     cue.volume_multiplier *= strength;
     for (auto& reflection : cue.reflections) {
         reflection.volume_multiplier *= strength;
     }
     return cue;
+}
+
+ThunderArrivals ArrivalsOf(const ThunderCue& cue) {
+    ThunderArrivals out;
+    const float open_air = ThunderCueGain(1.0f, cue.distance) * cue.strength;
+    const auto add = [&](float delay, float volume, float cutoff, bool reflection) {
+        if (!(volume > 0.0f) || !(open_air > 0.0f) || out.count == out.items.size())
+            return;
+        out.items[out.count++] = {delay, volume, volume / open_air, cutoff, reflection};
+    };
+    add(cue.delay_seconds, cue.volume_multiplier, cue.low_pass_hz, false);
+    for (std::size_t i = 0; i < cue.reflection_count && i < cue.reflections.size(); ++i) {
+        const auto& echo = cue.reflections[i];
+        add(echo.delay_seconds, echo.volume_multiplier, echo.low_pass_hz, true);
+    }
+    return out;
 }
 
 std::uint64_t
