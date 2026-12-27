@@ -76,8 +76,10 @@ struct Look {
 
     // Whether a body can walk the straight edge between two neighbouring cells: both cells dry
     // and walkable, no rise or fall between them steeper than the walkable slope over the length
-    // of the edge (a riser narrower than a cell leaves both cell faces gentle), and no water
-    // across the edge (a river narrower than a cell leaves both cells dry).
+    // of the edge, no step between two probes along a straight edge steeper than that slope over
+    // the probe length (a riser, wall or gorge narrower than a cell leaves both cell faces gentle
+    // and both centres close in height), and no water across the edge (a river narrower than a
+    // cell leaves both cells dry).
     bool edge_ok(int x, int z, int nx, int nz) const {
         const Cell& a = g.at(x, z);
         const Cell& b = g.at(nx, nz);
@@ -85,10 +87,15 @@ struct Look {
             return false;
         const bool diagonal = nx != x && nz != z;
         const float length = g.pitch * (diagonal ? 1.41421356f : 1.0f);
-        if (std::abs(b.height - a.height) > std::tan(p.walk_degrees * 0.017453293f) * length)
+        const float steepest = std::tan(p.walk_degrees * 0.017453293f);
+        if (std::abs(b.height - a.height) > steepest * length)
             return false;
         if (diagonal)
             return true; // the two sides of its corner are tested by the caller
+        const float step =
+            nx != x ? (nx > x ? a.step_east : b.step_east) : (nz > z ? a.step_south : b.step_south);
+        if (step > steepest * g.probe_m)
+            return false;
         if (nx != x)
             return !(nx > x ? a.water_east : b.water_east);
         return !(nz > z ? a.water_south : b.water_south);

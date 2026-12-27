@@ -162,10 +162,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 10810,
+      "bytes": 10366,
       "license": "MIT",
       "path": "data/common/ecotopes/ground.json",
-      "sha256": "2f00dbcab978eeabfe69e5c390ecbe65ff7fd7dd6729181dd8a99cf42fe1e92b",
+      "sha256": "2a9a7e79d5f8946f8a89b1d8d484f73e37929ad7d10c25eaf2cdcfd7a53f1a6b",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1691,7 +1691,7 @@
       "bytes": 1372,
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
-      "sha256": "4a4dfef8399a5bfae83d7acbf840f694638251a88c6d0f4f75db3de0b1f06099",
+      "sha256": "9c7675a6f96aa9b4a67a2f71c66b9e6e7130686e72f3638e4d6cd41239cad8f1",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1891,10 +1891,10 @@
       "source": "Luminumbra authored worlds"
     },
     {
-      "bytes": 3033,
+      "bytes": 3020,
       "license": "MIT",
       "path": "worlds/atlas/presets/green_karst.json",
-      "sha256": "fe7d36ac1d1e4288cd7e3b5a4d8859270c26801d3fc0b16d06a7cf7dfa57d27c",
+      "sha256": "d711b130fa24533e41daf6a1d2bf31550561d83eba0f776398ffc6dd3e999b46",
       "source": "Luminumbra authored worlds"
     },
     {
@@ -1915,7 +1915,7 @@
       "bytes": 3045,
       "license": "MIT",
       "path": "worlds/atlas/presets/stepped_rivers.json",
-      "sha256": "9870025426f465c5ad634c645330cd0e5816eb05ab375a5ad1c54fd34ffe9118",
+      "sha256": "fef7e102425d929d2676c7274579173ea87235d7127c0ece8263e471bfbb238a",
       "source": "Luminumbra authored worlds"
     },
     {

@@ -60,6 +60,7 @@ std::vector<Vec2> Starts(const Generator& world) {
 Grid SampleWindow(const Generator& world, Vec2 start) {
     Grid grid;
     grid.pitch = static_cast<float>(kPitchM);
+    grid.probe_m = static_cast<float>(kProbeM);
     grid.side = 2 * kHalfExtentM / kPitchM + 1;
     grid.start_x = grid.start_z = grid.side / 2;
     grid.origin_x = start.x - static_cast<float>(kHalfExtentM);
@@ -83,31 +84,48 @@ Grid SampleWindow(const Generator& world, Vec2 start) {
             grid.at(x, z) = cell;
         }
     }
-    // Water across the straight edge between two dry cells: a river narrower than a cell lies
-    // between the cell centres and no cell shows it. The edge is probed every 2 m, so a river
-    // narrower than that can still be missed.
-    const auto wet_at = [&](float wx, float wz) {
-        return world.GetTerrainHeightAt(wx, wz) <= world.GeneratedWaterAt(wx, wz).level;
+    // The straight edge between two dry cells, probed every kProbeM metres. A river narrower than
+    // a cell lies between the centres and no cell shows it; a riser, wall or gorge narrower than
+    // a cell leaves both cell faces gentle. The heights of the probes give the largest step
+    // between two of them, and the same heights say where the water is looked for. A river or
+    // gorge narrower than the probe spacing can still be missed.
+    struct Edge {
+        bool wet = false;
+        float step = 0;
     };
-    const auto wet_between = [&](int x0, int z0, int x1, int z1) {
-        for (int i = 1; i < kPitchM / 2; ++i) {
-            const float t = static_cast<float>(i) / static_cast<float>(kPitchM / 2);
-            const float wx = grid.world_x(x0) + (grid.world_x(x1) - grid.world_x(x0)) * t;
-            const float wz = grid.world_z(z0) + (grid.world_z(z1) - grid.world_z(z0)) * t;
-            if (wet_at(wx, wz))
-                return true;
+    constexpr int kProbes = kPitchM / kProbeM;
+    const auto probe = [&](int x0, int z0, int x1, int z1) {
+        Edge edge;
+        const float ax = grid.world_x(x0), az = grid.world_z(z0);
+        const float dx = grid.world_x(x1) - ax, dz = grid.world_z(z1) - az;
+        float before = grid.at(x0, z0).height;
+        for (int i = 1; i <= kProbes; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kProbes);
+            const bool last = i == kProbes;
+            const float wx = ax + dx * t, wz = az + dz * t;
+            const float h = last ? grid.at(x1, z1).height : world.GetTerrainHeightAt(wx, wz);
+            edge.step = std::max(edge.step, std::abs(h - before));
+            before = h;
+            if (!last && !edge.wet)
+                edge.wet = h <= world.GeneratedWaterAt(wx, wz).level;
         }
-        return false;
+        return edge;
     };
     for (int z = 0; z < grid.side; ++z) {
         for (int x = 0; x < grid.side; ++x) {
             auto& cell = grid.at(x, z);
             if (cell.wet != Wet::None)
                 continue;
-            if (x + 1 < grid.side && grid.at(x + 1, z).wet == Wet::None)
-                cell.water_east = wet_between(x, z, x + 1, z);
-            if (z + 1 < grid.side && grid.at(x, z + 1).wet == Wet::None)
-                cell.water_south = wet_between(x, z, x, z + 1);
+            if (x + 1 < grid.side && grid.at(x + 1, z).wet == Wet::None) {
+                const Edge edge = probe(x, z, x + 1, z);
+                cell.water_east = edge.wet;
+                cell.step_east = edge.step;
+            }
+            if (z + 1 < grid.side && grid.at(x, z + 1).wet == Wet::None) {
+                const Edge edge = probe(x, z, x, z + 1);
+                cell.water_south = edge.wet;
+                cell.step_south = edge.step;
+            }
         }
     }
     return grid;

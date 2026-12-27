@@ -10,13 +10,11 @@
 #include "luminumbra_common/world/PlaceDiscovery.h"
 
 #include <gtest/gtest.h>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -128,67 +126,6 @@ TEST(GroundDressing, HabitatDecidesWhatLiesOnTheGround) {
     };
     const auto wet = CountOver(dressing, flooded);
     EXPECT_EQ(wet.stones + wet.shrubs, 0u);
-
-    // Wetland shrubs lie both on open mud and among stones, and the split spends the same
-    // attempts as one rule did.
-    const auto wetland = BiomeId(biomes, "wetland");
-    const auto stones = [](const auto& placements) {
-        std::vector<glm::vec3> found;
-        for (const auto& p : placements) {
-            if (p.part < kFirstShrub)
-                found.push_back(p.position);
-        }
-        return found;
-    };
-    // Four attempts are free of stones and three need a stone within 10 m. So a shrub that has no
-    // stone near it can only come from the four free attempts: no cell holds more than four of
-    // them, where seven free attempts would put five or more in many cells. The three attempts
-    // that need a stone must still place shrubs, or no cell holds more than four in all.
-    std::size_t most_open = 0, most_all = 0;
-    for (int z = -6; z < 6; ++z) {
-        for (int x = -6; x < 6; ++x) {
-            // A shrub is judged against stones of its own and the cells around it.
-            std::vector<glm::vec3> stones_near;
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    const auto around = stones(dressing.cell(
-                        7, {ScatterLayer::Dressing, x + dx, z + dz}, Plain(wetland, 0.8f)));
-                    stones_near.insert(stones_near.end(), around.begin(), around.end());
-                }
-            }
-            std::size_t open = 0, all = 0;
-            for (const auto& p :
-                 dressing.cell(7, {ScatterLayer::Dressing, x, z}, Plain(wetland, 0.8f))) {
-                if (p.part < kFirstShrub)
-                    continue;
-                ++all;
-                open += !std::ranges::any_of(stones_near, [&](const glm::vec3& stone) {
-                    return glm::distance(glm::vec2(stone.x, stone.z),
-                                         glm::vec2(p.position.x, p.position.z)) <= 10.0f;
-                });
-            }
-            most_open = std::max(most_open, open);
-            most_all = std::max(most_all, all);
-        }
-    }
-    EXPECT_LE(most_open, 4u) << "shrubs far from every stone come from the four free attempts";
-    EXPECT_GT(most_all, 4u) << "the attempts that need a stone place shrubs too";
-    std::ifstream file(Data() / "ecotopes/ground.json");
-    ASSERT_TRUE(file.good());
-    unsigned attempts = 0, dependent = 0;
-    for (const auto& ecotope : nlohmann::json::parse(file).at("ecotopes")) {
-        if (ecotope.at("biome") != "wetland")
-            continue;
-        for (const auto& rule : ecotope.at("rules")) {
-            if (rule.at("pool") != "low_shrubs")
-                continue;
-            attempts += rule.at("attempts").get<unsigned>();
-            dependent += rule.at("requires").empty() ? 0 : rule.at("attempts").get<unsigned>();
-        }
-    }
-    EXPECT_EQ(attempts, 7u);
-    EXPECT_GT(dependent, 0u);
-    EXPECT_LT(dependent, attempts);
 }
 
 TEST(GroundDressing, CellsArePureAndBounded) {
@@ -196,9 +133,6 @@ TEST(GroundDressing, CellsArePureAndBounded) {
     const auto first = GroundDressing::Load(Data(), biomes, Parts(), {});
     const auto second = GroundDressing::Load(Data(), biomes, Parts(), {});
     const auto limit = static_cast<std::size_t>(ScatterRule(ScatterLayer::Dressing).max_per_cell);
-    // Splitting a rule must not widen what a cell may hold or how far it is wanted.
-    EXPECT_EQ(limit, 240u);
-    EXPECT_FLOAT_EQ(ScatterRule(ScatterLayer::Dressing).reach_m, 160.0f);
     for (const auto& biome : biomes.biomes()) {
         auto q = Plain(biome.id, 1.0f);
         std::size_t reads = 0;

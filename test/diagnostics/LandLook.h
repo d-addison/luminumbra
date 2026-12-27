@@ -33,11 +33,18 @@ struct Cell {
     // cross such an edge.
     bool water_east = false;
     bool water_south = false;
+    // The largest rise or fall between two points one probe length apart along the straight edge
+    // to the east or south neighbour. A riser, wall or gorge narrower than a cell leaves both cell
+    // faces gentle and the two centres close in height; only these show it. 0 where the grid
+    // carries no probes.
+    float step_east = 0;
+    float step_south = 0;
 };
 
 struct Grid {
     int side = 0;
     float pitch = 8;
+    float probe_m = 2;  // distance between the probes behind Cell::step_east and step_south
     float origin_x = 0; // world position of cell (0, 0)
     float origin_z = 0;
     int start_x = 0; // the cell where the walker stands

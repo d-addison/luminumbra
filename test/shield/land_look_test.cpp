@@ -105,12 +105,15 @@ void Ring(Grid& g, float height, float gap_degrees) {
         }
 }
 
-// The cone of ConeAt(75) on land that has also climbed `step` m from column kMid + 30 on.
-Grid ConeBehindARiser(float step) {
+// The cone of ConeAt(75) on land that has also climbed `rise` m from column kMid + 30 on. The
+// edge from column kMid + 29 to it was probed and its largest step between two probes is `step`.
+Grid ConeBehindARiser(float rise, float step) {
     Grid g = ConeAt(75);
-    for (int z = 0; z < g.side; ++z)
+    for (int z = 0; z < g.side; ++z) {
         for (int x = kMid + 30; x < g.side; ++x)
-            g.at(x, z).height += step;
+            g.at(x, z).height += rise;
+        g.at(kMid + 29, z).step_east = step;
+    }
     SetSlopes(g, 10.f);
     return g;
 }
@@ -351,18 +354,40 @@ TEST(TerrainLook, ReachShareFallsWhenCliffsWallTheWalkerIn) {
 }
 
 TEST(TerrainLook, ARiserNarrowerThanACellIsNotWalked) {
-    const double gentle =
-        std::tan(Params{}.walk_degrees * 0.017453293) * 8.0; // 9.5 m over one cell
-    ASSERT_LT(6.0, gentle);
-    ASSERT_GT(14.0, gentle);
-    const Json low = Measure(ConeBehindARiser(6.f), Params{});
-    EXPECT_TRUE(low["landmark_in_reach"].get<bool>());
-    EXPECT_GE(low["reach_share"].get<double>(), 0.99);
-    const Json high = Measure(ConeBehindARiser(14.f), Params{});
-    EXPECT_TRUE(high["landmark_seen"].get<bool>());
-    EXPECT_FALSE(high["landmark_in_reach"].get<bool>());
-    EXPECT_TRUE(high["landmark"].is_null());
-    EXPECT_LT(high["reach_share"].get<double>(), 0.7);
+    const Params params;
+    const double tangent = std::tan(params.walk_degrees * 0.017453293);
+    const double coarse = tangent * 8.0;           // the largest rise between two centres: 9.5 m
+    const double probe = tangent * Grid{}.probe_m; // the largest step between two probes: 2.4 m
+    ASSERT_LT(6.0, coarse);
+    ASSERT_LT(1.5, probe);
+    ASSERT_GT(6.0, probe);
+    // Six metres over one cell are a ramp when every probe step is 1.5 m: a slope of 37 degrees.
+    const Json ramp = Measure(ConeBehindARiser(6.f, 1.5f), params);
+    EXPECT_TRUE(ramp["landmark_in_reach"].get<bool>());
+    EXPECT_GE(ramp["reach_share"].get<double>(), 0.99);
+    // The same six metres in one step of the edge are a cliff the walker cannot climb, though
+    // both centres are close in height.
+    const Json cliff = Measure(ConeBehindARiser(6.f, 6.f), params);
+    EXPECT_TRUE(cliff["landmark_seen"].get<bool>());
+    EXPECT_FALSE(cliff["landmark_in_reach"].get<bool>());
+    EXPECT_TRUE(cliff["landmark"].is_null());
+    EXPECT_LT(cliff["reach_share"].get<double>(), 0.7);
+    // A grid without probes still refuses a rise over what one cell may climb.
+    ASSERT_GT(14.0, coarse);
+    const Json tall = Measure(ConeBehindARiser(14.f, 0.f), params);
+    EXPECT_FALSE(tall["landmark_in_reach"].get<bool>());
+    EXPECT_LT(tall["reach_share"].get<double>(), 0.7);
+}
+
+TEST(TerrainLook, AWallOrGorgeBetweenCellsOfEqualHeightIsNotWalked) {
+    // Both centres stand at the same height: only the probes along the edge see the drop.
+    const Json gorge = Measure(ConeBehindARiser(0.f, 8.f), Params{});
+    EXPECT_TRUE(gorge["landmark_seen"].get<bool>());
+    EXPECT_FALSE(gorge["landmark_in_reach"].get<bool>());
+    EXPECT_LT(gorge["reach_share"].get<double>(), 0.7);
+    const Json flat = Measure(ConeBehindARiser(0.f, 0.f), Params{});
+    EXPECT_TRUE(flat["landmark_in_reach"].get<bool>());
+    EXPECT_GE(flat["reach_share"].get<double>(), 0.99);
 }
 
 TEST(TerrainLook, ARiverNarrowerThanACellIsNotWalkedAcrossExceptAtAFord) {

@@ -14,6 +14,8 @@ using Generator = Analysis::Generator;
 
 inline constexpr int kHalfExtentM = 1024; // a window reaches this far each way from its start
 inline constexpr int kPitchM = 8;
+inline constexpr int kProbeM = 2; // spacing of the probes along a cell edge
+static_assert(kPitchM % kProbeM == 0);
 
 // The spawn and the first viable ground to each side of it, a fixed far step away.
 std::vector<Vec2> Starts(const Generator& world);
