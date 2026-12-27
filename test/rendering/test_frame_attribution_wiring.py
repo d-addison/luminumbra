@@ -4141,8 +4141,10 @@ class CloudRenderingWiring(unittest.TestCase):
         fade = block(source, "float cloudHorizonFade(")
         expression = re.search(r"return (.*?);", fade, re.S).group(1)
         march = block(source, "vec3 renderClouds(")
-        self.assertIn("if (viewDir.y <= 0.0) return baseColor;", march)
-        self.assertIn("cloudHorizonFade(viewDir.y, structureWeight)", march)
+        self.assertNotIn("if (viewDir.y <= 0.0) return baseColor;", march)
+        self.assertIn("float elevation = abs(viewDir.y);", march)
+        self.assertIn("cloudHorizonFade(elevation, structureWeight)", march)
+        self.assertIn("smoothstep(0.0, 60.0, insideDepth)", march)
         for structure in (0.0, 0.5, 1.0):
             def sample(elevation):
                 return self.scalar(expression, elevation=elevation, structureWeight=structure)
@@ -4151,6 +4153,30 @@ class CloudRenderingWiring(unittest.TestCase):
             self.assertLess(sample(0.00001), 1e-6)
             self.assertLess(abs(sample(0.020001) - sample(0.019999)), 0.0001)
             self.assertEqual(sample(1.0), 1.0)
+
+    def test_cloud_intersection_clips_both_signed_plane_hits_to_the_forward_ray(self):
+        march = compact(block(read(ROOT / "res/shaders/skybox.frag"), "vec3 renderClouds("))
+        self.assertIn("float toBase = cloudSlabBottom() - u_cloudEye.y;", march)
+        self.assertIn("float toTop = cloudSlabTop() - u_cloudEye.y;", march)
+        self.assertIn("float insideDepth = min(-toBase, toTop);", march)
+        self.assertIn("if (elevation < 1e-6) { if (insideDepth <= 0.0) return baseColor;", march)
+        self.assertIn("if (tExit <= tEnter) return baseColor;", march)
+        self.assertIn("if (insideDepth > 0.0) tExit = min(tExit, kInsideReach);", march)
+        self.assertIn("vec3 p = u_cloudEye + viewDir * t;", march)
+        signed = march[march.index("float baseHit ="):]
+        expressions = {key: re.search(rf"\b{key} = ([^;]+);", signed).group(1)
+                       for key in ("baseHit", "topHit", "tEnter", "tExit")}
+        for eye, direction, expected in (
+            (500, 1, (400, 820)), (500, -1, None), (900, -1, None),
+            (1110, 1, (0, 210)), (1110, -1, (0, 210)),
+            (1320, -1, (0, 420)), (1320, 1, None),
+            (1500, -.5, (360, 1200)), (1500, 1, None),
+        ):
+            values = dict(toBase=900 - eye, toTop=1320 - eye, dy=direction, min=min, max=max)
+            for key, expression in expressions.items():
+                values[key] = self.scalar(expression.replace("viewDir.y", "dy"), **values)
+            start, end = values["tEnter"], values["tExit"]
+            self.assertEqual((start, end) if end > start else None, expected, (eye, direction))
 
     def test_one_projected_cloud_field_serves_every_receiver(self):
         shaders = ROOT / "res/shaders"

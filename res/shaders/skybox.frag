@@ -312,8 +312,6 @@ float cloudDensity(vec3 p, float structureWeight, out float coverageOut) {
 // tier-1 single-plane projection. dayFactor lights the clouds; at night they
 // fall to a faint dark silhouette.
 vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
-    if (viewDir.y <= 0.0) return baseColor;
-
     // Zero coverage means clear sky. Even at its highest threshold, the
     // shared noise field has isolated peaks that would still enter the march.
     if (u_cloudCoverageAmount <= 0.0) return baseColor;
@@ -321,11 +319,26 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
 
     // Translation is stripped from the sky cube, but the cloud slab is fixed in world space.
     float toBase = cloudSlabBottom() - u_cloudEye.y;
-    float tEnter = max(toBase, 0.0) / max(viewDir.y, 1e-3);
-    float tExit = (cloudSlabTop() - u_cloudEye.y) / max(viewDir.y, 1e-3);
-    if (tExit <= tEnter) return baseColor;
+    float toTop = cloudSlabTop() - u_cloudEye.y;
+    float insideDepth = min(-toBase, toTop);
+    float elevation = abs(viewDir.y);
+    // Inside the slab a horizontal ray never exits. Bound its march, and
+    // approach the same interval from either side of the horizon.
+    const float kInsideReach = 16000.0;
+    float tEnter = 0.0;
+    float tExit = kInsideReach;
+    if (elevation < 1e-6) {
+        if (insideDepth <= 0.0) return baseColor;
+    } else {
+        float baseHit = toBase / viewDir.y;
+        float topHit = toTop / viewDir.y;
+        tEnter = max(0.0, min(baseHit, topHit));
+        tExit = max(baseHit, topHit);
+        if (tExit <= tEnter) return baseColor;
+        if (insideDepth > 0.0) tExit = min(tExit, kInsideReach);
+    }
 
-    // Probe the bounded slab at bottom, middle, and top. A midpoint-only reject
+    // Probe the bounded slab at entry, middle, and exit. A midpoint-only reject
     // can miss tilted columns that clip cloud near a slab edge.
     float lowCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * tEnter);
     float midCov = cloudCoverageAt(u_cloudEye.xz + viewDir.xz * (0.5 * (tEnter + tExit)));
@@ -334,9 +347,10 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     midCov = mix(midCov, max(midCov, mix(0.55, 0.95, structureWeight)), structureWeight);
     if (midCov <= 0.01) return baseColor;
 
-    // Horizon fade: fair weather thins to clear haze at the horizon (clear-sky
-    // gate intact); a storm keeps near-full cover right down to the horizon band.
-    float horizonFade = cloudHorizonFade(viewDir.y, structureWeight);
+    // From above, the deck recedes toward the same horizon as from below.
+    // Within the cloud body the horizontal ray starts in nearby vapour.
+    float horizonFade = mix(cloudHorizonFade(elevation, structureWeight), 1.0,
+                            smoothstep(0.0, 60.0, insideDepth));
     horizonFade *= smoothstep(0.0, 0.10, u_cloudCoverageAmount);
 
     // --- Raymarch the slab front-to-back. ---
@@ -364,11 +378,11 @@ vec3 renderClouds(vec3 viewDir, vec3 baseColor, float dayFactor) {
     if (structureWeight > 0.0) {
         // An opaque slab integrates constant ambient to a flat colour even with
         // density erosion. Vary its incident fill on two wind-advected scales.
-        // Intersect a gently curved underside: unlike clamping the ray elevation,
+        // Intersect the nearer face of a gently curved deck: unlike clamping the ray elevation,
         // this bounded distance has a nonzero elevation derivative at the horizon.
         // Keep the density/shadow projection on the original world-space ray.
-        float deckDistance = 2.0 * max(toBase, 0.0)
-                             / (viewDir.y + sqrt(viewDir.y * viewDir.y + 0.012));
+        float deckDistance = 2.0 * max(-insideDepth, 0.0)
+                             / (elevation + sqrt(elevation * elevation + 0.012));
         vec3 deckBase = u_cloudEye + viewDir * deckDistance
                         + vec3(u_cloudScrollOffset.x, 0.0, u_cloudScrollOffset.y);
         float deckMass = cloudNoise3D(deckBase * (1.0 / 1600.0));

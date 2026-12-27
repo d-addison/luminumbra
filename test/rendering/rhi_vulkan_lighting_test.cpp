@@ -191,10 +191,35 @@ TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
     context.sun.color = {3, 2.8f, 2.4f};
     context.sky_ambient_color = {.2f, .3f, .5f};
     const auto plain = light(false);
+    const auto plain_vk = vulkan_values(context.fullscreen.scene.color);
+
+    // A uniform cloud field covers the projected sun rays of the entire scene.
+    // Exercise the production texture and map bindings without any other changes.
+    context.cloud_field.texture =
+        input("cloud_field", 2, 2, GL_R32F, GL_RED, {.8f, .8f, .8f, .8f}, GL_LINEAR);
+    context.cloud_field.map = {-1024, -1024, 1.f / 2048};
+    context.cloud_state.enabled = context.cloud_state.shadow_enabled = true;
+    context.cloud_state.plane_height = 900.f;
+    context.cloud_state.sun_travel_dir = context.sun.direction;
+    context.cloud_state.shadow_strength = .7f;
+    const auto cloudy = light(false);
+    const auto attenuation = [&](const auto& before, const auto& after) {
+        ASSERT_EQ(before.size(), 4 * grounds.size());
+        ASSERT_EQ(after.size(), before.size());
+        std::size_t dimmed = 0;
+        for (std::size_t i = 0; i < grounds.size(); ++i) {
+            if (!grounds[i])
+                continue;
+            const float loss = before[4 * i + 1] - after[4 * i + 1];
+            EXPECT_GE(loss, -.002f) << "pixel " << i;
+            dimmed += loss > .01f;
+        }
+        EXPECT_GT(dimmed, 50u) << "cloud shadows must attenuate direct sun";
+    };
+    attenuation(plain, cloudy);
+    attenuation(plain_vk, vulkan_values(context.fullscreen.scene.color));
 
     context.shadow_tint_array = tint_image;
-    context.cloud_state.enabled = context.cloud_state.shadow_enabled = true;
-    context.cloud_state.shadow_strength = .7f;
     context.snow_cover = .6f;
     context.aether_field = field_image;
     context.aether_active = context.aether_polarity_active = true;
@@ -211,7 +236,9 @@ TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
     }
     context.point_lights = &lamps;
     context.strike_light_count = 1;
-    EXPECT_NE(light(false), plain) << "the other lights were not used";
+    const auto combined = light(false);
+    EXPECT_NE(combined, plain);
+    EXPECT_NE(combined, cloudy) << "the other lights were not used";
 }
 
 TEST_F(RhiVulkanLighting, MatchesByNight) {

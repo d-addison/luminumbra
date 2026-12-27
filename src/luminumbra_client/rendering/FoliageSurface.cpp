@@ -94,7 +94,7 @@ GeneratedWater(const Systems::SHIELD_WorldSystem& world, int side, FoliageScatte
     }
     seed.current_water_resolution.store(side);
     seed.has_water_sim.store(true);
-    column.set_water(side, World::MarchingCubes::StandingWaterLevels(world, seed));
+    column.set_water(World::MarchingCubes::CaptureWaterSurface(world, seed));
 }
 
 void FoliageWaterStamp::refresh(const Systems::SHIELD_WorldSystem& world,
@@ -121,7 +121,7 @@ void FoliageWaterStamp::refresh(const Systems::SHIELD_WorldSystem& world,
         has_depth == depth && invalidation == wake && (!live || source.lock().get() == selected))
         return;
     if (live) {
-        column.set_water(side, World::MarchingCubes::StandingWaterLevels(world, *selected));
+        column.set_water(World::MarchingCubes::CaptureWaterSurface(world, *selected));
         source = world.find_streamed_chunk(selected->get_coords());
     } else {
         GeneratedWater(world, next, column);
@@ -195,7 +195,7 @@ FoliagePass::SurfaceSample FoliageSurfaceQuery(void* ctx, float world_x, float w
         const float level = column->water ? column->water->at(world_x / CHUNK_SIZE_X - coords.x,
                                                               world_z / CHUNK_SIZE_Z - coords.z)
                                           : SEA_LEVEL;
-        if (h <= level + FoliageWaterGrid::clearance) {
+        if (h <= level + kRootClearance) {
             s.valid = false;
             return s;
         }

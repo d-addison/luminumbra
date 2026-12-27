@@ -281,8 +281,8 @@ public:
         m_cover_maps = maps;
         m_cover_pages = std::move(pages);
     }
-    // Every candidate of a column on the rendered ground, with its version, once the
-    // column's build finished. Null before that and on the CPU fallback.
+    // Published worker or GPU samples, including the current visibility mask.
+    // A positive fourth word identifies a visible root. Null without a finished grid.
     const std::vector<glm::vec4>* finished_ground_samples(const FoliageScatterInput& chunk,
                                                           FoliageGroundVersion& version) const;
     std::size_t archetype_count() const {
@@ -715,12 +715,14 @@ private:
     // Cleared on palette/scale changes. Remeshing drops only the affected column.
     struct CachedRoot {
         InstanceRecord blade;
-        std::uint32_t ordinal;
+        float choice; // Same signed word as the surface slot.
     };
     struct CachedChunkRecords {
         glm::vec4 first_sample{0};
         std::uint64_t placement = 0;
+        std::uint64_t surface_revision = 0; // Zero for records built without a grid.
         std::vector<CachedRoot> records;
+        std::shared_ptr<const FoliageWaterGrid> water;
     };
     const CachedChunkRecords& build_chunk_records(std::uint64_t key,
                                                   const ChunkScatter& chunk,
@@ -734,7 +736,9 @@ private:
         std::uint64_t revision = 0;
         std::vector<glm::vec4> samples;
         glm::vec4 first_sample{0};
+        std::shared_ptr<const FoliageWaterGrid> water{};
     };
+    bool refresh_water_mask(const ChunkScatter& chunk, FoliageSurfaceSlots::Key key);
     std::unordered_map<FoliageSurfaceSlots::Key, CachedSurfaceSamples, FoliageSurfaceSlots::KeyHash>
         m_surf_grid_cache;
     std::uint64_t m_next_surface_revision = 0;

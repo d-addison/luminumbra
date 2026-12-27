@@ -19,6 +19,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 
 #include <GLFW/glfw3.h>
 #include <glad/glad.h>
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -96,7 +98,7 @@ TEST_F(FoliageRebuildTest, AdjacentColumnsShareDensityInTheBorderStrips) {
     }
 }
 
-TEST_F(FoliageRebuildTest, BankLevelInvalidatesBothCachesAndKeepsHigherTriangleHits) {
+TEST_F(FoliageRebuildTest, BankLevelMasksCachedRootsAndKeepsHigherTriangleHits) {
     for (const bool gpu : {false, true}) {
         SCOPED_TRACE(gpu);
         ScopedPass scoped;
@@ -144,7 +146,9 @@ TEST_F(FoliageRebuildTest, BankLevelInvalidatesBothCachesAndKeepsHigherTriangleH
         const auto update = RebuildAttributed(pass, chunks, 2);
         EXPECT_NE(update.reasons & Attribution::ScatterChunks, 0u);
         auto expected = dry;
-        EXPECT_EQ(update.surface_misses, 1u);
+        EXPECT_EQ(update.surface_misses, 0u);
+        EXPECT_EQ(update.surface_samples, 0u);
+        EXPECT_EQ(update.dirty_columns, gpu ? 1u : 0u);
         std::erase_if(expected, [](const auto& r) {
             return r.pos[0] < kColumnExtent && r.pos[1] <= 8.1f + 0.18f;
         });
@@ -1560,6 +1564,90 @@ TEST_F(FoliageRebuildTest, WorkerResultsMatchSynchronousInstanceBytesAndInputHas
         ExpectSame(records, Records(fresh.pass(), gpu));
         EXPECT_EQ(hash, fresh.pass().uploaded_input_hash());
         EXPECT_EQ(pass.instance_hash(), fresh.pass().instance_hash());
+    }
+}
+
+TEST_F(FoliageRebuildTest, FlowingWaterPreservesPendingAndCompletedDryRoots) {
+    using namespace Luminumbra;
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        JobSystem jobs;
+        jobs.startup(1);
+        ScopedPass scoped;
+        auto& pass = scoped.pass();
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass, gpu));
+        pass.use_rendered_ground();
+        pass.attach_job_system(&jobs);
+        auto chunks = SupportedChunks(1);
+        auto flat = GroundVertices();
+        for (auto& vertex : flat)
+            vertex.position.y = 8.25f;
+        pass.update_ground_mesh(1, {0, 0, 0}, flat, {0, 2, 3, 0, 3, 1});
+        Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+        Chunk source(IVec3(0));
+        source.has_water_sim.store(true);
+        source.current_water_resolution.store(16);
+        source.water_depth_mm.resize(256);
+        for (std::size_t i = 0; i < source.water_depth_mm.size(); ++i)
+            source.water_depth_mm[i] = i % 16 < 8 ? 500 : 0;
+        const auto level = [&](float height) {
+            source.water_level_data.assign(256, height);
+            chunks.front().set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+        };
+
+        level(8.05f);
+        ASSERT_EQ(RebuildAttributed(pass, chunks, 1).worker_dispatched, 1u);
+        jobs.shutdown();
+        jobs.startup(1);
+        level(8.10f); // Cross the clearance threshold before the owner polls.
+        const auto ready = RebuildAttributed(pass, chunks, 2);
+        ASSERT_EQ(ready.worker_completed, 1u);
+        EXPECT_EQ(ready.worker_stale_rejected, 0u);
+        EXPECT_EQ(ready.worker_dispatched, 0u);
+        EXPECT_FALSE(ready.backlog);
+        const auto dry = Records(pass, gpu);
+        ASSERT_FALSE(dry.empty());
+        for (const auto& root : dry)
+            ASSERT_GE(root.pos[0], kColumnExtent * .5f);
+
+        Rendering::FoliageGroundVersion wet_version;
+        const auto* wet = pass.finished_ground_samples(chunks.front(), wet_version);
+        ASSERT_NE(wet, nullptr);
+        auto restored = *wet;
+        ASSERT_TRUE(
+            std::any_of(wet->begin(), wet->end(), [](const auto& hit) { return hit.w < 0; }));
+        for (auto& hit : restored)
+            hit.w = std::abs(hit.w);
+        for (std::uint64_t frame = 3; frame <= 8; ++frame) {
+            level(8.10f + static_cast<float>(frame - 2) * .001f);
+            const auto update = RebuildAttributed(pass, chunks, frame);
+            ExpectReused(update, gpu);
+            EXPECT_EQ(update.surface_samples, 0u);
+            EXPECT_EQ(update.worker_dispatched, 0u);
+            EXPECT_EQ(update.worker_stale_rejected, 0u);
+            Rendering::FoliageGroundVersion version;
+            ASSERT_NE(pass.finished_ground_samples(chunks.front(), version), nullptr);
+            EXPECT_EQ(version, wet_version);
+            ExpectSame(dry, Records(pass, gpu));
+        }
+        chunks.front().water.reset();
+        const auto drained = RebuildAttributed(pass, chunks, 9);
+        EXPECT_EQ(drained.worker_dispatched, 0u);
+        EXPECT_EQ(drained.surface_misses, 0u);
+        EXPECT_FALSE(drained.backlog);
+        Rendering::FoliageGroundVersion dry_version;
+        const auto* cleared = pass.finished_ground_samples(chunks.front(), dry_version);
+        ASSERT_NE(cleared, nullptr);
+        EXPECT_EQ(dry_version.mesh, wet_version.mesh);
+        EXPECT_EQ(dry_version.support, wet_version.support);
+        EXPECT_NE(dry_version.visibility, wet_version.visibility);
+        EXPECT_EQ(*cleared, restored);
+        auto all = Records(pass, gpu);
+        ASSERT_GT(all.size(), dry.size());
+        std::erase_if(all, [](const auto& root) { return root.pos[0] < kColumnExtent * .5f; });
+        ExpectSame(dry, all);
+        jobs.shutdown();
     }
 }
 

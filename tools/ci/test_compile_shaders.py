@@ -27,10 +27,17 @@ import compile_shaders as shaders
 import ci_paths
 
 ROOT = Path(__file__).resolve().parents[2]
+# The native smoke translation unit is larger than an individual shader.
+MAX_SMOKE_BYTES = 1152 * 1024
+SMOKE_SOURCE = ROOT / "test/rendering/render_smoke_test.cpp"
 VALIDATOR = None
 SHADER_TOOLS = None
 VALID = "#version 450 core\nvoid main() {}\n"
 BROKEN = "#version 450 core\nvoid main() { this is deliberately invalid GLSL; }\n"
+
+
+def read_smoke_source():
+    return shaders.read_bounded_source(SMOKE_SOURCE, MAX_SMOKE_BYTES)
 
 
 def manifest_data():
@@ -156,6 +163,29 @@ class ShaderInventoryTests(unittest.TestCase):
                 with patch.object(shaders, "MAX_SOURCE_BYTES", 3):
                     with self.assertRaisesRegex(shaders.ShaderError, "size bound exceeded"):
                         shaders.read_source(source)
+
+    def test_native_smoke_reader_bounds_the_descriptor_and_the_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "smoke.cpp"
+            source.write_bytes(b"x" * (shaders.MAX_SOURCE_BYTES + 1))
+            with patch(__name__ + ".SMOKE_SOURCE", source):
+                with self.assertRaisesRegex(shaders.ShaderError, "size bound"):
+                    shaders.read_source(source)
+                self.assertEqual(len(read_smoke_source()), shaders.MAX_SOURCE_BYTES + 1)
+                source.write_bytes(b"x" * (MAX_SMOKE_BYTES + 1))
+                with self.assertRaisesRegex(shaders.ShaderError, "size bound"):
+                    read_smoke_source()
+                # A growing file can outrun the size observed at open.
+                small = os.stat_result((0o100644, 0, 0, 1, 0, 0, 1, 0, 0, 0))
+                with patch.object(shaders.os, "fstat", return_value=small):
+                    with self.assertRaisesRegex(shaders.ShaderError, "size bound exceeded"):
+                        read_smoke_source()
+                fifo = os.stat_result((0o010644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                with patch.object(shaders.os, "fstat", return_value=fifo), \
+                        patch.object(shaders.os, "fdopen") as wrap:
+                    with self.assertRaisesRegex(shaders.ShaderError, "not a regular shader"):
+                        read_smoke_source()
+                    wrap.assert_not_called()
 
     def test_special_files_and_redirections_are_refused_without_reading(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -813,7 +843,7 @@ class ShaderLinkTests(unittest.TestCase):
         drift only showed in the Linux GCC shard after a full build.
         """
         _, programs, _ = self.repository_programs()
-        native = (ROOT / "test/rendering/render_smoke_test.cpp").read_text(encoding="utf-8")
+        native = read_smoke_source()
         start = native.index("TEST(RenderSmokeTest, ShaderProgramManifestVariantsLink)")
         end = native.find("\nTEST(", start + 1)
         pins = re.findall(r"EXPECT_EQ\(linked,\s*(\d+)u\);", native[start:end if end > 0 else None])
@@ -1241,7 +1271,7 @@ class ShaderManifestTests(unittest.TestCase):
         self.assertFalse(crlf.pre.endswith("\n"))
 
     def test_native_tests_replay_the_same_manifest(self):
-        smoke = (ROOT / "test/rendering/render_smoke_test.cpp").read_text(encoding="utf-8")
+        smoke = read_smoke_source()
         source = shaders.read_source(ROOT / "test/rendering/ShaderSource_test.cpp")
         for text in (smoke, source):
             self.assertIn("tools/ci/shader_programs.json", text)

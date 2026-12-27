@@ -173,19 +173,23 @@ class Manifest:
 
 
 def read_source(path: Path) -> str:
+    return read_bounded_source(path, MAX_SOURCE_BYTES)
+
+
+def read_bounded_source(path: Path, max_bytes: int) -> str:
     # Open once, reject devices/FIFOs before reading, and bound the actual read.
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_BINARY", 0)
     descriptor = os.open(path, flags)
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SOURCE_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             raise ShaderError(f"{path}: not a regular shader within the source size bound")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            data = stream.read(MAX_SOURCE_BYTES + 1)
+            data = stream.read(max_bytes + 1)
     finally:
         os.close(descriptor)
-    if len(data) > MAX_SOURCE_BYTES:
+    if len(data) > max_bytes:
         raise ShaderError(f"{path}: source size bound exceeded")
     return data.decode("utf-8")
 

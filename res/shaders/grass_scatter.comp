@@ -127,9 +127,10 @@ bool candidate(uint cand, uint c, out uint record[kWordsPerBlade]) {
         ch.density * u_density_scale <= 0.0 || u_total_weight <= 0.0)
         return false;
     vec4 surface = surf[surface_slots[c] * uint(u_max_candidates) + cand];
+    // Negative choices retain the ordinal of a temporarily flooded root.
+    if (surface.w <= 0.0) return false;
     uint choice = uint(surface.w) - 1u;
     int arch = int(choice & 255u);
-    // A rejected zero wraps to UINT_MAX and fails the quota check.
     if ((choice >> 8u) >= (ch.quota_middle & 0xffffu) || arch >= u_archetype_count) return false;
     precise vec2 delta = surface.xz - u_camera_xz;
     precise float squared = delta.x * delta.x + delta.y * delta.y;

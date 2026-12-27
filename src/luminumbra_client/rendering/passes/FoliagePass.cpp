@@ -145,8 +145,6 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     if (chunk.climate) {
         mix(chunk.climate->signature);
     }
-    if (chunk.water)
-        mix(chunk.water->signature);
     if (!chunk.density_corners) {
         return hash;
     }
@@ -502,6 +500,7 @@ FoliagePass::finished_ground_samples(const FoliageScatterInput& chunk,
     if (cached == m_surf_grid_cache.end() || cached->second.support_revision != current.mesh)
         return nullptr;
     version = current;
+    version.visibility = cached->second.revision;
     return &cached->second.samples;
 }
 
@@ -518,6 +517,7 @@ const std::vector<glm::vec4>* FoliagePass::prepare_ground_samples(const ChunkSca
         return nullptr;
     FoliageGroundRequest input{
         surface_key, version, chunk, {}, m_cover, m_density_scale, m_landmarks};
+    input.chunk.water.reset();
     const auto column = m_ground_meshes.find(key);
     if (column != m_ground_meshes.end()) {
         const auto count = column->second.meshes.size();
@@ -786,6 +786,60 @@ bool FoliagePass::load_scatter_set(const std::filesystem::path& json_path,
     return true;
 }
 
+// Update only the visibility bit of previously accepted roots. A different
+// sheet with the same decisions leaves the draw and GPU slot revisions intact.
+bool FoliagePass::refresh_water_mask(const ChunkScatter& chunk, FoliageSurfaceSlots::Key key) {
+    bool changed = false;
+    const auto mask = [&](float x, float y, float z, float& choice, glm::vec4& first) {
+        if (choice == 0)
+            return;
+        if (chunk.submerged(x, y, z) != (choice < 0)) {
+            choice = -choice;
+            changed = true;
+        }
+        if (choice > 0 && first.w == 0)
+            first = {x, y, z, choice};
+    };
+    const auto records = m_chunk_cache.find(key.column);
+    auto* cpu = records != m_chunk_cache.end() && records->second.placement == key.placement
+                    ? &records->second
+                    : nullptr;
+    if (auto it = m_surf_grid_cache.find(key); it != m_surf_grid_cache.end()) {
+        auto& grid = it->second;
+        if (grid.water != chunk.water) {
+            const bool mirrored = cpu && cpu->surface_revision == grid.revision;
+            grid.water = chunk.water;
+            grid.first_sample = glm::vec4(0);
+            for (auto& hit : grid.samples)
+                mask(hit.x, hit.y, hit.z, hit.w, grid.first_sample);
+            if (changed)
+                grid.revision = ++m_next_surface_revision;
+            if (mirrored) {
+                // CPU records keep every nonzero worker hit in candidate order.
+                // Reuse its visibility decisions without sampling the water twice.
+                cpu->water = grid.water;
+                if (changed) {
+                    cpu->first_sample = grid.first_sample;
+                    cpu->surface_revision = grid.revision;
+                    std::size_t index = 0;
+                    for (const auto& hit : grid.samples)
+                        if (hit.w != 0)
+                            cpu->records.at(index++).choice = hit.w;
+                }
+            }
+        }
+    }
+    if (cpu && cpu->water != chunk.water) {
+        cpu->water = chunk.water;
+        cpu->first_sample = glm::vec4(0);
+        for (auto& root : cpu->records) {
+            const auto& pos = root.blade.pos;
+            mask(pos[0], pos[1], pos[2], root.choice, cpu->first_sample);
+        }
+    }
+    return changed;
+}
+
 void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
                                     SurfaceQuery query,
                                     void* query_ctx,
@@ -877,6 +931,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         std::uint64_t chunk_acc = 0;
         std::uint64_t ground_acc = 0;
         std::uint64_t contributing_columns = 0;
+        bool visibility_changed = false;
         for (const ChunkScatter& c : chunks) {
             if (!contributes_to_scatter(c, camera_pos)) {
                 continue;
@@ -884,8 +939,9 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             ++contributing_columns;
             const std::uint64_t ch = scatter_signature(c);
             chunk_acc += splitmix64(ch); // Keep duplicate dependencies, independent of input order.
+            const auto key = detail::pack_foliage_chunk_key(c.chunk_xz.x, c.chunk_xz.y);
+            visibility_changed |= refresh_water_mask(c, {key, ch});
             if (m_use_rendered_ground) {
-                const auto key = detail::pack_foliage_chunk_key(c.chunk_xz.x, c.chunk_xz.y);
                 const auto column = m_ground_meshes.find(key);
                 const auto revision = column == m_ground_meshes.end() ? 0 : column->second.revision;
                 // Include missing support, so loss/gain cannot reuse a grid of
@@ -929,10 +985,13 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             // signature. Attribute those rebuilds even when its hash is unchanged.
             if (m_attributed_signature_valid && !m_scatter_built)
                 m_rebuild_attribution.reasons |= Attribution::Config;
+            if (visibility_changed)
+                m_rebuild_attribution.reasons |= Attribution::ScatterChunks;
             m_attributed_signature = components;
             m_attributed_signature_valid = true;
         }
-        if (m_scatter_built && sig == m_last_scatter_sig && !m_foliage_build_backlog) {
+        if (m_scatter_built && sig == m_last_scatter_sig && !m_foliage_build_backlog &&
+            !visibility_changed) {
             signature_timer.stop();
             // Evidence can be explicitly enabled after an ordinary build. Hash
             // the retained uploaded inputs without changing that build's data.
@@ -1099,10 +1158,13 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         const auto& cached = cachedp->records;
         m_candidate_slots += kMaxCandidatesPerChunk;
         m_candidate_count += FoliagePlacement(chunk, m_cover.get(), m_density_scale).count;
-        if (m_cover->keyed && !cached.empty() && !m_rustle.sound)
+        if (m_cover->keyed && cachedp->first_sample.w > 0 && !m_rustle.sound)
             consider_rustle(key, cachedp->first_sample, camera_pos);
         const auto quota = m_cover->keyed ? column_quota(chunk, camera_pos, budget) : ColumnQuota{};
-        for (const auto& [src, ordinal] : cached) {
+        for (const auto& [src, choice] : cached) {
+            if (choice < 0)
+                continue;
+            const auto ordinal = (static_cast<std::uint32_t>(choice) - 1u) >> 8;
             if (ordinal >= quota.limit || m_instances.size() >= kMaxInstances) {
                 break;
             }
@@ -1203,11 +1265,14 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
     CachedChunkRecords& slot = m_chunk_cache[key];
     slot.placement = placement;
     slot.records.clear();
+    slot.first_sample = glm::vec4(0);
+    slot.water = chunk.water;
     const std::vector<glm::vec4>* samples = nullptr;
     const auto surface = m_surf_grid_cache.find({key, placement});
     if (m_use_rendered_ground && surface != m_surf_grid_cache.end() &&
         surface->second.support_revision == ground_version(chunk).mesh)
         samples = &surface->second.samples;
+    slot.surface_revision = samples ? surface->second.revision : 0;
 
     const FoliagePlacement placement_data(chunk, m_cover.get(), m_density_scale, m_landmarks.get());
     const bool collect_attribution = Attribution::foliage_frame_active();
@@ -1220,13 +1285,15 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         return sample_ground(chunk, query, query_ctx, x, z);
     };
     for (std::uint32_t idx = 0; idx < placement_data.count; ++idx) {
-        const auto sample =
-            samples ? (*samples)[idx] : placement_data.sample(chunk, idx, probe, &next_ordinal);
+        auto sample = samples ? (*samples)[idx]
+                              : placement_data.terrain_sample(chunk, idx, probe, &next_ordinal);
         if (sample.w == 0)
             continue;
-        if (slot.records.empty())
+        if (!samples && chunk.submerged(sample.x, sample.y, sample.z))
+            sample.w = -sample.w;
+        if (sample.w > 0 && slot.first_sample.w == 0)
             slot.first_sample = sample;
-        const auto& arch = archetype(FoliagePlacement::card_index(sample.w));
+        const auto& arch = archetype(FoliagePlacement::card_index(std::abs(sample.w)));
         const auto h0 = foliage_candidate_hash(placement_data.basis, idx);
         const auto h1 = splitmix64(h0 ^ 0x2545F4914F6CDD1Dull);
         const auto h2 = splitmix64(h1 ^ 0x9E3779B97F4A7C15ull);
@@ -1255,8 +1322,7 @@ const FoliagePass::CachedChunkRecords& FoliagePass::build_chunk_records(std::uin
         rec.phase = encode_f16(hash_unit(h1) * 6.2831853f);
         rec.facing = encode_f16(hash_unit(h0) * 6.2831853f);
         rec.rampIndex = arch.rampIndex;
-        const auto ordinal = (static_cast<std::uint32_t>(sample.w) - 1u) >> 8;
-        slot.records.push_back({rec, ordinal});
+        slot.records.push_back({rec, sample.w});
     }
 
     return slot;
@@ -1406,6 +1472,9 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             cached.samples.swap(grid);
             cached.support_revision = support_revision;
             cached.revision = ++m_next_surface_revision;
+            cached.water.reset();
+            if (chunk.water)
+                refresh_water_mask(chunk, surface_key);
             gridp = &cached.samples;
             --builds_left;
         } else {

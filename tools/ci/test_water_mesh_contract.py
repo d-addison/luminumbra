@@ -234,7 +234,19 @@ class WaterMeshContract(unittest.TestCase):
         self.mesh = source("src/luminumbra_common/world/MarchingCubes.cpp")
         self.sampler = self.mesh.split("float SampleChunkWaterLevel(", 1)[1].split(
             "u32 FallbackTransitionMaterial(", 1)[0]
-        self.producer = self.mesh.split("void GenerateWaterMesh(", 1)[1]
+        self.producer = self.mesh.split("void VisitWaterQuads(", 1)[1].split(
+            "WaterSurface CaptureWaterSurface(", 1)[0]
+
+    def test_rendering_and_root_sampling_consume_the_same_quads(self):
+        mesher = self.mesh.split("void GenerateWaterMesh(", 1)[1]
+        capture = self.mesh.split("WaterSurface CaptureWaterSurface(", 1)[1].split(
+            "float WaterSurface::at(", 1)[0]
+        self.assertIn("VisitWaterQuads(world_system, chunk, source, resolution, "
+                      "chunk.water_mesh_min_y, chunk.water_mesh_max_y, emit);", mesher)
+        self.assertIn("VisitWaterQuads(world, source, source, side, -infinity, infinity, capture);",
+                      capture)
+        self.assertIn("position += ShorelineOffset(", self.producer)
+        self.assertIn("return BankCornerLevel(", self.producer)
 
     def test_dry_bed_samples_cannot_contribute_to_a_wet_surface(self):
         # The footprint is the four cells around a corner, in a fixed world order.

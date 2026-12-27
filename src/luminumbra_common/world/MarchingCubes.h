@@ -2,6 +2,7 @@
 
 #include "../../../include/luminumbra/core/Types.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -60,10 +61,20 @@ constexpr std::size_t WaterRingIndex(int resolution, int cell_x, int cell_z) {
     return kNoWaterRingCell;
 }
 
-// Owner-thread snapshot of the horizontal sheet, including river banks and
-// projected falls. Dry cells carry sea level. No references escape to a worker.
-std::vector<float> StandingWaterLevels(const Systems::SHIELD_WorldSystem& world,
-                                       const Chunk& source);
+// Horizontal sheet across all vertical owners. Corners use chunk-local XZ
+// and world Y. Empty cells have degenerate quads. Sample in column UV space.
+struct WaterSurface {
+    using Quad = std::array<Vec3, 4>;
+    static constexpr std::array<u32, 6> indices{0, 1, 2, 0, 2, 3};
+    int side = 0;
+    float maximum = SEA_LEVEL;
+    std::vector<Quad> quads;
+
+    float at(float u, float v) const;
+    bool operator==(const WaterSurface&) const = default;
+};
+
+WaterSurface CaptureWaterSurface(const Systems::SHIELD_WorldSystem& world, const Chunk& source);
 
 struct TerrainMeshBuildStats {
     std::size_t jobs = 0;

@@ -8,6 +8,7 @@
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Ecotope.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageGroundWork.h"
@@ -1076,11 +1077,17 @@ TEST_F(GroundCoverTest, ClearingOneBankDoesNotReseedTheDryHalfOfAThinnedColumn) 
 
         // Ground is at 8 m. A sheet over the first eight metres extends
         // through the ninth metre, leaving the other seven untouched.
-        std::vector<float> levels(256, 0.f);
-        for (std::size_t i = 0; i < levels.size(); ++i)
-            if (i % 16 < 9)
-                levels[i] = 8.05f;
-        tile.set_water(16, std::move(levels));
+        using namespace Luminumbra;
+        Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+        Chunk source(IVec3(5, 0, 0));
+        source.has_water_sim.store(true);
+        source.current_water_resolution.store(16);
+        source.water_level_data.assign(256, 8.05f);
+        source.water_depth_mm.resize(256);
+        for (std::size_t i = 0; i < source.water_depth_mm.size(); ++i)
+            source.water_depth_mm[i] = i % 16 < 9 ? 100 : 0;
+        tile.set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
         const auto removed = std::erase_if(expected, [](const Record& r) { return r.pos[0] < 89; });
         ASSERT_GT(removed, 0u);
         ASSERT_FALSE(expected.empty());

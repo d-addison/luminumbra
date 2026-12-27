@@ -659,29 +659,35 @@ class UploadBudgetWiring(unittest.TestCase):
                           dispatch)
         self.assertIn("snapshot.water_depth_mm = water_source.water_depth_mm;", dispatch)
         self.assertIn("MeshingSnapshotBytes(*chunk, terrain_mesh_required, water_source)", dispatch)
-        mesher = compact(body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
-                              "void GenerateWaterMesh("))
+        mesh = read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp")
+        mesher = compact(body(mesh, "void GenerateWaterMesh("))
+        mask = compact(body(mesh, "WaterSurface CaptureWaterSurface("))
         self.assertIn("chunk.water_mesh_inputs_captured ? chunk : "
                       "world_system.column_water_mesh_source(chunk)", mesher)
-        self.assertIn("const float surface = water_source.water_level_data[cell_index];", mesher)
         self.assertIn("HasCompleteWaterGrid(source, resolution)", mesher)
-        # Waterfall cascades mesh from a projected copy of the column source.
+        self.assertIn("HasCompleteWaterGrid(source, side)", mask)
+        self.assertIn("VisitWaterQuads(world_system, chunk, source, resolution, "
+                      "chunk.water_mesh_min_y, chunk.water_mesh_max_y, emit)", mesher)
+        self.assertIn("VisitWaterQuads(world, source, source, side, -infinity, infinity, capture)",
+                      mask)
+        shared = compact(body(mesh, "void VisitWaterQuads("))
+        self.assertIn("const float surface = water_source.water_level_data[cell_index];", shared)
         self.assertIn("WaterGridView water_source{source.water_level_data, "
-                      "source.water_depth_mm};", mesher)
-        self.assertEqual(mesher.count("SampleChunkWaterLevel(water_source,"), 4)
-        mesh = read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp")
-        mask = body(mesh, "std::vector<float> StandingWaterLevels(")
-        for helper in ("StandingWaterAt", "BankWaterAt", "ProjectWaterGrid", "LegacyWaterVisible"):
-            self.assertIn(helper + "(", mesher)
-            self.assertIn(helper + "(", mask)
+                      "source.water_depth_mm};", shared)
+        self.assertEqual(shared.count("SampleChunkWaterLevel(water_source,"), 4)
+        for helper in ("StandingWaterAt", "BankWaterAt", "ProjectWaterGrid", "LegacyWaterVisible",
+                       "ShorelineOffset", "BankCornerLevel"):
+            self.assertIn(helper + "(", shared)
+        self.assertIn("WaterSurface::indices", mesher)
+        self.assertIn("q[indices[i + 2]]", body(mesh, "float WaterSurface::at("))
         self.assertIn("depth_mm = grid.water_depth_mm[index];", body(mesh, "StandingWaterAt("))
-        self.assertIn("StandingWaterLevels(world, *selected)", read(RENDERING / "FoliageSurface.cpp"))
+        self.assertIn("CaptureWaterSurface(world, *selected)", read(RENDERING / "FoliageSurface.cpp"))
         self.assertIn("columns.update(*fol_ws, fol_ws->renderable_chunks_view())", self.main)
-        self.assertNotIn("SampleChunkWaterLevel(chunk,", mesher)
+        self.assertNotIn("SampleChunkWaterLevel(chunk,", shared)
 
     def test_column_owner_filter_partitions_boundaries_and_rejects_nonfinite_samples(self):
         mesher = body(read(ROOT / "src/luminumbra_common/world/MarchingCubes.cpp"),
-                      "void GenerateWaterMesh(")
+                      "void VisitWaterQuads(")
         predicate = re.search(r"if \((!std::isfinite\(surface\).*?)\) \{", mesher,
                               re.S).group(1)
         predicate = compact(predicate).replace("std::isfinite", "math.isfinite")
@@ -693,8 +699,6 @@ class UploadBudgetWiring(unittest.TestCase):
         guard = compact(body(cascade, "void project(")).split("{ return; }")[0]
         self.assertTrue(guard.startswith("if ("), guard)
         self.assertIn("!std::isfinite(level))", guard)
-        predicate = predicate.replace("chunk.water_mesh_min_y", "lower")
-        predicate = predicate.replace("chunk.water_mesh_max_y", "upper")
         predicate = predicate.replace("!", " not ").replace("||", " or ").strip()
         bounds = (-math.inf, -48.0, 16.0, math.inf)
         for surface in (-1000.0, -48.001, -48.0, 0.0, 15.999, 16.0, 17.0, 1000.0,

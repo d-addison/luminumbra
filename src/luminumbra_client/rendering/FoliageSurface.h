@@ -45,7 +45,7 @@ bool LoadWorldFoliage(FoliagePass& pass,
 std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
                                                         const glm::ivec3& coords);
 
-// Only the owner thread inspects residency. Jobs receive the immutable mask.
+// Only the owner thread inspects residency and applies the current water mask.
 struct FoliageWaterStamp {
     std::weak_ptr<const Chunk> source;
     u32 revision = 0;

@@ -5254,6 +5254,62 @@ void main() {
     glDeleteProgram(program);
 }
 
+TEST(RenderSmokeTest, CloudDeckSeenFromBelowWithinAndAboveTheSlab) {
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    GLuint program = 0;
+    CompileSkyDomeRenderProbe(R"(
+void main() {
+    float az = gl_FragCoord.x * (2.0 * PI_SKY / 32.0);
+    float y = u_probe.x;
+    float r = sqrt(1.0 - y * y);
+    vec3 ray = vec3(r * cos(az), y, r * sin(az));
+    FragColor = vec4(renderClouds(ray, vec3(0.0), u_skyDayFactor), 1.0);
+})",
+                              program);
+    ASSERT_NE(program, 0u);
+    glUseProgram(program);
+    FullscreenFloatProbe probe;
+    probe.texture(0, {glm::vec4(1)});
+    glUniform1i(glGetUniformLocation(program, "u_transmittanceLut"), 0);
+    SetSkyProbeSun(program, 55.f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudPlaneHeight"), 900.f);
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 1.f);
+    const auto observe = [&](float height, float elevation, bool visible) {
+        SCOPED_TRACE(::testing::Message() << "height=" << height << " y=" << elevation);
+        glUniform3f(glGetUniformLocation(program, "u_cloudEye"), 70, height, 45);
+        glUniform4f(glGetUniformLocation(program, "u_probe"), elevation, 0, 0, 0);
+        for (const auto& pixel : probe.draw()) {
+            const float luma = SkyProbeLuma(glm::vec3(pixel));
+            EXPECT_TRUE(std::isfinite(luma));
+            if (visible) {
+                EXPECT_GT(luma, .01f);
+            } else {
+                EXPECT_EQ(luma, 0.f);
+            }
+        }
+    };
+    for (float height : {500.f, 900.f}) {
+        observe(height, .6f, true);
+        observe(height, -.6f, false);
+        observe(height, 0.f, false);
+    }
+    for (float elevation : {-1.f, -.00001f, 0.f, .00001f, 1.f})
+        observe(1110.f, elevation, true);
+    observe(1319.f, -.6f, true);
+    for (float height : {1320.f, 1500.f}) {
+        observe(height, -1.f, true);
+        observe(height, -.6f, true);
+        observe(height, 0.f, false);
+        observe(height, .6f, false);
+    }
+    glUniform1f(glGetUniformLocation(program, "u_cloudCoverageAmount"), 0.f);
+    observe(1500.f, -1.f, false);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(program);
+}
+
 TEST(RenderSmokeTest, SkyDomeFairWeatherCloudsReceiveTwilightTint) {
     HiddenGlContext context;
     ASSERT_TRUE(context.ready()) << context.error();
