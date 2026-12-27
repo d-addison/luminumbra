@@ -4081,6 +4081,17 @@ target_link_libraries(isolation_config_test PRIVATE
     gtest_main
 )
 
+add_executable(cloth_asset_test rendering/cloth_asset_test.cpp support/AllocationScope.cpp)
+target_link_libraries(cloth_asset_test PRIVATE gtest_main luminumbra_cloth luminumbra_common)
+target_compile_definitions(cloth_asset_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+luminumbra_configure_first_party_target(cloth_asset_test)
+luminumbra_pin_fp_determinism(cloth_asset_test)
+
+add_executable(cloth_solver_test rendering/cloth_solver_test.cpp support/AllocationScope.cpp)
+target_link_libraries(cloth_solver_test PRIVATE gtest_main luminumbra_cloth luminumbra_common)
+luminumbra_configure_first_party_target(cloth_solver_test)
+luminumbra_pin_fp_determinism(cloth_solver_test)
+
 # Exercise the visual scenario's real asset producer without a GL context.
 add_executable(skinned_test_assets_test
     rendering/skinned_test_assets_test.cpp
@@ -4703,6 +4714,8 @@ set(LUMINUMBRA_GTEST_TARGETS
     protocol_v1_negotiation_test
     filesystem_path_test
     unique_temp_path_test
+    cloth_asset_test
+    cloth_solver_test
     skinned_test_assets_test
     storm_reload_evidence_test
     tree_lod_test
