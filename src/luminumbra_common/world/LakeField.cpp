@@ -1,4 +1,5 @@
 #include "LakeField.h"
+#include "RegionCache.h"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace Luminumbra::World {
@@ -96,10 +98,17 @@ struct LakeField::Shape {
     }
 };
 
+// Neighborhoods need candidates and shapes, candidates need only shapes. Each table can
+// therefore wait for another worker building the same cell without a cycle.
 struct LakeField::Caches {
-    RegionCache<Shape> shapes{kMaxCachedCells};
-    RegionCache<std::shared_ptr<const Lake>> candidates{kMaxCachedCells};
-    RegionCache<Lakes> nearby{kMaxCachedCells};
+    explicit Caches(std::size_t cells)
+        : shapes(cells / 8)
+        , candidates(cells / 4)
+        , nearby(cells) {}
+
+    RegionCache<Shape> shapes;
+    RegionCache<std::shared_ptr<const Lake>> candidates;
+    RegionCache<Lakes> nearby;
 };
 
 bool LakeField::Lake::holds(std::int64_t node_x, std::int64_t node_z) const {
@@ -116,7 +125,8 @@ LakeField::LakeField(const Params& params,
     : m_params(params)
     , m_noise(std::move(noise))
     , m_ground(std::move(ground))
-    , m_caches(warm ? warm->m_caches : std::make_shared<Caches>()) {}
+    , m_caches(warm ? warm->m_caches
+                    : std::make_shared<Caches>(std::min(params.cache_cells, kMaxCacheCells))) {}
 
 LakeField::~LakeField() = default;
 
@@ -502,6 +512,33 @@ LakeField::Memory LakeField::memory() const {
         memory.bytes += sizeof(lakes) + lakes.capacity() * sizeof(lakes.front());
     });
     return memory;
+}
+
+LakeField::CacheStats LakeField::cache_stats() const {
+    const auto table = [](const auto& cache) {
+        const auto stats = cache.stats();
+        return TableStats{cache.capacity(), stats.entries, stats.built};
+    };
+    CacheStats result{
+        table(m_caches->shapes), table(m_caches->candidates), table(m_caches->nearby)};
+    m_caches->shapes.visit_entries([&](const auto& shape) {
+        const auto floats = shape->noise.capacity() + shape->contours.capacity();
+        result.shape_bytes += sizeof(Shape) + sizeof(float) * floats;
+    });
+    // One lake can be held by multiple lists even after its candidate slot was recycled.
+    std::unordered_set<const Lake*> counted;
+    const auto count_lake = [&](const auto& lake) {
+        if (lake && counted.insert(lake.get()).second)
+            result.lake_bytes += sizeof(Lake) + sizeof(float) * lake->field.capacity();
+    };
+    m_caches->candidates.visit_entries([&](const auto& candidate) { count_lake(*candidate); });
+    m_caches->nearby.visit_entries([&](const auto& lakes) {
+        result.neighborhood_bytes += sizeof(Lakes) + sizeof(Lakes::value_type) * lakes->capacity();
+        for (const auto& lake : *lakes)
+            count_lake(lake);
+    });
+    result.payload_bytes = result.shape_bytes + result.lake_bytes + result.neighborhood_bytes;
+    return result;
 }
 
 } // namespace Luminumbra::World

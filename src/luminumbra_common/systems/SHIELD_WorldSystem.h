@@ -2374,13 +2374,16 @@ public:
     static constexpr std::size_t kHydroRegionBytes = 64 * 64 * sizeof(float);
     static constexpr std::size_t kServerHydroCacheRegions = 2048;
     static constexpr std::size_t kClientHydroCacheRegions = 8192;
-    // Before play: starts an empty cache of this size.
+    // Before play: starts empty relief and lake caches sized for the same area.
     void set_hydro_cache_regions(std::size_t regions);
     std::size_t hydro_cache_regions() const {
         return m_hydro_cache->capacity();
     }
     World::RegionCache<std::vector<float>>::Stats hydro_cache_stats() const {
         return m_hydro_cache->stats();
+    }
+    World::LakeField::CacheStats lake_cache_stats() const {
+        return m_lake_field ? m_lake_field->cache_stats() : World::LakeField::CacheStats{};
     }
     // Tests only: returns once every queued bake has finished.
     void wait_for_ground_bakes_for_testing() const {

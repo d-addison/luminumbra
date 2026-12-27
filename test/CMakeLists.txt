@@ -1186,7 +1186,8 @@ add_test(NAME SteamAudioStaging COMMAND "${Python3_EXECUTABLE}" -I -B
 set_tests_properties(AudioDependencyRecord AudioDependencyGate SteamAudioStaging PROPERTIES
     LABELS "audio;tools" TIMEOUT 60)
 add_test(NAME WorldContentKitDetail COMMAND "${Python3_EXECUTABLE}" -I -B
-    "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>")
+    "${CMAKE_SOURCE_DIR}/tools/assets/test_asset_kit.py" --checker "$<TARGET_FILE:world_content_kit_test>"
+    --processor "$<TARGET_FILE:asset_processor>")
 add_test(NAME WorldContentKitLodGeneration COMMAND "${Python3_EXECUTABLE}" -I -B
     "${CMAKE_SOURCE_DIR}/tools/assets/test_kit_lods.py" --processor "$<TARGET_FILE:asset_processor>"
     --checker "$<TARGET_FILE:world_content_kit_test>")

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tools/assets"))
 sys.path.insert(0, str(ROOT / "tools/blender"))
 sys.path.insert(0, str(ROOT / "tools/blender/authoring/service"))
 import acquire
+import kit_basis
 import kit_lods
 import asset_kit
 from luminumbra_author.contracts import file_digest, parse_json
@@ -114,8 +115,9 @@ def catalog(library=LIBRARY):
                 ROOT / "data/common/physical_materials.json"))
             morphs = frozenset(lod["glb"] for part in document["parts"]
                                if part.get("prop", {}).get("morph") for lod in part["lods"])
-            if any(lod["glb"] in morphs for part in document["parts"]
-                   if not part.get("prop", {}).get("morph") for lod in part["lods"]):
+            if any(path in morphs for part in document["parts"]
+                   if not part.get("prop", {}).get("morph")
+                   for path, _ in asset_kit.part_files(part)):
                 raise ValueError(f"{name}: GLB shared between mesh and morph profiles")
         expected = {path: item["sha256"] for path, item in members.items() if path != MANIFEST}
         assets = {**document["glbs"], **document.get("fracture_sidecars", {})}
@@ -328,13 +330,33 @@ def texture_counts(output, direct=()):
     return totals
 
 
+def plant_files(manifest, directory, library=None, *, processor=None):
+    """Validate all authored stages with the same profile as the kit reader."""
+    def read(name):
+        return acquire.checked_path(directory, name).read_bytes()
+
+    return set(asset_kit.check_plant_members(manifest["parts"], read, library, [],
+                                             processor=processor))
+
+
 def validate_parts(kit, directory, processor, library=None, *, plant_library=None):
-    profiles = {}
-    wind_glbs = set()
-    parts = parse_json((directory / MANIFEST).read_bytes()).get("parts", [])
+    # Plant stages pass the kit reader and the per-file report; each image decodes once.
+    with kit_basis.shared_decodes() as decodes:
+        return _validate_parts(kit, directory, processor, library, plant_library, decodes)
+
+
+def _validate_parts(kit, directory, processor, library, plant_library, decodes):
+    manifest = parse_json((directory / MANIFEST).read_bytes())
+    parts = manifest.get("parts", [])
     plants = asset_kit.plant_members(parts)
     if plants and plant_library is not None:
         library = plant_library()
+    if plants:
+        # Budgets and the explicit processor go through the same reader the kit uses.
+        plant_files(manifest, directory, library, processor=processor)
+        decodes.next_pass()
+    profiles = {}
+    wind_glbs = set()
     for name in kit.members:
         if name == MANIFEST or name.endswith(".fracture.json"):
             continue

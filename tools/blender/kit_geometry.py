@@ -218,7 +218,7 @@ def parse_member(data, grows=None):
         raise Refusal(error.rule) from error
 
 
-def plant_model(name, data, growth, library):
+def plant_model(name, data, growth, library, *, processor=None):
     import matlib
 
     doc, binary = parse_member(data, growth["grows"])
@@ -226,7 +226,7 @@ def plant_model(name, data, growth, library):
     require(length % 4 == len(data) % 4 == 0
             and struct.unpack_from("<I", data, 20 + length)[0] == len(data) - length - 28
             and b"\0" not in data[20:20 + length], "glb.invalid")
-    validator = Validator(Path(name), doc, binary, "kit", library)
+    validator = Validator(Path(name), doc, binary, "kit", library, processor=processor)
     validator.validate(grows=growth["grows"])
     if validator.findings:
         raise Refusal(validator.findings[0]["rule_id"])

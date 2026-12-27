@@ -7016,20 +7016,10 @@ auto WithCompositeContributors(const AuthorityRuntimeHashes& runtime, Consume&& 
     return consume(std::as_const(contributors));
 }
 
-std::map<std::string, std::string> ContributorSubHashes(const AuthorityRuntimeHashes& runtime) {
-    std::map<std::string, std::string> hashes;
-    WithCompositeContributors(runtime, [&](const AuthorityContributorRegistry& registry) {
-        registry.VisitCanonicalStates([&](std::string_view id, std::string_view state) {
-            hashes.emplace(id, state.empty() ? std::string() : StableChecksum(std::string(state)));
-        });
-        return 0;
-    });
-    return hashes;
-}
-
 // Empty contributor state reproduces the seven-slot legacy composite byte for byte.
 std::string ComposeCompositeWorldHash(const std::string& chunk,
-                                      const AuthorityRuntimeHashes& runtime) {
+                                      const AuthorityRuntimeHashes& runtime,
+                                      ContributorHashes* named) {
     return WithCompositeContributors(runtime,
                                      [&](const AuthorityContributorRegistry& contributors) {
                                          return ComposeWorldHash(chunk,
@@ -7039,7 +7029,8 @@ std::string ComposeCompositeWorldHash(const std::string& chunk,
                                                                  runtime.scent,
                                                                  runtime.ecology,
                                                                  runtime.plant,
-                                                                 contributors);
+                                                                 contributors,
+                                                                 named);
                                      });
 }
 
@@ -7104,16 +7095,14 @@ CaptureAuthorityHashes(const WorldStreamingState& state,
         if (RequestsSubHash(requested, AuthoritySubHashMask::AetherState)) {
             sub.aether_state = runtime.aether_state;
         }
-        if (want_composite) {
-            sub.contributors = ContributorSubHashes(runtime);
-        }
+    }
+    std::string composite;
+    if (want_composite) {
+        composite =
+            ComposeCompositeWorldHash(chunk, runtime, want_sub ? &sub.contributors : nullptr);
     }
     return {AuthorityCaptureStatus::Ready,
-            AuthorityHashCapture{streamed,
-                                 chunk,
-                                 want_composite ? ComposeCompositeWorldHash(chunk, runtime)
-                                                : std::string(),
-                                 std::move(sub)}};
+            AuthorityHashCapture{streamed, chunk, std::move(composite), std::move(sub)}};
 } catch (const std::exception&) {
     return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
 }

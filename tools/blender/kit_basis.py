@@ -1,5 +1,6 @@
 """Decode Basis and direct BC kit images with the same bounded transcoder as the runtime."""
 
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -12,6 +13,39 @@ import zlib
 from kit_finish import BASIS, DIRECT, embedded, lookup, png, require
 
 EXTENSION = BASIS
+_memo = None
+
+
+class SharedDecodes:
+    """Results of one validation pass, replayed in order by the next pass over the same images."""
+
+    def __init__(self):
+        self.results = {}
+        self.used = {}
+
+    def next_pass(self):
+        self.used = {}
+
+    def take(self, key):
+        number = self.used[key] = self.used.get(key, 0) + 1
+        rows = self.results.get(key, [])
+        return rows[number - 1] if number <= len(rows) else None
+
+    def put(self, key, decoded):
+        rows = self.results.setdefault(key, [])
+        if len(rows) < self.used[key]:
+            rows.append(decoded)
+
+
+@contextlib.contextmanager
+def shared_decodes():
+    """Decode each image occurrence once when one caller validates the same files twice."""
+    global _memo
+    outer, _memo = _memo, SharedDecodes()
+    try:
+        yield _memo
+    finally:
+        _memo = outer
 
 
 def decode(data, kind, processor, *, direct=False):
@@ -22,8 +56,14 @@ def decode(data, kind, processor, *, direct=False):
         require(vk != 0, "expected a direct BC payload")
     else:
         require(vk == 0, "KHR_texture_basisu requires a Basis payload")
-    processor = processor or os.environ.get("LUMINUMBRA_ASSET_PROCESSOR") or shutil.which("asset_processor")
+    if processor is None:
+        processor = os.environ.get("LUMINUMBRA_ASSET_PROCESSOR") or shutil.which("asset_processor")
     require(processor, "KTX2 needs asset_processor on PATH or LUMINUMBRA_ASSET_PROCESSOR")
+    key = hashlib.sha256(data).digest(), kind, direct, str(processor)
+    if _memo is not None:
+        cached = _memo.take(key)
+        if cached is not None:
+            return cached
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "image.ktx2"
         output = source.with_suffix(".rgba")
@@ -34,7 +74,10 @@ def decode(data, kind, processor, *, direct=False):
         width, height = struct.unpack_from("<II", data, 20)
         pixels = output.read_bytes()
         require(len(pixels) == 4 * width * height, "invalid KTX2 decode extent")
-        return width, height, 4, pixels
+        decoded = width, height, 4, pixels
+        if _memo is not None:
+            _memo.put(key, decoded)
+        return decoded
 
 
 def compare(decoded, reference, kind):

@@ -145,6 +145,8 @@ class Validator:
         binary: bytes,
         profile: str = "ordinary",
         matlib=None,
+        *,
+        processor: Path | None = None,
     ):
         if profile not in PROFILES:
             raise ValueError(f"unknown validation profile {profile!r}")
@@ -162,7 +164,7 @@ class Validator:
                     sys.path.insert(0, here)
             import kit_finish
             self.finish = kit_finish
-        self.processor = None
+        self.processor = processor
         self.ktx_images = {}
         self.direct_textures = []
         self.source = source
@@ -1721,8 +1723,7 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    validator = Validator(path, document, binary, profile, matlib)
-    validator.processor = processor
+    validator = Validator(path, document, binary, profile, matlib, processor=processor)
     return report_for_validator(validator, grows=grows)
 
 
@@ -1750,7 +1751,7 @@ def report_for_validator(validator: Validator, *,
     return report, 0 if report["valid"] else 1
 
 
-USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph|skinned_morph] [--matlib DIR SHA256 REGISTRY] FILE.glb"
+USAGE = "validate_glb.py [--json] [--pretty] [--profile ordinary|kit|morph|skinned_morph] [--matlib DIR SHA256 REGISTRY] [--processor PATH] FILE.glb"
 
 
 def _usage_error(message: str) -> int:
@@ -1781,6 +1782,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             return _usage_error(f"--profile must be one of {', '.join(PROFILES)}")
         profile = args[position + 1]
         del args[position : position + 2]
+    processor = None
+    if "--processor" in args:
+        position = args.index("--processor")
+        if position + 1 >= len(args):
+            return _usage_error("--processor requires the asset_processor path")
+        processor = Path(args[position + 1])
+        del args[position : position + 2]
     library = None
     if "--matlib" in args:
         pos = args.index("--matlib")
@@ -1802,7 +1810,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return _usage_error("input path must end in .glb")
     if not path.is_file():
         return _usage_error(f"input file does not exist: {path}")
-    report, exit_code = report_for_path(path, profile, library)
+    report, exit_code = report_for_path(path, profile, library, processor=processor)
     json.dump(report, sys.stdout, indent=2 if pretty else None, sort_keys=True)
     sys.stdout.write("\n")
     return exit_code

@@ -99,10 +99,15 @@ function(luminumbra_configure_steam_audio)
             VERBATIM)
     endforeach()
     add_custom_target(luminumbra_steam_audio_files DEPENDS ${outputs})
+    # Every program that links the library, also through an object library such as the client
+    # engine, builds after the copy. CMake follows this edge from the interface target.
+    add_dependencies(luminumbra_steam_audio luminumbra_steam_audio_files)
     message(STATUS "Steam Audio: verified ${platform} files at ${LUMINUMBRA_STEAM_AUDIO_ROOT}")
 endfunction()
 
-# Puts the library, the filters and their notices beside an executable.
+# Puts the library, the filters and their notices beside an executable. The files already
+# build before any program that links luminumbra_steam_audio; this adds the build rpath that
+# a program run from the packaged directory needs.
 function(luminumbra_deploy_steam_audio target)
     if(NOT TARGET luminumbra_phonon)
         return()

@@ -35,6 +35,8 @@ public:
 
     // The level stays at least this far under the lowest ground along the shore.
     static constexpr float kFreeboardM = 0.5f;
+    static constexpr std::size_t kDefaultCacheCells = 1024;
+    static constexpr std::size_t kMaxCacheCells = 4096;
 
     struct Params {
         float depth_m = 6.0f;
@@ -42,6 +44,7 @@ public:
         float threshold = 0.45f;    // lake noise below this never holds a lake
         float floor_level_m = 0.0f; // the sea: no lake at or below it
         float bank_m = kFreeboardM; // how far the shore stands above the water, at least
+        std::size_t cache_cells = kDefaultCacheCells;
     };
 
     // All lakes share one world lattice, so two of them can be compared node by node.
@@ -84,14 +87,27 @@ public:
         std::size_t ground_samples = 0;
         std::size_t waits = 0; // times a thread had to wait for another one's lake
     };
-    // Each of the three caches holds at most this many cells.
-    static constexpr std::size_t kMaxCachedCells = 4096;
     struct Memory {
         std::size_t shapes = 0, candidates = 0, cells = 0;
         std::size_t bytes = 0;
     };
 
-    // warm: a field over the same noise, ground and parameters, whose finished lakes are shared.
+    struct TableStats {
+        std::size_t limit = 0;
+        std::size_t entries = 0;
+        std::uint64_t built = 0;
+    };
+    struct CacheStats {
+        TableStats shapes;
+        TableStats candidates;
+        TableStats neighborhoods;
+        std::size_t shape_bytes = 0;
+        std::size_t lake_bytes = 0;
+        std::size_t neighborhood_bytes = 0;
+        std::size_t payload_bytes = 0;
+    };
+
+    // A warm field shares caches with a sampler over the same noise, ground and parameters.
     LakeField(const Params& params,
               NoiseSampler noise,
               GroundSampler ground,
@@ -113,8 +129,11 @@ public:
     static bool Touch(const Lake& a, const Lake& b);
     Work work() const;
     Memory memory() const;
+    // Walks the retained values for a memory report. Sample after workers have drained.
+    CacheStats cache_stats() const;
 
 private:
+    struct Cache;
     struct Shape;
     using Key = std::pair<std::int64_t, std::int64_t>;
 

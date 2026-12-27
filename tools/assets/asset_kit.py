@@ -468,7 +468,7 @@ def material_warnings(counts):
             for name, count in sorted(counts.items()) if count > UNTINTED_PART_LIMIT]
 
 
-def check_plant_members(parts, read, library, warning_sink):
+def check_plant_members(parts, read, library, warning_sink, *, processor=None):
     """Check each use against its stage budget even when variants share a member."""
     from kit_geometry import plant_matches, plant_model
 
@@ -484,7 +484,7 @@ def check_plant_members(parts, read, library, warning_sink):
         if cached:
             return cached[0]
         try:
-            model = plant_model(name, data, growth, library)
+            model = plant_model(name, data, growth, library, processor=processor)
         except kit_contract.Refusal as error:
             raise KitError(f"{name}: {error.rule}") from error
         except (KeyError, IndexError, TypeError, ValueError, AttributeError,
@@ -529,7 +529,7 @@ def check_library_parts(parts, glbs, library, v2, warning_sink=None, *, processo
     from kit_geometry import indexed_triangles, texture_edge
 
     advisories = []
-    plants = check_plant_members(parts, glbs.__getitem__, library, advisories)
+    plants = check_plant_members(parts, glbs.__getitem__, library, advisories, processor=processor)
     cache = {name: model.library_rows for name, model in plants.items()}
     measurements = {name: (model.triangles, model.edge) for name, model in plants.items()}
     wind_glbs = set(plants)
@@ -561,9 +561,8 @@ def check_library_parts(parts, glbs, library, v2, warning_sink=None, *, processo
                     for mesh in doc.get("meshes", [])
                 )
                 if bound or (level is not None and has_custom_attr) or body:
-                    validator = Validator(Path(name), doc, binary, "kit", library)
-                    if plants:
-                        validator.processor = processor
+                    validator = Validator(Path(name), doc, binary, "kit", library,
+                                          processor=processor)
                     validator.validate()
                     if validator.findings:
                         raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
@@ -940,6 +939,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strict", action="store_true", help="reject undersized species groups")
     parser.add_argument("--admission", choices=ADMISSIONS, default="mod")
     parser.add_argument("--variations", type=Path, help="variation_set.v1 sidecar for the complete kit")
+    parser.add_argument("--processor", type=Path,
+                        help="asset_processor executable that decodes KTX2 images; otherwise "
+                             "LUMINUMBRA_ASSET_PROCESSOR or PATH")
     parser.add_argument("--merge", action="store_true", help="treat the manifests as every bundle of one split kit")
     parser.add_argument("--cover-surface", nargs=2, metavar=("DIR", "SHA256"),
                         help="validate the cover_kit_surface.v1 in DIR (surface.json and its images) against the kit parts")
@@ -960,7 +962,7 @@ def main(argv: list[str] | None = None) -> int:
                           if isinstance(part, dict) and "id" in part and "kind" in part})
             glbs = read_glbs(manifest, args.glb_dir) if args.glb_dir else None
             summaries.append(load_manifest(manifest, glbs, materials, library, strict=args.strict,
-                                           admission=args.admission))
+                                           admission=args.admission, processor=args.processor))
         if args.merge:
             kit = merge_bundles(summaries)
         else:

@@ -56,13 +56,25 @@ public:
     // not ask this cache for anything. If it throws, the next one in line builds.
     template<typename Build>
     Entry get(const Key& key, Build&& build) {
+        return find_or_build(
+            key,
+            [&] { return std::make_shared<const Value>(std::forward<Build>(build)()); },
+            true);
+    }
+
+    // A builder can supply its own immutable entry. A null entry is a cached negative result.
+    template<typename Build>
+    Entry get_shared(const Key& key, Build&& build) {
         return find_or_build(key, std::forward<Build>(build), true);
     }
 
     // Like get, but null instead of waiting while another thread builds the region.
     template<typename Build>
     Entry try_get(const Key& key, Build&& build) {
-        return find_or_build(key, std::forward<Build>(build), false);
+        return find_or_build(
+            key,
+            [&] { return std::make_shared<const Value>(std::forward<Build>(build)()); },
+            false);
     }
 
     // Keeps a value built elsewhere, or returns the one that got here first.
@@ -91,6 +103,14 @@ public:
         return {m_slots.size(), m_peak, m_built, m_waits.load(std::memory_order_relaxed), m_looks};
     }
 
+    // Diagnostics only. Visiting does not refresh entries or move the eviction hand.
+    template<typename Visit>
+    void visit_entries(Visit&& visit) const {
+        const std::shared_lock lock(m_mutex);
+        for (const auto& slot : m_slots)
+            visit(slot.value);
+    }
+
 private:
     struct Slot {
         Slot(const Key& slot_key, Entry slot_value)
@@ -111,6 +131,7 @@ private:
     // Eviction looks at no more slots than this, however large the cache is.
     static constexpr int kMaxLooks = 16;
 
+    // build gives the entry itself.
     template<typename Build>
     Entry find_or_build(const Key& key, Build&& build, bool wait) {
         Entry entry;
@@ -141,7 +162,7 @@ private:
                 cache.m_build_done.notify_all();
             }
         } const claim{*this, key};
-        entry = std::make_shared<const Value>(std::forward<Build>(build)());
+        entry = std::forward<Build>(build)();
         {
             const std::unique_lock lock(m_mutex);
             store(key, entry);

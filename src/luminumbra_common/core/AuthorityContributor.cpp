@@ -43,19 +43,24 @@ bool authority_detail::ValidContributorId(std::string_view id) {
 }
 
 std::string authority_detail::EncodeAuthorityRecords(std::span<const AuthorityRecordView> records) {
-    if (records.empty()) {
-        return {};
-    }
+    std::size_t count = 0;
     std::size_t size = kPrefix.size() + 8;
     for (const auto& record : records) {
+        if (record.state.empty())
+            continue;
+        ++count;
         size = CheckedSize(size, 16 + record.id.size());
         size = CheckedSize(size, record.state.size());
     }
+    if (count == 0)
+        return {};
     std::string output;
     output.reserve(size);
     output.append(kPrefix);
-    AppendSize(output, records.size());
+    AppendSize(output, count);
     for (const auto& record : records) {
+        if (record.state.empty())
+            continue;
         AppendSize(output, record.id.size());
         output.append(record.id);
         AppendSize(output, record.state.size());

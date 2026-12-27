@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -31,9 +33,16 @@ struct Hill {
 
 // Noise from cones, over ground from any function.
 template<typename Ground>
-LakeField Field(const std::vector<Hill>& hills, Ground ground, const LakeField* warm = nullptr) {
+LakeField Field(const std::vector<Hill>& hills,
+                Ground ground,
+                const LakeField* warm = nullptr,
+                std::size_t cache_cells = LakeField::kDefaultCacheCells) {
     return LakeField(
-        {.depth_m = 6.0f, .max_carve_m = 30.0f, .threshold = 0.5f, .floor_level_m = 0.0f},
+        {.depth_m = 6.0f,
+         .max_carve_m = 30.0f,
+         .threshold = 0.5f,
+         .floor_level_m = 0.0f,
+         .cache_cells = cache_cells},
         [hills](std::span<const float> xs, std::span<const float> zs, std::span<float> out) {
             for (std::size_t i = 0; i < xs.size(); ++i) {
                 out[i] = -1.0f;
@@ -231,11 +240,52 @@ TEST(LakeField, TheCacheKeepsNoMoreThanItNeedsAndStaysWithinItsSize) {
     // The noise of a whole reach is 64 KB. This lake is some 400 m across, a seventh of that.
     EXPECT_LT(lakes.memory().bytes, 24u * 1024u);
 
-    const auto dry = Field({}, flat);
-    const auto cells = static_cast<int>(LakeField::kMaxCachedCells);
-    for (int i = 0; i < cells / 9 + 50; ++i)
-        dry.LakesNear(3 * i, 0);
-    EXPECT_EQ(dry.memory().shapes, LakeField::kMaxCachedCells);
+    // The shape table holds an eighth of the cells; each neighborhood of a dry field adds nine.
+    const auto dry = Field({}, flat, nullptr, LakeField::kMaxCacheCells);
+    const auto shapes = LakeField::kMaxCacheCells / 8;
+    for (std::size_t i = 0; i < shapes / 9 + 50; ++i)
+        dry.LakesNear(3 * static_cast<int>(i), 0);
+    EXPECT_EQ(dry.memory().shapes, shapes);
+}
+
+TEST(LakeField, EvictionKeepsReadersAliveAndRebuildsTheSameLake) {
+    const auto ground = [](float, float) {
+        return 50.0f;
+    };
+    std::vector<Hill> hills;
+    for (int i : {0, 4, 8})
+        hills.push_back({static_cast<float>(i * LakeField::kCellM + 300), 300.0f, 0.9f, 120.0f});
+    const auto field = Field(hills, ground, nullptr, 8);
+    const auto pinned = field.LakesNear(0, 0);
+    ASSERT_EQ(pinned->size(), 1u);
+    const auto first = LakeField::At(*pinned, 310.0f, 320.0f);
+    ASSERT_TRUE(first);
+    const auto warm = Field(hills, ground, &field, 8);
+    EXPECT_EQ(warm.LakesNear(0, 0), pinned);
+    for (int i = 1; i <= 8; ++i)
+        ASSERT_EQ(warm.LakesNear(i, 0)->size(), i % 4 == 0 ? 1u : 0u);
+    EXPECT_FALSE(field.known(0, 0));
+    const auto stats = field.cache_stats();
+    EXPECT_EQ(stats.shapes.entries, 1u);
+    EXPECT_EQ(stats.candidates.entries, 2u);
+    EXPECT_EQ(stats.neighborhoods.entries, 8u);
+    EXPECT_GT(stats.shapes.built, stats.shapes.entries);
+    EXPECT_GT(stats.candidates.built, stats.candidates.entries);
+    EXPECT_GT(stats.neighborhoods.built, stats.neighborhoods.entries);
+    EXPECT_GT(stats.shape_bytes, 0u);
+    EXPECT_GT(stats.lake_bytes, 0u);
+    EXPECT_GT(stats.neighborhood_bytes, 0u);
+    EXPECT_EQ(stats.payload_bytes, stats.shape_bytes + stats.lake_bytes + stats.neighborhood_bytes);
+    const auto rebuilt = field.LakesNear(0, 0);
+    ASSERT_EQ(rebuilt->size(), 1u);
+    EXPECT_NE(rebuilt->front(), pinned->front());
+    EXPECT_EQ(rebuilt->front()->field, pinned->front()->field);
+    const auto again = LakeField::At(*rebuilt, 310.0f, 320.0f);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(first->level),
+              std::bit_cast<std::uint32_t>(again->level));
+    EXPECT_EQ(std::bit_cast<std::uint32_t>(first->weight),
+              std::bit_cast<std::uint32_t>(again->weight));
 }
 
 std::vector<fs::path> Presets() {

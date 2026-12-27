@@ -208,3 +208,63 @@ The `regional_seed_staging` section pins requests, height samples and staged
 payloads at zero for a nine-column, two-level scene with regional scheduling on.
 The same test runs the scene without regional scheduling as a control and
 requires it to request, sample and stage.
+
+## Lake cache
+
+A 768 m lake cell covers 2.25 times the area of a 512 m relief region. The
+world budgets one finished neighborhood per two relief regions, up to 4,096.
+It keeps a quarter as many candidate slots and an eighth as many shape slots.
+Detached samplers share these tables until the world resets. Readers can hold
+an evicted value until they finish. Each replacement examines at most 16 slots
+in the affected table, regardless of capacity.
+
+| World | Shapes | Candidates | Neighborhoods | Maximum noise grid data |
+| --- | ---: | ---: | ---: | ---: |
+| Server | 128 | 256 | 1,024 | 8,258,048 bytes |
+| Client | 512 | 1,024 | 4,096 | 33,032,192 bytes |
+
+These are calculated limits for 127 × 127 floats per dense shape. The old
+4,096 shapes could hold 264,257,536 bytes of noise. Cells without a qualifying
+peak allocate no grid. Finished lists can retain lake fields after candidate
+eviction, so grid sizes alone do not describe the full cache.
+
+Run the Release `terrain_report --lake-cache` diagnostic to measure retained
+payloads on the default preset (`worlds/atlas/presets/default.json`) with seed
+424242. One invocation runs both passes for both budgets:
+
+```sh
+cmake --build <build> --config Release --target terrain_report
+# Single-config generators (Ninja / Unix Makefiles):
+<build>/bin/terrain_report --lake-cache
+# Multi-config generators (Visual Studio / Ninja Multi-Config):
+<build>/bin/Release/terrain_report --lake-cache
+```
+
+It visits one column per cell in row order in the square around the origin,
+twice per world. The server uses the 768 m prefetch radius (3 × 3 cells) and
+the client uses the 16,384 m far radius (44 × 44). The search can reach three
+cells beyond each edge. Seven rows including this margin span at most 63 server
+or 350 client shape cells. Both budgets leave room for that window. The second
+pass should reuse all 9 or 1,936 finished lists with no increases in any of the
+three build counts.
+
+`payload_bytes` is the sum of `shape_bytes` (retained `Shape` entries and their
+noise and contour vector capacities), `lake_bytes` (unique candidate and
+retained `Lake` entries and their `field` vector capacities, including lakes
+kept alive by neighborhood lists after candidate eviction), and
+`neighborhood_bytes` (retained `Lakes` reference lists and their vector
+capacities). It excludes table storage, ownership bookkeeping, allocator
+overhead and temporary values held only by workers or readers. The diagnostic
+walks the tables after sampling and leaves eviction order intact.
+
+### Measured retained sizes (not measured yet)
+
+Status: **not measured yet** — populate the empty cells from the output of
+`terrain_report --lake-cache` after the joint Release build.
+
+| World | Pass | Radius (m) | Status | `payload_bytes` | `shape_bytes` | `lake_bytes` | `neighborhood_bytes` | Shapes (entries / built) | Candidates (entries / built) | Neighborhoods (entries / built) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Server | 1 | 768 | not measured yet | | | | | | | |
+| Server | 2 | 768 | not measured yet | | | | | | | |
+| Client | 1 | 16,384 | not measured yet | | | | | | | |
+| Client | 2 | 16,384 | not measured yet | | | | | | | |

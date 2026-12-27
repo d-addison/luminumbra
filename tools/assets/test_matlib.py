@@ -328,13 +328,22 @@ class LibraryAdmission(unittest.TestCase):
         from unittest import mock
         source = self.root / "part.glb"
         write_part(source, [self.material])
-        kit = parts_library.Kit("seed", {}, {"part.glb": {}}, "0" * 64)
-        # Admission reads the kit schema to choose Atlas or standalone compilation.
-        (self.root / parts_library.MANIFEST).write_text('{"schema": "luminumbra.asset_kit.v1"}', encoding="utf-8")
+        manifest = {
+            "schema": parts_library.asset_kit.SCHEMA_V1, "kit_id": "seed",
+            "material_version": 1, "acoustic_version": 1,
+            "glbs": {source.name: digest(source)},
+            "parts": [{"id": "wood", "kind": "surface", "sound_id": "sound_wood",
+                       "lods": [{"level": 0, "glb": source.name}]}],
+        }
+        parts_library.asset_kit.load_manifest(manifest)
+        (self.root / parts_library.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+        kit = parts_library.Kit("seed", {}, {source.name: {}}, "0" * 64)
         args = [self.library, self.pin, REGISTRY]
         with mock.patch("subprocess.run") as run:
             with self.assertRaisesRegex(ValueError, "compiled readback failed"):
                 parts_library.admit(kit, self.root, "checker", "processor", args)
+            run.assert_any_call(["checker", "--admit", self.root, kit.world_content_sha256],
+                                check=True)
             self.assertEqual(run.call_args.args[0][3:], ["--kit", "--matlib", *args])
 
     def test_release_identity(self):
