@@ -12,8 +12,9 @@
 //
 // Placement rules: nothing on the ground lies on a walking line (corridor plus edge), inside
 // a door's clearance, inside a calm area, or over another thing; a thing rests on the lowest
-// ground under its footprint and is refused where the ground under it spans more than its
-// sink allowance, so it neither floats nor sinks. Things on a work top rest on that top.
+// ground under its footprint (an item, on the ground under its centre, like a dropped item) and
+// is refused where the ground under it spans more than its sink allowance, so it neither floats
+// nor sinks. Things on a work top rest on that top.
 
 #include <cstdint>
 #include <functional>
@@ -30,7 +31,9 @@ struct PlaceSite {
     int quarter_turns = 0; // clockwise seen from above; any value counts as its remainder 0..3
 };
 
-// Ground height in millimetres at a world position.
+// Ground height in millimetres at a world position. It must be the generator's own height, as
+// it was before any digging or building, and bit-exact on every machine: the arrangement is
+// never saved, so a ground that differs between machines (or after an edit) moves things.
 using GroundQuery = std::function<std::int64_t(std::int64_t x_mm, std::int64_t z_mm)>;
 
 struct PlacedThing {

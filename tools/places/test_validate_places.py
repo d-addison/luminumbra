@@ -110,6 +110,13 @@ class PlaceFaults(unittest.TestCase):
             p["spots"][3]["surface_mm"] = 0
         self.assertFault("surface_mm above 0", flat)
 
+    def test_surface_ring_wider_than_its_top(self):
+        def wide(p):
+            spot = p["spots"][3]
+            group = next(g for g in spot["groups"] if g.get("on") == "surface")
+            group["ring_max_mm"] = spot["radius_mm"] + 1
+        self.assertFault("must not exceed the spot's radius_mm", wide)
+
     def test_unreachable_work_spot(self):
         def cut(p):
             p["lines"] = [line for line in p["lines"] if line["id"] != "to-bed"]

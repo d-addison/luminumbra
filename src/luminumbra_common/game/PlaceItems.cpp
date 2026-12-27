@@ -34,16 +34,28 @@ bool PlaceItemLedger::FromJson(std::string_view text, PlaceItemLedger& out, std:
 PlaceItemResult
 SpawnPlaceItems(::Luminumbra::world::GameSession& session,
                 const std::vector<luminumbra::world::places::Arrangement>& arrangements,
-                PlaceItemLedger& ledger) {
+                PlaceItemLedger& ledger,
+                std::size_t max_permanent) {
     namespace places = luminumbra::world::places;
     PlaceItemResult result;
     const auto* items = session.Items();
     if (!items)
         return result;
+    // The things that never age out, placed ones and any other, count against the cap.
+    std::size_t permanent = 0;
+    for (const auto& [id, object] : session.GetGroundObjects().objects())
+        permanent += object.despawn_after == 0 ? 1 : 0;
     for (const auto& arrangement : arrangements) {
         for (const auto& thing : arrangement.things) {
             if (thing.kind != places::ThingKind::Item)
                 continue;
+            // A find that lies hidden (under the dune, in the silt) is not an item on the
+            // ground that anyone could pick up at once. It stays out of the world, and out of
+            // the ledger, until the hiding exists.
+            if (thing.hidden) {
+                ++result.hidden;
+                continue;
+            }
             if (ledger.spawned.contains(thing.id)) {
                 ++result.already;
                 continue;
@@ -53,6 +65,10 @@ SpawnPlaceItems(::Luminumbra::world::GameSession& session,
                 ++result.unknown;
                 continue;
             }
+            if (permanent >= max_permanent) {
+                ++result.capped;
+                continue;
+            }
             // Placed on purpose: never ages out, and keeps the arranged height (a bench top).
             if (session.SpawnPlacedGroundObject(
                     item->type, thing.x_mm, thing.y_mm, thing.z_mm, item->payload) == 0) {
@@ -60,6 +76,7 @@ SpawnPlaceItems(::Luminumbra::world::GameSession& session,
                 continue;
             }
             ledger.spawned.insert(thing.id);
+            ++permanent;
             ++result.spawned;
         }
     }

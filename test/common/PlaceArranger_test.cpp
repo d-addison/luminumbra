@@ -488,10 +488,10 @@ TEST(PlaceArranger, TheSameInputsGiveTheSameBytes) {
 // the sloped ground and a site that moves and turns the place.
 TEST(PlaceArranger, TheArrangementsAreAPinnedFunctionOfTheirInputs) {
     const std::map<std::string, std::uint64_t> pinned = {
-        {"net-mender-home", 0x34baf56f2bc94d5aull},
-        {"sifter-camp", 0xdbcb8caffe93da88ull},
-        {"line-fitter-workshop", 0x588f5fb75e38ddd3ull},
-        {"tide-mill-ruin", 0xb4445c86ead7a798ull},
+        {"net-mender-home", 0xcd83de876814a8c3ull},
+        {"sifter-camp", 0xa88747a57ce0d46aull},
+        {"line-fitter-workshop", 0xe7d472f9f245dafbull},
+        {"tide-mill-ruin", 0x28e3036afdf49100ull},
     };
     ASSERT_EQ(pinned.size(), kPlaceIds.size());
     for (const auto& [id, digest] : pinned) {
@@ -598,7 +598,7 @@ TEST(PlaceArranger, DoorsLinesAndCalmAreasStayClear) {
             for (const GroundQuery& ground : {GroundQuery(Flat), GroundQuery(Slope)}) {
                 const auto arrangement = Arrange(Shipped(), place, seed, PlaceSite{}, ground);
                 for (const auto& thing : arrangement.things) {
-                    if (thing.on_surface || thing.hidden)
+                    if (thing.on_surface)
                         continue;
                     for (const auto& line : place.lines) {
                         EXPECT_GE(DistToLine(thing.x_mm, thing.z_mm, line),
@@ -664,7 +664,7 @@ TEST(PlaceArranger, NothingFloatsOrSinksOnUnevenGround) {
     const auto& limits = Shipped().limits;
     // The span a thing sits on is measured here from the ground function, not read back from
     // what the arranger reports; so a footprint with fewer probes gets caught.
-    int placed_on_steep = 0, placed_on_flat = 0, lifted_things = 0;
+    int placed_on_steep = 0, placed_on_flat = 0, lifted_things = 0, items_above_low = 0;
     for (const auto& id : kPlaceIds) {
         for (std::uint64_t seed = 1; seed <= 12; ++seed) {
             placed_on_flat += static_cast<int>(At(id, seed, Flat).things.size());
@@ -683,8 +683,15 @@ TEST(PlaceArranger, NothingFloatsOrSinksOnUnevenGround) {
                         continue;
                     std::int64_t low = 0, high = 0;
                     SpanOf(ground, thing.x_mm, thing.z_mm, thing.radius_mm, low, high);
-                    EXPECT_LE(thing.y_mm, low + limits.float_tolerance_mm)
-                        << id << " seed " << seed << " " << thing.ref << " floats";
+                    const auto centre = ground(thing.x_mm, thing.z_mm);
+                    if (thing.kind == ThingKind::Item) {
+                        // An item lies on the ground under its centre, as a dropped item does.
+                        EXPECT_EQ(thing.y_mm, centre)
+                            << id << " seed " << seed << " " << thing.ref << " is off the ground";
+                    } else {
+                        EXPECT_LE(thing.y_mm, low + limits.float_tolerance_mm)
+                            << id << " seed " << seed << " " << thing.ref << " floats";
+                    }
                     // The arranger samples nine points; a ring point between two of its probes
                     // can lie a few millimetres further out, which the tolerance allows for.
                     EXPECT_GE(thing.y_mm, high - thing.sink_mm - limits.float_tolerance_mm)
@@ -692,10 +699,13 @@ TEST(PlaceArranger, NothingFloatsOrSinksOnUnevenGround) {
                     EXPECT_LE(high - low, thing.sink_mm + limits.float_tolerance_mm)
                         << id << " seed " << seed << " " << thing.ref
                         << " stands on ground that is too steep for it";
-                    const auto centre = ground(thing.x_mm, thing.z_mm);
                     EXPECT_GE(centre, low);
                     EXPECT_LE(centre, high);
                     lifted_things += high - low > limits.float_tolerance_mm ? 1 : 0;
+                    items_above_low +=
+                        thing.kind == ThingKind::Item && centre > low + limits.float_tolerance_mm
+                            ? 1
+                            : 0;
                 }
             }
         }
@@ -703,6 +713,9 @@ TEST(PlaceArranger, NothingFloatsOrSinksOnUnevenGround) {
     // The check above must have had something to measure: things stand on ground that falls by
     // more than the float tolerance under their feet ...
     EXPECT_GT(lifted_things, 20);
+    // ... and items whose centre lies higher than the lowest ground of their footprint, which
+    // is where lying on the lowest ground and lying under the centre differ.
+    EXPECT_GT(items_above_low, 0);
     // ... and ground that is too steep for a thing refuses it instead of sinking or floating it.
     EXPECT_LT(placed_on_steep, placed_on_flat) << "steep ground leaves fewer things than flat";
 }

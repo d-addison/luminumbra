@@ -447,6 +447,10 @@ bool ParsePlace(std::string_view text, Place& out, Errors& errors, const Limits&
                                errors);
                     if (group.on_surface && spot.surface_mm == 0)
                         reader.Fail("a surface group needs surface_mm above 0");
+                    // The things of a top stand on that top, which reaches the spot's radius.
+                    if (group.on_surface && group.ring_max_mm > spot.radius_mm)
+                        reader.Fail("a surface group's ring_max_mm must not exceed the spot's "
+                                    "radius_mm");
                     spot.groups.push_back(std::move(group));
                 }
             }

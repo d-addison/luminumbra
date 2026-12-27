@@ -278,8 +278,12 @@ private:
         GroundSpan(at, entry.radius_mm, low, high);
         if (high - low > thing.sink_mm)
             return false;
-        thing.support_y_mm = low;
-        thing.y_mm = low;
+        // An item lies on the ground under its centre, like any item that is dropped, and the
+        // span check above keeps its footprint within the sink allowance of that. Everything
+        // else stands on the lowest ground of its footprint.
+        const std::int64_t stand = entry.kind == ThingKind::Item ? GroundAt(at) : low;
+        thing.support_y_mm = stand;
+        thing.y_mm = stand;
         thing.ground_min_mm = low;
         thing.ground_max_mm = high;
         return true;

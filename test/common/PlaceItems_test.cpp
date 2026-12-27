@@ -25,6 +25,7 @@ using luminumbra::game::PlaceItemLedger;
 using luminumbra::game::PlaceItemResult;
 using luminumbra::game::SpawnPlaceItems;
 using Luminumbra::world::GameSession;
+using Luminumbra::world::GroundObject;
 
 std::shared_ptr<const luminumbra::game::ItemCatalogue> Items() {
     static const auto items = [] {
@@ -87,13 +88,41 @@ protected:
             errors));
         return places::ArrangeAll(Places(), settings, 1234, Ground());
     }
+    // An item thing that lies in view; hidden finds are not put into the world.
+    static bool OnTheGround(const places::PlacedThing& thing) {
+        return thing.kind == places::ThingKind::Item && !thing.hidden;
+    }
     static int ItemThings(const std::vector<places::Arrangement>& arranged) {
         int count = 0;
         for (const auto& arrangement : arranged) {
             for (const auto& thing : arrangement.things)
-                count += thing.kind == places::ThingKind::Item ? 1 : 0;
+                count += OnTheGround(thing) ? 1 : 0;
         }
         return count;
+    }
+    static int HiddenItemThings(const std::vector<places::Arrangement>& arranged) {
+        int count = 0;
+        for (const auto& arrangement : arranged) {
+            for (const auto& thing : arrangement.things)
+                count += thing.kind == places::ThingKind::Item && thing.hidden ? 1 : 0;
+        }
+        return count;
+    }
+    std::size_t Permanent() const {
+        std::size_t count = 0;
+        for (const auto& [id, object] : session->GetGroundObjects().objects())
+            count += object.despawn_after == 0 ? 1 : 0;
+        return count;
+    }
+    std::set<std::uint64_t> GroundIds() const {
+        std::set<std::uint64_t> ids;
+        for (const auto& [id, object] : session->GetGroundObjects().objects())
+            ids.insert(id);
+        return ids;
+    }
+    void TickPast(std::uint32_t ticks) {
+        for (std::uint32_t tick = 0; tick <= ticks + 5; ++tick)
+            ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
     }
 };
 
@@ -147,7 +176,7 @@ TEST_F(PlaceItemsTest, AnItemTheCatalogueDoesNotKnowIsCountedAndNotRecorded) {
     ASSERT_FALSE(arranged.empty());
     std::size_t index = arranged.front().things.size();
     for (std::size_t i = 0; i < arranged.front().things.size(); ++i) {
-        if (arranged.front().things[i].kind == places::ThingKind::Item) {
+        if (OnTheGround(arranged.front().things[i])) {
             index = i;
             break;
         }
@@ -174,7 +203,7 @@ TEST_F(PlaceItemsTest, EveryItemRestsWhereTheArrangementPutIt) {
     int above = 0;
     for (const auto& arrangement : arranged) {
         for (const auto& thing : arrangement.things) {
-            if (thing.kind != places::ThingKind::Item)
+            if (!OnTheGround(thing))
                 continue;
             wanted.insert({thing.x_mm, thing.y_mm, thing.z_mm});
             above += thing.y_mm > ground(thing.x_mm, thing.z_mm) + 100 ? 1 : 0;
@@ -207,16 +236,18 @@ TEST_F(PlaceItemsTest, APlacedItemStaysWhileAnOrdinaryDropAgesOut) {
     // A seed item has the shortest despawn time of the catalogue (900 ticks).
     const auto* seed_item = Items()->FindByName("farming-seed");
     ASSERT_NE(seed_item, nullptr);
-    std::uint64_t placed_id = 0;
+    // The placed item lies in the region of the control drop below (both coordinates positive),
+    // so it is due on the same clock and its age shows that time passed for it.
+    const places::PlacedThing* placed = nullptr;
     for (auto& arrangement : arranged) {
         for (auto& thing : arrangement.things) {
-            if (thing.kind == places::ThingKind::Item && placed_id == 0) {
+            if (!placed && OnTheGround(thing) && thing.x_mm > 0 && thing.z_mm > 0) {
                 thing.ref = "farming-seed";
-                placed_id = thing.id;
+                placed = &thing;
             }
         }
     }
-    ASSERT_NE(placed_id, 0u);
+    ASSERT_NE(placed, nullptr) << "the home has an item at positive x and z";
     const auto before = session->GetGroundObjects().objects().size();
     PlaceItemLedger ledger;
     ASSERT_GE(SpawnPlaceItems(*session, arranged, ledger).spawned, 1);
@@ -229,14 +260,107 @@ TEST_F(PlaceItemsTest, APlacedItemStaysWhileAnOrdinaryDropAgesOut) {
     ASSERT_NE(dropped, 0u);
     ASSERT_GT(seed_item->despawn_after, 0u);
     ASSERT_LE(seed_item->despawn_after, 2000u);
-    for (std::uint32_t tick = 0; tick <= seed_item->despawn_after + 5; ++tick)
-        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    TickPast(seed_item->despawn_after);
     EXPECT_EQ(session->GetGroundObjects().objects().count(dropped), 0u)
         << "an ordinary drop still ages out";
     EXPECT_EQ(session->GetGroundObjects().objects().size(), placed_count)
         << "every placed item is still there";
+    // The chosen one has been through more ticks than an ordinary drop lives, and is there.
+    const GroundObject* seen = nullptr;
+    for (const auto& [id, object] : session->GetGroundObjects().objects()) {
+        if (object.x_mm == placed->x_mm && object.y_mm == placed->y_mm &&
+            object.z_mm == placed->z_mm && object.type == seed_item->type)
+            seen = &object;
+    }
+    ASSERT_NE(seen, nullptr);
+    EXPECT_GE(seen->active_age, seed_item->despawn_after) << "time passed for it";
+    EXPECT_EQ(seen->despawn_after, 0u);
     // And the ledger still holds them, so a placed item is never put in twice or lost.
     EXPECT_EQ(SpawnPlaceItems(*session, arranged, ledger).spawned, 0);
+}
+
+TEST_F(PlaceItemsTest, APlacedItemThatAHandHadAgesOutLikeAnyDroppedOne) {
+    auto arranged = Arranged();
+    const auto* seed_item = Items()->FindByName("farming-seed");
+    ASSERT_NE(seed_item, nullptr);
+    ASSERT_GT(seed_item->despawn_after, 0u);
+    ASSERT_LE(seed_item->despawn_after, 2000u);
+    for (auto& arrangement : arranged) {
+        for (auto& thing : arrangement.things) {
+            if (OnTheGround(thing))
+                thing.ref = "farming-seed";
+        }
+    }
+    const auto old_ids = GroundIds();
+    PlaceItemLedger ledger;
+    ASSERT_GE(SpawnPlaceItems(*session, arranged, ledger).spawned, 3);
+
+    // One placed item stays untouched, in the region of the two that are set down again below.
+    std::uint64_t untouched = 0;
+    std::vector<std::uint64_t> handled;
+    for (const auto& [id, object] : session->GetGroundObjects().objects()) {
+        if (old_ids.contains(id))
+            continue;
+        if (!untouched && object.x_mm > 0 && object.z_mm > 0)
+            untouched = id;
+        else if (handled.size() < 2)
+            handled.push_back(id);
+    }
+    ASSERT_NE(untouched, 0u);
+    ASSERT_EQ(handled.size(), 2u);
+
+    // Both ways out of a hand: dropped on the ground and let go on a surface.
+    auto first = session->TakeGroundObject(handled[0]);
+    auto second = session->TakeGroundObject(handled[1]);
+    ASSERT_TRUE(first.has_value() && second.has_value());
+    first->x_mm = 2000;
+    first->z_mm = 1000;
+    first->y_mm = 0;
+    second->x_mm = 3000;
+    second->z_mm = 1000;
+    second->y_mm = 0;
+    ASSERT_TRUE(session->ReturnGroundObject(*first));
+    ASSERT_TRUE(session->RestGroundObject(*second));
+
+    TickPast(seed_item->despawn_after);
+    const auto& objects = session->GetGroundObjects().objects();
+    EXPECT_EQ(objects.count(handled[0]), 0u) << "dropped again, it ages out";
+    EXPECT_EQ(objects.count(handled[1]), 0u) << "let go again, it ages out";
+    ASSERT_EQ(objects.count(untouched), 1u) << "an untouched placed item stays";
+    EXPECT_GE(objects.at(untouched).active_age, seed_item->despawn_after)
+        << "and time did pass for it";
+    EXPECT_EQ(objects.at(untouched).despawn_after, 0u);
+    // The ledger still holds all of them: nothing that left is put in again.
+    EXPECT_EQ(SpawnPlaceItems(*session, arranged, ledger).spawned, 0);
+}
+
+TEST_F(PlaceItemsTest, AHiddenFindIsLeftOutOfTheWorldAndTheLedger) {
+    const auto arranged = Arranged();
+    const int hidden = HiddenItemThings(arranged);
+    ASSERT_GT(hidden, 0) << "the home has a hidden item";
+    PlaceItemLedger ledger;
+    const auto result = SpawnPlaceItems(*session, arranged, ledger);
+    EXPECT_EQ(result.hidden, hidden);
+    EXPECT_EQ(result.spawned, ItemThings(arranged));
+    for (const auto& arrangement : arranged) {
+        for (const auto& thing : arrangement.things)
+            EXPECT_EQ(ledger.spawned.contains(thing.id), OnTheGround(thing)) << thing.ref;
+    }
+}
+
+TEST_F(PlaceItemsTest, PlacedItemsStopAtTheCapAndTheRestComeWhenThereIsRoom) {
+    const auto arranged = Arranged();
+    const int wanted = ItemThings(arranged);
+    ASSERT_GT(wanted, 2);
+    PlaceItemLedger ledger;
+    const auto capped = SpawnPlaceItems(*session, arranged, ledger, Permanent() + 2);
+    EXPECT_EQ(capped.spawned, 2);
+    EXPECT_EQ(capped.capped, wanted - 2);
+    EXPECT_EQ(ledger.spawned.size(), 2u) << "a thing that did not fit is not recorded";
+    const auto later = SpawnPlaceItems(*session, arranged, ledger);
+    EXPECT_EQ(later.already, 2);
+    EXPECT_EQ(later.spawned, wanted - 2);
+    EXPECT_EQ(later.capped, 0);
 }
 
 TEST_F(PlaceItemsTest, PlacedItemsKeepHeightAndFlagsThroughASaveAndAJoin) {
@@ -260,7 +384,7 @@ TEST_F(PlaceItemsTest, ARefusedSpawnIsCountedAndNotRecorded) {
     std::size_t item_things = 0;
     for (auto& arrangement : arranged) {
         for (auto& thing : arrangement.things) {
-            if (thing.kind == places::ThingKind::Item) {
+            if (OnTheGround(thing)) {
                 thing.x_mm = Luminumbra::world::GroundObjectStore::kMaxCoordinateMm + 1;
                 ++item_things;
             }

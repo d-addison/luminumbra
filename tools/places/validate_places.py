@@ -296,6 +296,9 @@ def validate_place(place, tables, limits, where, report) -> None:
                 report.add(gat, "on must be ground or surface")
             if on == "surface" and spot.get("surface_mm", 0) == 0:
                 report.add(gat, "a surface group needs a spot with surface_mm above 0")
+            if (on == "surface" and ok and isinstance(spot["radius_mm"], int)
+                    and group["ring_max_mm"] > spot["radius_mm"]):
+                report.add(gat, "a surface group's ring_max_mm must not exceed the spot's radius_mm")
             layers = group.get("layers", [])
             if (not isinstance(layers, list) or any(l not in pc.LAYERS for l in layers)):
                 report.add(gat, f"layers must be a subset of {pc.LAYERS}")

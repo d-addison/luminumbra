@@ -1344,7 +1344,9 @@ public:
     // the record. Empty when there is no such object.
     [[nodiscard]] std::optional<GroundObject> TakeGroundObject(std::uint64_t id);
     // Puts a taken object back at its new position under its own id. It may lie down where a
-    // new one of its type could not be placed.
+    // new one of its type could not be placed. An object that never ages (a placed one) gets
+    // the catalogue's despawn_after and a fresh age here and in RestGroundObject, so once it
+    // has been in a hand it ages out like any dropped item.
     bool ReturnGroundObject(GroundObject object);
     // The terrain that something let go of here comes to rest on. None without any below.
     [[nodiscard]] std::optional<std::int64_t>

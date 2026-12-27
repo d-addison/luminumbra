@@ -126,6 +126,10 @@ class CheckPlacesTest(unittest.TestCase):
     def test_thing_blocks_door(self):
         self.assertFails("blocks door", mutate=lambda a: a["things"][0].update(x_mm=-4000, z_mm=1000))
 
+    def test_hidden_thing_on_a_walking_line_is_refused_too(self):
+        self.assertFails(
+            "blocks line", mutate=lambda a: a["things"][0].update(x_mm=-1000, z_mm=0, hidden=True))
+
     def test_thing_in_calm_area(self):
         self.assertFails("calm area", mutate=lambda a: a["things"][0].update(x_mm=0, z_mm=-3500))
 
@@ -136,6 +140,21 @@ class CheckPlacesTest(unittest.TestCase):
 
     def test_floating_thing(self):
         self.assertFails("floats", mutate=lambda a: a["things"][0].update(y_mm=200))
+
+    def test_item_on_the_ground_under_its_centre_of_a_slope_passes(self):
+        def slope(a):
+            a["things"][0].update(y_mm=40, support_y_mm=40, ground_min_mm=0, ground_max_mm=50)
+        self.assertEqual(self.failures(mutate=slope), [])
+
+    def test_item_above_the_ground_under_its_centre_floats(self):
+        def lifted(a):
+            a["things"][0].update(y_mm=200, support_y_mm=40, ground_min_mm=0, ground_max_mm=50)
+        self.assertFails("floats", mutate=lifted)
+
+    def test_support_outside_the_ground_span_is_refused(self):
+        def outside(a):
+            a["things"][0].update(y_mm=300, support_y_mm=300, ground_min_mm=0, ground_max_mm=50)
+        self.assertFails("outside the ground", mutate=outside)
 
     def test_sunk_thing(self):
         def sink(a):

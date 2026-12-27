@@ -85,7 +85,7 @@ def check(place: dict, arrangement: dict, limits: dict) -> tuple[list[str], dict
     # Walking lines, doors, calm areas.
     doors = [s for s in place["spots"] if s["kind"] == "door"]
     for t in things:
-        if t["support"] != "ground" or t["hidden"]:
+        if t["support"] != "ground":
             continue
         for line in place["lines"]:
             gap = pc.polyline_distance(t["x_mm"], t["z_mm"], line["points"])
@@ -109,8 +109,12 @@ def check(place: dict, arrangement: dict, limits: dict) -> tuple[list[str], dict
                 failures.append(f"thing {t['id']} ({t['ref']}) is off its surface by "
                                 f"{t['y_mm'] - t['support_y_mm']} mm")
             continue
-        if t["y_mm"] > t["ground_min_mm"] + ground["float_tolerance_mm"]:
-            failures.append(f"thing {t['id']} ({t['ref']}) floats {t['y_mm'] - t['ground_min_mm']} mm")
+        # It stands on the lowest ground of its footprint, or an item on the ground under its
+        # centre; either way inside the span of ground that the footprint covers.
+        if not t["ground_min_mm"] <= t["support_y_mm"] <= t["ground_max_mm"]:
+            failures.append(f"thing {t['id']} ({t['ref']}) stands outside the ground under it")
+        if t["y_mm"] > t["support_y_mm"] + ground["float_tolerance_mm"]:
+            failures.append(f"thing {t['id']} ({t['ref']}) floats {t['y_mm'] - t['support_y_mm']} mm")
         if t["y_mm"] < t["ground_max_mm"] - t["sink_mm"]:
             failures.append(f"thing {t['id']} ({t['ref']}) is sunk {t['ground_max_mm'] - t['y_mm']} mm")
 
