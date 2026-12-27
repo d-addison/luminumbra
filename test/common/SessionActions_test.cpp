@@ -670,16 +670,19 @@ TEST_F(SessionActionsTest, ADamagedActionDoesNothingAndNeverFailsATick) {
 }
 
 TEST_F(SessionActionsTest, EarlierActionRulesHaveADifferentJoinFingerprint) {
-    ASSERT_GT(SessionActions::kStateVersion, 3u);
+    ASSERT_EQ(SessionActions::kStateVersion, 5u);
     const auto current = RuntimeCheckpoint::Fingerprint(*session);
     ASSERT_EQ(session->UnregisterModule("actions"), SessionModuleResult::Ok);
     SessionModule earlier;
-    earlier.checkpoint = SessionModuleState{
-        .version = 3,
-        .max_bytes = SessionActions::kMaxStateBytes,
-        .state = &players,
-        .capture = [](const void*, std::string&) { return true; },
-        .restore = [](void*, std::string_view) { return true; }};
+    earlier.checkpoint =
+        SessionModuleState{.version = 4,
+                           .max_bytes = SessionActions::kMaxStateBytes,
+                           .state = &players,
+                           .capture = [](const void*, std::string&) { return true; },
+                           .restore =
+                               [](void*, std::string_view) {
+                                   return true;
+                               }};
     ASSERT_EQ(session->RegisterModule("actions", std::move(earlier)), SessionModuleResult::Ok);
     EXPECT_NE(RuntimeCheckpoint::Fingerprint(*session), current);
     EXPECT_EQ(kSessionJoinVersion, 7u);

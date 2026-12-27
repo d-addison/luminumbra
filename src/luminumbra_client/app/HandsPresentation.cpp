@@ -1,6 +1,5 @@
 #include "app/HandsPresentation.h"
 
-#include "app/HeldDraws.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -10,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <map>
 #include <string>
 #include <utility>
 
@@ -123,20 +121,6 @@ std::vector<HeldPart> HandsPresentation::Held(const world::GameSession& session,
         }
         held.push_back(part);
     }
-    // A departure can leave several items at exactly the same place. Show the one
-    // the grab key sees first, even as failed retries rotate the queue.
-    std::map<std::array<std::int64_t, 3>, HeldPart> drops;
-    for (const auto& item : session.WaitingDrops()) {
-        const std::array mm{item.x_mm, item.y_mm, item.z_mm};
-        const auto at = Metres(mm);
-        if (glm::distance(at, glm::dvec3(camera.Position)) > HeldDraws::kRange)
-            continue;
-        auto& part = drops[mm];
-        if (part.id == 0 || item.id < part.id)
-            part = {item.id, item.type, at};
-    }
-    for (const auto& [mm, part] : drops)
-        held.push_back(part);
     const auto* const thrown = session.Thrown();
     if (!thrown)
         return held;

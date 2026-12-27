@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -121,26 +122,6 @@ protected:
         const auto mm = Support::Value(SessionActionAim(at));
         return session->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0);
     }
-    void FillGroundAndQueue(std::uint64_t first, std::size_t room) {
-        auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
-        auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
-        auto& actions = const_cast<SessionActions&>(players.actions());
-        std::string bytes;
-        actions.Capture(bytes);
-        ASSERT_NE(ground.find(first), nullptr);
-        auto item = *ground.find(first);
-        item.flags = GroundObject::kSettled;
-        for (std::size_t i = room; i < SessionActions::kMaxOutstanding; ++i) {
-            ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
-            SessionBytes::PutItem(bytes, item);
-        }
-        ASSERT_TRUE(actions.Restore(bytes));
-        do {
-            ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
-        } while (ground.insert(item));
-        ASSERT_EQ(session->GroundPickupRoom(), room);
-        ASSERT_TRUE(actions.ItemsFit(*session));
-    }
 
     // Player 1 takes an item that lies beside it.
     std::uint64_t Take() {
@@ -198,7 +179,7 @@ TEST_F(LiveCombatTest, TwoGrabsShareTheLastDepartureSlot) {
     const auto second = Item(100.4f, 101.4f);
     ASSERT_NE(first, 0u);
     ASSERT_NE(second, 0u);
-    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(first, 1));
+    ASSERT_NO_FATAL_FAILURE(Support::FillGroundAndQueue(*session, players, first, 1));
     const auto& ground = session->GetGroundObjects();
     const auto& actions = players.actions();
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(first))}, {2, Input(2, Grab(second))}}));
@@ -219,7 +200,7 @@ TEST_F(LiveCombatTest, GiftAndGrabCompeteForTheLastDepartureSlot) {
     const auto first = Item(100.4f, 100.4f);
     const auto second = Item(100.4f, 101.4f);
     ASSERT_NE(second, 0u);
-    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(first, 1));
+    ASSERT_NO_FATAL_FAILURE(Support::FillGroundAndQueue(*session, players, first, 1));
     ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2), second));
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(first))}}));
     ASSERT_EQ(session->BodyCombat().taken.size(), 1u);
@@ -232,9 +213,27 @@ TEST_F(LiveCombatTest, GiftAndGrabCompeteForTheLastDepartureSlot) {
     EXPECT_TRUE(players.actions().ItemsFit(*session));
 }
 
+TEST(ItemInSight, WaitingDropsRemainTargetableOutsideTheActionRange) {
+    const Vec3 eye{32'001.0f, 1.0f, 0.0f};
+    const Vec3 front{0.0f, 0.0f, 1.0f};
+    ASSERT_FALSE(SessionActionAim(eye));
+    GroundObject item{.id = 1, .type = 7, .x_mm = 32'001'000, .y_mm = 1000, .z_mm = 1000};
+    GroundObjectStore ground;
+    ASSERT_TRUE(ground.insert(item));
+    item.id = 2;
+    const std::deque<GroundObject> waiting{item};
+    for (const bool room : {true, false}) {
+        const auto target = Luminumbra::Client::ItemInSight(ground, eye, front, &waiting, room);
+        ASSERT_TRUE(target);
+        EXPECT_EQ(*target, item);
+    }
+    EXPECT_FALSE(Luminumbra::Client::ItemInSight(ground, eye, front));
+    EXPECT_FALSE(Luminumbra::Client::ItemInSight(ground, eye, -front, &waiting));
+}
+
 TEST_F(LiveCombatTest, BodyGrabsRecoverWaitingDropsAtCapacity) {
     const auto ground_id = Item(100.4f, 100.4f);
-    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(ground_id, 0));
+    ASSERT_NO_FATAL_FAILURE(Support::FillGroundAndQueue(*session, players, ground_id, 0));
     const auto& drops = session->WaitingDrops();
     ASSERT_EQ(drops.size(), SessionActions::kMaxOutstanding);
     const auto first = drops.front();
@@ -303,7 +302,7 @@ TEST_F(LiveCombatTest, BodyGrabsRecoverWaitingDropsAtCapacity) {
 TEST_F(LiveCombatTest, RecoveringAWaitingDropLeavesRoomForAGift) {
     const auto first = Item(100.4f, 100.4f);
     const auto gift = Item(100.4f, 101.4f);
-    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(first, 1));
+    ASSERT_NO_FATAL_FAILURE(Support::FillGroundAndQueue(*session, players, first, 1));
     const auto drop = session->WaitingDrops().front().id;
     ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2), gift));
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(drop))}}));

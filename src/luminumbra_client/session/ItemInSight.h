@@ -33,13 +33,14 @@ ItemInSight(const world::GroundObjectStore& items,
             found = item;
         }
     };
-    const auto centre = world::SessionActionAim(eye);
-    if (!centre)
-        return found;
+    // Grabs address waiting drops by ID. Only the ground region search needs an aim.
     if (waiting)
         std::ranges::for_each(*waiting, visit);
     // An ineligible ground item must not hide a drop at the same position.
     if (!ground_available)
+        return found;
+    const auto centre = world::SessionActionAim(eye);
+    if (!centre)
         return found;
     constexpr std::int64_t kNear = 4000;
     std::vector<world::RegionKey> seen;

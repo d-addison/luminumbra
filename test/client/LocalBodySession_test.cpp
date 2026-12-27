@@ -6,6 +6,7 @@
 // gives the same world with and without a listener.
 
 #include "../support/GameSessionTestWorld.h"
+#include "../support/SessionBodyWorld.h"
 #include "../support/UniqueTempPath.h"
 #include "app/ActiveSession.h"
 #include "app/BodyShot.h"
@@ -22,6 +23,8 @@
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/LiveCombat.h"
+#include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "player/FreeCamera.h"
@@ -46,6 +49,7 @@
 namespace {
 namespace body = luminumbra::body;
 namespace client = Luminumbra::Client;
+namespace Support = Luminumbra::TestSupport;
 using client::InputAction;
 using client::App::LocalBodySession;
 using Luminumbra::Rendering::Camera;
@@ -592,6 +596,82 @@ public:
 private:
     Luminumbra::world::GameSession& session_;
 };
+
+TEST(LocalBodyHands, GrabTargetsAndTakesAWaitingDropAtCapacity) {
+    Support::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::SessionPlayers players;
+    std::vector<Luminumbra::World::PlayerAvatar> avatars;
+    const auto session = Support::SessionBodyWorld(root.root_string(), jobs, players);
+    session->ConfigureOwnerContinuation(avatars, 0, false, false);
+    const auto tick = [&](Luminumbra::Net::SessionTickRecord record = {}) {
+        record.tick = session->GetSimulationTickCount() + 1;
+        return Support::AdvanceSession(*session, avatars, players, record);
+    };
+    const auto eye = Support::StandingEye(*session, 100.0f, 100.0f);
+    ASSERT_TRUE(tick({.events = {Support::Arrival(kPlayer.id, eye)}}));
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(tick());
+
+    const float y = session->GetWorldSystem()->GetTerrainHeightAt(100.4f, 100.4f);
+    const auto ground = session->SpawnGroundObject(7, {100.4f, y, 100.4f}, 0, 0);
+    ASSERT_NE(ground, 0u);
+    ASSERT_NO_FATAL_FAILURE(Support::FillGroundAndQueue(*session, players, ground, 0));
+    const auto& drops = session->WaitingDrops();
+    ASSERT_EQ(drops.size(), Luminumbra::world::SessionActions::kMaxOutstanding);
+    const auto first = drops.front();
+    ASSERT_LT(ground, first.id);
+    Camera camera(eye);
+    camera.Front = glm::normalize(glm::vec3(first.x_mm, first.y_mm, first.z_mm) * 0.001f - eye);
+    WatchedBody remote(*session);
+    std::string error;
+    auto guest = LocalBodySession::CreateRemote(*session, camera, remote, error);
+    ASSERT_NE(guest, nullptr) << error;
+    luminumbra::core::SystemConfig config;
+    auto& host = guest->Host();
+    host.ApplyKeyBindings(config);
+    host.OnGate({.gameplay_allowed = true, .revision = 1});
+
+    // Follow sets the target that the next key press captures. Retries rotate the stack.
+    ASSERT_TRUE(tick());
+    ASSERT_TRUE(guest->Follow());
+    ASSERT_EQ(session->GroundPickupRoom(), 0u);
+    ASSERT_FALSE(drops.empty());
+    ASSERT_NE(drops.front().id, first.id);
+    EXPECT_TRUE(client::App::HandsPresentation{}.Held(*session, kPlayer, camera).empty());
+    remote.polls.clear();
+    host.ProcessKeyInput(host.key(InputAction::Grab), GLFW_PRESS);
+    ASSERT_TRUE(tick());
+    ASSERT_TRUE(guest->Follow());
+    host.ProcessKeyInput(host.key(InputAction::Grab), GLFW_RELEASE);
+    ASSERT_FALSE(remote.polls.empty());
+    const auto& poll = remote.polls.back();
+    ASSERT_EQ(poll.edges.size(), 1u);
+    const auto& edge = poll.edges.front();
+    ASSERT_EQ(edge.verb_namespace, body::verbs::kHandling);
+    ASSERT_EQ(edge.verb, body::verbs::kGrab);
+    ASSERT_EQ(edge.direction, body::EdgeDirection::Down);
+    ASSERT_EQ(edge.target, luminumbra::game::GroundItemKey(first.id));
+
+    // Deliver the emitted poll through normal session input without editing its target.
+    body::BodyIntentV1 command;
+    ASSERT_NE(remote.Body(), nullptr);
+    ASSERT_EQ(luminumbra::ai::SealLocalInput(
+                  guest->Profile(), remote.Body()->ledger.state(), poll, command),
+              luminumbra::ai::WishStatus::Ready);
+    const auto bytes = Luminumbra::world::EncodeSessionIntents({&command, 1});
+    ASSERT_FALSE(bytes.empty());
+    ASSERT_TRUE(tick({.inputs = {{kPlayer.id, bytes}}}));
+    ASSERT_EQ(session->BodyCustody().size(), 1u);
+    ASSERT_NE(session->HeldItemOf(kPlayer), nullptr);
+    EXPECT_EQ(*session->HeldItemOf(kPlayer), first);
+    EXPECT_EQ(drops.size(), Luminumbra::world::SessionActions::kMaxOutstanding - 1);
+    EXPECT_EQ(std::ranges::count(drops, first.id, &Luminumbra::world::GroundObject::id), 0);
+    EXPECT_NE(session->GetGroundObjects().find(ground), nullptr);
+    EXPECT_EQ(session->GroundPickupRoom(), 0u);
+    EXPECT_TRUE(players.actions().ItemsFit(*session));
+}
 
 // Red: a joined player writes to the host's world, loses input, or turns only when the host
 // answers. Green: the view follows the body and the input leaves once per tick.

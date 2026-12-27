@@ -43,7 +43,7 @@ LoadSessionSeeds(const std::filesystem::path& directory);
 
 class SessionActions {
 public:
-    static constexpr std::uint32_t kStateVersion = 4;
+    static constexpr std::uint32_t kStateVersion = 5;
     static constexpr std::size_t kItemBytes = SessionBytes::kItemBytes;
     static constexpr std::size_t kPlayerBytes = 28 + kSessionCarriedItems * (1 + kItemBytes);
     static constexpr std::size_t kMaxWaiting = Net::kMaxSessionPlayers * (kSessionCarriedItems + 1);

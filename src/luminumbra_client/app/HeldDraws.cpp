@@ -120,9 +120,26 @@ void HeldDraws::Preload(const std::function<std::vector<std::uint32_t>()>& types
     }
 }
 
+const KitPlacement& HeldDraws::RestingModel(std::uint32_t type) {
+    const auto& model = Model(type);
+    if (model && model->draws)
+        return *model;
+    static const auto standIn = [] {
+        KitPlacement part;
+        part.draws = Box();
+        part.position = {0.0, -kBoxHalf, 0.0}; // It stands on the ground.
+        return part;
+    }();
+    return standIn;
+}
+
 void HeldDraws::Lay(const world::GroundObjectStore& lying,
                     const glm::dvec3& eye,
-                    KitGroundDraws& ground) {
+                    KitGroundDraws& ground,
+                    const std::deque<world::GroundObject>& waiting) {
+    ground.SetWaiting(waiting, eye, kRange, [this](std::uint32_t type) -> const KitPlacement& {
+        return RestingModel(type);
+    });
     ground.ForgetFar(eye, 1.25 * kRange);
     std::vector<world::RegionKey> regions;
     for (const double x : {-kRange, kRange}) {
@@ -141,13 +158,7 @@ void HeldDraws::Lay(const world::GroundObjectStore& lying,
             if (glm::distance(at, eye) > kRange || ground.size() >= kMaxLying ||
                 ground.Tracked(item.id))
                 return;
-            const auto& model = Model(item.type);
-            KitPlacement found = model && model->draws ? *model : KitPlacement{};
-            if (!found.draws) {
-                found.draws = Box();
-                found.position = {0.0, -kBoxHalf, 0.0}; // It stands on the ground.
-            }
-            ground.TrackFound(item.id, found);
+            ground.TrackFound(item.id, RestingModel(item.type));
         });
     }
 }

@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -32,10 +33,12 @@ public:
     // before `ground` takes its snapshot.
     void Update(const std::vector<HeldPart>& held, KitGroundDraws& ground);
 
-    // Every item that lies near `eye` and that `ground` does not know yet, as after a load or in
-    // somebody else's world: with the model of its type, or as a plain box. Call it before
-    // `ground` takes its snapshot.
-    void Lay(const world::GroundObjectStore& lying, const glm::dvec3& eye, KitGroundDraws& ground);
+    // Nearby ground items and drops awaiting room use the same models and separate budgets.
+    // Call it before `ground` takes its snapshot.
+    void Lay(const world::GroundObjectStore& lying,
+             const glm::dvec3& eye,
+             KitGroundDraws& ground,
+             const std::deque<world::GroundObject>& waiting = {});
 
     // Reads the models of these types now, once per world, so that the first item of a type does
     // not stop the game. `types` may throw with the reason.
@@ -57,6 +60,7 @@ private:
         float yaw = 0.0f;
     };
     const std::optional<KitPlacement>& Model(std::uint32_t type);
+    const KitPlacement& RestingModel(std::uint32_t type);
     void Move();
 
     FindModel m_find;

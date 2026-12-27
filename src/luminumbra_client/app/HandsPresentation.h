@@ -33,7 +33,7 @@ public:
            const luminumbra::body::BodyProfile& profile,
            const KitGroundDraws& parts,
            float seconds = 0.0f);
-    // Held items, flights and nearby drops awaiting room on the ground. `own` is the body
+    // Held items and flights. `own` is the body
     // behind the camera, or empty when the camera is elsewhere. `own_hand` is where the own
     // body's hand socket is when it is drawn with a model; the own item is held there and not in
     // front of the camera.

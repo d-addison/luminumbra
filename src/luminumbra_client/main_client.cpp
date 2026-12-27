@@ -5212,7 +5212,10 @@ int main(int argc, char* argv[]) {
             g_localPlayer->Walking() ? std::optional(g_localPlayer->State().key) : std::nullopt;
         heldDraws.Update(hands.Held(*gameSession, own, *g_camera, g_app.hud.game->ownBody.Hand()),
                          kitGround);
-        heldDraws.Lay(gameSession->GetGroundObjects(), g_camera->Position, kitGround);
+        heldDraws.Lay(gameSession->GetGroundObjects(),
+                      g_camera->Position,
+                      kitGround,
+                      gameSession->WaitingDrops());
     };
     widgetServices["assets.kits"] = kitBrowser.Widget(worldAvailable);
     widgetServices["assets.models"] = {{}, [&](Developer::DeveloperFrameAdapter&) {

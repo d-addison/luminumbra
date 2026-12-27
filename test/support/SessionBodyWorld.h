@@ -13,6 +13,8 @@
 #include "luminumbra_common/game/SessionWorld.h"
 #include "luminumbra_common/world/CharacterOwner.h"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -140,6 +142,32 @@ inline bool AdvanceSession(GameSession& session,
         avatars[entry.avatar] = World::ProjectBodyAvatar(
             entry.avatar, session.BodyRoster().Find(entry.body)->ledger.state());
     return true;
+}
+
+// Give a fresh session a stack of waiting drops over a lower-id ground object. Fill the
+// ground store too so retries cannot free any departure slots before the next grab.
+inline void FillGroundAndQueue(GameSession& session,
+                               world::SessionPlayers& players,
+                               std::uint64_t first,
+                               std::size_t room) {
+    auto& ground = const_cast<world::GroundObjectStore&>(session.GetGroundObjects());
+    auto& ledger = const_cast<world::ActiveRegionLedger&>(session.GetActiveRegionLedger());
+    auto& actions = const_cast<world::SessionActions&>(players.actions());
+    std::string bytes;
+    actions.Capture(bytes);
+    ASSERT_NE(ground.find(first), nullptr);
+    auto item = *ground.find(first);
+    item.flags = world::GroundObject::kSettled;
+    for (std::size_t i = room; i < world::SessionActions::kMaxOutstanding; ++i) {
+        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+        world::SessionBytes::PutItem(bytes, item);
+    }
+    ASSERT_TRUE(actions.Restore(bytes));
+    do {
+        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+    } while (ground.insert(item));
+    ASSERT_EQ(session.GroundPickupRoom(), room);
+    ASSERT_TRUE(actions.ItemsFit(session));
 }
 
 // Everything that must not change when a record is refused.
