@@ -600,14 +600,23 @@ same skeleton: point `--source` at the new folder and, when that folder has no r
 
 #### Checking the clothes of a delivered model
 
-`python3 -I -B tools/assets/character_look_check.py <figure>.glb` plays every clip at 60 frames a
-second and fails when a coat or cape corner jumps. The limit comes from the limb under the cloth
-and from its free swing, never from the cloth's own movement. Joints that begin with `skirt_` or
-`hem_` are a coat and those that begin with `cape_` a cape. Each group needs vertices with
-at least half their weight on its joints and clips to sample. Without either group, the command
-needs explicit checks. It uses the mesh tagged `body_lod` 0 or a single standalone untagged
-mesh. It samples LINEAR and STEP keys, including morph weights, and reports unsupported
-interpolation or missing samples as errors.
+`python3 -I -B tools/assets/character_look_check.py --processor <asset_processor> <figure>.glb`
+plays every clip at 60 frames a second and fails when a coat or cape corner jumps. The limit comes
+from the limb under the cloth and from its free swing, never from the cloth's own movement. Joints
+that begin with `skirt_` or `hem_` are a coat and those that begin with `cape_` a cape. Each group
+needs vertices with at least half their weight on its joints and clips to sample. Without either
+group, the command needs explicit checks.
+
+The tool does not imitate the importer. It runs the real `asset_processor` (`--processor`) on a
+copy of the GLB in a temporary folder with `--skinned-morph`, reads the compiled `.lmesh` and
+`.lanim` files and samples them with the runtime's own float32 rules, kept in one module,
+`tools/assets/character_runtime.py`. Weights are therefore the importer's 255 units, morph weights
+the importer's bytes, and rotation keys are normalised and take the shorter arc as the runtime
+does. A file the importer refuses is an error of the tool. The copy keeps a sibling
+`<figure>.body_rig_source.json` from changing the result. It uses the mesh tagged `body_lod` 0 or a
+single standalone untagged mesh. The compiled geometry, the sampled matrices and the morph weights
+are counted against one array budget, clips are read without expanding their keys and sampled one
+at a time, and the measurements run in bounded batches.
 
 With `--parts <figure>.parts.json --checks tools/assets/character_looks/<race>.json` it also runs
 the limits kept for that figure: feet on the floor, limbs passing through the coat, spots showing

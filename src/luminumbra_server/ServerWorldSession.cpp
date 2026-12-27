@@ -378,12 +378,29 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
                                        const std::stop_token& stop) {
     if (!m_config.joins_session || m_booted || !m_session)
         return false;
+    struct RestoreRollback {
+        ServerWorldRunner& runner;
+        bool armed = true;
+        ~RestoreRollback() {
+            if (!armed)
+                return;
+            runner.m_session.reset();
+            runner.m_parts.reset();
+            runner.m_avatars.clear();
+            if (runner.m_config.body_plan)
+                runner.m_config.body_plan->owners.clear();
+            runner.m_streamingAnchors.clear();
+            runner.m_ownerOrigin = {};
+            runner.m_ownerAnchor = {};
+            runner.m_ownerStreamTick = 0;
+            runner.m_jobSystem.shutdown();
+        }
+    } rollback{*this};
     world::RuntimeCheckpointReport report;
     m_parts->restored = world::RuntimeCheckpoint::Restore(
         checkpoint, std::move(m_session), scratch_parent, report, stop);
     if (!m_parts->restored) {
         m_bootError = report.error;
-        m_jobSystem.shutdown();
         return false;
     }
     m_avatars = std::move(m_parts->restored->avatars());
@@ -403,6 +420,7 @@ bool ServerWorldRunner::RestoreSession(std::string_view checkpoint,
     m_session->SetOwnerContinuationAnchor(m_ownerOrigin, m_ownerAnchor, m_ownerStreamTick);
     m_session->GetWorldSystem()->debug_set_streaming_radius_cap(m_config.test_streaming_radius_cap);
     m_booted = true;
+    rollback.armed = false;
     return true;
 }
 

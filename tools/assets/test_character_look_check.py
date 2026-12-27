@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Tests of character_look_check.py on a small generated figure.
+"""Tests of character_look_check.py and character_runtime.py on a small generated figure.
 
 The figure is a stick of boxes with a coat, a cape and a crest. As generated it passes every
 check. Each `fault` below is one of the mistakes the checks exist for and must be caught by the
-check made for it, and by no other.
+check made for it, and by no other. Every figure is compiled by the real asset_processor
+(--processor), so the numbers the checks see are the ones the importer wrote.
+
+    python3 -I -B tools/assets/test_character_look_check.py --processor <asset_processor>
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import inspect
 import io
@@ -17,16 +21,22 @@ import os
 import struct
 import sys
 import tempfile
+import tracemalloc
 import unittest
+import weakref
 from pathlib import Path
+from unittest import mock
 
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
-import numpy as np  # noqa: E402
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import character_look_check as tool  # noqa: E402
+import character_look_check as tool
+import character_runtime as runtime
 
+PROCESSOR = Path(os.environ.get("ASSET_PROCESSOR", "asset_processor"))
+WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 RATE = 60
 # name: (parent, position in the rest pose)
 JOINTS = {
@@ -187,7 +197,7 @@ def write_figure(folder, fault="", edit=None):
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": data.nbytes})
         blob.extend(data.tobytes() + b"\0" * (-data.nbytes % 4))
         code = {"<f4": 5126, "<u2": 5123, "<u4": 5125}[kind]
-        count = data.size // tool.WIDTH[shape]
+        count = data.size // WIDTH[shape]
         accessors.append(
             {"bufferView": len(views) - 1, "componentType": code, "count": count, "type": shape}
         )
@@ -206,8 +216,12 @@ def write_figure(folder, fault="", edit=None):
             "POSITION": store(np.concatenate(points), "<f4", "VEC3"),
             "JOINTS_0": store(np.concatenate(ids), "<u2", "VEC4"),
             "WEIGHTS_0": store(np.concatenate(weights), "<f4", "VEC4"),
+            "NORMAL": store(np.tile([0, 0, 1.0], (start, 1)), "<f4", "VEC3"),
+            "TEXCOORD_0": store(np.zeros((start, 2)), "<f4", "VEC2"),
         },
         "indices": store(np.concatenate(triangles), "<u4", "SCALAR"),
+        # The importer's skinned-morph format has a morph target. This one moves nothing.
+        "targets": [{"POSITION": store(np.zeros((start, 3)), "<f4", "VEC3")}],
     }
     nodes = []
     for name, (parent, at) in JOINTS.items():
@@ -236,7 +250,7 @@ def write_figure(folder, fault="", edit=None):
         "asset": {"version": "2.0"},
         "nodes": nodes,
         "skins": [skin],
-        "meshes": [{"primitives": [primitive]}],
+        "meshes": [{"primitives": [primitive], "extras": {"targetNames": ["puff"]}, "weights": [0.7]}],
         "animations": animations,
         "accessors": accessors,
         "bufferViews": views,
@@ -250,8 +264,165 @@ def write_figure(folder, fault="", edit=None):
     data = struct.pack("<4sIIII", b"glTF", 2, size, len(text), 0x4E4F534A) + text
     glb, sidecar = Path(folder) / "figure.glb", Path(folder) / "figure.parts.json"
     glb.write_bytes(data + struct.pack("<II", len(blob), 0x004E4942) + blob)
-    sidecar.write_text(json.dumps({"schema": tool.PARTS_SCHEMA, "vertices": start, "parts": parts}))
+    sidecar.write_text(
+        json.dumps({"schema": tool.PARTS_SCHEMA, "vertices": start, "parts": parts}),
+        encoding="utf-8",
+    )
     return glb, sidecar
+
+
+
+
+def random_model(folder, seed):
+    """A random rig with random skinning, morph targets and clips, and what it should look like.
+    Returns the GLB and a function that evaluates the source in double precision."""
+    rng = np.random.default_rng(seed)
+    joints, count, targets = int(rng.integers(5, 9)), int(rng.integers(30, 70)), 2
+    parents = [-1] + [int(rng.integers(0, j)) for j in range(1, joints)]
+    names = [f"j{j}" for j in range(joints)]
+
+    def quat():
+        q = rng.normal(size=4)
+        return q / np.linalg.norm(q)
+
+    def rotation(q):
+        x, y, z, w = q
+        return np.array(
+            [
+                [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+            ]
+        )
+
+    def local(t, q):
+        m = np.eye(4)
+        m[:3, :3], m[:3, 3] = rotation(q), t
+        return m
+
+    rest_t = [rng.uniform(-0.4, 0.4, 3) for _ in range(joints)]
+    rest_q = [quat() for _ in range(joints)]
+    world = []
+    for j in range(joints):
+        m = local(rest_t[j], rest_q[j])
+        world.append(m if parents[j] < 0 else world[parents[j]] @ m)
+    inverse = np.array([np.linalg.inv(m) for m in world])
+
+    points = rng.uniform(-0.5, 0.5, (count, 3))
+    skin = np.array([rng.choice(joints, 4, replace=False) for _ in range(count)])
+    raw = rng.uniform(0.05, 1, (count, 4))
+    raw[rng.random(count) < 0.3, 2:] = 0  # some vertices have only two joints
+    skin_weights = raw / raw.sum(1, keepdims=True)
+    deltas = rng.uniform(-0.1, 0.1, (targets, count, 3))
+    default = rng.uniform(0, 1, targets)
+
+    # Each clip is {(joint, path): (times, values, interpolation)}.
+    def keys(path, n, wide=1.0):
+        if path == "rotation":
+            q = np.array([quat() for _ in range(n)])
+            return q
+        return rng.uniform(-wide, wide, (n, 3))
+
+    times = np.array([0, 0.2, 0.5, 0.9, 1.4])
+    walk = {
+        (0, "rotation"): (times, keys("rotation", 5), "LINEAR"),
+        (1, "translation"): (times, keys("translation", 5, 0.3), "LINEAR"),
+        (2, "rotation"): (times, keys("rotation", 5), "STEP"),
+        (3, "rotation"): (times, keys("rotation", 5), "LINEAR"),
+        (4, "translation"): (times, keys("translation", 5, 0.3), "CUBICSPLINE"),
+    }
+    cubic = rng.uniform(-0.3, 0.3, (5, 3, 3))
+    morph_times = np.array([0, 0.7, 1.4])
+    morph_keys = rng.uniform(0, 1, (3, targets))
+
+    def build(doc, store):
+        prim = doc["meshes"][0]["primitives"][0]
+        att = prim["attributes"]
+        att["POSITION"] = store(points, "<f4", "VEC3")
+        att["JOINTS_0"] = store(skin, "<u2", "VEC4")
+        att["WEIGHTS_0"] = store(skin_weights, "<f4", "VEC4")
+        att["NORMAL"] = store(np.tile([0, 0, 1.0], (count, 1)), "<f4", "VEC3")
+        att["TEXCOORD_0"] = store(np.zeros((count, 2)), "<f4", "VEC2")
+        prim["indices"] = store(np.arange(count - count % 3), "<u4", "SCALAR")
+        prim["targets"] = [{"POSITION": store(d, "<f4", "VEC3")} for d in deltas]
+        doc["meshes"][0]["extras"] = {"targetNames": ["a", "b"]}
+        doc["meshes"][0]["weights"] = default.tolist()
+        nodes = [{"name": n, "translation": rest_t[j].tolist(), "rotation": rest_q[j].tolist()}
+                 for j, n in enumerate(names)]  # fmt: skip
+        for j, p in enumerate(parents):
+            if p >= 0:
+                nodes[p].setdefault("children", []).append(j)
+        mesh_node = {"name": "figure", "mesh": 0, "skin": 0}
+        doc["nodes"] = [*nodes, mesh_node]
+        doc["skins"] = [
+            {
+                "joints": list(range(joints)),
+                "inverseBindMatrices": store(inverse.transpose(0, 2, 1), "<f4", "MAT4"),
+            }
+        ]
+        channels, samplers = [], []
+        for (joint, path), (at, values, kind) in walk.items():
+            output = cubic if kind == "CUBICSPLINE" else values
+            samplers.append(
+                {"input": store(at, "<f4", "SCALAR"), "output": store(output, "<f4",
+                 "VEC4" if path == "rotation" else "VEC3"), "interpolation": kind}
+            )  # fmt: skip
+            channels.append({"sampler": len(samplers) - 1, "target": {"node": joint, "path": path}})
+        samplers.append(
+            {"input": store(morph_times, "<f4", "SCALAR"), "output": store(morph_keys, "<f4", "SCALAR")}
+        )
+        channels.append({"sampler": len(samplers) - 1, "target": {"node": joints, "path": "weights"}})
+        doc["animations"] = [{"name": "walk", "channels": channels, "samplers": samplers}]
+
+    glb, _ = write_figure(folder, edit=build)
+
+    def pose(time):
+        """Skin matrices (joints, 4, 4) and morph weights in double precision at `time`."""
+        t, q = list(rest_t), list(rest_q)
+        for (joint, path), (at, values, kind) in walk.items():
+            i = min(max(np.searchsorted(at, time, side="right") - 1, 0), len(at) - 2)
+            u = np.clip((time - at[i]) / (at[i + 1] - at[i]), 0, 1)
+            if time >= at[-1]:
+                i, u = len(at) - 2, 1.0
+            if kind == "STEP":
+                value = values[i] if time < at[-1] else values[-1]
+            elif kind == "CUBICSPLINE":
+                span = at[i + 1] - at[i]
+                p0, p1 = cubic[i, 1], cubic[i + 1, 1]
+                m0, m1 = cubic[i, 2] * span, cubic[i + 1, 0] * span
+                h = (2 * u**3 - 3 * u**2 + 1, u**3 - 2 * u**2 + u, -2 * u**3 + 3 * u**2, u**3 - u**2)
+                value = h[0] * p0 + h[1] * m0 + h[2] * p1 + h[3] * m1
+            elif path == "rotation":
+                a, b = values[i], values[i + 1]
+                if a @ b < 0:
+                    b = -b
+                value = slerp_reference(a, b, u)
+            else:
+                value = (1 - u) * values[i] + u * values[i + 1]
+            if path == "rotation":
+                q[joint] = value
+            else:
+                t[joint] = value
+        global_m = []
+        for j in range(joints):
+            m = local(t[j], q[j] / np.linalg.norm(q[j]))
+            global_m.append(m if parents[j] < 0 else global_m[parents[j]] @ m)
+        i = min(max(np.searchsorted(morph_times, time, side="right") - 1, 0), len(morph_times) - 2)
+        u = np.clip((time - morph_times[i]) / (morph_times[i + 1] - morph_times[i]), 0, 1)
+        morph = (1 - u) * morph_keys[i] + u * morph_keys[i + 1]
+        return np.array([g @ inv for g, inv in zip(global_m, inverse, strict=True)]), morph
+
+    return glb, {"names": names, "points": points, "skin": skin, "weights": skin_weights,
+                 "deltas": deltas, "default": default, "pose": pose, "duration": 1.4}  # fmt: skip
+
+
+def slerp_reference(a, b, u):
+    """Spherical interpolation in double precision between unit quaternions with a.b >= 0."""
+    dot = min(float(a @ b), 1.0)
+    theta = math.acos(dot)
+    if theta < 1e-6:
+        return (1 - u) * a + u * b
+    return (math.sin((1 - u) * theta) * a + math.sin(u * theta) * b) / math.sin(theta)
 
 
 class CharacterLookCheck(unittest.TestCase):
@@ -263,13 +434,19 @@ class CharacterLookCheck(unittest.TestCase):
         self.write_checks(CHECKS)
 
     def write_checks(self, checks, schema=tool.LOOKS_SCHEMA):
-        self.checks.write_text(json.dumps({"schema": schema, "checks": checks}))
+        self.checks.write_text(json.dumps({"schema": schema, "checks": checks}), encoding="utf-8")
 
     def run_tool(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = tool.main([str(a) for a in args])
+            code = tool.main([str(a) for a in args] + ["--processor", str(PROCESSOR)])
         return code, out.getvalue() + err.getvalue()
+
+    def figure(self, glb):
+        """The figure as the importer compiled it. Its files are removed after the test."""
+        figure = tool.Figure(glb, PROCESSOR)
+        self.addCleanup(figure.close)
+        return figure
 
     def failed(self, fault):
         """The names of the checks that a fault turns red."""
@@ -306,24 +483,107 @@ class CharacterLookCheck(unittest.TestCase):
         code, text = self.run_tool(glb)
         self.assertEqual(code, 1, text)
 
-    def test_lod_zero_is_checked_even_when_a_coarser_mesh_comes_first(self):
-        def coarse_first(doc, store):
-            doc["meshes"][0]["extras"] = {"body_lod": 0}
-            triangle = {
-                "attributes": {
-                    "POSITION": store(np.eye(3), "<f4", "VEC3"),
-                    "JOINTS_0": store(np.zeros((3, 4)), "<u2", "VEC4"),
-                    "WEIGHTS_0": store([[1, 0, 0, 0]] * 3, "<f4", "VEC4"),
-                },
-                "indices": store([0, 1, 2], "<u2", "SCALAR"),
-            }
-            doc["meshes"].append({"extras": {"body_lod": 1}, "primitives": [triangle]})
-            doc["nodes"].insert(-1, {"name": "coarse", "mesh": 1, "skin": 0})
+    def test_the_importer_decides_what_a_figure_is_and_its_refusals_are_errors(self):
+        def edit_node(update):
+            return lambda doc, _: doc["nodes"][1].update(update)
 
-        glb, _ = write_figure(self.folder, "cape jumps", coarse_first)
+        for label, edit, message in (
+            ("no clip channels", lambda d, _: d["animations"][0]["channels"].clear(), "animation.empty"),
+            ("duplicate clip", lambda d, _: d["animations"][1].update(name="idle"), "animation.name"),
+            ("coarse mesh only", lambda d, _: d["meshes"][0]["extras"].update(body_lod=1), "skin.lod"),
+            ("hierarchy cycle", lambda d, _: d["nodes"][1].setdefault("children", []).append(0), "glTF"),
+            ("two parents", lambda d, _: d["nodes"][0]["children"].append(NAMES.index("shin_l")), "glTF"),
+            ("null animation", lambda d, _: d["animations"].append(None), "glTF"),
+            ("huge translation", lambda d, _: d["nodes"][0].update(translation=[1e100, 0, 0]), "skin.transform"),
+            ("null mesh extras", lambda d, _: d["meshes"][0].update(extras=None), "morph.metadata"),
+            ("bad view bounds", lambda d, _: d["bufferViews"][0].update(byteLength=4), "mesh.accessor"),
+            ("negative view", lambda d, _: d["accessors"][0].update(bufferView=-1), "mesh.accessor"),
+            ("zero bind rotation", edit_node({"rotation": [0, 0, 0, 0]}), "skin.rotation"),
+            ("unit-less bind rotation", edit_node({"rotation": [0, 2, 0, 0]}), "skin.rotation"),
+        ):  # fmt: skip
+            with self.subTest(label):
+                glb, _ = write_figure(self.folder, edit=edit)
+                code, text = self.run_tool(glb)
+                self.assertEqual(code, 2, text)
+                self.assertIn("asset_processor refused", text)
+                self.assertIn(message, text)
+
+        no_morph = write_figure(self.folder, edit=lambda d, _: d["meshes"][0].pop("extras"))[0]
+        code, text = self.run_tool(no_morph)
+        self.assertEqual(code, 2, text)
+        self.assertIn("asset_processor refused", text)
+
+    def test_step_keys_and_ancestor_matrices_are_the_importers_to_judge(self):
+        def step_key(bad_quat):
+            def edit(doc, store):
+                walk = doc["animations"][1]
+                walk["samplers"][0] = {
+                    "input": store([0.0, 1.0], "<f4", "SCALAR"),
+                    "output": store([bad_quat, [0.0, 0.0, 0.0, 1.0]], "<f4", "VEC4"),
+                    "interpolation": "STEP",
+                }
+
+            return edit
+
+        def ancestor_matrix(matrix):
+            def edit(doc, _):
+                node = {"name": "rig_root", "matrix": matrix.T.ravel().tolist(), "children": [0]}
+                doc["nodes"].append(node)
+
+            return edit
+
+        non_affine, singular, sheared = np.eye(4), np.eye(4), np.eye(4)
+        non_affine[3, 3] = 2.0
+        singular[0, 0] = 0.0
+        sheared[0, 1] = 0.5
+        for label, edit, message in (
+            ("STEP zero quaternion", step_key([0.0, 0.0, 0.0, 0.0]), "animation.keys"),
+            ("STEP non-unit quaternion", step_key([0.0, 2.0, 0.0, 0.0]), "animation.keys"),
+            ("non-affine matrix", ancestor_matrix(non_affine), "skin.transform"),
+            ("singular matrix", ancestor_matrix(singular), "skin.transform"),
+            ("sheared matrix", ancestor_matrix(sheared), "skin.shear"),
+        ):
+            with self.subTest(label):
+                glb, _ = write_figure(self.folder, edit=edit)
+                code, text = self.run_tool(glb)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+        glb, _ = write_figure(self.folder, edit=step_key(turned(np.array([45.0]))[0].tolist()))
+        figure = self.figure(glb)
+        palette, _ = figure.sample("walk", 4)
+        # Halfway to the identity key the cape must still have the full 45-degree turn.
+        c = math.sqrt(0.5)
+        rot = figure.matrices(palette, NAMES.index("cape_back"))[2, :3, :3]
+        np.testing.assert_allclose(rot, [[1, 0, 0], [0, c, c], [0, -c, c]], atol=1e-6)
+
+    def test_a_figure_is_compiled_on_a_copy_so_no_neighbouring_rig_source_changes_it(self):
+        glb, _ = write_figure(self.folder)
+        (self.folder / "figure.body_rig_source.json").write_text("{}", encoding="utf-8")
         code, text = self.run_tool(glb)
-        self.assertEqual(code, 1, text)
-        self.assertIn("FAIL walk cape", text)
+        self.assertEqual(code, 0, text)
+        self.assertTrue((self.folder / "figure.body_rig_source.json").is_file())
+        self.assertEqual(sorted(p.name for p in self.folder.glob("figure.*lmesh")), [])
+
+    def test_a_processor_named_relative_to_the_callers_folder_is_found(self):
+        glb, _ = write_figure(self.folder)
+        folder, name = PROCESSOR.absolute().parent, PROCESSOR.name
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder)
+        with mock.patch.dict(globals(), PROCESSOR=Path(name)):
+            code, text = self.run_tool(glb)
+        self.assertEqual(code, 0, text)
+
+    def test_a_missing_or_silent_processor_is_an_error_and_not_a_pass(self):
+        glb, _ = write_figure(self.folder)
+        for processor, message in (
+            (self.folder / "absent", "is not a file"),
+            (Path(sys.executable), f"{Path(sys.executable).name} refused"),
+        ):
+            with self.subTest(processor.name), mock.patch.dict(globals(), PROCESSOR=processor):
+                code, text = self.run_tool(glb)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
 
     def test_a_matrix_on_a_joint_ancestor_moves_the_feet_below_the_floor(self):
         def sink(doc, _):
@@ -349,12 +609,111 @@ class CharacterLookCheck(unittest.TestCase):
             }
 
         glb, _ = write_figure(self.folder, edit=turn)
-        matrices, _ = tool.Figure(glb).sample("walk", 4)
-        rotation = matrices[1, NAMES.index("cape_back"), :3, :3]
+        figure = self.figure(glb)
+        palette, _ = figure.sample("walk", 4)
+        rotation = figure.matrices(palette, NAMES.index("cape_back"))[1, :3, :3]
         c = math.cos(math.pi / 6)
         np.testing.assert_allclose(rotation, [[1, 0, 0], [0, c, 0.5], [0, -0.5, c]], atol=1e-6)
 
-    def test_a_morph_can_make_the_cloth_jump_without_moving_any_joint(self):
+    def test_the_arc_is_chosen_by_the_runtimes_float_dot_and_not_by_an_exact_one(self):
+        # The two keys are a quarter turn apart. In float32 their dot product is exactly 0, as the
+        # runtime computes it, so b is not flipped. In exact arithmetic it is -5e-9, which flips b
+        # and turns the midpoint by about 180 degrees.
+        a = np.array([0.5, 0.5, 0.5, 0.5], np.float32)
+        b = np.array([0.70710677, -1e-8, -0.70710677, 0], np.float32)
+        self.assertLess(float(a.astype(float) @ b.astype(float)), 0)
+
+        def arc(doc, store):
+            walk = doc["animations"][1]
+            walk["samplers"][0] = {
+                "input": store([0, 1], "<f4", "SCALAR"),
+                "output": store([a, b], "<f4", "VEC4"),
+                "interpolation": "LINEAR",
+            }
+
+        glb, _ = write_figure(self.folder, edit=arc)
+        figure = self.figure(glb)
+        palette, _ = figure.sample("walk", 4)
+        turn = figure.matrices(palette, NAMES.index("cape_back"))[2, :3, :3]
+
+        def matrix(q):
+            x, y, z, w = q / np.linalg.norm(q)
+            return np.array(
+                [
+                    [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                    [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                    [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+                ]
+            )
+
+        a, b = a.astype(float), b.astype(float)
+        np.testing.assert_allclose(turn, matrix(a + b), atol=1e-6)  # not flipped: dot is 0
+        self.assertGreater(np.abs(turn - matrix(a - b)).max(), 1.0)
+
+    def test_weights_are_the_importers_255_units_and_decide_the_ground_check(self):
+        # Two joints that move 25 cm apart carry a vertex 9.5 mm below the floor with equal weights.
+        # In exact weights it stays at -9.5 mm and passes the 1 cm limit. The importer cuts the
+        # weights into 255 units, 128 and 127, which moves it to -10.48 mm: the game shows a fail.
+        reference, _ = write_figure(self.folder)
+        base = self.figure(reference)
+        count = len(base.points)
+
+        def pin(doc, store):
+            prim = doc["meshes"][0]["primitives"][0]
+            att = prim["attributes"]
+            at = np.array([[0, -0.0095, 0.3], [0.05, -0.0095, 0.3], [0, -0.0095, 0.35]])
+            front, back = NAMES.index("skirt_front"), NAMES.index("skirt_back")
+            att["POSITION"] = store(np.vstack([base.points, at]), "<f4", "VEC3")
+            att["JOINTS_0"] = store(
+                np.vstack([base.skin_joints, np.tile([front, back, 0, 0], (3, 1))]), "<u2", "VEC4"
+            )
+            att["WEIGHTS_0"] = store(
+                np.vstack([base.skin_weights, np.tile([0.5, 0.5, 0, 0], (3, 1))]), "<f4", "VEC4"
+            )
+            att["NORMAL"] = store(np.tile([0, 0, 1.0], (count + 3, 1)), "<f4", "VEC3")
+            att["TEXCOORD_0"] = store(np.zeros((count + 3, 2)), "<f4", "VEC2")
+            prim["targets"] = [{"POSITION": store(np.zeros((count + 3, 3)), "<f4", "VEC3")}]
+            prim["indices"] = store(
+                np.concatenate([base.triangles.ravel(), [count, count + 1, count + 2]]),
+                "<u4",
+                "SCALAR",
+            )
+            idle = doc["animations"][0]
+            for joint, dy in (("skirt_front", -0.25), ("skirt_back", 0.25)):
+                rest = np.subtract(JOINTS[joint][1], JOINTS["hips"][1])
+                target = {"node": NAMES.index(joint), "path": "translation"}
+                idle["channels"].append({"sampler": len(idle["samplers"]), "target": target})
+                idle["samplers"].append(
+                    {
+                        "input": store([0, 1 / RATE], "<f4", "SCALAR"),
+                        "output": store([rest + [0, dy, 0]] * 2, "<f4", "VEC3"),
+                    }
+                )
+
+        glb, parts = write_figure(self.folder, edit=pin)
+        sidecar = json.loads(parts.read_text(encoding="utf-8"))
+        sidecar["parts"].append(["pin", count, 3])
+        sidecar["vertices"] += 3
+        parts.write_text(json.dumps(sidecar), encoding="utf-8")
+        figure = self.figure(glb)
+        units = np.rint(figure.skin_weights[count] * 255)
+        np.testing.assert_array_equal(units[:2], [128, 127])
+        palette, morphs = figure.sample("idle", 1)
+        low = figure.skinned(palette, morphs)[0, count:, 1]
+        np.testing.assert_allclose(low, -0.0095 - 0.25 / 255, atol=2e-6)
+        self.assertLess(low.max(), -0.01)
+        self.write_checks([CHECKS[0]])
+        code, text = self.run_tool(glb, "--parts", parts, "--checks", self.checks)
+        self.assertEqual(code, 1, text)
+        self.assertIn("FAIL floor: lowest point between -1.0 and", text)
+
+    def test_the_morph_default_is_the_importers_byte_and_a_morph_can_make_cloth_jump(self):
+        glb, _ = write_figure(self.folder)
+        _, defaults = self.figure(glb).sample("walk", 1)
+        # 0.7 is converted to float32 first: 0.699999988 * 255 + 0.5 is 178.9999, which is 178.
+        # An exact 0.7 would round to 179.
+        self.assertEqual(defaults[0, 0], 178)
+
         def jump(doc, store):
             mesh = doc["meshes"][0]
             primitive = mesh["primitives"][0]
@@ -375,9 +734,9 @@ class CharacterLookCheck(unittest.TestCase):
             )
 
         glb, _ = write_figure(self.folder, edit=jump)
-        figure = tool.Figure(glb)
+        figure = self.figure(glb)
         _, defaults = figure.sample("walk", 1)
-        self.assertAlmostEqual(defaults[0, 0], 128 / 255)
+        self.assertEqual(defaults[0, 0], 128)
         code, text = self.run_tool(glb)
         self.assertEqual(code, 1, text)
         self.assertIn("FAIL idle coat", text)
@@ -400,18 +759,10 @@ class CharacterLookCheck(unittest.TestCase):
             for node in doc["nodes"]:
                 node.pop("name", None)
 
-        def cubic(doc, _):
-            doc["animations"][0]["samplers"][0]["interpolation"] = "CUBICSPLINE"
-
         for fault, edit, message in (
             ("", no_cloth, "no coat or cape"),
-            ("", cubic, "unsupported CUBICSPLINE"),
             ("unweighted cape", None, "no vertices"),
             ("", lambda d, _: d.pop("animations"), "no clips"),
-            ("", lambda d, _: d["animations"][0]["channels"].clear(), "no duration"),
-            ("", lambda d, _: d["animations"][1].update(name="idle"), "duplicate clip"),
-            ("", lambda d, _: d["meshes"][0].update(extras={"body_lod": 1}), "LOD0"),
-            ("", lambda d, _: d["nodes"].append(d["nodes"][-1]), "LOD0"),
         ):
             with self.subTest(message):
                 glb, _ = write_figure(self.folder, fault, edit)
@@ -440,14 +791,448 @@ class CharacterLookCheck(unittest.TestCase):
                 self.assertEqual(code, 2, text)
                 self.assertIn(message, text)
         self.write_checks(CHECKS)
-        sidecar = json.loads(parts.read_text())
+        sidecar = json.loads(parts.read_text(encoding="utf-8"))
         sidecar["vertices"] += 1
-        parts.write_text(json.dumps(sidecar))
+        parts.write_text(json.dumps(sidecar), encoding="utf-8")
         code, text = self.run_tool(*args)
         self.assertEqual(code, 2, text)
         self.assertIn("another export", text)
         glb.write_bytes(b"not a model")
         self.assertEqual(self.run_tool(glb)[0], 2)
+
+    def test_every_empty_view_or_sample_guard_is_an_error(self):
+        glb, parts = write_figure(self.folder)
+        figure = self.figure(glb)
+        args = (glb, "--parts", parts, "--checks", self.checks)
+
+        # islands: hidden blade is completely occluded by head from view 0.
+        hidden_glb, hidden_parts = write_figure(self.folder, "hidden blade")
+        self.write_checks([CHECKS[2] | {"cover": ["blade"], "frames": 1, "views": [0]}])
+        code, text = self.run_tool(hidden_glb, "--parts", hidden_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no cover visible", text)
+
+        # visible_share: blade on the head is off-frame when framed around foot.
+        self.write_checks([CHECKS[3] | {"parts": ["blade"], "around": ["foot"], "views": [0]}])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no part to measure", text)
+
+        # bare_band (no triangles in band): foot sits far below the band under coat top.
+        self.write_checks([CHECKS[6] | {"parts": ["foot"], "frames": 1}])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no triangles to measure in the band", text)
+
+        # bare_band (no cover or band visible in view): camera framed on head misses coat and leg.
+        self.write_checks([CHECKS[6] | {"around": ["head"], "frames": 1}])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no cover or band visible", text)
+
+        def crest_at(positions):
+            def edit(doc, store):
+                sidecar = json.loads(parts.read_text(encoding="utf-8"))
+                start, count = next((s, c) for name, s, c in sidecar["parts"] if name == "crest")
+                prim = doc["meshes"][0]["primitives"][0]
+                pos = figure.points.copy()
+                pos[start : start + count] = positions[0]
+                for i, value in positions[1].items():
+                    pos[start + i] = value
+                prim["attributes"]["POSITION"] = store(pos, "<f4", "VEC3")
+
+            return edit
+
+        # outline (completely occluded): collapse crest inside the opaque head box.
+        buried_glb, buried_parts = write_figure(self.folder, edit=crest_at(([0.0, 1.56, 0.0], {})))
+        self.write_checks([CHECKS[4]])
+        code, text = self.run_tool(buried_glb, "--parts", buried_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no outline to measure", text)
+
+        # outline (too narrow to span an angular bin): one sub-pixel crest sliver outside head.
+        sliver = crest_at(([0.0, 1.56, 0.09], {1: [0.0, 1.5602, 0.09], 2: [0.0, 1.56, 0.0902]}))
+        sliver_glb, sliver_parts = write_figure(self.folder, edit=sliver)
+        self.write_checks([CHECKS[4]])
+        code, text = self.run_tool(sliver_glb, "--parts", sliver_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no outline to measure", text)
+
+        # folds: a part with only one isolated triangle has no shared edges to measure.
+        def isolated_triangle(doc, store):
+            prim = doc["meshes"][0]["primitives"][0]
+            att = prim["attributes"]
+            n = len(figure.points)
+            extra_pos = np.array([[0.0, 1.5, 0.3], [0.05, 1.5, 0.3], [0.0, 1.55, 0.3]], float)
+            extra_jnt = np.tile([NAMES.index("chest"), 0, 0, 0], (3, 1))
+            extra_wgt = np.tile([1.0, 0.0, 0.0, 0.0], (3, 1))
+            att["POSITION"] = store(np.vstack([figure.points, extra_pos]), "<f4", "VEC3")
+            att["JOINTS_0"] = store(np.vstack([figure.skin_joints, extra_jnt]), "<u2", "VEC4")
+            att["WEIGHTS_0"] = store(np.vstack([figure.skin_weights, extra_wgt]), "<f4", "VEC4")
+            att["NORMAL"] = store(np.tile([0, 0, 1.0], (n + 3, 1)), "<f4", "VEC3")
+            att["TEXCOORD_0"] = store(np.zeros((n + 3, 2)), "<f4", "VEC2")
+            prim["targets"] = [{"POSITION": store(np.zeros((n + 3, 3)), "<f4", "VEC3")}]
+            prim["indices"] = store(
+                np.vstack([figure.triangles, [[n, n + 1, n + 2]]]).ravel(), "<u4", "SCALAR"
+            )
+
+        chip_glb, chip_parts = write_figure(self.folder, edit=isolated_triangle)
+        chip_sidecar = json.loads(chip_parts.read_text(encoding="utf-8"))
+        chip_sidecar["parts"].append(["chip", chip_sidecar["vertices"], 3])
+        chip_sidecar["vertices"] += 3
+        chip_parts.write_text(json.dumps(chip_sidecar), encoding="utf-8")
+        self.write_checks([CHECKS[5] | {"parts": ["chip"]}])
+        code, text = self.run_tool(chip_glb, "--parts", chip_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("no shared edges", text)
+
+    def test_compiled_geometry_is_charged_to_the_array_budget_and_limited(self):
+        glb, _ = write_figure(self.folder)
+        figure = self.figure(glb)
+        used = figure.geometry.used
+        # Points, joints, weights, triangles, inverse matrices and the morph targets, at 8 bytes.
+        joints = len(NAMES)
+        parts = (
+            figure.points.size, figure.skin_joints.size, figure.skin_weights.size,
+            figure.triangles.size, 16 * joints, figure.deltas.size,
+        )  # fmt: skip
+        self.assertEqual(used, 8 * sum(parts))
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", used):
+            self.figure(glb)
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", used - 1):
+            with self.assertRaisesRegex(tool.CheckError, "array budget"):
+                tool.Figure(glb, PROCESSOR)
+        for field, count in (
+            ("MAX_VERTICES", len(figure.points)),
+            ("MAX_INDICES", figure.triangles.size),
+        ):
+            with self.subTest(field=field):
+                with mock.patch.object(tool, field, count):
+                    self.figure(glb)
+                with mock.patch.object(tool, field, count - 1):
+                    with self.assertRaisesRegex(tool.CheckError, "LOD0 geometry limit"):
+                        tool.Figure(glb, PROCESSOR)
+        with mock.patch.object(tool, "MAX_COMPILED_BYTES", 64):
+            with self.assertRaisesRegex(tool.CheckError, "exceeds"):
+                tool.Figure(glb, PROCESSOR)
+
+    def test_the_compiled_file_is_not_kept_after_the_figure_is_read(self):
+        glb, _ = write_figure(self.folder)
+        files = []
+        read_file = runtime.read_file
+
+        def spy(path, limit):
+            data = read_file(path, limit)
+            files.append((Path(path).suffix, weakref.ref(data)))
+            return data
+
+        with mock.patch.object(runtime, "read_file", spy):
+            figure = self.figure(glb)
+            figure.sample("walk", 4)
+        self.assertEqual([suffix for suffix, _ in files], [".lmesh", ".lanim"])
+        self.assertIsNone(files[0][1](), "the mesh file is still in memory")
+        self.assertIsNotNone(files[1][1](), "the clip being sampled is the one kept")
+        figure.close()
+        self.assertFalse(Path(figure.work.name).exists())
+
+    def test_batched_measurements_keep_depth_order_crossings_and_peak_frame(self):
+        points = np.array([[1, 1], [3, 1], [1, 3]] * 3)
+        triangles = np.arange(9).reshape(3, 3)
+        depth = np.repeat([1.0, 1.0, 0.0], 3)
+        sheet = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0.2, 0.2, -1], [0.2, 0.2, 1]])
+        edges = np.array([[3, 4], [0, 1], [4, 3]])
+        sizes = []
+        real = tool.batches
+
+        def spy(indices, samples_per_item):
+            for batch in real(indices, samples_per_item):
+                sizes.append((len(indices), len(batch)))
+                yield batch
+
+        with mock.patch.object(tool, "MAX_BATCH_SAMPLES", 2), mock.patch.object(tool, "batches", spy):
+            self.assertEqual(tool.drawn(points, depth, triangles, 5)[1, 1], 1)
+            drawn_sizes, sizes[:] = list(sizes), []
+            self.assertEqual(tool.crossings(sheet, edges, np.array([[0, 1, 2]])), 2)
+        # Three triangles are drawn one at a time: no batch holds more than the limit allows.
+        self.assertEqual(drawn_sizes, [(3, 1)] * 3)
+        # Three edges cross-checked against one triangle in batches of two samples at most.
+        self.assertGreater(len(sizes), 1)
+        self.assertEqual(max(length for _, length in sizes), 2)
+        self.assertEqual(sum(length for _, length in sizes), 3)
+
+        glb, _ = write_figure(self.folder, "coat corner jumps")
+        figure = self.figure(glb)
+        expected = tool.cloth_movement(figure)
+        self.assertTrue(any(not row["ok"] and row["frame"] > 0 for row in expected))
+        with mock.patch.object(tool, "MAX_BATCH_SAMPLES", 100 * RATE), mock.patch.object(
+            figure, "skinned", wraps=figure.skinned
+        ) as skinned:
+            self.assertEqual(tool.cloth_movement(figure), expected)
+            self.assertEqual(max(len(call.args[2]) for call in skinned.call_args_list), 100)
+            self.assertGreater(len(skinned.call_args_list), 6, "every clip needs several batches")
+
+    def test_every_clip_is_sampled_with_the_previous_one_released(self):
+        glb, parts = write_figure(self.folder)
+        figure = self.figure(glb)
+        seen = []
+        sample = figure.sample
+
+        def spy(*args, **kwargs):
+            self.assertEqual([ref() for ref in seen if ref() is not None], [], "kept a palette")
+            result = sample(*args, **kwargs)
+            seen.append(weakref.ref(result[0]))
+            return result
+
+        with mock.patch.object(figure, "sample", spy):
+            rows = tool.cloth_movement(figure)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([ref() for ref in seen], [None] * 3)
+
+        # The pose cache keeps the skinned vertices of a pose and not the palette they came from.
+        seen.clear()
+        looks = tool.Looks(figure, tool.read_json(parts, "parts"))
+        with mock.patch.object(figure, "sample", spy):
+            looks.pose("idle", 1)
+            looks.pose("walk", 2)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual([ref() for ref in seen], [None] * 2)
+
+    def test_a_clip_is_read_without_expanding_its_keys(self):
+        glb, _ = write_figure(self.folder)
+        figure = self.figure(glb)
+        keys, frames = 1_000_000, 60
+        hips = int(figure.skeleton.joints["hash"][0])
+        head = struct.pack("<4sIIf", runtime.LANM_MAGIC, 3, 1, 1.0)
+        track = struct.pack("<5I", hips, 1, keys, 4, runtime.LINEAR)
+        at = np.linspace(0, 1, keys, dtype="<f4")
+        values = np.tile(np.array([0, 0, 0, 1], "<f4"), (keys, 1))
+        big = Path(figure.work.name) / "figure.big.lanim"
+        big.write_bytes(head + track + at.tobytes() + values.tobytes())
+        figure.clips["big"] = big
+        del at, values
+        size = big.stat().st_size
+        self.assertEqual(size, 36 + 20 * keys)
+        tracemalloc.start()
+        try:
+            palette, _ = figure.sample("big", frames)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(palette.shape, (frames, len(NAMES), 16))
+        # The file's bytes once and a small palette. Keys held as float64 would be 1.6 times the
+        # file again, and the square of every key another 0.4.
+        self.assertLess(peak, size + 2**21)
+        # Its bytes are charged to the budget before they are read.
+        used = figure.geometry.used + size + 8 * frames * 2 * len(NAMES) * 16 + 8 * frames
+        figure.loaded = None
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", used):
+            figure.sample("big", frames)
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", used - 1):
+            with self.assertRaisesRegex(tool.CheckError, "array budget"):
+                figure.sample("big", frames)
+
+    def test_pose_cache_counts_distinct_poses_before_sampling(self):
+        glb, parts = write_figure(self.folder)
+        figure = self.figure(glb)
+        looks = tool.Looks(figure, tool.read_json(parts, "parts"))
+        # One pose plus the clip and the temporary matrices fits. Two cached poses alone do not.
+        extra = figure.clips["idle"].stat().st_size + 8 * 2 * len(NAMES) * 16 + 8
+        self.assertLess(extra, figure.points.nbytes)
+        limit = figure.geometry.used + figure.points.nbytes + extra
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", limit):
+            pose = looks.pose("idle", 1)
+            self.assertIs(looks.pose("idle", 1), pose)
+            with mock.patch.object(figure, "sample", wraps=figure.sample) as sample:
+                with self.assertRaisesRegex(tool.CheckError, "pose cache.*array budget"):
+                    looks.pose("crouch", 1)
+                sample.assert_not_called()
+        with mock.patch.object(tool, "MAX_SKINNED_SAMPLES", len(figure.points)):
+            with self.assertRaisesRegex(tool.CheckError, "too many skinned"):
+                looks.pose("crouch", 1)
+        self.assertEqual(looks.pose("crouch", 1).shape, pose.shape)
+
+    def test_matrix_budget_is_checked_before_sampling(self):
+        glb, _ = write_figure(self.folder)
+        figure = self.figure(glb)
+        matrices = 8 * 2 * len(NAMES) * 16 * 2  # world and joint matrices of two frames
+        morphs = 8 * 2
+        before = figure.geometry.used + figure.clips["idle"].stat().st_size
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", before + matrices + morphs):
+            figure.sample("idle", 2)
+        for limit, message in (
+            (before + matrices + morphs - 1, "morph weights.*array budget"),
+            (before + matrices - 1, "matrices.*array budget"),
+            (before - 1, "clip 'idle'.*array budget"),
+        ):
+            with self.subTest(message), mock.patch.object(tool, "MAX_ARRAY_BYTES", limit):
+                with self.assertRaisesRegex(tool.CheckError, message):
+                    figure.sample("idle", 2)
+
+    def test_out_of_range_json_numbers_are_cli_errors(self):
+        huge = 10**400
+        glb, _ = write_figure(
+            self.folder, edit=lambda d, _: d["nodes"][0].update(translation=[huge, 0, 0])
+        )
+        code, text = self.run_tool(glb)
+        self.assertEqual(code, 2, text)
+        self.assertIn("JSON numbers must be finite", text)
+
+        glb, parts = write_figure(self.folder, "sinks into the floor")
+        args = (glb, "--parts", parts, "--checks", self.checks)
+        self.write_checks([CHECKS[0]])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 1, text)
+        self.assertIn("FAIL floor", text)
+        for check, token, message in (
+            (CHECKS[0] | {"below_cm": "number"}, "1e999", "JSON numbers must be finite"),
+            (CHECKS[2] | {"views": ["number"]}, str(huge), "JSON numbers must be finite"),
+            (CHECKS[0] | {"above_cm": "number"}, "true", "above_cm must be a finite number"),
+            (CHECKS[0] | {"above_cm": "number"}, "[5]", "above_cm must be a finite number"),
+        ):
+            with self.subTest(token=token):
+                self.write_checks([check])
+                raw = self.checks.read_text(encoding="utf-8").replace('"number"', token)
+                self.checks.write_text(raw, encoding="utf-8")
+                code, text = self.run_tool(*args)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+    def test_oversized_checks_file_is_refused_with_admissible_parts(self):
+        glb, parts = write_figure(self.folder)
+        limit = parts.stat().st_size
+        self.assertGreater(self.checks.stat().st_size, limit)
+        with mock.patch.object(tool, "MAX_JSON_BYTES", limit):
+            code, text = self.run_tool(glb, "--parts", parts, "--checks", self.checks)
+            self.assertEqual(code, 2, text)
+            self.assertIn(f"{self.checks} exceeds the JSON size limit", text)
+
+    def test_untrusted_glb_and_json_inputs_are_refused_cleanly(self):
+        glb, parts = write_figure(self.folder)
+        args = (glb, "--parts", parts, "--checks", self.checks)
+
+        # File size bounds on the GLB, its embedded document and --parts.
+        with mock.patch.object(tool, "MAX_GLB_BYTES", 64):
+            code, text = self.run_tool(glb)
+            self.assertEqual(code, 2, text)
+            self.assertIn("size limit", text)
+        with mock.patch.object(tool, "MAX_GLB_JSON_BYTES", 64):
+            code, text = self.run_tool(glb)
+            self.assertEqual(code, 2, text)
+            self.assertIn("GLB JSON size limit", text)
+        with mock.patch.object(tool, "MAX_JSON_BYTES", 32):
+            code, text = self.run_tool(*args)
+            self.assertEqual(code, 2, text)
+            self.assertIn(f"{parts} exceeds the JSON size limit", text)
+
+        # Malformed GLB container headers and chunks.
+        raw_glb = glb.read_bytes()
+        json_len = struct.unpack_from("<I", raw_glb, 12)[0]
+        for label, payload, message in (
+            ("version", raw_glb[:4] + struct.pack("<I", 1) + raw_glb[8:], "unsupported GLB version"),
+            (
+                "header length",
+                raw_glb[:8] + struct.pack("<I", len(raw_glb) + 4) + raw_glb[12:],
+                "GLB header length",
+            ),
+            (
+                "chunk 0 type",
+                raw_glb[:16] + struct.pack("<I", 0x004E4942) + raw_glb[20:],
+                "JSON chunk",
+            ),
+            (
+                "truncated chunk",
+                raw_glb[:8] + struct.pack("<I", 20 + json_len) + raw_glb[12 : 20 + json_len - 4],
+                "truncated",
+            ),
+        ):
+            with self.subTest(label):
+                bad_path = self.folder / "bad.glb"
+                bad_path.write_bytes(payload)
+                code, text = self.run_tool(bad_path)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+        # Untrusted --parts and --checks JSON shapes, deep nesting, and excessive frames.
+        good_glb, good_parts = write_figure(self.folder)
+        self.write_checks([CHECKS[0] | {"frames": tool.MAX_FRAMES + 1}])
+        code, text = self.run_tool(good_glb, "--parts", good_parts, "--checks", self.checks)
+        self.assertEqual(code, 2, text)
+        self.assertIn("exceeds the limit", text)
+
+        for label, bad_parts, bad_checks, message in (
+            ("parts array", "[]", None, "JSON object"),
+            (
+                "negative part range",
+                json.dumps({"schema": tool.PARTS_SCHEMA, "vertices": 1, "parts": [["a", -1, 1]]}),
+                None,
+                "invalid part range",
+            ),
+            ("checks array", None, "[]", "JSON object"),
+            (
+                "null check item",
+                None,
+                json.dumps({"schema": tool.LOOKS_SCHEMA, "checks": [None]}),
+                "JSON objects",
+            ),
+            ("deeply nested json", '{"a":' * 10000 + "0" + "}" * 10000, None, "nested too deeply"),
+            (
+                "non-finite json constant",
+                None,
+                '{"schema": "luminumbra.character_looks.v1", "checks": [{"kind": "ground", "clip": "idle", "frames": 1, "below_cm": NaN, "above_cm": 1}]}',
+                "invalid JSON constant",
+            ),
+        ):
+            with self.subTest(label):
+                p = self.folder / "u_parts.json"
+                c = self.folder / "u_checks.json"
+                p.write_text(
+                    bad_parts if bad_parts is not None else good_parts.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                c.write_text(
+                    bad_checks
+                    if bad_checks is not None
+                    else json.dumps({"schema": tool.LOOKS_SCHEMA, "checks": CHECKS[:1]}),
+                    encoding="utf-8",
+                )
+                code, text = self.run_tool(good_glb, "--parts", p, "--checks", c)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+    def test_only_interpolated_rotations_are_normalized(self):
+        cape = NAMES.index("cape_back")
+
+        def rotations(doc, store):
+            doc["nodes"][cape]["rotation"] = [1.00004, 0, 0, 0]
+            walk = doc["animations"][1]
+            walk["samplers"][0] = {
+                "input": store([0, 0.25, 0.75], "<f4", "SCALAR"),
+                "output": store([[0, 0, 0, 1], [1.0004, 0, 0, 0], [0, 0, 0, 1]], "<f4", "VEC4"),
+                "interpolation": "STEP",
+            }
+            walk["samplers"][1] = {
+                "input": store([0, 0.5], "<f4", "SCALAR"),
+                "output": store([[1.0004, 0, 0, 0]] * 2, "<f4", "VEC4"),
+                "interpolation": "LINEAR",
+            }
+
+        def copied(x):
+            # MatrixFromJointPose multiplies the stored float32 components without rescaling.
+            x = np.float32(x)
+            scale = np.float32(1) - np.float32(2) * (x * x)
+            return np.diag([1, scale, scale]).astype(float)
+
+        glb, _ = write_figure(self.folder, edit=rotations)
+        figure = self.figure(glb)
+        idle, _ = figure.sample("idle", 1)
+        np.testing.assert_array_equal(figure.matrices(idle, cape)[0, :3, :3], copied(1.00004))
+        walk, _ = figure.sample("walk", 4)
+        np.testing.assert_array_equal(figure.matrices(walk, cape)[2, :3, :3], copied(1.0004))
+        linear = figure.matrices(walk, NAMES.index("skirt_front"))[:, :3, :3]
+        for frame in (0, 2, 3):
+            np.testing.assert_array_equal(linear[frame], copied(1.0004))
+        np.testing.assert_array_equal(linear[1], np.diag([1.0, -1, -1]))
 
     def test_the_shipped_limits_have_all_arguments_and_keep_their_sample_counts(self):
         common = [
@@ -500,5 +1285,96 @@ class CharacterLookCheck(unittest.TestCase):
                     self.assertCountEqual(samples, expected[race])
 
 
+class CharacterRuntime(unittest.TestCase):
+    """What the compiled files hold and what the game makes of them, on random rigs."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+
+    def test_the_compiled_mesh_is_the_source_with_weights_cut_into_255_units(self):
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                glb, source = random_model(self.folder, seed)
+                figure = tool.Figure(glb, PROCESSOR)
+                self.addCleanup(figure.close)
+                np.testing.assert_array_equal(figure.points, source["points"].astype(np.float32))
+                np.testing.assert_array_equal(figure.deltas, source["deltas"].astype(np.float32))
+                self.assertEqual(figure.names, source["names"])
+                want = np.floor(source["default"].astype(np.float32).astype(float) * 255 + 0.5)
+                np.testing.assert_array_equal(figure.skeleton.defaults, want)
+                units = np.rint(figure.skin_weights * 255)
+                np.testing.assert_array_equal(units.sum(1), 255)
+                for v in range(len(units)):
+                    got = {figure.names[j]: u for j, u in zip(figure.skin_joints[v], units[v]) if u}
+                    exact = {
+                        source["names"][j]: 255 * w
+                        for j, w in zip(source["skin"][v], source["weights"][v])
+                        if w
+                    }
+                    self.assertEqual(got.keys(), exact.keys())
+                    for name, unit in got.items():
+                        self.assertLess(abs(unit - exact[name]), 1, (v, name))
+                    # The largest remainder: whoever gets the extra unit had the largest fraction.
+                    gained = [n for n in got if got[n] > exact[n]]
+                    lost = [n for n in got if got[n] < exact[n]]
+                    for g in gained:
+                        for n in lost:
+                            self.assertGreaterEqual(exact[g] % 1, exact[n] % 1 - 1e-9)
+
+    def test_sampled_clips_follow_the_source_in_the_games_float32_arithmetic(self):
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                glb, source = random_model(self.folder, seed)
+                figure = tool.Figure(glb, PROCESSOR)
+                self.addCleanup(figure.close)
+                frames = 23
+                times = runtime.frame_times(figure.clip("walk", tool.ArrayBudget()).duration, frames)
+                palette, morphs = figure.sample("walk", frames)
+                self.assertEqual(palette.dtype, np.float32)
+                self.assertEqual(morphs.dtype, np.uint8)
+                self.assertAlmostEqual(float(times[-1]), source["duration"], delta=source["duration"])
+                for f, time in enumerate(times):
+                    skin, morph = source["pose"](float(time))
+                    for j in range(len(source["names"])):
+                        np.testing.assert_allclose(
+                            figure.matrices(palette, j)[f], skin[j], atol=3e-5, err_msg=(f, j)
+                        )
+                    np.testing.assert_allclose(morphs[f], np.floor(morph * 255 + 0.5), atol=1)
+                # The skinned vertices, with the weights the importer wrote.
+                skinned = figure.skinned(palette, morphs)
+                for f in (0, 7, 22):
+                    skin, _ = source["pose"](float(times[f]))
+                    base = source["points"].astype(np.float32).astype(float)
+                    for t in range(len(morphs[f])):
+                        base = base + morphs[f][t] / 255 * source["deltas"][t].astype(np.float32)
+                    homogeneous = np.c_[base, np.ones(len(base))]
+                    out = np.zeros_like(base)
+                    for k in range(4):
+                        names = [figure.names[j] for j in figure.skin_joints[:, k]]
+                        matrix = np.array([skin[source["names"].index(n)] for n in names])
+                        out += figure.skin_weights[:, k : k + 1] * np.einsum(
+                            "vij,vj->vi", matrix, homogeneous
+                        )[:, :3]
+                    np.testing.assert_allclose(skinned[f], out, atol=5e-5)
+
+    def test_the_deterministic_sine_and_arctangent_follow_the_math_library(self):
+        rng = np.random.default_rng(7)
+        x = rng.uniform(-8, 8, 100_000).astype(np.float32)
+        y, z = (rng.uniform(-1, 1, 100_000).astype(np.float32) for _ in range(2))
+        sine = runtime.det_sin(x).astype(float) - np.sin(x.astype(float))
+        angle = runtime.det_atan2(y, z).astype(float) - np.arctan2(y.astype(float), z.astype(float))
+        self.assertLess(np.abs(sine).max(), 1.5e-6)
+        self.assertLess(np.abs(angle).max(), 3e-6)
+        # The ordering of the polynomial is part of the rules: a wrong coefficient is far larger.
+        self.assertEqual(runtime.det_sin(np.float32(0)), 0)
+        self.assertEqual(runtime.det_atan2(np.float32(0), np.float32(1)), 0)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--processor", type=Path, required=True)
+    options, rest = parser.parse_known_args()
+    PROCESSOR = options.processor
+    unittest.main(argv=[sys.argv[0], *rest])

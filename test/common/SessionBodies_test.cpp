@@ -4,12 +4,16 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/body/BodyOwners.h"
+#include "luminumbra_common/core/Log.h"
+#include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 
 #include <gtest/gtest.h>
+#include <spdlog/sinks/ostream_sink.h>
 
 #include <functional>
+#include <sstream>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -371,6 +375,34 @@ TEST_F(SessionBodiesTest, OnlySelectableOrLegacyCharactersCanArrive) {
     ASSERT_NE(players.roster().Find(2), nullptr);
     EXPECT_TRUE(players.roster().Find(1)->character.empty());
     EXPECT_EQ(players.roster().Find(2)->character, "lowhead");
+}
+
+TEST_F(SessionBodiesTest, RefusedLockedCharacterLogsTheRefusalReason) {
+    std::vector<std::string> errors;
+    players.SetRaces(luminumbra::game::LoadRaceBodies(LUMINUMBRA_SOURCE_ROOT, errors));
+    ASSERT_TRUE(errors.empty());
+    std::ostringstream messages;
+    const std::shared_ptr<spdlog::sinks::sink> sink =
+        std::make_shared<spdlog::sinks::ostream_sink_mt>(messages);
+    const auto dispatcher = Log::GetDispatcherSink();
+    struct SinkGuard {
+        std::shared_ptr<LogDispatcherSink> owner;
+        std::shared_ptr<spdlog::sinks::sink> target;
+        ~SinkGuard() {
+            owner->Detach(target);
+        }
+    } guard{dispatcher, sink};
+    dispatcher->Attach(sink);
+
+    const SessionSpawn spawn{.body = SessionBodyKey(2), .anchor = Place(1), .character = "ilo"};
+    const auto record =
+        Next({{Kind::Activate, 2, 1, Luminumbra::World::EncodeSessionSpawn(spawn)}});
+    EXPECT_FALSE(players.Apply(*session, avatars, record));
+    const auto logged = messages.str();
+    EXPECT_NE(logged.find("Session players refused at tick 1:"), std::string::npos) << logged;
+    EXPECT_NE(logged.find("Player 2 has race 'ilo', which is not selectable in this world."),
+              std::string::npos)
+        << logged;
 }
 
 TEST_F(SessionBodiesTest, ACheckpointCannotGiveAPlayerALockedRace) {

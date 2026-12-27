@@ -6250,8 +6250,10 @@ if(_vl_python)
         COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_ground_textures.py)
     set_tests_properties(GroundTextureGenerator PROPERTIES LABELS "tools" TIMEOUT 300)
     # A generated figure with one clothing fault at a time: each must turn its own check red.
+    # The checker measures what the real importer wrote, so the test needs asset_processor.
     add_test(NAME CharacterLookCheck
-        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_character_look_check.py)
+        COMMAND "${_vl_python}" -I -B ${CMAKE_SOURCE_DIR}/tools/assets/test_character_look_check.py
+            --processor "$<TARGET_FILE:asset_processor>")
     set_tests_properties(CharacterLookCheck PROPERTIES LABELS "tools" TIMEOUT 300
         ENVIRONMENT "OPENBLAS_NUM_THREADS=1")
     add_test(NAME CaptureRepetition
