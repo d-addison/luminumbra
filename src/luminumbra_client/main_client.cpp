@@ -135,7 +135,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/simulation/RegionObservation.h"
 #include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h" // Aether-field sampling.
-#include "luminumbra_common/systems/FarmingSystem.h" //  MakePlantFromSpecies + SpeciesRegistry
+#include "luminumbra_common/systems/FarmingSystem.h"     //  MakePlantFromSpecies + SpeciesRegistry
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h" //  phenotype/genome
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -1929,7 +1929,7 @@ int main(int argc, char* argv[]) {
     }
     const ScenarioRunnerFactory scenario_runner_factory = GetScenarioRunnerFactory();
     const auto flight = Luminumbra::Client::AdmitProfileFlight(scenario_runner_factory, argc, argv);
-    if (flight.refused) {
+    if (flight.refused && !HasCommandLineOption(argc, argv, "--traversal")) {
         LUMINUMBRA_CORE_ERROR("--profile-fly requires the QA client");
         return 6;
     }
@@ -5836,10 +5836,12 @@ int main(int argc, char* argv[]) {
     // The local scene survives visits. Each scene owns its own interpolated figures.
     Luminumbra::Server::SessionScratch resident_files;
     Luminumbra::Client::App::PlayerStandIns local_residents, visited_residents;
-    for (auto* figures : {&local_residents, &visited_residents}) {
-        std::string error;
-        if (!figures->Prepare(resident_files.path, error))
-            LUMINUMBRA_CORE_WARN("Resident stand-in unavailable: {}", error);
+    if (!benchmark_v4) {
+        for (auto* figures : {&local_residents, &visited_residents}) {
+            std::string error;
+            if (!figures->Prepare(resident_files.path, error))
+                LUMINUMBRA_CORE_WARN("Resident stand-in unavailable: {}", error);
+        }
     }
     auto resident_revision = gameSession->WorldRevision();
     // The body that the player's own race draws for itself, in its own world and in a visited one.
@@ -6517,17 +6519,17 @@ int main(int argc, char* argv[]) {
         g_app.foragers = {};
         gameSession.Visit(*together->world());
         // Every tick, because several can arrive in one frame and none may be missed.
-        gameSession->SetBodyTickHooks(
-            {.before = {},
-             .after =
-                 [&, visited = together->world()](std::uint64_t) {
-                     const auto* own = together->body()->Body();
-                     if (gameSession.visiting() && own)
-                         Luminumbra::Client::HearOtherPlayers(visited->BodyRoster(),
-                                                            own->ledger.state().key,
-                                                            g_app.audio.remoteBodies);
-                 },
-             .reads_plants_only = true});
+        gameSession->SetBodyTickHooks({.before = {},
+                                       .after =
+                                           [&, visited = together->world()](std::uint64_t) {
+                                               const auto* own = together->body()->Body();
+                                               if (gameSession.visiting() && own)
+                                                   Luminumbra::Client::HearOtherPlayers(
+                                                       visited->BodyRoster(),
+                                                       own->ledger.state().key,
+                                                       g_app.audio.remoteBodies);
+                                           },
+                                       .reads_plants_only = true});
         finish_world_entry(true);
         entry_water_prepared = true; // The host's water arrived with the world.
         SetGameState(window, gameStateManager, GameState::WORLD_LOADING);

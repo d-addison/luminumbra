@@ -1085,8 +1085,6 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         }
         if (m_scatter_built && sig == m_last_scatter_sig && !m_foliage_build_backlog &&
             !visibility_changed) {
-            if (collect_attribution)
-                m_rebuild_attribution.reasons = 0u;
             signature_timer.stop();
             // Evidence can be explicitly enabled after an ordinary build. Hash
             // the retained uploaded inputs without changing that build's data.

@@ -174,7 +174,7 @@ TEST_F(RhiVulkanPlantGrowth, MatchesTheReferenceAtEveryProgressAndEndsWhereTheSc
 
     // The first plant has start places (rounded to halves, as the client packs them). The
     // third has none and grows out of its root.
-    const std::array<float, 8> order{0.f, .3f, .7f, 1.f, .1f, .5f, .9f, 1.f};
+    const auto order = std::to_array<float>({0.f, .3f, .7f, 1.f, .1f, .5f, .9f, 1.f});
     const std::array<glm::vec3, 4> starts{
         {{.3f, -.2f, .9f}, {-.6f, .4f, .1f}, {1.1f, .7f, -.3f}, {0.f, -1.3f, .5f}}};
     std::vector<std::uint32_t> words;

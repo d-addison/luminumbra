@@ -294,8 +294,8 @@ BankSearch FindBank(const Systems::SHIELD_WorldSystem& world,
         // Out from the water: the nearest dry, level place with river water within reach.
         for (int ring = 1; ring <= static_cast<int>(rule.search_m); ++ring) {
             for (int side = 0; side < 8; ++side) {
-                static constexpr std::array<std::array<int, 2>, 8> kAround{
-                    {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}}};
+                static constexpr auto kAround = std::to_array<std::array<int, 2>>(
+                    {{0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}});
                 const float x =
                     static_cast<float>(px + kAround[static_cast<std::size_t>(side)][0] * ring) +
                     0.5f;

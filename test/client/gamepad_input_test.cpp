@@ -284,6 +284,11 @@ TEST(GamepadBindingsTest, SeedDropRequiresFreshYAndAnExclusiveChord) {
     auto conflict = rig.pad.Bindings();
     conflict.Bind(InputAction::Pack, GamepadButton::Y, GamepadButton::RightBumper);
     rig.pad.SetBindings(conflict);
+    // SetBindings quarantines already-held buttons; release and re-press the modifier.
+    rig.backend.Release(GamepadButton::RightBumper);
+    rig.Poll();
+    rig.backend.Press(GamepadButton::RightBumper);
+    rig.Poll();
     rig.backend.Press(GamepadButton::Y);
     const auto frame = rig.Poll();
     EXPECT_TRUE(Pressed(frame, InputAction::Pack));
@@ -291,11 +296,14 @@ TEST(GamepadBindingsTest, SeedDropRequiresFreshYAndAnExclusiveChord) {
     EXPECT_FALSE(Held(frame, InputAction::FarmDropSeed));
 
     rig.backend.Release(GamepadButton::Y);
+    rig.backend.Release(GamepadButton::RightBumper);
     rig.Poll();
     conflict = rig.pad.Bindings();
     conflict.Bind(InputAction::Pack, GamepadButton::RightBumper, GamepadButton::Y);
     rig.pad.SetBindings(conflict);
     rig.backend.Press(GamepadButton::Y);
+    rig.Poll();
+    rig.backend.Press(GamepadButton::RightBumper);
     const auto reversed = rig.Poll();
     EXPECT_TRUE(Held(reversed, InputAction::Pack));
     EXPECT_FALSE(Pressed(reversed, InputAction::FarmDropSeed));

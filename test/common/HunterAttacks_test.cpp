@@ -55,8 +55,8 @@ using Luminumbra::World::PlayerAvatar;
 
 // The session registry hands out positions read-only. Moving one announces the change.
 void MoveTo(SessionRegistry& registry, entt::entity entity, const Vec3& at) {
-    registry.patch<Comp::TransformComponent>(
-        entity, [&](auto& transform) { transform.position = at; });
+    registry.patch<Comp::TransformComponent>(entity,
+                                             [&](auto& transform) { transform.position = at; });
 }
 using Luminumbra::World::SessionBodyKey;
 using Stage = Comp::CreatureThreatStage;
@@ -1243,7 +1243,8 @@ TEST_F(HunterAttacksTest, APostInsideStrikeRangeRequiresASidestepBeforeWindUp) {
     ASSERT_TRUE(In(hunter, Stage::Close));
     EXPECT_GT(std::abs(ThreatOf(hunter)->go_x), 0.5f);
     ASSERT_TRUE(Until([&] { return In(hunter, Stage::WindUp); }, static_cast<int>(kT.stuck_ticks)));
-    EXPECT_GT(std::abs(feet.x - kX), post.half_extents.x);
+    const auto& moved = session->GetRegistry().get<Comp::TransformComponent>(hunter).position;
+    EXPECT_GT(std::abs(moved.x - kX), post.half_extents.x);
 }
 
 TEST_F(HunterAttacksTest, AWalkableCeilingAndALowLedgeAllowForwardProgress) {
@@ -1268,11 +1269,12 @@ TEST_F(HunterAttacksTest, AWalkableCeilingAndALowLedgeAllowForwardProgress) {
     }
     // Low ceilings that clear 0.7 m but cannot accommodate the 2.6 m capsule block straight
     // progress.
+    std::uint64_t elapsed = 1;
     for (const float height : {2.4f, 1.0f, 0.9f}) {
         SCOPED_TRACE(height);
         slab.center = feet + Vec3(0, height, 0.3f);
         ASSERT_TRUE(physics->register_collision_solid(slab));
-        ASSERT_NO_FATAL_FAILURE(DecideNext());
+        ASSERT_NO_FATAL_FAILURE(DecideNext(elapsed++));
         ASSERT_TRUE(In(hunter, Stage::Close));
         EXPECT_LE(ThreatOf(hunter)->go_z, 0.0f);
         physics->remove_collision_solid(slab.key);
@@ -1558,6 +1560,24 @@ TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
         std::string error;
         return session->ProbeBodySpawn(Support::StandingEye(*session, x, z), error);
     };
+    const auto clear_sight = [&](float x, float z, float hx, float hz) {
+        if (std::abs(world->WaterLevelAt(x, z) - world->WaterLevelAt(hx, hz)) > 0.1f)
+            return false;
+        const float gy = world->GetTerrainHeightAt(x, z);
+        const float hgy = world->GetTerrainHeightAt(hx, hz);
+        if (std::abs(gy - hgy) >= 2.5f)
+            return false;
+        const float py = gy + 1.0f;
+        const float hy = hgy + 0.7f;
+        for (int step = 1; step < 10; ++step) {
+            const float t = static_cast<float>(step) / 10.0f;
+            const float sx = x + (hx - x) * t;
+            const float sz = z + (hz - z) * t;
+            if (world->GetTerrainHeightAt(sx, sz) >= py + (hy - py) * t - 0.1f)
+                return false;
+        }
+        return true;
+    };
     constexpr std::array<std::array<float, 2>, 4> kSides{{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
     std::optional<std::array<float, 4>> found; // x, z of the person, x, z of the hunter
     float deepest = 0.0f;
@@ -1569,12 +1589,15 @@ TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
             if (water > -0.1f || water < -3.0f)
                 continue;
             for (const auto [dx, dz] : kSides)
-                for (const float away : {6.0f, 8.0f, 10.0f})
-                    if (!found && deep(x + dx * away, z + dz * away)) {
+                for (const float away : {6.0f, 8.0f, 10.0f}) {
+                    const float hx = x + dx * away;
+                    const float hz = z + dz * away;
+                    if (!found && deep(hx, hz) && clear_sight(x, z, hx, hz)) {
                         ++shores;
                         if (fits(x, z))
-                            found = {x, z, x + dx * away, z + dz * away};
+                            found = {x, z, hx, hz};
                     }
+                }
         }
     if (!found)
         FAIL() << "this world has no such place: " << shores << " shores, " << deepest << " m deep";
@@ -1583,7 +1606,13 @@ TEST_F(HunterAttacksTest, DeepWaterStopsAHunterAndItGivesUp) {
                  << x << ' ' << z << " from " << from_x << ' ' << from_z << ", water " << wet(x, z)
                  << ", heights " << world->GetTerrainHeightAt(x, z) << ' '
                  << world->GetTerrainHeightAt(from_x, from_z));
+    ASSERT_TRUE(session->SetHostSimulationAnchors(std::array{Vec3{kX, 0, kZ}, Vec3{x, 0, z}}));
     ASSERT_NO_FATAL_FAILURE(Join(2, x, z));
+    {
+        auto& reg = session->GetRegistry();
+        const auto wild = reg.view<Comp::CreatureComponent>();
+        reg.destroy(wild.begin(), wild.end());
+    }
     ASSERT_NO_FATAL_FAILURE(Weaken(2, kFullHealth / 4));
     const auto before = Health(2).health;
     const auto hunter = Hunter("gloomstalker", from_x, from_z, 1.0f);
@@ -1959,8 +1988,8 @@ TEST_F(HunterAttacksTest, BlockedSightHasAFixedBudgetAndEveryHunterGetsATurn) {
     ASSERT_TRUE(registry.view<Threat>().empty());
     // Make the last candidate visible. A fixed prefix would never consider it.
     const auto visible = hunters.back();
-    registry.patch<Comp::TransformComponent>(visible,
-                                             [&](auto& transform) { transform.position.z = kZ + 4; });
+    registry.patch<Comp::TransformComponent>(
+        visible, [&](auto& transform) { transform.position.z = kZ + 4; });
     for (int i = 0; i < 3; ++i) {
         ASSERT_TRUE(Tick());
         EXPECT_LE(session->Hunters()->notice_queries(), kT.notice_queries);
@@ -2079,6 +2108,7 @@ TEST_F(HunterAttacksTest, TwoCreaturesTargetingOneAvatarKeepAUniqueEncodableWait
     auto& second_threat = registry.emplace<Threat>(second);
     second_threat.stage = Stage::WindUp;
     second_threat.since = session->GetSimulationTickCount() + 1 - params.windup_ticks;
+    second_threat.chase_tick = second_threat.since;
     second_threat.seen_tick = session->GetSimulationTickCount();
     second_threat.target = Key(1).id;
     second_threat.target_generation = Key(1).generation;
@@ -2121,6 +2151,7 @@ TEST_F(HunterAttacksTest, TwoCreaturesTargetingOneAvatarKeepAUniqueEncodableWait
         auto& third_threat = registry.get_or_emplace<Threat>(third);
         third_threat.stage = Stage::Recover;
         third_threat.since = tick;
+        third_threat.chase_tick = tick;
         third_threat.until = tick + params.recover_ticks;
         third_threat.seen_tick = tick;
         third_threat.target = Key(1).id;

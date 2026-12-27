@@ -1700,7 +1700,7 @@ TEST_F(FoliageRebuildTest, FinishedGroundSamplesRefreshOutsideGrassRangeAndDirty
 
         // Grass rebuild skips the out-of-range column; plant consumer still gets freshly masked
         // samples without causing a spurious grass rebuild while still outside grass range.
-        Rebuild(pass, chunks, 4, outside_grass);
+        RebuildAttributed(pass, chunks, 4, outside_grass);
         Rendering::FoliageGroundVersion wet_version;
         const auto* wet_samples = pass.finished_ground_samples(chunks.front(), wet_version);
         ASSERT_NE(wet_samples, nullptr);
@@ -1776,7 +1776,7 @@ TEST_F(FoliageRebuildTest, ConflictingDuplicateColumnsAreOrderIndependentAcrossR
         pass_a.update_ground_mesh(1, {0, 0, 0}, flat, {0, 2, 3, 0, 3, 1});
         pass_b.update_ground_mesh(1, {0, 0, 0}, flat, {0, 2, 3, 0, 3, 1});
 
-        Rebuild(pass_a, dry_first, 1);
+        RebuildAttributed(pass_a, dry_first, 1);
         Rebuild(pass_b, wet_first, 1);
         const auto records_a = Records(pass_a, gpu);
         const auto records_b = Records(pass_b, gpu);

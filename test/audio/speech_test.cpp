@@ -505,7 +505,7 @@ TEST(SpeechCaptions, OnlyTheRightLocaleWithinTheLimitsIsAccepted) {
     EXPECT_FALSE(ParseVoiceCaptions("not json", "xx"));
 }
 
-// ---- Mask runtime filter (slice 9): the numbers of a VoiceMaskFilter reach the audio as stated.
+// ---- Mask runtime filter: the numbers of a VoiceMaskFilter reach the audio as stated.
 
 namespace {
 

@@ -409,7 +409,7 @@ Vec MultiContactEscapeDirection(std::span<const ActiveContact> hits,
                 candidate = -candidate;
             return candidate;
         }
-        // Rank-3 enclosed contacts: choose the canonical axis minimizing exit distance.
+        // Full-rank enclosed contacts: choose the canonical axis minimizing exit distance.
         constexpr std::array<Vec, 6> kAxes{
             Vec{0, 1, 0}, Vec{1, 0, 0}, Vec{-1, 0, 0}, Vec{0, 0, 1}, Vec{0, 0, -1}, Vec{0, -1, 0}};
         Vec best_axis = kAxes[0];
@@ -440,7 +440,7 @@ Vec MultiContactEscapeDirection(std::span<const ActiveContact> hits,
         return best_axis;
     }
 
-    // Rank-1 opposing normals along one axis.
+    // Single-axis opposing normals along one direction.
     Vec best_col = cols[0];
     for (std::size_t i = 1; i < 3; ++i)
         if (Squared(cols[i]) > Squared(best_col))

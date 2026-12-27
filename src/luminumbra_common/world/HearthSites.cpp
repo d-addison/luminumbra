@@ -1,5 +1,6 @@
 #include "HearthSites.h"
 
+#include "../core/JsonCompare.h"
 #include "../game/StrictItemJson.h"
 #include "../systems/SHIELD_WorldSystem.h"
 #include "GameSession.h"
@@ -19,8 +20,8 @@ using Json = nlohmann::json;
 
 constexpr std::size_t kMaxRulesBytes = 4096;
 // Eight directions around a point, scanned for water.
-constexpr std::array<std::array<int, 2>, 8> kDirections{
-    {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}}};
+constexpr auto kDirections = std::to_array<std::array<int, 2>>(
+    {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}});
 // Water shows when its surface lies this far over the ground.
 constexpr float kWaterDepthM = 0.05f;
 // The slope is read over this distance.
@@ -33,7 +34,7 @@ struct Field {
 };
 // The woodpile of a hearth is the one limit on `logs`; Hearths::Place refuses more.
 constexpr auto kMostLogs = static_cast<std::uint32_t>(kWoodpileLogs);
-constexpr std::array<Field, 10> kFields{{
+constexpr auto kFields = std::to_array<Field>({
     {"min_distance_from_start_m", &HearthSiteRules::minDistanceFromStartM, 0, 1000},
     {"search_radius_m", &HearthSiteRules::searchRadiusM, 1, 1000},
     {"grid_step_m", &HearthSiteRules::gridStepM, 1, 64},
@@ -44,7 +45,7 @@ constexpr std::array<Field, 10> kFields{{
     {"bank_max_height_cm", &HearthSiteRules::bankMaxHeightCm, 1, 5000},
     {"max_slope_per_mille", &HearthSiteRules::maxSlopePerMille, 0, 2000},
     {"logs", &HearthSiteRules::logs, 1, kMostLogs},
-}};
+});
 
 bool Wet(const HearthTerrain& terrain, float x, float z) {
     return terrain.WaterLevelAt(x, z) > terrain.HeightAt(x, z) + kWaterDepthM;
@@ -117,7 +118,7 @@ bool HearthSiteRules::Parse(std::string_view bytes, HearthSiteRules& out, std::s
             throw std::invalid_argument("hearth site rules are too large");
         const auto document = luminumbra::game::detail::ParseUniqueKeys(bytes);
         if (!document.is_object() || !document.contains("schema") ||
-            !document.at("schema").is_string() || document.at("schema") != kSchema)
+            !Core::JsonEquals(document.at("schema"), kSchema))
             throw std::invalid_argument("unknown hearth site schema");
         if (document.size() != kFields.size() + 1)
             throw std::invalid_argument("hearth site rules have a missing or unknown key");

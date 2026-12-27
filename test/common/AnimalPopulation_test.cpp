@@ -675,9 +675,79 @@ TEST(AnimalPopulation, BirthsInBothTiersKeepOwnershipTierAndParent) {
                         &lives.lifespan_min_ticks,
                         &lives.lifespan_max_ticks})
         *ticks /= kCompression;
+    lives.courtship_ticks = 10;
     const auto ecology = ShippedEcology();
     Wildlife wildlife("default", 1337, 1);
     ASSERT_TRUE(wildlife.Policy().Bounds());
+    // Open the regions and leave room in the near region (0, 0) with one mature pair of a
+    // following species on valid ground so real-tick mating is exercised alongside distant steps.
+    for (int i = 0; i < 8; ++i)
+        wildlife.StepBoth(lives, ecology);
+    {
+        auto& r = wildlife.registry;
+        std::map<std::uint16_t, std::vector<entt::entity>> by_species;
+        std::vector<entt::entity> near_all;
+        for (const auto e : r.view<C::CreatureComponent,
+                                   C::CreatureRegionComponent,
+                                   C::CreatureGenomeComponent>()) {
+            const auto& owner = r.get<C::CreatureRegionComponent>(e);
+            if (owner.owner_x == 0 && owner.owner_z == 0)
+                near_all.push_back(e);
+            if (A::DecompIsDead(r, e))
+                continue;
+            const auto& c = r.get<C::CreatureComponent>(e);
+            const auto* kind = wildlife.Species().Find(c.species_id);
+            if (!c.is_predator && kind && kind->growth && kind->growth->follow_m)
+                by_species[c.species_id].push_back(e);
+        }
+        entt::entity mother = entt::null, father = entt::null;
+        Vec3 home{};
+        const auto ground = wildlife.BirthGround(lives);
+        for (const auto& [sp, list] : by_species) {
+            if (list.size() < 2)
+                continue;
+            for (float x = 32.0f; x <= 480.0f && mother == entt::null; x += 8.0f) {
+                for (float z = 32.0f; z <= 480.0f && mother == entt::null; z += 8.0f) {
+                    const float dx = x - 256.0f, dz = z - 256.0f;
+                    float y = 0.0f;
+                    if (dx * dx + dz * dz < 240.0f * 240.0f &&
+                        ground(sp, x + 0.5f, z + lives.spawn_radius, y)) {
+                        mother = list[0];
+                        father = list[1];
+                        home = {x, y, z};
+                    }
+                }
+            }
+            if (mother != entt::null)
+                break;
+        }
+        for (const auto e : near_all) {
+            if (e != mother && e != father)
+                r.destroy(e);
+        }
+        ASSERT_TRUE(mother != entt::null);
+        ASSERT_TRUE(father != entt::null);
+        r.get<C::TransformComponent>(mother).position = home;
+        r.get<C::TransformComponent>(father).position = home + Vec3(1.0f, 0.0f, 0.0f);
+        for (const auto& [e, female] :
+             std::array{std::pair{mother, true}, std::pair{father, false}}) {
+            auto& owner = r.get<C::CreatureRegionComponent>(e);
+            owner.owner_x = 0;
+            owner.owner_z = 0;
+            auto& g = r.get<C::CreatureGenomeComponent>(e);
+            g.female = female;
+            g.age_ticks = lives.lifespan_max_ticks / 2;
+            g.reproduce_cooldown = 0;
+            r.get<C::CreatureComponent>(e).hunger = 0.0f;
+            r.get<C::CreatureComponent>(e).stamina = 1.0f;
+            r.get<C::CreatureCoarseComponent>(e).tier = C::CreatureTier::Full;
+            r.emplace_or_replace<C::CreaturePhysicsComponent>(e);
+            if (auto* m = r.try_get<C::MortalComponent>(e)) {
+                m->age_ticks = lives.lifespan_max_ticks / 2;
+                m->lifespan_ticks = lives.lifespan_max_ticks;
+            }
+        }
+    }
     std::set<entt::entity> known;
     std::size_t real = 0, distant = 0, followed_real = 0, followed_distant = 0;
     for (int step = 0; step < 6000 && (!followed_real || !followed_distant); ++step) {
@@ -685,6 +755,10 @@ TEST(AnimalPopulation, BirthsInBothTiersKeepOwnershipTierAndParent) {
         auto& r = wildlife.registry;
         for (const auto e : r.view<C::CreatureComponent, A::ReproductionBorn>()) {
             if (!known.insert(e).second)
+                continue;
+            // Mortal founders carry ReproductionBorn so their carcasses free capacity on death,
+            // but only offspring (generation > 0) are births with a parent.
+            if (r.get<C::CreatureGenomeComponent>(e).generation == 0)
                 continue;
             const bool real_tick = wildlife.adopted.contains(e);
             ++(real_tick ? real : distant);

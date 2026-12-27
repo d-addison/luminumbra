@@ -50,7 +50,7 @@ bool process_gltf_checked(const std::string& input_path, const std::string& outp
 namespace Luminumbra::BodyKitFixture {
 void WriteActionSources(const std::filesystem::path& dir, bool helper);
 void WriteTiltedActionSources(const std::filesystem::path& dir, int axis);
-}
+} // namespace Luminumbra::BodyKitFixture
 
 namespace {
 
@@ -2063,8 +2063,8 @@ TEST_F(CharacterActions, ChecksScaledFinalHandAndArticulatedTipAfterGameplayMask
     gait.tracks.push_back(parent);
     EXPECT_FALSE(ActionAccuracy(skeleton, row, candidate, 2, {&gait, 1}));
 
-    // Independent gait phases: compression error occurs ONLY at action time 0.0 while
-    // movement scaling spikes to 2x at gait phase 0.5 (where fmod(0, 1) == 0 has scale 1x).
+    // Independent gait cycles: compression error occurs ONLY at action time 0.0 while
+    // movement scaling spikes to 2x at gait cycle 0.5 (where fmod(0, 1) == 0 has scale 1x).
     anim::AnimationClip pulsedCandidate = *original;
     auto pulsedTrans = translation;
     pulsedTrans.times = {0.0f, 0.2f, 1.0f};

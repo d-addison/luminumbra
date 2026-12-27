@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -93,8 +94,9 @@ public:
         if (!value.is_number())
             bad();
         const double number = value.get<double>();
-        if (!std::isfinite(number) || number < static_cast<double>(low) ||
-            number > static_cast<double>(high))
+        if (!std::isfinite(number) ||
+            number < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+            number > static_cast<double>(std::numeric_limits<float>::max()))
             bad();
         const float result = static_cast<float>(number);
         if (!std::isfinite(result) || !(result >= low && result <= high))

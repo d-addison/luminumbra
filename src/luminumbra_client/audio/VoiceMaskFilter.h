@@ -1,6 +1,6 @@
 #pragma once
 
-// The runtime filter that stands in for a rendered mask variant (slice 9 of #3055). A voice's
+// The runtime filter that stands in for a rendered mask variant (#3055). A voice's
 // `mask_filters` in voices.json give, per mask id, a playback rate (pitch and speed together, like
 // a slower tape), a low-pass cutoff and a gain offset; tools/audio/voice_mask_fit.py fits them from
 // pairs of renderings. The engine applies exactly those numbers through the mixer's own pitch,

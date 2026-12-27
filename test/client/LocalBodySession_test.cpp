@@ -1822,9 +1822,9 @@ void WriteRealActionPack(const std::filesystem::path& dir, const std::string& ra
         out.write(reinterpret_cast<const char*>(values.data()), sizeof(values));
         ASSERT_TRUE(out.good());
     };
-    const std::array<float, 8> walkValues{0, 0, 0, 1, 0, 0.0871557f, 0, 0.9961947f};
-    const std::array<float, 8> swingValues{0, 0, 0, 1, 0, 0.5f, 0, 0.8660254f};
-    const std::array<float, 8> returnValues{0, -0.5f, 0, 0.8660254f, 0, 0, 0, 1};
+    const auto walkValues = std::to_array<float>({0, 0, 0, 1, 0, 0.0871557f, 0, 0.9961947f});
+    const auto swingValues = std::to_array<float>({0, 0, 0, 1, 0, 0.5f, 0, 0.8660254f});
+    const auto returnValues = std::to_array<float>({0, -0.5f, 0, 0.8660254f, 0, 0, 0, 1});
     writeClip("idle", walkValues);
     writeClip("walk", walkValues);
     writeClip("swing", swingValues);

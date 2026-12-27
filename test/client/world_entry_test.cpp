@@ -2065,7 +2065,13 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     ASSERT_NE(preload_end, std::string::npos);
     const auto preload = source.substr(preload_start, preload_end - preload_start);
     EXPECT_EQ(preload.find("world->update("), std::string::npos);
-    EXPECT_NE(preload.find("PrepareInitialWaterPresentationNear("), std::string::npos);
+    EXPECT_NE(preload.find("PresentInitialWaterNear("), std::string::npos);
+    {
+        const auto at = preload.find("PresentInitialWaterNear(");
+        const auto call = preload.substr(at, preload.find(';', at) - at);
+        EXPECT_NE(call.find("GetMetadata().spawnPoint"), std::string::npos);
+        EXPECT_EQ(call.find("g_camera->Position"), std::string::npos);
+    }
     // Water preparation never streams, so world entry must use the admission anchor (the spawn
     // point), never the camera, which may sit outside the admitted band. Captures start there
     // too and judge the camera's surroundings only when the camera is outside that band.
@@ -2096,7 +2102,7 @@ TEST(WorldEntryWiring, PresentationWaitPrecedesBothActivationsAndCapture) {
     EXPECT_LT(band, at_spawn);
     EXPECT_LT(at_spawn, at_camera);
     EXPECT_NE(at_camera, std::string::npos);
-    EXPECT_EQ(water_calls, 3u);
+    EXPECT_EQ(water_calls, 2u);
     EXPECT_EQ(notice_calls, 1u);
     EXPECT_EQ(preload.find("TickSimulation("), std::string::npos);
     EXPECT_NE(preload.find("ObserveWorldPresentation("), std::string::npos);

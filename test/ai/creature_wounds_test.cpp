@@ -31,6 +31,8 @@ constexpr std::array<float, 2> kFromWest{-5.0f, 0.0f};
 
 entt::entity Animal(entt::registry& r, float x = 0.0f, bool predator = false) {
     const auto e = r.create();
+    r.emplace<C::SimulationIdentityComponent>(e).id =
+        static_cast<std::uint64_t>(r.storage<C::CreatureComponent>().size()) + 1u;
     r.emplace<C::TransformComponent>(e).position = Luminumbra::Vec3(x, 0.0f, 0.0f);
     auto& creature = r.emplace<C::CreatureComponent>(e);
     creature.is_predator = predator;

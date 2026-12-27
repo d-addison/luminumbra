@@ -101,7 +101,7 @@ TEST(CookingTableTest, TheShippedTableIsPartOfTheCatalogue) {
     const auto* table = items->Cooking().get();
     ASSERT_NE(table, nullptr);
     EXPECT_EQ(table->Holders().size(), 3u);
-    EXPECT_EQ(table->Recipes().size(), 3u);
+    EXPECT_EQ(table->Recipes().size(), 6u);
     EXPECT_EQ(table->FuelOf(kLog), 360u * luminumbra::game::kHeatUnitsPerSecond)
         << "a log burns as long as the fuel bed says";
     EXPECT_EQ(table->FuelOf(kFish), 0u);
@@ -256,9 +256,10 @@ TEST(CookingTableTest, AnyOrderOfInputsMakesTheSameDish) {
     EXPECT_EQ(a->output, kStew);
     EXPECT_EQ(a->burnt, kBurnt);
 
-    // Half of a stew can still become one, but only in the pot.
+    // Half of a stew can still become one in the pot; embers dry raw fish.
     EXPECT_TRUE(table->Fits(2, std::span(&kFish, 1)));
-    EXPECT_FALSE(table->Fits(1, std::span(&kFish, 1)));
+    EXPECT_TRUE(table->Fits(1, std::span(&kFish, 1)));
+    EXPECT_FALSE(table->Fits(0, std::span(&kRoot, 1)));
     EXPECT_EQ(table->Complete(2, std::span(&kFish, 1)), nullptr);
     EXPECT_TRUE(table->Fits(0, std::span(&kFish, 1)));
     EXPECT_NE(table->Complete(0, std::span(&kFish, 1)), nullptr);
@@ -431,6 +432,8 @@ TEST_F(CookingHearthTest, RootsBakeInTheEmbersAndAStewNeedsThePot) {
 
 TEST_F(CookingHearthTest, AFishThatTheSpitCannotTakeGoesToThePotAndNeverIsLost) {
     Burn();
+    // Fill embers so the extra fish overflows past both spit and embers into the pot.
+    ASSERT_TRUE(Give(kRoot, 2).ok());
     ASSERT_TRUE(Give(kFish).ok());
     const auto before = Fire();
     EXPECT_EQ(Give(kFish, 1).refusal, HearthRefusal::PlaceBusy) << "one thing on the spit";
@@ -689,9 +692,11 @@ TEST_F(CookingHearthTest, ADamagedOrForeignSaveOfFoodIsRefused) {
         EXPECT_FALSE(Hearths::Admit(bad, Shipped().get(), tick, reason));
     }
     {
-        // A fish on the place of the roots: the table has no such recipe there.
-        auto bad = good;
-        bad.bytes.replace(spit + kPlaceBytes, kPlaceBytes, good.bytes.substr(spit, kPlaceBytes));
+        // A wild root on the spit: the table has no such recipe there.
+        std::string root_id;
+        for (int i = 0; i < 4; ++i)
+            root_id.push_back(static_cast<char>((kRoot >> (8 * i)) & 0xff));
+        auto bad = patched(spit + 1 + 4, root_id);
         EXPECT_FALSE(Hearths::Admit(bad, Shipped().get(), tick, reason));
     }
     {
