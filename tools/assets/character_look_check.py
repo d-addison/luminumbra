@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Checks how the clothes of an exported character behave in its clips.
 
-    python3 -I -B tools/assets/character_look_check.py figure.glb
-    python3 -I -B tools/assets/character_look_check.py figure.glb \
+    python3 -I -B tools/assets/character_look_check.py figure.glb --processor asset_processor
+    python3 -I -B tools/assets/character_look_check.py figure.glb --processor asset_processor \
         --parts figure.parts.json --checks tools/assets/character_looks/<race>.json
+
+The figure is measured as the game shows it: --processor is the asset_processor, which compiles
+a copy of the figure, and the compiled mesh and clips are read and sampled with the rules of the
+runtime in float32 (tools/assets/character_runtime.py). Weights, morph defaults, joint order and
+the rotation arc are therefore the importer's and the runtime's, not copies of them.
 
 Without --checks it runs the one check every figure gets: a coat or cape corner must not jump
 from one frame to the next. Its limit is not taken from the cloth's own movement. A panel is moved
@@ -31,16 +36,24 @@ the figure and are not committed; the limits are. The command fails if any check
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import os
+import shutil
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Self
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import character_runtime as runtime
 
 PARTS_SCHEMA = "luminumbra.character_parts.v1"
 LOOKS_SCHEMA = "luminumbra.character_looks.v1"
@@ -49,28 +62,23 @@ GRAVITY = 9.81
 MAX_GLB_BYTES = 512 * 1024 * 1024
 MAX_GLB_JSON_BYTES = 16 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_COMPILED_BYTES = 256 * 1024 * 1024
 MAX_ARRAY_BYTES = 512 * 1024 * 1024
+PROCESSOR_SECONDS = 600
 # Use the importer's morph mesh bounds across all LOD0 primitives.
 MAX_VERTICES = 1_000_000
 MAX_INDICES = 3_000_000
 MAX_BATCH_SAMPLES = 1_000_000
-FLOAT32_MAX = float(np.finfo(np.float32).max)
 MAX_FRAMES = 6000
 MAX_SKINNED_SAMPLES = 32_000_000
-MAX_JOINTS = 256
-MAX_MORPHS = 4
 GLB_MAGIC = b"glTF"
 GLB_VERSION = 2
 JSON_CHUNK = 0x4E4F534A
-BIN_CHUNK = 0x004E4942
 # Cloth hung on joints with these names, the joint it hangs from, and the limb that pushes it.
 CLOTH = (
     ("coat", ("skirt_", "hem_"), ("hips",), ("thigh_", "shin_", "foot_")),
     ("cape", ("cape_",), ("chest", "spine_2", "spine"), ("upper_arm_", "forearm_", "hand_")),
 )
-
-COMPONENT = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
-WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
 
 class CheckError(RuntimeError):
@@ -78,16 +86,18 @@ class CheckError(RuntimeError):
 
 
 class ArrayBudget:
-    """Charge expanded arrays at eight bytes per component, even for packed accessors."""
+    """Charge expanded arrays at eight bytes per component, and files at one byte per byte."""
 
     def __init__(self, used: int = 0) -> None:
         self.used = used
 
-    def reserve(self, what: str, *shape: int) -> None:
-        size = math.prod(shape) * 8
+    def reserve_bytes(self, what: str, size: int) -> None:
         if size > MAX_ARRAY_BYTES - self.used:
             raise CheckError(f"{what} exceeds the array budget ({MAX_ARRAY_BYTES} bytes)")
         self.used += size
+
+    def reserve(self, what: str, *shape: int) -> None:
+        self.reserve_bytes(what, math.prod(shape) * 8)
 
 
 def skinned_samples(frames: int, vertices: int, cached: int = 0) -> int:
@@ -104,19 +114,28 @@ def batches(indices: np.ndarray, samples_per_item: int) -> Iterator[np.ndarray]:
         yield indices[start : start + count]
 
 
-def read_bounded(path: Path, limit: int, kind: str) -> bytes:
+def open_regular(path: Path, limit: int, kind: str):
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(path, flags)
-    with os.fdopen(descriptor, "rb") as stream:
+    stream = os.fdopen(os.open(path, flags), "rb")
+    try:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise CheckError(f"{path} is not a regular file")
         if info.st_size > limit:
             raise CheckError(f"{path} exceeds the {kind} size limit ({limit} bytes)")
+    except BaseException:
+        stream.close()
+        raise
+    return stream, info.st_size
+
+
+def read_bounded(path: Path, limit: int, kind: str) -> bytes:
+    stream, _ = open_regular(path, limit, kind)
+    with stream:
         data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise CheckError(f"{path} exceeds the {kind} size limit ({limit} bytes)")
-        return data
+    if len(data) > limit:
+        raise CheckError(f"{path} exceeds the {kind} size limit ({limit} bytes)")
+    return data
 
 
 def _reject_json_constant(token: str) -> None:
@@ -152,74 +171,50 @@ def read_json(path: Path, what: str) -> dict:
     return parse_json_object(read_bounded(path, MAX_JSON_BYTES, "JSON"), what)
 
 
-def read_glb(path: Path) -> tuple[dict, memoryview]:
-    data = read_bounded(path, MAX_GLB_BYTES, "GLB")
-    if len(data) < 12:
-        raise CheckError(f"{path} is not a binary glTF file")
-    magic, version, declared_length = struct.unpack_from("<4sII", data, 0)
-    if magic != GLB_MAGIC:
-        raise CheckError(f"{path} is not a binary glTF file")
-    if version != GLB_VERSION:
-        raise CheckError(f"{path} has unsupported GLB version {version}")
-    if declared_length != len(data):
-        raise CheckError(f"{path} has a truncated or mismatched GLB header length")
-    offset = 12
-    document = None
-    binary = None
-    while offset < len(data):
-        if offset + 8 > len(data):
-            raise CheckError(f"{path} has a truncated GLB chunk header")
-        chunk_length, chunk_type = struct.unpack_from("<II", data, offset)
-        offset += 8
-        end = offset + chunk_length
-        if end > len(data):
-            raise CheckError(f"{path} has a truncated GLB chunk")
-        if document is None and chunk_type != JSON_CHUNK:
-            raise CheckError(f"{path} must start with a JSON chunk")
-        if chunk_type == JSON_CHUNK:
-            if document is not None:
-                raise CheckError(f"{path} must contain exactly one JSON chunk")
-            if chunk_length > MAX_GLB_JSON_BYTES:
-                raise CheckError(f"{path} exceeds the GLB JSON size limit")
-            document = parse_json_object(data[offset:end], f"{path} JSON chunk")
-        elif chunk_type == BIN_CHUNK:
-            if binary is not None:
-                raise CheckError(f"{path} must contain exactly one BIN chunk")
-            binary = memoryview(data)[offset:end]
-        offset = end
+def read_glb_document(path: Path) -> dict:
+    """The JSON chunk of a GLB, found by walking the chunk headers. The binary chunk stays on
+    disk: the importer reads it, and this tool only reads what the importer wrote."""
+    stream, size = open_regular(path, MAX_GLB_BYTES, "GLB")
+    with stream:
+        head = stream.read(12)
+        if len(head) < 12 or head[:4] != GLB_MAGIC:
+            raise CheckError(f"{path} is not a binary glTF file")
+        _, version, declared_length = struct.unpack("<4sII", head)
+        if version != GLB_VERSION:
+            raise CheckError(f"{path} has unsupported GLB version {version}")
+        if declared_length != size:
+            raise CheckError(f"{path} has a truncated or mismatched GLB header length")
+        offset = 12
+        document = None
+        while offset < size:
+            stream.seek(offset)
+            header = stream.read(8)
+            if len(header) < 8:
+                raise CheckError(f"{path} has a truncated GLB chunk header")
+            chunk_length, chunk_type = struct.unpack("<II", header)
+            offset += 8
+            end = offset + chunk_length
+            if end > size:
+                raise CheckError(f"{path} has a truncated GLB chunk")
+            if document is None and chunk_type != JSON_CHUNK:
+                raise CheckError(f"{path} must start with a JSON chunk")
+            if chunk_type == JSON_CHUNK:
+                if document is not None:
+                    raise CheckError(f"{path} must contain exactly one JSON chunk")
+                if chunk_length > MAX_GLB_JSON_BYTES:
+                    raise CheckError(f"{path} exceeds the GLB JSON size limit")
+                document = parse_json_object(stream.read(chunk_length), f"{path} JSON chunk")
+            offset = end
     if document is None:
         raise CheckError(f"{path} must start with a JSON chunk")
-    asset = document.get("asset")
-    if not isinstance(asset, dict) or asset.get("version") != "2.0":
-        raise CheckError(f"{path} must have glTF asset.version 2.0")
-    if binary is None:
-        raise CheckError(f"{path} must contain exactly one BIN chunk")
-    buffers = document.get("buffers")
-    if not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict):
-        raise CheckError(f"{path} must declare exactly one embedded buffer")
-    if "uri" in buffers[0]:
-        raise CheckError(f"{path} must use the embedded BIN buffer")
-    byte_length = buffers[0].get("byteLength")
-    if type(byte_length) is not int or not 0 <= byte_length <= len(binary):
-        raise CheckError(f"{path} buffer byteLength exceeds its BIN chunk")
-    return document, binary[:byte_length]
+    return document
 
 
-def object_list(doc: dict, key: str, required: bool = False) -> list[dict]:
-    if key not in doc:
-        if required:
-            raise CheckError(f"missing glTF '{key}' array")
-        return []
-    items = doc[key]
+def object_list(doc: dict, key: str) -> list[dict]:
+    items = doc.get(key, [])
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
         raise CheckError(f"glTF '{key}' must be a list of JSON objects")
     return items
-
-
-def valid_index(value: object, count: int, what: str) -> int:
-    if type(value) is not int or not 0 <= value < count:
-        raise CheckError(f"invalid {what} index {value!r}")
-    return value
 
 
 def finite_number(value: object, limit: float = sys.float_info.max) -> bool:
@@ -227,563 +222,174 @@ def finite_number(value: object, limit: float = sys.float_info.max) -> bool:
     return type(value) in (int, float) and -limit <= value <= limit
 
 
-def float_vector(value: object, length: int, what: str) -> np.ndarray:
-    if (
-        not isinstance(value, list)
-        or len(value) != length
-        or any(not finite_number(x, FLOAT32_MAX) for x in value)
-    ):
-        raise CheckError(f"{what} must list {length} finite numbers")
-    return np.asarray(value, dtype=float)
-
-
-def node_label(nodes: list[dict], index: int) -> str:
-    name = nodes[index].get("name")
-    return f"node {index} ('{name}')" if isinstance(name, str) and name else f"node {index}"
-
-
-def unit(q: np.ndarray) -> np.ndarray:
-    q = np.asarray(q, dtype=float)
-    norm = np.linalg.norm(q, axis=1, keepdims=True)
-    if not np.isfinite(q).all() or not np.isfinite(norm).all() or (norm == 0).any():
-        raise CheckError("a rotation key has zero length")
-    return q / norm
-
-
-def rotations(q: np.ndarray) -> np.ndarray:
-    # MatrixFromJointPose uses the copied float components directly. Only slerp normalizes.
-    q = np.asarray(q, dtype=np.float32)
-    if not np.isfinite(q).all() or not q.any(axis=1).all():
-        raise CheckError("a rotation key is non-finite or has zero length")
-    x, y, z, w = q.T
-    rows = [
-        1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
-        2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
-        2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
-    ]  # fmt: skip
-    return np.stack(rows, -1).reshape(-1, 3, 3)
-
-
-def slerp(a: np.ndarray, b: np.ndarray, part: np.ndarray) -> np.ndarray:
-    """Shortest arc, with the same near-parallel cutoff as AnimationRuntime::SlerpQuat."""
-    a, b = unit(a), unit(b)
-    dot = (a * b).sum(1, keepdims=True)
-    b = np.where(dot < 0, -b, b)
-    value = a + (b - a) * part
-    arc = np.abs(dot[:, 0]) <= 0.9995
-    angle = np.arccos(np.clip(np.abs(dot[arc]), 0.0, 1.0))
-    value[arc] = (
-        a[arc] * np.sin((1 - part[arc]) * angle) + b[arc] * np.sin(part[arc] * angle)
-    ) / np.sin(angle)
-    return unit(value)
+def compile_figure(processor: Path, glb: Path, work: Path) -> Path:
+    """Run the importer on a copy of the figure that has nothing beside it, so that no rig
+    source next to the original changes what is compiled. Returns the .lmesh it wrote."""
+    if not processor.is_file():
+        raise CheckError(f"--processor {processor} is not a file")
+    source, mesh = work / "figure.glb", work / "figure.lmesh"
+    shutil.copyfile(glb, source)
+    try:
+        done = subprocess.run(
+            [str(processor), str(source), str(mesh), "--skinned-morph"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=PROCESSOR_SECONDS,
+            cwd=work,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise CheckError(
+            f"{processor.name} took more than {PROCESSOR_SECONDS} s on {glb}"
+        ) from None
+    if done.returncode != 0 or not mesh.is_file():
+        said = (done.stderr + done.stdout).strip()[-800:]
+        raise CheckError(f"{processor.name} refused {glb} (exit {done.returncode}): {said}")
+    return mesh
 
 
 class Figure:
-    """The skinned LOD0 mesh with its clips. Up is +y and the figure looks along +z."""
+    """The skinned LOD0 mesh with its clips, as the importer compiled them. Up is +y and the
+    figure looks along +z. Close it to remove the compiled files."""
 
-    def __init__(self, path: Path) -> None:
-        self.doc, self.blob = read_glb(path)
-        self.nodes = object_list(self.doc, "nodes")
-        meshes = object_list(self.doc, "meshes", required=True)
-        skins = object_list(self.doc, "skins")
-        self.accessors = object_list(self.doc, "accessors", required=True)
-        self.views = object_list(self.doc, "bufferViews", required=True)
-        skinned = []
-        for i, n in enumerate(self.nodes):
-            if "mesh" in n and "skin" in n:
-                valid_index(n["mesh"], len(meshes), "mesh")
-                valid_index(n["skin"], len(skins), "skin")
-                skinned.append(i)
-        # Only a standalone mesh can omit the level. Node order is unrelated to detail.
-        asset_extras = self.doc["asset"].get("extras")
-        standalone = len(skinned) == 1 and not (
-            isinstance(asset_extras, dict) and "body_role" in asset_extras
-        )
-        lod0 = []
-        for i in skinned:
-            mesh_extras = meshes[self.nodes[i]["mesh"]].get("extras")
-            extras = mesh_extras if isinstance(mesh_extras, dict) else {}
-            level = extras.get("body_lod", 0 if standalone else None)
-            if type(level) is int and level == 0:
-                lod0.append(i)
-        if len(lod0) != 1:
-            raise CheckError(f"{path} needs exactly one skinned LOD0 mesh")
-        self.mesh_node = lod0[0]
-        node = self.nodes[self.mesh_node]
-        mesh = meshes[node["mesh"]]
-        skin = skins[node["skin"]]
-        raw_joints = skin.get("joints")
-        if not isinstance(raw_joints, list) or not 1 <= len(raw_joints) <= MAX_JOINTS:
-            raise CheckError(f"skin must list between 1 and {MAX_JOINTS} joints")
-        self.joints = [valid_index(j, len(self.nodes), "joint") for j in raw_joints]
-        if len(set(self.joints)) != len(self.joints):
-            raise CheckError("skin joints must refer to distinct nodes")
-        self.names = []
-        for i in self.joints:
-            raw_name = self.nodes[i].get("name", "")
-            if not isinstance(raw_name, str):
+    def __init__(self, path: Path, processor: Path) -> None:
+        self.doc = read_glb_document(path)
+        labels: dict[int, str] = {}
+        for i, node in enumerate(object_list(self.doc, "nodes")):
+            raw = node.get("name")
+            if raw is not None and not isinstance(raw, str):
                 raise CheckError(f"node {i} name must be a string")
-            self.names.append(raw_name)
-        self.parent: dict[int, int] = {}
-        for i, n in enumerate(self.nodes):
-            children = n.get("children", [])
-            if not isinstance(children, list):
-                raise CheckError(f"{node_label(self.nodes, i)} children must be a list")
-            for c in children:
-                child = valid_index(c, len(self.nodes), "child node")
-                if child in self.parent:
-                    raise CheckError(f"{node_label(self.nodes, child)} has more than one parent")
-                self.parent[child] = i
-        self.transforms = self.skeleton_order()
+            label = raw or f"joint{i}"  # the importer's JointName
+            labels.setdefault(runtime.fnv1a(label), label)
+        self.work = tempfile.TemporaryDirectory(prefix="look-check-")
+        self.loaded: tuple[str, runtime.Clip] | None = None
+        try:
+            self.load(path, processor, labels)
+        except BaseException:
+            self.close()
+            raise
+
+    def load(self, path: Path, processor: Path, labels: dict[int, str]) -> None:
+        work = Path(self.work.name)
+        compiled = compile_figure(processor, path, work)
+        try:
+            mesh = runtime.Mesh(runtime.read_file(compiled, MAX_COMPILED_BYTES), compiled.name)
+        except runtime.FormatError as error:
+            raise CheckError(str(error)) from None
+        if len(mesh.vertices) > MAX_VERTICES or len(mesh.indices) > MAX_INDICES:
+            raise CheckError("the figure exceeds the LOD0 geometry limit")
+        if not len(mesh.morph_names):
+            raise CheckError("the figure has no morph targets")
+        joints, count = len(mesh.joints), len(mesh.vertices)
         self.geometry = ArrayBudget()
-        if "inverseBindMatrices" not in skin:
-            raise CheckError("each joint needs an inverse bind matrix")
-        inverse = self.read(
-            skin["inverseBindMatrices"],
-            components=(5126,),
-            types=("MAT4",),
-            normalized=False,
-            max_count=len(self.joints),
-        )
-        if inverse.shape != (len(self.joints), 16):
-            raise CheckError("each joint needs an inverse bind matrix")
-        self.inverse = inverse.reshape(-1, 4, 4).transpose(0, 2, 1).astype(float)
-        col_scale = np.linalg.norm(self.inverse[:, :3, :3], axis=1).prod(axis=1)
-        det = np.abs(np.linalg.det(self.inverse[:, :3, :3]))
-        if not np.array_equal(
-            self.inverse[:, 3], np.broadcast_to([0.0, 0.0, 0.0, 1.0], (len(self.joints), 4))
-        ) or (det <= 1e-12 * col_scale).any():
-            raise CheckError("inverse bind matrices must be finite, affine and nonsingular")
-        points, joints, weights, triangles = [], [], [], []
-        start = index_count = 0
-        primitives = mesh.get("primitives")
-        if not isinstance(primitives, list) or not primitives or any(
-            not isinstance(p, dict) for p in primitives
+        for what, shape in (
+            ("points", (count, 3)),
+            ("skin joints", (count, 4)),
+            ("skin weights", (count, 4)),
+            ("triangles", (len(mesh.indices) // 3, 3)),
+            ("inverse bind matrices", (joints, 16)),
+            ("morph targets", (len(mesh.morph_names), count, 3)),
         ):
-            raise CheckError("LOD0 mesh must contain at least one primitive")
-        for primitive in primitives:
-            mode = primitive.get("mode", 4)
-            if type(mode) is not int or mode != 4:
-                raise CheckError("LOD0 must use triangles")
-            attributes = primitive.get("attributes")
-            if not isinstance(attributes, dict):
-                raise CheckError("LOD0 primitive attributes must be a JSON object")
-            if any(
-                k.startswith(("JOINTS_", "WEIGHTS_")) and k not in ("JOINTS_0", "WEIGHTS_0")
-                for k in attributes
-            ):
-                raise CheckError("multiple sets of skin weights are unsupported")
-            raw_targets = primitive.get("targets", [])
-            if not isinstance(raw_targets, list) or any(
-                not isinstance(t, dict) for t in raw_targets
-            ):
-                raise CheckError("LOD0 morph targets must be a list of JSON objects")
-            if len(raw_targets) > MAX_MORPHS:
-                raise CheckError(f"LOD0 supports at most {MAX_MORPHS} morph targets")
-            if raw_targets and len(primitives) != 1:
-                raise CheckError("morph targets need a single LOD0 primitive")
-            for required_attr in ("POSITION", "JOINTS_0", "WEIGHTS_0"):
-                if required_attr not in attributes:
-                    raise CheckError(f"LOD0 primitive is missing {required_attr}")
-            if "indices" not in primitive:
-                raise CheckError("LOD0 primitive is missing indices")
-            pos = self.read(
-                attributes["POSITION"],
-                components=(5126,),
-                types=("VEC3",),
-                normalized=False,
-                max_count=MAX_VERTICES - start,
-            ).astype(float)
-            jnt = self.read(
-                attributes["JOINTS_0"],
-                components=(5121, 5123),
-                types=("VEC4",),
-                normalized=False,
-                max_count=len(pos),
-            ).astype(int)
-            wgt_acc_idx = valid_index(attributes["WEIGHTS_0"], len(self.accessors), "accessor")
-            wgt_norm = self.accessors[wgt_acc_idx].get("normalized", False)
-            wgt_comps = (5121, 5123) if wgt_norm is True else (5126,)
-            wgt = self.read(
-                wgt_acc_idx,
-                components=wgt_comps,
-                types=("VEC4",),
-                normalized=bool(wgt_norm),
-                max_count=len(pos),
-            ).astype(float, copy=False)
-            if len(jnt) != len(pos) or len(wgt) != len(pos):
-                raise CheckError("LOD0 primitive attribute counts must match")
-            if (jnt < 0).any() or (jnt >= len(self.joints)).any():
-                raise CheckError("JOINTS_0 references an index outside the skin")
-            idx = self.read(
-                primitive["indices"],
-                components=(5121, 5123, 5125),
-                types=("SCALAR",),
-                normalized=False,
-                max_count=MAX_INDICES - index_count,
-            ).astype(int).ravel()
-            if len(idx) % 3 != 0:
-                raise CheckError("LOD0 triangle index count must be a multiple of three")
-            if (idx < 0).any() or (idx >= len(pos)).any():
-                raise CheckError("LOD0 index is outside the primitive's vertex range")
-            points.append(pos)
-            joints.append(jnt)
-            weights.append(wgt)
-            idx += start
-            triangles.append(idx.reshape(-1, 3))
-            start += len(pos)
-            index_count += len(idx)
-        self.points = np.concatenate(points)
-        self.skin_joints = np.concatenate(joints)
-        self.skin_weights = np.concatenate(weights)
-        total = self.skin_weights.sum(1, keepdims=True)
-        if (total <= 0).any() or (self.skin_weights < 0).any():
-            raise CheckError("each vertex needs positive skin weight")
-        self.skin_weights /= total
-        self.triangles = np.concatenate(triangles)
-        targets = primitives[0].get("targets", [])
-        self.deltas = []
-        for target in targets:
-            if "POSITION" in target:
-                delta = self.read(
-                    target["POSITION"],
-                    components=(5126,),
-                    types=("VEC3",),
-                    normalized=False,
-                    max_count=len(self.points),
-                ).astype(float)
-                if delta.shape != self.points.shape:
-                    raise CheckError("the LOD0 morph targets and weights do not match the mesh")
-            else:
-                self.geometry.reserve("morph target", *self.points.shape)
-                delta = np.zeros_like(self.points)
-            self.deltas.append(delta)
-        if "weights" in node:
-            raw_defaults = node["weights"]
-        elif "weights" in mesh:
-            raw_defaults = mesh["weights"]
-        else:
-            raw_defaults = [0.0] * len(targets)
-        self.defaults = float_vector(raw_defaults, len(targets), "LOD0 morph weights")
-        self.clips = {}
+            self.geometry.reserve(what, *shape)
+        self.points = mesh.vertices["position"].astype(float)
+        self.skin_joints = mesh.vertices["joints"].astype(int)
+        self.skin_weights = mesh.skin_weights()
+        self.triangles = mesh.indices.reshape(-1, 3).astype(int)
+        self.inverse = mesh.joints["inverse"].reshape(-1, 4, 4).transpose(0, 2, 1).astype(float)
+        self.deltas = np.ascontiguousarray(mesh.deltas["position"])
+        self.names = [labels.get(int(h), "") for h in mesh.joints["hash"]]
+        self.skeleton = mesh.skeleton()
+        self.clips: dict[str, Path] = {}
         for i, animation in enumerate(object_list(self.doc, "animations")):
-            raw_name = animation.get("name")
-            if raw_name is not None and not isinstance(raw_name, str):
+            raw = animation.get("name")
+            if raw is not None and not isinstance(raw, str):
                 raise CheckError(f"animation {i} name must be a string")
-            name = raw_name or f"anim{i}"
-            if name in self.clips:
-                raise CheckError(f"duplicate clip '{name}'")
-            object_list(animation, "channels", required=True)
-            object_list(animation, "samplers", required=True)
-            self.clips[name] = animation
+            file = work / f"figure.{raw or f'anim{i}'}.lanim"
+            if file.is_file():
+                self.clips[raw or f"anim{i}"] = file
 
-    def skeleton_order(self) -> list[int]:
-        """Include each ancestor once, ahead of its children, before allocating any frames."""
-        ordered = []
-        placed = set()
-        for joint in self.joints:
-            chain = []
-            node = joint
-            while node is not None and node not in placed:
-                if node in chain:
-                    raise CheckError(f"{node_label(self.nodes, node)} is part of a hierarchy cycle")
-                if len(ordered) + len(chain) >= MAX_JOINTS:
-                    raise CheckError(f"joint ancestors exceed the {MAX_JOINTS}-transform limit")
-                chain.append(node)
-                node = self.parent.get(node)
-            ordered.extend(reversed(chain))
-            placed.update(chain)
-        return ordered
+    def close(self) -> None:
+        self.loaded = None
+        self.work.cleanup()
 
-    def read(
-        self,
-        index: int,
-        *,
-        components: tuple[int, ...] | None = None,
-        types: tuple[str, ...] | None = None,
-        normalized: bool | None = None,
-        budget: ArrayBudget | None = None,
-        max_count: int | None = None,
-    ) -> np.ndarray:
-        idx = valid_index(index, len(self.accessors), "accessor")
-        accessor = self.accessors[idx]
-        if "sparse" in accessor:
-            raise CheckError("sparse accessors are unsupported")
-        view_idx = valid_index(accessor.get("bufferView"), len(self.views), "bufferView")
-        view = self.views[view_idx]
-        if type(view.get("buffer")) is not int or view["buffer"] != 0:
-            raise CheckError(f"bufferView {view_idx} must reference buffer 0")
-        comp = accessor.get("componentType")
-        acc_type = accessor.get("type")
-        if type(comp) is not int or comp not in COMPONENT or not isinstance(acc_type, str) or acc_type not in WIDTH:
-            raise CheckError(f"accessor {idx} has an unsupported format")
-        is_norm = accessor.get("normalized", False)
-        if type(is_norm) is not bool:
-            raise CheckError(f"accessor {idx} has an invalid normalized flag")
-        if is_norm and comp == 5126:
-            raise CheckError(f"accessor {idx} cannot normalize float components")
-        if components is not None and comp not in components:
-            raise CheckError(f"accessor {idx} has unsupported componentType {comp}")
-        if types is not None and acc_type not in types:
-            raise CheckError(f"accessor {idx} has unsupported type {acc_type!r}")
-        if normalized is not None and is_norm != normalized:
-            raise CheckError(f"accessor {idx} has unexpected normalized={is_norm}")
-        count = accessor.get("count")
-        if type(count) is not int or count <= 0:
-            raise CheckError(f"accessor {idx} has an invalid count")
-        if max_count is not None and count > max_count:
-            raise CheckError(f"accessor {idx} exceeds the LOD0 geometry limit")
-        kind = np.dtype(COMPONENT[comp])
-        width = WIDTH[acc_type]
-        element_size = kind.itemsize * width
-        raw_stride = view.get("byteStride")
-        if raw_stride is not None:
-            if (
-                type(raw_stride) is not int
-                or raw_stride < element_size
-                or raw_stride > 252
-                or raw_stride % 4 != 0
-            ):
-                raise CheckError(f"accessor {idx} has an invalid bufferView byteStride")
-            stride = raw_stride
-        else:
-            stride = element_size
-        view_offset = view.get("byteOffset", 0)
-        view_length = view.get("byteLength")
-        acc_offset = accessor.get("byteOffset", 0)
-        if (
-            any(type(x) is not int or x < 0 for x in (view_offset, view_length, acc_offset))
-            or view_offset % kind.itemsize != 0
-            or acc_offset % kind.itemsize != 0
-        ):
-            raise CheckError(f"accessor {idx} has invalid byte offsets or alignment")
-        offset = view_offset + acc_offset
-        view_end = view_offset + view_length
-        if view_end > len(self.blob):
-            raise CheckError(f"bufferView {view_idx} exceeds the GLB binary chunk")
-        if offset + (count - 1) * stride + element_size > view_end:
-            raise CheckError(f"accessor {idx} exceeds its bufferView")
-        # Each use expands independently, even if many primitives share one accessor.
-        (budget or self.geometry).reserve(f"accessor {idx}", count, width)
-        values = np.ndarray((count, width), kind, self.blob, offset, (stride, kind.itemsize))
-        if not len(values) or not np.isfinite(values).all():
-            raise CheckError(f"accessor {idx} is empty or has non-finite values")
-        if is_norm:
-            scaled = values / np.iinfo(kind).max
-            return np.maximum(scaled, -1.0) if comp in (5120, 5122) else scaled
-        return values
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def clip(self, name: str, budget: ArrayBudget) -> runtime.Clip:
+        """One compiled clip. Only the last one read is kept, and its bytes are charged."""
+        if name not in self.clips:
+            raise CheckError(f"the figure has no '{name}' clip")
+        path = self.clips[name]
+        budget.reserve_bytes(f"clip '{name}'", path.stat().st_size)
+        if self.loaded is None or self.loaded[0] != name:
+            self.loaded = None
+            try:
+                data = runtime.read_file(path, MAX_COMPILED_BYTES)
+                self.loaded = (name, runtime.Clip(data, name))
+            except runtime.FormatError as error:
+                raise CheckError(str(error)) from None
+        clip = self.loaded[1]
+        if clip.duration <= 0:
+            raise CheckError(f"'{name}' has no duration to sample")
+        return clip
 
     def length(self, clip: str) -> float:
-        if clip not in self.clips:
-            raise CheckError(f"the figure has no '{clip}' clip")
-        animation = self.clips[clip]
-        samplers = animation["samplers"]
-        budget = ArrayBudget(self.geometry.used)
-        lengths = []
-        for c in animation["channels"]:
-            sampler_idx = valid_index(c.get("sampler"), len(samplers), "sampler")
-            lengths.append(
-                self.read(
-                    samplers[sampler_idx].get("input"),
-                    components=(5126,),
-                    types=("SCALAR",),
-                    normalized=False,
-                    budget=budget,
-                ).max()
-            )
-        if not lengths or max(lengths) <= 0:
-            raise CheckError(f"'{clip}' has no duration to sample")
-        return float(max(lengths))
+        return float(self.clip(clip, ArrayBudget(self.geometry.used)).duration)
 
     def sample(
         self, clip: str, frames: int, *, budget: ArrayBudget | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Joint matrices and morph weights at evenly spaced times around the clip."""
+        """The joint palette of the game and its byte morph weights at evenly spaced times
+        around the clip: float32 (frames, joints, 16) column-major, and (frames, targets)."""
         if type(frames) is not int or frames <= 0:
             raise CheckError("frames must be a positive integer")
         if frames > MAX_FRAMES:
             raise CheckError(f"frames exceeds the limit ({MAX_FRAMES})")
         if budget is None:
             budget = ArrayBudget(self.geometry.used)
-        transforms = len(self.transforms) + len(self.joints)
-        budget.reserve("world and joint matrices", frames, transforms, 16)
-        budget.reserve("morph weights", frames, len(self.deltas))
-        # Compare STEP boundaries at the same precision as the keys and the animation runtime.
-        times = (np.arange(frames) / frames * self.length(clip)).astype(np.float32)
-        moved = {}
-        samplers = self.clips[clip]["samplers"]
-        for channel in self.clips[clip]["channels"]:
-            target = channel.get("target")
-            if not isinstance(target, dict):
-                raise CheckError(f"'{clip}' has an invalid channel target")
-            node = valid_index(target.get("node"), len(self.nodes), "channel target node")
-            path = target.get("path")
-            if not isinstance(path, str):
-                raise CheckError(f"'{clip}' has an invalid channel path")
-            if path != "weights" and node not in self.transforms:
-                raise CheckError(f"'{clip}' animates a node outside the skeleton")
-            if (node, path) in moved:
-                raise CheckError(
-                    f"'{clip}' has duplicate {path} channels on {node_label(self.nodes, node)}"
-                )
-            sampler_idx = valid_index(channel.get("sampler"), len(samplers), "sampler")
-            sampler = samplers[sampler_idx]
-            mode = sampler.get("interpolation", "LINEAR")
-            if not isinstance(mode, str) or mode not in ("LINEAR", "STEP"):
-                raise CheckError(f"'{clip}' has unsupported {mode} keys")
-            keys = self.read(
-                sampler.get("input"),
-                components=(5126,),
-                types=("SCALAR",),
-                normalized=False,
-                budget=budget,
-            )[:, 0].astype(float)
-            if keys[0] < 0 or (keys[1:] <= keys[:-1]).any():
-                raise CheckError(f"'{clip}' needs strictly increasing nonnegative key times")
-            if path == "weights":
-                if node != self.mesh_node or not self.deltas:
-                    raise CheckError(f"'{clip}' must animate the LOD0 morph targets")
-                raw_values = self.read(
-                    sampler.get("output"),
-                    components=(5126,),
-                    types=("SCALAR",),
-                    normalized=False,
-                    budget=budget,
-                ).astype(float)
-                if len(raw_values) != len(keys) * len(self.deltas):
-                    raise CheckError(f"'{clip}' has invalid weights keys")
-                values = raw_values.reshape(len(keys), len(self.deltas))
-            elif path not in ("translation", "rotation", "scale") or "matrix" in self.nodes[node]:
-                raise CheckError(
-                    f"'{clip}' cannot sample {path} on {node_label(self.nodes, node)}"
-                )
-            else:
-                expected_type = "VEC4" if path == "rotation" else "VEC3"
-                values = self.read(
-                    sampler.get("output"),
-                    components=(5126,),
-                    types=(expected_type,),
-                    normalized=False,
-                    budget=budget,
-                ).astype(float)
-                if values.shape != (len(keys), 4 if path == "rotation" else 3):
-                    raise CheckError(f"'{clip}' has invalid {path} keys")
-                if path == "rotation":
-                    norm_sq = (values * values).sum(axis=1)
-                    if (norm_sq == 0).any() or (np.abs(norm_sq - 1.0) > 1e-3).any():
-                        raise CheckError(
-                            f"'{clip}' has non-unit {mode} rotation keys on "
-                            f"{node_label(self.nodes, node)}"
-                        )
-            budget.reserve("sampled channel", frames, values.shape[1])
-            low = np.clip(np.searchsorted(keys, times, side="right") - 1, 0, len(keys) - 1)
-            a = values[low]
-            if mode == "STEP":
-                moved[node, path] = a
-                continue
-            high = np.minimum(low + 1, len(keys) - 1)
-            span = np.where(high == low, 1, keys[high] - keys[low])
-            part = np.clip((times - keys[low]) / span, 0, 1)[:, None]
-            b = values[high]
-            if path == "rotation":
-                # SampleTrack also copies the endpoints of LINEAR tracks and single keys.
-                inside = (times > keys[0]) & (times < keys[-1])
-                if inside.any():
-                    a[inside] = slerp(a[inside], b[inside], part[inside])
-                moved[node, path] = a
-            else:
-                moved[node, path] = a + (b - a) * part
-        world: dict[int, np.ndarray] = {}
+        compiled = self.clip(clip, budget)
+        # The world matrices are kept while the palette is built from them.
+        budget.reserve("world and joint matrices", frames, 2 * len(self.skeleton.joints), 16)
+        budget.reserve("morph weights", frames, len(self.skeleton.morph_names))
+        times = runtime.frame_times(compiled.duration, frames)
+        palette, morph = runtime.pose_palette(self.skeleton, compiled, times)
+        if not np.isfinite(palette).all():
+            raise CheckError(f"'{clip}' has invalid transforms")
+        return palette, morph
 
-        def local_matrix(node_idx: int) -> np.ndarray:
-            node = self.nodes[node_idx]
-            label = node_label(self.nodes, node_idx)
-            if "matrix" in node:
-                if any(key in node for key in ("translation", "rotation", "scale")):
-                    raise CheckError(f"{label} mixes matrix and TRS transforms")
-                local = float_vector(node["matrix"], 16, f"{label} matrix").reshape(4, 4).T
-                if not np.array_equal(local[3], [0.0, 0.0, 0.0, 1.0]):
-                    raise CheckError(f"{label} has a non-affine matrix transform")
-                upper = local[:3, :3]
-                col_norms = np.linalg.norm(upper, axis=0)
-                det = float(np.linalg.det(upper))
-                if not math.isfinite(det) or det == 0.0 or (col_norms == 0).any():
-                    raise CheckError(f"{label} has a singular matrix transform")
-                ortho = upper / col_norms
-                for a_col in range(3):
-                    for b_col in range(a_col + 1, 3):
-                        if abs(float(ortho[:, a_col] @ ortho[:, b_col])) > 1e-5:
-                            raise CheckError(f"{label} has a sheared matrix transform")
-                return np.broadcast_to(local, (frames, 4, 4))
-            bind_rot = (
-                float_vector(node["rotation"], 4, f"{label} rotation")
-                if "rotation" in node
-                else np.array([0.0, 0.0, 0.0, 1.0])
-            )
-            # JointLocalPose checks cgltf's float components with a double accumulator.
-            bind_rot = bind_rot.astype(np.float32).astype(float)
-            if abs(float((bind_rot * bind_rot).sum()) - 1.0) > 1e-4:
-                raise CheckError(f"{label} has a non-unit bind rotation")
-            bind_scale = (
-                float_vector(node["scale"], 3, f"{label} scale")
-                if "scale" in node
-                else np.array([1.0, 1.0, 1.0])
-            )
-            if (bind_scale == 0).any():
-                raise CheckError(f"{label} has a singular bind scale")
-            bind_trans = (
-                float_vector(node["translation"], 3, f"{label} translation")
-                if "translation" in node
-                else np.array([0.0, 0.0, 0.0])
-            )
-            m = np.tile(np.eye(4), (frames, 1, 1))
-            m[:, :3, :3] = rotations(moved.get((node_idx, "rotation"), bind_rot[None]))
-            m[:, :3, :3] *= moved.get((node_idx, "scale"), bind_scale[None])[:, None]
-            m[:, :3, 3] = moved.get((node_idx, "translation"), bind_trans)
-            return m
-
-        for node_idx in self.transforms:
-            m = local_matrix(node_idx)
-            parent_idx = self.parent.get(node_idx)
-            world[node_idx] = world[parent_idx] @ m if parent_idx is not None else m
-        matrices = np.empty((frames, len(self.joints), 4, 4))
-        for j, node_idx in enumerate(self.joints):
-            np.matmul(world[node_idx], self.inverse[j], out=matrices[:, j])
-        morphs = moved.get(
-            (self.mesh_node, "weights"), np.broadcast_to(self.defaults, (frames, len(self.deltas)))
-        )
-        if not np.isfinite(matrices).all() or not ((morphs >= 0) & (morphs <= 1)).all():
-            raise CheckError(f"'{clip}' has invalid transforms or morph weights")
-        # The renderer applies the pose's byte weights in bind space, before skinning.
-        return matrices, np.floor(morphs * 255 + 0.5) / 255
+    def matrices(self, palette: np.ndarray, joint: int) -> np.ndarray:
+        """The skin matrices of one joint (world times inverse bind) in every frame, row-major in
+        double precision. They take a point of the bind pose to where the game shows it."""
+        return palette[:, joint].astype(float).reshape(-1, 4, 4).transpose(0, 2, 1)
 
     def skinned(
-        self, matrices: np.ndarray, morphs: np.ndarray, vertices: np.ndarray | None = None
+        self, palette: np.ndarray, morphs: np.ndarray, vertices: np.ndarray | None = None
     ) -> np.ndarray:
         count = len(self.points) if vertices is None else len(vertices)
-        samples = skinned_samples(len(matrices), count)
-        budget = ArrayBudget(self.geometry.used + matrices.nbytes + morphs.nbytes)
+        samples = skinned_samples(len(palette), count)
+        budget = ArrayBudget(self.geometry.used + palette.nbytes + morphs.nbytes)
         budget.reserve("skinned vertices", samples, 3)
         pick = slice(None) if vertices is None else vertices
-        points, joints, weights = (
-            self.points[pick], self.skin_joints[pick], self.skin_weights[pick],
-        )  # fmt: skip
-        deltas = [delta[pick] for delta in self.deltas]
-        out = np.zeros((len(matrices), len(points), 3))
-        for f, m in enumerate(matrices):
-            base = points
-            for weight, delta in zip(morphs[f], deltas, strict=True):
-                if weight:
-                    base = base + weight * delta
+        points = self.points[pick].astype(runtime.F32)
+        joints, weights = self.skin_joints[pick], self.skin_weights[pick].astype(float)
+        deltas = self.deltas[:, pick]
+        out = np.zeros((len(palette), len(points), 3))
+        for f, m in enumerate(palette):
+            base = runtime.morph_positions(points, deltas, morphs[f]).astype(float)
             for k in range(joints.shape[1]):
-                a = m[joints[:, k]]
-                moved = np.einsum("nij,nj->ni", a[:, :3, :3], base) + a[:, :3, 3]
+                a = m[joints[:, k]].astype(float).reshape(-1, 4, 4)  # [vertex][column][row]
+                moved = np.einsum("nci,nc->ni", a[:, :3, :3], base) + a[:, 3, :3]
                 out[f] += weights[:, k : k + 1] * moved
         return out
 
 
-def cloth_movement(figure: Figure) -> list[dict]:
-    """Every clip at 60 frames a second, every cloth point: movement seen from its parent joint."""
+def cloth_groups(figure: Figure) -> tuple[np.ndarray, list]:
+    """The cloth of the figure: for each kind its vertices, hanging joint and pushing limbs."""
     names = figure.names
     index = {n: i for i, n in enumerate(names)}
     rest = np.linalg.inv(figure.inverse)[:, :3, 3]
@@ -801,59 +407,73 @@ def cloth_movement(figure: Figure) -> list[dict]:
         if parent is None or any(None in c for c in chains):
             raise CheckError(f"the {cloth} hangs on a skeleton without {parents[0]} or {limb}")
         groups.append((cloth, vertices, parent, chains))
+    return rest, groups
+
+
+def clip_rows(figure: Figure, clip: str, rest: np.ndarray, groups: list) -> list[dict]:
+    """The rows of one clip. The palette and everything derived from it belong to this call, so
+    only one clip's arrays exist at a time."""
+    duration = figure.length(clip)
+    if not math.isfinite(duration) or duration * FRAMES_PER_SECOND > MAX_FRAMES:
+        raise CheckError(f"'{clip}' exceeds the frame limit ({MAX_FRAMES})")
+    frames = max(4, round(duration * FRAMES_PER_SECOND))
+    for _, vertices, _, _ in groups:
+        skinned_samples(frames, len(vertices))
+    palette, morphs = figure.sample(clip, frames)
+    rows = []
+    for cloth, vertices, parent, chains in groups:
+        inverse = np.linalg.inv(figure.matrices(palette, parent))
+
+        def local(points: np.ndarray, m: np.ndarray = inverse) -> np.ndarray:
+            return np.einsum("fij,fvj->fvi", m[:, :3, :3], points) + m[:, None, :3, 3]
+
+        limb_step = longest = 0.0
+        for chain in chains:
+            top = rest[chain[0]]
+            reach = np.linalg.norm(figure.points[vertices] - top, axis=1).max()
+            longest = max(longest, reach)
+            path = []
+            for a, b in itertools.pairwise(chain):
+                m = figure.matrices(palette, a)
+                for u in np.linspace(0, 1, 9):
+                    point = rest[a] * (1 - u) + rest[b] * u
+                    if np.linalg.norm(point - top) <= reach:
+                        path.append(np.einsum("fij,j->fi", m[:, :3, :3], point) + m[:, :3, 3])
+            moved = local(np.stack(path, 1))
+            step = np.linalg.norm(np.roll(moved, -1, 0) - moved, axis=2)
+            limb_step = max(limb_step, step.max())
+        swing = math.sqrt(2 * GRAVITY * longest * (1 - math.cos(math.pi / 4)))
+        limit = limb_step + swing / FRAMES_PER_SECOND
+        # Keep the complete cycle for each vertex, reducing over vertices as we go.
+        steps = np.zeros(frames)
+        change = 0.0
+        for batch in batches(vertices, frames):
+            x = local(figure.skinned(palette, morphs, batch))
+            after, before = np.roll(x, -1, 0), np.roll(x, 1, 0)
+            steps = np.maximum(steps, np.linalg.norm(after - x, axis=2).max(1))
+            change = max(change, np.linalg.norm(after - 2 * x + before, axis=2).max())
+        rows.append(
+            {
+                "clip": clip,
+                "cloth": cloth,
+                "step": steps.max(),
+                "frame": int(steps.argmax()),
+                "change": change,
+                "limit": limit,
+                "ok": bool(max(steps.max(), change) <= limit),
+            }
+        )
+    return rows
+
+
+def cloth_movement(figure: Figure) -> list[dict]:
+    """Every clip at 60 frames a second, every cloth point: movement seen from its parent joint."""
+    rest, groups = cloth_groups(figure)
     if groups and not figure.clips:
         raise CheckError("the clothing has no clips to sample")
     rows = []
     for clip in figure.clips:
-        duration = figure.length(clip)
-        if not math.isfinite(duration) or duration * FRAMES_PER_SECOND > MAX_FRAMES:
-            raise CheckError(f"'{clip}' exceeds the frame limit ({MAX_FRAMES})")
-        frames = max(4, round(duration * FRAMES_PER_SECOND))
-        for _, vertices, _, _ in groups:
-            skinned_samples(frames, len(vertices))
-        matrices, morphs = figure.sample(clip, frames)
-        for cloth, vertices, parent, chains in groups:
-            inverse = np.linalg.inv(matrices[:, parent])
-
-            def local(points: np.ndarray, m: np.ndarray = inverse) -> np.ndarray:
-                return np.einsum("fij,fvj->fvi", m[:, :3, :3], points) + m[:, None, :3, 3]
-
-            limb_step = longest = 0.0
-            for chain in chains:
-                top = rest[chain[0]]
-                reach = np.linalg.norm(figure.points[vertices] - top, axis=1).max()
-                longest = max(longest, reach)
-                path = []
-                for a, b in zip(chain, chain[1:], strict=False):
-                    for u in np.linspace(0, 1, 9):
-                        point = rest[a] * (1 - u) + rest[b] * u
-                        if np.linalg.norm(point - top) <= reach:
-                            m = matrices[:, a]
-                            path.append(np.einsum("fij,j->fi", m[:, :3, :3], point) + m[:, :3, 3])
-                moved = local(np.stack(path, 1))
-                step = np.linalg.norm(np.roll(moved, -1, 0) - moved, axis=2)
-                limb_step = max(limb_step, step.max())
-            swing = math.sqrt(2 * GRAVITY * longest * (1 - math.cos(math.pi / 4)))
-            limit = limb_step + swing / FRAMES_PER_SECOND
-            # Keep the complete cycle for each vertex, reducing over vertices as we go.
-            steps = np.zeros(frames)
-            change = 0.0
-            for batch in batches(vertices, frames):
-                x = local(figure.skinned(matrices, morphs, batch))
-                after, before = np.roll(x, -1, 0), np.roll(x, 1, 0)
-                steps = np.maximum(steps, np.linalg.norm(after - x, axis=2).max(1))
-                change = max(change, np.linalg.norm(after - 2 * x + before, axis=2).max())
-            rows.append(
-                {
-                    "clip": clip,
-                    "cloth": cloth,
-                    "step": steps.max(),
-                    "frame": int(steps.argmax()),
-                    "change": change,
-                    "limit": limit,
-                    "ok": bool(max(steps.max(), change) <= limit),
-                }
-            )
+        rows += clip_rows(figure, clip, rest, groups)
     return rows
 
 
@@ -1215,30 +835,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("figure", type=Path, help="the exported .glb")
     parser.add_argument("--parts", type=Path, help="which vertices belong to which part")
     parser.add_argument("--checks", type=Path, help="tools/assets/character_looks/<race>.json")
+    parser.add_argument(
+        "--processor", type=Path, required=True, help="the asset_processor that imports the figure"
+    )
     args = parser.parse_args(argv)
     if (args.parts is None) != (args.checks is None):
         parser.error("--parts and --checks go together")
     bad = 0
     try:
-        figure = Figure(args.figure)
-        if args.checks:
-            looks = Looks(figure, read_json(args.parts, str(args.parts)))
-            for check in read_looks(args.checks):
-                ok, text = looks.run(check)
-                bad += not ok
-                print("PASS" if ok else "FAIL", f"{check.get('name', check['kind'])}: {text}")
-            del looks  # Release cached poses before sampling all the cloth clips.
-        movement = cloth_movement(figure)
-        if not movement and not args.checks:
-            raise CheckError("no coat or cape to sample")
-        for row in movement:
-            bad += not row["ok"]
-            print(
-                "PASS" if row["ok"] else "FAIL",
-                f"{row['clip']} {row['cloth']}: largest step {100 * row['step']:.1f} cm (frame "
-                f"{row['frame']}), sudden change {100 * row['change']:.1f} cm; "
-                f"allowed {100 * row['limit']:.1f}",
-            )
+        with Figure(args.figure, args.processor) as figure:
+            if args.checks:
+                looks = Looks(figure, read_json(args.parts, str(args.parts)))
+                for check in read_looks(args.checks):
+                    ok, text = looks.run(check)
+                    bad += not ok
+                    print("PASS" if ok else "FAIL", f"{check.get('name', check['kind'])}: {text}")
+                del looks  # Release cached poses before sampling all the cloth clips.
+            movement = cloth_movement(figure)
+            if not movement and not args.checks:
+                raise CheckError("no coat or cape to sample")
+            for row in movement:
+                bad += not row["ok"]
+                print(
+                    "PASS" if row["ok"] else "FAIL",
+                    f"{row['clip']} {row['cloth']}: largest step {100 * row['step']:.1f} cm "
+                    f"(frame {row['frame']}), sudden change {100 * row['change']:.1f} cm; "
+                    f"allowed {100 * row['limit']:.1f}",
+                )
     except (
         CheckError,
         OSError,

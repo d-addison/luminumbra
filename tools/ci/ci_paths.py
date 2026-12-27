@@ -417,6 +417,7 @@ PYTHON_SELF_CHECKS = {
     "tools/assets/matlib.py": ("tools/assets/test_matlib.py",),
     "tools/assets/test_matlib.py": ("tools/assets/test_matlib.py",),
     "tools/assets/character_look_check.py": ("tools/assets/test_character_look_check.py",),
+    "tools/assets/character_runtime.py": ("tools/assets/test_character_look_check.py",),
     "tools/assets/test_character_look_check.py": ("tools/assets/test_character_look_check.py",),
     "tools/assets/ground_textures.py": ("tools/assets/test_ground_textures.py",),
     "tools/assets/ground_preview.py": ("tools/assets/test_ground_textures.py",),
