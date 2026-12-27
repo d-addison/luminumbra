@@ -362,6 +362,33 @@ class BendTests(unittest.TestCase):
         self.assertEqual(passed["status"], "pass")
         self.assertAlmostEqual(passed["min_spacing_mm"], 2.5, places=5)
 
+    def test_other_fingers_guard_and_pad_clear_handle_during_refinement(self):
+        data = closure()
+        solver = data["solver"]
+        solver["steps"] = 6
+        solver["fingers"]["b"] = [
+            dict(solver["fingers"]["a"][0], pivot_m=[.01, .03, 0], guards=[9])
+        ]
+        # At 30 and 60 degrees the guard clears the handle. At the first
+        # midpoint for a, it points straight toward the handle's axis.
+        d = .01025 / math.sqrt(2)
+        solver["points"].extend([
+            {"vertex": 8, "wrist_m": [.01, .06, 0]},
+            {"vertex": 9, "wrist_m": [.01, .03 - d, d]},
+        ])
+        data["hold"]["limits_mm"]["b"] = [0, 1]
+        for guards in ([9], []):
+            with self.subTest(guards=guards):
+                solver["fingers"]["b"][0]["guards"] = guards
+                data["hand"]["pads"]["b"] = [8] if guards else [8, 9]
+                result = solve_bends(**data)
+                self.assertEqual(result["status"], "fail")
+                self.assertEqual(result["fraction"], .25)
+                self.assertEqual(result["finger"], "b")
+                self.assertAlmostEqual(result["gap_mm"], -.25)
+        data["hand"]["pads"]["b"] = [8]
+        self.assertEqual(solve_bends(**data)["status"], "pass")
+
     def test_bad_solver_input(self):
         for key, value in (("axis", [0, 0, 0]), ("pivot_m", [0, math.inf, 0]),
                            ("bend_deg", math.nan), ("guards", [7])):

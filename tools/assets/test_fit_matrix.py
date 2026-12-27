@@ -139,6 +139,17 @@ class FitTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, "duplicate.*vertex 0"):
             fit.fit_matrix(data)
+        # A one-ulp discrepancy between records is conflicting evidence,
+        # even for an alias which contributes no area.
+        for sample in data["tracks"][1]["record"]["samples"]:
+            point = next(p for p in sample["points"] if p["vertex"] == 0)
+            point["world_m"][1] = math.nextafter(point["world_m"][1], math.inf)
+        for area in (60, 0):
+            with self.subTest(area=area):
+                data["pairs"]["padding"]["probes"]["edge"] = area
+                with self.assertRaisesRegex(ValueError, "world_m.*inconsistent.*vertex 0"):
+                    fit.fit_matrix(data)
+        data["tracks"][1]["record"] = deepcopy(record)
         # A zero-area probe sharing the vertex does not double-count area.
         data["pairs"]["padding"].update(probes={"tip": 60, "edge": 0}, min_area_mm2=50)
         self.assertEqual(only_candidate(data)["status"], "feasible")
@@ -469,7 +480,7 @@ class FitTests(unittest.TestCase):
             "center": [0, 0, .1], "fastener": [0, .03, 0], "seat": [0, 0, 0],
         }
         data["loads"]["payload"].update(mode="press", max_torque_nm=0)
-        for shift in ([0, 0, 0], [0, 0, .1], [100, -50, .1]):
+        for shift in ([0, 0, 0], [0, 0, .1], [100, -50, .1], [2e6, 0, 0], [0, 0, 2e6]):
             shifted = {k: [a + b for a, b in zip(v, shift)] for k, v in base.items()}
             for sample in data["samples"].values():
                 sample["points_m"] = deepcopy(shifted)
@@ -480,11 +491,55 @@ class FitTests(unittest.TestCase):
                 self.assertEqual(padding["area_mm2"], 300)
                 self.assertEqual(padding["violations"], [])
                 self.assertIsNone(row["gravity"][0]["reason"])
-        # A genuine 0.001 mm violation past 1 mm still blocks.
+                # A genuine 0.001 mm violation past 1 mm still blocks.
+                for sample in data["samples"].values():
+                    sample["points_m"]["tip"][2] = shift[2] + .001001
+                row = only_candidate(data)
+                self.assertEqual(row["status"], "blocked")
+                padding = next(m for m in row["measurements"] if m["pair"] == "padding")
+                self.assertEqual(padding["area_mm2"], 0)
+                self.assertIn("max_mm", padding["violations"])
+
+    def test_translation_does_not_hide_box_or_hang_violation(self):
+        data = fixture()
+        data["pairs"]["fastener"]["min_mm"] = 5.001
+        limit = data["loads"]["payload"]["max_torque_nm"]
         for sample in data["samples"].values():
-            sample["points_m"] = deepcopy(base)
-            sample["points_m"]["tip"][2] = .001001
-        self.assertEqual(only_candidate(data)["status"], "blocked")
+            for point in sample["points_m"].values():
+                point[0] += 2e6
+            sample["points_m"]["center"][2] = limit / (2 * 9.80665) + .000001
+        row = only_candidate(data)
+        fastener = next(m for m in row["measurements"] if m["pair"] == "fastener")
+        self.assertIn("min_mm", fastener["violations"])
+        self.assertEqual(row["gravity"][0]["reason"], "excess_torque")
+
+    def test_finite_area_sum_overflow_names_field_and_exits_cleanly(self):
+        data = fixture()
+        data["pairs"]["padding"]["probes"] = {"tip": 1e308, "edge": 1e308}
+        with self.subTest(api=True), self.assertRaisesRegex(ValueError, "padding.area_mm2"):
+            fit.fit_matrix(data)
+        result = subprocess.run(
+            [sys.executable, "-B", str(HERE / "fit_matrix.py"), "-"],
+            input=json.dumps(data), capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("padding.area_mm2", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_coordinate_and_weighted_sum_overflow_name_the_field(self):
+        data = fixture()
+        points = data["samples"]["up"]["points_m"]
+        points["tip"][2], points["surface"][2] = 1e308, -1e308
+        points["edge"][2] = -1e308
+        with self.subTest(probe=True), self.assertRaisesRegex(ValueError, "probes.tip"):
+            fit.fit_matrix(data)
+        points["tip"][2] = points["surface"][2] = points["edge"][2] = 0
+        points["tip"][0] = points["edge"][0] = 2
+        data["pairs"]["padding"]["probes"] = {"tip": 5e307, "edge": 5e307}
+        data["loads"]["payload"]["mode"] = "press"
+        with self.assertRaisesRegex(ValueError, "payload.*moment_arm"):
+            fit.fit_matrix(data)
 
     def test_invalid_fields_are_named(self):
         cases = [

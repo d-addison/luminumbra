@@ -10,12 +10,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "blender")]
 from fixtures.make_fixtures import GlbBuilder, write_glb  # noqa: E402
 from solid_mass import IDENTITY, item_mass, solid_mass  # noqa: E402
+from validate_glb import parse_glb_bytes  # noqa: E402
 
 
 CUBE_MM = (
@@ -338,14 +340,41 @@ class ItemMassTests(MassAssertions):
         }
         path = self.glb.with_name("distant_hierarchy.glb")
         write_glb(path, document, bytes(builder.binary))
-        for grip, part in (("parent", "child"), ("rot_parent", "rot_child")):
+        for grip, part, radial in (("parent", "child", 0), ("rot_parent", "rot_child", delta)):
             with self.subTest(grip=grip, part=part):
                 result = item_mass(
                     path, [{"node": part, "material": "unit"}], {"unit": 1.0},
-                    grip_node=grip, swing_axis=[0, 0, 1],
+                    grip_node=grip, swing_axis=[1, 0, 0],
                 )
                 self.assertAlmostEqual(result.balance_distance_m, delta, places=15)
-                self.assertAlmostEqual(result.swing_inertia_kg_m2, 1 / 6 + delta * delta, places=15)
+                self.assertAlmostEqual(result.swing_inertia_kg_m2, 1 / 6 + radial**2, places=15)
+
+    def test_deep_translated_chain_uses_linear_storage(self):
+        doc, binary = parse_glb_bytes(self.glb.read_bytes())
+        # A long branch outside the chosen assembly must not materialize
+        # one copy of every path prefix. Compare peaks at four times the depth.
+        start = len(doc["nodes"])
+        doc["scenes"][0]["nodes"].append(start)
+        peaks = []
+        for depth in (512, 2048):
+            doc["nodes"][start:] = [
+                {"translation": [1, 0, 0], "children": [i + 1]}
+                for i in range(start, start + depth)
+            ] + [{}]
+            write_glb(self.glb, doc, binary)
+            tracemalloc.start()
+            try:
+                result = item_mass(**self.item)
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+            self.assertAlmostEqual(result.swing_inertia_kg_m2, 22)
+        self.assertLess(peaks[1], 7 * peaks[0], peaks)
+
+    def test_finite_allowances_overflow_combined_mass(self):
+        self.item["allowances"] = [dict(mass_kg=1e308, position_m=[0, 0, 0])] * 2
+        with self.assertRaisesRegex(ValueError, "mass_kg"):
+            item_mass(**self.item)
 
     def test_sampled_overlap_threshold_containment_and_rotated_miss(self):
         first = {"node": "unit", "material": "light"}

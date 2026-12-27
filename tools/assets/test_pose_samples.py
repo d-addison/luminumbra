@@ -194,6 +194,73 @@ class PoseSamplesTest(unittest.TestCase):
         self.assertEqual(z, 0)
         self.assertEqual(end["points"][0]["world_m"], [-1, 0, 0])
 
+    def test_cubic_rotation_interpolates_raw_keys_before_normalizing(self):
+        builder = extend(self.doc, self.binary)
+        key = [0, 0, 0, 1 + 1 / 4096]
+        zero = [0] * 4
+        keys = zero + key + [0, 0, 1 / 512, -8] + zero + key + zero
+        output = builder.accessor("f", keys, "VEC4", 5126, count=6)
+        self.binary = bytes(builder.binary)
+        animation = self.doc["animations"][0]
+        animation["channels"][0]["target"]["path"] = "rotation"
+        animation["samplers"][0].update(output=output, interpolation="CUBICSPLINE")
+        # Halfway the raw Hermite result has z = w = 1/4096. Normalizing
+        # the keys first would cancel w and turn through 180 degrees.
+        point, = self.sample(vertices=[1])["samples"][0]["points"]
+        for actual, expected in zip(point["world_m"], [11, 1, 0], strict=True):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_many_channels_share_prepared_rotation_keys_and_times(self):
+        builder = extend(self.doc, self.binary)
+        count = 400
+        times = builder.accessor("f", range(count), "SCALAR", 5126, count=count)
+        output = builder.accessor("b", [0, 0, 90, 90] * count, "VEC4", 5120,
+                                  count=count, normalized=True)
+        self.doc["nodes"].extend({} for _ in range(254))
+        animation = self.doc["animations"][0]
+        animation["samplers"] = [{"input": times, "output": output}] * 2
+        animation["channels"] = [
+            {"sampler": i % 2, "target": {"node": i, "path": "rotation"}}
+            for i in range(256)
+        ]
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        sampler = pose_samples.PoseSampler(self.path, [1])
+        tracks = pose_samples._tracks(sampler.reader, 0)
+        self.assertEqual(len(tracks), 256)
+        self.assertEqual(len({id(keys) for _, keys, _ in tracks.values()}), 1)
+        self.assertEqual(len({id(times) for times, _, _ in tracks.values()}), 1)
+
+    def test_zero_weight_sets_do_not_expand_influence_storage(self):
+        self.doc, self.binary = skinned_morph_document()
+        attrs = self.doc["meshes"][0]["primitives"][0]["attributes"]
+        builder = extend(self.doc, self.binary)
+        zero = builder.accessor("f", [0] * 12, "VEC4", 5126, count=3)
+        for i in range(1, 101):
+            attrs[f"JOINTS_{i}"] = attrs["JOINTS_0"]
+            attrs[f"WEIGHTS_{i}"] = zero
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        for backend in (pose_samples.np, None):
+            with self.subTest(backend=backend), patch.object(pose_samples, "np", backend):
+                sampler = pose_samples.PoseSampler(self.path, [2])
+                self.assertEqual(len(sampler.skin.weights), 1)
+                self.assertLessEqual(len(sampler.skin.weights[0]), 4)
+                self.assertEqual(sampler.sample(0, [.5])["samples"][0]["points"][0]["world_m"],
+                                 [.125, 1.5, -.25])
+        # Even a zero-weight joint on an unselected vertex must be in range.
+        attrs["JOINTS_1"] = builder.accessor("B", [2] + [0] * 11, "VEC4", 5121, count=3)
+        self.binary = bytes(builder.binary)
+        with self.assertRaisesRegex(GlbError, "JOINTS.*vertex 0"):
+            self.sample(clip=0, vertices=[2])
+
+    def test_retained_influences_share_the_decoded_limit(self):
+        self.doc, self.binary = skinned_fixture()
+        # The source fits, but 64 requested rows of eight joint/weight pairs
+        # need 1024 extra values even before the selected positions.
+        with patch.object(pose_samples, "MAX_DECODED_LANES", 800):
+            self.sample(clip=0, vertices=[1])
+            with self.assertRaisesRegex(GlbError, "influences.*limit"):
+                self.sample(clip=0, vertices=[1] * 64)
+
     def test_morph_then_eight_influences_with_inverse_bind(self):
         self.doc, self.binary = skinned_fixture()
         for backend in (pose_samples.np, None):
@@ -384,6 +451,122 @@ class PoseSamplesTest(unittest.TestCase):
             self.assertRaisesRegex(GlbError, r"POSITION.*sparse\.count"),
         ):
             self.sample()
+
+    def test_all_vertices_of_sparse_positions_bounded_before_selection(self):
+        builder = extend(self.doc, self.binary)
+        indices = builder.accessor("B", [0], "SCALAR", 5121, count=1)
+        values = builder.accessor("f", [1, 0, 0], "VEC3", 5126, count=1)
+        builder.accessors[0] = {
+            "componentType": 5126, "type": "VEC3", "count": 100,
+            "sparse": {
+                "count": 1, "indices": {"bufferView": indices, "componentType": 5121},
+                "values": {"bufferView": values},
+            },
+        }
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        with patch.object(pose_samples, "MAX_DECODED_LANES", 30):
+            sampler = pose_samples.PoseSampler(self.path, [0, 99])
+            points = sampler.sample(0, [.5])["samples"][0]["points"]
+            self.assertEqual([p["world_m"] for p in points], [[3, 0, 0], [2, 0, 0]])
+            with (
+                patch.object(pose_samples, "_skin", side_effect=AssertionError("late check")),
+                self.assertRaisesRegex(GlbError, "POSITION.*limit"),
+            ):
+                pose_samples.PoseSampler(self.path)
+
+    def test_out_of_range_morph_weight_names_node_field(self):
+        self.doc, self.binary = skinned_morph_document()
+        self.doc["nodes"][2]["weights"] = [10**400, 0]
+        with self.assertRaisesRegex(ValueError, r"nodes\[2\].weights"):
+            self.sample(clip=0)
+
+    def test_finite_morph_overflow_is_a_world_point_error(self):
+        primitive = self.doc["meshes"][0]["primitives"][0]
+        primitive["targets"] = [{"POSITION": 0}]
+        self.doc["nodes"][0]["weights"] = [10**308]
+        for backend in (pose_samples.np, None):
+            with self.subTest(backend=backend), patch.object(pose_samples, "np", backend):
+                with self.assertRaisesRegex(ValueError, r"nodes\[0\].*world point"):
+                    self.sample(vertices=[2])
+
+    def test_many_sparse_morphs_cost_only_their_changes(self):
+        count = 70_000
+        builder = extend(self.doc, self.binary)
+        primitive = self.doc["meshes"][0]["primitives"][0]
+        primitive["attributes"]["POSITION"] = builder.accessor(
+            "f", [0] * (3 * count), "VEC3", 5126, count=count
+        )
+        indices = builder.accessor("I", [count - 1], "SCALAR", 5125, count=1)
+        values = builder.accessor("f", [1, 0, 0], "VEC3", 5126, count=1)
+        primitive["targets"] = []
+        self.doc["nodes"][0]["weights"] = [1] * 60
+        for _ in range(60):
+            primitive["targets"].append({"POSITION": len(builder.accessors)})
+            builder.accessors.append({
+                "componentType": 5126, "type": "VEC3", "count": count,
+                "sparse": {
+                    "count": 1, "indices": {"bufferView": indices, "componentType": 5125},
+                    "values": {"bufferView": values},
+                },
+            })
+        self.binary = bytes(builder.binary)
+        for backend in (pose_samples.np, None):
+            with self.subTest(backend=backend), patch.object(pose_samples, "np", backend):
+                points = self.sample(vertices=[count - 1, 0, count - 1])["samples"][0]["points"]
+                self.assertEqual([p["world_m"] for p in points],
+                                 [[62, 0, 0], [2, 0, 0], [62, 0, 0]])
+        # Selecting the entire mesh still needs just the changed rows for
+        # morphs. Leave room for base positions, their copy and the changes.
+        with patch.object(pose_samples, "MAX_DECODED_LANES", 6 * count + 500):
+            sampler = pose_samples.PoseSampler(self.path)
+            (_, points), = sampler.frames(0, [.5])
+            self.assertEqual(list(points[0]), [2, 0, 0])
+            self.assertEqual(list(points[-1]), [62, 0, 0])
+
+    def test_successive_clips_release_decoded_rotation_data(self):
+        builder = extend(self.doc, self.binary)
+        times = builder.accessor("f", range(9), "SCALAR", 5126, count=9)
+        rotation = builder.accessor("f", [0, 0, 0, 1] * 9, "VEC4", 5126, count=9)
+        self.doc["animations"] = []
+        for _ in range(100):
+            output = len(builder.accessors)
+            builder.accessors.append(dict(builder.accessors[rotation]))
+            self.doc["animations"].append({
+                "samplers": [{"input": times, "output": output}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}],
+            })
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        # One clip fits easily, but the distinct output accessors cannot
+        # accumulate over the lifetime of the sampler.
+        with patch.object(pose_samples, "MAX_DECODED_LANES", 128):
+            sampler = pose_samples.PoseSampler(self.path, [1])
+            for i in range(100):
+                point, = sampler.sample(i, [.5])["samples"][0]["points"]
+                self.assertEqual(point["world_m"], [12, 0, 0])
+
+    def test_live_iterators_share_and_release_only_their_own_accessors(self):
+        builder = extend(self.doc, self.binary)
+        times = builder.accessor("f", range(10), "SCALAR", 5126, count=10)
+        self.doc["animations"] = []
+        for x in (1, 2):
+            output = builder.accessor("f", [x, 0, 0] * 10, "VEC3", 5126, count=10)
+            self.doc["animations"].append({
+                "samplers": [{"input": times, "output": output}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+            })
+        write_glb(self.path, self.doc, bytes(builder.binary))
+        with patch.object(pose_samples, "MAX_DECODED_LANES", 65):
+            sampler = pose_samples.PoseSampler(self.path, [0])
+            first, second = (sampler.frames(0, [0, 1]) for _ in range(2))
+            next(first)
+            next(second)
+            first.close()
+            with self.assertRaisesRegex(GlbError, "output.*limit"):
+                sampler.sample(1, [0])
+            self.assertEqual(next(second)[1][0][0], 2)
+            second.close()
+            point, = sampler.sample(1, [0])["samples"][0]["points"]
+            self.assertEqual(point["world_m"], [3, 0, 0])
 
     def test_reject_missing_or_ambiguous_binding(self):
         with self.assertRaisesRegex(GlbError, "clip.*nonempty"):

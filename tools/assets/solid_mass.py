@@ -121,6 +121,14 @@ def _positive(value, path: str) -> float:
     return value
 
 
+def _sum(path: str, terms: Iterable[float]) -> float:
+    try:
+        total = math.fsum(terms)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"{path} overflowed while summing terms") from error
+    return _number(total, path)
+
+
 def _row(values, size: int, path: str) -> Sequence:
     if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
         raise ValueError(f"{path} must be an array of length {size}")
@@ -253,7 +261,7 @@ def _integrate(local: list[Vec3], faces: list[Face]) -> tuple[float, Vec3]:
         # The scalar triple product is six times the signed tetrahedron volume.
         weights.append(_number(_dot(a, _cross(b, c)), f"triangles[{i}] volume determinant"))
 
-    total = math.fsum(weights)
+    total = _sum("triangles signed volume", weights)
     if total < 0:
         raise ValueError("triangles have reversed winding (negative signed volume)")
     if total == 0:
@@ -261,10 +269,10 @@ def _integrate(local: list[Vec3], faces: list[Face]) -> tuple[float, Vec3]:
 
     # Weight each tetrahedron centroid by its signed fraction of the volume.
     def coordinate(axis: int) -> float:
-        return math.fsum(
+        return _sum(f"center_m[{axis}]", (
             (weight / total) * (local[a][axis] + local[b][axis] + local[c][axis]) / 4
             for weight, (a, b, c) in zip(weights, faces)
-        )
+        ))
 
     return total / 6, (coordinate(0), coordinate(1), coordinate(2))
 
@@ -287,10 +295,10 @@ def _inertia(
         terms.append((weight, a, b, c, total))
 
     def second(i, j):
-        return math.fsum(
+        return _sum(f"inertia_kg_m2[{i}][{j}]", (
             w * (a[i] * a[j] + b[i] * b[j] + c[i] * c[j] + t[i] * t[j])
             for w, a, b, c, t in terms
-        )
+        ))
 
     # I = trace(S) Id - S. Sum the two transverse entries directly for thin rods.
     (xx, xy, xz), (_, yy, yz), (_, _, zz) = _symmetric(second)
@@ -330,23 +338,22 @@ def _mat3_vec(m: Matrix3, v: Vec3) -> Vec3:
     return tuple(_dot(row, v) for row in m)
 
 
-def _hierarchy(nodes, parent, active):
-    """Preserve per-level hierarchy translation terms without rounding them together."""
-    linear: dict[int, Matrix3] = {}
-    terms: dict[int, tuple[Vec3, ...]] = {}
-    for i in active:
-        local = matrix(nodes[i])
-        l_local = _linear(local)
-        t_local = local[12:15]
+def _translations(nodes, parent, world):
+    """Keep one world-space translation per node, separate until the final sum."""
+    steps = {}
+    for i in world:
+        step = matrix(nodes[i])[12:15]
         if i in parent:
-            p = parent[i]
-            linear[i] = _mat3_mul(linear[p], l_local)
-            step = _mat3_vec(linear[p], t_local)
-            terms[i] = (*terms[p], step) if any(step) else terms[p]
-        else:
-            linear[i] = l_local
-            terms[i] = (t_local,) if any(t_local) else ()
-    return linear, terms
+            step = _mat3_vec(_linear(world[parent[i]]), step)
+        steps[i] = step
+
+    def path(index):
+        while index is not None:
+            if any(steps[index]):
+                yield steps[index]
+            index = parent.get(index)
+
+    return path
 
 
 def solid_mass(
@@ -390,30 +397,23 @@ def _measure(vertices, triangles, density_kg_m3, metres_per_unit, transform, fra
     apex = points[faces[0][0]]
     origin = tuple(x * scale for x in apex)
     local = [tuple((x - y) * scale for x, y in zip(p, apex)) for p in points]
-    try:
-        volume, offset = _integrate(local, faces)
-    except OverflowError as error:
-        raise ValueError("triangles overflowed the volume or first moment sum") from error
+    volume, offset = _integrate(local, faces)
     volume = _positive(volume * det, "volume_m3")
     mass = _positive(density * volume, "mass_kg")
     linear = _linear(m)
-    try:
-        terms = tuple(
-            (*(t[i] for t in translations), m[i + 12], _dot(row, origin), _dot(row, offset))
-            for i, row in enumerate(linear)
-        )
-        center = tuple(map(math.fsum, terms))
-        # Retain exact additive translation terms for the shared origin so large
-        # parent or placement offsets cancel before rounding.
-        if assembly_origin is None:
-            assembly_origin = terms
-        relative = tuple(
-            math.fsum((*values, *(-x for x in base)))
-            for values, base in zip(terms, assembly_origin)
-        )
-    except (ValueError, OverflowError) as error:
-        raise ValueError("transform overflowed center_m") from error
-    center = _vector(center, 3, "center_m")
+    terms = tuple(
+        (*(t[i] for t in translations), m[i + 12], _dot(row, origin), _dot(row, offset))
+        for i, row in enumerate(linear)
+    )
+    center = tuple(_sum("center_m", xs) for xs in terms)
+    # Retain exact additive translation terms for the shared origin so large
+    # parent or placement offsets cancel before rounding.
+    if assembly_origin is None:
+        assembly_origin = terms
+    relative = tuple(
+        _sum("relative center_m", (*values, *(-x for x in base)))
+        for values, base in zip(terms, assembly_origin)
+    )
     first_volume = _vector(tuple(x * volume for x in center), 3, "first_moment_m4")
     first_mass = _vector(tuple(x * mass for x in center), 3, "first_moment_kg_m")
     centered = [_sub(v, offset) for v in local]
@@ -582,11 +582,11 @@ def _overlap_warning(a: _Placed, b: _Placed, threshold: float) -> str | None:
         [low[k] + (i + 0.5) * span[k] / GRID for i in range(GRID)] for k in (1, 2)
     )
     rays = zip(_ray_spans(a.triangles, ys, zs), _ray_spans(b.triangles, ys, zs))
-    length = math.fsum(
+    length = _sum("overlap ray length", (
         max(0.0, min(x1, y1) - max(x0, y0))
         for first, second in rays for x0, x1 in first for y0, y1 in second
-    )
-    volume = length * span[1] * span[2] / (GRID * GRID)
+    ))
+    volume = _number(length * span[1] * span[2] / (GRID * GRID), "overlap volume")
     if volume > threshold:
         return (
             f"{a.label} and {b.label} overlap (sampled {volume:.9g} m³, "
@@ -664,26 +664,26 @@ def _combine(
     origin_terms: tuple[tuple[float, ...], ...],
     grip_terms: tuple[tuple[float, ...], ...],
 ):
-    mass = _positive(math.fsum(m for m, _, _ in local), "mass_kg")
+    mass = _positive(_sum("mass_kg", (m for m, _, _ in local)), "mass_kg")
     offset = tuple(
-        math.fsum((m / mass) * p[i] for m, p, _ in local)
+        _sum("center_m", ((m / mass) * p[i] for m, p, _ in local))
         for i in range(3)
     )
-    center = _vector(tuple(math.fsum((*xs, d)) for xs, d in zip(origin_terms, offset)), 3, "center_m")
+    center = tuple(_sum("center_m", (*xs, d)) for xs, d in zip(origin_terms, offset))
     arm = tuple(
-        math.fsum((*xs, d, *(-g for g in gs)))
+        _sum("balance_distance_m", (*xs, d, *(-g for g in gs)))
         for xs, d, gs in zip(origin_terms, offset, grip_terms)
     )
     offsets = [(m, _sub(p, offset), tensor) for m, p, tensor in local]
 
     def entry(i, j):
         # Parallel-axis shift m (|r|² Id - r r^T), also for point masses.
-        return math.fsum(
+        return _sum(f"inertia_kg_m2[{i}][{j}]", (
             tensor[i][j] + m * (
                 sum(r[k] * r[k] for k in range(3) if k != i) if i == j else -r[i] * r[j]
             )
             for m, r, tensor in offsets
-        )
+        ))
 
     return mass, center, _symmetric(entry), arm
 
@@ -742,13 +742,13 @@ def item_mass(
     try:
         nodes = doc["nodes"]
         parent, world = scene(doc)
-        node_linear, node_terms = _hierarchy(nodes, parent, world)
-    except (KeyError, IndexError, TypeError, AttributeError) as error:
+        translations = _translations(nodes, parent, world)
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError) as error:
         raise ValueError(f"invalid GLB scene ({error})") from error
     if grip_node is not None:
         grip_index = _node_index(nodes, world, grip_node)
-        grip_terms = tuple(tuple(t[i] for t in node_terms[grip_index]) for i in range(3))
-        grip = _vector(tuple(map(math.fsum, grip_terms)), 3, "grip_m")
+        grip_terms = tuple(zip(ZERO, *translations(grip_index)))
+        grip = tuple(_sum("grip_m", xs) for xs in grip_terms)
     else:
         grip = _vector(grip_m, 3, "grip_m")
         grip_terms = tuple((x,) for x in grip)
@@ -772,10 +772,10 @@ def item_mass(
             # Defer both placement and hierarchy translations so large parent or
             # placement offsets cannot round away small child offsets before cancellation.
             t_linear = _linear(transform)
-            placed = _from_linear(_mat3_mul(t_linear, node_linear[index]))
+            placed = _from_linear(_mat3_mul(t_linear, _linear(world[index])))
             part_terms = (
                 transform[12:15],
-                *(_mat3_vec(t_linear, step) for step in node_terms[index]),
+                *(_mat3_vec(t_linear, step) for step in translations(index)),
             )
             props, surface, relative, terms = _measure(
                 vertices, faces, density, 1.0, placed, frame, notices,
@@ -796,7 +796,8 @@ def item_mass(
             warnings.append(warning)
     local.extend((
         p.mass_kg,
-        tuple(math.fsum((p.position_m[i], *(-x for x in origin_terms[i]))) for i in range(3)),
+        tuple(_sum("allowances.position_m", (x, *(-t for t in terms)))
+              for x, terms in zip(p.position_m, origin_terms)),
         (ZERO, ZERO, ZERO),
     ) for p in points)
     mass, center, tensor, arm = _combine(local, origin_terms, grip_terms)

@@ -6,14 +6,15 @@
 
 Indices refer to the exported node, primitive and POSITION rows, independent
 of triangle draw order. Multiple clips produce an ordered list of sample records.
-Sparse and implicit-zero accessors share a 4,194,304-row total budget per file.
+At most 33,554,432 decoded scalar values may be live, including selected geometry.
+Implicit expansion is limited to 4,194,304 rows. Sparse overlays store only changes.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
@@ -41,18 +42,99 @@ UNSUPPORTED_GEOMETRY = {
 }
 # Implicit rows have no corresponding binary span to bound the allocation.
 MAX_EXPANDED_ROWS = 4 * 1024 * 1024
-# One total decoded scalar budget per file across dense, sparse and implicit accessors.
+# One live scalar budget for decoded rows, selections and normalized influences.
 MAX_DECODED_LANES = 32 * 1024 * 1024
 # One gathered 4x4 float64 matrix per influence, at most 8 MiB per batch.
 MAX_BLEND_LANES = 64 * 1024
 
 
-def _reader_state(reader):
-    state = getattr(reader, "_pose_state", None)
-    if state is None:
-        state = {"cache": {}, "expanded_rows": 0, "decoded_lanes": 0}
-        reader._pose_state = state
-    return state
+@dataclass
+class _Decoded:
+    rows: object
+    lanes: int
+    expanded: int
+    prepared: dict = field(default_factory=dict)
+    users: int = 1
+
+
+class _Reader:
+    """Own the only decoded cache, including views prepared for sampling."""
+
+    def __init__(self, source, document, binary):
+        self.source, self.document, self.binary = source, document, binary
+        self.cache = {}
+        self.lanes = self.expanded = 0
+
+    def reserve(self, lanes, where):
+        if self.lanes + lanes > MAX_DECODED_LANES:
+            raise GlbError(f"{where}: exceeds decoded data limit of {MAX_DECODED_LANES} values")
+        self.lanes += lanes
+
+    def release(self, indices):
+        for index in indices:
+            entry = self.cache[index]
+            entry.users -= 1
+            if not entry.users:
+                self.lanes -= entry.lanes
+                self.expanded -= entry.expanded
+                del self.cache[index]
+
+    def dense(self, accessor):
+        # Validator checks byte ranges, stride and normalization. Its private
+        # cache lives only for this read, so eviction releases the rows.
+        doc = dict(self.document, accessors=[accessor])
+        part = Validator(self.source, doc, self.binary)
+        try:
+            return part.read_accessor(0)
+        except GlbError as error:
+            raise GlbError(part.findings[-1]["message"]) from error
+
+    def _decode(self, accessor, where):
+        count = accessor["count"]
+        width = TYPE_WIDTHS[accessor["type"]]
+        implicit = "bufferView" not in accessor
+        expanded = count if implicit and "sparse" not in accessor else 0
+        if self.expanded + expanded > MAX_EXPANDED_ROWS:
+            raise GlbError(f"{where}: accessor exceeds expansion limit of {MAX_EXPANDED_ROWS} rows")
+
+        overlay = 0
+        if "sparse" in accessor:
+            sparse = accessor["sparse"]
+            if not isinstance(sparse, dict):
+                raise GlbError(f"{where}.sparse: expected an object")
+            size = sparse.get("count")
+            if type(size) is not int or not 1 <= size <= count:
+                raise GlbError(f"{where}.sparse.count: expected a positive count within the accessor")
+            overlay = size * (width + 1)  # Index and replacement row per change.
+        lanes = 0 if implicit and overlay else count * width
+        self.reserve(lanes + overlay, where)
+        try:
+            rows = _expanded(self, accessor) if implicit or overlay else self.dense(accessor)
+            values = rows.changes.values() if isinstance(rows, _Sparse) else rows
+            if accessor["componentType"] == 5126 and not expanded:
+                if any(not math.isfinite(x) for row in values for x in row):
+                    raise GlbError(f"expected finite {accessor['type']} values")
+        except (ValueError, OverflowError) as error:
+            self.lanes -= lanes + overlay
+            raise GlbError(f"{where}: {error}") from error
+        # A dense base absorbs the overlay. An implicit sparse base only
+        # retains the overlay, even when the logical accessor is very long.
+        if implicit:
+            lanes += overlay
+        else:
+            self.lanes -= overlay
+        self.expanded += expanded
+        return _Decoded(rows, lanes, expanded)
+
+    def read_accessor(self, index, where="accessor", used=None):
+        # Count each active iterator once, regardless of its channel count.
+        if index not in self.cache:
+            self.cache[index] = self._decode(self.document["accessors"][index], where)
+        elif used is not None and index not in used:
+            self.cache[index].users += 1
+        if used is not None:
+            used.add(index)
+        return self.cache[index].rows
 
 
 def _records(rows, where):
@@ -72,56 +154,55 @@ def _index(index, rows, where):
     return index
 
 
+@dataclass
+class _Sparse:
+    count: int
+    zero: tuple
+    changes: dict
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        return self.changes.get(index, self.zero)
+
+
 def _expanded(reader, accessor):
-    """Decode sparse overlays using the same checked binary reader as dense rows."""
-    count = accessor.get("count")
-    if type(count) is not int or count < 1:
-        raise GlbError("expected a positive accessor count")
-    state = _reader_state(reader)
-    if count > MAX_EXPANDED_ROWS or state["expanded_rows"] + count > MAX_EXPANDED_ROWS:
-        raise GlbError(f"accessor exceeds expansion limit of {MAX_EXPANDED_ROWS} rows")
+    """Decode overlays without expanding an implicit sparse base."""
     base = dict(accessor)
-    sparse = base.pop("sparse", None)
-
-    def dense(row):
-        doc = dict(reader.document, accessors=[row])
-        part = Validator(reader.source, doc, reader.binary)
-        try:
-            return part.read_accessor(0)
-        except GlbError as error:
-            raise GlbError(part.findings[-1]["message"]) from error
-
+    count = base["count"]
+    zero = (0,) * TYPE_WIDTHS[base["type"]]
     if "bufferView" not in base and base.get("byteOffset", 0) != 0:
         raise GlbError("byteOffset without a bufferView")
-    locations, changes = (), ()
-    if "sparse" in accessor:
-        if not isinstance(sparse, dict):
-            raise GlbError("sparse: expected an object")
-        size = sparse.get("count")
-        indices, values = sparse.get("indices"), sparse.get("values")
-        if type(size) is not int or not 1 <= size <= count:
-            raise GlbError("sparse.count: expected a positive count within the accessor")
-        if not isinstance(indices, dict) or indices.get("componentType") not in (5121, 5123, 5125):
-            raise GlbError("sparse.indices: expected unsigned integer indices")
-        if not isinstance(values, dict):
-            raise GlbError("sparse.values: expected an object")
-        locations = dense(dict(indices, type="SCALAR", count=size, normalized=False))
-        previous = -1
-        for index, in locations:
-            if not previous < index < count:
-                raise GlbError("sparse.indices: expected strictly increasing indices in range")
-            previous = index
-        changes = dense(dict(base, count=size, bufferView=values.get("bufferView"),
-                             byteOffset=values.get("byteOffset", 0)))
-    rows = dense(base) if "bufferView" in base else [(0,) * TYPE_WIDTHS[base["type"]]] * count
+    if "sparse" not in base:
+        return [zero] * count
+    sparse = base.pop("sparse")
+    size = sparse["count"]
+    indices, values = sparse.get("indices"), sparse.get("values")
+    if not isinstance(indices, dict) or indices.get("componentType") not in (5121, 5123, 5125):
+        raise GlbError("sparse.indices: expected unsigned integer indices")
+    if not isinstance(values, dict):
+        raise GlbError("sparse.values: expected an object")
+    locations = reader.dense(dict(indices, type="SCALAR", count=size, normalized=False))
+    previous = -1
+    for index, in locations:
+        if not previous < index < count:
+            raise GlbError("sparse.indices: expected strictly increasing indices in range")
+        previous = index
+    changes = reader.dense(dict(base, count=size, bufferView=values.get("bufferView"),
+                                byteOffset=values.get("byteOffset", 0)))
+    if "bufferView" not in base:
+        return _Sparse(count, zero, {i: row for (i,), row in zip(locations, changes)})
+    rows = reader.dense(base)
     for (index,), change in zip(locations, changes):
         rows[index] = change
-    state["expanded_rows"] += count
     return rows
 
 
 def _read_rows(reader, index, kind, where, *, normalized=(), joints=False, count=None,
-               count_unit="rows"):
+               count_unit="rows", used=None):
     accessors = reader.document["accessors"]
     accessor = accessors[_index(index, accessors, where)]
     where = f"{where} (accessors[{index}])"
@@ -140,27 +221,9 @@ def _read_rows(reader, index, kind, where, *, normalized=(), joints=False, count
         raise GlbError(f"{where}: expected {count} {count_unit}, got {rows_count}")
     if type(rows_count) is not int or rows_count < 1:
         raise GlbError(f"{where}: expected a positive accessor count")
-    state = _reader_state(reader)
-    if index in state["cache"]:
-        return state["cache"][index]
-    expanded = "sparse" in accessor or "bufferView" not in accessor
-    if expanded and (rows_count > MAX_EXPANDED_ROWS
-                     or state["expanded_rows"] + rows_count > MAX_EXPANDED_ROWS):
-        raise GlbError(f"{where}: accessor exceeds expansion limit of {MAX_EXPANDED_ROWS} rows")
-    lanes = rows_count * TYPE_WIDTHS[kind]
-    if lanes > MAX_DECODED_LANES or state["decoded_lanes"] + lanes > MAX_DECODED_LANES:
-        raise GlbError(f"{where}: accessor exceeds decoded data limit of {MAX_DECODED_LANES} values")
-    try:
-        rows = _expanded(reader, accessor) if expanded else reader.read_accessor(index)
-    except GlbError as error:
-        detail = reader.findings[-1]["message"] if reader.findings else str(error)
-        raise GlbError(f"{where}: {detail}") from error
-    if component == 5126 and ("bufferView" in accessor or "sparse" in accessor):
-        if any(not math.isfinite(x) for row in rows for x in row):
-            raise GlbError(f"{where}: expected finite {kind} values")
-    state["decoded_lanes"] += lanes
-    state["cache"][index] = rows
-    return rows
+    if rows_count > sys.maxsize:
+        raise GlbError(f"{where}: count exceeds index limit")
+    return reader.read_accessor(index, where, used)
 
 
 def _mesh(document, node):
@@ -204,10 +267,25 @@ def _check_rotation(q, where, component=5126):
     tol = max(1e-3, 2.0 * err + err * err + 1e-6)
     if abs(norm_squared - 1.0) > tol:
         raise GlbError(f"{where}: expected a unit rotation quaternion")
-    return tuple(unit(q))
 
 
-def _tracks(reader, index):
+@dataclass
+class _Scalars:
+    """View SCALAR rows as times or morph vectors without copying a track."""
+    rows: object
+    width: int = 0
+
+    def __len__(self):
+        return len(self.rows) // (self.width or 1)
+
+    def __getitem__(self, i):
+        if not self.width:
+            return self.rows[i][0]
+        start = i * self.width
+        return tuple(self.rows[k][0] for k in range(start, start + self.width))
+
+
+def _tracks(reader, index, used=None):
     document = reader.document
     nodes = document["nodes"]
     animation = document["animations"][index]
@@ -234,10 +312,14 @@ def _tracks(reader, index):
         mode = sampler.get("interpolation", "LINEAR")
         if mode not in ("STEP", "LINEAR", "CUBICSPLINE"):
             raise GlbError(f"{where}.interpolation: invalid interpolation {mode!r}")
-        rows = _read_rows(reader, sampler.get("input"), "SCALAR", f"{where}.input")
-        times = [t for t, in rows]
-        if times[0] < 0 or any(a >= b for a, b in zip(times, times[1:])):
-            raise GlbError(f"{where}.input: times must be nonnegative and strictly increasing")
+        rows = _read_rows(reader, sampler.get("input"), "SCALAR", f"{where}.input", used=used)
+        prepared = reader.cache[sampler["input"]].prepared
+        if "times" not in prepared:
+            times = _Scalars(rows)
+            if times[0] < 0 or any(times[k - 1] >= times[k] for k in range(1, len(times))):
+                raise GlbError(f"{where}.input: times must be nonnegative and strictly increasing")
+            prepared["times"] = times
+        times = prepared["times"]
         cubic = mode == "CUBICSPLINE"
         if cubic and len(times) < 2:
             raise GlbError(f"{where}.input: CUBICSPLINE needs at least two keys")
@@ -250,16 +332,18 @@ def _tracks(reader, index):
                 raise GlbError(f"{where}: nodes[{node}] has no morph targets")
         expected = len(times) * (3 if cubic else 1) * width
         keys = _read_rows(reader, sampler.get("output"), kind, f"{where}.output ({path})",
-                          normalized=normalized, count=expected, count_unit="keys")
+                          normalized=normalized, count=expected, count_unit="keys", used=used)
+        prepared = reader.cache[sampler["output"]].prepared
         if path == "weights":
             # Each cubic key is three successive vectors: incoming, value, outgoing.
-            keys = [tuple(x for x, in keys[k:k + width]) for k in range(0, len(keys), width)]
-        if path == "rotation":
-            # Cubic tangents are derivatives, only the middle rows are rotations.
+            keys = prepared.setdefault(("weights", width), _Scalars(keys, width))
+        if path == "rotation" and ("rotation", cubic) not in prepared:
+            # Validate without changing keys. sample_channel normalizes the result
+            # after Hermite interpolation and handles LINEAR via normalized slerp.
             component = document["accessors"][sampler["output"]]["componentType"]
-            keys = list(keys)
             for k in range(1 if cubic else 0, len(keys), 3 if cubic else 1):
-                keys[k] = _check_rotation(keys[k], f"{where}.output[{k}]", component)
+                _check_rotation(keys[k], f"{where}.output[{k}]", component)
+            prepared["rotation", cubic] = True
         tracks[node, path] = (times, keys, mode)
     return tracks
 
@@ -299,7 +383,7 @@ def _instance_matrix(reader, node, instance):
     accessors = reader.document["accessors"]
     first = _index(next(iter(attributes.values())), accessors, where)
     count = accessors[first].get("count")
-    if type(count) is not int or count < 1:
+    if type(count) is not int or not 1 <= count <= sys.maxsize:
         raise GlbError(f"{where}: invalid instance count")
     if instance is None and count == 1:
         instance = 0
@@ -315,7 +399,8 @@ def _instance_matrix(reader, node, instance):
             trs[path] = rows[instance]
             if path == "rotation":
                 rotation_component = accessors[attributes[key]]["componentType"]
-    trs["rotation"] = _check_rotation(trs["rotation"], where, rotation_component)
+    _check_rotation(trs["rotation"], where, rotation_component)
+    trs["rotation"] = unit(trs["rotation"])
     return compose(trs["translation"], trs["rotation"], trs["scale"])
 
 
@@ -327,7 +412,8 @@ def _morphs(reader, node, mesh, primitive, where, width, count):
         if "weights" in row:
             defaults = row["weights"]
             if not width or not isinstance(defaults, list) or len(defaults) != width or any(
-                type(x) not in (float, int) or not math.isfinite(x) for x in defaults
+                type(x) not in (float, int) or not -sys.float_info.max <= x <= sys.float_info.max
+                for x in defaults
             ):
                 raise GlbError(f"{name}.weights: expected {width} finite morph weights")
     deltas = {}
@@ -338,7 +424,8 @@ def _morphs(reader, node, mesh, primitive, where, width, count):
         # A normal-only or tangent-only target still occupies a weight slot.
         if "POSITION" in target:
             slot = target["POSITION"]
-            deltas[i] = (slot, _read_rows(reader, slot, "VEC3", f"{label}.POSITION", count=count))
+            _read_rows(reader, slot, "VEC3", f"{label}.POSITION", count=count)
+            deltas[i] = slot
     return defaults, deltas
 
 
@@ -416,23 +503,79 @@ def _skin(reader, node, attributes, where, count, active, parents, ids):
                              normalized=(5121, 5123), count=count)
         sets.append((indices, weights))
 
-    # Normalize across all sets, including quantized weights decoded by Validator.
-    indices, weights = [], []
+    def influences(vertex):
+        for joint_rows, weight_rows in sets:
+            for joint, weight in zip(joint_rows[vertex], weight_rows[vertex]):
+                if joint >= len(joints):
+                    raise GlbError(f"{where}.JOINTS at vertex {vertex}: joint index outside {label}")
+                if weight < 0:
+                    raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected nonnegative weights")
+                if weight:
+                    yield joint, weight
+
+    # Validate every vertex, retaining no unselected rows or zero-weight lanes.
+    selected = ids if isinstance(ids, range) else set(ids)
+    width = 0
     for vertex in range(count):
-        slots = tuple(x for rows, _ in sets for x in rows[vertex])
-        values = tuple(x for _, rows in sets for x in rows[vertex])
-        if max(slots) >= len(joints):
-            raise GlbError(f"{where}.JOINTS at vertex {vertex}: joint index outside {label}")
+        positive = set()
+        for joint, _ in influences(vertex):
+            if joint in positive:
+                raise GlbError(f"{where}.JOINTS at vertex {vertex}: duplicate positive influence")
+            positive.add(joint)
+        if not positive:
+            raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected a positive sum")
+        if vertex in selected:
+            width = max(width, len(positive))
+
+    storage = f"{where}.skin influences"
+    if np is None:
+        indices, weights = [], []
+    else:
+        reader.reserve(2 * len(ids) * width, storage)
+        indices = np.zeros((len(ids), width), dtype=np.intp)
+        weights = np.zeros((len(ids), width), dtype=float)
+    for i, vertex in enumerate(ids):
+        slots, values = zip(*influences(vertex))
         total = sum(values)
-        if min(values) < 0 or total <= 0:
-            raise GlbError(f"{where}.WEIGHTS at vertex {vertex}: expected nonnegative weights "
-                           "with a positive sum")
-        positive = [joint for joint, weight in zip(slots, values) if weight > 0]
-        if len(set(positive)) != len(positive):
-            raise GlbError(f"{where}.JOINTS at vertex {vertex}: duplicate positive influence")
-        indices.append(slots)
-        weights.append(tuple(x / total for x in values))
-    return _Skin(joints, inverse, [indices[i] for i in ids], [weights[i] for i in ids])
+        normalized = tuple(x / total for x in values)
+        if np is None:
+            reader.reserve(2 * len(slots), storage)
+            indices.append(slots)
+            weights.append(normalized)
+        else:
+            indices[i, :len(slots)] = slots
+            weights[i, :len(slots)] = normalized
+    return _Skin(joints, inverse, indices, weights)
+
+
+def _delta(reader, index, ids):
+    """Gather one morph selection per accessor, keeping sparse morphs sparse."""
+    entry = reader.cache[index]
+    if "delta" not in entry.prepared:
+        rows = entry.rows
+        where = f"accessors[{index}] selected deltas"
+        if isinstance(rows, _Sparse):
+            # Output indices, not vertex IDs: a selection can repeat a vertex.
+            if isinstance(ids, range):
+                reader.reserve(4 * len(rows.changes), where)
+                changed = list(rows.changes)
+            else:
+                changed = []
+                for i, vertex in enumerate(ids):
+                    if vertex in rows.changes:
+                        reader.reserve(4, where)
+                        changed.append(i)
+            subset = [rows[ids[i]] for i in changed]
+            if np is not None:
+                changed = np.asarray(changed, dtype=np.intp)
+        else:
+            reader.reserve(3 * len(ids), where)
+            changed = range(len(ids)) if np is None else slice(None)
+            subset = [rows[v] for v in ids]
+        if np is not None:
+            subset = np.asarray(subset, dtype=float).reshape(-1, 3)
+        entry.prepared["delta"] = changed, subset
+    return entry.prepared["delta"]
 
 
 def _world_at(chain, tracks, time):
@@ -452,12 +595,13 @@ def _world_at(chain, tracks, time):
 
 
 def _points_python(positions, deltas, weights, skin, matrices):
+    points = list(positions)
+    for slot, (indices, rows) in deltas.items():
+        if weights[slot]:
+            for i, delta in zip(indices, rows):
+                points[i] = [x + weights[slot] * d for x, d in zip(points[i], delta)]
     result = []
-    for i, base in enumerate(positions):
-        point = list(base)
-        for slot, rows in deltas.items():
-            if weights[slot]:
-                point = [x + weights[slot] * d for x, d in zip(point, rows[i])]
+    for i, point in enumerate(points):
         if skin is None:
             result.append(transform(matrices[0], point))
             continue
@@ -472,9 +616,11 @@ def _points_python(positions, deltas, weights, skin, matrices):
 
 def _points_numpy(positions, deltas, weights, skin, matrices):
     points = positions
-    for slot, rows in deltas.items():
+    for slot, (indices, rows) in deltas.items():
         if weights[slot]:
-            points = points + weights[slot] * rows
+            if points is positions:
+                points = positions.copy()
+            points[indices] += float(weights[slot]) * rows
     # glTF stores matrices column first. Blend each vertex's joint columns
     # before applying them, without a Python loop over points or influences.
     palette = np.asarray(matrices, dtype=float)
@@ -521,7 +667,7 @@ class PoseSampler:
                 if name in UNSUPPORTED_GEOMETRY:
                     raise GlbError(f"extensionsRequired: unsupported geometry encoding {name}")
             # Ordinary asset admission has narrower profiles than pose readback.
-            self.reader = Validator(source, document, binary)
+            self.reader = _Reader(source, document, binary)
             nodes = _records(document.get("nodes"), "nodes")
             _records(document.get("accessors"), "accessors")
             self.animations = _records(document.get("animations"), "animations")
@@ -538,12 +684,17 @@ class PoseSampler:
                 raise GlbError(f"{where}.attributes: expected an object")
             _check_fallbacks(document["accessors"], row, where)
             self.accessor = attributes.get("POSITION")
-            positions = _read_rows(self.reader, self.accessor, "VEC3",
-                                   f"{where}.attributes.POSITION")
+            label = f"{where}.attributes.POSITION"
+            positions = _read_rows(self.reader, self.accessor, "VEC3", label)
             if vertex_ids is None:
-                vertex_ids = range(len(positions))
-            self.ids = [_index(v, positions, f"vertex_ids[{i}] (POSITION {self.accessor})")
-                        for i, v in enumerate(_sequence(vertex_ids, "vertex_ids"))]
+                self.reader.reserve(3 * len(positions), label)
+                self.ids = range(len(positions))
+            else:
+                self.ids = []
+                for i, v in enumerate(_sequence(vertex_ids, "vertex_ids")):
+                    vertex = _index(v, positions, f"vertex_ids[{i}] (POSITION {self.accessor})")
+                    self.reader.reserve(3, label)
+                    self.ids.append(vertex)
             if not self.ids:
                 raise GlbError("vertex_ids: expected at least one POSITION index")
             self.defaults, deltas = _morphs(self.reader, self.node, self.mesh, row, where,
@@ -551,20 +702,13 @@ class PoseSampler:
             self.skin = _skin(self.reader, self.node, attributes, where, len(positions),
                               active, parents, self.ids)
             self.positions = [positions[i] for i in self.ids]
-            sliced_deltas = {}
-            self.deltas = {}
-            for slot, (acc_index, rows) in deltas.items():
-                if acc_index not in sliced_deltas:
-                    subset = [rows[i] for i in self.ids]
-                    sliced_deltas[acc_index] = (
-                        np.asarray(subset, dtype=float) if np is not None else subset
-                    )
-                self.deltas[slot] = sliced_deltas[acc_index]
             if np is not None:
                 self.positions = np.asarray(self.positions, dtype=float)
-                if self.skin:
-                    self.skin.indices = np.asarray(self.skin.indices, dtype=np.intp)
-                    self.skin.weights = np.asarray(self.skin.weights, dtype=float)
+            self.deltas = {slot: _delta(self.reader, index, self.ids)
+                           for slot, index in deltas.items()}
+            # Only inverse binds are used directly from the original rows.
+            self.reader.release([index for index, entry in self.reader.cache.items()
+                                 if not self.skin or entry.rows is not self.skin.inverse])
 
             # scene() visits parents first. Retain shared ancestors only once,
             # including non-joint transforms between bones.
@@ -589,7 +733,14 @@ class PoseSampler:
 
     def frames(self, clip, times_s):
         """Yield (seconds, world positions in metres) as NumPy arrays or lists."""
-        tracks = _tracks(self.reader, self._animation(clip))
+        used = set()
+        try:
+            tracks = _tracks(self.reader, self._animation(clip), used)
+            yield from self._frames(tracks, times_s)
+        finally:
+            self.reader.release(used)
+
+    def _frames(self, tracks, times_s):
         morph = tracks.get((self.node, "weights"))
         seen = False
         for i, time in enumerate(_sequence(times_s, "times_s")):
@@ -614,7 +765,10 @@ class PoseSampler:
                 points = _points_python(self.positions, self.deltas, weights, self.skin, matrices)
                 finite = all(math.isfinite(x) for point in points for x in point)
             else:
-                points = _points_numpy(self.positions, self.deltas, weights, self.skin, matrices)
+                # Report nonfinite coordinates through the same field error as
+                # the scalar path, independent of NumPy's global error settings.
+                with np.errstate(over="ignore", invalid="ignore"):
+                    points = _points_numpy(self.positions, self.deltas, weights, self.skin, matrices)
                 finite = np.isfinite(points).all()
             if not finite:
                 raise GlbError(f"nodes[{self.node}] at {time}s: nonfinite world point")

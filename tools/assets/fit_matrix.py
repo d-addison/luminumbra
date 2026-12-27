@@ -83,6 +83,14 @@ def _number(value, field, *, low=None, positive=False):
     return float(value)
 
 
+def _sum(field, values):
+    try:
+        total = math.fsum(values)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"{field}: sum out of numeric range") from error
+    return _number(total, field)
+
+
 def _vector(value, field, *, positive=False):
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise ValueError(f"{field}: expected three coordinates")
@@ -134,7 +142,7 @@ def _pose_clip(pose, field):
     return (clip if type(clip) is int else None), clip
 
 
-def _track(track, field, timeline, points, clip_animations, pose_bindings):
+def _track(track, field, timeline, points, clip_animations, pose_bindings, coordinates):
     """Join a sampler record by identity. Missing times or vertices stay absent."""
     if __package__:
         from .pose_samples import SCHEMA as pose_schema
@@ -163,7 +171,6 @@ def _track(track, field, timeline, points, clip_animations, pose_bindings):
               record["position_accessor"], record.get("instance"))
     if not isinstance(record["samples"], list) or not record["samples"]:
         raise ValueError(f"{field}.samples: expected a nonempty array")
-    visited = set()
     for i, row in enumerate(record["samples"]):
         here = f"{field}.samples[{i}]"
         _fields(row, here, ("time_s", "points"))
@@ -182,7 +189,6 @@ def _track(track, field, timeline, points, clip_animations, pose_bindings):
             raise ValueError(
                 f"{here}.time_s: no pose for clip {clip!r} (animation {animation}) at {t}s"
             )
-        visited.add(pose_id)
         frame = points[pose_id]
         if not isinstance(row["points"], list) or not row["points"]:
             raise ValueError(f"{here}.points: expected a nonempty array")
@@ -193,14 +199,16 @@ def _track(track, field, timeline, points, clip_animations, pose_bindings):
             index = item["vertex"]
             if type(index) is not int or index < 0 or index in by_vertex:
                 raise ValueError(f"{label}.vertex: expected a unique nonnegative index")
-            by_vertex[index] = _vector(item["world_m"], f"{label}.world_m")
+            point = _vector(item["world_m"], f"{label}.world_m")
+            if coordinates.setdefault((pose_id, source, index), point) != point:
+                raise ValueError(f"{label}.world_m: inconsistent coordinates for vertex {index}")
+            by_vertex[index] = point
         for name, index in names.items():
+            pose_bindings[pose_id].setdefault((source, index), set()).add(name)
             if index in by_vertex:
                 if name in frame:
                     raise ValueError(f"{here}.points: duplicate point {name!r}")
                 frame[name] = by_vertex[index]
-                pose_bindings[pose_id][name] = (source, index, by_vertex[index])
-    return names, visited
 
 
 def _inputs(data):
@@ -312,8 +320,8 @@ def _check_loads(loads, pairs, regions, poses):
             raise ValueError(f"{field}.mode: expected hang, press or either")
 
 
-def _in_contact_band(low, high, contact, scale=0.0):
-    tol = ROUNDOFF * scale
+def _in_contact_band(low, high, contact, error=0.0):
+    tol = error + math.ulp(contact)
     return low <= contact + tol and high >= -contact - tol
 
 
@@ -340,9 +348,7 @@ def _points(data, poses, timeline):
                 high = _number(row["max_mm"], f"{label}.max_mm", low=low)
                 area = _number(row["area_mm2"], f"{label}.area_mm2", low=0)
                 contact = pair["contact_mm"]
-                if area > 0 and not _in_contact_band(
-                    low, high, contact, max(abs(low), abs(high), contact)
-                ):
+                if area > 0 and not _in_contact_band(low, high, contact):
                     raise ValueError(
                         f"{label}.area_mm2: positive area with distance [{low}, {high}] "
                         f"outside contact band [-{contact}, {contact}]"
@@ -355,45 +361,23 @@ def _points(data, poses, timeline):
         raise ValueError("tracks: expected an array")
     clip_animations = {}
     pose_bindings = {key: {} for key in poses}
-    track_maps = []
+    coordinates = {}
     for i, track in enumerate(tracks):
-        track_maps.append(_track(track, f"tracks[{i}]", timeline, points,
-                                 clip_animations, pose_bindings))
-    _check_track_bindings(data["pairs"], poses, track_maps, pose_bindings)
-    return points
-
-
-def _check_track_bindings(pairs, poses, track_maps, pose_bindings):
-    for pair_name, pair in pairs.items():
-        positive = [probe for probe, area in pair.get("probes", {}).items() if area > 0]
+        _track(track, f"tracks[{i}]", timeline, points, clip_animations, pose_bindings, coordinates)
+    # Aliases are fine unless two of them would claim area in the same pair.
+    for name, pair in data["pairs"].items():
+        positive = {probe for probe, area in pair.get("probes", {}).items() if area > 0}
         if len(positive) < 2:
             continue
-        pair_poses = set(pair.get("poses", poses))
-        for names, visited in track_maps:
-            if not (visited & pair_poses):
-                continue
-            by_vertex = {}
-            for probe in positive:
-                if probe in names:
-                    vertex = names[probe]
-                    if vertex in by_vertex:
-                        raise ValueError(
-                            f"pairs.{pair_name}.probes: duplicate positive-area binding to "
-                            f"tracked vertex {vertex} ({by_vertex[vertex]!r} and {probe!r})"
-                        )
-                    by_vertex[vertex] = probe
-        for pose_id in pair_poses:
-            seen = {}
-            bound = pose_bindings[pose_id]
-            for probe in positive:
-                if probe in bound:
-                    key = bound[probe]
-                    if key in seen:
-                        raise ValueError(
-                            f"pairs.{pair_name}.probes: duplicate positive-area binding to "
-                            f"tracked vertex {key[1]} ({seen[key]!r} and {probe!r})"
-                        )
-                    seen[key] = probe
+        for pose in pair.get("poses", poses):
+            for (_, vertex), aliases in pose_bindings[pose].items():
+                shared = positive.intersection(aliases)
+                if len(shared) > 1:
+                    raise ValueError(
+                        f"pairs.{name}.probes: duplicate positive-area binding to "
+                        f"tracked vertex {vertex} ({sorted(shared)})"
+                    )
+    return points
 
 
 def _shift(data, frame, offset, field):
@@ -453,8 +437,15 @@ def _normal(region, points, field):
     return _unit(region["normal"], field)
 
 
-def _local_offset(point, origin, shift=(0.0, 0.0, 0.0)):
-    return tuple(math.fsum((p, -o, d)) for p, o, d in zip(point, origin, shift))
+def _local_offset(point, origin, shift, field):
+    """Return a displacement and its rounding allowance along each axis."""
+    relative = tuple(_sum(field, (p, -o, d)) for p, o, d in zip(point, origin, shift))
+    # Allow for rounding the two world coordinates and the translated sum.
+    errors = tuple(
+        (math.ulp(p) + math.ulp(o)) / 2 + math.ulp(d) + math.ulp(x)
+        for p, o, d, x in zip(point, origin, shift, relative)
+    )
+    return relative, errors
 
 
 def _measure(pair, region, points, shift, field):
@@ -462,104 +453,107 @@ def _measure(pair, region, points, shift, field):
     if region["kind"] == "plane":
         ref = points[region["origin"]]
         normal = _normal(region, points, field + ".normal")
-        extra_m = 0.0
 
-        def signed(p):
-            return _dot(_local_offset(p, ref, shift), normal)
+        def signed(rel, errors, label):
+            # Only uncertainty along the normal affects separation. Account
+            # for rounding the unit normal, products and final sum as well.
+            distance = _sum(label, (x * n for x, n in zip(rel, normal)))
+            error = sum(e * abs(n) + 4 * math.ulp(x * n)
+                        for x, n, e in zip(rel, normal, errors))
+            return distance, error + math.ulp(distance)
     else:
         ref = points[region["center"]]
-        extra_m = math.hypot(*region["half_m"])
 
-        def signed(p):
-            rel = _local_offset(p, ref, shift)
-            d = [abs(x) - h for x, h in zip(rel, region["half_m"])]
-            return math.hypot(*(max(0, x) for x in d)) + min(0, max(d))
+        def signed(rel, errors, label):
+            sides = [abs(x) - h for x, h in zip(rel, region["half_m"])]
+            bounds = [e + math.ulp(d) for e, d in zip(errors, sides)]
+            nearest = max(range(3), key=sides.__getitem__)
+            if sides[nearest] <= 0:
+                return sides[nearest], bounds[nearest]
+            distance = math.hypot(*(max(0, d) for d in sides))
+            error = math.hypot(*(e for d, e in zip(sides, bounds) if d > 0))
+            return distance, error + math.ulp(distance)
 
-    ref_m = max(math.hypot(*ref), math.hypot(*shift), extra_m)
-    gaps = {}
-    gap_scales = {}
-    cells = []
+    gaps, tolerances, cells = {}, {}, []
     for name, area in sorted(pair["probes"].items()):
         point = points[name]
-        gap = _number(signed(point) * 1000, f"{field}.probes.{name}")
-        scale_mm = max(1000.0 * max(math.hypot(*point), ref_m), abs(gap))
-        gaps[name] = gap
-        gap_scales[name] = scale_mm
-        if area and "contact_mm" in pair and _in_contact_band(
-            gap, gap, pair["contact_mm"], max(scale_mm, pair["contact_mm"])
-        ):
+        label = f"{field}.probes.{name}"
+        relative, errors = _local_offset(point, ref, shift, label)
+        distance, error = signed(relative, errors, label)
+        gap = gaps[name] = _number(distance * 1000, label)
+        tol = tolerances[name] = _number(error * 1000 + math.ulp(gap), label)
+        if area and "contact_mm" in pair and _in_contact_band(gap, gap, pair["contact_mm"], tol):
             cells.append((point, area))
     near = min(gaps, key=gaps.get)
     row = {"min_mm": gaps[near], "min_at": near}
-    scales = {"min_mm": gap_scales[near]}
+    limits = {"min_mm": tolerances[near]}
     if "max_mm" in pair:
         far = max(gaps, key=gaps.get)
-        area = _number(math.fsum(a for _, a in cells), f"{field}.area_mm2")
+        area = _sum(f"{field}.area_mm2", (a for _, a in cells))
         row.update(max_mm=gaps[far], max_at=far, area_mm2=area)
-        scales["max_mm"] = gap_scales[far]
-    return row, cells, scales
+        limits["max_mm"] = tolerances[far]
+    return row, cells, limits
 
 
 def _gravity(load, points, shift, region, row, cells, field):
     anchor = points[load["anchor"]]
     balance = points[load["balance"]]
-    lever = _local_offset(balance, anchor, shift)
-    lever_scale = max(math.hypot(*anchor), math.hypot(*balance),
-                      math.hypot(*shift), math.hypot(*lever))
-    lever_tol = ROUNDOFF * lever_scale
+    lever, errors = _local_offset(balance, anchor, shift, field + ".balance")
     weight = _number(load["mass_kg"] * 9.80665, field + ".mass_kg", positive=True)
     torque = _cross(lever, (0, -weight, 0))
     magnitude = _number(math.hypot(*torque), field + ".torque_nm")
-    base_torque_scale = max(load["max_torque_nm"], magnitude, weight * lever_scale)
+    # Vertical displacement determines hanging. Only X and Z create torque.
+    torque_tol = _number(weight * math.hypot(errors[0], errors[2]) + 4 * math.ulp(magnitude),
+                         field + ".torque_nm")
+    below = lever[1] < -errors[1]
     mode = load["mode"]
     if mode == "either":
-        mode = ("hang" if lever[1] < -lever_tol
-                and magnitude <= load["max_torque_nm"] + ROUNDOFF * base_torque_scale
-                else "press")
+        mode = "hang" if below and magnitude - load["max_torque_nm"] <= torque_tol else "press"
     residual = torque
     reaction = 0.0
-    arm_length = 0.0
     reason = None
     if mode == "hang":
-        if lever[1] >= -lever_tol:
+        if not below:
             reason = "not_below_anchor"
     else:
         normal = _normal(region, points, field + ".normal")
         if not row["area_mm2"]:
             reason = "no_contact"
         else:
+            label = field + ".moment_arm"
             if region["kind"] == "recorded":
                 support = points[region["origin"]]
-                contact_offset = _sub(support, anchor)
-                arm_scale = max(math.hypot(*anchor), math.hypot(*support),
-                                math.hypot(*contact_offset))
+                contact_offset, bounds = _local_offset(support, anchor, (0, 0, 0), label)
             else:
-                # Compute weighted contact offset relative to the anchor to preserve precision.
-                total_area = math.fsum(a for _, a in cells)
-                rel_cells = [(_local_offset(p, anchor, shift), a) for p, a in cells]
+                # Compute the centroid relative to the anchor before weighting.
+                rel_cells = [(*_local_offset(p, anchor, shift, label), a) for p, a in cells]
                 contact_offset = tuple(
-                    math.fsum(d[i] * a for d, a in rel_cells) / total_area for i in range(3)
+                    _sum(label, (d[i] * a for d, _, a in rel_cells)) / row["area_mm2"]
+                    for i in range(3)
                 )
-                arm_scale = max(
-                    math.hypot(*anchor), math.hypot(*shift),
-                    *(math.hypot(*p) for p, _ in cells),
-                    *(math.hypot(*d) for d, _ in rel_cells),
-                )
+                bounds = tuple(max(e[i] + 3 * math.ulp(d[i]) for d, e, _ in rel_cells)
+                               for i in range(3))
             # Minimize |torque + force * arm| with a compressive reaction only.
             arm = _cross(contact_offset, normal)
-            arm_length = _number(math.hypot(*arm), field + ".moment_arm")
-            if arm_length > ROUNDOFF * arm_scale:
-                pull = -_dot(torque, arm)
-                pull_tol = ROUNDOFF * max(magnitude, weight * lever_scale) * arm_length
-                length2 = _number(_dot(arm, arm), field + ".moment_arm")
+            arm_length = _number(math.hypot(*arm), label)
+            arm_tol = math.hypot(*(
+                bounds[i] * abs(normal[j]) + bounds[j] * abs(normal[i])
+                + 4 * (math.ulp(contact_offset[i] * normal[j])
+                       + math.ulp(contact_offset[j] * normal[i]))
+                for i, j in ((1, 2), (2, 0), (0, 1))
+            ))
+            if arm_length > arm_tol:
+                pull = _number(-_dot(torque, arm), field + ".reaction_n")
+                pull_tol = _number(torque_tol * arm_length + magnitude * arm_tol, label)
+                length2 = _number(_dot(arm, arm), label)
                 if length2 and pull > pull_tol:
                     reaction = _number(pull / length2, field + ".reaction_n")
             if not reaction:
                 reason = "no_inward_pull"
             residual = tuple(t + reaction * a for t, a in zip(torque, arm))
+            torque_tol = _number(torque_tol + reaction * arm_tol, field + ".residual_nm")
     moment = _number(math.hypot(*residual), field + ".residual_nm")
-    torque_tol = ROUNDOFF * max(base_torque_scale, reaction * arm_length)
-    if moment > load["max_torque_nm"] + torque_tol and reason is None:
+    if moment - load["max_torque_nm"] > torque_tol and reason is None:
         reason = "excess_torque"
     return {"mode": mode, "weight_n": weight, "torque_nm": magnitude, "reaction_n": reaction,
             "residual_nm": moment, "max_torque_nm": load["max_torque_nm"], "reason": reason}
@@ -598,10 +592,10 @@ def _candidate(data, points, name, offset):
                                         reason="unmeasured offset" if any(offset) else "absent"))
                     continue
                 row, cells = measured[label], []
-                scales = {"min_mm": abs(row["min_mm"]), "max_mm": abs(row.get("max_mm", 0.0))}
+                errors = {"min_mm": 0, "max_mm": 0}
             else:
                 try:
-                    row, cells, scales = _measure(pair, region, frame, shift, field)
+                    row, cells, errors = _measure(pair, region, frame, shift, field)
                 except KeyError as error:
                     missing.append(dict(where, field=f"samples.{pose}.points_m.{error.args[0]}"))
                     continue
@@ -619,7 +613,7 @@ def _candidate(data, points, name, offset):
                                                        limit=pair["min_area_mm2"])))
             for rule, excess in checks:
                 _number(excess, field + "." + rule)
-                tol = ROUNDOFF * max(scales[rule], abs(pair[rule]))
+                tol = errors[rule] + math.ulp(pair[rule])
                 violated = excess > tol
                 if violated:
                     violations.append(rule)

@@ -471,41 +471,36 @@ def _pose(points, ids, chain, fraction):
     return moved
 
 
-def _close(profile, mount, points, ids, chain, steps, low, path):
-    guards = [v for hinge in chain for v in hinge.guards]
-
+def _close(name, candidate, steps):
+    """Find a stop for one digit. Only the combined path can be accepted."""
     def trial(fraction):
-        moved = _pose(points, ids, chain, fraction)
-        gap, vertex = _contact(profile, mount, ids, moved, path)
-        guard = _contact(profile, mount, guards, moved, path)[0] if guards else math.inf
-        return min(guard, gap - max(0, low)), gap, vertex, fraction, guard
+        poses, _, blocked = candidate({name: fraction})
+        return poses[name], blocked
 
-    best = trial(0.0)
+    best, blocked = trial(0.0)
     sampled = [0.0]
-    if best[0] >= 0:
+    if not blocked:
         for step in range(1, steps + 1):
             fraction = step / steps
-            current = trial(fraction)
-            if current[0] < 0:
+            current, blocked = trial(fraction)
+            if blocked:
                 # Refine the first blocked step from the clear side only.
                 left, right = (step - 1) / steps, fraction
                 for _ in range(24):
                     mid = (left + right) / 2
-                    candidate = trial(mid)
-                    if candidate[0] < 0:
+                    current, blocked = trial(mid)
+                    if blocked:
                         right = mid
                     else:
                         left = mid
                         sampled.append(mid)
-                        if candidate[1] < best[1]:
-                            best = candidate
+                        if current["gap_mm"] < best["gap_mm"]:
+                            best = current
                 break
             sampled.append(fraction)
-            if current[1] < best[1]:
+            if current["gap_mm"] < best["gap_mm"]:
                 best = current
-    accepted = {f for f in sampled if f <= best[3]}
-    accepted.add(best[3])
-    return best, accepted
+    return best, (f for f in sampled if f <= best["fraction"])
 
 
 def solve_bends(hold, hand, solver):
@@ -531,48 +526,70 @@ def solve_bends(hold, hand, solver):
         raise ValueError("solver.steps: expected a positive integer")
     spacing = _positive(solver["spacing_mm"], "solver.spacing_mm")
     points = _points(solver["points"], "solver.points", "wrist_m")
-    chains, proposals = {}, {}
-    fractions = set()
-    for name, ids in pads.items():
-        path = "solver.fingers." + name
-        chain = _chain(fingers[name], ids, points, path)
-        chains[name] = chain
-        low, high = limits[name]
-        best, accepted = _close(profile, mount, points, ids, chain, steps, low, path)
-        margin, gap, vertex, fraction, guard = best
-        fractions.update(accepted)
-        proposals[name] = {
-            "status": "pass" if margin >= 0 and gap <= high else "fail",
-            "gap_mm": gap, "vertex": vertex, "fraction": fraction,
-            "bends_deg": [joint.bend * fraction for joint in chain],
-        }
-        if math.isfinite(guard):
-            proposals[name]["guard_gap_mm"] = guard
+    chains = {name: _chain(fingers[name], ids, points, "solver.fingers." + name)
+              for name, ids in pads.items()}
+    guards = {name: [v for joint in chain for v in joint.guards]
+              for name, chain in chains.items()}
+
+    def candidate(fractions):
+        """Pose the requested digits and evaluate all constraints on those positions."""
+        poses, previous = {}, {}
+        closest = math.inf
+        blocked = None
+        for name, fraction in fractions.items():
+            path = "solver.fingers." + name
+            # Each signed joint excursion is bounded by its prescribed bend.
+            if not 0 <= fraction <= 1:
+                raise ValueError(f"{path}: bend fraction outside [0, 1]")
+            chain = chains[name]
+            moved = _pose(points, pads[name], chain, fraction)
+            gap, vertex = _contact(profile, mount, pads[name], moved, path)
+            low, high = limits[name]
+            clear = gap >= max(0, low)
+            pose = {"gap_mm": gap, "vertex": vertex, "fraction": fraction,
+                    "bends_deg": [joint.bend * fraction for joint in chain]}
+            clearance = gap
+            if guards[name]:
+                guard, _ = _contact(profile, mount, guards[name], moved, path)
+                pose["guard_gap_mm"] = guard
+                clearance = min(gap, guard)
+                clear = clear and guard >= 0
+            # The upper contact limit is required at the stop only.
+            pose["status"] = "pass" if clear and gap <= high else "fail"
+            poses[name] = pose
+            if not clear and not blocked:
+                blocked = dict(reason="handle clearance violated", finger=name, gap_mm=clearance)
+            for other, probes in previous.items():
+                distance = min(math.dist(p, q) for p in moved.values() for q in probes)
+                mm = _number(distance * 1000, "solver.spacing_mm")
+                closest = min(closest, mm)
+                if mm < spacing and not blocked:
+                    blocked = dict(reason="solver.spacing_mm violated", pair=[other, name],
+                                   distance_mm=mm)
+            previous[name] = moved.values()
+        return poses, closest, blocked
+
+    proposals, fractions = {}, set()
+    for name in pads:
+        proposals[name], sampled = _close(name, candidate, steps)
+        fractions.update(sampled)
 
     result = {"schema": SCHEMA, "status": "fail", "pads": proposals}
     if any(p["status"] == "fail" for p in proposals.values()):
         result["reason"] = "no clear contact within limits along sampled bends"
         return result
-    # Each chain stops at its proposed fraction. Check all fingers together at
-    # the union of every sampled fraction on every accepted path, including
-    # refinement samples and each finger's stopping fraction.
+    # Replay the union of coarse and refined samples. A digit stays at its
+    # stop while the rest close, including at another digit's refinement.
     closest = math.inf
-    for i, sample_fraction in enumerate(sorted(fractions)):
-        previous = {}
-        for name, ids in pads.items():
-            fraction = min(sample_fraction, proposals[name]["fraction"])
-            moved = _pose(points, ids, chains[name], fraction)
-            for other, probes in previous.items():
-                distance = min(math.dist(p, q) for p in moved.values() for q in probes.values())
-                closest = min(closest, distance)
-                if distance * 1000 < spacing:
-                    result.update(reason="solver.spacing_mm violated", step=i,
-                                  fraction=sample_fraction, pair=[other, name],
-                                  distance_mm=distance * 1000)
-                    return result
-            previous[name] = moved
+    for i, fraction in enumerate(sorted(fractions)):
+        stops = {name: min(fraction, pose["fraction"]) for name, pose in proposals.items()}
+        _, distance, blocked = candidate(stops)
+        if blocked:
+            result.update(blocked, step=i, fraction=fraction)
+            return result
+        closest = min(closest, distance)
     if math.isfinite(closest):
-        result["min_spacing_mm"] = closest * 1000
+        result["min_spacing_mm"] = closest
     result["status"] = "pass"
     return result
 
