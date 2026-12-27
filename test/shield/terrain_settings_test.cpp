@@ -3,7 +3,10 @@
 #include "world/TerrainSettings.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <numeric>
@@ -465,7 +468,23 @@ Json CreaseFixture(double ridge, double gorge) {
     return preset;
 }
 
-std::vector<float> ShapedHeights(const Json& preset, int seed, bool batched) {
+// Every public way to ask for one shaped height. They must agree to the bit.
+enum class HeightPath {
+    Batch,      // one position-array call, hydro stage skipped
+    BatchHydro, // the same call with the hydro stage on (a no-op in these presets)
+    Singles,    // the position-array call, one position at a time
+    Scalar,     // GetTerrainHeightAt
+    CoarseFull, // GetTerrainHeightAtCoarse, step 1
+    CoarseWide  // GetTerrainHeightAtCoarse, step 8 (no rivers here)
+};
+constexpr auto kHeightPaths = std::to_array<HeightPath>({HeightPath::Batch,
+                                                         HeightPath::BatchHydro,
+                                                         HeightPath::Singles,
+                                                         HeightPath::Scalar,
+                                                         HeightPath::CoarseFull,
+                                                         HeightPath::CoarseWide});
+
+std::vector<float> ShapedHeights(const Json& preset, int seed, HeightPath path) {
     const auto loaded = LoadTerrainPresetFromJson(preset, root / "data");
     if (!loaded.ok)
         throw std::runtime_error(loaded.errors.at(0));
@@ -477,20 +496,36 @@ std::vector<float> ShapedHeights(const Json& preset, int seed, bool batched) {
             zs.push_back(static_cast<float>(j * 89 - 1700));
         }
     std::vector<float> out(xs.size());
-    if (batched) {
-        w.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), out.data(), false);
-    } else {
-        for (std::size_t i = 0; i < xs.size(); ++i)
-            w.ComputeShapedHeightsAtPositions(&xs[i], &zs[i], 1, &out[i], false);
+    switch (path) {
+        case HeightPath::Batch:
+            w.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), out.data(), false);
+            break;
+        case HeightPath::BatchHydro:
+            w.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), out.data(), true);
+            break;
+        case HeightPath::Singles:
+            for (std::size_t i = 0; i < xs.size(); ++i)
+                w.ComputeShapedHeightsAtPositions(&xs[i], &zs[i], 1, &out[i], false);
+            break;
+        case HeightPath::Scalar:
+            for (std::size_t i = 0; i < xs.size(); ++i)
+                out[i] = w.GetTerrainHeightAt(xs[i], zs[i]);
+            break;
+        case HeightPath::CoarseFull:
+        case HeightPath::CoarseWide:
+            for (std::size_t i = 0; i < xs.size(); ++i)
+                out[i] = w.GetTerrainHeightAtCoarse(
+                    xs[i], zs[i], path == HeightPath::CoarseFull ? 1 : 8);
+            break;
     }
     return out;
 }
 
 TEST(TerrainSettings, CreaseReliefRaisesRidgesAndCutsGorgesOnly) {
     for (int seed : seeds) {
-        const auto flat = ShapedHeights(CreaseFixture(0, 0), seed, true);
-        const auto ridged = ShapedHeights(CreaseFixture(180, 0), seed, true);
-        const auto cut = ShapedHeights(CreaseFixture(0, 90), seed, true);
+        const auto flat = ShapedHeights(CreaseFixture(0, 0), seed, HeightPath::Batch);
+        const auto ridged = ShapedHeights(CreaseFixture(180, 0), seed, HeightPath::Batch);
+        const auto cut = ShapedHeights(CreaseFixture(0, 90), seed, HeightPath::Batch);
         float max_rise = 0, max_cut = 0;
         for (std::size_t i = 0; i < flat.size(); ++i) {
             EXPECT_GE(ridged[i], flat[i]);
@@ -508,12 +543,12 @@ TEST(TerrainSettings, CreaseReliefRaisesRidgesAndCutsGorgesOnly) {
 
 TEST(TerrainSettings, CreaseReliefSaddlesAndFordsLowerTheCrestOnly) {
     const int seed = seeds.front();
-    const auto flat = ShapedHeights(CreaseFixture(0, 0), seed, true);
+    const auto flat = ShapedHeights(CreaseFixture(0, 0), seed, HeightPath::Batch);
     auto sharp = CreaseFixture(180, 0);
     auto saddled = sharp;
     saddled["generation_params"]["terrain"]["shaping"]["ridge_variation"] = 0.8;
-    const auto a = ShapedHeights(sharp, seed, true);
-    const auto b = ShapedHeights(saddled, seed, true);
+    const auto a = ShapedHeights(sharp, seed, HeightPath::Batch);
+    const auto b = ShapedHeights(saddled, seed, HeightPath::Batch);
     double lost = 0;
     for (std::size_t i = 0; i < a.size(); ++i) {
         EXPECT_LE(b[i], a[i] + 1e-4f);
@@ -523,15 +558,87 @@ TEST(TerrainSettings, CreaseReliefSaddlesAndFordsLowerTheCrestOnly) {
     EXPECT_GT(lost, 1.0);
 }
 
-TEST(TerrainSettings, CreaseReliefBatchedAndScalarSamplesAreBitIdentical) {
+TEST(TerrainSettings, CreaseReliefHeightPathsAreBitIdentical) {
+    const auto bits = [](float v) {
+        return std::bit_cast<std::uint32_t>(v);
+    };
     for (int seed : seeds) {
         const auto preset = CreaseFixture(160, 70);
-        const auto batch = ShapedHeights(preset, seed, true);
-        const auto scalar = ShapedHeights(preset, seed, false);
-        ASSERT_EQ(batch.size(), scalar.size());
+        const auto off = ShapedHeights(CreaseFixture(0, 0), seed, HeightPath::Batch);
+        const auto batch = ShapedHeights(preset, seed, HeightPath::Batch);
+        // The control must be doing something at these positions, or the parity is empty.
+        std::size_t moved = 0;
         for (std::size_t i = 0; i < batch.size(); ++i)
-            EXPECT_EQ(batch[i], scalar[i]) << seed << " " << i;
+            moved += batch[i] != off[i];
+        EXPECT_GT(moved, batch.size() / 10) << seed;
+        for (const auto path : kHeightPaths) {
+            const auto other = ShapedHeights(preset, seed, path);
+            ASSERT_EQ(batch.size(), other.size());
+            for (std::size_t i = 0; i < batch.size(); ++i)
+                EXPECT_EQ(bits(batch[i]), bits(other[i]))
+                    << "seed " << seed << " position " << i << " path " << static_cast<int>(path);
+        }
     }
+}
+
+// Switched off, the control must leave every bit alone, including a negative zero.
+TEST(TerrainSettings, CreaseReliefOffLeavesEveryPathUntouchedByTheTerm) {
+    const auto bits = [](float v) {
+        return std::bit_cast<std::uint32_t>(v);
+    };
+    const int seed = seeds.front();
+    const auto zero_ridge = CreaseFixture(0, 0);
+    auto inert = zero_ridge;
+    auto& shaping = inert["generation_params"]["terrain"]["shaping"];
+    shaping["ridge_frequency"] = 0.004;
+    shaping["ridge_variation"] = 0.9;
+    shaping["gorge_frequency"] = 0.003;
+    shaping["gorge_variation"] = 0.9;
+    shaping["crease_onset"] = 0.5;
+    for (const auto path : kHeightPaths) {
+        const auto a = ShapedHeights(zero_ridge, seed, path);
+        const auto b = ShapedHeights(inert, seed, path);
+        for (std::size_t i = 0; i < a.size(); ++i)
+            EXPECT_EQ(bits(a[i]), bits(b[i])) << static_cast<int>(path) << " " << i;
+    }
+}
+
+TEST(TerrainSettings, CreaseSteepnessIndexWarnsPastTheLimitAndStillLoads) {
+    const auto count = [](const world::TerrainPresetLoadResult& loaded) {
+        return std::count_if(loaded.warnings.begin(), loaded.warnings.end(), [](const auto& w) {
+            return w.find("will be") != std::string::npos;
+        });
+    };
+    // 100 m * 0.0012 / 0.6 = 0.2 and 50 m * 0.001 / 0.5 = 0.1: inside the limit.
+    auto preset = CreaseFixture(100, 50);
+    auto& shaping = preset["generation_params"]["terrain"]["shaping"];
+    shaping["ridge_frequency"] = 0.0012;
+    shaping["gorge_frequency"] = 0.001;
+    auto quiet = LoadTerrainPresetFromJson(preset, root / "data");
+    ASSERT_TRUE(quiet.ok);
+    EXPECT_EQ(count(quiet), 0);
+    EXPECT_LT(world::CreaseSlopeIndex(100, 0.0012f, 0.6f), world::kCreaseSlopeIndexWarn);
+
+    // 300 m * 0.004 / 0.1 = 12: the ridge warns, the gorge (index 0.1) does not.
+    shaping["ridge_amplitude"] = 300;
+    shaping["ridge_frequency"] = 0.004;
+    shaping["ridge_width"] = 0.1;
+    auto ridge = LoadTerrainPresetFromJson(preset, root / "data");
+    ASSERT_TRUE(ridge.ok);
+    EXPECT_EQ(count(ridge), 1);
+    // A refusal would break settings sweeps; the extreme is allowed and carried through.
+    EXPECT_EQ(ridge.params.ridge_amplitude, 300.0f);
+
+    // 150 m * 0.01 / 0.05 = 30 on the gorge as well: two warnings.
+    shaping["gorge_depth"] = 150;
+    shaping["gorge_frequency"] = 0.01;
+    shaping["gorge_width"] = 0.05;
+    EXPECT_EQ(count(LoadTerrainPresetFromJson(preset, root / "data")), 2);
+
+    // Off terms never warn, however steep the other fields would make them.
+    shaping["ridge_amplitude"] = 0;
+    shaping["gorge_depth"] = 0;
+    EXPECT_EQ(count(LoadTerrainPresetFromJson(preset, root / "data")), 0);
 }
 
 TEST(TerrainSettings, CreaseReliefIsRefusedBeforeTheClimateRevision) {

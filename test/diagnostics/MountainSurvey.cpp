@@ -256,7 +256,9 @@ Json Connections(const Grid& grid, const std::vector<u8>& walkable, JobSystem& j
 
 // Collapse connected level summits to a single representative, including
 // terraced peaks. A higher neighbor anywhere on the plateau disqualifies it.
-std::vector<std::size_t> Summits(const Grid& grid) {
+// Highest first; `limit` keeps only that many (the camera and profile want three,
+// the landmark measure wants every summit on the map).
+std::vector<std::size_t> Summits(const Grid& grid, std::size_t limit) {
     std::vector<u8> seen(grid.cells.size());
     std::vector<std::size_t> queue;
     std::vector<std::size_t> peaks;
@@ -292,8 +294,8 @@ std::vector<std::size_t> Summits(const Grid& grid) {
     std::stable_sort(peaks.begin(), peaks.end(), [&](std::size_t a, std::size_t b) {
         return grid.cells[a].height > grid.cells[b].height;
     });
-    if (peaks.size() > 3) {
-        peaks.resize(3);
+    if (peaks.size() > limit) {
+        peaks.resize(limit);
     }
     return peaks;
 }
@@ -368,6 +370,8 @@ std::vector<Saddle> Saddles(const Grid& grid, const std::vector<u8>& open, float
         parent[i] = i;
         top[i] = i;
         added[i] = 1;
+        // At most four neighbours, so at most four distinct regions. Insert each
+        // root at its place in height order; the count never passes the array.
         std::array<std::size_t, 4> roots{};
         std::size_t n = 0;
         Neighbors(i, grid.side, [&](std::size_t j) {
@@ -375,16 +379,21 @@ std::vector<Saddle> Saddles(const Grid& grid, const std::vector<u8>& open, float
                 return;
             }
             const auto root = find(j);
-            if (std::find(roots.begin(), roots.begin() + n, root) == roots.begin() + n) {
-                roots[n++] = root;
+            std::size_t k = 0;
+            while (k < n && roots[k] != root) {
+                ++k;
             }
+            if (k < n || n == roots.size()) {
+                return;
+            }
+            for (k = n++; k > 0 && higher(top[root], top[roots[k - 1]]); --k) {
+                roots[k] = roots[k - 1];
+            }
+            roots[k] = root;
         });
         if (n == 0) {
             continue;
         }
-        std::sort(roots.begin(), roots.begin() + n, [&](std::size_t a, std::size_t b) {
-            return higher(top[a], top[b]);
-        });
         for (std::size_t k = 1; k < n; ++k) {
             const float rise = height(top[roots[k]]) - height(i);
             if (rise >= minimum) {
@@ -513,6 +522,8 @@ Json Passes(const Grid& grid, const std::vector<u8>& walkable) {
                 {{"span_m", span}, {"summit_m", high.y}, {"saddles", 0}, {"walkable_passes", 0}});
         }
     });
+    // A saddle below the range contour joins two separate ranges, so it belongs to neither:
+    // the per-range tallies count passes through a range, the totals count every saddle.
     const auto tally = [&](const std::vector<Saddle>& list, const char* key) {
         for (const auto& saddle : list) {
             const int r = range_of[saddle.cell];
@@ -550,6 +561,7 @@ Json Passes(const Grid& grid, const std::vector<u8>& walkable) {
 
 Json Landmarks(const Grid& grid, const Survey& survey) {
     constexpr float kUnreached = std::numeric_limits<float>::max();
+    const auto summits = Summits(grid, std::numeric_limits<std::size_t>::max());
     const auto side = grid.side;
     const auto lattice =
         std::max<std::size_t>(1, static_cast<std::size_t>(kLandmarkLattice / grid.step));
@@ -559,7 +571,11 @@ Json Landmarks(const Grid& grid, const Survey& survey) {
     std::size_t starts = 0, served = 0, in_band = 0;
     std::vector<float> nearest;
     Json worst = nullptr;
-    Json examples = Json::array();
+    struct Example {
+        std::size_t from, summit;
+        float path;
+    };
+    std::vector<Example> served_examples;
     for (std::size_t z = margin; z + margin < side; z += lattice) {
         for (std::size_t x = margin; x + margin < side; x += lattice) {
             const auto from = z * side + x;
@@ -572,9 +588,15 @@ Json Landmarks(const Grid& grid, const Survey& survey) {
             float best = kUnreached;
             float best_relief = 0;
             std::size_t best_summit = from;
-            for (const auto summit : survey.peaks) {
+            for (const auto summit : summits) {
                 const float relief = grid.cells[summit].height - grid.cells[from].height;
                 if (relief < kLandmarkRelief) {
+                    continue;
+                }
+                // A path is never shorter than the straight line, less the foot search.
+                const auto along = glm::distance(Vec2(grid.point(from).x, grid.point(from).z),
+                                                 Vec2(grid.point(summit).x, grid.point(summit).z));
+                if (along > kLandmarkFar + 5.0f * grid.step) {
                     continue;
                 }
                 // A summit can be too steep to stand on: reach its foot, within three cells.
@@ -599,15 +621,25 @@ Json Landmarks(const Grid& grid, const Survey& survey) {
                 ++served;
                 nearest.push_back(best);
                 in_band += best_relief <= 300.0f;
-                if (examples.size() < 4) {
-                    examples.push_back({{"start_m", Position(grid.point(from))},
-                                        {"summit_m", Position(grid.point(best_summit))},
-                                        {"path_m", best}});
-                }
+                served_examples.push_back({from, best_summit, best});
             } else if (worst.is_null()) {
                 worst = Position(grid.point(from));
             }
         }
+    }
+    // Four starts spread over the walk lengths (shortest, two between, longest), not the
+    // first four of the scan, which all sit in one corner of the map.
+    std::stable_sort(served_examples.begin(),
+                     served_examples.end(),
+                     [](const Example& a, const Example& b) { return a.path < b.path; });
+    Json examples = Json::array();
+    const std::size_t picks = std::min<std::size_t>(4, served_examples.size());
+    for (std::size_t k = 0; k < picks; ++k) {
+        const auto& pick =
+            served_examples[k * (served_examples.size() - 1) / std::max<std::size_t>(picks - 1, 1)];
+        examples.push_back({{"start_m", Position(grid.point(pick.from))},
+                            {"summit_m", Position(grid.point(pick.summit))},
+                            {"path_m", pick.path}});
     }
     const auto share = [&](std::size_t n, std::size_t of) {
         return of ? static_cast<double>(n) / static_cast<double>(of) : 0.0;
@@ -624,6 +656,46 @@ Json Landmarks(const Grid& grid, const Survey& survey) {
         report["path_m"] = Distribution(std::move(nearest));
     }
     return report;
+}
+
+constexpr float kSpawnReach = 1000.0f;
+constexpr std::size_t kSpawnFootSearch = 3;
+
+// Breadth-first over walkable cells from `from`. Fills `steps` (-1 outside the component)
+// and returns the cells in visiting order.
+std::vector<std::size_t> WalkComponent(const Grid& grid,
+                                       const std::vector<u8>& walkable,
+                                       std::size_t from,
+                                       std::vector<int>& steps) {
+    std::vector<std::size_t> queue{from};
+    steps[from] = 0;
+    for (std::size_t j = 0; j < queue.size(); ++j) {
+        Neighbors(queue[j], grid.side, [&](std::size_t next) {
+            if (walkable[next] && steps[next] < 0) {
+                steps[next] = steps[queue[j]] + 1;
+                queue.push_back(next);
+            }
+        });
+    }
+    return queue;
+}
+
+// How the walkable ground divides: a start that sits in a small pocket can never reach
+// a landmark, a pass, or the far side.
+Json WalkableComponents(const Grid& grid, const std::vector<u8>& walkable) {
+    std::vector<int> steps(grid.cells.size(), -1);
+    std::size_t count = 0, largest = 0, total = 0;
+    for (std::size_t i = 0; i < walkable.size(); ++i) {
+        total += walkable[i];
+        if (walkable[i] && steps[i] < 0) {
+            ++count;
+            largest = std::max(largest, WalkComponent(grid, walkable, i, steps).size());
+        }
+    }
+    return {{"count", count},
+            {"largest_cells", largest},
+            {"largest_share_of_walkable",
+             total ? static_cast<double>(largest) / static_cast<double>(total) : 0.0}};
 }
 
 Grid Sample(const Generator& generator, JobSystem& jobs, int size_m, int step_m) {
@@ -723,7 +795,7 @@ Survey Measure(const Grid& grid, JobSystem& jobs) {
 
     Survey survey;
     survey.walkable = walkable;
-    survey.peaks = Summits(grid);
+    survey.peaks = Summits(grid, 3);
     auto peaks = Json::array();
     for (const auto i : survey.peaks) {
         peaks.push_back(
@@ -752,6 +824,9 @@ Survey Measure(const Grid& grid, JobSystem& jobs) {
                        {"lake", share(lake)},
                        {"river", share(river)}}},
                      {"walkable_land_share_of_map", share(dry_passable)},
+                     {"walkable_share_of_land",
+                      land ? static_cast<double>(dry_passable) / static_cast<double>(land) : 0.0},
+                     {"walkable_components", WalkableComponents(grid, walkable)},
                      {"ranges", Ranges(grid)},
                      {"crossing", Connections(grid, walkable, jobs)},
                      {"peaks", std::move(peaks)},
@@ -760,6 +835,62 @@ Survey Measure(const Grid& grid, JobSystem& jobs) {
     survey.report["passes"] = Passes(grid, survey.walkable);
     survey.report["landmarks"] = Landmarks(grid, survey);
     return survey;
+}
+
+Json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey) {
+    const auto cell = [&](float coordinate) {
+        return std::lround((coordinate - grid.coordinate(0)) / grid.step);
+    };
+    const auto column = cell(spawn.x), row = cell(spawn.z);
+    const auto side = static_cast<long>(grid.side);
+    Json report = {{"position_m", Position(spawn)}};
+    if (column < 0 || row < 0 || column >= side || row >= side) {
+        report["in_map"] = false;
+        report["trapped"] = nullptr; // not measured: the map does not hold the spawn
+        return report;
+    }
+    report["in_map"] = true;
+    // The spawn rule checks a metre-scale patch; the map sees only grid cells. Take the
+    // nearest walkable cell within a few cells of the spawn as its ground.
+    std::size_t start = grid.cells.size();
+    long best = std::numeric_limits<long>::max();
+    const auto reach = static_cast<long>(kSpawnFootSearch);
+    for (long z = std::max(0L, row - reach); z <= std::min(side - 1, row + reach); ++z) {
+        for (long x = std::max(0L, column - reach); x <= std::min(side - 1, column + reach); ++x) {
+            const auto i = static_cast<std::size_t>(z * side + x);
+            const long distance = (x - column) * (x - column) + (z - row) * (z - row);
+            if (survey.walkable[i] && distance < best) {
+                best = distance;
+                start = i;
+            }
+        }
+    }
+    // A bound the map can meet: a kilometre of path, or half the map when it is smaller.
+    const float required =
+        std::min(kSpawnReach, 0.5f * grid.step * static_cast<float>(grid.side - 1));
+    report["required_reach_m"] = required;
+    if (start == grid.cells.size()) {
+        report["walkable_ground_near_spawn"] = false;
+        report["reach_m"] = 0;
+        report["component_cells"] = 0;
+        report["trapped"] = true;
+        return report;
+    }
+    report["walkable_ground_near_spawn"] = true;
+    std::vector<int> steps(grid.cells.size(), -1);
+    const auto component = WalkComponent(grid, survey.walkable, start, steps);
+    const int farthest = steps[component.back()];
+    const float reached = static_cast<float>(farthest) * grid.step;
+    std::size_t walkable_total = 0;
+    for (const auto w : survey.walkable) {
+        walkable_total += w;
+    }
+    report["component_cells"] = component.size();
+    report["component_share_of_walkable"] =
+        static_cast<double>(component.size()) / static_cast<double>(walkable_total);
+    report["reach_m"] = reached;
+    report["trapped"] = reached < required;
+    return report;
 }
 
 namespace {
@@ -790,39 +921,24 @@ std::vector<int> LegacyStacks(const Generator& generator, const Vec3& point) {
     return stacks;
 }
 
-// compute_column_surface_span samples the four shared corners AND the centre.
-// Reuse exact grid hits and batch all missing heights, even off the map. Never
-// interpolate a missing sample across a chunk-Y boundary.
-std::vector<int> SurfaceStacks(const Generator& generator,
-                               const Grid& grid,
-                               const Vec3& point,
-                               std::size_t& extra_samples) {
-    if (generator.get_params().surface_sampling_revision < Systems::kSurfaceSamplingRevision) {
-        return LegacyStacks(generator, point);
-    }
-    const auto anchor = Generator::world_to_chunk_coords(point);
-    constexpr std::size_t corners = kExtent + 1;
-    constexpr std::size_t centres = kExtent * kExtent;
-    std::vector<float> heights(corners * corners + centres);
+// Heights at the points `at(i)` names: exact grid hits are reused and every missing
+// height is batched, even off the map. Never interpolate a missing sample across a
+// chunk-Y boundary.
+template<typename At>
+std::vector<float> HeightsAt(const Generator& generator,
+                             const Grid& grid,
+                             std::size_t count,
+                             const At& at,
+                             std::size_t& extra_samples) {
+    std::vector<float> heights(count);
     std::vector<float> xs, zs;
     std::vector<std::size_t> missing;
-    xs.reserve(heights.size());
-    zs.reserve(heights.size());
-    missing.reserve(heights.size());
     const auto lookup = [&](float coordinate) {
         return static_cast<std::size_t>(
             std::max(0L, std::lround((coordinate - grid.coordinate(0)) / grid.step)));
     };
-    for (std::size_t i = 0; i < heights.size(); ++i) {
-        const bool centre = i < centres;
-        const auto index = centre ? i : i - centres;
-        const auto side = centre ? static_cast<std::size_t>(kExtent) : corners;
-        const auto axis = [centre](int origin, std::size_t offset, int pitch) {
-            const int column = origin - RENDER_DISTANCE + static_cast<int>(offset);
-            return static_cast<float>(column * pitch + (centre ? pitch / 2 : 0));
-        };
-        const float x = axis(anchor.x, index % side, CHUNK_SIZE_X);
-        const float z = axis(anchor.z, index / side, CHUNK_SIZE_Z);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto [x, z] = at(i);
         const auto col = lookup(x);
         const auto row = lookup(z);
         if (col < grid.side && row < grid.side && grid.coordinate(col) == x &&
@@ -846,20 +962,86 @@ std::vector<int> SurfaceStacks(const Generator& generator,
             heights[missing[j]] = values[j];
         }
     }
+    return heights;
+}
 
+int ColumnStack(float lowest, float highest, const Vec3& point) {
+    const int low = Generator::world_to_chunk_coords({point.x, lowest, point.z}).y;
+    const int high = Generator::world_to_chunk_coords({point.x, highest, point.z}).y;
+    std::size_t total = 0;
+    if (!AddSurfaceColumnChunks(low, high, total)) {
+        throw std::runtime_error("single column exceeds surface budget");
+    }
+    return static_cast<int>(total);
+}
+
+// compute_column_surface_span samples the four shared corners AND the centre. With
+// crease relief on it reads a 5 x 5 lattice per column (four metre pitch, shared edges),
+// which contains those five points.
+std::vector<int> SurfaceStacks(const Generator& generator,
+                               const Grid& grid,
+                               const Vec3& point,
+                               std::size_t& extra_samples) {
+    const auto& params = generator.get_params();
+    if (params.surface_sampling_revision < Systems::kSurfaceSamplingRevision) {
+        return LegacyStacks(generator, point);
+    }
+    const auto anchor = Generator::world_to_chunk_coords(point);
+    constexpr std::size_t centres = kExtent * kExtent;
     std::vector<int> stacks(centres);
+    if (Systems::CreaseReliefActive(params)) {
+        constexpr std::size_t cells = Systems::kCreaseSpanLattice - 1; // intervals per column
+        constexpr std::size_t side = kExtent * cells + 1;
+        constexpr float pitch = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(cells);
+        const auto heights = HeightsAt(
+            generator,
+            grid,
+            side * side,
+            [&](std::size_t i) {
+                const float x = static_cast<float>((anchor.x - RENDER_DISTANCE) * CHUNK_SIZE_X) +
+                                pitch * static_cast<float>(i % side);
+                const float z = static_cast<float>((anchor.z - RENDER_DISTANCE) * CHUNK_SIZE_Z) +
+                                pitch * static_cast<float>(i / side);
+                return std::pair{x, z};
+            },
+            extra_samples);
+        for (std::size_t i = 0; i < centres; ++i) {
+            const auto first = (i / kExtent) * cells * side + (i % kExtent) * cells;
+            float lowest = heights[first], highest = lowest;
+            for (std::size_t j = 0; j <= cells; ++j) {
+                for (std::size_t k = 0; k <= cells; ++k) {
+                    lowest = std::min(lowest, heights[first + j * side + k]);
+                    highest = std::max(highest, heights[first + j * side + k]);
+                }
+            }
+            stacks[i] = ColumnStack(lowest, highest, point);
+        }
+        return stacks;
+    }
+
+    constexpr std::size_t corners = kExtent + 1;
+    const auto heights = HeightsAt(
+        generator,
+        grid,
+        corners * corners + centres,
+        [&](std::size_t i) {
+            const bool centre = i < centres;
+            const auto index = centre ? i : i - centres;
+            const auto side = centre ? static_cast<std::size_t>(kExtent) : corners;
+            const auto axis = [centre](int origin, std::size_t offset, int pitch) {
+                const int column = origin - RENDER_DISTANCE + static_cast<int>(offset);
+                return static_cast<float>(column * pitch + (centre ? pitch / 2 : 0));
+            };
+            return std::pair{axis(anchor.x, index % side, CHUNK_SIZE_X),
+                             axis(anchor.z, index / side, CHUNK_SIZE_Z)};
+        },
+        extra_samples);
     for (std::size_t i = 0; i < centres; ++i) {
         const auto a = centres + (i / kExtent) * corners + i % kExtent;
         const auto b = a + corners;
         const auto bounds =
             std::minmax({heights[i], heights[a], heights[a + 1], heights[b], heights[b + 1]});
-        const int low = Generator::world_to_chunk_coords({point.x, bounds.first, point.z}).y;
-        const int high = Generator::world_to_chunk_coords({point.x, bounds.second, point.z}).y;
-        std::size_t total = 0;
-        if (!AddSurfaceColumnChunks(low, high, total)) {
-            throw std::runtime_error("single column exceeds surface budget");
-        }
-        stacks[i] = static_cast<int>(total);
+        stacks[i] = ColumnStack(bounds.first, bounds.second, point);
     }
     return stacks;
 }

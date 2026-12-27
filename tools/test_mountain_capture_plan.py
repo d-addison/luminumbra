@@ -34,6 +34,16 @@ class CapturePlan(unittest.TestCase):
         self.assertAlmostEqual(made["distant"]["camera"]["pos"][1], 12 + plan.HEIGHT_FOR_DISTANT_M)
         self.assertEqual(made["distant"]["camera"]["pos"][0], 900)  # the longest walk
 
+    def test_valley_view_takes_the_lower_half_of_the_walks_and_distant_the_longest(self):
+        walks = [
+            {"start_m": point(x, 10 + x / 100, 0), "summit_m": point(x, 200, 500), "path_m": walk}
+            for x, walk in ((0, 410.0), (100, 520.0), (200, 700.0), (300, 880.0))
+        ]
+        report = {**REPORT, "landmarks": {"examples": list(reversed(walks))}}
+        made = plan.scenes(report, Path("/shots"))
+        self.assertEqual(made["valley_floor"]["camera"]["pos"][0], 100)
+        self.assertEqual(made["distant"]["camera"]["pos"][0], 300)
+
     def test_aim_follows_the_engine_convention(self):
         looking = plan.aim(point(0, 0, 0), point(0, 100, 100))
         self.assertAlmostEqual(looking["yaw"], 90.0)  # +Z

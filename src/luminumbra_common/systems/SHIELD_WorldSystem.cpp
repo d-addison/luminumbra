@@ -1892,8 +1892,13 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
     if (complete_shaping) {
         // Crease relief first, so terracing and carving act on the final crest and floor.
-        if (climate_terrain)
-            terrain_height += CreaseHeightOffset(world_x, world_z, noise.continentalness);
+        // Adding zero would turn a -0.0 height into +0.0, so a world with the control off
+        // (or outside its gate) keeps the exact bits it had before the control existed.
+        if (climate_terrain) {
+            const float crease = CreaseHeightOffset(world_x, world_z, noise.continentalness);
+            if (crease != 0.0f)
+                terrain_height += crease;
+        }
         terrain_height = CliffTerracedHeight(world_x, world_z, terrain_height);
     }
     sample.pre_island_height = terrain_height;
@@ -3888,6 +3893,24 @@ SHIELD_WorldSystem::compute_column_surface_span(int chunk_x, int chunk_z) const 
     const float center_x = base_x + CHUNK_SIZE_X * 0.5f;
     const float center_z = base_z + CHUNK_SIZE_Z * 0.5f;
 
+    // A crest line can pass between the five samples and stand more than a chunk
+    // above all of them. Read the finer lattice there; other worlds keep five points.
+    if (CreaseReliefActive(m_params)) {
+        constexpr std::size_t n = kCreaseSpanLattice;
+        constexpr float pitch = static_cast<float>(CHUNK_SIZE_X) / static_cast<float>(n - 1);
+        static_assert(CHUNK_SIZE_X == CHUNK_SIZE_Z && n % 2 == 1);
+        std::array<float, n * n> lattice_xs{}, lattice_zs{}, lattice_heights{};
+        for (std::size_t j = 0; j < n; ++j) {
+            for (std::size_t i = 0; i < n; ++i) {
+                lattice_xs[j * n + i] = base_x + pitch * static_cast<float>(i);
+                lattice_zs[j * n + i] = base_z + pitch * static_cast<float>(j);
+            }
+        }
+        ComputeShapedHeightsAtPositionsImpl<true>(
+            lattice_xs.data(), lattice_zs.data(), lattice_xs.size(), lattice_heights.data(), true);
+        return column_surface_span_from_lattice(chunk_x, chunk_z, lattice_heights);
+    }
+
     // batch the 5 footprint height samples (center + 4
     // corners) through the SIMD position-array path instead of 5 scalar
     // GenSingle2D sweeps. Revision 2 uses the complete shared shaping; revision 1
@@ -3928,6 +3951,27 @@ SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_fr
     return span;
 }
 
+SHIELD_WorldSystem::ColumnSurfaceSpan SHIELD_WorldSystem::column_surface_span_from_lattice(
+    int chunk_x,
+    int chunk_z,
+    const std::array<float, kCreaseSpanLattice * kCreaseSpanLattice>& heights) const {
+    constexpr std::size_t n = kCreaseSpanLattice;
+    // Centre and corners keep the five-point meaning for center_y and the biome.
+    ColumnSurfaceSpan span = column_surface_span_from_heights(chunk_x,
+                                                              chunk_z,
+                                                              {heights[(n / 2) * n + n / 2],
+                                                               heights[0],
+                                                               heights[n - 1],
+                                                               heights[(n - 1) * n],
+                                                               heights[n * n - 1]});
+    const float center_x = static_cast<float>(chunk_x * CHUNK_SIZE_X) + CHUNK_SIZE_X * 0.5f;
+    const float center_z = static_cast<float>(chunk_z * CHUNK_SIZE_Z) + CHUNK_SIZE_Z * 0.5f;
+    const auto [lowest, highest] = std::minmax_element(heights.begin(), heights.end());
+    span.min_y = world_to_chunk_coords(Vec3(center_x, *lowest, center_z)).y;
+    span.max_y = world_to_chunk_coords(Vec3(center_x, *highest, center_z)).y;
+    return span;
+}
+
 void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& chunk) {
     const auto coords = chunk.get_coords();
     m_activation_index.content_changed(coords);
@@ -3950,6 +3994,20 @@ void SHIELD_WorldSystem::publish_generated_column_span(const Luminumbra::Chunk& 
     // noise again on the next activation. Loaded/edited maps never take this path.
     (void)m_activation_index.surface_span(coords.x, coords.z, [&](int x, int z) {
         const auto& heights = chunk.heightmap_data;
+        if (CreaseReliefActive(m_params)) {
+            // The same lattice compute_column_surface_span reads, taken from the
+            // one-metre heightmap: pitch four, so every fourth row and column.
+            constexpr std::size_t n = kCreaseSpanLattice;
+            constexpr std::size_t pitch = CHUNK_SIZE_X / (n - 1);
+            static_assert(CHUNK_SIZE_X % (n - 1) == 0 && CHUNK_SIZE_X == CHUNK_SIZE_Z);
+            std::array<float, n * n> lattice{};
+            for (std::size_t j = 0; j < n; ++j) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    lattice[j * n + i] = heights[j * pitch * kWidth + i * pitch];
+                }
+            }
+            return column_surface_span_from_lattice(x, z, lattice);
+        }
         const std::array<float, 5> samples{heights[(CHUNK_SIZE_Z / 2) * kWidth + CHUNK_SIZE_X / 2],
                                            heights[0],
                                            heights[kWidth - 1],

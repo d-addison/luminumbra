@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -257,5 +258,203 @@ TEST(MountainSurvey, LandmarkMustBeBigNearEnoughAndInSight) {
     const auto giant = LandmarkReport(38, 900);
     EXPECT_EQ(giant.at("with_landmark"), 1);
     EXPECT_EQ(giant.at("relief_within_300m_share"), 0.0);
+}
+
+TEST(MountainSurvey, LandmarkSearchSeesEverySummitNotOnlyTheTallestThree) {
+    // Three taller cones sit far from the one start; the 160 m cone in its window is
+    // the fourth highest summit. The camera list keeps three, the landmark measure
+    // must not.
+    auto grid = FlatGrid(121);
+    AddCone(grid, 5, 5, 400);
+    AddCone(grid, 115, 5, 390);
+    AddCone(grid, 5, 115, 380);
+    AddCone(grid, 96, 58, 160);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const auto survey = Measure(grid, jobs);
+    ASSERT_EQ(survey.peaks.size(), 3u);
+    for (const auto peak : survey.peaks) {
+        EXPECT_GT(grid.cells[peak].height, 300.0f);
+    }
+    const auto& landmarks = survey.report.at("landmarks");
+    EXPECT_EQ(landmarks.at("starts"), 1);
+    EXPECT_EQ(landmarks.at("with_landmark"), 1);
+    ASSERT_EQ(landmarks.at("examples").size(), 1u);
+    EXPECT_NEAR(landmarks.at("examples")[0].at("summit_m").at("y").get<float>(), 160.0f, 1.0f);
+
+    // Without the fourth cone nothing is in reach: the three tall ones do not count.
+    grid = FlatGrid(121);
+    AddCone(grid, 5, 5, 400);
+    AddCone(grid, 115, 5, 390);
+    AddCone(grid, 5, 115, 380);
+    EXPECT_EQ(Measure(grid, jobs).report.at("landmarks").at("with_landmark"), 0);
+}
+
+// Chunk-Y of the highest of the 17 x 17 one-metre samples over a 16 m column.
+int ColumnTopChunk(const Generator& generator, int chunk_x, int chunk_z) {
+    constexpr std::size_t side = CHUNK_SIZE_X + 1;
+    std::array<float, side * side> xs{}, zs{}, heights{};
+    for (std::size_t j = 0; j < side; ++j) {
+        for (std::size_t i = 0; i < side; ++i) {
+            xs[j * side + i] = static_cast<float>(chunk_x * CHUNK_SIZE_X) + static_cast<float>(i);
+            zs[j * side + i] = static_cast<float>(chunk_z * CHUNK_SIZE_Z) + static_cast<float>(j);
+        }
+    }
+    generator.ComputeShapedHeightsAtPositions(
+        xs.data(), zs.data(), xs.size(), heights.data(), true);
+    const float top = *std::max_element(heights.begin(), heights.end());
+    return Generator::world_to_chunk_coords({xs[0], top, zs[0]}).y;
+}
+
+TEST(MountainSurvey, CreaseWorldsLoadTheChunkHoldingEveryCrestTop) {
+    // A crest line can pass between the five column samples and stand above them all.
+    // Check the initial load list against the highest metre sample of each column, on
+    // the origin and on the highest summit of a 2 km map.
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    for (const char* file : {"ridgeline.json", "massif.json", "stepped.json"}) {
+        SCOPED_TRACE(file);
+        const auto loaded = Candidate(file);
+        ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+        ASSERT_TRUE(Systems::CreaseReliefActive(loaded.params));
+        const Generator generator(&jobs, nullptr, loaded.params, 424242);
+        const auto grid = Sample(generator, jobs, 2000, 16);
+        const auto survey = Measure(grid, jobs);
+        for (const auto& centre : {Vec3(0.0f, 0.0f, 0.0f), grid.point(survey.peaks.front())}) {
+            const auto list = generator.GetInitialChunkLoadList(centre);
+            const std::set<std::array<int, 3>> loaded_chunks = [&] {
+                std::set<std::array<int, 3>> chunks;
+                for (const auto& c : list) {
+                    chunks.insert({c.x, c.y, c.z});
+                }
+                return chunks;
+            }();
+            const auto anchor = Generator::world_to_chunk_coords(centre);
+            std::size_t missing = 0;
+            for (int dz = -12; dz <= 12; ++dz) {
+                for (int dx = -12; dx <= 12; ++dx) {
+                    const int x = anchor.x + dx, z = anchor.z + dz;
+                    missing += !loaded_chunks.contains({x, ColumnTopChunk(generator, x, z), z});
+                }
+            }
+            EXPECT_EQ(missing, 0u) << "columns whose top chunk is not loaded";
+        }
+    }
+}
+
+TEST(MountainSurvey, CreaseActivationDemandMatchesTheWorldLoadList) {
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    for (const char* file : {"ridgeline.json", "massif.json", "stepped.json"}) {
+        SCOPED_TRACE(file);
+        const auto loaded = Candidate(file);
+        ASSERT_TRUE(loaded.ok) << testing::PrintToString(loaded.errors);
+        const Generator generator(&jobs, nullptr, loaded.params, 424242);
+        const auto grid = Sample(generator, jobs, 640, 16);
+        const auto survey = Measure(grid, jobs);
+        const auto demand = Activation(generator, jobs, grid, survey);
+        EXPECT_EQ(demand.at("centre").at("initial_chunks"),
+                  generator.GetInitialChunkLoadList(grid.point(grid.cells.size() / 2)).size());
+        // The summit anchors take the same route.
+        for (std::size_t k = 0; k < survey.peaks.size(); ++k) {
+            EXPECT_EQ(demand.at("peaks").at(k).at("initial_chunks"),
+                      generator.GetInitialChunkLoadList(grid.point(survey.peaks[k])).size());
+        }
+    }
+}
+// A square wall of tall cells, `radius` cells from the middle on every side.
+void WallRing(Grid& grid, std::size_t radius, float height, std::size_t gap_cells = 0) {
+    const auto mid = grid.side / 2;
+    for (std::size_t z = mid - radius; z <= mid + radius; ++z) {
+        for (std::size_t x = mid - radius; x <= mid + radius; ++x) {
+            const bool on_ring =
+                std::max(x > mid ? x - mid : mid - x, z > mid ? z - mid : mid - z) == radius;
+            const bool in_gap = x == mid + radius && (z > mid ? z - mid : mid - z) < gap_cells;
+            if (on_ring && !in_gap) {
+                grid.cells[z * grid.side + x].height = height;
+            }
+        }
+    }
+}
+
+TEST(MountainSurvey, SpawnInTheOpenReachesFarGroundAndOneInsideAWallDoesNot) {
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    auto grid = FlatGrid(41);
+    auto spawn = Spawn({0.0f, 10.0f, 0.0f}, grid, Measure(grid, jobs));
+    EXPECT_TRUE(spawn.at("in_map").get<bool>());
+    EXPECT_FALSE(spawn.at("trapped").get<bool>());
+    EXPECT_GE(spawn.at("reach_m").get<float>(), spawn.at("required_reach_m").get<float>());
+
+    // A closed wall 4 cells out leaves a pocket a few cells wide.
+    WallRing(grid, 4, 500.0f);
+    spawn = Spawn({0.0f, 10.0f, 0.0f}, grid, Measure(grid, jobs));
+    EXPECT_TRUE(spawn.at("trapped").get<bool>());
+    EXPECT_LT(spawn.at("reach_m").get<float>(), 6 * 16.0f);
+
+    // A three-cell gap on one side lets the same start walk out to the rest of the map.
+    grid = FlatGrid(41);
+    WallRing(grid, 4, 500.0f, 2);
+    spawn = Spawn({0.0f, 10.0f, 0.0f}, grid, Measure(grid, jobs));
+    EXPECT_FALSE(spawn.at("trapped").get<bool>());
+    EXPECT_GT(spawn.at("component_cells").get<std::size_t>(), 1000u);
+}
+
+TEST(MountainSurvey, SpawnWithoutWalkableGroundOrOutsideTheMapIsReportedAsSuch) {
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    auto grid = FlatGrid(41);
+    // Sheer column alternation around the start: no cell within reach is walkable.
+    for (std::size_t z = 15; z <= 25; ++z) {
+        for (std::size_t x = 15; x <= 25; ++x) {
+            grid.cells[z * grid.side + x].height = (x + z) % 2 ? 400.0f : 10.0f;
+        }
+    }
+    auto spawn = Spawn({0.0f, 10.0f, 0.0f}, grid, Measure(grid, jobs));
+    EXPECT_FALSE(spawn.at("walkable_ground_near_spawn").get<bool>());
+    EXPECT_TRUE(spawn.at("trapped").get<bool>());
+
+    spawn = Spawn({5000.0f, 10.0f, 0.0f}, FlatGrid(41), Measure(FlatGrid(41), jobs));
+    EXPECT_FALSE(spawn.at("in_map").get<bool>());
+    EXPECT_TRUE(spawn.at("trapped").is_null());
+}
+
+TEST(MountainSurvey, WalkableShareAndComponentsFollowTheSlopeLimit) {
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    auto grid = FlatGrid(41);
+    auto report = Measure(grid, jobs).report;
+    EXPECT_EQ(report.at("walkable_share_of_land"), 1.0);
+    EXPECT_EQ(report.at("walkable_components").at("count"), 1);
+
+    // A tall wall across the map: its column and the two beside it are too steep to
+    // stand on, and the ground divides in two.
+    for (std::size_t z = 0; z < grid.side; ++z) {
+        grid.cells[z * grid.side + 20].height = 500.0f;
+    }
+    report = Measure(grid, jobs).report;
+    EXPECT_NEAR(report.at("walkable_share_of_land").get<double>(), (1681.0 - 123.0) / 1681.0, 1e-9);
+    const auto& parts = report.at("walkable_components");
+    EXPECT_EQ(parts.at("count"), 2);
+    EXPECT_EQ(parts.at("largest_cells"), 19 * 41);
+    EXPECT_NEAR(parts.at("largest_share_of_walkable").get<double>(), 0.5, 1e-9);
+}
+TEST(MountainSurvey, LandmarkExamplesSpanTheWalkLengthsNotTheFirstStartsScanned) {
+    // The 36 starts of a 2.5 km map each walk a different distance to one hill.
+    auto grid = FlatGrid(161);
+    AddCone(grid, 125, 80, 400);
+    JobSystem jobs;
+    jobs.startup(kWorkers);
+    const auto landmarks = Measure(grid, jobs).report.at("landmarks");
+    ASSERT_GT(landmarks.at("with_landmark").get<int>(), 4);
+    const auto& examples = landmarks.at("examples");
+    ASSERT_EQ(examples.size(), 4u);
+    for (std::size_t k = 1; k < examples.size(); ++k) {
+        EXPECT_LE(examples[k - 1].at("path_m").get<float>(), examples[k].at("path_m").get<float>());
+    }
+    EXPECT_EQ(examples.front().at("path_m"), landmarks.at("path_m").at("min"));
+    EXPECT_EQ(examples.back().at("path_m"), landmarks.at("path_m").at("max"));
+    EXPECT_LT(examples.front().at("path_m").get<float>(),
+              examples.back().at("path_m").get<float>());
 }
 } // namespace

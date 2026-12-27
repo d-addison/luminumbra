@@ -136,6 +136,89 @@ TEST(FarVolumeWorld, SessionIdentityCoversResolvedInputsAndRefusesStaleCapture) 
               0u);
 }
 
+TEST(FarVolumeWorld, CreaseTermsJoinTheSessionIdentityOneShotAndIncremental) {
+    using Params = Luminumbra::Systems::TerrainGenParams;
+    Luminumbra::Systems::SHIELD_WorldSystem world(nullptr, nullptr, PristinePlaneParams(), 17);
+    const auto identity_of = [&](const Params& params) {
+        world.set_params(params);
+        return WorldFarVolumeIdentity(
+            world, FarCaveMode::BandLimited, FarVolumeNumericProfile::RawFloat, 4);
+    };
+    // The capture folds the same inputs one scalar at a time and must end on the
+    // one-shot identity; a block dropped or reordered in either copy shows here.
+    const auto capture = [&](const Params& params) {
+        const auto identity = identity_of(params);
+        FarFrozenCaptureSource source;
+        source.pristine.field_identity = source.content_identity = identity;
+        source.use = FarFrozenUse::SessionRender;
+        source.session_water_resolution = 4;
+        source.committed = [](std::uint8_t, const FarVolumePosition&) {
+            return FarFrozenOverride<FarVolumeSample>{};
+        };
+        source.water = [](std::int64_t, std::int64_t) {
+            return std::optional{FarFrozenWaterSample{false, 0}};
+        };
+        auto pool = std::make_shared<FarVolumeMemoryPool>(32u * 1024u * 1024u);
+        const FarVolumeRequest request{{1, 0, 0}, {-16, 16}, identity};
+        const FarFrozenCaptureLimits limits{1, 100'000, 1'000'000, 100'000, 32u * 1024u * 1024u};
+        std::shared_ptr<const FarFrozenObservation> output;
+        return CaptureWorldFarVolumeObservation(world, request, source, limits, pool, output);
+    };
+
+    const auto off = PristinePlaneParams();
+    const auto off_identity = identity_of(off);
+    ASSERT_NE(off_identity, 0u);
+    // Off, the other crease fields are inert.
+    auto inert = off;
+    inert.ridge_frequency *= 2.0f;
+    inert.ridge_width *= 0.5f;
+    inert.ridge_variation = 0.9f;
+    inert.gorge_frequency *= 2.0f;
+    inert.gorge_width *= 0.5f;
+    inert.gorge_variation = 0.9f;
+    inert.crease_onset = 0.4f;
+    EXPECT_EQ(identity_of(inert), off_identity);
+
+    auto on = off;
+    on.ridge_amplitude = 120.0f;
+    on.ridge_frequency = 0.0007f;
+    on.ridge_width = 0.25f;
+    on.ridge_variation = 0.4f;
+    on.gorge_depth = 50.0f;
+    on.gorge_frequency = 0.0011f;
+    on.gorge_width = 0.3f;
+    on.gorge_variation = 0.6f;
+    on.crease_onset = -0.1f;
+    const auto on_identity = identity_of(on);
+    EXPECT_NE(on_identity, off_identity);
+    using Field = float Params::*;
+    for (const Field field : {&Params::ridge_amplitude,
+                              &Params::ridge_frequency,
+                              &Params::ridge_width,
+                              &Params::ridge_variation,
+                              &Params::gorge_depth,
+                              &Params::gorge_frequency,
+                              &Params::gorge_width,
+                              &Params::gorge_variation,
+                              &Params::crease_onset}) {
+        auto changed = on;
+        changed.*field += 0.01f;
+        EXPECT_NE(identity_of(changed), on_identity);
+    }
+    // The climate-terrain revision, where the control shapes heights, folds too.
+    auto climate = on;
+    climate.surface_sampling_revision = Luminumbra::Systems::kClimateTerrainRevision;
+    EXPECT_NE(identity_of(climate), on_identity);
+
+    auto ridge_only = on;
+    ridge_only.gorge_depth = 0.0f;
+    auto gorge_only = on;
+    gorge_only.ridge_amplitude = 0.0f;
+    for (const Params& params : {off, on, ridge_only, gorge_only}) {
+        EXPECT_EQ(capture(params), FarFrozenCaptureError::None);
+    }
+}
+
 TEST(FarVolumeWorld, RejectsMissingRetainedBinding) {
     const Luminumbra::Systems::SHIELD_WorldSystem world(
         nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);

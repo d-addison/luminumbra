@@ -880,6 +880,23 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                                     " or later: " + provenance);
             return result;
         }
+        // Allowed, but flagged: the belt faces become walls over most of their width.
+        if (params.ridge_amplitude > 0.0f &&
+            CreaseSlopeIndex(params.ridge_amplitude, params.ridge_frequency, params.ridge_width) >
+                kCreaseSlopeIndexWarn) {
+            result.warnings.push_back(
+                "terrain.shaping ridge_amplitude * ridge_frequency / ridge_width exceeds " +
+                std::to_string(kCreaseSlopeIndexWarn) +
+                ": crest faces will be walls: " + provenance);
+        }
+        if (params.gorge_depth > 0.0f &&
+            CreaseSlopeIndex(params.gorge_depth, params.gorge_frequency, params.gorge_width) >
+                kCreaseSlopeIndexWarn) {
+            result.warnings.push_back(
+                "terrain.shaping gorge_depth * gorge_frequency / gorge_width exceeds " +
+                std::to_string(kCreaseSlopeIndexWarn) +
+                ": gorge walls will be sheer: " + provenance);
+        }
     }
 
     // Hydro block: versioned hydraulic/thermal relief, with explicit off preserved.

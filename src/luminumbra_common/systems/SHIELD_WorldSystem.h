@@ -261,6 +261,17 @@ struct TerrainGenParams {
     float hydro_max_offset = 24.0f; // clamp |offset| (m)
 };
 
+// True when crease relief shapes the heights: from the climate-terrain revision on,
+// with a ridge or gorge term set. Crest tops can then fall between the five column
+// samples, so activation spans read a finer lattice (see compute_column_surface_span).
+// Every other world keeps the five-point policy bit for bit.
+inline bool CreaseReliefActive(const TerrainGenParams& params) {
+    return params.surface_sampling_revision >= kClimateTerrainRevision &&
+           (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f);
+}
+// Samples per axis of that finer lattice: four metre pitch across a 16 m column.
+inline constexpr std::size_t kCreaseSpanLattice = 5;
+
 // Immutable value data handed to far-LOD workers.  The capture owns these
 // payloads and never exposes a mutable streamed Chunk beyond the owner thread.
 struct FarLodSdfSnapshotEntry {
@@ -1925,6 +1936,12 @@ private:
     ColumnSurfaceSpan column_surface_span_from_heights(int chunk_x,
                                                        int chunk_z,
                                                        const std::array<float, 5>& heights) const;
+    // Crease-relief worlds only: the same span over a 5 x 5 lattice that contains
+    // the five-point samples (row-major, x fastest), so it never reports less.
+    ColumnSurfaceSpan column_surface_span_from_lattice(
+        int chunk_x,
+        int chunk_z,
+        const std::array<float, kCreaseSpanLattice * kCreaseSpanLattice>& heights) const;
     ColumnSurfaceSpan column_surface_span(int chunk_x, int chunk_z);
     void publish_generated_column_span(const ::Luminumbra::Chunk& chunk);
     void propagate_column_water_mesh_invalidations();

@@ -63,6 +63,10 @@ Source review found no value outside `world/TerrainSettings.h`. The loader's
 candidate reaches two inclusive ceilings. The other shaping terms also affect the
 final elevation. The probe and loader test supply the repository data root
 explicitly so biome and structure dependencies resolve outside the preset catalogue.
+The loader warns when a crease term is steep enough to make walls
+(`size * frequency / width` above 1, see `CreaseSlopeIndex`); the candidates sit near
+0.5. A world with a crease term on also samples a 5-by-5 lattice at 4 m per column for
+the loaded vertical span, because the crest apex can stand above the 5-point samples.
 The loader test checks all three inputs and rejects any warning. Actual acceptance
 still needs execution.
 
@@ -82,7 +86,20 @@ python3 tools/ppm_to_png.py survey/4-bold-424242-profile.ppm
 
 `--seeds N` repeats each input over N consecutive seeds (the pictures come from the
 first). `--require-landmarks SHARE` exits with status 3 when any seed's share of starts
-with a landmark falls below SHARE, so a script can gate on it.
+with a landmark falls below SHARE, so a script can gate on it. The landmark search
+looks at every summit of the map (any local maximum above the relief minimum), not only
+the three the pictures use. `--require-walkable SHARE` gates `walkable_share_of_land`
+(dry cells under the slope limit, over all dry cells), `--require-passes` gates every
+ridge line over 1500 m having two walkable passes, and `--require-spawn` gates the
+player start (`TerrainSpawn`) reaching a kilometre of connected walkable ground, or half
+the map on a smaller one. The report holds all of these under `walkable_share_of_land`,
+`walkable_components`, `passes` and `spawn`. None of the gates is wired into a CTest
+until a native run has set the floor; the crease candidates are expected to stay near
+0.9 of land walkable with every ridge line passable.
+
+The landmark `examples` run from the shortest walk to the longest, four evenly spread
+by walk length; the capture plan takes its valley view from the lower half and its
+distant view from the longest.
 
 Each input produces indexed JSON and two binary P6 pictures. The map runs west to east
 and negative to positive Z down the page. Water is blue. All maps share the same

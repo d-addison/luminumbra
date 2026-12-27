@@ -49,6 +49,11 @@ nlohmann::json Passes(const Grid& grid, const std::vector<unsigned char>& walkab
 // For every walkable start on a fixed lattice: is a summit at least 100 m above the
 // start in line of sight and 400 to 900 m away along walkable ground?
 nlohmann::json Landmarks(const Grid& grid, const Survey& survey);
+// Where the player starts: nearest walkable ground to `spawn`, the path length the
+// walkable component around it reaches (breadth first, grid steps), and whether that
+// is under a kilometre (or half the map when it is smaller). `trapped` is null when the
+// map does not hold the spawn.
+nlohmann::json Spawn(const Vec3& spawn, const Grid& grid, const Survey& survey);
 nlohmann::json
 Activation(const Generator& generator, JobSystem& jobs, const Grid& grid, const Survey& survey);
 

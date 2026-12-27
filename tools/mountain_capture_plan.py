@@ -52,8 +52,11 @@ def scenes(report, shot_dir):
         raise ValueError("survey found no start with a landmark in sight")
     if not passes:
         raise ValueError("survey found no walkable pass")
-    near = examples[0]
-    far = max(examples, key=lambda e: e["path_m"])
+    # The survey lists examples from the shortest walk to the longest; the valley view
+    # takes the one in the lower half, the distant view the longest walk.
+    by_walk = sorted(examples, key=lambda e: e["path_m"])
+    near = by_walk[(len(by_walk) - 1) // 2]
+    far = by_walk[-1]
     summit = peaks[0]
 
     def scene(view, camera, time_of_day=0.0, weather=None):
