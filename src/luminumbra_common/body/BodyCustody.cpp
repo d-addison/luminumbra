@@ -30,14 +30,6 @@ Vec3i Position(const SweepPose& pose) {
     return {p[0], p[1], p[2]};
 }
 
-// The biped appends upper volumes, then carried volumes, with a shared
-// stance/trim/lean offset. Read it from the resolved shape set.
-Vec3i Offset(const BipedStances& rig, const SweepShapeSet& shapes, std::size_t carried) {
-    if (shapes.count < rig.upper.count + carried)
-        return {}; // initial standing capsule
-    return shapes.shapes[shapes.count - rig.upper.count - carried].a - rig.upper.shapes[0].a;
-}
-
 struct Transaction {
     const CarryInputs& in;
     BodyRegistry registry;
@@ -156,7 +148,8 @@ struct Transaction {
                     !WorkBudget::take(
                         c.trace.held.solids, kMaxRigHeldShapes, static_cast<std::uint32_t>(count)))
                     return SweepFault::ShapeBudget;
-                const auto offset = Offset(in.stances, entry.shapes, count);
+                const auto torso = TorsoOffset(in.stances, entry.shapes, count);
+                const auto offset = GripOffset(c.grip, torso);
                 if (GripPose(c.grip, offset, state) != item.pose)
                     return SweepFault::BadShape;
                 for (std::size_t j = 0; j < count; ++j) {
@@ -207,7 +200,7 @@ struct Transaction {
         if (item.parent.valid() || item.in_flight)
             return c.Refuse(CustodyReason::Claimed);
         const auto& grip = bindings[static_cast<std::size_t>(it - graph.objects.begin())];
-        const auto offset = Offset(in.stances, entry.shapes, 0);
+        const auto offset = TorsoOffset(in.stances, entry.shapes, 0);
         if (!WithinReach(grip, {state.position_mm, state.yaw}, offset, Position(item.pose)))
             return c.Refuse(CustodyReason::OutOfReach);
         if (!CanCarry(in.profile, in.load, item.grip.mass_g))
@@ -219,7 +212,7 @@ struct Transaction {
             return c.Refuse(CustodyReason::Blocked);
         }
         HeldPath path;
-        path.pose = GripPose(grip, offset, state);
+        path.pose = GripPose(grip, GripOffset(grip, offset), state);
         c.fault = LiftToGrip(grip, item.pose, scene, c.trace.budget, c.trace.held, path);
         if (c.fault != SweepFault::None || !path.clear())
             return c.Refuse(CustodyReason::Blocked);
@@ -293,7 +286,7 @@ struct Transaction {
             auto& shapes = registry.Find(input.key)->shapes;
             if (shapes.count + c.grip.solids.count > kSweepShapeBudget)
                 return SweepFault::ShapeBudget;
-            const auto offset = Offset(in.stances, shapes, 0);
+            const auto offset = GripOffset(c.grip, TorsoOffset(in.stances, shapes, 0));
             for (auto shape : Modules(c).input.posture.carried) {
                 shape.a = shape.a + offset;
                 shape.b = shape.b + offset;
@@ -440,7 +433,8 @@ struct Transaction {
             // Point velocity from two settled sockets includes support travel,
             // turn and lean once. Recover the fractional root travel as well.
             auto& item = *c.item;
-            const auto socket = GripPose(c.grip, Offset(in.stances, shapes, count), state);
+            const auto offset = GripOffset(c.grip, TorsoOffset(in.stances, shapes, count));
+            const auto socket = GripPose(c.grip, offset, state);
             for (std::size_t axis = 0; axis < 3; ++axis) {
                 const auto delta = socket.position_mm[axis] - item.pose.position_mm[axis];
                 const auto v = delta * kTickDivisor + state.position_residual[axis] -
@@ -479,7 +473,7 @@ struct Transaction {
             in.actions->pose(state.key,
                              c.item,
                              c.grip,
-                             Offset(in.stances, shapes, c.item ? c.grip.solids.count : 0),
+                             TorsoOffset(in.stances, shapes, c.item ? c.grip.solids.count : 0),
                              c.trace);
         return BodyHands::Write(in.profile, c.hands, state) ? SweepFault::None
                                                             : SweepFault::BadShape;

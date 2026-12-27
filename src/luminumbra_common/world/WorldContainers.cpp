@@ -105,7 +105,7 @@ std::optional<Walker> WalkerOf(const GameSession& session, const body::BodyKey& 
 std::vector<Walker> Walkers(const GameSession& session) {
     std::vector<Walker> walkers;
     for (const auto& participant : session.BodyParticipants())
-        if (participant.key.kind == body::BodyKind::Avatar && !participant.condition.down)
+        if (participant.key.kind == body::BodyKind::Avatar && !session.BodyIsDown(participant.key))
             if (const auto walker = WalkerOf(session, participant.key))
                 walkers.push_back(*walker);
     return walkers;
@@ -402,7 +402,7 @@ ContainerAnswer WorldContainers::Use(const body::BodyKey& key, const ContainerRe
     if (!state)
         return ContainerAnswer::NothingThere;
     const auto walker = WalkerOf(*m_session, key);
-    if (!walker)
+    if (!walker || m_session->BodyIsDown(key))
         return ContainerAnswer::Unavailable;
     SupplyFrame(*placed, *state);
     const auto actor = ActorOf(*walker);

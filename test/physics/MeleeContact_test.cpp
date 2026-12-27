@@ -583,6 +583,15 @@ void ReactionDurations() {
                 EXPECT_EQ(s.remaining, left);
                 EXPECT_EQ(step.published.front().state.posture,
                           severe && left && tick > struck ? 2 : 0);
+                // The blade tip and grip are level on this rig, even during knockdown.
+                const auto* blade = trial.custody.Find({BodyKind::Other, 1, 1});
+                ASSERT_NE(blade, nullptr);
+                ASSERT_EQ(blade->parent, kA);
+                const auto& actor = *trial.registry.Find(kA);
+                ASSERT_GT(actor.shapes.count, trial.stances.upper.count + 1);
+                const auto& tip = actor.shapes.shapes[actor.shapes.count - 1];
+                const auto feet = actor.ledger.state().position_mm[1];
+                EXPECT_EQ(blade->pose.position_mm[1], feet + tip.a.y);
             }
         }
         EXPECT_NE(struck, 0);

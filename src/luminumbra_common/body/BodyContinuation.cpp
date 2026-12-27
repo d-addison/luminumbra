@@ -122,6 +122,32 @@ bool ProfileMatches(const ContinuationPlan& plan, const BodyEntry& entry, const 
     return true;
 }
 
+BodyClearance Clearance(const BodyState& state,
+                        const SweepShapeSet& shapes,
+                        std::span<const SweepCandidate> scene,
+                        SweepFault& fault) {
+    const SweepPose pose{state.position_mm, state.yaw};
+    bool supported = state.support.kind == SupportKind::None;
+    bool blocked = false;
+    for (const auto& candidate : scene) {
+        const auto gap = Separation(shapes, pose, {&candidate, 1}, 0, fault);
+        if (fault != SweepFault::None)
+            return BodyClearance::Blocked;
+        blocked = blocked || gap < kObstructedGapMm;
+        if (state.support.kind != SupportKind::None &&
+            TargetDigest(candidate.target) == state.support.support_id) {
+            const auto kind = candidate.kind == CandidateKind::BodyShape   ? SupportKind::Body
+                              : candidate.priority == Obstruction::Terrain ? SupportKind::Terrain
+                                                                           : SupportKind::Rigid;
+            supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
+                        WalkableContact(candidate.target, state.support.normal);
+        }
+    }
+    if (blocked)
+        return BodyClearance::Blocked;
+    return supported ? BodyClearance::Clear : BodyClearance::Unsupported;
+}
+
 // An empty scene is open air only when its reader says so.
 bool SceneAdmitsBody(const ContinuationPlan& plan,
                      const BodyRegistry& roster,
@@ -133,7 +159,21 @@ bool SceneAdmitsBody(const ContinuationPlan& plan,
     CandidateSet scene;
     WorkBudget work;
     error = "Incomplete body clearance geometry.";
-    if ((geometry.empty() && !open_air) || geometry.size() > kSweepCandidateBudget)
+    const auto refuse = [&](SweepFault fault) {
+        error = "Body clearance failed: ";
+        error += SweepFaultName(fault);
+        return false;
+    };
+    const auto in_range = [](const BodyState& body) {
+        return std::ranges::all_of(body.position_mm, [](auto value) {
+            return value >= -kAnchorLimitMm && value < kAnchorLimitMm;
+        });
+    };
+    if (!in_range(state))
+        return refuse(SweepFault::OutOfRange);
+    if (geometry.size() > kSweepCandidateBudget)
+        return refuse(SweepFault::CandidateOverflow);
+    if (geometry.empty() && !open_air)
         return false;
     for (const auto& obstacle : geometry)
         if (obstacle.kind == CandidateKind::BodyShape ||
@@ -142,21 +182,31 @@ bool SceneAdmitsBody(const ContinuationPlan& plan,
     FinalizeCandidates(scene);
     if (scene.count != geometry.size())
         return false;
-    for (const auto peer_index : roster.SortedIndices()) {
-        const auto& peer = roster.entries()[peer_index];
+    for (const auto& peer : roster.entries()) {
         const auto& other = peer.ledger.state();
-        if (other.key != state.key &&
-            BodyCandidates(
-                other.key, peer.shapes, other.position_mm, other.yaw, {}, 0, scene, work) !=
-                SweepFault::None)
-            return false;
+        if (!in_range(other))
+            return refuse(SweepFault::OutOfRange);
+        if (other.key == state.key || !BodyBoundsOverlap(entry.shapes,
+                                                         {state.position_mm, state.yaw},
+                                                         peer.shapes,
+                                                         {other.position_mm, other.yaw},
+                                                         kPerchToleranceMm))
+            continue;
+        if (const auto fault = BodyCandidates(
+                other.key, peer.shapes, other.position_mm, other.yaw, {}, 0, scene, work);
+            fault != SweepFault::None)
+            return refuse(fault);
     }
     FinalizeCandidates(scene);
     if (!ProfileMatches(plan, entry, scene)) {
         error = "Invalid body feature continuation.";
         return false;
     }
-    switch (CheckClearance(entry, scene.view())) {
+    SweepFault fault{};
+    const auto clearance = Clearance(state, entry.shapes, scene.view(), fault);
+    if (fault != SweepFault::None)
+        return refuse(fault);
+    switch (clearance) {
         case BodyClearance::Blocked:
             error = kBlockedClearance;
             return false;
@@ -301,24 +351,8 @@ bool ValidContinuationState(const BodyState& s,
 }
 
 BodyClearance CheckClearance(const BodyEntry& entry, std::span<const SweepCandidate> scene) {
-    const auto& state = entry.ledger.state();
-    const SweepPose pose{state.position_mm, state.yaw};
-    bool supported = state.support.kind == SupportKind::None;
-    for (const auto& candidate : scene) {
-        SweepFault fault{};
-        const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
-        if (fault != SweepFault::None || gap < kObstructedGapMm)
-            return BodyClearance::Blocked;
-        if (state.support.kind != SupportKind::None &&
-            TargetDigest(candidate.target) == state.support.support_id) {
-            const auto kind = candidate.kind == CandidateKind::BodyShape   ? SupportKind::Body
-                              : candidate.priority == Obstruction::Terrain ? SupportKind::Terrain
-                                                                           : SupportKind::Rigid;
-            supported = state.support.kind == kind && gap <= kPerchToleranceMm &&
-                        WalkableContact(candidate.target, state.support.normal);
-        }
-    }
-    return supported ? BodyClearance::Clear : BodyClearance::Unsupported;
+    SweepFault fault{};
+    return Clearance(entry.ledger.state(), entry.shapes, scene, fault);
 }
 
 std::string ContinuationModuleDigest(const ContinuationPlan& plan) {
@@ -636,7 +670,8 @@ bool AdmitSpawn(const ContinuationPlan& plan,
                 std::string& error) {
     if (!plan.profile || plan.profile->plan != RigPlan::Biped || !MotionPreset(*plan.profile) ||
         !plan.standing.count || plan.standing.count > kSweepShapeBudget ||
-        plan.player.kind != BodyKind::Avatar || !plan.avatars.empty()) {
+        plan.player.kind != BodyKind::Avatar || !plan.avatars.empty() || plan.spawn_yaw < 0 ||
+        plan.spawn_yaw >= kYawUnitsPerTurn) {
         error = "Missing idle biped profile or ambiguous spawn.";
         return false;
     }
@@ -645,6 +680,7 @@ bool AdmitSpawn(const ContinuationPlan& plan,
     idle.session_epoch = plan.join_epoch.value_or(1);
     idle.control_epoch = 1;
     idle.tick = tick;
+    idle.yaw = plan.spawn_yaw;
     idle.stamina = 10000;
     anchor.y -= 1.8f * 0.95f;
     for (int axis = 0; axis < 3; ++axis)

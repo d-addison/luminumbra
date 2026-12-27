@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <spdlog/sinks/ostream_sink.h>
 
+#include <cmath>
 #include <functional>
 #include <sstream>
 
@@ -50,6 +51,19 @@ protected:
     Vec3 Place(int index) const {
         return Support::StandingEye(*session, 100.0f + 4.0f * static_cast<float>(index), 100.0f);
     }
+    Vec3 BuriedEye() const {
+        auto eye = Support::StandingEye(*session, 91.0f, 100.0f);
+        eye.y -= 40.0f;
+        // Depth alone can put the body in a cave. Check the lattice from the feet
+        // through the full lift and standing height.
+        const float feet = eye.y - 1.8f * 0.95f;
+        const int top = static_cast<int>(std::ceil(feet + 2.0f + 1.8f));
+        for (int y = static_cast<int>(std::floor(feet)); y <= top; ++y) {
+            const Vec3 sample{eye.x, static_cast<float>(y), eye.z};
+            EXPECT_LT(session->GetWorldSystem()->get_density_at(sample), 0.0f) << y;
+        }
+        return eye;
+    }
     SessionTickRecord Next(std::vector<SessionEvent> events = {},
                            std::vector<SessionInput> inputs = {}) const {
         SessionTickRecord record;
@@ -83,8 +97,7 @@ TEST_F(SessionBodiesTest, PlayersAndBodiesChangeTogetherOrNotAtAll) {
     ASSERT_TRUE(actions.Restore(bytes));
     const auto before = Support::SessionState(*session, players);
     const auto good = Support::Arrival(2, Place(1));
-    auto buried = Place(2);
-    buried.y -= 40.0f;
+    const auto buried = BuriedEye();
     auto other_key = Support::Arrival(2, Place(1));
     other_key.player = 3;
     auto other_epoch = good;
@@ -517,14 +530,47 @@ TEST_F(SessionBodiesTest, SavedBodiesThatDoNotFitAreRefused) {
 }
 
 TEST_F(SessionBodiesTest, SpawnsAvoidTakenPlacesAndCannotBeForced) {
-    ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0))})));
     std::string error;
+    const auto deep = BuriedEye();
+    EXPECT_FALSE(session->ProbeBodySpawn(deep, error)) << "even with no other bodies";
+    EXPECT_EQ(error, body::kBlockedClearance);
+    ASSERT_TRUE(Advance(Next({Support::Arrival(1, Place(0))})));
     EXPECT_TRUE(session->ProbeBodySpawn(Place(3), error)) << error;
     const auto before = Support::SessionState(*session, players);
-    auto deep = Place(3);
-    deep.y -= 40.0f;
+    EXPECT_FALSE(session->ProbeBodySpawn(Place(0), error));
+    EXPECT_EQ(error, body::kBlockedClearance);
     EXPECT_FALSE(session->ProbeBodySpawn(deep, error));
-    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(error, body::kBlockedClearance);
+    for (const int index : {2, 3}) {
+        auto cave = Place(index);
+        cave.y -= 40.0f;
+        ASSERT_GT(session->GetWorldSystem()->get_density_at(cave), 0.0f) << index;
+        EXPECT_TRUE(session->ProbeBodySpawn(cave, error)) << index << " " << error;
+    }
+    for (const float height : {-0.4f, 40.0f}) {
+        auto clear = Place(3);
+        clear.y += height;
+        EXPECT_TRUE(session->ProbeBodySpawn(clear, error)) << height << " " << error;
+    }
     EXPECT_EQ(Support::SessionState(*session, players), before) << "a probe changes nothing";
+}
+
+TEST_F(SessionBodiesTest, RestoredBodiesDistinguishCaveAirFromSolidTerrain) {
+    const auto cave = BuriedEye() + Vec3(0.0f, 10.0f, 0.0f);
+    ASSERT_GT(session->GetWorldSystem()->get_density_at(cave), 0.0f);
+    ASSERT_TRUE(players.Apply(*session, avatars, Next({Support::Arrival(1, cave)})));
+    std::string error;
+    ASSERT_TRUE(session->CheckRestoredBodies(error)) << error;
+
+    // Move only the saved feet. Neither pose needs support or has a nearby terrain face.
+    auto* entry = session->BodyRoster().Find(SessionBodyKey(1));
+    ASSERT_NE(entry, nullptr);
+    auto state = entry->ledger.state();
+    ASSERT_EQ(state.support.kind, body::SupportKind::None);
+    state.position_mm[1] -= 10'000;
+    entry->ledger = body::IntentLedger(state, entry->ledger.verb_support());
+    EXPECT_FALSE(session->CheckRestoredBodies(error));
+    EXPECT_EQ(error, body::kBlockedClearance);
+    EXPECT_EQ(State(1).position_mm, state.position_mm);
 }
 } // namespace

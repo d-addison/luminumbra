@@ -2088,4 +2088,29 @@ TEST_F(SessionJoinTest, RefusesLimitsOutsideTheProtocol) {
     const std::vector<SessionInput> foreign{{2, {}}};
     EXPECT_THROW((void)host->BeginTick(foreign), std::invalid_argument);
 }
+
+TEST_F(SessionJoinTest, RefusedSpawnDefersActivationAndHostAdvancesToNextTick) {
+    spawn_ready = false;
+    Start();
+    auto& client = Join();
+    Steps(60);
+    EXPECT_FALSE(Active(client));
+    EXPECT_EQ(host->status().in_world, 0u);
+    const auto while_waiting = world.tick;
+    Steps(2);
+    EXPECT_EQ(world.tick, while_waiting + 2);
+
+    spawn_ready = true;
+    Until([&] { return Active(client); });
+    EXPECT_EQ(host->status().in_world, 1u);
+
+    // Under the kept custody model a departure never refuses; the host advances cleanly.
+    client.join->Leave();
+    Steps(10);
+    EXPECT_EQ(host->status().in_world, 0u);
+    EXPECT_EQ(host->status().suspended, 0u);
+    const auto after_leave = world.tick;
+    Steps(2);
+    EXPECT_EQ(world.tick, after_leave + 2);
+}
 } // namespace

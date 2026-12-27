@@ -3456,6 +3456,23 @@ Commands::Result GameSession::SubmitCommand(std::string_view line, Commands::Con
         // The world was loaded or restored since the last tick.
         RestartCommandTicks();
     }
+    // A solo console or shortcut acts for the local avatar. Shared actions carry
+    // their actor explicitly so a delayed command cannot switch to another player.
+    if (!context.actor && context.authority == Commands::Authority::Authoritative &&
+        (!m_continuationOptions.body_plan || context.entry != Commands::EntryPoint::Headless)) {
+        for (const auto& participant : m_bodyParticipants) {
+            if (participant.key.kind != body::BodyKind::Avatar)
+                continue;
+            if (context.actor) {
+                context.actor = 0;
+                break;
+            }
+            context.actor = participant.key.id;
+        }
+    }
+    if (context.actor && BodyIsDown(World::SessionBodyKey(context.actor))) {
+        return {Commands::Status::Unavailable, "The player cannot act"};
+    }
     return m_simulationCommands.Submit(line, context);
 }
 
@@ -3489,7 +3506,10 @@ void GameSession::ApplyQueuedCommands(std::uint64_t tick) {
         }
         StoreCommandResults(m_simulationCommands.RestartTicks(tick - 1));
     }
-    StoreCommandResults(m_simulationCommands.ApplyTick(tick));
+    StoreCommandResults(m_simulationCommands.ApplyTick(tick, [this](std::uint64_t actor) {
+        const auto key = World::SessionBodyKey(actor);
+        return FindBodyParticipant(key) && !BodyIsDown(key);
+    }));
 }
 
 struct GameSession::SaveCompletion {
@@ -3605,6 +3625,7 @@ void GameSession::ResetBodyRoster() {
     m_bodyRoster = {};
     m_bodyCustody.clear();
     ClearHandRequests();
+    m_strikes.clear();
     m_bodyCombat = {};
     m_combatLog.clear();
     m_lastBodyStep = {};
@@ -7563,6 +7584,7 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
     constexpr int kLiftStepMm = 100;
     constexpr int kLiftSteps = 20;
     body::BodyState stand;
+    stand.yaw = plan.spawn_yaw;
     const Vec3 eye(0.0f, 1.8f * 0.95f, 0.0f);
     // A body never starts inside a rock. Every host moves it to the same clear ground.
     Vec3 feet = anchor - eye;
@@ -7587,8 +7609,10 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
     box.max_mm[1] += kLiftSteps * kLiftStepMm;
     body::CandidateSet scene;
     body::WorkBudget work;
-    if (sampled ? !SampleBodyScene(box, feet, scene, work)
-                : !GatherBodyScene(box, scene, work, feet)) {
+    const bool gathered =
+        sampled ? SampleBodyScene(box, feet, scene, work) : GatherBodyScene(box, scene, work, feet);
+    const auto* view = gathered ? BodyCollisionView() : nullptr;
+    if (!view) {
         error = "The ground at the body spawn is not readable.";
         return false;
     }
@@ -7602,6 +7626,11 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
     plan.live_scene = true;
     for (int step = 0; step <= kLiftSteps; ++step) {
         const Vec3 lift(0.0f, static_cast<float>(step * kLiftStepMm) / 1000.0f, 0.0f);
+        // Clearance tests nearby faces. Also reject an entire body buried below them.
+        if (!body::OutsideTerrain(*view, feet + lift)) {
+            error = body::kBlockedClearance;
+            continue;
+        }
         if (body::AdmitSpawn(plan, anchor + lift, tick, out, error)) {
             return true;
         }
@@ -7646,10 +7675,16 @@ bool GameSession::CheckRestoredBodies(std::string& error) {
         const auto& entry = m_bodyRoster.entries()[index];
         const auto& state = entry.ledger.state();
         const auto box = body::PathBoxOf(state, entry.shapes, kCheckMarginMm);
+        const auto feet = MillimetresToMetres(state.position_mm);
         body::CandidateSet scene;
         body::WorkBudget work;
-        if (!SampleBodyScene(box, MillimetresToMetres(state.position_mm), scene, work)) {
+        const auto* view = SampleBodyScene(box, feet, scene, work) ? BodyCollisionView() : nullptr;
+        if (!view) {
             error = "The ground at a saved body is not readable.";
+            return false;
+        }
+        if (!body::OutsideTerrain(*view, feet)) {
+            error = body::kBlockedClearance;
             return false;
         }
         if (!body::CheckBodyScene(*plan, m_bodyRoster, state.key, scene.view(), error)) {
@@ -7803,6 +7838,7 @@ void GameSession::ValidateBodyCommands(std::uint64_t tick, body::BodyStepResult*
 void GameSession::StepBodyRoster(std::uint64_t tick,
                                  const luminumbra::ai::CreatureTickAdmission* admission) {
     if (m_bodyRoster.empty()) {
+        m_strikes.clear();
         return;
     }
     for (auto& participant : m_bodyParticipants)
@@ -8208,6 +8244,33 @@ std::string GroundEventPayload(const GroundObject& object) {
            std::to_string(object.z_mm);
 }
 
+std::size_t UnsignedDigits(std::uint64_t value) {
+    std::size_t digits = 1;
+    while (value >= 10) {
+        value /= 10;
+        ++digits;
+    }
+    return digits;
+}
+
+std::size_t SignedDigits(std::int64_t value) {
+    const bool negative = value < 0;
+    const auto magnitude = negative ? static_cast<std::uint64_t>(-(value + 1)) + 1u
+                                    : static_cast<std::uint64_t>(value);
+    return (negative ? 1u : 0u) + UnsignedDigits(magnitude);
+}
+
+// Exact lower bound on SimulationEvent::canonical_bytes().size() + 1 for a "ground.spawned"
+// event before y_mm is known (y_mm contributes at least 1 digit).
+std::size_t
+MinGroundSpawnEventBytes(std::uint64_t tick, std::uint64_t sequence, const GroundObject& object) {
+    // {"tick":,"lane":0,"sequence":,"topic":"ground.spawned","payload":",,,,0"} + ','
+    constexpr std::size_t kFixedBytes = 74;
+    return kFixedBytes + UnsignedDigits(tick) + UnsignedDigits(sequence) +
+           UnsignedDigits(object.id) + UnsignedDigits(object.type) + SignedDigits(object.x_mm) +
+           SignedDigits(object.z_mm);
+}
+
 } // namespace
 
 std::optional<std::int64_t> GameSession::GroundHeightMm(const GroundObject& object) {
@@ -8218,6 +8281,7 @@ std::optional<std::int64_t> GameSession::GroundHeightMm(const GroundObject& obje
         object.y_mm <= -GroundObjectStore::kMaxVerticalMm ||
         object.y_mm >= GroundObjectStore::kMaxVerticalMm)
         return std::nullopt;
+    ++m_groundTerrainSamples;
     const float x = GroundSampleMetres(object.x_mm);
     const float z = GroundSampleMetres(object.z_mm);
     const float height = m_worldSystem->GetTerrainHeightAt(x, z);
@@ -8424,6 +8488,36 @@ void GameSession::AgeLikeDropped(GroundObject& object) const {
     }
 }
 
+bool GameSession::GroundAcceptsAnyObject() const {
+    if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
+        m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max()) {
+        return false;
+    }
+    const auto pending_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
+                               m_simulationEventBus.pending_bytes("ground.despawned");
+    const auto min_event = MinGroundSpawnEventBytes(m_worldClock.tick(),
+                                                    m_simulationEventBus.next_sequence(),
+                                                    GroundObject{.id = 1, .type = 1});
+    return m_groundObjects.can_fit_any(pending_bytes + min_event);
+}
+
+bool GameSession::GroundAcceptsObject(GroundObject object) const {
+    if (m_groundObjects.size() >= GroundObjectStore::kMaxObjects || !m_activeRegionsEnabled ||
+        !m_worldSystem || m_regionFault.has_value() ||
+        m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max() ||
+        !ValidItemAt(object, Items(), m_worldClock.tick())) {
+        return false;
+    }
+    AgeLikeDropped(object);
+    const auto tick = m_worldClock.tick();
+    const auto sequence = m_simulationEventBus.next_sequence();
+    const auto pending_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
+                               m_simulationEventBus.pending_bytes("ground.despawned");
+    return m_groundObjects.can_fit(
+               object, pending_bytes + MinGroundSpawnEventBytes(tick, sequence, object)) &&
+           m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object));
+}
+
 bool GameSession::PutGroundObject(GroundObject object) {
     if (m_groundObjects.size() >= GroundObjectStore::kMaxObjects || !m_activeRegionsEnabled ||
         !m_worldSystem || m_regionFault.has_value() ||
@@ -8432,20 +8526,22 @@ bool GameSession::PutGroundObject(GroundObject object) {
         return false;
     }
     AgeLikeDropped(object);
+    const auto tick = m_worldClock.tick();
+    const auto sequence = m_simulationEventBus.next_sequence();
+    const auto pending_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
+                               m_simulationEventBus.pending_bytes("ground.despawned");
+    if (!m_groundObjects.can_fit(
+            object, pending_bytes + MinGroundSpawnEventBytes(tick, sequence, object))) {
+        return false;
+    }
     const auto height = GroundHeightMm(object);
     if (m_regionFault.has_value() ||
         !m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object)))
         return false;
     SettleGroundObjectOnTerrain(object, height);
-    const auto tick = m_worldClock.tick();
-    const luminumbra::simulation::SimulationEvent notification{tick,
-                                                               0,
-                                                               m_simulationEventBus.next_sequence(),
-                                                               "ground.spawned",
-                                                               GroundEventPayload(object)};
-    const auto notification_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
-                                    m_simulationEventBus.pending_bytes("ground.despawned") +
-                                    notification.canonical_bytes().size() + 1;
+    const luminumbra::simulation::SimulationEvent notification{
+        tick, 0, sequence, "ground.spawned", GroundEventPayload(object)};
+    const auto notification_bytes = pending_bytes + notification.canonical_bytes().size() + 1;
     if (!m_groundObjects.insert(object, notification_bytes))
         return false;
     if (!ActivateGroundRegion(object)) {
@@ -10336,7 +10432,7 @@ bool RuntimeCheckpoint::Boundary(const GameSession& session) {
            session.m_simulationClock.accumulator() == 0.0 &&
            session.m_simulationClock.tick_count() == session.m_worldClock.tick() &&
            session.m_worldSystem->pending_publication_chunks() == 0 &&
-           session.m_simulationCommands.PendingCount() == 0 &&
+           session.m_simulationCommands.PendingCount() == 0 && session.m_strikes.empty() &&
            !session.m_simulationSchedule->HasUncapturedModuleTasks() &&
            !session.m_worldSystem->durable_read_failed() &&
            !GameSession::FoliageStep::PersistencePending(session);
@@ -10440,6 +10536,8 @@ bool GameSession::CaptureSaveOwners(std::optional<std::string>& owner) const {
 bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion, bool detached) {
     if (!HandsSettled())
         return RefuseWorldSave("item transfers are still pending");
+    if (!m_strikes.empty())
+        return RefuseWorldSave("creature strikes are still pending");
     // Both callers quiesce streaming before taking save ownership. Publish no pending jobs.
     m_worldSystem->sync_water_authority();
     const bool full_snapshot = snapshot.full_snapshot;
@@ -10834,6 +10932,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
     ResetSaveWork(report);
     if (!m_worldUsable || !m_worldSystem)
         return RefuseWorldSave("world unavailable");
+    if (!m_strikes.empty())
+        return RefuseWorldSave("creature strikes are still pending");
     if (FoliageStep::PersistencePending(*this))
         return RefuseWorldSave("foliage updates are still pending");
     if (!m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get()))
@@ -10984,6 +11084,8 @@ bool GameSession::StartAutosave() {
         return RefuseWorldSave("no persistent world is open for autosave");
     if (!IsSimulationTickBoundary())
         return RefuseWorldSave("simulation tick in progress");
+    if (!m_strikes.empty())
+        return RefuseWorldSave("creature strikes are still pending");
     if (!PlantCollisionsSettled())
         return RefuseWorldSave("plant collisions are not settled");
     if (AutosaveDeferred())

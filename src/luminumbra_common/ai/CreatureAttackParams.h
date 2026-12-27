@@ -16,6 +16,13 @@
 
 namespace luminumbra::ai {
 
+// Shared strike limits used by both species JSON validation and live strike admission.
+inline constexpr std::uint32_t kMinCreatureStrikeSpeedMmS = 100;
+inline constexpr std::uint32_t kMaxCreatureStrikeSpeedMmS = 20'000;
+inline constexpr std::uint32_t kMinCreatureStrikeMassG = 100;
+inline constexpr std::uint32_t kMaxCreatureStrikeMassG = 4'000;
+inline constexpr std::uint32_t kMaxCreatureReachMm = 4'000;
+
 // Points: 1000 make an animal attack after its warning. Ticks: 30 are one second.
 struct CreatureAttackParams {
     std::uint32_t notice_mm = 14'000; // standing player; half for a crouched, a quarter for a prone
@@ -57,13 +64,19 @@ inline constexpr Field kFields[] = {
     {"warn_ticks", &CreatureAttackParams::warn_ticks, 30, 600},
     {"windup_ticks", &CreatureAttackParams::windup_ticks, 10, 120},
     {"recover_ticks", &CreatureAttackParams::recover_ticks, 10, 600},
-    {"reach_mm", &CreatureAttackParams::reach_mm, 500, 4'000},
+    {"reach_mm", &CreatureAttackParams::reach_mm, 500, kMaxCreatureReachMm},
     {"chase_ticks", &CreatureAttackParams::chase_ticks, 30, 1'800},
     {"chase_mm", &CreatureAttackParams::chase_mm, 1'000, 100'000},
     {"calm_ticks", &CreatureAttackParams::calm_ticks, 300, 54'000},
     {"min_health_ppm", &CreatureAttackParams::min_health_ppm, 0, 1'000'000},
-    {"strike_speed_mm_s", &CreatureAttackParams::strike_speed_mm_s, 100, 20'000},
-    {"strike_mass_g", &CreatureAttackParams::strike_mass_g, 100, 50'000},
+    {"strike_speed_mm_s",
+     &CreatureAttackParams::strike_speed_mm_s,
+     kMinCreatureStrikeSpeedMmS,
+     kMaxCreatureStrikeSpeedMmS},
+    {"strike_mass_g",
+     &CreatureAttackParams::strike_mass_g,
+     kMinCreatureStrikeMassG,
+     kMaxCreatureStrikeMassG},
 };
 inline constexpr std::string_view kStrikeRegion = "strike_region";
 

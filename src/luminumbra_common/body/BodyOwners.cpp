@@ -71,6 +71,19 @@ bool ResetBodyInput(BodyEntry& entry, const BodyProfile& profile, std::uint32_t 
             return false;
         ++state.control_epoch;
     }
+    // A new control epoch cannot continue a previous owner's swing or locomotion action.
+    if (profile.find("melee")) {
+        MeleeState melee;
+        if (!ReadMelee(profile, {}, melee) || !WriteMelee(profile, melee, state))
+            return false;
+    }
+    if (const auto* ground = profile.find("ground.actions")) {
+        state.action_id = state.action_phase = 0;
+        state.action_start_tick = 0;
+        for (auto& slice : state.modules)
+            if (slice.module_id == ground->module)
+                std::ranges::fill(slice.bytes, 0);
+    }
     // Press numbers start again at 1, and the hands name theirs by number.
     if (BodyHands::Select(profile)) {
         HandState hands;

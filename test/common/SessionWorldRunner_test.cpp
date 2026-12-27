@@ -22,6 +22,7 @@
 #include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyHealth.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/Hearths.h"
@@ -1193,6 +1194,54 @@ TEST_F(SessionPackTest, ThePackIsPutDownOnceWhenThePlaceExpires) {
     EXPECT_EQ(Left(*guest->world()->Session()), 7u);
     ASSERT_NO_FATAL_FAILURE(Steps(60));
     ExpectSameTraces(4);
+}
+
+// A dead player keeps its wounds and unsettled gear through a real restart on disk, even when
+// the process ends before its gear is on the ground.
+TEST_F(SessionPackTest, TheDeadSurviveARestartOfTheHost) {
+    using Luminumbra::world::DeathGear;
+    constexpr std::uint64_t kOwn = 1;
+    auto config = PackConfig();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Give(kOwn, 7));
+    const auto health = [&]() -> const Luminumbra::world::BodyHealth& {
+        return host->Session()->Health()->Find(SessionBodyKey(kOwn).id)->health;
+    };
+    auto weak = health();
+    weak.health = 1;
+    ASSERT_TRUE(host->Session()->Health()->Set(SessionBodyKey(kOwn).id, weak));
+    const auto at = HostBody(kOwn).position_mm;
+    luminumbra::game::CreatureStrike strike;
+    strike.creature = 900;
+    strike.target = SessionBodyKey(kOwn);
+    strike.from_mm = {at[0], at[1] + 800, at[2] + 1200};
+    strike.at_mm = {at[0], at[1] + 1000, at[2] + 200};
+    strike.mass_g = 2000;
+    strike.closing_mm_s = 5000;
+    ASSERT_TRUE(host->Session()->StrikeAvatar(strike));
+    ASSERT_NO_FATAL_FAILURE(Steps(1));
+    ASSERT_TRUE(health().down());
+    ASSERT_NE(health().gear, DeathGear::Settled);
+    ASSERT_EQ(Carried(*host->Session(), kOwn), 7u);
+    const auto died = health();
+
+    config.world_id = host->Session()->GetMetadata().worldId;
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    host_trace.clear();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    EXPECT_EQ(health(), died);
+    EXPECT_EQ(Carried(*host->Session(), kOwn), 7u);
+    EXPECT_EQ(Left(*host->Session()), 0u);
+    ASSERT_NO_FATAL_FAILURE(Steps(30, [&] { return health().gear == DeathGear::Settled; }));
+    EXPECT_EQ(health().gear, DeathGear::Settled);
+    EXPECT_EQ(Carried(*host->Session(), kOwn), 0u);
+    EXPECT_EQ(Left(*host->Session()), 7u) << "once, and all of it";
+    ASSERT_NO_FATAL_FAILURE(Steps(300, [&] { return !health().down(); }));
+    EXPECT_FALSE(health().down());
+    EXPECT_EQ(health().health, 1'000'000u);
+    EXPECT_EQ(Left(*host->Session()), 7u);
 }
 
 // See also SessionJoinTest.OneCredentialUsedTwiceAtOnceGivesOneAvatar.

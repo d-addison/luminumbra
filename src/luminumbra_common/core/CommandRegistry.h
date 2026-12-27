@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -37,6 +38,7 @@ struct Context {
     EntryPoint entry = EntryPoint::Headless;
     Authority authority = Authority::Local;
     Permission permission = Permission::Modify;
+    std::uint64_t actor = 0; // optional host-assigned owner of a queued action
     bool operator==(const Context&) const = default;
 };
 enum class Status {
@@ -83,6 +85,7 @@ struct Definition {
     Availability (*available)(void*) = nullptr;
     Result (*execute)(void*, const Invocation&) = nullptr;
     Permission permission = Permission::Modify;
+    std::uint64_t actor = 0; // optional host-assigned owner of a queued action
     // Generated inventories can fill one console record. Audit history stays at 4 KiB.
     bool extended_output = false;
 };
@@ -128,7 +131,8 @@ public:
     // Opt in before sealing. Validated changes target the next consecutive tick.
     // ApplyTick returns final results in admission order, including availability refusals.
     bool SealForTicks(std::uint64_t completed_tick = 0);
-    [[nodiscard]] TickResults ApplyTick(std::uint64_t tick);
+    [[nodiscard]] TickResults ApplyTick(std::uint64_t tick,
+                                        const std::function<bool(std::uint64_t)>& active = {});
     std::size_t PendingCount() const;
     std::uint64_t CompletedTick() const;
     // True while a command or availability callback runs.

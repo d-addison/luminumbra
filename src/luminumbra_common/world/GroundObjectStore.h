@@ -75,6 +75,15 @@ public:
     // Refuses (false, store unchanged) on an invalid object, a duplicate id or a full store.
     // notification_bytes includes queued events and the candidate's spawn event, with separators.
     bool insert(const GroundObject& object, std::size_t notification_bytes = 0);
+    // Cheap definitive lower-bound check before terrain sampling or notification construction.
+    // False guarantees insert(object, notification_bytes) would fail.
+    [[nodiscard]] bool can_fit(const GroundObject& object,
+                               std::size_t notification_bytes = 0) const;
+    // Cheap definitive check whether any valid object could fit with this notification floor.
+    [[nodiscard]] bool can_fit_any(std::size_t notification_bytes = 0) const;
+    // Whether this many more objects fit, whatever they are. notification_bytes are the bytes
+    // that queued events take already.
+    [[nodiscard]] bool has_room(std::size_t count, std::size_t notification_bytes = 0) const;
     // Removes by id. Returns false when absent.
     bool erase(std::uint64_t id);
     [[nodiscard]] const GroundObject* find(std::uint64_t id) const;

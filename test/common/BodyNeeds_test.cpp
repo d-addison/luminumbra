@@ -356,6 +356,32 @@ TEST(BodyNeedsTest, AFullListForgetsOnlySomeoneWhoLeft) {
     EXPECT_EQ(world.needs.All().size(), BodyNeedsModule::kMaxPeople);
 }
 
+TEST(BodyNeedsTest, SuspendedBodiesKeepTheirNeedsAndRecordsWhenFull) {
+    World world;
+    world.rain = 1'000;
+    world.sky = 1'000;
+    std::vector<Person> people;
+    for (std::uint64_t id = 1; id <= BodyNeedsModule::kMaxPeople; ++id)
+        people.push_back(At(id, 0.0f));
+    world.Pass(people, 10);
+    ASSERT_NE(world.needs.Find(5), nullptr);
+    const auto paused = world.needs.Find(5)->needs;
+    people[4].suspended = true;
+    // A newcomer cannot evict a suspended player's retained record, and the
+    // suspended player's needs do not drift in the rain.
+    auto with_newcomer = people;
+    with_newcomer.push_back(At(1'000, 0.0f));
+    world.Pass(with_newcomer, 120);
+    ASSERT_NE(world.needs.Find(5), nullptr);
+    EXPECT_EQ(world.needs.Find(5)->needs, paused);
+    EXPECT_EQ(world.needs.Find(1'000), nullptr);
+    // Resuming restarts needs advancement from the preserved values.
+    people[4].suspended = false;
+    world.Pass(people, 60);
+    EXPECT_NE(world.needs.Find(5)->needs, paused);
+    EXPECT_LT(world.needs.Find(5)->needs.food, paused.food);
+}
+
 TEST(BodyNeedsTest, ARestoredWorldContinuesExactlyAndDamagedRecordsAreRefused) {
     World live;
     live.rain = 700;

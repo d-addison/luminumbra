@@ -157,6 +157,17 @@ std::uint64_t LoneAvatar(const world::GameSession& session) {
     return body;
 }
 
+bool AvatarIsDown(const world::GameSession& session, std::uint64_t body) {
+    if (body == 0)
+        return false;
+    for (const auto& participant : session.BodyParticipants()) {
+        if (participant.key.kind == luminumbra::body::BodyKind::Avatar &&
+            participant.key.id == body)
+            return session.BodyIsDown(participant.key);
+    }
+    return false;
+}
+
 std::string PropPrompt(const world::LooseProps& props,
                        const std::optional<world::LooseProp>& held,
                        const std::optional<PropSight>& sight,

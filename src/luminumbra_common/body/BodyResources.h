@@ -11,6 +11,11 @@ struct BodyCondition {
     std::int32_t recovery_ppm = kRigUnit; // of the stamina regained at rest, 0..kRigUnit
     bool down = false; // lies on the ground, and starts nothing and lets go of nothing
 
+    bool suspended = false;
+
+    [[nodiscard]] bool inactive() const {
+        return down || suspended;
+    }
     friend bool operator==(const BodyCondition&, const BodyCondition&) = default;
 };
 

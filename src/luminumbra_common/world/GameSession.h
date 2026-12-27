@@ -1336,6 +1336,8 @@ public:
     // A destination that can refuse. Only a successful transfer empties the hand.
     using ItemDestination = std::function<bool(const GroundObject&)>;
     bool TransferHeldItem(const body::BodyKey& owner, ItemDestination accept);
+    // True while the body is dead or waiting for its absent player.
+    [[nodiscard]] bool BodyIsDown(const body::BodyKey& key) const;
     // Eats the item in the hand: it leaves the world and its food counts in this tick's body
     // step. Call it as SpendHeldItem. Every refusal leaves the item where it is.
     [[nodiscard]] SessionActionResult EatHeldItem(const body::BodyKey& owner,
@@ -1444,14 +1446,25 @@ public:
     bool ReturnGroundObject(GroundObject object);
     // Whether something let go of here could come to rest and stay.
     [[nodiscard]] bool GroundTakesObjects(const std::array<std::int64_t, 3>& at_mm) const;
-    // Stands a body up at rest at the first of these places that is free. False when none is.
-    bool ReturnBody(const body::BodyKey& key, std::span<const std::array<std::int32_t, 3>> feet_mm);
+    // Stands a body up at rest at the first of these places that is free, has ground under it, is
+    // not in deep water and whose final position `fits`. False when none is.
+    bool ReturnBody(const body::BodyKey& key,
+                    std::span<const std::array<std::int32_t, 3>> feet_mm,
+                    const std::function<bool(const std::array<std::int64_t, 3>&)>& fits = {});
     // The terrain that something let go of here comes to rest on. None without any below.
     [[nodiscard]] std::optional<std::int64_t>
     GroundBelowMm(const std::array<std::int64_t, 3>& position_mm);
     // As above, but the object rests where it is, for example on a rock, until the ground
     // near it changes.
     bool RestGroundObject(GroundObject object);
+    // Cheap definitive check whether the ground store could accept any returned object right now.
+    [[nodiscard]] bool GroundAcceptsAnyObject() const;
+    // Cheap check whether the ground store and region ledger can accept this returned object now.
+    [[nodiscard]] bool GroundAcceptsObject(GroundObject object) const;
+    // Diagnostic count of ground-object terrain surface samples taken in this session.
+    [[nodiscard]] std::uint64_t GroundTerrainSampleCount() const {
+        return m_groundTerrainSamples;
+    }
     // Where a small ball that moves by `delta_mm` ends or first touches something that does
     // not move by itself. Call it between ticks. Bodies do not stop it. Empty when the scene
     // there is not readable. Changes no simulation state.
@@ -1895,6 +1908,7 @@ private:
     std::map<std::uint64_t, std::uint8_t> m_traceFireStates;
     std::set<std::uint64_t> m_traceCaughtEntities;
     std::uint64_t m_groundObjectAdvanceCount = 0;
+    std::uint64_t m_groundTerrainSamples = 0;
     std::optional<RegionSchedulerFault> m_regionFault;
     struct BodyViewSession;
     std::unique_ptr<BodyViewSession> m_bodyView;
@@ -1977,6 +1991,8 @@ private:
     CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                 const luminumbra::game::CombatProps& props) const;
     std::vector<body::BodyKey> ApplyHands(const luminumbra::game::CombatReport& report);
+    friend class BodyHealthModule;
+    bool SettleHeldItem(const body::BodyKey& owner, ItemDestination accept);
     [[nodiscard]] bool HandsSettled() const;
     void ClearHandRequests();
     void CancelHandRequests(const body::BodyKey& owner);

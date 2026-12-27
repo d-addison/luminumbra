@@ -283,6 +283,9 @@ TEST(CaveCollision, RoofUndersidesAndWaterDoNotSupportFeet) {
     EXPECT_EQ(body::SampleSupport(wet, feet).status, body::SupportStatus::Supported);
     EXPECT_LT(body::SampleSupport(wet, {8, 8, 8}).point.y, 4);
     EXPECT_EQ(body::SampleSupport(wet, {8, 14, 8}).point.y, 12.5f);
+    EXPECT_TRUE(body::OutsideTerrain(wet, feet));
+    EXPECT_FALSE(body::OutsideTerrain(wet, {8, 11, 8}));
+    EXPECT_TRUE(body::OutsideTerrain(wet, {8, 14, 8}));
 }
 
 namespace net = Luminumbra::Net;
@@ -512,6 +515,7 @@ TEST(CaveCollision, OpenShaftDoesNotFallBackToAnInvisibleLid) {
     ASSERT_TRUE(
         Luminumbra::World::BuildTerrainLayers(std::span(&slab, 1), column.heights, column.layers));
     EXPECT_EQ(body::SampleSupport(*view, {8, 14, 8}).status, body::SupportStatus::None);
+    EXPECT_TRUE(body::OutsideTerrain(*view, {8, 4, 8}));
     body::GeometryGather gather;
     body::GatherGeometry(*view, {{7.5f, 0, 7.5f}, {8.5f, 15, 8.5f}}, gather);
     EXPECT_FALSE(gather.blocked());

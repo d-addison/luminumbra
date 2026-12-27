@@ -7,6 +7,7 @@
 
 #include "../authoring/GeneratedBodyRigs.h"
 #include "../authoring/GeneratedRigSources.h"
+#include "../support/CreatureStrike.h"
 #include "../support/GameSessionTestWorld.h"
 #include "../support/SessionBodyWorld.h"
 #include "../support/UniqueTempPath.h"
@@ -43,6 +44,7 @@
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/world/BodyHealth.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/Residents.h"
 #include "luminumbra_common/world/WorldContainers.h"
@@ -474,6 +476,128 @@ TEST(WornGearTest, LookingDownShowsThePackUntilTheHandTakesItsContents) {
 }
 
 // The whole way from the keys to the ground and back, in a world of one's own.
+TEST(LocalBodyHands, SavingWhileDeadRestoresProneWithTheSameItemAndNoNoclip) {
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto at = world.camera().Position + world.camera().Front * 1.0f;
+    const auto id = world.session().SpawnGroundObject(7, at, 0, 0);
+    ASSERT_NE(id, 0u);
+    world.Tick();
+    ASSERT_NO_FATAL_FAILURE(world.PickUp(id));
+    auto& session = world.session();
+    auto health = session.Health()->Find(1)->health;
+    health.health = 1;
+    health.cost = Luminumbra::world::DeathCost::Keep;
+    ASSERT_TRUE(session.Health()->Set(1, health));
+    const auto feet = session.BodyRoster().Find(kPlayer)->ledger.state().position_mm;
+    ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(
+        session,
+        {.creature = 900,
+         .target = kPlayer,
+         .from_mm = {feet[0], feet[1] + 800, feet[2] + 1200},
+         .at_mm = {feet[0], feet[1] + 1000, feet[2] + 200},
+         .mass_g = 2000,
+         .closing_mm_s = 5000}));
+    world.Tick(3);
+    const auto down = session.Health()->Find(1)->health.down_ticks;
+    ASSERT_GT(down, 0u);
+    EXPECT_FALSE(world.player()->Host().ToggleNoclip());
+    const auto save = world.root() / "dead";
+    ASSERT_TRUE(session.SaveWorldStateTo(save));
+    PlayedWorld again(LocalBodySession::Mode::Live, 0.5f, {.enabled = true, .load = save});
+    ASSERT_NE(again.player(), nullptr);
+    ASSERT_EQ(again.session().Health()->Find(1)->health.down_ticks, down);
+    const auto& state = again.session().BodyRoster().Find(kPlayer)->ledger.state();
+    EXPECT_EQ(state.posture, 2u);
+    EXPECT_LT(state.stamina, 10000u);
+    EXPECT_FALSE(again.player()->Host().ToggleNoclip());
+    ASSERT_NE(again.session().HeldItemOf(kPlayer), nullptr);
+    EXPECT_EQ(again.session().HeldItemOf(kPlayer)->id, id);
+    EXPECT_EQ(again.session().GetGroundObjects().find(id), nullptr);
+    again.Tick(2);
+    EXPECT_EQ(again.session().BodyRoster().Find(kPlayer)->ledger.state().posture, 2u);
+}
+
+TEST(LocalBodyHands, ProneWallAdjacentRestoreChecksActualCameraYaw) {
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    const auto at = world.camera().Position + world.camera().Front * 1.0f;
+    const auto id = world.session().SpawnGroundObject(7, at, 0, 0);
+    ASSERT_NE(id, 0u);
+    world.Tick();
+    ASSERT_NO_FATAL_FAILURE(world.PickUp(id));
+    auto& session = world.session();
+    auto health = session.Health()->Find(1)->health;
+    health.health = 1;
+    health.cost = Luminumbra::world::DeathCost::Keep;
+    ASSERT_TRUE(session.Health()->Set(1, health));
+    const auto feet_mm = session.BodyRoster().Find(kPlayer)->ledger.state().position_mm;
+    ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(
+        session,
+        {.creature = 900,
+         .target = kPlayer,
+         .from_mm = {feet_mm[0], feet_mm[1] + 800, feet_mm[2] + 1200},
+         .at_mm = {feet_mm[0], feet_mm[1] + 1000, feet_mm[2] + 200},
+         .mass_g = 2000,
+         .closing_mm_s = 5000}));
+    world.Tick(3);
+    ASSERT_GT(session.Health()->Find(1)->health.down_ticks, 0u);
+    const auto saved_mm = session.BodyRoster().Find(kPlayer)->ledger.state().position_mm;
+    const glm::vec3 feet(static_cast<float>(saved_mm[0]) / 1000.0f,
+                         static_cast<float>(saved_mm[1]) / 1000.0f,
+                         static_cast<float>(saved_mm[2]) / 1000.0f);
+    const auto save = world.root() / "dead-wall";
+    ASSERT_TRUE(session.SaveWorldStateTo(save));
+
+    const auto try_restore = [&](float wall_dz, float camera_yaw, std::int32_t* out_yaw) -> bool {
+        Luminumbra::TestSupport::HeadlessRoot scratch;
+        Luminumbra::JobSystem jobs;
+        jobs.startup(1);
+        auto restored = std::make_unique<Luminumbra::world::GameSession>();
+        restored->SetRootPath(scratch.root_string());
+        restored->SetJobSystem(&jobs);
+        restored->SetActiveRegionsEnabled(true);
+        std::string error;
+        EXPECT_TRUE(restored->RegisterPlayModules(error)) << error;
+        EXPECT_TRUE(restored->CreateWorld("Local body", "1337", "default"));
+        EXPECT_TRUE(restored->LoadWorldStateFrom(save));
+        EXPECT_TRUE(restored->GetWorldSystem()->EnsureSurfaceReadyNear(
+            feet, restored->GetPhysicsSystem(), 1, 1));
+        body::SolidDescriptor wall;
+        wall.key = {42, 1, 0};
+        wall.center = {feet.x, feet.y + 2.0f, feet.z + wall_dz};
+        wall.half_extents = {1.0f, 2.0f, 0.05f};
+        EXPECT_TRUE(restored->GetPhysicsSystem()->register_collision_solid(wall));
+        Camera camera(client::Player::SavedSpawnAnchorForFeet(feet));
+        camera.Yaw = camera_yaw;
+        auto player =
+            LocalBodySession::Create(*restored, camera, feet, LocalBodySession::Mode::Live, error);
+        const bool ok = player != nullptr;
+        if (ok && out_yaw)
+            *out_yaw = restored->BodyRoster().Find(kPlayer)->ledger.state().yaw;
+        player.reset();
+        restored.reset();
+        return ok;
+    };
+
+    // Wall at +0.25 m in +Z: facing -Z (-90 deg) projects the held item away from the wall
+    // and must succeed; facing +Z (+90 deg) projects it into the wall and must be refused.
+    std::int32_t yaw = 0;
+    EXPECT_TRUE(try_restore(0.30f, -90.0f, &yaw));
+    EXPECT_EQ(yaw, 180 * 256);
+    EXPECT_FALSE(try_restore(0.30f, 90.0f, nullptr));
+
+    // Wall at -0.25 m in -Z: facing -Z (-90 deg) projects the held item into the wall and
+    // must be refused (formerly admitted by checking yaw 0); facing +Z (+90 deg) succeeds.
+    EXPECT_FALSE(try_restore(-0.30f, -90.0f, nullptr));
+    EXPECT_TRUE(try_restore(-0.30f, 90.0f, &yaw));
+    EXPECT_EQ(yaw, 0);
+}
+
 TEST(LocalBodyHands, TheGrabKeyTakesTheItemInSightAndTheSaveKeepsItInTheHand) {
     PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
     ASSERT_NE(world.player(), nullptr);

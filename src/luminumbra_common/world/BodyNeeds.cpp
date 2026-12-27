@@ -2,6 +2,7 @@
 
 #include "../systems/PhysicsSystem.h"
 #include "../systems/WeatherSystem.h"
+#include "BodyHealth.h"
 #include "GameSession.h"
 #include "Hearths.h"
 #include "LivingDanger.h"
@@ -97,14 +98,18 @@ std::int64_t DistanceSquaredMm(const glm::vec3& a, const glm::vec3& b) {
 
 void AdvanceSession(BodyNeedsModule& own, const SessionTaskContext& context) {
     GameSession& session = context.session;
+    const auto* const health = session.Health();
     std::vector<BodyNeedsModule::Person> people;
     for (const auto& participant : session.BodyParticipants()) {
         if (participant.key.kind != body::BodyKind::Avatar)
             continue;
+        const auto* const record = health ? health->Find(participant.key.id) : nullptr;
+        const bool suspended = record && record->key == participant.key && record->suspended;
         if (const auto motion = session.BodyParticipantMotion(participant.key))
             people.push_back({participant.key,
                               glm::vec3(motion->position.x, motion->position.y, motion->position.z),
-                              DepthMm(session.BodyWaterDepth(participant.key))});
+                              DepthMm(session.BodyWaterDepth(participant.key)),
+                              suspended});
     }
     const auto* weather = session.GetWeatherSystem();
     const auto* physics = session.GetPhysicsSystem();
@@ -401,6 +406,8 @@ void BodyNeedsModule::Advance(std::uint64_t tick,
                               std::span<const Person> people,
                               const Probe& probe) {
     for (const auto& person : people) {
+        if (person.suspended)
+            continue;
         bool added = false;
         auto* record = Admit(person.key, people, added);
         if (!record)

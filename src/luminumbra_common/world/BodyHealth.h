@@ -55,15 +55,20 @@ enum class DeathGear : std::uint8_t {
     Landing = 2, // the next tick puts it down
 };
 
+// 10 s without a hit before healing starts.
+inline constexpr std::uint32_t kQuietTicks = 300;
+
 struct BodyHealth {
     std::uint32_t health = kFullHealth;
-    std::uint32_t leg_ticks = 0;   // left on a leg injury
-    std::uint32_t quiet_ticks = 0; // since the last hit, up to the start of healing
-    std::uint32_t down_ticks = 0;  // until a dead body returns, 0 while alive
-    std::uint32_t safe_ticks = 0;  // nothing hurts a body that just returned
-    HurtBy last = HurtBy::Nothing; // what hurt it last
+    std::uint32_t leg_ticks = 0;             // left on a leg injury
+    std::uint32_t quiet_ticks = kQuietTicks; // since the last hit, up to the start of healing
+    std::uint32_t down_ticks = 0;            // until a dead body returns, 0 while alive
+    std::uint32_t safe_ticks = 0;            // nothing hurts a body that just returned
+    HurtBy last = HurtBy::Nothing;           // what hurt it last
     DeathGear gear = DeathGear::Settled;
     DeathCost cost = DeathCost::Drop;
+    // Pushed by a player who may not hurt it, and not steady since. Falls cost nothing.
+    bool pushed = false;
 
     [[nodiscard]] bool down() const {
         return down_ticks != 0;
@@ -86,7 +91,7 @@ struct BodyHealthTuning {
     std::uint32_t weak = 300'000;         // below this health
     std::int32_t weak_speed_ppm = 850'000;
 
-    std::uint32_t quiet_ticks = 300;  // 10 s without a hit before healing starts
+    std::uint32_t quiet_ticks = kQuietTicks;
     std::uint32_t heal_per_tick = 56; // empty to full in 10 min
     std::uint32_t rest_factor = 2;    // at rest beside a fire
     std::uint32_t needy_divisor = 4;  // while cold, wet or hungry
@@ -109,6 +114,8 @@ struct BodyHealthTick {
     bool struck_out = false; // its own strike landed on somebody
     bool resting = false;    // beside a fire
     bool needy = false;
+    bool pushed = false; // by a player who may not hurt it
+    bool steady = true;  // on its feet, with ground under them
 };
 
 // Pure integer rules, equal on every platform.
@@ -132,11 +139,14 @@ public:
 struct BodyHealthRecord {
     luminumbra::body::BodyKey key;
     BodyHealth health{};
-    std::array<std::int32_t, 3> start_mm{}; // where the body first stood in this world
+    std::array<std::int32_t, 3> start_mm{}; // the first ground under it in this world
     // The last campfire this player rested at. Ids are used again, so the position belongs to it.
     std::uint32_t fire = 0; // 0: none yet
     std::array<std::int32_t, 3> fire_mm{};
     std::uint32_t rest_ticks = 0;
+    std::uint32_t rest_fire = 0; // the campfire that `rest_ticks` counts for
+    bool started = false;        // `start_mm` is ground, not the place of the join
+    bool suspended = false;      // its player is away, so everything waits
 };
 
 class BodyHealthModule {
@@ -180,10 +190,21 @@ public:
     bool Choose(std::uint64_t body_id, DeathCost cost);
     // Replaces the state of a body. False for an unknown body or an impossible value.
     bool Set(std::uint64_t body_id, const BodyHealth& health);
+    // While its player is away a body does not heal, count down, settle or return.
+    void Suspend(const GameSession& session, const luminumbra::body::BodyKey& key, bool away);
+    // Its own strike landed on somebody, so its protection ends.
+    void StruckOut(const luminumbra::body::BodyKey& key);
+    // The body leaves for good, and what death costs is settled. True when its gear is lost.
+    [[nodiscard]] bool Leave(const luminumbra::body::BodyKey& key);
+    // Nobody who gets this id later may inherit the record.
+    void Forget(std::uint64_t body_id);
+    // Nothing touches a body that is down, just returned or without its player.
+    [[nodiscard]] bool Sheltered(const luminumbra::body::BodyKey& key) const;
 
 private:
     [[nodiscard]] ComponentCodec Codec();
     [[nodiscard]] BodyHealthRecord* Mutable(std::uint64_t body_id);
+    [[nodiscard]] BodyHealthRecord* Mutable(const luminumbra::body::BodyKey& key);
     [[nodiscard]] BodyHealthRecord* Admit(const luminumbra::body::BodyKey& key,
                                           const GameSession& session);
     void Apply(GameSession& session);

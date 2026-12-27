@@ -1,4 +1,5 @@
 // Which food the use key offers, and when the needs of the own body are shown.
+#include "../support/CreatureStrike.h"
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
@@ -204,12 +205,18 @@ TEST(FoodAtHandTest, OnlyAHungryPlayerWithFoodIsAsked) {
     own.health = 1;
     ASSERT_TRUE(health.Set(id, own));
     EXPECT_EQ(Support::Value(ReadNeeds(*session, id))[4], 1) << "not dead yet";
-    ASSERT_TRUE(session->StrikeAvatar({.creature = 9,
-                                       .target = Luminumbra::World::SessionBodyKey(1),
-                                       .from_mm = {100'000, 0, 101'000},
-                                       .at_mm = {100'000, 0, 100'200},
-                                       .mass_g = 2'000,
-                                       .closing_mm_s = 5'000}));
+    const auto feet = session->BodyRoster()
+                          .Find(Luminumbra::World::SessionBodyKey(1))
+                          ->ledger.state()
+                          .position_mm;
+    ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(
+        *session,
+        {.creature = 9,
+         .target = Luminumbra::World::SessionBodyKey(1),
+         .from_mm = {feet[0], feet[1] + 800, feet[2] + 1200},
+         .at_mm = {feet[0], feet[1] + 1000, feet[2] + 200},
+         .mass_g = 2'000,
+         .closing_mm_s = 5'000}));
     ASSERT_TRUE(tick({}));
     const auto notice = DownNotice(*session, id);
     EXPECT_NE(notice.find("An animal"), std::string::npos) << notice;

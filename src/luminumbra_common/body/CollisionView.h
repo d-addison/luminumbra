@@ -659,23 +659,20 @@ GatherGeometry(const PreparedCollisionView& view, const GatherBox& box, Geometry
                           out.descriptors.end());
 }
 
-// Highest support at or below `probe.y + max_rise` under the probe's XZ. A
-// height sample alone never implies a free corridor: this reports the contact
-// only. An unadmitted column answers Unknown, which callers treat as blocked.
-[[nodiscard]] inline SupportSample
-SampleSupport(const PreparedCollisionView& view, const glm::vec3& probe, float max_rise = 0.0f) {
-    SupportSample best;
+namespace detail {
+// All terrain crossings on one vertical line, including cave ceilings. A known
+// open shaft can have no crossings at all.
+template<class Visitor>
+bool VisitCrossings(const PreparedCollisionView& view, const glm::vec3& probe, Visitor visit) {
     if (!view.valid || !view.frozen || !std::isfinite(probe.x + probe.y + probe.z)) {
-        return best;
+        return false;
     }
     const auto cx = detail::ChunkOf(probe.x);
     const auto cz = detail::ChunkOf(probe.z);
     const auto* column = detail::FindColumn(view, cx, cz);
     if (!column) {
-        return best; // Unknown
+        return false;
     }
-    best.status = SupportStatus::None;
-    const float limit = probe.y + max_rise;
     const float base_x = static_cast<float>(cx) * static_cast<float>(kColumnCells);
     const float base_z = static_cast<float>(cz) * static_cast<float>(kColumnCells);
     const float lx = probe.x - base_x;
@@ -685,11 +682,11 @@ SampleSupport(const PreparedCollisionView& view, const glm::vec3& probe, float m
     const float fx = lx - static_cast<float>(cell_x);
     const float fz = lz - static_cast<float>(cell_z);
     const int face = fz >= fx ? 0 : 1; // the diagonal belongs to face 0
-    detail::VisitTerrain(*column, cell_x, cell_z, [&](const Triangle& triangle) {
+    return detail::VisitTerrain(*column, cell_x, cell_z, [&](const Triangle& triangle) {
         const auto ab = triangle.b - triangle.a;
         const auto ac = triangle.c - triangle.a;
         const auto normal = glm::cross(ab, ac);
-        if (normal.y <= 0.0f)
+        if (normal.y == 0.0f)
             return true;
         const auto n = glm::normalize(normal);
         float y = 0;
@@ -702,20 +699,53 @@ SampleSupport(const PreparedCollisionView& view, const glm::vec3& probe, float m
             const auto rel = probe - triangle.a;
             const float u = rel.z * ac.x - rel.x * ac.z;
             const float v = ab.z * rel.x - ab.x * rel.z;
-            if (u < 0 || v < 0 || u + v > normal.y)
+            if (normal.y > 0 ? (u < 0 || v < 0 || u + v > normal.y)
+                             : (u > 0 || v > 0 || u + v < normal.y))
                 return true;
             y = triangle.a.y + (u * ab.y + v * ac.y) / normal.y;
         }
-        if (y <= limit && (best.status != SupportStatus::Supported || y > best.point.y ||
-                           (y == best.point.y && triangle.id < best.id))) {
-            best.status = SupportStatus::Supported;
-            best.id = triangle.id;
-            best.point = {probe.x, y, probe.z};
-            best.normal = n;
-            best.local_anchor = {probe.x - base_x, y, probe.z - base_z};
-        }
+        visit(triangle.id, glm::vec3(lx, y, lz), n);
         return true;
     });
+}
+} // namespace detail
+
+// The first face overhead is a ceiling in air and a floor inside terrain.
+// A local collision gather alone misses a floor far above buried feet.
+[[nodiscard]] inline bool OutsideTerrain(const PreparedCollisionView& view, const glm::vec3& feet) {
+    float next = std::numeric_limits<float>::infinity();
+    bool outside = true;
+    const auto crossing = [&](GeometryId, glm::vec3 point, glm::vec3 normal) {
+        if (point.y > feet.y && point.y < next) {
+            next = point.y;
+            outside = normal.y < 0;
+        }
+    };
+    return detail::VisitCrossings(view, feet, crossing) && outside;
+}
+
+// Highest support at or below `probe.y + max_rise` under the probe's XZ. A
+// height sample alone never implies a free corridor: this reports the contact
+// only. An unadmitted column answers Unknown, which callers treat as blocked.
+[[nodiscard]] inline SupportSample
+SampleSupport(const PreparedCollisionView& view, const glm::vec3& probe, float max_rise = 0.0f) {
+    SupportSample best;
+    best.status = SupportStatus::None;
+    const float limit = probe.y + max_rise;
+    const auto support = [&](GeometryId id, glm::vec3 point, glm::vec3 normal) {
+        const float y = point.y;
+        if (normal.y > 0 && y <= limit &&
+            (best.status != SupportStatus::Supported || y > best.point.y ||
+             (y == best.point.y && id < best.id))) {
+            best.status = SupportStatus::Supported;
+            best.id = id;
+            best.point = {probe.x, y, probe.z};
+            best.normal = normal;
+            best.local_anchor = point;
+        }
+    };
+    if (!detail::VisitCrossings(view, probe, support))
+        return {};
     for (std::size_t i = 0; i < view.solid_count; ++i) {
         const auto& solid = view.solids[i];
         const auto frame = detail::FrameOf(solid);

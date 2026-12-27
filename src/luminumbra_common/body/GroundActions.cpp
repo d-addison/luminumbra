@@ -279,7 +279,7 @@ LegalityVerdict GroundActions::Legal(const LegalityQuery& query) {
     const auto& profile = biped.profile;
     const auto active = ActiveGroundAction(old);
     if (fault != SweepFault::None || !profile.verbs.Supports(edge) ||
-        biped.input.load.condition.down)
+        biped.input.load.condition.inactive())
         return refuse(GroundRefusal::Disabled);
     if (!query.started_this_tick.empty())
         return LegalityVerdict::Wait();
@@ -334,7 +334,10 @@ LegalityVerdict GroundActions::Legal(const LegalityQuery& query) {
     return LegalityVerdict::Start();
 }
 
-SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Decision& out) {
+SweepFault GroundActions::Decide(const DecideInput& raw, BodyState& proposed, Decision& out) {
+    const bool down = biped.input.load.condition.inactive();
+    const ResolvedTick idle;
+    const DecideInput in{raw.key, raw.previous, down ? idle : raw.resolved};
     if (fault != SweepFault::None)
         return fault;
     const auto& profile = biped.profile;
@@ -345,8 +348,12 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
     memory.impact_mm_s = 0;
     proposed.medium = static_cast<std::uint8_t>(water.mode);
     const bool swimming = water.mode == SurfaceMode::Swim;
-    if (swimming && proposed.action_id != 0)
+    if ((down || swimming) && proposed.action_id != 0) {
         Finish(proposed, memory);
+        // Knockdown may replace the usual ground posture step.
+        if (down && !WriteGround(profile, memory, proposed))
+            return SweepFault::BadShape;
+    }
 
     bool jump = false;
     std::uint16_t cost = 0;
@@ -392,6 +399,10 @@ SweepFault GroundActions::Decide(const DecideInput& in, BodyState& proposed, Dec
     const auto result = gait.Decide({in.key, in.previous, control}, proposed, out);
     if (result != SweepFault::None)
         return result;
+    if (down) {
+        out.delta_yaw = 0;
+        out.pitch = in.previous.pitch;
+    }
     if (active != GroundAction::None || jump)
         out.stamina_cost = cost;
     if (swimming) {
@@ -465,7 +476,11 @@ SweepFault GroundActions::Posture(const DecideInput& in,
 
     const auto active = ActiveGroundAction(proposed);
     if (active == GroundAction::None) {
-        if (auto f = biped.Posture(in, proposed, shapes, candidates, budget); f != SweepFault::None)
+        const ResolvedTick idle;
+        const DecideInput pose{
+            in.key, in.previous, biped.input.load.condition.inactive() ? idle : in.resolved};
+        if (auto f = biped.Posture(pose, proposed, shapes, candidates, budget);
+            f != SweepFault::None)
             return f;
     } else {
         const auto duration = ActionDuration(active);

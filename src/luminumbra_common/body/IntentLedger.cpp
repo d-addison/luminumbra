@@ -183,6 +183,21 @@ bool VerbSupport::Supports(const BodyEdge& edge) const noexcept {
     return index >= 0 && ((core_handling_mask >> index) & 1ull) != 0;
 }
 
+LedgerCursor IntentLedger::DiscardInput() const {
+    auto cursor = state_.ledger;
+    for (const auto& queued : cursor.queue)
+        MarkTerminal(cursor, queued.edge.sequence);
+    for (const auto& [tick, command] : commands_) {
+        cursor.last_command_sequence =
+            std::max(cursor.last_command_sequence, command.command_sequence);
+        for (const auto& edge : command.edges)
+            MarkTerminal(cursor, edge.sequence);
+    }
+    cursor.queue.clear();
+    cursor.carry = {};
+    return cursor;
+}
+
 bool HasTerminalResult(const LedgerCursor& cursor, std::uint32_t sequence) noexcept {
     return sequence <= cursor.receipt_cursor ||
            std::binary_search(cursor.terminal_ahead.begin(), cursor.terminal_ahead.end(), sequence);

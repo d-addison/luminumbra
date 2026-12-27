@@ -252,6 +252,9 @@ Result BodyPacks::Use(const body::BodyKey& key,
     if (!items) {
         return Result::Unsupported;
     }
+    if (m_session->BodyIsDown(key)) {
+        return Result::Down;
+    }
     if (request.act == PackAct::Stow) {
         return Stow(key);
     }

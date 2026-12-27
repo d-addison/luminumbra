@@ -196,11 +196,23 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     world.spenders = m_handSpends;
     world.gifts = m_handGifts;
     world.strikes = m_strikes;
-    if (const auto* health = Health())
+    if (const auto* health = Health()) {
+        for (const auto& participant : m_bodyParticipants) {
+            if (health->Sheltered(participant.key)) {
+                world.sheltered.push_back(participant.key);
+            }
+        }
         world.lethal = [health](const auto& profile, const auto& state, auto impacts) {
             return health->WouldDie(profile, state, impacts);
         };
+    }
     return world;
+}
+
+bool GameSession::BodyIsDown(const body::BodyKey& key) const {
+    const auto* const health = Health();
+    const auto* const person = health ? health->Find(key.id) : nullptr;
+    return person && person->key == key && (person->suspended || person->health.down());
 }
 
 bool GameSession::HandsSettled() const {
@@ -281,7 +293,7 @@ bool GameSession::SpendHeldItem(const body::BodyKey& owner, SpentItem then) {
     });
 }
 
-bool GameSession::TransferHeldItem(const body::BodyKey& owner, ItemDestination accept) {
+bool GameSession::SettleHeldItem(const body::BodyKey& owner, ItemDestination accept) {
     const auto item = std::ranges::find_if(
         m_bodyCustody, [&](const auto& held) { return held.object.parent == owner; });
     if (!accept || item == m_bodyCustody.end() || !item->retained ||
@@ -294,21 +306,43 @@ bool GameSession::TransferHeldItem(const body::BodyKey& owner, ItemDestination a
     return true;
 }
 
+bool GameSession::TransferHeldItem(const body::BodyKey& owner, ItemDestination accept) {
+    return !BodyIsDown(owner) && SettleHeldItem(owner, std::move(accept));
+}
+
 bool GameSession::StrikeAvatar(const luminumbra::game::CreatureStrike& strike) {
     const auto* participant = FindBodyParticipant(strike.target);
-    const bool known = std::ranges::any_of(m_strikes, [&](const auto& other) {
-        return other.creature == strike.creature && other.target == strike.target;
-    });
-    if (known || strike.creature == 0 || strike.mass_g == 0 || strike.closing_mm_s <= 0 ||
-        strike.target.kind != body::BodyKind::Avatar || !participant || !participant->biped ||
-        !participant->biped->arms || participant->condition.down)
+    const auto* health = Health();
+    const auto* entry = m_bodyRoster.Find(strike.target);
+    if (!entry || !participant || !participant->biped || !participant->biped->arms ||
+        participant->condition.inactive() || (health && health->Sheltered(strike.target)) ||
+        !luminumbra::game::ValidCreatureStrikeForce(strike, entry->ledger.state()) ||
+        m_strikes.size() >= body::kSweepPairBudget)
         return false;
-    m_strikes.push_back(strike);
+    const auto pos = std::ranges::lower_bound(
+        m_strikes, strike.creature, {}, &luminumbra::game::CreatureStrike::creature);
+    if (pos != m_strikes.end() && pos->creature == strike.creature)
+        return false;
+    if (!strike.resolve) {
+        std::optional<std::array<std::int64_t, 3>> hunter_mm;
+        const auto view = m_registry.view<Comp::CreatureComponent, Comp::TransformComponent>();
+        for (const auto entity : view) {
+            if (luminumbra::ai::CreatureId(m_registry, entity) != strike.creature)
+                continue;
+            const auto& at = view.get<Comp::TransformComponent>(entity).position;
+            hunter_mm = {Millimetres(at.x), Millimetres(at.y), Millimetres(at.z)};
+            break;
+        }
+        if (!luminumbra::game::ValidCreatureContact(
+                strike, {strike.from_mm, strike.at_mm}, entry->ledger.state(), hunter_mm))
+            return false;
+    }
+    m_strikes.insert(pos, strike);
     return true;
 }
 
 bool GameSession::GiveGroundItem(const body::BodyKey& owner, std::uint64_t object) {
-    if (!m_groundObjects.find(object) || HeldItemOf(owner) ||
+    if (BodyIsDown(owner) || !m_groundObjects.find(object) || HeldItemOf(owner) ||
         m_handGifts.size() >= GroundPickupRoom() ||
         std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
             m_handGifts.end()) {
@@ -482,6 +516,9 @@ bool GameSession::ThrowAtCreatures(const ThrownItem& thrown,
     to_mm = struck->at_mm;
     HurtCreatureTarget(
         struck->target.id, impact, thrower ? thrower->ledger.state().position_mm : struck->at_mm);
+    if (auto* const health = Health()) {
+        health->StruckOut(impact.id.action.key);
+    }
     // For eyes and ears, like a hit by hand.
     luminumbra::game::CombatReport report;
     report.carried.push_back(
@@ -525,6 +562,7 @@ bool GameSession::DropHeldItems(const body::BodyKey& owner) {
 
 bool GameSession::GroundObjectsToSave(GroundObjectStore& store) const {
     store = m_groundObjects;
+    bool held = false;
     // A full owner record holds the hands itself. Other saves remember only where
     // the player stood, so the item waits there with a mark.
     if (m_continuationOptions.body_plan) {
@@ -545,6 +583,12 @@ bool GameSession::GroundObjectsToSave(GroundObjectStore& store) const {
             LUMINUMBRA_CORE_ERROR("Save refused. Cannot store held item {}.", object.id);
             return false;
         }
+        held = true;
+    }
+    // The news that the save also carries counts, or nobody could open it again.
+    if (held && !store.fits_file_budget(CaptureGroundNotifications())) {
+        LUMINUMBRA_CORE_ERROR("World save refused: no room for the held items.");
+        return false;
     }
     return true;
 }

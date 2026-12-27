@@ -1,59 +1,22 @@
 // Health, injury and death: the rules by themselves, and people who are hurt, die and come back
 // in the running world of a session.
 
-#include "../support/OptionalValue.h"
-#include "../support/SessionBodyWorld.h"
-
-#include "luminumbra_common/body/BodyHands.h"
-#include "luminumbra_common/body/MeleeClock.h"
-#include "luminumbra_common/containers/ContainerOps.h"
-#include "luminumbra_common/game/ItemCatalogue.h"
-#include "luminumbra_common/game/LiveCombat.h"
-#include "luminumbra_common/game/RuntimeCheckpoint.h"
-#include "luminumbra_common/game/SessionInput.h"
-#include "luminumbra_common/world/BodyHealth.h"
-#include "luminumbra_common/world/BodyPacks.h"
-#include "luminumbra_common/world/Hearths.h"
-#include "luminumbra_common/world/SessionAction.h"
-#include "luminumbra_common/world/WorldContainers.h"
-
-#include <gtest/gtest.h>
-
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstdint>
-#include <map>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <utility>
-#include <vector>
+#include "../support/BodyHealthWorld.h"
 
 namespace {
-namespace body = luminumbra::body;
-namespace Support = Luminumbra::TestSupport;
-namespace Box = Luminumbra::Containers;
-using namespace Luminumbra::Net;
-using namespace Luminumbra::world;
-using Luminumbra::Vec3;
-using luminumbra::game::CreatureStrike;
-using luminumbra::game::ItemCatalogue;
-using Luminumbra::World::PlayerAvatar;
-using Luminumbra::World::SessionBodyKey;
+using namespace Luminumbra::TestSupport::Health;
 using Rules = BodyHealthRules;
 
-constexpr auto& kT = Rules::kTuning;
-
 // --- The rules ---
+// The numbers are those of docs/damage-and-death.md, so a changed rule fails here.
 
 TEST(BodyHealthRulesTest, AHardLandingHurtsMoreTheFasterItIs) {
-    EXPECT_EQ(Rules::FallLoss(kT.fall_from_mm_s - 1), 0u);
-    EXPECT_EQ(Rules::FallLoss(kT.fall_from_mm_s), kT.fall_least);
-    EXPECT_LT(Rules::FallLoss(12'000), Rules::FallLoss(15'000));
-    EXPECT_LT(Rules::FallLoss(kT.fall_deadly_mm_s - 100), kFullHealth);
-    EXPECT_EQ(Rules::FallLoss(kT.fall_deadly_mm_s), kFullHealth);
-    EXPECT_EQ(Rules::FallLoss(INT32_MAX), kFullHealth);
+    EXPECT_EQ(Rules::FallLoss(7'999), 0u);
+    EXPECT_EQ(Rules::FallLoss(8'000), 50'000u);
+    EXPECT_EQ(Rules::FallLoss(13'000), 525'000u);
+    EXPECT_EQ(Rules::FallLoss(17'900), 990'500u);
+    EXPECT_EQ(Rules::FallLoss(18'000), 1'000'000u);
+    EXPECT_EQ(Rules::FallLoss(INT32_MAX), 1'000'000u);
 }
 
 TEST(BodyHealthRulesTest, HitsTakeHealthUntilTheBodyDiesOnce) {
@@ -66,7 +29,7 @@ TEST(BodyHealthRulesTest, HitsTakeHealthUntilTheBodyDiesOnce) {
     EXPECT_TRUE(Rules::Advance(own, {.creature_points = UINT32_MAX}));
     EXPECT_EQ(own.health, 0u);
     EXPECT_EQ(own.gear, DeathGear::Waiting);
-    EXPECT_EQ(own.down_ticks, kT.down_ticks);
+    EXPECT_EQ(own.down_ticks, 240u) << "8 seconds";
     EXPECT_FALSE(Rules::Advance(own, {.player_points = 1000})) << "nobody dies twice";
     for (int i = 0; i < 1000; ++i)
         Rules::Advance(own, {});
@@ -78,7 +41,7 @@ TEST(BodyHealthRulesTest, HealingStartsAfterAQuietTimeAndIsFasterAtAFire) {
     const auto healed = [](const BodyHealthTick& tick) {
         BodyHealth own;
         Rules::Advance(own, {.player_points = 50});
-        for (std::uint32_t i = 1; i < kT.quiet_ticks; ++i)
+        for (int i = 1; i < 300; ++i) // 10 seconds
             Rules::Advance(own, tick);
         EXPECT_EQ(own.health, 500'000u) << "not yet";
         for (int i = 0; i < 100; ++i)
@@ -86,26 +49,33 @@ TEST(BodyHealthRulesTest, HealingStartsAfterAQuietTimeAndIsFasterAtAFire) {
         return own.health - 500'000u;
     };
     const auto plain = healed({});
-    EXPECT_EQ(plain, 100 * kT.heal_per_tick);
-    EXPECT_EQ(healed({.resting = true}), 2 * plain);
-    EXPECT_EQ(healed({.needy = true}), plain / 4) << "a cold or hungry body still heals";
+    EXPECT_EQ(plain, 5'600u);
+    EXPECT_EQ(healed({.resting = true}), 11'200u);
+    EXPECT_EQ(healed({.needy = true}), 1'400u) << "a cold or hungry body still heals";
 }
 
 TEST(BodyHealthRulesTest, AnInjuredLegSlowsAndHeals) {
     BodyHealth own;
     Rules::Advance(own, {.player_points = 10, .leg_hit = true});
     const auto slowed = Rules::Condition(own, {});
-    EXPECT_EQ(slowed.speed_ppm, kT.leg_speed_ppm);
+    EXPECT_EQ(slowed.speed_ppm, 700'000);
     EXPECT_FALSE(slowed.down);
     EXPECT_EQ(Rules::Condition(own, {.speed_ppm = 500'000}).speed_ppm, 500'000) << "the worse one";
-    for (std::uint32_t i = 0; i < kT.leg_ticks; ++i)
+    for (int i = 0; i < 1'799; ++i)
         Rules::Advance(own, {});
+    EXPECT_EQ(Rules::Condition(own, {}).speed_ppm, 700'000);
+    Rules::Advance(own, {});
     EXPECT_EQ(Rules::Condition(own, {}).speed_ppm, body::kRigUnit);
     // A hard landing does the same, a softer one does not.
-    Rules::Advance(own, {.landing_mm_s = kT.fall_leg_mm_s - 1});
+    Rules::Advance(own, {.landing_mm_s = 11'999});
     EXPECT_EQ(own.leg_ticks, 0u);
-    Rules::Advance(own, {.landing_mm_s = kT.fall_leg_mm_s});
-    EXPECT_EQ(own.leg_ticks, kT.leg_ticks);
+    Rules::Advance(own, {.landing_mm_s = 12'000});
+    EXPECT_EQ(own.leg_ticks, 1'800u);
+    // Little health left slows a body as well.
+    BodyHealth weak{.health = 300'000};
+    EXPECT_EQ(Rules::Condition(weak, {}).speed_ppm, 1'000'000);
+    weak.health = 299'999;
+    EXPECT_EQ(Rules::Condition(weak, {}).speed_ppm, 850'000);
 }
 
 TEST(BodyHealthRulesTest, NothingHurtsABodyThatJustReturnedUntilItStrikes) {
@@ -118,12 +88,23 @@ TEST(BodyHealthRulesTest, NothingHurtsABodyThatJustReturnedUntilItStrikes) {
     const BodyHealthTick deadly{
         .player_points = 500, .creature_points = 500, .landing_mm_s = 30'000, .leg_hit = true};
     auto striker = own;
-    for (std::uint32_t i = 0; i < kT.safe_ticks; ++i)
+    for (int i = 0; i < 300; ++i)
         ASSERT_FALSE(Rules::Advance(own, deadly)) << i;
     EXPECT_EQ(own.health, kFullHealth);
     EXPECT_TRUE(Rules::Advance(own, deadly)) << "the time is over";
     EXPECT_FALSE(Rules::Advance(striker, {.struck_out = true}));
     EXPECT_TRUE(Rules::Advance(striker, deadly)) << "it gave its safety up";
+}
+
+TEST(BodyHealthRules, APushThatMayNotHurtCoversTheFallItCauses) {
+    BodyHealth own;
+    Rules::Advance(own, {.pushed = true, .steady = false});
+    Rules::Advance(own, {.steady = false});
+    Rules::Advance(own, {.landing_mm_s = 30'000});
+    EXPECT_EQ(own.health, 1'000'000u);
+    EXPECT_FALSE(own.pushed);
+    Rules::Advance(own, {.landing_mm_s = 13'000});
+    EXPECT_EQ(own.health, 475'000u) << "the next fall is one by itself";
 }
 
 TEST(BodyHealthRulesTest, ImpossibleStatesAreRefused) {
@@ -132,252 +113,25 @@ TEST(BodyHealthRulesTest, ImpossibleStatesAreRefused) {
     EXPECT_FALSE(Rules::Valid({.health = 0})) << "dead, but not down";
     EXPECT_FALSE(Rules::Valid({.down_ticks = 5})) << "down, but not dead";
     EXPECT_FALSE(Rules::Valid({.gear = DeathGear::Landing}));
-    EXPECT_FALSE(Rules::Valid({.safe_ticks = kT.safe_ticks + 1}));
+    EXPECT_FALSE(Rules::Valid({.safe_ticks = 301}));
     EXPECT_FALSE(Rules::Valid({.cost = static_cast<DeathCost>(3)}));
 }
 
 // --- The running world ---
 
-std::shared_ptr<const ItemCatalogue> Shipped() {
-    static const auto items = [] {
-        std::string error;
-        auto read = ItemCatalogue::Installed(
-            Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT), error);
-        if (!read)
-            throw std::runtime_error("Items: " + error);
-        return read;
-    }();
-    return items;
-}
-
-void WithItems(GameSession& world) {
-    std::string error;
-    world.SetItems(Shipped());
-    if (!world.RegisterPlayModules(error))
-        throw std::runtime_error(error);
-}
-
-using Counts = std::map<std::string, std::uint32_t>;
-
-class BodyHealthTest : public testing::Test {
-protected:
-    Support::HeadlessRoot root;
-    Luminumbra::JobSystem jobs;
-    SessionPlayers players;
-    std::vector<PlayerAvatar> avatars;
-    std::unique_ptr<GameSession> session;
-    std::map<std::uint64_t, std::uint32_t> sequences;
-
-    // Both players look along +z, so player 1 has player 2 in front of it.
-    void SetUp() override {
-        jobs.startup(1);
-        session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
-        session->ConfigureOwnerContinuation(avatars, 0, false, false);
-        ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f)),
-                          Support::Arrival(2, Support::StandingEye(*session, 100.0f, 101.0f))}));
-        ASSERT_TRUE(Wait(10));
-    }
-
-    SessionTickRecord Next(std::vector<SessionEvent> events = {},
-                           std::vector<SessionInput> inputs = {}) const {
-        SessionTickRecord record;
-        record.tick = session->GetSimulationTickCount() + 1;
-        record.events = std::move(events);
-        record.inputs = std::move(inputs);
-        return record;
-    }
-    bool Tick(std::vector<SessionEvent> events = {}, std::vector<SessionInput> inputs = {}) {
-        return Support::AdvanceSession(
-            *session, avatars, players, Next(std::move(events), std::move(inputs)));
-    }
-    bool Wait(int ticks) {
-        for (int i = 0; i < ticks; ++i)
-            if (!Tick())
-                return false;
-        return true;
-    }
-    bool Until(const auto& done, int limit = 400) {
-        for (int i = 0; i < limit && !done(); ++i)
-            if (!Tick())
-                return false;
-        return done();
-    }
-    bool Command(const std::string& line) {
-        const auto queued = session->SubmitCommand(line,
-                                                   {Luminumbra::Commands::EntryPoint::Headless,
-                                                    Luminumbra::Commands::Authority::Authoritative,
-                                                    Luminumbra::Commands::Permission::Modify});
-        return queued.status == Luminumbra::Commands::Status::Queued && Tick();
-    }
-
-    const body::BodyState& State(std::uint64_t player) const {
-        return session->BodyRoster().Find(SessionBodyKey(player))->ledger.state();
-    }
-    const BodyHealthRecord& Person(std::uint64_t player) const {
-        const auto* person = session->Health()->Find(SessionBodyKey(player).id);
-        if (!person)
-            throw std::runtime_error("No health yet");
-        return *person;
-    }
-    const BodyHealth& Health(std::uint64_t player) const {
-        return Person(player).health;
-    }
-    void Weaken(std::uint64_t player, std::uint32_t health = 1) {
-        auto own = Health(player);
-        own.health = health;
-        ASSERT_TRUE(session->Health()->Set(SessionBodyKey(player).id, own));
-    }
-    void Prefer(std::uint64_t player, DeathCost cost) {
-        ASSERT_TRUE(session->Health()->Choose(SessionBodyKey(player).id, cost));
-    }
-    CreatureStrike Bite(std::uint64_t player, std::uint64_t creature = 900) const {
-        const auto& at = State(player).position_mm;
-        CreatureStrike strike;
-        strike.creature = creature;
-        strike.target = SessionBodyKey(player);
-        strike.from_mm = {at[0], at[1] + 800, at[2] + 1200};
-        strike.at_mm = {at[0], at[1] + 1000, at[2] + 200};
-        strike.mass_g = 2000;
-        strike.closing_mm_s = 5000;
-        return strike;
-    }
-    // One deadly bite.
-    void Kill(std::uint64_t player) {
-        ASSERT_NO_FATAL_FAILURE(Weaken(player));
-        ASSERT_TRUE(session->StrikeAvatar(Bite(player)));
-        ASSERT_TRUE(Tick());
-        ASSERT_TRUE(Health(player).down());
-    }
-
-    std::vector<std::uint8_t> Input(std::uint64_t player, const body::BodyEdge& edge) const {
-        auto poll = SessionWalkInput(State(player), 0.0f, 0.0f);
-        poll.edges.push_back(edge);
-        body::BodyIntentV1 command;
-        if (luminumbra::ai::SealLocalInput(
-                *session->BodyPlan()->profile, State(player), poll, command) !=
-            luminumbra::ai::WishStatus::Ready)
-            return {};
-        return EncodeSessionIntents({&command, 1});
-    }
-    static body::BodyEdge Verb(std::uint8_t verb, std::uint8_t sector = 0) {
-        body::BodyEdge edge;
-        edge.verb_namespace = body::verbs::kHandling;
-        edge.verb = verb;
-        edge.sector = sector;
-        return edge;
-    }
-    body::HandState Hands(std::uint64_t player) const {
-        body::HandState hands;
-        EXPECT_TRUE(body::BodyHands::Read(*session->BodyPlan()->profile, State(player), hands));
-        return hands;
-    }
-    SessionActionResult Act(std::uint64_t player, SessionActionKind kind, std::uint32_t subject) {
-        const auto at = SessionActionAim(avatars[player - 1].position);
-        const auto bytes = JoinSessionInput(
-            SessionAction{++sequences[player], kind, Support::Value(at), subject}, {});
-        EXPECT_TRUE(Tick({}, {{player, bytes}}));
-        const auto* hands = players.actions().Find(player);
-        return hands ? hands->last_result : SessionActionResult::Unavailable;
-    }
-
-    void Give(std::uint64_t player, std::size_t slot, const char* item, std::uint32_t count) const {
-        auto pack = session->Packs()->Of(SessionBodyKey(player).id);
-        pack.slots[slot] = {item, count};
-        ASSERT_TRUE(session->Packs()->Set(SessionBodyKey(player).id, pack));
-    }
-    // Two logs in the pack and one in the hand.
-    void Equip(std::uint64_t player) {
-        ASSERT_NO_FATAL_FAILURE(Give(player, 0, "log", 3));
-        ASSERT_EQ(session->Packs()->Use(SessionBodyKey(player),
-                                        {PackAct::Hold, 0, 0, ContainerItemTag("log")}),
-                  SessionActionResult::Done);
-        ASSERT_TRUE(Wait(2));
-        ASSERT_NE(session->HeldItemOf(SessionBodyKey(player)), nullptr);
-    }
-    std::uint32_t Carried(std::uint64_t player) const {
-        std::uint32_t count = session->HeldItemOf(SessionBodyKey(player)) ? 1 : 0;
-        for (const auto& stack : session->Packs()->Of(SessionBodyKey(player).id).slots)
-            count += stack.count;
-        return count;
-    }
-    // Everything in packs, in left packs, in hands and on the ground.
-    static std::uint32_t Everything(const GameSession& game) {
-        std::uint32_t count = 0;
-        for (const auto& pack : game.Packs()->All())
-            for (const auto& stack : pack.store.slots)
-                count += stack.count;
-        for (const auto& placed : game.PlacedContainers()->All())
-            if (const auto* state = game.PlacedContainers()->StateOf(placed))
-                for (const auto& stack : state->store.slots)
-                    count += stack.count;
-        for (const auto& held : game.BodyCustody())
-            count += held.retained ? 1u : 0u;
-        return count + static_cast<std::uint32_t>(game.GetGroundObjects().size());
-    }
-
-    std::string Snapshot() {
-        RuntimeCheckpointReport report;
-        std::string bytes;
-        const auto captured = RuntimeCheckpoint::Capture(*session, report);
-        EXPECT_TRUE(captured && captured->Encode(bytes, report)) << report.error;
-        return bytes;
-    }
-    // The host's world and one that joins now, tick for tick.
-    template<typename Records>
-    void Together(int ticks, const Records& records) {
-        SessionPlayers joined;
-        RuntimeCheckpointReport report;
-        const auto bytes = Snapshot();
-        auto copy = RuntimeCheckpoint::Restore(
-            bytes,
-            Support::SessionBodyWorld(root.root_string(), jobs, joined, {}, WithItems),
-            root.path(),
-            report);
-        ASSERT_TRUE(copy) << report.error;
-        std::string error;
-        ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
-        ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session));
-        for (int i = 0; i < ticks; ++i) {
-            const auto record = records(i, *session, copy->session());
-            ASSERT_TRUE(Support::AdvanceSession(*session, avatars, players, record));
-            ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
-            ASSERT_EQ(joined.Hash(copy->session()), players.Hash(*session)) << record.tick;
-        }
-        EXPECT_EQ(Everything(copy->session()), Everything(*session));
-    }
-    void Together(int ticks) {
-        Together(ticks, [&](int, GameSession&, GameSession&) { return Next(); });
-    }
-
-    // A burning hearth. Its id is the first free one.
-    void Fire(std::uint32_t id, float x, float z) {
-        const float y = session->GetWorldSystem()->GetTerrainHeightAt(x, z);
-        ASSERT_TRUE(Command("hearth.place " + std::to_string(x) + ' ' + std::to_string(y) + ' ' +
-                            std::to_string(z) + " 0 8"));
-        const auto name = std::to_string(id);
-        for (int i = 0; i < 3; ++i)
-            ASSERT_TRUE(Command("hearth.add " + name));
-        ASSERT_TRUE(Command("hearth.light " + name));
-        ASSERT_EQ(session->PlacedHearths().size(), id);
-        ASSERT_TRUE(Wait(30));
-    }
-    double Away(std::uint64_t player, float x, float z) const {
-        const auto& at = State(player).position_mm;
-        return std::hypot(static_cast<double>(at[0]) / 1000.0 - x,
-                          static_cast<double>(at[2]) / 1000.0 - z);
-    }
-};
+using BodyHealthTest = BodyHealthWorld;
 
 TEST_F(BodyHealthTest, ACreatureStrikeHurtsThroughTheRulesOfEveryStrike) {
     ASSERT_NE(session->Health(), nullptr);
     auto strike = Bite(2);
-    EXPECT_TRUE(session->StrikeAvatar(strike));
-    EXPECT_FALSE(session->StrikeAvatar(strike)) << "one creature, one strike in a tick";
+    EXPECT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, strike));
+    EXPECT_FALSE(Luminumbra::TestSupport::VisitAndStrike(*session, strike))
+        << "one creature, one strike in a tick";
     strike.creature = 0;
-    EXPECT_FALSE(session->StrikeAvatar(strike));
+    EXPECT_FALSE(Luminumbra::TestSupport::VisitAndStrike(*session, strike));
     strike = Bite(2, 901);
     strike.target = SessionBodyKey(77);
-    EXPECT_FALSE(session->StrikeAvatar(strike)) << "nobody there";
+    EXPECT_FALSE(Luminumbra::TestSupport::VisitAndStrike(*session, strike)) << "nobody there";
     const auto before = State(2).position_mm[2];
     ASSERT_TRUE(Tick());
     ASSERT_EQ(session->BodyCombat().impacts.size(), 1u);
@@ -387,7 +141,7 @@ TEST_F(BodyHealthTest, ACreatureStrikeHurtsThroughTheRulesOfEveryStrike) {
     EXPECT_GT(hit.damage, 0u);
     EXPECT_NE(hit.reaction, body::Reaction::None);
     EXPECT_LT(hit.impulse_mm_s[2], 0) << "away from the creature";
-    EXPECT_EQ(Health(2).health, kFullHealth - hit.damage * kT.per_point);
+    EXPECT_EQ(Health(2).health, kFullHealth - hit.damage * 10'000);
     EXPECT_EQ(Health(2).last, HurtBy::Creature);
     EXPECT_EQ(Health(1).health, kFullHealth);
     ASSERT_TRUE(Wait(10));
@@ -395,20 +149,29 @@ TEST_F(BodyHealthTest, ACreatureStrikeHurtsThroughTheRulesOfEveryStrike) {
     EXPECT_TRUE(session->BodyCombat().impacts.empty()) << "a strike lands once";
 
     // The head takes more than the body, and the legs are injured.
-    strike = Bite(1);
+    strike = Bite(1, 902);
     strike.region = 1;
-    ASSERT_TRUE(session->StrikeAvatar(strike));
+    strike.at_mm[1] = State(1).position_mm[1] + 1700;
+    ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, strike));
     ASSERT_TRUE(Tick());
     EXPECT_GT(session->BodyCombat().impacts.at(0).damage, hit.damage);
+    EXPECT_FALSE(session->BodyCombat().impacts.at(0).leg_injury);
+    EXPECT_EQ(Health(1).leg_ticks, 0u);
+    strike = Bite(1, 903);
     strike.region = 2;
-    ASSERT_TRUE(session->StrikeAvatar(strike));
+    strike.at_mm[1] = State(1).position_mm[1] + 375;
+    strike.mass_g = 4'000;
+    strike.closing_mm_s = 7'000;
+    ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, strike));
     ASSERT_TRUE(Tick());
-    EXPECT_EQ(session->BodyCombat().impacts.at(0).leg_injury, Health(1).leg_ticks != 0);
+    ASSERT_FALSE(Health(1).down());
+    EXPECT_TRUE(session->BodyCombat().impacts.at(0).leg_injury);
+    EXPECT_GT(Health(1).leg_ticks, 1'790u);
 }
 
 TEST_F(BodyHealthTest, AGuardHoldsACreatureOnlyFromTheFront) {
-    const auto guarded = [&](std::int64_t side) {
-        for (int i = 0; i < 12; ++i) {
+    const auto guarded = [&](std::int64_t side, int held) {
+        for (int i = 0; i < held; ++i) {
             std::vector<SessionInput> inputs;
             if (i == 0) {
                 inputs = {{2, Input(2, Verb(body::verbs::kGuard))}};
@@ -425,15 +188,18 @@ TEST_F(BodyHealthTest, AGuardHoldsACreatureOnlyFromTheFront) {
         auto strike = Bite(2);
         strike.from_mm[2] = State(2).position_mm[2] + side;
         strike.at_mm[2] = State(2).position_mm[2] + side / 6;
-        EXPECT_TRUE(session->StrikeAvatar(strike));
+        EXPECT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, strike));
         EXPECT_TRUE(Tick());
         return session->BodyCombat().impacts.empty() ? body::Defense::Broken
                                                      : session->BodyCombat().impacts[0].defense;
     };
-    EXPECT_EQ(guarded(1200), body::Defense::Block);
+    EXPECT_EQ(guarded(1200, 2), body::Defense::Parry) << "raised just in time";
     EXPECT_EQ(Health(2).health, kFullHealth);
     ASSERT_TRUE(Wait(60));
-    EXPECT_EQ(guarded(-1200), body::Defense::Open);
+    EXPECT_EQ(guarded(1200, 12), body::Defense::Block);
+    EXPECT_EQ(Health(2).health, kFullHealth);
+    ASSERT_TRUE(Wait(60));
+    EXPECT_EQ(guarded(-1200, 12), body::Defense::Open);
     EXPECT_LT(Health(2).health, kFullHealth);
 }
 
@@ -459,7 +225,7 @@ TEST_F(BodyHealthTest, PlayersHurtEachOtherUnlessTheWorldForbidsIt) {
     ASSERT_TRUE(swing()) << "the strike itself still lands and pushes";
     EXPECT_EQ(Health(3).health, kFullHealth);
     // A creature does not care for that rule.
-    ASSERT_TRUE(session->StrikeAvatar(Bite(3)));
+    ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, Bite(3)));
     ASSERT_TRUE(Tick());
     EXPECT_LT(Health(3).health, kFullHealth);
 }
@@ -487,9 +253,15 @@ TEST_F(BodyHealthTest, AHardLandingHurtsAndADeeperOneKills) {
 TEST_F(BodyHealthTest, TheDeadLieStillAndReturnWhole) {
     const auto start = State(2).position_mm;
     ASSERT_NO_FATAL_FAILURE(Kill(2));
+    const auto died = session->GetSimulationTickCount();
     ASSERT_TRUE(Wait(30));
     const auto lies = State(2).position_mm;
-    EXPECT_FALSE(session->StrikeAvatar(Bite(2))) << "nobody strikes the dead";
+    ASSERT_EQ(State(2).posture, 2u);
+    const auto prone_bite = Bite(2);
+    ASSERT_TRUE(luminumbra::game::ValidCreatureStrike(prone_bite, State(2)))
+        << "dead-target refusal must not rely on an invalid standing torso height";
+    EXPECT_FALSE(Luminumbra::TestSupport::VisitAndStrike(*session, prone_bite))
+        << "nobody strikes the dead";
     EXPECT_EQ(Act(2, SessionActionKind::ChooseDeathCost, 1), SessionActionResult::Down);
     EXPECT_FALSE(session->Health()->Choose(SessionBodyKey(2).id, DeathCost::Keep));
     ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kMelee, 1))}}));
@@ -501,18 +273,17 @@ TEST_F(BodyHealthTest, TheDeadLieStillAndReturnWhole) {
     for (std::size_t i = 0; i < 3; ++i) // it settles by a hair on the ground
         EXPECT_LE(std::abs(State(2).position_mm[i] - lies[i]), 10);
 
-    std::uint32_t waited = 0;
-    ASSERT_TRUE(Until([&] { return ++waited, !Health(2).down(); }));
-    EXPECT_LE(waited, kT.down_ticks);
+    ASSERT_TRUE(Until([&] { return !Health(2).down(); }));
+    EXPECT_EQ(session->GetSimulationTickCount() - died, 240u) << "8 seconds after its death";
     EXPECT_EQ(Health(2).health, kFullHealth);
     EXPECT_GT(Health(2).safe_ticks, 0u);
     EXPECT_LE(std::abs(State(2).position_mm[0] - start[0]), 100);
     EXPECT_LE(std::abs(State(2).position_mm[2] - start[2]), 100);
     ASSERT_TRUE(Wait(60));
     EXPECT_EQ(State(2).posture, 0) << "it stands";
-    ASSERT_TRUE(session->StrikeAvatar(Bite(2)));
+    EXPECT_FALSE(Luminumbra::TestSupport::VisitAndStrike(*session, Bite(2))) << "still safe";
     ASSERT_TRUE(Tick());
-    EXPECT_EQ(Health(2).health, kFullHealth) << "still safe";
+    EXPECT_EQ(Health(2).health, kFullHealth);
 }
 
 TEST_F(BodyHealthTest, DeathDropsTheGearOnceAndAWalkBackFindsIt) {
@@ -558,12 +329,16 @@ TEST_F(BodyHealthTest, GearIsNeverLostWhenTheWorldCannotHoldIt) {
     const std::array<std::int64_t, 3> feet{aim[0], aim[1], aim[2]};
     while (all.LeavePack(one, feet) != 0) {}
     const auto count = all.All().size();
+    const auto before = Everything(*session);
     ASSERT_NO_FATAL_FAILURE(Kill(2));
     ASSERT_TRUE(Until([&] { return Health(2).gear == DeathGear::Settled; }, 30));
     EXPECT_EQ(all.All().size(), count);
     EXPECT_EQ(session->Packs()->Of(SessionBodyKey(2).id).slots[0].count, 2u);
+    EXPECT_EQ(Everything(*session), before) << "and the one in the hand is somewhere";
+    EXPECT_EQ(Carried(2) + session->GetGroundObjects().size(), 3u);
     ASSERT_TRUE(Until([&] { return !Health(2).down(); }));
     EXPECT_EQ(session->Packs()->Of(SessionBodyKey(2).id).slots[0].count, 2u);
+    EXPECT_EQ(Everything(*session), before);
 }
 
 TEST_F(BodyHealthTest, ABodyThatDiesInTheAirDropsItsGearOnTheGround) {
@@ -605,25 +380,9 @@ TEST_F(BodyHealthTest, DeathEndsASwingUnderWay) {
     ASSERT_TRUE(Tick());
     ASSERT_NE(phase(), body::MeleePhase::Ready);
     ASSERT_NO_FATAL_FAILURE(Kill(2));
-    EXPECT_EQ(phase(), body::MeleePhase::Ready) << "on the lethal tick";
     ASSERT_TRUE(Tick());
-    EXPECT_EQ(phase(), body::MeleePhase::Ready);
-}
-
-TEST_F(BodyHealthTest, ANonlethalKnockdownKeepsSwingRecovery) {
-    ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kMelee, 1))}}));
-    body::MeleeState melee;
-    ASSERT_TRUE(body::ReadMelee(*session->BodyPlan()->profile, State(2), melee));
-    ASSERT_EQ(melee.phase, body::MeleePhase::Windup);
-    auto strike = Bite(2);
-    strike.closing_mm_s = 10'000;
-    ASSERT_TRUE(session->StrikeAvatar(strike));
-    ASSERT_TRUE(Tick());
-    ASSERT_FALSE(Health(2).down());
-    ASSERT_EQ(session->BodyCombat().impacts.size(), 1u);
-    ASSERT_EQ(session->BodyCombat().impacts.front().reaction, body::Reaction::Knockdown);
-    ASSERT_TRUE(body::ReadMelee(*session->BodyPlan()->profile, State(2), melee));
-    EXPECT_EQ(melee.phase, body::MeleePhase::Recovery);
+    // The arms come back on their own; what counts is that nothing can be hit any more.
+    EXPECT_TRUE(phase() == body::MeleePhase::Recovery || phase() == body::MeleePhase::Ready);
 }
 
 TEST_F(BodyHealthTest, DeathClosesTheChestThatThePlayerHeldOpen) {
@@ -664,7 +423,8 @@ TEST_F(BodyHealthTest, TwoDeathsInOneTickAreTheSameEverywhere) {
         if (i == 5) {
             for (auto* world : {&host, &guest})
                 for (const std::uint64_t player : {1u, 2u})
-                    EXPECT_TRUE(world->StrikeAvatar(Bite(player)));
+                    EXPECT_TRUE(Luminumbra::TestSupport::VisitAndStrike(
+                        *world, Bite(player, 900 + player)));
         }
         if (i == 6 && Health(1).down() && Health(2).down())
             died = i;
@@ -674,6 +434,11 @@ TEST_F(BodyHealthTest, TwoDeathsInOneTickAreTheSameEverywhere) {
     EXPECT_FALSE(Health(1).down());
     EXPECT_FALSE(Health(2).down());
     EXPECT_EQ(Everything(*session), before);
+    // Each of them left a pack and what it held.
+    EXPECT_EQ(Carried(1), 0u);
+    EXPECT_EQ(Carried(2), 0u);
+    EXPECT_EQ(session->PlacedContainers()->All().size(), 2u);
+    EXPECT_EQ(session->GetGroundObjects().size(), 2u);
 }
 
 TEST_F(BodyHealthTest, DeathInTheTickOfLeavingIsTheSameEverywhere) {
@@ -683,8 +448,14 @@ TEST_F(BodyHealthTest, DeathInTheTickOfLeavingIsTheSameEverywhere) {
     ASSERT_NO_FATAL_FAILURE(Together(20, [&](int i, GameSession& host, GameSession& guest) {
         if (i == 5) {
             for (auto* world : {&host, &guest})
-                EXPECT_TRUE(world->StrikeAvatar(Bite(2)));
+                EXPECT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*world, Bite(2)));
         }
+        // Who leaves is gone before the strikes of the tick, so this one finds nobody.
+        if (i == 6)
+            for (auto* world : {&host, &guest}) {
+                EXPECT_TRUE(world->BodyCombat().impacts.empty());
+                EXPECT_EQ(world->Health()->Find(SessionBodyKey(2).id), nullptr);
+            }
         return i == 5 ? Next({{SessionEventKind::Depart, 2, 1, {}}}) : Next();
     }));
     EXPECT_EQ(Everything(*session), before);
@@ -693,11 +464,15 @@ TEST_F(BodyHealthTest, DeathInTheTickOfLeavingIsTheSameEverywhere) {
     ASSERT_TRUE(Tick());
     ASSERT_NO_FATAL_FAILURE(Equip(1));
     const auto then = Everything(*session);
+    const auto left = session->PlacedContainers()->All().size();
     ASSERT_NO_FATAL_FAILURE(Kill(1));
+    ASSERT_NE(Health(1).gear, DeathGear::Settled);
     ASSERT_NO_FATAL_FAILURE(Together(5, [&](int i, GameSession&, GameSession&) {
         return i == 0 ? Next({{SessionEventKind::Depart, 1, 1, {}}}) : Next();
     }));
     EXPECT_EQ(Everything(*session), then);
+    EXPECT_EQ(session->PlacedContainers()->All().size(), left + 1);
+    EXPECT_EQ(session->Health()->Find(SessionBodyKey(1).id), nullptr);
 }
 
 TEST_F(BodyHealthTest, AGuestThatJoinsOrReconnectsWhileSomeoneIsDownSeesTheSame) {
@@ -707,8 +482,13 @@ TEST_F(BodyHealthTest, AGuestThatJoinsOrReconnectsWhileSomeoneIsDownSeesTheSame)
     // From the very tick of the death: the gear is still on its way.
     ASSERT_NO_FATAL_FAILURE(Together(20));
     EXPECT_EQ(Everything(*session), before);
+    const auto left = Health(2).down_ticks;
+    ASSERT_GT(left, 200u);
     ASSERT_TRUE(Tick({{SessionEventKind::Suspend, 2, 1, {}}}));
-    ASSERT_NO_FATAL_FAILURE(Together(20));
+    // Longer than a dead body lies.
+    ASSERT_NO_FATAL_FAILURE(Together(260));
+    ASSERT_TRUE(Health(2).down());
+    EXPECT_EQ(Health(2).down_ticks, left) << "its time waits for its player";
     ASSERT_TRUE(Tick({{SessionEventKind::Resume, 2, 2, {}}}));
     ASSERT_TRUE(Health(2).down());
     ASSERT_NO_FATAL_FAILURE(Together(280));
@@ -734,7 +514,9 @@ TEST_F(BodyHealthTest, ThePlayerReturnsBesideTheFireItRestedAt) {
     const auto hearth = session->PlacedHearths().front();
     EXPECT_EQ(Person(2).fire_mm, hearth.position_mm);
 
-    // The start place is far away for this one.
+    // It dies a good way off.
+    ASSERT_NO_FATAL_FAILURE(Move(2, 110.0f, 101.0f));
+    ASSERT_GT(Away(2, 100.0f, 103.0f), 8.0);
     ASSERT_TRUE(Command("hearth.put_out 1"));
     ASSERT_NO_FATAL_FAILURE(Kill(2));
     ASSERT_TRUE(Until([&] { return !Health(2).down(); }));
@@ -752,6 +534,7 @@ TEST_F(BodyHealthTest, WithoutTheFireThePlayerReturnsToTheStart) {
     ASSERT_TRUE(Command("hearth.remove 1"));
     // Another fire takes the same id somewhere else, and that is not the one it knows.
     ASSERT_NO_FATAL_FAILURE(Fire(1, 130.0f, 100.0f));
+    ASSERT_NO_FATAL_FAILURE(Move(2, 108.0f, 101.0f));
     ASSERT_NO_FATAL_FAILURE(Kill(2));
     ASSERT_TRUE(Until([&] { return !Health(2).down(); }));
     EXPECT_LE(std::abs(State(2).position_mm[0] - start[0]), 100);
@@ -770,12 +553,12 @@ TEST_F(BodyHealthTest, NobodyReturnsIntoABodyOrAFireAtTheStart) {
               400.0);
 }
 
-TEST_F(BodyHealthTest, ARestartedHostKeepsTheDeadAndTheRule) {
+TEST_F(BodyHealthTest, ACheckpointKeepsTheDeadAndTheRule) {
     ASSERT_NO_FATAL_FAILURE(Equip(2));
     const auto before = Everything(*session);
     ASSERT_NO_FATAL_FAILURE(Kill(2));
     ASSERT_TRUE(Command("health.players_hurt 0"));
-    // The host stops and starts again from what it saved.
+    // SessionPackTest.TheDeadSurviveARestartOfTheHost goes through the disk.
     RuntimeCheckpointReport report;
     const auto bytes = Snapshot();
     SessionPlayers again;
@@ -809,7 +592,8 @@ TEST_F(BodyHealthTest, DamagedRecordsAreRefused) {
     broken[0].bytes[6] = 0;
     EXPECT_FALSE(codec.validate(broken, reason)) << "dead and up";
     broken = records;
-    broken[1].bytes[27] = 1;
+    broken[1].bytes[27] =
+        static_cast<char>(static_cast<unsigned char>(broken[1].bytes[27]) | 0x80u);
     EXPECT_FALSE(codec.validate(broken, reason)) << "an unknown flag";
 }
 

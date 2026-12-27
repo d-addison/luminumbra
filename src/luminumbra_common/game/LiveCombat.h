@@ -108,6 +108,15 @@ struct CreatureStrike {
         resolve{};
 };
 
+[[nodiscard]] bool ValidCreatureStrikeForce(const CreatureStrike& strike,
+                                            const body::BodyState& target);
+[[nodiscard]] bool
+ValidCreatureContact(const CreatureStrike& strike,
+                     const CreatureContact& contact,
+                     const body::BodyState& target,
+                     std::optional<std::array<std::int64_t, 3>> hunter_mm = std::nullopt);
+[[nodiscard]] bool ValidCreatureStrike(const CreatureStrike& strike, const body::BodyState& target);
+
 // What the arms may read from the world during one tick. Nothing here is
 // written: the host applies the report after the step was published.
 struct CombatWorld {
@@ -123,6 +132,7 @@ struct CombatWorld {
     const std::deque<Luminumbra::world::GroundObject>* waiting = nullptr;
     std::size_t take_limit = (std::numeric_limits<std::size_t>::max)();
     std::span<const CreatureStrike> strikes;
+    std::vector<body::BodyKey> sheltered; // no strike reaches them
     std::function<bool(
         const body::BodyProfile&, const body::BodyState&, std::span<const body::BodyImpact>)>
         lethal{};

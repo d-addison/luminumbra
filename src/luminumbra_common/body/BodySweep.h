@@ -330,6 +330,13 @@ struct SweepPose {
     friend constexpr bool operator==(const SweepPose&, const SweepPose&) = default;
 };
 
+// Static world-space bounds for clearance, before converting a peer to local coordinates.
+[[nodiscard]] bool BodyBoundsOverlap(const SweepShapeSet& a,
+                                     const SweepPose& at,
+                                     const SweepShapeSet& b,
+                                     const SweepPose& other,
+                                     std::int64_t margin_mm);
+
 // A body's motion across one cast: from `start` by `delta_mm` and `delta_yaw`.
 // The cast spans the tick fractions [window_begin, window_end]; candidates are
 // posed at those fractions of their own per-tick motion.
