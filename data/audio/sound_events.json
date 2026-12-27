@@ -2,6 +2,42 @@
   "schema": "luminumbra.sound_events.v1",
   "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. data/audio/sound_sources.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
   "events": {
+    "structure_strain": {
+      "role": "strain",
+      "max_instances": 4,
+      "max_distance_m": 40,
+      "layers": [
+        {
+          "synth": {
+            "kind": "impact",
+            "modes": [
+              {"hz": 114, "decay_s": 0.24, "gain": 0.46},
+              {"hz": 193, "decay_s": 0.16, "gain": 0.31},
+              {"hz": 406, "decay_s": 0.09, "gain": 0.18}
+            ],
+            "noise": 0.14,
+            "noise_decay_s": 0.08,
+            "low_hz": 120,
+            "high_hz": 1400
+          },
+          "pitch_jitter": 2,
+          "gain_jitter_db": 2,
+          "intensity": {"gain_db": [[0, -21], [1, -3]]},
+          "wetness": {"lowpass_hz": [[0, 4000], [1, 750]]}
+        },
+        {
+          "synth": {
+            "kind": "impact",
+            "modes": [{"hz": 229, "decay_s": 0.13, "gain": 0.45}],
+            "noise": 0.23,
+            "noise_decay_s": 0.07
+          },
+          "delay_s": [0.04, 0.17],
+          "pitch_jitter": 3,
+          "intensity": {"gain_db": [[0, -35], [1, -9]]}
+        }
+      ]
+    },
     "air_enclosed": {
       "role": "room_air",
       "max_distance_m": 200,
@@ -1052,7 +1088,8 @@
           "loop_crossfade_s": 2.0,
           "intensity": {
             "gain_db": [[0, -8], [0.4, -3], [1, 2]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 3500]], "gain_db": [[0, 0], [1, -5]]}
         }
       ]
     },
@@ -1075,7 +1112,8 @@
           ],
           "gain_db": 0,
           "gain_jitter_db": 2,
-          "pitch_jitter": 1.0
+          "pitch_jitter": 1.0,
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
         }
       ]
     },
@@ -1100,7 +1138,8 @@
           ],
           "gain_db": -3,
           "gain_jitter_db": 2,
-          "pitch_jitter": 1.7
+          "pitch_jitter": 1.7,
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
         },
         {
           "clips": [
@@ -1115,7 +1154,8 @@
           "gain_db": -4,
           "gain_jitter_db": 2,
           "pitch_jitter": 1.0,
-          "delay_s": [0.03, 0.08]
+          "delay_s": [0.03, 0.08],
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
         }
       ]
     },
@@ -1172,7 +1212,8 @@
           "intensity": {
             "gain_db": [[0, -10], [0.3, -5.0], [1, 0]],
             "lowpass_hz": [[0, 5000], [1, 11000]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
         }
       ]
     },
@@ -1217,7 +1258,8 @@
           "loop_crossfade_s": 2.0,
           "intensity": {
             "lowpass_hz": [[0, 600], [1, 900]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 3500]], "gain_db": [[0, 0], [1, -5]]}
         }
       ]
     },
@@ -1250,7 +1292,8 @@
           "pitch_jitter": 1.7,
           "intensity": {
             "gain_db": [[0, -8], [0.3, -4.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4500]], "gain_db": [[0, 0], [1, -6]]}
         }
       ]
     },
@@ -1273,7 +1316,8 @@
           "loop_crossfade_s": 2.0,
           "intensity": {
             "lowpass_hz": [[0, 400], [1, 700]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 3500]], "gain_db": [[0, 0], [1, -5]]}
         }
       ]
     },
@@ -1610,7 +1654,8 @@
           "pitch_jitter": 1.7,
           "intensity": {
             "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5500]], "gain_db": [[0, 0], [1, -1.5]]}
         }
       ],
       "level_lufs": -25.0
@@ -1657,7 +1702,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4000]], "gain_db": [[0, 0], [1, -3]]}
         },
         {
           "clips": [
@@ -1685,7 +1731,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -9], [0.3, -4.5], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 4000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ],
       "level_lufs": -25.0
@@ -1981,7 +2028,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2008,7 +2056,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2036,7 +2085,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2064,7 +2114,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         },
         {
           "clips": [
@@ -2080,7 +2131,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2108,7 +2160,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2142,7 +2195,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2186,7 +2240,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -2214,7 +2269,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         },
         {
           "clips": [
@@ -2230,7 +2286,8 @@
           "pitch_jitter": 1.0,
           "intensity": {
             "gain_db": [[0, -20], [0.3, -10.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 6000]], "gain_db": [[0, 0], [1, -2]]}
         }
       ],
       "level_lufs": -21
@@ -3338,7 +3395,8 @@
           "intensity": {
             "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
             "lowpass_hz": [[0, 2500], [1, 16000]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ]
     },
@@ -3367,7 +3425,8 @@
           "loop_crossfade_s": 0.6,
           "intensity": {
             "gain_db": [[0, -16], [0.3, -8.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ]
     },
@@ -3389,7 +3448,8 @@
           "intensity": {
             "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
             "lowpass_hz": [[0, 2500], [1, 16000]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ]
     },
@@ -3410,7 +3470,8 @@
           "loop_crossfade_s": 0.6,
           "intensity": {
             "gain_db": [[0, -16], [0.3, -8.0], [1, 0]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ]
     },
@@ -3432,7 +3493,8 @@
           "intensity": {
             "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
             "lowpass_hz": [[0, 2500], [1, 16000]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ]
     },
@@ -3454,7 +3516,8 @@
           "intensity": {
             "gain_db": [[0, -16], [0.3, -8.0], [1, 0]],
             "lowpass_hz": [[0, 2500], [1, 16000]]
-          }
+          },
+          "wetness": {"lowpass_hz": [[0, 20000], [1, 5000]], "gain_db": [[0, 0], [1, -3]]}
         }
       ]
     },

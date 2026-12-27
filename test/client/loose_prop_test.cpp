@@ -315,7 +315,9 @@ protected:
     PropSounds sounds; // goes away before the props do
 
     void SetUp() override {
-        sounds.Attach(&yard.props, &materials, [](const glm::dvec3&) { return "stone"; });
+        sounds.Attach(&yard.props, &materials, [](const glm::vec3&) {
+            return Luminumbra::Client::Audio::GroundSurface{"stone"};
+        });
     }
     void Throw(std::uint64_t crate) {
         ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());
@@ -414,6 +416,40 @@ TEST_F(PropSoundsTest, ADraggedBarrelScrapesForAsLongAsItMoves) {
     yard.Tick(300);
     ASSERT_EQ(yard.props.Islands(), 0u);
     EXPECT_FALSE(scrapes());
+}
+
+TEST_F(PropSoundsTest, ADragEndsWithItsIslandWhileAnotherIslandIsStillOpen) {
+    const auto barrel = yard.Put("engine_barrel", 0, 1.2);
+    const auto crate = yard.Put("engine_crate", 6, 1.2);
+    yard.walkers.push_back({.body = 2, .feet = {6, 0, 0}});
+    yard.Tick();
+    ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(barrel)).ok());
+    yard.walkers[0].velocity = {0, 0, -1.5};
+    const auto scrapes = [&] {
+        handed.clear();
+        sounds.Play(true, handed, queue);
+        return std::ranges::any_of(handed, [](const WorldSound& sound) {
+            return sound.contact == SurfaceContact::Scrape && sound.sustain != 0;
+        });
+    };
+    bool scraped = false;
+    for (int i = 0; i < 60; ++i) {
+        yard.Tick();
+        scraped = scrapes() || scraped;
+    }
+    ASSERT_TRUE(scraped);
+
+    // Another prop is in the air, so the world still has an open island when the drag ends.
+    ASSERT_TRUE(yard.props.PickUp(yard.walkers[1], yard.Center(crate)).ok());
+    yard.Tick(3);
+    ASSERT_TRUE(yard.props.Release(yard.walkers[1], {6, 1.2, 10}).ok());
+    yard.Tick(2);
+    ASSERT_TRUE(scrapes()) << "the drag is still going when it is let go";
+
+    yard.walkers[0].velocity = {};
+    ASSERT_TRUE(yard.props.Release(yard.walkers[0], {}).ok());
+    ASSERT_GT(yard.props.Islands(), 0u) << "the thrown crate keeps an island open";
+    EXPECT_FALSE(scrapes()) << "a closed island does not scrape on until it goes idle";
 }
 
 TEST_F(PropSoundsTest, BlowsCrackThenBreak) {

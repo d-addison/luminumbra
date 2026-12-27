@@ -1,17 +1,20 @@
 // Renders a scripted walk through the real sound engine without a device: the world's
 // request functions, the mixer with the shipped events, and the acoustic spatializer.
-// Usage: soundscape_render <game root> <head filter file> <output.wav>
+// Usage: soundscape_render <game root> <head filter file> <output.wav> [--listening|--body]
 // Prints every request that starts, for the time list.
 
 #include "audio/AcousticMaterialTable.h"
 #include "audio/AcousticPaths.h"
 #include "audio/AcousticSpatializer.h"
+#include "audio/LoudnessMeter.h"
 #include "audio/OfflineSoundRender.h"
 #include "audio/SoundFileDecoder.h"
 #include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "soundscape_walk.h"
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -20,6 +23,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,7 +56,10 @@ bool WriteWav(const std::string& path, std::span<const float> samples) {
     return file.good();
 }
 
-int Render(const std::string& root, const std::string& filters, const std::string& output) {
+int Render(const std::string& root,
+           const std::string& filters,
+           const std::string& output,
+           std::string_view route) {
     std::ifstream events(root + "data/audio/sound_events.json");
     SoundMixerConfig config;
     config.library = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(events), {}));
@@ -63,7 +70,8 @@ int Render(const std::string& root, const std::string& filters, const std::strin
     const auto surfaces = MakeAcousticSurfaces(
         AcousticMaterialTable::LoadFile(root + "data/audio/acoustic_materials.json"));
 
-    BlockWorld world = MakeWorld();
+    const bool listening = route == "--listening";
+    BlockWorld world = MakeWorld(listening);
     AcousticSpatializerConfig space;
     space.steam.hrtf = filters;
     space.threaded = false;
@@ -79,10 +87,60 @@ int Render(const std::string& root, const std::string& filters, const std::strin
     sounds.SetHeadphones(true);
     WalkScript script;
     script.log = &std::cout;
+    if (!route.empty()) {
+        const auto& paths = sounds.Library().ClipPaths();
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            if (!sounds.Clips().Get(i)) {
+                std::cerr << "Missing or undecodable clip " << paths[i] << '\n';
+                return 1;
+            }
+        }
+    }
+    if (listening) {
+        script.listening = true;
+        script.walker = [](float t) {
+            auto at = Walker(t);
+            at.z += std::clamp(t - 174.0f, 0.0f, 36.0f) * 1.2f;
+            return at;
+        };
+        script.wind = [](float t) {
+            return Along(kWind, t) + std::clamp(t - 184.0f, 0.0f, 7.0f);
+        };
+    }
     Walk walk(sounds, materials, std::move(script));
     const float dt = static_cast<float>(kMixBlockFrames) / static_cast<float>(kMixSampleRate);
-    const auto samples =
-        RenderOffline(sounds, kSeconds, [&](double t) { walk.Frame(static_cast<float>(t), dt); });
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> times;
+    Clock::time_point start;
+    const auto finish = [&] {
+        const auto elapsed = Clock::now() - start;
+        times.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
+    };
+    const double duration = route == "--body" ? kComparisonSeconds
+                            : listening       ? kListeningSeconds
+                                              : kSeconds;
+    const auto samples = RenderOffline(sounds, duration, [&](double t) {
+        if (t > 0)
+            finish();
+        if (route == "--body")
+            walk.CompareBody(t);
+        else
+            walk.Frame(static_cast<float>(t), dt);
+        start = Clock::now();
+    });
+    finish();
+    std::ranges::sort(times);
+    const auto windows = WindowLoudness(samples, 2, 5 * kMixSampleRate, kMixSampleRate / 4);
+    TruePeakFilter left, right;
+    float peak = 0;
+    for (std::size_t i = 0; i + 1 < samples.size(); i += 2)
+        peak = std::max({peak, left.Process(samples[i]), right.Process(samples[i + 1])});
+    for (std::size_t i = 0; i < TruePeakFilter::kDelay; ++i)
+        peak = std::max({peak, left.Process(0), right.Process(0)});
+    std::cout << "# update and mix per block (us) median " << times[times.size() / 2] << " p99 "
+              << times[times.size() * 99 / 100] << " max " << times.back() << "\n# integrated LUFS "
+              << IntegratedLoudness(samples, 2) << " loudest 5s LUFS "
+              << *std::ranges::max_element(windows) << " dBTP " << GainToDb(peak) << '\n';
     for (const auto& name : walk.Gaps().MissingEvents())
         std::cout << "# missing event " << name << '\n';
     for (const auto& name : walk.Gaps().UnknownMaterials())
@@ -95,12 +153,14 @@ int Render(const std::string& root, const std::string& filters, const std::strin
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::cerr << "usage: soundscape_render <game root> <head filter file> <output.wav>\n";
+    const std::string_view route = argc == 5 ? argv[4] : "";
+    if (argc != 4 && route != "--listening" && route != "--body") {
+        std::cerr << "usage: soundscape_render <game root> <head filter file> <output.wav> "
+                     "[--listening|--body]\n";
         return 2;
     }
     try {
-        return Render(std::string(argv[1]) + "/", argv[2], argv[3]);
+        return Render(std::string(argv[1]) + "/", argv[2], argv[3], route);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -32,7 +32,8 @@ public:
     Update(world::GameSession& session,
            const luminumbra::body::BodyProfile& profile,
            const KitGroundDraws& parts,
-           float seconds = 0.0f);
+           float seconds = 0.0f,
+           std::span<const Audio::StructureSurface> structures = {});
     // Held items and flights. `own` is the body
     // behind the camera, or empty when the camera is elsewhere. `own_hand` is where the own
     // body's hand socket is when it is drawn with a model; the own item is held there and not in
@@ -56,6 +57,7 @@ private:
                       std::vector<Audio::WorldSound>& out);
     void Hear(world::GameSession& session,
               const KitGroundDraws& parts,
+              std::span<const Audio::StructureSurface> structures,
               std::vector<Audio::WorldSound>& out);
 
     Audio::CustodySounds m_custody;

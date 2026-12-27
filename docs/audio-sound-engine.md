@@ -43,17 +43,17 @@ footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
 
 | Source | Events | Follows |
 |---|---|---|
-| Player step, landing, jump | The surface's `footstep` or `impact` event, plus `step_walk`, `land_hard` and similar | Contact tick, speed, gait, wetness |
+| Player step, landing, jump | The surface's `footstep` or `impact` event, plus `step_walk`, `land_hard` and similar | Contact tick, speed, gait, stance, load and wetness |
 | Player slide | The surface's `scrape` event | Speed, while on the ground |
 | Climbing, ladder | `climb_move`, `ladder_move` | Speed |
-| Breath | `body_breath` | Stamina below half |
+| Breath | `body_breath` | Stamina and fatigue |
 | Animal step | The surface's `footstep` event, or `step_wade` | Each drawn foot that lands. Without feet in the model: speed and hip height |
-| Flying animal | `creature_wingbeat` | Distance flown, for a species whose gait profile is `flight` |
+| Flying animal | `creature_wingbeat` | Three-dimensional travel while airborne, including flight without a model |
 | Animal voice | `creature_<species>_call`, `creature_feed`, `creature_drink`, `creature_sleep` | The moment it starts to flee or hunt, eat, drink or sleep |
 | Ant nest | `creature_colony` | Food that reaches the nest |
 | Wind, rain | `wind_open`, `rain_open`, from five places around the listener | Weather; `cover` says how much roof there is |
 | Leaves, shore | `leaves_wind`, `shore_water` | Nearest tree and bank |
-| Wildlife | `birds_dawn`, `insects_night`, `frogs_night` | Sun height, rain, wind; a tree or a bank nearby |
+| Wildlife | `birds_dawn`, `insects_night`, `frogs_night` | Sun height, season, storm, rain, wind, nearby pursuit and the presence of trees or a bank |
 | Cave | `cave_drip` | More than 2 m of ground overhead; each drop has its own place and rhythm |
 | Place | `air_enclosed`, `air_underwater` | Openness, water above the ear |
 | Cave mouth, doorway | The same loops: `cover` lowers their highs and draws them towards the opening | Direction in which the surroundings are most open. `ShelterGlide` lets cover change by the metre walked, never at once |
@@ -62,26 +62,48 @@ footsteps on glass, crystal and ceramic, and scrapes of glass and ceramic.
 | Digging | The ground's `impact` event | Each cut the player makes |
 | Farming, raising ground | `farm_plant`, `farm_water`, `farm_fertilize`, `farm_harvest`, `terraform_place`, `water_rush` | Each action |
 | Placed kit prop | The `impact` event of the kit's `material_id` | The moment it comes to rest on the ground |
-| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder`, `fire_crackle`, `fire_pop` | Heat, fuel, embers, moisture, rain |
+| Fire | `fire_burn`, `fire_embers`, `fire_catch`, `fire_collapse`, `fire_douse`, `fire_smoulder`, `fire_crackle`, `fire_pop` | Heat, fuel, embers, moisture, local wind and rain |
 | Hearth | The fire events | `HearthFires` reads every hearth of the world each frame |
 | Other players | The player's own events | `HearOtherPlayers` collects their body states after each tick of a visited world |
-| Pick up, throw, equip, strike with other players | `item_pick_up`, `item_throw`, `item_equip`, `melee_swing_light`, `melee_hit` | The host's answer to the player's own request. Other players' actions are not heard |
+| Hand changes | `item_pick_up`, `item_throw`, `item_put_down` and the object's impact | Committed transfers, thrown landings and prop reports |
+| Equipment | `item_equip`, `item_unequip` | Receiving an item into the hand, putting on equipment or stowing it |
+| Weapon | `melee_swing_light`, `melee_swing_heavy`, hit, block, parry or guard break | Release, then only a resolved contact and its materials |
+| Loose prop | Impact on both materials, sliding and rolling, crack and break | Island contacts, wetness, mass, spin, relative velocity and damage reports |
+| Structure | Floor or face material, `structure_strain` | Intact boxes, weight at contact and wind across the piece |
 
-The names of player cues come from `BodySoundEvents.h`, with `_` in place of `.`. Surface
-events come from `data/common/physical_materials.json`. A surface without a material there
-makes no engine sound and is logged once as `Sound left out`. Every
-terrain surface has one; the values for grass, deepslate and lumin crystal are estimates.
+### Adding sounds
 
-Nothing asks for these yet, because the running game does not produce the event:
+`BodyActionSounds.cpp` binds typed actions to events. Give each new action an event or a
+reason for silence, including which other report owns it. The optional three entries in
+`levels` select a complete event for each technology level. Empty entries use the common
+event. Keep the same physical body layer in all three and give each mechanism one distinct
+voice. Aim for a real sound with a little extra presence. A caller without a technology
+selection uses level zero.
 
-| Sound | Waits for |
-|---|---|
-| Props that hit, scrape, roll or break | `PropIsland` contacts from live props (#2550). `PropAudio::Queue` is ready for them |
-| Pick up, put down, throw, land from body custody | `CustodySounds`, given `CustodyReport`; the game does not run `StepCustody` |
-| Weapon swing, hit, block, parry | `SwingSounds` and `ImpactSounds`; `StepMelee` is a test fixture |
-| Equip, unequip on the body | `EquipSound`, given an equip event. None is defined |
-| Steps on a kit floor | The material under the foot. Today the terrain below is used |
-| Wingbeats of a flying species | A flight state. No shipped species has the `flight` profile |
+The controller names gait, stance, water and traversal cues in `BodySoundEvents.cpp`.
+The sound engine replaces dots with underscores. Each step uses the body position at the
+contact tick and carries a foot index. Under a foot, the nearest matching top of an intact
+structure supplies the kit's material, or the stamped material without a kit. Digging
+invalidates the cache. Otherwise the terrain and surface water supply the contact.
+`data/common/physical_materials.json` binds each material to step, impact and scrape
+events. Unknown materials are reported once.
+
+Run `python3 -B tools/ci/check_sound_events.py` after changing the registry or actions.
+The check reads the controller and creature enums, bindings, species, material table
+and event file. `python3 -B tools/ci/test_check_sound_events.py` exercises its refusals.
+
+### Recordings still needed
+
+| Event or mechanism | Record | Current behavior |
+|---|---|---|
+| `structure_strain` | Short weight shifts and longer gust-driven joint movement, light and heavy, with separate timber flex and masonry grit | Two synthesized impacts, the second delayed |
+| Rolling | Seamless slow and fast rim passes over timber, stone, soil and metal, with separate seam knocks | The material scrape gets lower and softer as slip approaches zero |
+| Prop crack and break | Separate first fracture and final release for timber, fired clay, glass, metal, stone and fibrous shells | Existing material-based crack and release recipes |
+| `footstep_ceramic`, `footstep_glass`, `footstep_crystal` | Distinct sole strikes and lifts on each solid floor, dry and wet, light and heavy, multiple takes | Reported silence |
+| `scrape_ceramic`, `scrape_glass` | Continuous sliding over each surface with a clean loop, dry and wet | Reported silence |
+| `creature_drink` | Several short close water draws and swallows, separate from the water bed | Reported silence |
+| `creature_colony` | Short close cluster movement as a delivery reaches the nest | Reported silence |
+| `creature_unknown_call` | A brief neutral alert for an animal without an identified voice | Reported silence |
 
 ## Event file
 
@@ -176,8 +198,8 @@ thread does not allocate, lock or open files.
 ## Recordings
 
 The clips are files of the game's sound pack, under `game-assets/sounds/<version>/`, like the
-other content packs in [game assets](game-assets.md). Git holds no audio. Without the pack
-the world is silent and the log says so.
+other content packs in [game assets](game-assets.md). Git holds no audio. The pack supplies the recorded layers.
+Synthesized layers can play independently.
 
 `data/audio/sound_sources.json` lists every clip with its SHA-256, the cuts and treatment,
 and the author, address, licence and SHA-256 of each source recording. Only CC0 recordings
@@ -189,6 +211,11 @@ each clip by its measured loudness, so clips of one event sound equally loud.
 
 `soundscape_render <game root> <head filter file> <output.wav>` renders a scripted walk
 through the same request functions, mixer and spatializer the game uses, without a device.
+Append `--listening` to include a carried light in the cave and a walk through a village.
+Use `--body` for six controlled examples of steps and breathing, six seconds each.
+Both options require all listed clips to decode. The renderer reports update and mix time
+per block, integrated loudness, the loudest five seconds and true peak. Keep the log
+separate from the audio during blind listening.
 
 ## Placement
 

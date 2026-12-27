@@ -6,6 +6,7 @@
 // world, so it is right for two players at one chest.
 
 #include "luminumbra_client/ui/ContainerPage.h"
+#include "luminumbra_common/core/CommandRegistry.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/WorldContainers.h"
 
@@ -51,13 +52,35 @@ struct ContainerHands {
     double pause = 0.0;
 };
 
+// Pack commands of the local player's own world run on the next tick, so the sound of one
+// follows its result and not the asking: a refused move stays silent.
+class PackSounds {
+public:
+    void Expect(std::string command, world::SessionActionKind kind);
+    // Tells `heard` the kind of every waiting command that worked in `results`, the frame's
+    // batch (CommandResultFeed). It never takes results from the session itself.
+    void Settle(std::span<const Commands::HistoryEntry> results,
+                const std::function<void(world::SessionActionKind)>& heard);
+    void Clear() {
+        m_waiting.clear();
+    }
+    [[nodiscard]] std::size_t waiting() const {
+        return m_waiting.size();
+    }
+
+private:
+    // The oldest are forgotten: a command the session never answers must not pile up.
+    static constexpr std::size_t kMaxWaiting = 32;
+    std::deque<std::pair<std::string, world::SessionActionKind>> m_waiting;
+};
+
 // The local player's: straight into a world of their own, or asked of the host of a visited one.
-// A refusal in their own world is shown by `ui`; a host's arrives as a visit answer. `heard` is
-// told what the player did with the pack in their own world.
+// A refusal in their own world is shown by `ui`; a host's arrives as a visit answer. `sounds`
+// is told what the player asks of the pack in their own world.
 [[nodiscard]] ContainerHands LocalContainerHands(world::GameSession& session,
                                                  VisitClient* visit,
                                                  RmlUiManager* ui,
-                                                 std::function<void(world::PackAct)> heard = {});
+                                                 PackSounds* sounds = nullptr);
 
 // The container in reach that the player faces, or null.
 [[nodiscard]] const world::PlacedContainer*

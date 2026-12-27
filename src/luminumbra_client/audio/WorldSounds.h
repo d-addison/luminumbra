@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -58,6 +59,7 @@ struct WorldSound {
 struct GroundSurface {
     std::string_view material; // See GroundMaterialId.
     float wetness = 0.0f;
+    bool structure = false;
 };
 
 // Names nothing could play for. Each name is reported once.
@@ -106,7 +108,8 @@ bool SendWorldSound(SoundMixer* sounds,
 // Wading replaces the ground. `at` is the contact in metres.
 [[nodiscard]] std::vector<WorldSound> BodyEventSounds(const luminumbra::body::BodySoundEvent& event,
                                                       const GroundSurface& ground,
-                                                      const glm::vec3& at);
+                                                      const glm::vec3& at,
+                                                      float load_kg = 0.0f);
 // A correction took the event back.
 void RejectBodyEvent(SoundMixer& sounds, const luminumbra::body::BodySoundId& id);
 
@@ -132,6 +135,31 @@ struct WeatherHeard {
     glm::vec2 wind_mps{0.0f};
     float precipitation = 0.0f;
     bool snow = false;
+    float storm = 0.0f;
+};
+
+// One intact solid in world metres. Bounds are those of the stamped collision, even
+// when a kit changes the material or the renderer switches detail.
+struct StructureSurface {
+    std::uint64_t key = 0;
+    glm::vec3 low{}, high{};
+    std::string material;
+};
+
+// A supporting top for a foot, or any face for a weapon or prop.
+[[nodiscard]] const StructureSurface*
+StructureAt(std::span<const StructureSurface> surfaces, const glm::vec3& at, bool floor);
+
+class StructureSounds {
+public:
+    [[nodiscard]] std::vector<WorldSound> Wind(std::span<const StructureSurface> surfaces,
+                                               const glm::vec3& listener,
+                                               const WeatherHeard& weather,
+                                               std::uint64_t tick);
+    [[nodiscard]] static WorldSound Load(const WorldSound& contact);
+
+private:
+    std::map<std::uint64_t, std::uint64_t> m_next;
 };
 
 struct ListenerPlace {
@@ -196,6 +224,10 @@ struct FireSource {
     float moisture = 0.0f;
     float embers = 0.0f;
     float heat = 0.0f; // Of the flame, or of an object that has not caught yet.
+    float wind_mps = 0.0f; // At the fire, independent of shelter around the listener.
+    // The reporter measured rain, shelter and wind at this fire: `moisture` and `wind_mps`
+    // already hold them and nobody samples the weather for it again.
+    bool weathered = false;
 };
 
 // Follows objects that can burn. An object first seen burning is heard burning,
@@ -204,6 +236,16 @@ class FireSounds {
 public:
     static constexpr float kRangeM = 60.0f;
     static constexpr std::size_t kMaxFires = 12;
+    // Whether a source burns, glows or is hot enough to be heard at all.
+    [[nodiscard]] static bool Lit(const FireSource& source);
+    // The indices of the sources Frame would sound: the nearest lit ones in range, nearest first.
+    // Callers that need weather for each fire ask for it of these only.
+    [[nodiscard]] static std::vector<std::size_t> Nearest(std::span<const FireSource> sources,
+                                                          const glm::vec3& listener);
+    // The indices of the sources in range whose phase differs from the last Frame: the ones
+    // that give a one-shot (catch, douse, collapse) this frame, lit or not. Call before Frame.
+    [[nodiscard]] std::vector<std::size_t> Changing(std::span<const FireSource> sources,
+                                                    const glm::vec3& listener) const;
     // All sources in range this frame; keeps the nearest fires.
     [[nodiscard]] std::vector<WorldSound>
     Frame(std::span<const FireSource> sources, const glm::vec3& listener, float precipitation);
@@ -221,6 +263,31 @@ private:
     std::map<std::uint64_t, FirePhase> m_seen;
     std::map<std::uint64_t, double> m_next_snap; // By fire, on m_clock.
     double m_clock = 0.0;
+};
+
+// How much of the sky is open above each fire, measured by the host with a few world rays. A
+// fire is measured again once a second and no more than kMeasuresPerFrame in one frame, so the
+// rays of many fires spread over frames and a fire does not cost rays every frame.
+class FireShelter {
+public:
+    static constexpr float kRefreshS = 1.0f;
+    static constexpr std::size_t kMeasuresPerFrame = 4;
+    // The frame's first call. Fires nobody asked about for a while are forgotten.
+    void BeginFrame(float dt);
+    // The shelter of a fire in 0..1. `measure` runs only when the fire has none or its value
+    // is old, and the frame has a measure left; otherwise the last value, or `fallback` for a
+    // fire never measured.
+    [[nodiscard]] float
+    At(std::uint64_t key, float fallback, const std::function<float()>& measure);
+
+private:
+    struct Entry {
+        float shelter = 0.0f;
+        float age_s = 0.0f;
+    };
+    static constexpr float kForgetS = 10.0f;
+    std::map<std::uint64_t, Entry> m_fires;
+    std::size_t m_measured = 0;
 };
 
 // --- Animals ----------------------------------------------------------------
@@ -288,6 +355,7 @@ private:
         AnimalDoing doing = AnimalDoing::Quiet;
         std::optional<std::uint64_t> warning_tick{};
         bool walking = false;
+        bool flying = false;
     };
     std::map<std::uint64_t, Seen> m_seen;
 };
@@ -364,9 +432,12 @@ struct WorldSoundState {
     BodyMotionSounds motion;
     ShelterGlide shelter;
     FireSounds fire;
+    FireShelter fireShelter;
+    StructureSounds structures;
     AnimalSounds animals;
     ColonySounds colonies;
     WeatherHeard weather;
+    bool danger = false;
     std::optional<TreeHeard> tree;
     std::optional<glm::vec3> shore;
     // Fires that are not burning objects of the registry, such as a camp fire. Hand in

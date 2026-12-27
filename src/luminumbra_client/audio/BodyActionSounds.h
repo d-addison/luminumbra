@@ -8,8 +8,11 @@
 
 #include <functional>
 #include <map>
+#include <variant>
 
 namespace luminumbra::body {
+enum class Strike : std::uint8_t;
+enum class Defense : std::uint8_t;
 struct BodyKey;
 struct BodyImpact;
 struct CarryGraph;
@@ -18,10 +21,22 @@ struct MeleeState;
 } // namespace luminumbra::body
 
 namespace Luminumbra::world {
+enum class PropHandling : std::uint8_t;
+enum class SessionActionKind : std::uint8_t;
 struct PropHandsReport;
 }
 
 namespace Luminumbra::Client::Audio {
+
+// One lookup for committed actions, whichever controller produced them. Null means that
+// another source (e.g. a material contact) owns the sound or the action is unknown.
+using ActionSource = std::variant<world::SessionActionKind,
+                                  world::PropHandling,
+                                  luminumbra::body::Strike,
+                                  luminumbra::body::Defense,
+                                  AnimalMovement,
+                                  AnimalDoing>;
+[[nodiscard]] const char* ActionCue(ActionSource source, unsigned technology = 0);
 
 // The physical material ID of an object, or empty when nobody knows it.
 using ObjectMaterial = std::function<std::string(const luminumbra::body::BodyKey&)>;
@@ -62,7 +77,7 @@ struct ImpactMaterials {
 [[nodiscard]] std::vector<WorldSound> ImpactSounds(const luminumbra::body::BodyImpact& impact,
                                                    const ImpactMaterials& materials);
 
-// Equipment has no simulation event yet. Whoever changes it reports it here.
+// A confirmed change of the item readied in a hand.
 struct EquipChange {
     std::uint64_t owner = 0;
     std::uint64_t tick = 0;

@@ -875,6 +875,33 @@ TEST_F(WildlifePresentation, EachAnimalHasOneSourceOfSteps) {
     EXPECT_TRUE(AnimalsHeard(registry, species, partial, Vec3(500.0f, 0.0f, 0.0f)).empty());
 }
 
+TEST_F(WildlifePresentation, FlightWithoutAModelBeatsWingsAndLandsWithoutAnExtraStep) {
+    using namespace Luminumbra::Client::Audio;
+    const auto entity = AddCreature();
+    WildlifeLibrary empty;
+    auto& flight = registry.get_or_emplace<C::CreatureFlightComponent>(entity);
+    auto& at = registry.get<C::TransformComponent>(entity).position;
+    at = Vec3(0.0f);
+    AnimalSounds history;
+    const auto advance = [&] {
+        const auto heard = AnimalsHeard(registry, species, empty, Vec3(0.0f));
+        return history.Frame(heard, Vec3(0.0f), 0.1f);
+    };
+    EXPECT_TRUE(advance().sounds.empty());
+    flight.mode = C::CreatureFlightMode::TakingOff;
+    at.y += 3.1f;
+    const auto up = advance();
+    EXPECT_TRUE(up.steps.empty());
+    ASSERT_EQ(up.sounds.size(), 1u);
+    EXPECT_EQ(up.sounds.front().event, "creature_wingbeat");
+    EXPECT_EQ(up.sounds.front().state.position, at);
+    flight.mode = C::CreatureFlightMode::Grounded;
+    at.y = 0.0f;
+    const auto down = advance();
+    EXPECT_TRUE(down.sounds.empty());
+    EXPECT_TRUE(down.steps.empty());
+}
+
 TEST_F(WildlifePresentation, AnAnimalSoundsLikeDrinkingOnlyAtTheWater) {
     using Doing = Luminumbra::Client::Audio::AnimalDoing;
     const TableRoot root(TableText());

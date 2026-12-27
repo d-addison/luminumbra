@@ -133,6 +133,7 @@ struct CombatTake {
     std::uint64_t object = 0;
     std::uint32_t sequence = 0;
     bool waiting = false;
+    bool received = false; // From storage or another giver, rather than a reach.
 };
 
 struct CombatCarry {

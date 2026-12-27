@@ -14,14 +14,17 @@
 #include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/ForagingComponents.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WeatherSystem.h"
+#include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/GameSession.h"
 #include "player/BodySounds.h"
 #include "rendering/Camera.h"
 #include "rendering/Canopy.h"
 #include "rendering/LiquidBody.h"
 #include "rendering/RenderPipeline.h"
+#include "rendering/TimeOfDayModel.h"
 #include "rendering/WeatherRenderBridge.h"
 #include "rendering/passes/FoliagePass.h"
 
@@ -96,6 +99,7 @@ struct SurfaceStep {
     bool wet;
     float depth_m; // Of the water over the surface.
     bool buried;   // Well below the terrain surface, so out of the rain.
+    bool structure = false;
 };
 
 // Deeper water than this is splashed through instead of stepped on.
@@ -122,11 +126,24 @@ SurfaceStep StepOn(const Luminumbra::Systems::SHIELD_WorldSystem& world, const g
             buried};
 }
 
+SurfaceStep OnFloor(SurfaceStep step, const WorldKits& kits, const glm::vec3& point) {
+    if (const auto* floor = Audio::StructureAt(kits.Surfaces(), point, true)) {
+        if (step.wet) {
+            step.depth_m = std::max(0.0f, step.contact.y + step.depth_m - floor->high.y);
+            step.wet = step.depth_m > 0.0f;
+        }
+        step.material = floor->material;
+        step.structure = true;
+        step.event = nullptr;
+    }
+    return step;
+}
+
 // Rain wets open ground. `openness` is how much sky the place sees.
 Audio::GroundSurface
 GroundOf(const SurfaceStep& step, const Audio::WeatherHeard& weather, float openness) {
     const float rain = weather.snow || step.buried ? 0.0f : weather.precipitation * openness;
-    return {step.material, step.wet ? 1.0f : rain};
+    return {step.material, step.wet ? 1.0f : rain, step.structure};
 }
 
 glm::vec3 Metres(const std::array<std::int64_t, 3>& mm) {
@@ -135,34 +152,69 @@ glm::vec3 Metres(const std::array<std::int64_t, 3>& mm) {
             static_cast<float>(static_cast<double>(mm[2]) / 1000.0)};
 }
 
+// A host can supply aggregate loads. Otherwise read the actual hand and pack at
+// the contact, without changing resources or predicting the next inventory update.
+float CarriedKg(const world::GameSession& session, const luminumbra::body::BodyKey& key) {
+    luminumbra::body::BodyLoad load;
+    for (const auto& body : session.BodyParticipants())
+        if (body.key == key) {
+            load = body.load;
+            break;
+        }
+    float grams = static_cast<float>(load.gear_g) + static_cast<float>(load.inventory_g) +
+                  static_cast<float>(load.supported_g);
+    if (const auto* items = session.Items()) {
+        if (!load.supported_g)
+            if (const auto* held = session.HeldItemOf(key))
+                if (const auto* item = items->FindByType(held->type))
+                    grams += static_cast<float>(item->mass_g);
+        if (!load.inventory_g && session.Packs()) {
+            for (const auto& pack : session.Packs()->All()) {
+                if (pack.body != key.id)
+                    continue;
+                for (const auto& stack : pack.store.slots)
+                    if (const auto* item = items->FindByContainerId(stack.item_id))
+                        grams += static_cast<float>(item->mass_g) * static_cast<float>(stack.count);
+            }
+        }
+    }
+    return grams / 1000.0f;
+}
+
 // The sounds of one or more bodies. The body controller decides when a foot or the whole
 // body strikes the ground and when an action starts; this only names the surface under it.
 // True when something struck a surface.
 bool PlayBodies(FrameAudioState& audio,
                 IAudioManager& audioManager,
                 const Luminumbra::Systems::SHIELD_WorldSystem& world,
+                const WorldKits& kits,
+                const world::GameSession& session,
                 const std::vector<luminumbra::body::BodySoundEvent>& events,
                 std::span<const luminumbra::body::BodyState> present,
                 float openness) {
     bool struck = false;
     for (const auto& event : events) {
         const glm::vec3 fp = Metres(event.position_mm);
-        const auto step = StepOn(world, fp);
+        const auto step = OnFloor(StepOn(world, fp), kits, fp);
         const auto ground = GroundOf(step, audio.world.weather, openness);
-        const auto requests = Audio::BodyEventSounds(event, ground, fp);
+        const float kg = StrikesSurface(event) ? CarriedKg(session, event.id.key) : 0.0f;
+        const auto requests = Audio::BodyEventSounds(event, ground, fp, kg);
         // The first request of a strike is the contact itself, on ground or in water.
         bool heard = false;
         for (std::size_t i = 0; i < requests.size(); ++i)
             heard = (Send(audio, audioManager, requests[i]) && i == 0) || heard;
         if (!StrikesSurface(event))
             continue;
+        if (ground.structure && !requests.empty() &&
+            requests.front().contact == Audio::SurfaceContact::Footstep)
+            Send(audio, audioManager, Audio::StructureSounds::Load(requests.front()));
         if (!heard && step.event)
             audioManager.PlayOneShot(step.event, fp);
         struck = true;
     }
     for (const auto& body : present) {
         const glm::vec3 at = Metres(body.position_mm);
-        const auto ground = GroundOf(StepOn(world, at), audio.world.weather, openness);
+        const auto ground = ContactGround(world, kits, at, audio.world.weather, openness);
         for (const auto& sound : audio.world.motion.Frame(body, ground, at))
             Send(audio, audioManager, sound);
     }
@@ -189,6 +241,8 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
     if (PlayBodies(audio,
                    *audioManager,
                    world,
+                   app.kits,
+                   *gameSession,
                    player.play,
                    body ? std::span(body, 1) : std::span<const luminumbra::body::BodyState>{},
                    openness))
@@ -198,7 +252,14 @@ void UpdatePlayerFootsteps(ClientAppContext& app,
         if (auto* sounds = audioManager->Sounds())
             for (const auto& id : others.events.fade)
                 Audio::RejectBodyEvent(*sounds, id);
-        PlayBodies(audio, *audioManager, world, others.events.play, others.present, openness);
+        PlayBodies(audio,
+                   *audioManager,
+                   world,
+                   app.kits,
+                   *gameSession,
+                   others.events.play,
+                   others.present,
+                   openness);
     }
 }
 
@@ -239,7 +300,8 @@ void UpdateListenerWeather(EnvironmentalAudioSystem& environment,
     const auto local = Rendering::WeatherBridge::LocalSample(weather->SampleAt(listener), biome);
     heard = {.wind_mps = {local.wind.x, local.wind.y},
              .precipitation = local.precip_intensity,
-             .snow = local.category == Systems::WeatherCategory::Snow};
+             .snow = local.category == Systems::WeatherCategory::Snow,
+             .storm = local.storm_intensity};
     environment.UpdateAtmosphere(
         {local.wind.x, 0.f, local.wind.y}, local.precip_intensity, local.storm_intensity);
 }
@@ -381,20 +443,55 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
              .underwater = underwater,
              .underground = world && pc.y + kCaveDepthM < world->GetTerrainHeightAt(pc.x, pc.z),
              .sun_height = -renderPipeline.sun_direction().y,
-             .weather = audio.world.weather},
+             .weather = audio.world.weather,
+             .season = Rendering::ComputeSeason(gameSession->GetWorldClock()).wave,
+             .danger = audio.world.danger},
             deltaTime);
         if (scripted) {
             if (poll)
                 audio.envTimer = 0.f;
             return;
         }
-        const float rainOnFire =
-            audio.world.weather.snow ? 0.0f : audio.world.weather.precipitation * openness;
-        for (const auto& sound : audio.world.fire.Frame(
-                 FiresNear(gameSession->GetRegistry(), pc, std::move(reportedFires)),
-                 pc,
-                 rainOnFire,
-                 deltaTime))
+        for (const auto& sound : audio.world.structures.Wind(app.kits.Surfaces(),
+                                                             pc,
+                                                             audio.world.weather,
+                                                             gameSession->GetSimulationTickCount()))
+            Send(audio, *audioManager, sound);
+        auto fires = FiresNear(gameSession->GetRegistry(), pc, std::move(reportedFires));
+        // Only the fires that make a sound this frame need weather, each as sheltered at the
+        // fire itself: the nearest that burn, and any whose one-shot (catch, douse, collapse)
+        // sounds now, however far down the order it is. Fires whose reporter already measured
+        // it keep that. The shelter is measured with world rays at most a few times a frame,
+        // each fire about once a second.
+        audio.world.fireShelter.BeginFrame(deltaTime);
+        if (rain) {
+            const auto* physics = gameSession->GetPhysicsSystem();
+            auto sounding = Audio::FireSounds::Nearest(fires, pc);
+            for (const auto index : audio.world.fire.Changing(fires, pc))
+                if (std::ranges::find(sounding, index) == sounding.end())
+                    sounding.push_back(index);
+            for (const auto index : sounding) {
+                auto& fire = fires[index];
+                if (fire.weathered)
+                    continue;
+                const auto local = rain->SampleAt(fire.position);
+                fire.wind_mps = glm::length(local.wind);
+                if (local.category == Systems::WeatherCategory::Snow)
+                    continue;
+                const float shelter =
+                    physics ? audio.world.fireShelter.At(
+                                  fire.key,
+                                  openness,
+                                  [&] {
+                                      return static_cast<float>(physics->sky_open_milli(
+                                                 fire.position + glm::vec3(0.0f, 0.5f, 0.0f))) /
+                                             1000.0f;
+                                  })
+                            : openness;
+                fire.moisture = std::max(fire.moisture, local.precip_intensity * shelter);
+            }
+        }
+        for (const auto& sound : audio.world.fire.Frame(fires, pc, 0.0f, deltaTime))
             Send(audio, *audioManager, sound);
         audio.hum.update(
             *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);
@@ -404,8 +501,12 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         if (sounds)
             Audio::UseKnownVoices(&sounds->Library(), heard);
         const auto animals = voices.Update(heard, pc, deltaTime, [&] {
-            if (world)
+            if (world) {
+                audio.soundscape.activity =
+                    audio.world.danger ? 0.0f
+                                       : std::clamp(1.0f - audio.world.weather.storm, 0.0f, 1.0f);
                 envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
+            }
         });
         if (world) {
             const auto& table = world->biome_table();
@@ -494,6 +595,12 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 HeardFootfalls(std::exchange(dressing.wildlifeContacts, {}),
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
+            // The next frame's incidental calls yield to nearby pursuit or flight.
+            audio.world.danger = std::ranges::any_of(heard, [&](const auto& animal) {
+                return (animal.doing == Audio::AnimalDoing::Hunting ||
+                        animal.doing == Audio::AnimalDoing::Fleeing) &&
+                       glm::distance(animal.position, pc) <= Audio::AnimalSounds::kStepRangeM;
+            });
             for (const auto& at : animals.steps)
                 dressing.wildlifeFootfalls.push_back({std::string(kSurfaceSound), at});
             for (const auto& footfall : dressing.wildlifeFootfalls) {
@@ -502,7 +609,10 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 if (footfall.event == kSurfaceSound) {
                     if (!world)
                         continue;
-                    const auto step = StepOn(*world, footfall.position + glm::vec3(0.f, .5f, 0.f));
+                    const auto step =
+                        OnFloor(StepOn(*world, footfall.position + glm::vec3(0.f, .5f, 0.f)),
+                                app.kits,
+                                footfall.position);
                     sound = Audio::AnimalStep(GroundOf(step, audio.world.weather, openness),
                                               step.depth_m > kPawDepthM,
                                               footfall.position);
@@ -555,6 +665,14 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
 }
 
 } // namespace
+
+Audio::GroundSurface ContactGround(const Systems::SHIELD_WorldSystem& world,
+                                   const WorldKits& kits,
+                                   const glm::vec3& point,
+                                   const Audio::WeatherHeard& weather,
+                                   float openness) {
+    return GroundOf(OnFloor(StepOn(world, point), kits, point), weather, openness);
+}
 
 void UpdateFrameAudio(ClientAppContext& app,
                       FrameAudioState& audio,

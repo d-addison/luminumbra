@@ -398,7 +398,7 @@ void LiveCombat::Receive(Fighter& a) {
         !CanCarry(*a.profile, a.actions->biped.input.load, kItemMassG))
         return;
     // No key was pressed for it, so it counts as the oldest press there is.
-    static_cast<void>(Acquire(a, {a.key, gift->object, kHeldBeforeFirstPress}));
+    static_cast<void>(Acquire(a, {a.key, gift->object, kHeldBeforeFirstPress, false, true}));
 }
 
 LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {

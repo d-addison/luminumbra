@@ -3,11 +3,13 @@
 
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_client/app/CommandResultFeed.h"
 #include "luminumbra_client/app/ContainerDraws.h"
 #include "luminumbra_client/app/ContainerUse.h"
 #include "luminumbra_client/app/KitBrowser.h"
 #include "luminumbra_client/app/StandInShapes.h"
 #include "luminumbra_client/audio/WorldSounds.h"
+#include "luminumbra_client/debug/DeveloperConsole.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -17,6 +19,7 @@
 
 #include <algorithm>
 #include <map>
+#include <span>
 #include <variant>
 
 namespace {
@@ -330,6 +333,106 @@ TEST_F(ContainerUseTest, ThePackOpensWithoutAChestAndFeedsThePlayer) {
     EXPECT_TRUE(asked.empty()) << "there is no lid";
     EXPECT_EQ(screen.shown(), 0u);
     EXPECT_FALSE(screen.OpenPack(Hands(0))) << "nobody";
+}
+
+TEST_F(ContainerUseTest, APackMoveSoundsWhenTheWorldDidItAndNotWhenItRefusedIt) {
+    ASSERT_TRUE(OtherLeaves());
+    ASSERT_TRUE(Wait(2));
+    const auto* traits = Shipped()->ContainerTraits().Find("log");
+    ASSERT_NE(traits, nullptr);
+    auto pack = session->Packs()->Of(1);
+    pack.slots[0] = {"log", traits->max_stack};
+    pack.slots[1] = {"log", traits->max_stack};
+    pack.slots[2] = {"stone", 1};
+    ASSERT_TRUE(session->Packs()->Set(1, pack));
+
+    PackSounds sounds;
+    auto own = LocalContainerHands(*session, nullptr, nullptr, &sounds);
+    std::vector<SessionActionKind> heard;
+    // As the frame does it: one drain, then the reader.
+    CommandResultFeed feed;
+    const auto settle = [&] {
+        feed.BeginFrame();
+        feed.Drain(*session);
+        sounds.Settle(feed.Results(), [&](SessionActionKind kind) { heard.push_back(kind); });
+    };
+    // The command is only queued when it is asked. Nothing is heard before its tick.
+    own.pack({.act = PackAct::Arrange, .slot = 0, .to = 1, .item = ContainerItemTag("log")});
+    EXPECT_EQ(sounds.waiting(), 1u);
+    settle();
+    EXPECT_TRUE(heard.empty());
+    // Onto a full stack of the same kind there is no room: refused, so silent.
+    ASSERT_TRUE(Wait(2));
+    settle();
+    EXPECT_TRUE(heard.empty());
+    EXPECT_EQ(sounds.waiting(), 0u);
+    EXPECT_EQ(session->Packs()->Of(1).slots[0].count, traits->max_stack);
+
+    own.pack({.act = PackAct::Arrange, .slot = 2, .to = 5, .item = ContainerItemTag("stone")});
+    ASSERT_TRUE(Wait(2));
+    settle();
+    EXPECT_EQ(heard, std::vector{SessionActionKind::ArrangePack});
+    EXPECT_EQ(session->Packs()->Of(1).slots[5].item_id, "stone");
+    EXPECT_EQ(sounds.waiting(), 0u);
+}
+
+// The fault was in the frame: the developer console took the session's results first, so the
+// pack sounds never saw them. Every reader of a frame must see the same batch, in any order.
+TEST_F(ContainerUseTest, EveryReaderOfAFramesCommandResultsSeesTheSameBatchInAnyOrder) {
+    ASSERT_TRUE(OtherLeaves());
+    ASSERT_TRUE(Wait(2));
+    auto pack = session->Packs()->Of(1);
+    pack.slots[2] = {"stone", 1};
+    ASSERT_TRUE(session->Packs()->Set(1, pack));
+
+    for (const bool console_first : {true, false}) {
+        SCOPED_TRACE(console_first ? "console first" : "pack sounds first");
+        const int from = console_first ? 2 : 5;
+        const int to = console_first ? 5 : 2;
+        PackSounds sounds;
+        auto own = LocalContainerHands(*session, nullptr, nullptr, &sounds);
+        own.pack({.act = PackAct::Arrange,
+                  .slot = static_cast<std::uint32_t>(from),
+                  .to = static_cast<std::uint32_t>(to),
+                  .item = ContainerItemTag("stone")});
+        ASSERT_TRUE(Wait(2));
+
+        Luminumbra::Client::Debug::DeveloperConsole console;
+        std::vector<SessionActionKind> heard;
+        const auto hear = [&](SessionActionKind kind) {
+            heard.push_back(kind);
+        };
+        const auto report = [&](std::span<const Luminumbra::Commands::HistoryEntry> results) {
+            console.ReportSessionResults(results);
+        };
+        const auto console_lines = [&] {
+            std::size_t lines = 0;
+            for (const auto& record : console.Log()->Snapshot())
+                lines += record.message.find("pack.use") != std::string::npos;
+            return lines;
+        };
+
+        CommandResultFeed feed;
+        feed.BeginFrame();
+        feed.Drain(*session);
+        EXPECT_TRUE(session->TakeCommandResults().empty())
+            << "the frame's drain is the only one: nothing is left to take";
+        if (console_first) {
+            report(feed.Results());
+            sounds.Settle(feed.Results(), hear);
+        } else {
+            sounds.Settle(feed.Results(), hear);
+            report(feed.Results());
+        }
+        EXPECT_EQ(heard, std::vector{SessionActionKind::ArrangePack});
+        EXPECT_EQ(sounds.waiting(), 0u);
+        EXPECT_EQ(console_lines(), 1u);
+        EXPECT_EQ(session->Packs()->Of(1).slots[to].item_id, "stone");
+
+        // The next frame does not read this batch again.
+        feed.BeginFrame();
+        EXPECT_TRUE(feed.Results().empty());
+    }
 }
 
 TEST_F(ContainerUseTest, AHostHearsOneRequestAtATime) {

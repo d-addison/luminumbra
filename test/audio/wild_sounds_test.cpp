@@ -72,6 +72,21 @@ TEST(WildSounds, StormCavesWaterAndBareGroundAreSilent) {
     EXPECT_TRUE(WildlifeSounds(place).empty());
 }
 
+TEST(WildSounds, WinterPursuitAndAnApproachingStormQuietTheNight) {
+    WildPlace night{.sun_height = -0.5f, .tree = kTree, .shore = kTree};
+    ASSERT_FALSE(WildlifeSounds(night).empty());
+    night.season = -1;
+    EXPECT_TRUE(WildlifeSounds(night).empty());
+    night.season = 1;
+    night.danger = true;
+    EXPECT_TRUE(WildlifeSounds(night).empty());
+    night.danger = false;
+    night.weather.storm = 0.9f;
+    EXPECT_TRUE(WildlifeSounds(night).empty());
+    night.weather.storm = 0;
+    EXPECT_FALSE(WildlifeSounds(night).empty());
+}
+
 TEST(WildSounds, DripsFallAtFixedPlacesUnevenly) {
     CaveDrips drips;
     WildPlace cave{.listener = {1.0f, -20.0f, 1.0f}, .openness = 0.05f, .underground = true};
@@ -158,6 +173,37 @@ TEST(PropIslandSounds, AFallingCrateStrikesTheFloorOnce) {
     EXPECT_TRUE(props.Drags().empty());
 }
 
+TEST(PropIslandSounds, EachIslandHitsTheActualWetFloorAtTheContact) {
+    PropIslandSounds props;
+    const auto hit = [&](std::uint64_t serial) {
+        return props.Step(
+            Yard(),
+            Touch(0, 7, true),
+            {10, 5, 0},
+            All({0, -4, 0}),
+            All({0, 0, 0}),
+            [](const glm::vec3& at) {
+                EXPECT_EQ(at, glm::vec3(11, 5, 2));
+                return GroundSurface{"sand", 0.75f, true};
+            },
+            serial);
+    };
+    const auto first = hit(1);
+    const auto again = hit(2);
+    ASSERT_EQ(first.size(), 3u);
+    ASSERT_EQ(again.size(), first.size());
+    EXPECT_NE(first.front().event_id, again.front().event_id);
+    EXPECT_EQ(first.back().event, "structure_strain");
+    std::set<std::string> materials;
+    for (const auto& sound : first) {
+        EXPECT_FLOAT_EQ(sound.state.parameters[static_cast<std::size_t>(SoundParameter::Wetness)],
+                        0.75f);
+        if (sound.contact == SurfaceContact::Impact)
+            materials.insert(sound.material);
+    }
+    EXPECT_EQ(materials, (std::set<std::string>{"sand", "wood"}));
+}
+
 TEST(PropIslandSounds, ABoulderSoundsLikeItself) {
     auto scene = Yard();
     scene.floor_material_id = "soil";
@@ -192,6 +238,29 @@ TEST(PropIslandSounds, RestingIsSilentAndDraggingLasts) {
     static_cast<void>(props.Step(Yard(), Touch(0, 7, false), {}, pulled, pulled));
     EXPECT_EQ(props.Drags()[0].sustain, key);
     static_cast<void>(props.Step(Yard(), Touch(0, 7, false), {}, still, still));
+    EXPECT_TRUE(props.Drags().empty());
+}
+
+TEST(PropIslandSounds, ASlidingContactRollsThenComesToRest) {
+    auto scene = Yard();
+    auto& prop = scene.bodies.front();
+    prop.position = {1, 1, 2};
+    const auto contact = Touch(0, prop.id, false);
+    const auto moving = All({2, 0, 0});
+    PropIslandSounds props;
+    EXPECT_TRUE(props.Step(scene, contact, {}, moving, moving).empty());
+    ASSERT_EQ(props.Drags().size(), 1u);
+    const auto slide = props.Drags().front();
+    prop.spin = {0, 0, -2};
+    EXPECT_TRUE(props.Step(scene, contact, {}, moving, moving).empty());
+    ASSERT_EQ(props.Drags().size(), 1u);
+    const auto roll = props.Drags().front();
+    EXPECT_NE(roll.sustain, 0u);
+    EXPECT_EQ(roll.sustain, slide.sustain);
+    EXPECT_LT(roll.state.pitch, slide.state.pitch);
+    EXPECT_LT(roll.state.gain_db, slide.state.gain_db);
+    prop.spin = {};
+    EXPECT_TRUE(props.Step(scene, contact, {}, moving, All({0, 0, 0})).empty());
     EXPECT_TRUE(props.Drags().empty());
 }
 

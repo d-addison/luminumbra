@@ -2,6 +2,7 @@
 
 #include "app/InstalledPack.h"
 #include "app/WorldContentKit.h"
+#include "audio/WorldSounds.h"
 #include "luminumbra_common/world/RockField.h"
 #include "luminumbra_common/world/SceneSolids.h"
 #include "rendering/Canopy.h"
@@ -57,7 +58,11 @@ struct WorldKitContent {
     World::RockShapes rockShapes;  // Collision of `rocks`, in the same order.
     World::RockShapes trunkShapes; // Collision of `trees`, in the same order.
     // Structure type and piece name, such as {"ruin", "ruin_wall"}, to its model.
-    std::map<std::pair<std::string, std::string>, Model> structures;
+    struct Structure {
+        Model model;
+        std::string material;
+    };
+    std::map<std::pair<std::string, std::string>, Structure> structures;
     std::shared_ptr<const CaveSet> caves; // Null: the engine's own cave parts.
     // Part id of a loose prop to its model. PropPieceModel names the models of its pieces.
     std::map<std::string, Model> props;
@@ -121,6 +126,10 @@ public:
     // stone keeps its collision and stays minable: a piece shows its stone once dug into.
     void UpdateStructures(const Systems::SHIELD_WorldSystem& world, const glm::vec3& eye);
 
+    [[nodiscard]] std::span<const Audio::StructureSurface> Surfaces() const {
+        return surfaces;
+    }
+
     // Null when nothing is in reach.
     std::shared_ptr<const Rendering::StaticDrawSnapshot> Draws(const Rendering::LodView& view,
                                                                const glm::vec3& eye);
@@ -140,6 +149,7 @@ private:
     std::map<std::pair<int, int>, PlantColumn> plants;
     bool rocksChanged = false;
     std::optional<glm::vec3> structureEye; // Eye of the last structure query.
+    std::vector<Audio::StructureSurface> surfaces;
     std::uint64_t structureEdits = 0;
     int structureAge = 0;
 };

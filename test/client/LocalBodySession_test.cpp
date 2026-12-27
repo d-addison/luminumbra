@@ -12,11 +12,14 @@
 #include "app/ActiveSession.h"
 #include "app/BodyShot.h"
 #include "app/DeveloperMode.h"
+#include "app/FrameAudio.h"
 #include "app/HandsPresentation.h"
 #include "app/HeldDraws.h"
 #include "app/KitGroundDraws.h"
 #include "app/LocalBodySession.h"
 #include "app/PlayerStandIns.h"
+#include "app/WorldKits.h"
+#include "audio/WorldSounds.h"
 #include "game/BipedRoster.h"
 #include "game/CharacterPack.h"
 #include "game/GearDraws.h"
@@ -35,6 +38,7 @@
 #include "luminumbra_common/game/LiveCombat.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
+#include "luminumbra_common/materials/PhysicalMaterial.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/BodyPacks.h"
 #include "luminumbra_common/world/Residents.h"
@@ -58,6 +62,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -651,6 +656,30 @@ TEST(LocalBodyHands, AThrownItemLandsInItsMaterial) {
     EXPECT_EQ(others, 0) << "not a second sound for the same landing";
 }
 
+TEST(LocalBodyHands, ReceivingAnItemEquipsOnceWithoutASecondPickUp) {
+    PlayedWorld world(LocalBodySession::Mode::Live, 0.5f, {.enabled = true});
+    ASSERT_NE(world.player(), nullptr);
+    world.Tick(30);
+    world.player()->Present(1.0f / 60.0f);
+    client::App::HandsPresentation hands;
+    const client::App::KitGroundDraws parts;
+    const auto hear = [&] {
+        return hands.Update(world.session(), world.player()->Profile(), parts);
+    };
+    EXPECT_TRUE(hear().empty());
+    const auto id = world.session().SpawnGroundObject(7, world.camera().Position, 0, 0);
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(world.session().GiveGroundItem(kPlayer, id));
+    world.Tick();
+    const auto received = hear();
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received.front().event, "item_equip");
+    EXPECT_NE(received.front().event_id, 0u);
+    EXPECT_TRUE(hear().empty());
+    world.Tick();
+    EXPECT_TRUE(hear().empty());
+}
+
 TEST(LocalBodyHands, OneSwingSoundsOnce) {
     PlayedWorld world;
     ASSERT_NE(world.player(), nullptr);
@@ -1173,10 +1202,29 @@ TEST(BodyHostCutover, ParkedPlayerStaysOutOfTheSimulation) {
 
 // Audio only reads. The listener takes every sound, the other player has no audio at all.
 TEST(BodySounds, ListeningNeverChangesTheWorld) {
+    namespace audio = client::Audio;
     PlayedWorld heard;
     PlayedWorld silent;
     ASSERT_NE(heard.player(), nullptr);
     ASSERT_NE(silent.player(), nullptr);
+    const auto materials = Luminumbra::Materials::PhysicalMaterialRegistry::LoadFile(
+        LUMINUMBRA_SOURCE_ROOT "/data/common/physical_materials.json");
+    std::ifstream events(LUMINUMBRA_SOURCE_ROOT "/data/audio/sound_events.json");
+    audio::SoundMixerConfig config;
+    config.library =
+        audio::SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(events), {}));
+    std::vector<float> tone(2400);
+    for (std::size_t i = 0; i < tone.size(); ++i)
+        tone[i] = 0.1f * std::sin(static_cast<float>(i) * 0.1f);
+    config.decoder = [tone](const std::string&, audio::SoundClip& clip) {
+        clip.samples = tone;
+        return true;
+    };
+    audio::SoundMixer mixer(std::move(config));
+    mixer.Clips().Wait();
+    audio::SoundGaps gaps;
+    const client::App::WorldKits kits;
+    bool audible = false;
     std::vector<body::BodySoundEvent> played;
     for (int tick = 0; tick < 150; ++tick) {
         for (auto* world : {&heard, &silent}) {
@@ -1190,8 +1238,27 @@ TEST(BodySounds, ListeningNeverChangesTheWorld) {
         }
         const auto sounds = heard.player()->TakeSounds();
         played.insert(played.end(), sounds.play.begin(), sounds.play.end());
+        for (const auto& id : sounds.fade)
+            audio::RejectBodyEvent(mixer, id);
+        for (const auto& event : sounds.play) {
+            const auto& [x, y, z] = event.position_mm;
+            const glm::vec3 at = glm::vec3(x, y, z) / 1000.0f;
+            mixer.SetListener({.position = at + glm::vec3(0, 1.6f, 0)});
+            const auto ground =
+                client::App::ContactGround(*heard.session().GetWorldSystem(), kits, at, {}, 1.0f);
+            for (const auto& sound : audio::BodyEventSounds(event, ground, at)) {
+                ASSERT_TRUE(audio::SendWorldSound(&mixer, &materials, sound, gaps));
+            }
+        }
+        mixer.Update(1.0f / 30.0f);
+        std::array<float, 3200> stereo{};
+        mixer.MixInto(stereo);
+        ASSERT_TRUE(
+            std::ranges::all_of(stereo, [](float sample) { return std::isfinite(sample); }));
+        audible |= std::ranges::any_of(stereo, [](float sample) { return sample != 0.0f; });
         ASSERT_EQ(heard.state(), silent.state()) << "tick " << tick;
     }
+    EXPECT_TRUE(audible);
     EXPECT_EQ(Luminumbra::TestSupport::SessionWorldHash(heard.session()),
               Luminumbra::TestSupport::SessionWorldHash(silent.session()));
     const auto count = [&](body::BodySoundKind kind) {

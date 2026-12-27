@@ -6,6 +6,7 @@
 #include "audio/SoundClips.h"
 #include "audio/WildSounds.h"
 #include "audio/WorldSounds.h"
+#include "luminumbra_client/player/BodySounds.h"
 #include "luminumbra_common/animation/ActionPose.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
 #include "luminumbra_common/body/Buoyancy.h"
@@ -168,6 +169,96 @@ TEST(WorldSounds, AStepAsksForItsMaterialPlaceStrengthAndGait) {
     EXPECT_FLOAT_EQ(Wetness(splash[0]), 1.0f);
 }
 
+TEST(WorldSounds, LoadChangesTheContactAndFatigueSurvivesAStaminaRecovery) {
+    auto step = Event(body::BodySoundKind::Footstep);
+    const auto light = BodyEventSounds(step, {"wood"}, kAt);
+    const auto laden = BodyEventSounds(step, {"wood"}, kAt, 30.0f);
+    ASSERT_EQ(light.size(), 2u);
+    ASSERT_EQ(laden.size(), 2u);
+    EXPECT_GT(Intensity(laden.front()), Intensity(light.front()));
+    EXPECT_LT(laden.front().state.pitch, light.front().state.pitch);
+    EXPECT_GT(laden.back().state.gain_db, light.back().state.gain_db);
+    step.posture = 1;
+    const auto crouch = BodyEventSounds(step, {"wood"}, kAt);
+    ASSERT_FALSE(crouch.empty());
+    EXPECT_LT(crouch.front().state.gain_db, light.front().state.gain_db);
+
+    BodyMotionSounds motion;
+    auto body = Standing();
+    body.stamina = 6000;
+    body.fatigue = 5000;
+    const auto tired = motion.Frame(body, {}, kAt);
+    ASSERT_NE(Find(tired, "body_breath"), nullptr);
+    EXPECT_GT(Intensity(*Find(tired, "body_breath")), 0.0f);
+    body.fatigue = 0;
+    EXPECT_TRUE(motion.Frame(body, {}, kAt).empty());
+}
+
+TEST(WorldSounds, FloorsAndFacesFollowIntactBounds) {
+    const std::array faces{StructureSurface{3, {-2, 0, -2}, {2, 1, 2}, "wood"},
+                           StructureSurface{4, {-2, 3, -2}, {2, 4, 2}, "stone"},
+                           StructureSurface{5, {0, 0, 0}, {0, 1, 1}, "invalid"}};
+    EXPECT_EQ(StructureAt(faces, {0, 1.05f, 0}, true), &faces.front());
+    EXPECT_EQ(StructureAt(faces, {0, 4, 0}, true), &faces[1]);
+    EXPECT_EQ(StructureAt(faces, {2.1f, 0.5f, 0}, false), &faces.front());
+    EXPECT_EQ(StructureAt(faces, {2.1f, 1, 0}, true), nullptr);
+    EXPECT_EQ(StructureAt(faces, {0, 2, 0}, true), nullptr);
+    EXPECT_EQ(StructureAt({}, {0, 1, 0}, true), nullptr);
+}
+
+TEST(WorldSounds, ALoadedFloorStrainsAndWindFollowsTheNearestPieces) {
+    const auto step = BodyEventSounds(Event(body::BodySoundKind::Land), {"wood", 0.7f}, kAt);
+    ASSERT_FALSE(step.empty());
+    const auto strain = StructureSounds::Load(step.front());
+    EXPECT_EQ(strain.event, "structure_strain");
+    EXPECT_NE(strain.event_id, step.front().event_id);
+    EXPECT_EQ(strain.state.position, kAt);
+    EXPECT_FLOAT_EQ(Wetness(strain), 0.7f);
+    EXPECT_FLOAT_EQ(Intensity(strain), Intensity(step.front()));
+
+    StructureSounds wind;
+    std::vector<StructureSurface> faces;
+    for (int i = 1; i <= 5; ++i) {
+        const float x = static_cast<float>(i);
+        faces.push_back({static_cast<std::uint64_t>(i), {x, 0, 0}, {x + 1, 3, 2}, "wood"});
+    }
+    faces.push_back(faces.front());
+    const WeatherHeard gust{.wind_mps = {12, 0}, .precipitation = 0.8f};
+    EXPECT_TRUE(wind.Wind(faces, {}, {}, 1).empty());
+    const auto first = wind.Wind(faces, {}, gust, 2);
+    ASSERT_EQ(first.size(), 3u);
+    EXPECT_EQ(first.front().state.position, glm::vec3(1.5f, 1.5f, 1));
+    EXPECT_FLOAT_EQ(Wetness(first.front()), 0.8f);
+    EXPECT_TRUE(wind.Wind(faces, {}, gust, 3).empty());
+    EXPECT_TRUE(wind.Wind({}, {}, gust, 4).empty());
+    faces.front().high.y += 1;
+    const auto moved = wind.Wind(faces, {}, gust, 5);
+    ASSERT_EQ(moved.size(), 3u);
+    EXPECT_EQ(moved.front().state.position.y, 2);
+    EXPECT_NE(first.front().event_id, moved.front().event_id);
+    EXPECT_TRUE(wind.Wind(faces, glm::vec3(100), gust, 6).empty());
+    EXPECT_TRUE(wind.Wind(faces, {}, {}, 7).empty());
+}
+
+TEST(WorldSounds, AWindCreakKeepsItsPauseWhileAnotherPieceTakesItsPlaceAmongTheNearest) {
+    StructureSounds wind;
+    std::vector<StructureSurface> faces;
+    for (int i = 1; i <= 4; ++i) {
+        const float x = static_cast<float>(i);
+        faces.push_back({static_cast<std::uint64_t>(i), {x, 0, 0}, {x + 1, 3, 2}, "wood"});
+    }
+    const WeatherHeard gust{.wind_mps = {12, 0}};
+    // From the far side, pieces 1, 2 and 3 are the nearest three and creak once.
+    ASSERT_EQ(wind.Wind(faces, {}, gust, 2).size(), 3u);
+    // Walking to the other side puts piece 4 among the nearest and piece 1 out of them, but
+    // still in earshot.
+    const auto across = wind.Wind(faces, glm::vec3(6, 1, 1), gust, 3);
+    ASSERT_EQ(across.size(), 1u);
+    EXPECT_EQ(across.front().state.position, glm::vec3(4.5f, 1.5f, 1));
+    // Back again, piece 1 is among the nearest once more: its pause has not run out.
+    EXPECT_TRUE(wind.Wind(faces, {}, gust, 4).empty()) << "a piece creaks again too soon";
+}
+
 TEST(WorldSounds, EveryBodyEventAsksForAValidEventName) {
     const auto names = BodyCueNames();
     EXPECT_EQ(names.size(), 40u);            // The 39 cues of BodySoundEvents_test and land.hard.
@@ -215,6 +306,31 @@ TEST(WorldSounds, GroundMaterialsPlayDryAndWetAndAnUnknownOneIsReported) {
     EXPECT_EQ(gaps.TakeNew().size(), 1u);
     EXPECT_TRUE(gaps.TakeNew().empty());
     EXPECT_TRUE(GroundMaterialId(MaterialType::Air).empty());
+}
+
+TEST(WorldSounds, EveryPhysicalFloorReachesTheMixerDryAndWet) {
+    std::set<std::string> names;
+    for (const auto& material : Materials().Materials())
+        names.insert(material.footstep.event);
+    ASSERT_FALSE(names.empty());
+    auto mixer = Mixer({}, names);
+    SoundGaps gaps;
+    auto step = Event(body::BodySoundKind::Footstep);
+    for (const auto& material : Materials().Materials()) {
+        SCOPED_TRACE(material.id);
+        for (const float wetness : {0.0f, 1.0f}) {
+            ++step.id.tick;
+            const auto sounds = BodyEventSounds(step, {material.id, wetness, true}, kAt);
+            ASSERT_FALSE(sounds.empty());
+            const auto& hit = sounds.front();
+            EXPECT_FLOAT_EQ(Wetness(hit), wetness);
+            const auto started = mixer.Counters().started;
+            EXPECT_TRUE(SendWorldSound(&mixer, &Materials(), hit, gaps));
+            EXPECT_EQ(mixer.Counters().started, started + 1);
+            EXPECT_TRUE(Heard(mixer, 60).contains(material.footstep.event));
+        }
+    }
+    EXPECT_TRUE(gaps.TakeNew().empty());
 }
 
 TEST(WorldSounds, AnEmptyLibraryPlaysNothingAndRemembersWhatWasAsked) {
@@ -880,6 +996,13 @@ TEST(WorldSounds, FireFollowsTheBurningObject) {
     EXPECT_FLOAT_EQ(Wetness(sounds[0]), 0.9f);
     EXPECT_LT(glm::distance(middle(sounds[0], sounds[1]), log.position), 1e-3f);
 
+    log.wind_mps = 10;
+    const auto windy = frame(0.9f);
+    ASSERT_EQ(windy.size(), 2u);
+    EXPECT_EQ(windy.front().sustain, sounds.front().sustain);
+    EXPECT_GT(windy.front().state.pitch, sounds.front().state.pitch);
+    EXPECT_GT(windy.front().state.gain_db, sounds.front().state.gain_db);
+
     log.phase = FirePhase::Burnt;
     log.embers = 0.5f;
     sounds = frame();
@@ -935,6 +1058,55 @@ TEST(WorldSounds, AFireCracklesUnevenlyWithRealGaps) {
     EXPECT_GT(gaps, 15) << "pauses longer than a second";
 }
 
+TEST(WorldSounds, RecordedCracklesVaryInBothClipAndInterval) {
+    // Use the real layer and generated samples. Record the actual rendered voices,
+    // so dropping all requests or looping one file cannot pass the check.
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    auto document = nlohmann::json::parse(file);
+    const auto crackle = document.at("events").at("fire_crackle");
+    document["events"] = {{"fire_crackle", crackle}};
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(document.dump());
+    config.decoder = [](const std::string&, SoundClip& clip) {
+        clip.samples.resize(2400);
+        for (std::size_t i = 0; i < clip.samples.size(); ++i)
+            clip.samples[i] = 0.1f * std::sin(static_cast<float>(i) * 0.1f);
+        return true;
+    };
+    SoundMixer mixer(std::move(config));
+    mixer.Clips().Wait();
+    mixer.SetListener({.position = kAt});
+    SoundGaps gaps;
+    FireSounds fire;
+    const FireSource log{
+        .key = 5, .position = kAt, .phase = FirePhase::Burning, .fuel = 0.5f, .heat = 0.7f};
+    std::set<std::uint64_t> seen;
+    std::vector<std::uint32_t> clips;
+    std::set<int> intervals;
+    int last = 0;
+    for (int block = 1; block <= 6000; ++block) {
+        for (const auto& sound : fire.Frame({&log, 1}, kAt, 0.0f, 0.01f))
+            if (sound.event == "fire_crackle") {
+                ASSERT_TRUE(SendWorldSound(&mixer, &Materials(), sound, gaps));
+            }
+        mixer.Update(0.01f);
+        std::array<float, 960> samples{};
+        mixer.MixInto(samples);
+        for (const auto& voice : mixer.Rendered()) {
+            if (!voice.handle || voice.layer != 0 || !seen.insert(voice.handle.value).second)
+                continue;
+            if (!clips.empty()) {
+                EXPECT_NE(voice.clip, clips.back());
+                intervals.insert(block - last);
+            }
+            clips.push_back(voice.clip);
+            last = block;
+        }
+    }
+    EXPECT_GT(clips.size(), 20u);
+    EXPECT_GT(intervals.size(), 8u);
+}
+
 TEST(WorldSounds, HeatShapesAFireAndSmouldersBeforeItCatches) {
     FireSounds fire;
     FireSource log{.key = 5, .position = kAt, .fuel = 1.0f, .heat = 0.3f};
@@ -969,6 +1141,92 @@ TEST(WorldSounds, OnlyTheNearestFiresSound) {
     ASSERT_EQ(sounds.size(), 2 * FireSounds::kMaxFires);
     for (const auto& sound : sounds)
         EXPECT_LT(sound.state.position.x, 2.0f * static_cast<float>(FireSounds::kMaxFires));
+}
+
+TEST(WorldSounds, NearestNamesExactlyTheFiresThatSound) {
+    std::vector<FireSource> fires;
+    for (std::uint64_t i = 0; i < 40; ++i)
+        fires.push_back({.key = i + 1,
+                         .position = {2.0f * static_cast<float>(i), 0.0f, 0.0f},
+                         .phase = FirePhase::Burning,
+                         .fuel = 1.0f});
+    fires[0].phase = FirePhase::Unburnt; // cold and next to the listener
+    fires[1].position.x = 1000.0f;       // burning, out of range
+    std::reverse(fires.begin(), fires.end());
+    const auto chosen = FireSounds::Nearest(fires, glm::vec3(0.0f));
+    ASSERT_EQ(chosen.size(), FireSounds::kMaxFires);
+    float last = -1.0f;
+    for (const auto index : chosen) {
+        EXPECT_EQ(fires[index].phase, FirePhase::Burning);
+        EXPECT_LE(fires[index].position.x, FireSounds::kRangeM);
+        EXPECT_GT(fires[index].position.x, last) << "nearest first";
+        last = fires[index].position.x;
+    }
+    FireSounds fire;
+    std::set<std::uint64_t> sounded;
+    for (const auto& sound : fire.Frame(fires, glm::vec3(0.0f), 0.0f))
+        sounded.insert(static_cast<std::uint64_t>(sound.state.position.x));
+    EXPECT_EQ(sounded.size(), FireSounds::kMaxFires) << "Frame sounds the same fires";
+    for (const auto index : chosen)
+        EXPECT_TRUE(sounded.contains(static_cast<std::uint64_t>(fires[index].position.x)));
+}
+
+TEST(WorldSounds, ChangingNamesTheFiresThatGiveAOneShotWhetherOrNotTheyAreLit) {
+    std::vector<FireSource> fires;
+    for (std::uint64_t i = 0; i < 20; ++i)
+        fires.push_back({.key = i + 1,
+                         .position = {2.0f * static_cast<float>(i), 0.0f, 0.0f},
+                         .phase = FirePhase::Burning,
+                         .fuel = 1.0f});
+    FireSounds fire;
+    EXPECT_TRUE(fire.Changing(fires, glm::vec3(0.0f)).empty()) << "nothing was seen before";
+    (void)fire.Frame(fires, glm::vec3(0.0f), 0.0f);
+    EXPECT_TRUE(fire.Changing(fires, glm::vec3(0.0f)).empty()) << "no phase differs";
+    fires[18].phase = FirePhase::Burnt; // a far fire collapses: unlit, so not among the nearest
+    fires[19].position.x = 1000.0f;     // out of range
+    fires[19].phase = FirePhase::Burnt;
+    fires.push_back({.key = 99, .position = {1.0f, 0.0f, 0.0f}, .phase = FirePhase::Burning});
+    EXPECT_EQ(fire.Changing(fires, glm::vec3(0.0f)), std::vector<std::size_t>{18})
+        << "a new fire, and one out of range, give none";
+    const auto nearest = FireSounds::Nearest(fires, glm::vec3(0.0f));
+    EXPECT_EQ(std::count(nearest.begin(), nearest.end(), std::size_t{18}), 0)
+        << "which is why the nearest alone would leave its one-shot dry";
+}
+
+TEST(WorldSounds, AFireShelterMeasuresEachFireAboutOnceASecondAndFewPerFrame) {
+    FireShelter shelter;
+    std::map<std::uint64_t, int> measured;
+    int rays_this_frame = 0;
+    int most_in_a_frame = 0;
+    const auto frame = [&](float dt, float fallback) {
+        shelter.BeginFrame(dt);
+        rays_this_frame = 0;
+        std::vector<float> got;
+        for (std::uint64_t key = 1; key <= 12; ++key)
+            got.push_back(shelter.At(key, fallback, [&] {
+                ++measured[key];
+                ++rays_this_frame;
+                return 0.25f;
+            }));
+        most_in_a_frame = std::max(most_in_a_frame, rays_this_frame);
+        return got;
+    };
+    const auto first = frame(0.016f, 0.9f);
+    EXPECT_EQ(rays_this_frame, static_cast<int>(FireShelter::kMeasuresPerFrame));
+    EXPECT_EQ(first[0], 0.25f);
+    EXPECT_EQ(first[11], 0.9f) << "a fire not measured yet takes the fallback";
+    (void)frame(0.016f, 0.9f);
+    const auto third = frame(0.016f, 0.9f);
+    EXPECT_EQ(third[11], 0.25f) << "every fire is measured within three frames";
+    for (int i = 0; i < 30; ++i)
+        (void)frame(0.016f, 0.9f);
+    for (const auto& [key, count] : measured)
+        EXPECT_EQ(count, 1) << "fire " << key << " is not measured again within a second";
+    for (int i = 0; i < 70; ++i)
+        (void)frame(0.016f, 0.9f);
+    for (const auto& [key, count] : measured)
+        EXPECT_EQ(count, 2) << "fire " << key << " is measured again after a second";
+    EXPECT_LE(most_in_a_frame, static_cast<int>(FireShelter::kMeasuresPerFrame));
 }
 
 TEST(WorldSounds, ListeningLeavesTheBodyUnchanged) {
@@ -1013,6 +1271,9 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
     add(motion.Frame(state, {"stone"}, kAt));
 
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 1.0f};
+    StructureSounds structures;
+    const std::array wall{StructureSurface{1, {0, 0, 0}, {1, 2, 3}, "stone"}};
+    add(structures.Wind(wall, kAt, storm, 1));
     add(SurroundingSounds({.openness = 0.1f}, storm, TreeHeard{}, glm::vec3(1.0f)));
     add(SurroundingSounds({.underwater = true}, storm, {}, {}));
     add({ThunderSound({.distance_m = 100.0f}), ThunderSound({.distance_m = 9'000.0f})});
@@ -1087,6 +1348,54 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
         named.insert(event.name);
     EXPECT_EQ(asked, named);
 }
+// The world hands wetness to these sounds; the shipped definitions must turn it into a sound that
+// differs from the dry one in gain, pitch or brightness, or the request is heard by nobody.
+bool WetnessChangesTheLayer(const SoundLayer& layer) {
+    const auto& wet = layer.modulation[static_cast<std::size_t>(SoundParameter::Wetness)];
+    return std::abs(wet.gain_db.At(1.0f, 0.0f) - wet.gain_db.At(0.0f, 0.0f)) >= 1.0f ||
+           std::abs(wet.pitch.At(1.0f, 1.0f) - wet.pitch.At(0.0f, 1.0f)) >= 0.02f ||
+           wet.lowpass_hz.At(1.0f, kOpenLowpassHz) <=
+               0.75f * wet.lowpass_hz.At(0.0f, kOpenLowpassHz);
+}
+
+TEST(ShippedSounds, WetnessChangesWhatEverySurfaceAndFireSoundsLike) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const auto shipped = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));
+    std::map<std::string, bool> everyLayer; // Event name -> every layer must respond.
+    for (const auto& material : Materials().Materials()) {
+        everyLayer.emplace(material.footstep.event, false); // A wet layer may do it alone.
+        everyLayer.emplace(material.impact.event, true);
+        everyLayer.emplace(material.scrape.event, true);
+    }
+    for (const std::string name : {"fire_burn",
+                                   "fire_smoulder",
+                                   "fire_embers",
+                                   "fire_crackle",
+                                   "fire_pop",
+                                   "fire_catch",
+                                   "fire_collapse"})
+        everyLayer.emplace(name, true);
+    int checked = 0;
+    for (const auto& [name, every] : everyLayer) {
+        if (name.empty())
+            continue;
+        const auto found = shipped.Find(name);
+        ASSERT_TRUE(found) << name;
+        const SoundEvent& event = shipped.Events()[*found];
+        if (event.awaits_recording)
+            continue; // Silent and reported: nothing to hear either way.
+        ++checked;
+        ASSERT_FALSE(event.layers.empty()) << name;
+        const bool any = std::ranges::any_of(event.layers, WetnessChangesTheLayer);
+        EXPECT_TRUE(any) << name << " sounds the same wet and dry";
+        if (every) {
+            for (std::size_t i = 0; i < event.layers.size(); ++i)
+                EXPECT_TRUE(WetnessChangesTheLayer(event.layers[i])) << name << " layer " << i;
+        }
+    }
+    EXPECT_GE(checked, 20);
+}
+
 // Every recording the game plays is listed with its author, licence and hash.
 TEST(ShippedSounds, EveryRecordingNamesItsSource) {
     std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
@@ -1168,4 +1477,82 @@ TEST(SoundClip, PackingSilenceStaysSilent) {
     clip.Pack();
     ASSERT_EQ(clip.Frames(), 480u);
     EXPECT_EQ(clip.Sample(100), 0.0f);
+}
+
+// A walk on a structure floor, heard through the timeline into the mixer the way
+// the frame does it. `corrected`: the same walk, then a correction that removes the step.
+namespace {
+std::set<std::string> StepOnAStructure(bool corrected) {
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(R"({"schema": "luminumbra.sound_events.v1", "events": {
+        "footstep_wood": {"role": "impact", "max_instances": 16, "layers": [{"synth":
+            {"kind": "impact", "modes": [{"hz": 400, "decay_s": 0.1, "gain": 1}], "noise": 0.1}}]},
+        "step_walk": {"role": "impact", "max_instances": 16, "layers": [{"synth":
+            {"kind": "impact", "modes": [{"hz": 300, "decay_s": 0.1, "gain": 1}], "noise": 0.1}}]},
+        "structure_strain": {"role": "impact", "max_instances": 16, "layers": [{"delay_s": [0.3, 0.3],
+            "synth": {"kind": "impact", "modes": [{"hz": 120, "decay_s": 0.4, "gain": 1}], "noise": 0.1}}]}
+    }})");
+    SoundMixer mixer(std::move(config));
+    SoundGaps gaps;
+    const auto send = [&](const WorldSound& sound) {
+        SendWorldSound(&mixer, &Materials(), sound, gaps);
+    };
+
+    std::vector<body::BodyState> walk(1);
+    walk[0].key = {body::BodyKind::Avatar, 7, 1};
+    walk[0].session_epoch = 3;
+    walk[0].tick = 1;
+    walk[0].gait = 1;
+    walk[0].support.kind = body::SupportKind::Terrain;
+    walk[0].velocity_mm_s = {0, 0, 3600};
+    while (walk.size() < 14) {
+        auto next = walk.back();
+        ++next.tick;
+        next.gait_phase = static_cast<std::uint16_t>(next.gait_phase + 3276);
+        next.position_mm[2] += 120;
+        walk.push_back(next);
+    }
+
+    Luminumbra::Client::BodySoundTimeline timeline;
+    (void)timeline.Observe({walk.data(), 1});
+    std::size_t struck = 0;
+    for (const auto& state : walk) {
+        for (const auto& event : timeline.Observe({&state, 1}).play) {
+            const auto sounds = BodyEventSounds(event, {"wood", 0.0f, true}, kAt);
+            for (const auto& sound : sounds)
+                send(sound);
+            send(StructureSounds::Load(sounds.front()));
+            ++struck;
+        }
+    }
+    EXPECT_EQ(struck, 1u);
+    (void)Heard(mixer, 2); // The step began; its resonance is still to come.
+    EXPECT_GT(mixer.PlayingCount(), 0u);
+
+    if (corrected) {
+        // The authoritative states stand still: no step.
+        auto still = std::vector<body::BodyState>(walk.begin(), walk.begin() + 5);
+        while (still.size() < 14) {
+            auto next = still.back();
+            ++next.tick;
+            still.push_back(next);
+        }
+        const auto update = timeline.Observe(still);
+        EXPECT_TRUE(update.play.empty());
+        EXPECT_EQ(update.fade.size(), 1u);
+        for (const auto& id : update.fade)
+            RejectBodyEvent(mixer, id);
+    }
+    (void)Heard(mixer, 15); // A rejected sound fades out in 80 ms.
+    return Heard(mixer, 60);
+}
+} // namespace
+
+TEST(WorldSounds, ARejectedStepTakesItsStructureResonanceBack) {
+    // Control: a step that stands keeps its delayed resonance.
+    EXPECT_TRUE(StepOnAStructure(false).contains("structure_strain"));
+    // A correction that removes the step silences the resonance too.
+    const auto heard = StepOnAStructure(true);
+    EXPECT_FALSE(heard.contains("structure_strain"));
+    EXPECT_FALSE(heard.contains("footstep_wood"));
 }

@@ -79,11 +79,20 @@ void PropSounds::OnPropStep(const world::PropStepReport& report) {
         auto& copy = scene.bodies.emplace_back(body);
         const auto prop = m_props->Find(body.id);
         const auto* kind = prop && kinds ? kinds->Find(prop->kind) : nullptr;
+        // The scene holds the starting pose. TakeMotion has just published the
+        // current centre and spin, in the same frame as the reported velocity.
+        if (prop) {
+            const glm::vec3 centre(m_props->CenterOf(*prop) - report.origin);
+            copy.position = {centre.x, centre.y, centre.z};
+            copy.spin = {prop->spin.x, prop->spin.y, prop->spin.z};
+        }
         for (auto& solid : copy.solids)
             solid.material_id = kind ? kind->material_id : std::string{};
     }
-    if (m_ground)
-        scene.floor_material_id = m_ground(report.origin);
+    scene.floor_material_id = report.scene.floor_material_id;
+    scene.obstacles = report.scene.obstacles;
+    for (auto& rock : scene.obstacles)
+        rock.material_id = World::kPropRock;
     const auto speeds = [](const std::map<std::uint64_t, glm::vec3>& of) {
         return [&of](std::uint64_t body) {
             const auto found = of.find(body);
@@ -92,8 +101,13 @@ void PropSounds::OnPropStep(const world::PropStepReport& report) {
     };
     auto& island = m_islands[report.island];
     island.idle = 0;
-    auto sounds = island.sounds.Step(
-        scene, report.step, glm::vec3(report.origin), speeds(report.before), speeds(report.after));
+    auto sounds = island.sounds.Step(scene,
+                                     report.step,
+                                     glm::vec3(report.origin),
+                                     speeds(report.before),
+                                     speeds(report.after),
+                                     m_ground,
+                                     report.island);
     for (auto& sound : sounds)
         if (m_sounds.size() < kMaxWaiting)
             m_sounds.push_back(std::move(sound));
@@ -125,6 +139,10 @@ void PropSounds::OnPropDamage(const world::PropDamageReport& report) {
         .point = glm::vec3(report.point)}};
     for (auto& cue : PropAudio::Destruction(sound, events))
         m_cues.push_back(std::move(cue));
+}
+
+void PropSounds::OnPropIslandClosed(std::uint64_t island) {
+    m_islands.erase(island);
 }
 
 void PropSounds::Play(bool playing,

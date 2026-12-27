@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BodyShot.h"
+#include "CommandResultFeed.h"
 #include "ContainerDraws.h"
 #include "ContainerUse.h"
 #include "FarmSpeciesCache.h"
@@ -48,6 +49,8 @@ struct HudGameState {
     HearthDraws hearthDraws;
     ContainerDraws containerDraws;
     ContainerScreen containerScreen;
+    CommandResultFeed commandResults; // the frame's command results, drained once, read by all
+    PackSounds packSounds;       // pack moves of the own world that wait for their tick
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
     BodyShot bodyShot;                         // a scripted body for photographs, off in play

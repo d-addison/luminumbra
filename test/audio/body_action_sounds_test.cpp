@@ -202,3 +202,26 @@ TEST(BodyActionSounds, EquippingAndTakingOffAreTwoSounds) {
     EXPECT_EQ(off.event, "item_unequip");
     EXPECT_NE(on.event_id, off.event_id);
 }
+
+TEST(BodyActionSounds, RecoveryProvesAReleaseButACancelledWindupDoesNot) {
+    const auto windup = Swing(body::MeleePhase::Windup, 8);
+    auto recovery = Swing(body::MeleePhase::Recovery, 8);
+    EXPECT_TRUE(SwingSounds(kOwner, windup, recovery, {}).empty());
+    recovery.progress = 3;
+    const auto missed = SwingSounds(kOwner, windup, recovery, {});
+    ASSERT_EQ(missed.size(), 1u);
+    const auto release = Swing(body::MeleePhase::Release, 8);
+    const auto direct = SwingSounds(kOwner, windup, release, {});
+    ASSERT_EQ(direct.size(), 1u);
+    EXPECT_EQ(missed.front().event_id, direct.front().event_id);
+    EXPECT_TRUE(SwingSounds(kOwner, release, recovery, {}).empty());
+    EXPECT_TRUE(SwingSounds(kOwner, recovery, recovery, {}).empty());
+}
+
+TEST(BodyActionSounds, UnvoicedLevelsShareTheBodyAndUnknownActionsStaySilent) {
+    for (unsigned level = 0; level < 3; ++level)
+        EXPECT_STREQ(ActionCue(body::Strike::Riposte, level), "melee_swing_heavy");
+    EXPECT_EQ(ActionCue(body::Strike::Light, 3), nullptr);
+    EXPECT_EQ(ActionCue(static_cast<body::Defense>(255)), nullptr);
+    EXPECT_EQ(ActionCue(AnimalDoing::Quiet), nullptr);
+}

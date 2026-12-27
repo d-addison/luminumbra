@@ -1392,41 +1392,22 @@ static void HandleTerraformVerbs(const PlayerVerbs& verbs) {
                          aim.z);
 }
 
-static constexpr const char* kEatSound = "creature_feed"; // chewing
-
 static const char* VisitActionSound(Luminumbra::world::GameSession& session,
                                     Luminumbra::world::SessionActionKind kind,
                                     const glm::vec3& at,
                                     bool prop) {
     using Kind = Luminumbra::world::SessionActionKind;
-    switch (kind) {
-        case Kind::Dig: {
-            auto* world = session.GetWorldSystem();
-            const float height = world->GetTerrainHeightAt(at.x, at.z);
-            return DigSound(world->SurfaceVertexMaterial(at.x, at.z, height));
-        }
-        case Kind::Fill:
-            return "terraform_place";
-        case Kind::Plant:
-            return "farm_plant";
-        case Kind::Water:
-            return "farm_water";
-        case Kind::Fertilize:
-            return "farm_fertilize";
-        case Kind::Harvest:
-            return "farm_harvest";
-        case Kind::PickUp:
-            return prop ? nullptr : "item_pick_up";
-        case Kind::Throw:
-            return prop ? nullptr : "item_throw";
-        case Kind::StowInPack:
-            return "item_pick_up";
-        case Kind::Eat:
-        case Kind::EatFromPack:
-            return kEatSound;
-        default:
+    if (kind == Kind::Dig) {
+        auto* world = session.GetWorldSystem();
+        if (!world)
             return nullptr;
+        const float height = world->GetTerrainHeightAt(at.x, at.z);
+        return DigSound(world->SurfaceVertexMaterial(at.x, at.z, height));
     }
+    // Props and equipment already have a positioned report with an identity.
+    if (kind == Kind::Equip || (prop && (kind == Kind::PickUp || kind == Kind::Throw)))
+        return nullptr;
+    return Luminumbra::Client::Audio::ActionCue(kind);
 }
 
 // What the other players do is heard where they do it, also while this player is in a menu.
@@ -1441,7 +1422,8 @@ static void HearVisitDeeds(Luminumbra::Client::VisitClient& visit,
         at *= 0.001f;
         const char* const event = VisitActionSound(session, deed.kind, at, deed.item == 0);
         if (deed.kind == Kind::Throw || deed.kind == Kind::Equip || deed.kind == Kind::Eat ||
-            deed.kind == Kind::StowInPack || deed.kind == Kind::EatFromPack)
+            deed.kind == Kind::StowInPack || deed.kind == Kind::EatFromPack ||
+            deed.kind == Kind::ArrangePack)
             at = visit.HandsAt(deed).value_or(at);
         if (deed.kind == Kind::Equip)
             handed.push_back(Luminumbra::Client::Audio::EquipSound(
@@ -1693,6 +1675,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     if (!player || currentState != GameState::IN_GAME || scenario_config.active() || !gameSession ||
         !g_camera) {
         g_app.hud.game->containerScreen = {};
+        g_app.hud.game->packSounds.Clear();
         if (g_app.hud.containerOpen != 0) {
             g_app.hud.containerOpen = 0;
             Luminumbra::Client::App::RefreshInputOwnership(window);
@@ -1701,13 +1684,13 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     }
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
+    auto& pack_sounds = g_app.hud.game->packSounds;
+    pack_sounds.Settle(g_app.hud.game->commandResults.Results(), [&verbs](auto act) {
+        if (const auto* cue = Luminumbra::Client::Audio::ActionCue(act))
+            verbs.Play(cue, glm::vec3(verbs.camera.Position));
+    });
     const auto container_hands =
-        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui, [&verbs](auto act) {
-            using enum Luminumbra::world::PackAct;
-            if (act == Stow || act == Eat)
-                verbs.Play(act == Eat ? kEatSound : "item_pick_up",
-                           glm::vec3(verbs.camera.Position));
-        });
+        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui, &pack_sounds);
     if (ui)
         RunContainerScreen(g_app, window, container_hands, *ui, frame_seconds);
     if (visit)
@@ -1750,7 +1733,9 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
                                         Luminumbra::Commands::Authority::Authoritative});
         if (result.status == Luminumbra::Commands::Status::Queued ||
             result.status == Luminumbra::Commands::Status::Ok)
-            verbs.Play(kEatSound, glm::vec3(g_camera->Position));
+            verbs.Play(
+                Luminumbra::Client::Audio::ActionCue(Luminumbra::world::SessionActionKind::Eat),
+                glm::vec3(g_camera->Position));
         else
             LUMINUMBRA_CORE_WARN("Eating: {}", result.message);
     };
@@ -7175,8 +7160,13 @@ int main(int argc, char* argv[]) {
             if (gameSession)
                 heldDraws.Preload(readItemModels); // once, while the world loads
             if (currentState == GameState::IN_GAME && gameSession && g_localPlayer) {
-                for (auto& sound :
-                     hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
+                if (const auto* world = gameSession->GetWorldSystem())
+                    g_app.kits.UpdateStructures(*world, g_camera->Position);
+                for (auto& sound : hands.Update(*gameSession,
+                                                g_localPlayer->Profile(),
+                                                kitGround,
+                                                deltaTime,
+                                                g_app.kits.Surfaces()))
                     g_app.audio.world.handed.push_back(std::move(sound));
                 showHeld();
             } else if (!entry_preparation.session_present()) {
@@ -7219,13 +7209,16 @@ int main(int argc, char* argv[]) {
             prop_sounds.Attach(
                 shown_props,
                 audioManager ? audioManager->PhysicalMaterials() : nullptr,
-                [&](const glm::dvec3& at) -> std::string_view {
+                [&](const glm::vec3& at) -> Luminumbra::Client::Audio::GroundSurface {
                     const auto* const ground = gameSession->GetWorldSystem();
                     if (!ground)
                         return {};
-                    const float x = static_cast<float>(at.x), z = static_cast<float>(at.z);
-                    return Luminumbra::Client::Audio::GroundMaterialId(
-                        ground->SurfaceVertexMaterial(x, z, ground->GetTerrainHeightAt(x, z)));
+                    return Luminumbra::Client::App::ContactGround(
+                        *ground,
+                        g_app.kits,
+                        at,
+                        g_app.audio.world.weather,
+                        envAudio ? envAudio->CurrentAcousticEstimate().openness : 1.0f);
                 });
         if (auto* const chests = currentState == GameState::IN_GAME && gameSession
                                      ? gameSession->PlacedContainers()
@@ -7417,6 +7410,7 @@ int main(int argc, char* argv[]) {
         // Preserve the historical frame-driven behavior outside benchmark capture.
         const bool advance_frame_simulation =
             !timelapse_held && !scenario_config.temporal_audit && (!g_rb_active || simulate_frame);
+        g_app.hud.game->commandResults.BeginFrame();
         switch (currentState) {
             case GameState::WORLD_LOADING: {
                 window_host.begin_frame();
@@ -7940,7 +7934,11 @@ int main(int argc, char* argv[]) {
                                     *g_localPlayer, *g_camera, g_app.hud.game->playerRace.Body());
                         }
                         present_own_body(advance_frame_simulation ? deltaTime : 0.0f);
-                        developerConsole.ReportSessionResults(gameSession->TakeCommandResults());
+                        // The one drain of the frame: every reader (the console here, the pack
+                        // sounds in HandlePlayerVerbs) reads this batch.
+                        g_app.hud.game->commandResults.Drain(*gameSession);
+                        developerConsole.ReportSessionResults(
+                            g_app.hud.game->commandResults.Results());
                         Luminumbra::Client::PollSessionFault(
                             *gameSession, [&] { glfwSetWindowShouldClose(window, GLFW_TRUE); });
                         Luminumbra::Client::SaveSessionWhenDue(gameSession.get(),
@@ -9033,8 +9031,8 @@ int main(int argc, char* argv[]) {
                                               g_app.kits.Content().caves);
                     const bool updateCaveAudio = caves.fitted || caves.drawn;
                     try {
-                        if (const auto* world = gameSession->GetWorldSystem())
-                            g_app.kits.UpdateStructures(*world, g_camera->Position);
+                        if (!g_localPlayer)
+                            g_app.kits.UpdateStructures(worldSystem, g_camera->Position);
                         // Simulation may settle or remove a member after BeginFrame.
                         CaveDraws cave;
                         if (updateCaveAudio)

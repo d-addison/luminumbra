@@ -652,7 +652,6 @@ add_executable(common_tests
     common/MeleePhase_test.cpp
     physics/MeleeContact_test.cpp
     ../src/luminumbra_client/player/BodyFeedback.cpp
-    ../src/luminumbra_client/player/BodySounds.cpp
     ../src/luminumbra_client/player/RemoteBodySounds.cpp
     # One owner per tick: the shared body step pipeline.
     common/BodyTickOwnership_test.cpp
@@ -739,10 +738,19 @@ target_include_directories(common_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+# Shared body sound timeline used by common_tests and world_sounds_test_support.
+add_library(body_sounds_test_support STATIC
+    ../src/luminumbra_client/player/BodySounds.cpp)
+target_include_directories(body_sounds_test_support PUBLIC
+    ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
+target_link_libraries(body_sounds_test_support PUBLIC luminumbra_common)
+luminumbra_configure_first_party_target(body_sounds_test_support)
+
 target_link_libraries(common_tests PRIVATE
     program_binary_cache_test_support
     meshoptimizer
     gtest_main
+    body_sounds_test_support
     luminumbra_common
     luminumbra_save_fixture_support
     server_smoke_artifact_test_support
@@ -1787,6 +1795,9 @@ target_link_libraries(sound_engine_test PRIVATE
     gtest_main sound_engine_test_support physical_material_test_support)
 luminumbra_configure_first_party_target(sound_engine_test)
 
+add_test(NAME sound_event_coverage
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/ci/test_check_sound_events.py")
+
 # What the world asks the sound engine for.
 add_library(world_sounds_test_support STATIC
     ../src/luminumbra_client/audio/WorldSounds.cpp
@@ -1796,7 +1807,7 @@ add_library(world_sounds_test_support STATIC
 target_include_directories(world_sounds_test_support PUBLIC
     ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
 target_link_libraries(world_sounds_test_support PUBLIC
-    luminumbra_audio luminumbra_common)
+    luminumbra_audio body_sounds_test_support luminumbra_common)
 luminumbra_configure_first_party_target(world_sounds_test_support)
 
 # Tested with generated signals.
