@@ -13,6 +13,7 @@
 #include "BodyNeeds.h"
 #include "BodyPacks.h"
 #include "GameSession.h"
+#include "HearthSites.h"
 #include "Hearths.h"
 #include "HunterAttacks.h"
 #include "LivingDanger.h"
@@ -337,6 +338,15 @@ bool GameSession::PlaceLitHearth(const glm::vec3& position,
     error = "The hearth does not light";
     (void)hearths.Remove(placed.id);
     return false;
+}
+
+std::optional<std::size_t>
+GameSession::LayRiversideHearths(const std::filesystem::path& data_root, std::string& error) {
+    HearthSiteRules site_rules;
+    if (!HearthSiteRules::Load(data_root, site_rules, error))
+        return std::nullopt;
+    const auto start = GetMetadata().spawnPoint;
+    return LayHearthSites(*this, site_rules, start.x, start.z);
 }
 
 std::span<const Resident> GameSession::PlacedResidents() const {

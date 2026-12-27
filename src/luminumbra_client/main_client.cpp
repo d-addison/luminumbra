@@ -144,7 +144,6 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/systems/WindFieldSystem.h"
 #include "luminumbra_common/world/FarLodStore.h"
 #include "luminumbra_common/world/GameSession.h"
-#include "luminumbra_common/world/HearthSites.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/Residents.h"
@@ -4199,14 +4198,10 @@ int main(int argc, char* argv[]) {
                              !scenario_config.restores_session_directory() &&
                              !HasCommandLineFlag(argc, argv, "--auto-create-world");
         if (by_hand) {
-            Luminumbra::world::HearthSiteRules site_rules;
             std::string site_error;
-            if (Luminumbra::world::HearthSiteRules::Load(
-                    std::filesystem::path(root_path_str), site_rules, site_error)) {
-                const auto start = gameSession->GetMetadata().spawnPoint;
-                const auto laid =
-                    Luminumbra::world::LayHearthSites(*gameSession, site_rules, start.x, start.z);
-                LUMINUMBRA_CORE_INFO("Riverside hearths laid: {}", laid);
+            if (const auto laid = gameSession->LayRiversideHearths(
+                    std::filesystem::path(root_path_str), site_error)) {
+                LUMINUMBRA_CORE_INFO("Riverside hearths laid: {}", *laid);
             } else {
                 LUMINUMBRA_CORE_WARN("No riverside hearths: {}", site_error);
             }

@@ -1602,6 +1602,11 @@ public:
                                       std::uint32_t sky_open_milli,
                                       std::size_t logs,
                                       std::string& error);
+    // Between ticks: loads hearth_sites.json under `data_root` and lays the initial riverside
+    // hearths around the world's spawn point. Returns the number placed, or std::nullopt when
+    // the rules cannot be loaded (`error` explains why).
+    [[nodiscard]] std::optional<std::size_t>
+    LayRiversideHearths(const std::filesystem::path& data_root, std::string& error);
     // Removes every callback of the owner. A refusal means the module must stay loaded.
     // Its queued commands finish as Unavailable. An unknown owner succeeds.
     [[nodiscard]] SessionModuleResult UnregisterModule(std::string_view owner) override;
