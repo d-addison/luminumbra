@@ -1,6 +1,8 @@
 """Use the publisher's action reader and validate the extra item bindings."""
 
 import io
+import json
+import math
 import struct
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,9 +10,52 @@ from types import SimpleNamespace
 import numpy as np
 
 import action_set
-from item_geometry import MAX_KEYS, Pose, decode, displacement, identity, require, rotation, track
+from item_geometry import (MAX_KEYS, Pose, decode, displacement, identity, norm, require, rotation,
+                           same_triangles, track)
 from item_limits import relative, sha
 from item_profiles import clips, markers, versioned
+
+RIG_SCHEMA = "luminumbra.body_rig.v1"
+RIG_VERSION = 1
+MANIFEST_SCHEMA = "luminumbra.body_rig.manifest.v2"
+MANIFEST_VERSION = 2
+ROOT_PATH_SCHEMA = "luminumbra.body_root_path.v1"
+RIG_UNIT = 1_000_000
+MAX_RIG_FRAMES = 48
+MAX_RIG_CHAINS = 16
+MAX_RIG_STANCES = 6
+MAX_RIG_STRUCTURAL_SHAPES = 8
+MAX_RIG_HELD_SHAPES = 4
+MAX_RIG_HURT_SHAPES = 32
+MAX_RIG_FILTER_PAIRS = 32
+MAX_RIG_GAIT_GROUPS = 4
+MAX_RIG_ACTION_PATHS = 16
+MAX_MASKS = 8
+MAX_LODS = 3
+MAX_ROOT_PATHS = 16
+MAX_ROOT_PATH_TICKS = 900
+MAX_ROOT_PATH_MM = 100_000
+MAX_ROOT_PATH_YAW = 4 * 360 * 256
+PLANS = ("biped", "quadruped", "fish", "bird")
+SIDES = ("none", "left", "right")
+CHAIN_KINDS = ("limb", "wing", "fin", "tail", "spine")
+SOCKET_KINDS = ("grip", "support_hand", "sight", "item_origin", "shield",
+                "carry", "seat", "stirrup", "attachment")
+SHAPE_KINDS = ("capsule", "sphere", "box")
+CAPABILITIES = ("view", "item_use", "gait.biped", "gait.quadruped", "lift", "swim")
+SKIN_ROLES = ("player", "npc", "large_creature", "hero_creature", "creature", "mob")
+SKIN_BONE_CAPS = (128, 96, 64, 32, 24)
+SKIN_INFLUENCES = (4, 4, 2, 1, 1)
+MORPH_MAX_VERTICES = 1_000_000
+MORPH_MAX_INDICES = 3_000_000
+MAX_SKIN_MORPHS = 4
+LMS2_VERTEX_DTYPE = np.dtype([
+    ("pos", "<3f4"),
+    ("norm", "<3f4"),
+    ("uv", "<2f4"),
+    ("joints", "4u1"),
+    ("weights", "4u1"),
+])
 
 
 class Snapshot:
@@ -139,35 +184,644 @@ def compare_tracks(check, scene, pose, packed, palette, morph_nodes):
     return None
 
 
-def rig_roles(doc):
-    require(set(doc) == {"authority", "visual"} and set(doc["visual"]) == {"bindings"},
-            "unknown companion field")
+def _canonical_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _hex_digest(value):
+    return (isinstance(value, str) and len(value) == 64 and
+            all(c in "0123456789abcdef" for c in value))
+
+
+def _rig_token(value):
+    return (isinstance(value, str) and 0 < len(value) <= 32 and
+            "a" <= value[0] <= "z" and
+            all(("a" <= c <= "z") or ("0" <= c <= "9") or c in "_." for c in value))
+
+
+def _safe_file_name(name):
+    return (isinstance(name, str) and 0 < len(name) <= 128 and name[0] != "." and
+            all(c.isascii() and (c.isalnum() or c in "_-. ") for c in name))
+
+
+def _int_in(value, lo, hi):
+    return type(value) is int and lo <= value <= hi
+
+
+def _qvec3(value):
+    require(isinstance(value, list) and len(value) == 3 and
+            all(_int_in(v, -(1 << 31), (1 << 31) - 1) for v in value),
+            "invalid quantized vector")
+    return value
+
+
+def _qframe(value):
+    require(isinstance(value, list) and len(value) == 7 and
+            all(_int_in(v, -(1 << 31), (1 << 31) - 1) for v in value),
+            "invalid quantized frame")
+    qx, qy, qz, qw = value[3:]
+    qnorm = math.sqrt((qx*qx + qy*qy + qz*qz + qw*qw)) / RIG_UNIT
+    require(abs(qnorm - 1.0) <= 1e-5 and qw >= 0, "non-unit quantized frame")
+    return value
+
+
+def _qshape(shape, role_count, hurt):
+    require(isinstance(shape, dict) and
+            set(shape) == {"dims", "kind", "local", "region", "role", "sensor"},
+            "invalid companion shape")
+    kind = shape["kind"]
+    require(kind in SHAPE_KINDS and _int_in(shape["role"], 0, role_count - 1) and
+            type(shape["sensor"]) is bool, "invalid companion shape field")
+    _qframe(shape["local"])
+    dx, dy, dz = _qvec3(shape["dims"])
+    if kind == "capsule":
+        require(dx > 0 and dy > 0 and dz == 0, "invalid capsule dimensions")
+    elif kind == "sphere":
+        require(dx > 0 and dy == 0 and dz == 0, "invalid sphere dimensions")
+    else:
+        require(dx > 0 and dy > 0 and dz > 0, "invalid box dimensions")
+    region = shape["region"]
+    require(_int_in(region, 1 if hurt else 0, 65535 if hurt else 0), "invalid shape region")
+
+
+def _strictly_ascending(values, limit):
+    return (isinstance(values, list) and
+            all(_int_in(v, 0, limit - 1) for v in values) and
+            all(values[i] < values[i + 1] for i in range(len(values) - 1)))
+
+
+def _quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return np.array([
+        aw*bx + ax*bw + ay*bz - az*by,
+        aw*by - ax*bz + ay*bw + az*bx,
+        aw*bz + ax*by - ay*bx + az*bw,
+        aw*bw - ax*bx - ay*by - az*bz,
+    ], dtype=float)
+
+
+def _compose_frame(a, b):
+    ap, aq = a
+    bp, bq = b
+    q = _quat_mul(aq, bq)
+    q /= norm(q)
+    return ap + rotation(aq) @ bp, q
+
+
+def _invert_frame(frame):
+    p, q = frame
+    conj = np.array([-q[0], -q[1], -q[2], q[3]], dtype=float)
+    return rotation(conj) @ (-p), conj
+
+
+def _from_qframe(qf):
+    p = np.array(qf[:3], dtype=float) / RIG_UNIT
+    q = np.array(qf[3:], dtype=float) / RIG_UNIT
+    return p, q / norm(q)
+
+
+def _quantize_frame(frame):
+    p, q = frame
+    q = q / norm(q)
+    if (q[3] < 0 or (q[3] == 0 and (q[0] < 0 or (q[0] == 0 and (q[1] < 0 or (q[1] == 0 and q[2] < 0)))))):
+        q = -q
+
+    def qround(v):
+        # Match C++ std::llround (half away from zero).
+        s = v * RIG_UNIT
+        return int(math.floor(s + 0.5)) if s >= 0 else -int(math.floor(-s + 0.5))
+
+    return [qround(float(p[0])), qround(float(p[1])), qround(float(p[2])),
+            qround(float(q[0])), qround(float(q[1])), qround(float(q[2])), qround(float(q[3]))]
+
+
+def _decompose_rigid_mat(m):
+    c0, c1, c2 = m[:3, 0], m[:3, 1], m[:3, 2]
+    l0, l1, l2 = float(norm(c0)), float(norm(c1)), float(norm(c2))
+    det = float(np.dot(c0, np.cross(c1, c2)))
+    require(math.isfinite(det) and l0 > 1e-9 and l1 > 1e-9 and l2 > 1e-9 and det > 1e-9,
+            "singular or mirrored skeleton rest transform")
+    require(abs(l0 - 1) <= 1e-4 and abs(l1 - 1) <= 1e-4 and abs(l2 - 1) <= 1e-4 and
+            abs(float(np.dot(c0, c1))) <= 1e-4 and abs(float(np.dot(c0, c2))) <= 1e-4 and
+            abs(float(np.dot(c1, c2))) <= 1e-4,
+            "scaled or sheared skeleton rest transform")
+    r = m[:3, :3]
+    trace = float(r[0, 0] + r[1, 1] + r[2, 2])
+    if trace > 0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        q = np.array([(r[2, 1] - r[1, 2]) / s, (r[0, 2] - r[2, 0]) / s,
+                      (r[1, 0] - r[0, 1]) / s, 0.25 * s], dtype=float)
+    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
+        s = math.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2]) * 2.0
+        q = np.array([0.25 * s, (r[0, 1] + r[1, 0]) / s,
+                      (r[0, 2] + r[2, 0]) / s, (r[2, 1] - r[1, 2]) / s], dtype=float)
+    elif r[1, 1] > r[2, 2]:
+        s = math.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2]) * 2.0
+        q = np.array([(r[0, 1] + r[1, 0]) / s, 0.25 * s,
+                      (r[1, 2] + r[2, 1]) / s, (r[0, 2] - r[2, 0]) / s], dtype=float)
+    else:
+        s = math.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1]) * 2.0
+        q = np.array([(r[0, 2] + r[2, 0]) / s, (r[1, 2] + r[2, 1]) / s,
+                      0.25 * s, (r[1, 0] - r[0, 1]) / s], dtype=float)
+    return m[:3, 3].copy(), q / norm(q)
+
+
+def _valid_skin_chain(role, triangles):
+    if role >= len(SKIN_ROLES) or not 4 <= len(triangles) <= 5:
+        return False
+    cap = 50000 if role < 4 else 35000
+    target = 8000 if role < 4 else 5600
+    percent = (100, 60, 35, 20)
+    for level, pct in enumerate(percent):
+        if (not triangles[level] or triangles[level] > cap * pct // 100 or
+                (level and triangles[level] > triangles[level - 1])):
+            return False
+    return (triangles[3] > target) == (len(triangles) == 5) and 0 < triangles[-1] <= target
+
+
+def _valid_skin_geometry(verts, indices, joint_count, influences):
+    require(np.isfinite(verts["pos"]).all() and np.isfinite(verts["norm"]).all() and
+            np.isfinite(verts["uv"]).all(), "non-finite LMS2 vertex")
+    require((verts["joints"] < joint_count).all(), "LMS2 vertex joint out of range")
+    weights = verts["weights"]
+    require((weights.astype(np.int32).sum(axis=1) == 255).all(),
+            "LMS2 vertex weights do not sum to 255")
+    require(((weights > 0).sum(axis=1) <= influences).all(),
+            "LMS2 vertex influence limit exceeded")
+    require(len(indices) > 0 and int(indices.max()) < len(verts), "LMS2 index out of range")
+
+
+def decode_lmesh(data):
+    """Decode and validate an LMS2 v1/v2/v3 skinned mesh matching SkinnedMeshFormat.h."""
+    require(len(data) >= 36, "truncated published mesh")
+    magic, version, v_count, i_count, j_count, bx, by, bz, br = struct.unpack_from(
+        "<4sIIII4f", data, 0)
+    require(magic == b"LMS2" and version in (1, 2, 3), "unsupported published mesh format")
+    require(0 < j_count <= 256 and 0 < v_count <= 1_500_000 and
+            0 < i_count <= MORPH_MAX_INDICES and i_count % 3 == 0 and
+            all(math.isfinite(v) for v in (bx, by, bz, br)) and br >= 0,
+            "invalid LMS2 header")
+    if version == 2:
+        require(j_count <= SKIN_BONE_CAPS[0] and i_count <= 150000 and v_count <= i_count,
+                "invalid LMS2 LOD base limits")
+    if version == 3:
+        require(v_count <= MORPH_MAX_VERTICES and i_count <= MORPH_MAX_INDICES,
+                "invalid LMS2 morph limits")
+    offset = 36
+    base_bytes = 40 * v_count + 4 * i_count + 112 * j_count
+    require(offset + base_bytes <= len(data), "truncated LMS2 payload")
+    if version == 1:
+        require(offset + base_bytes == len(data), "trailing LMS2 bytes")
+    verts = np.frombuffer(data, LMS2_VERTEX_DTYPE, v_count, offset)
+    offset += 40 * v_count
+    indices = np.frombuffer(data, "<u4", i_count, offset)
+    offset += 4 * i_count
+    _valid_skin_geometry(verts, indices, j_count, 4)
+    joints_bytes = data[offset:offset + 112 * j_count]
+    offset += 112 * j_count
+    joints = []
+    seen_hashes = set()
+    for j in range(j_count):
+        rec = struct.unpack_from("<Ii16f3f4f3f", joints_bytes, 112 * j)
+        name_hash, parent = rec[0], rec[1]
+        require((parent == -1 if j == 0 else 0 <= parent < j) and name_hash not in seen_hashes,
+                "invalid LMS2 joint hierarchy or duplicate hash")
+        seen_hashes.add(name_hash)
+        inv_raw = rec[2:18]
+        require(all(math.isfinite(x) for x in inv_raw) and
+                inv_raw[3] == 0 and inv_raw[7] == 0 and inv_raw[11] == 0 and inv_raw[15] == 1,
+                "invalid LMS2 inverse bind")
+        inv_bind = np.array(inv_raw, dtype=float).reshape(4, 4).T
+        scale = float(norm(inv_bind[:3, 0]) * norm(inv_bind[:3, 1]) * norm(inv_bind[:3, 2]))
+        det = float(np.linalg.det(inv_bind[:3, :3]))
+        require(math.isfinite(det) and abs(det) > 1e-12 * scale, "singular LMS2 inverse bind")
+        t = np.array(rec[18:21], dtype=float)
+        q = np.array(rec[21:25], dtype=float)
+        s = np.array(rec[25:28], dtype=float)
+        qnorm = float(norm(q))
+        require(np.isfinite(t).all() and np.isfinite(s).all() and
+                np.isfinite(q).all() and qnorm > 0, "invalid LMS2 joint pose")
+        joints.append(SimpleNamespace(
+            name_hash=name_hash, parent=parent, inv_bind=inv_bind,
+            t=t, q=q / qnorm, s=s,
+        ))
+    lods = []
+    if version in (2, 3):
+        require(offset + 8 <= len(data), "truncated LMS2 LOD header")
+        role, levels = struct.unpack_from("<II", data, offset)
+        offset += 8
+        if not (version == 3 and role == 0xFFFFFFFF and levels == 1):
+            require(role < len(SKIN_ROLES) and 4 <= levels <= 5 and
+                    j_count <= SKIN_BONE_CAPS[0] and i_count <= 150000 and v_count <= i_count,
+                    "invalid LMS2 LOD chain")
+            tri_counts = [i_count // 3]
+            retained = [True] * j_count
+            for level in range(1, levels):
+                require(offset + 12 <= len(data), "truncated LMS2 LOD level")
+                bones, lv_count, li_count = struct.unpack_from("<III", data, offset)
+                offset += 12
+                require(0 < bones <= SKIN_BONE_CAPS[level] and 0 < lv_count <= li_count <= i_count
+                        and li_count % 3 == 0, "invalid LMS2 LOD counts")
+                need = 4 * bones + 40 * lv_count + 4 * li_count
+                require(offset + need <= len(data), "truncated LMS2 LOD geometry")
+                slots = struct.unpack_from(f"<{bones}I", data, offset)
+                offset += 4 * bones
+                lverts = np.frombuffer(data, LMS2_VERTEX_DTYPE, lv_count, offset)
+                offset += 40 * lv_count
+                lindices = np.frombuffer(data, "<u4", li_count, offset)
+                offset += 4 * li_count
+                _valid_skin_geometry(lverts, lindices, bones, SKIN_INFLUENCES[level])
+                next_retained = [False] * j_count
+                for idx, j in enumerate(slots):
+                    require(j < j_count and retained[j] and (idx == 0 or j > slots[idx - 1]),
+                            "invalid LMS2 LOD slot order")
+                    parent = joints[j].parent
+                    require(parent < 0 or next_retained[parent], "unclosed LMS2 LOD palette")
+                    next_retained[j] = True
+                retained = next_retained
+                tri_counts.append(li_count // 3)
+                lods.append(SimpleNamespace(slots=slots, verts=lverts, indices=lindices))
+            require(_valid_skin_chain(role, tri_counts), "invalid LMS2 triangle progression")
+    morph_signature = None
+    morph_targets = []
+    if version == 3:
+        require(offset + 4 <= len(data), "truncated LMS2 morph header")
+        target_count, = struct.unpack_from("<I", data, offset)
+        offset += 4
+        require(1 <= target_count <= MAX_SKIN_MORPHS, "invalid LMS2 morph target count")
+        total_verts = v_count + sum(len(lod.verts) for lod in lods)
+        expected_tail = target_count * (68 + total_verts * 24)
+        require(len(data) - offset == expected_tail, "truncated or trailing LMS2 morph data")
+        raw_names = []
+        seen_names = set()
+        for _ in range(target_count):
+            raw_name, weight = struct.unpack_from("<64sf", data, offset)
+            offset += 68
+            nul = raw_name.find(b"\0")
+            require(nul > 0 and raw_name[nul:] == b"\0" * (64 - nul), "invalid LMS2 morph name")
+            text = raw_name[:nul].decode("ascii")
+            require(text == text.strip() and all(32 <= ord(c) <= 126 for c in text) and
+                    text not in seen_names and math.isfinite(weight) and 0.0 <= weight <= 1.0,
+                    "invalid LMS2 morph target")
+            seen_names.add(text)
+            raw_names.append(raw_name)
+            morph_targets.append((text, weight))
+        morph_signature = identity(b"".join(raw_names).decode("ascii"))
+        deltas = np.frombuffer(data, "<f4", target_count * total_verts * 6, offset)
+        require(np.isfinite(deltas).all(), "non-finite LMS2 morph delta")
+        offset += target_count * total_verts * 24
+    require(offset == len(data), "trailing LMS2 bytes")
+    return SimpleNamespace(
+        version=version, verts=verts, indices=indices, joints=joints,
+        joints_bytes=joints_bytes, lods=lods,
+        bounding_sphere=(np.array([bx, by, bz], dtype=float), float(br)),
+        morph_signature=morph_signature, morph_targets=morph_targets,
+    )
+
+
+def _mesh_world_matrices(joints):
+    world = []
+    for joint in joints:
+        local = np.eye(4, dtype=float)
+        local[:3, :3] = rotation(joint.q) * joint.s
+        local[:3, 3] = joint.t
+        mat = local if joint.parent < 0 else world[joint.parent] @ local
+        require(np.isfinite(mat).all(), "LMS2 skeleton pose overflow")
+        world.append(mat)
+    return world
+
+
+def _is_ancestor_joint(joints, ancestor, joint):
+    at = joints[joint].parent
+    while at >= 0:
+        if at == ancestor:
+            return True
+        at = joints[at].parent
+    return False
+
+
+def _compute_remap(joints, bindings, retain):
+    retained = [False] * len(joints)
+    retain_set = set(retain)
+    root_joint = 0
+    for b in bindings:
+        if b["role"] == 0:
+            root_joint = b["joint"]
+        if b["role"] in retain_set:
+            retained[b["joint"]] = True
+    remap = []
+    for i in range(len(joints)):
+        at = i
+        while at >= 0 and not retained[at]:
+            at = joints[at].parent
+        remap.append(at if at >= 0 else root_joint)
+    return remap
+
+
+def _actor_bind_world(scene):
+    world = {}
+
+    def build(name):
+        if name not in world:
+            trs = scene.trs[name]
+            local = np.eye(4, dtype=float)
+            local[:3, :3] = rotation(trs["rotation"]) * trs["scale"]
+            local[:3, 3] = trs["translation"]
+            parent = scene.parents[name]
+            world[name] = local if parent is None else build(parent) @ local
+        return world[name]
+
+    for name in scene.nodes:
+        build(name)
+    return world
+
+
+def _verify_published_mesh(check, lmesh, doc, scene):
+    """Validate LMS2 mesh against companion pins/bindings and actor skeleton/geometry."""
+    pins = doc["pins"]
+    joints = lmesh.joints
+    require(len(joints) == pins["joint_count"], "published mesh joint count mismatch")
+    require(sha(lmesh.joints_bytes) == pins["projection_sha256"],
+            "published mesh projection digest mismatch")
+    names_by_hash = {identity(node): node for node in scene.nodes}
+    require(len(names_by_hash) == len(scene.nodes), "ambiguous actor joint identity")
+    joint_nodes = []
+    joint_paths = []
+    for i, joint in enumerate(joints):
+        require(joint.name_hash in names_by_hash, "published mesh joint missing from actor")
+        node = names_by_hash[joint.name_hash]
+        require(not scene.ancestor(node, check.item) and "/" not in node,
+                "published mesh joint mounted on item or invalid name")
+        if joint.parent >= 0:
+            require(scene.parents[node] == joint_nodes[joint.parent],
+                    "published mesh joint hierarchy disagrees with actor")
+            joint_paths.append(joint_paths[joint.parent] + "/" + node)
+        else:
+            joint_paths.append(node)
+        joint_nodes.append(node)
+        trs = scene.trs[node]
+        q_expected = trs["rotation"]
+        q_actual = joint.q
+        if float(q_expected @ q_actual) < 0:
+            q_actual = -q_actual
+        require(np.allclose(joint.t, trs["translation"], atol=1e-4, rtol=0) and
+                np.allclose(q_actual, q_expected, atol=1e-4, rtol=0) and
+                np.allclose(joint.s, trs["scale"], atol=1e-4, rtol=0),
+                "published mesh joint pose disagrees with actor")
+    names_text = "".join(f"{i}\t{joints[i].parent}\t{joint_paths[i]}\n"
+                         for i in range(len(joints)))
+    require(sha(names_text.encode("utf-8")) == pins["names_sha256"],
+            "published mesh names digest mismatch")
+    roles = doc["authority"]["roles"]
+    bindings = doc["visual"]["bindings"]
+    joint_of = {}
+    for b in bindings:
+        j = b["joint"]
+        require(joints[j].name_hash == b["hash"] and b["path"] == joint_paths[j],
+                "companion binding disagrees with published mesh")
+        for lod in lmesh.lods:
+            require(j in lod.slots, "published mesh LOD lost a bound role joint")
+        joint_of[b["role"]] = j
+        if b["role"] != 0:
+            parent_joint = joint_of[roles[b["role"]]["parent"]]
+            require(_is_ancestor_joint(joints, parent_joint, j),
+                    "bound role is not below its parent role in published mesh")
+    mesh_world = _mesh_world_matrices(joints)
+    role_frames = {}
+    for b in bindings:
+        r_idx = b["role"]
+        role_frames[r_idx] = _decompose_rigid_mat(mesh_world[b["joint"]])
+        local = (role_frames[r_idx] if r_idx == 0 else
+                 _compose_frame(_invert_frame(role_frames[roles[r_idx]["parent"]]),
+                                role_frames[r_idx]))
+        actual_q = _quantize_frame(local)
+        expected_q = roles[r_idx]["local"]
+        require(all(abs(a - e) <= 2 for a, e in zip(actual_q, expected_q)),
+                "companion role rest frame disagrees with published mesh")
+    for lod in doc["visual"]["lods"]:
+        require(_compute_remap(joints, bindings, lod["retain"]) == lod["remap"],
+                "companion LOD remap disagrees with published mesh")
+    joint_set = set(joint_nodes)
+    required_joints = scene.body_joints(check.c["body_meshes"], effective=False)
+    for body_name in check.c["body_meshes"]:
+        if "skin" not in scene.nodes[body_name]:
+            required_joints.add(body_name)
+    require(required_joints <= joint_set, "published mesh missing actor body joints")
+    if lmesh.morph_signature is not None:
+        require(lmesh.morph_signature in scene.morphs and
+                scene.morphs[lmesh.morph_signature][1] == len(lmesh.morph_targets),
+                "published mesh morph targets disagree with actor")
+    # Evaluate LMS2 LOD 0 skinned bind geometry and compare against actor body_meshes.
+    palette = np.stack([mesh_world[i] @ joints[i].inv_bind for i in range(len(joints))])
+    pos = lmesh.verts["pos"].astype(float)
+    vjoints = lmesh.verts["joints"]
+    vweights = lmesh.verts["weights"].astype(float) / 255.0
+    skinned = np.zeros_like(pos)
+    for lane in range(4):
+        m = palette[vjoints[:, lane]]
+        xyz = (m[:, :3, :3] @ pos[:, :, None])[:, :, 0] + m[:, :3, 3]
+        skinned += xyz * vweights[:, lane, None]
+    require(np.isfinite(skinned).all(), "non-finite LMS2 skinned bind geometry")
+    center, radius = lmesh.bounding_sphere
+    require(float(norm(skinned - center).max()) <= radius + 1e-3,
+            "LMS2 bounding sphere does not enclose geometry")
+    lmesh_tris = skinned[lmesh.indices].reshape(-1, 3, 3)
+    a, b_v, c_v = lmesh_tris.transpose(1, 0, 2)
+    lmesh_valid = norm(np.cross(b_v - a, c_v - a)) > 1e-13
+    require(lmesh_valid.any(), "published mesh has no non-degenerate triangles")
+    lmesh_tris = lmesh_tris[lmesh_valid]
+    for lod in lmesh.lods:
+        lpos = lod.verts["pos"].astype(float)
+        lpts = lpos[lod.indices].reshape(-1, 3, 3)
+        la, lb, lc = lpts.transpose(1, 0, 2)
+        require((norm(np.cross(lb - la, lc - la)) > 1e-13).any(),
+                "published mesh LOD has no non-degenerate triangles")
+    actor_world = _actor_bind_world(scene)
+    actor_pieces = []
+    for body_name in check.c["body_meshes"]:
+        tri = scene.morphed(body_name)
+        if body_name in scene.skin_data:
+            snames, sbind, sjoints, sweights = scene.skin_data[body_name]
+            mats = np.stack([actor_world[n] for n in snames]) @ sbind
+            out = np.zeros_like(tri)
+            for lane in range(4):
+                m = mats[sjoints[:, :, lane]]
+                xyz = (m[:, :, :3, :3] @ tri[..., None])[..., 0] + m[:, :, :3, 3]
+                out += xyz * sweights[:, :, lane, None]
+            actor_pieces.append(out)
+        else:
+            m = actor_world[body_name]
+            actor_pieces.append(tri @ m[:3, :3].T + m[:3, 3])
+    actor_tris = np.concatenate(actor_pieces)
+    aa, ab, ac = actor_tris.transpose(1, 0, 2)
+    actor_tris = actor_tris[norm(np.cross(ab - aa, ac - aa)) > 1e-13]
+    require(same_triangles(lmesh_tris, actor_tris, tol=1e-4),
+            "published mesh geometry disagrees with actor body")
+    return joint_nodes
+
+
+def _round_div(a, b):
+    return (a + b // 2) // b if a >= 0 else -((-a + b // 2) // b)
+
+
+def _root_path_steps(action_path, loop, knots):
+    require(_int_in(action_path, 1, 65535) and type(loop) is bool and
+            isinstance(knots, list) and 2 <= len(knots) <= MAX_ROOT_PATH_TICKS + 1,
+            "invalid root path definition")
+    parsed = []
+    for k in knots:
+        require(isinstance(k, list) and len(k) == 5 and
+                _int_in(k[0], 0, MAX_ROOT_PATH_TICKS) and
+                all(_int_in(v, -MAX_ROOT_PATH_MM, MAX_ROOT_PATH_MM) for v in k[1:4]) and
+                _int_in(k[4], -MAX_ROOT_PATH_YAW, MAX_ROOT_PATH_YAW),
+                "invalid root path knot")
+        parsed.append(tuple(k))
+    require(parsed[0] == (0, 0, 0, 0, 0), "root knots must start at tick 0 origin")
+    for i in range(1, len(parsed)):
+        require(parsed[i][0] > parsed[i - 1][0], "root knot ticks must strictly increase")
+    ticks = parsed[-1][0]
+    require(0 < ticks <= MAX_ROOT_PATH_TICKS, "invalid root path duration")
+    require(not loop or parsed[-1][4] == 0, "looping root path must end at start heading")
+    steps = []
+    prev = (0, 0, 0, 0)
+    seg = 1
+    for tick in range(1, ticks + 1):
+        while parsed[seg][0] < tick:
+            seg += 1
+        a, b = parsed[seg - 1], parsed[seg]
+        span, done = b[0] - a[0], tick - a[0]
+        at = tuple(a[c + 1] + _round_div((b[c + 1] - a[c + 1]) * done, span) for c in range(4))
+        steps.append([at[c] - prev[c] for c in range(4)])
+        prev = at
+    return steps
+
+
+def _verify_root_paths(directory, stem, entries, doc, clip_hashes):
+    require(isinstance(entries, list) and len(entries) <= MAX_ROOT_PATHS,
+            "invalid root_paths list")
+    action_paths = set(doc["authority"]["action_paths"])
+    seen_actions, seen_clips = set(), set()
+    for entry in entries:
+        require(isinstance(entry, dict) and
+                set(entry) == {"bytes", "definition", "file", "sha256"} and
+                _safe_file_name(entry["file"]) and _int_in(entry["bytes"], 1, 256 << 20) and
+                _hex_digest(entry["sha256"]), "invalid root path manifest entry")
+        defn = entry["definition"]
+        require(isinstance(defn, dict) and
+                {"action_path", "knots", "loop"} <= set(defn) <= {"action_path", "clip", "knots", "loop"},
+                "invalid root path definition fields")
+        action_path = defn["action_path"]
+        require(action_path in action_paths and action_path not in seen_actions,
+                "undeclared or duplicate root path action")
+        seen_actions.add(action_path)
+        clip = defn.get("clip", "")
+        if "clip" in defn:
+            require(isinstance(clip, str) and bool(clip) and clip not in seen_clips,
+                    "invalid or duplicate root path clip")
+            seen_clips.add(clip)
+        require(entry["file"] == f"{stem}root_path_{action_path}.json",
+                "root path file name disagrees with action_path")
+        expected_steps = _root_path_steps(action_path, defn["loop"], defn["knots"])
+        child = directory / entry["file"]
+        action_set.listed(directory, entry)
+        raw = child.read_bytes()
+        baked = decode(raw)
+        require(isinstance(baked, dict) and
+                set(baked) == {"action_path", "authority_sha256", "clip", "clip_sha256",
+                               "loop", "schema", "steps", "ticks"} and
+                baked["schema"] == ROOT_PATH_SCHEMA and
+                baked["action_path"] == action_path and
+                baked["loop"] is defn["loop"] and
+                baked["ticks"] == len(expected_steps) and
+                baked["steps"] == expected_steps and
+                baked["clip"] == clip and
+                baked["authority_sha256"] == doc["authority_sha256"] and
+                raw == _canonical_bytes(baked),
+                "baked root path disagrees with manifest or companion")
+        if clip:
+            clip_file = stem + clip + ".lanim"
+            require(clip_hashes.get(clip_file) == baked["clip_sha256"],
+                    "baked root path clip digest mismatch")
+        else:
+            require(baked["clip_sha256"] == "", "unexpected clip digest on clip-free root path")
+
+
+def rig_roles(doc, raw_bytes=None):
+    require(isinstance(doc, dict) and
+            set(doc) == {"authority", "authority_sha256", "pins", "schema", "version",
+                         "visual", "visual_sha256"} and
+            doc["schema"] == RIG_SCHEMA and _int_in(doc["version"], RIG_VERSION, RIG_VERSION),
+            "invalid companion schema or fields")
+    require(_hex_digest(doc["authority_sha256"]) and _hex_digest(doc["visual_sha256"]),
+            "invalid companion digest")
+    pins = doc["pins"]
+    require(isinstance(pins, dict) and
+            set(pins) == {"basis_scale_ppm", "joint_count", "names_sha256", "projection_sha256"} and
+            _int_in(pins["basis_scale_ppm"], 1, 1_000_000_000) and
+            _int_in(pins["joint_count"], 1, 256) and
+            _hex_digest(pins["names_sha256"]) and _hex_digest(pins["projection_sha256"]),
+            "invalid companion pins")
     rig = doc["authority"]
-    require(set(rig) == {"roles", "chains", "sockets"}, "unexpected authority fields")
+    require(isinstance(rig, dict) and set(rig) == {
+        "action_paths", "capabilities", "chains", "envelope", "eye_roles", "filter", "gait",
+        "held", "hurt", "plan", "protected", "roles", "sockets", "stances", "view_origin",
+    }, "unexpected authority fields")
+    require(rig["plan"] in PLANS, "invalid rig plan")
+    caps = rig["capabilities"]
+    require(isinstance(caps, list) and len(caps) == len(set(caps)) and
+            all(c in CAPABILITIES for c in caps) and
+            caps == [c for c in CAPABILITIES if c in caps],
+            "invalid rig capabilities")
     roles = rig["roles"]
-    require(0 < len(roles) <= 512, "role count limit")
+    require(isinstance(roles, list) and 0 < len(roles) <= MAX_RIG_FRAMES, "role count limit")
     parents = []
+    mass_sum = 0
     for i, role in enumerate(roles):
-        require(set(role) <= {"id", "parent", "virtual"} and action_set.identifier(role["id"]),
-                "invalid semantic role")
+        require(isinstance(role, dict) and set(role) == {
+            "id", "importance", "local", "mass", "motor", "ordinal", "parent",
+            "side", "swing", "twist", "virtual",
+        } and _rig_token(role["id"]), "invalid semantic role")
         parent = role["parent"]
-        require(type(parent) is int and (parent == -1 if not i else 0 <= parent < i),
+        is_virtual = role["virtual"]
+        require(type(is_virtual) is bool and
+                (parent == -1 and not is_virtual if not i else
+                 _int_in(parent, 0, i - 1) and not roles[parent]["virtual"]),
                 "invalid role hierarchy")
+        _qframe(role["local"])
+        require(role["side"] in SIDES and _int_in(role["ordinal"], 0, 255) and
+                (role["side"] != "none" or role["ordinal"] == 0) and
+                _int_in(role["importance"], 0, 255) and
+                _int_in(role["swing"], 0, 180000) and _int_in(role["twist"], 0, 180000) and
+                _int_in(role["mass"], 0, RIG_UNIT) and _int_in(role["motor"], 0, (1 << 31) - 1),
+                "invalid role parameters")
+        mass_sum += role["mass"]
         parents.append(parent)
-    require(len(set(r["id"] for r in roles)) == len(roles), "duplicate role")
-    bound = set()
-    for b in doc["visual"]["bindings"]:
-        require(set(b) <= {"role", "node", "joint"} and type(b["role"]) is int and
-                0 <= b["role"] < len(roles), "invalid visual binding")
-        bound.add(b["role"])
+    require(len({r["id"] for r in roles}) == len(roles), "duplicate role")
+    require(mass_sum == RIG_UNIT, "role mass fractions must sum to one")
+    chains = rig["chains"]
+    require(isinstance(chains, list) and len(chains) <= MAX_RIG_CHAINS, "chain count limit")
     excluded = {0}
     feet = set()
-    for chain in rig["chains"]:
-        require(set(chain) <= {"id", "roles", "support"} and type(chain["support"]) is bool
-                and all(type(i) is int and 0 <= i < len(roles) for i in chain["roles"]),
+    chain_ids = set()
+    for chain in chains:
+        require(isinstance(chain, dict) and
+                set(chain) == {"extent", "id", "kind", "plane", "pole", "reach", "roles", "support"} and
+                _rig_token(chain["id"]) and chain["id"] not in chain_ids and
+                chain["kind"] in CHAIN_KINDS and type(chain["support"]) is bool and
+                isinstance(chain["roles"], list) and 0 < len(chain["roles"]) <= MAX_RIG_FRAMES and
+                all(_int_in(i, 0, len(roles) - 1) for i in chain["roles"]) and
+                all(roles[chain["roles"][k]]["parent"] == chain["roles"][k - 1]
+                    for k in range(1, len(chain["roles"]))) and
+                _int_in(chain["extent"], 0, (1 << 31) - 1) and
+                _int_in(chain["reach"], 0, (1 << 31) - 1) and
+                isinstance(chain["plane"], list) and len(chain["plane"]) == 4 and
+                all(_int_in(v, -(1 << 31), (1 << 31) - 1) for v in chain["plane"]),
                 "invalid support chain")
+        _qvec3(chain["pole"])
+        chain_ids.add(chain["id"])
         if chain["support"]:
-            require(chain["roles"], "empty support chain")
             for i in chain["roles"]:
                 feet.add(i)
                 while i >= 0:
@@ -176,87 +830,185 @@ def rig_roles(doc):
     for i, parent in enumerate(parents):
         if parent in feet:
             feet.add(i)
+    sockets_list = rig["sockets"]
+    require(isinstance(sockets_list, list) and len(roles) + len(sockets_list) <= MAX_RIG_FRAMES,
+            "socket count limit")
     sockets = {}
     socket_ids = set()
-    for socket in rig["sockets"]:
-        require(set(socket) <= {"id", "kind", "role", "node", "offset_m", "rotation"} and
-                type(socket["role"]) is int and 0 <= socket["role"] < len(roles) and
-                socket["id"] not in socket_ids, "invalid socket record")
+    for socket in sockets_list:
+        require(isinstance(socket, dict) and
+                set(socket) == {"chain", "id", "kind", "local", "occupants", "reach", "role"} and
+                _rig_token(socket["id"]) and socket["id"] not in socket_ids and
+                socket["kind"] in SOCKET_KINDS and
+                _int_in(socket["role"], 0, len(roles) - 1) and
+                _int_in(socket["occupants"], 1, 15) and
+                _int_in(socket["chain"], -1, len(chains) - 1) and
+                _int_in(socket["reach"], 0, (1 << 31) - 1),
+                "invalid socket record")
+        _qframe(socket["local"])
         socket_ids.add(socket["id"])
-        if socket["role"] in bound:
-            sockets[socket["id"]] = socket
+    stances = rig["stances"]
+    require(isinstance(stances, list) and 0 < len(stances) <= MAX_RIG_STANCES, "invalid stances")
+    stance_ids = set()
+    for st in stances:
+        require(isinstance(st, dict) and set(st) == {"id", "shapes"} and
+                _rig_token(st["id"]) and st["id"] not in stance_ids and
+                isinstance(st["shapes"], list) and 0 < len(st["shapes"]) <= MAX_RIG_STRUCTURAL_SHAPES,
+                "invalid stance")
+        stance_ids.add(st["id"])
+        for shape in st["shapes"]:
+            _qshape(shape, len(roles), False)
+        require(any(not shape["sensor"] for shape in st["shapes"]), "stance needs structural shape")
+    held = rig["held"]
+    require(isinstance(held, list) and len(held) <= MAX_RIG_HELD_SHAPES, "invalid held shapes")
+    for item in held:
+        require(isinstance(item, dict) and set(item) == {"shape", "socket"} and
+                _int_in(item["socket"], 0, len(sockets_list) - 1), "invalid held shape")
+        _qshape(item["shape"], len(roles), False)
+    hurt = rig["hurt"]
+    require(isinstance(hurt, list) and 0 < len(hurt) <= MAX_RIG_HURT_SHAPES, "invalid hurt shapes")
+    for shape in hurt:
+        _qshape(shape, len(roles), True)
+    filt = rig["filter"]
+    require(isinstance(filt, list) and len(filt) <= MAX_RIG_FILTER_PAIRS, "invalid self filter")
+    for pair in filt:
+        require(isinstance(pair, list) and len(pair) == 2 and
+                _int_in(pair[0], 0, len(roles) - 1) and _int_in(pair[1], 0, len(roles) - 1) and
+                pair[0] < pair[1], "invalid self filter pair")
+    gait = rig["gait"]
+    require(isinstance(gait, list) and len(gait) <= MAX_RIG_GAIT_GROUPS, "invalid gait groups")
+    for group in gait:
+        require(isinstance(group, dict) and set(group) == {"id", "stride", "supports"} and
+                _rig_token(group["id"]) and _int_in(group["stride"], 1, (1 << 31) - 1) and
+                isinstance(group["supports"], list) and 0 < len(group["supports"]) <= MAX_RIG_CHAINS,
+                "invalid gait group")
+        for sup in group["supports"]:
+            require(isinstance(sup, list) and len(sup) == 3 and
+                    _int_in(sup[0], 0, len(chains) - 1) and
+                    _int_in(sup[1], 0, RIG_UNIT - 1) and _int_in(sup[2], 1, RIG_UNIT - 1),
+                    "invalid gait support")
+    action_paths = rig["action_paths"]
+    require(isinstance(action_paths, list) and len(action_paths) <= MAX_RIG_ACTION_PATHS and
+            all(_int_in(p, 1, 65535) for p in action_paths) and
+            all(action_paths[i] < action_paths[i + 1] for i in range(len(action_paths) - 1)),
+            "invalid action_paths")
+    env = _qvec3(rig["envelope"])
+    require(env[0] > 0 and env[1] > 0 and 0 <= env[2] < env[0], "invalid envelope")
+    _qvec3(rig["view_origin"])
+    require(isinstance(rig["eye_roles"], list) and len(rig["eye_roles"]) <= 2 and
+            all(_int_in(r, 0, len(roles) - 1) for r in rig["eye_roles"]), "invalid eye_roles")
+    require(_strictly_ascending(rig["protected"], len(roles)), "invalid protected roles")
+    visual = doc["visual"]
+    require(isinstance(visual, dict) and
+            set(visual) == {"bindings", "lods", "mask_version", "masks", "path_version"} and
+            _int_in(visual["mask_version"], 1, 1) and _int_in(visual["path_version"], 1, 1),
+            "invalid companion visual")
+    bound_roles = [i for i, r in enumerate(roles) if not r["virtual"]]
+    bindings = visual["bindings"]
+    require(isinstance(bindings, list) and len(bindings) == len(bound_roles),
+            "binding count mismatch")
+    seen_joints = set()
+    last_role = -1
+    bound = set()
+    for b in bindings:
+        require(isinstance(b, dict) and set(b) == {"hash", "joint", "path", "role"} and
+                _int_in(b["role"], 0, len(roles) - 1) and not roles[b["role"]]["virtual"] and
+                b["role"] > last_role and
+                _int_in(b["joint"], 0, pins["joint_count"] - 1) and b["joint"] not in seen_joints and
+                _int_in(b["hash"], 0, 0xFFFFFFFF) and
+                isinstance(b["path"], str) and 0 < len(b["path"]) <= 512,
+                "invalid visual binding")
+        last_role = b["role"]
+        seen_joints.add(b["joint"])
+        bound.add(b["role"])
+    masks = visual["masks"]
+    require(isinstance(masks, list) and len(masks) <= MAX_MASKS, "too many visual masks")
+    mask_ids = set()
+    for m in masks:
+        require(isinstance(m, dict) and set(m) == {"id", "roles"} and
+                _rig_token(m["id"]) and m["id"] not in mask_ids and
+                _strictly_ascending(m["roles"], len(roles)), "invalid visual mask")
+        mask_ids.add(m["id"])
+    lods = visual["lods"]
+    require(isinstance(lods, list) and len(lods) <= MAX_LODS, "too many visual lods")
+    last_level = 0
+    protected_set = set(rig["protected"])
+    for lod in lods:
+        require(isinstance(lod, dict) and set(lod) == {"level", "remap", "retain"} and
+                _int_in(lod["level"], last_level + 1, MAX_LODS) and
+                _strictly_ascending(lod["retain"], len(roles)) and
+                isinstance(lod["remap"], list) and len(lod["remap"]) == pins["joint_count"] and
+                all(_int_in(j, 0, pins["joint_count"] - 1) for j in lod["remap"]),
+                "invalid visual lod")
+        retain_set = set(lod["retain"])
+        require(protected_set <= retain_set and
+                all(roles[r]["parent"] < 0 or roles[r]["parent"] in retain_set for r in retain_set),
+                "unclosed visual lod")
+        last_level = lod["level"]
+    require(doc["authority_sha256"] == sha(_canonical_bytes(rig)),
+            "companion authority_sha256 mismatch")
+    require(doc["visual_sha256"] == sha(_canonical_bytes({"pins": pins, "visual": visual})),
+            "companion visual_sha256 mismatch")
+    if raw_bytes is not None:
+        require(raw_bytes == _canonical_bytes(doc), "companion is not in canonical form")
+    for socket in sockets_list:
+        sockets[socket["id"]] = socket
     return roles, sockets, {roles[i]["id"] for i in bound - excluded - feet}
 
 
 def socket_rest(scene, key, anchor):
-    """Compose the named socket's bind pose up to an explicit parent joint."""
+    """Compose the named socket's bind pose relative to its bound role joint."""
+    if key == anchor:
+        return np.zeros(3, dtype=float), np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
     local = scene.trs[key]
     offset, orientation = local["translation"], local["rotation"]
     parent = scene.parents[key]
-    while key != anchor and parent != anchor:
+    while parent != anchor:
         require(parent is not None, "action socket outside its anchor")
         local = scene.trs[parent]
         q = local["rotation"]
-        offset = rotation(q) @ (local["scale"]*offset) + local["translation"]
-        # Compose XYZW quaternions in parent-to-child order.
-        a, b = q[:3], orientation[:3]
-        orientation = np.r_[q[3]*b + orientation[3]*a + np.cross(a, b),
-                            q[3]*orientation[3] - a @ b]
+        offset = rotation(q) @ (local["scale"] * offset) + local["translation"]
+        orientation = _quat_mul(q, orientation)
         parent = scene.parents[parent]
     return offset, orientation
 
 
-def companion_nodes(check, doc, scene, sockets, used):
-    """Resolve visual targets and check socket-local rest transforms."""
-    from item_geometry import vector
-
+def companion_nodes(check, doc, scene, sockets, joint_nodes, used):
+    """Resolve visual targets and check socket-local rest transforms against the actor."""
+    roles = doc["authority"]["roles"]
     targets = set()
     role_nodes = {}
     for binding in doc["visual"]["bindings"]:
-        for field in ("node", "joint"):
-            if field not in binding:
-                continue
-            value = binding[field]
-            if type(value) is int:
-                if field == "node":
-                    value = scene.names[value]
-                else:
-                    value = next((n for n in scene.nodes if identity(n) == value), None)
-            require(value in scene.nodes and not scene.ancestor(value, check.item),
-                    "unresolved companion target")
-            targets.add(value)
-            role_nodes.setdefault(binding["role"], set()).add(value)
+        node = joint_nodes[binding["joint"]]
+        require(node in scene.nodes and not scene.ancestor(node, check.item),
+                "unresolved companion target")
+        targets.add(node)
+        role_nodes.setdefault(binding["role"], set()).add(node)
     for key, socket in sockets.items():
-        check.field = "authority.sockets."+key
-        # An unused virtual socket can be an offset on a role or an explicit
-        # joint. Its offset is not the joint's own local translation.
-        node = socket.get("node", key if key in scene.nodes else None)
-        if type(node) is int:
-            node = scene.names[node]
-        parents = role_nodes.get(socket["role"])
-        if "node" in socket or node is not None:
-            require(node in scene.nodes and not scene.ancestor(node, check.item),
-                    "unresolved socket node")
-            require(not parents or any(scene.ancestor(node, n) for n in parents),
-                    "socket outside bound role")
-            targets.add(node)
+        check.field = "authority.sockets." + key
+        frame = _from_qframe(socket["local"])
+        r_idx = socket["role"]
+        while roles[r_idx]["virtual"]:
+            frame = _compose_frame(_from_qframe(roles[r_idx]["local"]), frame)
+            r_idx = roles[r_idx]["parent"]
+        anchor = next(iter(role_nodes[r_idx]))
+        expected_offset, expected_rot = frame
         if key in used:
             require(key in scene.nodes and not scene.ancestor(key, check.item),
                     "unresolved body socket")
-            targets.add(key)
-        rest = socket_rest(scene, key, node) if key in used or node == key else None
-        for field, width in (("offset_m", 3), ("rotation", 4)):
-            if field in socket:
-                expected = vector(socket[field], width)
-                if width == 4:
-                    require(abs(expected @ expected - 1) <= .001, "non-unit socket rotation")
-                if rest is None:
-                    continue
-                actual = rest[0] if width == 3 else rest[1]
-                if width == 4 and expected @ actual < 0:
-                    actual = -actual
-                if not np.allclose(expected, actual, atol=1e-6, rtol=0):
-                    check.fail(expected.tolist(), actual.tolist(), field=check.field+"."+field)
+        if key not in scene.nodes or scene.ancestor(key, check.item):
+            continue
+        require(scene.ancestor(key, anchor), "socket outside bound role")
+        targets.add(key)
+        actual_offset, actual_rot = socket_rest(scene, key, anchor)
+        if not np.allclose(expected_offset, actual_offset, atol=2e-6, rtol=0):
+            check.fail(expected_offset.tolist(), actual_offset.tolist(),
+                       field=check.field + ".offset_m")
+        if float(expected_rot @ actual_rot) < 0:
+            actual_rot = -actual_rot
+        if not np.allclose(expected_rot, actual_rot, atol=2e-6, rtol=0):
+            check.fail(expected_rot.tolist(), actual_rot.tolist(),
+                       field=check.field + ".rotation")
     return targets, role_nodes
 
 
@@ -289,31 +1041,73 @@ def validate_manifest(check, document):
     filename = c["inputs"]["manifest"]
     check.focus(filename, "$")
     path = Snapshot(check.files, filename)
-    manifest = decode(path.read_bytes())
-    require(set(manifest) == {"schema", "mesh", "companion", "clips"} and
-            versioned(manifest["schema"], "body_rig.manifest.v2"), "invalid kit manifest")
-    require(document["manifest_sha256"] == sha(path.read_bytes()), "stale action generation")
+    manifest_raw = path.read_bytes()
+    manifest = decode(manifest_raw)
+    require(isinstance(manifest, dict) and
+            set(manifest) == {"clips", "companion", "mesh", "rig_source_sha256",
+                              "root_paths", "schema", "source_sha256", "version"} and
+            manifest["schema"] == MANIFEST_SCHEMA and
+            _int_in(manifest["version"], MANIFEST_VERSION, MANIFEST_VERSION) and
+            _hex_digest(manifest["source_sha256"]) and
+            _hex_digest(manifest["rig_source_sha256"]),
+            "invalid kit manifest")
+    require(document["manifest_sha256"] == sha(manifest_raw), "stale action generation")
     directory = path.parent
     seen = set()
-    require(isinstance(manifest["clips"], list) and 0 < len(manifest["clips"]) <= 512,
+    require(isinstance(manifest["clips"], list) and 0 < len(manifest["clips"]) <= 256,
             "manifest clip count limit")
-    for entry in [manifest["mesh"], manifest["companion"], *manifest["clips"]]:
-        require(set(entry) == {"file", "bytes", "sha256"} and type(entry["bytes"]) is int and
-                entry["bytes"] > 0 and entry["file"] not in seen, "invalid kit file entry")
+    mesh_entry = manifest["mesh"]
+    companion_entry = manifest["companion"]
+    require(isinstance(mesh_entry, dict) and set(mesh_entry) == {"bytes", "file", "sha256"} and
+            _safe_file_name(mesh_entry["file"]) and _int_in(mesh_entry["bytes"], 1, 256 << 20) and
+            _hex_digest(mesh_entry["sha256"]), "invalid kit mesh entry")
+    require(isinstance(companion_entry, dict) and
+            set(companion_entry) == {"authority_sha256", "bytes", "file", "sha256", "visual_sha256"} and
+            _safe_file_name(companion_entry["file"]) and
+            _int_in(companion_entry["bytes"], 1, 256 << 20) and
+            _hex_digest(companion_entry["sha256"]) and
+            _hex_digest(companion_entry["authority_sha256"]) and
+            _hex_digest(companion_entry["visual_sha256"]),
+            "invalid kit companion entry")
+    for entry in [mesh_entry, companion_entry, *manifest["clips"]]:
+        if entry is not companion_entry:
+            require(isinstance(entry, dict) and set(entry) == {"bytes", "file", "sha256"} and
+                    _safe_file_name(entry["file"]) and _int_in(entry["bytes"], 1, 256 << 20) and
+                    _hex_digest(entry["sha256"]), "invalid kit file entry")
+        require(entry["file"] not in seen, "duplicate kit file entry")
         child = directory / entry["file"]
         check.focus(child.path.as_posix(), "sha256", "publication")
         seen.add(entry["file"])
         action_set.listed(directory, entry)
         check.focus(filename, "$")
-    companion = directory / manifest["companion"]["file"]
+    companion = directory / companion_entry["file"]
     check.focus(companion.path.as_posix(), "authority")
-    doc = decode(companion.read_bytes())
-    rig = rig_roles(doc)
+    companion_raw = companion.read_bytes()
+    doc = decode(companion_raw)
+    rig = rig_roles(doc, companion_raw)
+    require(companion_entry["authority_sha256"] == doc["authority_sha256"] and
+            companion_entry["visual_sha256"] == doc["visual_sha256"],
+            "manifest companion digests disagree with companion")
+    mesh_file = directory / mesh_entry["file"]
+    check.focus(mesh_file.path.as_posix(), "mesh", "publication")
+    require(Path(mesh_entry["file"]).suffix.lower() == ".lmesh",
+            "unsupported published mesh format")
+    lmesh = decode_lmesh(mesh_file.read_bytes())
     scene = check.scene("actor")
+    check.focus(mesh_file.path.as_posix(), "mesh", "publication")
+    joint_nodes = _verify_published_mesh(check, lmesh, doc, scene)
+    stem = Path(mesh_entry["file"]).stem + "."
+    clip_hashes = {entry["file"]: entry["sha256"] for entry in manifest["clips"]}
+    check.focus(filename, "root_paths", "publication")
+    require(isinstance(manifest["root_paths"], list), "invalid root_paths list")
+    for entry in manifest["root_paths"]:
+        require(isinstance(entry, dict) and entry.get("file") not in seen,
+                "duplicate kit file entry")
+        seen.add(entry.get("file"))
+    _verify_root_paths(directory, stem, manifest["root_paths"], doc, clip_hashes)
     check.focus(companion.path.as_posix(), "visual.bindings")
     used = {row[k] for row in document["entries"] for k in ("grip", "contact")}
-    bound, role_nodes = companion_nodes(check, doc, scene, rig[1], used)
-    stem = Path(manifest["mesh"]["file"]).stem + "."
+    bound, role_nodes = companion_nodes(check, doc, scene, rig[1], joint_nodes, used)
     names = [entry["file"] for entry in manifest["clips"]]
     expected = set(c["body_clips"]) | {clip for _, _, _, clip in clips(c)}
     check.equal(sorted(stem+n+".lanim" for n in expected), sorted(names),
@@ -439,24 +1233,48 @@ def legacy(check):
             label = ".ignition.cell" if stroke else ".parts.cell"
             step = name+"."+stroke["id"] if stroke else name
             check.fail("powered", row["parts"]["cell"], field=field+label, step=step)
-        events = []
+        expected_events = []
+        allowed_events = []
         for s in a["steps"]:
             frame = s["window"][0]
+            starts_flame = any(c["effects"][e].get("flame") for e in s.get("start", []))
+            stops_flame = any(c["effects"][e].get("flame") for e in s.get("stop", []))
             for kind in s.get("markers", []):
                 if kind == "sound":
-                    events.extend(dict(frame=frame, kind=kind, cue=e) for e in s["start"]
-                                  if c["effects"][e]["kind"] == "sound")
+                    for e in s.get("start", []):
+                        if c["effects"][e]["kind"] == "sound":
+                            ev = dict(frame=frame, kind=kind, cue=e)
+                            expected_events.append(ev)
+                            allowed_events.append((ev,))
+                elif kind == "flame":
+                    if starts_flame and not stops_flame:
+                        expected_events.append(dict(frame=frame, kind="lit"))
+                        allowed_events.append((dict(frame=frame, kind="lit"),
+                                               dict(frame=frame, kind="flame")))
+                    elif stops_flame and not starts_flame:
+                        expected_events.append(dict(frame=frame, kind="unlit"))
+                        allowed_events.append((dict(frame=frame, kind="unlit"),
+                                               dict(frame=frame, kind="flame")))
+                    else:
+                        expected_events.append(dict(frame=frame, kind="flame"))
+                        allowed_events.append((dict(frame=frame, kind="flame"),
+                                               dict(frame=frame, kind="lit")))
                 else:
-                    events.append(dict(frame=frame, kind=kind))
+                    ev = dict(frame=frame, kind=kind)
+                    expected_events.append(ev)
+                    allowed_events.append((ev,))
         initial = any(c["effects"][e].get("flame") for e in c["states"][a["initial"]])
-        actual = []
-        for event in row["events"]:
-            if event == {"frame": 0, "kind": "lit"} and initial:
-                continue
-            if event["kind"] in ("lit", "unlit"):
-                event = dict(event, kind="flame")
-            actual.append(event)
-        check.equal(events, actual, field=field+".events")
+        actual = list(row["events"])
+        lit_zero = _canonical_bytes({"frame": 0, "kind": "lit"})
+        if (initial and actual and _canonical_bytes(actual[0]) == lit_zero and
+                not (allowed_events and any(_canonical_bytes(opt) == lit_zero
+                                            for opt in allowed_events[0]))):
+            actual = actual[1:]
+        matched = (len(actual) == len(allowed_events) and
+                   all(any(_canonical_bytes(ev) == _canonical_bytes(opt) for opt in opts)
+                       for ev, opts in zip(actual, allowed_events)))
+        if not matched:
+            check.fail(expected_events, actual, field=field+".events")
 
 
 def action_set_rule(check):
@@ -473,8 +1291,9 @@ def action_set_rule(check):
     require(set(document) == {"schema", "entries", "manifest_sha256"} and
             versioned(document["schema"], "actions.v1") and isinstance(document["entries"], list)
             and 0 < len(document["entries"]) <= 256, "invalid action document")
+    from check_item import canonical
     source = check.document("actions_source")
-    if source != {k: v for k, v in document.items() if k != "manifest_sha256"}:
+    if canonical(source) != canonical({k: v for k, v in document.items() if k != "manifest_sha256"}):
         check.fail("source matches published actions", "action metadata changed", field="entries")
     publication = validate_manifest(check, document)
     directory, stem, (roles, sockets, allowed), role_nodes, packed, palette, morphs = publication
@@ -503,8 +1322,9 @@ def action_set_rule(check):
         require(variant not in family, "duplicate action variant")
         if family:
             first = next(iter(family.values()))
-            require(all(row[k] == first[k] for k in ("rate", "first", "last", "markers", "grip",
-                                                     "contact", "pivots")), "variant disagreement")
+            require(all(canonical(row[k]) == canonical(first[k]) for k in (
+                "rate", "first", "last", "markers", "grip", "contact", "pivots")),
+                "variant disagreement")
         family[variant] = row
         if row["item"] != check.item:
             require(row["clip"] in c["body_clips"] and row["clip"] in scene.animations,
@@ -514,8 +1334,10 @@ def action_set_rule(check):
         require(key not in rows, "duplicate variant")
         rows[key] = row
     for family in families.values():
-        require(len(family) == 4 and family["realistic", "upper"]["mask"] ==
-                family["animated", "upper"]["mask"], "incomplete or inconsistent action family")
+        require(len(family) == 4 and
+                canonical(family["realistic", "upper"]["mask"]) ==
+                canonical(family["animated", "upper"]["mask"]),
+                "incomplete or inconsistent action family")
     expected = {(name, style, variant): clip for name, style, variant, clip in clips(c)}
     check.names(expected, rows, field="entries")
     masks, pivot_rows, hits = {}, {}, {}

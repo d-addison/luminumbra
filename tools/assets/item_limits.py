@@ -148,8 +148,10 @@ class Files:
             path = inputs["manifest"]
             manifest = read(path, True)
             entries = manifest.get("clips")
+            root_paths = manifest.get("root_paths")
             for entry in [manifest.get("mesh"), manifest.get("companion"),
-                          *(bounded(entries) if isinstance(entries, list) else [])]:
+                          *(bounded(entries) if isinstance(entries, list) else []),
+                          *(bounded(root_paths) if isinstance(root_paths, list) else [])]:
                 if isinstance(entry, dict):
                     name = entry.get("file")
                     if relative(name) and "/" not in name:

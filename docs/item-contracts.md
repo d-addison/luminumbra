@@ -24,7 +24,7 @@ disagrees with the registry. The last command requests early authoring feedback.
 ```sh
 python3 -I -B tools/assets/item_fixtures.py build/item-demo
 python3 -I -B tools/assets/check_item.py check bell.json --root build/item-demo --json \
-    --expected-contract-sha256 ebe1f93f85d5c15c3bb8bc53bacd53fa3673406d6bb6804e981437048dde8f72
+    --expected-contract-sha256 e05b8b045c76b05cd64c102ec195ed1e9dccadb52880c76380b75e4c434457ee
 python3 -I -B tools/assets/check_item.py check broken.json --root build/item-demo --json
 python3 -I -B tools/assets/check_item.py check bell.json --root build/item-demo --json \
     --rule design.features
@@ -219,17 +219,18 @@ with `tip: true`. The reviewer chooses the landmarks appropriate for the rig.
 Each action has a unique `game_action`, plus `grip`, `contact`, interrupt, rate, clips,
 holds, hand and prop sets and ordered steps. In `lanm`, every family supplies
 `realistic` and `animated` styles with `upper` and `full` variants. The publication
-adapter reads `actions.v1` bound by `manifest_sha256` to `body_rig.manifest.v2`.
-A single lower-case producer namespace before those schema names is allowed.
-The manifest lists mesh, companion and clips as adjacent basenames with `bytes` and
-`sha256`. The companion has `authority` (roles, chains and sockets) and `visual`
-(bindings). Upper masks use bound semantic role IDs. Exclude root, support chains,
+adapter reads `actions.v1` bound by `manifest_sha256` to `luminumbra.body_rig.manifest.v2`
+(`version: 2`, with `source_sha256`, `rig_source_sha256`, LMS2 `.lmesh` mesh, canonical
+`luminumbra.body_rig.v1` companion with `authority_sha256`/`visual_sha256`/`pins`,
+adjacent `.lanim` clips, and baked `root_paths`). The published LMS2 mesh is decoded and
+checked for geometry, joint palette, and pin parity against both companion and actor.
+Upper masks use bound semantic role IDs. Exclude root, support chains,
 their ancestors and support descendants. Use weight one for the grip role and
 each required hold, touch and control probe after inheritance. Bind their nodes
 or ancestors explicitly in the companion.
 Full masks use `"full"`. Each action may choose its own grip. Action grips and contacts
-need named actor nodes. A companion socket can name a parent joint in its bound role
-with `node`. Unused sockets can be virtual offsets without a corresponding actor node.
+need named actor nodes matching the companion socket's quantized `local` frame on its
+bound role. Unused sockets can be virtual offsets without a corresponding actor node.
 
 Use absolute inclusive frame windows at the declared 1–480 Hz. Adjacent windows
 share the boundary. Step events occur at the first frame. Clips cover at most

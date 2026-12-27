@@ -193,28 +193,16 @@ def decompose(matrix):
     return m[:3, 3], rot/norm(rot), scale
 
 
-def same_mesh(a, b, left, right):
-    """Match oriented faces one-to-one, keeping morph deltas on their corners."""
-    def corners(scene, node):
-        tri = scene.triangles(node)
-        if node in scene.bends:
-            tri = np.concatenate((tri, scene.bends[node]), axis=2)
-        elif node in scene.morph_deltas:
-            # Keep every target with its vertex when matching cyclic face order.
-            targets = np.moveaxis(scene.morph_deltas[node], 1, 0)
-            tri = np.concatenate((tri, *targets), axis=2)
-        return tri
-
-    x, y = corners(a, left), corners(b, right)
+def same_triangles(x, y, tol=1e-6):
+    """Match oriented faces one-to-one up to cyclic corner order within tolerance."""
     if x.shape != y.shape:
         return False
-    tol = 1e-6
-    if np.allclose(x, y, rtol=0, atol=tol):
+    if not len(x) or np.allclose(x, y, rtol=0, atol=tol):
         return True
 
     # Index by the widest centroid coordinate. A match must lie within
     # tolerance on that coordinate, even across a rounding boundary.
-    centers = y.mean(axis=1)
+    centers = y[:, :, :3].mean(axis=1)
     axis = np.ptp(centers, axis=0).argmax()
     order = centers[:, axis].argsort()
     sorted_y = centers[order, axis]
@@ -255,6 +243,21 @@ def same_mesh(a, b, left, right):
         else:
             return False
     return True
+
+
+def same_mesh(a, b, left, right):
+    """Match oriented faces one-to-one, keeping morph deltas on their corners."""
+    def corners(scene, node):
+        tri = scene.triangles(node)
+        if node in scene.bends:
+            tri = np.concatenate((tri, scene.bends[node]), axis=2)
+        elif node in scene.morph_deltas:
+            # Keep every target with its vertex when matching cyclic face order.
+            targets = np.moveaxis(scene.morph_deltas[node], 1, 0)
+            tri = np.concatenate((tri, *targets), axis=2)
+        return tri
+
+    return same_triangles(corners(a, left), corners(b, right), tol=1e-6)
 
 
 def lod_groups(doc):
@@ -321,7 +324,7 @@ class Scene:
         require(0 <= lod <= self.lod_count, "missing node LOD")
         visited = set()
 
-        def visit(i, parent, depth=0):
+        def visit(i, parent, parent_world=None, depth=0):
             require(depth < 96, "hierarchy depth limit")
             n = at(g["nodes"], i)
             if i in groups:
@@ -342,9 +345,21 @@ class Scene:
             if "matrix" in n:
                 require(not {"translation", "rotation", "scale"}.intersection(n),
                         "mixed matrix and TRS")
+                raw_m = vector(n["matrix"], 16)
+                require(np.max(abs(raw_m)) <= MAX_TRANSFORM,
+                        "transform outside physical precision range")
                 pos, rot, scale = decompose(n["matrix"])
             require(abs(norm(rot)**2 - 1) <= .001, "non-unit orientation")
-            self.trs[name] = dict(translation=pos, rotation=rot / norm(rot), scale=scale)
+            unit_rot = rot / norm(rot)
+            local_m = np.eye(4, dtype=float)
+            local_m[:3, :3] = rotation(unit_rot) * scale
+            local_m[:3, 3] = pos
+            world_m = local_m if parent_world is None else parent_world @ local_m
+            require(np.isfinite(local_m).all() and np.isfinite(world_m).all() and
+                    np.max(abs(local_m)) <= MAX_TRANSFORM and
+                    np.max(abs(world_m)) <= MAX_TRANSFORM,
+                    "transform outside physical precision range")
+            self.trs[name] = dict(translation=pos, rotation=unit_rot, scale=scale)
             if "mesh" in n:
                 mesh = at(g["meshes"], n["mesh"])
                 width = max(len(p.get("targets", [])) for p in mesh["primitives"])
@@ -363,7 +378,7 @@ class Scene:
                         if mesh["extras"].get("body_lod") == 0 or signature not in self.morphs:
                             self.morphs[signature] = name, width
             for child in n.get("children", []):
-                visit(child, name, depth+1)
+                visit(child, name, world_m, depth+1)
 
         for root in at(g["scenes"], self.index)["nodes"]:
             visit(root, None)
@@ -463,6 +478,77 @@ class Scene:
             self.expansion_bytes += count*stride*4
             require(self.expansion_bytes <= MAX_EXPANDED_BYTES, "geometry byte limit")
 
+    def validate_attribute(self, attr, acc_index, expected_count, *, morph=False):
+        require(isinstance(attr, str) and bool(attr), "invalid primitive attribute name")
+        acc = at(self.doc["accessors"], acc_index)
+        view = at(self.doc["bufferViews"], acc["bufferView"])
+        dtype = acc["componentType"]
+        kind = acc["type"]
+        normalized = acc.get("normalized", False)
+        require("sparse" not in acc and view["buffer"] == 0 and type(normalized) is bool and
+                acc["count"] == expected_count, "invalid attribute accessor")
+
+        def indexed(prefix):
+            if not attr.startswith(prefix):
+                return False
+            suffix = attr[len(prefix):]
+            return suffix.isdigit() and (suffix == "0" or not suffix.startswith("0"))
+
+        if morph:
+            if attr in ("POSITION", "NORMAL", "TANGENT"):
+                require(kind == "VEC3" and dtype == 5126 and not normalized,
+                        "invalid morph target attribute")
+            elif attr.startswith("_"):
+                require(kind in ("SCALAR", "VEC2", "VEC3", "VEC4", "MAT2", "MAT3", "MAT4") and
+                        dtype in (5120, 5121, 5122, 5123, 5125, 5126),
+                        "unsupported custom morph attribute")
+            else:
+                require(False, "unsupported morph target attribute")
+        elif attr in ("POSITION", "NORMAL"):
+            require(kind == "VEC3" and dtype == 5126 and not normalized,
+                    "invalid primitive attribute")
+        elif attr == "TANGENT":
+            require(kind == "VEC4" and dtype == 5126 and not normalized,
+                    "invalid primitive attribute")
+        elif indexed("TEXCOORD_"):
+            require(kind == "VEC2" and ((dtype == 5126 and not normalized) or
+                                        (dtype in (5121, 5123) and normalized)),
+                    "invalid primitive attribute")
+        elif indexed("COLOR_"):
+            require(kind in ("VEC3", "VEC4") and ((dtype == 5126 and not normalized) or
+                                                  (dtype in (5121, 5123) and normalized)),
+                    "invalid primitive attribute")
+        elif indexed("JOINTS_"):
+            require(kind == "VEC4" and dtype in (5121, 5123) and not normalized,
+                    "invalid primitive attribute")
+        elif indexed("WEIGHTS_"):
+            require(kind == "VEC4" and ((dtype == 5126 and not normalized) or
+                                        (dtype in (5121, 5123) and normalized)),
+                    "invalid primitive attribute")
+        elif attr.startswith("_"):
+            require(kind in ("SCALAR", "VEC2", "VEC3", "VEC4", "MAT2", "MAT3", "MAT4") and
+                    dtype in (5120, 5121, 5122, 5123, 5125, 5126),
+                    "unsupported custom primitive attribute")
+        else:
+            require(False, "unsupported primitive attribute")
+        columns = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4,
+                   "MAT2": 4, "MAT3": 9, "MAT4": 16}[kind]
+        fmt = np.dtype({5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2",
+                        5125: "<u4", 5126: "<f4"}[dtype])
+        width = fmt.itemsize * columns
+        stride = view.get("byteStride", width)
+        offset, extra = view.get("byteOffset", 0), acc.get("byteOffset", 0)
+        count = acc["count"]
+        require(all(type(x) is int for x in (count, offset, extra, stride, view["byteLength"])) and
+                0 < count <= 1500000 and min(offset, extra) >= 0 and width <= stride <= 252 and
+                (offset + extra) % fmt.itemsize == 0 and stride % fmt.itemsize == 0 and
+                extra + (count-1)*stride + width <= view["byteLength"] <= self.size - offset,
+                "accessor outside buffer")
+        if dtype == 5126:
+            result = np.ndarray((count, columns), fmt, self.bin, offset + extra,
+                                (stride, fmt.itemsize))
+            require(np.isfinite(result).all(), "non-finite accessor")
+
     def triangles(self, name, skinned=False):
         n = self.nodes[name]
         require(skinned or "skin" not in n, "item contact requires rigid geometry")
@@ -474,7 +560,12 @@ class Scene:
             self.budget_mesh(n, mesh["primitives"])
             for p in mesh["primitives"]:
                 require(p.get("mode", 4) == 4, "expected triangles")
-                pos = self.accessor(p["attributes"]["POSITION"], "VEC3")
+                attrs = p["attributes"]
+                require(isinstance(attrs, dict) and "POSITION" in attrs, "missing POSITION")
+                pos = self.accessor(attrs["POSITION"], "VEC3")
+                for attr, acc_index in attrs.items():
+                    if attr != "POSITION":
+                        self.validate_attribute(attr, acc_index, len(pos))
                 idx = slice(None)
                 if "indices" in p:
                     idx = self.accessor(p["indices"], "SCALAR", True).ravel()
@@ -482,7 +573,7 @@ class Scene:
                 count = len(pos) if isinstance(idx, slice) else len(idx)
                 if "skin" in n:
                     skin = at(self.doc["skins"], n["skin"])
-                    j, w = self.influences(p["attributes"], len(pos), len(skin["joints"]))
+                    j, w = self.influences(attrs, len(pos), len(skin["joints"]))
                     joints.append(j[idx].reshape(-1, 3, 4))
                     weights.append(w[idx].reshape(-1, 3, 4))
                 if "weights" in self.trs[name]:
@@ -492,6 +583,10 @@ class Scene:
                             "inconsistent or oversized morph data")
                     deltas = []
                     for target in targets or [{}]*width:
+                        require(isinstance(target, dict), "invalid morph target")
+                        for attr, acc_index in target.items():
+                            if attr != "POSITION":
+                                self.validate_attribute(attr, acc_index, len(pos), morph=True)
                         bend = np.zeros_like(pos)
                         if "POSITION" in target:
                             bend = self.accessor(target["POSITION"], "VEC3")
@@ -591,6 +686,15 @@ class Pose:
         require(len(self.frames) <= MAX_SAMPLES, "sampling limit")
         self.worlds, self.local = {}, {}
         self.bytes = 0
+        animated = {node for node, path in self.tracks if path != "weights"}
+        if animated:
+            for node in scene.nodes:
+                cur = node
+                while cur is not None:
+                    if cur in animated:
+                        self.world(node)
+                        break
+                    cur = scene.parents[cur]
 
     def reserve(self, width):
         self.bytes += 8*width*len(self.frames)

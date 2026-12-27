@@ -1326,7 +1326,7 @@ jobs:
   public-tree:
     name: Public tree / inventory honesty
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1383,6 +1383,11 @@ jobs:
       - name: Select pinned Linux toolchain
         shell: bash
         run: python3 -I -B tools/ci/image/runner.py select
+      - name: Install Python dependencies
+        if: env.CI_TOOLCHAIN_IMAGE == ''
+        uses: ./tools/ci/packages
+        with:
+          list: apt/python.txt
       - name: Check quoted relative includes
         shell: python3 -I -B tools/ci/image/runner.py run {0}
         run: python3 -I -B tools/ci/check_relative_includes.py --root .

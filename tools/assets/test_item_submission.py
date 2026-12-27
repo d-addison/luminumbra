@@ -292,11 +292,11 @@ class Submission(Evidence):
 
     def test_large_common_offset(self):
         def offset(g):
-            hand = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "hand_r")
+            body = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "body")
             roots = g["scenes"][0]["nodes"]
-            roots.remove(hand)
+            roots.remove(body)
             roots.append(len(g["nodes"]))
-            g["nodes"].append(dict(name="Stage", translation=[1e20]*3, children=[hand]))
+            g["nodes"].append(dict(name="Stage", translation=[1e20]*3, children=[body]))
 
         result = self.different("animation.contacts", lambda: self.mutate_glb("hand.glb", offset))
         self.assertIn("transform outside physical precision range",
@@ -363,9 +363,10 @@ class Submission(Evidence):
             g["meshes"].append(dict(primitives=[dict(attributes=dict(POSITION=pos))]))
 
         def mirror(g):
+            body = next(n for n in g["nodes"] if n["name"] == "body")
             idx = next(i for i, n in enumerate(g["nodes"]) if n["name"] == "hand_l")
-            g["scenes"][0]["nodes"].remove(idx)
-            g["scenes"][0]["nodes"].append(len(g["nodes"]))
+            body["children"].remove(idx)
+            body["children"].append(len(g["nodes"]))
             g["nodes"].append(dict(name="Mirror", scale=[-1, 1, 1], children=[idx]))
 
         self.edit_scene("hand.glb", landmark)
@@ -512,6 +513,23 @@ class Submission(Evidence):
         rows = self.result("animation.motion", code=1)["findings"]
         self.assertEqual({r["action"] for r in rows if "moved in storage" in str(r["found"])},
                          {"draw", "stow"})
+        # Reviewer counterexample #6: storage_frame on active grip or holding-hand landmark.
+        for frame in ("grip_r", "hand_r", "thumb_r"):
+            with self.subTest(storage_frame=frame):
+                author(self.root, actor_fault="carried_early")
+                c = load(self.root/"bell.json")
+                c["carry"]["storage_frame"] = frame
+                self._sync_bell_bindings(c)
+                result = self.result(code=1)
+                self.assertEqual(result["rules"]["animation.motion"], "fail")
+                self.assertTrue(any("storage frame attached to" in str(r["found"])
+                                    for r in result["findings"]), result["findings"])
+        # Legitimate non-hand storage frame (body root) still passes with proper transfer motion.
+        author(self.root)
+        c = load(self.root/"bell.json")
+        c["carry"]["storage_frame"] = "body"
+        self._sync_bell_bindings(c)
+        self.assertEqual(self.result()["status"], "pass")
 
     def test_socket_fit(self):
         def loosen(c):
@@ -1079,8 +1097,15 @@ class Submission(Evidence):
 
     def test_upper_thumb_mask(self):
         rig = load(self.root/"hand.body_rig.json")
-        rig["authority"]["roles"].append(dict(id="thumb", parent=1))
-        rig["visual"]["bindings"].append(dict(role=2, node="thumb_r"))
+        rig["authority"]["roles"][1]["mass"] = 250000
+        rig["authority"]["roles"].append({
+            "id": "thumb", "importance": 1, "local": [50000, 0, 0, 0, 0, 0, 1000000],
+            "mass": 250000, "motor": 0, "ordinal": 0, "parent": 1, "side": "none",
+            "swing": 0, "twist": 0, "virtual": False,
+        })
+        rig["visual"]["bindings"].append({
+            "hash": identity("thumb_r"), "joint": 2, "path": "body/hand_r/thumb_r", "role": 2,
+        })
         self.publish_rig(rig)
         self.result("action.set", code=2)
         self.edit("hand.actions.json", lambda d: [row["mask"].update(thumb=.001)
@@ -1138,29 +1163,35 @@ class Submission(Evidence):
 
     def publish_rig(self, rig):
         path = self.root/"hand.body_rig.json"
-        save(path, rig)
+        rig_doc, rig_bytes = item_fixtures.assemble_companion(
+            rig["authority"], rig["visual"], rig["pins"])
+        path.write_bytes(rig_bytes)
         manifest = self.root/"hand.body_rig.manifest.json"
-        self.edit(manifest.name, lambda m: m["companion"].update(
-            bytes=path.stat().st_size, sha256=digest(path)))
+        doc = load(manifest)
+        doc["companion"].update(
+            authority_sha256=rig_doc["authority_sha256"],
+            visual_sha256=rig_doc["visual_sha256"],
+            bytes=path.stat().st_size,
+            sha256=digest(path),
+        )
+        manifest.write_bytes(item_fixtures.canonical_bytes(doc))
         self.edit("hand.actions.json", lambda d: d.update(manifest_sha256=digest(manifest)))
 
     def test_virtual_and_anchored_sockets(self):
         rig = load(self.root/"hand.body_rig.json")
-        rig["visual"]["bindings"][0]["node"] = "hand_r"
         sockets = rig["authority"]["sockets"]
-        sockets.append(dict(id="sling", kind="carry", role=1, offset_m=[.02, .03, 0]))
+        sockets.append({"chain": -1, "id": "sling", "kind": "carry",
+                        "local": [20000, 30000, 0, 0, 0, 0, 1000000],
+                        "occupants": 1, "reach": 0, "role": 1})
         self.publish_rig(rig)
         self.result("action.set", code=2)
-        sockets.append(dict(id="pack", kind="carry", role=1, node="hand_r",
-                            offset_m=[.3, 0, 0], rotation=[0, 1, 0, 0]))
-        sockets[0].update(node="hand_r", offset_m=[0, 0, 0])
+        sockets.append({"chain": -1, "id": "pack", "kind": "carry",
+                        "local": [300000, 0, 0, 0, 1000000, 0, 0],
+                        "occupants": 1, "reach": 0, "role": 1})
         self.publish_rig(rig)
         self.result("action.set", code=2)
-        sockets[-1]["node"] = "hand_l"
-        self.publish_rig(rig)
-        self.result("action.set", code=1)
-        sockets[-1]["node"] = "hand_r"
-        sockets[0]["offset_m"] = [0, .01, 0]
+        # Moving grip_r's socket local offset away from the actor node must fail.
+        sockets[0]["local"] = [0, 10000, 0, 0, 0, 0, 1000000]
         self.publish_rig(rig)
         self.result("action.set", code=1)
 
@@ -1172,21 +1203,49 @@ class Submission(Evidence):
             g["nodes"].append(dict(name="Fit", translation=[0, .01, 0],
                                    rotation=[0, 1, 0, 0], children=[nodes["grip_r"]]))
         self.mutate_glb("hand.glb", helper)
-        sockets[0]["rotation"] = [0, -1, 0, 0]
+        # Matching composed rest frame through Fit passes (sign-normalized w>=0: [0,1,0,0]).
+        sockets[0]["local"] = [0, 10000, 0, 0, 1000000, 0, 0]
         self.publish_rig(rig)
         self.result("action.set", code=2)
 
     def test_socket_and_support_chain(self):
         rig = load(self.root/"hand.body_rig.json")
-        rig["authority"]["roles"].append(dict(id="foot", parent=0))
-        rig["authority"]["chains"] = [dict(support=True, roles=[1, 2])]
-        self.assertNotIn("operator", rig_roles(rig)[2])
-        rig["authority"]["chains"] = []
-        for change in (dict(node="other_node"), dict(offset_m=[0, .03, 0]),
-                       dict(rotation=[0, 1, 0, 0])):
-            rig["authority"]["sockets"][0] = dict(id="grip_r", role=1, kind="grip", **change)
+        rig["authority"]["roles"][1]["mass"] = 250000
+        rig["authority"]["roles"].append({
+            "id": "foot", "importance": 1, "local": [50000, 0, 0, 0, 0, 0, 1000000],
+            "mass": 250000, "motor": 0, "ordinal": 0, "parent": 1, "side": "none",
+            "swing": 0, "twist": 0, "virtual": False,
+        })
+        rig["visual"]["bindings"].append({
+            "hash": identity("thumb_r"), "joint": 2, "path": "body/hand_r/thumb_r", "role": 2,
+        })
+        rig["authority"]["chains"] = [{
+            "extent": 0, "id": "leg_r", "kind": "limb",
+            "plane": [0, 1000000, 0, 0], "pole": [0, 0, 1000000],
+            "reach": 50000, "roles": [1, 2], "support": True,
+        }]
+        rig_doc, _ = item_fixtures.assemble_companion(rig["authority"], rig["visual"], rig["pins"])
+        self.assertNotIn("operator", rig_roles(rig_doc)[2])
+        rig = load(self.root/"hand.body_rig.json")
+        for local in ([0, 30000, 0, 0, 0, 0, 1000000], [0, 0, 0, 0, 1000000, 0, 0]):
+            rig["authority"]["sockets"][0]["local"] = local
             self.publish_rig(rig)
             self.result("action.set", code=1)
+        # Binding grip_r to role 0 (wrong role when local does not match or socket outside role).
+        rig = load(self.root/"hand.body_rig.json")
+        rig["authority"]["roles"][1]["mass"] = 250000
+        rig["authority"]["roles"].append({
+            "id": "left", "importance": 1, "local": [300000, 0, 0, 0, 0, 0, 1000000],
+            "mass": 250000, "motor": 0, "ordinal": 0, "parent": 0, "side": "none",
+            "swing": 0, "twist": 0, "virtual": False,
+        })
+        rig["visual"]["bindings"].append({
+            "hash": identity("hand_l"), "joint": 3, "path": "body/hand_l", "role": 2,
+        })
+        rig["authority"]["sockets"][0]["role"] = 2
+        self.publish_rig(rig)
+        rows = self.result("action.set", code=1)["findings"]
+        self.assertIn("socket outside bound role", [r["found"] for r in rows])
 
     def test_initial_spring(self):
         c = load(self.root/"bell.json")
@@ -1492,8 +1551,11 @@ class Submission(Evidence):
         item_fixtures.packed_hand(self.root, drift=.01)
         self.edit("hand.actions.json", lambda d: d.update(
             entries=[e for e in d["entries"] if e["action"] != "draw"]))
+        self.publish_source()
         rows = self.result("action.set", code=1)["findings"]
-        self.assertTrue(any(r["field"] == "entries" for r in rows))
+        self.assertNotIn("action metadata changed", [r["found"] for r in rows])
+        self.assertTrue(any(r["field"] == "entries" and isinstance(r["found"], dict) and
+                            r["found"]["missing"] for r in rows), rows)
         self.assertTrue(any(r["field"] == "thumb_r.translation" for r in rows))
         author(self.root)
         self.edit("hand.actions.json", lambda d: [
@@ -1508,8 +1570,11 @@ class Submission(Evidence):
             e.update(sha256=digest(tap_path)) for e in m["clips"] if e["file"] == tap_path.name])
         self.edit("hand.actions.json", lambda d: d.update(
             manifest_sha256=digest(self.root/"hand.body_rig.manifest.json")))
+        self.publish_source()
         rows = self.result("action.set", code=1)["findings"]
-        self.assertTrue(any(r["action"] == "press" for r in rows))
+        self.assertNotIn("action metadata changed", [r["found"] for r in rows])
+        self.assertTrue(any(r["action"] == "press" and r["found"] == "wrong pivot geometry"
+                            for r in rows), rows)
         self.assertTrue(any(r["action"] == "tap" and r["field"] == "hand_r.translation"
                             for r in rows))
 
@@ -1631,6 +1696,416 @@ class Submission(Evidence):
         bad["actions"]["strike"]["required_props"] = ["Splint"]
         save(self.root/"bell.json", bad)
         self.result("design.sequence", code=1)
+
+    def test_real_publisher_generation(self):
+        # Reviewer counterexample #2: genuine RigCompanion.cpp publisher format including root_paths
+        # passes all 15 rules, and tampering with any additional pin or reverting to simplified
+        # companion/manifest fields is refused.
+        rig = load(self.root/"hand.body_rig.json")
+        rig["authority"]["action_paths"] = [2]
+        rig_doc, rig_bytes = item_fixtures.assemble_companion(
+            rig["authority"], rig["visual"], rig["pins"])
+        (self.root/"hand.body_rig.json").write_bytes(rig_bytes)
+        manifest = load(self.root/"hand.body_rig.manifest.json")
+        manifest["companion"].update(
+            authority_sha256=rig_doc["authority_sha256"],
+            visual_sha256=rig_doc["visual_sha256"],
+            bytes=len(rig_bytes),
+            sha256=digest(self.root/"hand.body_rig.json"),
+        )
+        baked = {
+            "action_path": 2,
+            "authority_sha256": rig_doc["authority_sha256"],
+            "clip": "tap",
+            "clip_sha256": digest(self.root/"hand.tap.lanim"),
+            "loop": False,
+            "schema": "luminumbra.body_root_path.v1",
+            "steps": [[0, 0, 60, 0], [0, 0, 60, 0]],
+            "ticks": 2,
+        }
+        rp_path = self.root/"hand.root_path_2.json"
+        rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
+        manifest["root_paths"] = [{
+            "bytes": rp_path.stat().st_size,
+            "definition": {
+                "action_path": 2,
+                "clip": "tap",
+                "knots": [[0, 0, 0, 0, 0], [2, 0, 0, 120, 0]],
+                "loop": False,
+            },
+            "file": rp_path.name,
+            "sha256": digest(rp_path),
+        }]
+        m_path = self.root/"hand.body_rig.manifest.json"
+        m_path.write_bytes(item_fixtures.canonical_bytes(manifest))
+        m_sha = digest(m_path)
+        self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=m_sha))
+        a_sha = digest(self.root/"hand.actions.json")
+        self.change(lambda c: c.update(manifest_sha256=m_sha, actions_sha256=a_sha))
+        self.edit("bell.bindings.json", lambda w: (
+            w["assets"].update(manifest=m_sha, actions=a_sha),
+            w.update(contract_sha256=digest(self.root/"bell.json"))))
+        ok = self.result()
+        self.assertEqual(ok["status"], "pass")
+        self.assertIn({"path": rp_path.name, "sha256": digest(rp_path)}, ok["inputs"])
+
+        # Tampering with baked root path knot/digest, companion authority/visual pin, source digest,
+        # version, or simplified companion format must all be refused.
+        def check_refused(mutate, expected_substr):
+            m = deepcopy(manifest)
+            r = deepcopy(rig_doc)
+            mutate(m, r)
+            m_path.write_bytes(item_fixtures.canonical_bytes(m))
+            self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=digest(m_path)))
+            rows = self.result("action.set", code=1)["findings"]
+            self.assertTrue(any(expected_substr in str(row["found"]) for row in rows), rows)
+            # Restore canonical files.
+            (self.root/"hand.body_rig.json").write_bytes(rig_bytes)
+            rp_path.write_bytes(item_fixtures.canonical_bytes(baked))
+
+        check_refused(lambda m, r: m.update(version=1), "invalid kit manifest")
+        check_refused(lambda m, r: m.update(source_sha256="bad"), "invalid kit manifest")
+        check_refused(lambda m, r: m.update(rig_source_sha256="bad"), "invalid kit manifest")
+        check_refused(lambda m, r: m["companion"].update(authority_sha256="0"*64),
+                      "manifest companion digests disagree")
+        check_refused(lambda m, r: m["root_paths"][0]["definition"]["knots"][1].__setitem__(3, 121),
+                      "baked root path disagrees")
+        check_refused(lambda m, r: (
+            (self.root/"hand.body_rig.json").write_bytes(rig_bytes + b"\n"),
+            m["companion"].update(bytes=len(rig_bytes) + 1,
+                                  sha256=digest(self.root/"hand.body_rig.json"))),
+            "canonical form")
+        check_refused(lambda m, r: (
+            (self.root/"hand.body_rig.json").write_bytes(
+                item_fixtures.canonical_bytes({"authority": {"roles": [], "chains": [], "sockets": []},
+                                               "visual": {"bindings": []}})),
+            m["companion"].update(bytes=(self.root/"hand.body_rig.json").stat().st_size,
+                                  sha256=digest(self.root/"hand.body_rig.json"))),
+            "invalid companion schema")
+
+    def _copy_case(self):
+        dest = self.root/"case_copy"
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(item_fixtures.EXAMPLES / "case", dest)
+        return dest
+
+    def _refresh_case_pins(self, dest, c):
+        actor_sha = digest(dest/"bench.glb")
+        model_sha = digest(dest/"case.glb")
+        m = load(dest/"case.manifest.json")
+        m["actor_sha256"] = actor_sha
+        save(dest/"case.manifest.json", m)
+        m_sha = digest(dest/"case.manifest.json")
+        a = load(dest/"case.actions.json")
+        a["manifest_sha256"] = m_sha
+        save(dest/"case.actions.json", a)
+        a_sha = digest(dest/"case.actions.json")
+        c.update(actor_sha256=actor_sha, model_sha256=model_sha,
+                 manifest_sha256=m_sha, actions_sha256=a_sha)
+        save(dest/"case.json", c)
+        w = load(dest/"case.bindings.json")
+        w["assets"].update(actor=actor_sha, model=model_sha, manifest=m_sha, actions=a_sha)
+        act = deepcopy(c["actions"]["open"])
+        game = act.pop("game_action")
+        act["action"] = "open"
+        act.setdefault("pose", {})
+        w["bindings"][game] = act
+        w["contract_sha256"] = digest(dest/"case.json")
+        save(dest/"case.bindings.json", w)
+
+    def test_control_must_be_driven_with_prior_contact(self):
+        # Reviewer counterexample #4a: change case latch stroke to release and move finger 50 mm away.
+        dest = self._copy_case()
+        bench = dest/"bench.glb"
+        scene = Scene(bench.read_bytes())
+        g, blob = scene.doc, bytearray(scene.bin)
+        pts = scene.accessor(9, "VEC3").copy()
+        pts[2] = [0.0, 0.077, 0.110]
+        raw = pts.astype("<f4").tobytes()
+        g["accessors"][9]["bufferView"] = len(g["bufferViews"])
+        g["bufferViews"].append(dict(buffer=0, byteOffset=len(blob), byteLength=len(raw)))
+        blob.extend(raw)
+        item_fixtures.write_glb(bench, g, blob)
+        c = load(dest/"case.json")
+        c["actions"]["open"]["steps"][1]["kind"] = "release"
+        c["actions"]["open"]["steps"][2] = dict(id="leave", kind="reach", window=[12, 18], uses=[])
+        self._refresh_case_pins(dest, c)
+        r_full = self.result(code=1, contract="case.json", root=dest)
+        self.assertEqual(r_full["rules"]["design.sequence"], "fail")
+        self.assertEqual(r_full["rules"]["animation.contacts"], "fail")
+
+        # Reviewer counterexample #4b: remove preceding contact declaration before driven latch stroke.
+        dest2 = self._copy_case()
+        c2 = load(dest2/"case.json")
+        c2["actions"]["open"]["steps"][0] = dict(id="find", kind="reach", window=[0, 6], uses=[])
+        self._refresh_case_pins(dest2, c2)
+        r_no_contact = self.result(code=1, contract="case.json", root=dest2)
+        self.assertEqual(r_no_contact["rules"]["design.sequence"], "fail")
+        self.assertEqual(r_no_contact["rules"]["animation.contacts"], "fail")
+
+    def _sync_bell_bindings(self, c):
+        save(self.root/"bell.json", c)
+        w = load(self.root/"bell.bindings.json")
+        w["carry"] = c["carry"]
+        w["states"] = c["states"]
+        w["bindings"] = {}
+        for name, a in c["actions"].items():
+            entry = deepcopy(a)
+            game = entry.pop("game_action")
+            entry["action"] = name
+            entry.setdefault("pose", {})
+            w["bindings"][game] = entry
+        w["contract_sha256"] = digest(self.root/"bell.json")
+        save(self.root/"bell.bindings.json", w)
+
+    def test_transfer_must_change_custody(self):
+        # Reviewer counterexample #5: bell whose draw ends in stored (with interrupt and link step).
+        c = load(self.root/"bell.json")
+        draw = c["actions"]["draw"]
+        draw["final"] = "stored"
+        draw["interrupt"]["after"] = "stored"
+        draw["steps"][1]["state"] = "stored"
+        self._sync_bell_bindings(c)
+        r = self.result(code=1)
+        self.assertEqual(r["rules"]["design.sequence"], "fail")
+
+        # Stow starting in stored must also fail.
+        author(self.root)
+        c = load(self.root/"bell.json")
+        stow = c["actions"]["stow"]
+        stow["initial"] = "stored"
+        stow["interrupt"]["before"] = "stored"
+        self._sync_bell_bindings(c)
+        r = self.result("design.sequence", code=1)
+        self.assertEqual(r["rules"]["design.sequence"], "fail")
+
+        # Draw and stow aliasing the same action must fail.
+        author(self.root)
+        c = load(self.root/"bell.json")
+        c["carry"]["stow"]["action"] = "draw"
+        self._sync_bell_bindings(c)
+        r = self.result("design.sequence", code=1)
+        self.assertEqual(r["rules"]["design.sequence"], "fail")
+
+        # Draw transitioning out of stored after the link step (at clear) instead of at link must fail.
+        author(self.root)
+        c = load(self.root/"bell.json")
+        c["actions"]["draw"]["steps"][1].pop("state")
+        c["actions"]["draw"]["steps"][2]["state"] = "ready"
+        self._sync_bell_bindings(c)
+        r = self.result("design.sequence", code=1)
+        self.assertEqual(r["rules"]["design.sequence"], "fail")
+
+        # Stow transitioning into stored before the link step (at reach) must fail.
+        author(self.root)
+        c = load(self.root/"bell.json")
+        c["actions"]["stow"]["steps"][0]["state"] = "stored"
+        self._sync_bell_bindings(c)
+        r = self.result("design.sequence", code=1)
+        self.assertEqual(r["rules"]["design.sequence"], "fail")
+
+    def test_event_driven_flame_requires_valid_trigger_and_source(self):
+        # Reviewer counterexample #7: event-driven flame connected with missing trigger/count,
+        # invented trigger, or source that cannot produce the trigger must fail all-rules admission.
+        def check_lamp_event(module, source_id="smoke"):
+            item_fixtures.switch_lamp(self.root)
+            doc = load(self.root/"flame.json")
+            body = next(e for e in doc["emitters"] if e["id"] == "body")
+            body["modules"][0] = {"op": "spawn", "mode": "event", "lifetime_s": [0.2, 0.4]}
+            src = next(e for e in doc["emitters"] if e["id"] == source_id)
+            src["modules"].append(module)
+            save(self.root/"flame.json", doc)
+            f_sha = digest(self.root/"flame.json")
+            c = load(self.root/"lamp.json")
+            c["effects"]["flame"]["sha256"] = f_sha
+            save(self.root/"lamp.json", c)
+            w = load(self.root/"bell.bindings.json")
+            w["effects"]["flame"]["sha256"] = f_sha
+            w["contract_sha256"] = digest(self.root/"lamp.json")
+            save(self.root/"bell.bindings.json", w)
+            result = self.result(code=1, contract="lamp.json")
+            self.assertEqual(result["rules"]["effect.cues"], "fail")
+
+        # 1. Neither trigger nor count.
+        check_lamp_event({"op": "event", "emit": "body"})
+        # 2. Invented trigger.
+        check_lamp_event({"op": "event", "on": "bogus_trigger", "emit": "body", "count": 1})
+        # 3. ground_impact from smoke (which has no collision module).
+        check_lamp_event({"op": "event", "on": "ground_impact", "emit": "body", "count": 1},
+                         source_id="smoke")
+        # 4. water_impact from an emitter whose collision only hits ground.
+        doc = lamp_profile()
+        sparks = next(e for e in doc["emitters"] if e["id"] == "sparks")
+        for m in sparks["modules"]:
+            if m["op"] == "collision":
+                m["surface"] = "ground"
+            if m["op"] == "event":
+                m["on"] = "water_impact"
+        with self.assertRaises(Invalid):
+            profile(doc, doc["id"], "particle")
+        # 5. death trigger from a persistent emitter with no lifetime_s and no fatal collision.
+        doc = lamp_profile()
+        body = next(e for e in doc["emitters"] if e["id"] == "body")
+        sparks = next(e for e in doc["emitters"] if e["id"] == "sparks")
+        sparks["modules"] = [m for m in sparks["modules"] if m["op"] != "event"]
+        body["modules"].append({"op": "event", "on": "death", "emit": "cinder", "count": 1})
+        with self.assertRaises(Invalid):
+            profile(doc, doc["id"], "particle")
+        # 6. death trigger from smoke (which has finite lifetime_s) is valid.
+        doc = lamp_profile()
+        smoke = next(e for e in doc["emitters"] if e["id"] == "smoke")
+        sparks = next(e for e in doc["emitters"] if e["id"] == "sparks")
+        sparks["modules"] = [m for m in sparks["modules"] if m["op"] != "event"]
+        smoke["modules"].append({"op": "event", "on": "death", "emit": "cinder", "count": 1})
+        self.assertTrue(profile(doc, doc["id"], "particle"))
+
+    def test_malformed_glb_attributes_and_auxiliary_transforms(self):
+        # Reviewer counterexample #8a: case model with NORMAL referencing nonexistent accessor 999999.
+        dest = self._copy_case()
+        scene = Scene((dest/"case.glb").read_bytes())
+        g, blob = scene.doc, bytearray(scene.bin)
+        g["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = 999999
+        item_fixtures.write_glb(dest/"case.glb", g, blob)
+        c = load(dest/"case.json")
+        self._refresh_case_pins(dest, c)
+        r = self.result(code=1, contract="case.json", root=dest)
+        self.assertEqual(r["rules"]["model.parts"], "fail")
+
+        # Reviewer counterexample #8b: matching auxiliary mesh nodes translated by 1e30 in model & actor.
+        dest2 = self._copy_case()
+        for filename, parent_name, node_name in (
+            ("case.glb", None, "Aux"),
+            ("bench.glb", "case", "case.Aux"),
+        ):
+            sc = Scene((dest2/filename).read_bytes())
+            gd, bd = sc.doc, bytearray(sc.bin)
+            idx = len(gd["nodes"])
+            gd["nodes"].append(dict(name=node_name, mesh=0, translation=[1e30, 0, 0]))
+            if parent_name is None:
+                gd["scenes"][0]["nodes"].append(idx)
+            else:
+                parent = next(n for n in gd["nodes"] if n["name"] == parent_name)
+                parent.setdefault("children", []).append(idx)
+            item_fixtures.write_glb(dest2/filename, gd, bd)
+        c2 = load(dest2/"case.json")
+        c2["model_nodes"].append("Aux")
+        self._refresh_case_pins(dest2, c2)
+        r2 = self.result(code=1, contract="case.json", root=dest2)
+        self.assertEqual(r2["rules"]["model.parts"], "fail")
+        self.assertEqual(r2["rules"]["rig.bindings"], "fail")
+        self.assertTrue(any("transform outside physical precision range" in str(f["found"])
+                            for f in r2["findings"]), r2["findings"])
+
+        # Composed auxiliary transform exceeding MAX_TRANSFORM (6e5 + 6e5 = 1.2e6 > 1e6).
+        dest3 = self._copy_case()
+        sc = Scene((dest3/"case.glb").read_bytes())
+        gd, bd = sc.doc, bytearray(sc.bin)
+        p_idx = len(gd["nodes"])
+        gd["nodes"].append(dict(name="AuxParent", translation=[6e5, 0, 0], children=[p_idx + 1]))
+        gd["nodes"].append(dict(name="AuxChild", mesh=0, translation=[6e5, 0, 0]))
+        gd["scenes"][0]["nodes"].append(p_idx)
+        item_fixtures.write_glb(dest3/"case.glb", gd, bd)
+        c3 = load(dest3/"case.json")
+        c3["model_nodes"].extend(["AuxParent", "AuxChild"])
+        self._refresh_case_pins(dest3, c3)
+        r3 = self.result("model.parts", code=1, contract="case.json", root=dest3)
+        self.assertTrue(any("transform outside physical precision range" in str(f["found"])
+                            for f in r3["findings"]), r3["findings"])
+
+        # Malformed morph target attribute (NORMAL referencing nonexistent accessor 999999).
+        dest4 = self._copy_case()
+        sc = Scene((dest4/"case.glb").read_bytes())
+        gd, bd = sc.doc, bytearray(sc.bin)
+        gd["meshes"][0]["primitives"][0]["targets"] = [{"POSITION": 0, "NORMAL": 999999}]
+        item_fixtures.write_glb(dest4/"case.glb", gd, bd)
+        c4 = load(dest4/"case.json")
+        self._refresh_case_pins(dest4, c4)
+        r4 = self.result("model.parts", code=1, contract="case.json", root=dest4)
+        self.assertEqual(r4["rules"]["model.parts"], "fail")
+
+    def test_invalid_transfer_contact_step_does_not_abort(self):
+        # Reviewer counterexample #9: unknown draw.contact_step must not raise StopIteration
+        # or abort the CLI with exit 3 / "checker unavailable".
+        c = load(self.root/"bell.json")
+        c["carry"]["draw"]["contact_step"] = "missing"
+        self._sync_bell_bindings(c)
+        result = self.result(code=1)
+        self.assertEqual(result["rules"]["design.sequence"], "fail")
+        self.assertEqual(result["rules"]["animation.motion"], "fail")
+        self.assertEqual(result["rules"]["animation.holds"], "fail")
+        self.assertTrue(result["inputs"])
+        self.assertTrue(any("contact_step" in str(f["found"]) or "contact" in str(f["found"])
+                            for f in result["findings"]), result["findings"])
+        proc = invoke("check", "bell.json", "--root", self.root, "--json",
+                      "--expected-contract-sha256", digest(self.root/"bell.json"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["status"], "fail")
+        self.assertNotIn("error", payload)
+        self.assertTrue(payload["findings"])
+        self.assertTrue(payload["inputs"])
+
+    def test_legacy_ignition_direction(self):
+        # Reviewer counterexample #10: legacy lamp log reporting "lit" at frame 4 of extinguishing action.
+        def check_legacy(clip, events, expected_code):
+            item_fixtures.switch_lamp(self.root)
+            log = self.root/"legacy.json"
+            save(log, dict(clips=[dict(clip=clip, hands="right", parts={}, events=events)]))
+            l_sha = digest(log)
+            c = load(self.root/"lamp.json")
+            c["inputs"]["legacy"] = log.name
+            c["legacy_sha256"] = l_sha
+            c["legacy_clips"] = [clip]
+            save(self.root/"lamp.json", c)
+            w = load(self.root/"bell.bindings.json")
+            w["assets"]["legacy"] = l_sha
+            w["contract_sha256"] = digest(self.root/"lamp.json")
+            save(self.root/"bell.bindings.json", w)
+            return self.result(code=expected_code, contract="lamp.json")
+
+        # Wrong direction on extinguishing action ("lit" instead of "unlit").
+        r_wrong_stop = check_legacy("tap", [dict(frame=4, kind="lit")], 1)
+        self.assertEqual(r_wrong_stop["rules"]["action.set"], "fail")
+        # Correct directional and generic events on extinguishing action.
+        check_legacy("tap", [dict(frame=0, kind="lit"), dict(frame=4, kind="unlit")], 0)
+        check_legacy("tap", [dict(frame=4, kind="unlit")], 0)
+        check_legacy("tap", [dict(frame=4, kind="flame")], 0)
+        # Duplicate initial lit marker must fail.
+        check_legacy("tap", [dict(frame=0, kind="lit"), dict(frame=0, kind="lit"),
+                             dict(frame=4, kind="unlit")], 1)
+        # Wrong direction on igniting action ("unlit" at frame 72 or frame 84).
+        light_clip = load(self.root/"lamp.json")["actions"]["light"]["clips"]["realistic"]["full"]
+        base_ticks = [dict(frame=23, kind="sound", cue="tick"),
+                      dict(frame=33, kind="sound", cue="tick")]
+        check_legacy(light_clip, [*base_ticks, dict(frame=72, kind="unlit"),
+                                  dict(frame=72, kind="sound", cue="catch"),
+                                  dict(frame=84, kind="flame")], 1)
+        check_legacy(light_clip, [*base_ticks, dict(frame=72, kind="lit"),
+                                  dict(frame=72, kind="sound", cue="catch"),
+                                  dict(frame=84, kind="unlit")], 1)
+        # Valid directional and generic events on igniting action.
+        check_legacy(light_clip, [*base_ticks, dict(frame=72, kind="lit"),
+                                  dict(frame=72, kind="sound", cue="catch"),
+                                  dict(frame=84, kind="flame")], 0)
+        check_legacy(light_clip, [*base_ticks, dict(frame=72, kind="flame"),
+                                  dict(frame=72, kind="sound", cue="catch"),
+                                  dict(frame=84, kind="flame")], 0)
+
+    def test_source_metadata_canonical_equality(self):
+        # Reviewer counterexample #11: source operator mask JSON true vs published 1 with refreshed pins.
+        src = load(self.root/"hand.actions_source.json")
+        upper = next(row for row in src["entries"] if row["variant"] == "upper")
+        upper["mask"]["operator"] = True
+        save(self.root/"hand.actions_source.json", src)
+        s_sha = digest(self.root/"hand.actions_source.json")
+        self.change(lambda c: c.update(actions_source_sha256=s_sha))
+        self.edit("bell.bindings.json", lambda w: (
+            w["assets"].update(actions_source=s_sha),
+            w.update(contract_sha256=digest(self.root/"bell.json"))))
+        result = self.result(code=1)
+        self.assertEqual(result["rules"]["action.set"], "fail")
+        self.assertIn("action metadata changed", [f["found"] for f in result["findings"]])
 
 
 if __name__ == "__main__":

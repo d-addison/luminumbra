@@ -92,7 +92,8 @@ def scene_bytes(actor, fault=None, rigid=False, alternate=False):
                                samplers=[dict(input=numbers([0, 1], 1),
                                               output=numbers([.05, 0, 0]*2, 3))])]
     if actor:
-        palm = node("hand_r", scale=[-1]*3 if fault == "mirror" else [1]*3)
+        body = node("body", mesh=False)
+        palm = node("hand_r", body, scale=[-1]*3 if fault == "mirror" else [1]*3)
         grip = node("grip_r", palm, mesh=False)
         if alternate:
             node("other_grip", palm, mesh=False)
@@ -102,8 +103,8 @@ def scene_bytes(actor, fault=None, rigid=False, alternate=False):
         if fault == "hand":
             g["nodes"][root]["translation"] = [0, 0, .2]
         tip = node("thumb_r", palm, translation=[.05, 0, 0])
-        node("hand_l", translation=[.05 if fault == "left" else -.05 if fault == "tip" else .3,
-                                    0, 0])
+        node("hand_l", body, translation=[.05 if fault == "left" else -.05 if fault == "tip" else .3,
+                                          0, 0])
         if fault == "helper_tracks":
             prop = node("Bench")
             helper = node("Helper", mesh=False)
@@ -335,11 +336,31 @@ def load(path):
     return json.loads(path.read_bytes())
 
 
+def canonical_bytes(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def assemble_companion(authority, visual, pins):
+    authority_sha = hashlib.sha256(canonical_bytes(authority)).hexdigest()
+    visual_sha = hashlib.sha256(canonical_bytes({"pins": pins, "visual": visual})).hexdigest()
+    doc = {
+        "authority": authority,
+        "authority_sha256": authority_sha,
+        "pins": pins,
+        "schema": "luminumbra.body_rig.v1",
+        "version": 1,
+        "visual": visual,
+        "visual_sha256": visual_sha,
+    }
+    return doc, canonical_bytes(doc)
+
+
 def packed_hand(root, drift=0, alternate=False):
-    """Minimal companion and real binary tracks for the held action reader."""
+    """Genuine RigCompanion.cpp publisher manifest, companion, LMS2 mesh and LANM clips."""
     def listed(name):
         path = root/name
-        return dict(file=name, sha256=digest(path), bytes=path.stat().st_size)
+        return {"bytes": path.stat().st_size, "file": name, "sha256": digest(path)}
 
     def joint_id(name):
         h = 2166136261
@@ -347,17 +368,100 @@ def packed_hand(root, drift=0, alternate=False):
             h = ((h ^ x)*16777619) & 0xffffffff
         return h
 
-    rig = dict(authority=dict(roles=[dict(id="root", parent=-1), dict(id="operator", parent=0)],
-                              chains=[], sockets=[dict(id="grip_r", role=1, kind="grip")]),
-               visual=dict(bindings=[dict(role=1, node="hand_r")]))
+    def pack_joint(name, parent, tx, ty, tz):
+        inv = [1.0, 0.0, 0.0, 0.0,
+               0.0, 1.0, 0.0, 0.0,
+               0.0, 0.0, 1.0, 0.0,
+               -tx, -ty, -tz, 1.0]
+        return struct.pack("<Ii16f3f4f3f", joint_id(name), parent, *inv,
+                           tx, ty, tz, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+
+    # Read hand_l bind offset from hand.glb so actor_fault variants stay aligned.
+    hand_l_x = 0.3
+    actor_path = root/"hand.glb"
+    if actor_path.is_file():
+        raw_glb = actor_path.read_bytes()
+        g_size, = struct.unpack_from("<I", raw_glb, 12)
+        g_doc = json.loads(raw_glb[20:20+g_size])
+        for n in g_doc.get("nodes", []):
+            if n.get("name") == "hand_l":
+                hand_l_x = float(n.get("translation", [0.3, 0.0, 0.0])[0])
+                break
+
+    joints_spec = [
+        ("body", -1, 0.0, 0.0, 0.0, "body"),
+        ("hand_r", 0, 0.0, 0.0, 0.0, "body/hand_r"),
+        ("thumb_r", 1, 0.05, 0.0, 0.0, "body/hand_r/thumb_r"),
+        ("hand_l", 0, hand_l_x, 0.0, 0.0, "body/hand_l"),
+    ]
+    joints_raw = b"".join(pack_joint(name, parent, tx, ty, tz)
+                          for name, parent, tx, ty, tz, _ in joints_spec)
+    verts = bytearray()
+    for j_idx, x in ((1, 0.0), (2, 0.05), (3, hand_l_x)):
+        for px, py in ((x - 0.009, -0.009), (x + 0.009, -0.009), (x, 0.009)):
+            verts.extend(struct.pack("<3f3f2f4B4B", px, py, 0.0, 0.0, 0.0, 1.0,
+                                     0.0, 0.0, j_idx, 0, 0, 0, 255, 0, 0, 0))
+    indices = struct.pack("<9I", *range(9))
+    cx = (min(0.0, hand_l_x) + max(0.05, hand_l_x)) * 0.5
+    radius = max(abs(x - cx) for x in (-0.009, 0.059, hand_l_x - 0.009, hand_l_x + 0.009)) + 0.02
+    lmesh = (struct.pack("<4sIIII4f", b"LMS2", 1, 9, 9, len(joints_spec), cx, 0.0, 0.0, radius)
+             + bytes(verts) + indices + joints_raw)
+    (root/"hand.lmesh").write_bytes(lmesh)
+
+    sockets = [
+        {"chain": -1, "id": "grip_r", "kind": "grip",
+         "local": [0, 0, 0, 0, 0, 0, 1000000], "occupants": 1, "reach": 0, "role": 1},
+    ]
     if alternate:
-        rig["authority"]["sockets"].append(dict(id="other_grip", role=1, kind="grip"))
-    save(root/"hand.body_rig.json", rig)
-    # Binary STL in millimetres for the three rigid body triangles at bind.
-    mesh = bytearray(struct.pack("<80sI", b"Rigid landmarks", 3))
-    for x in (0, 50, 300):
-        mesh.extend(struct.pack("<12fH", 0, 0, 1, x-9, -9, 0, x+9, -9, 0, x, 9, 0, 0))
-    (root/"hand.stl").write_bytes(mesh)
+        sockets.append({"chain": -1, "id": "other_grip", "kind": "grip",
+                        "local": [0, 0, 0, 0, 0, 0, 1000000], "occupants": 1, "reach": 0, "role": 1})
+    authority = {
+        "action_paths": [],
+        "capabilities": ["item_use"],
+        "chains": [],
+        "envelope": [1700000, 300000, 400000],
+        "eye_roles": [],
+        "filter": [],
+        "gait": [],
+        "held": [],
+        "hurt": [{"dims": [50000, 100000, 0], "kind": "capsule",
+                  "local": [0, 0, 0, 0, 0, 0, 1000000], "region": 1, "role": 0, "sensor": False}],
+        "plan": "biped",
+        "protected": [0, 1],
+        "roles": [
+            {"id": "root", "importance": 1, "local": [0, 0, 0, 0, 0, 0, 1000000],
+             "mass": 500000, "motor": 0, "ordinal": 0, "parent": -1, "side": "none",
+             "swing": 0, "twist": 0, "virtual": False},
+            {"id": "operator", "importance": 1, "local": [0, 0, 0, 0, 0, 0, 1000000],
+             "mass": 500000, "motor": 0, "ordinal": 0, "parent": 0, "side": "none",
+             "swing": 0, "twist": 0, "virtual": False},
+        ],
+        "sockets": sockets,
+        "stances": [{"id": "stand", "shapes": [
+            {"dims": [50000, 100000, 0], "kind": "capsule",
+             "local": [0, 0, 0, 0, 0, 0, 1000000], "region": 0, "role": 0, "sensor": False}]}],
+        "view_origin": [0, 0, 0],
+    }
+    names_text = "".join(f"{i}\t{parent}\t{jpath}\n"
+                         for i, (_, parent, _, _, _, jpath) in enumerate(joints_spec))
+    pins = {
+        "basis_scale_ppm": 1000000,
+        "joint_count": len(joints_spec),
+        "names_sha256": hashlib.sha256(names_text.encode("utf-8")).hexdigest(),
+        "projection_sha256": hashlib.sha256(joints_raw).hexdigest(),
+    }
+    visual = {
+        "bindings": [
+            {"hash": joint_id("body"), "joint": 0, "path": "body", "role": 0},
+            {"hash": joint_id("hand_r"), "joint": 1, "path": "body/hand_r", "role": 1},
+        ],
+        "lods": [],
+        "mask_version": 1,
+        "masks": [],
+        "path_version": 1,
+    }
+    rig_doc, rig_bytes = assemble_companion(authority, visual, pins)
+    (root/"hand.body_rig.json").write_bytes(rig_bytes)
     actions = load(root/"hand.actions.json")
     save(root/"hand.actions_source.json",
          dict(schema=actions["schema"], entries=actions["entries"]))
@@ -375,9 +479,24 @@ def packed_hand(root, drift=0, alternate=False):
         name = "hand."+row["clip"]+".lanim"
         (root/name).write_bytes(data)
         clips.append(listed(name))
+    clips.sort(key=lambda e: e["file"])
+    companion_entry = listed("hand.body_rig.json")
+    companion_entry["authority_sha256"] = rig_doc["authority_sha256"]
+    companion_entry["visual_sha256"] = rig_doc["visual_sha256"]
+    rig_source_sha = hashlib.sha256(b"hand.body_rig_source.json").hexdigest()
+    source_sha = digest(actor_path) if actor_path.is_file() else hashlib.sha256(b"hand.glb").hexdigest()
+    manifest_doc = {
+        "clips": clips,
+        "companion": companion_entry,
+        "mesh": listed("hand.lmesh"),
+        "rig_source_sha256": rig_source_sha,
+        "root_paths": [],
+        "schema": "luminumbra.body_rig.manifest.v2",
+        "source_sha256": source_sha,
+        "version": 2,
+    }
     name = "hand.body_rig.manifest.json"
-    save(root/name, dict(schema="body_rig.manifest.v2", mesh=listed("hand.stl"),
-                         companion=listed("hand.body_rig.json"), clips=clips))
+    (root/name).write_bytes(canonical_bytes(manifest_doc))
     actions.update(manifest_sha256=digest(root/name))
     save(root/"hand.actions.json", actions)
 
@@ -502,7 +621,8 @@ def switch_lamp(root):
             entry["file"] = "hand."+rename[old]+".lanim"
             (root/entry["file"]).write_bytes(raw)
             entry["sha256"] = digest(root/entry["file"])
-    save(root/c["inputs"]["manifest"], manifest)
+    manifest["clips"].sort(key=lambda e: e["file"])
+    (root/c["inputs"]["manifest"]).write_bytes(canonical_bytes(manifest))
     c["manifest_sha256"] = digest(root/c["inputs"]["manifest"])
     save(root/c["inputs"]["actions_source"], dict(schema="actions.v1", entries=rows))
     c["actions_source_sha256"] = digest(root/c["inputs"]["actions_source"])

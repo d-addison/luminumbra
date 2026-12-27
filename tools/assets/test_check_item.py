@@ -141,18 +141,48 @@ class Bell(Evidence):
         self.different("animation.props", lambda: self.edit(
             "bell.json", lambda c: c["actions"]["press"].update(required_props=["Bench"])))
 
+    def sync_actions(self, change):
+        self.edit("hand.actions.json", change)
+        actions = load(self.root/"hand.actions.json")
+        save(self.root/"hand.actions_source.json",
+             dict(schema=actions["schema"], entries=actions["entries"]))
+        a_sha = digest(self.root/"hand.actions.json")
+        s_sha = digest(self.root/"hand.actions_source.json")
+        self.edit("bell.json", lambda c: c.update(
+            actions_sha256=a_sha, actions_source_sha256=s_sha))
+        self.edit("bell.bindings.json", lambda w: (
+            w["assets"].update(actions=a_sha, actions_source=s_sha),
+            w.update(contract_sha256=digest(self.root/"bell.json"))))
+
     def test_action_set(self):
-        self.different("action.set", lambda: self.edit(
-            "hand.actions.json", lambda d: d["entries"].pop()))
+        result = self.different("action.set", lambda: self.sync_actions(
+            lambda d: d["entries"].pop()))
+        found = [f["found"] for f in result["findings"]]
+        self.assertNotIn("action metadata changed", found)
+        self.assertIn("incomplete or inconsistent action family", found)
 
     def test_action_markers(self):
-        self.different("action.set", lambda: self.edit(
-            "hand.actions.json", lambda d: d["entries"][0]["markers"][0].update(frame=3)))
+        result = self.different("action.set", lambda: self.sync_actions(
+            lambda d: [row["markers"][0].update(frame=3)
+                       for row in d["entries"] if row["action"] == "draw"]))
+        found = [f["found"] for f in result["findings"]]
+        self.assertNotIn("action metadata changed", found)
+        self.assertNotIn("variant disagreement", found)
+        self.assertTrue(any(f["field"].endswith(".markers") and
+                            f["expected"] == [{"frame": 4, "kind": "link"}] and
+                            f["found"] == [{"frame": 3, "kind": "link"}]
+                            for f in result["findings"]), result["findings"])
 
     def test_action_angle(self):
-        self.different("action.set", lambda: self.edit(
-            "hand.actions.json",
-            lambda d: d["entries"][8]["pivots"][0]["keys"][2].__setitem__(1, 19)))
+        result = self.different("action.set", lambda: self.sync_actions(
+            lambda d: [row["pivots"][0]["keys"][2].__setitem__(1, 19)
+                       for row in d["entries"] if row["action"] == "press"]))
+        found = [f["found"] for f in result["findings"]]
+        self.assertNotIn("action metadata changed", found)
+        self.assertNotIn("variant disagreement", found)
+        self.assertTrue(any(f["field"].endswith(".pivots.arm.keys") and
+                            f["expected"] == "angle error <= 0.05 deg"
+                            for f in result["findings"]), result["findings"])
 
     def test_effect_cues(self):
         self.different("effect.cues", lambda: self.edit(

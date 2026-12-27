@@ -207,7 +207,7 @@ def admit_examples(root: Path) -> None:
     examples = root / "test/fixtures/item_contracts"
     admit(examples / "case", "case",
           "0eccbe33a9409ceba639dfa0861f9e9767d1a373930f8547625b013f81f8ed1b")
-    bell = "ebe1f93f85d5c15c3bb8bc53bacd53fa3673406d6bb6804e981437048dde8f72"
+    bell = "e05b8b045c76b05cd64c102ec195ed1e9dccadb52880c76380b75e4c434457ee"
     require(sha(Files(examples).read("bell.json")) == bell, "stale bell example")
     with tempfile.TemporaryDirectory() as staging:
         item_fixtures.author(Path(staging))

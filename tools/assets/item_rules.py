@@ -85,14 +85,23 @@ def change_effects(c, active, step):
     require(flame == ("flame" in markers), "flame marker/edge mismatch")
 
 
-def driven(c, step):
-    """A spring returning to rest is never a new driven stroke."""
-    if step["kind"] != "travel" or "control" not in step:
+def spring_return(c, step):
+    if "control" not in step:
         return False
     ctrl = c["controls"][step["control"]]
     key = ctrl["part"]
     move = step.get("moves", {}).get(key)
-    return move is not None and (not ctrl["spring"] or move[1] != c["parts"][key]["rest"])
+    return bool(ctrl["spring"] and move is not None and move[1] == c["parts"][key]["rest"])
+
+
+def driven(c, step):
+    """Every control stroke other than a spring returning to rest is driven."""
+    if "control" not in step:
+        return False
+    ctrl = c["controls"][step["control"]]
+    key = ctrl["part"]
+    move = step.get("moves", {}).get(key)
+    return move is not None and not spring_return(c, step)
 
 
 def control_sequence(c, action):
@@ -105,12 +114,16 @@ def control_sequence(c, action):
         if "control" in cause and cause["heat"] in starts:
             require(pairs.setdefault(cause["heat"], cause["control"]) == cause["control"],
                     "heat control disagrees with ignition")
-    contacted, completed = set(), set()
+    contacted, completed, uncontacted = set(), set(), set()
     for step in action["steps"]:
         key = step.get("control")
         stroke = driven(c, step)
         if stroke:
+            require(step["kind"] == "travel",
+                    "release motion is only permitted for spring returns")
             completed.discard(key)
+            if key not in contacted:
+                uncontacted.add(key)
         if step["kind"] == "contact" and key:
             completed.discard(key)
             contacted.add(key)
@@ -123,6 +136,7 @@ def control_sequence(c, action):
             completed.add(key)
         if step["kind"] == "release":
             contacted.discard(key)
+    require(not uncontacted, "driven control travel requires prior contact")
 
 
 def ignition(c, action, step, active, pose, previous):
@@ -304,13 +318,15 @@ def sequence(check):
                     require(abs(abs(finish-begin) - ctrl["travel"]) < .0001,
                             "stroke disagrees with control travel")
                     seen_controls.add(key)
-                    if ctrl["spring"]:
+                    if s["kind"] == "release":
+                        require(ctrl["spring"] and finish == c["parts"][part]["rest"] and
+                                key in pending, "release motion is only permitted for spring returns")
+                        pending.remove(key)
+                    elif ctrl["spring"]:
                         if finish == c["parts"][part]["rest"]:
-                            require(key in pending and finish == c["parts"][part]["rest"],
-                                    "spring did not return to rest")
+                            require(key in pending, "spring did not return to rest")
                             pending.remove(key)
                         else:
-                            require(s["kind"] == "travel", "release moved away from rest")
                             pending.add(key)
                 elif s["kind"] == "travel" or (s["kind"] == "release" and key in pending):
                     raise Invalid("control stroke missing")
@@ -353,20 +369,48 @@ def sequence(check):
                 field="ignition.reachable")
     if not transfers:
         return
+    stored = carry["stored"]
+    draw_name = carry["draw"].get("action", "draw")
+    stow_name = carry["stow"].get("action", "stow")
+    require(draw_name != stow_name, "draw and stow must be distinct actions")
     for key in ("draw", "stow"):
         check.focus(check.name, "carry."+key, key)
         t = carry[key]
         a = actions[t.get("action", key)]
-        boundary = "initial" if key == "draw" else "final"
-        check.equal(carry["stored"], a[boundary])
+        if key == "draw":
+            check.equal(stored, a["initial"])
+            require(a["final"] != stored, "draw must end in a held state")
+        else:
+            require(a["initial"] != stored, "stow must start in a held state")
+            check.equal(stored, a["final"])
         require(0 < t["contact"] < t["clear"] < t["ready"], "invalid transfer order")
         steps = {s["id"]: s for s in a["steps"]}
         contact, clear = t.get("contact_step", "contact"), t.get("clear_step", "clear")
+        require(contact in steps and clear in steps, "invalid transfer contact or clear step")
         require(a["steps"][0]["window"][0] == 0 and a["interrupt"]["commit"] == contact
                 and "link" in steps[contact].get("markers", []) and
                 steps[contact]["window"][0] < steps[clear]["window"][0], "missing custody link")
         require(sum(s.get("markers", []).count("link") for s in a["steps"]) == 1,
                 "transfer needs exactly one link")
+        cur = a["initial"]
+        for s in a["steps"]:
+            if s["id"] == contact:
+                if key == "draw":
+                    require(cur == stored and "state" in s and s["state"] != stored,
+                            "draw ownership link must transfer from stored to held")
+                else:
+                    require(cur != stored and s.get("state") == stored,
+                            "stow ownership link must transfer from held to stored")
+                cur = s["state"]
+            elif "state" in s:
+                cur = s["state"]
+                before = s["window"][0] < steps[contact]["window"][0]
+                if key == "draw":
+                    require((cur == stored) if before else (cur != stored),
+                            "draw custody changed outside link")
+                else:
+                    require((cur != stored) if before else (cur == stored),
+                            "stow custody changed outside link")
         frame = steps[contact]["window"][0]
         require(any(h["socket"] == carry["mount"] and h["window"][0] <= frame <= h["window"][1]
                     and c["probes"][h["probe"]]["hand"] in a["required_hands"]
@@ -636,19 +680,28 @@ def storage_window(pose, c, action):
     carry = c["carry"]
     for mode in ("draw", "stow"):
         transfer = carry.get(mode)
-        if transfer and action is c["actions"][transfer.get("action", mode)]:
+        if transfer and action is c["actions"].get(transfer.get("action", mode)):
             link = transfer.get("contact_step", "contact")
-            frame = next(s["window"][0] for s in action["steps"] if s["id"] == link)
+            step = next((s for s in action["steps"] if s["id"] == link), None)
+            require(step is not None, f"invalid transfer contact_step {link}")
+            frame = step["window"][0]
             return (pose.frames <= frame if mode == "draw" else pose.frames >= frame), frame
     return np.zeros(len(pose.frames), dtype=bool), None
 
 
-def check_storage(pose, c, stored, boundary):
+def check_storage(pose, c, action, stored, boundary):
     # Both owners include the link sample, so their transforms must meet there.
     local = pose.world(c["id"])[stored]
     frame = c["carry"].get("storage_frame")
     if frame:
+        require(frame in pose.scene.nodes, "unknown storage frame")
         require(not pose.scene.ancestor(frame, c["id"]), "storage frame mounted on item")
+        hands = set(action["required_hands"]) | {
+            c["probes"][h["probe"]]["hand"] for h in action["holds"]}
+        forbidden = {action["grip"], pose.scene.parents[c["id"]]} | {
+            p["node"] for p in c["probes"].values() if p["hand"] in hands}
+        require(all(not pose.scene.ancestor(frame, node) for node in forbidden if node),
+                "storage frame attached to active grip or holding hand")
         storage = pose.world(frame)[stored]
         rigid_rotation(storage[:, :3, :3], "storage frame")
         local = np.linalg.inv(storage) @ local
@@ -686,7 +739,7 @@ def grip_motion(pose, c, action, prefix):
     stored, boundary = storage_window(pose, c, action)
     held = ~stored | (pose.frames == boundary)
     if boundary is not None:
-        check_storage(pose, c, stored, boundary)
+        check_storage(pose, c, action, stored, boundary)
     if action["grip"] != pose.scene.parents[root]:
         socket, _, mask = grip_station(c, action, pose)
         held &= mask
@@ -845,9 +898,18 @@ def follow_control(c, pose, step, point, window, prefix):
 
 def contacts(check, pose, a, label, prefix):
     c = check.c
+    contacted = set()
+    control_parts = {ctrl["part"]: key for key, ctrl in c["controls"].items()}
     for s in a["steps"]:
         check.focus(check.file, "animations."+label, label+"."+s["id"])
         window = pose.window(s["window"])
+        for part in s.get("moves", {}):
+            if part in control_parts:
+                try:
+                    require("control" in s and c["controls"][s["control"]]["part"] == part,
+                            "unattended control motion")
+                except check.errors as exc:
+                    check.error(exc)
         if "near" in s:
             n = s["near"]
             check.field = label+".near."+n["socket"]+"."+n["prop"]
@@ -871,8 +933,16 @@ def contacts(check, pose, a, label, prefix):
                 point = probe(c, pose, name)
                 d = pose.distance(point, surface, window)
                 control = "control" in s and t is c["controls"][s["control"]]
-                if control and driven(c, s):
-                    follow_control(c, pose, s, point, window, prefix)
+                if control and t["part"] in s.get("moves", {}):
+                    if s["kind"] == "release":
+                        require(spring_return(c, s),
+                                "release motion is only permitted for spring returns")
+                    if driven(c, s):
+                        require(s["kind"] == "travel",
+                                "release motion is only permitted for spring returns")
+                        require(s["control"] in contacted,
+                                "driven control travel requires prior contact")
+                        follow_control(c, pose, s, point, window, prefix)
             except check.errors as exc:
                 check.error(exc)
                 continue
@@ -889,10 +959,14 @@ def contacts(check, pose, a, label, prefix):
                 if d[0] > limit or d[-1] <= t["max_mm"]:
                     check.fail(["touch then separate", limit], [float(d[0]), float(d[-1])],
                                part=target, cause="release")
+                if control:
+                    contacted.discard(s["control"])
             elif s["kind"] == "contact":
                 if d[-1] > limit:
                     check.fail({"arrival_mm": limit}, {"arrival_mm": float(d[-1])},
                                part=target, cause="contact")
+                if control:
+                    contacted.add(s["control"])
             elif d.max() > limit:
                 check.fail({"max_mm": limit}, {"max_mm": float(d.max())},
                            part=target, cause="contact")

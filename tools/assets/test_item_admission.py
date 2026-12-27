@@ -385,8 +385,23 @@ class Admission(Evidence):
     def test_roles_and_grips(self):
         author(self.root, alternate=True)
         self.result("action.set", code=2)
-        self.edit("hand.actions.json", lambda d: d["entries"][0].update(mask={"root": 1}))
-        self.result("action.set", code=1)
+        self.edit("hand.actions.json", lambda d: [
+            row.update(mask={"root": 1}) for row in d["entries"]
+            if row["action"] == "draw" and row["variant"] == "upper"])
+        actions = load(self.root/"hand.actions.json")
+        save(self.root/"hand.actions_source.json",
+             dict(schema=actions["schema"], entries=actions["entries"]))
+        a_sha = digest(self.root/"hand.actions.json")
+        s_sha = digest(self.root/"hand.actions_source.json")
+        self.change(lambda c: c.update(actions_sha256=a_sha, actions_source_sha256=s_sha))
+        self.edit("bell.bindings.json", lambda w: (
+            w["assets"].update(actions=a_sha, actions_source=s_sha),
+            w.update(contract_sha256=digest(self.root/"bell.json"))))
+        result = self.result("action.set", code=1)
+        found = [f["found"] for f in result["findings"]]
+        self.assertNotIn("action metadata changed", found)
+        self.assertNotIn("incomplete or inconsistent action family", found)
+        self.assertIn("invalid role mask", found)
 
     def test_morph_track(self):
         from item_actions import decoded_tracks, identity
@@ -547,15 +562,15 @@ class Admission(Evidence):
         self.result("design.sequence", code=1)
 
     def test_reissued_manifest(self):
-        mesh = self.root/"hand.stl"
-        mesh.write_bytes(mesh.read_bytes()+b"replacement")
         manifest = self.root/"hand.body_rig.manifest.json"
-        self.edit(manifest.name, lambda m: m["mesh"].update(
-            bytes=mesh.stat().st_size, sha256=digest(mesh)))
+        doc = load(manifest)
+        doc["rig_source_sha256"] = "b" * 64
+        manifest.write_bytes(encoded(doc))
         self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=digest(manifest)))
         self.edit("bell.bindings.json", lambda w: w["assets"].update(
             manifest=digest(manifest), actions=digest(self.root/"hand.actions.json")))
         d = self.result(code=1)
+        self.assertEqual(d["rules"]["action.set"], "pass")
         self.assertEqual(d["rules"]["game.binding"], "fail")
 
     def test_false_usage(self):
@@ -621,12 +636,77 @@ class Admission(Evidence):
         save(self.root/"bell.bindings.json", w)
         self.result("game.binding", code=1)
 
+    def _refresh_manifest_pins(self, manifest_doc):
+        manifest = self.root/"hand.body_rig.manifest.json"
+        manifest.write_bytes(encoded(manifest_doc))
+        m_sha = digest(manifest)
+        self.edit("hand.actions.json", lambda a: a.update(manifest_sha256=m_sha))
+        a_sha = digest(self.root/"hand.actions.json")
+        self.change(lambda c: c.update(manifest_sha256=m_sha, actions_sha256=a_sha))
+        self.edit("bell.bindings.json", lambda w: (
+            w["assets"].update(manifest=m_sha, actions=a_sha),
+            w.update(contract_sha256=digest(self.root/"bell.json"))))
+
     def test_published_mesh(self):
-        data = (self.root/"hand.stl").read_bytes()
-        count, = struct.unpack_from("<I", data, 80)
-        self.assertEqual(count, 3)
-        self.assertEqual(len(data), 84+50*count)
-        self.different("action.set", lambda: (self.root/"hand.stl").write_bytes(data[:-1]))
+        data = (self.root/"hand.lmesh").read_bytes()
+        magic, version, v_count, i_count, j_count = struct.unpack_from("<4sIIII", data, 0)
+        self.assertEqual((magic, version, v_count, i_count, j_count), (b"LMS2", 1, 9, 9, 4))
+        self.assertEqual(len(data), 36 + 40 * v_count + 4 * i_count + 112 * j_count)
+        # Truncated mesh with refreshed pins must fail in LMS2 decode, not hash check.
+        (self.root/"hand.lmesh").write_bytes(data[:-1])
+        m = load(self.root/"hand.body_rig.manifest.json")
+        m["mesh"].update(bytes=len(data) - 1, sha256=digest(self.root/"hand.lmesh"))
+        self._refresh_manifest_pins(m)
+        result = self.result("action.set", code=1)
+        found = [f["found"] for f in result["findings"]]
+        self.assertNotIn("action asset hash or size mismatch", found)
+        self.assertIn("truncated LMS2 payload", found)
+
+    def test_invalid_published_mesh_with_refreshed_pins(self):
+        # Reviewer counterexample #3: 1-byte mesh, unsupported .stl, shifted vertex, bad joint.
+        def check_bad(filename, content, expected_substr, *, refresh_companion_projection=False):
+            author(self.root)
+            mesh = self.root/filename
+            mesh.write_bytes(content)
+            m = load(self.root/"hand.body_rig.manifest.json")
+            m["mesh"] = {"bytes": len(content), "file": filename, "sha256": digest(mesh)}
+            if refresh_companion_projection:
+                from item_fixtures import assemble_companion
+                rig = load(self.root/"hand.body_rig.json")
+                j_off = 36 + 40 * 9 + 4 * 9
+                import hashlib
+                rig["pins"]["projection_sha256"] = hashlib.sha256(content[j_off:]).hexdigest()
+                rig_doc, rig_bytes = assemble_companion(rig["authority"], rig["visual"], rig["pins"])
+                (self.root/"hand.body_rig.json").write_bytes(rig_bytes)
+                m["companion"].update(
+                    bytes=len(rig_bytes), sha256=digest(self.root/"hand.body_rig.json"),
+                    authority_sha256=rig_doc["authority_sha256"],
+                    visual_sha256=rig_doc["visual_sha256"])
+            self._refresh_manifest_pins(m)
+            result = self.result(code=1)
+            self.assertEqual(result["rules"]["action.set"], "fail")
+            self.assertTrue(any(expected_substr in str(f["found"]) for f in result["findings"]),
+                            result["findings"])
+
+        # 1. One-byte published mesh.
+        check_bad("hand.lmesh", b"x", "truncated published mesh")
+        # 2. Unsupported .stl format with valid binary STL bytes.
+        stl = bytearray(struct.pack("<80sI", b"Rigid landmarks", 1))
+        stl.extend(struct.pack("<12fH", 0, 0, 1, -9, -9, 0, 9, -9, 0, 0, 9, 0, 0))
+        check_bad("hand.stl", bytes(stl), "unsupported published mesh format")
+        # 3. Corrupted geometry (shifted vertex position) with valid LMS2 structure.
+        author(self.root)
+        shifted = bytearray((self.root/"hand.lmesh").read_bytes())
+        x0, = struct.unpack_from("<f", shifted, 36)
+        struct.pack_into("<f", shifted, 36, x0 + 0.05)
+        check_bad("hand.lmesh", bytes(shifted), "published mesh geometry disagrees with actor body")
+        # 4. Corrupted joint pose in LMS2 with refreshed projection_sha256.
+        author(self.root)
+        bad_joint = bytearray((self.root/"hand.lmesh").read_bytes())
+        j2_t_off = 36 + 40 * 9 + 4 * 9 + 112 * 2 + 72
+        struct.pack_into("<f", bad_joint, j2_t_off, 0.25)
+        check_bad("hand.lmesh", bytes(bad_joint), "published mesh joint pose disagrees with actor",
+                  refresh_companion_projection=True)
 
 
 if __name__ == "__main__":
