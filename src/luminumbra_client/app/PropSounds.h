@@ -45,6 +45,8 @@ public:
     void OnPropStep(const world::PropStepReport& report) override;
     void OnPropHands(const world::PropHandsReport& report) override;
     void OnPropDamage(const world::PropDamageReport& report) override;
+    // A closed island has no contacts left: its drags stop with it and never overlap its successor.
+    void OnPropIslandClosed(std::uint64_t island) override;
 
 private:
     struct Island {

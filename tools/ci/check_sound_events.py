@@ -217,11 +217,40 @@ CLIENT = "src/luminumbra_client/"
 BINDINGS = CLIENT + "audio/BodyActionSounds.cpp"
 MATERIALS = "data/common/physical_materials.json"
 SPECIES = "data/common/creatures/species"
+STRUCTURES = "data/common/structures"
+TYPES = "include/luminumbra/core/Types.h"
 WORLD = CLIENT + "audio/WorldSounds.h"
 
 
 def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
+
+
+def kinds_with_cues(body):
+    """The BodySoundKind labels of BodySoundCue whose code names a cue, not an empty return."""
+    match = re.search(r"BodySoundCue\([^)]*\)\s*{(.*)", body, re.S)
+    if not match:
+        fail("BodySoundEvents.cpp", "cannot read BodySoundCue")
+    parts = re.split(r"(case BodySoundKind::\w+:)", match[1])
+    kinds, labels = set(), []
+    for part in parts[1:]:
+        label = re.fullmatch(r"case BodySoundKind::(\w+):", part)
+        if label:
+            labels.append(label[1])
+            continue
+        if part.strip():
+            if re.search(r'"[a-z]+(?:_[a-z]+)*\.[a-z_]+"', part):
+                kinds.update(labels)
+            labels = []
+    return kinds
+
+
+def material_values(source, path):
+    """MaterialType names with their numbers."""
+    match = re.search(r"enum class MaterialType\b[^;{]*{([^}]+)}", re.sub(r"//[^\n]*", "", source(path)))
+    if not match:
+        fail(path, "cannot read MaterialType")
+    return {name: int(value) for name, value in re.findall(r"(\w+)\s*=\s*(\d+)", match[1])}
 
 
 def coverage_problems(text, source=read):
@@ -314,8 +343,7 @@ def coverage_problems(text, source=read):
         covered(kind, COMMON + header + ".h", mapped, {
             "None": "Idle", "Jump": "Takeoff from support", "Cancel": "Action end",
         })
-    covered("BodySoundKind", body_header, re.findall(r"case BodySoundKind::(\w+):", body),
-            {"Count": "End marker"})
+    covered("BodySoundKind", body_header, kinds_with_cues(body), {"Count": "End marker"})
     counts = dict(re.findall(r"kBodySound(\w+) = (\d+);", cpp(body_header)))
     for group, kind, header in (("Postures", "Stance", "BodyPosture"),
                                 ("Mediums", "SurfaceMode", "Buoyancy")):
@@ -351,11 +379,25 @@ def coverage_problems(text, source=read):
     covered("SurfaceContact", WORLD, {"Footstep", "Impact", "Scrape"},
             {"None": "Named event"})
     surfaces = dict(re.findall(r'case MaterialType::(\w+):\s*return "(\w+)";', world))
-    covered("MaterialType", "include/luminumbra/core/Types.h", surfaces,
+    covered("MaterialType", TYPES, surfaces,
             {"Air": "No support", "Water": "Wade or swim"})
     for key, material in surfaces.items():
         if material not in ids:
             found.append(f"{key}: unknown surface {material!r}")
+    # A box of a structure piece has the sound of its solid; one without a surface is silent.
+    solids = {v for name, v in material_values(source, TYPES).items() if name in surfaces}
+    pieces = sorted(
+        path for path in (ROOT / STRUCTURES).glob("*/*.json") if path.name != "placement.json"
+    )
+    if not pieces:
+        fail(STRUCTURES, "no structure pieces found")
+    for path in pieces:
+        where = path.relative_to(ROOT).as_posix()
+        boxes = json.loads(source(where), object_pairs_hook=once).get("boxes", [])
+        for index, box in enumerate(boxes):
+            material = box.get("material", 0)
+            if isinstance(material, bool) or material not in solids:
+                found.append(f"{where}: box {index} material {material!r} has no surface sound")
 
     animals = cpp(CLIENT + "game/WildlifePresentation.cpp")
     mapping = re.findall(r"case Action::(\w+):(?:(?!case ).)*?animal.doing = Doing::(\w+);",

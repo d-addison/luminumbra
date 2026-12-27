@@ -456,16 +456,23 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                                                              gameSession->GetSimulationTickCount()))
             Send(audio, *audioManager, sound);
         auto fires = FiresNear(gameSession->GetRegistry(), pc, std::move(reportedFires));
+        // Only the fires that will sound need weather, each as sheltered at the fire itself.
+        // Fires whose reporter already measured it keep that.
         if (rain) {
-            for (auto& fire : fires) {
-                if ((fire.phase != Audio::FirePhase::Burning && fire.heat <= 0.0f &&
-                     fire.embers <= 0.0f) ||
-                    glm::distance(fire.position, pc) > Audio::FireSounds::kRangeM)
+            const auto* physics = gameSession->GetPhysicsSystem();
+            for (const auto index : Audio::FireSounds::Nearest(fires, pc)) {
+                auto& fire = fires[index];
+                if (fire.weathered)
                     continue;
                 const auto local = rain->SampleAt(fire.position);
                 fire.wind_mps = glm::length(local.wind);
-                if (local.category != Systems::WeatherCategory::Snow)
-                    fire.moisture = std::max(fire.moisture, local.precip_intensity * openness);
+                if (local.category == Systems::WeatherCategory::Snow)
+                    continue;
+                const float shelter = physics ? static_cast<float>(physics->sky_open_milli(
+                                                    fire.position + glm::vec3(0.0f, 0.5f, 0.0f))) /
+                                                    1000.0f
+                                              : openness;
+                fire.moisture = std::max(fire.moisture, local.precip_intensity * shelter);
             }
         }
         for (const auto& sound : audio.world.fire.Frame(fires, pc, 0.0f, deltaTime))

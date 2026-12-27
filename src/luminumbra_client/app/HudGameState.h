@@ -46,6 +46,7 @@ struct HudGameState {
     HearthDraws hearthDraws;
     ContainerDraws containerDraws;
     ContainerScreen containerScreen;
+    PackSounds packSounds;       // pack moves of the own world that wait for their tick
     WildfireLooks wildfireLooks; // its burning plants
     HearthCapture hearthCapture;
     BodyShot bodyShot;                         // a scripted body for photographs, off in play

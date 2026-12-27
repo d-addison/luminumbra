@@ -12,6 +12,7 @@ using Components::FuelBedState;
 
 constexpr float kMilli = 1000.0f;
 constexpr float kSoaked = 1'000'000.0f; // FuelLog::moisture counts in millionths.
+constexpr float kCmPerM = 100.0f;
 
 // Water or a hand put the fire out while there was wood left. Otherwise it burnt down.
 bool PutOut(const Components::FuelBedComponent& bed, FuelBedState state) {
@@ -38,14 +39,20 @@ std::vector<Audio::FireSource> HearthFires(std::span<const world::Hearth> hearth
         for (const auto& slot : hearth.bed.slots)
             if (slot.log.fuel > 0)
                 wettest = std::max(wettest, slot.log.moisture);
+        // The host measured the rain and the open sky above this bed: the rain the fire feels is
+        // what falls on it through that sky, and what the hearth sounds like follows its bed.
+        const float rain = static_cast<float>(hearth.weather.rain_milli) / kMilli *
+                           static_cast<float>(hearth.weather.sky_open_milli) / kMilli;
         fires.push_back({.key = hearth.id,
                          .position = hearth.Position(),
                          .phase = PhaseOf(hearth.bed, read.state),
                          .fuel = static_cast<float>(read.burning_logs) /
                                  static_cast<float>(hearth.bed.slots.size()),
-                         .moisture = static_cast<float>(wettest) / kSoaked,
+                         .moisture = std::max(static_cast<float>(wettest) / kSoaked, rain),
                          .embers = static_cast<float>(read.ember_milli) / kMilli,
-                         .heat = static_cast<float>(read.heat_milli) / kMilli});
+                         .heat = static_cast<float>(read.heat_milli) / kMilli,
+                         .wind_mps = static_cast<float>(hearth.weather.wind_cm_s) / kCmPerM,
+                         .weathered = true});
     }
     return fires;
 }

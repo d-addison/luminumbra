@@ -271,10 +271,38 @@ std::vector<Audio::WorldSound> ContainerSounds(std::span<const Containers::Conta
     return out;
 }
 
+void PackSounds::Expect(std::string command, world::SessionActionKind kind) {
+    if (m_waiting.size() == kMaxWaiting)
+        m_waiting.pop_front();
+    m_waiting.emplace_back(std::move(command), kind);
+}
+
+void PackSounds::Settle(world::GameSession& session,
+                        const std::function<void(world::SessionActionKind)>& heard) {
+    // Another reader of the results, such as a host runner, keeps them while nothing waits.
+    if (m_waiting.empty())
+        return;
+    for (const auto& entry : session.TakeCommandResults()) {
+        if (entry.name != "pack.use")
+            continue;
+        std::string line = entry.name;
+        for (const auto& argument : entry.arguments)
+            line += ' ' + argument;
+        const auto waiting = std::ranges::find(
+            m_waiting, line, &std::pair<std::string, world::SessionActionKind>::first);
+        if (waiting == m_waiting.end())
+            continue;
+        const auto kind = waiting->second;
+        m_waiting.erase(waiting);
+        if (entry.result.status == Commands::Status::Ok && heard)
+            heard(kind);
+    }
+}
+
 ContainerHands LocalContainerHands(world::GameSession& session,
                                    VisitClient* visit,
                                    RmlUiManager* ui,
-                                   std::function<void(world::SessionActionKind)> heard) {
+                                   PackSounds* sounds) {
     if (visit)
         return {.session = session,
                 .body = visit->body_id(),
@@ -294,15 +322,14 @@ ContainerHands LocalContainerHands(world::GameSession& session,
                                 KindOf(request.act), at->position, world::PackSubject(request));
                     },
                 .pause = kVisitPause};
-    // True when the world does it.
+    // A player's command is queued for the next tick; the result of it is known then.
     const auto submit = [&session, ui](const std::string& command) {
         const auto result = session.SubmitCommand(
             command, {Commands::EntryPoint::Shortcut, Commands::Authority::Authoritative});
-        const bool done =
-            result.status == Commands::Status::Queued || result.status == Commands::Status::Ok;
-        if (ui && !done && !result.message.empty())
+        if (ui && result.status != Commands::Status::Queued &&
+            result.status != Commands::Status::Ok && !result.message.empty())
             ui->ShowMessage(result.message);
-        return done;
+        return result.status;
     };
     return {.session = session,
             .body = LoneAvatar(session),
@@ -311,9 +338,10 @@ ContainerHands LocalContainerHands(world::GameSession& session,
                     static_cast<void>(submit(world::ContainerCommand(request)));
                 },
             .pack =
-                [submit, heard = std::move(heard)](const PackRequest& request) {
-                    if (submit(world::PackCommand(request)) && heard)
-                        heard(KindOf(request.act));
+                [submit, sounds](const PackRequest& request) {
+                    const auto command = world::PackCommand(request);
+                    if (submit(command) == Commands::Status::Queued && sounds)
+                        sounds->Expect(command, KindOf(request.act));
                 }};
 }
 

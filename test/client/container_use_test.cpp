@@ -332,6 +332,50 @@ TEST_F(ContainerUseTest, ThePackOpensWithoutAChestAndFeedsThePlayer) {
     EXPECT_FALSE(screen.OpenPack(Hands(0))) << "nobody";
 }
 
+TEST_F(ContainerUseTest, APackMoveSoundsWhenTheWorldDidItAndNotWhenItRefusedIt) {
+    ASSERT_TRUE(OtherLeaves());
+    ASSERT_TRUE(Wait(2));
+    const auto* traits = Shipped()->ContainerTraits().Find("log");
+    ASSERT_NE(traits, nullptr);
+    auto pack = session->Packs()->Of(1);
+    pack.slots[0] = {"log", traits->max_stack};
+    pack.slots[1] = {"log", traits->max_stack};
+    pack.slots[2] = {"stone", 1};
+    ASSERT_TRUE(session->Packs()->Set(1, pack));
+
+    PackSounds sounds;
+    auto own = LocalContainerHands(*session, nullptr, nullptr, &sounds);
+    std::vector<SessionActionKind> heard;
+    const auto settle = [&] {
+        sounds.Settle(*session, [&](SessionActionKind kind) { heard.push_back(kind); });
+    };
+    // The command is only queued when it is asked. Nothing is heard before its tick.
+    own.pack({.act = PackAct::Arrange, .slot = 0, .to = 1, .item = ContainerItemTag("log")});
+    EXPECT_EQ(sounds.waiting(), 1u);
+    settle();
+    EXPECT_TRUE(heard.empty());
+    // Onto a full stack of the same kind there is no room: refused, so silent.
+    ASSERT_TRUE(Wait(2));
+    settle();
+    EXPECT_TRUE(heard.empty());
+    EXPECT_EQ(sounds.waiting(), 0u);
+    EXPECT_EQ(session->Packs()->Of(1).slots[0].count, traits->max_stack);
+
+    own.pack({.act = PackAct::Arrange, .slot = 2, .to = 5, .item = ContainerItemTag("stone")});
+    ASSERT_TRUE(Wait(2));
+    settle();
+    EXPECT_EQ(heard, std::vector{SessionActionKind::ArrangePack});
+    EXPECT_EQ(session->Packs()->Of(1).slots[5].item_id, "stone");
+    EXPECT_EQ(sounds.waiting(), 0u);
+
+    // Without a command in flight the results are left for whoever else reads them.
+    own.pack({.act = PackAct::Arrange, .slot = 0, .to = 1, .item = ContainerItemTag("log")});
+    sounds.Clear();
+    ASSERT_TRUE(Wait(2));
+    settle();
+    EXPECT_FALSE(session->TakeCommandResults().empty());
+}
+
 TEST_F(ContainerUseTest, AHostHearsOneRequestAtATime) {
     ASSERT_TRUE(OpenIt());
     auto hands = Hands();

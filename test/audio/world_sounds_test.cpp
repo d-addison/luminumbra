@@ -6,6 +6,7 @@
 #include "audio/SoundClips.h"
 #include "audio/WildSounds.h"
 #include "audio/WorldSounds.h"
+#include "luminumbra_client/player/BodySounds.h"
 #include "luminumbra_common/animation/ActionPose.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
 #include "luminumbra_common/body/Buoyancy.h"
@@ -237,6 +238,25 @@ TEST(WorldSounds, ALoadedFloorStrainsAndWindFollowsTheNearestPieces) {
     EXPECT_NE(first.front().event_id, moved.front().event_id);
     EXPECT_TRUE(wind.Wind(faces, glm::vec3(100), gust, 6).empty());
     EXPECT_TRUE(wind.Wind(faces, {}, {}, 7).empty());
+}
+
+TEST(WorldSounds, AWindCreakKeepsItsPauseWhileAnotherPieceTakesItsPlaceAmongTheNearest) {
+    StructureSounds wind;
+    std::vector<StructureSurface> faces;
+    for (int i = 1; i <= 4; ++i) {
+        const float x = static_cast<float>(i);
+        faces.push_back({static_cast<std::uint64_t>(i), {x, 0, 0}, {x + 1, 3, 2}, "wood"});
+    }
+    const WeatherHeard gust{.wind_mps = {12, 0}};
+    // From the far side, pieces 1, 2 and 3 are the nearest three and creak once.
+    ASSERT_EQ(wind.Wind(faces, {}, gust, 2).size(), 3u);
+    // Walking to the other side puts piece 4 among the nearest and piece 1 out of them, but
+    // still in earshot.
+    const auto across = wind.Wind(faces, glm::vec3(6, 1, 1), gust, 3);
+    ASSERT_EQ(across.size(), 1u);
+    EXPECT_EQ(across.front().state.position, glm::vec3(4.5f, 1.5f, 1));
+    // Back again, piece 1 is among the nearest once more: its pause has not run out.
+    EXPECT_TRUE(wind.Wind(faces, {}, gust, 4).empty()) << "a piece creaks again too soon";
 }
 
 TEST(WorldSounds, EveryBodyEventAsksForAValidEventName) {
@@ -927,6 +947,34 @@ TEST(WorldSounds, OnlyTheNearestFiresSound) {
         EXPECT_LT(sound.state.position.x, 2.0f * static_cast<float>(FireSounds::kMaxFires));
 }
 
+TEST(WorldSounds, NearestNamesExactlyTheFiresThatSound) {
+    std::vector<FireSource> fires;
+    for (std::uint64_t i = 0; i < 40; ++i)
+        fires.push_back({.key = i + 1,
+                         .position = {2.0f * static_cast<float>(i), 0.0f, 0.0f},
+                         .phase = FirePhase::Burning,
+                         .fuel = 1.0f});
+    fires[0].phase = FirePhase::Unburnt; // cold and next to the listener
+    fires[1].position.x = 1000.0f;       // burning, out of range
+    std::reverse(fires.begin(), fires.end());
+    const auto chosen = FireSounds::Nearest(fires, glm::vec3(0.0f));
+    ASSERT_EQ(chosen.size(), FireSounds::kMaxFires);
+    float last = -1.0f;
+    for (const auto index : chosen) {
+        EXPECT_EQ(fires[index].phase, FirePhase::Burning);
+        EXPECT_LE(fires[index].position.x, FireSounds::kRangeM);
+        EXPECT_GT(fires[index].position.x, last) << "nearest first";
+        last = fires[index].position.x;
+    }
+    FireSounds fire;
+    std::set<std::uint64_t> sounded;
+    for (const auto& sound : fire.Frame(fires, glm::vec3(0.0f), 0.0f))
+        sounded.insert(static_cast<std::uint64_t>(sound.state.position.x));
+    EXPECT_EQ(sounded.size(), FireSounds::kMaxFires) << "Frame sounds the same fires";
+    for (const auto index : chosen)
+        EXPECT_TRUE(sounded.contains(static_cast<std::uint64_t>(fires[index].position.x)));
+}
+
 TEST(WorldSounds, ListeningLeavesTheBodyUnchanged) {
     auto state = Standing();
     state.action_id = static_cast<std::uint32_t>(body::GroundAction::Slide);
@@ -1046,6 +1094,54 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
         named.insert(event.name);
     EXPECT_EQ(asked, named);
 }
+// The world hands wetness to these sounds; the shipped definitions must turn it into a sound that
+// differs from the dry one in gain, pitch or brightness, or the request is heard by nobody.
+bool WetnessChangesTheLayer(const SoundLayer& layer) {
+    const auto& wet = layer.modulation[static_cast<std::size_t>(SoundParameter::Wetness)];
+    return std::abs(wet.gain_db.At(1.0f, 0.0f) - wet.gain_db.At(0.0f, 0.0f)) >= 1.0f ||
+           std::abs(wet.pitch.At(1.0f, 1.0f) - wet.pitch.At(0.0f, 1.0f)) >= 0.02f ||
+           wet.lowpass_hz.At(1.0f, kOpenLowpassHz) <=
+               0.75f * wet.lowpass_hz.At(0.0f, kOpenLowpassHz);
+}
+
+TEST(ShippedSounds, WetnessChangesWhatEverySurfaceAndFireSoundsLike) {
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    const auto shipped = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));
+    std::map<std::string, bool> everyLayer; // Event name -> every layer must respond.
+    for (const auto& material : Materials().Materials()) {
+        everyLayer.emplace(material.footstep.event, false); // A wet layer may do it alone.
+        everyLayer.emplace(material.impact.event, true);
+        everyLayer.emplace(material.scrape.event, true);
+    }
+    for (const std::string name : {"fire_burn",
+                                   "fire_smoulder",
+                                   "fire_embers",
+                                   "fire_crackle",
+                                   "fire_pop",
+                                   "fire_catch",
+                                   "fire_collapse"})
+        everyLayer.emplace(name, true);
+    int checked = 0;
+    for (const auto& [name, every] : everyLayer) {
+        if (name.empty())
+            continue;
+        const auto found = shipped.Find(name);
+        ASSERT_TRUE(found) << name;
+        const SoundEvent& event = shipped.Events()[*found];
+        if (event.awaits_recording)
+            continue; // Silent and reported: nothing to hear either way.
+        ++checked;
+        ASSERT_FALSE(event.layers.empty()) << name;
+        const bool any = std::ranges::any_of(event.layers, WetnessChangesTheLayer);
+        EXPECT_TRUE(any) << name << " sounds the same wet and dry";
+        if (every) {
+            for (std::size_t i = 0; i < event.layers.size(); ++i)
+                EXPECT_TRUE(WetnessChangesTheLayer(event.layers[i])) << name << " layer " << i;
+        }
+    }
+    EXPECT_GE(checked, 20);
+}
+
 // Every recording the game plays is listed with its author, licence and hash.
 TEST(ShippedSounds, EveryRecordingNamesItsSource) {
     std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
@@ -1127,4 +1223,82 @@ TEST(SoundClip, PackingSilenceStaysSilent) {
     clip.Pack();
     ASSERT_EQ(clip.Frames(), 480u);
     EXPECT_EQ(clip.Sample(100), 0.0f);
+}
+
+// A walk on a structure floor, heard through the timeline into the mixer the way
+// the frame does it. `corrected`: the same walk, then a correction that removes the step.
+namespace {
+std::set<std::string> StepOnAStructure(bool corrected) {
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(R"({"schema": "luminumbra.sound_events.v1", "events": {
+        "footstep_wood": {"role": "impact", "max_instances": 16, "layers": [{"synth":
+            {"kind": "impact", "modes": [{"hz": 400, "decay_s": 0.1, "gain": 1}], "noise": 0.1}}]},
+        "step_walk": {"role": "impact", "max_instances": 16, "layers": [{"synth":
+            {"kind": "impact", "modes": [{"hz": 300, "decay_s": 0.1, "gain": 1}], "noise": 0.1}}]},
+        "structure_strain": {"role": "impact", "max_instances": 16, "layers": [{"delay_s": [0.3, 0.3],
+            "synth": {"kind": "impact", "modes": [{"hz": 120, "decay_s": 0.4, "gain": 1}], "noise": 0.1}}]}
+    }})");
+    SoundMixer mixer(std::move(config));
+    SoundGaps gaps;
+    const auto send = [&](const WorldSound& sound) {
+        SendWorldSound(&mixer, &Materials(), sound, gaps);
+    };
+
+    std::vector<body::BodyState> walk(1);
+    walk[0].key = {body::BodyKind::Avatar, 7, 1};
+    walk[0].session_epoch = 3;
+    walk[0].tick = 1;
+    walk[0].gait = 1;
+    walk[0].support.kind = body::SupportKind::Terrain;
+    walk[0].velocity_mm_s = {0, 0, 3600};
+    while (walk.size() < 14) {
+        auto next = walk.back();
+        ++next.tick;
+        next.gait_phase = static_cast<std::uint16_t>(next.gait_phase + 3276);
+        next.position_mm[2] += 120;
+        walk.push_back(next);
+    }
+
+    Luminumbra::Client::BodySoundTimeline timeline;
+    (void)timeline.Observe({walk.data(), 1});
+    std::size_t struck = 0;
+    for (const auto& state : walk) {
+        for (const auto& event : timeline.Observe({&state, 1}).play) {
+            const auto sounds = BodyEventSounds(event, {"wood", 0.0f, true}, kAt);
+            for (const auto& sound : sounds)
+                send(sound);
+            send(StructureSounds::Load(sounds.front()));
+            ++struck;
+        }
+    }
+    EXPECT_EQ(struck, 1u);
+    (void)Heard(mixer, 2); // The step began; its resonance is still to come.
+    EXPECT_GT(mixer.PlayingCount(), 0u);
+
+    if (corrected) {
+        // The authoritative states stand still: no step.
+        auto still = std::vector<body::BodyState>(walk.begin(), walk.begin() + 5);
+        while (still.size() < 14) {
+            auto next = still.back();
+            ++next.tick;
+            still.push_back(next);
+        }
+        const auto update = timeline.Observe(still);
+        EXPECT_TRUE(update.play.empty());
+        EXPECT_EQ(update.fade.size(), 1u);
+        for (const auto& id : update.fade)
+            RejectBodyEvent(mixer, id);
+    }
+    (void)Heard(mixer, 15); // A rejected sound fades out in 80 ms.
+    return Heard(mixer, 60);
+}
+} // namespace
+
+TEST(WorldSounds, ARejectedStepTakesItsStructureResonanceBack) {
+    // Control: a step that stands keeps its delayed resonance.
+    EXPECT_TRUE(StepOnAStructure(false).contains("structure_strain"));
+    // A correction that removes the step silences the resonance too.
+    const auto heard = StepOnAStructure(true);
+    EXPECT_FALSE(heard.contains("structure_strain"));
+    EXPECT_FALSE(heard.contains("footstep_wood"));
 }

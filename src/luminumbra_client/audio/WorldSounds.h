@@ -212,6 +212,9 @@ struct FireSource {
     float embers = 0.0f;
     float heat = 0.0f; // Of the flame, or of an object that has not caught yet.
     float wind_mps = 0.0f; // At the fire, independent of shelter around the listener.
+    // The reporter measured rain, shelter and wind at this fire: `moisture` and `wind_mps`
+    // already hold them and nobody samples the weather for it again.
+    bool weathered = false;
 };
 
 // Follows objects that can burn. An object first seen burning is heard burning,
@@ -220,6 +223,12 @@ class FireSounds {
 public:
     static constexpr float kRangeM = 60.0f;
     static constexpr std::size_t kMaxFires = 12;
+    // Whether a source burns, glows or is hot enough to be heard at all.
+    [[nodiscard]] static bool Lit(const FireSource& source);
+    // The indices of the sources Frame would sound: the nearest lit ones in range, nearest first.
+    // Callers that need weather for each fire ask for it of these only.
+    [[nodiscard]] static std::vector<std::size_t> Nearest(std::span<const FireSource> sources,
+                                                          const glm::vec3& listener);
     // All sources in range this frame; keeps the nearest fires.
     [[nodiscard]] std::vector<WorldSound>
     Frame(std::span<const FireSource> sources, const glm::vec3& listener, float precipitation);

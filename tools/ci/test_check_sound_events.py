@@ -47,6 +47,16 @@ class SoundEventsTest(unittest.TestCase):
             (COMMON + "body/Buoyancy.h", "Wade,", "Wade, Float,", "SurfaceMode"),
             (COMMON + "body/BodySoundEvents.cpp", '"step.limp"', '""', "Gaits"),
             (COMMON + "body/TraversalAdmission.h", "Vault,", "Vault, Hop,", "Hop"),
+            # A controller kind that still has its case label but no cue is silent.
+            (COMMON + "body/BodySoundEvents.cpp", 'return "body.impact";', "return {};",
+             "BodySoundKind::Impact"),
+            # A structure box whose solid has no surface sound, or no material at all.
+            ("data/common/structures/ruin/a_base.json", '"material": 5', '"material": 255',
+             "a_base.json: box 0 material 255"),
+            ("data/common/structures/cairn/cairn.json", ', "material": 1 },\n    { "min": [-1, 1',
+             ' },\n    { "min": [-1, 1', "cairn.json: box 0 material 0"),
+            ("data/common/structures/ruin/c_wall.json", '"material": 1', '"material": 7',
+             "c_wall.json: box 0 material 7"),
         ]
         for path, old, new, missing in cases:
             with self.subTest(missing):

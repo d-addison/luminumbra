@@ -569,7 +569,20 @@ LooseProps::Island* LooseProps::IslandOf(std::uint64_t id) {
 
 void LooseProps::CloseIslandOf(std::uint64_t id) {
     // The records already hold every pose, so a closed island loses nothing.
-    std::erase_if(m_islands, [&](const auto& island) { return island->kinds.contains(id); });
+    std::erase_if(m_islands, [&](const auto& island) {
+        if (!island->kinds.contains(id))
+            return false;
+        if (m_listener)
+            m_listener->OnPropIslandClosed(island->serial);
+        return true;
+    });
+}
+
+void LooseProps::CloseAllIslands() {
+    if (m_listener)
+        for (const auto& island : m_islands)
+            m_listener->OnPropIslandClosed(island->serial);
+    m_islands.clear();
 }
 
 // The solver does not wake what stood on a prop that somebody took away.
@@ -737,7 +750,7 @@ void LooseProps::Decode(std::span<const ComponentRecord> records) noexcept {
     if (same)
         return;
     m_restored = false;
-    m_islands.clear();
+    CloseAllIslands();
     m_next_island = 1;
     ResetSites();
     m_props.clear();
@@ -916,6 +929,7 @@ bool LooseProps::Restore(std::string_view bytes) {
         Require(m_adoption == Adoption::Placed || adopted != Adoption::Placed);
         m_adoption = adopted;
         m_next_island = next;
+        CloseAllIslands();
         m_islands = std::move(islands);
         m_restored = true;
         return true;

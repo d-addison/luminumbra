@@ -141,6 +141,10 @@ void PropSounds::OnPropDamage(const world::PropDamageReport& report) {
         m_cues.push_back(std::move(cue));
 }
 
+void PropSounds::OnPropIslandClosed(std::uint64_t island) {
+    m_islands.erase(island);
+}
+
 void PropSounds::Play(bool playing,
                       std::vector<Audio::WorldSound>& handed,
                       PropAudio::Queue& queue) {

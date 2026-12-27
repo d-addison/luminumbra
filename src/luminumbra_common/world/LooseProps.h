@@ -160,6 +160,9 @@ public:
     // Once for each time a player takes a prop or lets go of it.
     virtual void OnPropHands(const PropHandsReport&) {}
     virtual void OnPropStep(const PropStepReport& report) = 0;
+    // The solver of this island is gone, so it reports nothing more. A restored or reset world
+    // closes all of its islands.
+    virtual void OnPropIslandClosed(std::uint64_t /*island*/) {}
     virtual void OnPropDamage(const PropDamageReport& report) = 0;
 };
 
@@ -279,6 +282,7 @@ private:
     LooseProp* Insert(const LooseProp& prop);
     void WakeAbove(const LooseProp& prop);
     void CloseIslandOf(std::uint64_t id);
+    void CloseAllIslands();
     [[nodiscard]] Island* IslandOf(std::uint64_t id);
 
     void MoveHeld(const PropWorld& world);

@@ -360,4 +360,24 @@ TEST(HearthSoundsTest, TheSoundFollowsTheBed) {
     EXPECT_GT(fire.embers, 0.0f);
 }
 
+TEST(HearthSoundsTest, TheWeatherAtTheBedIsHeardAsTheHostMeasuredIt) {
+    const auto heard =
+        [](Hearth hearth, std::uint32_t rain, std::uint32_t sky, std::uint32_t wind) {
+            hearth.weather = {.rain_milli = rain, .sky_open_milli = sky, .wind_cm_s = wind};
+            const auto fires = HearthFires(std::span(&hearth, 1));
+            EXPECT_EQ(fires.size(), 1u);
+            EXPECT_TRUE(fires.front().weathered) << "nobody samples the weather for it again";
+            return fires.front();
+        };
+    const Hearth hearth = Lit(2);
+    const auto dry = heard(hearth, 0, 1000, 0);
+    const auto open = heard(hearth, 800, 1000, 400);
+    const auto roofed = heard(hearth, 800, 0, 400);
+    const auto partly = heard(hearth, 800, 250, 0);
+    EXPECT_FLOAT_EQ(open.moisture, 0.8f);
+    EXPECT_FLOAT_EQ(partly.moisture, 0.2f) << "rain through the open share of the sky only";
+    EXPECT_FLOAT_EQ(roofed.moisture, dry.moisture) << "a roof keeps the rain off whatever falls";
+    EXPECT_FLOAT_EQ(open.wind_mps, 4.0f);
+}
+
 } // namespace

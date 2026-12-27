@@ -309,7 +309,8 @@ std::vector<WorldSound> StructureSounds::Wind(std::span<const StructureSurface> 
                                               const WeatherHeard& weather,
                                               std::uint64_t tick) {
     // A gust strains the face across the wind. Group adjoining boxes of a piece
-    // and keep only the nearest three pieces. No history survives leaving earshot.
+    // and sound only the nearest three pieces. A piece that has sounded keeps its pause while it
+    // stays in earshot, even when others come nearer; no history survives leaving earshot.
     constexpr float range = 35.0f;
     constexpr float breeze = 5.0f;
     const float wind = glm::length(weather.wind_mps);
@@ -328,13 +329,17 @@ std::vector<WorldSound> StructureSounds::Wind(std::span<const StructureSurface> 
         return a.first != b.first ? a.first < b.first : a.second->key < b.second->key;
     });
     std::map<std::uint64_t, std::uint64_t> next;
+    for (const auto& [distance, face] : near)
+        if (const auto old = m_next.find(face->key); old != m_next.end())
+            next.emplace(face->key, old->second);
+    std::set<std::uint64_t> counted;
     std::vector<WorldSound> out;
     for (const auto& [distance, face] : near) {
-        if (next.size() == 3)
-            break;
         const auto key = face->key;
-        if (next.contains(key))
+        if (!counted.insert(key).second)
             continue;
+        if (counted.size() > 3)
+            break;
         const auto old = m_next.find(key);
         auto due = old == m_next.end() ? tick : old->second;
         if (tick >= due) {
@@ -352,7 +357,7 @@ std::vector<WorldSound> StructureSounds::Wind(std::span<const StructureSurface> 
             // At 30 ticks per second, less often in a light wind.
             due = tick + static_cast<std::uint64_t>((60 + 120 * Fraction(id)) / (0.5f + force));
         }
-        next.emplace(key, due);
+        next[key] = due;
     }
     m_next = std::move(next);
     return out;
@@ -610,6 +615,32 @@ WorldSound ThunderSound(const StrikeHeard& strike) {
     return sound;
 }
 
+bool FireSounds::Lit(const FireSource& source) {
+    return source.phase == FirePhase::Burning || source.embers > 0.0f ||
+           source.heat > kSmoulderHeat;
+}
+
+std::vector<std::size_t> FireSounds::Nearest(std::span<const FireSource> sources,
+                                             const glm::vec3& listener) {
+    std::vector<std::pair<float, std::size_t>> lit;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        const float distance = glm::distance(sources[i].position, listener);
+        if (distance <= kRangeM && Lit(sources[i]))
+            lit.emplace_back(distance, i);
+    }
+    std::sort(lit.begin(), lit.end(), [&](const auto& a, const auto& b) {
+        return std::pair(a.first, sources[a.second].key) <
+               std::pair(b.first, sources[b.second].key);
+    });
+    if (lit.size() > kMaxFires)
+        lit.resize(kMaxFires);
+    std::vector<std::size_t> chosen;
+    chosen.reserve(lit.size());
+    for (const auto& entry : lit)
+        chosen.push_back(entry.second);
+    return chosen;
+}
+
 std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
                                           const glm::vec3& listener,
                                           float precipitation) {
@@ -628,8 +659,7 @@ std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
         if (!(distance <= kRangeM))
             continue;
         seen.emplace(source.key, source.phase);
-        if (source.phase == FirePhase::Burning || source.embers > 0.0f ||
-            source.heat > kSmoulderHeat)
+        if (Lit(source))
             lit.emplace_back(distance, &source);
         const auto before = m_seen.find(source.key);
         if (before == m_seen.end() || before->second == source.phase)

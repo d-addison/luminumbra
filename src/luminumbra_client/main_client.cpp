@@ -1921,6 +1921,7 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     if (!player || currentState != GameState::IN_GAME || scenario_config.active() || !gameSession ||
         !g_camera) {
         g_app.hud.game->containerScreen = {};
+        g_app.hud.game->packSounds.Clear();
         if (g_app.hud.containerOpen != 0) {
             g_app.hud.containerOpen = 0;
             Luminumbra::Client::App::RefreshInputOwnership(window);
@@ -1929,11 +1930,13 @@ static void HandlePlayerVerbs(ClientAppContext& g_app,
     }
     const PlayerVerbs verbs{
         g_app, window, inputRouter, *player, *g_camera, audioManager, *gameSession, rayOrigin};
+    auto& pack_sounds = g_app.hud.game->packSounds;
+    pack_sounds.Settle(*gameSession, [&verbs](auto act) {
+        if (const auto* cue = Luminumbra::Client::Audio::ActionCue(act))
+            verbs.Play(cue, glm::vec3(verbs.camera.Position));
+    });
     const auto container_hands =
-        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui, [&verbs](auto act) {
-            if (const auto* cue = Luminumbra::Client::Audio::ActionCue(act))
-                verbs.Play(cue, glm::vec3(verbs.camera.Position));
-        });
+        Luminumbra::Client::App::LocalContainerHands(*gameSession, visit, ui, &pack_sounds);
     if (ui)
         RunContainerScreen(g_app, window, container_hands, *ui, frame_seconds);
     if (visit)

@@ -1792,7 +1792,8 @@ add_library(world_sounds_test_support STATIC
     ../src/luminumbra_client/audio/WorldSounds.cpp
     ../src/luminumbra_client/audio/WildSounds.cpp
     ../src/luminumbra_client/audio/PropIslandSounds.cpp
-    ../src/luminumbra_client/audio/BodyActionSounds.cpp)
+    ../src/luminumbra_client/audio/BodyActionSounds.cpp
+    ../src/luminumbra_client/player/BodySounds.cpp)
 target_include_directories(world_sounds_test_support PUBLIC
     ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
 target_link_libraries(world_sounds_test_support PUBLIC
