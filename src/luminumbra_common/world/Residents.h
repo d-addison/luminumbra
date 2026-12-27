@@ -39,6 +39,9 @@ public:
     static constexpr std::string_view kModule = "residents";
     static constexpr std::string_view kComponent = "game.resident";
     static constexpr const char* kPath = "data/common/game/residents.json";
+    // A placement that found no room, and a resident that lost its footing, look again
+    // only on ticks divisible by this, since each search samples the terrain many times.
+    static constexpr std::uint64_t kRetryTicks = 30;
 
     [[nodiscard]] bool
     Register(SessionModuleHost& host, const std::filesystem::path& root, std::string& error);
@@ -51,9 +54,15 @@ public:
                                      const glm::vec3& from,
                                      const glm::vec3& to,
                                      bool horizontal_only = false);
-    [[nodiscard]] static bool OverlapsBody(std::span<const Resident> people,
-                                           const luminumbra::body::BodyState& state,
-                                           const luminumbra::body::SweepShapeSet& shapes);
+    // Whether a resting body is separated from a resident by less than `below_mm`. The
+    // default is the threshold of a saved body's clearance check, so a body that came to
+    // rest against a resident is not inside it. A walking resident keeps its own wider
+    // margin so it never closes on a body.
+    [[nodiscard]] static bool
+    OverlapsBody(std::span<const Resident> people,
+                 const luminumbra::body::BodyState& state,
+                 const luminumbra::body::SweepShapeSet& shapes,
+                 std::int64_t below_mm = luminumbra::body::kObstructedGapMm);
     [[nodiscard]] static luminumbra::body::SweepFault Gather(std::span<const Resident> people,
                                                              const luminumbra::body::PathBox& box,
                                                              luminumbra::body::CandidateSet& scene,
@@ -81,6 +90,7 @@ private:
     std::uint64_t m_digest = 0;
     Site m_offset{};
     Site m_site{};
+    float m_reachM = 0.0f; // from a site, in metres
     std::vector<Resident> m_people;
 };
 

@@ -110,6 +110,12 @@ public:
     StateOf(const PlacedContainer& placed) const;
     [[nodiscard]] const luminumbra::game::ContainerBody*
     BodyOf(const PlacedContainer& placed) const;
+    // The solid boxes, in metres, of the containers within `range` of `at` on the ground
+    // plane. One pass over the placed list, resolving the state of near ones only.
+    struct SolidBox {
+        glm::vec3 low, high;
+    };
+    [[nodiscard]] std::vector<SolidBox> SolidBoxesNear(const glm::vec3& at, float range) const;
     // The nearest one that the body can reach.
     [[nodiscard]] const PlacedContainer* Within(const luminumbra::body::BodyKey& body) const;
     // Everything the body could do to it, with the reason where it cannot. The held item is

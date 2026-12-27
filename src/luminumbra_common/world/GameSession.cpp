@@ -4026,6 +4026,12 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
             // Resolve mating after movement with the same world seed and tick.
             if (!has_creatures)
                 return;
+            // A newborn never starts inside a resident, where nothing could move it free.
+            const auto people = PlacedResidents();
+            const std::function<bool(const Vec3&)> birth_blocked =
+                people.empty() ? std::function<bool(const Vec3&)>{} : [people](const Vec3& at) {
+                    return Residents::Blocks(people, at, at);
+                };
             const auto repro =
                 luminumbra::ai::RunMatingResolveOnTick(m_registry,
                                                        current_tick,
@@ -4034,7 +4040,8 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                                                        m_speciesTable.get(),
                                                        creature_admission,
                                                        CreatureRegionLedger(persistent_creatures),
-                                                       CreatureDistantPolicy(persistent_creatures));
+                                                       CreatureDistantPolicy(persistent_creatures),
+                                                       birth_blocked);
             if (repro.born > 0) {
                 LUMINUMBRA_CORE_INFO(
                     ": {} offspring born (sexual) at tick {}", repro.born, current_tick);

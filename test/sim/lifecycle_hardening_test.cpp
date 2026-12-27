@@ -23,6 +23,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include <entt/entt.hpp>
@@ -280,6 +281,35 @@ TEST(ReproHardening, PopulationIsBounded) {
     // runaway. Generous ceiling that still catches an unbounded explosion.
     EXPECT_LE(totalBirths, 60) << "runaway births — cooldown gate leaking";
     EXPECT_EQ(creatureCount(r), start + static_cast<std::size_t>(totalBirths));
+}
+
+// --- A birth that the caller refuses for its place waits: no baby, no cooldown, and the
+//     completed courtship gives the baby on the first tick where the place is open. ---
+TEST(ReproHardening, ABirthAtARefusedPlaceWaitsWithoutSpendingTheCooldown) {
+    entt::registry r;
+    const auto f = spawnFertile(r, 0.0f, 0.0f, /*female=*/true);
+    const auto m = spawnFertile(r, 0.1f, 0.0f, /*female=*/false);
+    glm::vec3 asked{};
+    const std::function<bool(const glm::vec3&)> closed = [&asked](const glm::vec3& at) {
+        asked = at;
+        return true;
+    };
+    std::uint64_t t = 0;
+    for (; t < 600; ++t) {
+        luminumbra::ai::RunMateSeekingOnTick(r);
+        const auto s = luminumbra::ai::RunMatingResolveOnTick(
+            r, t, 99, {}, nullptr, nullptr, nullptr, nullptr, closed);
+        ASSERT_EQ(s.born, 0) << t;
+    }
+    EXPECT_NE(asked, glm::vec3{}) << "the place of the birth was asked for";
+    EXPECT_EQ(creatureCount(r), 2u);
+    EXPECT_EQ(r.get<Comp::CreatureGenomeComponent>(f).reproduce_cooldown, 0u);
+    EXPECT_EQ(r.get<Comp::CreatureGenomeComponent>(m).reproduce_cooldown, 0u);
+    luminumbra::ai::RunMateSeekingOnTick(r);
+    const auto open = luminumbra::ai::RunMatingResolveOnTick(r, t, 99);
+    EXPECT_EQ(open.born, 1);
+    EXPECT_EQ(creatureCount(r), 3u);
+    EXPECT_GT(r.get<Comp::CreatureGenomeComponent>(f).reproduce_cooldown, 0u);
 }
 
 // --- DETERMINISM: run==replay byte-exact across the full repro tick. ---

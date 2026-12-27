@@ -1,6 +1,7 @@
 #include "replay/BodyTrace.h"
 
 #include "animation/RigCompanion.h"
+#include "body/BipedGaits.h"
 #include "core/EngineVersion.h"
 #include "core/IntegerPrimitives.h"
 #include "props/PropCodec.h"
@@ -49,7 +50,8 @@ const RigGeometry& Rig() {
 }
 
 const std::string& Modules() {
-    static const auto digest = Sha256Hex("grants.v1:patrol.v1:biped.v1:stamina.v1:use.v1");
+    static const auto digest = Sha256Hex(
+        "grants.v1:patrol.v1:" + std::string(kBipedMovementPolicy) + ":stamina.v1:use.v1");
     return digest;
 }
 

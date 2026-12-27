@@ -17,6 +17,7 @@
 #include "game/OwnBody.h"
 #include "game/PlayerRace.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
@@ -724,7 +725,7 @@ TEST(BodyHostCutover, SpawnRefusal) {
     plan.motion = policy->motion;
     plan.policy_epoch = plan.join_epoch.emplace(1);
     plan.item_digest = body::Sha256Hex("none");
-    plan.module_digest = body::Sha256Hex("biped/1");
+    plan.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     const auto eye = world.camera().Position;
     body::RestoredBodies out;
     EXPECT_TRUE(world.session().AdmitBodySpawn(plan, eye, out, error)) << error;

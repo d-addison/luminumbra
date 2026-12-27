@@ -1,5 +1,6 @@
 #include "../support/BodyAimFixture.h"
 #include "../support/GameSessionTestWorld.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "luminumbra_common/core/ComponentRegistry.h"
 #include "luminumbra_common/net/BodyPrediction.h"
@@ -47,7 +48,7 @@ server::ServerWorldRunnerConfig Config(const std::string& root) {
     spawn.policy_epoch = 3;
     spawn.join_epoch = 5;
     spawn.item_digest = body::Sha256Hex("marker/grip0/2000/80000000");
-    spawn.module_digest = body::Sha256Hex("biped/1");
+    spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     if (body::CompileShapeSet(rig, 0, spawn.standing) != body::SweepFault::None)
         throw std::runtime_error("standing rig");
     spawn.geometry.push_back(aim_fixture::Box(1, {0, -100000, 0}, {10000, 500, 10000}));

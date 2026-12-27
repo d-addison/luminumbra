@@ -66,6 +66,11 @@ inline constexpr std::int64_t kContactGapMm = 2;
 // of closest points, square roots and the segment search, so a computed
 // separation never exceeds the true one.
 inline constexpr std::int64_t kDistanceSlackMm = 6;
+// A resting body counts as obstructed by another shape only when its computed
+// separation is below this. A cast stops one contact gap short, and the computed
+// distance is lowered by the slack, so a body that came to rest against a shape
+// is never obstructed by it.
+inline constexpr std::int64_t kObstructedGapMm = -kDistanceSlackMm - kContactGapMm;
 // Conservative advancement steps per pair before the cast stops at the last
 // certified time with a hit.
 inline constexpr int kAdvanceIterations = 24;

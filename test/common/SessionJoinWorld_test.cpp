@@ -4,6 +4,8 @@
 
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CombustionComponents.h"
+#include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/components/CreatureComponents.h"
 #include "luminumbra_common/components/IrrigationComponents.h"
 #include "luminumbra_common/components/SoilComponents.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
@@ -112,6 +114,10 @@ protected:
     void Enter() {
         ASSERT_TRUE(session->PlacedResidents().empty());
         ASSERT_TRUE(Tick({Support::Arrival(kOwn, Support::StandingEye(*session, 100, 100))}));
+        // A placement looks on fixed ticks, so it can come a little after the arrival.
+        for (std::uint64_t i = 0; i <= Residents::kRetryTicks && session->PlacedResidents().empty();
+             ++i)
+            ASSERT_TRUE(Tick());
         ASSERT_EQ(session->PlacedResidents().size(), 2u);
     }
 
@@ -148,7 +154,8 @@ TEST_F(ResidentWorldTest, FirstArrivalPlacesTwoPeopleAndTheirWalkNeverDrifts) {
         EXPECT_EQ(person.progress, 0u);
     }
     const auto data = nlohmann::json::parse(Support::ReadClockTestFile(table));
-    std::array<int, 2> trips{};
+    std::array<bool, 2> reached_end{}, came_back{};
+    std::array<std::uint32_t, 2> last{};
     for (int tick = 0; tick < 1080; ++tick) {
         ASSERT_TRUE(Tick()) << tick;
         const auto people = session->PlacedResidents();
@@ -156,18 +163,137 @@ TEST_F(ResidentWorldTest, FirstArrivalPlacesTwoPeopleAndTheirWalkNeverDrifts) {
         for (std::size_t i = 0; i < people.size(); ++i) {
             const auto& def = data.at("residents").at(i);
             const auto& person = people[i];
-            ASSERT_LE(person.progress, def.at("walk_ticks").get<unsigned>());
+            const auto walk = def.at("walk_ticks").get<unsigned>();
+            ASSERT_LE(person.progress, walk);
+            // One step a tick, never a jump.
+            ASSERT_LE(person.progress > last[i] ? person.progress - last[i]
+                                                : last[i] - person.progress,
+                      1u);
+            last[i] = person.progress;
             const auto distance = body::RoundDiv(person.progress * def.at("speed_mm_s").get<int>(),
                                                  body::kTickDivisor);
             EXPECT_EQ(person.position_mm[2] - home[i].position_mm[2], distance);
             EXPECT_EQ(person.position_mm[0], home[i].position_mm[0]);
             EXPECT_EQ(person.yaw, person.returning ? body::kYawUnitsPerTurn / 2 : 0);
-            if (!person.progress && person.idle_left == home[i].idle_left)
-                ++trips[i];
+            reached_end[i] = reached_end[i] || person.progress == walk;
+            came_back[i] = came_back[i] || (reached_end[i] && person.progress == 0);
         }
     }
-    EXPECT_GE(trips.front(), 3);
-    EXPECT_GE(trips.back(), 3);
+    // On a clear route each one walks the whole way to its configured end and home again.
+    for (std::size_t i = 0; i < home.size(); ++i) {
+        EXPECT_TRUE(reached_end[i]) << i;
+        EXPECT_TRUE(came_back[i]) << i;
+    }
+}
+
+TEST_F(ResidentWorldTest, APlacementLooksOnFixedTicksSoAJoiningPeerAgrees) {
+    // The arrival is not on a retry tick, so the placement waits for the next one.
+    for (int i = 0; i < 4; ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick({Support::Arrival(kOwn, Support::StandingEye(*session, 100, 100))}));
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(Tick());
+        EXPECT_TRUE(session->PlacedResidents().empty());
+    }
+    RuntimeCheckpointReport report;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string bytes;
+    ASSERT_TRUE(captured->Encode(bytes, report)) << report.error;
+    SessionPlayers joined;
+    auto copy = RuntimeCheckpoint::Restore(bytes, Fresh(joined), root.path(), report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+
+    std::uint64_t placed_at = 0;
+    for (std::uint64_t i = 0; i < 2 * Residents::kRetryTicks; ++i) {
+        SessionTickRecord record;
+        record.tick = session->GetSimulationTickCount() + 1;
+        ASSERT_TRUE(Tick());
+        ASSERT_TRUE(Support::AdvanceSession(copy->session(), copy->avatars(), joined, record));
+        ASSERT_TRUE(std::ranges::equal(copy->session().PlacedResidents(), Snapshot()))
+            << session->GetSimulationTickCount();
+        if (!placed_at && !session->PlacedResidents().empty())
+            placed_at = session->GetSimulationTickCount();
+    }
+    ASSERT_NE(placed_at, 0u);
+    // Every peer counts the same ticks, so it is the first multiple after the arrival.
+    EXPECT_LE(placed_at % Residents::kRetryTicks, 1u) << placed_at;
+    EXPECT_GT(placed_at, 10u);
+    EXPECT_EQ(WorldHash(*session, players), WorldHash(copy->session(), joined));
+}
+
+TEST_F(ResidentWorldTest, AnAnimalAtAHomeMakesTheVillagersTakeAnotherSite) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto open = Snapshot();
+    // Another world of the same seed, with a deer standing where the first one lived.
+    const Support::HeadlessRoot other;
+    const auto copy_table = other.path() / Residents::kPath;
+    std::filesystem::create_directories(copy_table.parent_path());
+    std::filesystem::copy_file(
+        table, copy_table, std::filesystem::copy_options::overwrite_existing);
+    SessionPlayers crowd;
+    std::vector<PlayerAvatar> crowd_avatars;
+    auto crowded = FoliageSource(other, crowd);
+    crowded->ConfigureOwnerContinuation(crowd_avatars, 0, false, false);
+    const auto& first = open.front().position_mm;
+    const auto deer_at = Luminumbra::Vec3(first[0], first[1], first[2]) / 1000.0f;
+    namespace Comp = Luminumbra::Components;
+    auto& registry = crowded->GetRegistry();
+    const auto deer = registry.create();
+    registry.emplace<Comp::TransformComponent>(deer).position = deer_at;
+    auto& creature = registry.emplace<Comp::CreatureComponent>(deer);
+    creature.species_id = Comp::CreatureSpeciesId16("deer");
+    creature.move_speed = 0;
+    const auto step = [&](std::vector<SessionEvent> events) {
+        SessionTickRecord record;
+        record.tick = crowded->GetSimulationTickCount() + 1;
+        record.events = std::move(events);
+        return Support::AdvanceSession(*crowded, crowd_avatars, crowd, record);
+    };
+    ASSERT_TRUE(step({Support::Arrival(kOwn, Support::StandingEye(*crowded, 100, 100))}));
+    for (std::uint64_t i = 0; i <= Residents::kRetryTicks && crowded->PlacedResidents().empty();
+         ++i)
+        ASSERT_TRUE(step({}));
+    const auto moved = crowded->PlacedResidents();
+    ASSERT_EQ(moved.size(), 2u);
+    EXPECT_FALSE(Residents::Blocks(moved, deer_at, deer_at));
+    EXPECT_NE(moved.front().position_mm, open.front().position_mm);
+}
+
+TEST_F(ResidentWorldTest, DiggingTheGroundUnderAnIdleResidentMovesItToFirmGround) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto before = Snapshot();
+    const auto standing = [&](const Resident& person) {
+        const auto& p = person.position_mm;
+        const auto ground = session->GroundBelowMm({p[0], p[1] + 1800, p[2]});
+        return ground && *ground == p[1];
+    };
+    ASSERT_TRUE(standing(before.front()));
+    const auto& p = before.front().position_mm;
+    const Luminumbra::Vec3 feet = Luminumbra::Vec3(p[0], p[1], p[2]) / 1000.0f;
+    ASSERT_TRUE(session->EditTerrain(feet, 2, false));
+    {
+        // The edit really took the ground from under the first resident.
+        const auto ground = session->GroundBelowMm({p[0], p[1] + 1800, p[2]});
+        ASSERT_TRUE(ground);
+        ASSERT_LT(*ground, p[1] - 200);
+    }
+    for (std::uint64_t i = 0; i < 2 * Residents::kRetryTicks; ++i)
+        ASSERT_TRUE(Tick());
+    const auto after = Snapshot();
+    ASSERT_EQ(after.size(), before.size());
+    for (const auto& person : after)
+        EXPECT_TRUE(standing(person)) << person.id;
+    EXPECT_NE(after.front().position_mm, before.front().position_mm);
+    // They still keep apart.
+    const auto apart = [](const Resident& a, const Resident& b) {
+        const auto x = a.position_mm[0] - b.position_mm[0];
+        const auto z = a.position_mm[2] - b.position_mm[2];
+        return x * x + z * z >= 600 * 600 || std::abs(a.position_mm[1] - b.position_mm[1]) >= 1800;
+    };
+    EXPECT_TRUE(apart(after.front(), after.back()));
 }
 
 TEST_F(ResidentWorldTest, WalkTurnsBackAtAnOccupiedSpotAndBlocksBothKindsOfMover) {
@@ -246,6 +372,52 @@ TEST_F(ResidentWorldTest, AnActualSwingCannotHarmAResident) {
         EXPECT_EQ(session->PlacedResidents().front().position_mm, p);
         EXPECT_EQ(session->BodyRoster().Find(home.Key()), nullptr);
     }
+}
+
+TEST_F(ResidentWorldTest, ABodyThatCameToRestAgainstAnIdleResidentCanEnterTheWorldAgain) {
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    const auto home = session->PlacedResidents().front();
+    const auto& p = home.position_mm;
+    const auto feet = Luminumbra::Vec3(p[0], p[1], p[2]) / 1000.0f;
+    ASSERT_TRUE(Tick({Support::Arrival(2, Support::StandingEye(*session, feet.x, feet.z - 1))}));
+    const auto key = SessionBodyKey(2);
+    // The resident pauses at home first, so the walker comes to rest against it.
+    for (int i = 0; i < 30; ++i) {
+        auto walk = Support::WalkBytes(*session, key, 0, 1);
+        ASSERT_FALSE(walk.empty());
+        ASSERT_TRUE(Tick({}, {{2, std::move(walk)}}));
+    }
+    ASSERT_EQ(session->PlacedResidents().front().position_mm, p);
+    const auto* entry = session->BodyRoster().Find(key);
+    ASSERT_NE(entry, nullptr);
+    const auto state = entry->ledger.state();
+    // Thirty ticks of walking into it moved the body no further than the resident.
+    EXPECT_LT(state.position_mm[2], p[2]);
+    body::CandidateSet near;
+    body::WorkBudget work;
+    ASSERT_EQ(
+        Residents::Gather(
+            session->PlacedResidents(), body::PathBoxOf(state, entry->shapes, 20), near, work),
+        body::SweepFault::None);
+    ASSERT_GT(near.count, 0u);
+    body::SweepFault fault{};
+    const auto gap =
+        body::Separation(entry->shapes, {state.position_mm, state.yaw}, near.view(), 0, fault);
+    ASSERT_EQ(fault, body::SweepFault::None);
+    // Resting contact: inside the margin a walking resident keeps, outside obstruction.
+    ASSERT_LT(gap, body::kDistanceSlackMm);
+    ASSERT_GE(gap, body::kObstructedGapMm);
+
+    const auto at = Luminumbra::Vec3(static_cast<float>(state.position_mm[0]),
+                                     static_cast<float>(state.position_mm[1]),
+                                     static_cast<float>(state.position_mm[2])) /
+                    1000.0f;
+    std::string error;
+    EXPECT_TRUE(session->ProbeBodySpawn(at + Luminumbra::Vec3(0.0f, 1.8f * 0.95f, 0.0f), error))
+        << error;
+    // A body inside the resident is still refused.
+    EXPECT_FALSE(session->ProbeBodySpawn(Support::StandingEye(*session, feet.x, feet.z), error));
+    EXPECT_EQ(error, body::kBlockedClearance);
 }
 
 TEST_F(ResidentWorldTest, MidWalkSaveAndJoinResumeTheSameRoutine) {

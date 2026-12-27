@@ -187,9 +187,39 @@ bool Overlap(const Resident& person, const Resident& other) {
     return std::abs(a[1] - b[1]) < kHeight && x * x + z * z < 4 * kRadius * kRadius;
 }
 
-// Only owner-published edits and deterministic sites. Rendering and streaming may be at
+// What can stand in a resident's way, gathered once for all residents of one step or one
+// placement search. Every check then only looks at this short list.
+struct Near {
+    struct Animal {
+        Vec3 position;
+        bool distant;
+    };
+    std::vector<WorldContainers::SolidBox> boxes;
+    std::vector<Animal> animals;
+};
+
+Near GatherNear(GameSession& session, const Vec3& centre, float range) {
+    Near near;
+    if (const auto* containers = session.PlacedContainers())
+        near.boxes = containers->SolidBoxesNear(centre, range);
+    const entt::registry& registry = session.GetRegistry();
+    const auto animals =
+        registry.view<Components::CreatureComponent, Components::TransformComponent>();
+    for (const auto entity : animals) {
+        const auto& pos = animals.get<Components::TransformComponent>(entity).position;
+        if (animals.get<Components::CreatureComponent>(entity).eaten ||
+            std::abs(pos.x - centre.x) > range || std::abs(pos.z - centre.z) > range)
+            continue;
+        const auto* tier = registry.try_get<Components::CreatureCoarseComponent>(entity);
+        near.animals.push_back({pos, tier && tier->tier == Components::CreatureTier::Coarse});
+    }
+    return near;
+}
+
+// The footing of a resident: dry, free of rock, and within a step of where it stood. Only
+// owner-published edits and deterministic sites. Rendering and streaming may be at
 // different stages on different peers.
-bool Settle(GameSession& session, Resident& next, bool placing) {
+bool Footing(GameSession& session, Resident& next, bool placing) {
     const auto& world = *session.GetWorldSystem();
     auto& p = next.position_mm;
     auto start = p[1];
@@ -205,9 +235,12 @@ bool Settle(GameSession& session, Resident& next, bool placing) {
         return false;
     p[1] = *ground;
     const auto feet = Feet(next);
-    if (feet.y <= world.WaterLevelAt(feet.x, feet.z) || World::RockBlocks(world, feet, kRadiusM))
-        return false;
+    return feet.y > world.WaterLevelAt(feet.x, feet.z) && !World::RockBlocks(world, feet, kRadiusM);
+}
 
+// Nothing solid, no body and no animal where the resident stands.
+bool Clear(GameSession& session, const Resident& next, const Near& near) {
+    const auto feet = Feet(next);
     const auto touches = [&](const Vec3& low, const Vec3& high) {
         return feet.x + kRadiusM > low.x && feet.x - kRadiusM < high.x &&
                feet.z + kRadiusM > low.z && feet.z - kRadiusM < high.z &&
@@ -221,36 +254,24 @@ bool Settle(GameSession& session, Resident& next, bool placing) {
                 return false;
         }
     }
-    if (const auto* containers = session.PlacedContainers()) {
-        for (const auto& placed : containers->All()) {
-            const auto* shape = containers->BodyOf(placed);
-            if (!shape)
-                continue;
-            const auto& h = shape->half_mm;
-            Vec3 half = Vec3(h[0], h[1], h[2]) / 1000.0f;
-            if (placed.quarter_turns % 2)
-                std::swap(half.x, half.z);
-            const auto center = placed.Position() + Vec3(0.0f, half.y, 0.0f);
-            if (touches(center - half, center + half))
-                return false;
-        }
-    }
-    for (const auto& entry : session.BodyRoster().entries()) {
-        if (Residents::OverlapsBody({&next, 1}, entry.ledger.state(), entry.shapes))
+    for (const auto& box : near.boxes) {
+        if (touches(box.low, box.high))
             return false;
     }
-    const entt::registry& registry = session.GetRegistry();
-    const auto animals =
-        registry.view<Components::CreatureComponent, Components::TransformComponent>();
-    for (const auto entity : animals) {
-        const auto& pos = animals.get<Components::TransformComponent>(entity).position;
-        const auto* tier = registry.try_get<Components::CreatureCoarseComponent>(entity);
-        const bool distant = tier && tier->tier == Components::CreatureTier::Coarse;
-        if (!animals.get<Components::CreatureComponent>(entity).eaten &&
-            Residents::Blocks({&next, 1}, pos, pos, distant))
+    for (const auto& entry : session.BodyRoster().entries()) {
+        if (Residents::OverlapsBody(
+                {&next, 1}, entry.ledger.state(), entry.shapes, body::kDistanceSlackMm))
+            return false;
+    }
+    for (const auto& animal : near.animals) {
+        if (Residents::Blocks({&next, 1}, animal.position, animal.position, animal.distant))
             return false;
     }
     return true;
+}
+
+bool Settle(GameSession& session, Resident& next, bool placing, const Near& near) {
+    return Footing(session, next, placing) && Clear(session, next, near);
 }
 
 } // namespace
@@ -298,6 +319,16 @@ void Residents::Read(std::string_view bytes) {
     m_digest = Core::Fnv1a64(canonical.data(), canonical.size(), Core::kFnv1a64StandardBasis);
     if (!m_digest)
         Refuse("invalid resident digest");
+    // The farthest a resident can be from its site, with a margin, for the short list of
+    // things that can stand in its way.
+    double reach_mm = 0.0;
+    for (const auto& def : table) {
+        reach_mm =
+            std::max(reach_mm,
+                     std::hypot(static_cast<double>(def.x_mm), static_cast<double>(def.z_mm)) +
+                         static_cast<double>(def.walk_ticks) * def.speed_mm_s / body::kTickDivisor);
+    }
+    m_reachM = static_cast<float>(reach_mm / 1000.0) + 2.0f;
     m_table = std::move(table);
     m_people.reserve(m_table.size());
 }
@@ -317,6 +348,11 @@ void Residents::Pose(const Definition& def, const Site& site, Resident& person) 
 
 bool Residents::Place(GameSession& session) {
     const auto spawn = World::TerrainSpawn(*session.GetWorldSystem());
+    const auto near = GatherNear(session,
+                                 Vec3(spawn.x + static_cast<float>(m_offset[0]),
+                                      0.0f,
+                                      spawn.z + static_cast<float>(m_offset[1])),
+                                 m_reachM + static_cast<float>(kSiteRings * kSiteSpacing));
     for (int r = 0; r <= kSiteRings; ++r) {
         for (int z = -r; z <= r; ++z) {
             for (int x = -r; x <= r; ++x) {
@@ -329,13 +365,13 @@ bool Residents::Place(GameSession& session) {
                     Resident person;
                     person.idle_left = def.idle_ticks;
                     Pose(def, site, person);
-                    if (!Settle(session, person, true))
+                    if (!Settle(session, person, true, near))
                         break;
                     // Keep at least the beginning of each walk open.
                     Resident ahead = person;
                     ahead.progress = std::min(def.walk_ticks, 15u);
                     Pose(def, site, ahead);
-                    if (!Settle(session, ahead, false))
+                    if (!Settle(session, ahead, false, near))
                         break;
                     m_people.push_back(person);
                 }
@@ -353,28 +389,63 @@ bool Residents::Place(GameSession& session) {
 void Residents::Advance(GameSession& session) {
     if (!session.GetWorldSystem())
         return;
+    // Both a failed placement and a resident that lost its footing try again on the same
+    // ticks everywhere, so a peer that joined from a checkpoint agrees with the others.
+    const bool retry = session.GetSimulationTickCount() % kRetryTicks == 0;
     if (m_people.empty()) {
         const auto& entries = session.BodyRoster().entries();
-        if (std::ranges::any_of(entries, [](const auto& entry) {
+        if (retry && std::ranges::any_of(entries, [](const auto& entry) {
                 return entry.ledger.state().key.kind == body::BodyKind::Avatar;
             }))
             (void)Place(session);
         return;
     }
+    const auto near = GatherNear(session, Vec3(m_site[0], 0.0f, m_site[1]), m_reachM);
+    const auto free_of_others = [&](const Resident& next) {
+        return std::ranges::none_of(m_people, [&](const Resident& other) {
+            return next.id != other.id && Overlap(next, other);
+        });
+    };
     for (std::size_t i = 0; i < m_people.size(); ++i) {
         auto& person = m_people[i];
+        const auto& def = m_table[i];
         if (person.idle_left) {
             --person.idle_left;
+            // The ground can change under a resident that stands still.
+            Resident now = person;
+            if (Footing(session, now, false)) {
+                if (now.position_mm[1] == person.position_mm[1])
+                    continue;
+                if (Clear(session, now, near) && free_of_others(now)) {
+                    person.position_mm[1] = now.position_mm[1];
+                    continue;
+                }
+            }
+            if (!retry)
+                continue;
+            // Take the nearest of the route that is open: here, the ends, then every step of
+            // fifteen ticks.
+            std::vector<std::uint32_t> candidates{person.progress, 0, def.walk_ticks};
+            for (std::uint32_t step = 15; step < def.walk_ticks; step += 15)
+                candidates.push_back(step);
+            for (const auto progress : candidates) {
+                Resident seat = person;
+                seat.progress = progress;
+                seat.returning =
+                    progress == 0 ? false : (progress == def.walk_ticks ? true : person.returning);
+                Pose(def, m_site, seat);
+                if (!Settle(session, seat, true, near) || !free_of_others(seat))
+                    continue;
+                person = seat;
+                person.idle_left = def.idle_ticks;
+                break;
+            }
             continue;
         }
-        const auto& def = m_table[i];
         Resident next = person;
         next.progress = person.returning ? person.progress - 1 : person.progress + 1;
         Pose(def, m_site, next);
-        if (Settle(session, next, false) &&
-            std::ranges::none_of(m_people, [&](const Resident& other) {
-                return next.id != other.id && Overlap(next, other);
-            })) {
+        if (Settle(session, next, false, near) && free_of_others(next)) {
             person = next;
             if (person.progress != 0 && person.progress != def.walk_ticks)
                 continue;
@@ -426,7 +497,8 @@ bool Residents::Blocks(std::span<const Resident> people,
 
 bool Residents::OverlapsBody(std::span<const Resident> people,
                              const body::BodyState& state,
-                             const body::SweepShapeSet& shapes) {
+                             const body::SweepShapeSet& shapes,
+                             std::int64_t below_mm) {
     if (people.empty())
         return false;
     const auto box = body::PathBoxOf(state, shapes, 10);
@@ -435,9 +507,9 @@ bool Residents::OverlapsBody(std::span<const Resident> people,
     auto fault = Gather(people, box, nearby, budget);
     if (fault != body::SweepFault::None || !nearby.count)
         return fault != body::SweepFault::None;
-    const auto gap = body::Separation(
-        shapes, {state.position_mm, state.yaw}, nearby.view(), body::kToiOne, fault);
-    return fault != body::SweepFault::None || gap < body::kDistanceSlackMm;
+    const auto gap =
+        body::Separation(shapes, {state.position_mm, state.yaw}, nearby.view(), 0, fault);
+    return fault != body::SweepFault::None || gap < below_mm;
 }
 
 body::SweepFault Residents::Gather(std::span<const Resident> people,

@@ -2,6 +2,7 @@
 
 #include "ServerWorldRunner.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/core/Log.h"
 #include "luminumbra_common/game/BipedRoster.h"
 
@@ -26,7 +27,7 @@ std::optional<ServerBodyPlan> BalancedPlan() {
     plan.spawn.policy_epoch = 1;
     plan.spawn.join_epoch = 1;
     plan.spawn.item_digest = body::Sha256Hex("none");
-    plan.spawn.module_digest = body::Sha256Hex("biped/1");
+    plan.spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     plan.biped = std::move(policy);
     return plan;
 }

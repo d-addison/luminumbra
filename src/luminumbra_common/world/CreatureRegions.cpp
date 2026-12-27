@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -494,15 +495,28 @@ void GameSession::AdvanceCreatureRegions() {
         auto& state = m_registry.get<C::CreatureCoarseComponent>(entity);
         const bool full = owners.contains(entity);
         if (full && state.tier == C::CreatureTier::Coarse) {
+            const auto distant_at = m_registry.get<C::TransformComponent>(entity).position;
             RestoreFull(m_registry, entity, state);
             RestoreFlightAltitude(entity);
-            // Distant animals walk without collision, so one can arrive inside a trunk.
-            m_registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
-                auto& place = transform.position;
-                const auto clear = World::AnimalGroundClearOfSolids(*m_worldSystem, place);
-                if (clear && !Residents::Blocks(PlacedResidents(), *clear, *clear))
-                    place = *clear;
-            });
+            // Distant animals walk without collision, so one can arrive inside a trunk or a
+            // resident. Take the nearest place that is free of both. With none, the animal
+            // stays distant and asks again on a later tick.
+            const auto people = PlacedResidents();
+            std::function<bool(const Vec3&)> occupied;
+            if (!people.empty())
+                occupied = [people](const Vec3& at) {
+                    return Residents::Blocks(people, at, at);
+                };
+            const auto clear = World::AnimalGroundClearOfSolids(
+                *m_worldSystem, m_registry.get<C::TransformComponent>(entity).position, occupied);
+            if (!clear) {
+                m_registry.patch<C::TransformComponent>(
+                    entity, [&](auto& transform) { transform.position = distant_at; });
+                state.transition = C::CreatureTransition::None;
+                continue;
+            }
+            m_registry.patch<C::TransformComponent>(
+                entity, [&](auto& transform) { transform.position = *clear; });
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
             EnterCoarseSimulation(entity);

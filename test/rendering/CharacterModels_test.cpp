@@ -162,9 +162,16 @@ TEST(CharacterMotion, FeetAtTheGroundMoveAsFastAsTheBody) {
         EXPECT_GT(rate, kMinClipRate) << speed;
         EXPECT_LT(rate, kMaxClipRate) << speed;
     }
-    // The stances follow their own authored speed.
-    EXPECT_NEAR(ClipRate(Move::CrouchWalk, speeds.crouch, speeds), 1.0f, 1e-6f);
-    EXPECT_NEAR(ClipRate(Move::Crawl, speeds.crawl * 0.5f, speeds), 0.5f, 1e-6f);
+    // The stances follow their own authored speed. The defaults are stated here, not read back
+    // from the configuration under test.
+    EXPECT_FLOAT_EQ(speeds.crouch, 1.4f);
+    EXPECT_FLOAT_EQ(speeds.crawl, 0.6f);
+    EXPECT_NEAR(AuthoredSpeed(Move::CrouchWalk, speeds), 1.4f, 1e-6f);
+    EXPECT_NEAR(AuthoredSpeed(Move::Crawl, speeds), 0.6f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::CrouchWalk, 1.4f, speeds), 1.0f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::CrouchWalk, 0.7f, speeds), 0.5f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::Crawl, 0.6f, speeds), 1.0f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::Crawl, 0.3f, speeds), 0.5f, 1e-6f);
 }
 
 TEST(CharacterMotion, AGaitChangeNeedsASpeedPastTheBoundaryAndDoesNotFlicker) {
@@ -691,16 +698,27 @@ TEST(CharacterModelsTest, EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead
     ASSERT_EQ(models.Load(root, luminumbra::game::RaceBodies{}, errors),
               2u * races.size() + residents);
     ASSERT_TRUE(errors.empty()) << errors.front();
+    // A villager needs to idle and to walk, and is found by its pack, whatever its race.
+    for (const char* name : {"villager_a", "villager_b"}) {
+        const auto* resident = models.FindResident(name);
+        if (!fs::exists(root / kCharacterPacksDirectory / name / kCharacterPackFile)) {
+            EXPECT_EQ(resident, nullptr) << name;
+            continue;
+        }
+        ASSERT_NE(resident, nullptr) << name;
+        EXPECT_TRUE(resident->Has(Move::Idle)) << name;
+        EXPECT_TRUE(resident->Has(Move::Walk)) << name;
+    }
     for (const auto& race : races) {
-        for (const auto role :
-             {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager}) {
+        // The players and the visitors have every gait; jog is optional.
+        for (const auto role : {CharacterRole::Player, CharacterRole::Visitor}) {
             const auto* figure = models.Find(race, role);
             ASSERT_NE(figure, nullptr) << race << " " << RoleName(role);
             for (std::size_t move = 0; move < static_cast<std::size_t>(Move::Count); ++move) {
                 if (static_cast<Move>(move) == Move::Jog)
                     continue; // optional
                 EXPECT_TRUE(figure->Has(static_cast<Move>(move)))
-                    << race << " " << kMoveClips[move];
+                    << race << " " << RoleName(role) << " " << kMoveClips[move];
             }
         }
         const auto* own = models.Find(race, CharacterRole::Player);

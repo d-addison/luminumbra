@@ -429,6 +429,16 @@ void RejectBrokenTraces(const replay::BodyTrace& trace) {
     broken.profiles.front() ^= 1;
     EXPECT_FALSE(reject.Play(broken, View, error));
     EXPECT_EQ(error, "trace.profiles");
+    // A trace made under the movement rules before the slower crouch and crawl names the
+    // same profiles, but other biped rules in its module set.
+    broken = trace;
+    ASSERT_GT(broken.profiles.size(), 64u);
+    const auto earlier = Sha256Hex("grants.v1:patrol.v1:biped.v1:stamina.v1:use.v1");
+    ASSERT_EQ(earlier.size(), 64u);
+    ASSERT_NE(broken.profiles.substr(0, 64), earlier);
+    broken.profiles.replace(0, 64, earlier);
+    EXPECT_FALSE(reject.Play(broken, View, error));
+    EXPECT_EQ(error, "trace.profiles");
     broken = trace;
     broken.build.clear();
     EXPECT_FALSE(reject.Play(broken, View, error));

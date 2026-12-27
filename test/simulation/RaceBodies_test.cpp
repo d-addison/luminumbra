@@ -5,6 +5,7 @@
 
 #include "../support/GameSessionTestWorld.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
@@ -304,7 +305,7 @@ server::ServerWorldRunnerConfig Config(const std::string& root,
     plan.spawn.policy_epoch = 1;
     plan.spawn.join_epoch = 5;
     plan.spawn.item_digest = body::Sha256Hex("none");
-    plan.spawn.module_digest = body::Sha256Hex("biped/1");
+    plan.spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     plan.biped = std::move(policy);
     return config;
 }

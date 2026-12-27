@@ -215,6 +215,22 @@ TEST(SceneSolidsTest, PlayersAndAnimalsStartBesideATrunk) {
     EXPECT_EQ(AnimalGroundClearOfSolids(*world, free), free);
 }
 
+TEST(SceneSolidsTest, AnAnimalIsNeverPlacedWhereTheCallerSaysTheSpotIsTaken) {
+    const auto world = FlatWorld();
+    const Vec3 at{12.5f, world->GetTerrainHeightAt(12.5f, 12.5f), 12.5f};
+    ASSERT_EQ(AnimalGroundClearOfSolids(*world, at), at);
+    const auto taken = [&](const Vec3& place) {
+        return glm::distance(place, at) < 1.5f;
+    };
+    const auto moved = Support::Value(AnimalGroundClearOfSolids(*world, at, taken));
+    EXPECT_NE(moved, at);
+    EXPECT_FALSE(taken(moved));
+    // A spot nobody holds is kept as it was.
+    EXPECT_EQ(AnimalGroundClearOfSolids(*world, at, [](const Vec3&) { return false; }), at);
+    // When every place around is held, there is no place to give.
+    EXPECT_FALSE(AnimalGroundClearOfSolids(*world, at, [](const Vec3&) { return true; }));
+}
+
 // ---- structures ------------------------------------------------------------
 
 TEST(SceneSolidsTest, StructuresAreSolidToTheTopWithAndWithoutCaves) {
