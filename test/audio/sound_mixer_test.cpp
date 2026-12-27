@@ -723,14 +723,16 @@ TEST(SoundMixer, EchoesDoNotUseUpTheEventsInstanceLimit) {
 // Fault: the muffling the world puts on a sound (walls and air between) is not applied.
 TEST(SoundMixer, WorldLowpassMufflesTheSound) {
     const auto level = [](float lowpass_hz) {
-        auto mixer = Mixer({{"hit", Flat(OneShot("impact", {"tone_6000"}))}});
+        Json event = Flat(OneShot("impact", {"tone_6000"}));
+        event["level_lufs"] = -14;
+        auto mixer = Mixer({{"hit", event}});
         SoundRequest request = At(*mixer, "hit");
         request.state.lowpass_hz = lowpass_hz;
         EXPECT_TRUE(mixer->Play(request));
         return Rms(Between(RenderOffline(*mixer, 0.6), 0.1, 0.5));
     };
     const double open = level(kOpenLowpassHz);
-    EXPECT_GT(open, 0.025);
+    EXPECT_GT(open, 0.05);
     EXPECT_LT(level(400.0f), 0.2 * open);
 }
 

@@ -8514,9 +8514,11 @@ std::uint64_t GameSession::SpawnGroundObjectWithFlags(std::uint32_t type,
 }
 
 bool GameSession::EditTerrain(const Vec3& centre, float radius, bool fill) {
-    if (!m_worldSystem || !m_worldSystem->PrepareTerrainVoxelEdit(centre, radius) ||
-        m_worldSystem->EditTerrainVoxel(centre, radius, fill, m_physicsSystem.get()) <= 0)
+    if (!m_worldSystem || !m_worldSystem->PrepareTerrainVoxelEdit(centre, radius))
         return false;
+    // Track generated dry y==0 chunks before the edit so only chunks whose SDF actually
+    // transitioned from GeneratedCurrentParams to LoadedOrEdited receive water authority.
+    std::vector<std::shared_ptr<Chunk>> generated_dry;
     if (m_waterSystem && m_worldSystem->durable_residency()) {
         const IVec3 lo =
             Systems::SHIELD_WorldSystem::world_to_chunk_coords(centre - Vec3(radius + 1.0f));
@@ -8525,14 +8527,25 @@ bool GameSession::EditTerrain(const Vec3& centre, float radius, bool fill) {
             for (int cz = lo.z; cz <= hi.z; ++cz) {
                 for (int cx = lo.x; cx <= hi.x; ++cx) {
                     const auto chunk = m_worldSystem->find_streamed_chunk({cx, 0, cz});
-                    if (chunk && chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited &&
+                    if (chunk &&
+                        chunk->sdf_provenance() == ChunkSdfProvenance::GeneratedCurrentParams &&
                         !chunk->has_water_authority() && !chunk->has_water_sim.load() &&
                         !chunk->is_water_state_dirty() && chunk->water_revision() == 0 &&
                         Persistence::HasValidWaterColumnState(*chunk)) {
-                        chunk->set_water_authority();
+                        generated_dry.push_back(chunk);
                     }
                 }
             }
+        }
+    }
+    if (m_worldSystem->EditTerrainVoxel(centre, radius, fill, m_physicsSystem.get()) <= 0)
+        return false;
+    for (const auto& chunk : generated_dry) {
+        if (chunk->sdf_provenance() == ChunkSdfProvenance::LoadedOrEdited &&
+            !chunk->has_water_authority() && !chunk->has_water_sim.load() &&
+            !chunk->is_water_state_dirty() && chunk->water_revision() == 0 &&
+            Persistence::HasValidWaterColumnState(*chunk)) {
+            chunk->set_water_authority();
         }
     }
     NotifyGroundObjectEdit(centre);

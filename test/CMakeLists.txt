@@ -6756,20 +6756,22 @@ if(_standalone_skip)
         "${Python3_EXECUTABLE}" -I -B -c
         "raise SystemExit(print('SKIPPED: ' + __import__('sys').argv[1]) or 77)" "${_standalone_skip}")
     set(_standalone_props LABELS "tools" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    set(_standalone_env "")
 else()
     # The build compiles the full BasisU encoder and the action tool; the test's own limit
     # for all three steps (STANDALONE_TOTAL_SECONDS in test_probes.py) stays below this.
     set(_standalone_cmd
         "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/tools/blender/authoring/probes/test_probes.py" StandaloneToolBuild)
-    set(_standalone_props
-        LABELS "tools"
-        TIMEOUT 1800
-        ENVIRONMENT
-            "LUMINUMBRA_STANDALONE_TOOL_TEST=1;LUMINUMBRA_STANDALONE_CMAKE=${CMAKE_COMMAND};LUMINUMBRA_STANDALONE_CTEST=${CMAKE_CTEST_COMMAND};LUMINUMBRA_STANDALONE_GENERATOR=${CMAKE_GENERATOR};LUMINUMBRA_STANDALONE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};LUMINUMBRA_STANDALONE_C_COMPILER=${CMAKE_C_COMPILER};LUMINUMBRA_STANDALONE_CXX_COMPILER=${CMAKE_CXX_COMPILER};LUMINUMBRA_STANDALONE_BUILD_TYPE=${CMAKE_BUILD_TYPE};LUMINUMBRA_STANDALONE_CONFIG=$<CONFIG>;FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER=${meshoptimizer_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_STB=${stb_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_ENTT=${entt_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=${nlohmann_json_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_GLM=${glm_SOURCE_DIR};${_standalone_basisu_env}")
+    set(_standalone_props LABELS "tools" TIMEOUT 1800)
+    set(_standalone_env
+        "LUMINUMBRA_STANDALONE_TOOL_TEST=1;LUMINUMBRA_STANDALONE_CMAKE=${CMAKE_COMMAND};LUMINUMBRA_STANDALONE_CTEST=${CMAKE_CTEST_COMMAND};LUMINUMBRA_STANDALONE_GENERATOR=${CMAKE_GENERATOR};LUMINUMBRA_STANDALONE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM};LUMINUMBRA_STANDALONE_C_COMPILER=${CMAKE_C_COMPILER};LUMINUMBRA_STANDALONE_CXX_COMPILER=${CMAKE_CXX_COMPILER};LUMINUMBRA_STANDALONE_BUILD_TYPE=${CMAKE_BUILD_TYPE};LUMINUMBRA_STANDALONE_CONFIG=$<CONFIG>;FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER=${meshoptimizer_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_STB=${stb_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_ENTT=${entt_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON=${nlohmann_json_SOURCE_DIR};FETCHCONTENT_SOURCE_DIR_GLM=${glm_SOURCE_DIR};${_standalone_basisu_env}")
 endif()
 add_test(NAME StandaloneAuthoringProcessor COMMAND ${_standalone_cmd})
 set_tests_properties(StandaloneAuthoringProcessor PROPERTIES ${_standalone_props})
+if(_standalone_env)
+    set_tests_properties(StandaloneAuthoringProcessor PROPERTIES ENVIRONMENT "${_standalone_env}")
+endif()
 add_test(NAME PythonTextEncodingContract COMMAND "${Python3_EXECUTABLE}" -I -B
     ${CMAKE_SOURCE_DIR}/tools/ci/test_check_python_text_encoding.py)
 set_tests_properties(PythonTextEncodingContract PROPERTIES TIMEOUT 120)

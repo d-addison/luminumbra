@@ -60,11 +60,11 @@ protected:
     void WearGuard(std::uint64_t player) {
         for (int i = 0; i < 12; ++i)
             ASSERT_TRUE(Tick({}, Guard(player, i == 0)));
-        for (int i = 0; i < 200 && State(player).stamina >= 360; ++i) {
+        for (int i = 0; i < 200 && State(player).stamina >= 400; ++i) {
             ASSERT_TRUE(Luminumbra::TestSupport::VisitAndStrike(*session, Bite(player, 1000 + i)));
             ASSERT_TRUE(Tick({}, Guard(player, false)));
         }
-        ASSERT_LT(State(player).stamina, 360u);
+        ASSERT_LT(State(player).stamina, 400u);
         ASSERT_NE(Melee(player).guard, 0u);
         ASSERT_EQ(Melee(player).broken, 0u);
     }

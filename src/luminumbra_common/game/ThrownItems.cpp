@@ -272,6 +272,8 @@ ComponentCodec ThrownItems::Codec() {
     };
     codec.decode =
         [](void* state, entt::registry&, std::span<const ComponentRecord> records) noexcept {
+            // Preserve existing state untouched when given invalid/unordered records
+            // (verified by BodyHealthEdges.HealthAndFlightRecordsMustIncreaseStrictly).
             if (!ordered(records))
                 return;
             auto& own = *static_cast<ThrownItems*>(state);

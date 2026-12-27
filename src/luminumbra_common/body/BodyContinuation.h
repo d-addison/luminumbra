@@ -62,6 +62,7 @@ struct HeldContinuation {
 
 // The plan owns only its declared players. Other participants keep their own
 // verb support and may refer to peers, held objects and ground in this world.
+// Non-owning transient view into a live GameSession; must not outlive it.
 struct CommandLinks {
     const ContinuationPlan* plan;
     const BodyRegistry& roster;

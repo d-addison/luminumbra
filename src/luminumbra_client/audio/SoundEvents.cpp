@@ -86,11 +86,19 @@ public:
     }
     [[nodiscard]] static float
     Checked(const Json& value, const std::string& where, float low, float high) {
-        const double number = value.is_number() ? value.get<double>() : NAN;
-        const float result = static_cast<float>(number);
-        if (!std::isfinite(number) || !std::isfinite(result) || !(result >= low && result <= high))
+        const auto bad = [&] {
             Fail(where,
                  "must be a number from " + std::to_string(low) + " to " + std::to_string(high));
+        };
+        if (!value.is_number())
+            bad();
+        const double number = value.get<double>();
+        if (!std::isfinite(number) || number < static_cast<double>(low) ||
+            number > static_cast<double>(high))
+            bad();
+        const float result = static_cast<float>(number);
+        if (!std::isfinite(result) || !(result >= low && result <= high))
+            bad();
         return result;
     }
 
