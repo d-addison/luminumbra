@@ -3966,13 +3966,19 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_ctx.world_system = m_frame_prepared.world_system;
         if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
             m_frame_prepared.registry) {
-            if (m_authored_draws && m_authored_draws->equipment_count)
+            // The authored world renders under the Terrain layer only. Without it nothing
+            // would publish the residency of what the casters upload.
+            const auto authored =
+                m_isolation_config.renders(Client::ScenarioHarness::IsolationLayer::Terrain)
+                    ? m_authored_draws
+                    : nullptr;
+            if (authored && authored->equipment_count)
                 m_gbuffer_pass->prewarm_world_draws(m_root_path);
             shadow_ctx.render_view = m_authored_view.get();
             m_gbuffer_pass->prepare_shadow_casters(shadow_ctx,
                                                    *m_frame_prepared.registry,
                                                    tree_impostor_enabled(),
-                                                   m_authored_draws,
+                                                   authored,
                                                    texture_pool_meter().config);
         }
         m_shadow_pass->set_tree_caster_frame(camera.Position,

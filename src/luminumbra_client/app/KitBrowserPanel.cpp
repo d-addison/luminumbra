@@ -1,4 +1,5 @@
 #include "app/KitBrowserPanel.h"
+#include "app/KitPreviewPlan.h"
 
 #include "core/Environment.h"
 #include "core/Log.h"
@@ -205,19 +206,19 @@ void KitBrowserPanel::BeginFrame(
     bool visible,
     bool sceneCapture,
     const std::shared_ptr<const Rendering::StaticDrawSnapshot>& placed) {
-    if (!placed) {
+    const auto plan = KitPreviewPlan::Begin(
+        {browser.Active(), capture, sceneCapture, visible, placed != nullptr});
+    if (plan.clearGround)
         ground.Import({});
-    }
-    if (capture && !sceneCapture) {
+    if (plan.endCapture) {
         Stop();
         capture = false;
     }
-    if (!visible && !capture && browser.Active())
+    if (plan.stopHidden)
         Stop();
-    if (!browser.Active()) {
+    if (plan.restoreRenderer)
         Restore(renderer);
-    }
-    if (sceneCapture && !capture) {
+    if (plan.beginCapture) {
         if (const auto setting = Core::ReadEnvironment("LUMIN_KIT_PREVIEW")) {
             Load();
             const auto controls = browser.SelectCapture(*setting);
@@ -255,7 +256,8 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                     "Static preview requires a viewport up to 4096 per axis.");
             const glm::dmat4 view = camera.GetViewMatrix();
             const auto frame = browser.Frame(glm::inverse(view), yaw, finish);
-            if (frame.draws && !frame.draws->draws.empty()) {
+            const auto count = frame.draws ? frame.draws->draws.size() : 0;
+            if (KitPreviewPlan::EntersPreview(browser.Active(), count)) {
                 auto draws = composition.Compose(world, placed(), frame.draws, held);
                 // Inspect the authored image at native resolution without TAAU.
                 if (!attached) {
@@ -277,11 +279,15 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
                 return shown;
             }
         } catch (const std::exception& error) {
-            Stop();
-            Restore(renderer);
-            if (capture)
+            const auto failure = KitPreviewPlan::OnPreviewFailure(capture);
+            if (failure.stopBrowser)
+                Stop();
+            if (failure.restoreRenderer)
+                Restore(renderer);
+            if (failure.rethrow)
                 throw;
-            message = error.what();
+            if (failure.showMessage)
+                message = error.what();
         }
     }
 

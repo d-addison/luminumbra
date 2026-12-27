@@ -3,6 +3,7 @@
 #include "app/KitBrowser.h"
 #include "app/KitDraws.h"
 #include "app/KitGroundDraws.h"
+#include "app/KitPreviewPlan.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/game/KitItemPlacement.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
@@ -960,6 +961,102 @@ TEST(KitBrowser, OnlyARealPreviewRefusesDrawOverflow) {
     ASSERT_TRUE(gameplay);
     ASSERT_EQ(gameplay->draws.size(), world->draws.size() + 1);
     EXPECT_EQ(gameplay->draws.back().key, ground->draws.front().key);
+}
+
+TEST(KitBrowser, RendererIsRestoredWheneverNoBrowserIsActive) {
+    namespace Plan = Client::App::KitPreviewPlan;
+    for (int bits = 0; bits < 32; ++bits) {
+        const Plan::BeginState state{
+            (bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0};
+        auto other = state;
+        other.groundItems = !state.groundItems;
+        const auto steps = Plan::Begin(state);
+        const auto flipped = Plan::Begin(other);
+        // Resting ground items may only decide whether their own list is cleared.
+        EXPECT_EQ(steps.clearGround, !state.groundItems) << bits;
+        EXPECT_EQ(steps.endCapture, flipped.endCapture) << bits;
+        EXPECT_EQ(steps.stopHidden, flipped.stopHidden) << bits;
+        EXPECT_EQ(steps.restoreRenderer, flipped.restoreRenderer) << bits;
+        EXPECT_EQ(steps.beginCapture, flipped.beginCapture) << bits;
+        // The browser is still active afterwards only if nothing stopped it.
+        const bool active = state.browserActive && !steps.endCapture && !steps.stopHidden;
+        EXPECT_EQ(steps.restoreRenderer, !active) << bits;
+        EXPECT_EQ(steps.endCapture, state.capture && !state.sceneCapture) << bits;
+        if (!state.browserActive) {
+            EXPECT_TRUE(steps.restoreRenderer) << bits;
+        }
+    }
+    // Ordinary play with a ground item and no browser takes TAAU and render scale back.
+    EXPECT_TRUE(Plan::Begin({false, false, false, true, true}).restoreRenderer);
+    // A visible panel keeps its preview. A hidden one stops outside a capture only.
+    EXPECT_FALSE(Plan::Begin({true, false, false, true, true}).restoreRenderer);
+    const auto hidden = Plan::Begin({true, false, false, false, true});
+    EXPECT_TRUE(hidden.stopHidden);
+    EXPECT_TRUE(hidden.restoreRenderer);
+    const auto capturing = Plan::Begin({true, true, true, false, true});
+    EXPECT_FALSE(capturing.stopHidden);
+    EXPECT_FALSE(capturing.restoreRenderer);
+    EXPECT_FALSE(capturing.beginCapture);
+    const auto ended = Plan::Begin({true, true, false, true, false});
+    EXPECT_TRUE(ended.endCapture);
+    EXPECT_TRUE(ended.restoreRenderer);
+    EXPECT_TRUE(Plan::Begin({false, false, true, true, false}).beginCapture);
+}
+
+TEST(KitBrowser, OnlyAnActiveBrowserWithDrawsEntersThePreviewBranch) {
+    namespace Plan = Client::App::KitPreviewPlan;
+    EXPECT_FALSE(Plan::EntersPreview(false, 0));
+    EXPECT_FALSE(Plan::EntersPreview(false, 12)); // ordinary play, however many parts rest
+    EXPECT_FALSE(Plan::EntersPreview(true, 0));
+    EXPECT_TRUE(Plan::EntersPreview(true, 1));
+    const auto interactive = Plan::OnPreviewFailure(false);
+    EXPECT_TRUE(interactive.stopBrowser);
+    EXPECT_TRUE(interactive.restoreRenderer);
+    EXPECT_FALSE(interactive.rethrow);
+    EXPECT_TRUE(interactive.showMessage);
+    const auto capture = Plan::OnPreviewFailure(true);
+    EXPECT_TRUE(capture.stopBrowser);
+    EXPECT_TRUE(capture.restoreRenderer);
+    EXPECT_TRUE(capture.rethrow);
+    EXPECT_FALSE(capture.showMessage);
+}
+
+TEST(KitBrowser, OverflowFallsBackToCompleteGameplayPlacementsAndRecovers) {
+    namespace Plan = Client::App::KitPreviewPlan;
+    KitBrowser browser;
+    Load(browser);
+    constexpr auto limit = Client::App::HeldDraws::kDrawLimit;
+    const auto world = Placement("world", limit);
+    const auto ground = Placement("ground", 3);
+    Client::App::KitDraws composition;
+    Client::App::HeldDraws held(nullptr);
+
+    // Ground items and a full world with no browser: no preview, complete composition.
+    ASSERT_FALSE(Plan::EntersPreview(browser.Active(), 0));
+    const auto idle = composition.Compose(world, ground, {}, &held);
+    ASSERT_TRUE(idle);
+    EXPECT_EQ(idle->draws.size(), limit);
+    EXPECT_TRUE(Plan::Begin({browser.Active(), false, false, true, true}).restoreRenderer);
+
+    // A preview that no longer fits refuses. Interactive play then recovers in the same frame.
+    browser.Select("salvage-v1", "tin_cup");
+    ASSERT_TRUE(browser.Active());
+    const auto preview = browser.Frame(glm::dmat4(1), 0, false).draws;
+    ASSERT_TRUE(preview);
+    ASSERT_TRUE(Plan::EntersPreview(browser.Active(), preview->draws.size()));
+    EXPECT_THROW(composition.Compose(world, ground, preview, &held), std::invalid_argument);
+    const auto failure = Plan::OnPreviewFailure(false);
+    ASSERT_FALSE(failure.rethrow);
+    if (failure.stopBrowser)
+        browser.Clear();
+    EXPECT_FALSE(browser.Active());
+    EXPECT_TRUE(failure.restoreRenderer);
+    const auto recovered = composition.Compose(world, ground, {}, &held);
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->draws.size(), limit);
+    // The next frame starts without a browser and keeps the renderer restored.
+    EXPECT_TRUE(Plan::Begin({browser.Active(), false, false, true, true}).restoreRenderer);
+    EXPECT_FALSE(Plan::EntersPreview(browser.Active(), 0));
 }
 
 TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {

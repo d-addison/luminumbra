@@ -685,6 +685,7 @@ bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
     auto& mesh = found->second;
     const auto& material = *group.material;
     int alpha_test = 0;
+    GLuint cutout_texture = 0, cutout_sampler = 0;
     if (material.alpha_mode == StaticAlphaMode::Mask && !material.library &&
         material.textures[0].texture) {
         const auto& binding = material.textures[0];
@@ -696,8 +697,8 @@ bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
             filter == storage.samplers.end() || !filter->second.name)
             return false;
         alpha_test = 4;
-        glBindTextureUnit(4, texture->second.name);
-        glBindSampler(4, filter->second.name);
+        cutout_texture = texture->second.name;
+        cutout_sampler = filter->second.name;
         set_uniform(batch.program, "u_cutoutUv", uv_transform(binding));
         set_uniform(batch.program, "u_cutoutAlpha", Value(material.base_color[3]));
         set_uniform(batch.program, "u_cutoutCutoff", Value(material.alpha_cutoff));
@@ -720,6 +721,20 @@ bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
         create_caster_layout(mesh, instances);
     if (pending.name)
         storage.caster_instances.name = std::exchange(pending.name, 0);
+    // Bind the cutout only once nothing above can fail, and release it on every exit.
+    struct CutoutUnit {
+        bool bound;
+        ~CutoutUnit() {
+            if (bound) {
+                glBindSampler(4, 0);
+                glBindTextureUnit(4, 0);
+            }
+        }
+    } cutout{alpha_test == 4};
+    if (cutout.bound) {
+        glBindTextureUnit(4, cutout_texture);
+        glBindSampler(4, cutout_sampler);
+    }
     set_uniform(batch.program, "u_alphaTest", alpha_test);
     set_uniform(batch.program, "u_albedoLayer", -1);
     set_uniform(batch.program, "u_windStrength", mesh.wind_vbo ? batch.wind : 0.0f);
@@ -737,10 +752,6 @@ bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
                          GLenum{GL_UNSIGNED_INT},
                          nullptr,
                          static_cast<GLsizei>(group.models.size()));
-    if (alpha_test == 4) {
-        glBindSampler(4, 0);
-        glBindTextureUnit(4, 0);
-    }
     return true;
 }
 

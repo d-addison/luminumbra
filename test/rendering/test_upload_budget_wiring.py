@@ -239,6 +239,20 @@ class UploadBudgetWiring(unittest.TestCase):
         for manifest in ("src/luminumbra_client/sources.cmake", "tools/static_preview/CMakeLists.txt"):
             self.assertEqual(read(ROOT / manifest).count("/rendering/rhi/gl/StaticDraw.cpp"), 1)
 
+    def test_gl_caster_cutout_unit_binds_after_every_throwing_step_and_releases_on_exit(self):
+        source = read(RENDERING / "rhi/gl/StaticDraw.cpp")
+        draw = compact(body(source, "bool Gl::draw_static_casters("))
+        # The instance upload and layout creation may throw. Unit 4 is bound only after them.
+        self.assertNotIn("glBindTextureUnit(4, texture->second.name)", draw)
+        bind = draw.index("glBindTextureUnit(4, cutout_texture);")
+        for step in ("Static caster instance upload failed", "create_caster_layout("):
+            self.assertLess(draw.index(step), bind)
+        self.assertLess(bind, draw.index("glDrawElementsInstanced"))
+        # A guard object releases the unit on a throw, not only on the normal return.
+        self.assertIn("~CutoutUnit() { if (bound) { glBindSampler(4, 0); glBindTextureUnit(4, 0); } }",
+                      draw)
+        self.assertEqual(draw.count("glBindSampler(4, 0)"), 1)
+
     def test_terrain_stream_reuse_requires_completion_or_fresh_storage(self):
         draw = body(self.pipeline, "void RenderPipeline::draw_chunks_mdi(")
         submit = body(self.terrain, "void TerrainStream::submit(")

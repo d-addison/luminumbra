@@ -1600,8 +1600,17 @@ class ProgramCreationCoverage(unittest.TestCase):
         self.assertIn("renderer.set_authored_static_draws({});",
                       block(panel, "void KitBrowserPanel::Restore("))
         begin = compact(block(panel, "void KitBrowserPanel::BeginFrame("))
-        self.assertIn("if (!visible && !capture && browser.Active()) Stop();", begin)
-        self.assertIn("if (sceneCapture && !capture) { if (const auto setting = Core::ReadEnvironment(", begin)
+        # The decisions live in KitPreviewPlan (unit-tested in kit_browser_test). The panel
+        # must act only on the plan: ground items may not gate Restore or the preview branch.
+        self.assertIn("KitPreviewPlan::Begin( {browser.Active(), capture, sceneCapture, visible, placed != nullptr})", begin)
+        self.assertIn("if (plan.stopHidden) Stop();", begin)
+        self.assertIn("if (plan.restoreRenderer) Restore(renderer);", begin)
+        self.assertIn("if (plan.beginCapture) { if (const auto setting = Core::ReadEnvironment(", begin)
+        self.assertNotIn("browser.Active()) Restore", begin)
+        submit = compact(block(panel, "bool KitBrowserPanel::Submit("))
+        self.assertIn("if (KitPreviewPlan::EntersPreview(browser.Active(), count)) {", submit)
+        self.assertIn("const auto failure = KitPreviewPlan::OnPreviewFailure(capture);", submit)
+        self.assertIn("if (failure.restoreRenderer) Restore(renderer); if (failure.rethrow) throw;", submit)
         self.assertIn('Core::ReadEnvironment("LUMIN_KIT_PREVIEW")', read(ROOT / panel_file))
         main = compact(read(CLIENT / "main_client.cpp"))
         # main only clears draws. World kits reach the renderer through Submit, and startup
@@ -8281,11 +8290,15 @@ class PassCallerStateContract(unittest.TestCase):
                          r"!m_gbuffer_pass->shadow_caster_positions\(\).empty\(\) \|\| "
                          r"m_gbuffer_pass->has_authored_casters\(\)\)")
         gate = compact(block(stage, "if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&"))
-        self.assertIn("if (m_authored_draws && m_authored_draws->equipment_count) "
+        # Authored casters upload only when GBufferPass::execute will render the authored
+        # world and publish its residency: the Terrain layer.
+        self.assertIn("const auto authored = m_isolation_config.renders("
+                      "Client::ScenarioHarness::IsolationLayer::Terrain) ? m_authored_draws : nullptr;", gate)
+        self.assertIn("if (authored && authored->equipment_count) "
                       "m_gbuffer_pass->prewarm_world_draws(m_root_path)", gate)
         self.assertIn("shadow_ctx.render_view = m_authored_view.get()", gate)
         self.assertIn("prepare_shadow_casters(shadow_ctx, *m_frame_prepared.registry, "
-                      "tree_impostor_enabled(), m_authored_draws, texture_pool_meter().config)", gate)
+                      "tree_impostor_enabled(), authored, texture_pool_meter().config)", gate)
         self.assertLess(gate.index("prewarm_world_draws("), gate.index("prepare_shadow_casters("))
         self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
         gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
