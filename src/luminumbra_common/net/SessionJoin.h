@@ -461,6 +461,10 @@ public:
     // transport instead.
     void Leave();
 
+    // The sealed link, for tests that send frames that a client never would.
+    [[nodiscard]] SessionLink& sealed_link() const {
+        return *m_link;
+    }
     [[nodiscard]] SessionJoinPhase phase() const {
         return m_phase;
     }

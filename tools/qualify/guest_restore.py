@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,9 @@ from multiplayer_evidence import digest, match_worlds, read_json, require, write
 from profkit import DOCUMENT_SCHEMA, analysis, compare, perfscript, scenarios
 
 SCENARIO = "session-host-join"
+# Checkpoint sizes that have to agree between the builds, and how far their medians may differ.
+WORKLOAD = ("chunks", "captured_bytes", "transfer_bytes")
+WORKLOAD_TOLERANCE = 0.05
 RESTORE = {"Luminumbra::Server::ServerWorldRunner::RestoreSession",
            "Luminumbra::world::RuntimeCheckpoint::Restore"}
 
@@ -70,12 +74,12 @@ def measure(folder: Path, binary_hash: str) -> dict:
             and type(guest["restores"]) is int and guest["restores"] == 1,
             "expected one successful restore and clean departure")
     checkpoint, = host["checkpoints"]
-    # The host logs a tick only once. It can see capture before the encoder publishes
-    # the wire size. A successful restore and matched hashes prove delivery in that case.
-    require(not checkpoint["error"] and 0 < checkpoint["captured_bytes"] <= 128 << 20
-            and 0 <= checkpoint["transfer_bytes"] <= 128 << 20, "bad checkpoint")
-    if not checkpoint["transfer_bytes"]:
-        checkpoint["transfer_bytes"] = None
+    # The host reports a checkpoint only after the encoder has finished, so every field is final.
+    # A report with no chunks, no bytes or no wire size is an unfinished or failed capture.
+    require(not checkpoint.get("error", "missing") and type(checkpoint.get("tick")) is int
+            and all(type(checkpoint.get(key)) is int and 0 < checkpoint[key] <= 128 << 20
+                    for key in ("chunks", "captured_bytes", "transfer_bytes")),
+            "unfinished or failed checkpoint report")
     matched = match_worlds(host, guest, int(scenario["params"]["guest_ticks"]) // 10)
     require(0 < checkpoint["tick"] < guest["hashes"][0][0]
             and guest["hashes"][-1][0] <= guest["completed_tick"] <= host["ticks"],
@@ -106,8 +110,29 @@ def run(before: Path, after: Path, out: Path, pairs: int) -> dict:
             with (out / f"{folder.name}.log").open("xb") as log:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
             runs[name].append(measure(folder, identities[name]))
+    report = compare_runs(runs, pairs)
+    write_json(out / "comparison.json", report)
+    return report
+
+
+def workload_differences(runs: dict) -> list:
+    """Name every checkpoint size that differs between builds beyond measurement noise.
+
+    The restore time is only comparable while both builds restored the same amount of state.
+    A build that captures less, or ships fewer chunks, restores faster for the wrong reason."""
+    reasons = []
+    for key in WORKLOAD:
+        before, after = (statistics.median(r["checkpoint"][key] for r in runs[name])
+                         for name in ("before", "after"))
+        if abs(after - before) > WORKLOAD_TOLERANCE * before:
+            reasons.append(f"{key} changed from {before:g} to {after:g}")
+    return reasons
+
+
+def compare_runs(runs: dict, pairs: int) -> dict:
     first = runs["before"][0]
     for group in runs.values():
+        require(len(group) == pairs, "incomplete pair")
         for item in group:
             require(item["machine"] == first["machine"], "machine changed")
             for key in ("compiler", "build_type"):
@@ -117,11 +142,11 @@ def run(before: Path, after: Path, out: Path, pairs: int) -> dict:
     result = compare.summarise([r["restore_ms"] for r in runs["before"]],
                                [r["restore_ms"] for r in runs["after"]])
     require(result["pairs"] == pairs, "incomplete pair")
-    reduced = result["verdict"] == "real" and result["interval_pct"][1] < 0
-    report = {"schema": "guest-restore/1", "scenario": SCENARIO, "runs": runs,
-              "restore_ms": result, "clearly_reduced": reduced}
-    write_json(out / "comparison.json", report)
-    return report
+    reasons = workload_differences(runs)
+    reduced = (not reasons and result["verdict"] == "real" and result["interval_pct"][1] < 0)
+    return {"schema": "guest-restore/1", "scenario": SCENARIO, "runs": runs,
+            "restore_ms": result, "workload": {"comparable": not reasons, "reasons": reasons},
+            "clearly_reduced": reduced}
 
 
 def main() -> int:
@@ -137,6 +162,8 @@ def main() -> int:
         print(f"guest restore comparison refused: {error}", file=sys.stderr)
         return 2
     print(report["restore_ms"]["sentence"])
+    for reason in report["workload"]["reasons"]:
+        print(f"not comparable: {reason}", file=sys.stderr)
     return 0 if report["clearly_reduced"] else 1
 
 

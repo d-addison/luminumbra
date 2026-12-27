@@ -386,6 +386,33 @@ TEST_F(SessionJoinWorldTest, FoliageMatchesFullRebuildThroughUnloadReloadAndJoin
     ExpectSameTrace(kept.trace, guest.trace);
 }
 
+TEST_F(SessionJoinWorldTest, ACheckpointReportAppearsOnlyOnceItsEncodingHasFinished) {
+    Host host;
+    ASSERT_NO_FATAL_FAILURE(host.Start(Fresh(host.players)));
+    for (int i = 0; i < 5; ++i)
+        ASSERT_NO_FATAL_FAILURE(host.Step());
+    JoinCheckpoint checkpoint;
+    auto work = JoinWork::Pending;
+    for (int polls = 0; polls < 20000 && work == JoinWork::Pending; ++polls) {
+        work = host.source->Poll(checkpoint);
+        if (work != JoinWork::Pending)
+            break;
+        // The worker may still be writing. Nothing of it can be visible, or a reader that sees
+        // a tick would take the size fields that follow it as final.
+        EXPECT_EQ(host.source->report().tick, 0u);
+        EXPECT_EQ(host.source->report().transfer_bytes, 0u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(work, JoinWork::Ready);
+    const auto& report = host.source->report();
+    EXPECT_TRUE(report.error.empty()) << report.error;
+    EXPECT_EQ(report.tick, checkpoint.tick);
+    EXPECT_GT(report.chunks, 0u);
+    EXPECT_GT(report.captured_bytes, 0u);
+    ASSERT_NE(checkpoint.bytes, nullptr);
+    EXPECT_EQ(report.transfer_bytes, checkpoint.bytes->size());
+}
+
 TEST_F(SessionJoinWorldTest, FirstPlayersJoinAWetEditedWorldThatKeepsRunning) {
     Host host;
     ASSERT_NO_FATAL_FAILURE(host.Start(Fresh(host.players)));

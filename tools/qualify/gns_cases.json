@@ -43,6 +43,11 @@
       "expect": ["same_hash", "bounded_queues", "same_items", "loss_observed"]
     },
     {
+      "name": "lockstep-diverge", "model": "lockstep", "ci": false, "seconds": 120,
+      "probe": "diverge", "faults": {},
+      "expect": ["bounded_queues", "divergence_detected"]
+    },
+    {
       "name": "lockstep-wire", "model": "lockstep", "ci": false, "seconds": 180,
       "faults": {"loss_every": 29, "delay_ms": 5, "jitter_ms": 4,
                  "reorder_every": 11, "duplicate_every": 17},

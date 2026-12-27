@@ -1186,6 +1186,7 @@ Net::JoinWork RuntimeCheckpointSource::Retry() {
     if (++m_failures < kTries)
         return Net::JoinWork::Pending;
     m_failures = 0;
+    m_published = m_report;
     return Net::JoinWork::Failed;
 }
 
@@ -1198,6 +1199,7 @@ Net::JoinWork RuntimeCheckpointSource::Poll(Net::JoinCheckpoint& output) {
         if (!m_encoded)
             return Retry();
         m_failures = 0;
+        m_published = m_report;
         output = {m_report.tick, std::make_shared<const std::string>(std::move(m_bytes))};
         m_bytes = {};
         return Net::JoinWork::Ready;

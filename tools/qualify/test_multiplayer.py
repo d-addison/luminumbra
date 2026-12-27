@@ -1,5 +1,6 @@
 """Evidence must fail closed even when the process itself returned success."""
 
+import copy
 import json
 import sys
 import tempfile
@@ -73,7 +74,7 @@ class EvidenceTest(unittest.TestCase):
         ticks = int(workload["params"]["guest_ticks"])
         rows = [[tick, "12"] for tick in range(10, ticks + 1, 10)]
         host = dict(role="host", ticks=ticks, most_avatars=2, avatars=1, waiting_players=0,
-                    checkpoints=[dict(tick=1, captured_bytes=30, transfer_bytes=0, error="")],
+                    checkpoints=[dict(tick=1, chunks=1, captured_bytes=30, transfer_bytes=12, error="")],
                     hashes=rows)
         guest = dict(role="join", epochs=[1], restores=1, finished=True, completed_tick=ticks,
                      hashes=rows)
@@ -93,9 +94,24 @@ class EvidenceTest(unittest.TestCase):
         write_json(path, document)
         result = guest_restore.measure(self.root, "binary")
         self.assertEqual(result["restore_ms"], 2)
-        self.assertIsNone(result["checkpoint"]["transfer_bytes"])
+        self.assertEqual(result["checkpoint"]["transfer_bytes"], 12)
         with self.assertRaises(ValueError):
             guest_restore.measure(self.root, "wrong")
+        # A checkpoint the host reported before its encoder finished, or one that failed, is no proof.
+        good = host["checkpoints"][0]
+        for broken in (dict(transfer_bytes=0), dict(chunks=0), dict(captured_bytes=0),
+                       dict(transfer_bytes=None), dict(chunks=1.0), dict(tick="1"),
+                       dict(error="encode failed"), dict(transfer_bytes=(128 << 20) + 1)):
+            host["checkpoints"] = [dict(good, **broken)]
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.subTest(checkpoint=broken), self.assertRaises(ValueError):
+                guest_restore.measure(self.root, "binary")
+        for key in ("chunks", "transfer_bytes", "error"):
+            host["checkpoints"] = [{k: v for k, v in good.items() if k != key}]
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                guest_restore.measure(self.root, "binary")
+        host["checkpoints"] = [good]
         for data, key, wrong in ((guest, "restores", 2), (guest, "hashes", rows[:-1]),
                                  (sampled, "samples", 2), (host, "avatars", 2),
                                  (workload, "params", {})):
@@ -105,6 +121,38 @@ class EvidenceTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 guest_restore.measure(self.root, "binary")
             data[key] = previous
+
+    def runs(self, **changes):
+        def item(restore_ms, **sizes):
+            return dict(restore_ms=restore_ms, machine={}, binary=dict(compiler="gcc", build_type="Release"),
+                        checkpoint=dict(chunks=20, captured_bytes=1_000_000, transfer_bytes=400_000) | sizes)
+        # Eight paired runs with the restore clearly faster after, then a table of sizes that moved.
+        before = [item(100 + n) for n in range(8)]
+        after = [item(60 + n, **changes) for n in range(8)]
+        return dict(before=before, after=after)
+
+    def test_faster_restore_of_less_state_is_not_a_reduction(self):
+        same = guest_restore.compare_runs(self.runs(), 8)
+        self.assertTrue(same["workload"]["comparable"])
+        self.assertTrue(same["clearly_reduced"])
+        for field, value in (("chunks", 10), ("captured_bytes", 500_000), ("transfer_bytes", 200_000),
+                             ("transfer_bytes", 440_000)):
+            report = guest_restore.compare_runs(self.runs(**{field: value}), 8)
+            with self.subTest(field=field, value=value):
+                self.assertFalse(report["clearly_reduced"])
+                self.assertFalse(report["workload"]["comparable"])
+                self.assertTrue(any(field in reason for reason in report["workload"]["reasons"]))
+        # Noise below the tolerance does not hide a real reduction.
+        self.assertTrue(guest_restore.compare_runs(self.runs(transfer_bytes=402_000), 8)["clearly_reduced"])
+
+    def test_unpaired_or_slower_runs_are_not_a_reduction(self):
+        incomplete = self.runs()
+        incomplete["after"].pop()
+        with self.assertRaises(ValueError):
+            guest_restore.compare_runs(incomplete, 8)
+        slower = self.runs()
+        slower["before"], slower["after"] = slower["after"], slower["before"]
+        self.assertFalse(guest_restore.compare_runs(slower, 8)["clearly_reduced"])
 
 
 class MatrixTest(unittest.TestCase):
@@ -157,25 +205,202 @@ class MatrixTest(unittest.TestCase):
             for _ in range(2):
                 relay.accept(b"f", guest, 4)
 
-    def test_clean_exit_alone_does_not_prove_capacity_or_recovery(self):
+    @staticmethod
+    def session(drops=0, pause_ms=0):
+        """Reports of a session case whose guest joined, walked and recovered in each epoch."""
         row = {"model": "session", "probe": "overflow", "faults": {"loss_every": 2}}
-        hashes = [[tick, "42"] for tick in (10, 20, 30, 40)]
+        if drops:
+            row["drops"] = drops
+        epochs = drops + 1
+        ticks = [10 * n for n in range(1, 4 * epochs + 1)]
+        hashes = [[tick, str(40 + tick)] for tick in ticks]
+        # The host computed tick n at n/30 s. The guest saw it 50 ms later.
+        host_ns = [[tick, tick * 33_000_000] for tick in ticks]
+        intervals = [[[tick, value, tick * 33_000_000 + 50_000_000]
+                      for tick, value in hashes[4 * number:4 * number + 4]]
+                     for number in range(epochs)]
+        if pause_ms:
+            # The first hash came after the pause, the rest after the guest had caught up.
+            intervals[0][0][2] += pause_ms * 1_000_000
         host = dict(items=7, history_bytes=20, history_limit=40, guests=1, bots=1,
-                    history_ticks=40, joining=1, connections=1, ignored_inputs=0,
-                    transfer_bytes=1024, hashes=hashes, full=True, malformed=False)
-        guest = dict(items=7, epochs=[1], restores=1, active_ticks=40, player=66,
-                     pause_ms=0, peak_ticks_per_poll=2, hashes=hashes)
+                    history_ticks=40, joining=1, connections=1, ignored_inputs=2,
+                    transfer_bytes=1024, hashes=hashes, hash_ns=host_ns, full=True,
+                    malformed=False, players=[dict(id=9, sequence=40, travel_mm=800.0)],
+                    bot_travel_mm=[500.0], departure=dict(carried=0, left=7))
+        guest = dict(items=7, epochs=list(range(1, epochs + 1)), restores=1, active_ticks=40,
+                     player=66, pause_ms=pause_ms, peak_ticks_per_poll=2, hashes=hashes,
+                     hash_epochs=intervals, body_id=9, stale_sent=2, stall_ms=30_000)
+        if pause_ms:
+            guest["peak_ticks_per_poll"] = 8
+            row["pause_ms"] = pause_ms
         stats = dict(to_host=2, to_guest=2, sent_bytes=3, peak_packets=1,
                      peak_bytes=1, loss_every=1)
-        probe = {"refusal": "full"}
-        gns.verify(row, host, [guest], probe, [stats, stats])
+        return row, host, guest, {"refusal": "full"}, [stats] * (1 + drops + 1)
+
+    def refused(self, row, host, guest, probe, relays, label):
+        with self.subTest(report=label), self.assertRaises((ValueError, KeyError, TypeError)):
+            gns.verify(row, host, [guest], probe, relays)
+
+    def test_clean_exit_alone_does_not_prove_capacity_or_recovery(self):
+        row, host, guest, probe, relays = self.session()
+        gns.verify(row, host, [guest], probe, relays)
         for change in ({"history_bytes": 41}, {"items": 8}, {"full": False}):
             with self.assertRaises(ValueError):
-                gns.verify(row, {**host, **change}, [guest], probe, [stats, stats])
+                gns.verify(row, {**host, **change}, [guest], probe, relays)
         with self.assertRaises(ValueError):
-            gns.verify(row, host, [guest], {"refusal": "busy"}, [stats, stats])
+            gns.verify(row, host, [guest], {"refusal": "busy"}, relays)
         with self.assertRaises(ValueError):
-            gns.verify(row, host, [guest], probe, [{**stats, "loss_every": 0}] * 2)
+            gns.verify(row, host, [guest], probe, [{**relays[0], "loss_every": 0}] * 2)
+
+    def test_session_reports_of_a_broken_run_are_refused(self):
+        def broken(change, **options):
+            row, host, guest, probe, relays = self.session(**options)
+            change(row, host, guest)
+            return row, host, guest, probe, relays
+
+        def host_set(**fields):
+            return lambda row, host, guest: host.update(fields)
+
+        def guest_set(**fields):
+            return lambda row, host, guest: guest.update(fields)
+
+        def late(row, host, guest):
+            guest["hash_epochs"][0][-1][2] += 2_000_000_000
+
+        def early(row, host, guest):
+            guest["hash_epochs"][0][-1][2] -= 400_000_000
+
+        def drop(owner, key):
+            return lambda row, host, guest: {"host": host, "guest": guest}[owner].pop(key)
+
+        def blank(row, host, guest):
+            guest["hash_epochs"][0][1][1] = ""
+
+        def reused(row, host, guest):
+            second = guest["hash_epochs"][1]
+            guest["hash_epochs"][1] = [list(entry) for entry in guest["hash_epochs"][0]]
+            second.clear()
+
+        tables = {
+            # Peers whose state parted.
+            "diverged hash in an interval": lambda r, h, g: g["hash_epochs"][0][2].__setitem__(1, "7"),
+            "blank hash in an interval": blank,
+            "hash the host never computed": lambda r, h, g: g["hash_epochs"][0][2].__setitem__(0, 35),
+            "diverged cadence hashes": lambda r, h, g: g["hashes"][-1].__setitem__(1, "1"),
+            # Less work than reported.
+            "no commands applied": lambda r, h, g: h["players"][0].update(sequence=0),
+            "too few commands": lambda r, h, g: h["players"][0].update(sequence=3),
+            "guest stood still": lambda r, h, g: h["players"][0].update(travel_mm=0.0),
+            "guest unknown to the host": lambda r, h, g: g.update(body_id=1),
+            "no players published": host_set(players=[]),
+            "bot stood still": host_set(bot_travel_mm=[0.0]),
+            "bots missing": host_set(bot_travel_mm=[]),
+            # Ignored input.
+            "stale input not counted": host_set(ignored_inputs=1),
+            "no stale input sent": guest_set(stale_sent=0),
+            "negative counter": host_set(ignored_inputs=-1),
+            # No recovery.
+            "no interval hashes": guest_set(hash_epochs=[]),
+            "interval too short": lambda r, h, g: g["hash_epochs"][0].pop(),
+            "guest behind the host": late,
+            "hash before the host computed it": early,
+            "restored again": guest_set(restores=2),
+            "never restored": guest_set(restores=0),
+            "gave up in 1.8 s": guest_set(stall_ms=1800),
+            # A pack nobody can reach.
+            "pack still assigned to the departed guest": host_set(departure=dict(carried=7, left=0)),
+            "pack lost": host_set(departure=dict(carried=0, left=0)),
+            "pack split": host_set(departure=dict(carried=1, left=6)),
+            "no departure": drop("host", "departure"),
+            # Missing fields.
+            "no stale count": drop("guest", "stale_sent"),
+            "no body id": drop("guest", "body_id"),
+            "no intervals": drop("guest", "hash_epochs"),
+            "no host times": drop("host", "hash_ns"),
+        }
+        for label, change in tables.items():
+            self.refused(*broken(change), label)
+        # The same checks against a guest that came back twice.
+        row, host, guest, probe, relays = self.session(drops=1)
+        gns.verify(row, host, [guest], probe, relays)
+        self.refused(*broken(reused, drops=1), "second interval reuses the first")
+        self.refused(*broken(guest_set(epochs=[1]), drops=1), "one epoch for two links")
+        # A guest that really fell behind and recovered is fine, one that never fell is not.
+        row, host, guest, probe, relays = self.session(pause_ms=1200)
+        gns.verify(row, host, [guest], probe, relays)
+        guest["hash_epochs"][0][0][2] -= 1_200_000_000
+        self.refused(row, host, guest, probe, relays, "the pause left no backlog")
+
+    @staticmethod
+    def lockstep(probe=None):
+        row = {"model": "lockstep", "faults": {}}
+        stats = dict(to_host=2, to_guest=2, sent_bytes=3, peak_packets=1, peak_bytes=1)
+        if probe:
+            row["probe"] = probe
+            peer = dict(desync=True, section="entities", tick=60, agreed=62)
+            return row, dict(peer), dict(peer), [stats]
+        points = [[tick, f"{tick:016x}", "t", "w", "5" * 16] for tick in (30, 60, 90, 120)]
+        peer = dict(ticks=120, confirmed=120, epochs=1, retained_bytes=10, retained_limit=100,
+                    world_hash="5" * 16, items=7, travel_mm=[300.0, 450.0],
+                    checkpoints=points)
+        return row, copy.deepcopy(peer), copy.deepcopy(peer), [stats]
+
+    def test_lockstep_reports_of_diverged_or_idle_peers_are_refused(self):
+        def verify(row, host, guest, relays):
+            gns.verify(row, host, [guest], {}, relays)
+
+        row, host, guest, relays = self.lockstep()
+        verify(row, host, guest, relays)
+        broken = {
+            "avatar state differs at one checkpoint": lambda h, g: g["checkpoints"][2].__setitem__(1, "f" * 16),
+            "composite hides it": lambda h, g: g["checkpoints"][2].__setitem__(1, "e" * 16),
+            "blank entity hash": lambda h, g: [c.__setitem__(1, "") for c in g["checkpoints"]],
+            "entities never changed": lambda h, g: [c.__setitem__(1, "a" * 16)
+                                                    for p in (h, g) for c in p["checkpoints"]],
+            "no checkpoints": lambda h, g: g.update(checkpoints=[]),
+            "last checkpoint missing": lambda h, g: g["checkpoints"].pop(),
+            "avatar did not move": lambda h, g: [p.update(travel_mm=[0.0, 450.0]) for p in (h, g)],
+            "avatars went different ways": lambda h, g: g.update(travel_mm=[300.0, 451.0]),
+            "no travel published": lambda h, g: g.pop("travel_mm"),
+            "different composite": lambda h, g: g.update(world_hash="6" * 16),
+            "unfinished": lambda h, g: g.update(confirmed=90),
+        }
+        for label, change in broken.items():
+            row, host, guest, relays = self.lockstep()
+            change(host, guest)
+            with self.subTest(report=label), self.assertRaises((ValueError, KeyError, TypeError)):
+                verify(row, host, guest, relays)
+
+    def test_a_drifted_lockstep_peer_has_to_be_noticed_by_both(self):
+        row, host, guest, relays = self.lockstep("diverge")
+        gns.verify(row, host, [guest], {}, relays)
+        broken = {
+            "peer carried on": lambda h, g: g.pop("desync"),
+            "no desync": lambda h, g: g.update(desync=False),
+            "wrong section": lambda h, g: g.update(section="world_hash"),
+            "terrain section": lambda h, g: h.update(section="terrain"),
+            "noticed before the drift": lambda h, g: [p.update(tick=30) for p in (h, g)],
+            "noticed a cadence late": lambda h, g: [p.update(tick=90) for p in (h, g)],
+            "peers disagree": lambda h, g: g.update(tick=75),
+        }
+        for label, change in broken.items():
+            row, host, guest, relays = self.lockstep("diverge")
+            change(host, guest)
+            with self.subTest(report=label), self.assertRaises((ValueError, KeyError, TypeError)):
+                gns.verify(row, host, [guest], {}, relays)
+
+    def test_only_an_uninterrupted_lockstep_case_can_drift(self):
+        table = read_json(gns.TABLE)
+        drift = next(r for r in table["cases"] if r.get("probe") == "diverge")
+        self.assertEqual(drift["model"], "lockstep")
+        wire = table["cases"][0]
+        for change in ({"drops": 1}, {"guests": 2}, {"probe": "overflow", "expect": ["x"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                gns.cases({**table, "cases": [{**drift, **change}]}, "full")
+        with self.assertRaises(ValueError):
+            gns.cases({**table, "cases": [{**wire, "probe": "diverge",
+                                           "expect": ["bounded_queues", "divergence_detected"]}]},
+                      "full")
 
 
 class PreviewTest(unittest.TestCase):
@@ -196,7 +421,8 @@ class PreviewTest(unittest.TestCase):
         for flow, entry in self.document["evidence"].items():
             proof = self.root / f"{flow}.log"
             proof.write_text(f"observed {flow}", encoding="utf-8")
-            entry.update(artifact=proof.name, outcome="pass", observation=f"completed {flow}")
+            entry.update(artifact=proof.name, artifact_sha256=digest(proof), outcome="pass",
+                         observation=f"completed {flow}")
             if flow in preview.ROLES:
                 self.document["launch"][flow] = f"preview --{flow}"
                 self.files[f"{flow}.json"].update(**build, endpoint=target, log_sha256=digest(proof))
@@ -245,6 +471,35 @@ class PreviewTest(unittest.TestCase):
         self.document["evidence"]["lan"]["artifact"] = "../outside"
         with self.assertRaises(ValueError):
             self.collect()
+
+    def test_every_flow_needs_its_own_unchanged_nonblank_capture(self):
+        self.assertTrue(self.collect()["accepted"])
+        for flow, entry in self.document["evidence"].items():
+            proof = self.root / entry["artifact"]
+            original = proof.read_bytes()
+            recorded = entry["artifact_sha256"]
+            other = next(e for f, e in self.document["evidence"].items() if f != flow)
+            tampered = {
+                "replaced after recording": lambda: proof.write_bytes(b"unrelated capture"),
+                "emptied": lambda: proof.write_bytes(b""),
+                "no recorded digest": lambda: entry.pop("artifact_sha256"),
+                "malformed digest": lambda: entry.update(artifact_sha256="abc"),
+                "digest of another file": lambda: entry.update(
+                    artifact_sha256=digest(self.root / other["artifact"])),
+                "shared with another flow": lambda: entry.update(
+                    artifact=other["artifact"], artifact_sha256=other["artifact_sha256"]),
+                "blank content": lambda: (proof.write_bytes(b" \n\t"), entry.update(
+                    artifact_sha256=digest(proof))),
+                "the release package": lambda: entry.update(
+                    artifact="release.bin", artifact_sha256=digest(self.root / "release.bin")),
+            }
+            for name, damage in tampered.items():
+                with self.subTest(flow=flow, damage=name), self.assertRaises(ValueError):
+                    damage()
+                    self.collect()
+                proof.write_bytes(original)
+                entry.update(artifact=proof.name, artifact_sha256=recorded)
+        self.assertTrue(self.collect()["accepted"])
 
     def test_mismatch_or_unproven_rejoin_cannot_pass(self):
         peer = self.files["rejoin.json"]

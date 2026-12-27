@@ -28,7 +28,22 @@ LOOPBACK = "127.0.0.1"
 MAX_PENDING = 1024
 MAX_BYTES = 4 << 20
 PROBES = {"malformed": "refused_protocol", "overflow": "refused_full",
-          "interrupt": "partial_discarded", "server_loss": "loss_observed"}
+          "interrupt": "partial_discarded", "server_loss": "loss_observed",
+          "diverge": "divergence_detected"}
+SESSION_PROBES = set(PROBES) - {"diverge"}
+# Lockstep exchanges its hashes every 30 ticks. The drifted peer goes wrong at tick 45.
+CADENCE = 30
+DRIFT_TICK = 45
+LOCKSTEP_TICKS = 120
+# Every active interval of a joined guest spans 40 ticks, so it holds this many cadence hashes.
+INTERVAL_HASHES = 4
+# A guest that finished catching up sees a hash within this long of the host computing it. A
+# pause of 1.2 s leaves it 36 ticks, about 1.2 s, behind.
+LIVE_LAG_S = 0.75
+# The shipping client waits this long for a silent host.
+HOST_SILENCE_MS = 30_000
+MIN_TRAVEL_MM = 100
+MIN_COMMANDS = 8
 FAULTS = {"loss_every", "delay_ms", "jitter_ms", "reorder_every", "duplicate_every"}
 
 
@@ -57,14 +72,20 @@ def cases(table: dict, suite: str) -> list:
             low, high = (2, 1000) if key.endswith("_every") else (1, 100)
             require(type(value) is int and low <= value <= high, f"{name}: invalid {key}")
         expected = {"same_hash", "same_items", "bounded_queues"}
+        if row.get("probe") == "diverge":
+            # Peers that part are no proof of equal state. They have to notice.
+            expected = {"bounded_queues"}
         if row.get("drops"):
             expected.add("rejoined")
         if row.get("pause_ms"):
             expected.add("caught_up")
         if "probe" in row:
             expected.add(PROBES[row["probe"]])
+        require(row.get("probe") != "diverge" or (row["model"] == "lockstep" and not row.get("drops")),
+                f"{name}: only an uninterrupted lockstep case can drift")
         if row["model"] == "lockstep":
-            require(not {"guests", "probe", "pause_ms", "bots"}.intersection(row),
+            require(not {"guests", "pause_ms", "bots"}.intersection(row)
+                    and row.get("probe", "diverge") == "diverge",
                     f"{name}: lockstep has two established peers")
         require(isinstance(row["expect"], list) and len(row["expect"]) == len(expected)
                 and set(row["expect"]) == expected,
@@ -135,6 +156,99 @@ class Relay:
                 self.last[direction] = max(seq, self.last[direction])
 
 
+def number(value, low, high):
+    return type(value) in {int, float} and low <= value <= high
+
+
+def checkpoints(peer):
+    """The entity, terrain, water and world hash that a lockstep peer exchanged at each tick."""
+    found = {}
+    for entry in peer["checkpoints"]:
+        tick, *hashes = entry
+        require(type(tick) is int and len(hashes) == 4
+                and all(type(h) is str for h in hashes) and hashes[0] and hashes[3]
+                and found.setdefault(tick, hashes) == hashes, "bad lockstep checkpoint")
+    return found
+
+
+def lockstep(row, host, guests, links):
+    peers = [host, *guests]
+    if row.get("probe") == "diverge":
+        # Two peers whose avatars parted must both stop at the entity section.
+        for peer in peers:
+            require(peer.get("desync") is True and peer.get("section") == "entities"
+                    and type(peer.get("tick")) is int
+                    and DRIFT_TICK < peer["tick"] <= DRIFT_TICK + CADENCE,
+                    "a peer did not notice the divergence")
+        require(host["tick"] == guests[0]["tick"], "peers disagree where they parted")
+        return
+    for peer in peers:
+        require(peer["confirmed"] == peer["ticks"] == LOCKSTEP_TICKS and peer["epochs"] == links
+                and 0 <= peer["retained_bytes"] <= peer["retained_limit"]
+                and peer["retained_limit"] > 0, "unfinished or unbounded lockstep")
+    require(re.fullmatch("[0-9a-f]{16}", host["world_hash"])
+            and host["world_hash"] == guests[0]["world_hash"], "different lockstep worlds")
+    # The composite hash leaves out the avatars, so their state has to agree on its own, and
+    # it has to have changed: peers that never moved would agree about nothing.
+    seen = [checkpoints(peer) for peer in peers]
+    shared = sorted(set(seen[0]) & set(seen[1]))
+    require(len(shared) >= LOCKSTEP_TICKS // CADENCE - 1 and shared[-1] == LOCKSTEP_TICKS,
+            "too few shared checkpoints")
+    require(all(seen[0][tick] == seen[1][tick] for tick in shared), "peers' hashes differ")
+    require(len({seen[0][tick][0] for tick in shared}) >= len(shared) - 1,
+            "the entities did not change between checkpoints")
+    for peer in peers:
+        require(len(peer["travel_mm"]) == 2
+                and all(number(t, MIN_TRAVEL_MM, 1e6) for t in peer["travel_mm"]),
+                "an avatar did not move")
+    require(host["travel_mm"] == guests[0]["travel_mm"], "peers' avatars went different ways")
+
+
+def recovery(host, guest, epochs):
+    """Every active interval of the guest has its own hashes, and they are current."""
+    sent = {tick: ns for tick, ns in host["hash_ns"]}
+    expected = {tick: value for tick, value in host["hashes"]}
+    intervals = guest["hash_epochs"]
+    require(isinstance(intervals, list) and len(intervals) == epochs, "missing active interval")
+    last = 0
+    for number_, entries in enumerate(intervals, 1):
+        require(isinstance(entries, list) and len(entries) >= INTERVAL_HASHES,
+                f"interval {number_}: missing cadence hashes")
+        ticks = [entry[0] for entry in entries]
+        require(ticks == sorted(set(ticks)) and ticks[0] > last,
+                f"interval {number_}: hashes that an earlier interval had")
+        last = ticks[-1]
+        lags = []
+        for tick, value, seen in entries:
+            require(expected.get(tick) == value and tick in sent,
+                    f"interval {number_}: hash differs from the host")
+            lags.append((seen - sent[tick]) / 1e9)
+        require(min(lags) >= 0 and lags[-1] <= LIVE_LAG_S,
+                f"interval {number_}: still behind the host when it counted as recovered")
+        if guest["pause_ms"]:
+            require(lags[0] >= guest["pause_ms"] / 2000, "the pause left no backlog")
+
+
+def participation(host, guests, bots):
+    """The host applied commands of every guest and every bot, and refused stale input."""
+    require(isinstance(host["players"], list), "no host-side state of the players")
+    known = {entry["id"]: entry for entry in host["players"]}
+    require(len(known) == len(host["players"]), "duplicate player")
+    for guest in guests:
+        entry = known.get(guest["body_id"])
+        require(entry is not None and type(entry["sequence"]) is int
+                and entry["sequence"] >= MIN_COMMANDS
+                and number(entry["travel_mm"], MIN_TRAVEL_MM, 1e6),
+                "the host never applied this guest's commands")
+    require(isinstance(host["bot_travel_mm"], list) and len(host["bot_travel_mm"]) == bots
+            and all(number(t, MIN_TRAVEL_MM, 1e6) for t in host["bot_travel_mm"]),
+            "a bot stood still")
+    stale = [guest["stale_sent"] for guest in guests]
+    require(all(type(n) is int and n > 0 for n in stale), "no stale input was sent")
+    require(type(host["ignored_inputs"]) is int and host["ignored_inputs"] >= sum(stale),
+            "stale input was not refused")
+
+
 def verify(row, host, guests, probe, relays):
     for stats in relays:
         require(stats["to_host"] and stats["to_guest"] and stats["sent_bytes"] and
@@ -146,31 +260,40 @@ def verify(row, host, guests, probe, relays):
     links = row.get("drops", 0) + 1
     require(len(guests) == count and len(relays) == count + links - 1 + int(
         row.get("probe") in {"overflow", "malformed", "interrupt"}), "missing peer or link")
-    require(all(p["items"] == 7 for p in [host, *guests]), "inventory changed")
     if row["model"] == "lockstep":
-        for peer in [host, *guests]:
-            require(peer["confirmed"] == peer["ticks"] == 120 and peer["epochs"] == links
-                    and 0 <= peer["retained_bytes"] <= peer["retained_limit"]
-                    and peer["retained_limit"] > 0, "unfinished or unbounded lockstep")
-        require(re.fullmatch("[0-9a-f]{16}", host["world_hash"])
-                and host["world_hash"] == guests[0]["world_hash"], "different lockstep worlds")
+        if row.get("probe") != "diverge":
+            require(all(p["items"] == 7 for p in [host, *guests]), "inventory changed")
+        lockstep(row, host, guests, links)
         return
+    require(all(p["items"] == 7 for p in [host, *guests]), "inventory changed")
     require(0 < host["history_bytes"] <= host["history_limit"] <= 8 << 20
             and 0 < host["history_ticks"] <= 900 and 0 < host["joining"] <= 2
-            and 0 <= host["connections"] <= 8 and host["ignored_inputs"] >= 0
-            and host["guests"] == count and host["bots"] == row.get("bots", 1)
+            and 0 <= host["connections"] <= 8 and host["guests"] == count
+            and host["bots"] == row.get("bots", 1)
             and 0 < host["transfer_bytes"] <= 128 << 20, "session limits or load")
     require(len({g["player"] for g in guests}) == count, "duplicate player")
     for index, guest in enumerate(guests):
         expected = links if index == 0 else 1
-        require(guest["epochs"] == list(range(1, expected + 1)) and guest["restores"] >= 1
-                and guest["active_ticks"] >= 40 and guest["player"] > 0, "incomplete join")
+        require(guest["epochs"] == list(range(1, expected + 1)) and guest["player"] > 0
+                and guest["active_ticks"] >= 40, "incomplete join")
+        # One restore when the host still has the ticks that the guest missed.
+        require(type(guest["restores"]) is int and guest["restores"] == 1,
+                "reconnect restored again or never restored")
+        require(guest["stall_ms"] == HOST_SILENCE_MS, "guest gave up on a silent host too early")
         require(guest["pause_ms"] == (row.get("pause_ms", 0) if index == count - 1 else 0),
                 "slow guest was not exercised")
         require(int(guest["pause_ms"] > 0) < guest["peak_ticks_per_poll"] <= 8,
                 "missing catch-up or exceeded guest tick budget")
         match_worlds(host, guest, 4 * expected)
+        recovery(host, guest, expected)
+    participation(host, guests, row.get("bots", 1))
     action = row.get("probe")
+    # A guest that leaves puts its pack down. A resident keeps its own.
+    resident = action == "interrupt"
+    if action != "server_loss":
+        departure = host["departure"]
+        require(departure == {"carried": 7 if resident else 0, "left": 0 if resident else 7},
+                "the pack is not where the departure left it")
     require(host["full"] is (action == "overflow") and host["malformed"] is (action == "malformed"),
             "unexpected admission result on host")
     if action == "overflow":
@@ -242,7 +365,8 @@ def exercise(row, binary, directory, report):
                     "model": row["model"], "guests": count, "ports": ports[name],
                     "bots": row.get("bots", 1),
                     "pause_ms": row.get("pause_ms", 0) if name == f"guest-{count - 1}" else 0,
-                    "interrupt": action == "interrupt", "server_loss": action == "server_loss"}
+                    "interrupt": action == "interrupt", "server_loss": action == "server_loss",
+                    "diverge": action == "diverge"}
             write_json(home / "peer.json", plan)
             command = [str(binary), "--gtest_also_run_disabled_tests", f"--gtest_filter={FILTER}"]
             scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=home))
@@ -320,6 +444,9 @@ def exercise(row, binary, directory, report):
                 for name in children:
                     (directory / name / "finish").touch()
             wait(lambda: all(p.returncode is not None for p in children.values()), "process exits")
+            if row["model"] == "session" and action != "server_loss":
+                # The host decides who has the pack once the last guest is gone.
+                host["departure"] = read_json(directory / "host/departure.json")
             verify(row, host, guests, probe, report["relays"])
         finally:
             for child in children.values():

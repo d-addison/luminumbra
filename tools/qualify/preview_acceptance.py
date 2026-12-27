@@ -21,7 +21,8 @@ IDENTITY = ("release", "engine_revision", "game_revision", "package_sha256")
 
 def template() -> dict:
     identity = dict.fromkeys(IDENTITY, "")
-    evidence = {flow: {"outcome": "", "artifact": "", "observation": ""} for flow in FLOWS}
+    evidence = {flow: {"outcome": "", "artifact": "", "artifact_sha256": "", "observation": ""}
+                for flow in FLOWS}
     evidence["recent"].update(servers=[], selected="", reopened=None, connected=None)
     manifest = {"schema": "preview/1", **identity, "package": "", "platform": "", "transport": "",
                 "launch": dict.fromkeys(ROLES, ""), "slices": {}, "evidence": evidence,
@@ -126,7 +127,7 @@ def collect(directory: Path) -> dict:
     require(all(p["endpoint"] == host["endpoint"] for p in peers.values()),
             "different session endpoints")
     reserved = set(files.values())
-    processes = set()
+    captured, names = set(), set()
     entries = document["evidence"]
     fields(entries, FLOWS, "evidence")
     for flow, entry in entries.items():
@@ -137,14 +138,21 @@ def collect(directory: Path) -> dict:
         require(text(entry["observation"]), f"{flow}: missing observation")
         name = entry["artifact"]
         path = retain(name)
+        # The digest is written into the manifest when the capture ends. A file that was
+        # swapped, regenerated or copied from another flow no longer matches it.
+        require(re.fullmatch("[a-f0-9]{64}", str(entry["artifact_sha256"]))
+                and files[name] == entry["artifact_sha256"],
+                f"{flow}: evidence file differs from its recorded capture")
         require(files[name] not in reserved, f"{flow}: expected independent evidence")
+        with path.open("rb") as stream:
+            require(any(block.strip() for block in iter(lambda: stream.read(65536), b"")),
+                    f"{flow}: blank evidence")
+        require(files[name] not in captured and name not in names,
+                f"{flow}: evidence shared with another flow")
+        captured.add(files[name])
+        names.add(name)
         if flow in ROLES:
             require(files[name] == peers[flow]["log_sha256"], f"{flow}: wrong process log")
-            with path.open("rb") as stream:
-                require(any(block.strip() for block in iter(lambda: stream.read(65536), b"")),
-                        f"{flow}: blank process log")
-            require(files[name] not in processes, f"{flow}: duplicate process evidence")
-            processes.add(files[name])
     recent_servers(entries["recent"], host["endpoint"])
 
     for role, peer in peers.items():

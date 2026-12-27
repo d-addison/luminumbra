@@ -25,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -305,9 +306,58 @@ protected:
         std::filesystem::rename("publishing.tmp", path);
     }
 
+    static constexpr auto kPollSleep = std::chrono::milliseconds(2);
+    // How long a joining player waits for a host that says nothing. It is as long as in
+    // modes/NetSession.cpp: a host is silent while it encodes a checkpoint.
+    static constexpr auto kHostSilence = std::chrono::seconds(30);
+
     static void Poll() {
         GnsLink::RunCallbacks();
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(kPollSleep);
+    }
+
+    // The client counts its stall limit in Poll calls, and every Poll here takes kPollSleep.
+    static SessionJoinClientConfig JoinConfig() {
+        SessionJoinClientConfig config;
+        config.stall_polls = static_cast<std::uint64_t>(kHostSilence / kPollSleep);
+        return config;
+    }
+
+    // Both processes of a case run on one machine and read this clock.
+    static std::int64_t Nanoseconds() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
+            .count();
+    }
+
+    // How far a body walked from where it first appeared.
+    struct Walk {
+        bool seen = false;
+        double x = 0.0;
+        double z = 0.0;
+        double far_mm = 0.0;
+        void Note(double now_x, double now_z) {
+            if (!seen) {
+                seen = true;
+                x = now_x;
+                z = now_z;
+            }
+            far_mm = std::max(far_mm, std::hypot(now_x - x, now_z - z));
+        }
+    };
+
+    // When each peer saw the hash of a tick, for comparing recovery with the host's clock.
+    std::map<std::uint64_t, std::int64_t> hash_ns;
+    // A guest keeps the hashes it verified in each epoch, once that epoch was active.
+    std::vector<Json> epoch_hashes;
+    std::optional<std::uint64_t> recording_after;
+    std::uint64_t stale_sent = 0;
+
+    // Input that the host has to refuse: another epoch, or no newer than what it has.
+    void SendStale(std::uint32_t epoch, std::uint32_t sequence) {
+        auto* const link = guest->sealed_link();
+        ASSERT_NE(link, nullptr);
+        ASSERT_TRUE(link->SendFrame(EncodeSessionInput({epoch, sequence, {9}})));
+        ++stale_sent;
     }
 
     void Listen() {
@@ -362,6 +412,20 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Give(Owner(), 7));
         ASSERT_NO_FATAL_FAILURE(Steps(10));
         ASSERT_NO_FATAL_FAILURE(Listen());
+        // Keep the fixture's trace and note when the host computed each hash.
+        host->on_session_hash = [this, trace = std::move(host->on_session_hash)](
+                                    std::uint64_t tick, std::uint64_t hash) {
+            trace(tick, hash);
+            hash_ns[tick] = Nanoseconds();
+        };
+        // Per body in the roster: how far it walked and the last command the host applied.
+        // Per host avatar: how far it walked.
+        struct Applied {
+            Walk walk;
+            std::uint32_t sequence = 0;
+        };
+        std::map<std::uint64_t, Applied> bodies;
+        std::vector<Walk> bot_walks(bots);
         std::size_t peak_bytes = 0;
         std::size_t peak_ticks = 0;
         std::size_t peak_connections = 0;
@@ -384,6 +448,16 @@ protected:
                 host->SetAvatarMove(bot, 0.0f, direction);
             const auto step = host->RunFixedTicks(1);
             ASSERT_FALSE(step.region_fault) << step.region_fault_message;
+            for (const auto& entry : host->Session()->BodyRoster().entries()) {
+                const auto& body = entry.ledger.state();
+                auto& applied = bodies[body.key.id];
+                applied.walk.Note(static_cast<double>(body.position_mm[0]),
+                                  static_cast<double>(body.position_mm[2]));
+                applied.sequence = body.ledger.last_command_sequence;
+            }
+            for (std::size_t bot = 0; bot < bots && bot < host->Avatars().size(); ++bot)
+                bot_walks[bot].Note(host->Avatars()[bot].position.x * 1000.0,
+                                    host->Avatars()[bot].position.z * 1000.0);
             const auto state = host->SessionStatus();
             ASSERT_LE(state.history_bytes, limits.history_bytes);
             ASSERT_LE(state.history_ticks, limits.history_ticks);
@@ -407,7 +481,21 @@ protected:
                 ASSERT_TRUE(checkpoint.error.empty()) << checkpoint.error;
                 ASSERT_GT(checkpoint.transfer_bytes, 0u);
                 ASSERT_LE(checkpoint.transfer_bytes, limits.checkpoint_bytes);
+                auto players = Json::array();
+                for (const auto& [id, applied] : bodies)
+                    players.push_back({{"id", id},
+                                       {"sequence", applied.sequence},
+                                       {"travel_mm", applied.walk.far_mm}});
+                auto walks = Json::array();
+                for (const auto& walk : bot_walks)
+                    walks.push_back(walk.far_mm);
+                auto times = Json::array();
+                for (const auto& [tick, ns] : hash_ns)
+                    times.push_back({tick, ns});
                 Publish({{"hashes", Hashes(host_trace)},
+                         {"hash_ns", times},
+                         {"players", players},
+                         {"bot_travel_mm", walks},
                          {"history_bytes", peak_bytes},
                          {"history_limit", limits.history_bytes},
                          {"history_ticks", peak_ticks},
@@ -425,7 +513,14 @@ protected:
             if (published && state.in_world == 0) {
                 ASSERT_EQ(host->Avatars().size(), bots);
                 const auto& game = *host->Session();
-                ASSERT_EQ(Carried(game, Owner()) + Left(game), 7u);
+                // A resident keeps its pack. A guest who left puts it down, and nobody can
+                // reach seven items that are still assigned to somebody who is gone.
+                const bool resident = plan.at("interrupt").get<bool>();
+                const auto carried = Carried(game, Owner());
+                const auto left = Left(game);
+                ASSERT_EQ(carried, resident ? 7u : 0u);
+                ASSERT_EQ(left, resident ? 0u : 7u);
+                Publish({{"carried", carried}, {"left", left}}, "departure.json");
                 return;
             }
             const auto ended = Clock::now();
@@ -457,6 +552,10 @@ protected:
         ASSERT_TRUE(guest->Prepare()) << guest->error();
         guest->on_hash = [this](std::uint64_t tick, std::uint64_t hash) {
             guest_trace[tick] = hash;
+            hash_ns[tick] = Nanoseconds();
+            if (recording_after && tick > *recording_after)
+                epoch_hashes.back().push_back(
+                    Json::array({tick, std::to_string(hash), hash_ns[tick]}));
         };
         std::uint64_t player = 0;
         std::vector<std::uint32_t> epochs;
@@ -466,7 +565,7 @@ protected:
         for (std::size_t index = 0; index < ports.size(); ++index) {
             auto socket = Open(index);
             ASSERT_TRUE(socket);
-            ASSERT_TRUE(guest->Connect(socket)) << guest->error();
+            ASSERT_TRUE(guest->Connect(socket, JoinConfig())) << guest->error();
             while (guest->phase() != SessionJoinPhase::Active) {
                 Poll();
                 guest->Poll();
@@ -510,9 +609,16 @@ protected:
                 }
             }
             const auto active = guest->completed_tick();
+            epoch_hashes.push_back(Json::array());
+            recording_after = active;
+            // Input of the epoch before can never apply again, whatever it asks for.
+            if (index > 0)
+                ASSERT_NO_FATAL_FAILURE(SendStale(guest->epoch() - 1, 5000));
             if (pause_ms > 0)
                 std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
-            while (guest->completed_tick() < active + 40) {
+            bool stale_sequence = false;
+            // The epoch ends when its ticks are done and it has every cadence hash of them.
+            while (guest->completed_tick() < active + 40 || epoch_hashes.back().size() < 4) {
                 const auto before = guest->completed_tick();
                 Poll();
                 guest->Poll();
@@ -521,7 +627,15 @@ protected:
                 ASSERT_LE(peak_step, SessionJoinClientConfig{}.ticks_per_poll);
                 ASSERT_TRUE(guest->Move(0.25f, 0.0f));
                 ASSERT_EQ(guest->phase(), SessionJoinPhase::Active);
+                // Once the host applied commands, it has seen input one, and takes it no more.
+                if (!stale_sequence && guest->body() &&
+                    guest->body()->ledger.state().ledger.last_command_sequence >= 2) {
+                    ASSERT_NO_FATAL_FAILURE(SendStale(guest->epoch(), 1));
+                    stale_sequence = true;
+                }
             }
+            recording_after.reset();
+            ASSERT_TRUE(stale_sequence) << "the host never applied a command of this guest";
             caught_up = guest->completed_tick() - active;
             if (index + 1 < ports.size()) {
                 socket->Close();
@@ -530,6 +644,13 @@ protected:
         }
         ASSERT_NO_FATAL_FAILURE(CheckPack(*guest->world()->Session()));
         Publish({{"hashes", Hashes(guest_trace)},
+                 {"hash_epochs", epoch_hashes},
+                 {"body_id", SessionBodyKey(player).id},
+                 {"stale_sent", stale_sent},
+                 {"stall_ms",
+                  std::chrono::duration_cast<std::chrono::milliseconds>(JoinConfig().stall_polls *
+                                                                        kPollSleep)
+                      .count()},
                  {"player", player},
                  {"epochs", epochs},
                  {"restores", guest->restores()},
@@ -559,9 +680,9 @@ protected:
     }
 
     void Lockstep(bool serving) {
+        // Two avatars that the agreed inputs move. Their state is part of the entity hash.
         auto config = PackConfig();
         config.avatar_count = 2;
-        ASSERT_TRUE(Luminumbra::Server::UseDurableBodies(config));
         host = std::make_unique<ServerWorldRunner>(
             std::move(config),
             Luminumbra::world::OwnerContinuationOptions{.owner_continuation = true});
@@ -582,34 +703,64 @@ protected:
         cfg.protocol.rock_kit = host->Session()->RockKitDigest();
         cfg.protocol.packages = host->Session()->PackageIdentities();
         cfg.reconnect = ports.size() > 1;
+        // Peer 1 of a divergence case applies the other avatar's input the wrong way from this
+        // tick on, as a peer would whose simulation had drifted.
+        constexpr std::uint64_t kDriftTick = 45;
         struct Peer {
             ServerWorldRunner& world;
             std::uint8_t id;
+            bool drift;
+            // Where the avatars started, and how far each went.
+            std::array<Walk, 2> walks{};
+            std::vector<Json> checkpoints;
         };
-        Peer peer{*host, static_cast<std::uint8_t>(cfg.local_client_id)};
+        Peer peer{*host,
+                  static_cast<std::uint8_t>(cfg.local_client_id),
+                  plan.at("diverge").get<bool>() && cfg.local_client_id == 1};
         LockstepHooks hooks;
         hooks.user = &peer;
+        // Every avatar walks to the left, stands still or walks to the right for 20 ticks, in a
+        // different order for each player.
         hooks.collect_local_input = [](std::uint64_t tick, void* opaque) {
-            return SessionFrame{static_cast<Peer*>(opaque)->id, static_cast<std::uint8_t>(tick)};
+            const auto id = static_cast<Peer*>(opaque)->id;
+            return SessionFrame{id, static_cast<std::uint8_t>((tick / 20 + id) % 3)};
         };
         hooks.apply_and_step = [](std::uint64_t tick, const SessionFrame& merged, void* opaque) {
-            auto& world = static_cast<Peer*>(opaque)->world;
-            const auto step_id = static_cast<std::uint8_t>(tick);
-            if (merged != SessionFrame{0, step_id, 1, step_id})
+            auto& peer = *static_cast<Peer*>(opaque);
+            const auto code = [tick](std::uint8_t id) {
+                return static_cast<std::uint8_t>((tick / 20 + id) % 3);
+            };
+            if (merged != SessionFrame{0, code(0), 1, code(1)})
                 return false;
+            const auto direction = [](std::uint8_t byte) {
+                return static_cast<float>(byte) - 1.0f;
+            };
+            float first = direction(merged[1]);
+            if (peer.drift && tick >= kDriftTick)
+                first = first > 0.0f ? -1.0f : 1.0f;
+            peer.world.SetAvatarMove(0, first * 0.25f, 0.0f);
+            peer.world.SetAvatarMove(1, direction(merged[3]) * 0.25f, 0.0f);
             // Region preparation can defer a tick. Retry without collecting fresh inputs.
             for (int retry = 0; retry < 60; ++retry) {
-                const auto step = world.RunFixedTicks(1);
+                const auto step = peer.world.RunFixedTicks(1);
                 if (step.region_fault)
                     return false;
-                if (step.ticks_executed == 1)
-                    return world.TickCount() == tick;
+                if (step.ticks_executed == 1) {
+                    const auto& avatars = peer.world.Avatars();
+                    for (std::size_t i = 0; i < peer.walks.size() && i < avatars.size(); ++i)
+                        peer.walks[i].Note(avatars[i].position.x * 1000.0,
+                                           avatars[i].position.z * 1000.0);
+                    return peer.world.TickCount() == tick;
+                }
             }
             return false;
         };
+        // The same hashes that the shipped lockstep mode exchanges, with every section.
         hooks.capture_hashes = [](std::uint64_t tick, HashMsg& hash, void* opaque) {
-            hash.tick = tick;
-            hash.world_hash = static_cast<Peer*>(opaque)->world.ComputeWorldHash();
+            auto& peer = *static_cast<Peer*>(opaque);
+            peer.world.CaptureLockstepHashes(tick, hash);
+            peer.checkpoints.push_back(
+                Json::array({tick, hash.entities, hash.terrain, hash.water, hash.world_hash}));
         };
         LockstepSession session(cfg, socket.get(), hooks);
         session.SetDumpPath("desync.lrec1");
@@ -629,6 +780,18 @@ protected:
                 socket->Close();
             }
             const auto result = session.PumpTick(ticks);
+            if (plan.at("diverge").get<bool>() && result.outcome == TickOutcome::Desync) {
+                // Both peers have to see where they parted, and neither may go on.
+                const auto status = session.Status();
+                ASSERT_TRUE(status.desynced);
+                Publish({{"desync", true},
+                         {"section", status.desync_section},
+                         {"tick", status.desync_tick},
+                         {"agreed", session.AgreedTick()}});
+                while (!std::filesystem::exists("finish"))
+                    Poll();
+                return;
+            }
             ASSERT_NE(result.outcome, TickOutcome::Desync);
             ASSERT_NE(result.outcome, TickOutcome::PeerDisconnected);
             const auto usage = session.AdmissionStatus();
@@ -645,11 +808,17 @@ protected:
             if (result.outcome == TickOutcome::Finished && usage.confirmed_hash_tick == ticks)
                 break;
         }
+        ASSERT_FALSE(plan.at("diverge").get<bool>()) << "the drifted peers never noticed";
         ASSERT_EQ(session.Status().epoch, ports.size());
         ASSERT_EQ(session.AgreedTick(), ticks);
         ASSERT_EQ(Carried(*host->Session(), 1), 7u);
         ASSERT_EQ(Left(*host->Session()), 0u);
-        Publish({{"ticks", session.AgreedTick()},
+        auto travel = Json::array();
+        for (const auto& walk : peer.walks)
+            travel.push_back(walk.far_mm);
+        Publish({{"checkpoints", peer.checkpoints},
+                 {"travel_mm", travel},
+                 {"ticks", session.AgreedTick()},
                  {"confirmed", session.AdmissionStatus().confirmed_hash_tick},
                  {"epochs", session.Status().epoch},
                  {"world_hash", host->ComputeWorldHash()},
