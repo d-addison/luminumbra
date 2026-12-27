@@ -3306,6 +3306,7 @@ void GameSession::ResetWorldSystems() {
     m_restoredWorldSnapshot = false;
     m_preparedInitialChunks.reset();
     m_lastSaveTick = -1;
+    m_autosaveDeferred = false;
     m_lastSaveMs = 0.0;
     m_saveFailures = 0;
     m_lastSaveFailureTick = -1;
@@ -7901,6 +7902,7 @@ void GameSession::RecordPersistenceSaveOutcome(bool ok,
     if (m_worldSystem)
         m_worldSystem->note_persistence_outcome(ok);
     if (ok) {
+        m_autosaveDeferred = false;
         m_lastSaveTick = static_cast<std::int64_t>(saved_tick);
         m_lastSaveMs = elapsed_ms;
         m_lastSaveFailureTick = -1;
@@ -10228,6 +10230,14 @@ bool GameSession::AutosaveReady() const {
            m_autosave->writer.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
 }
 
+bool GameSession::AutosaveDeferred() {
+    const bool pending = FoliageStep::PersistencePending(*this);
+    if (pending && !m_autosaveDeferred)
+        LUMINUMBRA_CORE_INFO("Autosave deferred while foliage updates are pending.");
+    m_autosaveDeferred = pending;
+    return pending;
+}
+
 bool GameSession::StartAutosave() {
     if (m_autosave)
         return RefuseWorldSave("autosave already running");
@@ -10235,8 +10245,8 @@ bool GameSession::StartAutosave() {
         return RefuseWorldSave("no persistent world is open for autosave");
     if (!IsSimulationTickBoundary())
         return RefuseWorldSave("simulation tick in progress");
-    if (FoliageStep::PersistencePending(*this))
-        return RefuseWorldSave("foliage updates are still pending");
+    if (AutosaveDeferred())
+        return false;
     if (Persistence::detail::CurrentThreadOwnsSaveTransaction())
         return RefuseWorldSave("cannot start autosave inside a save transaction");
 
@@ -10568,20 +10578,21 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
         error = "Saved-input admission refused: unreadable owner metadata.";
         return false;
     }
+    // Both inventory layouts need the host to adopt the entire saved roster.
+    // In-place loads and checkpoints do not run OpenSessionRecord.
+    const bool adopting_players =
+        resetting_clock && options.body_plan && options.body_plan->takes_saved_avatars;
     const auto players = metadata.find(Persistence::kSessionPlayersKey);
     if (players != metadata.end()) {
         const auto record = players->is_string()
                                 ? std::string_view(players->get_ref<const std::string&>())
                                 : std::string_view{};
-        if (!AdmitSessionRecord(record, error)) {
+        if (!AdmitSessionRecord(record, error, adopting_players)) {
             input_refused = true;
             return false;
         }
     }
-    // Only full host opening runs the membership and inventory adoption together.
-    // A checkpoint supplies its actions independently, through the staged modules.
-    if (!missing && metadata.contains(kSessionInventoryKey) &&
-        (!resetting_clock || !options.body_plan || !options.body_plan->takes_saved_avatars)) {
+    if (!missing && metadata.contains(kSessionInventoryKey) && !adopting_players) {
         input_refused = true;
         error = "Saved-input admission refused: session inventory needs host adoption.";
         return false;

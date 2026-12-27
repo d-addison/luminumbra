@@ -420,6 +420,8 @@ public:
 
     // Single-flight, owner-thread API. Poll returns no value while the writer is busy
     // or idle. Explicit saves drain before observing the destination.
+    // Check only when an automatic save is due. A deferral leaves the request pending.
+    [[nodiscard]] bool AutosaveDeferred();
     bool StartAutosave();
     [[nodiscard]] bool AutosavePending() const;
     [[nodiscard]] bool AutosaveReady() const;
@@ -883,6 +885,10 @@ public:
     [[nodiscard]] const GroundObjectStore& GetGroundObjects() const {
         return m_groundObjects;
     }
+    // A waiting drop is already counted against the departure limit. It can
+    // move directly to a hand even when no more ground items can be taken.
+    [[nodiscard]] const std::deque<GroundObject>& WaitingDrops() const;
+    [[nodiscard]] std::size_t GroundPickupRoom() const;
     [[nodiscard]] const FieldPageState& GetFieldPages() const {
         return m_fieldPages;
     }
@@ -1523,6 +1529,7 @@ private:
     struct SaveSnapshot;
     struct PendingAutosave;
     std::unique_ptr<PendingAutosave> m_autosave;
+    bool m_autosaveDeferred = false;
     void DrainAutosave();
     struct SaveCompletion;
     bool CaptureSaveOwners(std::optional<std::string>& owner) const;

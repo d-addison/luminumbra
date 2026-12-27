@@ -18,6 +18,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <utility>
@@ -145,15 +146,24 @@ luminumbra::game::CombatProps GameSession::PropsForCombat() const {
     return out;
 }
 
+const std::deque<GroundObject>& GameSession::WaitingDrops() const {
+    static const std::deque<GroundObject> empty;
+    return m_sessionPlayers ? m_sessionPlayers->actions().WaitingDrops() : empty;
+}
+
+std::size_t GameSession::GroundPickupRoom() const {
+    return m_sessionPlayers ? m_sessionPlayers->actions().AcquisitionRoom(*this)
+                            : (std::numeric_limits<std::size_t>::max)();
+}
+
 luminumbra::game::CombatWorld
 GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& creatures,
                          const luminumbra::game::CombatProps& props) const {
     luminumbra::game::CombatWorld world;
     // A world without active regions could not give the item back.
     if (m_activeRegionsEnabled) {
-        if (m_sessionPlayers) {
-            world.take_limit = m_sessionPlayers->actions().AcquisitionRoom(*this);
-        }
+        world.take_limit = GroundPickupRoom();
+        world.waiting = &WaitingDrops();
         world.ground = [this](std::uint64_t id) -> std::optional<GroundObject> {
             const auto* found = m_groundObjects.find(id);
             return found ? std::optional(*found) : std::nullopt;
@@ -260,8 +270,7 @@ bool GameSession::TransferHeldItem(const body::BodyKey& owner, ItemDestination a
 
 bool GameSession::GiveGroundItem(const body::BodyKey& owner, std::uint64_t object) {
     if (!m_groundObjects.find(object) || HeldItemOf(owner) ||
-        (m_sessionPlayers &&
-         m_handGifts.size() >= m_sessionPlayers->actions().AcquisitionRoom(*this)) ||
+        m_handGifts.size() >= GroundPickupRoom() ||
         std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
             m_handGifts.end()) {
         return false;
@@ -288,7 +297,9 @@ std::vector<body::BodyKey> GameSession::ApplyHands(const luminumbra::game::Comba
         if (!biped || !biped->arms) {
             continue;
         }
-        const auto object = TakeGroundObject(take.object);
+        const auto object = take.waiting && m_sessionPlayers
+                                ? m_sessionPlayers->m_actions.TakeWaitingDrop(take.object)
+                                : TakeGroundObject(take.object);
         if (!object) {
             LUMINUMBRA_CORE_ERROR("The item {} left the world before it was taken.", take.object);
             continue;

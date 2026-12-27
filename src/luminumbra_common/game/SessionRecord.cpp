@@ -235,7 +235,7 @@ bool ReadRecord(std::string_view text, SessionRecord& next, std::array<std::uint
 }
 } // namespace
 
-bool AdmitSessionRecord(std::string_view text, std::string& error) {
+bool AdmitSessionRecord(std::string_view text, std::string& error, bool adopting_players) {
     SessionRecord record;
     std::array<std::uint8_t, 8> mark{};
     SessionActions actions;
@@ -245,8 +245,8 @@ bool AdmitSessionRecord(std::string_view text, std::string& error) {
         return false;
     }
     // Current hosts can still write action history here when nobody carries anything.
-    if (actions.HasItems()) {
-        error = "This save contains legacy inline session inventory and cannot be opened.";
+    if (!adopting_players && actions.HasItems()) {
+        error = "This save contains legacy inline session inventory and needs host adoption.";
         return false;
     }
     return true;

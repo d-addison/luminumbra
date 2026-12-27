@@ -4,6 +4,7 @@
 #include "../support/OptionalValue.h"
 #include "../support/SessionBodyWorld.h"
 
+#include "luminumbra_client/session/ItemInSight.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/game/LiveCombat.h"
@@ -120,6 +121,27 @@ protected:
         const auto mm = Support::Value(SessionActionAim(at));
         return session->SpawnGroundObject(7, mm[0], mm[1], mm[2], 0, 0);
     }
+    void FillGroundAndQueue(std::uint64_t first, std::size_t room) {
+        auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+        auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+        auto& actions = const_cast<SessionActions&>(players.actions());
+        std::string bytes;
+        actions.Capture(bytes);
+        ASSERT_NE(ground.find(first), nullptr);
+        auto item = *ground.find(first);
+        item.flags = GroundObject::kSettled;
+        for (std::size_t i = room; i < SessionActions::kMaxOutstanding; ++i) {
+            ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+            SessionBytes::PutItem(bytes, item);
+        }
+        ASSERT_TRUE(actions.Restore(bytes));
+        do {
+            ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+        } while (ground.insert(item));
+        ASSERT_EQ(session->GroundPickupRoom(), room);
+        ASSERT_TRUE(actions.ItemsFit(*session));
+    }
+
     // Player 1 takes an item that lies beside it.
     std::uint64_t Take() {
         const auto id = Item(100.4f, 100.4f);
@@ -176,22 +198,9 @@ TEST_F(LiveCombatTest, TwoGrabsShareTheLastDepartureSlot) {
     const auto second = Item(100.4f, 101.4f);
     ASSERT_NE(first, 0u);
     ASSERT_NE(second, 0u);
-    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
-    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
-    auto& actions = const_cast<SessionActions&>(players.actions());
-    std::string bytes;
-    actions.Capture(bytes);
-    ASSERT_NE(ground.find(first), nullptr);
-    auto item = *ground.find(first);
-    item.flags = GroundObject::kSettled;
-    for (std::size_t i = 1; i < SessionActions::kMaxOutstanding; ++i) {
-        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
-        SessionBytes::PutItem(bytes, item);
-    }
-    ASSERT_TRUE(actions.Restore(bytes));
-    do {
-        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
-    } while (ground.insert(item));
+    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(first, 1));
+    const auto& ground = session->GetGroundObjects();
+    const auto& actions = players.actions();
     ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(first))}, {2, Input(2, Grab(second))}}));
     for (int tick = 0; tick < 3 && session->BodyCombat().taken.empty(); ++tick) {
         ASSERT_TRUE(Tick());
@@ -204,6 +213,107 @@ TEST_F(LiveCombatTest, TwoGrabsShareTheLastDepartureSlot) {
     EXPECT_NE(ground.find(second), nullptr);
     EXPECT_FALSE(session->GiveGroundItem(SessionBodyKey(2), second));
     EXPECT_TRUE(actions.ItemsFit(*session));
+}
+
+TEST_F(LiveCombatTest, GiftAndGrabCompeteForTheLastDepartureSlot) {
+    const auto first = Item(100.4f, 100.4f);
+    const auto second = Item(100.4f, 101.4f);
+    ASSERT_NE(second, 0u);
+    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(first, 1));
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2), second));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(first))}}));
+    ASSERT_EQ(session->BodyCombat().taken.size(), 1u);
+    EXPECT_EQ(session->BodyCombat().taken.front().object, first);
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(first));
+    EXPECT_FALSE(Hands(2).object.valid());
+    EXPECT_EQ(session->GetGroundObjects().find(first), nullptr);
+    EXPECT_NE(session->GetGroundObjects().find(second), nullptr);
+    EXPECT_EQ(session->GroundPickupRoom(), 0u);
+    EXPECT_TRUE(players.actions().ItemsFit(*session));
+}
+
+TEST_F(LiveCombatTest, BodyGrabsRecoverWaitingDropsAtCapacity) {
+    const auto ground_id = Item(100.4f, 100.4f);
+    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(ground_id, 0));
+    const auto& drops = session->WaitingDrops();
+    ASSERT_EQ(drops.size(), SessionActions::kMaxOutstanding);
+    const auto first = drops.front();
+    const auto full = session->GetGroundObjects().size();
+    // A lower-id ground object and the entire queue occupy the same spot.
+    const Vec3 eye = Support::StandingEye(*session, 100.0f, 100.0f);
+    const Vec3 front = glm::normalize(Vec3(first.x_mm, first.y_mm, first.z_mm) * 0.001f - eye);
+    const auto target = Luminumbra::Client::ItemInSight(*session, eye, front);
+    ASSERT_TRUE(target);
+    EXPECT_EQ(target->id, first.id);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(target->id))}, {2, Input(2, Grab(target->id))}}));
+    ASSERT_EQ(session->BodyCombat().taken.size(), 1u);
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(first.id));
+    EXPECT_FALSE(Hands(2).object.valid());
+    ASSERT_NE(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    EXPECT_EQ(*session->HeldItemOf(SessionBodyKey(1)), first);
+    EXPECT_EQ(drops.size(), SessionActions::kMaxOutstanding - 1);
+    EXPECT_EQ(std::ranges::count(drops, first.id, &GroundObject::id), 0);
+    EXPECT_EQ(session->GetGroundObjects().size(), full);
+    EXPECT_NE(session->GetGroundObjects().find(ground_id), nullptr);
+    EXPECT_EQ(session->GroundPickupRoom(), 0u);
+    EXPECT_TRUE(players.actions().ItemsFit(*session));
+
+    // A checkpoint carries precisely the remaining queue and the new grip.
+    RuntimeCheckpointReport report;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    std::string checkpoint;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto copy =
+        RuntimeCheckpoint::Restore(checkpoint,
+                                   Support::SessionBodyWorld(root.root_string(), jobs, joined),
+                                   root.path(),
+                                   report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    EXPECT_EQ(copy->session().WaitingDrops(), drops);
+    const auto* held = copy->session().HeldItemOf(SessionBodyKey(1));
+    ASSERT_NE(held, nullptr);
+    EXPECT_EQ(*held, first);
+    EXPECT_EQ(copy->session().GetGroundObjects().size(), full);
+    EXPECT_TRUE(joined.actions().ItemsFit(copy->session()));
+
+    // Throwing the recovered item releases a slot for an ordinary ground grab.
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 2, 1, {}}}));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Verb(body::verbs::kThrow))}}));
+    ASSERT_TRUE(Wait(12));
+    const auto charge = Hands(1).charge;
+    ASSERT_NE(charge, 0u);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Hand(body::HandVerb::Release, charge))}}));
+    ASSERT_TRUE(Wait(3));
+    ASSERT_TRUE(session->Thrown()->Flies(first.id));
+    ASSERT_EQ(session->GroundPickupRoom(), 1u);
+    const auto next = Luminumbra::Client::ItemInSight(*session, eye, front);
+    ASSERT_TRUE(next);
+    ASSERT_EQ(next->id, ground_id);
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(next->id))}}));
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(ground_id));
+    EXPECT_EQ(session->GetGroundObjects().find(ground_id), nullptr);
+    EXPECT_EQ(session->GroundPickupRoom(), 0u);
+    EXPECT_TRUE(players.actions().ItemsFit(*session));
+}
+
+TEST_F(LiveCombatTest, RecoveringAWaitingDropLeavesRoomForAGift) {
+    const auto first = Item(100.4f, 100.4f);
+    const auto gift = Item(100.4f, 101.4f);
+    ASSERT_NO_FATAL_FAILURE(FillGroundAndQueue(first, 1));
+    const auto drop = session->WaitingDrops().front().id;
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(2), gift));
+    ASSERT_TRUE(Tick({}, {{1, Input(1, Grab(drop))}}));
+    ASSERT_EQ(session->BodyCombat().taken.size(), 2u);
+    EXPECT_EQ(Hands(1).object, luminumbra::game::GroundItemKey(drop));
+    EXPECT_EQ(Hands(2).object, luminumbra::game::GroundItemKey(gift));
+    EXPECT_EQ(session->GetGroundObjects().find(gift), nullptr);
+    EXPECT_EQ(session->WaitingDrops().size(), SessionActions::kMaxOutstanding - 2);
+    EXPECT_EQ(session->GroundPickupRoom(), 0u);
+    EXPECT_TRUE(players.actions().ItemsFit(*session));
 }
 
 TEST_F(LiveCombatTest, RefusedDropKeepsTheOriginalGripForRetry) {

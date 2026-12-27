@@ -89,7 +89,7 @@ struct Actor {
     const std::vector<luminumbra::foliage::SpeciesTemplate>& species;
     SessionDeed& deed;
     // At the departure limit a pickup can still move a waiting drop into a free slot.
-    std::deque<GroundObject>* waiting;
+    SessionActions* waiting;
     const luminumbra::game::RaceBody* race = nullptr;
     LooseProps* const props = session.Props();
 
@@ -210,7 +210,7 @@ struct Actor {
             }
         }
         if (waiting) {
-            std::ranges::for_each(*waiting, visit);
+            std::ranges::for_each(waiting->WaitingDrops(), visit);
         } else {
             for (const auto& key : regions) {
                 store.for_each_in_region(key, visit);
@@ -229,18 +229,10 @@ struct Actor {
         if (chosen == 0) {
             return Result::NothingThere;
         }
-        if (waiting) {
-            const auto drop = std::ranges::find(*waiting, chosen, &GroundObject::id);
-            if (drop == waiting->end()) {
-                return Result::Unavailable;
-            }
-            player.items[*place] = *drop;
-            waiting->erase(drop);
-        } else {
-            player.items[*place] = session.TakeGroundObject(chosen);
-            if (!player.items[*place]) {
-                return Result::Unavailable;
-            }
+        player.items[*place] =
+            waiting ? waiting->TakeWaitingDrop(chosen) : session.TakeGroundObject(chosen);
+        if (!player.items[*place]) {
+            return Result::Unavailable;
         }
         Handled(*player.items[*place]);
         if (!player.items[player.in_hand])
@@ -518,7 +510,7 @@ void SessionActions::Apply(GameSession& session,
               state,
               m_seeds->species,
               deed,
-              at_limit ? &m_waiting : nullptr,
+              at_limit ? this : nullptr,
               m_races && m_races->Has(self->character) ? &m_races->Find(self->character) : nullptr}
             .Run();
     if (state.last_result != Result::Done) {
@@ -655,6 +647,15 @@ void SessionActions::AppendItems(std::string& bytes) const {
         bytes.push_back('D');
         PutItem(bytes, item);
     }
+}
+
+std::optional<GroundObject> SessionActions::TakeWaitingDrop(std::uint64_t id) {
+    const auto drop = std::ranges::find(m_waiting, id, &GroundObject::id);
+    if (drop == m_waiting.end())
+        return std::nullopt;
+    const auto item = *drop;
+    m_waiting.erase(drop);
+    return item;
 }
 
 void SessionActions::RetryDrops(GameSession& session) {

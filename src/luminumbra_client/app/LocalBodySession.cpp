@@ -348,8 +348,7 @@ void LocalBodySession::Reach(const body::BodyState& state) {
         // The grab key puts down what fills the arms.
         target = body::BodyKey{body::BodyKind::Other, carried->id, 1};
     } else if (!hands.object.valid()) {
-        if (const auto item =
-                ItemInSight(m_session.GetGroundObjects(), m_camera.Position, m_camera.Front))
+        if (const auto item = ItemInSight(m_session, m_camera.Position, m_camera.Front))
             target = luminumbra::game::GroundItemKey(item->id);
     }
     m_host->SetTarget(target, std::nullopt);

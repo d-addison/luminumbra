@@ -2197,7 +2197,7 @@ ServerWorldRunner::Shutdown(world::WorldStateSaveReport* shutdown_save_report) {
             save_report.chunks_total,
             save_report.chunks_dirty,
             save_report.saved,
-            m_shutdownResult.save_failed ? ", kept the last committed save" : "");
+            m_shutdownResult.save_failed ? ", shutdown save failed" : "");
     }
 
     m_replication = {};

@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -81,6 +82,10 @@ public:
     void AppendItems(std::string& bytes) const;
     // Keep custody until there is room on the ground, even across a save.
     void RetryDrops(GameSession& session);
+    [[nodiscard]] const std::deque<GroundObject>& WaitingDrops() const {
+        return m_waiting;
+    }
+    [[nodiscard]] std::optional<GroundObject> TakeWaitingDrop(std::uint64_t id);
     [[nodiscard]] bool HasItems() const;
     [[nodiscard]] bool OwnersFit(const World::SessionRoster& roster) const;
 

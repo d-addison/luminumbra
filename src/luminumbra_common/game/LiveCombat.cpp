@@ -304,16 +304,37 @@ void LiveCombat::Leave(const Fighter& fighter) {
     std::erase_if(m_fighters, [&](const auto& one) { return one.get() == &fighter; });
 }
 
+bool LiveCombat::Acquire(Fighter& a, const CombatTake& take) {
+    // A waiting drop moves between two owners of the same reserved place.
+    if (!take.waiting) {
+        if (m_world.take_limit == 0)
+            return false;
+        --m_world.take_limit;
+    }
+    a.hands.object = GroundItemKey(take.object);
+    a.hands.grab = take.sequence;
+    a.acquired = true;
+    m_report.taken.push_back(take);
+    return true;
+}
+
 LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
     if (!edge.target || edge.target->kind != BodyKind::Other || !m_world.ground)
         return a.Refuse(CustodyReason::Unknown);
-    if (a.holding() || m_report.taken.size() >= m_world.take_limit) {
+    if (a.holding()) {
         return a.Refuse(CustodyReason::HandsBusy);
     }
     const auto id = edge.target->id;
     if (std::ranges::any_of(m_report.taken, [&](const auto& take) { return take.object == id; }))
         return a.Refuse(CustodyReason::Claimed);
-    const auto object = m_world.ground(id);
+    auto object = m_world.ground(id);
+    const bool waiting = !object;
+    if (waiting && m_world.waiting) {
+        const auto& drops = *m_world.waiting;
+        const auto drop = std::ranges::find(drops, id, &Luminumbra::world::GroundObject::id);
+        if (drop != drops.end())
+            object = *drop;
+    }
     if (!object)
         return a.Refuse(CustodyReason::Unknown);
     const auto& state = a.entry.ledger.state();
@@ -337,16 +358,13 @@ LegalityVerdict LiveCombat::Claim(Fighter& a, const BodyEdge& edge) {
     if (LiftToGrip(a.kit.carry, from, scene, budget, held, path) != SweepFault::None ||
         !path.clear())
         return a.Refuse(CustodyReason::Blocked);
-    a.hands.object = GroundItemKey(id);
-    a.hands.grab = edge.sequence;
-    a.acquired = true;
-    m_report.taken.push_back({a.key, id, edge.sequence});
+    if (!Acquire(a, {a.key, id, edge.sequence, waiting}))
+        return a.Refuse(CustodyReason::HandsBusy);
     return LegalityVerdict::Start();
 }
 
 void LiveCombat::Receive(Fighter& a) {
-    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground ||
-        m_report.taken.size() >= m_world.take_limit) {
+    if (a.holding() || a.clock.state.phase != MeleePhase::Ready || !m_world.ground) {
         return;
     }
     const auto gift = std::ranges::find(m_world.gifts, a.key, &CombatGift::owner);
@@ -356,11 +374,8 @@ void LiveCombat::Receive(Fighter& a) {
         !m_world.ground(gift->object) ||
         !CanCarry(a.profile, a.actions.biped.input.load, kItemMassG))
         return;
-    a.hands.object = GroundItemKey(gift->object);
     // No key was pressed for it, so it counts as the oldest press there is.
-    a.hands.grab = kHeldBeforeFirstPress;
-    a.acquired = true;
-    m_report.taken.push_back({a.key, gift->object, a.hands.grab});
+    static_cast<void>(Acquire(a, {a.key, gift->object, kHeldBeforeFirstPress}));
 }
 
 LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {

@@ -11,7 +11,9 @@
 #include "luminumbra_common/core/LogDispatcherSink.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/SessionWorld.h"
+#include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/net/BodyPrediction.h"
+#include "luminumbra_common/net/SessionProof.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
@@ -20,6 +22,7 @@
 #include "luminumbra_common/world/SessionAction.h"
 #include "luminumbra_common/world/WorldContainers.h"
 #include "luminumbra_server/BalancedBodies.h"
+#include "luminumbra_server/HostSecret.h"
 #include "luminumbra_server/SessionGuest.h"
 
 #include <gtest/gtest.h>
@@ -39,6 +42,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -218,6 +222,125 @@ protected:
         ASSERT_TRUE(Luminumbra::Test::WriteIndexedSingleton(
             file.parent_path(), file.filename().string(), metadata.dump()));
     }
+    // Simulate a crash after replacing the metadata but before publishing the new index.
+    void InterruptSave() const {
+        namespace P = Luminumbra::Persistence;
+        const auto file = MetadataFile();
+        const auto directory = file.parent_path();
+        P::SnapshotIndex index;
+        ASSERT_TRUE(P::read_snapshot_index(directory, index, nullptr));
+        P::SaveTransaction transaction(
+            directory, index.tick, index.anchors, &P::WorldSaveService::member_digest);
+        ASSERT_TRUE(transaction.begin(nullptr));
+        ASSERT_TRUE(transaction.protect({"world_info.json"}, nullptr));
+        ASSERT_TRUE(P::WorldSaveService::write_member_bytes(directory, "world_info.json", "{}"));
+        P::set_snapshot_step_hook_for_testing([](const char* step, const std::filesystem::path&) {
+            if (std::string_view(step) == "before-rollback")
+                throw std::runtime_error("interrupted save");
+        });
+        transaction.abort(nullptr);
+        P::set_snapshot_step_hook_for_testing(nullptr);
+        ASSERT_TRUE(P::journal_pending(directory));
+        std::ifstream input(file);
+        ASSERT_EQ(nlohmann::json::parse(input), nlohmann::json::object());
+    }
+    void RestartWithInlineInventory(bool returning) {
+        namespace world = Luminumbra::world;
+        auto config = Config();
+        config.avatar_count = 1;
+        ASSERT_NO_FATAL_FAILURE(Host(config));
+        ASSERT_NO_FATAL_FAILURE(CarryGroundItem());
+        const auto player = guest->player();
+        const auto carried = Support::Value(host->SessionActionState(player)->items.front());
+        auto& game = *host->Session();
+        config.world_id = game.GetMetadata().worldId;
+        const auto id = game.SpawnGroundObject(7, host->Avatars().front().position, 0, 37);
+        const auto waiting = game.TakeGroundObject(id);
+        ASSERT_TRUE(waiting);
+        SessionCredential key{};
+        const SecretWiper wipe(key);
+        std::string error;
+        ASSERT_TRUE(Luminumbra::Server::OpenHostSecret(
+            game.GetSaveRootPath() / "session_host.key", key, error))
+            << error;
+        ASSERT_FALSE(host->Shutdown().save_failed);
+        host.reset();
+        guest.reset();
+
+        // Recreate an older host's single record with both kinds of visitor custody.
+        auto metadata = SavedMetadata();
+        world::SessionRecord record, inventory;
+        ASSERT_EQ(world::DecodeSessionRecord(
+                      metadata.at("session_players").get<std::string>(), key, record),
+                  world::SessionRecordStatus::Ok);
+        ASSERT_TRUE(world::DecodeSessionInventory(
+            metadata.at(world::kSessionInventoryKey).get<std::string>(), inventory));
+        ASSERT_EQ(inventory.roster, record.roster);
+        ASSERT_TRUE(record.actions.empty());
+        record.actions = std::move(inventory.actions);
+        world::SessionBytes::PutItem(record.actions, *waiting);
+        if (!returning)
+            key.front() ^= 1;
+        metadata["session_players"] = world::EncodeSessionRecord(record, key);
+        metadata.erase(world::kSessionInventoryKey);
+        ASSERT_NO_FATAL_FAILURE(WriteMetadata(metadata));
+        ASSERT_NO_FATAL_FAILURE(InterruptSave());
+        ASSERT_NO_FATAL_FAILURE(Host(config));
+        auto& reopened = *host->Session();
+        EXPECT_FALSE(Luminumbra::Persistence::journal_pending(reopened.GetWorldSaveDir()));
+        ASSERT_EQ(reopened.WaitingDrops().size(), 1u);
+        EXPECT_EQ(reopened.WaitingDrops().front(), *waiting);
+        const auto& ground = reopened.GetGroundObjects();
+        EXPECT_EQ(ground.find(id), nullptr);
+        EXPECT_TRUE(reopened.BodyCustody().empty());
+        if (returning) {
+            ASSERT_NE(host->SessionActionState(player), nullptr);
+            EXPECT_EQ(Support::Value(host->SessionActionState(player)->items.front()), carried);
+            EXPECT_EQ(ground.find(carried.id), nullptr);
+        } else {
+            EXPECT_EQ(host->SessionActionState(player), nullptr);
+            ASSERT_NE(ground.find(carried.id), nullptr);
+            EXPECT_EQ(ground.find(carried.id)->state, carried.state);
+        }
+
+        // The first new save must move all remaining custody out of the inline record.
+        ASSERT_TRUE(reopened.StartAutosave());
+        world::WorldStateSaveReport report;
+        ASSERT_EQ(reopened.CollectAutosave(report, true), true);
+        metadata = SavedMetadata();
+        if (!returning)
+            key.front() ^= 1;
+        ASSERT_EQ(world::DecodeSessionRecord(
+                      metadata.at("session_players").get<std::string>(), key, record),
+                  world::SessionRecordStatus::Ok);
+        EXPECT_TRUE(record.actions.empty());
+        ASSERT_TRUE(world::DecodeSessionInventory(
+            metadata.at(world::kSessionInventoryKey).get<std::string>(), inventory));
+        world::SessionActions saved;
+        ASSERT_TRUE(saved.RestoreSaved(inventory.actions));
+        ASSERT_TRUE(saved.ItemsFit(reopened));
+        EXPECT_EQ(saved.WaitingDrops(), reopened.WaitingDrops());
+        if (returning) {
+            ASSERT_NE(saved.Find(player), nullptr);
+            EXPECT_EQ(Support::Value(saved.Find(player)->items.front()), carried);
+        } else {
+            EXPECT_EQ(saved.Find(player), nullptr);
+        }
+        ASSERT_NO_FATAL_FAILURE(Steps(3));
+        EXPECT_TRUE(reopened.WaitingDrops().empty());
+        const auto drop = reopened.TakeGroundObject(id);
+        ASSERT_TRUE(drop);
+        EXPECT_EQ(drop->payload, waiting->payload);
+        if (!returning)
+            ASSERT_TRUE(reopened.TakeGroundObject(carried.id));
+        ASSERT_NO_FATAL_FAILURE(Steps(3));
+        EXPECT_EQ(ground.find(id), nullptr);
+        EXPECT_EQ(ground.find(carried.id), nullptr);
+        if (returning) {
+            ASSERT_NE(host->SessionActionState(player), nullptr);
+            EXPECT_EQ(Support::Value(host->SessionActionState(player)->items.front()), carried);
+        }
+    }
     void UntilActive() {
         const auto active = [this] {
             return guest->phase() == SessionJoinPhase::Active;
@@ -293,6 +416,80 @@ protected:
         ASSERT_EQ(Carried(*guest->world()->Session(), kGuest), 7u);
     }
 };
+
+TEST_F(SessionPackTest, SavedItemsSurviveRecoveryAndHostReplacement) {
+    auto config = PackConfig();
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(10));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 7));
+    auto& game = *host->Session();
+    config.world_id = game.GetMetadata().worldId;
+    const auto feet = host->Avatars().front().position;
+    const auto grip = game.SpawnGroundObject(7, feet, 0, 11);
+    ASSERT_TRUE(game.GiveGroundItem(SessionBodyKey(1), grip));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_NE(game.HeldItemOf(SessionBodyKey(1)), nullptr);
+    const auto ground = game.SpawnGroundObject(7, feet, 0, 22);
+    ASSERT_NE(ground, 0u);
+    const auto flight = game.SpawnGroundObject(7, feet, 0, 33);
+    const auto item = game.TakeGroundObject(flight);
+    ASSERT_TRUE(item);
+    ASSERT_TRUE(game.Thrown()->Launch(1, *item, {0, 4000, 1000}));
+
+    const auto stop_without_saving = [&] {
+        host->Session()->SetSessionRecord([] { return std::string{}; });
+        ASSERT_TRUE(host->Shutdown().save_failed);
+        host.reset();
+    };
+    const auto check = [&](std::uint32_t logs, bool returning) {
+        const auto& restored = *host->Session();
+        const auto& objects = restored.GetGroundObjects();
+        ASSERT_NE(objects.find(ground), nullptr);
+        EXPECT_EQ(objects.find(ground)->payload, 22u);
+        EXPECT_EQ(objects.find(flight), nullptr);
+        ASSERT_EQ(restored.Thrown()->items().size(), 1u);
+        EXPECT_EQ(restored.Thrown()->items().front().item.id, flight);
+        EXPECT_EQ(restored.Thrown()->items().front().item.payload, 33u);
+        EXPECT_TRUE(restored.WaitingDrops().empty());
+        const auto* held = restored.HeldItemOf(SessionBodyKey(1));
+        if (returning) {
+            ASSERT_NE(held, nullptr);
+            EXPECT_EQ(held->id, grip);
+            EXPECT_EQ(held->payload, 11u);
+            EXPECT_EQ(objects.find(grip), nullptr);
+            EXPECT_EQ(Carried(restored, 1), logs);
+            EXPECT_EQ(Left(restored), 0u);
+        } else {
+            EXPECT_EQ(held, nullptr);
+            ASSERT_NE(objects.find(grip), nullptr);
+            EXPECT_EQ(objects.find(grip)->payload, 11u);
+            EXPECT_EQ(Carried(restored, 1), 0u);
+            EXPECT_EQ(Left(restored), logs);
+        }
+    };
+    ASSERT_TRUE(game.SaveWorldState());
+    ASSERT_NO_FATAL_FAILURE(stop_without_saving());
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(check(7, true));
+
+    // Only the autosave has eight logs. Leave it as the recovery baseline.
+    ASSERT_NO_FATAL_FAILURE(Give(1, 8));
+    ASSERT_TRUE(host->Session()->StartAutosave());
+    Luminumbra::world::WorldStateSaveReport report;
+    ASSERT_EQ(host->Session()->CollectAutosave(report, true), true);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 9));
+    ASSERT_NO_FATAL_FAILURE(stop_without_saving());
+    ASSERT_NO_FATAL_FAILURE(InterruptSave());
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(check(8, true));
+
+    ASSERT_FALSE(host->Shutdown().save_failed);
+    host.reset();
+    config.avatar_count = 0;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(check(8, false));
+    ASSERT_FALSE(host->Shutdown().save_failed);
+}
 
 TEST_F(SessionPackTest, APlayerWhoReturnsHasThePackAlsoAfterASaveMeanwhile) {
     auto config = PackConfig();
@@ -844,12 +1041,36 @@ TEST_F(SessionWorldRunnerTest, RefusedShutdownKeepsTheLastCommittedWorld) {
     const auto log = output.str();
     EXPECT_NE(log.find("World save refused (cannot encode session membership)"), std::string::npos);
     EXPECT_EQ(log.find("World save refused"), log.rfind("World save refused"));
-    EXPECT_NE(log.find("kept the last committed save"), std::string::npos);
+    EXPECT_NE(log.find("shutdown save failed"), std::string::npos);
+    EXPECT_EQ(log.find("last committed save"), std::string::npos);
     host.reset();
 
     ASSERT_EQ(SavedMetadata(), committed);
     ASSERT_NO_FATAL_FAILURE(Host(config));
     EXPECT_NE(host->Session()->GetGroundObjects().find(id), nullptr);
+}
+
+TEST_F(SessionWorldRunnerTest, ShutdownReportsFailureWithAnInvalidSnapshot) {
+    auto config = Config();
+    config.avatar_count = 1;
+    ASSERT_NO_FATAL_FAILURE(Host(config));
+    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_TRUE(host->Session()->SaveWorldState());
+    const auto directory = host->Session()->GetWorldSaveDir();
+    {
+        std::ofstream index(Luminumbra::Persistence::snapshot_index_path(directory));
+        ASSERT_TRUE(index << "{}");
+    }
+    ASSERT_FALSE(Luminumbra::Persistence::WorldSaveService::validate_save(directory, nullptr));
+    std::ostringstream output;
+    const auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(output);
+    sink->set_pattern("%v");
+    Log::GetDispatcherSink()->Attach(sink);
+    const auto result = host->Shutdown();
+    Log::GetDispatcherSink()->Detach(sink);
+    EXPECT_TRUE(result.save_failed);
+    EXPECT_NE(output.str().find("shutdown save failed"), std::string::npos);
+    EXPECT_EQ(output.str().find("last committed save"), std::string::npos);
 }
 
 // The host process ends and another one opens the save. Its players come back as themselves.
@@ -908,6 +1129,14 @@ TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
     EXPECT_EQ(guest->hands()->items, carried.items);
     ASSERT_NO_FATAL_FAILURE(Steps(60));
     ExpectSameTraces(4);
+}
+
+TEST_F(SessionWorldRunnerTest, ReturningHostAdoptsInlineInventoryOnce) {
+    ASSERT_NO_FATAL_FAILURE(RestartWithInlineInventory(true));
+}
+
+TEST_F(SessionWorldRunnerTest, ReplacementHostAdoptsInlineInventoryOnce) {
+    ASSERT_NO_FATAL_FAILURE(RestartWithInlineInventory(false));
 }
 
 TEST_F(SessionWorldRunnerTest, LegacyInlineDropsCannotReplaceTheLiveGround) {

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <algorithm>
+#include <deque>
 #include <optional>
 #include <vector>
 
@@ -13,7 +15,11 @@ inline constexpr float kPickUpBeside = 0.6f; // from the line of sight
 
 // The ground item nearest to the line of sight, within reach of a stoop. The lower id wins a tie.
 [[nodiscard]] inline std::optional<world::GroundObject>
-ItemInSight(const world::GroundObjectStore& items, const Vec3& eye, const Vec3& front) {
+ItemInSight(const world::GroundObjectStore& items,
+            const Vec3& eye,
+            const Vec3& front,
+            const std::deque<world::GroundObject>* waiting = nullptr,
+            bool ground_available = true) {
     std::optional<world::GroundObject> found;
     float best = kPickUpBeside;
     const auto visit = [&](const world::GroundObject& item) {
@@ -30,6 +36,11 @@ ItemInSight(const world::GroundObjectStore& items, const Vec3& eye, const Vec3& 
     const auto centre = world::SessionActionAim(eye);
     if (!centre)
         return found;
+    if (waiting)
+        std::ranges::for_each(*waiting, visit);
+    // An ineligible ground item must not hide a drop at the same position.
+    if (!ground_available)
+        return found;
     constexpr std::int64_t kNear = 4000;
     std::vector<world::RegionKey> seen;
     for (const auto x : {-kNear, kNear}) {
@@ -45,6 +56,15 @@ ItemInSight(const world::GroundObjectStore& items, const Vec3& eye, const Vec3& 
         }
     }
     return found;
+}
+
+[[nodiscard]] inline std::optional<world::GroundObject>
+ItemInSight(const world::GameSession& session, const Vec3& eye, const Vec3& front) {
+    return ItemInSight(session.GetGroundObjects(),
+                       eye,
+                       front,
+                       &session.WaitingDrops(),
+                       session.GroundPickupRoom() != 0);
 }
 
 } // namespace Luminumbra::Client

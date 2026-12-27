@@ -35,8 +35,9 @@ enum class SessionRecordStatus : std::uint8_t {
 // Text for the metadata of the save. Empty when a part is larger than it can be.
 [[nodiscard]] std::string EncodeSessionRecord(const SessionRecord& record,
                                               const Net::SessionCredential& secret);
-// World admission has no host secret. It must still reject inline item custody.
-[[nodiscard]] bool AdmitSessionRecord(std::string_view text, std::string& error);
+// Only a host opening the whole roster will subsequently adopt inline items.
+[[nodiscard]] bool
+AdmitSessionRecord(std::string_view text, std::string& error, bool adopting_players = false);
 [[nodiscard]] SessionRecordStatus DecodeSessionRecord(std::string_view text,
                                                       const Net::SessionCredential& secret,
                                                       SessionRecord& record,

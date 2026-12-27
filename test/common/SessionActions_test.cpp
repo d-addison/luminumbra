@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 namespace {
 namespace Support = Luminumbra::TestSupport;
 namespace Comp = ::Luminumbra::Components;
@@ -818,6 +820,53 @@ TEST_F(SessionActionsTest, CustodyFullQueueMakesBoundedProgressWithoutBlockingDe
         });
         EXPECT_EQ(std::ranges::count(remaining, id) + held + (ground.find(id) != nullptr), 1);
     }
+}
+
+TEST_F(SessionActionsTest, WaitingDropsDrainEightPerTickInSavedOrder) {
+    auto& actions = const_cast<SessionActions&>(players.actions());
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    auto item = Support::Value(session->TakeGroundObject(Drop(Ground(101.0f, 102.0f))));
+    ASSERT_TRUE(Tick());
+    std::string bytes;
+    actions.Capture(bytes);
+    std::vector<std::uint64_t> ids{item.id};
+    for (std::size_t i = 0; i < SessionActions::kMaxWaiting; ++i) {
+        ASSERT_TRUE(ledger.allocate_persistent_id(item.id));
+        ids.push_back(item.id);
+    }
+    // The retry cursor can wrap, so sorting by id would change who gets room first.
+    std::rotate(ids.begin(), ids.begin() + 11, ids.end());
+    for (const auto id : ids) {
+        item.id = id;
+        SessionBytes::PutItem(bytes, item);
+    }
+    ASSERT_TRUE(actions.Restore(bytes));
+    const auto& ground = session->GetGroundObjects();
+    const auto before = ground.size();
+    constexpr std::size_t batch = 8;
+    for (std::size_t offset = 0; offset < ids.size(); offset += batch) {
+        ASSERT_TRUE(players.Apply(*session, avatars, Next()));
+        const auto end = std::min(ids.size(), offset + batch);
+        const auto events = session->CaptureGroundNotifications().events;
+        ASSERT_EQ(events.size(), end - offset);
+        for (std::size_t i = offset; i < end; ++i) {
+            const auto& event = events.at(i - offset);
+            EXPECT_EQ(event.topic, "ground.spawned");
+            EXPECT_TRUE(event.payload.starts_with(std::to_string(ids.at(i)) + ","));
+        }
+        ASSERT_EQ(ground.size(), before + end);
+        ASSERT_EQ(actions.WaitingDrops().size(), ids.size() - end);
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            EXPECT_EQ(ground.find(ids.at(i)) != nullptr, i < end) << i;
+            if (i >= end)
+                EXPECT_EQ(actions.WaitingDrops().at(i - end).id, ids.at(i));
+        }
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+        ASSERT_FALSE(session->GetRegionSchedulerFault());
+    }
+    EXPECT_TRUE(actions.WaitingDrops().empty());
+    ASSERT_TRUE(Tick());
+    EXPECT_EQ(ground.size(), before + ids.size());
 }
 
 TEST_F(SessionActionsTest, CustodyOrphanActionsCannotReplaceCheckpointPlayers) {
