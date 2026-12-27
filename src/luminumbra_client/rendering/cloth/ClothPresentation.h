@@ -40,6 +40,7 @@ struct Deformation {
     std::span<const Binding> bindings;
     std::span<const glm::vec3> deltas;
     std::uint32_t vertices = 0;
+    bool refitted = false;
 
     // Apply once to a fresh copy of the world-space skinned positions. The same buffer
     // can then serve every view. A skipped or rejected solve leaves the skin untouched.
@@ -54,6 +55,13 @@ public:
 
     // Add instances during residency setup. Layered surfaces can share an immutable skin.
     std::size_t add(SkinPtr skin);
+    // Retire one slot via swap-remove, immediately releasing its storage while preserving
+    // surviving instances. When moved_from is non-null, writes the previous index of the
+    // instance now occupying slot (equal to slot when removing the final slot).
+    bool remove(std::size_t slot, std::size_t* moved_from = nullptr) noexcept;
+    [[nodiscard]] std::size_t size() const noexcept {
+        return m_instances.size();
+    }
     [[nodiscard]] bool
     advance(Settings settings, std::span<const SkinFrame> frames, JobSystem* jobs = nullptr);
     // Views into this presentation are valid until the next advance.
@@ -65,6 +73,7 @@ public:
 private:
     struct Instance;
     std::vector<std::shared_ptr<Instance>> m_instances;
+    std::vector<std::size_t> m_active;
     std::size_t m_submitted = 0;
 };
 } // namespace Luminumbra::Rendering::Cloth

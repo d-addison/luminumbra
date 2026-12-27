@@ -9,10 +9,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <numbers>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <glm/geometric.hpp>
@@ -407,5 +409,359 @@ TEST_F(ClothSolver, InvalidFrameCannotPoisonTheNextSolve) {
     pose = Motion(p, 1);
     ASSERT_EQ(pose.step(solver), Result::Simulated);
     EXPECT_TRUE(std::isfinite(Peak(solver.positions())));
+}
+
+// Reusable minimal triangle pattern for isolated contact, floor, culling and recovery regressions.
+Pattern MinimalTriangle(float excursion,
+                        std::initializer_list<float> capsule_radii = {},
+                        std::uint32_t substeps = 1) {
+    Pattern p;
+    p.vertices = 3;
+    p.inertia = 1.0f;
+    p.teleport = 0.5f;
+    p.material.weight = 1.0f;
+    p.material.stretch = 0.0f;
+    p.material.compression = 0.0f;
+    p.material.damping = 0.0f;
+    p.material.recovery = 0.0f;
+    p.material.friction = 0.0f;
+    p.points = {
+        {{0, 0, 0}, excursion, 0}, {{0, 0.2f, 0}, excursion, 1}, {{0, 0, 0.2f}, excursion, 2}};
+    p.edges = {{0, 1}, {0, 2}, {1, 2}};
+    p.triangles = {{0, 1, 2}};
+    p.bindings = {{0, {0, 1, 2}, {1, 0, 0}}};
+    p.levels = {{20.0f, substeps, 0, true}};
+    for (const float radius : capsule_radii)
+        p.capsules.push_back({"a", "b", {}, {}, radius});
+    return p;
+}
+
+float SegmentDistanceToPoint(Vec point, Vec a, Vec b) {
+    const Vec axis = b - a;
+    const float len_sq = glm::dot(axis, axis);
+    const float t =
+        len_sq > 1e-18f ? std::clamp(glm::dot(point - a, axis) / len_sq, 0.0f, 1.0f) : 0.0f;
+    return glm::distance(point, a + axis * t);
+}
+
+TEST(ClothContacts, SweptSphereDoesNotTunnelThroughPoint) {
+    // 20 mm radius sphere sweeps from -30 mm to +30 mm across stationary point 0 in one substep.
+    Pattern p = MinimalTriangle(0.25f, {0.02f}, 1);
+    p.points[1].rest = {0, 0.25f, 0};
+    p.points[2].rest = {0, 0.25f, 0.25f};
+    p.pins = {{1, 1.0f}, {2, 1.0f}};
+    p.edges = {{1, 2}}; // Isolate point 0 from edge pull.
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+    Frame frame;
+    frame.gravity = {};
+
+    // Forward sweep (-X to +X): point 0 must finish on the +X side of the sphere.
+    {
+        Solver solver(asset);
+        const std::array start_body{Segment{{-0.03f, 0, 0}, {-0.03f, 0, 0}}};
+        const std::array end_body{Segment{{0.03f, 0, 0}, {0.03f, 0, 0}}};
+        ASSERT_EQ(solver.step(frame, skin, start_body), Result::Simulated);
+        ASSERT_EQ(solver.step(frame, skin, end_body), Result::Simulated);
+        const Vec finished = solver.positions()[0];
+        EXPECT_GE(finished.x, 0.03f + 0.02f - Solver::kContactTolerance);
+        EXPECT_GE(glm::distance(finished, Vec{0.03f, 0, 0}), 0.02f - Solver::kContactTolerance);
+    }
+
+    // Reverse sweep (+X to -X): point 0 must finish on the -X side of the sphere.
+    {
+        Solver solver(asset);
+        const std::array start_body{Segment{{0.03f, 0, 0}, {0.03f, 0, 0}}};
+        const std::array end_body{Segment{{-0.03f, 0, 0}, {-0.03f, 0, 0}}};
+        ASSERT_EQ(solver.step(frame, skin, start_body), Result::Simulated);
+        ASSERT_EQ(solver.step(frame, skin, end_body), Result::Simulated);
+        const Vec finished = solver.positions()[0];
+        EXPECT_LE(finished.x, -0.03f - 0.02f + Solver::kContactTolerance);
+        EXPECT_GE(glm::distance(finished, Vec{-0.03f, 0, 0}), 0.02f - Solver::kContactTolerance);
+    }
+
+    // Swept rotating capsule crossing a stationary point must also keep it on the swept side.
+    {
+        Solver solver(asset);
+        const std::array start_body{Segment{{0, -0.15f, 0}, {0, 0.15f, -0.08f}}};
+        const std::array end_body{Segment{{0, -0.15f, 0}, {0, 0.15f, 0.08f}}};
+        ASSERT_EQ(solver.step(frame, skin, start_body), Result::Simulated);
+        ASSERT_EQ(solver.step(frame, skin, end_body), Result::Simulated);
+        const Vec finished = solver.positions()[0];
+        EXPECT_GT(finished.z, 0.04f);
+        EXPECT_GE(SegmentDistanceToPoint(finished, end_body[0].a, end_body[0].b),
+                  0.02f - Solver::kContactTolerance);
+    }
+}
+
+TEST(ClothContacts, SweptSphereDoesNotTunnelThroughEdge) {
+    // Structural edge (0, 1) spans y = [-0.08, +0.08] at x = 0. Both endpoints stay well
+    // outside a 20 mm sphere sweeping along X from -30 mm to +30 mm in one substep.
+    Pattern p = MinimalTriangle(0.25f, {0.02f}, 1);
+    p.points[0].rest = {0, -0.08f, 0};
+    p.points[1].rest = {0, 0.08f, 0};
+    p.points[2].rest = {0, 0, 0.25f};
+    p.edges = {{0, 1}};
+    p.pins = {{2, 1.0f}};
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+    Frame frame;
+    frame.gravity = {};
+
+    // Swept crossing: edge midpoint must be carried onto the +X side of the sphere.
+    Solver solver(asset);
+    const std::array start_body{Segment{{-0.03f, 0, 0}, {-0.03f, 0, 0}}};
+    const std::array end_body{Segment{{0.03f, 0, 0}, {0.03f, 0, 0}}};
+    ASSERT_EQ(solver.step(frame, skin, start_body), Result::Simulated);
+    ASSERT_EQ(solver.step(frame, skin, end_body), Result::Simulated);
+    const Vec a = solver.positions()[0];
+    const Vec b = solver.positions()[1];
+    const Vec midpoint = 0.5f * (a + b);
+    EXPECT_GE(midpoint.x, 0.03f + 0.02f - Solver::kContactTolerance);
+    EXPECT_GE(SegmentDistanceToPoint({0.03f, 0, 0}, a, b), 0.02f - Solver::kContactTolerance);
+
+    // Static penetration: sphere centred directly on the edge midpoint must clear the edge.
+    Solver static_solver(asset);
+    const std::array overlap_body{Segment{{0.005f, 0, 0}, {0.005f, 0, 0}}};
+    ASSERT_EQ(static_solver.step(frame, skin, overlap_body), Result::Simulated);
+    EXPECT_GE(SegmentDistanceToPoint(
+                  {0.005f, 0, 0}, static_solver.positions()[0], static_solver.positions()[1]),
+              0.02f - Solver::kContactTolerance);
+}
+
+TEST(ClothContacts, OverlappingCapsulesResolveWithoutDeepPenetrationInBothOrders) {
+    // Two 100 mm spheres centred at +-60 mm on X overlap at the origin; 80 mm perpendicular
+    // displacement clears both. Verify both capsule orders and deterministic escape.
+    Pattern p = MinimalTriangle(0.25f, {0.10f, 0.10f}, 1);
+    p.points[1].rest = {0, 0.40f, 0};
+    p.points[2].rest = {0, 0.40f, 0.40f};
+    p.edges = {{1, 2}};
+    p.pins = {{1, 1.0f}, {2, 1.0f}};
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+
+    const Segment left{{-0.06f, 0, 0}, {-0.06f, 0, 0}};
+    const Segment right{{0.06f, 0, 0}, {0.06f, 0, 0}};
+    const std::array order_ab{left, right};
+    const std::array order_ba{right, left};
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+    Frame frame;
+    frame.gravity = {};
+
+    Solver solver_ab(asset), solver_ba(asset);
+    ASSERT_EQ(solver_ab.step(frame, skin, order_ab), Result::Simulated);
+    ASSERT_EQ(solver_ba.step(frame, skin, order_ba), Result::Simulated);
+
+    const Vec pos_ab = solver_ab.positions()[0];
+    const Vec pos_ba = solver_ba.positions()[0];
+    for (const Vec pos : {pos_ab, pos_ba}) {
+        EXPECT_GE(glm::distance(pos, left.a), 0.10f - Solver::kContactTolerance);
+        EXPECT_GE(glm::distance(pos, right.a), 0.10f - Solver::kContactTolerance);
+        EXPECT_NEAR(std::hypot(pos.y, pos.z), 0.08f, 1e-3f);
+    }
+    EXPECT_TRUE(Identical(solver_ab.positions(), solver_ba.positions()));
+
+    // Asymmetric start inside only one sphere whose naive push lands in the other must also clear.
+    std::array asymmetric_skin = skin;
+    asymmetric_skin[0] = {-0.05f, 0, 0};
+    Solver asym_ab(asset), asym_ba(asset);
+    ASSERT_EQ(asym_ab.step(frame, asymmetric_skin, order_ab), Result::Simulated);
+    ASSERT_EQ(asym_ba.step(frame, asymmetric_skin, order_ba), Result::Simulated);
+    for (const Vec pos : {asym_ab.positions()[0], asym_ba.positions()[0]}) {
+        EXPECT_GE(glm::distance(pos, left.a), 0.10f - Solver::kContactTolerance);
+        EXPECT_GE(glm::distance(pos, right.a), 0.10f - Solver::kContactTolerance);
+    }
+}
+
+TEST(ClothContacts, ReturningFromCullingRefitsWithoutArtificialVelocity) {
+    // Full inertia, 1 substep, 100 mm excursion and 300 mm hidden travel (< 500 mm teleport).
+    Pattern p = MinimalTriangle(0.10f, {}, 1);
+    p.material.air_drag = 1.0f;
+    p.pins = {{0, 1.0f}};
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+
+    Solver solver(asset);
+    Frame frame;
+    frame.gravity = {};
+    const std::array origin_skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+    ASSERT_EQ(solver.step(frame, origin_skin, {}), Result::Simulated);
+    EXPECT_TRUE(solver.refitted());
+
+    // Induce real motion before culling so velocities are nonzero.
+    frame.wind = {0, 0, 5.0f};
+    const std::array moved_skin{origin_skin[0] + Vec{0.02f, 0, 0},
+                                origin_skin[1] + Vec{0.02f, 0, 0},
+                                origin_skin[2] + Vec{0.02f, 0, 0}};
+    ASSERT_EQ(solver.step(frame, moved_skin, {}), Result::Simulated);
+    EXPECT_FALSE(solver.refitted());
+    ASSERT_GT(Peak(solver.velocities()), 0.0f);
+    const std::vector<Vec> frozen_pos(solver.positions().begin(), solver.positions().end());
+    const std::vector<Vec> frozen_vel(solver.velocities().begin(), solver.velocities().end());
+
+    // Freeze without an intervening out-of-range Skinned step.
+    frame.visible = false;
+    ASSERT_EQ(solver.step(frame, {}, {}), Result::Frozen);
+    EXPECT_FALSE(solver.refitted());
+    EXPECT_TRUE(Identical(frozen_pos, solver.positions()));
+    EXPECT_TRUE(Identical(frozen_vel, solver.velocities()));
+
+    // Return visible 300 mm away (below the 500 mm teleport threshold).
+    frame.visible = true;
+    frame.wind = {};
+    const std::array reentry_skin{moved_skin[0] + Vec{0.30f, 0, 0},
+                                  moved_skin[1] + Vec{0.30f, 0, 0},
+                                  moved_skin[2] + Vec{0.30f, 0, 0}};
+    ASSERT_EQ(solver.step(frame, reentry_skin, {}), Result::Simulated);
+    EXPECT_TRUE(solver.refitted());
+    EXPECT_EQ(Peak(solver.velocities()), 0.0f);
+
+    Solver fresh(asset);
+    ASSERT_EQ(fresh.step(frame, reentry_skin, {}), Result::Simulated);
+    EXPECT_TRUE(Identical(solver.positions(), fresh.positions()));
+
+    // The following normal tick resumes simulation without refitting.
+    ASSERT_EQ(solver.step(frame, reentry_skin, {}), Result::Simulated);
+    EXPECT_FALSE(solver.refitted());
+}
+
+TEST(ClothContacts, FloorClearanceWinsOverExcursionClampWhenFeasible) {
+    // Target 60 mm below ground, 100 mm excursion and 100 mm lateral displacement.
+    // Both floor (y >= 0) and excursion (|x - target| <= 0.10) hold simultaneously with
+    // lateral radius sqrt(0.10^2 - 0.06^2) = 0.08 m.
+    Pattern p = MinimalTriangle(0.10f, {}, 1);
+    p.points[0].rest = {0, -0.06f, 0};
+    p.points[1].rest = {0, 0.30f, 0};
+    p.points[2].rest = {0, 0.30f, 0.30f};
+    p.edges = {{1, 2}};
+    p.pins = {{1, 1.0f}, {2, 1.0f}};
+    p.material.air_drag = 1.0f;
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+
+    const std::array skin{p.points[0].rest, p.points[1].rest, p.points[2].rest};
+    Frame frame;
+    frame.gravity = {};
+    frame.floor = 0.0f;
+    // Drive point 0 laterally past 100 mm in one substep (h = 1/60, drag = 1 -> wind = 400 m/s
+    // moves ~0.109 m in +X).
+    frame.wind = {400.0f, 0, 0};
+
+    Solver solver(asset);
+    ASSERT_EQ(solver.step(frame, skin, {}), Result::Simulated);
+    const Vec pos = solver.positions()[0];
+    EXPECT_GE(pos.y, -1e-6f);
+    EXPECT_LE(glm::distance(pos, skin[0]), 0.10f + 1e-6f);
+    EXPECT_NEAR(pos.x, 0.08f, 1e-4f);
+
+    // Exact boundary: target 100 mm below ground with 100 mm excursion must still reach y = 0.
+    std::array boundary_skin = skin;
+    boundary_skin[0] = {0, -0.10f, 0};
+    Solver boundary(asset);
+    ASSERT_EQ(boundary.step(frame, boundary_skin, {}), Result::Simulated);
+    EXPECT_GE(boundary.positions()[0].y, -1e-6f);
+    EXPECT_LE(glm::distance(boundary.positions()[0], boundary_skin[0]), 0.10f + 1e-6f);
+    EXPECT_NEAR(boundary.positions()[0].x, 0.0f, 1e-4f);
+}
+
+TEST(ClothContacts, CoincidentStructuralLinksRecoverDeterministically) {
+    // Nonzero-rest structural edge whose skinned endpoints coincide on a refit must recover
+    // deterministically under equal (zero) forces when excursion allows.
+    Pattern p = MinimalTriangle(0.30f, {}, 1);
+    p.points[0].rest = {-0.10f, 0, 0};
+    p.points[1].rest = {0.10f, 0, 0};
+    p.points[2].rest = {0, 0.25f, 0};
+    p.edges = {{0, 1}};
+    p.pins = {{2, 1.0f}};
+    p.material.compression = 0.0f;
+    std::string error;
+    const auto asset = Asset::Create(p, error);
+    ASSERT_TRUE(asset) << error;
+
+    const std::array coincident_skin{Vec{0, 0, 0}, Vec{0, 0, 0}, Vec{0, 0.25f, 0}};
+    Frame frame;
+    frame.gravity = {};
+
+    Solver first(asset), second(asset);
+    ASSERT_EQ(first.step(frame, coincident_skin, {}), Result::Simulated);
+    ASSERT_EQ(second.step(frame, coincident_skin, {}), Result::Simulated);
+    EXPECT_TRUE(Identical(first.positions(), second.positions()));
+    EXPECT_NEAR(glm::distance(first.positions()[0], first.positions()[1]), 0.20f, 1e-4f);
+
+    // When a link collapses during motion after being oriented along Z (90 degrees from rest X),
+    // recovery must follow the previous nonzero direction (Z), not snap back to rest X.
+    // Pin point 0 and move it onto stationary free point 1 with full inertia so x[0] == x[1]
+    // right before projection while m_start[0] - m_start[1] points along Z.
+    Pattern collapse_pattern = p;
+    collapse_pattern.pins = {{0, 1.0f}, {2, 1.0f}};
+    const auto collapse_asset = Asset::Create(collapse_pattern, error);
+    ASSERT_TRUE(collapse_asset) << error;
+    Solver collapse(collapse_asset);
+    const std::array z_skin{Vec{0, 0, 0}, Vec{0, 0, 0.20f}, Vec{0, 0.25f, 0}};
+    const std::array merged_skin{Vec{0, 0, 0.20f}, Vec{0, 0, 0.20f}, Vec{0, 0.25f, 0.20f}};
+    ASSERT_EQ(collapse.step(frame, z_skin, {}), Result::Simulated);
+    ASSERT_EQ(collapse.step(frame, merged_skin, {}), Result::Simulated);
+    const Vec recovered = collapse.positions()[1] - collapse.positions()[0];
+    EXPECT_NEAR(glm::length(recovered), 0.20f, 1e-4f);
+    EXPECT_GT(recovered.z, 0.199f);
+    EXPECT_LT(std::abs(recovered.x), 1e-4f);
+}
+
+TEST_F(ClothSolver, FixedTickAccumulatorMatchesAcrossUnevenRenderRates) {
+    const auto& p = asset->data();
+    const auto run_schedule = [&](std::span<const double> intervals) {
+        Solver solver(asset);
+        Accumulator clock;
+        int tick = 0;
+        for (const double dt : intervals) {
+            const auto due = clock.consume(dt);
+            for (std::uint32_t k = 0; k < due; ++k) {
+                ++tick;
+                const Motion pose(p, tick);
+                EXPECT_EQ(pose.step(solver), Result::Simulated);
+            }
+        }
+        return std::pair{tick,
+                         std::vector<Vec>(solver.positions().begin(), solver.positions().end())};
+    };
+
+    const std::vector<double> rate_60(60, 1.0 / 60.0);
+    const std::vector<double> rate_30(30, 1.0 / 30.0);
+    const std::vector<double> rate_120(120, 1.0 / 120.0);
+    std::vector<double> uneven;
+    for (int i = 0; i < 10; ++i) {
+        for (const double dt : {0.004, 0.029, 0.011, 0.036, 0.020})
+            uneven.push_back(dt);
+    }
+
+    const auto [ticks_60, pos_60] = run_schedule(rate_60);
+    const auto [ticks_30, pos_30] = run_schedule(rate_30);
+    const auto [ticks_120, pos_120] = run_schedule(rate_120);
+    const auto [ticks_uneven, pos_uneven] = run_schedule(uneven);
+
+    ASSERT_EQ(ticks_60, 60);
+    EXPECT_EQ(ticks_30, 60);
+    EXPECT_EQ(ticks_120, 60);
+    EXPECT_EQ(ticks_uneven, 60);
+    EXPECT_TRUE(Identical(pos_60, pos_30));
+    EXPECT_TRUE(Identical(pos_60, pos_120));
+    EXPECT_TRUE(Identical(pos_60, pos_uneven));
+
+    Accumulator guard;
+    EXPECT_EQ(guard.consume(std::numeric_limits<double>::quiet_NaN()), 0u);
+    EXPECT_EQ(guard.consume(-0.05), 0u);
+    EXPECT_EQ(guard.consume(0.005), 0u);
+    EXPECT_GT(guard.remainder(), 0.0);
+    EXPECT_EQ(guard.consume(5.0), Accumulator::kMaxTicks);
+    EXPECT_EQ(guard.remainder(), 0.0);
 }
 } // namespace

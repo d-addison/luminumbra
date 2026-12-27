@@ -174,8 +174,22 @@ struct Presentation::Instance {
 std::size_t Presentation::add(SkinPtr skin) {
     if (!skin)
         throw std::invalid_argument("cloth presentation requires a bound skin");
-    m_instances.push_back(std::make_shared<Instance>(std::move(skin)));
+    auto instance = std::make_shared<Instance>(std::move(skin));
+    m_active.reserve(m_instances.size() + 1);
+    m_instances.push_back(std::move(instance));
     return m_instances.size() - 1;
+}
+
+bool Presentation::remove(std::size_t slot, std::size_t* moved_from) noexcept {
+    if (slot >= m_instances.size())
+        return false;
+    const std::size_t last = m_instances.size() - 1;
+    if (slot != last)
+        m_instances[slot] = std::move(m_instances[last]);
+    m_instances.pop_back();
+    if (moved_from)
+        *moved_from = last;
+    return true;
 }
 
 bool Presentation::advance(Settings settings, std::span<const SkinFrame> frames, JobSystem* jobs) {
@@ -185,22 +199,29 @@ bool Presentation::advance(Settings settings, std::span<const SkinFrame> frames,
             task->result = settings.enabled ? Result::Invalid : Result::Skinned;
         return !settings.enabled;
     }
-    const bool parallel = jobs && frames.size() > 1 && !JobSystem::is_worker_thread();
+    m_active.clear();
     for (std::size_t i = 0; i < frames.size(); ++i) {
         const auto& task = m_instances[i];
         auto frame = frames[i].frame;
-        frame.teleport |= task->result == Result::Skinned || task->result == Result::Invalid;
+        frame.teleport |= task->result == Result::Skinned || task->result == Result::Invalid ||
+                          task->result == Result::Frozen;
         if (!frame.visible || !task->skin->asset->level(frame.distance)) {
             task->result = task->solver.step(frame, {}, {});
             continue;
         }
         task->input = frames[i];
         task->input.frame = frame;
-        // Stay below the pool's initial lane capacity. A busy or stopped pool falls back
-        // to the caller. Never wait on a worker or allocate a batch completion handle.
-        if (parallel && i + 1 < frames.size()) {
+        m_active.push_back(i);
+    }
+    const bool parallel = jobs && m_active.size() > 1 && !JobSystem::is_worker_thread();
+    for (std::size_t k = 0; k < m_active.size(); ++k) {
+        const auto& task = m_instances[m_active[k]];
+        // Keep at least the final active garment on the caller, and dispatch only when
+        // an idle worker can pick up the task immediately without queueing behind
+        // unrelated jobs. Never wait on a worker or allocate a batch completion handle.
+        if (parallel && k + 1 < m_active.size()) {
             task->done.store(false, std::memory_order_relaxed);
-            if (jobs->try_dispatch(Instance::Run, task, 128)) {
+            if (jobs->try_dispatch_available(Instance::Run, task, JobPriority::High)) {
                 ++m_submitted;
                 continue;
             }
@@ -220,12 +241,12 @@ bool Presentation::advance(Settings settings, std::span<const SkinFrame> frames,
 
 Deformation Presentation::output(std::size_t slot) const noexcept {
     if (slot >= m_instances.size())
-        return {Result::Invalid, {}, {}, 0};
+        return {Result::Invalid, {}, {}, 0, false};
     const auto& task = *m_instances[slot];
     if (task.result != Result::Simulated)
-        return {task.result, {}, {}, 0};
+        return {task.result, {}, {}, 0, false};
     const auto& asset = task.skin->asset->data();
-    return {task.result, asset.bindings, task.deltas, asset.vertices};
+    return {task.result, asset.bindings, task.deltas, asset.vertices, task.solver.refitted()};
 }
 
 bool Deformation::apply(std::span<glm::vec3> positions) const noexcept {
