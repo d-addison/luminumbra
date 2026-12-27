@@ -309,6 +309,7 @@ bool ShadowLayers::valid_loads(const RenderResourceRegistry& registry) const {
                        desc->height != resolution)) {
         return false;
     }
+    bool needsBackground = false;
     for (std::size_t i = 0; i < layers.size(); ++i) {
         const auto& layer = layers[i];
         if (layer.caster && !layer.depth) {
@@ -317,12 +318,17 @@ bool ShadowLayers::valid_loads(const RenderResourceRegistry& registry) const {
         if (layer.load == ShadowLoad::Clear) {
             continue;
         }
-        if (layers.size() != ShadowMap::CASCADE_COUNT || !layer.depth ||
-            (layer.load != ShadowLoad::Keep && (!desc || i >= desc->layers))) {
+        if (layers.size() != ShadowMap::CASCADE_COUNT || !layer.depth) {
             return false;
         }
+        if (layer.load != ShadowLoad::Keep) {
+            if (!desc || i >= desc->layers) {
+                return false;
+            }
+            needsBackground = true;
+        }
     }
-    return true;
+    return !background || needsBackground;
 }
 
 bool init_shadow_map(RenderResourceRegistry& registry, ShadowMap& map) {

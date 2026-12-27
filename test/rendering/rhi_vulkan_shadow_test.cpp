@@ -258,6 +258,7 @@ TEST_F(RhiVulkanPass, BushShadowBackgroundLifetime) {
         input.terrain_revision.reset();
         for (int frame = 1; frame < 120; ++frame) {
             ASSERT_EQ(render(true), unused);
+            EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
         }
         EXPECT_FALSE(render(true));
         EXPECT_EQ(detail.shadow_cascades[0].submitted_triangles, 1u);
@@ -397,10 +398,43 @@ TEST_F(RhiVulkanShadow, MatchesBushDepthCutoutWindAndRemoval) {
     ASSERT_EQ(restored.size(), occluded.size());
     EXPECT_LT(red(restored, 1, 20), .5f);
 
-    // Let layer one refresh with both present, then remove both during the skip.
+    // Refresh layer one with a settled bush and glass, then restore layer one while
+    // a second bush updates cascade zero on a skipped frame (updateBushes == true).
     input.light_space_matrices[1] = retained;
     moveBush(0.f);
+    for (int settle = 0; settle < 4; ++settle) {
+        context.time_seconds += .04f;
+        render();
+    }
+    ASSERT_GT(covered(1), 0u);
+    const auto beforeSplitTint = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(beforeSplitTint.size(), occluded.size());
+    ASSERT_EQ(red(beforeSplitTint, 1, 14), 1.f);
+    const auto savedCascade0 = input.light_space_matrices[0];
+    const auto nearOnly = entities.create();
+    entities.emplace<Luminumbra::Components::TransformComponent>(nearOnly).position = {8.f, 0, 0};
+    entities.emplace<Luminumbra::Components::StaticMeshComponent>(nearOnly).meshPath =
+        "procgen://bush_0";
+    input.light_space_matrices[0][3].x = -8.f;
+    input.light_space_matrices[1][3].x = 4.f;
+    moveBush(-8.f);
+    context.time_seconds += .04f;
+    const auto beforeSplitRestore = compared();
     render();
+    EXPECT_EQ(compared(), beforeSplitRestore + 2);
+    EXPECT_EQ(pass.shadow_map().light_space_matrices[1], retained);
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_EQ(covered(1), 0u);
+    const auto splitRestored = gl_values(pass.shadow_map().targets.tint);
+    ASSERT_EQ(splitRestored.size(), occluded.size());
+    EXPECT_LT(red(splitRestored, 1, 14), .5f);
+    entities.destroy(nearOnly);
+    input.light_space_matrices[0] = savedCascade0;
+
+    // Re-enter layer one with both present, then remove both during the skip.
+    input.light_space_matrices[1] = retained;
+    moveBush(0.f);
+    context.time_seconds += .04f;
     render();
     ASSERT_GT(covered(1), 0u);
     ASSERT_TRUE(tinted());
@@ -780,6 +814,43 @@ TEST_F(RhiVulkanShadow, RefusesPanesWithoutATintLayerBeforeDrawingDepth) {
     lockstep(run);
     EXPECT_EQ(submissions, 2); // Once per backend.
     EXPECT_TRUE(tinted());
+}
+
+TEST_F(RhiVulkanShadow, RefusesUnusedBackgroundBeforeDrawingDepth) {
+    frame();
+    const auto background = Rhi::create_shadow_background(registry, side, kTreeCasterCascades);
+    ASSERT_TRUE(background);
+    Rhi::ShadowParameters parameters;
+    int submissions = 0;
+    const auto submit = [&](int) {
+        ++submissions;
+    };
+    Rhi::ShadowDraw draw{.resources = registry,
+                         .targets = pass.shadow_map().targets,
+                         .resolution = side,
+                         .caller = Rhi::RasterState::QueryExternal(),
+                         .terrain = pass.shader()->handle(),
+                         .parameters = parameters,
+                         .matrices = input.light_space_matrices,
+                         .layers = {},
+                         .submit_terrain = Rhi::ShadowSubmit(submit),
+                         .submit_caster = Rhi::ShadowSubmit(submit),
+                         .background = background};
+    draw.layers[0].depth = true;
+    const auto run = [&] {
+        EXPECT_EQ(Rhi::current_device().graphics().draw_shadow(draw), expect_accepted);
+    };
+    expect_accepted = false;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    draw.layers[0].load = Rhi::ShadowLoad::Keep;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    draw.layers[0].load = Rhi::ShadowLoad::Save;
+    expect_accepted = true;
+    lockstep(run);
+    EXPECT_EQ(submissions, 0);
+    EXPECT_TRUE(registry.release(background));
 }
 
 TEST_F(RhiVulkanShadow, RefusesTheSameBrokenCasters) {

@@ -274,13 +274,4 @@ TEST(ShadowCascadeSchedule, StaleCascadesKeepTheMatrixTheyWereRenderedWith) {
     }
 }
 
-TEST(ShadowCascadeSchedule, CaptureOverridesASkippedLayerOnTheSameFrameThenResumesRotation) {
-    auto schedule = Warm(kLow);
-    auto frame = At(101);
-    ASSERT_EQ(Plan(schedule, frame), (Mask{true, true, false, false}));
-    frame.force_full_refresh = true;
-    EXPECT_EQ(Plan(schedule, frame), kAll);
-    EXPECT_EQ(Plan(schedule, At(102)), (Mask{true, false, true, false}));
-}
-
 } // namespace
