@@ -1,0 +1,327 @@
+{
+  "version": 1,
+  "id": "base",
+  "focus": "Preserve the approved proportions, materials, motion and joins.",
+  "criteria": [
+    "outline",
+    "form",
+    "material",
+    "wear",
+    "light",
+    "contact"
+  ],
+  "sample": "image/png",
+  "steps": [
+    {
+      "id": "gather",
+      "depends_on": [],
+      "inputs": [
+        "sources"
+      ],
+      "outputs": {
+        "context": "receipt"
+      },
+      "check": "Find existing work and record keep, reuse, change or missing with reasons.",
+      "approve": "tool",
+      "feedback": "gather"
+    },
+    {
+      "id": "look",
+      "depends_on": [
+        "gather"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "look": "sample"
+      },
+      "check": "Agree the whole reference, scale, construction and budget with the owner.",
+      "approve": "owner",
+      "feedback": "gather"
+    },
+    {
+      "id": "split",
+      "depends_on": [
+        "look"
+      ],
+      "inputs": [
+        "look"
+      ],
+      "outputs": {
+        "parts": "application/json"
+      },
+      "check": "Define individually reviewable parts, shared variants, joins and budgets.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "target",
+      "depends_on": [
+        "split"
+      ],
+      "inputs": [
+        "look",
+        "parts"
+      ],
+      "outputs": {
+        "target": "sample"
+      },
+      "check": "Approve an isolated reference for this part faithful to the agreed whole.",
+      "approve": "owner",
+      "feedback": "split",
+      "scope": "part"
+    },
+    {
+      "id": "build",
+      "depends_on": [
+        "target"
+      ],
+      "inputs": [
+        "target",
+        "parts"
+      ],
+      "outputs": {
+        "component": "application/octet-stream",
+        "preview": "sample"
+      },
+      "check": "Deliver a reusable component and matching view from the delivered asset.",
+      "approve": "tool",
+      "feedback": "target",
+      "scope": "part"
+    },
+    {
+      "id": "judge",
+      "depends_on": [
+        "build"
+      ],
+      "inputs": [
+        "target",
+        "component",
+        "preview"
+      ],
+      "outputs": {
+        "review": "receipt"
+      },
+      "check": "Compare this part with its target. Every criterion must reach eight.",
+      "approve": "independent",
+      "feedback": "build",
+      "scope": "part"
+    },
+    {
+      "id": "assemble",
+      "depends_on": [
+        "judge"
+      ],
+      "inputs": [
+        "look",
+        "parts",
+        "component",
+        "review"
+      ],
+      "outputs": {
+        "assembly": "application/octet-stream",
+        "view": "sample"
+      },
+      "check": "Assemble all passing parts. Check joins, layers, proportions and contact.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "judge_assembly",
+      "depends_on": [
+        "assemble"
+      ],
+      "inputs": [
+        "look",
+        "assembly",
+        "view"
+      ],
+      "outputs": {
+        "verdict": "receipt"
+      },
+      "check": "Compare the whole with the approved reference. Every criterion must reach eight.",
+      "approve": "independent",
+      "feedback": "assemble"
+    },
+    {
+      "id": "budgets",
+      "depends_on": [
+        "judge_assembly"
+      ],
+      "inputs": [
+        "assembly",
+        "verdict"
+      ],
+      "outputs": {
+        "budgets_report": "application/json"
+      },
+      "check": "Measure all levels of detail and enforce combined budgets.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "motion",
+      "depends_on": [
+        "budgets"
+      ],
+      "inputs": [
+        "assembly",
+        "budgets_report"
+      ],
+      "outputs": {
+        "motion_report": "application/json"
+      },
+      "check": "Verify collision, mechanism travel, hand contacts, sockets and animation timing.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "sound",
+      "depends_on": [
+        "motion"
+      ],
+      "inputs": [
+        "assembly",
+        "motion_report"
+      ],
+      "outputs": {
+        "sound_report": "application/json"
+      },
+      "check": "Listen to real and designed layers bound to named mechanism events.",
+      "approve": "independent",
+      "feedback": "look"
+    },
+    {
+      "id": "wear",
+      "depends_on": [
+        "sound"
+      ],
+      "inputs": [
+        "assembly",
+        "sound_report"
+      ],
+      "outputs": {
+        "wear_report": "application/json"
+      },
+      "check": "Show fresh, worn, broken and repaired states through repair.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "controller",
+      "depends_on": [
+        "wear"
+      ],
+      "inputs": [
+        "assembly",
+        "wear_report"
+      ],
+      "outputs": {
+        "controller_report": "application/json"
+      },
+      "check": "Check controller rumble, resistance and response at contact.",
+      "approve": "independent",
+      "feedback": "look"
+    },
+    {
+      "id": "reaction",
+      "depends_on": [
+        "controller"
+      ],
+      "inputs": [
+        "assembly",
+        "controller_report"
+      ],
+      "outputs": {
+        "reaction_report": "application/json"
+      },
+      "check": "Demonstrate surface effects and nearby world reactions.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "hands",
+      "depends_on": [
+        "reaction"
+      ],
+      "inputs": [
+        "assembly",
+        "reaction_report"
+      ],
+      "outputs": {
+        "hands_report": "application/json"
+      },
+      "check": "Show idle, inspect, handover, cold, rain, fatigue and injury.",
+      "approve": "independent",
+      "feedback": "look"
+    },
+    {
+      "id": "first_use",
+      "depends_on": [
+        "hands"
+      ],
+      "inputs": [
+        "assembly",
+        "hands_report"
+      ],
+      "outputs": {
+        "first_use_report": "application/json"
+      },
+      "check": "Demonstrate visible controls, hints, first use, normal pace and early cancel.",
+      "approve": "independent",
+      "feedback": "look"
+    },
+    {
+      "id": "integrate",
+      "depends_on": [
+        "first_use"
+      ],
+      "inputs": [
+        "assembly",
+        "first_use_report"
+      ],
+      "outputs": {
+        "binding": "application/json",
+        "capture": "sample"
+      },
+      "check": "Load the delivered asset and demonstrate it in game.",
+      "approve": "tool",
+      "feedback": "look"
+    },
+    {
+      "id": "compare",
+      "depends_on": [
+        "integrate"
+      ],
+      "inputs": [
+        "look",
+        "binding",
+        "capture"
+      ],
+      "outputs": {
+        "comparison": "image/png"
+      },
+      "check": "Review an in-game capture beside the target at matched framing and light.",
+      "approve": "independent",
+      "feedback": "look"
+    },
+    {
+      "id": "accept",
+      "depends_on": [
+        "compare"
+      ],
+      "inputs": [
+        "look",
+        "capture",
+        "comparison"
+      ],
+      "outputs": {
+        "acceptance": "receipt"
+      },
+      "check": "Obtain owner acceptance of the reviewed comparison with all findings settled.",
+      "approve": "owner",
+      "feedback": "look"
+    }
+  ]
+}

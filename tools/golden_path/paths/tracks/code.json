@@ -1,0 +1,1045 @@
+{
+  "version": 2,
+  "id": "code",
+  "needs": "profile",
+  "joins": "save",
+  "steps": [
+    {
+      "id": "stack",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "stack": "application/json"
+      },
+      "check": "List languages with version and dialect, compilers, build presets, libraries with exact versions and platforms, from the project files.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "api_map",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "api_map": "application/json"
+      },
+      "check": "Map the public types and functions with signatures, ownership, thread rules and callers, from headers and the code graph.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "library_docs",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "library_docs": "application/json"
+      },
+      "check": "Read the documentation of the installed version; search the web only when the local documents lack the answer.",
+      "approve": "tool",
+      "feedback": "gather",
+      "when": "The code uses a library whose version matters.",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "conventions",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "conventions": "application/json"
+      },
+      "check": "Take naming, errors, logging, layout and test style from neighbouring files, with the formatter and lint settings.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "tools",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "tools": "application/json"
+      },
+      "check": "List the build, test, lint, sanitizer, profiler and generator commands with their real duration and memory use.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "history",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "history": "application/json"
+      },
+      "check": "List earlier attempts, reverted changes, known failures, flaky tests and decisions.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "danger_map",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "danger_map": "application/json"
+      },
+      "check": "Mark saves, network formats, generated files, pinned hashes, security borders and hot paths.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "baseline",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "context"
+      ],
+      "outputs": {
+        "baseline": "application/json"
+      },
+      "check": "Record which tests already fail and the current speed, before any change.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "behaviour",
+      "depends_on": [
+        "stack",
+        "api_map",
+        "library_docs",
+        "conventions",
+        "tools",
+        "history",
+        "danger_map",
+        "baseline"
+      ],
+      "inputs": [
+        "stack",
+        "api_map",
+        "library_docs",
+        "conventions",
+        "tools",
+        "history",
+        "danger_map",
+        "baseline"
+      ],
+      "outputs": {
+        "behaviour": "application/json"
+      },
+      "check": "Write the behaviour contract: inputs, outputs, errors, limits, examples and counterexamples. Every requirement gets an id which stays visible in design, test, code and evidence.",
+      "approve": "tool",
+      "feedback": "gather",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "unchanged",
+      "depends_on": [
+        "behaviour"
+      ],
+      "inputs": [
+        "behaviour"
+      ],
+      "outputs": {
+        "unchanged": "application/json"
+      },
+      "check": "State what must not change.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "states",
+      "depends_on": [
+        "behaviour"
+      ],
+      "inputs": [
+        "behaviour"
+      ],
+      "outputs": {
+        "states": "application/json"
+      },
+      "check": "Write the state machine, with the allowed transitions.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "when": "The code has states.",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "concurrency",
+      "depends_on": [
+        "behaviour"
+      ],
+      "inputs": [
+        "behaviour"
+      ],
+      "outputs": {
+        "concurrency": "application/json"
+      },
+      "check": "State threads, ownership and lifetime.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "when": "The code runs on more than one thread or owns shared data.",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "versions",
+      "depends_on": [
+        "behaviour"
+      ],
+      "inputs": [
+        "behaviour"
+      ],
+      "outputs": {
+        "versions": "application/json"
+      },
+      "check": "State data and network versions, how old data upgrades and what is refused.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "when": "The code reads or writes saved or sent data.",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "security",
+      "depends_on": [
+        "behaviour"
+      ],
+      "inputs": [
+        "behaviour"
+      ],
+      "outputs": {
+        "security": "application/json"
+      },
+      "check": "State untrusted input, limits and permissions.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "code_budgets",
+      "depends_on": [
+        "behaviour"
+      ],
+      "inputs": [
+        "behaviour"
+      ],
+      "outputs": {
+        "code_budgets": "application/json"
+      },
+      "check": "State the time, memory and size budgets.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "acceptance",
+      "depends_on": [
+        "behaviour",
+        "unchanged",
+        "states",
+        "concurrency",
+        "versions",
+        "security",
+        "code_budgets"
+      ],
+      "inputs": [
+        "behaviour",
+        "unchanged",
+        "states",
+        "concurrency",
+        "versions",
+        "security",
+        "code_budgets"
+      ],
+      "outputs": {
+        "acceptance_map": "application/json"
+      },
+      "check": "Map every sentence of the request to a test or a named human check. Each requirement has an id.",
+      "approve": "tool",
+      "feedback": "behaviour",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "reuse",
+      "depends_on": [
+        "acceptance"
+      ],
+      "inputs": [
+        "acceptance_map"
+      ],
+      "outputs": {
+        "reuse": "application/json"
+      },
+      "check": "List what can be reused. A new system needs a reason.",
+      "approve": "tool",
+      "feedback": "acceptance",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "design",
+      "depends_on": [
+        "reuse"
+      ],
+      "inputs": [
+        "reuse"
+      ],
+      "outputs": {
+        "design": "application/json"
+      },
+      "check": "Write one design: modules, data flow, public interface with exact signatures, ownership, threads and failure cases.",
+      "approve": "tool",
+      "feedback": "reuse",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "claims",
+      "depends_on": [
+        "design"
+      ],
+      "inputs": [
+        "design"
+      ],
+      "outputs": {
+        "claims": "application/json"
+      },
+      "check": "Name the two or three claims the design depends on and prove each from code, documents or an experiment.",
+      "approve": "tool",
+      "feedback": "design",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "design_check",
+      "depends_on": [
+        "claims"
+      ],
+      "inputs": [
+        "claims"
+      ],
+      "outputs": {
+        "design_check": "application/json"
+      },
+      "check": "Check by tool that every named symbol exists, every call matches its signature, no forbidden dependency is used and no generated file is edited by hand.",
+      "approve": "tool",
+      "feedback": "design",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "attack",
+      "depends_on": [
+        "design_check"
+      ],
+      "inputs": [
+        "design",
+        "design_check"
+      ],
+      "outputs": {
+        "attack": "application/json"
+      },
+      "check": "Attack the design from outside: how does it fail, what is missing, what is simpler? Each finding has a place and a severity.",
+      "approve": "independent",
+      "feedback": "design"
+    },
+    {
+      "id": "design_fix",
+      "depends_on": [
+        "attack"
+      ],
+      "inputs": [
+        "design",
+        "attack"
+      ],
+      "outputs": {
+        "design_fix": "application/json"
+      },
+      "check": "Correct the design until no serious finding is open.",
+      "approve": "tool",
+      "feedback": "design"
+    },
+    {
+      "id": "experiment",
+      "depends_on": [
+        "design_fix"
+      ],
+      "inputs": [
+        "design_fix"
+      ],
+      "outputs": {
+        "experiment": "application/json"
+      },
+      "check": "Run the smallest experiment for the least certain claim.",
+      "approve": "tool",
+      "feedback": "design",
+      "when": "A claim of the design is unproven."
+    },
+    {
+      "id": "experiment_result",
+      "depends_on": [
+        "experiment"
+      ],
+      "inputs": [
+        "experiment"
+      ],
+      "outputs": {
+        "experiment_result": "application/json"
+      },
+      "check": "Record the measured answer.",
+      "approve": "tool",
+      "feedback": "experiment",
+      "when": "A claim of the design is unproven."
+    },
+    {
+      "id": "experiment_removed",
+      "depends_on": [
+        "experiment_result"
+      ],
+      "inputs": [
+        "experiment_result"
+      ],
+      "outputs": {
+        "experiment_removed": "application/json"
+      },
+      "check": "Delete the experiment; only the knowledge remains.",
+      "approve": "tool",
+      "feedback": "experiment",
+      "when": "A claim of the design is unproven."
+    },
+    {
+      "id": "slices",
+      "depends_on": [
+        "design_fix",
+        "experiment_removed"
+      ],
+      "inputs": [
+        "design",
+        "design_fix",
+        "experiment_removed"
+      ],
+      "outputs": {
+        "slices": "application/json"
+      },
+      "check": "Cut the work into small changes which each compile, can be tested alone and can be undone. Each slice has an id and the files only it may touch.",
+      "approve": "tool",
+      "feedback": "design",
+      "program": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "order",
+      "depends_on": [
+        "slices"
+      ],
+      "inputs": [
+        "slices"
+      ],
+      "outputs": {
+        "order": "application/json"
+      },
+      "check": "Order the slices by dependency and name those which may run in parallel.",
+      "approve": "tool",
+      "feedback": "slices"
+    },
+    {
+      "id": "assignment",
+      "depends_on": [
+        "order"
+      ],
+      "inputs": [
+        "slices",
+        "order"
+      ],
+      "outputs": {
+        "assignment": "application/json"
+      },
+      "check": "Assign model, tools, context and time to each slice: strongest for threads, saves, network and shaders, a small one for mechanical work.",
+      "approve": "tool",
+      "feedback": "slices"
+    },
+    {
+      "id": "need",
+      "depends_on": [
+        "assignment"
+      ],
+      "inputs": [
+        "slices",
+        "assignment"
+      ],
+      "outputs": {
+        "test_need": "application/json"
+      },
+      "check": "Decide whether a test is needed: name the requirement id, the realistic mistake, the public place where it shows and why no existing test catches it. Without all four the answer is no test.",
+      "approve": "tool",
+      "feedback": "slices",
+      "scope": "slice",
+      "program": "tests_needed",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "write_test",
+      "depends_on": [
+        "need"
+      ],
+      "inputs": [
+        "test_need"
+      ],
+      "outputs": {
+        "write_test": "application/json"
+      },
+      "check": "Write the smallest set of tests from the contract, not from the code, which covers the listed failures.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "red",
+      "depends_on": [
+        "write_test"
+      ],
+      "inputs": [
+        "write_test"
+      ],
+      "outputs": {
+        "failing_run": "application/json"
+      },
+      "check": "Run the new tests and show they fail for the expected reason. A compile error does not count; more than zero tests must run.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "program": "failing_run",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "freeze_tests",
+      "depends_on": [
+        "red"
+      ],
+      "inputs": [
+        "failing_run"
+      ],
+      "outputs": {
+        "locked_tests": "application/json"
+      },
+      "check": "Lock the test files by hash. The writer may not change them; a wrong test goes back to the behaviour contract.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "program": "freeze_tests",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "context_pack",
+      "depends_on": [
+        "freeze_tests"
+      ],
+      "inputs": [
+        "locked_tests"
+      ],
+      "outputs": {
+        "context_pack": "application/json"
+      },
+      "check": "Pack the exact files, signatures, one good neighbour example and the rules. Nothing else.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "write",
+      "depends_on": [
+        "context_pack"
+      ],
+      "inputs": [
+        "context_pack"
+      ],
+      "outputs": {
+        "write": "application/json"
+      },
+      "check": "Write the interface first, then the inside, then the callers. Generated files only through their generator.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "large"
+      ]
+    },
+    {
+      "id": "fast_checks",
+      "depends_on": [
+        "write"
+      ],
+      "inputs": [
+        "write"
+      ],
+      "outputs": {
+        "fast_checks": "application/json"
+      },
+      "check": "Run format, compile of the changed file, types and lint after every edit.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "program"
+      ]
+    },
+    {
+      "id": "near_tests",
+      "depends_on": [
+        "fast_checks"
+      ],
+      "inputs": [
+        "fast_checks"
+      ],
+      "outputs": {
+        "near_run": "application/json"
+      },
+      "check": "Run the tests linked to the changed symbols.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "program": "passing_run",
+      "ladder": [
+        "program"
+      ]
+    },
+    {
+      "id": "scope_check",
+      "depends_on": [
+        "near_tests"
+      ],
+      "inputs": [
+        "slices",
+        "near_run"
+      ],
+      "outputs": {
+        "scope_report": "application/json"
+      },
+      "check": "Compare the changed files with the slice: no unrelated edits, no weakened tests, no hidden skips.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "program": "scope",
+      "ladder": [
+        "program"
+      ]
+    },
+    {
+      "id": "deep_checks",
+      "depends_on": [
+        "scope_check"
+      ],
+      "inputs": [
+        "scope_report"
+      ],
+      "outputs": {
+        "deep_checks": "application/json"
+      },
+      "check": "Run the deep checks the danger map asks for: sanitizers, random input, property tests, both platforms, shader compile per backend.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "small",
+        "large"
+      ],
+      "when": "The danger map names a risk for these files."
+    },
+    {
+      "id": "strength",
+      "depends_on": [
+        "deep_checks"
+      ],
+      "inputs": [
+        "deep_checks"
+      ],
+      "outputs": {
+        "strength_report": "application/json"
+      },
+      "check": "Break the new code on purpose in a few realistic ways. Each new test must catch a break which the older tests miss; breaks which change nothing visible are dropped.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "program": "strength",
+      "ladder": [
+        "program",
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "code_review",
+      "depends_on": [
+        "strength"
+      ],
+      "inputs": [
+        "strength_report"
+      ],
+      "outputs": {
+        "code_review": "application/json"
+      },
+      "check": "Review as a different agent, read only, from the contract and the diff, not from the writer's reasoning. Each finding has place, failing case and severity.",
+      "approve": "independent",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "large"
+      ]
+    },
+    {
+      "id": "finding_check",
+      "depends_on": [
+        "code_review"
+      ],
+      "inputs": [
+        "code_review"
+      ],
+      "outputs": {
+        "finding_check": "application/json"
+      },
+      "check": "Reproduce each finding before fixing it; close the wrong ones with a reason.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "fix",
+      "depends_on": [
+        "finding_check"
+      ],
+      "inputs": [
+        "finding_check"
+      ],
+      "outputs": {
+        "fix": "application/json"
+      },
+      "check": "Fix real faults. A behaviour fault gets one test which would have caught it, or a stronger existing one; then run the fast checks again.",
+      "approve": "tool",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "large"
+      ]
+    },
+    {
+      "id": "re_review",
+      "depends_on": [
+        "fix"
+      ],
+      "inputs": [
+        "fix"
+      ],
+      "outputs": {
+        "re_review": "application/json"
+      },
+      "check": "Review the changed part again together with the old findings, until none is open.",
+      "approve": "independent",
+      "feedback": "need",
+      "scope": "slice",
+      "ladder": [
+        "large"
+      ]
+    },
+    {
+      "id": "merge_trial",
+      "depends_on": [
+        "re_review"
+      ],
+      "inputs": [
+        "re_review"
+      ],
+      "outputs": {
+        "merge_trial": "application/json"
+      },
+      "check": "Merge all approved slices in a trial merge.",
+      "approve": "tool",
+      "feedback": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "meaning_check",
+      "depends_on": [
+        "merge_trial"
+      ],
+      "inputs": [
+        "merge_trial"
+      ],
+      "outputs": {
+        "meaning_check": "application/json"
+      },
+      "check": "Look for meaning conflicts: branches which both compile but are wrong together.",
+      "approve": "tool",
+      "feedback": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "wiring_check",
+      "depends_on": [
+        "meaning_check"
+      ],
+      "inputs": [
+        "meaning_check"
+      ],
+      "outputs": {
+        "wiring_check": "application/json"
+      },
+      "check": "Check that each new function has a caller, each event a receiver and each setting an effect.",
+      "approve": "tool",
+      "feedback": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "full_build",
+      "depends_on": [
+        "wiring_check"
+      ],
+      "inputs": [
+        "wiring_check"
+      ],
+      "outputs": {
+        "full_run": "application/json"
+      },
+      "check": "Run one full build and all tests for the batch.",
+      "approve": "tool",
+      "feedback": "slices",
+      "program": "passing_run",
+      "ladder": [
+        "program"
+      ]
+    },
+    {
+      "id": "real_run",
+      "depends_on": [
+        "full_build"
+      ],
+      "inputs": [
+        "full_run"
+      ],
+      "outputs": {
+        "real_run": "application/json"
+      },
+      "check": "Run the real program, not only the tests.",
+      "approve": "tool",
+      "feedback": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "docs",
+      "depends_on": [
+        "real_run"
+      ],
+      "inputs": [
+        "real_run"
+      ],
+      "outputs": {
+        "docs": "application/json"
+      },
+      "check": "Update documents, examples, inventories and the modding interface.",
+      "approve": "tool",
+      "feedback": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "speed",
+      "depends_on": [
+        "docs"
+      ],
+      "inputs": [
+        "docs"
+      ],
+      "outputs": {
+        "speed": "application/json"
+      },
+      "check": "Measure speed, memory, loading and size against the baseline, repeated on a quiet machine.",
+      "approve": "tool",
+      "feedback": "design",
+      "when": "The request names a speed, memory, loading or size budget."
+    },
+    {
+      "id": "equal_result",
+      "depends_on": [
+        "speed"
+      ],
+      "inputs": [
+        "speed"
+      ],
+      "outputs": {
+        "equal_result": "application/json"
+      },
+      "check": "Compare only where the visible result is equal.",
+      "approve": "tool",
+      "feedback": "design",
+      "when": "The request names a speed, memory, loading or size budget."
+    },
+    {
+      "id": "budget_result",
+      "depends_on": [
+        "equal_result"
+      ],
+      "inputs": [
+        "equal_result"
+      ],
+      "outputs": {
+        "budget_result": "application/json"
+      },
+      "check": "If the result is outside the budget, go back to the design with the profile.",
+      "approve": "tool",
+      "feedback": "design",
+      "when": "The request names a speed, memory, loading or size budget."
+    },
+    {
+      "id": "verified",
+      "depends_on": [
+        "docs",
+        "budget_result"
+      ],
+      "inputs": [
+        "docs",
+        "budget_result"
+      ],
+      "outputs": {
+        "verified": "application/json"
+      },
+      "check": "Gather the evidence of the whole code job: command, exit code, number of tests and log hash. Zero matching tests counts as failure.",
+      "approve": "tool",
+      "feedback": "slices",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

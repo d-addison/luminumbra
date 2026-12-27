@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "id": "refactor",
+  "extends": "code",
+  "focus": "Change the structure and not the behaviour: pin today's behaviour first, then move in steps which each stay green.",
+  "steps": [],
+  "add": [
+    {
+      "id": "pin_behaviour",
+      "after": "profile",
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "pin_behaviour": "application/json"
+      },
+      "check": "Pin the current behaviour with tests that pass before any change, or name the existing ones which do.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

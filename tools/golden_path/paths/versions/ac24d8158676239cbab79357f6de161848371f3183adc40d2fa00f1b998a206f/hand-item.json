@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "hand-item",
+  "extends": "base",
+  "focus": "Check grip, clearance and the shared mechanism timeline at first-person scale.",
+  "steps": [
+    {
+      "id": "integrate",
+      "check": "tools/assets/item_contract.schema.json",
+      "outputs": {
+        "binding": "application/json",
+        "capture": "sample",
+        "contract": "application/json",
+        "validation": "application/json"
+      }
+    }
+  ]
+}

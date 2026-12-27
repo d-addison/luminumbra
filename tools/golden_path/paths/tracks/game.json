@@ -1,0 +1,166 @@
+{
+  "version": 2,
+  "id": "game",
+  "needs": "contracts",
+  "joins": "wire",
+  "steps": [
+    {
+      "id": "game_rules",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "contracts"
+      ],
+      "outputs": {
+        "game_rules": "application/json"
+      },
+      "check": "Write the rules and numbers as data.",
+      "approve": "tool",
+      "feedback": "contracts",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "game_data",
+      "depends_on": [
+        "game_rules"
+      ],
+      "inputs": [],
+      "outputs": {
+        "game_data": "application/json"
+      },
+      "check": "Write the data of the item or creature.",
+      "approve": "tool",
+      "feedback": "game_rules",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "progression",
+      "depends_on": [
+        "game_data"
+      ],
+      "inputs": [],
+      "outputs": {
+        "progression": "application/json"
+      },
+      "check": "Write progression and recipes.",
+      "approve": "tool",
+      "feedback": "game_data",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "placement",
+      "depends_on": [
+        "progression"
+      ],
+      "inputs": [],
+      "outputs": {
+        "placement": "application/json"
+      },
+      "check": "Say where it is placed in the world.",
+      "approve": "tool",
+      "feedback": "progression",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "reactions",
+      "depends_on": [
+        "placement"
+      ],
+      "inputs": [],
+      "outputs": {
+        "reactions": "application/json"
+      },
+      "check": "Say how animals and villagers react.",
+      "approve": "tool",
+      "feedback": "placement",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "teaching",
+      "depends_on": [
+        "reactions"
+      ],
+      "inputs": [],
+      "outputs": {
+        "teaching": "application/json"
+      },
+      "check": "Teach the shape and the first use.",
+      "approve": "tool",
+      "feedback": "reactions",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "controls",
+      "depends_on": [
+        "teaching"
+      ],
+      "inputs": [],
+      "outputs": {
+        "controls": "application/json"
+      },
+      "check": "Write controls, menus, text and accessibility.",
+      "approve": "tool",
+      "feedback": "teaching",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "persistence",
+      "depends_on": [
+        "controls"
+      ],
+      "inputs": [],
+      "outputs": {
+        "persistence": "application/json"
+      },
+      "check": "Write the save, network and mod rules.",
+      "approve": "tool",
+      "feedback": "controls",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "use": "code"
+    },
+    {
+      "id": "headless_test",
+      "depends_on": [
+        "verified"
+      ],
+      "inputs": [],
+      "outputs": {
+        "headless_run": "application/json"
+      },
+      "check": "Run the data check and a headless play test of the game side.",
+      "approve": "tool",
+      "feedback": "game_rules",
+      "program": "passing_run",
+      "ladder": [
+        "program"
+      ]
+    }
+  ]
+}

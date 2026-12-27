@@ -1,166 +1,999 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:golden-path:item:v1",
-  "description": "One ordered journal per item. Reconstruct current state by replaying its events.",
+  "$id": "urn:golden-path:item:v2",
+  "description": "One ordered journal per item. Reconstruct current state by replaying its events. Version 1 files are never rewritten; version 2 adds the record of every node attempt and keeps unknown object fields at every level. Event kinds and derived lists (inputs, proofs, findings) are closed until version is raised; readers must refuse unknown versions.",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["schema", "version", "item", "path", "path_version", "skips", "events"],
+  "required": [
+    "schema",
+    "version",
+    "item",
+    "path",
+    "path_version",
+    "skips",
+    "events"
+  ],
   "properties": {
-    "schema": {"const": "golden_path.item"},
-    "version": {"const": 1},
-    "item": {"$ref": "#/$defs/id"},
-    "path": {"$ref": "#/$defs/id"},
-    "path_version": {"$ref": "#/$defs/hash"},
-    "skips": {"type": "array", "items": {
-      "type": "object", "additionalProperties": false, "required": ["step", "reason"],
-      "properties": {"step": {"$ref": "#/$defs/id"}, "reason": {"$ref": "#/$defs/text"}}
-    }},
-    "events": {"type": "array", "items": {"$ref": "#/$defs/event"}}
+    "schema": {
+      "const": "golden_path.item"
+    },
+    "version": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "item": {
+      "$ref": "#/$defs/id"
+    },
+    "path": {
+      "$ref": "#/$defs/id"
+    },
+    "path_version": {
+      "$ref": "#/$defs/hash"
+    },
+    "skips": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "step",
+          "reason"
+        ],
+        "properties": {
+          "step": {
+            "$ref": "#/$defs/id"
+          },
+          "reason": {
+            "$ref": "#/$defs/text"
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    }
   },
   "$defs": {
-    "id": {"type": "string", "pattern": "^[a-z0-9]+([-_][a-z0-9]+)*$", "maxLength": 80},
-    "text": {"type": "string", "minLength": 1, "maxLength": 400},
-    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-    "time": {"type": "string", "format": "date-time"},
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+([-_][a-z0-9]+)*$",
+      "maxLength": 80
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
     "relative": {
       "type": "string",
-      "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$"},
+      "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$"
+    },
     "artifact": {
-      "type": "object", "additionalProperties": false,
-      "required": ["role", "path", "sha256", "media_type"],
+      "type": "object",
+      "required": [
+        "role",
+        "path",
+        "sha256",
+        "media_type"
+      ],
       "properties": {
-        "role": {"$ref": "#/$defs/id"}, "path": {"$ref": "#/$defs/relative"},
-        "sha256": {"$ref": "#/$defs/hash"}, "media_type": {"type": "string"},
+        "role": {
+          "$ref": "#/$defs/id"
+        },
+        "path": {
+          "$ref": "#/$defs/relative"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "media_type": {
+          "type": "string"
+        },
         "field": {
           "const": "entries",
           "description": "For embedded context, hash only the entries array of this event."
         }
       }
     },
-    "refs": {"type": "array", "items": {"$ref": "#/$defs/artifact"}},
+    "refs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/artifact"
+      }
+    },
     "approval": {
-      "type": "object", "additionalProperties": false,
-      "required": ["who", "role", "when", "sha256"],
+      "type": "object",
+      "required": [
+        "who",
+        "role",
+        "when",
+        "sha256"
+      ],
       "properties": {
-        "who": {"$ref": "#/$defs/id"}, "role": {"enum": ["owner", "tool", "independent"]},
-        "when": {"$ref": "#/$defs/time"}, "sha256": {"$ref": "#/$defs/hash"}
+        "who": {
+          "$ref": "#/$defs/id"
+        },
+        "role": {
+          "enum": [
+            "owner",
+            "tool",
+            "independent"
+          ]
+        },
+        "when": {
+          "$ref": "#/$defs/time"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        }
       }
     },
     "context": {
-      "type": "object", "additionalProperties": false,
-      "required": ["source", "item", "decision", "reason", "path", "sha256"],
+      "type": "object",
+      "required": [
+        "source",
+        "item",
+        "decision",
+        "reason",
+        "path",
+        "sha256"
+      ],
       "properties": {
-        "source": {"$ref": "#/$defs/id"}, "item": {"$ref": "#/$defs/id"},
-        "decision": {"enum": ["keep", "reuse", "change", "missing"]},
-        "reason": {"$ref": "#/$defs/text"},
-        "path": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/relative"}]},
-        "sha256": {"$ref": "#/$defs/hash"}
+        "source": {
+          "$ref": "#/$defs/id"
+        },
+        "item": {
+          "$ref": "#/$defs/id"
+        },
+        "decision": {
+          "enum": [
+            "keep",
+            "reuse",
+            "change",
+            "missing"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/text"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/relative"
+            }
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        }
       }
     },
     "event": {
       "type": "object",
-      "required": ["schema", "version", "item", "path", "path_version", "event"],
+      "required": [
+        "schema",
+        "version",
+        "item",
+        "path",
+        "path_version",
+        "event"
+      ],
       "properties": {
-        "schema": {"const": "golden_path.event"},
-        "version": {"enum": [1, 2]},
-        "item": {"$ref": "#/$defs/id"}, "path": {"$ref": "#/$defs/id"},
-        "path_version": {"$ref": "#/$defs/hash"},
-        "step": {"$ref": "#/$defs/id"},
-        "part": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/id"}]},
-        "attempt": {"type": "integer", "minimum": 1},
-        "inputs": {"$ref": "#/$defs/refs"}, "outputs": {"$ref": "#/$defs/refs"},
-        "input_hash": {"$ref": "#/$defs/hash"},
-        "tool": {"$ref": "#/$defs/id"}, "tool_version": {"$ref": "#/$defs/text"},
-        "settings": {"$ref": "#/$defs/text"},
-        "started": {"$ref": "#/$defs/time"}, "ended": {"$ref": "#/$defs/time"},
-        "exit_result": {"type": "integer"},
-        "approval": {"$ref": "#/$defs/approval"}, "receipt": {"$ref": "#/$defs/artifact"},
-        "method": {"$ref": "#/$defs/id"}, "trials": {"$ref": "#/$defs/refs"},
-        "max_bytes": {"type": "integer", "minimum": 1},
-        "parts": {"type": "array", "uniqueItems": true, "minItems": 3, "maxItems": 24,
-                  "items": {"$ref": "#/$defs/id"}}
+        "schema": {
+          "const": "golden_path.event"
+        },
+        "version": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "item": {
+          "$ref": "#/$defs/id"
+        },
+        "path": {
+          "$ref": "#/$defs/id"
+        },
+        "path_version": {
+          "$ref": "#/$defs/hash"
+        },
+        "step": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/id"
+            }
+          ]
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "inputs": {
+          "$ref": "#/$defs/refs"
+        },
+        "outputs": {
+          "$ref": "#/$defs/refs"
+        },
+        "input_hash": {
+          "$ref": "#/$defs/hash",
+          "description": "Lowercase hex SHA-256 of the canonical compact JSON (keys sorted lexicographically, separators ',' and ':', UTF-8, no NaN/Infinity) of the node's task object before input_hash is added."
+        },
+        "tool": {
+          "$ref": "#/$defs/id"
+        },
+        "tool_version": {
+          "$ref": "#/$defs/text"
+        },
+        "settings": {
+          "$ref": "#/$defs/text"
+        },
+        "started": {
+          "$ref": "#/$defs/time"
+        },
+        "ended": {
+          "$ref": "#/$defs/time"
+        },
+        "exit_result": {
+          "type": "integer"
+        },
+        "approval": {
+          "$ref": "#/$defs/approval"
+        },
+        "receipt": {
+          "$ref": "#/$defs/artifact"
+        },
+        "method": {
+          "$ref": "#/$defs/id"
+        },
+        "trials": {
+          "$ref": "#/$defs/refs"
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "parts": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 3,
+          "maxItems": 24,
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "node_attempt": {
+          "$ref": "#/$defs/node_attempt"
+        },
+        "slices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "program": {
+          "description": "What the node's program checked: its name, the count of items, and the files it read with their digests (a folder has the digest of its content; UTF-8 text without NUL bytes is hashed with CRLF normalised to LF). For profile nodes, repo-wide reads count only while the item is in progress and redo the profile node alone (downstream nodes redo only if profile content changes); after owner acceptance only the item's own files can mark it outdated.",
+          "type": "object",
+          "required": [
+            "program",
+            "counted",
+            "reads"
+          ],
+          "properties": {
+            "program": {
+              "$ref": "#/$defs/id"
+            },
+            "counted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reads": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "sha256"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_.][^\\\\]*$"
+                  },
+                  "sha256": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/hash"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
       },
       "oneOf": [
         {
-          "required": ["to", "skips"],
+          "required": [
+            "to",
+            "skips"
+          ],
           "properties": {
-            "event": {"const": "migrate"}, "to": {"$ref": "#/$defs/hash"},
-            "skips": {"$ref": "#/properties/skips"}
+            "event": {
+              "const": "migrate"
+            },
+            "to": {
+              "$ref": "#/$defs/hash"
+            },
+            "skips": {
+              "$ref": "#/properties/skips"
+            }
           }
         },
         {
-          "required": ["step", "for_step", "part", "attempt", "entries",
-                       "inputs", "outputs", "settings",
-                       "tool", "tool_version", "started", "ended", "exit_result"],
+          "required": [
+            "step",
+            "for_step",
+            "part",
+            "attempt",
+            "entries",
+            "inputs",
+            "outputs",
+            "settings",
+            "tool",
+            "tool_version",
+            "started",
+            "ended",
+            "exit_result"
+          ],
           "properties": {
-            "event": {"const": "gather"}, "step": {"const": "gather"},
-            "for_step": {"$ref": "#/$defs/id"},
-            "base": {"type": "string", "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
-            "entries": {"type": "array", "items": {"$ref": "#/$defs/context"}}
+            "event": {
+              "const": "gather"
+            },
+            "step": {
+              "const": "gather"
+            },
+            "for_step": {
+              "$ref": "#/$defs/id"
+            },
+            "base": {
+              "type": "string",
+              "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/context"
+              }
+            }
           }
         },
         {
-          "required": ["step", "part", "attempt", "inputs", "input_hash", "outputs",
-                       "receipt", "approval",
-                       "tool", "tool_version", "settings", "started", "ended", "exit_result"],
+          "required": [
+            "step",
+            "part",
+            "attempt",
+            "inputs",
+            "input_hash",
+            "outputs",
+            "receipt",
+            "approval",
+            "tool",
+            "tool_version",
+            "settings",
+            "started",
+            "ended",
+            "exit_result"
+          ],
           "oneOf": [
-            {"properties": {"event": {"const": "attempt"}}},
             {
-              "required": ["judge", "target_hash", "output_hash", "scores", "met", "method"],
               "properties": {
-                "event": {"const": "judge"}, "judge": {"$ref": "#/$defs/id"},
-                "target_hash": {"$ref": "#/$defs/hash"},
-                "output_hash": {"$ref": "#/$defs/hash"},
-                "met": {"type": "boolean"},
-                "scores": {"type": "object", "minProperties": 6, "additionalProperties": {
-                  "type": "integer", "minimum": 0, "maximum": 10
-                }}
+                "event": {
+                  "const": "attempt"
+                }
+              }
+            },
+            {
+              "required": [
+                "judge",
+                "target_hash",
+                "output_hash",
+                "scores",
+                "met",
+                "method"
+              ],
+              "properties": {
+                "event": {
+                  "const": "judge"
+                },
+                "judge": {
+                  "$ref": "#/$defs/id"
+                },
+                "target_hash": {
+                  "$ref": "#/$defs/hash"
+                },
+                "output_hash": {
+                  "$ref": "#/$defs/hash"
+                },
+                "met": {
+                  "type": "boolean"
+                },
+                "scores": {
+                  "type": "object",
+                  "minProperties": 6,
+                  "additionalProperties": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10
+                  }
+                }
               }
             }
           ]
         },
         {
-          "required": ["id", "from_step", "part", "reporter", "state", "what", "proposed_change",
-                       "affects", "evidence", "source"],
+          "required": [
+            "id",
+            "from_step",
+            "part",
+            "reporter",
+            "state",
+            "what",
+            "proposed_change",
+            "affects",
+            "evidence",
+            "source"
+          ],
           "properties": {
-            "event": {"const": "finding"}, "id": {"$ref": "#/$defs/id"},
-            "from_step": {"$ref": "#/$defs/id"}, "reporter": {"$ref": "#/$defs/id"},
-            "state": {"const": "open"}, "what": {"$ref": "#/$defs/text"},
-            "proposed_change": {"$ref": "#/$defs/text"},
-            "affects": {"enum": ["look", "split", "target"]},
-            "evidence": {"$ref": "#/$defs/refs", "minItems": 1}, "source": {"$ref": "#/$defs/hash"}
+            "event": {
+              "const": "finding"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "from_step": {
+              "$ref": "#/$defs/id"
+            },
+            "reporter": {
+              "$ref": "#/$defs/id"
+            },
+            "state": {
+              "const": "open"
+            },
+            "what": {
+              "$ref": "#/$defs/text"
+            },
+            "proposed_change": {
+              "$ref": "#/$defs/text"
+            },
+            "affects": {
+              "enum": [
+                "look",
+                "split",
+                "target"
+              ]
+            },
+            "evidence": {
+              "$ref": "#/$defs/refs",
+              "minItems": 1
+            },
+            "source": {
+              "$ref": "#/$defs/hash"
+            }
           }
         },
         {
-          "required": ["id", "state", "reason", "decided_by", "role", "when", "evidence"],
+          "required": [
+            "id",
+            "state",
+            "reason",
+            "decided_by",
+            "role",
+            "when",
+            "evidence"
+          ],
           "properties": {
-            "event": {"const": "decision"}, "id": {"$ref": "#/$defs/id"},
-            "state": {"enum": ["accepted", "rejected", "owner"]},
-            "role": {"enum": ["owner", "independent"]}, "decided_by": {"$ref": "#/$defs/id"},
-            "reason": {"$ref": "#/$defs/text"}, "when": {"$ref": "#/$defs/time"},
-            "evidence": {"$ref": "#/$defs/artifact"}
+            "event": {
+              "const": "decision"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "state": {
+              "enum": [
+                "accepted",
+                "rejected",
+                "owner"
+              ]
+            },
+            "role": {
+              "enum": [
+                "owner",
+                "independent"
+              ]
+            },
+            "decided_by": {
+              "$ref": "#/$defs/id"
+            },
+            "reason": {
+              "$ref": "#/$defs/text"
+            },
+            "when": {
+              "$ref": "#/$defs/time"
+            },
+            "evidence": {
+              "$ref": "#/$defs/artifact"
+            }
           }
         },
         {
-          "required": ["id", "evidence", "reason"],
+          "required": [
+            "id",
+            "evidence",
+            "reason"
+          ],
           "properties": {
-            "event": {"const": "reopen"}, "id": {"$ref": "#/$defs/id"},
-            "evidence": {"$ref": "#/$defs/refs", "minItems": 1},
-            "reason": {"$ref": "#/$defs/text"}
+            "event": {
+              "const": "reopen"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "evidence": {
+              "$ref": "#/$defs/refs",
+              "minItems": 1
+            },
+            "reason": {
+              "$ref": "#/$defs/text"
+            }
           }
         },
         {
-          "required": ["before"],
+          "required": [
+            "before"
+          ],
           "properties": {
-            "event": {"const": "restart"}, "before": {"type": "integer", "minimum": 0},
+            "event": {
+              "const": "restart"
+            },
+            "before": {
+              "type": "integer",
+              "minimum": 0
+            },
             "observed": {
-              "type": "object", "minProperties": 1,
-              "additionalProperties": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9a-f]{64}$"
+              }
             }
           }
         }
       ],
-      "unevaluatedProperties": false
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "version": {
+                "const": 2
+              },
+              "event": {
+                "enum": [
+                  "attempt",
+                  "judge"
+                ]
+              }
+            },
+            "required": [
+              "version",
+              "event"
+            ]
+          },
+          "then": {
+            "required": [
+              "node_attempt"
+            ]
+          }
+        }
+      ],
+      "description": "Version 1 events carry exactly the fields below (the reader refuses others); version 2 events keep unknown object fields at every level, while event kinds and derived lists (inputs, proofs, findings) remain closed until version is raised."
+    },
+    "node_attempt": {
+      "description": "What one attempt at one node cost and proved. Unknown fields are allowed and kept. Unknown amounts are null, never 0.",
+      "type": "object",
+      "required": [
+        "node",
+        "part",
+        "number",
+        "parent",
+        "result",
+        "reason",
+        "limit",
+        "inputs",
+        "commit",
+        "maker",
+        "judge",
+        "started",
+        "ended",
+        "waiting_seconds",
+        "tokens",
+        "cost",
+        "peak_memory",
+        "proofs",
+        "findings"
+      ],
+      "properties": {
+        "node": {
+          "$ref": "#/$defs/id"
+        },
+        "part": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "parent": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "result": {
+          "enum": [
+            "passed",
+            "failed",
+            "not_run",
+            "refused",
+            "limit_reached"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 400
+        },
+        "limit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "sha256"
+            ],
+            "properties": {
+              "role": {
+                "$ref": "#/$defs/id"
+              },
+              "sha256": {
+                "$ref": "#/$defs/hash"
+              }
+            }
+          }
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"
+        },
+        "maker": {
+          "type": "object",
+          "required": [
+            "kind",
+            "name",
+            "version"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "program",
+                "small_model",
+                "large_model",
+                null
+              ]
+            },
+            "name": {
+              "$ref": "#/$defs/id"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "judge": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "kind",
+                "name",
+                "version"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "program",
+                    "small_model",
+                    "large_model",
+                    null
+                  ]
+                },
+                "name": {
+                  "$ref": "#/$defs/id"
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "started": {
+          "$ref": "#/$defs/time"
+        },
+        "ended": {
+          "$ref": "#/$defs/time"
+        },
+        "waiting_seconds": {
+          "description": "Elapsed waiting time in seconds, or null when unknown.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tokens": {
+          "description": "Total model tokens used, or null when unknown.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cost": {
+          "description": "Monetary cost in USD, or null when unknown.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "peak_memory": {
+          "description": "Peak resident memory in bytes, or null when unknown.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "proofs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "path",
+              "sha256",
+              "checked"
+            ],
+            "properties": {
+              "role": {
+                "$ref": "#/$defs/id"
+              },
+              "path": {
+                "$ref": "#/$defs/relative"
+              },
+              "sha256": {
+                "$ref": "#/$defs/hash"
+              },
+              "checked": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "severity",
+              "place",
+              "state",
+              "reason"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "severity": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ]
+              },
+              "place": {
+                "$ref": "#/$defs/text"
+              },
+              "state": {
+                "enum": [
+                  "open",
+                  "fixed",
+                  "closed"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "if": {
+              "properties": {
+                "state": {
+                  "const": "closed"
+                }
+              },
+              "required": [
+                "state"
+              ]
+            },
+            "then": {
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/text"
+                }
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "const": "passed"
+              },
+              "migrated": {
+                "not": {
+                  "const": true
+                }
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "proofs": {
+                "minItems": 1,
+                "items": {
+                  "properties": {
+                    "checked": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "const": "limit_reached"
+              }
+            },
+            "required": [
+              "result"
+            ]
+          },
+          "then": {
+            "properties": {
+              "limit": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "limit": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "version": {
+            "const": 1
+          }
+        },
+        "required": [
+          "version"
+        ]
+      },
+      "then": {
+        "propertyNames": {
+          "enum": [
+            "schema",
+            "version",
+            "item",
+            "path",
+            "path_version",
+            "skips",
+            "events"
+          ]
+        }
+      }
+    }
+  ]
 }

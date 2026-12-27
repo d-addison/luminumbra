@@ -1,0 +1,44 @@
+{
+  "version": 2,
+  "id": "engine",
+  "needs": "contracts",
+  "joins": "wire",
+  "steps": [
+    {
+      "id": "gap_check",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "contracts"
+      ],
+      "outputs": {
+        "gap_check": "application/json"
+      },
+      "check": "State what the engine has, what it lacks and what must change. Each claim points to code.",
+      "approve": "tool",
+      "feedback": "contracts",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "use": "code"
+    },
+    {
+      "id": "target_measure",
+      "depends_on": [
+        "verified"
+      ],
+      "inputs": [],
+      "outputs": {
+        "target_measure": "application/json"
+      },
+      "check": "Measure time, memory and loading on the target hardware inside the budgets.",
+      "approve": "tool",
+      "feedback": "gap_check",
+      "when": "The change has a speed, memory or loading budget."
+    }
+  ]
+}

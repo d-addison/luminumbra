@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "id": "game-rule",
+  "extends": "base",
+  "focus": "Add a game rule as data: rules, data, progression, placement, reactions, teaching, controls, save and network.",
+  "steps": [
+    {
+      "id": "contracts",
+      "approve": "owner",
+      "stop": "target"
+    }
+  ],
+  "drop": {
+    "creative": "A rule has no pictures, models or sounds of its own."
+  },
+  "tracks": [
+    "game"
+  ]
+}

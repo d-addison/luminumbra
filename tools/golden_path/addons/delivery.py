@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from .common import local, read, require, sha
-from .evidence import artifact
+from ..common import local, read, require, sha
+from ..evidence import artifact
 
 ASSETS = {".glb", ".gltf", ".lmesh", ".lanim", ".ltex", ".wav", ".png", ".ogg", ".jpg", ".flac",
           ".mp3"}

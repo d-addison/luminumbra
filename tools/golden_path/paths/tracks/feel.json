@@ -1,0 +1,95 @@
+{
+  "version": 2,
+  "id": "feel",
+  "needs": "contracts",
+  "joins": "wire",
+  "steps": [
+    {
+      "id": "sound_list",
+      "depends_on": [
+        "$in"
+      ],
+      "inputs": [
+        "contracts"
+      ],
+      "outputs": {
+        "sound_list": "application/json"
+      },
+      "check": "List the sounds from the contract events.",
+      "approve": "tool",
+      "feedback": "contracts",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "sound_sources",
+      "depends_on": [
+        "sound_list"
+      ],
+      "inputs": [],
+      "outputs": {
+        "sound_sources": "application/json"
+      },
+      "check": "Record where each sound comes from and its licence.",
+      "approve": "tool",
+      "feedback": "sound_list",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "sound_layers",
+      "depends_on": [
+        "sound_sources"
+      ],
+      "inputs": [],
+      "outputs": {
+        "sound_layers": "application/json"
+      },
+      "check": "Make the layers per material and technology level.",
+      "approve": "tool",
+      "feedback": "sound_sources",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "sound_mix",
+      "depends_on": [
+        "sound_layers"
+      ],
+      "inputs": [],
+      "outputs": {
+        "sound_mix": "application/json"
+      },
+      "check": "Mix and place the sounds in space; measure the levels.",
+      "approve": "tool",
+      "feedback": "sound_layers",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "controller_feel",
+      "depends_on": [
+        "sound_mix"
+      ],
+      "inputs": [],
+      "outputs": {
+        "controller_feel": "application/json"
+      },
+      "check": "Judge the controller feel by listening and feeling beside the finished movement.",
+      "approve": "independent",
+      "feedback": "sound_mix",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

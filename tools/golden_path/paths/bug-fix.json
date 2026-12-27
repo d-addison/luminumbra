@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "id": "bug-fix",
+  "extends": "code",
+  "focus": "Fix a fault: first a test that fails for the reported reason, then the smallest change, then look for the same fault elsewhere.",
+  "steps": [],
+  "add": [
+    {
+      "id": "reproduce",
+      "after": "profile",
+      "inputs": [
+        "project_profile"
+      ],
+      "outputs": {
+        "reproduce": "application/json"
+      },
+      "check": "Reproduce the fault with a command and record the failing output.",
+      "approve": "tool",
+      "feedback": "profile",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    },
+    {
+      "id": "root_cause",
+      "after": "reproduce",
+      "inputs": [],
+      "outputs": {
+        "root_cause": "application/json"
+      },
+      "check": "Name the first wrong value or step with its place, not the symptom.",
+      "approve": "tool",
+      "feedback": "reproduce",
+      "ladder": [
+        "small",
+        "large"
+      ]
+    }
+  ]
+}

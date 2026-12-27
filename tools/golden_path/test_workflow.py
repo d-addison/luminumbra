@@ -18,11 +18,12 @@ import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.ci.ci_shell import bash_executable
-from tools.golden_path import brief, delivery, gate, loop, media, runner
+from tools.golden_path import addons, brief, loop, media, runner
+from tools.golden_path.addons import delivery, gate
 from tools.golden_path.__main__ import main
 from tools.golden_path.common import HERE, digest, read, save, sha
 from tools.golden_path.evidence import artifact
-from tools.golden_path.game import CONTRACT, ROOT, Game
+from tools.golden_path.addons.game import CONTRACT, ROOT, Game
 from tools.golden_path.path import freeze, load
 from tools.golden_path.record import Journal, start
 from tools.golden_path.test_evidence import glb_mesh, png_image
@@ -92,6 +93,7 @@ class Workflow(unittest.TestCase):
         return name
 
     def receipt(self, **changes):
+        kind, edits = changes.pop("kind", None), changes.pop("record", {})
         self.journal = self.journal.prepare()
         task = self.journal.task()
         data = brief.form(task)
@@ -132,6 +134,8 @@ class Workflow(unittest.TestCase):
                                       assembly_sha256=assembly["sha256"],
                                       measurement=meas,
                                       observations="Within the agreed limit."))
+            elif task["outputs"][role] == "application/json":
+                name = self.file(self.document(role, task))
             elif task["outputs"][role] == "image/png":
                 name = self.image()
             elif task["outputs"][role] == "audio/wav":
@@ -159,14 +163,62 @@ class Workflow(unittest.TestCase):
                             if k.lower().endswith(delivery.COMPILED)}
                 data["conversion"] = dict(source=assembly["sha256"],
                                           outputs=compiled or {binding_ref["path"]: binding_ref["sha256"]})
+        if "record" in data:
+            data["record"] = dict(self.attempt(task, actor, changes.get("outputs", data["outputs"]),
+                                               passed=changes.get("passed", True), kind=kind), **edits)
         return dict(data, **changes)
+
+    def head(self):
+        """The commit of the temporary project, or a fixed one while it has no history."""
+        git = self.root / ".git"
+        try:
+            ref = (git / "HEAD").read_text(encoding="utf-8").strip()
+            if ref.startswith("ref: "):
+                ref = (git / ref[5:]).read_text(encoding="utf-8").strip()
+        except OSError:
+            return "1" * 40
+        return ref
+
+    def attempt(self, task, actor, outputs, passed=True, kind=None):
+        """The record of an attempt: independent work is judged by its reviewer. Unless told
+        otherwise the maker is of the kind the ladder asks for in this round."""
+        rungs = dict(program="program", small="small_model", large="large_model")
+        who = dict(kind=kind or rungs.get(task.get("rung"), "large_model"), name=actor, version="1")
+        maker = dict(kind="program", name="maker", version="1") if task["role"] == "independent" else who
+        return dict(result="passed" if passed else "failed", reason="Checked against the brief.",
+                    limit=None, commit=self.head(), maker=maker,
+                    judge=who if task["role"] == "independent" else None,
+                    usage=dict(waiting_seconds=None, tokens=None, cost=None, peak_memory=None),
+                    checked=dict.fromkeys(outputs, 1) if passed else {}, findings=[])
+
+    def document(self, role, task):
+        """The JSON a generic node delivers, valid for its program."""
+        if role == "job_size":
+            return dict(size=self.journal.path.get("sizes", ["normal"])[0] if "sizes" in self.journal.path else "normal",
+                        reason="A new item with a visible result.")
+        if role == "project_profile":
+            return addons.PROFILE.build(self.root)
+        if role == "contracts":
+            return dict(
+                sections=dict(mechanism=dict(emits=["use"], terms=dict(use="button"), units=dict(span="mm")),
+                              motion=dict(handles=["use"], terms=dict(use="button"), units=dict(span="mm"))),
+                events=[dict(id="use", sender="mechanism", receivers=["motion"])])
+        if role == "checks":
+            log = self.file(b"3 tests passed\n", ".log")
+            return dict(tests_run=3, exit_code=0, command="run the tests",
+                        log=dict(path=log, sha256=sha(self.root / log)))
+        if role == "saved_path":
+            return dict(path_version=self.journal.path["hash"],
+                        nodes=[step["id"] for step in self.journal.path["steps"]][:-1],
+                        answers=[], costs=[], failures=[])
+        return {role: self.serial}
 
     def advance(self, **changes):
         path = self.file(self.receipt(**changes))
         self.journal = self.journal.record(path)
 
     def until(self, step):
-        for _ in range(45):
+        for _ in range(70):
             due = self.journal.due()
             if (due[0]["id"] if due else None) == step:
                 return
@@ -446,7 +498,7 @@ class Workflow(unittest.TestCase):
         folder = self.root / "build/golden_path/ivy"
         self.assertIn(self.binding, (folder / "brief.md").read_text(encoding="utf-8"))
         receipt = self.file(self.receipt())
-        self.assertIn("split", self.command("record", "ivy", receipt))
+        self.assertIn("size", self.command("record", "ivy", receipt))
         self.command("next", "ivy")
         journal = Journal(self.root, "ivy")
         self.assertEqual([e["event"] for e in journal.events], ["gather", "attempt", "gather"])
@@ -465,7 +517,7 @@ class Workflow(unittest.TestCase):
                         {"item": "other"}, {"step": "accept"}, {"role": "tool"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.advance(**changes)
-        save(self.journal.file, dict(read(self.journal.file), done=True))
+        save(self.journal.file, dict(read(self.journal.file), item="other"))
         self.assertIn("invalid item record", self.command("check", code=1))
 
     def test_only_the_matching_independent_judgment_counts(self):
@@ -488,11 +540,11 @@ class Workflow(unittest.TestCase):
 
     def test_retry_changes_method_and_assembly_has_its_own_loop(self):
         self.until("build")
-        for _ in range(4):
+        for _ in range(3):
             self.advance()
             self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
         self.journal = self.journal.prepare()
-        self.assertEqual(self.journal.task()["flat"], 3)
+        self.assertEqual(self.journal.task()["flat"], 2)
         with self.assertRaisesRegex(ValueError, "change the method"):
             self.advance()
         with self.assertRaisesRegex(ValueError, "three"):
@@ -565,8 +617,8 @@ class Workflow(unittest.TestCase):
         return dict(id="travel", what="Contact clips.", proof=self.file(b"contact trace"),
                     proposed_change="Move the join.", affects=affects)
 
-    def resolve(self, state, actor="owner", role="owner", reason="Clearance measured."):
-        finding = self.journal.open["travel"]
+    def resolve(self, state, actor="owner", role="owner", reason="Clearance measured.", name="travel"):
+        finding = self.journal.open[name]
         data = dict(finding_hash=digest(finding), actor=actor, role=role, when=WHEN,
                     state=state, reason=reason)
         self.journal = self.journal.record(self.file(data))
@@ -730,14 +782,14 @@ class Workflow(unittest.TestCase):
 
     def test_cut_failed_judgments_still_count_when_the_whole_build_is_cut(self):
         self.until("build")
-        for _ in range(4):
+        for _ in range(3):
             self.advance()
             self.advance(scores=dict.fromkeys(self.journal.path["criteria"], 7))
         first = next(e for e in self.journal.events
                      if e["event"] == "attempt" and e["step"] == "build")
         (self.root / first["receipt"]["path"]).write_bytes(b"{}")
         restarted = Journal(self.root, "ivy").prepare()
-        self.assertEqual(restarted.task()["flat"], 3)
+        self.assertEqual(restarted.task()["flat"], 2)
         self.assertEqual(restarted.task()["previous_method"], "sculpt")
         self.journal = restarted
         with self.assertRaisesRegex(ValueError, "change the method"):
@@ -1005,15 +1057,20 @@ class Workflow(unittest.TestCase):
         self.commit("data/reedx.json")
         self.git("checkout", "-q", "-b", "work")
         stranger = self.git("commit-tree", "-m", "elsewhere", self.git("rev-parse", "HEAD^{tree}"))
-        for name, base in (("a branch name", "main"), ("no such commit", "0" * 40),
-                           ("a commit of other history", stranger)):
+        for name, base in (("a branch name", "main"),):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "survey base"):
                 self.journal.gathered(("look", None), 1, self.journal.events[0]["entries"], WHEN, WHEN, base)
+        for name, base, message in (("no such commit", "0" * 40, "unknown comparison base"),
+                                    ("a commit of other history", stranger, "no integration branch")):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                start(self.root, f"reed-{len(name)}", "plant", base=base).prepare()
         # The first format named no base and cannot be judged: it is redone, not trusted.
         old = self.forge(start(self.root, "reedx", "plant"), None)
         self.assertEqual((old.outdated, old.events[0]["version"], "base" in old.events[0]),
-                         ((("look", None), "existing work changed"), 1, False))
-        self.assertIn("reedx gather missed a survey base", self.gate_text())
+                         ((("look", None), "existing work changed"), 2, False))
+        self.assertIn("reedx gather missed a survey base which was never recorded; run: "
+                      "python3 -m tools.golden_path next reedx --base $(git merge-base HEAD origin/devel)",
+                      self.gate_text())
         fresh = old.prepare()
         self.assertEqual((fresh.outdated, [e["event"] for e in fresh.events]),
                          (None, ["gather", "restart", "gather"]))
@@ -1031,7 +1088,10 @@ class Workflow(unittest.TestCase):
         save(repo / gate.CATALOGUE, {"items": []})
         with self.assertRaisesRegex(ValueError, "no comparison base"):
             start(repo, "reed8", "plant").prepare()
-        self.assertEqual(start(repo, "reed9", "plant", base="HEAD").prepare().events[0]["version"], 2)
+        with self.assertRaisesRegex(ValueError, "no integration branch"):
+            start(repo, "reed9", "plant", base="HEAD").prepare()
+        subprocess.check_output(["git", "branch", "main"], cwd=repo)
+        self.assertEqual(start(repo, "reed10", "plant", base="HEAD").prepare().events[0]["version"], 2)
 
     def test_a_legacy_list_which_the_base_never_had_cannot_have_grown(self):
         nothing = self.git("commit-tree", "-m", "before the golden path",
@@ -1089,7 +1149,7 @@ class Workflow(unittest.TestCase):
                                   cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8")
 
         # 1. Fork/PR weakening candidate gate.py cannot bypass trusted base enforcement.
-        (repo / "tools/golden_path/gate.py").write_text(
+        (repo / "tools/golden_path/addons/gate.py").write_text(
             "def history(*a, **k): return None\ndef check(*a, **k): pass\n", encoding="utf-8")
         save(repo / gate.CATALOGUE, {"items": [
             {"id": "old", "fallback": "box"}, {"id": "sneak", "fallback": "box"}]})
@@ -1156,7 +1216,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
 
     def test_runner_does_not_publish_bad_output(self):
-        self.advance()
+        self.until("split")
 
         def malformed(argv, **kwargs):
             (self.root / argv[-1]).write_bytes(b"{")
@@ -1169,7 +1229,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(Journal(self.root, "ivy").due()[0]["id"], "split")
 
     def test_runner_crash_does_not_repeat_a_saved_result(self):
-        self.advance()
+        self.until("split")
         data = self.receipt()
 
         def produce(argv, **kwargs):
@@ -1188,7 +1248,7 @@ class Workflow(unittest.TestCase):
             self.journal.record(self.file(data))
 
     def test_runner_reserves_before_launch_and_replaces_stale_cache(self):
-        self.advance()
+        self.until("split")
         data = self.receipt()
         command = "worker {brief} {receipt}"
 
@@ -1222,7 +1282,7 @@ class Workflow(unittest.TestCase):
         base["steps"][1]["check"] += " Record scale."
         save(game.paths / "base.json", base)
         previous = Journal(self.root, "ivy", game)
-        self.assertEqual(previous.due()[0]["id"], "split")
+        self.assertEqual(previous.due()[0]["id"], "size")
         current = previous.migrate().prepare()
         self.assertEqual(current.events[:len(old["events"])], old["events"])
         self.assertEqual(current.events[-2]["event"], "migrate")
@@ -1239,7 +1299,7 @@ class Workflow(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 self.journal.record(path)
         self.assertEqual(self.journal.file.read_bytes(), before)
-        self.assertEqual(Journal(self.root, "ivy").record(path).due()[0]["id"], "split")
+        self.assertEqual(Journal(self.root, "ivy").record(path).due()[0]["id"], "size")
 
     def test_all_paths_resolve_and_schema_pin_is_required(self):
         for file in (HERE / "paths").glob("*.json"):
@@ -1270,6 +1330,367 @@ class Workflow(unittest.TestCase):
         self.advance()
         save(self.root / CONTRACT, {"type": "array"})
         self.assertEqual(Journal(self.root, "case").outdated[0], ("integrate", None))
+
+
+    def test_an_attempt_record_cannot_pass_empty_or_judge_itself(self):
+        self.until("look")
+        cases = (
+            ("nothing really checked", lambda r: r.update(checked={"look": 0}), "checked at least one"),
+            ("no result named", lambda r: r.update(result=None), "result must say"),
+            ("a pass called failed", lambda r: r.update(result="failed"), "exactly when"),
+            ("no exact commit", lambda r: r.update(commit="main"), "exact commit"),
+        )
+        for name, edit, message in cases:
+            with self.subTest(name):
+                data = self.receipt()
+                edit(data["record"])
+                with self.assertRaisesRegex(ValueError, message):
+                    self.journal.record(self.file(data))
+        self.until("judge")
+        cases = (
+            ("the judge is the maker", lambda r: r.update(judge=dict(r["maker"])), "judge their own work"),
+            ("the maker is declared under the reviewer's name, of another kind",
+             lambda r: r.update(maker=dict(r["judge"], kind="program")), "judge their own work"),
+            ("no judge is named for independent work", lambda r: r.update(judge=None),
+             "signed the receipt as judge"),
+            ("another name is signed for the judge", lambda r: r["judge"].update(name="somebody"),
+             "signed the receipt as judge"),
+        )
+        for name, edit, message in cases:
+            with self.subTest(name):
+                data = self.receipt()
+                edit(data["record"])
+                with self.assertRaisesRegex(ValueError, message):
+                    self.journal.record(self.file(data))
+
+    def test_what_a_newer_writer_added_survives_at_every_level(self):
+        self.until("look")
+        data = self.receipt()
+        data["record"]["tool_trace"] = {"calls": 3}
+        data["record"]["maker"]["build"] = "b7"
+        data["record"]["findings"] = [dict(id="spot", severity="low", place="the edge", state="open",
+                                           ticket="T-9")]
+        self.journal = self.journal.record(self.file(data))
+        stored = read(self.journal.file)
+        first = next(event for event in stored["events"] if "node_attempt" in event)
+        first["node_attempt"]["proofs"][0]["media"] = "text"
+        first["node_attempt"]["inputs"][0]["origin"] = "other"
+        first["node_attempt"]["judge"] = None
+        first["outputs"][0]["origin"] = "other tool"
+        first["inputs"][0]["origin"] = "other tool"
+        stored["newer_field"] = {"keep": True}
+        save(self.journal.file, stored)
+        self.journal = Journal(self.root, "ivy")
+        self.advance()
+        rewritten = read(self.journal.file)
+        self.assertEqual(rewritten["newer_field"], {"keep": True})
+        blocks = [event["node_attempt"] for event in rewritten["events"] if "node_attempt" in event]
+        self.assertEqual(blocks[0]["tool_trace"], {"calls": 3})
+        self.assertEqual(blocks[0]["maker"]["build"], "b7")
+        self.assertEqual(blocks[0]["findings"][0]["ticket"], "T-9")
+        self.assertEqual(blocks[0]["proofs"][0]["media"], "text")
+        self.assertEqual([block["number"] for block in blocks if block["node"] == "look"], [1])
+        self.assert_valid_schema(self.journal)
+
+    def small_job(self, item, until):
+        """A small job, recorded as far as the node `until`; the profile reads a preset file."""
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "debug"}]})
+        self.journal = start(self.root, item, "small")
+        self.until(until)
+
+    def test_accepted_required_item_stays_complete_after_repo_wide_profile_source_changes(self):
+        # Populate realistic repo-wide profile sources before running the required plant item.
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "debug"}]})
+        (self.root / "CMakeLists.txt").write_text("set(CMAKE_CXX_STANDARD 20)\n", encoding="utf-8")
+        (self.root / ".github/workflows").mkdir(parents=True)
+        (self.root / ".github/workflows/ci.yml").write_text("runs: clang-18\n", encoding="utf-8")
+        (self.root / "include/luminumbra/core").mkdir(parents=True)
+        (self.root / "include/luminumbra/core/a.h").write_text("// header\n", encoding="utf-8")
+        (self.root / "tools/ci").mkdir(parents=True)
+        (self.root / "tools/ci/check_a.py").write_text("# check\n", encoding="utf-8")
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assertIn("1 required", self.command("check", code=0))
+        # Unrelated repo-wide edits to every profile source must not invalidate an accepted item.
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "release"}]})
+        (self.root / "CMakeLists.txt").write_text("set(CMAKE_CXX_STANDARD 23)\n", encoding="utf-8")
+        (self.root / ".github/workflows/ci.yml").write_text("runs: gcc-14\n", encoding="utf-8")
+        (self.root / "include/luminumbra/core/a.h").write_text("// changed\n", encoding="utf-8")
+        (self.root / "include/luminumbra/core/b.h").write_text("// added\n", encoding="utf-8")
+        (self.root / "tools/ci/check_b.py").write_text("# added\n", encoding="utf-8")
+        reloaded = Journal(self.root, "ivy")
+        self.assertIsNone(reloaded.outdated)
+        self.assertTrue(reloaded.complete())
+        self.assertIn("1 required", self.command("check", code=0))
+        # Changing the item's own file (its delivered profile document) still marks it outdated.
+        prof_path = reloaded.done["profile", None]["outputs"][0]["path"]
+        (self.root / prof_path).write_text('{"entries":{},"unknown":[]}\n', encoding="utf-8")
+        broken = Journal(self.root, "ivy")
+        self.assertEqual(broken.outdated, (("size", None), "project_profile changed"))
+        self.assertFalse(broken.complete())
+        self.assertIn("ivy has outdated evidence", self.command("check", code=1))
+
+    def test_a_file_a_check_read_may_change_later_and_the_node_is_outdated_not_unreadable(self):
+        self.small_job("two", "accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        name = self.journal.done["check", None]["outputs"][0]["path"]
+        document = read(self.root / name)
+        (self.root / document["log"]["path"]).write_text("", encoding="utf-8")
+        journal = Journal(self.root, "two")
+        self.assertEqual(journal.outdated, (("check", None), "files it checked changed"))
+        self.assertFalse(journal.complete())
+        self.command("next", "two")
+        self.journal = Journal(self.root, "two")
+        self.assertEqual(self.journal.due()[0]["id"], "check")
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+
+    def test_in_progress_profile_source_change_redoes_profile_alone_unless_profile_content_changes(self):
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\n")
+        (self.root / "include/luminumbra/core").mkdir(parents=True)
+        (self.root / "include/luminumbra/core/a.h").write_bytes(b"// v1\n")
+        self.small_job("prog", "review")
+        self.journal = self.journal.prepare()  # leave gather(review) pending to exercise pending drop
+        self.assertEqual(self.journal.due()[0]["id"], "review")
+        change_ev = self.journal.done["change", None]
+        check_ev = self.journal.done["check", None]
+
+        # 1. CRLF-only line ending change on text sources produces the same digest: not outdated.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\r\n")
+        (self.root / "include/luminumbra/core/a.h").write_bytes(b"// v1\r\n")
+        crlf_check = Journal(self.root, "prog")
+        self.assertIsNone(crlf_check.outdated)
+        self.assertEqual(crlf_check.due()[0]["id"], "review")
+
+        # 2. Comment/body edit changes source digest, but extracted profile content is identical:
+        #    profile alone is redone; change and check stay done without being redone.
+        (self.root / "CMakeLists.txt").write_bytes(b"# comment\nset(CMAKE_CXX_STANDARD 20)\n")
+        (self.root / "include/luminumbra/core/a.h").write_bytes(b"// v2 body edit\n")
+        stale = Journal(self.root, "prog")
+        self.assertEqual(stale.outdated, (("profile", None), "files it checked changed"))
+        self.assertEqual(stale.due()[0]["id"], "profile")
+        self.assertFalse(stale.complete())
+        self.command("next", "prog")
+        self.journal = Journal(self.root, "prog")
+        self.assertIsNone(self.journal.outdated)
+        self.assertEqual(self.journal.due()[0]["id"], "profile")
+        self.assertIn(("change", None), self.journal.done)
+        self.assertIn(("check", None), self.journal.done)
+        self.advance()  # record profile attempt 2 with unchanged content
+        self.assertIsNone(self.journal.outdated)
+        self.assertEqual(self.journal.due()[0]["id"], "review")
+        self.assertEqual(self.journal.done["change", None], change_ev)
+        self.assertEqual(self.journal.done["check", None], check_ev)
+        self.assertEqual(self.journal.tries["profile", None], 2)
+        self.assertEqual(self.journal.tries["change", None], 1)
+
+        # 3. Real profile content change (C++ standard 20 -> 23 and new header):
+        #    profile is redone first, then downstream nodes (change, check) are dropped and redone.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 23)\n")
+        (self.root / "include/luminumbra/core/b.h").write_bytes(b"// new header\n")
+        stale2 = Journal(self.root, "prog")
+        self.assertEqual(stale2.outdated, (("profile", None), "files it checked changed"))
+        self.command("next", "prog")
+        self.journal = Journal(self.root, "prog")
+        self.assertEqual(self.journal.due()[0]["id"], "profile")
+        self.advance()  # record profile attempt 3 with changed content
+        self.assertIsNone(self.journal.outdated)
+        self.assertIn(("size", None), self.journal.done)
+        self.assertIn(("profile", None), self.journal.done)
+        self.assertNotIn(("change", None), self.journal.done)
+        self.assertNotIn(("check", None), self.journal.done)
+        self.assertEqual(self.journal.due()[0]["id"], "change")
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assert_valid_schema(self.journal)
+        # After acceptance, another repo-wide edit leaves prog complete.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 26)\n")
+        self.assertTrue(Journal(self.root, "prog").complete())
+        self.assertIsNone(Journal(self.root, "prog").outdated)
+
+    def test_profile_redo_reusing_same_output_path_or_deleting_superseded_file_stays_readable(self):
+        def record_fixed_profile(out_path):
+            # Mimic `python3 -m tools.golden_path profile --out <out_path>` overwriting in place.
+            self.command("profile", "--out", out_path)
+            self.journal = Journal(self.root, self.journal.item)
+            rec = self.receipt()
+            rec["outputs"]["project_profile"] = dict(
+                path=out_path, sha256=sha(self.root / out_path))
+            self.journal = self.journal.record(self.file(rec))
+
+        # Part A: fixed output path on base path (`plant`, where `contracts` has `needs: {profile}`).
+        save(self.root / "CMakePresets.json", {"configurePresets": [{"name": "debug"}]})
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\n")
+        self.until("profile")
+        record_fixed_profile("fixed-profile.json")
+        # Also write contracts to a fixed path so A2 verifies overwriting dropped downstream too.
+        rec_c = self.receipt()
+        c_doc = read(self.root / rec_c["outputs"]["contracts"]["path"])
+        save(self.root / "fixed-contracts.json", c_doc)
+        rec_c["outputs"]["contracts"] = dict(
+            path="fixed-contracts.json", sha256=sha(self.root / "fixed-contracts.json"))
+        self.journal = self.journal.record(self.file(rec_c))
+        contracts_ev = self.journal.done["contracts", None]
+        self.assertEqual(self.journal.due()[0]["id"], "split")
+
+        # A1. Repo-wide comment edit (unchanged profile content) overwriting same fixed path:
+        #     downstream `contracts` stays done and journal reloads cleanly.
+        (self.root / "CMakeLists.txt").write_bytes(b"# comment\nset(CMAKE_CXX_STANDARD 20)\n")
+        self.assertEqual(Journal(self.root, "ivy").outdated,
+                         (("profile", None), "files it checked changed"))
+        self.command("next", "ivy")
+        record_fixed_profile("fixed-profile.json")
+        reloaded = Journal(self.root, "ivy")
+        self.assertIsNone(reloaded.outdated)
+        self.assertEqual(reloaded.done["contracts", None], contracts_ev)
+        self.assertEqual(reloaded.due()[0]["id"], "split")
+
+        # A2. Real profile content change (20 -> 23) overwriting the EXACT SAME fixed path
+        #     BEFORE record(): journal must not wedge, downstream `contracts` is dropped.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 23)\n")
+        self.assertEqual(Journal(self.root, "ivy").outdated,
+                         (("profile", None), "files it checked changed"))
+        self.command("next", "ivy")
+        record_fixed_profile("fixed-profile.json")
+        reloaded = Journal(self.root, "ivy")
+        self.assertIsNone(reloaded.outdated)
+        self.assertIn(("look", None), reloaded.done)
+        self.assertIn(("size", None), reloaded.done)
+        self.assertIn(("profile", None), reloaded.done)
+        self.assertNotIn(("contracts", None), reloaded.done)
+        self.assertEqual(reloaded.due()[0]["id"], "contracts")
+        self.journal = reloaded
+        # Overwriting the dropped downstream output path in place also works cleanly.
+        rec_c2 = self.receipt()
+        c_doc2 = dict(read(self.root / rec_c2["outputs"]["contracts"]["path"]),
+                      sections=dict(mechanism=dict(emits=["use"], terms=dict(use="lever"),
+                                                   units=dict(span="mm")),
+                                    motion=dict(handles=["use"], terms=dict(use="lever"),
+                                                units=dict(span="mm"))))
+        save(self.root / "fixed-contracts.json", c_doc2)
+        rec_c2["outputs"]["contracts"] = dict(
+            path="fixed-contracts.json", sha256=sha(self.root / "fixed-contracts.json"))
+        self.journal = self.journal.record(self.file(rec_c2))
+        self.until("accept")
+        self.advance()
+        self.assertTrue(self.journal.complete())
+        self.assert_valid_schema(self.journal)
+
+        # Part B: distinct output paths + deleting the superseded profile file after redo.
+        # B1: unchanged content on plant (contracts needs profile) -> deleting old profile file
+        #     keeps journal readable and contracts preserved.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 20)\n")
+        self.journal = start(self.root, "reed", "plant")
+        self.until("split")
+        old_profile_1 = self.journal.done["profile", None]["outputs"][0]["path"]
+        contracts_reed = self.journal.done["contracts", None]
+        (self.root / "CMakeLists.txt").write_bytes(b"# harmless\nset(CMAKE_CXX_STANDARD 20)\n")
+        self.command("next", "reed")
+        self.journal = Journal(self.root, "reed")
+        self.advance()  # writes a new profile file with the same content digest
+        active_profile_2 = self.journal.done["profile", None]["outputs"][0]["path"]
+        self.assertNotEqual(old_profile_1, active_profile_2)
+        (self.root / old_profile_1).unlink()
+        reloaded_reed = Journal(self.root, "reed")
+        self.assertIsNone(reloaded_reed.outdated)
+        self.assertEqual(reloaded_reed.done["contracts", None], contracts_reed)
+        self.assertEqual(reloaded_reed.due()[0]["id"], "split")
+
+        # B2: changed content + deleting the superseded profile file keeps journal readable and
+        #     drops downstream; deleting the CURRENT active profile file still marks it outdated.
+        (self.root / "CMakeLists.txt").write_bytes(b"set(CMAKE_CXX_STANDARD 23)\n")
+        self.command("next", "reed")
+        self.journal = Journal(self.root, "reed")
+        self.advance()
+        active_profile_3 = self.journal.done["profile", None]["outputs"][0]["path"]
+        (self.root / active_profile_2).unlink()
+        reloaded_reed = Journal(self.root, "reed")
+        self.assertIsNone(reloaded_reed.outdated)
+        self.assertNotIn(("contracts", None), reloaded_reed.done)
+        self.assertEqual(reloaded_reed.due()[0]["id"], "contracts")
+        # Deleting the currently active profile file must still trigger outdated.
+        (self.root / active_profile_3).unlink()
+        broken_reed = Journal(self.root, "reed")
+        self.assertEqual(broken_reed.outdated, (("size", None), "project_profile changed"))
+        self.assertFalse(broken_reed.complete())
+
+    def test_replay_rechecks_pure_programs_and_recorded_read_paths(self):
+        from tools.golden_path import programs
+
+        self.small_job("tamper", "check")
+        self.advance()  # complete check
+        raw = read(self.journal.file)
+
+        # 1. Tampered counted on a pure program (size) is caught on replay.
+        bad_count = json.loads(json.dumps(raw))
+        size_ev = next(e for e in bad_count["events"] if e.get("step") == "size")
+        size_ev["program"]["counted"] = 99
+        save(self.journal.file, bad_count)
+        with self.assertRaisesRegex(ValueError, "evidence disagrees with the journal"):
+            Journal(self.root, "tamper")
+
+        # 2. Stripped reads on a live-file program (profile or check) is caught on replay.
+        for step_name in ("profile", "check"):
+            with self.subTest(stripped_reads=step_name):
+                stripped = json.loads(json.dumps(raw))
+                ev = next(e for e in stripped["events"] if e.get("step") == step_name)
+                ev["program"]["reads"] = []
+                save(self.journal.file, stripped)
+                with self.assertRaisesRegex(ValueError, "the check of this node was not recorded"):
+                    Journal(self.root, "tamper")
+        save(self.journal.file, raw)
+        self.assertIsNone(Journal(self.root, "tamper").outdated)
+
+        # 3. A bogus job_size smuggled past a patched program is refused on replay with real program.
+        self.journal = start(self.root, "bogus", "small")
+        self.journal = self.journal.prepare()
+        rec = self.receipt()
+        size_path = self.root / rec["outputs"]["job_size"]["path"]
+        save(size_path, {"size": "bogus", "reason": ""})
+        rec["outputs"]["job_size"]["sha256"] = sha(size_path)
+        with patch.dict(programs.REGISTRY, {"size": lambda *a: 1}):
+            self.journal = self.journal.record(self.file(rec))
+        with self.assertRaisesRegex(ValueError, "size must be one of small"):
+            Journal(self.root, "bogus")
+
+    def test_the_ladder_decides_which_kind_of_maker_may_answer_a_node(self):
+        def fail(kind, n, **record):
+            self.advance(kind=kind, passed=False, outputs={}, record=record,
+                         findings=[dict(self.finding("look"), id=f"spot{n}")])
+            if not record:
+                self.resolve("rejected", actor="reviewer", role="independent", name=f"spot{n}")
+
+        self.small_job("lad", "change")  # the ladder of this node: small model, then large model
+        for case, kind in (("a program has no turn here", "program"),
+                           ("the large model may not skip the small one", "large_model")):
+            with self.subTest(case), self.assertRaisesRegex(ValueError, "this round is for small"):
+                self.advance(kind=kind)
+        fail("small_model", 1)
+        fail("small_model", 2)
+        with self.assertRaisesRegex(ValueError, "this round is for large"):
+            self.advance(kind="small_model")  # a rung which has been tried and failed
+        self.advance(kind="large_model")
+        self.assertEqual(self.journal.due()[0]["id"], "check")
+        # A refused submission (zero tests ran) is not recorded and does not advance the ladder.
+        bad = self.receipt(kind="program")
+        bad_path = self.root / bad["outputs"]["checks"]["path"]
+        save(bad_path, dict(read(bad_path), tests_run=0))
+        bad["outputs"]["checks"]["sha256"] = sha(bad_path)
+        with self.assertRaisesRegex(ValueError, "zero tests ran"):
+            self.journal.record(self.file(bad))
+        self.assertEqual(self.journal.fails.get(("check", None), 0), 0)
+        # a node only a program may answer: used up after two failed rounds
+        fail("program", 3)
+        fail("program", 4)
+        with self.assertRaisesRegex(ValueError, "ladder is used up"):
+            self.advance(kind="program")
+        fail("program", 5, result="limit_reached", limit="two rounds")
+        self.assertEqual(self.journal.due()[0]["id"], "check")
+        self.assertEqual(self.journal.tries["check", None], 3)
 
 
 if __name__ == "__main__":

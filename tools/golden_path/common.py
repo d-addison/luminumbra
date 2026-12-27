@@ -44,6 +44,17 @@ def local(root, name):
     return path
 
 
+def portable(name):
+    """One spelling of a repository-relative path, or a refusal: no absolute path, no drive,
+    no backslash, no `..`; `.` and doubled slashes are dropped."""
+    require(isinstance(name, str) and name and "\\" not in name and not name.startswith("/")
+            and not re.match(r"[A-Za-z]:", name) and name.isprintable(),
+            "use a public repository-relative path")
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    require(parts and ".." not in parts, "use a public repository-relative path")
+    return "/".join(parts)
+
+
 def pairs(items):
     result = dict(items)
     require(len(items) == len(result), "duplicate key in JSON")
@@ -68,6 +79,20 @@ def sha(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             total.update(block)
     return total.hexdigest()
+
+
+def normalized_sha(path):
+    """SHA-256 of `path`, normalizing CRLF to LF for UTF-8 text without NUL bytes.
+    Binary files are hashed over their exact bytes."""
+    data = path.read_bytes()
+    if b"\x00" not in data:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        else:
+            data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def atomic(path, content):
