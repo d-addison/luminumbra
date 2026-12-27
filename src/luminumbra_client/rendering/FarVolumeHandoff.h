@@ -217,9 +217,7 @@ private:
     Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr);
     const Entry* Find(const World::FarTileKey&, FarVolumeAdmissionWork* = nullptr) const;
     std::shared_ptr<const World::FarFrozenObservation>
-    ReuseHeldObservation(std::uint64_t world_epoch,
-                         const World::FarTileKey& key,
-                         std::shared_ptr<const World::FarFrozenObservation> image) const;
+    HeldObservation(std::uint64_t world_epoch, const World::FarTileKey& key) const;
     const FarVolumeUploadedTile* Pair(const Entry&, FarHandoffCoverageView) const;
     bool Covers(const Entry&, FarHandoffCoverageView) const;
     struct Admission;

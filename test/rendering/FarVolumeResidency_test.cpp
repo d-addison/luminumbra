@@ -3389,6 +3389,13 @@ bool HandoffSettle(FarVolumeHandoff& owner,
         });
     });
 }
+void DispatchOneHandoffBuild(JobSystem& jobs, FarVolumeHandoff& owner) {
+    jobs.startup(1);
+    const auto frame = owner.AdvanceFrame(0, 0, {1, 0, 0}, {});
+    // Leave a finished result in the queue until the next owner frame.
+    jobs.shutdown();
+    ASSERT_EQ(frame.dispatched, 1u);
+}
 struct HandoffDrawSnapshot {
     FarBuildIdentity identity;
     FarVolumeRequest request;
@@ -5468,6 +5475,71 @@ TEST(FarVolumeHandoff, IdenticalImmutableWorkSurvivesPublicationSerialOnlySupers
     EXPECT_EQ(owner.Memory()[4].bytes_gpu, HandoffObserve(owner, {5, 0, 0}).serving_gpu_bytes);
 }
 
+TEST(FarVolumeHandoff, CollidingObservationsDiscardQueuedCompletedAndStagedMeshes) {
+    JobSystem jobs;
+    const auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
+    const auto pool = std::shared_ptr<FarVolumeMemoryPool>(memory, memory->Pool(5));
+    const FarTileKey key{5, 0, 0};
+    const auto wanted = Wanted(key);
+    const FarVolumeRequest request{wanted.intent.key, {-256, 256}, wanted.identity.content_hash};
+    const auto capture = [&](bool dry_cell, FarHandoffTileInput& input) {
+        FarFrozenCaptureSource source;
+        source.pristine = Authority(wanted);
+        source.content_identity = request.field_identity;
+        source.force_content_identity_for_testing = request.field_identity;
+        source.durable = {1, FarEditedImageState::Committed};
+        source.committed = [](std::uint8_t, const FarVolumePosition&) {
+            return FarFrozenOverride<FarVolumeSample>{};
+        };
+        source.water = [dry_cell](std::int64_t x, std::int64_t z) {
+            const bool corner = (x == 0 || x == 64) && (z == 0 || z == 64);
+            return FarFrozenWaterSample{!(dry_cell && corner), 0};
+        };
+        std::shared_ptr<const FarFrozenObservation> image;
+        ASSERT_EQ(CaptureFarVolumeObservation(
+                      request, source, {1, 20'000, 500'000, 20'000, 8u << 20}, pool, image),
+                  FarFrozenCaptureError::None);
+        auto tile = MakeFarHandoffTileInput(wanted, image);
+        ASSERT_TRUE(tile);
+        input = std::move(*tile);
+    };
+    FarHandoffTileInput wet, changed;
+    ASSERT_NO_FATAL_FAILURE(capture(false, wet));
+    ASSERT_NO_FATAL_FAILURE(capture(true, changed));
+    ASSERT_EQ(wet.wanted.identity, changed.wanted.identity);
+    ASSERT_EQ(wet.wanted.water_bound, changed.wanted.water_bound);
+    ASSERT_NE(wet.observation->WaterSample(0, 0, 0), changed.observation->WaterSample(0, 0, 0));
+    const auto first = HandoffManifest(1, {&wet, 1});
+    auto next = HandoffManifest(1, {&changed, 1});
+    next.publication_serial = 2;
+    for (const auto prior : {FarVolumeEligibility::Building,
+                             FarVolumeEligibility::Ready,
+                             FarVolumeEligibility::Settled}) {
+        SCOPED_TRACE(static_cast<int>(prior));
+        FarVolumeHandoff owner(jobs, *memory, Limits());
+        std::size_t uploads = 0;
+        ASSERT_TRUE(owner.StageTarget(first));
+        ASSERT_NO_FATAL_FAILURE(DispatchOneHandoffBuild(jobs, owner));
+        if (prior == FarVolumeEligibility::Ready) {
+            ASSERT_EQ(owner.AdvanceFrame(0, 0, {}, {}).completed, 1u);
+        }
+        if (prior == FarVolumeEligibility::Settled) {
+            ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 1, 4u << 20}, Backend(uploads)).uploaded, 1u);
+        }
+        ASSERT_EQ(HandoffObserve(owner, key).target_eligibility, prior);
+        ASSERT_TRUE(owner.StageTarget(next));
+        const auto pending = HandoffObserve(owner, key);
+        EXPECT_EQ(pending.target_eligibility, FarVolumeEligibility::Wanted);
+        EXPECT_EQ(pending.ready_upload_bytes, 0u);
+        EXPECT_EQ(pending.staged_gpu_bytes, 0u);
+        EXPECT_FALSE(owner.TryPromote());
+        ASSERT_NO_FATAL_FAILURE(DispatchOneHandoffBuild(jobs, owner));
+        ASSERT_EQ(owner.AdvanceFrame(0, 0, {0, 1, 4u << 20}, Backend(uploads)).uploaded, 1u);
+        ASSERT_TRUE(owner.TryPromote());
+        EXPECT_EQ(HandoffObserve(owner, key).serving_water_indices, (kFarWorldWaterCells - 1) * 6);
+    }
+}
+
 TEST(FarVolumeHandoff, ChangedFinerAllocationRetiresAtFallbackThenArrivesWithoutResurrection) {
     JobSystem jobs;
     jobs.startup(1);
@@ -6286,35 +6358,42 @@ TEST_F(FarSessionPublicationTest,
                                      memory) != FarHandoffAdmissionStatus::Pending) {
             return false;
         }
-        while (owner.PumpAdmission(std::numeric_limits<std::uint64_t>::max()).status ==
-               FarHandoffAdmissionStatus::Pending) {}
+        while (owner.PumpAdmission(8192).status == FarHandoffAdmissionStatus::Pending) {}
         return owner.AdmissionStatus() == FarHandoffAdmissionStatus::Complete;
+    };
+    enum class Edit {
+        Stone,
+        Dry,
+        DryCell,
+        None
     };
     const auto make_held = [&](const std::shared_ptr<FarVolumeTierMemory>& memory,
                                std::span<const FarFrozenRegion> regions,
-                               bool wet,
+                               Edit edit,
                                FarFrozenUse use,
                                bool force_hash = true) {
         FarFrozenCaptureSource source;
+        source.pristine = expected->Authority(5);
         source.pristine.field_identity = policy.pristine_identity;
-        source.pristine.caves = policy.caves;
-        source.pristine.numeric = policy.numeric;
-        source.pristine.height = [](std::int64_t, std::int64_t) {
-            return -1.0f;
-        };
-        source.pristine.density =
-            [](const FarVolumePosition& p, float h, std::uint32_t, FarCaveMode) {
-                return FarVolumeSample{float(p.y) - h,
-                                       static_cast<std::uint8_t>(MaterialType::Stone)};
+        if (edit == Edit::Stone) {
+            source.live = [sample = *sand](std::uint8_t, const FarVolumePosition& p) {
+                if (p != FarVolumePosition{0, 0, 0})
+                    return FarFrozenOverride<FarVolumeSample>{};
+                return FarFrozenOverride<FarVolumeSample>{
+                    FarFrozenPresence::Present,
+                    {sample.density, static_cast<std::uint8_t>(MaterialType::Stone)}};
             };
+        }
         source.content_identity = policy.pristine_identity;
         source.durable = {0, FarEditedImageState::Committed};
         source.use = use;
         source.committed = [](std::uint8_t, const FarVolumePosition&) {
             return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Absent, {}};
         };
-        source.water = [wet](std::int64_t, std::int64_t) {
-            return FarFrozenWaterSample{wet, 0.0f};
+        source.water = [edit](std::int64_t x, std::int64_t z) {
+            const bool corner = (x == 0 || x == 64) && (z == 0 || z == 64);
+            const bool dry = edit == Edit::Dry || (edit == Edit::DryCell && corner);
+            return FarFrozenWaterSample{!dry, 0.0f};
         };
         if (force_hash)
             source.force_content_identity_for_testing = expected_hash;
@@ -6354,8 +6433,9 @@ TEST_F(FarSessionPublicationTest,
 
     const FarFrozenRegion short_region{5, {{0, -512, 0}, {8192, 256, 8192}}};
     const FarFrozenRegion full_region{5, {{0, -512, 0}, {8192, 768, 8192}}};
+    // Both regions, including their halos, fit in the captured terrain authority.
     const std::array<FarFrozenRegion, 2> two_regions{
-        full_region, FarFrozenRegion{5, {{8192, -512, 0}, {16384, 768, 8192}}}};
+        full_region, FarFrozenRegion{5, {{8192, -512, 0}, {8192, 768, 8192}}}};
 
     for (const bool synchronous : {false, true}) {
         SCOPED_TRACE(synchronous ? "StageSessionTarget" : "PumpAdmission");
@@ -6381,21 +6461,23 @@ TEST_F(FarSessionPublicationTest,
             EXPECT_FALSE(held_weak.expired());
         }
 
-        // The same terrain with Stone in place of surface Sand must change the fingerprint.
-        {
+        // The live material edit changes the natural fingerprint. Force a collision
+        // as well, keeping even the pristine terrain and the water bounds identical.
+        for (const bool force_hash : {false, true}) {
+            SCOPED_TRACE(force_hash);
             auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
             FarVolumeHandoff owner(jobs, *memory, Limits());
-            auto held = make_held(memory,
-                                  {&full_region, 1},
-                                  true,
-                                  FarFrozenUse::SessionRender,
-                                  /*force_hash=*/false);
+            auto held = make_held(
+                memory, {&full_region, 1}, Edit::Stone, FarFrozenUse::SessionRender, force_hash);
             ASSERT_TRUE(held);
+            ASSERT_EQ(held->payload_bytes(), expected_bytes);
+            ASSERT_EQ(held->WaterBound(0), expected->WaterBound(0));
+            ASSERT_EQ(held->Sample(5, {0, 0, 0}, true), sand);
             const auto stone = held->Sample(5, {0, 0, 0});
             ASSERT_TRUE(stone);
             ASSERT_EQ(stone->density, sand->density);
-            ASSERT_NE(stone->material, sand->material);
-            ASSERT_NE(held->content_identity(), expected_hash);
+            ASSERT_EQ(stone->material, static_cast<std::uint8_t>(MaterialType::Stone));
+            ASSERT_EQ(held->content_identity() == expected_hash, force_hash);
             ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
             const std::weak_ptr<const FarFrozenObservation> held_weak = held;
             held.reset();
@@ -6410,7 +6492,8 @@ TEST_F(FarSessionPublicationTest,
         {
             auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
             FarVolumeHandoff owner(jobs, *memory, Limits());
-            auto held = make_held(memory, {&short_region, 1}, true, FarFrozenUse::SessionRender);
+            auto held =
+                make_held(memory, {&short_region, 1}, Edit::None, FarFrozenUse::SessionRender);
             ASSERT_TRUE(held);
             ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 0}));
             const std::weak_ptr<const FarFrozenObservation> held_weak = held;
@@ -6428,7 +6511,8 @@ TEST_F(FarSessionPublicationTest,
         {
             auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
             FarVolumeHandoff owner(jobs, *memory, Limits());
-            auto held = make_held(memory, {&full_region, 1}, false, FarFrozenUse::SessionRender);
+            auto held =
+                make_held(memory, {&full_region, 1}, Edit::Dry, FarFrozenUse::SessionRender);
             ASSERT_TRUE(held);
             ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
             const std::weak_ptr<const FarFrozenObservation> held_weak = held;
@@ -6445,26 +6529,57 @@ TEST_F(FarSessionPublicationTest,
                       (std::optional<FarWorldWaterBound>{{false, 0.0f, 0.0f}}));
         }
 
-        // Drop the two-region image when the fresh image has one region and the same hash.
+        // The extra region rules out observation reuse even before sample comparison.
+        // The four dry corners remove exactly one water cell without changing the bound.
         {
             auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
             FarVolumeHandoff owner(jobs, *memory, Limits());
-            auto held = make_held(memory, two_regions, true, FarFrozenUse::SessionRender);
+            auto held = make_held(memory, two_regions, Edit::DryCell, FarFrozenUse::SessionRender);
             ASSERT_TRUE(held);
             ASSERT_GT(held->payload_bytes(), expected_bytes);
+            ASSERT_EQ(held->WaterBound(0), expected->WaterBound(0));
             ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
             const std::weak_ptr<const FarFrozenObservation> held_weak = held;
             held.reset();
+            std::size_t uploads = 0;
+            const auto build = [&] {
+                ASSERT_NO_FATAL_FAILURE(DispatchOneHandoffBuild(jobs, owner));
+                const auto upload = owner.AdvanceFrame(0, 0, {0, 1, 4u << 20}, Backend(uploads));
+                ASSERT_EQ(upload.uploaded, 1u);
+            };
+            ASSERT_NO_FATAL_FAILURE(build());
+            ASSERT_TRUE(owner.TryPromote());
+            constexpr auto ocean = kFarWorldWaterCells * 6;
+            const auto original = HandoffObserve(owner, {5, 0, 0});
+            ASSERT_TRUE(original.serving);
+            ASSERT_EQ(original.serving_water_indices, ocean - 6);
             ASSERT_TRUE(stage(owner, fresh_tile(1), memory, synchronous));
+            const auto pending = HandoffObserve(owner, {5, 0, 0});
+            ASSERT_TRUE(pending.target);
+            EXPECT_EQ(pending.target->identity, original.serving->identity);
+            EXPECT_EQ(pending.target_source_payload_bytes, expected_bytes);
+            EXPECT_EQ(pending.target_eligibility, FarVolumeEligibility::Wanted);
+            EXPECT_FALSE(IsFarTileCovering(pending.target_coverage));
+            EXPECT_FALSE(owner.TryPromote());
+            EXPECT_EQ(owner.State().serving_serial, 1u);
+            EXPECT_EQ(owner.State().target_serial, 2u);
+            EXPECT_FALSE(held_weak.expired());
+            ASSERT_NO_FATAL_FAILURE(build());
+            const auto staged = HandoffObserve(owner, {5, 0, 0});
+            EXPECT_EQ(staged.serving_water_indices, ocean - 6);
+            EXPECT_EQ(staged.target_water_indices, ocean);
+            ASSERT_TRUE(owner.TryPromote());
+            EXPECT_EQ(owner.State().serving_serial, 2u);
+            EXPECT_EQ(HandoffObserve(owner, {5, 0, 0}).serving_water_indices, ocean);
+            EXPECT_EQ(uploads, 2u);
             EXPECT_TRUE(held_weak.expired());
-            EXPECT_EQ(HandoffObserve(owner, {5, 0, 0}).target_source_payload_bytes, expected_bytes);
         }
 
         // Committed and session images have different uses even when their hashes match.
         {
             auto memory = std::make_shared<FarVolumeTierMemory>(Budgets());
             FarVolumeHandoff owner(jobs, *memory, Limits());
-            auto held = make_held(memory, {&full_region, 1}, true, FarFrozenUse::Committed);
+            auto held = make_held(memory, {&full_region, 1}, Edit::None, FarFrozenUse::Committed);
             ASSERT_TRUE(held);
             ASSERT_NO_FATAL_FAILURE(stage_initial(owner, held, FarVolumeCoverageSpan{-512, 512}));
             const std::weak_ptr<const FarFrozenObservation> held_weak = held;

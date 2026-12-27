@@ -262,9 +262,6 @@ public:
     std::uint64_t content_identity() const noexcept {
         return identity_;
     }
-    // 64-bit FNV-1a covers every height, density, material and water sample. For non-hostile
-    // inputs we accept an estimated collision risk of 2^-64 per pair without rescanning samples.
-    bool SameReuseFacts(const FarFrozenObservation& other) const noexcept;
     FarEditedImageIdentity durable_identity() const noexcept {
         return durable_;
     }
@@ -326,11 +323,13 @@ private:
         std::array<std::size_t, 3> side{};
         std::size_t column_offset = 0, sample_offset = 0;
         FarFrozenWaterBound water_bound;
+        bool operator==(const Grid& other) const noexcept;
     };
+    bool SameReuseHeader(const FarFrozenObservation& other) const noexcept;
     // Pool ownership outlives both the payload and its lease, including workers.
     std::shared_ptr<FarVolumeMemoryPool> pool_;
     FarVolumeMemoryLease lease_;
-    std::uint64_t identity_, pristine_identity_;
+    std::uint64_t identity_, base_identity_, pristine_identity_;
     FarEditedImageIdentity durable_;
     FarFrozenUse use_;
     FarCaveMode caves_;
@@ -369,10 +368,13 @@ public:
     Capture& operator=(const Capture&) = delete;
     // Start retains input without traversing it. limits.work and deadline clock
     // contexts, if supplied, must also be owned by input or outlive this cursor.
+    // Each fingerprint step also compares the corresponding held record. Only
+    // an exact match across the entire image can publish the held pointer.
     // Callbacks must not reenter Start, Pump or Cancel on this cursor.
     void Start(const std::shared_ptr<const FarFrozenCaptureInput>& input,
                const FarFrozenCaptureLimits& limits,
-               const std::shared_ptr<FarVolumeMemoryPool>& pool);
+               const std::shared_ptr<FarVolumeMemoryPool>& pool,
+               std::shared_ptr<const FarFrozenObservation> held = {});
     FarFrozenCapturePump Pump(std::uint64_t budget,
                               std::shared_ptr<const FarFrozenObservation>& output);
     void Cancel();
@@ -424,6 +426,7 @@ private:
     FarFrozenCaptureLimits limits_{};
     std::shared_ptr<FarVolumeMemoryPool> pool_;
     std::shared_ptr<FarFrozenObservation> image_;
+    std::shared_ptr<const FarFrozenObservation> held_;
     std::optional<FarFrozenCaptureWork> work_;
     Phase phase_ = Phase::Source;
     bool session_edits_ = false, density_phase_ = false;

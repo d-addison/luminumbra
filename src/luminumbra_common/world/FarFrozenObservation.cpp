@@ -161,6 +161,9 @@ void Fingerprint(std::uint64_t& hash, std::uint64_t value) {
         value >>= 8;
     }
 }
+std::uint32_t Bits(float value) {
+    return std::bit_cast<std::uint32_t>(value);
+}
 bool Before(const FarFrozenRegion& a, const FarFrozenRegion& b) {
     return std::tie(a.tier,
                     a.support.min.z,
@@ -249,7 +252,8 @@ FarFrozenObservation::FarFrozenObservation(CaptureToken,
                                            const FarFrozenCaptureSource& source)
     : pool_(std::move(pool))
     , lease_(*pool_)
-    , identity_(source.content_identity)
+    , identity_(0)
+    , base_identity_(source.content_identity)
     , pristine_identity_(source.pristine.field_identity)
     , durable_(source.durable)
     , use_(source.use)
@@ -277,6 +281,7 @@ void FarFrozenObservation::Capture::Cancel() {
     ahead_ = nullptr;
     ahead_jobs_ = nullptr;
     image_.reset();
+    held_.reset();
     work_.reset();
     source_ = nullptr;
     regions_ = {};
@@ -306,11 +311,13 @@ void FarFrozenObservation::Capture::StartBorrowed(
 }
 void FarFrozenObservation::Capture::Start(const std::shared_ptr<const FarFrozenCaptureInput>& input,
                                           const FarFrozenCaptureLimits& limits,
-                                          const std::shared_ptr<FarVolumeMemoryPool>& pool) {
+                                          const std::shared_ptr<FarVolumeMemoryPool>& pool,
+                                          std::shared_ptr<const FarFrozenObservation> held) {
     Cancel();
     if (input) {
         StartBorrowed(input->regions, input->source, limits, pool);
         input_ = input;
+        held_ = std::move(held);
         work_.emplace(FarFrozenCaptureWork::Counts{limits.max_height_samples,
                                                    limits.max_density_samples,
                                                    limits.max_water_samples},
@@ -379,7 +386,10 @@ FarFrozenObservation::Capture::Pump(std::uint64_t budget,
                     result.error = WorkError(work);
                     break;
                 }
-                output = std::move(image_);
+                if (held_ && held_->identity_ == image_->identity_)
+                    output = std::move(held_);
+                else
+                    output = std::move(image_);
                 result.complete = true;
                 break;
             }
@@ -741,9 +751,22 @@ FarFrozenCaptureError FarFrozenObservation::Capture::Density(std::uint64_t full_
     return Error::None;
 }
 void FarFrozenObservation::Capture::HashStep() {
+    // Compare the very same scalars that enter the fingerprint, including
+    // signed zero but excluding any padding in the sample structs.
+    const auto fold = [this](auto read) {
+        const auto fields = read(*image_, cursor_);
+        if (held_ && fields != read(*held_, cursor_))
+            held_.reset();
+        for (const auto value : fields)
+            Fingerprint(fingerprint_, value);
+    };
     switch (hash_phase_) {
         case 0:
-            Fingerprint(fingerprint_, image_->identity_);
+            // Check every length before indexing the candidate. Once a record
+            // differs, finish the fingerprint without any more candidate reads.
+            if (held_ && !image_->SameReuseHeader(*held_))
+                held_.reset();
+            Fingerprint(fingerprint_, image_->base_identity_);
             Fingerprint(fingerprint_, image_->pristine_identity_);
             Fingerprint(fingerprint_, static_cast<std::uint8_t>(image_->caves_));
             Fingerprint(fingerprint_, static_cast<std::uint8_t>(image_->numeric_));
@@ -753,6 +776,8 @@ void FarFrozenObservation::Capture::HashStep() {
             break;
         case 1: {
             const auto& grid = image_->grids_[cursor_];
+            if (held_ && grid != held_->grids_[cursor_])
+                held_.reset();
             Fingerprint(fingerprint_, grid.region.tier);
             for (const auto p : {grid.region.support.min, grid.region.support.max}) {
                 for (const auto axis : Axes(p)) {
@@ -766,56 +791,55 @@ void FarFrozenObservation::Capture::HashStep() {
             break;
         }
         case 2:
-            Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(image_->heights_[cursor_]));
+            fold([](const FarFrozenObservation& image, std::size_t i) {
+                return std::array{Bits(image.heights_[i])};
+            });
             if (++cursor_ == image_->heights_.size()) {
                 cursor_ = 0;
                 ++hash_phase_;
             }
             break;
         case 3:
-        case 4: {
-            const auto sample = (hash_phase_ == 3 ? image_->pristine_ : image_->composed_)[cursor_];
-            Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(sample.density));
-            Fingerprint(fingerprint_, sample.material);
+        case 4:
+            fold([this](const FarFrozenObservation& image, std::size_t i) {
+                const auto& sample = (hash_phase_ == 3 ? image.pristine_ : image.composed_)[i];
+                return std::array<std::uint32_t, 2>{Bits(sample.density), sample.material};
+            });
             if (++cursor_ == image_->pristine_.size()) {
                 cursor_ = 0;
                 ++hash_phase_;
             }
             break;
-        }
-        default: {
-            const auto water = image_->water_[cursor_];
-            Fingerprint(fingerprint_, water.wet);
-            Fingerprint(fingerprint_, std::bit_cast<std::uint32_t>(water.surface_height));
+        default:
+            fold([](const FarFrozenObservation& image, std::size_t i) {
+                const auto& water = image.water_[i];
+                return std::array<std::uint32_t, 2>{water.wet, Bits(water.surface_height)};
+            });
             if (++cursor_ == image_->water_.size()) {
                 image_->identity_ =
                     source_->force_content_identity_for_testing.value_or(fingerprint_);
                 phase_ = Phase::Publish;
             }
             break;
-        }
     }
 }
 
-bool FarFrozenObservation::SameReuseFacts(const FarFrozenObservation& other) const noexcept {
-    if (identity_ != other.identity_ || pristine_identity_ != other.pristine_identity_ ||
-        durable_.generation != other.durable_.generation ||
-        durable_.state != other.durable_.state || use_ != other.use_ || caves_ != other.caves_ ||
-        numeric_ != other.numeric_ || pool_.get() != other.pool_.get() ||
-        lease_.bytes() != other.lease_.bytes() || grids_.size() != other.grids_.size() ||
-        heights_.size() != other.heights_.size() || pristine_.size() != other.pristine_.size() ||
-        composed_.size() != other.composed_.size() || water_.size() != other.water_.size())
-        return false;
-    for (std::size_t i = 0; i < grids_.size(); ++i) {
-        const auto& a = grids_[i];
-        const auto& b = other.grids_[i];
-        if (a.region.tier != b.region.tier || a.region.support.min != b.region.support.min ||
-            a.region.support.max != b.region.support.max || a.origin != b.origin ||
-            a.side != b.side || a.column_offset != b.column_offset ||
-            a.sample_offset != b.sample_offset || a.water_bound != b.water_bound)
-            return false;
-    }
-    return true;
+bool FarFrozenObservation::SameReuseHeader(const FarFrozenObservation& other) const noexcept {
+    return base_identity_ == other.base_identity_ &&
+           pristine_identity_ == other.pristine_identity_ &&
+           durable_.generation == other.durable_.generation &&
+           durable_.state == other.durable_.state && use_ == other.use_ && caves_ == other.caves_ &&
+           numeric_ == other.numeric_ && pool_.get() == other.pool_.get() &&
+           lease_.bytes() == other.lease_.bytes() && grids_.size() == other.grids_.size() &&
+           heights_.size() == other.heights_.size() && pristine_.size() == other.pristine_.size() &&
+           composed_.size() == other.composed_.size() && water_.size() == other.water_.size();
+}
+
+bool FarFrozenObservation::Grid::operator==(const Grid& other) const noexcept {
+    return region.tier == other.region.tier && region.support.min == other.region.support.min &&
+           region.support.max == other.region.support.max && origin == other.origin &&
+           side == other.side && column_offset == other.column_offset &&
+           sample_offset == other.sample_offset && water_bound == other.water_bound;
 }
 
 std::optional<FarFrozenRegion> FarFrozenObservation::Region(std::size_t region) const {

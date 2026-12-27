@@ -1400,16 +1400,41 @@ TEST(FarFrozenObservation, SameReuseFactsRequiresCheapExactFactsDespiteForcedHas
     const auto pool = Pool();
     const auto limits = Limits();
     const auto region = SmallRegion(1);
-    const auto base_source = Source();
-    std::shared_ptr<const FarFrozenObservation> base, equal;
+    auto base_source = Source();
+    // Even a translated grid has the same sample sequence.
+    base_source.pristine.density = [](const FarVolumePosition&, float, std::uint32_t, FarCaveMode) {
+        return FarVolumeSample{1.0f, 3};
+    };
+    std::shared_ptr<const FarFrozenObservation> base;
     ASSERT_EQ(CaptureFarFrozenObservation({&region, 1}, base_source, limits, pool, base),
               Error::None);
-    ASSERT_EQ(CaptureFarFrozenObservation({&region, 1}, base_source, limits, pool, equal),
-              Error::None);
     ASSERT_TRUE(base);
-    ASSERT_TRUE(equal);
-    EXPECT_TRUE(base->SameReuseFacts(*equal));
+    const auto recapture = [&](std::span<const FarFrozenRegion> regions,
+                               const FarFrozenCaptureSource& source,
+                               const std::shared_ptr<FarVolumeMemoryPool>& target_pool,
+                               const std::shared_ptr<const FarFrozenObservation>& held) {
+        auto input = std::make_shared<FarFrozenCaptureInput>();
+        auto owned = std::make_shared<std::vector<FarFrozenRegion>>(regions.begin(), regions.end());
+        input->source = source;
+        input->regions = *owned;
+        input->owner = owned;
+        input->current = [](const void*) noexcept {
+            return true;
+        };
+        FarFrozenObservation::Capture capture;
+        capture.Start(input, limits, target_pool, held);
+        std::shared_ptr<const FarFrozenObservation> output;
+        const auto result = capture.Pump(std::numeric_limits<std::uint64_t>::max(), output);
+        EXPECT_EQ(result.error, Error::None);
+        EXPECT_TRUE(result.complete);
+        EXPECT_TRUE(output);
+        return output;
+    };
+    EXPECT_EQ(recapture({&region, 1}, base_source, pool, base), base);
     const auto hash = base->content_identity();
+    auto different_hash = base_source;
+    different_hash.force_content_identity_for_testing = hash ^ 1;
+    EXPECT_NE(recapture({&region, 1}, different_hash, pool, base), base);
 
     const auto check_differs = [&](std::span<const FarFrozenRegion> regions,
                                    FarFrozenCaptureSource mutated,
@@ -1417,13 +1442,11 @@ TEST(FarFrozenObservation, SameReuseFactsRequiresCheapExactFactsDespiteForcedHas
                                    const char* label) {
         SCOPED_TRACE(label);
         mutated.force_content_identity_for_testing = hash;
-        std::shared_ptr<const FarFrozenObservation> other;
-        ASSERT_EQ(CaptureFarFrozenObservation(regions, mutated, limits, target_pool, other),
-                  Error::None);
+        const auto other = recapture(regions, mutated, target_pool, base);
         ASSERT_TRUE(other);
         ASSERT_EQ(other->content_identity(), hash);
-        EXPECT_FALSE(base->SameReuseFacts(*other));
-        EXPECT_FALSE(other->SameReuseFacts(*base));
+        EXPECT_NE(other, base);
+        EXPECT_NE(recapture({&region, 1}, base_source, pool, other), other);
     };
 
     const std::array two_regions{region, FarFrozenRegion{1, {{16, -16, -16}, {48, 16, 16}}}};
@@ -1485,6 +1508,82 @@ TEST(FarFrozenObservation, SameReuseFactsRequiresCheapExactFactsDespiteForcedHas
         mutated.pristine.field_identity = 42;
         check_differs({&region, 1}, mutated, pool, "pristine_identity");
     }
+    {
+        auto mutated = base_source;
+        ++mutated.content_identity;
+        check_differs({&region, 1}, mutated, pool, "base_identity");
+    }
     check_differs({&region, 1}, base_source, Pool(), "memory_pool");
+}
+
+TEST(FarFrozenObservation, ReuseComparesEverySampleFieldThroughTheLastBudgetedRecord) {
+    const auto pool = Pool();
+    const auto input = RetainedInput(std::make_shared<RetainedObservationSource>());
+    // After sorting, (12, 4, 4) is the final halo node of the second point region.
+    // The live override hides pristine edits, so each stream can differ independently.
+    struct Corner {
+        float height = 0;
+        FarVolumeSample pristine{0, 3}, composed{0, 9};
+        FarFrozenWaterSample water{true, 0};
+    };
+    const auto source = [](Corner last) {
+        auto result = Source();
+        result.use = FarFrozenUse::SessionRender;
+        result.pristine.height = [last](std::int64_t x, std::int64_t z) {
+            return x == 12 && z == 4 ? last.height : Corner{}.height;
+        };
+        result.pristine.density =
+            [last](const FarVolumePosition& p, float, std::uint32_t, FarCaveMode) {
+                return p == FarVolumePosition{12, 4, 4} ? last.pristine : Corner{}.pristine;
+            };
+        result.live = [last](std::uint8_t, const FarVolumePosition& p) {
+            const auto value = p == FarVolumePosition{12, 4, 4} ? last.composed : Corner{}.composed;
+            return FarFrozenOverride<FarVolumeSample>{FarFrozenPresence::Present, value};
+        };
+        result.water = [last](std::int64_t x, std::int64_t z) {
+            return x == 12 && z == 4 ? last.water : Corner{}.water;
+        };
+        return result;
+    };
+    std::shared_ptr<const FarFrozenObservation> held;
+    ASSERT_EQ(CaptureFarFrozenObservation(input->regions, source({}), Limits(), pool, held),
+              Error::None);
+    ASSERT_TRUE(held);
+    const auto check = [&](Corner last, bool reuse, const char* label) {
+        SCOPED_TRACE(label);
+        input->source = source(last);
+        input->source.force_content_identity_for_testing = held->content_identity();
+        FarFrozenFrameWork frame;
+        auto limits = Limits();
+        limits.frame_work = &frame;
+        FarFrozenObservation::Capture capture;
+        capture.Start(input, limits, pool, held);
+        std::shared_ptr<const FarFrozenObservation> output;
+        std::uint64_t records = 0;
+        for (unsigned i = 0; i < 256 && capture.active(); ++i) {
+            frame = {16, 1};
+            const auto pump = capture.Pump(16, output);
+            ASSERT_EQ(pump.error, Error::None);
+            ASSERT_LE(pump.work, 16u);
+            ASSERT_LE(pump.records, 1u);
+            EXPECT_EQ(frame.records, 1 - pump.records);
+            records += pump.records;
+            EXPECT_EQ(bool(output), pump.complete);
+        }
+        ASSERT_TRUE(output);
+        // One header, then two grids with 9 columns and 27 nodes each.
+        EXPECT_EQ(records, 1u + 2u * (1u + 2u * 9u + 2u * 27u));
+        EXPECT_EQ(output->content_identity(), held->content_identity());
+        EXPECT_EQ(output->WaterBound(1), held->WaterBound(1));
+        EXPECT_EQ(output == held, reuse);
+    };
+    check({}, true, "unchanged");
+    check({.height = -0.0f}, false, "height");
+    check({.pristine = {-0.0f, 3}}, false, "pristine density");
+    check({.pristine = {0, 4}}, false, "pristine material");
+    check({.composed = {-0.0f, 9}}, false, "live density");
+    check({.composed = {0, 4}}, false, "live material");
+    check({.water = {false, 0}}, false, "wet flag");
+    check({.water = {true, -0.0f}}, false, "surface height");
 }
 } // namespace
