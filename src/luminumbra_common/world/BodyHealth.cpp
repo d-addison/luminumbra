@@ -162,12 +162,12 @@ std::int64_t DistanceSquared(const A& a, const B& b) {
 }
 
 // The hits, the landing and the needs of one body in the tick that just ended.
-BodyHealthTick Events(const GameSession& session,
+BodyHealthTick Events(std::span<const body::BodyImpact> impacts,
                       const body::BodyKey& key,
                       bool players_hurt,
                       std::uint64_t tick) {
     BodyHealthTick out;
-    for (const auto& impact : session.BodyCombat().impacts) {
+    for (const auto& impact : impacts) {
         if (impact.tick != tick)
             continue;
         const auto& by = impact.id.action.key;
@@ -197,12 +197,9 @@ bool Stepped(const GameSession& session, const body::BodyKey& key) {
     return std::ranges::find(published, key, &body::BodyPublication::key) != published.end();
 }
 
-std::int32_t Landing(const GameSession::BodyParticipant& participant,
-                     const body::BodyState& state) {
+std::int32_t Landing(const body::BodyProfile& profile, const body::BodyState& state) {
     body::GroundMemory ground;
-    const bool readable =
-        participant.biped && body::ReadGround(*participant.biped->profile, state, ground);
-    return readable ? ground.impact_mm_s : 0;
+    return body::ReadGround(profile, state, ground) ? ground.impact_mm_s : 0;
 }
 
 // Ground that holds what a body lets go of: under its feet, and not under water.
@@ -407,6 +404,18 @@ const BodyHealthRecord* BodyHealthModule::Find(std::uint64_t body_id) const {
     return found == m_people.end() ? nullptr : &*found;
 }
 
+bool BodyHealthModule::WouldDie(const body::BodyProfile& profile,
+                                const body::BodyState& state,
+                                std::span<const body::BodyImpact> impacts) const {
+    if (state.key.kind != body::BodyKind::Avatar)
+        return false;
+    const auto* person = Find(state.key.id);
+    auto health = person && person->key == state.key ? person->health : BodyHealth{};
+    auto events = Events(impacts, state.key, m_players_hurt, state.tick);
+    events.landing_mm_s = Landing(profile, state);
+    return BodyHealthRules::Advance(health, events);
+}
+
 BodyHealthRecord* BodyHealthModule::Mutable(std::uint64_t body_id) {
     return const_cast<BodyHealthRecord*>(std::as_const(*this).Find(body_id));
 }
@@ -565,8 +574,9 @@ void BodyHealthModule::Advance(GameSession& session, std::uint64_t tick) {
             continue;
         const auto& state = entry->ledger.state();
         const bool stepped = Stepped(session, person->key);
-        auto events = Events(session, person->key, m_players_hurt, tick);
-        events.landing_mm_s = stepped ? Landing(participant, state) : 0;
+        auto events = Events(session.BodyCombat().impacts, person->key, m_players_hurt, tick);
+        if (stepped && participant.biped)
+            events.landing_mm_s = Landing(*participant.biped->profile, state);
         events.resting = Rest(*person, session);
         if (const auto* needs = m_needs.Find(person->key.id))
             events.needy =

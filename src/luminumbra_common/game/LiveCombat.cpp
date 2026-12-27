@@ -267,10 +267,8 @@ LiveCombat::Fighter* LiveCombat::Join(const BodyProfile& profile,
     if (!BodyHands::Read(profile, state, fighter->hands) ||
         !fighter->clock.Begin(profile, state, m_effects.Rules(), actions.biped.input.load))
         return nullptr;
-    // A body that is down lies still, and drops the swing or the throw it was at.
+    // The melee clock has already ended the swing. Cancel any throw as well.
     if (fighter->down()) {
-        fighter->clock.state.Stop();
-        fighter->clock.state.React(Reaction::Knockdown, 2, false, false);
         fighter->hands.charge = fighter->hands.pending_drop = 0;
         fighter->hands.ticks = 0;
     }
@@ -802,11 +800,19 @@ void LiveCombat::StruckByCreatures() {
         auto* target = Find(strike.target);
         if (!target || !target->body)
             continue;
-        const Vec3i back{
-            strike.from_mm[0] - strike.at_mm[0], 0, strike.from_mm[2] - strike.at_mm[2]};
+        const auto& state = target->body->end;
+        const auto hit = strike.resolve
+                             ? strike.resolve(state, m_report.impacts)
+                             : std::optional(CreatureContact{strike.from_mm, strike.at_mm});
+        if (!hit)
+            continue;
+        if (hit->missed) {
+            m_report.attempts.push_back({strike.creature, strike.target, state.tick});
+            continue;
+        }
+        const Vec3i back{hit->from_mm[0] - hit->at_mm[0], 0, hit->from_mm[2] - hit->at_mm[2]};
         if (std::abs(back.x) > kSweepLocalRangeMm || std::abs(back.z) > kSweepLocalRangeMm)
             continue;
-        const auto& state = target->body->end;
         // A guard only covers the side the body faces.
         const auto ahead = RotateYaw(RotationOf(state.yaw), target->kit.carry.forward_q15);
         const bool faced = ahead.x * back.x + ahead.z * back.z > 0;
@@ -819,7 +825,7 @@ void LiveCombat::StruckByCreatures() {
         c.closing_mm_s = strike.closing_mm_s;
         c.hit.target.kind = CandidateKind::BodyShape;
         c.hit.target.body = strike.target;
-        c.hit.point_mm = strike.at_mm;
+        c.hit.point_mm = hit->at_mm;
         if (const auto length = Length(back); length > 0)
             c.hit.normal = {static_cast<std::int16_t>(RoundDiv(back.x * kQ15One, length)),
                             0,
@@ -832,6 +838,8 @@ void LiveCombat::StruckByCreatures() {
             continue;
         event.id = {{c.owner, 0, 0, 0}, strike.target, {}, 0};
         event.tick = state.tick;
+        if (strike.resolve)
+            m_report.attempts.push_back({strike.creature, strike.target, state.tick});
         Hurt(*target, event, strike.sector);
         m_report.impacts.push_back(event);
     }
@@ -856,10 +864,16 @@ void LiveCombat::Contacts(std::span<ContactBody> roster) {
     for (auto& fighter : m_fighters) {
         if (!fighter->body)
             continue;
+        auto& melee = fighter->clock.state;
+        auto& end = fighter->body->end;
         if (fighter->glancing)
-            fighter->clock.state.Stop();
+            melee.Stop();
+        // Health commits after the step. End a lethal tick with no swing in its publication.
+        if (melee.phase != MeleePhase::Ready && m_world.lethal &&
+            m_world.lethal(fighter->profile, end, m_report.impacts))
+            melee.GoDown();
         // An unwritable strike keeps the last one. It cannot stop the neighbours.
-        (void)WriteMelee(fighter->profile, fighter->clock.state, fighter->body->end);
+        (void)WriteMelee(fighter->profile, melee, end);
     }
 }
 

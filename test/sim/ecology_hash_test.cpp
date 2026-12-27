@@ -85,6 +85,18 @@ TEST(EcologyHash, DeterministicAcrossIdenticalRosters) {
     EXPECT_EQ(ha, hb);
 }
 
+TEST(EcologyHash, LastHunterDecisionChangesTheHash) {
+    entt::registry registry;
+    PopulateRoster(registry);
+    const auto hunter = *registry.view<Comp::PackHunterComponent>().begin();
+    auto& threat = registry.emplace<Comp::CreatureThreatComponent>(hunter);
+    threat.target = 1;
+    threat.seen_tick = 10;
+    const auto before = luminumbra::ai::ComputeEcologySubHash(registry);
+    ++threat.seen_tick;
+    EXPECT_NE(before, luminumbra::ai::ComputeEcologySubHash(registry));
+}
+
 // v2 FIELD COVERAGE — every newly-folded field moves the
 // hash when mutated (divergence in it is no longer invisible to the oracle), and
 // the version literal itself distinguishes v2 from any v1-projected roster.

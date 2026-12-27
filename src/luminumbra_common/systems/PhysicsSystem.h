@@ -207,6 +207,14 @@ public:
     // a key again replaces it. These are engine values, not Jolt bodies, so they
     // add no allocator history and no save content.
     bool register_collision_solid(const body::SolidDescriptor& solid);
+    // First fraction along a segment through static geometry and registered body solids.
+    // Empty means clear. Unpublished simulation columns block at the start.
+    [[nodiscard]] std::optional<float> simulation_hit(const glm::vec3& from,
+                                                      const glm::vec3& to) const;
+    // Owner-thread queries against the canonical terrain and explicit simulation solids.
+    // Independent of both the streamed bodies and the current solver horizon.
+    [[nodiscard]] std::optional<float> authority_hit(const glm::vec3& from,
+                                                     const glm::vec3& to) const;
     bool move_collision_solid(const body::SolidKey& key,
                               const glm::vec3& center,
                               float yaw,
@@ -477,6 +485,7 @@ public:
     }
 
 private:
+    [[nodiscard]] std::optional<float> static_hit(const glm::vec3& from, const glm::vec3& to) const;
     bool capture_player_owner(World::PhysicsOwnerState& output) const;
     friend class PropIsland;
     void startup_with_workers(unsigned workers);
@@ -496,6 +505,8 @@ private:
                               std::span<const World::PhysicsOwnerState> remaining_frozen = {});
     struct SimulationCollisions;
     std::unique_ptr<SimulationCollisions> m_simulation_collisions;
+    struct RayColumns;
+    mutable std::unique_ptr<RayColumns> m_ray_columns;
     // Body collision view state; engine values only, never Jolt bodies.
     struct BodyViewState;
     std::unique_ptr<BodyViewState> m_body_view;

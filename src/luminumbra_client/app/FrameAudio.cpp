@@ -341,6 +341,8 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                             Luminumbra::Rendering::RenderPipeline& renderPipeline,
                             const ScenarioHarness::RuntimeScenarioConfig& scenario_config) {
     auto reportedFires = std::exchange(audio.world.fires, {});
+    Audio::AnimalSoundFrame voices(
+        audio.world.animals, audio.soundscape.silenced, currentState == GameState::IN_GAME);
     if (currentState == GameState::IN_GAME && audioManager && camera && !app.hud.paused &&
         gameSession && scene) {
         const glm::vec3 pc = camera->Position;
@@ -397,8 +399,15 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
         audio.hum.update(
             *audioManager, renderPipeline.prepared_landmarks(), audio.traversalCue > 0);
         audio.traversalCue = std::max(0.f, audio.traversalCue - deltaTime);
+        auto heard =
+            AnimalsHeard(*scene, app.hud.game->creatureSpecies, app.worldDressing.wildlife, pc);
+        if (sounds)
+            Audio::UseKnownVoices(&sounds->Library(), heard);
+        const auto animals = voices.Update(heard, pc, deltaTime, [&] {
+            if (world)
+                envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
+        });
         if (world) {
-            envAudio->UpdateSoundscape(audio.soundscape, *world, pc, deltaTime);
             const auto& table = world->biome_table();
             if (table.has_environment()) {
                 const auto blend = world->BiomeBlendAt(pc.x, pc.z);
@@ -485,16 +494,6 @@ void UpdateLivingWorldAudio(ClientAppContext& app,
                 HeardFootfalls(std::exchange(dressing.wildlifeContacts, {}),
                                pc,
                                [](const glm::vec3&) { return std::string(kSurfaceSound); });
-            auto heard = AnimalsHeard(*scene, app.hud.game->creatureSpecies, dressing.wildlife, pc);
-            // The surroundings do not imitate an animal that warns.
-            audio.soundscape.silenced.clear();
-            for (const auto& animal : heard)
-                if (animal.doing == Audio::AnimalDoing::Threatening)
-                    audio.soundscape.silenced.push_back("creature_" + std::string(animal.species) +
-                                                        "_call");
-            if (sounds)
-                Audio::UseKnownVoices(&sounds->Library(), heard);
-            const auto animals = audio.world.animals.Frame(heard, pc, deltaTime);
             for (const auto& at : animals.steps)
                 dressing.wildlifeFootfalls.push_back({std::string(kSurfaceSound), at});
             for (const auto& footfall : dressing.wildlifeFootfalls) {

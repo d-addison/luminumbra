@@ -266,6 +266,34 @@ TEST_F(WildlifePresentation, AVisitedWorldKeepsItsAnimalsAndShowsCopies) {
     EXPECT_FALSE(scene.valid(copy));
 }
 
+TEST_F(WildlifePresentation, AVisitedHunterShowsAndSoundsItsWarningUntilItLetsGo) {
+    entt::registry scene;
+    VisitedAnimals visited;
+    const auto hunter = AddCreature();
+    registry.get<C::CreatureComponent>(hunter).species_id =
+        species.FindByName("gloomstalker")->species_id();
+    registry.emplace<C::CreatureThreatComponent>(hunter).aim_x_mm = 1000;
+    const auto draw = [&] {
+        UpdateVisitedWildlife(visited, scene, registry, &species, library, kFrame, Vec3(0.0f));
+        return AnimalsHeard(scene, species, library, Vec3(0.0f));
+    };
+    const auto heard = draw();
+    ASSERT_EQ(heard.size(), 1u);
+    EXPECT_EQ(heard.front().doing, Audio::AnimalDoing::Threatening);
+    const auto copy = visited.copies.at(hunter);
+    ASSERT_TRUE(scene.all_of<WildlifeMotion>(copy));
+    EXPECT_GT(scene.get<WildlifeMotion>(copy).threat, 0.0f);
+    registry.get<C::CreatureThreatComponent>(hunter).stage = C::CreatureThreatStage::WindUp;
+    draw();
+    ASSERT_TRUE(scene.all_of<C::CreatureThreatComponent>(copy));
+    EXPECT_EQ(scene.get<C::CreatureThreatComponent>(copy).stage, C::CreatureThreatStage::WindUp);
+    registry.remove<C::CreatureThreatComponent>(hunter);
+    const auto quiet = draw();
+    ASSERT_EQ(quiet.size(), 1u);
+    EXPECT_NE(quiet.front().doing, Audio::AnimalDoing::Threatening);
+    EXPECT_FALSE(scene.all_of<C::CreatureThreatComponent>(copy));
+}
+
 TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) {
     entt::registry scene;
     VisitedAnimals visited;

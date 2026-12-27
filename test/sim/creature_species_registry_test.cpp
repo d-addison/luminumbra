@@ -123,10 +123,10 @@ TEST(CreatureSpeciesRegistry, OnlyTheHuntersAttackPeople) {
 TEST(CreatureSpeciesRegistry, AnAttackWithAWrongValueIsRefused) {
     CreatureSpeciesRegistry reg;
     std::string err;
-    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"biter","attack":{}})", err)) << err;
+    ASSERT_TRUE(reg.AddFromJsonText(R"({"id":"biter","predator":true,"attack":{}})", err)) << err;
     const auto refused = [&](const std::string& attack) {
         err.clear();
-        return reg.AddFromJsonText(R"({"id":"wrong","attack":)" + attack + "}", err)
+        return reg.AddFromJsonText(R"({"id":"wrong","predator":true,"attack":)" + attack + "}", err)
                    ? std::string("accepted")
                    : err;
     };
@@ -140,6 +140,13 @@ TEST(CreatureSpeciesRegistry, AnAttackWithAWrongValueIsRefused) {
     names(R"({"warn_ticks":60.5})", "attack.warn_ticks must be a whole number");
     names(R"({"strike_region":"claw"})", "attack.strike_region must be");
     names(R"({"notice_mm":2000,"reach_mm":2000})", "reach_mm must be less than notice_mm");
+    names(R"({"chase_mm":1000,"reach_mm":2000})", "chase_mm must cover reach_mm");
+    names(R"({"chase_mm":13999})", "chase_mm must cover notice_mm");
+    EXPECT_FALSE(reg.AddFromJsonText(R"({"id":"grazer","attack":{}})", err));
+    EXPECT_FALSE(reg.AddFromJsonText(R"({"id":"prey","predator":false,"attack":{}})", err));
+    EXPECT_FALSE(
+        reg.AddFromJsonText(R"({"id":"bird","predator":true,"flight":{},"attack":{}})", err));
+    EXPECT_EQ(reg.size(), 1u);
 }
 
 TEST(CreatureSpeciesRegistry, RejectsSpeciesWithoutId) {

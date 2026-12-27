@@ -13,8 +13,12 @@ SessionSpeciesLoad LoadSessionSpecies(const std::filesystem::path* directory,
                                       const WorldgenFileStatusReader& read_status) {
     SessionSpeciesLoad load;
     auto species = std::make_shared<luminumbra::ai::CreatureSpeciesRegistry>();
-    if (directory)
-        species->LoadFromDirectory(*directory, load.messages, read_file, &load.failed, read_status);
+    if (directory) {
+        bool rejected_attack = false;
+        species->LoadFromDirectory(
+            *directory, load.messages, read_file, &load.failed, read_status, &rejected_attack);
+        load.failed = load.failed || rejected_attack;
+    }
     load.table = std::move(species);
     return load;
 }

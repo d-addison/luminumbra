@@ -4,6 +4,7 @@
 #include "../components/MortalComponents.h"
 #include "../components/SimulationIdentityComponent.h"
 #include "CreatureSpeciesRegistry.h"
+#include "CreatureTickAdmission.h"
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +41,12 @@ std::uint32_t CreatureHealthAt(const C::CreatureWoundComponent& wound,
         std::min<std::uint64_t>(wound.health + healing * rules.heal_per_tick, kFullCreatureHealth));
 }
 
+std::uint64_t CreatureFleeUntil(const C::CreatureWoundComponent& wound,
+                                std::uint64_t tick,
+                                const CreatureWoundRules& rules) {
+    return std::min(wound.hit_tick, tick) + rules.flee_ticks;
+}
+
 std::uint64_t CreatureId(const entt::registry& registry, entt::entity entity) {
     if (const auto* identity = registry.try_get<C::SimulationIdentityComponent>(entity))
         return identity->id;
@@ -69,7 +76,7 @@ CreatureHurt HurtCreature(entt::registry& registry,
     wound.from_x = from[0];
     wound.from_z = from[1];
     wound.hit_tick = tick;
-    wound.flees = true;
+    wound.flees = tick < CreatureFleeUntil(wound, tick, rules);
     // Startled as if it had met a predator. The herd system spreads it and lets it fade.
     if (auto* alarm = registry.try_get<C::AlarmComponent>(entity))
         alarm->level = 1.0f;
@@ -87,11 +94,14 @@ void AdvanceCreatureWounds(entt::registry& registry,
                            std::uint64_t tick,
                            const CreatureWoundRules& rules) {
     std::vector<entt::entity> healed;
+    const auto* admission = registry.ctx().find<CreatureTickAdmission>();
     for (const auto entity : registry.view<C::CreatureWoundComponent>()) {
+        if (admission && !admission->Allows(entity) && !admission->AllowsCoarse(entity))
+            continue;
         auto& wound = registry.get<C::CreatureWoundComponent>(entity);
         // A world whose clock started again must not wait for the old one.
         wound.hit_tick = std::min(wound.hit_tick, tick);
-        wound.flees = Since(wound, tick) < rules.flee_ticks;
+        wound.flees = tick < CreatureFleeUntil(wound, tick, rules);
         const auto* const creature = registry.try_get<C::CreatureComponent>(entity);
         if (!creature || creature->eaten ||
             CreatureHealthAt(wound, tick, rules) == kFullCreatureHealth)

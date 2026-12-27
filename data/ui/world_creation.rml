@@ -88,7 +88,8 @@
                                 <option value="on" selected>On</option>
                                 <option value="off">Off</option>
                             </select>
-                            <p class="text-secondary">When off, a strike still pushes another player but takes no health. Hard falls and animals always hurt.</p>
+                            <p class="text-secondary">When off, a strike still pushes another
+                                player but takes no health. Hard falls still hurt.</p>
                         </div>
                         <div class="form-group">
                             <label for="world_hunters_attack">Hunters attack players</label>

@@ -21,6 +21,10 @@
 #include <string_view>
 #include <vector>
 
+namespace luminumbra::body {
+struct BodyImpact;
+}
+
 namespace Luminumbra::world {
 
 class BodyNeedsModule;
@@ -158,6 +162,10 @@ public:
         return m_people;
     }
     [[nodiscard]] const BodyHealthRecord* Find(std::uint64_t body_id) const;
+    // Resolve a proposed step without changing health before publication.
+    [[nodiscard]] bool WouldDie(const luminumbra::body::BodyProfile& profile,
+                                const luminumbra::body::BodyState& state,
+                                std::span<const luminumbra::body::BodyImpact> impacts) const;
     // Whoever creates a world may turn this off. It is saved with the world.
     [[nodiscard]] bool players_hurt() const {
         return m_players_hurt;

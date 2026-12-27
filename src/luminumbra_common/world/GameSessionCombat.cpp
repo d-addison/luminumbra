@@ -11,6 +11,7 @@
 #include "../game/ThrownHits.h"
 #include "../game/ThrownItems.h"
 #include "../systems/SHIELD_WorldSystem.h"
+#include "BodyHealth.h"
 #include "LooseProps.h"
 #include "PlayerAvatar.h"
 
@@ -162,6 +163,10 @@ GameSession::CombatScene(const std::vector<luminumbra::game::CombatTarget>& crea
     world.spenders = m_handSpends;
     world.gifts = m_handGifts;
     world.strikes = m_strikes;
+    if (const auto* health = Health())
+        world.lethal = [health](const auto& profile, const auto& state, auto impacts) {
+            return health->WouldDie(profile, state, impacts);
+        };
     return world;
 }
 

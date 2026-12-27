@@ -319,6 +319,7 @@ public:
         bool aether_state = false;
         bool job_system_available = false;
         bool transient_creation = false;
+        bool hunters_attack = true;
         bool owner_continuation = false;
         std::shared_ptr<const body::ContinuationPlan> body_plan{};
         std::string body_identity{};
@@ -1492,7 +1493,8 @@ private:
     void RestoreAmbientFieldsAtTick(std::uint64_t tick);
     bool SaveWorldMetadataTo(const std::filesystem::path& save_dir,
                              Persistence::CreatedWorldArtifacts* artifacts = nullptr,
-                             const std::string* owner_bytes = nullptr) const;
+                             const std::string* owner_bytes = nullptr,
+                             const std::string& initial_components = {}) const;
     struct SaveMetadata;
     std::function<std::string()> m_sessionRecord;
     struct SaveSnapshot;

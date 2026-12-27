@@ -1,6 +1,7 @@
 #include "PhysicsSystem.h"
 #include "../../../include/luminumbra/core/Types.h"
 #include "../body/BodyContinuation.h"
+#include "../body/BodySweep.h"
 #include "../body/CollisionView.h"
 #include "../world/CharacterOwner.h"
 #include "../world/Chunk.h"
@@ -1178,6 +1179,41 @@ struct SimulationHorizon {
         return true;
     }
 
+    // Walk the crossed columns in order. At an exact corner both side columns count.
+    static bool visit_segment(const Vec3& from, const Vec3& to, const auto& contains) {
+        if (!valid(from) || !valid(to))
+            return false;
+        auto x = body::detail::ChunkOf(from.x), z = body::detail::ChunkOf(from.z);
+        const auto end_x = body::detail::ChunkOf(to.x), end_z = body::detail::ChunkOf(to.z);
+        const int sx = end_x > x ? 1 : -1, sz = end_z > z ? 1 : -1;
+        const double dx = std::abs(static_cast<double>(to.x) - from.x);
+        const double dz = std::abs(static_cast<double>(to.z) - from.z);
+        while (contains(x, z)) {
+            if (x == end_x && z == end_z)
+                return true;
+            const double bx = static_cast<double>(x + (sx > 0)) * CHUNK_SIZE_X;
+            const double bz = static_cast<double>(z + (sz > 0)) * CHUNK_SIZE_Z;
+            const double tx = std::abs(bx - from.x) * dz;
+            const double tz = std::abs(bz - from.z) * dx;
+            const bool cross_x = x != end_x && (z == end_z || tx <= tz);
+            const bool cross_z = z != end_z && (x == end_x || tz <= tx);
+            if (cross_x && cross_z && (!contains(x + sx, z) || !contains(x, z + sz)))
+                return false;
+            if (cross_x)
+                x += sx;
+            if (cross_z)
+                z += sz;
+        }
+        return false;
+    }
+
+    bool covers_segment(const Vec3& from, const Vec3& to) const {
+        return visit_segment(from, to, [&](i32 x, i32 z) {
+            const auto end = columns.begin() + static_cast<std::ptrdiff_t>(count);
+            return std::binary_search(columns.begin(), end, Chunk::calculate_id(IVec3(x, 0, z)));
+        });
+    }
+
     bool covers(const Vec3& anchor) const {
         if (!valid(anchor)) {
             return false;
@@ -1579,6 +1615,36 @@ struct PhysicsSystem::SimulationCollisions {
     // reserved later in the same tick rebuilds the horizon and must keep them.
     std::vector<Vec3> creatures;
     std::uint64_t creature_tick = std::numeric_limits<std::uint64_t>::max();
+};
+
+// Keep the local Jolt shapes only. Every lookup compares the actual samples, including
+// terrain edits and scenery changes, so cache occupancy can never decide a query.
+struct PhysicsSystem::RayColumns {
+    std::array<SimulationCollisions::Column, 32> columns{};
+    std::size_t next = 0;
+
+    const JPH::Shape* shape(const SHIELD_WorldSystem& world, i32 x, i32 z) {
+        SimulationCollisions::Column sampled{};
+        sampled.id = Chunk::calculate_id(IVec3(x, 0, z));
+        if (!world.sample_simulation_collision(x, z, sampled.heights, {}, &sampled.layers))
+            return nullptr;
+        sampled.rocks = world.collision_rocks(x, z);
+        auto found = std::ranges::find_if(
+            columns, [&](const auto& column) { return column.shape && column.id == sampled.id; });
+        if (found != columns.end() && sampled.heights == found->heights &&
+            SameLayers(sampled.layers, found->layers) && SameRocks(sampled.rocks, found->rocks))
+            return found->shape.GetPtr();
+        const auto result = TerrainShape(sampled);
+        if (result.HasError() || !result.Get())
+            return nullptr;
+        sampled.shape = result.Get();
+        if (found == columns.end()) {
+            found = columns.begin() + static_cast<std::ptrdiff_t>(next);
+            next = (next + 1) % columns.size();
+        }
+        *found = std::move(sampled);
+        return found->shape.GetPtr();
+    }
 };
 
 bool PhysicsSystem::simulation_collisions_enabled() const {
@@ -2457,6 +2523,7 @@ void PhysicsSystem::shutdown() {
 
     clear_simulation_collisions();
     m_simulation_collisions.reset();
+    m_ray_columns.reset();
 
     // Owner-thread lifecycle: no update or new producer may overlap shutdown.
     // Barrier completion alone does not release queue-owned job captures.
@@ -4001,17 +4068,131 @@ private:
 
 } // namespace
 
-bool PhysicsSystem::world_blocks(const glm::vec3& from, const glm::vec3& to) const {
+std::optional<float> PhysicsSystem::static_hit(const glm::vec3& from, const glm::vec3& to) const {
     if (!m_jolt_system || from == to)
-        return false;
+        return std::nullopt;
     const JPH::RRayCast ray(JPH::Vec3(from.x, from.y, from.z),
                             JPH::Vec3(to.x - from.x, to.y - from.y, to.z - from.z));
     JPH::RayCastResult hit;
-    return m_jolt_system->GetNarrowPhaseQuery().CastRay(ray,
-                                                        hit,
-                                                        BroadPhaseLayerFilterAll(),
-                                                        ObjectLayerFilterAll(),
-                                                        WorldBodyFilter(m_avatar_shape.GetPtr()));
+    if (!m_jolt_system->GetNarrowPhaseQuery().CastRay(ray,
+                                                      hit,
+                                                      BroadPhaseLayerFilterAll(),
+                                                      ObjectLayerFilterAll(),
+                                                      WorldBodyFilter(m_avatar_shape.GetPtr())))
+        return std::nullopt;
+    return hit.mFraction;
+}
+
+bool PhysicsSystem::world_blocks(const glm::vec3& from, const glm::vec3& to) const {
+    return static_hit(from, to).has_value();
+}
+
+std::optional<float> PhysicsSystem::simulation_hit(const glm::vec3& from,
+                                                   const glm::vec3& to) const {
+    if (simulation_collisions_enabled() &&
+        (!m_simulation_collisions || !simulation_collisions_ready() ||
+         !m_simulation_collisions->horizon.covers_segment(from, to)))
+        return 0.0f;
+    return authority_hit(from, to);
+}
+
+std::optional<float> PhysicsSystem::authority_hit(const glm::vec3& from,
+                                                  const glm::vec3& to) const {
+    if (!m_world_system || !m_jolt_system)
+        return 0.0f;
+    if (from == to)
+        return std::nullopt;
+    if (!m_ray_columns)
+        m_ray_columns = std::make_unique<RayColumns>();
+    std::optional<float> nearest;
+    std::size_t visited = 0;
+    const auto cast = [&](i32 x, i32 z) {
+        if (++visited > kSimulationColliderBudget)
+            return false;
+        const auto* shape = m_ray_columns->shape(*m_world_system, x, z);
+        if (!shape)
+            return false;
+        const JPH::Vec3 origin(from.x - static_cast<float>(x * CHUNK_SIZE_X),
+                               from.y,
+                               from.z - static_cast<float>(z * CHUNK_SIZE_Z));
+        const JPH::RayCast ray(origin - shape->GetCenterOfMass(),
+                               JPH::Vec3(to.x - from.x, to.y - from.y, to.z - from.z));
+        JPH::RayCastResult hit;
+        if (shape->CastRay(ray, JPH::SubShapeIDCreator{}, hit) &&
+            (!nearest || hit.mFraction < *nearest))
+            nearest = hit.mFraction;
+        return true;
+    };
+    const auto low = glm::min(from, to), high = glm::max(from, to);
+    // A trunk or boulder belongs to the column containing its origin, even if
+    // part of it reaches across a seam. Reject distant poses without a rotation.
+    const auto overlaps = [&](i32 x, i32 z) {
+        const auto rocks = m_world_system->collision_rocks(x, z);
+        if (!rocks)
+            return false;
+        for (const auto& pose : rocks->poses) {
+            const auto px = static_cast<float>(x * CHUNK_SIZE_X) + pose.origin.x;
+            const auto pz = static_cast<float>(z * CHUNK_SIZE_Z) + pose.origin.z;
+            for (const auto& solid : (*rocks->shapes)[pose.shape].solids) {
+                const auto box = body::BoxOf(solid, pose);
+                const auto radius = std::abs(box.center.x) + std::abs(box.center.z) +
+                                    std::max(box.half_extents.x, kSmallestRockHalf) +
+                                    std::max(box.half_extents.z, kSmallestRockHalf);
+                if (px + radius >= low.x && px - radius <= high.x && pz + radius >= low.z &&
+                    pz - radius <= high.z)
+                    return true;
+            }
+        }
+        return false;
+    };
+    const bool scenery = m_world_system->has_collision_rocks();
+    const auto visit = [&](i32 x, i32 z) {
+        if (!cast(x, z))
+            return false;
+        if (scenery) {
+            for (int dz = -1; dz <= 1; ++dz)
+                for (int dx = -1; dx <= 1; ++dx)
+                    if ((dx || dz) && overlaps(x + dx, z + dz) && !cast(x + dx, z + dz))
+                        return false;
+        }
+        return true;
+    };
+    if (!SimulationHorizon::visit_segment(from, to, visit))
+        return 0.0f;
+    if (!m_body_view)
+        return nearest;
+    // Clip the segment against each pair of parallel faces in the body's own frame.
+    for (std::size_t i = 0; i < m_body_view->registry_count; ++i) {
+        const auto& solid = m_body_view->registry[i];
+        // A yaw cannot extend the box beyond the sum of its horizontal half widths.
+        const float radius = solid.half_extents.x + solid.half_extents.z;
+        const glm::vec3 extent(radius, solid.half_extents.y, radius);
+        if (glm::any(glm::lessThan(solid.center + extent, low)) ||
+            glm::any(glm::greaterThan(solid.center - extent, high)))
+            continue;
+        // Use the same fixed-point yaw as body sweeps for sight and contact at box edges.
+        const auto yaw = body::RotationOf(body::RadiansToYaw(solid.yaw));
+        const float c = static_cast<float>(yaw.c) / static_cast<float>(body::kQ30One);
+        const float s = static_cast<float>(yaw.s) / static_cast<float>(body::kQ30One);
+        const body::detail::SolidFrame frame{{{c, 0.0f, -s}, {0.0f, 1.0f, 0.0f}, {s, 0.0f, c}}};
+        float enter = 0.0f, leave = nearest.value_or(1.0f);
+        for (int axis = 0; axis < 3 && enter <= leave; ++axis) {
+            const float start = glm::dot(from - solid.center, frame.axis[axis]);
+            const float delta = glm::dot(to - from, frame.axis[axis]);
+            const float half = solid.half_extents[axis];
+            if (delta == 0.0f) {
+                if (std::abs(start) > half)
+                    leave = -1.0f;
+                continue;
+            }
+            const float a = (-half - start) / delta, b = (half - start) / delta;
+            enter = std::max(enter, std::min(a, b));
+            leave = std::min(leave, std::max(a, b));
+        }
+        if (enter <= leave)
+            nearest = enter;
+    }
+    return nearest;
 }
 
 std::uint32_t PhysicsSystem::sky_open_milli(const glm::vec3& at) const {

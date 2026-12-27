@@ -1,25 +1,10 @@
 #include "game/WildlifePresentation.h"
 
-#include "luminumbra_common/components/CoreComponents.h"
-#include "luminumbra_common/components/CreatureComponents.h"
-#include "luminumbra_common/components/DecayComponents.h"
-#include "luminumbra_common/components/MortalComponents.h"
-#include "luminumbra_common/components/ThirstComponents.h"
+#include "game/WildlifeState.h"
 
 namespace Luminumbra::Client {
 namespace {
 namespace C = Luminumbra::Components;
-
-template<typename Component>
-void Follow(entt::registry& scene,
-            entt::entity copy,
-            const entt::registry& world,
-            entt::entity animal) {
-    if (const auto* value = world.try_get<Component>(animal))
-        scene.emplace_or_replace<Component>(copy, *value);
-    else
-        scene.remove<Component>(copy);
-}
 
 void CopyAnimals(VisitedAnimals& shown, entt::registry& scene, const entt::registry& world) {
     std::erase_if(shown.copies, [&](const auto& pair) {
@@ -38,14 +23,7 @@ void CopyAnimals(VisitedAnimals& shown, entt::registry& scene, const entt::regis
             // The dressing walks over animals with a region, and only asks whether there is one.
             scene.emplace<C::CreatureRegionComponent>(found->second);
         }
-        const auto copy = found->second;
-        Follow<C::TransformComponent>(scene, copy, world, animal);
-        Follow<C::CreatureComponent>(scene, copy, world, animal);
-        Follow<C::CreatureCoarseComponent>(scene, copy, world, animal);
-        Follow<C::MortalComponent>(scene, copy, world, animal);
-        Follow<C::DecayComponent>(scene, copy, world, animal);
-        Follow<C::ThirstComponent>(scene, copy, world, animal);
-        Follow<C::CreatureFlightComponent>(scene, copy, world, animal);
+        WildlifeState::Copy(scene, found->second, world, animal);
     }
 }
 

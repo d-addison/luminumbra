@@ -76,9 +76,20 @@ struct CombatGift {
     std::uint64_t object = 0;
 };
 
-// The strike of a creature that reached a body in this step. The creature decides that it
-// strikes and where it lands. How much it hurts, and whether a guard or a parry stops it, is
-// decided like for a strike by hand.
+struct CreatureContact {
+    std::array<std::int64_t, 3> from_mm{};
+    std::array<std::int64_t, 3> at_mm{};
+    bool missed = false; // A completed swing. An interruption returns no contact at all.
+};
+
+struct CreatureAttempt {
+    std::uint64_t creature = 0;
+    body::BodyKey target;
+    std::uint64_t tick = 0;
+};
+
+// A creature may supply a fixed contact or decide where it lands after movement and
+// hand strikes. Guards and damage follow the same rules as for a strike by hand.
 struct CreatureStrike {
     std::uint64_t creature = 0; // the id of its CombatTarget
     body::BodyKey target;       // an avatar
@@ -89,6 +100,9 @@ struct CreatureStrike {
     std::uint16_t region = 0; // of the target: 0 body, 1 head, 2 legs
     body::ItemRegion item = body::ItemRegion::Blunt;
     std::uint8_t sector = 1; // the side it comes from, like that of a strike by hand
+    std::function<std::optional<CreatureContact>(const body::BodyState&,
+                                                 std::span<const body::BodyImpact>)>
+        resolve{};
 };
 
 // What the arms may read from the world during one tick. Nothing here is
@@ -103,6 +117,9 @@ struct CombatWorld {
     std::span<const CombatSpend> spenders;
     std::span<const CombatGift> gifts;
     std::span<const CreatureStrike> strikes;
+    std::function<bool(
+        const body::BodyProfile&, const body::BodyState&, std::span<const body::BodyImpact>)>
+        lethal{};
 };
 
 struct CombatTake {
@@ -138,6 +155,7 @@ struct CombatReport {
     std::vector<CombatCarry> carried;
     // A creature target has BodyKind::Creature, a loose prop BodyKind::Other.
     std::vector<body::BodyImpact> impacts;
+    std::vector<CreatureAttempt> attempts;
     std::vector<CombatPropRelease> prop_releases;
     std::vector<CombatSpent> spent;
 };

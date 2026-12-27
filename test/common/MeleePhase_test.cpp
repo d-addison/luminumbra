@@ -315,6 +315,15 @@ TEST(MeleePhaseAndContactOracle, Windows) {
                 ASSERT_TRUE(c.s.Record({kOther, 0}));
                 EXPECT_EQ(c.At(tick, Module(MeleeVerb::Chain, tick == 124 ? 3 : 5, c.s.action)),
                           EdgeStatus::Started);
+                // The saved chain would start on this boundary if the body were still up.
+                BodyLoad down;
+                down.condition.down = true;
+                MeleeClock stopped;
+                ASSERT_TRUE(stopped.Begin(*p, c.state, BodyEffects{}.Rules(), down));
+                EXPECT_EQ(stopped.state.phase, MeleePhase::Ready);
+                EXPECT_EQ(stopped.state.follow, 0u);
+                EXPECT_EQ(stopped.state.hit_count, 0u);
+                EXPECT_EQ(stopped.debit(), 0u);
                 auto staggered = c;
                 staggered.s.React(Reaction::Stagger, 8, false, false);
                 staggered.Tick();

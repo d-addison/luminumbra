@@ -430,6 +430,33 @@ TEST(WorldSounds, AnimalsAreHeardWhenTheyStartToDoSomething) {
     EXPECT_EQ(run(AnimalDoing::Sleeping, 5.0f), Events{});
 }
 
+TEST(WorldSounds, AWarningSilencesThisFramesAmbientChoiceAndPlaysAgainAfterExit) {
+    AnimalSounds voices;
+    std::vector<std::string> silenced{"previous_call"};
+    const std::array heard{
+        AnimalHeard{.key = 7, .species = "mire_lurker", .doing = AnimalDoing::Threatening}};
+    const std::string call = "creature_mire_lurker_call";
+    int selections = 0;
+    const auto play = [&] {
+        AnimalSoundFrame frame(voices, silenced, true);
+        EXPECT_TRUE(silenced.empty());
+        return frame.Update(heard, glm::vec3(0), 0.016f, [&] {
+            ++selections;
+            EXPECT_EQ(silenced, std::vector<std::string>{call});
+        });
+    };
+    const auto first = play();
+    ASSERT_EQ(first.sounds.size(), 1u);
+    EXPECT_EQ(first.sounds.front().event, call);
+    EXPECT_TRUE(play().sounds.empty());
+    AnimalSoundFrame exit(voices, silenced, false);
+    EXPECT_TRUE(silenced.empty());
+    const auto again = play();
+    ASSERT_EQ(again.sounds.size(), 1u);
+    EXPECT_EQ(again.sounds.front().event, call);
+    EXPECT_EQ(selections, 3);
+}
+
 TEST(WorldSounds, ASpeciesWithoutAVoiceOfItsOwnUsesTheUnknownCall) {
     std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
     const auto library = SoundLibrary::Parse(std::string(std::istreambuf_iterator<char>(file), {}));
@@ -448,6 +475,31 @@ TEST(WorldSounds, ASpeciesWithoutAVoiceOfItsOwnUsesTheUnknownCall) {
             events.insert(sound.event);
     EXPECT_EQ(events, std::set<std::string>{"creature_unknown_call"});
     EXPECT_TRUE(library.Find("creature_unknown_call"));
+}
+
+TEST(WorldSounds, AFirstSightWarningPrecedesEvenAFullChorusOfNearerCalls) {
+    AnimalSounds sounds;
+    std::vector<AnimalHeard> herd;
+    for (std::uint64_t key = 1; key <= AnimalSounds::kMaxVoices; ++key)
+        herd.push_back({.key = key, .species = "tide_grazer", .position = {1.0f, 0.0f, 0.0f}});
+    const glm::vec3 listener(0.0f);
+    (void)sounds.Frame(herd, listener, 0.1f);
+    for (auto& animal : herd)
+        animal.doing = AnimalDoing::Fleeing;
+    herd.push_back({.key = 100,
+                    .species = "mire_lurker",
+                    .position = {12.0f, 0.0f, 0.0f},
+                    .doing = AnimalDoing::Threatening});
+    const auto frame = sounds.Frame(herd, listener, 0.1f);
+    ASSERT_EQ(frame.sounds.size(), AnimalSounds::kMaxVoices);
+    EXPECT_EQ(frame.sounds.front().event, "creature_mire_lurker_call");
+    EXPECT_FLOAT_EQ(Intensity(frame.sounds.front()), 1.0f);
+    EXPECT_EQ(frame.silenced, std::vector<std::string>{"creature_mire_lurker_call"});
+    const auto continuing = sounds.Frame(herd, listener, 0.1f);
+    EXPECT_TRUE(continuing.sounds.empty());
+    EXPECT_EQ(continuing.silenced, frame.silenced);
+    herd.pop_back();
+    EXPECT_TRUE(sounds.Frame(herd, listener, 0.1f).silenced.empty());
 }
 
 TEST(WorldSounds, AStartledHerdIsHeardThroughItsNearest) {

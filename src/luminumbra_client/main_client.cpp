@@ -6207,6 +6207,7 @@ int main(int argc, char* argv[]) {
                                             save_directory, saved_digest, entry_request->id, stop);
                                 if (entry_worker_error.empty() && !stop.stop_requested()) {
                                     if (entry_request->create) {
+                                        options.hunters_attack = entry_request->hunters_attack;
                                         entry_prepared_world =
                                             Luminumbra::world::GameSession::PrepareWorldCreation(
                                                 options,
@@ -6400,9 +6401,7 @@ int main(int argc, char* argv[]) {
                 for (const auto& [chosen, command, name] :
                      {std::tuple{request.wildfire, "danger.wildfire 1", "Wildfire"},
                       std::tuple{request.survival, "needs.survival 1", "Survival"},
-                      std::tuple{!request.players_hurt, "health.players_hurt 0", "Peace"},
-                      std::tuple{
-                          !request.hunters_attack, "hunters.attack_players 0", "Calm hunters"}}) {
+                      std::tuple{!request.players_hurt, "health.players_hurt 0", "Peace"}}) {
                     if (!request.create || !chosen)
                         continue;
                     const auto rule = gameSession->SubmitCommand(

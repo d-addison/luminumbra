@@ -14,10 +14,11 @@ Whoever creates a world can turn this off with "Hunters attack players", next to
 | Warn | Stands still, faces the player, lowers its head and growls | Attack, walk away, or Calm |
 | Close in | Runs at the player at its hunting speed | In reach: Wind up. Too far or too long: Leave |
 | Wind up | Stops, crouches, snarls. The direction is now fixed | One strike on the last tick |
-| Recover | Stands open after the strike, hit or miss | Close in again, or Leave |
+| Recover | Stands open after the strike, hit or miss | Warn again, or Leave |
 | Leave | Walks away and ignores all players for a while | Calm |
 
-No strike can happen without a complete Warn stage against that same player and a complete Wind up before each strike.
+Each strike requires a fresh, complete Warn stage against that same player and a complete Wind up.
+Recovery and a second warning use up time on the original chase clock.
 
 **Notice.** Only an awake, grown, unhurt hunter in full simulation notices a player, within its notice range, with at most 3 m of height between them and no solid object in the way. Crouching halves the range and lying down quarters it. A sleeping hunter notices nobody.
 
@@ -35,7 +36,18 @@ No strike can happen without a complete Warn stage against that same player and 
 
 Hunger only shifts the distance: a fed hunter attacks too when a player comes very close. If the points are not reached within twice the minimum warning, the hunter leaves. A player who backs out of range ends the warning.
 
-**Strike.** The strike goes in the direction fixed at the start of Wind up. It lands if the player is then in reach, within 45° of that direction, at most 1.2 m higher or lower, and nothing solid is between them. Stepping aside or back avoids it. A strike that lands calls `GameSession::StrikeAvatar` once, between the creature brains and the body step of the same tick. It always hits the body region, never the head or legs. A parry doubles the Recover stage.
+**Strike.** The strike goes in the direction fixed at the start of Wind up. The hunter queues one
+attempt through `GameSession::StrikeAvatar` before the creature brains run. Combat checks contact
+after movement and hand strikes in the same tick. A damaging blow to the hunter interrupts it.
+The player must still be in reach, within 45° of the fixed direction, at most 1.2 m higher or lower,
+with a clear path between them. Stepping aside or back can avoid the hit even on the last tick.
+The strike always hits the body region. A parry doubles the Recover stage.
+
+**Pause between attempts.** A completed swing starts a 45-tick pause for that player, including
+when the player dodges, blocks or parries, or a wall stops the blow. A missed swing costs the
+hunter the same effort and gives the player the same breathing room. The pause begins when the
+body step confirms the attempt. A refusal, a skipped step, or a hunter killed or wounded before
+contact starts no pause. The next swing still needs its own warning.
 
 **Several hunters.** At most two hunters are occupied with one player, and only one of them may close in or strike. The recovery after a strike counts as part of the attack. The other keeps warning. That one player is struck at most once in 45 ticks, whoever strikes. If two hunters could begin in the same tick, the one with more points does, then the one with the lower identity.
 
@@ -43,7 +55,11 @@ Hunger only shifts the distance: a fed hunter attacks too when a player comes ve
 
 - **Hurt.** Any hit that does damage makes it flee for 10 s, the existing rule for animals. It then leaves the player alone for its calm time. A hit without damage changes nothing. Below `min_health_ppm`, half its health for all three species, it does not attack until it has healed.
 - **Escape.** It gives up when the player is farther away than the chase distance, or the chase time is over. `chase_ticks` counts from the first step towards the player until the hunter leaves, with all strikes in between.
-- **Out of reach.** It looks one step ahead and does not enter water deeper than 0.5 m or climb a step higher than 0.7 m. If it moves less than 0.5 m in 45 ticks, it leaves. This covers water, cliffs, walls and a player who stands on something.
+- **Out of reach.** It looks 0.6 m ahead and avoids water deeper than 0.5 m and steps higher
+  than 0.7 m. It checks the floor below the highest step and head clearance above the higher
+  floor. If blocked, it tries both sides, then both diagonals, choosing the first side by
+  identity. This also applies when a post or ledge blocks an otherwise close strike. If it
+  moves less than 0.5 m in 45 ticks, it leaves.
 - **Death of the player.** It leaves at once. It does not eat the player or the dropped gear.
 - **Fire.** A hearth that gives heat keeps hunters 10 m away. They do not warn, close in or strike if they or the player are within that distance. A strike already winding up is broken off. A fire that is out protects nobody.
 - **After returning.** A player in the 10 safe seconds is ignored, and a hunter within 16 m walks away. This holds beside a cold fire too. When the time ends, or the player ends it early by striking, a hunter must still give a complete warning.
@@ -79,11 +95,25 @@ A hunter runs at about 4.5 m/s. A player walks at 3.6 m/s and sprints at 6 m/s, 
 
 - An optional component, `CreatureThreatComponent`, holds the stage, its start tick, the target's body key, the fixed direction, where the chase began and the tick until which the hunter is calm. It exists only outside Calm. A world without an encounter keeps its bytes and hashes.
 - It is saved as an optional creature record, `Threat`, like `Wound`. Saves without it load unchanged. If the target is gone after loading, the hunter leaves.
-- The time since a player was last struck comes from the records of the hunters, so the player needs no new field.
-- Decisions use whole numbers, the body states of the previous step and hearths from the session, in order of creature identity. Nothing is random and nothing depends on the camera or on a client.
+- During the 45 ticks after a strike attempt, `game.hunter_strikes` saves the player's body
+  generation and remaining wait by body id. The wait survives the hunter's death. Older saves
+  can still supply the last strike from a surviving hunter.
+- Hunters decide in identity order using the preceding body states, session hearths and
+  millimetre distances. Contact uses the target's position at the end of the strike tick.
+- Sight and movement use the terrain generated from the world seed, saved terrain and current
+  edits in the columns crossed, plus scenery and registered simulation solids. The solver can
+  publish a different set of columns without changing these queries. Water uses the generated
+  level over the actual floor. A roof between that level and the floor shelters a cave, while
+  an open pit can flood. Streamed water grids and local rain pools do not guide hunters.
 - A hunter that leaves full simulation goes to Leave. Distant hunters never attack. The record holds the last tick in which the hunter was seen, so a gap of any kind ends the attack and never leads to a strike.
 - The world switch and the players in the free camera are saved in the session component `game.hunter_attacks`. It is empty in a world with the defaults.
-- The cost follows the awake hunters near players. `HunterAttacks::considered()` counts them, and a test holds it at zero for 300 hunters that are too far away.
+- Calm hunters have eight sight queries per tick in rotating hunter and player identity order.
+  The highest score wins among the pairs checked that tick. Ongoing warnings and strikes keep
+  their own checks, limited by the two occupied slots per player. Up to eight closing and
+  eight leaving hunters check movement each tick in rotating identity order. Each checks at
+  most five headings, with at most three rays per heading and one extra floor ray if airborne.
+  The tick selects the starting position, so saving and rejoining need no extra counters.
+  `HunterAttacks::considered()` stays at zero for 300 distant calm hunters.
 - The feature changes the simulation of every world with hunters, so it belongs to the rules revision of the damage rules, and the identity of the species data changes.
 
 ## What the player sees and hears

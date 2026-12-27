@@ -827,25 +827,31 @@ TEST(TraversalMediumTimeline, FrozenReadAndBudget) {
 TEST(TraversalMediumTimeline, RestoreAndOrdering) {
     Timeline a;
     Timeline b(Sprint(), "balanced", true);
-    a.wall = b.wall = 1800;
-    std::uint64_t first = kSeed, second = kSeed;
+    // Replay the former Balanced crouch and crawl speeds on the same course. This rig
+    // has no gait stride, so the accompanying stride change cannot affect its phase.
+    Timeline former;
+    ASSERT_EQ(former.stances.stride_um, 0);
+    former.stances.speeds_mm_s = {0, 0, 1800, 900};
+    a.wall = b.wall = former.wall = 1800;
+    std::uint64_t first = kSeed, second = kSeed, previous = kSeed;
     for (int i = 1; i <= 48; ++i) {
         SCOPED_TRACE(testing::Message()
                      << "tick " << i << " owner 17 profile " << a.profile->authority_sha256
                      << " rig " << a.profile->rig_authority);
         if (i == 10)
-            a.wall = b.wall = 0;
+            a.wall = b.wall = former.wall = 0;
         if (i == 19)
-            a.depth = b.depth = 1260;
+            a.depth = b.depth = former.depth = 1260;
         if (i == 24) {
-            a.floor = b.floor = false;
-            a.depth = b.depth = 850;
+            a.floor = b.floor = former.floor = false;
+            a.depth = b.depth = former.depth = 850;
         }
         auto command = i == 1 ? Press(GroundVerb::Dolphin) : Forward();
         if (i == 16)
             command = Jump();
         const auto left = a.step(command);
         const auto right = b.step(command);
+        detail::fold(previous, HashPublications(former.step(command).published));
         ASSERT_EQ(left.visits, right.visits);
         ASSERT_EQ(a.work, b.work);
         for (std::size_t k = 0; k < 2; ++k) {
@@ -874,7 +880,11 @@ TEST(TraversalMediumTimeline, RestoreAndOrdering) {
               "62072a9c2e5acf3e1e9b027ee2c59a70273fb8c4835f08b128270e0de2f08687");
     EXPECT_EQ(a.profile->rig_authority,
               "b979278e01b9c24d8c19d15f1552f164b9fb3eba0ad5112f0be011f96dbc2368");
-    EXPECT_EQ(first, 14581762222817529650ULL);
+    ASSERT_EQ(former.commands, a.commands);
+    ASSERT_EQ(former.geometry, a.geometry);
+    ASSERT_EQ(previous, 14581762222817529650ULL);
+    // Balanced now crouch-walks at 1400 mm/s and crawls at 600 mm/s after the dive.
+    EXPECT_EQ(first, 14144628639636605510ULL);
     EXPECT_EQ(a.commands, b.commands);
     EXPECT_EQ(a.geometry, b.geometry);
     EXPECT_EQ(a.profile->authority_sha256, b.profile->authority_sha256);

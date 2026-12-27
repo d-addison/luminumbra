@@ -457,24 +457,26 @@ DistantPolicy::LoadSessionPreset(const nlohmann::json& source,
                                  const std::stop_token& stop,
                                  const Luminumbra::world::WorldgenContentRoots& roots) {
     using namespace Luminumbra;
-    if (!active_regions) {
-        policy.reset();
-        return world::LoadTerrainPresetFromJson(source,
-                                                data_root,
-                                                roots,
-                                                "<memory>",
-                                                World::ReadWorldgenSymlinkStatus,
-                                                World::ReadWorldgenFile,
-                                                stop);
-    }
-
-    const auto common = data_root / "common";
-    // The loader reports normalized folders; a trailing separator names the same one.
+    // The loader reports normalized folders. A trailing separator names the same one.
     auto species_folder = Filesystem::LexicallyNormalPath(Filesystem::PathFromUtf8(roots.species));
     if (!species_folder.empty() && !species_folder.has_filename())
         species_folder = species_folder.parent_path();
     const auto species_root = Filesystem::GenericUtf8PathString(species_folder);
     const auto species_dir = data_root / species_folder;
+    if (!active_regions) {
+        policy.reset();
+        // Syntax errors can hide a mandatory behaviour before the species parser
+        // even sees its key. Reject ambiguous files when opening a session. The
+        // standalone preset inspector can still report skipped definitions.
+        const auto read = [&](const fs::path& path, std::string& bytes) {
+            return World::ReadWorldgenFile(path, bytes) &&
+                   (path.parent_path() != species_dir || Json::accept(bytes));
+        };
+        return world::LoadTerrainPresetFromJson(
+            source, data_root, roots, "<memory>", World::ReadWorldgenSymlinkStatus, read, stop);
+    }
+
+    const auto common = data_root / "common";
     const auto& inputs = Filesystem::capture_content_paths();
     std::size_t remaining = kMaxInventoryBytes;
     std::size_t count = 0;

@@ -294,15 +294,18 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
         const float distance = glm::distance(animal.position, listener);
         if (distance > kCallRangeM)
             continue;
+        const auto call = [&] {
+            return "creature_" + std::string(animal.species.empty() ? "unknown" : animal.species) +
+                   "_call";
+        };
+        if (animal.doing == AnimalDoing::Threatening)
+            frame.silenced.push_back(call());
         const auto old = m_seen.find(animal.key);
-        if (old == m_seen.end()) {
-            const bool threatens = animal.doing == AnimalDoing::Threatening;
-            seen.emplace(animal.key,
-                         Seen{.position = animal.position,
-                              .doing = threatens ? AnimalDoing::Quiet : animal.doing});
+        if (old == m_seen.end() && animal.doing != AnimalDoing::Threatening) {
+            seen.emplace(animal.key, Seen{.position = animal.position, .doing = animal.doing});
             continue;
         }
-        Seen now = old->second;
+        Seen now = old == m_seen.end() ? Seen{.position = animal.position} : old->second;
         if (dt > 0.0f) {
             now.rest_s = std::max(0.0f, now.rest_s - dt);
             const float moved = glm::length(
@@ -340,9 +343,7 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
                 case AnimalDoing::Fleeing:
                 case AnimalDoing::Hunting:
                 case AnimalDoing::Threatening: // its call, until there are growls
-                    event = "creature_" +
-                            std::string(animal.species.empty() ? "unknown" : animal.species) +
-                            "_call";
+                    event = call();
                     break;
                 case AnimalDoing::Eating:
                     event = "creature_feed";

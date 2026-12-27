@@ -1,5 +1,6 @@
 #include "game/WildlifePresentation.h"
 
+#include "game/WildlifeState.h"
 #include "luminumbra_common/ai/CreatureBrain.h"
 #include "luminumbra_common/ai/CreatureReproductionSystem.h"
 #include "luminumbra_common/ai/CreatureSpeciesRegistry.h"
@@ -47,7 +48,7 @@ constexpr float kMinPitchSpeed = 0.5f;      // m/s, keeps a hover from pitching 
 
 // Distant animals advance by whole steps with no body, so they are not drawn.
 bool IsDistant(const entt::registry& registry, entt::entity entity) {
-    const auto* coarse = registry.try_get<C::CreatureCoarseComponent>(entity);
+    const auto* coarse = WildlifeState::Read<C::CreatureCoarseComponent>(registry, entity);
     return coarse && coarse->tier != C::CreatureTier::Full;
 }
 
@@ -375,7 +376,7 @@ void DressRegionalWildlife(entt::registry& registry,
             continue;
         }
         // UpdateWildlifePresentation stops drawing a finished carcass; keep it so.
-        const auto* decay = registry.try_get<C::DecayComponent>(entity);
+        const auto* decay = WildlifeState::Read<C::DecayComponent>(registry, entity);
         if ((decay && decay->fully_decomposed) ||
             registry.any_of<C::SkinnedMeshComponent, anim::AnimationPlayerComponent>(entity) ||
             !registry.all_of<C::CreatureComponent, C::TransformComponent>(entity))
@@ -421,7 +422,7 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
 
         float sink = 0.0f;
         if (luminumbra::ai::DecompIsDead(registry, entity)) {
-            const auto* decay = registry.try_get<C::DecayComponent>(entity);
+            const auto* decay = WildlifeState::Read<C::DecayComponent>(registry, entity);
             if (decay && decay->fully_decomposed) {
                 gone.push_back(entity);
                 continue;
@@ -442,14 +443,15 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                 return static_cast<float>(motion.walk_time) / walk;
             };
             const float from = phase();
-            const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
+            const auto* flight = WildlifeState::Read<C::CreatureFlightComponent>(registry, entity);
             TrackFlight(motion, flight, dt);
             StepFlight(motion.flight,
                        motion.look->rig->flight,
                        flight ? flight->mode : C::CreatureFlightMode::Grounded,
                        dt);
             UpdateGait(motion, transform.scale.y, dt);
-            TrackThreat(motion, registry.try_get<C::CreatureThreatComponent>(entity), dt);
+            TrackThreat(
+                motion, WildlifeState::Read<C::CreatureThreatComponent>(registry, entity), dt);
             if (contacts && motion.walking && dt > 0.0f)
                 AddContacts(entity, motion, transform.scale, from, phase(), *contacts);
         }
@@ -488,7 +490,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
     for (const auto entity : view) {
         const auto& creature = view.get<const C::CreatureComponent>(entity);
         const auto& transform = view.get<const C::TransformComponent>(entity);
-        const auto* mortal = registry.try_get<C::MortalComponent>(entity);
+        const auto* mortal = WildlifeState::Read<C::MortalComponent>(registry, entity);
         if (creature.eaten || (mortal && mortal->dead != 0) ||
             glm::distance(transform.position, listener) > Audio::AnimalSounds::kCallRangeM)
             continue;
@@ -503,7 +505,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             .hip_height_m =
                 transform.scale.y * (look ? look->centre_height * look->scale.y : kUnmodelledHipM)};
         // Wings only while it is in the air: a flyer on the ground walks and hops like the rest.
-        const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
+        const auto* flight = WildlifeState::Read<C::CreatureFlightComponent>(registry, entity);
         if (look && look->flies && (!flight || C::CreatureIsAirborne(flight)))
             animal.movement = Movement::Wings;
         else if (look && look->can_fly && C::CreatureIsAirborne(flight))
@@ -516,7 +518,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
                 break;
             case Action::Drink: {
                 // The action begins far from the water. Only the drinking itself is heard.
-                const auto* thirst = registry.try_get<C::ThirstComponent>(entity);
+                const auto* thirst = WildlifeState::Read<C::ThirstComponent>(registry, entity);
                 if (thirst && thirst->drinking != 0)
                     animal.doing = Doing::Drinking;
                 break;
@@ -534,7 +536,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
                 break;
         }
         // Whatever it was doing before.
-        const auto* threat = registry.try_get<C::CreatureThreatComponent>(entity);
+        const auto* threat = WildlifeState::Read<C::CreatureThreatComponent>(registry, entity);
         if (threat && threat->stage != C::CreatureThreatStage::Leave)
             animal.doing = Doing::Threatening;
         heard.push_back(animal);

@@ -244,8 +244,9 @@ struct AnimalHeard {
 [[nodiscard]] float AnimalStepLength(float hip_height_m, float speed_mps) noexcept;
 
 struct AnimalFrame {
-    std::vector<glm::vec3> steps;   // Derived steps only; the ground names the sound.
-    std::vector<WorldSound> sounds; // Voices and wingbeats.
+    std::vector<glm::vec3> steps;      // Derived steps only; the ground names the sound.
+    std::vector<WorldSound> sounds;    // Voices and wingbeats.
+    std::vector<std::string> silenced; // Ambient calls withheld throughout each warning.
 };
 
 // A voice when an animal starts to flee, hunt, eat, drink, sleep or threaten. First sight of an
@@ -274,6 +275,33 @@ private:
         bool walking = false;
     };
     std::map<std::uint64_t, Seen> m_seen;
+};
+
+// One frame of the living world. Even a paused or scripted frame clears yesterday's
+// suppression. Leaving the world also forgets which animals have already called.
+class AnimalSoundFrame {
+public:
+    AnimalSoundFrame(AnimalSounds& animals, std::vector<std::string>& silenced, bool in_game)
+        : m_animals(animals)
+        , m_silenced(silenced) {
+        m_silenced.clear();
+        if (!in_game)
+            m_animals = {};
+    }
+
+    [[nodiscard]] AnimalFrame Update(std::span<const AnimalHeard> heard,
+                                     const glm::vec3& listener,
+                                     float dt,
+                                     const auto& select_ambient) {
+        auto frame = m_animals.Frame(heard, listener, dt);
+        m_silenced = std::move(frame.silenced);
+        select_ambient();
+        return frame;
+    }
+
+private:
+    AnimalSounds& m_animals;
+    std::vector<std::string>& m_silenced;
 };
 
 // A colony is heard when food reaches the nest.

@@ -605,8 +605,25 @@ TEST_F(BodyHealthTest, DeathEndsASwingUnderWay) {
     ASSERT_TRUE(Tick());
     ASSERT_NE(phase(), body::MeleePhase::Ready);
     ASSERT_NO_FATAL_FAILURE(Kill(2));
+    EXPECT_EQ(phase(), body::MeleePhase::Ready) << "on the lethal tick";
     ASSERT_TRUE(Tick());
     EXPECT_EQ(phase(), body::MeleePhase::Ready);
+}
+
+TEST_F(BodyHealthTest, ANonlethalKnockdownKeepsSwingRecovery) {
+    ASSERT_TRUE(Tick({}, {{2, Input(2, Verb(body::verbs::kMelee, 1))}}));
+    body::MeleeState melee;
+    ASSERT_TRUE(body::ReadMelee(*session->BodyPlan()->profile, State(2), melee));
+    ASSERT_EQ(melee.phase, body::MeleePhase::Windup);
+    auto strike = Bite(2);
+    strike.closing_mm_s = 10'000;
+    ASSERT_TRUE(session->StrikeAvatar(strike));
+    ASSERT_TRUE(Tick());
+    ASSERT_FALSE(Health(2).down());
+    ASSERT_EQ(session->BodyCombat().impacts.size(), 1u);
+    ASSERT_EQ(session->BodyCombat().impacts.front().reaction, body::Reaction::Knockdown);
+    ASSERT_TRUE(body::ReadMelee(*session->BodyPlan()->profile, State(2), melee));
+    EXPECT_EQ(melee.phase, body::MeleePhase::Recovery);
 }
 
 TEST_F(BodyHealthTest, DeathClosesTheChestThatThePlayerHeldOpen) {

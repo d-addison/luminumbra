@@ -200,6 +200,7 @@ TEST_F(PlayerChoicesScreenTest, HuntersAttackPlayersInANewWorldUnlessTurnedOff) 
     ASSERT_NE(rules, nullptr);
     ASSERT_NE(attack, nullptr);
     EXPECT_TRUE(rules->Contains(attack));
+    EXPECT_EQ(rules->GetInnerRML().find("animals always hurt"), std::string::npos);
     EXPECT_TRUE(ui_->GetWorldCreationPreviewState().hunters_attack);
     attack->SetValue("off");
     EXPECT_FALSE(ui_->GetWorldCreationPreviewState().hunters_attack);

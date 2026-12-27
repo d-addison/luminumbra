@@ -5657,10 +5657,31 @@ bool WorldSaveService::finalize_indexed_envelope(const std::filesystem::path& sa
     return PublishTransactionManifest(save_dir, bytes, errors);
 }
 
+namespace {
+bool SaveInitialComponents(const std::filesystem::path& save_dir,
+                           const std::string& bytes,
+                           std::vector<std::string>* errors,
+                           CreatedWorldArtifacts* artifacts) {
+    if (bytes.empty())
+        return true;
+    if (auto* transaction = SaveTransaction::active_for(save_dir);
+        transaction && !transaction->protect({kComponentStatePath}, errors))
+        return false;
+    if (!artifacts)
+        return WorldSaveService::write_member_bytes(save_dir, kComponentStatePath, bytes, errors);
+    const auto destination = save_dir / kComponentStatePath;
+    for (const auto& directory : {save_dir / "chunks", destination.parent_path()})
+        if (!PublicationFilesystem::exists(directory))
+            artifacts->create_directory(directory);
+    return WorldSaveService::write_file_durably(destination, bytes, errors, artifacts);
+}
+} // namespace
+
 bool WorldSaveService::save_metadata(const std::string& bytes,
                                      const std::filesystem::path& save_dir,
                                      std::vector<std::string>* errors,
-                                     CreatedWorldArtifacts* artifacts) {
+                                     CreatedWorldArtifacts* artifacts,
+                                     const std::string& initial_components) {
     const SaveGuard guard;
     if (!admit_metadata_bytes(bytes, errors) || !validate_save(save_dir, errors))
         return false;
@@ -5725,6 +5746,8 @@ bool WorldSaveService::save_metadata(const std::string& bytes,
             : bytes;
     if (!admit_metadata_bytes(output_bytes, errors))
         return false;
+    if (!SaveInitialComponents(save_dir, initial_components, errors, artifacts))
+        return false;
     const auto destination = save_dir / "world_info.json";
     if (artifacts)
         artifacts->reserve_file(destination);
@@ -5778,7 +5801,8 @@ bool WorldSaveService::save_metadata_active_regions_and_ground_objects(
     const world::GroundNotifications& notifications,
     const std::filesystem::path& save_dir,
     std::vector<std::string>* errors,
-    CreatedWorldArtifacts* artifacts) {
+    CreatedWorldArtifacts* artifacts,
+    const std::string& initial_components) {
     const SaveGuard guard;
     // Refuse what the next load would reject: orphaned objects or spawns ahead of the saved clock.
     if (!admit_metadata_bytes(bytes, errors))
@@ -5824,6 +5848,7 @@ bool WorldSaveService::save_metadata_active_regions_and_ground_objects(
         return false;
     auto saved_ledger = ledger;
     return save_metadata_and_active_regions(bytes, saved_ledger, save_dir, errors, artifacts) &&
+           SaveInitialComponents(save_dir, initial_components, errors, artifacts) &&
            scope.commit(errors);
 }
 

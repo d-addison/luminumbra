@@ -116,6 +116,14 @@ ParseCreatureAttack(const nlohmann::json& block, CreatureAttackParams& out, std:
         err = "attack: reach_mm must be less than notice_mm";
         return false;
     }
+    if (out.chase_mm < out.reach_mm) {
+        err = "attack: chase_mm must cover reach_mm";
+        return false;
+    }
+    if (out.chase_mm < out.notice_mm) {
+        err = "attack: chase_mm must cover notice_mm";
+        return false;
+    }
     return true;
 }
 

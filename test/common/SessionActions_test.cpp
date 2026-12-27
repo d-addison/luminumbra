@@ -607,7 +607,7 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
 // The numbers are sent and saved, so each deed keeps its own.
 TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_FALSE(KnownSessionAction(0));
-    for (std::uint8_t kind = 1; kind <= 24; ++kind)
+    for (std::uint8_t kind = 1; kind <= static_cast<std::uint8_t>(Kind::Watch); ++kind)
         EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
     EXPECT_FALSE(KnownSessionAction(26));
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);

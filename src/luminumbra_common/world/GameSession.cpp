@@ -24,6 +24,7 @@
 #include "DrinkingPlaces.h"
 #include "FarWorldAuthorityProducer.h"
 #include "GrownTrunks.h"
+#include "HunterAttacks.h"
 #include "MarchingCubes.h"
 #include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
@@ -4566,6 +4567,10 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     auto& preset = prepared.preset;
     auto& saved_preset_json = prepared.preset_json;
     const bool transient = prepared.transient;
+    if (!prepared.options.hunters_attack && !Hunters()) {
+        m_worldOpenError = "Cannot set the hunter rule without the hunters module.";
+        return false;
+    }
     const auto worldPath = prepared.options.save_root / "worlds/saves" / metadata.worldId;
     if (!transient) {
         if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(worldPath)) {
@@ -4607,6 +4612,8 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     ResetWorldSystems();
     // Modules outlive the world, so their values from the previous one must go.
     RegisteredComponents().Restore(m_registry, {});
+    if (auto* hunters = Hunters())
+        hunters->SetAttackPlayers(prepared.options.hunters_attack);
     if (!m_activeRegionsEnabled)
         m_renderCalendar = WorldCalendar{};
     m_presetContentHash = preset.preset_content_hash;
@@ -4702,9 +4709,17 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // Save world metadata
     if (m_activeRegionsEnabled)
         RestoreWorldClock(m_worldClock);
+    // A player can leave before the first command tick. Publish the chosen rule
+    // with the first metadata, using the same components as a later snapshot.
+    std::string initial_components;
+    if (!transient && !prepared.options.hunters_attack &&
+        !RegisteredComponents().Encode(
+            m_registry, ComponentScope::All, initial_components, m_worldOpenError))
+        return false;
     // Systems, clock and identity are coherent; allow the initial metadata save.
     m_worldUsable = true;
-    if (!transient && !SaveWorldMetadataTo(GetWorldSaveDir(), artifacts)) {
+    if (!transient &&
+        !SaveWorldMetadataTo(GetWorldSaveDir(), artifacts, nullptr, initial_components)) {
         m_worldUsable = false;
         m_worldOpenError = "Could not save the new world's metadata.";
         LUMINUMBRA_CORE_ERROR("{}", m_worldOpenError);
@@ -8216,7 +8231,8 @@ bool PersistSavedPreset(const fs::path& save_dir,
 
 bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
                                       Persistence::CreatedWorldArtifacts* artifacts,
-                                      const std::string* owner_bytes) const {
+                                      const std::string* owner_bytes,
+                                      const std::string& initial_components) const {
     if (FoliageStep::PersistencePending(*this) || !IsSimulationTickBoundary() || save_dir.empty() ||
         ((m_transientWorld || m_metadata.worldId.empty()) &&
          (m_activeRegionsEnabled || !m_renderCalendar)) ||
@@ -8249,9 +8265,11 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
             notifications,
             save_dir,
             nullptr,
-            artifacts);
+            artifacts,
+            initial_components);
     }
-    return Persistence::WorldSaveService::save_metadata(bytes, save_dir, nullptr, artifacts);
+    return Persistence::WorldSaveService::save_metadata(
+        bytes, save_dir, nullptr, artifacts, initial_components);
 }
 
 // Destination identity, extensions and recovery are resolved by the writer. Only

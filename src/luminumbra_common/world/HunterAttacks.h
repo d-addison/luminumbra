@@ -5,7 +5,7 @@
 // A session module, like BodyHealth. The numbers of each species are in its data file
 // (ai/CreatureAttackParams.h) and the state of an attack is on the animal
 // (Components::CreatureThreatComponent), so it is saved, hashed and replicated with it. The
-// module only adds the rule of the world and who looks through a free camera.
+// module holds the world rule, free cameras and each player's wait between strikes.
 //
 // docs/hunter-attacks.md explains the rules.
 
@@ -34,8 +34,9 @@ struct HunterTuning {
     std::int64_t fire_mm = 10'000;      // no hunter attacks this near to a burning hearth
     std::int64_t safe_mm = 16'000;      // and walks away from a player that just returned
     std::size_t hunters_per_player = 2; // that warn or attack; one of them closes in
+    std::size_t notice_queries = 8;
+    std::size_t moves_per_stage = 8; // Close and Leave each have their own allowance
     std::uint64_t strike_gap_ticks = 45;
-    std::uint64_t flee_ticks = 300;
     std::uint64_t walk_ticks = 150; // away, after it gave up
     std::uint64_t stuck_ticks = 45; // without stuck_mm of progress it cannot reach the player
     std::int64_t stuck_mm = 500;
@@ -74,6 +75,10 @@ public:
         return m_considered;
     }
 
+    [[nodiscard]] std::size_t notice_queries() const {
+        return m_notice_queries;
+    }
+
     // --- Between ticks ---
 
     void SetAttackPlayers(bool attack) {
@@ -90,22 +95,28 @@ private:
     struct Person;
     struct Hunter;
     struct Scene;
+    struct StrikeWait {
+        luminumbra::body::BodyKey key;
+        std::uint64_t remaining = 0;
+    };
 
     [[nodiscard]] ComponentCodec Codec();
+    [[nodiscard]] ComponentCodec StrikeWaitCodec();
     void Decide(GameSession& session, std::uint64_t tick);
     void Gather(GameSession& session, Scene& scene) const;
-    void Continue(Scene& scene, Hunter& hunter) const;
+    void Continue(Scene& scene, Hunter& hunter);
     void CloseIn(Scene& scene, Hunter& hunter, const Person& person) const;
-    void Strike(Scene& scene, Hunter& hunter, const Person& person) const;
-    void Notice(Scene& scene, std::span<const Hunter> calm) const;
-    // A guard at the right moment makes the hunter recover for twice as long.
-    static void Parried(GameSession& session, std::uint64_t tick);
+    void Strike(Scene& scene, Hunter& hunter, Person& person);
+    void Notice(Scene& scene, std::span<const Hunter> calm);
+    void AfterStep(GameSession& session, std::uint64_t tick);
 
     const Hearths& m_hearths;
     const BodyHealthModule& m_health;
     std::vector<std::uint64_t> m_watching; // ascending
+    std::vector<StrikeWait> m_waits;
     std::vector<luminumbra::body::BodyKey> m_absent;
     std::size_t m_considered = 0;
+    std::size_t m_notice_queries = 0;
     bool m_attack_players = true;
 };
 
