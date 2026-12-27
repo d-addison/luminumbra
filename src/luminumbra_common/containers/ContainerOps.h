@@ -15,6 +15,7 @@
 #include "ContainerTypes.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,7 @@ enum class Refusal : std::uint8_t {
     VolumeLimit,
     SameStore,
     NoInventory,
+    NotSettled, // a cell in a charger whose charge cannot be brought up to date
 };
 [[nodiscard]] const char* RefusalName(Refusal refusal);
 [[nodiscard]] const char* VerbName(Verb verb);
@@ -119,11 +121,31 @@ private:
     std::uint64_t m_ordinal_tick = 0;
 };
 
+// How a charger treats the cell it holds. The game layer knows which containers charge and at
+// what rate; the verbs below only ask. A container that is not a charger never charges.
+class StoreCharging {
+public:
+    virtual ~StoreCharging() = default;
+    [[nodiscard]] virtual bool Charges(const std::string& definition_id) const = 0;
+    // The cell as it is at `now`, when it was `base` from `anchor` on. Null when that cannot be
+    // told (an anchor in the future, an impossible cell).
+    [[nodiscard]] virtual std::optional<CellState> At(const std::string& definition_id,
+                                                      const std::string& item_id,
+                                                      const CellState& base,
+                                                      std::uint64_t anchor,
+                                                      std::uint64_t now) const = 0;
+};
+
 struct OpContext {
     const ItemTraitsTable& items;
     const ContainerDefinitionTable& definitions;
     ContainerEventStream* events = nullptr; // null: no feedback sink (tests of pure validation)
     std::uint64_t tick = 0;
+    // Charging. Without `chargers` no container charges. `charge_tick` is the tick of the action
+    // itself: a cell put into a charger starts counting there, and a cell taken out is settled to
+    // there, whatever the container step has counted so far.
+    const StoreCharging* chargers = nullptr;
+    std::uint64_t charge_tick = 0;
 };
 
 struct OpResult {

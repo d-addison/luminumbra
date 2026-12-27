@@ -5,6 +5,7 @@
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/ItemContainers.h"
 #include "luminumbra_common/persistence/SavedInputLimits.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,9 +24,12 @@
 
 namespace {
 namespace C = Luminumbra::Containers;
+using luminumbra::game::ChargeSource;
+using luminumbra::game::ContainerPlace;
 using luminumbra::game::ItemCatalogue;
 using luminumbra::game::ItemContainers;
 using luminumbra::game::ItemTypeId;
+using luminumbra::game::kCellTag;
 using luminumbra::game::PinnedKitParts;
 using Json = nlohmann::json;
 Json CatalogueItem(std::string_view id) {
@@ -1037,6 +1042,138 @@ TEST(ItemContainersTest, TheShippedContainersReadAndEveryBreakIsRefused) {
     refused([](Json& data) { data["places"][0]["loot"][0]["item"] = "no-such-item"; });
     refused([](Json& data) { data["places"][0]["loot"][0]["max"] = 100000; });
     refused([](Json& data) { data["places"][0]["loot"][0]["min"] = 9; });
+}
+
+TEST(ItemContainersTest, ChargersAndRecoveredLootReadFromDataAndEveryBreakIsRefused) {
+    std::string error;
+    const auto root = Luminumbra::Filesystem::PathFromUtf8(LUMINUMBRA_SOURCE_ROOT);
+    const auto items = ItemCatalogue::Installed(root, error);
+    ASSERT_NE(items, nullptr) << error;
+    const auto& shipped_rules = *items->Containers();
+
+    // The rates and the sources are data: the code names none of them.
+    ASSERT_TRUE(shipped_rules.chargers.contains("sun_rack"));
+    ASSERT_TRUE(shipped_rules.chargers.contains("river_wheel"));
+    EXPECT_EQ(shipped_rules.chargers.at("sun_rack").source, ChargeSource::Sun);
+    EXPECT_EQ(shipped_rules.chargers.at("sun_rack").rate, 1u);
+    EXPECT_EQ(shipped_rules.chargers.at("river_wheel").source, ChargeSource::Wheel);
+    EXPECT_EQ(shipped_rules.chargers.at("river_wheel").rate, 3u);
+    EXPECT_FALSE(shipped_rules.chargers.contains("ruin_chest"));
+    ASSERT_EQ(shipped_rules.banks.size(), 1u);
+    EXPECT_EQ(shipped_rules.banks.front().container, "river_wheel");
+
+    // A charger lets in cells and nothing else: a tool that holds a cell is not a cell.
+    const auto* cell = items->FindByName("power-cell");
+    const auto* spade = items->FindByName("relic-spade");
+    ASSERT_NE(cell, nullptr);
+    ASSERT_NE(spade, nullptr);
+    const auto* cell_traits = items->ContainerTraits().Find(cell->container_id);
+    const auto* spade_traits = items->ContainerTraits().Find(spade->container_id);
+    ASSERT_NE(cell_traits, nullptr);
+    ASSERT_NE(spade_traits, nullptr);
+    EXPECT_EQ(cell_traits->tags, std::vector<std::string>{kCellTag});
+    EXPECT_TRUE(spade_traits->tags.empty());
+    const auto* rack = shipped_rules.tables->definitions.Find("sun_rack");
+    ASSERT_NE(rack, nullptr);
+    EXPECT_EQ(rack->slots, 1u);
+    EXPECT_EQ(rack->allowed_tags, std::vector<std::string>{kCellTag});
+
+    // The first four rows of the ruin chest keep their order, so the draws they got before
+    // recovered loot existed are the draws they get now; the new rows come after them.
+    const auto chest = std::ranges::find(
+        shipped_rules.places, std::string("ruin_chest"), &ContainerPlace::container);
+    ASSERT_NE(chest, shipped_rules.places.end());
+    ASSERT_GE(chest->loot.size(), 7u);
+    const std::array<const char*, 4> before{"log", "farming-seed", "wild-root", "stone"};
+    for (std::size_t row = 0; row < before.size(); ++row) {
+        EXPECT_EQ(chest->loot[row].item, items->FindByName(before[row])->container_id);
+        EXPECT_FALSE(chest->loot[row].recovered);
+    }
+    std::size_t usable = 0, damaged = 0, tools = 0;
+    for (std::size_t row = before.size(); row < chest->loot.size(); ++row) {
+        const auto& loot = chest->loot[row];
+        EXPECT_TRUE(loot.recovered) << "only recovered rows make individual items";
+        EXPECT_EQ(loot.max, 1u) << "one piece, one serial";
+        usable += loot.item == cell->container_id && !loot.damaged;
+        damaged += loot.item == cell->container_id && loot.damaged;
+        tools += loot.item == spade->container_id;
+    }
+    EXPECT_GE(usable, 1u);
+    EXPECT_GE(damaged, 1u);
+    EXPECT_GE(tools, 1u);
+    const auto rack_row = std::ranges::find(
+        shipped_rules.places, std::string("sun_rack"), &ContainerPlace::container);
+    ASSERT_NE(rack_row, shipped_rules.places.end());
+    EXPECT_EQ(rack_row->pool, chest->pool) << "beside the same ruins as the chest";
+    EXPECT_TRUE(rack_row->loot.empty());
+
+    std::ifstream input(root / ItemContainers::kRelativePath, std::ios::binary);
+    const auto shipped = Json::parse(input);
+    ItemContainers read;
+    ASSERT_TRUE(ItemContainers::parse(shipped.dump(), *items, read, error)) << error;
+    const auto charger_count = read.chargers.size();
+    const auto part = [](Json& data, const char* id) -> Json& {
+        for (auto& one : data["parts"])
+            if (one["id"] == id)
+                return one;
+        throw std::logic_error("no such part");
+    };
+    const auto refused = [&](const char* what, const auto& change) {
+        auto broken = shipped;
+        change(broken);
+        error.clear();
+        EXPECT_FALSE(ItemContainers::parse(broken.dump(), *items, read, error)) << what;
+        EXPECT_FALSE(error.empty()) << what;
+        EXPECT_EQ(read.chargers.size(), charger_count) << what << ": unchanged";
+    };
+    refused("two places in a charger",
+            [&](Json& data) { part(data, "sun_rack")["container"]["slots"] = 2; });
+    refused("a charger that takes any item",
+            [&](Json& data) { part(data, "sun_rack")["container"].erase("allowed_tags"); });
+    refused("a charger that takes a tool as well", [&](Json& data) {
+        part(data, "sun_rack")["container"]["allowed_tags"] = Json::array({"power_cell", "x"});
+    });
+    refused("a charger that locks",
+            [&](Json& data) { part(data, "sun_rack")["container"]["lockable"] = true; });
+    refused("no rate", [&](Json& data) { part(data, "sun_rack")["charger"]["rate"] = 0; });
+    refused("a rate that overflows", [&](Json& data) {
+        part(data, "sun_rack")["charger"]["rate"] = ItemContainers::kMaxChargeRate + 1;
+    });
+    refused("a source that does not exist",
+            [&](Json& data) { part(data, "sun_rack")["charger"]["source"] = "moon"; });
+    refused("a charger key that is not known",
+            [&](Json& data) { part(data, "sun_rack")["charger"]["boost"] = 2; });
+    refused("a charger that is stocked", [&](Json& data) {
+        for (auto& row : data["places"])
+            if (row["container"] == "sun_rack")
+                row["loot"] = Json::array({Json{{"item", "stone"}, {"min", 0}, {"max", 1}}});
+    });
+    refused("two rows for one container beside one structure",
+            [&](Json& data) { data["places"].push_back(data["places"][0]); });
+    refused("a stack of recovered cells",
+            [&](Json& data) { data["places"][0]["loot"][4]["max"] = 2; });
+    refused("a charge on something that has none",
+            [&](Json& data) { data["places"][0]["loot"][0]["charge"] = 1; });
+    refused("more charge than a cell holds",
+            [&](Json& data) { data["places"][0]["loot"][4]["charge"] = cell->cell->capacity + 1; });
+    refused("a condition on a cell",
+            [&](Json& data) { data["places"][0]["loot"][4]["condition"] = 50; });
+    refused("damage as a number", [&](Json& data) { data["places"][0]["loot"][5]["damaged"] = 1; });
+    refused("a key that is not known",
+            [&](Json& data) { data["places"][0]["loot"][4]["luck"] = 1; });
+    refused("a bank of something unknown",
+            [&](Json& data) { data["banks"][0]["container"] = "no_such_wheel"; });
+    refused("two banks for one container",
+            [&](Json& data) { data["banks"].push_back(data["banks"][0]); });
+    refused("a bank of a charger that needs the sun",
+            [&](Json& data) { data["banks"][0]["container"] = "sun_rack"; });
+    refused("a bank that searches further than its cell", [&](Json& data) {
+        data["banks"][0]["search_m"] = 32;
+        data["banks"][0]["cell_m"] = 64;
+    });
+    refused("probes further apart than the search",
+            [&](Json& data) { data["banks"][0]["probe_m"] = 30; });
+    refused("a bank key that is not known", [&](Json& data) { data["banks"][0]["depth_m"] = 1; });
 }
 
 } // namespace

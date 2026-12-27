@@ -6,11 +6,13 @@
 #include "../support/StatefulItems.h"
 
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
+#include "luminumbra_common/core/DeterministicRng.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BodyNeeds.h"
@@ -23,6 +25,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -97,10 +100,10 @@ protected:
     WorldContainers& Boxes() const {
         return *session->PlacedContainers();
     }
-    std::uint32_t PlaceAt(float x, float z) {
+    std::uint32_t PlaceAt(float x, float z, const char* definition = "ruin_chest") {
         const float y = session->GetWorldSystem()->GetTerrainHeightAt(x, z);
         const auto at = SessionActionAim({x, y, z});
-        return Boxes().Place("ruin_chest", Support::Value(at), 0);
+        return Boxes().Place(definition, Support::Value(at), 0);
     }
     Box::ContainerComponent& State(std::uint32_t id) const {
         return const_cast<Box::ContainerComponent&>(*Boxes().StateOf(*Boxes().Find(id)));
@@ -111,6 +114,31 @@ protected:
         return {player,
                 JoinSessionInput(
                     SessionAction{++sequences[player], kind, aim, ContainerSubject(request)}, {})};
+    }
+    // The same, naming the serial that the player saw and the container it is in.
+    SessionInput AskGuarded(std::uint64_t player,
+                            Kind kind,
+                            const ContainerRequest& request,
+                            const SessionGuard& guard) {
+        const auto* placed = Boxes().Find(request.id);
+        const auto aim = placed ? placed->position_mm : std::array<std::int32_t, 3>{};
+        return {player,
+                JoinSessionInput(
+                    SessionAction{++sequences[player], kind, aim, ContainerSubject(request)},
+                    guard,
+                    {})};
+    }
+    Result DoGuarded(std::uint64_t player,
+                     Kind kind,
+                     const ContainerRequest& request,
+                     const SessionGuard& guard) {
+        const auto* hands = players.actions().Find(player);
+        while (hands && session->GetSimulationTickCount() + 1 < hands->ready_tick)
+            if (!Tick())
+                throw std::runtime_error("A tick failed");
+        if (!Tick({}, {AskGuarded(player, kind, request, guard)}))
+            throw std::runtime_error("A tick failed");
+        return Last(player);
     }
     static ContainerRequest Slot(std::uint32_t id, std::uint32_t slot, const char* item) {
         return {ContainerAct::Take, id, slot, ContainerItemTag(item)};
@@ -991,6 +1019,179 @@ TEST(ContainerRequestTest, ARequestSurvivesItsActionAndItsCommand) {
     }
 }
 
+TEST_F(WorldContainersTest, ACellInAChestIsTakenByItsSerialAndByNothingElse) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto* cell = Shipped()->CellItem();
+    ASSERT_NE(cell, nullptr);
+    const auto id = PlaceAt(100.6f, 101.5f);
+    ASSERT_NE(id, 0u);
+    const auto identity = Boxes().Find(id)->identity;
+    ASSERT_NE(identity, 0u);
+    ASSERT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, id}), Result::Done);
+    ASSERT_TRUE(Wait(12));
+    // Two cells of one kind side by side: the tag of the item cannot tell them apart.
+    for (auto& stack : State(id).store.slots)
+        stack = {};
+    State(id).store.slots[0] = {cell->container_id, 1, {.cell = {.serial = 91, .charge = 12}}};
+    State(id).store.slots[1] = {cell->container_id, 1, {.cell = {.serial = 92, .charge = 77}}};
+    const auto before = State(id).store;
+    const auto request = Slot(id, 0, cell->container_id.c_str());
+    const auto revision = State(id).revision;
+
+    EXPECT_EQ(Do(1, Kind::TakeOut, request), Result::Stale) << "a serialized item needs its guard";
+    const SessionGuard other_cell{.place_serial = 92, .container = identity};
+    EXPECT_EQ(DoGuarded(1, Kind::TakeOut, request, other_cell), Result::Stale)
+        << "the cell the player saw is not in that place any more";
+    const SessionGuard other_chest{.place_serial = 91, .container = identity + 1};
+    EXPECT_EQ(DoGuarded(1, Kind::TakeOut, request, other_chest), Result::Stale);
+    EXPECT_EQ(State(id).store, before);
+    EXPECT_EQ(State(id).revision, revision) << "a refusal changes nothing";
+    EXPECT_EQ(Held(1), nullptr);
+
+    const SessionGuard right{.place_serial = 91, .container = identity};
+    ASSERT_EQ(DoGuarded(1, Kind::TakeOut, request, right), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state.cell.serial, 91u);
+    EXPECT_EQ(Held(1)->state.cell.charge, 12u);
+    EXPECT_TRUE(State(id).store.slots[0].empty());
+    EXPECT_EQ(State(id).store.slots[1], before.slots[1]) << "the neighbour was not touched";
+}
+
+// A cell in a charger counts from the tick of the action that put it in, is settled once on the
+// way out, and is never lost, copied or changed by looking, waiting or a refused withdrawal.
+TEST_F(WorldContainersTest, ACellInAWheelEarnsItsTicksAndLeavesWithThemExactlyOnce) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto* cell = Shipped()->CellItem();
+    ASSERT_NE(cell, nullptr);
+    ASSERT_TRUE(cell->cell) << "a cell has its rules";
+    const auto wheel = PlaceAt(100.6f, 101.5f, "river_wheel");
+    ASSERT_NE(wheel, 0u);
+    const auto identity = Boxes().Find(wheel)->identity;
+    const auto key = SessionBodyKey(1);
+    const auto tag = ContainerItemTag(cell->container_id.c_str());
+    // Whole charge 12 with 1000 of the 1080 progress to the next unit; a wheel adds 3 a tick.
+    const Box::CellState base{.serial = 91, .charge = 12, .progress = 1000};
+    {
+        auto pack = session->Packs()->Of(key.id);
+        pack.slots[0] = {cell->container_id, 1, {.cell = base}};
+        ASSERT_TRUE(session->Packs()->Set(key.id, pack));
+    }
+    const auto cells = [&] {
+        return Everything(*session)[cell->container_id];
+    };
+    const auto one = cells();
+    const auto earned = [&](const Box::CellState& from, std::uint64_t ticks) {
+        const std::uint64_t total = from.progress + ticks * 3;
+        Box::CellState result = from;
+        result.charge = static_cast<std::uint16_t>(from.charge + total / 1080);
+        result.progress = static_cast<std::uint16_t>(total % 1080);
+        return result;
+    };
+    const auto find_in_pack = [&] {
+        const auto pack = session->Packs()->Of(key.id);
+        for (const auto& stack : pack.slots)
+            if (stack.item_id == cell->container_id)
+                return stack;
+        return Box::ItemStack{};
+    };
+    const SessionGuard cell_in_place{.place_serial = 91, .container = identity};
+    const auto put_from_pack = ContainerRequest{ContainerAct::PutFromPack, wheel, 0, tag};
+    const auto take_to_pack = ContainerRequest{ContainerAct::TakeToPack, wheel, 0, tag};
+
+    // In: the count starts at the tick of the request, and the cell is stored as it was.
+    ASSERT_EQ(DoGuarded(1, Kind::PutFromPack, put_from_pack, cell_in_place), Result::Done);
+    const auto put_at = session->GetSimulationTickCount();
+    EXPECT_EQ(State(wheel).charge_since_tick, put_at);
+    ASSERT_FALSE(State(wheel).store.slots[0].empty());
+    EXPECT_EQ(State(wheel).store.slots[0].state.cell, base);
+    EXPECT_EQ(cells(), one);
+
+    // Time passing, and anyone looking, change nothing in the wheel.
+    const auto resting = State(wheel);
+    ASSERT_TRUE(Wait(100));
+    EXPECT_TRUE(State(wheel).SameState(resting));
+    EXPECT_EQ(State(wheel).revision, resting.revision);
+
+    // Out into the pack: the ticks of the wheel, whole units and what remains of the next.
+    ASSERT_EQ(DoGuarded(1, Kind::TakeToPack, take_to_pack, cell_in_place), Result::Done);
+    const auto out_at = session->GetSimulationTickCount();
+    ASSERT_GT(out_at, put_at + 100);
+    const auto first = find_in_pack();
+    EXPECT_EQ(first.state.cell, earned(base, out_at - put_at));
+    EXPECT_GT(first.state.cell.charge, base.charge) << "the test needs a whole unit to be earned";
+    EXPECT_TRUE(State(wheel).store.slots[0].empty());
+    EXPECT_EQ(State(wheel).charge_since_tick, 0u) << "an empty wheel counts nothing";
+    EXPECT_EQ(cells(), one);
+
+    // Back in, left for a while, then refused a withdrawal because the hand is not free: the
+    // cell, the count and the revision stay exactly as they were.
+    ASSERT_EQ(DoGuarded(1, Kind::PutFromPack, put_from_pack, cell_in_place), Result::Done);
+    const auto again_at = session->GetSimulationTickCount();
+    ASSERT_TRUE(Wait(30));
+    Pack(1, 5, "axe", 1);
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Hold, 5, 0, ContainerItemTag("axe")}),
+              Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    const auto waiting = State(wheel);
+    const auto take_out = ContainerRequest{ContainerAct::Take, wheel, 0, tag};
+    EXPECT_NE(DoGuarded(1, Kind::TakeOut, take_out, cell_in_place), Result::Done);
+    EXPECT_TRUE(State(wheel).SameState(waiting));
+    EXPECT_EQ(State(wheel).revision, waiting.revision);
+    EXPECT_EQ(State(wheel).charge_since_tick, again_at);
+    EXPECT_EQ(cells(), one);
+
+    // With a free hand it comes out settled to the tick of that request.
+    ASSERT_EQ(session->Packs()->Use(key, {PackAct::Stow}), Result::Done);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_EQ(Held(1), nullptr);
+    ASSERT_EQ(DoGuarded(1, Kind::TakeOut, take_out, cell_in_place), Result::Done);
+    const auto hand_at = session->GetSimulationTickCount();
+    ASSERT_TRUE(Wait(2));
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state.cell.serial, 91u);
+    EXPECT_EQ(Held(1)->state.cell, earned(first.state.cell, hand_at - again_at));
+    EXPECT_TRUE(State(wheel).store.slots[0].empty());
+    EXPECT_EQ(State(wheel).charge_since_tick, 0u);
+    EXPECT_EQ(cells(), one);
+}
+
+// The count of a charger names a moment that has happened and a cell that is there; only a
+// charger has one.
+TEST_F(WorldContainersTest, ACountIsOnlyEverTheCountOfAChargerWithItsCellInIt) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f, 8.0f));
+    const auto* cell = Shipped()->CellItem();
+    ASSERT_NE(cell, nullptr);
+    const auto chest = PlaceAt(100.6f, 101.5f);
+    const auto wheel = PlaceAt(100.6f, 104.5f, "river_wheel");
+    ASSERT_NE(chest, 0u);
+    ASSERT_NE(wheel, 0u);
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    std::uint64_t serial = 0;
+    ASSERT_TRUE(ledger.allocate_persistent_id(serial));
+    const auto& actions = players.actions();
+    ASSERT_TRUE(actions.ItemsFit(*session));
+    const auto now = session->GetSimulationTickCount();
+
+    State(chest).store.slots[0] = {
+        cell->container_id, 1, {.cell = {.serial = serial, .charge = 5}}};
+    EXPECT_TRUE(actions.ItemsFit(*session)) << "a cell in a chest";
+    State(chest).charge_since_tick = 1;
+    EXPECT_FALSE(actions.ItemsFit(*session)) << "a chest counts nothing";
+    State(chest).charge_since_tick = 0;
+    State(chest).store.slots[0] = {};
+
+    State(wheel).store.slots[0] = {
+        cell->container_id, 1, {.cell = {.serial = serial, .charge = 5}}};
+    State(wheel).charge_since_tick = now;
+    EXPECT_TRUE(actions.ItemsFit(*session)) << "counting from this very tick";
+    State(wheel).charge_since_tick = 0;
+    EXPECT_TRUE(actions.ItemsFit(*session)) << "tick zero is a start like another";
+    State(wheel).charge_since_tick = now + 1;
+    EXPECT_FALSE(actions.ItemsFit(*session)) << "a count cannot start in the future";
+}
+
 TEST_F(WorldContainersTest, ARuinHasOneChestWithTheLootOfItsSeed) {
     const auto& world = *session->GetWorldSystem();
     std::optional<DiscoveredPlace> ruin;
@@ -1003,7 +1204,8 @@ TEST_F(WorldContainersTest, ARuinHasOneChestWithTheLootOfItsSeed) {
     ASSERT_NO_FATAL_FAILURE(Enter(static_cast<float>(at.x) + 20.0f, static_cast<float>(at.z)));
     ASSERT_TRUE(Wait(40));
     const auto near = std::ranges::find_if(Boxes().All(), [&](const PlacedContainer& placed) {
-        return glm::distance(placed.Position(), glm::vec3(at.x, at.y, at.z)) < 24.0f;
+        return glm::distance(placed.Position(), glm::vec3(at.x, at.y, at.z)) < 24.0f &&
+               Boxes().StateOf(placed)->definition_id == "ruin_chest";
     });
     ASSERT_NE(near, Boxes().All().end());
     const auto placed = *near;
@@ -1036,10 +1238,189 @@ TEST_F(WorldContainersTest, ARuinHasOneChestWithTheLootOfItsSeed) {
         ASSERT_TRUE(Support::AdvanceSession(*twin, there, others, record));
     }
     const auto same =
-        std::ranges::find(twin->PlacedContainers()->All(), placed.site, &PlacedContainer::site);
+        std::ranges::find_if(twin->PlacedContainers()->All(), [&](const PlacedContainer& other) {
+            return other.site == placed.site &&
+                   twin->PlacedContainers()->StateOf(other)->definition_id == "ruin_chest";
+        });
     ASSERT_NE(same, twin->PlacedContainers()->All().end());
     EXPECT_EQ(same->position_mm, placed.position_mm);
     EXPECT_EQ(twin->PlacedContainers()->StateOf(*same)->store, loot);
+}
+
+// The ruin chest keeps the draws it always had, gains recovered items with serials of their own,
+// and a sun rack stands beside it exactly once however the ruin is visited.
+TEST_F(WorldContainersTest, ARuinGetsOneRackAndRecoveredItemsAndKeepsItsOldDraws) {
+    const auto& world = *session->GetWorldSystem();
+    std::optional<DiscoveredPlace> ruin;
+    for (const auto& place : PlacesInArea(world, -800, -800, 800, 800))
+        if (!ruin && place.kind == "ruin")
+            ruin = place;
+    ASSERT_TRUE(ruin) << "the test world has a ruin";
+    const auto at = Support::Value(ruin).position;
+    const auto standing = [&](const char* definition) {
+        std::vector<PlacedContainer> found;
+        for (const auto& placed : Boxes().All())
+            if (glm::distance(placed.Position(), glm::vec3(at.x, at.y, at.z)) < 24.0f &&
+                Boxes().StateOf(placed)->definition_id == definition)
+                found.push_back(placed);
+        return found;
+    };
+    // Two players arrive in the same tick, from the south and then from the north.
+    ASSERT_NO_FATAL_FAILURE(Enter(static_cast<float>(at.x), static_cast<float>(at.z) - 20.0f));
+    ASSERT_TRUE(Wait(40));
+    const auto chests = standing("ruin_chest"), racks = standing("sun_rack");
+    ASSERT_EQ(chests.size(), 1u) << "one chest";
+    ASSERT_EQ(racks.size(), 1u) << "one rack, whoever came first";
+    const auto chest = chests.front(), rack = racks.front();
+    EXPECT_NE(chest.position_mm, rack.position_mm);
+    EXPECT_GE(std::abs(chest.position_mm[0] - rack.position_mm[0]) +
+                  std::abs(chest.position_mm[2] - rack.position_mm[2]),
+              2000)
+        << "the rack never stands in the chest";
+    EXPECT_EQ(chest.site, rack.site) << "beside the same ruin";
+    const auto& rack_state = *Boxes().StateOf(rack);
+    EXPECT_EQ(rack_state.store.slots.size(), 1u);
+    EXPECT_TRUE(rack_state.store.slots.front().empty()) << "a rack starts without a cell";
+    EXPECT_EQ(rack_state.charge_since_tick, 0u);
+
+    // The first draws are the ones that were made before recovered loot existed.
+    const auto items = Shipped();
+    const auto& rules = *items->Containers();
+    const auto row = std::ranges::find(
+        rules.places, std::string("ruin_chest"), &luminumbra::game::ContainerPlace::container);
+    ASSERT_NE(row, rules.places.end());
+    const auto pool = std::ranges::find(
+        world.structure_pools(), row->pool, &Luminumbra::World::StructureTemplatePool::type);
+    ASSERT_NE(pool, world.structure_pools().end());
+    std::optional<Luminumbra::World::StructureSite> site;
+    for (const auto& candidate : Luminumbra::World::SitesInArea(
+             *pool, world.get_seed(), at.x - 400, at.z - 400, at.x + 400, at.z + 400))
+        if (candidate.origin.x == chest.site[0] && candidate.origin.z == chest.site[1])
+            site = candidate;
+    ASSERT_TRUE(site) << "the ruin of the chest";
+    auto rng =
+        luminumbra::core::DeterministicRng::for_module(static_cast<std::uint64_t>(world.get_seed()),
+                                                       "luminumbra",
+                                                       "container_loot",
+                                                       Support::Value(site).site_seed,
+                                                       0);
+    std::vector<Box::ItemStack> expected;
+    std::size_t plain = 0;
+    for (const auto& loot : row->loot) {
+        const auto count =
+            loot.min + static_cast<std::uint32_t>(rng.next_u64() % (loot.max - loot.min + 1u));
+        if (!loot.recovered) {
+            ++plain;
+            if (count != 0)
+                expected.push_back(Box::ItemStack{loot.item, count, {}});
+        }
+    }
+    ASSERT_EQ(plain, 4u);
+    const auto& store = Boxes().StateOf(chest)->store;
+    for (std::size_t slot = 0; slot < expected.size(); ++slot) {
+        EXPECT_EQ(store.slots[slot].item_id, expected[slot].item_id) << slot;
+        EXPECT_EQ(store.slots[slot].count, expected[slot].count) << slot;
+    }
+
+    // What came after them: individual items, each with a serial the world has handed out.
+    const auto* identities =
+        session->GetRegistry().ctx().find<Luminumbra::simulation::PlantIdentitySource>();
+    ASSERT_NE(identities, nullptr);
+    const auto next = identities->ledger->next_persistent_id();
+    std::set<std::uint64_t> serials;
+    std::size_t cells = 0;
+    const auto* cell = items->FindByName("power-cell");
+    for (std::size_t slot = expected.size(); slot < store.slots.size(); ++slot) {
+        const auto& stack = store.slots[slot];
+        if (stack.empty())
+            continue;
+        EXPECT_EQ(stack.count, 1u);
+        ASSERT_TRUE(stack.state.Serialized());
+        EXPECT_LT(stack.state.Identity(), next) << "from the allocator, not made up";
+        EXPECT_TRUE(serials.insert(stack.state.Identity()).second) << "one serial, one item";
+        if (stack.item_id == cell->container_id) {
+            ++cells;
+            EXPECT_EQ(stack.state.tool_serial, 0u);
+            EXPECT_TRUE(stack.state.cell.charge == 20 || stack.state.cell.damaged == 1);
+        } else {
+            EXPECT_EQ(stack.state.cell.serial, 0u) << "a recovered tool has an empty socket";
+        }
+    }
+    EXPECT_GE(cells, 1u) << "the chest of every ruin holds a usable cell";
+
+    // Leave, come back from the other side, and nothing is placed or stocked a second time.
+    const auto all = std::vector(Boxes().All().begin(), Boxes().All().end());
+    const auto allocated = identities->ledger->next_persistent_id();
+    const auto chest_store = store;
+    ASSERT_NO_FATAL_FAILURE(Enter(static_cast<float>(at.x) + 900.0f, static_cast<float>(at.z)));
+    ASSERT_TRUE(Wait(40));
+    ASSERT_NO_FATAL_FAILURE(Enter(static_cast<float>(at.x), static_cast<float>(at.z) + 20.0f));
+    ASSERT_TRUE(Wait(40));
+    EXPECT_EQ(standing("ruin_chest").size(), 1u);
+    EXPECT_EQ(standing("sun_rack").size(), 1u);
+    EXPECT_EQ(Boxes().StateOf(standing("ruin_chest").front())->store, chest_store)
+        << "the same cells with the same serials";
+    for (const auto& before : all)
+        EXPECT_NE(std::ranges::find(Boxes().All(), before), Boxes().All().end());
+    // Only containers on the way (a wheel at a bank) may have used identities since.
+    EXPECT_GE(identities->ledger->next_persistent_id(), allocated);
+}
+
+// Where a river wheel may stand depends on the seed and the cell and on nothing else, and every
+// place that is found is dry, level and within reach of river water on the side that it faces.
+TEST_F(WorldContainersTest, AWatersidePlaceDependsOnTheSeedAndTheCellAlone) {
+    const auto& world = *session->GetWorldSystem();
+    const auto& rule = Shipped()->Containers()->banks.front();
+    const std::int32_t size = static_cast<std::int32_t>(rule.cell_m);
+    struct Cell {
+        std::int32_t x = 0, z = 0;
+        BankPlace place;
+    };
+    std::vector<Cell> found;
+    std::size_t none = 0, waiting = 0;
+    for (std::int32_t cx = -12; cx < 12; ++cx) {
+        for (std::int32_t cz = -12; cz < 12; ++cz) {
+            Cell cell{cx * size, cz * size, {}};
+            switch (FindRiverBank(world, rule, cell.x, cell.z, cell.place)) {
+                case BankSearch::Found:
+                    found.push_back(cell);
+                    break;
+                case BankSearch::None:
+                    ++none;
+                    break;
+                case BankSearch::NotReady:
+                    ++waiting;
+                    break;
+            }
+        }
+    }
+    ASSERT_FALSE(found.empty()) << "no cell of a 24 by 24 grid has a bank; " << none
+                                << " have none, " << waiting << " wait for their lakes";
+    std::array<std::array<float, 2>, 4> facing{{{0, 1}, {1, 0}, {0, -1}, {-1, 0}}};
+    for (auto cell = found.rbegin(); cell != found.rend(); ++cell) {
+        // Asked again, after others, in the opposite order: the same answer.
+        BankPlace again;
+        ASSERT_EQ(FindRiverBank(world, rule, cell->x, cell->z, again), BankSearch::Found);
+        EXPECT_EQ(again.position_mm, cell->place.position_mm);
+        EXPECT_EQ(again.quarter_turns, cell->place.quarter_turns);
+
+        const float x = static_cast<float>(cell->place.position_mm[0]) * 0.001f;
+        const float z = static_cast<float>(cell->place.position_mm[2]) * 0.001f;
+        EXPECT_GE(x, static_cast<float>(cell->x));
+        EXPECT_LT(x, static_cast<float>(cell->x + size)) << "a cell keeps its place in itself";
+        EXPECT_GE(z, static_cast<float>(cell->z));
+        EXPECT_LT(z, static_cast<float>(cell->z + size));
+        const float ground = world.GetTerrainHeightAt(x, z);
+        EXPECT_GE(ground, Luminumbra::SEA_LEVEL);
+        EXPECT_LE(world.GeneratedWaterAt(x, z).level, ground) << "dry where it stands";
+        ASSERT_LT(cell->place.quarter_turns, 4u);
+        const auto& side = facing[cell->place.quarter_turns];
+        const float wx = x + side[0] * static_cast<float>(rule.reach_m);
+        const float wz = z + side[1] * static_cast<float>(rule.reach_m);
+        const auto water = world.GeneratedWaterAt(wx, wz);
+        EXPECT_EQ(water.source, Luminumbra::Systems::SHIELD_WorldSystem::WaterSource::River);
+        EXPECT_GT(water.level, world.GetTerrainHeightAt(wx, wz)) << "river water within reach";
+    }
 }
 
 TEST_F(WorldContainersTest, AnItemGoesFromTheChestToTheHandAndBack) {

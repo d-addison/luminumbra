@@ -1,6 +1,7 @@
 #include "BodyPacks.h"
 
 #include "../containers/ContainerOps.h"
+#include "../game/CellCharge.h"
 #include "../game/GroundObjectBytes.h"
 #include "../game/ItemCatalogue.h"
 #include "GameSession.h"
@@ -20,10 +21,14 @@ namespace {
 
 namespace body = luminumbra::body;
 using Containers::ItemStack;
+using Containers::ItemState;
 using Containers::ItemStore;
 using Result = SessionActionResult;
 
 constexpr std::array<const char*, 4> kActNames{"stow", "hold", "arrange", "eat"};
+// In the order of SessionActionKind::InstallCell onwards.
+constexpr std::array<const char*, 6> kSocketNames{
+    "install", "eject", "swap", "swap_tools", "repair", "crank"};
 constexpr std::uint32_t kPlaceMask = 15;
 constexpr std::uint32_t kTagMask = (1u << 14) - 1;
 // A count and name length, followed by the name and item state of each place.
@@ -168,6 +173,15 @@ Containers::OpContext Context(const luminumbra::game::ItemCatalogue& items) {
     return {items.ContainerTraits(), kNoContainers};
 }
 
+// An optional text argument of a command: empty when it was left out.
+std::string_view TextArgument(const Commands::Invocation& call, std::size_t index) {
+    if (index >= call.arguments.size()) {
+        return {};
+    }
+    const auto* text = std::get_if<std::string>(&call.arguments[index]);
+    return text ? std::string_view(*text) : std::string_view{};
+}
+
 bool FitsPack(const ItemStore& store,
               const Containers::ItemTraitsTable* items,
               std::uint64_t tick) {
@@ -227,6 +241,18 @@ std::string_view PackRefusalText(Result result) {
             return "That food has spoiled";
         case Result::NotHungry:
             return "You are not hungry";
+        case Result::Stale:
+            return "That is no longer the one you chose";
+        case Result::NotUsable:
+            return "That cannot be used for this";
+        case Result::NoSocket:
+            return "That tool has no place for a cell";
+        case Result::NoMaterial:
+            return "You carry nothing to repair it with";
+        case Result::Contested:
+            return "Wait until your hands are done";
+        case Result::TooSoon:
+            return "Not yet";
         default:
             return "That does not work here";
     }
@@ -274,13 +300,14 @@ bool BodyPacks::Set(std::uint64_t body, const ItemStore& store) {
 
 Result BodyPacks::Use(const body::BodyKey& key,
                       const PackRequest& request,
-                      std::optional<std::uint64_t> tick) {
+                      std::optional<std::uint64_t> tick,
+                      const SessionGuard* guard) {
     const auto* items = m_session ? m_session->Items() : nullptr;
     if (!items) {
         return Result::Unsupported;
     }
     if (request.act == PackAct::Stow) {
-        return Stow(key);
+        return Stow(key, guard);
     }
     if (request.slot >= kPlaces || request.to >= kPlaces) {
         return Result::Unsupported;
@@ -292,6 +319,11 @@ Result BodyPacks::Use(const body::BodyKey& key,
     auto& stack = found->store.slots.at(request.slot);
     if (stack.empty() || ContainerItemTag(stack.item_id) != request.item) {
         return Result::NothingThere;
+    }
+    // The tag of the name cannot tell two cells apart. An item with an identity is chosen by it.
+    if (request.act != PackAct::Eat &&
+        (!GuardNames(guard, stack.state.Identity()) || (guard && guard->place != request.slot))) {
+        return Result::Stale;
     }
     // Validate the entire source first. Once the destination accepts, removing one unit
     // in place cannot fail, even when this was the last occupied slot.
@@ -336,10 +368,12 @@ Result BodyPacks::Use(const body::BodyKey& key,
     return result;
 }
 
-Result BodyPacks::Stow(const body::BodyKey& key) {
+Result BodyPacks::Stow(const body::BodyKey& key, const SessionGuard* guard) {
     const auto* held = m_session->HeldItemOf(key);
     if (!held)
         return Result::NothingHeld;
+    if ((guard && guard->held != held->id) || !GuardNames(guard, held->state.Identity()))
+        return Result::Stale;
     const auto* item = m_session->Items()->FindByType(held->type);
     // Stacks preserve condition and batch date but cannot hold arbitrary payloads.
     if (!item || held->payload != item->payload || item->payload != 0)
@@ -381,6 +415,176 @@ Result BodyPacks::Hold(const body::BodyKey& key, const ItemStack& stack) {
         return Result::Unavailable;
     // A hand that something else fills in this step leaves it at the feet.
     static_cast<void>(m_session->GiveGroundItem(key, object));
+    return Result::Done;
+}
+
+Result BodyPacks::Socket(const body::BodyKey& key,
+                         SessionActionKind kind,
+                         const SessionGuard& guard,
+                         std::optional<std::uint64_t> tick) {
+    using Kind = SessionActionKind;
+    static_assert(kSessionGuardPlaces == kPlaces, "a guard names one of the places of the pack");
+    const auto* items = m_session ? m_session->Items() : nullptr;
+    const auto* cell_item = items ? items->CellItem() : nullptr;
+    if (!cell_item || !cell_item->cell || !CanonicalSessionGuard(kind, guard)) {
+        return Result::Unsupported;
+    }
+    if (m_session->HandRequestPending(key)) {
+        return Result::Contested;
+    }
+    const auto now = tick.value_or(m_session->GetSimulationTickCount());
+    auto pack = Of(key.id);
+    if (!FitsPack(pack, &items->ContainerTraits(), now)) {
+        return Result::Unavailable;
+    }
+    auto& slot = pack.slots.at(guard.place);
+    const auto holds_cell = [&](const ItemStack& stack, std::uint64_t serial) {
+        return !stack.empty() && stack.item_id == cell_item->container_id &&
+               stack.state.cell.serial == serial;
+    };
+    const auto loose = [&](const Containers::CellState& cell) {
+        ItemState state;
+        state.cell = cell;
+        return ItemStack{cell_item->container_id, 1, state};
+    };
+    // What the hand holds as it will be, and whether the pack changes with it.
+    std::optional<ItemState> hand_after;
+    bool pack_changes = true;
+    const GroundObject* held = nullptr;
+    if (kind != Kind::RepairCell) {
+        held = m_session->HeldItemOf(key);
+        if (!held) {
+            return Result::NothingHeld;
+        }
+        if (held->id != guard.held) {
+            return Result::Stale;
+        }
+    }
+    if (kind == Kind::CrankCell) {
+        // The cell in the hand is turned in place; the pack is not touched.
+        if (!held || items->FindByType(held->type) != cell_item) {
+            return Result::NotUsable;
+        }
+        if (held->state.cell.serial != guard.place_serial) {
+            return Result::Stale;
+        }
+        auto turned = held->state;
+        switch (luminumbra::game::TurnCrank(*cell_item->cell, turned.cell, now)) {
+            case luminumbra::game::CrankResult::Turned:
+                break;
+            case luminumbra::game::CrankResult::Cooling:
+                return Result::TooSoon;
+            case luminumbra::game::CrankResult::Damaged:
+                return Result::NotUsable;
+            case luminumbra::game::CrankResult::Full:
+                return Result::Unavailable;
+            case luminumbra::game::CrankResult::Invalid:
+                return Result::Unsupported;
+        }
+        if (!cell_item->Accepts(turned, 0)) {
+            return Result::NotUsable;
+        }
+        hand_after = turned;
+        pack_changes = false;
+    } else if (kind == Kind::RepairCell) {
+        if (!holds_cell(slot, guard.place_serial)) {
+            return Result::Stale;
+        }
+        if (slot.state.cell.damaged == 0) {
+            return Result::NotUsable;
+        }
+        const auto* material = cell_item->repair_material.empty()
+                                   ? nullptr
+                                   : items->FindByName(cell_item->repair_material);
+        const auto spare =
+            material ? std::ranges::find_if(pack.slots,
+                                            [&](const ItemStack& stack) {
+                                                return &stack != &slot && !stack.empty() &&
+                                                       stack.item_id == material->container_id &&
+                                                       !stack.state.Serialized();
+                                            })
+                     : pack.slots.end();
+        if (spare == pack.slots.end()) {
+            return Result::NoMaterial;
+        }
+        // One unit of the material goes, the damage goes with it; nothing else changes, so a
+        // repair can neither make a cell nor charge one.
+        spare->Remove(1);
+        slot.state.cell.damaged = 0;
+    } else {
+        const auto* tool = items->FindByType(held->type);
+        if (!tool || !tool->socket) {
+            return Result::NoSocket;
+        }
+        if (held->state.tool_serial != guard.tool_serial ||
+            held->state.cell.serial != guard.socket_cell) {
+            return Result::Stale;
+        }
+        auto after = held->state;
+        switch (kind) {
+            case Kind::InstallCell:
+            case Kind::SwapCell: {
+                if (!holds_cell(slot, guard.place_serial)) {
+                    return Result::Stale;
+                }
+                const auto incoming = slot.state.cell;
+                if (incoming.damaged != 0) {
+                    return Result::NotUsable;
+                }
+                // The guard has said whether the socket is empty (install) or full (swap), and it
+                // matched what is there, so an install never covers a cell.
+                after.cell = incoming;
+                slot = kind == Kind::InstallCell ? ItemStack{} : loose(held->state.cell);
+                break;
+            }
+            case Kind::EjectCell:
+                if (!slot.empty()) {
+                    return Result::Stale;
+                }
+                slot = loose(held->state.cell);
+                after.cell = {};
+                break;
+            case Kind::SwapToolCells: {
+                const auto* other = slot.empty() ? nullptr : items->FindByContainerId(slot.item_id);
+                if (slot.empty() || slot.state.tool_serial != guard.place_serial ||
+                    slot.state.cell.serial != guard.place_cell) {
+                    return Result::Stale;
+                }
+                if (!other || !other->socket) {
+                    return Result::NoSocket;
+                }
+                auto other_after = slot.state;
+                other_after.cell = held->state.cell;
+                after.cell = slot.state.cell;
+                if (!other->Accepts(other_after, 0)) {
+                    return Result::NotUsable;
+                }
+                slot.state = other_after;
+                break;
+            }
+            default:
+                return Result::Unsupported;
+        }
+        if (!tool->Accepts(after, 0)) {
+            return Result::NotUsable;
+        }
+        hand_after = after;
+    }
+    // From here on nothing is refused for a reason of the request. The place of the hand's state
+    // is found before the pack is committed, and assigning it afterwards cannot fail.
+    ItemState* edit = nullptr;
+    if (hand_after) {
+        edit = m_session->HeldItemStateForEdit(key, held->id);
+        if (!edit) {
+            return Result::Unavailable;
+        }
+    }
+    if (pack_changes && !Set(key.id, pack)) {
+        return Result::Unavailable;
+    }
+    if (edit) {
+        *edit = *hand_after;
+    }
     return Result::Done;
 }
 
@@ -426,7 +630,9 @@ void BodyPacks::RetryPlacement() {
 bool BodyPacks::Admit(const ComponentRecord& record,
                       const Containers::ItemTraitsTable* items,
                       std::uint64_t tick,
-                      std::string& reason) {
+                      std::string& reason,
+                      std::uint64_t cursor,
+                      std::set<std::uint64_t>* identities) {
     ItemStore store;
     std::optional<Feet> feet;
     if (const char* refusal = Decode(record, store, feet)) {
@@ -437,7 +643,24 @@ bool BodyPacks::Admit(const ComponentRecord& record,
         reason = "pack contents disagree with the world clock or catalogue";
         return false;
     }
+    if (identities && !Containers::ClaimSerials(store, cursor, tick, *identities)) {
+        reason = "a pack names a serial that another owner has, or one never allocated";
+        return false;
+    }
     return true;
+}
+
+bool BodyPacks::ClaimSerials(std::uint64_t cursor,
+                             std::uint64_t tick,
+                             std::set<std::uint64_t>& identities) const {
+    return std::ranges::all_of(m_packs,
+                               [&](const BodyPack& pack) {
+                                   return Containers::ClaimSerials(
+                                       pack.store, cursor, tick, identities);
+                               }) &&
+           std::ranges::all_of(m_pending, [&](const PendingPack& pending) {
+               return Containers::ClaimSerials(pending.store, cursor, tick, identities);
+           });
 }
 
 ComponentCodec BodyPacks::Codec() {
@@ -537,6 +760,13 @@ SessionModule BodyPacks::Module() {
                      number("slot", static_cast<float>(kPlaces - 1)),
                      number("to", static_cast<float>(kPlaces - 1)),
                      number("item", static_cast<float>(kTagMask))};
+    // A serialized item is named by serial: the object in the hand, or the serial in the place.
+    const auto text = [](const char* name) {
+        return Commands::Argument{
+            .name = name, .type = Commands::ArgumentType::String, .optional = true};
+    };
+    use.arguments.push_back(text("held"));
+    use.arguments.push_back(text("serial"));
     use.authority = Commands::Authority::Authoritative;
     use.state = this;
     use.execute = [](void* state, const Commands::Invocation& call) -> Commands::Result {
@@ -552,17 +782,76 @@ SessionModule BodyPacks::Module() {
             return static_cast<std::uint32_t>(std::get<float>(call.arguments[i]));
         };
         const auto act = std::ranges::find(kActNames, std::get<std::string>(call.arguments[0]));
+        const auto kind = std::array{SessionActionKind::StowInPack,
+                                     SessionActionKind::HoldFromPack,
+                                     SessionActionKind::ArrangePack,
+                                     SessionActionKind::EatFromPack}[static_cast<std::size_t>(
+            std::distance(kActNames.begin(), act))];
+        SessionGuardText said;
+        said.held = TextArgument(call, 4);
+        said.place_serial = TextArgument(call, 5);
+        SessionGuard guard;
+        const bool guarded = !said.held.empty() || !said.place_serial.empty();
+        if (guarded && (!ParseSessionGuard(said, static_cast<std::uint8_t>(whole(1)), guard) ||
+                        !CanonicalSessionGuard(kind, guard)))
+            return {Commands::Status::Failed, "That is not a way to name what you chose"};
         const auto result = own.Use(people.front(),
                                     {static_cast<PackAct>(std::distance(kActNames.begin(), act)),
                                      whole(1),
                                      whole(2),
                                      whole(3)},
-                                    call.tick);
+                                    call.tick,
+                                    guarded ? &guard : nullptr);
         if (result != Result::Done)
             return {Commands::Status::Failed, std::string(PackRefusalText(result))};
         return {Commands::Status::Ok, "Pack"};
     };
-    module.commands = {use};
+    // The cell operations, for a player alone in a world. Players of a shared world send the
+    // guarded action, which is decided by the same function.
+    Commands::Definition socket;
+    socket.name = "pack.socket";
+    socket.description = "Put a cell into, take it out of, or trade it with the tool in the hand";
+    socket.arguments = {{.name = "act",
+                         .type = Commands::ArgumentType::Enum,
+                         .choices = {kSocketNames.begin(), kSocketNames.end()}},
+                        number("place", static_cast<float>(kPlaces - 1)),
+                        text("held"),
+                        text("tool"),
+                        text("socket"),
+                        text("serial"),
+                        text("place_cell")};
+    socket.authority = Commands::Authority::Authoritative;
+    socket.state = this;
+    socket.execute = [](void* state, const Commands::Invocation& call) -> Commands::Result {
+        auto& own = *static_cast<BodyPacks*>(state);
+        std::vector<body::BodyKey> people;
+        if (own.m_session && !own.m_session->HasSessionPlayers())
+            for (const auto& participant : own.m_session->BodyParticipants())
+                if (participant.key.kind == body::BodyKind::Avatar)
+                    people.push_back(participant.key);
+        if (people.size() != 1)
+            return {Commands::Status::Unavailable, "This works only for a player alone in a world"};
+        const auto named =
+            std::ranges::find(kSocketNames, std::get<std::string>(call.arguments[0]));
+        const auto kind = static_cast<SessionActionKind>(
+            static_cast<std::uint8_t>(SessionActionKind::InstallCell) +
+            std::distance(kSocketNames.begin(), named));
+        const auto place = static_cast<std::uint8_t>(std::get<float>(call.arguments[1]));
+        SessionGuardText said;
+        said.held = TextArgument(call, 2);
+        said.tool_serial = TextArgument(call, 3);
+        said.socket_cell = TextArgument(call, 4);
+        said.place_serial = TextArgument(call, 5);
+        said.place_cell = TextArgument(call, 6);
+        SessionGuard guard;
+        if (!ParseSessionGuard(said, place, guard) || !CanonicalSessionGuard(kind, guard))
+            return {Commands::Status::Failed, "That is not a way to name what you chose"};
+        const auto result = own.Socket(people.front(), kind, guard, call.tick);
+        if (result != Result::Done)
+            return {Commands::Status::Failed, std::string(PackRefusalText(result))};
+        return {Commands::Status::Ok, "Pack"};
+    };
+    module.commands = {use, socket};
     return module;
 }
 

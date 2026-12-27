@@ -378,12 +378,16 @@ bool SessionPlayers::Apply(GameSession& session,
         // Refused commands are refused in every world, and the body then follows the rules
         // for missing input.
         std::span<const std::uint8_t> bytes = input.bytes;
-        SessionAction action;
-        if (!bytes.empty() && bytes[0] == static_cast<std::uint8_t>(SessionInputKind::Action)) {
-            const auto length = std::min(kSessionActionBytes, bytes.size() - 1);
-            if (DecodeSessionAction(bytes.subspan(1, length), action))
-                m_actions.Apply(session, avatars, m_roster, input.player, record.tick, action);
-            bytes = bytes.subspan(1 + length);
+        if (const auto split = SplitSessionActionInput(bytes); split.envelope) {
+            if (split.action)
+                m_actions.Apply(session,
+                                avatars,
+                                m_roster,
+                                input.player,
+                                record.tick,
+                                *split.action,
+                                split.guard ? &*split.guard : nullptr);
+            bytes = split.body;
             if (bytes.empty())
                 continue;
         }

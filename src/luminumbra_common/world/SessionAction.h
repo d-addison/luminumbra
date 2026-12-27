@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace Luminumbra::world {
 
@@ -43,7 +45,16 @@ enum class SessionActionKind : std::uint8_t {
     HoldFromPack = 21,
     ArrangePack = 22,
     EatFromPack = 23,
+    // Guarded kinds: they act on the exact items a player selected, so they only travel with a
+    // SessionGuard (world/SessionAction.h). The ordinary numbers above never change.
+    InstallCell = 24,   // the held tool, a loose cell of the pack
+    EjectCell = 25,     // the cell of the held tool, into an empty place of the pack
+    SwapCell = 26,      // the cell of the held tool and a loose cell of the pack
+    SwapToolCells = 27, // the cells of the held tool and of a socketed tool of the pack
+    RepairCell = 28,    // a damaged loose cell of the pack
+    CrankCell = 29,     // the held cell
 };
+inline constexpr SessionActionKind kLastSessionActionKind = SessionActionKind::CrankCell;
 
 struct SessionAction {
     std::uint32_t sequence = 0; // ascends per player, from 1
@@ -73,9 +84,18 @@ enum class SessionActionResult : std::uint8_t {
     NotAccepted = 16, // the container or the pack does not take such an item
     NotHungry = 17,
     Spoiled = 18,
+    // Answers of the guarded kinds.
+    Stale = 19,      // what the player selected is no longer there as selected
+    NotUsable = 20,  // a damaged, spent or wrong item for this
+    NoSocket = 21,   // the tool has no socket
+    NoMaterial = 22, // the repair needs material that the pack does not hold
+    Contested = 23,  // another hand spend, gift or deposit holds the item
 };
+inline constexpr SessionActionResult kLastSessionActionResult = SessionActionResult::Contested;
 
 inline constexpr std::size_t kSessionActionBytes = 21;
+// The places of a body pack that a guard may select (BodyPacks::kPlaces).
+inline constexpr std::uint8_t kSessionGuardPlaces = 12;
 inline constexpr std::size_t kSessionCarriedItems = 4;
 inline constexpr float kSessionDigRadius = 3.0f;
 // From the standing eye to the aim, in metres. They leave room for a player that sees its own
@@ -88,13 +108,62 @@ inline constexpr float kSessionStrikeReach = 3.5f;
 inline constexpr float kSessionFireReach = 4.0f;
 inline constexpr float kSessionContainerReach = 4.0f;
 
+// What a player expects to find when its action runs, captured at the click and never changed
+// by a retry. A guard names items by serial and persistent identity: the 14-bit item tag of an
+// ordinary action cannot tell two cells apart. The host never reads a charge, a wear or a time
+// from a player, and a player never names a serial that it does not hold.
+struct SessionGuard {
+    std::uint64_t held = 0;         // persistent identity of the held object
+    std::uint64_t tool_serial = 0;  // the tool that is acted on, 0 for none
+    std::uint64_t socket_cell = 0;  // the cell expected in its socket, 0 for an empty socket
+    std::uint8_t place = 0;         // the selected place of the pack
+    std::uint64_t place_serial = 0; // the serial of the cell or tool in that place, 0 if empty
+    std::uint64_t place_cell = 0;   // the cell expected in the socket of that tool, 0 for none
+    std::uint64_t container = 0;    // persistent identity of the targeted container, 0 for none
+    std::uint32_t container_revision = 0; // its change counter when the player looked
+    bool operator==(const SessionGuard&) const = default;
+};
+inline constexpr std::size_t kSessionGuardBytes = 53;
+inline constexpr std::size_t kGuardedSessionActionBytes = kSessionActionBytes + kSessionGuardBytes;
+
 [[nodiscard]] bool KnownSessionAction(std::uint8_t kind);
+// The kinds that cannot travel without a guard.
+[[nodiscard]] bool GuardedSessionAction(SessionActionKind kind);
+// Whether a guard may travel with this kind, and is canonical for it: every field that the
+// kind does not use is zero, and every field that it needs is set.
+[[nodiscard]] bool CanonicalSessionGuard(SessionActionKind kind, const SessionGuard& guard);
 [[nodiscard]] float SessionActionReach(SessionActionKind kind);
 // Coordinates outside of the world give nothing.
 [[nodiscard]] std::optional<std::array<std::int32_t, 3>> SessionActionAim(const Vec3& position);
 [[nodiscard]] std::array<std::uint8_t, kSessionActionBytes>
 EncodeSessionAction(const SessionAction& action);
+// Only the kinds that need no guard; a guarded kind in this envelope is refused.
 [[nodiscard]] bool DecodeSessionAction(std::span<const std::uint8_t> bytes, SessionAction& action);
+// Empty when the kind may not travel with this guard.
+[[nodiscard]] std::optional<std::array<std::uint8_t, kGuardedSessionActionBytes>>
+EncodeGuardedSessionAction(const SessionAction& action, const SessionGuard& guard);
+// All or nothing: false leaves both empty.
+[[nodiscard]] bool DecodeGuardedSessionAction(std::span<const std::uint8_t> bytes,
+                                              SessionAction& action,
+                                              SessionGuard& guard);
+// Whether a request that carries this guard (or none) may take the item with this identity: one
+// that is only its kind needs no guard, and one that has an identity is never chosen by its name.
+[[nodiscard]] inline bool GuardNames(const SessionGuard* guard, std::uint64_t identity) {
+    return guard ? guard->place_serial == identity : identity == 0;
+}
+// A solo command carries the guard as text. Text that is absent is zero. False, and an empty
+// guard, when any of it is not a canonical identity or the revision does not fit 32 bits.
+struct SessionGuardText {
+    std::string_view held, tool_serial, socket_cell, place_serial, place_cell, container,
+        container_revision;
+};
+[[nodiscard]] bool
+ParseSessionGuard(const SessionGuardText& text, std::uint8_t place, SessionGuard& guard);
+// The identities of solo commands are 64-bit numbers that a floating-point argument cannot hold.
+// They travel as canonical decimal text: digits only, no sign, no leading zero, 1..20 digits,
+// at most the largest 64-bit value. Anything else is refused whole.
+[[nodiscard]] bool ParseSessionIdentity(std::string_view text, std::uint64_t& value);
+[[nodiscard]] std::string FormatSessionIdentity(std::uint64_t value);
 
 // Something that a player did to the world, for the eyes and ears of everybody near. Every
 // world of a session decides the actions itself, so this never travels.

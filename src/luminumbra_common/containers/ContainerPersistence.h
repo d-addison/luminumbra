@@ -33,7 +33,13 @@ namespace Luminumbra::Containers {
 // Save member path; allow-listed in SaveTransaction's member_path_allowed.
 inline constexpr const char* kContainerStatePath = "chunks/region/container-state.ctn";
 inline constexpr std::size_t kMaxPersistedContainers = 65'536;
-inline constexpr std::size_t kMaxPersistedBytes = 16u * 1024u * 1024u;
+// The largest one record can be (version 3, a definition with the most slots, every id at its
+// longest), and the size a save may reach: the world places at most WorldContainers::kMaxContainers
+// containers, each at worst that large (asserted in WorldContainers.cpp).
+inline constexpr std::size_t kMaxPersistedRecordBytes =
+    8 + 2 + kMaxIdBytes + 1 + 1 + 2 + 8 + 8 + 2 +
+    kMaxSlots * (2 + kMaxIdBytes + 4 + ItemState::kBytes);
+inline constexpr std::size_t kMaxPersistedBytes = 32u * 1024u * 1024u;
 inline constexpr std::uint16_t kContainerFormatVersion = 2;
 // The layout that also carries cell state and the charge anchor.
 inline constexpr std::uint16_t kContainerFormatVersionCells = 3;

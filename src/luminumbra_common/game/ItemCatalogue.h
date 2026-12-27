@@ -48,6 +48,9 @@ struct FoodStatus {
     std::string_view id;
 };
 
+// The tag that a loose power cell carries in the container tables; a charger lets only this in.
+inline constexpr const char* kCellTag = "power_cell";
+
 // The balance numbers of the one power-cell item, all read from the catalogue file.
 struct CellRules {
     // Whole charge units a full cell holds.

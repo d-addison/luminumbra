@@ -61,6 +61,11 @@ struct ItemState {
     [[nodiscard]] bool Serialized() const {
         return tool_serial != 0 || cell.serial != 0;
     }
+    // What names this one item among others of its kind: the serial of the tool, else of the cell.
+    // Zero for an item that is only its kind.
+    [[nodiscard]] std::uint64_t Identity() const {
+        return tool_serial != 0 ? tool_serial : cell.serial;
+    }
     [[nodiscard]] bool Valid() const {
         return condition <= 100 && made_tick < world::WorldClock::kTickLimit &&
                (condition == 100 || made_tick == 0) && cell.Valid() &&

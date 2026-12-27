@@ -64,13 +64,56 @@ std::vector<std::uint8_t> EncodeSessionIntents(std::span<const body::BodyIntentV
 
 std::vector<std::uint8_t> JoinSessionInput(const SessionAction& action,
                                            std::span<const std::uint8_t> body) {
-    if (1 + kSessionActionBytes + body.size() > Net::kMaxSessionInputBytes)
+    if (GuardedSessionAction(action.kind) ||
+        1 + kSessionActionBytes + body.size() > Net::kMaxSessionInputBytes)
         return {};
     std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(SessionInputKind::Action)};
     const auto encoded = EncodeSessionAction(action);
     bytes.insert(bytes.end(), encoded.begin(), encoded.end());
     bytes.insert(bytes.end(), body.begin(), body.end());
     return bytes;
+}
+
+std::vector<std::uint8_t> JoinSessionInput(const SessionAction& action,
+                                           const SessionGuard& guard,
+                                           std::span<const std::uint8_t> body) {
+    if (SessionActionInputBytes(true) + body.size() > Net::kMaxSessionInputBytes)
+        return {};
+    const auto encoded = EncodeGuardedSessionAction(action, guard);
+    if (!encoded)
+        return {};
+    std::vector<std::uint8_t> bytes{static_cast<std::uint8_t>(SessionInputKind::Guarded)};
+    bytes.insert(bytes.end(), encoded->begin(), encoded->end());
+    bytes.insert(bytes.end(), body.begin(), body.end());
+    return bytes;
+}
+
+std::size_t SessionActionInputBytes(bool guarded) {
+    return 1 + (guarded ? kGuardedSessionActionBytes : kSessionActionBytes);
+}
+
+SplitSessionInput SplitSessionActionInput(std::span<const std::uint8_t> bytes) {
+    SplitSessionInput split;
+    split.body = bytes;
+    if (bytes.empty())
+        return split;
+    const bool plain = bytes[0] == static_cast<std::uint8_t>(SessionInputKind::Action);
+    const bool guarded = bytes[0] == static_cast<std::uint8_t>(SessionInputKind::Guarded);
+    if (!plain && !guarded)
+        return split;
+    split.envelope = true;
+    const auto size = guarded ? kGuardedSessionActionBytes : kSessionActionBytes;
+    const auto length = std::min(size, bytes.size() - 1);
+    SessionAction action;
+    SessionGuard guard;
+    if (guarded ? DecodeGuardedSessionAction(bytes.subspan(1, length), action, guard)
+                : DecodeSessionAction(bytes.subspan(1, length), action)) {
+        split.action = action;
+        if (guarded)
+            split.guard = guard;
+    }
+    split.body = bytes.subspan(1 + length);
+    return split;
 }
 
 bool DecodeSessionIntents(std::span<const std::uint8_t> bytes,

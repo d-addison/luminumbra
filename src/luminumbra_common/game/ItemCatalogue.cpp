@@ -481,7 +481,9 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                                                  {item.mass_g,
                                                   item.volume_ml,
                                                   item.stack,
-                                                  {},
+                                                  state_kind == ItemStateKind::Cell
+                                                      ? std::vector<std::string>{kCellTag}
+                                                      : std::vector<std::string>{},
                                                   state_kind,
                                                   item.socket ? cell_container : std::string{}},
                                                  error)) {

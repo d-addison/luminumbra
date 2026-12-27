@@ -358,4 +358,28 @@ bool SharesSerial(const ItemStore& store, const ItemState& state) {
     });
 }
 
+bool ClaimSerials(const ItemState& state,
+                  std::uint64_t cursor,
+                  std::uint64_t tick,
+                  std::set<std::uint64_t>& identities) {
+    if (state.cell.last_turn_plus_one > tick + 1) {
+        return false;
+    }
+    for (const std::uint64_t serial : {state.tool_serial, state.cell.serial}) {
+        if (serial != 0 && (serial >= cursor || !identities.insert(serial).second)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ClaimSerials(const ItemStore& store,
+                  std::uint64_t cursor,
+                  std::uint64_t tick,
+                  std::set<std::uint64_t>& identities) {
+    return std::ranges::all_of(store.slots, [&](const ItemStack& stack) {
+        return ClaimSerials(stack.state, cursor, tick, identities);
+    });
+}
+
 } // namespace Luminumbra::Containers

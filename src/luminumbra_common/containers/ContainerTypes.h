@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -216,5 +217,17 @@ struct InventoryComponent {
 [[nodiscard]] bool HasDuplicateSerial(const ItemStore& store);
 // True when any serial of `state` is also carried by a stack of `store`.
 [[nodiscard]] bool SharesSerial(const ItemStore& store, const ItemState& state);
+// Records every serial of `state` in `identities`, the set that also holds the world's persistent
+// identities, so a serial can never equal an entity, a ground object or another item. False when
+// a serial is already there, is not below the allocator `cursor`, or the cell's last-turn stamp
+// lies after `tick`. A refusal may leave some serials added: callers drop the set then.
+[[nodiscard]] bool ClaimSerials(const ItemState& state,
+                                std::uint64_t cursor,
+                                std::uint64_t tick,
+                                std::set<std::uint64_t>& identities);
+[[nodiscard]] bool ClaimSerials(const ItemStore& store,
+                                std::uint64_t cursor,
+                                std::uint64_t tick,
+                                std::set<std::uint64_t>& identities);
 
 } // namespace Luminumbra::Containers

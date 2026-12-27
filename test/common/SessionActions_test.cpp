@@ -201,6 +201,287 @@ TEST(SessionActionCodecTest, OnlyExactAndSaneActionsAreRead) {
     EXPECT_FALSE(SessionActionAim({0, 40000.0f, 0}));
 }
 
+// One canonical guard for each guarded kind.
+SessionGuard GuardFor(Kind kind) {
+    SessionGuard guard;
+    switch (kind) {
+        case Kind::InstallCell:
+            guard = {.held = 11, .tool_serial = 21, .place = 3, .place_serial = 31};
+            break;
+        case Kind::EjectCell:
+            guard = {.held = 11, .tool_serial = 21, .socket_cell = 41, .place = 3};
+            break;
+        case Kind::SwapCell:
+            guard = {
+                .held = 11, .tool_serial = 21, .socket_cell = 41, .place = 3, .place_serial = 31};
+            break;
+        case Kind::SwapToolCells:
+            guard = {.held = 11,
+                     .tool_serial = 21,
+                     .socket_cell = 41,
+                     .place = 3,
+                     .place_serial = 22,
+                     .place_cell = 42};
+            break;
+        case Kind::RepairCell:
+            guard = {.place = 3, .place_serial = 31};
+            break;
+        case Kind::CrankCell:
+            guard = {.held = 11, .place_serial = 41};
+            break;
+        case Kind::TakeToPack:
+            guard = {.place_serial = 31, .container = 900};
+            break;
+        case Kind::TakeAll:
+            guard = {.container = 900, .container_revision = 5};
+            break;
+        case Kind::PutIn:
+            guard = {.held = 11, .place_serial = 31, .container = 900};
+            break;
+        case Kind::StowInPack:
+            guard = {.held = 11, .place_serial = 31};
+            break;
+        case Kind::HoldFromPack:
+            guard = {.place = 3, .place_serial = 31};
+            break;
+        default:
+            break;
+    }
+    return guard;
+}
+
+TEST(SessionActionCodecTest, GuardedActionsAreReadWholeAndCanonicalOnly) {
+    constexpr std::array kinds{Kind::InstallCell,
+                               Kind::EjectCell,
+                               Kind::SwapCell,
+                               Kind::SwapToolCells,
+                               Kind::RepairCell,
+                               Kind::CrankCell,
+                               Kind::TakeToPack,
+                               Kind::TakeAll,
+                               Kind::PutIn,
+                               Kind::StowInPack,
+                               Kind::HoldFromPack};
+    for (const auto kind : kinds) {
+        const SessionAction action{9, kind, {5, -6, 7}, 0x1234};
+        const auto guard = GuardFor(kind);
+        ASSERT_TRUE(CanonicalSessionGuard(kind, guard)) << int(static_cast<std::uint8_t>(kind));
+        const auto encoded = Support::Value(EncodeGuardedSessionAction(action, guard));
+        ASSERT_EQ(encoded.size(), kGuardedSessionActionBytes);
+        EXPECT_EQ(kGuardedSessionActionBytes, kSessionActionBytes + kSessionGuardBytes);
+        SessionAction read_action;
+        SessionGuard read_guard;
+        ASSERT_TRUE(DecodeGuardedSessionAction(encoded, read_action, read_guard));
+        EXPECT_EQ(read_action, action);
+        EXPECT_EQ(read_guard, guard);
+        for (std::size_t size = 0; size < encoded.size(); ++size)
+            EXPECT_FALSE(
+                DecodeGuardedSessionAction(std::span(encoded).first(size), read_action, read_guard))
+                << size;
+        Bytes longer(encoded.begin(), encoded.end());
+        longer.push_back(0);
+        EXPECT_FALSE(DecodeGuardedSessionAction(longer, read_action, read_guard));
+        EXPECT_EQ(read_action, SessionAction{}) << "a refused action leaves nothing behind";
+        EXPECT_EQ(read_guard, SessionGuard{});
+        // A guarded kind never travels in the ordinary envelope.
+        if (GuardedSessionAction(kind)) {
+            const auto plain = EncodeSessionAction(action);
+            EXPECT_FALSE(DecodeSessionAction(plain, read_action));
+            EXPECT_TRUE(JoinSessionInput(action, {}).empty());
+        }
+    }
+    // Fields that a kind needs, fields that it never uses, and fields out of range.
+    const auto refused = [&](Kind kind, auto change) {
+        auto guard = GuardFor(kind);
+        change(guard);
+        return !CanonicalSessionGuard(kind, guard) &&
+               !EncodeGuardedSessionAction({1, kind, {}, 0}, guard);
+    };
+    EXPECT_TRUE(refused(Kind::InstallCell, [](auto& g) { g.held = 0; }));
+    EXPECT_TRUE(refused(Kind::InstallCell, [](auto& g) { g.tool_serial = 0; }));
+    EXPECT_TRUE(refused(Kind::InstallCell, [](auto& g) { g.place_serial = 0; }));
+    EXPECT_TRUE(refused(Kind::InstallCell, [](auto& g) { g.socket_cell = 41; }));
+    EXPECT_TRUE(refused(Kind::InstallCell, [](auto& g) { g.place = kSessionGuardPlaces; }));
+    EXPECT_TRUE(refused(Kind::InstallCell, [](auto& g) { g.container = 5; }));
+    EXPECT_TRUE(refused(Kind::EjectCell, [](auto& g) { g.socket_cell = 0; }));
+    EXPECT_TRUE(refused(Kind::EjectCell, [](auto& g) { g.place_serial = 31; }));
+    EXPECT_TRUE(refused(Kind::SwapCell, [](auto& g) { g.place_serial = g.socket_cell; }));
+    EXPECT_TRUE(refused(Kind::SwapToolCells, [](auto& g) { g.place_serial = g.tool_serial; }));
+    EXPECT_TRUE(refused(Kind::SwapToolCells, [](auto& g) { g.socket_cell = g.place_cell = 0; }));
+    EXPECT_TRUE(refused(Kind::SwapToolCells, [](auto& g) { g.place_cell = g.socket_cell; }));
+    EXPECT_TRUE(refused(Kind::RepairCell, [](auto& g) { g.held = 11; }));
+    EXPECT_TRUE(refused(Kind::RepairCell, [](auto& g) { g.place_serial = 0; }));
+    EXPECT_TRUE(refused(Kind::CrankCell, [](auto& g) { g.place = 1; }));
+    EXPECT_TRUE(refused(Kind::CrankCell, [](auto& g) { g.tool_serial = 21; }));
+    EXPECT_TRUE(refused(Kind::TakeToPack, [](auto& g) { g.container = 0; }));
+    EXPECT_TRUE(refused(Kind::TakeToPack, [](auto& g) { g.socket_cell = 4; }));
+    EXPECT_TRUE(refused(Kind::TakeToPack, [](auto& g) { g.place = 3; }));
+    EXPECT_TRUE(refused(Kind::TakeToPack, [](auto& g) { g.container_revision = 1; }));
+    EXPECT_TRUE(refused(Kind::TakeToPack, [](auto& g) { g.held = 11; }));
+    EXPECT_TRUE(refused(Kind::PutIn, [](auto& g) { g.held = 0; }));
+    EXPECT_TRUE(refused(Kind::TakeAll, [](auto& g) { g.place_serial = 31; }));
+    EXPECT_TRUE(refused(Kind::StowInPack, [](auto& g) { g.container = 900; }));
+    EXPECT_TRUE(refused(Kind::StowInPack, [](auto& g) { g.container_revision = 1; }));
+    EXPECT_TRUE(refused(Kind::StowInPack, [](auto& g) { g.held = 0; }));
+    EXPECT_TRUE(refused(Kind::StowInPack, [](auto& g) { g.place = 3; }));
+    EXPECT_TRUE(refused(Kind::HoldFromPack, [](auto& g) { g.held = 11; }));
+    // Kinds that are not about items take no guard.
+    for (const auto kind : {Kind::Dig, Kind::PickUp, Kind::Eat, Kind::OpenContainer})
+        EXPECT_FALSE(CanonicalSessionGuard(kind, GuardFor(Kind::StowInPack)))
+            << int(static_cast<std::uint8_t>(kind));
+    // A noncanonical guard that arrives as bytes is refused as well.
+    const SessionAction action{1, Kind::EjectCell, {}, 0};
+    auto bytes = Support::Value(EncodeGuardedSessionAction(action, GuardFor(Kind::EjectCell)));
+    SessionAction read_action;
+    SessionGuard read_guard;
+    ASSERT_TRUE(DecodeGuardedSessionAction(bytes, read_action, read_guard));
+    bytes[kSessionActionBytes + 24] = 99; // the place, beyond the pack
+    EXPECT_FALSE(DecodeGuardedSessionAction(bytes, read_action, read_guard));
+    bytes[kSessionActionBytes + 24] = 3;
+    bytes[kSessionActionBytes + 25] = 1; // a serial in the place that must be empty
+    EXPECT_FALSE(DecodeGuardedSessionAction(bytes, read_action, read_guard));
+}
+
+TEST(SessionActionCodecTest, ASplitInputKeepsTheBodyBehindGuardedAndOrdinaryActions) {
+    const SessionAction ordinary{4, Kind::Dig, {1, 2, 3}, 0};
+    const SessionAction guarded{5, Kind::SwapCell, {}, 0};
+    const auto guard = GuardFor(Kind::SwapCell);
+    const Bytes body{3, 9, 9, 9};
+    const auto plain = JoinSessionInput(ordinary, body);
+    ASSERT_EQ(plain.size(), SessionActionInputBytes(false) + body.size());
+    auto split = SplitSessionActionInput(plain);
+    EXPECT_TRUE(split.envelope);
+    EXPECT_EQ(split.action, ordinary);
+    EXPECT_FALSE(split.guard);
+    EXPECT_EQ(Bytes(split.body.begin(), split.body.end()), body);
+
+    const auto joined = JoinSessionInput(guarded, guard, body);
+    ASSERT_EQ(joined.size(), SessionActionInputBytes(true) + body.size());
+    split = SplitSessionActionInput(joined);
+    EXPECT_TRUE(split.envelope);
+    EXPECT_EQ(split.action, guarded);
+    EXPECT_EQ(split.guard, guard);
+    EXPECT_EQ(Bytes(split.body.begin(), split.body.end()), body);
+
+    // A guard on a kind that has none, or none on one that needs it, is never sent.
+    EXPECT_TRUE(JoinSessionInput(ordinary, guard, body).empty());
+    EXPECT_TRUE(JoinSessionInput(guarded, body).empty());
+    // A damaged action still owns its bytes: they never turn into a body input.
+    auto damaged = joined;
+    damaged[1 + 4] = 200; // a kind that does not exist
+    split = SplitSessionActionInput(damaged);
+    EXPECT_TRUE(split.envelope);
+    EXPECT_FALSE(split.action);
+    EXPECT_FALSE(split.guard);
+    EXPECT_EQ(Bytes(split.body.begin(), split.body.end()), body);
+    // Cut inside the guard: all of it is the damaged action, and nothing is body.
+    const Bytes cut(joined.begin(), joined.begin() + 1 + kSessionActionBytes + 10);
+    split = SplitSessionActionInput(cut);
+    EXPECT_TRUE(split.envelope);
+    EXPECT_FALSE(split.action);
+    EXPECT_TRUE(split.body.empty());
+    // A body input and an empty input carry no action.
+    EXPECT_FALSE(SplitSessionActionInput(Bytes{3, 1, 2}).envelope);
+    EXPECT_FALSE(SplitSessionActionInput({}).envelope);
+}
+
+TEST(SessionActionCodecTest, AGuardedActionAndItsBodyFitTheInputLimitToTheByte) {
+    const SessionAction action{2, Kind::EjectCell, {}, 0};
+    const auto guard = GuardFor(Kind::EjectCell);
+    const auto room = Luminumbra::Net::kMaxSessionInputBytes - SessionActionInputBytes(true);
+    EXPECT_FALSE(JoinSessionInput(action, guard, Bytes(room, 1)).empty());
+    EXPECT_TRUE(JoinSessionInput(action, guard, Bytes(room + 1, 1)).empty());
+    EXPECT_EQ(JoinSessionInput(action, guard, Bytes(room, 1)).size(),
+              Luminumbra::Net::kMaxSessionInputBytes);
+    // The ordinary action leaves more room, by exactly the guard.
+    const auto plain_room = Luminumbra::Net::kMaxSessionInputBytes - SessionActionInputBytes(false);
+    EXPECT_EQ(plain_room - room, kSessionGuardBytes);
+}
+
+TEST(SessionActionCodecTest, IdentitiesInTextAreCanonicalDecimalWithinSixtyFourBits) {
+    std::uint64_t value = 77;
+    for (const std::uint64_t good : {std::uint64_t{0},
+                                     std::uint64_t{1},
+                                     std::uint64_t{9007199254740993},
+                                     std::numeric_limits<std::uint64_t>::max()}) {
+        ASSERT_TRUE(ParseSessionIdentity(FormatSessionIdentity(good), value));
+        EXPECT_EQ(value, good) << "beyond what a double holds";
+    }
+    EXPECT_EQ(FormatSessionIdentity(std::numeric_limits<std::uint64_t>::max()),
+              "18446744073709551615");
+    for (const char* bad : {"",
+                            "01",
+                            "00",
+                            "+1",
+                            "-1",
+                            " 1",
+                            "1 ",
+                            "1.0",
+                            "1e3",
+                            "0x10",
+                            "18446744073709551616",
+                            "99999999999999999999",
+                            "184467440737095516150",
+                            "1\n",
+                            "\xd9\xa1\xd9\xa2"}) {
+        value = 77;
+        EXPECT_FALSE(ParseSessionIdentity(bad, value)) << bad;
+        EXPECT_EQ(value, 0u) << "a refused number leaves nothing behind";
+    }
+}
+
+TEST_F(SessionActionsTest, AGuardedActionIsDecidedOnceInOrderAndNeverFailsATick) {
+    const auto guard = GuardFor(Kind::EjectCell);
+    const auto send = [&](std::uint32_t sequence, Kind kind, const SessionGuard& with) {
+        return JoinSessionInput(SessionAction{sequence, kind, {}, 0}, with, {});
+    };
+    ASSERT_TRUE(Tick({}, {{1, send(1, Kind::EjectCell, guard)}}));
+    ASSERT_NE(players.actions().Find(1), nullptr);
+    EXPECT_EQ(Hands(1).last_sequence, 1u);
+    EXPECT_EQ(Hands(1).last_kind, Kind::EjectCell);
+    const auto decided = Hands(1);
+    // The same request again, as inputs repeat, changes nothing: no second try, no new delay.
+    for (int i = 0; i < 3; ++i)
+        ASSERT_TRUE(Tick({}, {{1, send(1, Kind::EjectCell, guard)}}));
+    EXPECT_EQ(Hands(1), decided);
+    // An older request that arrives late does nothing either.
+    ASSERT_TRUE(Tick({}, {{1, send(1, Kind::CrankCell, GuardFor(Kind::CrankCell))}}));
+    EXPECT_EQ(Hands(1), decided);
+    // A request after it is decided in order, with the same transport.
+    while (session->GetSimulationTickCount() + 1 < Hands(1).ready_tick)
+        ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick({}, {{1, send(2, Kind::RepairCell, GuardFor(Kind::RepairCell))}}));
+    EXPECT_EQ(Hands(1).last_sequence, 2u);
+    EXPECT_EQ(Hands(1).last_kind, Kind::RepairCell);
+    // Another player's numbers are its own.
+    ASSERT_TRUE(Tick({}, {{2, send(1, Kind::CrankCell, GuardFor(Kind::CrankCell))}}));
+    EXPECT_EQ(Hands(2).last_sequence, 1u);
+    EXPECT_EQ(Hands(1).last_sequence, 2u);
+    // Damaged bytes, a guard on the ordinary envelope and a guarded kind without its guard
+    // are all refused without a trace, and the tick goes on.
+    const auto before = Hands(1);
+    const auto whole = send(3, Kind::EjectCell, guard);
+    for (std::size_t size = 1; size < whole.size(); ++size)
+        ASSERT_TRUE(Tick({}, {{1, Bytes(whole.data(), whole.data() + size)}})) << size;
+    auto unguarded = Input(1, Kind::Dig, Ground(100.0f, 104.0f));
+    unguarded[1 + 4] = static_cast<std::uint8_t>(Kind::EjectCell);
+    ASSERT_TRUE(Tick({}, {{1, unguarded}}));
+    EXPECT_EQ(Hands(1), before);
+    // After the last number nothing is decided any more, and the numbers do not wrap.
+    const auto last = std::numeric_limits<std::uint32_t>::max();
+    while (session->GetSimulationTickCount() + 1 < Hands(1).ready_tick)
+        ASSERT_TRUE(Tick());
+    ASSERT_TRUE(Tick({}, {{1, send(last, Kind::RepairCell, GuardFor(Kind::RepairCell))}}));
+    EXPECT_EQ(Hands(1).last_sequence, last);
+    const auto closed = Hands(1);
+    for (const std::uint32_t wrapped : {1u, 2u, 3u}) {
+        while (session->GetSimulationTickCount() + 1 < Hands(1).ready_tick)
+            ASSERT_TRUE(Tick());
+        ASSERT_TRUE(Tick({}, {{1, send(wrapped, Kind::RepairCell, GuardFor(Kind::RepairCell))}}));
+        EXPECT_EQ(Hands(1), closed) << wrapped;
+    }
+}
+
 class SessionFiresTest : public SessionActionsTest {
 protected:
     ~SessionFiresTest() override {
@@ -651,9 +932,17 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
 // The numbers are sent and saved, so each deed keeps its own.
 TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
     EXPECT_FALSE(KnownSessionAction(0));
-    for (std::uint8_t kind = 1; kind <= 23; ++kind)
+    for (std::uint8_t kind = 1; kind <= 29; ++kind)
         EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
-    EXPECT_FALSE(KnownSessionAction(24));
+    EXPECT_FALSE(KnownSessionAction(30));
+    EXPECT_EQ(static_cast<int>(Kind::InstallCell), 24);
+    EXPECT_EQ(static_cast<int>(Kind::CrankCell), 29);
+    for (std::uint8_t kind = 1; kind <= 23; ++kind)
+        EXPECT_FALSE(GuardedSessionAction(Kind{kind})) << "the old numbers need no guard";
+    for (std::uint8_t kind = 24; kind <= 29; ++kind)
+        EXPECT_TRUE(GuardedSessionAction(Kind{kind})) << int{kind};
+    EXPECT_EQ(static_cast<int>(Result::Stale), 19);
+    EXPECT_EQ(static_cast<int>(Result::Contested), 23);
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
     EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
     EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);
@@ -1138,6 +1427,39 @@ TEST_F(HarvestedItemsTest, ACellKeepsItsChargeFromTheGroundThroughTheHandsAndAFl
     ASSERT_NE(landed, nullptr);
     EXPECT_EQ(landed->state, state);
     EXPECT_EQ(landed->despawn_after, 0u) << "a cell never expires on the ground";
+}
+
+TEST_F(HarvestedItemsTest, OneCellInTwoPlacesOrACellNeverAllocatedFailsTheWorldCheck) {
+    const auto* cell = items->FindByName("power-cell");
+    ASSERT_NE(cell, nullptr);
+    auto& ledger = const_cast<ActiveRegionLedger&>(session->GetActiveRegionLedger());
+    std::uint64_t serial = 0;
+    ASSERT_TRUE(ledger.allocate_persistent_id(serial));
+    Luminumbra::Containers::ItemState state;
+    state.cell = {.serial = serial, .charge = 37};
+    const auto at = Ground(101.0f, 102.0f);
+    const auto mm = Support::Value(SessionActionAim(at));
+    ASSERT_NE(session->SpawnGroundObject(cell->type, mm[0], mm[1], mm[2], 0, 0, state), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto& actions = players.actions();
+    ASSERT_EQ(Support::Value(Hands(1).items[0]).state.cell.serial, serial);
+    EXPECT_TRUE(actions.ItemsFit(*session)) << "one cell in one hand";
+
+    // The same cell also lying on the ground is a cell that exists twice.
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    auto twin = Support::Value(Hands(1).items[0]);
+    ASSERT_TRUE(ledger.allocate_persistent_id(twin.id));
+    twin.flags = GroundObject::kSettled;
+    ASSERT_TRUE(ground.insert(twin));
+    EXPECT_FALSE(actions.ItemsFit(*session)) << "held and lying down at once";
+    ASSERT_TRUE(session->TakeGroundObject(twin.id).has_value());
+    EXPECT_TRUE(actions.ItemsFit(*session));
+
+    // A serial beyond the allocator's cursor was never handed out.
+    twin.state.cell.serial = ledger.next_persistent_id() + 7;
+    ASSERT_TRUE(ledger.allocate_persistent_id(twin.id));
+    ASSERT_TRUE(ground.insert(twin));
+    EXPECT_FALSE(actions.ItemsFit(*session));
 }
 
 TEST_F(HarvestedItemsTest, ACellOfAPlayerWhoLeavesIsPutDownAndWaitsWithItsChargeWhenThereIsNoRoom) {

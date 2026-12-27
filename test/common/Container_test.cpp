@@ -12,6 +12,7 @@
 
 #include <filesystem>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 #include <gtest/gtest.h>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -902,6 +904,78 @@ TEST_F(ContainerTest,
     EXPECT_FALSE(C::DecodeContainerDelta(older, decoded, &items));
 }
 
+TEST_F(ContainerTest, SerialClaimsRefuseDuplicatesUnallocatedSerialsAndFutureTurns) {
+    const C::ItemState cell{.cell = {.serial = 7, .charge = 5, .last_turn_plus_one = 60}};
+    const C::ItemState spade{.tool_serial = 21, .cell = {.serial = 9}};
+    C::ItemStore store;
+    store.slots.resize(3);
+    store.slots[0] = {"test_cell", 1, cell};
+    store.slots[1] = {"test_spade", 1, spade};
+    constexpr std::uint64_t kCursor = 30;
+    std::set<std::uint64_t> seen;
+    EXPECT_TRUE(C::ClaimSerials(store, kCursor, 100, seen));
+    EXPECT_EQ(seen, (std::set<std::uint64_t>{7, 9, 21}));
+
+    // A second owner holding any of the same serials is a copy.
+    for (const std::uint64_t taken : {7u, 9u, 21u}) {
+        std::set<std::uint64_t> other{taken};
+        EXPECT_FALSE(C::ClaimSerials(store, kCursor, 100, other)) << taken;
+    }
+    // One item holding the same serial twice is a copy as well.
+    C::ItemState twice{.tool_serial = 12, .cell = {.serial = 12}};
+    std::set<std::uint64_t> alone;
+    EXPECT_FALSE(C::ClaimSerials(twice, kCursor, 100, alone));
+    // A serial the allocator never handed out cannot be real; the cursor itself is unallocated.
+    C::ItemState beyond{.cell = {.serial = kCursor}};
+    alone.clear();
+    EXPECT_FALSE(C::ClaimSerials(beyond, kCursor, 100, alone));
+    beyond.cell.serial = kCursor - 1;
+    EXPECT_TRUE(C::ClaimSerials(beyond, kCursor, 100, alone));
+    // A last turn after the current tick cannot have happened yet.
+    seen.clear();
+    EXPECT_TRUE(C::ClaimSerials(store, kCursor, 59, seen));
+    seen.clear();
+    EXPECT_FALSE(C::ClaimSerials(store, kCursor, 58, seen));
+    // Plain items claim nothing.
+    C::ItemStore plain;
+    plain.slots.resize(2);
+    plain.slots[0] = {"test_apple", 2, {.made_tick = 50}};
+    seen.clear();
+    EXPECT_TRUE(C::ClaimSerials(plain, 0, 0, seen));
+    EXPECT_TRUE(seen.empty());
+}
+
+TEST_F(ContainerTest, TheClientMirrorNeverShowsOneSerialInTwoContainers) {
+    const C::ItemState cell{.cell = {.serial = 7, .charge = 5}};
+    const auto record = [&](std::uint64_t id, std::uint32_t revision, C::ItemStack first) {
+        C::ContainerReplState state;
+        state.id = id;
+        state.definition_id = chest.definition_id;
+        state.revision = revision;
+        state.slots = {first, {"test_apple", 2, {.made_tick = 50}}};
+        return state;
+    };
+    std::map<std::uint64_t, C::ContainerReplState> mirror;
+    C::ContainerDeltaMsg first;
+    first.changed.push_back(record(100, 1, {"test_cell", 1, cell}));
+    C::ApplyContainerDelta(mirror, first);
+    ASSERT_EQ(mirror.at(100).slots[0].state.cell.serial, 7u);
+
+    // The cell moves to a second container; that message arrives before the first one's change.
+    C::ContainerDeltaMsg moved;
+    moved.changed.push_back(record(200, 1, {"test_cell", 1, cell}));
+    C::ApplyContainerDelta(mirror, moved);
+    EXPECT_EQ(mirror.at(200).slots[0].state.cell.serial, 7u);
+    EXPECT_TRUE(mirror.at(100).slots[0].empty()) << "the older place must not still show it";
+    // Plain items beside it are untouched.
+    EXPECT_EQ(mirror.at(100).slots[1].count, 2u);
+    // A later message that empties the first container leaves the second one alone.
+    C::ContainerDeltaMsg emptied;
+    emptied.changed.push_back(record(100, 2, {}));
+    C::ApplyContainerDelta(mirror, emptied);
+    EXPECT_EQ(mirror.at(200).slots[0].state.cell.serial, 7u);
+}
+
 TEST_F(ContainerTest, ExactMassAndVolumeBoundariesAreAdmitted) {
     OpenChest();
     Give(0, "test_brick", 4);
@@ -1577,3 +1651,111 @@ TEST_F(ContainerTest, ServerBoundsAndRefusesMalformedContainerAcks) {
 }
 
 } // namespace
+
+// --- Chargers -----------------------------------------------------------------------------------
+
+namespace {
+// One whole unit for every ten ticks in the container, whole up to a hundred. The game derives
+// this from its catalogue and its saved calendar; the verbs only pass the numbers along.
+class TenTicksAUnit final : public C::StoreCharging {
+public:
+    [[nodiscard]] bool Charges(const std::string& definition_id) const override {
+        return definition_id == "test_chest";
+    }
+    [[nodiscard]] std::optional<C::CellState> At(const std::string&,
+                                                 const std::string&,
+                                                 const C::CellState& base,
+                                                 std::uint64_t anchor,
+                                                 std::uint64_t now) const override {
+        ++asked;
+        if (anchor > now)
+            return std::nullopt;
+        auto cell = base;
+        cell.charge = static_cast<std::uint16_t>(
+            std::min<std::uint64_t>(100, base.charge + (now - anchor) / 10));
+        return cell;
+    }
+    mutable int asked = 0;
+};
+} // namespace
+
+TEST_F(ContainerTest, ACellCountsFromThePutAndIsSettledOnceOnTheWayOut) {
+    std::string error;
+    ASSERT_TRUE(items.Add("test_cell", {30, 40, 1, {"food"}, C::ItemStateKind::Cell}, error))
+        << error;
+    OpenChest();
+    OpenJar();
+    TenTicksAUnit rules;
+    // The action happens at tick 500 although the container step counted only to 100.
+    const auto at = [&](std::uint64_t charge_tick, const C::StoreCharging* charging = nullptr) {
+        auto ctx = Ctx();
+        ctx.chargers = charging ? charging : &rules;
+        ctx.charge_tick = charge_tick;
+        return ctx;
+    };
+    const C::CellState cell{.serial = 7, .charge = 5, .progress = 3};
+    bag.slots[0] = {"test_cell", 1, {.cell = cell}};
+
+    // Into a container that does not charge: nothing is counted, ever.
+    ASSERT_TRUE(C::Put(at(500), kJarId, jar, Near(), 0, 1).ok());
+    EXPECT_EQ(jar.charge_since_tick, 0u);
+    ASSERT_TRUE(C::Take(at(900), kJarId, jar, Near(), 0, 1).ok());
+    EXPECT_EQ(bag.slots[0].state.cell, cell) << "an ordinary container keeps, and does not charge";
+    EXPECT_EQ(rules.asked, 0);
+
+    // Without rules nothing charges either, whatever the container.
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 0, 1).ok());
+    EXPECT_EQ(chest.charge_since_tick, 0u);
+    ASSERT_TRUE(C::Take(Ctx(), kChestId, chest, Near(), 0, 1).ok());
+    EXPECT_EQ(bag.slots[0].state.cell, cell);
+
+    // In a charger: the anchor is the tick of the action, and the stored cell stays as it was.
+    ASSERT_TRUE(C::Put(at(500), kChestId, chest, Near(), 0, 1).ok());
+    EXPECT_EQ(chest.charge_since_tick, 500u);
+    EXPECT_EQ(chest.store.slots[0].state.cell, cell);
+    const auto kept = chest;
+    EXPECT_EQ(rules.asked, 0) << "putting in settles nothing";
+
+    // A refused withdrawal changes neither the cell, nor the anchor, nor the revision.
+    for (auto& slot : bag.slots)
+        slot = {"test_pebble", 1};
+    EXPECT_EQ(C::Take(at(740), kChestId, chest, Near(), 0, 1).refusal, C::Refusal::NoRoom);
+    EXPECT_TRUE(chest.SameState(kept));
+    EXPECT_EQ(chest.revision, kept.revision);
+    for (auto& slot : bag.slots)
+        slot = {};
+    EXPECT_EQ(C::Take(at(499), kChestId, chest, Near(), 0, 1).refusal, C::Refusal::NotSettled)
+        << "a moment before the cell went in";
+    EXPECT_TRUE(chest.SameState(kept));
+    EXPECT_EQ(chest.revision, kept.revision);
+    EXPECT_TRUE(bag.slots[0].empty());
+
+    // Looking is not an operation: only the verbs ask, and only a successful one changes it.
+    EXPECT_EQ(C::CheckTake(at(740), chest, Near(), 0, 1), C::Refusal::None);
+    EXPECT_TRUE(chest.SameState(kept));
+
+    // Out at tick 740: 240 ticks, 24 units, once, and the charger counts nothing more.
+    rules.asked = 0;
+    ASSERT_TRUE(C::Take(at(740), kChestId, chest, Near(), 0, 1).ok());
+    EXPECT_EQ(rules.asked, 1);
+    EXPECT_EQ(bag.slots[0].state.cell.serial, 7u);
+    EXPECT_EQ(bag.slots[0].state.cell.charge, 29u);
+    EXPECT_EQ(bag.slots[0].state.cell.progress, 3u);
+    EXPECT_EQ(chest.charge_since_tick, 0u);
+    EXPECT_TRUE(chest.store.slots[0].empty());
+
+    // Passing from one charger to another carries what was earned and starts a new count; a
+    // plain container in between keeps the new charge and counts nothing.
+    ASSERT_TRUE(C::Put(at(1000), kChestId, chest, Near(), 0, 1).ok());
+    EXPECT_EQ(chest.charge_since_tick, 1000u);
+    ASSERT_TRUE(C::Transfer(at(1100), kChestId, chest, kJarId, jar, Near(), 0, 1).ok());
+    EXPECT_EQ(jar.store.slots[0].state.cell.charge, 39u);
+    EXPECT_EQ(jar.charge_since_tick, 0u);
+    EXPECT_EQ(chest.charge_since_tick, 0u);
+    ASSERT_TRUE(C::Transfer(at(1200), kJarId, jar, kChestId, chest, Near(), 0, 1).ok());
+    EXPECT_EQ(chest.charge_since_tick, 1200u);
+    EXPECT_EQ(chest.store.slots[0].state.cell.charge, 39u) << "nothing was earned in the jar";
+    EXPECT_EQ(jar.charge_since_tick, 0u);
+    // The one cell is in exactly one place all along.
+    EXPECT_EQ(Individuals({&bag, &chest.store, &jar.store}).size(), 1u);
+}

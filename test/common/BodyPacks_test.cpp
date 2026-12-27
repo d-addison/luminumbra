@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -110,10 +111,43 @@ protected:
         return Packs().Of(SessionBodyKey(player).id).slots[slot];
     }
     // One act, and the tick in which the hand changes.
-    Result Do(std::uint64_t player, const PackRequest& request) {
-        const auto result = Packs().Use(SessionBodyKey(player), request);
+    // An item that is more than its kind is chosen by the guard, never by its tag alone.
+    Result
+    Do(std::uint64_t player, const PackRequest& request, const SessionGuard* guard = nullptr) {
+        const auto result = Packs().Use(SessionBodyKey(player), request, std::nullopt, guard);
         EXPECT_TRUE(Wait(2));
         return result;
+    }
+    Result Socket(std::uint64_t player, SessionActionKind kind, const SessionGuard& guard) {
+        const auto result = Packs().Socket(SessionBodyKey(player), kind, guard);
+        EXPECT_TRUE(Wait(2));
+        return result;
+    }
+    // Hands the item of a place to the player, named by its serial.
+    Result Take(std::uint64_t player, std::uint8_t place, std::uint64_t serial) {
+        const SessionGuard guard{.place = place, .place_serial = serial};
+        return Do(player,
+                  {PackAct::Hold, place, 0, ContainerItemTag(Place(player, place).item_id)},
+                  &guard);
+    }
+    // The whole of what a player has in the pack and the hand, to compare after a refusal.
+    std::tuple<Box::ItemStore, std::uint64_t, std::uint32_t, Box::ItemState>
+    Whole(std::uint64_t player) const {
+        const auto* held = Held(player);
+        return {Packs().Of(SessionBodyKey(player).id),
+                held ? held->id : 0,
+                held ? held->type : 0,
+                held ? held->state : Box::ItemState{}};
+    }
+    // Every cell wherever it is (loose, in a tool, in the hand, on the ground) with all its state.
+    static std::map<std::uint64_t, decltype(Box::ItemState{}.cell)>
+    CellsOf(const GameSession& game) {
+        std::map<std::uint64_t, decltype(Box::ItemState{}.cell)> cells;
+        for (const auto& [name, state] : IndividualsOf(game))
+            if (state.cell.serial != 0)
+                EXPECT_TRUE(cells.emplace(state.cell.serial, state.cell).second)
+                    << "cell " << state.cell.serial << " exists twice";
+        return cells;
     }
     const GroundObject* Held(std::uint64_t player) const {
         return session->HeldItemOf(SessionBodyKey(player));
@@ -251,15 +285,26 @@ TEST_F(BodyPacksTest, SingleItemsOfOneKindTradePlacesAndKeepTheirOwnState) {
     ASSERT_NO_FATAL_FAILURE(Give(1, 1, CellName().c_str(), 1, second));
     const auto before = IndividualsOf(*session);
     const auto cell = ContainerItemTag(CellName());
-    ASSERT_EQ(Do(1, {PackAct::Arrange, 0, 1, cell}), Result::Done);
+    // Two cells have the same tag: only the serial says which one is meant.
+    const SessionGuard unknown{.place = 0, .place_serial = 99};
+    const SessionGuard wrong_place{.place = 1, .place_serial = 41};
+    const auto kept = Whole(1);
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 0, 1, cell}), Result::Stale) << "no serial named";
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 0, 1, cell}, &unknown), Result::Stale);
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 0, 1, cell}, &wrong_place), Result::Stale);
+    EXPECT_EQ(Whole(1), kept) << "a refusal changes nothing";
+    const SessionGuard at_first{.place = 0, .place_serial = 41};
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 0, 1, cell}, &at_first), Result::Done);
     EXPECT_EQ(Place(1, 0), (Box::ItemStack{CellName(), 1, second}));
     EXPECT_EQ(Place(1, 1), (Box::ItemStack{CellName(), 1, first}));
     EXPECT_EQ(IndividualsOf(*session), before);
     // Onto an empty place, and back again.
-    ASSERT_EQ(Do(1, {PackAct::Arrange, 1, 9, cell}), Result::Done);
+    const SessionGuard now_second{.place = 1, .place_serial = 41};
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 1, 9, cell}, &now_second), Result::Done);
     EXPECT_TRUE(Place(1, 1).empty());
     EXPECT_EQ(Place(1, 9), (Box::ItemStack{CellName(), 1, first}));
-    EXPECT_EQ(Do(1, {PackAct::Arrange, 9, 9, cell}), Result::Unsupported);
+    const SessionGuard moved{.place = 9, .place_serial = 41};
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 9, 9, cell}, &moved), Result::Unsupported);
     EXPECT_EQ(IndividualsOf(*session), before);
 }
 
@@ -295,7 +340,11 @@ TEST_F(BodyPacksTest, ACellKeepsItsStateThroughHandAndPackAndAFullPackRefuses) {
     ASSERT_NO_FATAL_FAILURE(Give(1, 3, CellName().c_str(), 1, state));
     const auto before = IndividualsOf(*session);
     ASSERT_EQ(before.size(), 1u);
-    ASSERT_EQ(Do(1, {PackAct::Hold, 3, 0, ContainerItemTag(CellName())}), Result::Done);
+    EXPECT_EQ(Take(1, 3, 62), Result::Stale) << "another serial than the one there";
+    EXPECT_EQ(Do(1, {PackAct::Hold, 3, 0, ContainerItemTag(CellName())}), Result::Stale)
+        << "a cell is never taken by its tag alone";
+    EXPECT_EQ(Held(1), nullptr);
+    ASSERT_EQ(Take(1, 3, 61), Result::Done);
     ASSERT_NE(Held(1), nullptr);
     EXPECT_EQ(Held(1)->state, state);
     EXPECT_TRUE(Place(1, 3).empty()) << "one cell, in one place";
@@ -303,15 +352,258 @@ TEST_F(BodyPacksTest, ACellKeepsItsStateThroughHandAndPackAndAFullPackRefuses) {
     // The pack fills with other things; the hand then keeps the cell.
     for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
         ASSERT_NO_FATAL_FAILURE(Give(1, slot, "log", 1));
-    EXPECT_EQ(Do(1, {PackAct::Stow}), Result::NoRoom);
+    const SessionGuard stow{.held = Held(1)->id, .place_serial = 61};
+    EXPECT_EQ(Do(1, {PackAct::Stow}, &stow), Result::NoRoom);
     ASSERT_NE(Held(1), nullptr);
     EXPECT_EQ(Held(1)->state, state);
     EXPECT_EQ(IndividualsOf(*session), before);
     ASSERT_NO_FATAL_FAILURE(Give(1, 8, "", 0));
-    ASSERT_EQ(Do(1, {PackAct::Stow}), Result::Done);
+    const SessionGuard other_object{.held = Held(1)->id + 1, .place_serial = 61};
+    const SessionGuard other_serial{.held = Held(1)->id, .place_serial = 62};
+    EXPECT_EQ(Do(1, {PackAct::Stow}), Result::Stale) << "no guard for an item with a serial";
+    EXPECT_EQ(Do(1, {PackAct::Stow}, &other_object), Result::Stale);
+    EXPECT_EQ(Do(1, {PackAct::Stow}, &other_serial), Result::Stale);
+    EXPECT_NE(Held(1), nullptr);
+    ASSERT_EQ(Do(1, {PackAct::Stow}, &stow), Result::Done);
     EXPECT_EQ(Held(1), nullptr);
     EXPECT_EQ(Place(1, 8), (Box::ItemStack{CellName(), 1, state}));
     EXPECT_EQ(IndividualsOf(*session), before);
+}
+
+// A spade with a cell in its socket (or none), in the hand of player 1.
+#define HOLD_SPADE(tool, cell_state, place)                                                        \
+    do {                                                                                           \
+        ASSERT_NO_FATAL_FAILURE(                                                                   \
+            Give(1, place, SpadeName().c_str(), 1, {.tool_serial = tool, .cell = cell_state}));    \
+        ASSERT_EQ(Take(1, place, tool), Result::Done);                                             \
+        ASSERT_NE(Held(1), nullptr);                                                               \
+    } while (false)
+
+TEST_F(BodyPacksTest, ACellGoesIntoAToolAndBackOutWithItsWholeState) {
+    const auto cell = CellState(71, 80, 6);
+    HOLD_SPADE(70, Box::ItemState{}.cell, 0);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, cell));
+    const auto cells = CellsOf(*session);
+    ASSERT_EQ(cells.size(), 1u);
+    const auto held = Held(1)->id;
+
+    const SessionGuard install{.held = held, .tool_serial = 70, .place = 4, .place_serial = 71};
+    ASSERT_EQ(Socket(1, SessionActionKind::InstallCell, install), Result::Done);
+    EXPECT_EQ(Held(1)->id, held) << "the same object in the hand";
+    EXPECT_EQ(Held(1)->state.tool_serial, 70u);
+    EXPECT_EQ(Held(1)->state.cell, cell.cell);
+    EXPECT_TRUE(Place(1, 4).empty()) << "one cell, in one place";
+    EXPECT_EQ(CellsOf(*session), cells);
+    // The same request again names a cell that is not there any more.
+    const auto kept = Whole(1);
+    EXPECT_EQ(Socket(1, SessionActionKind::InstallCell, install), Result::Stale);
+    EXPECT_EQ(Whole(1), kept);
+
+    const SessionGuard eject{.held = held, .tool_serial = 70, .socket_cell = 71, .place = 9};
+    ASSERT_EQ(Socket(1, SessionActionKind::EjectCell, eject), Result::Done);
+    EXPECT_EQ(Held(1)->state.cell, Box::ItemState{}.cell);
+    EXPECT_EQ(Place(1, 9), (Box::ItemStack{CellName(), 1, cell}));
+    EXPECT_EQ(CellsOf(*session), cells);
+    EXPECT_EQ(Socket(1, SessionActionKind::EjectCell, eject), Result::Stale) << "nothing in it now";
+}
+
+TEST_F(BodyPacksTest, AFullPackStillSwapsAndNeverEjectsIntoARefusedPlace) {
+    const auto inside = CellState(71, 80, 6), spare = CellState(72, 15);
+    HOLD_SPADE(70, inside.cell, 0);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, spare));
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
+        if (slot != 4)
+            ASSERT_NO_FATAL_FAILURE(Give(1, slot, "log", 1));
+    const auto cells = CellsOf(*session);
+    ASSERT_EQ(cells.size(), 2u);
+    const auto held = Held(1)->id;
+    // No free place: an ejection has nowhere to go, and the cell stays where it is.
+    const SessionGuard eject{.held = held, .tool_serial = 70, .socket_cell = 71, .place = 4};
+    const auto kept = Whole(1);
+    EXPECT_EQ(Socket(1, SessionActionKind::EjectCell, eject), Result::Stale);
+    EXPECT_EQ(Whole(1), kept);
+    // A swap uses the place of the cell that comes in.
+    const SessionGuard swap{
+        .held = held, .tool_serial = 70, .socket_cell = 71, .place = 4, .place_serial = 72};
+    ASSERT_EQ(Socket(1, SessionActionKind::SwapCell, swap), Result::Done);
+    EXPECT_EQ(Held(1)->state.cell, spare.cell);
+    EXPECT_EQ(Place(1, 4), (Box::ItemStack{CellName(), 1, inside}));
+    EXPECT_EQ(CellsOf(*session), cells);
+    // A swap that names the cell already out of the tool, or a socket that is not what was seen.
+    EXPECT_EQ(Socket(1, SessionActionKind::SwapCell, swap), Result::Stale);
+    EXPECT_EQ(Held(1)->state.cell, spare.cell);
+}
+
+TEST_F(BodyPacksTest, TwoToolsTradeTheirCellsAndAnEmptyToolTakesOne) {
+    const auto mine = CellState(71, 80), theirs = CellState(73, 20, 9);
+    HOLD_SPADE(70, mine.cell, 0);
+    ASSERT_NO_FATAL_FAILURE(
+        Give(1, 2, SpadeName().c_str(), 1, {.tool_serial = 72, .cell = theirs.cell}));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 3, SpadeName().c_str(), 1, {.tool_serial = 74}));
+    const auto cells = CellsOf(*session);
+    ASSERT_EQ(cells.size(), 2u);
+    const auto held = Held(1)->id;
+    const SessionGuard trade{.held = held,
+                             .tool_serial = 70,
+                             .socket_cell = 71,
+                             .place = 2,
+                             .place_serial = 72,
+                             .place_cell = 73};
+    const SessionGuard stale{.held = held,
+                             .tool_serial = 70,
+                             .socket_cell = 71,
+                             .place = 2,
+                             .place_serial = 72,
+                             .place_cell = 75};
+    const auto kept = Whole(1);
+    EXPECT_EQ(Socket(1, SessionActionKind::SwapToolCells, stale), Result::Stale);
+    EXPECT_EQ(Whole(1), kept);
+    ASSERT_EQ(Socket(1, SessionActionKind::SwapToolCells, trade), Result::Done);
+    EXPECT_EQ(Held(1)->state.cell, theirs.cell);
+    EXPECT_EQ(Place(1, 2).state.cell, mine.cell);
+    EXPECT_EQ(Place(1, 2).state.tool_serial, 72u);
+    EXPECT_EQ(CellsOf(*session), cells);
+    // The other spade has an empty socket: the cell of the hand moves over and the hand's is empty.
+    const SessionGuard move{
+        .held = held, .tool_serial = 70, .socket_cell = 73, .place = 3, .place_serial = 74};
+    ASSERT_EQ(Socket(1, SessionActionKind::SwapToolCells, move), Result::Done);
+    EXPECT_EQ(Held(1)->state.cell, Box::ItemState{}.cell);
+    EXPECT_EQ(Place(1, 3).state.cell, theirs.cell);
+    EXPECT_EQ(CellsOf(*session), cells);
+}
+
+TEST_F(BodyPacksTest, WhatCannotBeUsedIsRefusedAndChangesNothing) {
+    const auto damaged = [] {
+        auto cell = CellState(72, 40, 3);
+        cell.cell.damaged = 1;
+        return cell;
+    }();
+    HOLD_SPADE(70, Box::ItemState{}.cell, 0);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, damaged));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 5, "log", 1));
+    const auto held = Held(1)->id;
+    const auto kept = Whole(1);
+    const auto cells = CellsOf(*session);
+    const auto refused = [&](SessionActionKind kind, const SessionGuard& guard, Result expected) {
+        EXPECT_EQ(Socket(1, kind, guard), expected) << static_cast<int>(kind);
+        EXPECT_EQ(Whole(1), kept) << "a refusal changes nothing";
+        EXPECT_EQ(CellsOf(*session), cells);
+    };
+    const SessionGuard install{.held = held, .tool_serial = 70, .place = 4, .place_serial = 72};
+    refused(SessionActionKind::InstallCell, install, Result::NotUsable);
+    // Not the cell that was seen, not the tool that was seen, not the object in the hand.
+    auto guard = install;
+    guard.place_serial = 99;
+    refused(SessionActionKind::InstallCell, guard, Result::Stale);
+    guard = install;
+    guard.tool_serial = 71;
+    refused(SessionActionKind::InstallCell, guard, Result::Stale);
+    guard = install;
+    guard.held = held + 1;
+    refused(SessionActionKind::InstallCell, guard, Result::Stale);
+    guard = install;
+    guard.place = 5; // the place holds a log
+    refused(SessionActionKind::InstallCell, guard, Result::Stale);
+    // Something else in the hand: no socket. Nothing in the hand at all.
+    const SessionGuard stow{.held = held, .place_serial = 70};
+    ASSERT_EQ(Do(1, {PackAct::Stow}, &stow), Result::Done);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 6, "log", 1));
+    ASSERT_EQ(Do(1, {PackAct::Hold, 6, 0, ContainerItemTag("log")}), Result::Done);
+    const auto log = Whole(1);
+    const SessionGuard on_log{
+        .held = Held(1)->id, .tool_serial = 70, .place = 4, .place_serial = 72};
+    EXPECT_EQ(Socket(1, SessionActionKind::InstallCell, on_log), Result::NoSocket);
+    EXPECT_EQ(Whole(1), log);
+    ASSERT_EQ(Do(1, {PackAct::Stow}), Result::Done);
+    EXPECT_EQ(Socket(1, SessionActionKind::InstallCell, install), Result::NothingHeld);
+}
+
+TEST_F(BodyPacksTest, AMealWaitingInTheHandKeepsTheHandAndThePackAsTheyWere) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, CellState(72, 40)));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 7, "berries", 1));
+    ASSERT_EQ(session
+                  ->SubmitCommand("needs.set " + std::to_string(SessionBodyKey(1).id) + " 1 0 0.2",
+                                  {Luminumbra::Commands::EntryPoint::Headless,
+                                   Luminumbra::Commands::Authority::Authoritative,
+                                   Luminumbra::Commands::Permission::Modify})
+                  .status,
+              Luminumbra::Commands::Status::Queued);
+    ASSERT_TRUE(Wait(2));
+    ASSERT_EQ(Do(1, {PackAct::Hold, 7, 0, ContainerItemTag("berries")}), Result::Done);
+    ASSERT_EQ(session->EatHeldItem(SessionBodyKey(1), session->GetSimulationTickCount()),
+              Result::Done);
+    ASSERT_TRUE(session->HandRequestPending(SessionBodyKey(1)))
+        << "the meal is settled at the next step of the body";
+    const auto kept = Whole(1);
+    const auto cells = CellsOf(*session);
+    const SessionGuard install{
+        .held = Held(1)->id, .tool_serial = 70, .place = 4, .place_serial = 72};
+    EXPECT_EQ(Packs().Socket(SessionBodyKey(1), SessionActionKind::InstallCell, install),
+              Result::Contested);
+    EXPECT_EQ(Whole(1), kept);
+    EXPECT_EQ(CellsOf(*session), cells);
+}
+
+TEST_F(BodyPacksTest, ARepairNeedsADamagedCellAndTheMaterialAndMakesNothing) {
+    const auto* catalogue = Shipped().get();
+    const auto* material = catalogue->FindByName(catalogue->CellItem()->repair_material);
+    ASSERT_NE(material, nullptr);
+    auto broken = CellState(72, 33, 8);
+    broken.cell.damaged = 1;
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, broken));
+    const auto cells = CellsOf(*session);
+    const SessionGuard repair{.place = 4, .place_serial = 72};
+    const auto kept = Whole(1);
+    EXPECT_EQ(Socket(1, SessionActionKind::RepairCell, repair), Result::NoMaterial);
+    EXPECT_EQ(Whole(1), kept);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 6, material->container_id.c_str(), 2));
+    const SessionGuard wrong_place{.place = 3, .place_serial = 72};
+    const SessionGuard wrong_serial{.place = 4, .place_serial = 73};
+    const auto stocked = Whole(1);
+    EXPECT_EQ(Socket(1, SessionActionKind::RepairCell, wrong_place), Result::Stale);
+    EXPECT_EQ(Socket(1, SessionActionKind::RepairCell, wrong_serial), Result::Stale);
+    EXPECT_EQ(Whole(1), stocked);
+    ASSERT_EQ(Socket(1, SessionActionKind::RepairCell, repair), Result::Done);
+    auto fixed = broken;
+    fixed.cell.damaged = 0;
+    EXPECT_EQ(Place(1, 4), (Box::ItemStack{CellName(), 1, fixed}))
+        << "serial, charge and progress kept";
+    EXPECT_EQ(Place(1, 6).count, 1u) << "one unit of the material goes";
+    EXPECT_EQ(CellsOf(*session).at(72).charge, 33);
+    EXPECT_EQ(CellsOf(*session).size(), cells.size());
+    EXPECT_EQ(Socket(1, SessionActionKind::RepairCell, repair), Result::NotUsable)
+        << "nothing to repair";
+    EXPECT_EQ(Place(1, 6).count, 1u);
+}
+
+TEST_F(BodyPacksTest, ACrankedCellKeepsItsSerialAndTheCooldownAndTheCapacityHold) {
+    const auto* rules = Shipped()->CellItem()->cell ? &*Shipped()->CellItem()->cell : nullptr;
+    ASSERT_NE(rules, nullptr);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 4, CellName().c_str(), 1, CellState(72, 10)));
+    ASSERT_EQ(Take(1, 4, 72), Result::Done);
+    const auto held = Held(1)->id;
+    const SessionGuard crank{.held = held, .place_serial = 72};
+    ASSERT_EQ(Socket(1, SessionActionKind::CrankCell, crank), Result::Done);
+    const auto after = Held(1)->state;
+    EXPECT_EQ(after.cell.serial, 72u);
+    EXPECT_EQ(after.tool_serial, 0u);
+    EXPECT_NE(after.cell, CellState(72, 10).cell) << "the turn is paid in progress or in charge";
+    EXPECT_GE(after.cell.charge, 10);
+    EXPECT_EQ(Socket(1, SessionActionKind::CrankCell, crank), Result::TooSoon);
+    EXPECT_EQ(Held(1)->state, after) << "a turn that is too soon changes nothing";
+    const SessionGuard other{.held = held, .place_serial = 73};
+    EXPECT_EQ(Socket(1, SessionActionKind::CrankCell, other), Result::Stale);
+    ASSERT_TRUE(Wait(rules->crank_cooldown_ticks + 1));
+    ASSERT_EQ(Socket(1, SessionActionKind::CrankCell, crank), Result::Done);
+    // A full cell takes no turn, and a cell that was not charged by the turn is not made.
+    auto full = Held(1)->state;
+    ASSERT_NE(session->HeldItemStateForEdit(SessionBodyKey(1), held), nullptr);
+    full.cell.charge = rules->capacity;
+    full.cell.progress = 0;
+    full.cell.last_turn_plus_one = 0;
+    *session->HeldItemStateForEdit(SessionBodyKey(1), held) = full;
+    EXPECT_EQ(Socket(1, SessionActionKind::CrankCell, crank), Result::Unavailable);
+    EXPECT_EQ(Held(1)->state, full);
 }
 
 TEST_F(BodyPacksTest, FoodIsEatenFromThePack) {
@@ -674,6 +966,42 @@ TEST(BodyPacksRecordTest, CellsInAPackAreKeptWholeAndNamedOnce) {
     for (std::size_t i = 0; i < 8; ++i)
         torn.front().bytes.at(from + i) = 0;
     EXPECT_FALSE(codec.validate_with_state(codec.state, torn, reason)) << "charge with no serial";
+}
+
+TEST(BodyPacksRecordTest, PackSerialsAreClaimedOnceAcrossEveryOwnerOfTheWorld) {
+    BodyPacks packs;
+    const auto codec = packs.Module().components.front();
+    auto pack = packs.Of(1);
+    pack.slots[1] = {CellName(), 1, CellState(61, 73, 400)};
+    pack.slots[2] = {SpadeName(), 1, {.tool_serial = 62, .cell = CellState(63, 5).cell}};
+    ASSERT_TRUE(packs.Set(1, pack));
+    std::vector<Luminumbra::ComponentRecord> records;
+    const entt::registry registry;
+    ASSERT_TRUE(codec.encode(codec.state, registry, records));
+    ASSERT_EQ(records.size(), 1u);
+    std::string reason;
+    constexpr std::uint64_t kCursor = 64;
+
+    std::set<std::uint64_t> world;
+    EXPECT_TRUE(BodyPacks::Admit(records.front(), nullptr, 1000, reason, kCursor, &world))
+        << reason;
+    EXPECT_EQ(world, (std::set<std::uint64_t>{61, 62, 63}));
+    // The world check is what finds a cell that is also on the ground or in a container.
+    for (const std::uint64_t taken : {61u, 62u, 63u}) {
+        std::set<std::uint64_t> other{taken};
+        EXPECT_FALSE(BodyPacks::Admit(records.front(), nullptr, 1000, reason, kCursor, &other))
+            << taken;
+    }
+    // A serial the allocator never handed out is no item of this world.
+    std::set<std::uint64_t> fresh;
+    EXPECT_FALSE(BodyPacks::Admit(records.front(), nullptr, 1000, reason, 63, &fresh));
+    // Without the shared set the record is judged alone, as the earlier layouts were.
+    EXPECT_TRUE(BodyPacks::Admit(records.front(), nullptr, 1000, reason)) << reason;
+    // The live packs claim the same serials, and so does the claim over all of them.
+    std::set<std::uint64_t> live;
+    EXPECT_TRUE(packs.ClaimSerials(kCursor, 1000, live));
+    EXPECT_EQ(live, world);
+    EXPECT_FALSE(packs.ClaimSerials(kCursor, 1000, live)) << "a second claim finds them taken";
 }
 
 TEST(BodyPacksRecordTest, PacksSavedBeforeCellsOpenFromDiskWithNoCellAndAreRefusedLive) {

@@ -9718,6 +9718,10 @@ bool GameSession::PrepareCreatureSave(const Ecs::EntityRegistrySnapshot& plants,
 
 bool GameSession::PrepareContainerSave(const Ecs::EntityRegistrySnapshot& plants,
                                        std::string& bytes) {
+    if (!OwnedSerialsUnique()) {
+        LUMINUMBRA_CORE_ERROR("World save refused: one item serial is held in two places.");
+        return false;
+    }
     try {
         const auto snapshot = Containers::BuildContainerSnapshot(m_registry);
         bytes = Containers::SerializeContainerSnapshot(snapshot);
@@ -11012,8 +11016,16 @@ bool GameSession::LoadedWorldState::AdmitItems(const luminumbra::game::ItemCatal
         custody = body_owners->custody;
     }
     const auto cursor = ledger ? ledger->next_persistent_id() : plants.next_id;
-    return AdmitItemRecords(
-        components, custody, ground_objects, items, item_tick, cursor, identities, error, players);
+    return AdmitItemRecords(components,
+                            custody,
+                            ground_objects,
+                            containers.containers,
+                            items,
+                            item_tick,
+                            cursor,
+                            identities,
+                            error,
+                            players);
 }
 
 bool GameSession::ReadPreparedContainers(const fs::path& save_dir,

@@ -15,6 +15,32 @@
       }
     },
     {
+      "id": "sun_rack",
+      "size_mm": [1000, 700, 600],
+      "sound": "alloy",
+      "charger": {"source": "sun", "rate": 1},
+      "container": {
+        "slots": 1,
+        "max_mass_g": 1000,
+        "max_volume_ml": 1000,
+        "allowed_tags": ["power_cell"],
+        "access": {"frame": "front", "radius_mm": 2600}
+      }
+    },
+    {
+      "id": "river_wheel",
+      "size_mm": [1400, 900, 1400],
+      "sound": "wood_dry",
+      "charger": {"source": "wheel", "rate": 3},
+      "container": {
+        "slots": 1,
+        "max_mass_g": 1000,
+        "max_volume_ml": 1000,
+        "allowed_tags": ["power_cell"],
+        "access": {"frame": "front", "radius_mm": 2600}
+      }
+    },
+    {
       "id": "dropped_pack",
       "size_mm": [460, 380, 340],
       "container": {
@@ -33,8 +59,19 @@
         {"item": "log", "min": 1, "max": 3},
         {"item": "farming-seed", "min": 2, "max": 5},
         {"item": "wild-root", "min": 0, "max": 2},
-        {"item": "stone", "min": 0, "max": 2}
+        {"item": "stone", "min": 0, "max": 2},
+        {"item": "power-cell", "min": 1, "max": 1, "charge": 20},
+        {"item": "power-cell", "min": 0, "max": 1, "charge": 8, "damaged": true},
+        {"item": "relic-spade", "min": 0, "max": 1, "condition": 60}
       ]
+    },
+    {
+      "pool": "ruin",
+      "container": "sun_rack",
+      "loot": []
     }
+  ],
+  "banks": [
+    {"container": "river_wheel", "cell_m": 128, "probe_m": 8, "search_m": 24, "reach_m": 3}
   ]
 }

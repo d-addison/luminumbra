@@ -54,6 +54,7 @@ struct ReplayHeader;
 
 namespace Luminumbra::world {
 struct SessionAction;
+struct SessionGuard;
 struct SessionDeed;
 struct SessionHands;
 struct SessionRecord;
@@ -413,6 +414,12 @@ public:
     // The same with an action in front.
     [[nodiscard]] static std::vector<std::uint8_t>
     EncodeSessionInput(const world::SessionAction& action,
+                       std::span<const luminumbra::body::BodyIntentV1> commands);
+    // The same for a guarded action, which takes more of the input and leaves less for the
+    // body commands next to it. Empty when the kind may not travel with this guard.
+    [[nodiscard]] static std::vector<std::uint8_t>
+    EncodeSessionInput(const world::SessionAction& action,
+                       const world::SessionGuard& guard,
                        std::span<const luminumbra::body::BodyIntentV1> commands);
     // What the player carries and how its last action ended. Null before its first action.
     [[nodiscard]] const world::SessionHands* SessionActionState(std::uint64_t player) const;

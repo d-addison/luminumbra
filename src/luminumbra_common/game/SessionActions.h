@@ -80,7 +80,8 @@ public:
                const World::SessionRoster& roster,
                std::uint64_t player,
                std::uint64_t tick,
-               const SessionAction& action);
+               const SessionAction& action,
+               const SessionGuard* guard = nullptr);
     // Check the candidate inventory against the incoming world before publishing it.
     [[nodiscard]] bool ItemsFit(const GameSession& session) const;
     [[nodiscard]] bool CheckItems(const std::function<bool(const GroundObject&)>& fits) const;

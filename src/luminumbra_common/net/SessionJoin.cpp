@@ -1277,7 +1277,9 @@ void SessionJoinClient::Acknowledge() {
 }
 
 bool SessionJoinClient::SendInput(std::span<const std::uint8_t> bytes) {
-    if (m_phase != SessionJoinPhase::Active || bytes.size() > kMaxSessionInputBytes)
+    // The numbers of the inputs never wrap: after the last one nothing more is sent.
+    if (m_phase != SessionJoinPhase::Active || bytes.size() > kMaxSessionInputBytes ||
+        m_sequence == std::numeric_limits<std::uint32_t>::max())
         return false;
     return m_link->SendFrame(
         EncodeSessionInput({m_epoch, ++m_sequence, {bytes.begin(), bytes.end()}}),

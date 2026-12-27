@@ -288,6 +288,27 @@ const GroundObject* GameSession::HeldItemOf(const body::BodyKey& owner) const {
     return retained ? &*retained : nullptr;
 }
 
+bool GameSession::HandRequestPending(const body::BodyKey& owner) const {
+    const auto* boxes = PlacedContainers();
+    return std::ranges::find(m_handSpends, owner, &luminumbra::game::CombatSpend::owner) !=
+               m_handSpends.end() ||
+           std::ranges::find(m_handGifts, owner, &luminumbra::game::CombatGift::owner) !=
+               m_handGifts.end() ||
+           std::ranges::find(m_meals, owner) != m_meals.end() || (boxes && boxes->Reserves(owner));
+}
+
+Containers::ItemState* GameSession::HeldItemStateForEdit(const body::BodyKey& owner,
+                                                         std::uint64_t object) {
+    const auto held = [&](const auto& item) {
+        return item.object.parent == owner;
+    };
+    if (std::ranges::count_if(m_bodyCustody, held) != 1) {
+        return nullptr;
+    }
+    const auto grip = std::ranges::find_if(m_bodyCustody, held);
+    return grip->retained && grip->retained->id == object ? &grip->retained->state : nullptr;
+}
+
 std::vector<body::BodyKey> GameSession::ApplyHands(const luminumbra::game::CombatReport& report) {
     std::vector<body::BodyKey> refused;
     m_bodyCombat = report;

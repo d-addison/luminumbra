@@ -239,8 +239,26 @@ bool DecodeContainerDelta(const std::vector<std::uint8_t>& frame,
 
 void ApplyContainerDelta(std::map<std::uint64_t, ContainerReplState>& mirror,
                          const ContainerDeltaMsg& msg) {
-    for (const auto& state : msg.changed)
+    for (const auto& state : msg.changed) {
+        // A serial names one physical item. Deltas arrive one container at a time, so the place
+        // an item left may still be shown when its new place arrives: the mirror keeps the
+        // newest sighting only. The older container is sent again with its own change.
+        for (const auto& stack : state.slots) {
+            for (const std::uint64_t serial : {stack.state.tool_serial, stack.state.cell.serial}) {
+                if (serial == 0)
+                    continue;
+                for (auto& [id, other] : mirror) {
+                    if (id == state.id)
+                        continue;
+                    for (auto& held : other.slots) {
+                        if (held.state.tool_serial == serial || held.state.cell.serial == serial)
+                            held = {};
+                    }
+                }
+            }
+        }
         mirror[state.id] = state;
+    }
     for (const std::uint64_t id : msg.removed)
         mirror.erase(id);
 }
