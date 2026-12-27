@@ -6384,12 +6384,26 @@ TEST(RenderSmokeTest, WaterCausticsRetainPatternInNormalizedTarget) {
 }
 
 TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround) {
-    using Luminumbra::Rendering::WaterPass;
+    using namespace Luminumbra::Rendering;
     HiddenGlContext context;
     if (!context.ready())
         GTEST_SKIP() << context.error();
-    const GLuint program = LinkProgram({"water", "water.vert", "water.frag"});
+    // An empty draw sets the shipping material uniforms. Only the scene, camera
+    // and light inputs come from the probe.
+    RenderResourceRegistry resources;
+    WaterPass water;
+    water.init_shader(SourceRoot());
+    ASSERT_TRUE(water.shader() && water.shader()->IsValid());
+    RenderContext ctx;
+    ctx.registry = &resources;
+    ctx.screen_width = FullscreenFloatProbe::width;
+    ctx.screen_height = 1;
+    ctx.sun.direction = {0, -1, 0};
+    ctx.sun.color = glm::vec3(1);
+    water.execute(ctx, {}, Camera{});
+    const GLuint program = RenderProbe::Program(water.shader()->handle());
     ASSERT_NE(program, 0u);
+    glDisable(GL_CULL_FACE);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     FullscreenFloatProbe probe;
     glDisableVertexAttribArray(1);
@@ -6427,10 +6441,6 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     glUniform3f(glGetUniformLocation(program, "u_sun_direction"), 0, -1, 0);
     glUniform3f(glGetUniformLocation(program, "u_sun_color"), 1, 1, 1);
     glUniform3f(glGetUniformLocation(program, "u_sky_color"), 0.4f, 0.6f, 0.9f);
-    glUniform3f(glGetUniformLocation(program, "u_shallow_color"), 0.10f, 0.40f, 0.38f);
-    glUniform3f(glGetUniformLocation(program, "u_deep_color"), 0.02f, 0.15f, 0.25f);
-    glUniform1f(glGetUniformLocation(program, "u_water_depth_scaler"), 0.2f);
-    glUniform1f(glGetUniformLocation(program, "u_reflection_power"), 0.7f);
     const auto bed = [&](float height) {
         const auto clip = projection * view * glm::vec4(0, height, 0, 1);
         probe.texture(1, {glm::vec4(clip.z / clip.w)});
@@ -6485,9 +6495,20 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     const auto dim = pond(3.f, grey, .4f);
     RecordProperty("sky_response", std::to_string(body.b - dim.b));
     RecordProperty("pond_blue_minus_red", std::to_string(body.b - body.r));
-    EXPECT_GT(body.b - dim.b, .012f) << "absorption must not extinguish surface reflection";
+    EXPECT_GT(body.b - dim.b, .031f) << "absorption must not extinguish surface reflection";
     EXPECT_GT(body.b - body.r, .14f) << "submerged neutral bed needs a depth tint";
     EXPECT_GT(pond(3.f, grey + .1f, .9f).g - body.g, .01f) << "bed detail must transmit";
+    // A dark bed isolates the water tint. A neutral step measures how much of
+    // a stone's contrast survives refraction and the final straight-alpha blend.
+    const auto shallows = pond(.45f, glm::vec3(0), .9f);
+    RecordProperty("dark_shallows_green", std::to_string(shallows.g));
+    EXPECT_LT(shallows.g, .14f) << "shallow water paints a bright cyan layer over dark stone";
+    const auto stone = pond(1.5f, grey, .9f);
+    const auto lit_stone = pond(1.5f, grey + .1f, .9f);
+    RecordProperty("stone_contrast_green", std::to_string(lit_stone.g - stone.g));
+    RecordProperty("stone_contrast_blue", std::to_string(lit_stone.b - stone.b));
+    EXPECT_GT(lit_stone.g - stone.g, .039f) << "the shallow riverbed lost its contrast";
+    EXPECT_GT(lit_stone.b - stone.b, .045f);
     // Strong red soil under cool sky light. Measure after blending so an
     // extra copy of the unfiltered bank cannot hide in the alpha channel.
     const auto rim = pond(.45f, {.45f, .12f, .30f}, .9f);
@@ -6517,12 +6538,14 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
         glUniform1f(glGetUniformLocation(program, "u_time"), 0.f);
         return brightest;
     };
-    const float rim_foam = foam(.05f), bank_foam = foam(.2f);
+    const float rim_foam = foam(.05f), edge_foam = foam(.10f), bank_foam = foam(.2f);
     for (std::size_t i = 0; i < tints.size(); ++i)
         glUniform3fv(glGetUniformLocation(program, tints[i]), 1, &tint_values[i][0]);
     RecordProperty("rim_foam", std::to_string(rim_foam));
+    RecordProperty("edge_foam", std::to_string(edge_foam));
     RecordProperty("bank_foam", std::to_string(bank_foam));
     EXPECT_GT(rim_foam, .05f) << "the waterline lost its foam";
+    EXPECT_LT(edge_foam, .001f) << "quiet water ten centimetres deep still carries surf";
     EXPECT_LT(bank_foam, .01f) << "foam blobs cover the shelving bank";
     // The sun at five degrees: its intensity is still near full, its light is not.
     const auto sunset = [&](const glm::vec3& sun, float up, const glm::vec3& ambient, float power) {
@@ -6595,7 +6618,6 @@ TEST(RenderSmokeTest, DistantWaterStillUsesOpaqueTerrainDepthAndRejectsDryGround
     RecordProperty("ripple_line_contrast", std::to_string(widest));
     EXPECT_LT(widest, .12f) << "far ripples alias into dark stripes";
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
-    glDeleteProgram(program);
 }
 
 // The live river hands over to the far sheet, which the lighting pass shades. Any
@@ -6618,10 +6640,12 @@ TEST(RenderSmokeTest, TheFarSheetHasTheColourOfTheLiveWater) {
     std::ifstream in(std::string(LUMINUMBRA_SOURCE_ROOT) +
                      "/src/luminumbra_client/rendering/passes/WaterPass.cpp");
     const std::string pass(std::istreambuf_iterator<char>(in), {});
-    for (const char* color : {"vec3(0.10, 0.40, 0.38)", "vec3(0.02, 0.15, 0.25)"}) {
+    for (const char* color : {"vec3(0.06, 0.16, 0.13)", "vec3(0.015, 0.065, 0.095)"}) {
         EXPECT_NE(far.find(color), std::string::npos) << color;
         EXPECT_NE(pass.find(color), std::string::npos) << color;
     }
+    EXPECT_NE(far.find("WATER_REFLECTION = 0.92;"), std::string::npos);
+    EXPECT_NE(pass.find("setFloat(\"u_reflection_power\", 0.92f)"), std::string::npos);
 }
 
 TEST(RenderSmokeTest, AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear) {

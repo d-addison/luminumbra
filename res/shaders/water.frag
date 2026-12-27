@@ -98,7 +98,7 @@ vec2 ripple_gradient(vec2 p, float t, vec2 flow)
     float widest = max(footprint.x, footprint.y);
     vec2 grad = vec2(0.0);
     float size = 5.3;      // metres per noise cell
-    float slope = 0.075;
+    float slope = 0.048;
     vec2 drift = vec2(0.35, 0.21);
     mat2 turn = mat2(0.80, 0.60, -0.60, 0.80); // no two octaves share their grid
     mat2 frame = turn;
@@ -371,13 +371,18 @@ void main()
     float fresnel = water_fresnel(dot(-view_dir, surface_normal));
 
     // --- 7. Water Color & Absorption ---
-    // Bed light makes a round trip. Red attenuates fastest, leaving a
-    // blue-green body tint. Broken light in the first shallow layer
-    // scatters toward the shallow colour before the deep tint takes over.
+    // The same waterline controls scattering and coverage. A slight wander
+    // breaks up the straight steps of the bed mesh at the edge.
+    float wander = 0.12 * foam_noise(fs_in.world_pos.xz * 1.1);
+    float shore_cover = smoothstep(0.0, 0.26, water_depth - wander * exp(-6.0 * water_depth));
+
+    // Retain the bed's light and dark detail as scattering mutes its colour.
+    // Otherwise red soil under a blue sky can turn the shallows pink.
+    float bed_luma = dot(refracted_color, vec3(0.2126, 0.7152, 0.0722));
+    vec3 bed_color = mix(refracted_color, vec3(bed_luma), 0.60 * shore_cover);
     float optical_depth = water_depth * u_water_depth_scaler;
-    float shallow_scatter = 0.38 * smoothstep(0.0, 0.30, water_depth);
-    vec3 transmission = exp(-vec3(2.2, 1.6, 1.25) * (optical_depth + shallow_scatter));
-    float tint_curve = smoothstep(0.0, 1.0, 1.0 - exp(-optical_depth));
+    vec3 transmission = exp(-vec3(1.25, 0.78, 0.62) * (optical_depth + 0.38 * shore_cover));
+    float tint_curve = smoothstep(0.0, 1.8, optical_depth);
     vec3 water_color = mix(u_shallow_color, u_deep_color, tint_curve) * light_scale;
 
     // --- 8. Specular Highlight ---
@@ -395,24 +400,16 @@ void main()
         float caustics2 = texture(u_caustics_texture, caustics_uv2).g;
 
         // Combine caustics with depth falloff
-        float caustics_strength = (caustics1 + caustics2 * 0.7) * 0.8;
-        float caustics_falloff = exp(-water_depth * 0.3);
-
-        caustics_color = vec3(0.6, 0.8, 1.0) * caustics_strength * caustics_falloff;
-        caustics_color *= max(0.3, dot(u_sun_direction, vec3(0, -1, 0))); // Sun angle modulation
+        float caustics_strength = (caustics1 + caustics2 * 0.7) * (0.8 * 0.35);
+        caustics_strength *= exp(-water_depth * 0.3) * max(0.3, -u_sun_direction.y);
         // Caustics are sunlight focused through the surface; at night there is
         // no sun to focus, so dim them with the daylight factor instead of
         // letting them add a constant cyan shimmer in dark frames.
-        caustics_color *= light_scale;
+        caustics_color = vec3(0.6, 0.8, 1.0) * caustics_strength * light_scale;
     }
 
-    // --- 10. Shoreline Foam (procedural, ) ---
-    // The old path multiplied by u_foam_texture, whose engine fallback is
-    // solid black, so foam never rendered. The band is now generated
-    // procedurally: a depth-bounded shoreline band, animated
-    // rolling shoreward (u_time + flow), and hashed sparkle so it reads as
-    // broken foam rather than a solid stripe.
-    float shoreline_band = 1.0 - smoothstep(0.02, 0.12, water_depth);
+    // --- 10. Shoreline Foam ---
+    float shoreline_band = 1.0 - smoothstep(0.035, 0.095, water_depth);
     // The band is the last few centimetres of depth. A wider one covers whole cells
     // of a shelving river bank and turns them into white blobs.
     float foam_phase = water_depth * 8.0 - u_time * 1.6 + (flow_vector.x + flow_vector.y) * 4.0;
@@ -426,7 +423,7 @@ void main()
     // Quiet thin water must not become a continuous white plate. Break the
     // narrow shore band into drifting patches, leaving bed/body color visible
     // between them. Flow-authored froth can still contribute away from shore.
-    float shore_patches = smoothstep(0.50, 0.72, foam_sparkle);
+    float shore_patches = smoothstep(0.51, 0.76, foam_sparkle);
     float foam_factor = clamp(shoreline_band * shore_patches * (0.25 + 0.75 * foam_wave)
                               + flow_foam * 0.5, 0.0, 0.40);
     // Surf needs a body of water behind it. On a film the band is wider than
@@ -457,7 +454,7 @@ void main()
     // resolved color before transmission/absorption instead of adding a cyan
     // light source on top of the water. The additive path clipped sunlit sand
     // to white and lit dark beds even when they had no light to concentrate.
-    vec3 caustic_refraction = refracted_color * (vec3(1.0) + caustics_color * 0.35);
+    vec3 caustic_refraction = bed_color * (vec3(1.0) + caustics_color);
     // Reflection and specular light leave the surface without traversing
     // the water column. Only the bed and underwater light are transmitted.
     vec3 through_water = mix(water_color, caustic_refraction + underwater_color, transmission);
@@ -471,10 +468,6 @@ void main()
     // Refraction already includes the bed. Use straight alpha for shore
     // coverage and retain the translucent pass's 0.97 ceiling so the
     // unfiltered scene contributes only a small fraction under full cover.
-    // A film thins out to bare wet ground instead of ending at its cell edge. The
-    // waterline wanders a little, which hides the straight steps of the bed mesh.
-    float wander = 0.12 * foam_noise(fs_in.world_pos.xz * 1.1);
-    float shore_cover = smoothstep(0.0, 0.26, water_depth - wander * exp(-6.0 * water_depth));
     float alpha = 0.97 * mix(shore_cover, 1.0, foam_factor * min(1.0, 2.0 * shore_cover)) * fs_in.body;
     o_frag_color = vec4(final_color, alpha);
 #ifdef LUMIN_DIAG_IDS
