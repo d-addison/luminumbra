@@ -153,15 +153,6 @@ PlayerStandIns::Stand PlayerStandIns::Read(const body::BodyState& state,
     return stand;
 }
 
-bool PlayerStandIns::Owns(const entt::registry& scene, const Player& player) {
-    if (player.entity == entt::null || !scene.valid(player.entity))
-        return false;
-    const auto* transform = scene.try_get<Components::TransformComponent>(player.entity);
-    const auto* mesh = scene.try_get<Components::SkinnedMeshComponent>(player.entity);
-    const auto* anim = scene.try_get<anim::AnimationPlayerComponent>(player.entity);
-    return transform && mesh && anim && player.skeleton && anim->skeleton == player.skeleton;
-}
-
 void PlayerStandIns::Update(entt::registry& scene,
                             const body::BodyRegistry& roster,
                             const std::optional<body::BodyKey>& own,
@@ -169,12 +160,13 @@ void PlayerStandIns::Update(entt::registry& scene,
                             float tick_seconds,
                             const body::BodyProfile* arms) {
     if (!ready()) {
-        for (const auto& player : m_players)
-            if (Owns(scene, player))
-                scene.destroy(player.entity);
-        m_players.clear();
+        Forget();
         return;
     }
+    // Retire the old scene before allocating any new ids. Even equal ticks in different
+    // worlds begin a fresh interpolation interval and animation clock.
+    std::erase_if(m_players,
+                  [&](const Player& player) { return !player.entity.Matches(scene, player.key); });
     for (auto& player : m_players)
         player.seen = false;
     for (const auto& entry : roster.entries()) {
@@ -185,18 +177,14 @@ void PlayerStandIns::Update(entt::registry& scene,
             return player.key == state.key;
         });
         const PlayerFigure* figure = m_figures ? m_figures->FigureFor(state.key) : nullptr;
+        if (!figure && m_mesh.empty())
+            continue;
         if (found == m_players.end()) {
-            if (!figure && m_mesh.empty())
-                continue;
-            Player player;
+            auto& player = m_players.emplace_back();
             player.key = state.key;
             player.before = player.now = Read(state, arms);
-            player.entity = scene.create();
-            scene.emplace<Components::TransformComponent>(player.entity);
-            scene.emplace<Components::SkinnedMeshComponent>(player.entity);
-            scene.emplace<anim::AnimationPlayerComponent>(player.entity);
+            player.entity.Create(scene, player.key);
             Dress(scene, player, figure);
-            m_players.push_back(player);
             found = std::prev(m_players.end());
         } else {
             if (found->now.tick != state.tick) {
@@ -206,48 +194,30 @@ void PlayerStandIns::Update(entt::registry& scene,
                     found->before = found->now;
                 found->since_tick = 0.0f;
             }
-            if (!Owns(scene, *found)) {
-                if (!figure && m_mesh.empty())
-                    continue;
-                found->entity = scene.create();
-                scene.emplace<Components::TransformComponent>(found->entity);
-                scene.emplace<Components::SkinnedMeshComponent>(found->entity);
-                scene.emplace<anim::AnimationPlayerComponent>(found->entity);
-                found->redress = true;
-            }
-        }
-        if (found->redress || figure != found->figure) {
-            if (!figure && m_mesh.empty())
-                continue;
-            Dress(scene, *found, figure);
+            if (figure != found->figure)
+                Dress(scene, *found, figure);
         }
         found->seen = true;
         Draw(scene, *found, (std::max)(0.0f, seconds), tick_seconds);
     }
-    std::erase_if(m_players, [&](const Player& player) {
-        if (!player.seen && Owns(scene, player))
-            scene.destroy(player.entity);
-        return !player.seen;
-    });
+    std::erase_if(m_players, [](const Player& player) { return !player.seen; });
 }
 
 void PlayerStandIns::Dress(entt::registry& scene,
                            Player& player,
                            const PlayerFigure* figure) const {
-    auto& mesh = scene.get<Components::SkinnedMeshComponent>(player.entity);
+    auto& mesh = scene.get<Components::SkinnedMeshComponent>(player.entity.Get());
     mesh.meshPath = figure ? figure->mesh() : m_mesh;
     mesh.textureSet = figure ? figure->textureSet() : 0;
     const auto* skeleton = figure ? &figure->skeleton() : &m_skeleton;
-    scene.get<anim::AnimationPlayerComponent>(player.entity).skeleton = skeleton;
+    scene.get<anim::AnimationPlayerComponent>(player.entity.Get()).skeleton = skeleton;
     player.figure = figure;
-    player.skeleton = skeleton;
-    player.redress = false;
     player.play = {};
 }
 
 std::optional<FigureTorso> PlayerStandIns::TorsoOf(const entt::registry& scene,
                                                    const Player& player) const {
-    if (player.redress || !Owns(scene, player))
+    if (!player.entity.Matches(scene, player.key))
         return std::nullopt;
     if (player.figure) {
         if (!m_figures || m_figures->FigureFor(player.key) != player.figure)
@@ -255,15 +225,16 @@ std::optional<FigureTorso> PlayerStandIns::TorsoOf(const entt::registry& scene,
     } else if (m_mesh.empty()) {
         return std::nullopt;
     }
-    const auto* transform = scene.try_get<Components::TransformComponent>(player.entity);
-    const auto* animation = scene.try_get<anim::AnimationPlayerComponent>(player.entity);
+    const auto* transform = scene.try_get<Components::TransformComponent>(player.entity.Get());
+    const auto* animation = scene.try_get<anim::AnimationPlayerComponent>(player.entity.Get());
     if (!transform || !animation)
         return std::nullopt;
     const auto rigid =
         glm::translate(glm::mat4(1.0f), transform->position) * glm::mat4_cast(transform->rotation);
     if (player.figure) {
         const auto model = rigid * glm::scale(glm::mat4(1.0f), transform->scale);
-        return player.figure->Torso(model, animation->palette);
+        return player.figure->Torso(
+            model, animation->palette, player.now.crouched, player.now.flat);
     }
     // The box has one rigid trunk from the belt up. Lower the mount heights on crouch instead
     // of passing the box's non-uniform Y scale into worn gear so angled parts never shear.
@@ -286,7 +257,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
 
     const auto& now = player.now;
     auto step = now.feet - player.before.feet;
-    auto& transform = scene.get<Components::TransformComponent>(player.entity);
+    auto& transform = scene.get<Components::TransformComponent>(player.entity.Get());
     transform.position = player.before.feet + step * share;
     transform.rotation = glm::slerp(player.before.turn, now.turn, share);
     const PlayerFigure* const figure = player.figure;
@@ -299,7 +270,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
         transform.position += transform.rotation * glm::vec3(0.0f, 0.15f, -0.5f * kHeight);
         transform.rotation = transform.rotation * glm::angleAxis(0.5f * kPi, glm::vec3(1, 0, 0));
     }
-    scene.patch<Components::TransformComponent>(player.entity);
+    scene.patch<Components::TransformComponent>(player.entity.Get());
 
     step.y = 0.0f;
     const float speed = tick_seconds > 0.0f ? glm::length(step) / tick_seconds : 0.0f;
@@ -316,9 +287,9 @@ void PlayerStandIns::Draw(entt::registry& scene,
                                              transform.rotation,
                                              now.flat ? 2u : (now.crouched ? 1u : 0u));
         motion.pitch = now.pitch;
-        scene.get<Components::SkinnedMeshComponent>(player.entity).textureSet =
+        scene.get<Components::SkinnedMeshComponent>(player.entity.Get()).textureSet =
             figure->textureSet();
-        auto& model = scene.get<anim::AnimationPlayerComponent>(player.entity);
+        auto& model = scene.get<anim::AnimationPlayerComponent>(player.entity.Get());
         figure->Pose(motion, seconds, player.play, model.pose);
         anim::ComputeJointPalette(figure->skeleton(), model.pose, model.palette);
         return;
@@ -327,7 +298,7 @@ void PlayerStandIns::Draw(entt::registry& scene,
         moving ? std::fmod(player.stride + speed * seconds / kStep * kPi, 2.0f * kPi) : 0.0f;
     const float swing = std::sin(player.stride) * kFullSwing * std::min(speed / kSwingSpeed, 1.0f);
 
-    auto& box = scene.get<anim::AnimationPlayerComponent>(player.entity);
+    auto& box = scene.get<anim::AnimationPlayerComponent>(player.entity.Get());
     box.pose = anim::MakeBindPose(m_skeleton);
     Pitch(box.pose, kHead, now.flat ? -0.4f * kPi : -now.pitch);
     Pitch(box.pose, kLegA, swing);

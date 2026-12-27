@@ -258,11 +258,12 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
             browser.Active() ? browser.Frame(glm::inverse(view), yaw, finish) : KitPreview{};
         const auto placed = ground.Select(renderer.lod_view(camera), camera.Position);
         auto draws = combined.Join(std::move(world), previewed.Join(placed, frame.draws));
+        // Preview failures must be reported before the gameplay compositor caps the world.
+        if (draws && draws->draws.size() > HeldDraws::kDrawLimit)
+            throw std::invalid_argument("Kit draws exceed the static draw budget.");
         if (held)
             draws = held->AddTo(std::move(draws));
-        if (draws->draws.size() > 65536)
-            throw std::invalid_argument("Kit draws exceed the static draw budget.");
-        // StaticDrawPass requires native resolution and has no temporal history.
+        // The browser inspects the authored image at native resolution without TAAU.
         if (!attached) {
             previousScale = renderer.render_scale();
             previousTaau = renderer.taau_enabled();

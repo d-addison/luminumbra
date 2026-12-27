@@ -651,6 +651,10 @@ private:
     bool draw_static(const StaticBatch& batch) override {
         return Gl::draw_static(batch);
     }
+    void prepare_static_casters(StaticResources& resources,
+                                std::span<const StaticCasterGroup> groups) override {
+        Gl::prepare_static_casters(resources, groups);
+    }
     bool draw_static_casters(const StaticCasterBatch& batch) override {
         return Gl::draw_static_casters(batch);
     }

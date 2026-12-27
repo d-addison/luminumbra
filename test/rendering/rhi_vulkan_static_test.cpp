@@ -298,6 +298,41 @@ TEST_F(RhiVulkanStatic, MatchesWearAndFinishes) {
     }));
 }
 
+TEST_F(RhiVulkanStatic, EquipmentAndCameraMoveIndependentlyInRenderPixels) {
+    auto given = std::make_shared<StaticDrawSnapshot>();
+    given->revision = 1;
+    given->draws.push_back(place(pyramid("gear"), material("leather"), at(0)));
+    given->equipment_count = 1;
+    auto caller = caller_state();
+    const auto projection = glm::make_mat4(view().projection().data());
+    caller.temporal = StaticTemporalView{projection, projection, {}};
+    const auto check = [&](float x, float y, std::size_t updates) {
+        clear();
+        const auto stats = render(given, &caller);
+        EXPECT_EQ(stats.draws, 1u);
+        EXPECT_EQ(stats.updated_instances, updates);
+        const auto depth = gl_values(scene.depth());
+        const auto motion = gl_values(scene.motion());
+        constexpr auto centre = (high / 2) * wide + wide / 2;
+        ASSERT_EQ(depth.size(), std::size_t(wide * high));
+        ASSERT_EQ(motion.size(), depth.size() * 2);
+        ASSERT_GT(depth[centre], 0.f);
+        EXPECT_NEAR(motion[centre * 2], x, 1e-3f);
+        EXPECT_NEAR(motion[centre * 2 + 1], y, 1e-3f);
+    };
+    check(0, 0, 1);
+    given->draws.front().model[12] = .5;
+    given->draws.front().model[13] = .25;
+    check(-4, 2, 1);
+    caller.temporal->previous_view_projection[3][0] += .125f;
+    caller.temporal->previous_view_projection[3][1] += .125f;
+    check(4, -2, 0);
+    given->draws.front().shadow_only = true;
+    clear();
+    EXPECT_EQ(render(given, &caller).draws, 0u);
+    EXPECT_FLOAT_EQ(covered(), 0.f);
+}
+
 TEST_F(RhiVulkanStatic, MatchesModelsThatSway) {
     const auto still = pyramid("still");
     const auto leaves = pyramid("leaves");

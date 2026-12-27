@@ -2,6 +2,7 @@
 
 // Draws the other players of a visited world with their installed models or box figures.
 
+#include "FigureEntity.h"
 #include "PlayerFigure.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/body/BodyProfile.h"
@@ -36,11 +37,8 @@ public:
     void UseFigures(const PlayerFigureSource* source) {
         if (source == m_figures)
             return;
+        Forget();
         m_figures = source;
-        for (auto& player : m_players) {
-            player.figure = nullptr;
-            player.redress = true;
-        }
     }
     // Tells whether a wall is close ahead of the body `key` standing at `feet`, turned by `turn`,
     // in `posture` (0 standing, 1 crouching, 2 prone): the probe is the race's, lower and longer
@@ -94,7 +92,7 @@ private:
     };
     struct Player {
         luminumbra::body::BodyKey key;
-        entt::entity entity = entt::null;
+        FigureEntity entity;
         Stand before;
         Stand now;
         float since_tick = 0.0f;   // seconds
@@ -103,11 +101,8 @@ private:
         float stride = 0.0f; // radians
         bool seen = false;
         const PlayerFigure* figure = nullptr; // null: the box figure
-        const luminumbra::animation::Skeleton* skeleton = nullptr;
-        bool redress = false;
         FigurePlay play;
     };
-    [[nodiscard]] static bool Owns(const entt::registry& scene, const Player& player);
     [[nodiscard]] static float GestureOf(const Player& player);
     [[nodiscard]] std::optional<FigureTorso> TorsoOf(const entt::registry& scene,
                                                      const Player& player) const;

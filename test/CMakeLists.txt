@@ -2959,7 +2959,8 @@ luminumbra_configure_first_party_target(world_entry_test)
 add_executable(local_body_session_test client/LocalBodySession_test.cpp client/CharacterPicker_test.cpp)
 target_include_directories(local_body_session_test PRIVATE ../src ../src/luminumbra_client)
 target_compile_definitions(local_body_session_test PRIVATE LUMINUMBRA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
-target_link_libraries(local_body_session_test PRIVATE gtest_main luminumbra_client luminumbra_save_fixture_support)
+target_link_libraries(local_body_session_test PRIVATE gtest_main asset_import_test_support
+    luminumbra_client luminumbra_save_fixture_support)
 luminumbra_configure_first_party_target(local_body_session_test)
 
 # Scan lifecycle is CPU-only: no renderer, window or real world.

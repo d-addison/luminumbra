@@ -210,11 +210,15 @@ struct StaticDraw {
     bool merged_proxy = false; // One replacement instance, even when reusing a member key.
     bool shadow_only = false;  // Hidden from camera passes while still casting shadows.
     bool cast_shadow = true;   // False suppresses sun and local shadow casting.
+    std::uint32_t motion_generation = 0; // Reset motion if a new owner reuses this instance id.
 };
 struct StaticDrawSnapshot {
     std::uint64_t revision = 0;
     std::vector<StaticDraw>
         draws; // Stable instance ID, authored parent-first node, primitive order.
+    // The compositor appends this many moving draws. Their transforms and visibility
+    // can change between frames while the bindings and order of the list stay fixed.
+    std::size_t equipment_count = 0;
 };
 // Place an immutable group of draws, preserving the authored transforms and
 // shared resources. Recompute bounds from local meshes to avoid AABB inflation.

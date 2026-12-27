@@ -1,8 +1,10 @@
 #include "../performance/shieldrt_gl_harness.h"
 #include "core/IsolationConfig.h"
+#include "luminumbra_common/components/CoreComponents.h"
 #include "pass_resource_probe.h"
 #include "rendering/Camera.h"
 #include "rendering/FoliageSway.h"
+#include "rendering/Mesh.h"
 #include "rendering/RenderResourceRegistry.h"
 #include "rendering/Shader.h"
 #include "rendering/StaticCasters.h"
@@ -348,13 +350,14 @@ TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
     CreateGBufferTargets(target, registry, 64, 32, true);
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
     glViewport(0, 0, 64, 32);
+    snapshot->equipment_count = 2;
+    StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
     const auto motion = [&](const StaticDrawPass::CallerState* caller, StaticDrawStats& stats) {
         glBindFramebuffer(GL_FRAMEBUFFER, RenderProbe::Framebuffer(target));
         glDepthMask(GL_TRUE);
         glClearDepth(0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
         stats = pass.Render(view, snapshot, target, false, caller);
         std::vector<glm::vec2> pixels(64u * 32u);
         glGetTextureImage(RenderProbe::Name(target, target.motion()),
@@ -381,15 +384,63 @@ TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
     raster[3][1] += jitter.y;
     auto previous = current;
     previous[3][0] += .1f;
+    previous[3][1] += .125f;
     caller.temporal = StaticTemporalView{raster, previous, jitter};
     caller.frustum_cull = true;
     const auto moved = motion(&caller, some);
-    EXPECT_NEAR(moved.x, -.1f, 1e-3f);
-    EXPECT_NEAR(moved.y, 0, 1e-3f);
+    EXPECT_NEAR(moved.x, 3.2f, 2e-3f);
+    EXPECT_NEAR(moved.y, -2.f, 1e-3f);
     EXPECT_EQ(some.draws, 4u);
     EXPECT_EQ(some.culled, 1u);
     EXPECT_EQ(some.indices, 24u);
     EXPECT_EQ(some.model_detail.lod_histogram[0], 2u) << "one count for each visible placement";
+
+    // A stationary camera sees eight render pixels per metre, with screen Y down.
+    caller.temporal = StaticTemporalView{raster, current, jitter};
+    snapshot->draws[3].model[12] += .5;
+    snapshot->draws[3].model[13] += .25;
+    const auto walking = motion(&caller, some);
+    EXPECT_NEAR(walking.x, -4.f, 3e-3f);
+    EXPECT_NEAR(walking.y, 2.f, 2e-3f);
+    EXPECT_EQ(some.updated_instances, 1u);
+    EXPECT_EQ(some.uploaded_meshes, 0u);
+    caller.replay = true;
+    EXPECT_EQ(motion(&caller, some), walking);
+    caller.replay = false;
+    EXPECT_EQ(motion(&caller, some), glm::vec2(0));
+    EXPECT_EQ(some.updated_instances, 0u);
+
+    // A membership change may relocate this draw. History follows its identity.
+    snapshot = std::make_shared<StaticDrawSnapshot>(*snapshot);
+    std::swap(snapshot->draws[3], snapshot->draws[4]);
+    snapshot->draws.back().model[12] -= .5;
+    const auto relocated = motion(&caller, some);
+    EXPECT_NEAR(relocated.x, 4.f, 3e-3f);
+    EXPECT_NEAR(relocated.y, 0.f, 1e-3f);
+    auto& panel = snapshot->draws.back();
+    panel.shadow_only = true;
+    panel.model[12] += .25;
+    EXPECT_EQ(motion(&caller, some), glm::vec2(0));
+    EXPECT_EQ(some.draws, 3u);
+    panel.shadow_only = false;
+    panel.model[12] += .25;
+    EXPECT_EQ(motion(&caller, some), glm::vec2(0)) << "first frame back";
+    EXPECT_EQ(some.draws, 4u);
+    snapshot = std::make_shared<StaticDrawSnapshot>(*snapshot);
+    snapshot->draws.back().key.instance_id = "replacement";
+    snapshot->draws.back().model[12] -= .5;
+    EXPECT_EQ(motion(&caller, some), glm::vec2(0)) << "a new owner starts with no displacement";
+    ++snapshot->draws.back().motion_generation;
+    snapshot->draws.back().model[12] += .5;
+    EXPECT_EQ(motion(&caller, some), glm::vec2(0)) << "recycled body id";
+    EXPECT_EQ(some.updated_instances, 1u);
+    caller.pending_motion = HistoryKey{1, 2, 1};
+    snapshot->draws.back().model[12] -= .5;
+    EXPECT_EQ(motion(&caller, some), glm::vec2(0)) << "world swap breaks continuity";
+    caller.prior_motion = caller.pending_motion;
+    caller.pending_motion = HistoryKey{1, 2, 2};
+    snapshot->draws.back().model[12] += .5;
+    EXPECT_NEAR(motion(&caller, some).x, -4.f, 3e-3f);
     DestroyGBufferTargets(target, registry);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
@@ -428,6 +479,49 @@ TEST(RhiMigration, StaticCastersAreTheNearestSolidDrawsWithinTheBudget) {
     glass->alpha_mode = StaticAlphaMode::Blend;
     snapshot.draws[1].material = snapshot.draws[2].material = glass;
     EXPECT_EQ(select(8, 8).size(), 1u) << "glass casts no solid shadow";
+}
+
+TEST(RhiMigration, NearbyEquipmentKeepsCasterCapacityInADenseForest) {
+    luminumbra_shieldrt::HiddenGlContext context("forest-gear");
+    ASSERT_TRUE(context.ready()) << context.error();
+    GBufferPass pass;
+    pass.prewarm_world_draws(LUMINUMBRA_SOURCE_ROOT);
+    Camera camera(glm::vec3(0));
+    RenderContext ctx;
+    ctx.camera = &camera;
+    entt::registry registry;
+    constexpr auto limit = GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades;
+    constexpr auto path = "procgen://tree_resident_leaf";
+    auto mesh = std::make_unique<Mesh>();
+    mesh->indexCount = 3;
+    pass.register_cached_mesh(path, std::move(mesh));
+    auto snapshot = *Panels::panels();
+    snapshot.equipment_count = 1;
+    auto& equipment = snapshot.draws.back();
+    equipment.shadow_only = true;
+    equipment.world_bounds = {{10, 0, 0}, {12, 1, 1}};
+    const auto selected = SelectStaticCasters(snapshot, camera.Position, {40, 1, 1});
+    ASSERT_EQ(selected.size(), 1u);
+    EXPECT_EQ(selected.front().material, equipment.material);
+    for (const bool distinct : {false, true}) {
+        registry.clear();
+        for (std::uint32_t i = 0; i < limit + 1; ++i) {
+            const auto entity = registry.create();
+            registry.emplace<Components::TransformComponent>(entity).position = {1, 0, 0};
+            auto& tree = registry.emplace<Components::StaticMeshComponent>(entity);
+            tree.meshPath = path;
+            tree.materialId = distinct ? i : 0;
+        }
+        const auto budget = distinct ? GBufferPass::kTreeCasterGroupBudget : limit;
+        equipment.cast_shadow = true;
+        pass.prepare_shadow_casters(ctx, registry, false, &snapshot);
+        EXPECT_TRUE(pass.has_authored_casters());
+        EXPECT_EQ(pass.shadow_caster_positions().size(), budget - 1);
+        equipment.cast_shadow = false;
+        pass.prepare_shadow_casters(ctx, registry, false, &snapshot);
+        EXPECT_FALSE(pass.has_authored_casters());
+        EXPECT_EQ(pass.shadow_caster_positions().size(), budget);
+    }
 }
 
 TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
@@ -484,6 +578,14 @@ TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
     run();
     EXPECT_EQ(drawn, 0u) << "a caster never uploads a mesh";
     EXPECT_FALSE(casts(0, 4));
+
+    snapshot->equipment_count = snapshot->draws.size();
+    authored.PrepareCasters(*snapshot, groups);
+    run();
+    EXPECT_EQ(drawn, 3u * kTreeCasterCascades);
+    EXPECT_TRUE(casts(0, 4)) << "first shadow precedes the first camera pass";
+    EXPECT_TRUE(casts(0, 7));
+    EXPECT_FALSE(casts(0, 9));
 
     GBuffer target;
     CreateGBufferTargets(target, registry, 64, 32, true);
@@ -562,9 +664,9 @@ TEST(RhiMigration, StaticWindSwaysLikeCanopiesAndReportsItsMotion) {
     const auto sway = [&](float time) {
         return EvaluateTreeWindSway({}, weights, time).x;
     };
-    const float expected = projection[0][0] * (sway(1.0f) - sway(0.4f));
+    const float expected = 32.f * projection[0][0] * (sway(0.4f) - sway(1.0f));
     ASSERT_GT(std::abs(expected), 1e-3f);
-    EXPECT_NEAR(motion(48).x, expected, 1e-4f);
+    EXPECT_NEAR(motion(48).x, expected, 1e-3f);
     EXPECT_EQ(motion(16), glm::vec2(0));
 
     mesh->wind.pop_back();

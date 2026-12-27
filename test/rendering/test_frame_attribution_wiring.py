@@ -8256,6 +8256,30 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertIn("if (m_local_shadow_light >= 0)", stage)
 
+    def test_kit_preview_reports_overflow_before_gameplay_composition(self):
+        source = read(CLIENT / "app/KitBrowserPanel.cpp")
+        submit = compact(block(source, "bool KitBrowserPanel::Submit("))
+        start = submit.index("auto draws = combined.Join(")
+        compose = submit.index("draws = held->AddTo(")
+        self.assertRegex(submit[start:compose],
+                         r"if \(draws && draws->draws.size\(\) > HeldDraws::kDrawLimit\) "
+                         r"throw std::invalid_argument\(")
+
+    def test_equipment_uses_pixel_motion_and_filters_camera_draws_on_both_backends(self):
+        vertex = compact(read(ROOT / "res/shaders/static_asset.vert"))
+        fragment = compact(read(ROOT / "res/shaders/static_asset.frag"))
+        self.assertIn("vec4 prior = u_previousModel * vec4(a_position, 1.0)", vertex)
+        self.assertIn("previousWorldPosition = windSway(prior.xyz, u_previousModel[3].xz", vertex)
+        self.assertIn("vec2 delta = previous.xy / previous.w - current.xy / current.w; "
+                      "gMotionVector = delta * vec2(0.5, -0.5) / u_inv_screen_size;", fragment)
+        for backend in ("gl", "diligent"):
+            source = compact(read(CLIENT / "rendering/rhi" / backend / "StaticDraw.cpp"))
+            self.assertIn("view_parameters(batch)", source)
+            self.assertIn("batch.write_identity(draw)", source)
+            self.assertRegex(source, r"if \((draws\[i\]|draw)\.shadow_only \|\| "
+                             r"\1\.material->alpha_mode == StaticAlphaMode::Blend\) continue;")
+            self.assertRegex(source, r"if \((snapshot->draws\[index\]|draw)\.shadow_only\) continue;")
+
     def test_tree_caster_gate_clock_and_scheduled_submission_are_wired(self):
         pipeline = read(CLIENT / "rendering/RenderPipeline.cpp")
         settings = compact(block(pipeline, "bool RenderPipeline::apply_graphics("))
@@ -8265,8 +8289,19 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertRegex(compact(stage), r"set_tree_caster_frame\( ?camera.Position, m_wall_clock_time, "
                          r"!m_gbuffer_pass->shadow_caster_positions\(\).empty\(\) \|\| "
                          r"m_gbuffer_pass->has_authored_casters\(\)\)")
-        self.assertRegex(compact(stage), r"prepare_authored_casters\( ?shadow_ctx.frozen_replay \? "
-                         r"nullptr : m_authored_draws.get\(\), camera.Position\)")
+        gate = compact(block(stage, "if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&"))
+        self.assertIn("if (m_authored_draws && m_authored_draws->equipment_count) "
+                      "m_gbuffer_pass->prewarm_world_draws(m_root_path)", gate)
+        self.assertIn("prepare_shadow_casters(shadow_ctx, *m_frame_prepared.registry, "
+                      "tree_impostor_enabled(), m_authored_draws.get())", gate)
+        self.assertLess(gate.index("prewarm_world_draws("), gate.index("prepare_shadow_casters("))
+        self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
+        gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")
+        casters = block(gbuffer, "void GBufferPass::prepare_shadow_casters(")
+        order = [casters.index(step) for step in (
+            "authored->equipment_count", "m_treeCasterIndex->Visit(", "SelectStaticCasters(",
+            "m_authoredCasterScratch.equipment_groups", "m_authored_pass->PrepareCasters(")]
+        self.assertEqual(order, sorted(order))
         context = block(pipeline, "RenderContext RenderPipeline::make_gbuffer_context(")
         self.assertIn("ctx.time_seconds = m_wall_clock_time", context)
         constructor = block(pipeline, "RenderPipeline::RenderPipeline()")

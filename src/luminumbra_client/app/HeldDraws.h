@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace Luminumbra::Client::App {
@@ -34,13 +35,14 @@ public:
     // Start a fresh set of worn parts before AddTo. Each model has a distinct node name on
     // its wearer. A wearer is never a ground object, even when their numbers coincide.
     void BeginWear() {
-        m_wornCount = 0;
+        m_worn.clear();
     }
     void Wear(std::uint64_t body,
               const std::shared_ptr<const Rendering::StaticDraw>& model,
               const glm::dmat4& placement,
               bool shadow_only = false,
-              bool cast_shadow = true);
+              bool cast_shadow = true,
+              std::uint32_t generation = 0);
 
     // Every item that lies near `eye` and that `ground` does not know yet, as after a load or in
     // somebody else's world: with the model of its type, or as a plain box. Call it before
@@ -66,28 +68,35 @@ private:
         glm::dvec3 position{};
         float yaw = 0.0f;
     };
-    struct Worn {
-        std::uint64_t body = 0;
-        std::shared_ptr<const Rendering::StaticDraw> model;
-        glm::dmat4 placement{1.0};
+    using Source = std::shared_ptr<const Rendering::StaticDraw>;
+    using Binding = std::tuple<bool, std::uint64_t, Source>;
+    struct Part {
+        Binding binding;
+        std::size_t slot = 0;
+        std::uint32_t generation = 0;
+        glm::dmat4 model{1.0};
+        glm::dmat3 normal{1.0};
+        double storyY = 0.0;
+        bool reversed = false;
         bool shadow_only = false;
         bool cast_shadow = true;
+
+        bool Place(const glm::dmat4& placement);
+        void Write(Rendering::StaticDraw& draw) const;
     };
     const std::optional<KitPlacement>& Model(std::uint32_t type);
-    void Move();
+    void Admit(std::size_t capacity);
 
     FindModel m_find;
     std::map<std::uint32_t, std::optional<KitPlacement>> m_models; // by item type
     bool m_preloaded = false;
     std::vector<Item> m_items;
-    std::vector<Worn> m_worn;
-    std::size_t m_wornCount = 0;
-    std::vector<std::size_t> m_admittedHeld;
-    std::vector<std::size_t> m_admittedWorn;
+    std::vector<Part> m_worn, m_admitted;
+    std::vector<std::uint64_t> m_seen;
+    std::map<Binding, std::size_t> m_slots;
     Draws m_world;
     // No one else writes to it, and the renderer reads it between two calls of AddTo.
     std::shared_ptr<Rendering::StaticDrawSnapshot> m_list;
-    std::size_t m_first = 0; // the first held draw in the list
     std::uint64_t m_revision = 0;
 };
 

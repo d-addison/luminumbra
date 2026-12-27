@@ -274,9 +274,9 @@ struct FullscreenDevice::StaticSet : Scenes::Store<VulkanObjects> {
     }
 };
 
-bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, Steps& steps) {
+FullscreenDevice::StaticSet& FullscreenDevice::static_set(StaticResources& resources) {
     std::erase_if(static_sets_, [](const auto& set) { return set->owner.expired(); });
-    const auto owner = batch.resources.identity();
+    const auto owner = resources.identity();
     auto known =
         std::ranges::find_if(static_sets_, [&](const auto& set) { return set->belongs_to(owner); });
     if (known == static_sets_.end()) {
@@ -287,7 +287,32 @@ bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, S
         created->white.image = make_image(device_.device(), white, 0);
         known = static_sets_.insert(static_sets_.end(), std::move(created));
     }
-    auto& set = **known;
+    return **known;
+}
+
+void FullscreenDevice::prepare_static_casters(StaticResources& resources,
+                                              std::span<const StaticCasterGroup> groups) {
+    auto& set = static_set(resources);
+    set.prepare_casters(
+        groups,
+        [&](MeshObject& mesh) {
+            if (!mesh.indices)
+                upload(device_.device(), mesh);
+        },
+        [&](TextureObject& image, SamplerObject& sampler, const StaticSampler& settings) {
+            if (image.empty())
+                upload(device_, image);
+            if (!sampler.sampler) {
+                device_.device().CreateSampler(static_sampler(settings, float(set.residency.bias)),
+                                               &sampler.sampler);
+                Scenes::Require(sampler.sampler, "Static sampler allocation failed");
+            }
+        });
+}
+
+bool FullscreenDevice::plan_static(const StaticBatch& batch, Program& program, Steps& steps) {
+    const auto owner = batch.resources.identity();
+    auto& set = static_set(batch.resources);
     const auto& draws = batch.snapshot->draws;
     const bool changed = set.generation.lock() != batch.snapshot;
     if (changed && batch.caller && batch.caller->replay)
@@ -488,7 +513,7 @@ bool FullscreenDevice::plan_static_casters(const StaticCasterBatch& batch,
     return prepare(program, views, std::move(step), steps);
 }
 
-// Only uses what the last static scene left here, like OpenGL.
+// Shadow submission only reads prepared meshes and cutouts.
 bool FullscreenDevice::draw_static_casters(const StaticCasterBatch& batch) {
     auto* program = lookup(programs_, batch.program);
     if (!program)

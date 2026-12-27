@@ -666,6 +666,24 @@ void create_caster_layout(MeshObject& mesh, GLuint instances) {
 }
 } // namespace
 
+void Gl::prepare_static_casters(StaticResources& resources,
+                                std::span<const StaticCasterGroup> groups) {
+    GlState state(nullptr);
+    glActiveTexture(GL_TEXTURE0);
+    resources.storage_->prepare_casters(
+        groups,
+        [](MeshObject& mesh) {
+            if (!mesh.vao)
+                upload_mesh(mesh);
+        },
+        [](TextureObject& texture, SamplerObject& sampler, const StaticSampler& settings) {
+            if (texture.empty())
+                upload_texture(texture);
+            if (!sampler.name)
+                upload_sampler(sampler.name, settings);
+        });
+}
+
 bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
     auto& storage = *batch.resources.storage_;
     const auto& group = batch.group;

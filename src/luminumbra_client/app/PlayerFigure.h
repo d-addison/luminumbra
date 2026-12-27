@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <span>
 #include <string>
 
@@ -47,6 +48,22 @@ struct FigureTorso {
     std::span<const float> palette;
     FigureMount pelvis{-1, {0.0f, 0.92f, 0.0f}};
     FigureMount spine{-1, {0.0f, 1.12f, 0.0f}};
+
+    // With no usable joints the palette cannot carry the stance. Use the box pose,
+    // lowering the mounts themselves on crouch to avoid shearing angled attachments.
+    static FigureTorso Rigid(const glm::mat4& root, bool crouched, bool flat) {
+        FigureTorso torso;
+        torso.model = root;
+        if (flat) {
+            torso.model = glm::rotate(glm::translate(root, glm::vec3(0.0f, 0.15f, -0.91f)),
+                                      glm::radians(90.0f),
+                                      glm::vec3(1, 0, 0));
+        } else if (crouched) {
+            torso.pelvis.bind.y *= 0.72f;
+            torso.spine.bind.y *= 0.72f;
+        }
+        return torso;
+    }
 };
 
 class PlayerFigure {
@@ -64,7 +81,12 @@ public:
                       FigurePlay& play,
                       luminumbra::animation::Pose& out) const = 0;
 
-    [[nodiscard]] FigureTorso Torso(const glm::mat4& model, std::span<const float> palette) const {
+    [[nodiscard]] FigureTorso Torso(const glm::mat4& model,
+                                    std::span<const float> palette,
+                                    bool crouched = false,
+                                    bool flat = false) const {
+        if (m_pelvis.joint < 0 && m_spine.joint < 0)
+            return FigureTorso::Rigid(model, crouched, flat);
         return {model, palette, m_pelvis, m_spine};
     }
 

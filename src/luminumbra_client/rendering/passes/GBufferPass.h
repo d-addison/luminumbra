@@ -90,7 +90,10 @@ public:
     };
     // Prepare once before ShadowPass using this frame's camera, then share both cascades.
     // Bounded cache selection and support checks; resident meshes only, independent of frustum.
-    void prepare_shadow_casters(const RenderContext& ctx, entt::registry& registry, bool impostors);
+    void prepare_shadow_casters(const RenderContext& ctx,
+                                entt::registry& registry,
+                                bool impostors,
+                                const StaticDrawSnapshot* authored = nullptr);
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
     // Reserve main-view detail before the shadow schedule commits any draws.
     bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
@@ -145,9 +148,6 @@ public:
         std::size_t submitted_instances = 0;
     };
     // Last prepared selection in distance/content order; clock-free render diagnostics.
-    // Authored rocks and plants share the tree budget. Trees choose first, so call this after
-    // prepare_shadow_casters().
-    void prepare_authored_casters(const StaticDrawSnapshot* snapshot, const glm::vec3& camera);
     bool has_authored_casters() const noexcept {
         return !m_authoredCasters.empty();
     }

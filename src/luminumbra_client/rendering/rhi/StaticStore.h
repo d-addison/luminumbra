@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../StaticCasters.h"
 #include "../TexturePool.h"
 #include "../passes/StaticDrawPass.h"
 #include "../static_scene/StaticFinishLod.h"
@@ -530,13 +531,21 @@ inline void view_parameters(const StaticBatch& batch) {
                 "u_projection",
                 temporal ? temporal->projection : glm::make_mat4(view.projection().data()));
     set_uniform(program, "u_temporal", temporal != nullptr);
+    // The immutable world precedes all moving equipment in submission order.
+    set_uniform(program, "u_hasPreviousModel", 0);
     if (temporal) {
         set_uniform(program, "u_prev_view_proj", temporal->previous_view_projection);
         set_uniform(program,
                     "u_inv_screen_size",
                     1.0f / static_cast<float>(view.description().width),
                     1.0f / static_cast<float>(view.description().height));
-        set_uniform(program, "u_jitter_ndc", temporal->jitter.x, temporal->jitter.y);
+        // Remove the NDC raster offset in clip space for both perspective and ortho views.
+        auto current = temporal->projection;
+        for (int column = 0; column < 4; ++column) {
+            current[column].x -= temporal->jitter.x * current[column].w;
+            current[column].y -= temporal->jitter.y * current[column].w;
+        }
+        set_uniform(program, "u_current_view_proj", current * glm::make_mat4(view.view().data()));
     }
     const auto wind =
         batch.caller && batch.caller->wind ? *batch.caller->wind : StaticWind{.strength = 0.0f};
@@ -789,6 +798,26 @@ struct Store {
         for (const auto& [key, entry] : libraries)
             next.textures += !changed || entry.used ? 2 : 0;
         return next;
+    }
+
+    // Populate the same immutable cache the camera will consume later. Do not
+    // publish a snapshot or invalidate the previous camera's prepared bindings.
+    void prepare_casters(std::span<const StaticCasterGroup> groups,
+                         const auto& mesh,
+                         const auto& cutout) {
+        for (const auto& group : groups) {
+            auto& geometry = *mesh_for(group.mesh);
+            geometry.used = false;
+            mesh(geometry);
+            const auto& material = *group.material;
+            const auto& binding = material.textures[0];
+            if (material.alpha_mode != StaticAlphaMode::Mask || material.library ||
+                !binding.texture)
+                continue;
+            auto& image = *texture_for(binding.texture);
+            image.used = false;
+            cutout(image, *sampler_for(binding.sampler), binding.sampler);
+        }
     }
 
     void prepare(std::span<const StaticDraw> draws) {

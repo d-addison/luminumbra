@@ -1165,6 +1165,12 @@ private:
                            command.albedo,
                            [&](auto& encoder) { return encoder.draw_casters(command); });
     }
+    void prepare_static_casters(Rhi::StaticResources& resources,
+                                std::span<const StaticCasterGroup> groups) override {
+        on_opengl([&](auto& encoder) { encoder.prepare_static_casters(resources, groups); });
+        const Rhi::DeviceScope scope(*draws);
+        draws->graphics().prepare_static_casters(resources, groups);
+    }
     bool draw_static_casters(const Rhi::StaticCasterBatch& command) override {
         ++static_casters_;
         return draw_caster(command.program, {}, {}, [&](auto& encoder) {

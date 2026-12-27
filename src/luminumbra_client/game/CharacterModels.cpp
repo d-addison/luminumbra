@@ -271,11 +271,10 @@ void CharacterModels::ResolveTorsoMounts(const anim::Skeleton& skeleton,
     mount(spine, "chest");
     mount(spine, "torso");
     mount(spine, "trunk");
-    if (spine.joint < 0 && pelvis.joint >= 0) {
+    if (pelvis.joint >= 0 && (spine.joint < 0 || spine.joint == pelvis.joint)) {
         spine = {pelvis.joint, pelvis.bind + glm::vec3(0.0f, 0.20f, 0.0f)};
     } else if (pelvis.joint < 0 && spine.joint >= 0) {
-        pelvis = {spine.joint,
-                  {spine.bind.x, (std::max)(0.0f, spine.bind.y - 0.20f), spine.bind.z}};
+        pelvis = {spine.joint, spine.bind - glm::vec3(0.0f, 0.20f, 0.0f)};
     }
 }
 

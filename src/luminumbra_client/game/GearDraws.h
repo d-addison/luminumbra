@@ -59,33 +59,32 @@ public:
         m_candidates.clear();
         m_nextInRange.clear();
         const glm::dvec3 eye(camera.Position);
-        const auto addCandidate =
-            [&](std::uint64_t body, const FigureTorso& torso, bool castShadow) {
-                const glm::dvec3 pos(torso.model[3]);
-                const glm::dvec3 delta = pos - eye;
-                const double distSq = glm::dot(delta, delta);
-                if (!std::isfinite(distSq))
-                    return;
-                const bool active = std::ranges::binary_search(m_inRange, body);
-                const double limit = active ? kRange : kEnterRange;
-                if (distSq <= limit * limit)
-                    m_candidates.push_back({distSq, body, torso, castShadow});
-            };
+        const auto addCandidate = [&](const auto& key, const FigureTorso& torso, bool castShadow) {
+            const glm::dvec3 pos(torso.model[3]);
+            const glm::dvec3 delta = pos - eye;
+            const double distSq = glm::dot(delta, delta);
+            if (!std::isfinite(distSq))
+                return;
+            const bool active = std::ranges::binary_search(m_inRange, key.id);
+            const double limit = active ? kRange : kEnterRange;
+            if (distSq <= limit * limit)
+                m_candidates.push_back({distSq, key, torso, castShadow});
+        };
         if (player && player->Walking() && player->View()) {
             const auto& state = player->State();
-            const bool shown = own.ShownIn(scene);
+            const bool shown = own.ShownIn(scene, state.key);
             addCandidate(
-                state.key.id, own.Torso(scene, player->View()->model, state, ownFigure), shown);
+                state.key, own.Torso(scene, player->View()->model, state, ownFigure), shown);
         }
         if (others) {
             others->ForEachTorso(scene, [&](const auto& key, const FigureTorso& torso) {
-                addCandidate(key.id, torso, true);
+                addCandidate(key, torso, true);
             });
         }
         std::ranges::sort(m_candidates, [](const Candidate& a, const Candidate& b) {
             if (a.distanceSq != b.distanceSq)
                 return a.distanceSq < b.distanceSq;
-            return a.body < b.body;
+            return a.key.id < b.key.id;
         });
 
         const double clearance = NearClearance(camera, aspect);
@@ -93,16 +92,16 @@ public:
         for (const auto& candidate : m_candidates) {
             if (emitted >= kMaxWearers)
                 break;
-            if (std::ranges::find(m_nextInRange, candidate.body) != m_nextInRange.end())
+            if (std::ranges::find(m_nextInRange, candidate.key.id) != m_nextInRange.end())
                 continue;
             if (Show(held,
                      *packs,
                      camera,
                      clearance,
-                     candidate.body,
+                     candidate.key,
                      candidate.torso,
                      candidate.castShadow)) {
-                m_nextInRange.push_back(candidate.body);
+                m_nextInRange.push_back(candidate.key.id);
                 ++emitted;
             }
         }
@@ -117,7 +116,7 @@ private:
     };
     struct Candidate {
         double distanceSq = 0.0;
-        std::uint64_t body = 0;
+        luminumbra::body::BodyKey key;
         FigureTorso torso;
         bool castShadow = true;
     };
@@ -180,8 +179,7 @@ private:
         const double nearPlane = static_cast<double>(camera.GetNearPlane());
         const double fovY = glm::radians(glm::clamp(static_cast<double>(camera.Zoom), 1.0, 150.0));
         const double tanHalf = std::tan(0.5 * fovY);
-        const double safeAspect =
-            std::isfinite(aspect) ? glm::clamp(aspect, 0.5, 4.0) : (16.0 / 9.0);
+        const double safeAspect = std::isfinite(aspect) && aspect > 0.0 ? aspect : (16.0 / 9.0);
         const double corner =
             nearPlane * std::sqrt(1.0 + tanHalf * tanHalf * (1.0 + safeAspect * safeAspect));
         return (std::max)(1.6 * nearPlane, 1.05 * corner);
@@ -209,9 +207,10 @@ private:
                      const world::BodyPacks& packs,
                      const Rendering::Camera& camera,
                      double clearance,
-                     std::uint64_t body,
+                     const luminumbra::body::BodyKey& key,
                      const FigureTorso& torso,
                      bool castShadow) {
+        const auto body = key.id;
         const auto all = packs.All();
         const auto pack = std::ranges::lower_bound(all, body, {}, &world::BodyPack::body);
         if (pack == all.end() || pack->body != body)
@@ -239,16 +238,16 @@ private:
             const double depth = 0.8 + 0.75 * count / (count + 10.0);
             const double prone = ProneAmount(belt);
             const double side = kBelt[pouch] >= 0.0 ? 1.0 : -1.0;
-            // While face-down, slide the belt pouch onto the outer hip so it stays above ground.
+            // While face-down, fasten the pouch below the arm and the end of the timber.
             const glm::dvec3 standingAt(kBelt[pouch], 0.0, 0.11 + 0.05 * depth);
-            const glm::dvec3 proneAt(side * (0.20 + 0.05 * depth), 0.0, -0.02);
+            const glm::dvec3 proneAt(side * (0.18 + 0.05 * depth), -0.30, -0.02);
             glm::dmat4 at = glm::translate(belt, glm::mix(standingAt, proneAt, prone));
             if (prone > 0.0)
                 at = glm::rotate(at, glm::radians(side * 90.0 * prone), glm::dvec3(0.0, 1.0, 0.0));
             at = glm::scale(at, glm::dvec3(1.0, 1.0, depth));
             const bool visible = Clear(camera, clearance, models.pouch, at);
             if (visible || castShadow)
-                held.Wear(body, models.pouch, at, !visible, castShadow);
+                held.Wear(body, models.pouch, at, !visible, castShadow, key.generation);
         }
         if (log < slots.size()) {
             const auto spine = Mount(torso, torso.spine);
@@ -271,9 +270,9 @@ private:
                                  Clear(camera, clearance, models.log, timber) &&
                                  Clear(camera, clearance, models.straps, straps);
             if (visible || castShadow) {
-                held.Wear(body, models.pack, back, !visible, castShadow);
-                held.Wear(body, models.log, timber, !visible, castShadow);
-                held.Wear(body, models.straps, straps, !visible, castShadow);
+                held.Wear(body, models.pack, back, !visible, castShadow, key.generation);
+                held.Wear(body, models.log, timber, !visible, castShadow, key.generation);
+                held.Wear(body, models.straps, straps, !visible, castShadow, key.generation);
             }
         }
         return true;

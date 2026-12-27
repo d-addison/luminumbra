@@ -3935,10 +3935,12 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
         shadow_ctx.world_system = m_frame_prepared.world_system;
         if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&
             m_frame_prepared.registry) {
-            m_gbuffer_pass->prepare_shadow_casters(
-                shadow_ctx, *m_frame_prepared.registry, tree_impostor_enabled());
-            m_gbuffer_pass->prepare_authored_casters(
-                shadow_ctx.frozen_replay ? nullptr : m_authored_draws.get(), camera.Position);
+            if (m_authored_draws && m_authored_draws->equipment_count)
+                m_gbuffer_pass->prewarm_world_draws(m_root_path);
+            m_gbuffer_pass->prepare_shadow_casters(shadow_ctx,
+                                                   *m_frame_prepared.registry,
+                                                   tree_impostor_enabled(),
+                                                   m_authored_draws.get());
         }
         m_shadow_pass->set_tree_caster_frame(camera.Position,
                                              m_wall_clock_time,
@@ -4229,11 +4231,10 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
                     raster[2][0] += jitter.x;
                     raster[2][1] += jitter.y;
                 }
-                // The ladder adds its jitter with the opposite raster sign. See g_buffer.frag.
+                // Both projections add jitter to column two. In RH perspective the
+                // rasterized NDC offset has the opposite sign because clip.w is -view.z.
                 gbuffer_input.authored_temporal =
-                    StaticTemporalView{raster,
-                                       gbuffer_ctx.prev_view_proj,
-                                       gbuffer_ctx.far_world_ladder ? -jitter : jitter};
+                    StaticTemporalView{raster, gbuffer_ctx.prev_view_proj, -jitter};
             }
         }
         // G-buffer submission also records the successful live draws supporting props.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../ModelDetail.h"
+#include "../RenderHistory.h"
 #include "../StaticTemporalView.h"
 #include "../TexturePool.h"
 #include "../rhi/StaticDraw.h"
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 
 namespace Luminumbra::Rendering {
 class RenderView;
@@ -49,6 +51,7 @@ struct StaticCallerState {
     bool replay = false;
     std::optional<StaticTemporalView> temporal{};
     std::optional<StaticWind> wind{};
+    std::optional<HistoryKey> prior_motion{}, pending_motion{};
     bool frustum_cull = false; // World placements skip off-screen draws. Inspection draws all.
 };
 
@@ -70,6 +73,9 @@ public:
                            const GBuffer& target,
                            bool temporal_enabled = false,
                            const CallerState* caller = nullptr);
+    // Upload selected equipment before any cascade starts, even on first appearance.
+    void PrepareCasters(const StaticDrawSnapshot& snapshot,
+                        std::span<const StaticCasterGroup> groups);
     // Draws one sun-shadow group with the bound shadow-caster program. False when its mesh or
     // cutout texture is not resident yet; this never uploads either.
     bool DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group);

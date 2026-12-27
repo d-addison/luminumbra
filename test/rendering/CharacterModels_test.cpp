@@ -853,6 +853,15 @@ TEST(CharacterModelsTest, TorsoMountsExtractBindPositionsAndExcludeHeadSubtree) 
     EXPECT_EQ(spine.joint, 0) << "missing valid spine falls back to animated pelvis";
     EXPECT_NEAR(spine.bind.y, 1.10f, 1e-5f);
 
+    for (const char* role : {"torso", "trunk"}) {
+        CharacterModels::ResolveTorsoMounts(
+            skeleton, makeCompanion({{role, 1u}}), head, pelvis, spine);
+        ASSERT_EQ(pelvis.joint, 1) << role;
+        EXPECT_EQ(spine.joint, pelvis.joint) << role;
+        EXPECT_NEAR(pelvis.bind.y, 1.10f, 1e-5f) << role;
+        EXPECT_NEAR(spine.bind.y - pelvis.bind.y, 0.20f, 1e-5f) << role;
+    }
+
     // Degenerate (singular and underflowing) inverseBind matrices must never emit NaN/Inf.
     auto broken = skeleton;
     for (float& value : broken.joints[0].inverseBind)

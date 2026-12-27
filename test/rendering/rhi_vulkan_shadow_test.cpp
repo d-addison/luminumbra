@@ -667,7 +667,7 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
         Rhi::finish_casters();
     };
     frame();
-    EXPECT_EQ(covered(0), 0u) << "nothing is there before the models were drawn once";
+    EXPECT_EQ(covered(0), 0u) << "the cascade itself never uploads";
 
     GBuffer scene;
     CreateGBufferTargets(scene, registry, 16, 16, true);
@@ -685,6 +685,23 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
             draw.normal[i] = 1;
         snapshot->draws.push_back(std::move(draw));
     }
+    snapshot->equipment_count = snapshot->draws.size();
+    {
+        const Rhi::DeviceScope scope(*this);
+        const auto groups = SelectStaticCasters(*snapshot, {}, {40, 3, 3});
+        ASSERT_EQ(groups.size(), 3u);
+        authored.PrepareCasters(*snapshot, groups);
+    }
+    resident = true;
+    frame();
+    const auto first = covered(0);
+    ASSERT_GT(first, 0u);
+    group.material = cut;
+    frame();
+    EXPECT_GT(covered(0), 0u);
+    EXPECT_LT(covered(0), first);
+    group.material = solid;
+
     RenderViewDescription eye;
     eye.width = eye.height = 16;
     eye.revision = 1;
@@ -695,7 +712,6 @@ TEST_F(RhiVulkanShadow, MatchesAuthoredModels) {
     const std::shared_ptr<const StaticDrawSnapshot> shown = snapshot;
     lockstep([&] { authored.Render(RenderView::Validate(eye), shown, scene, false, nullptr); });
 
-    resident = true;
     const auto depth = [&] {
         frame();
         return gl_values(pass.shadow_map().targets.depth);

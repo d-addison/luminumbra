@@ -4,6 +4,7 @@
 #include "../RenderResourceHandles.h"
 
 #include <memory>
+#include <span>
 
 namespace Luminumbra::Rendering {
 class RenderView;
@@ -19,12 +20,14 @@ namespace Rhi {
 // Authored snapshots can contain opaque, masked and blended primitives together.
 HistoryClass history_class(const StaticDraw& draw);
 
+class StaticResources;
 struct StaticBatch;
 struct StaticCasterBatch;
 struct StaticGlass;
 
 namespace Gl {
 bool draw_static(const StaticBatch&);
+void prepare_static_casters(StaticResources&, std::span<const StaticCasterGroup>);
 bool draw_static_casters(const StaticCasterBatch&);
 bool valid_static_glass(const StaticGlass&);
 void draw_static_glass(const StaticGlass&, ProgramHandle);
@@ -47,6 +50,7 @@ public:
 private:
     struct Storage;
     friend bool Gl::draw_static(const StaticBatch&);
+    friend void Gl::prepare_static_casters(StaticResources&, std::span<const StaticCasterGroup>);
     friend bool Gl::draw_static_casters(const StaticCasterBatch&);
     friend bool Gl::valid_static_glass(const StaticGlass&);
     friend void Gl::draw_static_glass(const StaticGlass&, ProgramHandle);
@@ -101,9 +105,8 @@ struct StaticBatch {
     StaticDrawStats& stats;
 };
 
-// One instanced sun-shadow draw. It uses only what the last static batch left resident and
-// never uploads a mesh or texture, so a new part casts from the frame after it first draws.
-// The program is the active shadow-caster program.
+// One instanced sun-shadow draw. The caller prepares new equipment before the first
+// cascade. No mesh or texture uploads are allowed inside the shadow pass.
 struct StaticCasterBatch {
     HistoryClass history_class() const {
         return wind > 0.0f ? HistoryClass::Foliage : HistoryClass::Rigid;

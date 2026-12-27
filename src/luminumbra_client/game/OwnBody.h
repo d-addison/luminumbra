@@ -5,6 +5,7 @@
 // the view the player looks from. The model carries what the hand holds at its hand socket.
 // Without an installed model the host still provides a frame for worn equipment.
 
+#include "app/FigureEntity.h"
 #include "app/PlayerFigure.h"
 #include "game/CharacterModels.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
@@ -66,7 +67,10 @@ public:
                                          const CharacterFigure* figure = nullptr) const {
         if (figure && figure == m_figure &&
             m_palette.size() == 16u * figure->skeleton().joints.size())
-            return figure->Torso(glm::scale(root, glm::vec3(figure->scale())), m_palette);
+            return figure->Torso(glm::scale(root, glm::vec3(figure->scale())),
+                                 m_palette,
+                                 state.posture == 1,
+                                 Flat(state));
         return FallbackTorso(root, state);
     }
 
@@ -76,9 +80,12 @@ public:
                                          const glm::mat4& root,
                                          const luminumbra::body::BodyState& state,
                                          const CharacterFigure* figure) const {
-        if (figure && figure == m_figure && Owns(scene) &&
+        if (figure && figure == m_figure && ShownIn(scene, state.key) &&
             m_palette.size() == 16u * figure->skeleton().joints.size())
-            return figure->Torso(glm::scale(root, glm::vec3(figure->scale())), m_palette);
+            return figure->Torso(glm::scale(root, glm::vec3(figure->scale())),
+                                 m_palette,
+                                 state.posture == 1,
+                                 Flat(state));
         return FallbackTorso(root, state);
     }
 
@@ -89,7 +96,8 @@ public:
               const CharacterFigure* figure,
               const std::shared_ptr<const Rendering::BodyViewFrame>& host,
               const App::FigureMotion& motion,
-              float seconds);
+              float seconds,
+              const luminumbra::body::BodyKey& key);
     void Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline);
     // Clears local body state and unselects the view when the previous scene is already gone.
     void Forget(Rendering::RenderPipeline& pipeline);
@@ -121,44 +129,28 @@ public:
                  CharacterRole role = CharacterRole::Player);
 
     [[nodiscard]] bool Shown() const {
-        return m_entity != entt::null;
+        return m_entity.Get() != entt::null;
     }
     [[nodiscard]] bool ShownIn(const entt::registry& scene) const {
-        return Owns(scene);
+        return ShownIn(scene, m_key);
+    }
+    [[nodiscard]] bool ShownIn(const entt::registry& scene,
+                               const luminumbra::body::BodyKey& key) const {
+        return m_entity.Matches(scene, key);
     }
 
 private:
-    // Rigid box-equivalent torso when no installed model is active. Lowering mount heights on
-    // crouch instead of non-uniformly scaling `model` keeps angled gear free of affine shear.
-    [[nodiscard]] static App::FigureTorso FallbackTorso(const glm::mat4& root,
-                                                        const luminumbra::body::BodyState& state) {
-        App::FigureTorso torso;
-        torso.model = root;
-        const bool flat =
-            state.posture == 2 ||
-            state.medium == static_cast<std::uint8_t>(luminumbra::body::SurfaceMode::Swim);
-        if (flat) {
-            torso.model = glm::rotate(glm::translate(root, glm::vec3(0.0f, 0.15f, -0.91f)),
-                                      glm::radians(90.0f),
-                                      glm::vec3(1, 0, 0));
-        } else if (state.posture == 1) {
-            torso.pelvis.bind.y *= 0.72f;
-            torso.spine.bind.y *= 0.72f;
-        }
-        return torso;
+    static bool Flat(const luminumbra::body::BodyState& state) {
+        return state.posture == 2 ||
+               state.medium == static_cast<std::uint8_t>(luminumbra::body::SurfaceMode::Swim);
+    }
+    static App::FigureTorso FallbackTorso(const glm::mat4& root,
+                                          const luminumbra::body::BodyState& state) {
+        return App::FigureTorso::Rigid(root, state.posture == 1, Flat(state));
     }
 
-    // Whether the entity is still ours in this scene (a new world has its own entities).
-    [[nodiscard]] bool Owns(const entt::registry& scene) const {
-        if (m_entity == entt::null || !scene.valid(m_entity))
-            return false;
-        const auto* player =
-            scene.try_get<luminumbra::animation::AnimationPlayerComponent>(m_entity);
-        return player && m_skeleton && player->skeleton == m_skeleton;
-    }
-
-    entt::entity m_entity = entt::null;
-    const luminumbra::animation::Skeleton* m_skeleton = nullptr;
+    App::FigureEntity m_entity;
+    luminumbra::body::BodyKey m_key;
     const CharacterFigure* m_figure = nullptr;
     App::FigurePlay m_play;
     luminumbra::animation::Pose m_pose;

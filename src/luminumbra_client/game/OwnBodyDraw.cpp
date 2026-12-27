@@ -75,30 +75,30 @@ void OwnBody::Show(entt::registry& scene,
                    const CharacterFigure* figure,
                    const std::shared_ptr<const Rendering::BodyViewFrame>& host,
                    const App::FigureMotion& motion,
-                   float seconds) {
+                   float seconds,
+                   const body::BodyKey& key) {
+    if (!ShownIn(scene, key))
+        Forget(pipeline);
     const auto frame = Dress(figure, host, motion, seconds);
     if (!frame) {
         Hide(scene, pipeline);
         return;
     }
-    if (!Owns(scene)) {
-        // The world this body was made in may be gone; its id can name something else here.
-        m_entity = scene.create();
-        scene.emplace<Components::TransformComponent>(m_entity);
-        scene.emplace<Components::SkinnedMeshComponent>(m_entity);
-        scene.emplace<anim::AnimationPlayerComponent>(m_entity);
+    if (!Shown()) {
+        m_key = key;
+        m_entity.Create(scene, key);
     }
-    auto& mesh = scene.get<Components::SkinnedMeshComponent>(m_entity);
+    const auto entity = m_entity.Get();
+    auto& mesh = scene.get<Components::SkinnedMeshComponent>(entity);
     mesh.meshPath = figure->mesh();
     mesh.textureSet = figure->textureSet();
-    auto& player = scene.get<anim::AnimationPlayerComponent>(m_entity);
+    auto& player = scene.get<anim::AnimationPlayerComponent>(entity);
     player.skeleton = &figure->skeleton();
-    m_skeleton = player.skeleton;
     player.pose = m_pose;
     player.palette = m_palette;
     scene.patch<Components::TransformComponent>(
-        m_entity, [&](auto& transform) { transform.position = glm::vec3(frame->model[3]); });
-    pipeline.select_body_view(m_entity, frame, Rendering::BodyPass::Local);
+        entity, [&](auto& transform) { transform.position = glm::vec3(frame->model[3]); });
+    pipeline.select_body_view(entity, frame, Rendering::BodyPass::Local);
 }
 
 void OwnBody::Present(entt::registry& scene,
@@ -120,32 +120,23 @@ void OwnBody::Present(entt::registry& scene,
          figure,
          view,
          MotionOf(player.State(), player.Profile(), wall_ahead),
-         seconds);
+         seconds,
+         player.State().key);
 }
 
-void OwnBody::Hide(entt::registry& scene, Rendering::RenderPipeline& pipeline) {
-    m_hand.reset();
-    m_figure = nullptr;
-    m_palette.clear();
-    m_play = {};
-    if (m_entity == entt::null)
-        return;
-    pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
-    if (Owns(scene))
-        scene.destroy(m_entity);
-    m_entity = entt::null;
-    m_skeleton = nullptr;
+void OwnBody::Hide(entt::registry&, Rendering::RenderPipeline& pipeline) {
+    Forget(pipeline);
 }
 
 void OwnBody::Forget(Rendering::RenderPipeline& pipeline) {
+    if (m_key.valid())
+        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
+    m_entity.Retire();
+    m_key = {};
     m_hand.reset();
     m_figure = nullptr;
     m_palette.clear();
     m_play = {};
-    if (m_entity != entt::null)
-        pipeline.select_body_view(entt::null, nullptr, Rendering::BodyPass::Local);
-    m_entity = entt::null;
-    m_skeleton = nullptr;
 }
 
 } // namespace Luminumbra::Client

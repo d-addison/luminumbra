@@ -7,6 +7,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -95,20 +96,26 @@ bool ComputeAffine(const glm::dmat4& model, glm::dmat3& normal, double& det) {
     return true;
 }
 
-// Recompute normals, winding and bounds from the original mesh, including any figure scale.
-void Place(StaticDraw& draw, const StaticDraw& source, const glm::dmat4& placement, double lift) {
-    glm::dmat4 model = placement * glm::make_mat4(source.model.data());
-    glm::dmat3 normal(1.0);
-    double det = 1.0;
-    if (!ComputeAffine(model, normal, det)) {
-        model = glm::dmat4(1.0);
-        normal = glm::dmat3(1.0);
-        det = 1.0;
-        lift = 0.0;
-    }
+} // namespace
+
+bool HeldDraws::Part::Place(const glm::dmat4& placement) {
+    const auto& source = std::get<Source>(binding);
+    if (!source || !source->mesh || !source->material)
+        return false;
+    model = placement * glm::make_mat4(source->model.data());
+    storyY = source->story_origin_y + placement[3].y;
+    double det = 0.0;
+    if (!ComputeAffine(model, normal, det) || !ValidScalar(storyY))
+        return false;
+    reversed = det < 0.0;
+    return true;
+}
+
+// Recompute bounds from the original mesh, including any figure scale.
+void HeldDraws::Part::Write(StaticDraw& draw) const {
     std::copy_n(glm::value_ptr(model), draw.model.size(), draw.model.begin());
     std::copy_n(glm::value_ptr(normal), draw.normal.size(), draw.normal.begin());
-    draw.reverse_front_face = det < 0.0;
+    draw.reverse_front_face = reversed;
     draw.world_bounds.minimum.fill((std::numeric_limits<double>::max)());
     draw.world_bounds.maximum.fill(std::numeric_limits<double>::lowest());
     const auto& box = draw.mesh->bounds;
@@ -124,11 +131,11 @@ void Place(StaticDraw& draw, const StaticDraw& source, const glm::dmat4& placeme
             draw.world_bounds.maximum[axis] = (std::max)(draw.world_bounds.maximum[axis], value);
         }
     }
-    const double storyY = source.story_origin_y + lift;
-    draw.story_origin_y = ValidScalar(storyY) ? storyY : 0.0;
+    draw.story_origin_y = storyY;
+    draw.shadow_only = shadow_only;
+    draw.cast_shadow = cast_shadow;
+    draw.motion_generation = generation;
 }
-
-} // namespace
 
 const std::optional<KitPlacement>& HeldDraws::Model(std::uint32_t type) {
     const auto [found, added] = m_models.try_emplace(type);
@@ -194,18 +201,13 @@ void HeldDraws::Update(std::vector<HeldPart> held, KitGroundDraws& ground) {
         if (const auto& model = Model(part.type); model && model->draws)
             ground.Track(part.id, *model);
     }
-    if (m_items.size() != held.size()) {
-        m_list.reset();
-        m_items.resize(held.size());
-    }
+    m_items.resize(held.size());
     for (std::size_t i = 0; i < held.size(); ++i) {
         const auto& part = held[i];
         const auto* known = ground.Tracked(part.id);
         auto& item = m_items[i];
         const auto& model = known && known->draws ? known->draws : Box();
         const auto pivot = known && model != Box() ? known->pivot : glm::dvec3(0.0);
-        if (item.id != part.id || item.model != model || item.pivot != pivot)
-            m_list.reset();
         item = {part.id, model, pivot, part.position, part.yaw};
     }
     ground.SetHeld(std::move(held));
@@ -215,140 +217,137 @@ void HeldDraws::Wear(std::uint64_t body,
                      const std::shared_ptr<const StaticDraw>& model,
                      const glm::dmat4& placement,
                      bool shadow_only,
-                     bool cast_shadow) {
-    if (!model || !model->mesh || !model->material)
-        return;
-    glm::dmat3 normal(1.0);
-    double det = 0.0;
-    const glm::dmat4 full = placement * glm::make_mat4(model->model.data());
-    if (!ComputeAffine(full, normal, det) || !ValidScalar(model->story_origin_y + placement[3].y))
-        return;
-    if (m_wornCount == m_worn.size()) {
-        m_worn.push_back({body, model, placement, shadow_only, cast_shadow});
-        m_list.reset();
-    } else {
-        auto& part = m_worn[m_wornCount];
-        if (part.body != body || part.model != model) {
-            m_list.reset();
-            part.body = body;
-            part.model = model;
-        }
-        part.placement = placement;
-        part.shadow_only = shadow_only;
-        part.cast_shadow = cast_shadow;
-    }
-    ++m_wornCount;
+                     bool cast_shadow,
+                     std::uint32_t generation) {
+    auto& part = m_worn.emplace_back();
+    part.binding = {true, body, model};
+    part.shadow_only = shadow_only;
+    part.cast_shadow = cast_shadow;
+    part.generation = generation;
+    if (!part.Place(placement))
+        m_worn.pop_back();
 }
 
-HeldDraws::Draws HeldDraws::AddTo(Draws world) {
-    if (m_worn.size() != m_wornCount) {
-        m_worn.resize(m_wornCount);
-        m_list.reset();
-    }
-    if (m_items.empty() && m_worn.empty()) {
-        m_world.reset();
-        m_list.reset();
-        m_admittedHeld.clear();
-        m_admittedWorn.clear();
-        if (world && world->draws.size() > kDrawLimit) {
-            auto capped = std::make_shared<StaticDrawSnapshot>(*world);
-            capped->draws.resize(kDrawLimit);
-            capped->revision = ++m_revision;
-            return capped;
-        }
-        return world;
-    }
-    if (!m_list || m_world != world) {
-        auto list = world ? std::make_shared<StaticDrawSnapshot>(*world)
-                          : std::make_shared<StaticDrawSnapshot>();
-        if (list->draws.size() > kDrawLimit)
-            list->draws.resize(kDrawLimit);
-        list->revision = ++m_revision;
-        m_first = list->draws.size();
-        m_admittedHeld.clear();
-        m_admittedWorn.clear();
-        bool heldCapped = false;
-        for (std::size_t i = 0; i < m_items.size(); ++i) {
-            const auto& item = m_items[i];
-            if (!item.model || item.model->draws.empty())
-                continue;
-            const bool duplicate = std::ranges::any_of(
-                m_admittedHeld, [&](std::size_t prev) { return m_items[prev].id == item.id; });
-            if (duplicate)
-                continue;
-            if (list->draws.size() + item.model->draws.size() > kDrawLimit) {
-                heldCapped = true;
-                break;
-            }
-            m_admittedHeld.push_back(i);
-            const auto id = "held_" + std::to_string(item.id);
-            for (const auto& source : item.model->draws) {
-                auto& draw = list->draws.emplace_back(source);
-                draw.key.instance_id = id;
-            }
-        }
-        // Leave the world and hands first claim on the static pass. Admit whole outfits in
-        // caller priority order (nearest first), skipping duplicate wearers or node keys.
-        if (!heldCapped) {
-            std::vector<std::uint64_t> seenBodies;
-            std::vector<std::size_t> outfit;
-            for (std::size_t first = 0; first < m_worn.size();) {
-                const std::uint64_t body = m_worn[first].body;
-                std::size_t end = first + 1;
-                while (end < m_worn.size() && m_worn[end].body == body)
-                    ++end;
-                if (std::ranges::find(seenBodies, body) == seenBodies.end()) {
-                    outfit.clear();
-                    for (std::size_t i = first; i < end; ++i) {
-                        const auto& candidate = m_worn[i].model->key;
-                        const bool duplicateKey =
-                            std::ranges::any_of(outfit, [&](std::size_t prev) {
-                                const auto& existing = m_worn[prev].model->key;
-                                return existing.node_id == candidate.node_id &&
-                                       existing.primitive_index == candidate.primitive_index;
-                            });
-                        if (!duplicateKey)
-                            outfit.push_back(i);
-                    }
-                    if (list->draws.size() + outfit.size() > kDrawLimit)
-                        break;
-                    seenBodies.push_back(body);
-                    const auto id = "worn_" + std::to_string(body);
-                    for (const std::size_t idx : outfit) {
-                        m_admittedWorn.push_back(idx);
-                        list->draws.emplace_back(*m_worn[idx].model).key.instance_id = id;
-                    }
-                }
-                first = end;
-            }
-        }
-        m_world = std::move(world);
-        m_list = std::move(list);
-    }
-    Move();
-    return m_list;
-}
-
-void HeldDraws::Move() {
-    std::size_t next = m_first;
-    for (const std::size_t index : m_admittedHeld) {
-        const auto& item = m_items[index];
+void HeldDraws::Admit(std::size_t capacity) {
+    m_admitted.clear();
+    m_seen.clear();
+    for (const auto& item : m_items) {
+        if (!item.model || item.model->draws.empty() ||
+            std::ranges::find(m_seen, item.id) != m_seen.end())
+            continue;
+        m_seen.push_back(item.id);
+        const auto first = m_admitted.size();
+        if (item.model->draws.size() > capacity - first)
+            return;
         const double c = std::cos(item.yaw), s = std::sin(item.yaw);
         glm::dmat4 placement(1.0);
         placement[0] = {c, 0.0, -s, 0.0};
         placement[2] = {s, 0.0, c, 0.0};
         placement[3] = glm::dvec4(item.position - glm::dmat3(placement) * item.pivot, 1.0);
-        const double lift = item.position.y - item.pivot.y;
-        for (const auto& source : item.model->draws)
-            Place(m_list->draws[next++], source, placement, lift);
+        for (const auto& source : item.model->draws) {
+            auto& part = m_admitted.emplace_back();
+            part.binding = {false, item.id, Source(item.model, &source)};
+            part.cast_shadow = source.cast_shadow;
+            part.shadow_only = source.shadow_only;
+            if (!part.Place(placement)) {
+                m_admitted.resize(first);
+                break;
+            }
+        }
     }
-    for (const std::size_t index : m_admittedWorn) {
-        const auto& part = m_worn[index];
-        auto& draw = m_list->draws[next++];
-        Place(draw, *part.model, part.placement, part.placement[3].y);
-        draw.shadow_only = part.shadow_only;
-        draw.cast_shadow = part.cast_shadow;
+
+    // Distance decides admission only. Keep every outfit whole and each node unique.
+    m_seen.clear();
+    for (std::size_t first = 0; first < m_worn.size();) {
+        const auto body = std::get<std::uint64_t>(m_worn[first].binding);
+        std::size_t end = first + 1;
+        while (end < m_worn.size() && std::get<std::uint64_t>(m_worn[end].binding) == body)
+            ++end;
+        if (std::ranges::find(m_seen, body) == m_seen.end()) {
+            m_seen.push_back(body);
+            const auto start = m_admitted.size();
+            for (std::size_t i = first; i < end; ++i) {
+                const auto& key = std::get<Source>(m_worn[i].binding)->key;
+                const auto outfit = std::span(m_admitted).subspan(start);
+                const bool duplicate = std::ranges::any_of(outfit, [&](const Part& part) {
+                    const auto& other = std::get<Source>(part.binding)->key;
+                    return key.node_id == other.node_id &&
+                           key.primitive_index == other.primitive_index;
+                });
+                if (!duplicate)
+                    m_admitted.push_back(m_worn[i]);
+            }
+            if (m_admitted.size() > capacity) {
+                m_admitted.resize(start);
+                return;
+            }
+        }
+        first = end;
     }
+}
+
+HeldDraws::Draws HeldDraws::AddTo(Draws world) {
+    const auto count = world ? world->draws.size() : 0;
+    if (count > kDrawLimit) {
+        if (m_list && m_world == world)
+            return m_list;
+        // World placements are contiguous. Back up to the start of the first one that
+        // didn't fit. Never submit its leading primitives or copy the rejected tail.
+        auto end = kDrawLimit;
+        const auto& rejected = world->draws[end].key.instance_id;
+        while (end && world->draws[end - 1].key.instance_id == rejected)
+            --end;
+        auto capped = std::make_shared<StaticDrawSnapshot>();
+        capped->draws.assign(world->draws.begin(), world->draws.begin() + end);
+        capped->revision = ++m_revision;
+        m_world = std::move(world);
+        m_list = std::move(capped);
+        m_slots.clear();
+        m_admitted.clear();
+        return m_list;
+    }
+
+    Admit(kDrawLimit - count);
+    if (m_admitted.empty()) {
+        m_world.reset();
+        m_list.reset();
+        m_slots.clear();
+        return world;
+    }
+
+    // Reuse the original output slots even when the hands or distance order change.
+    bool reuse = m_list && m_world == world && m_slots.size() == m_admitted.size();
+    if (reuse) {
+        for (auto& part : m_admitted) {
+            const auto found = m_slots.find(part.binding);
+            if (found == m_slots.end()) {
+                reuse = false;
+                break;
+            }
+            part.slot = found->second;
+        }
+    }
+    if (!reuse) {
+        auto list = std::make_shared<StaticDrawSnapshot>();
+        list->draws.reserve(count + m_admitted.size());
+        if (world)
+            list->draws = world->draws;
+        list->revision = ++m_revision;
+        list->equipment_count = m_admitted.size();
+        m_slots.clear();
+        for (auto& part : m_admitted) {
+            const auto& [worn, id, source] = part.binding;
+            part.slot = list->draws.size();
+            m_slots.emplace(part.binding, part.slot);
+            auto& draw = list->draws.emplace_back(*source);
+            draw.key.instance_id = (worn ? "worn_" : "held_") + std::to_string(id);
+        }
+        m_world = std::move(world);
+        m_list = std::move(list);
+    }
+    for (const auto& part : m_admitted)
+        part.Write(m_list->draws[part.slot]);
+    return m_list;
 }
 
 void HeldDraws::Clear() {
@@ -356,9 +355,9 @@ void HeldDraws::Clear() {
     m_models.clear();
     m_items.clear();
     m_worn.clear();
-    m_wornCount = 0;
-    m_admittedHeld.clear();
-    m_admittedWorn.clear();
+    m_slots.clear();
+    m_admitted.clear();
+    m_seen.clear();
     m_world.reset();
     m_list.reset();
 }

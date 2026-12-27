@@ -393,6 +393,7 @@ private:
     };
     // The meshes and images of one static scene, for the pass that owns the identity.
     struct StaticSet;
+    StaticSet& static_set(StaticResources& resources);
     // What one DecalBoxDraw keeps on OpenGL.
     struct DecalSet;
     using Views = std::vector<Ref<Diligent::ITextureView>>;
@@ -624,6 +625,7 @@ private:
     bool draw_shadow(const ShadowDraw&) override;
     bool draw_local_shadow(const LocalShadowDraw&) override;
     bool draw_static(const StaticBatch&) override;
+    void prepare_static_casters(StaticResources&, std::span<const StaticCasterGroup>) override;
     bool draw_static_casters(const StaticCasterBatch&) override;
     FoliageResult draw_foliage(const FoliageDraw&) override;
     bool draw_scene(const SceneDraw&) override;

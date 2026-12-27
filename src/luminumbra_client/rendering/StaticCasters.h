@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <iterator>
 #include <limits>
 #include <luminumbra/rendering/StaticScene.h>
 #include <memory>
@@ -30,6 +31,7 @@ struct StaticCasterBudget {
 struct StaticCasterScratch {
     std::vector<std::pair<double, std::size_t>> nearest;
     std::vector<std::vector<glm::mat4>> model_pool;
+    std::size_t equipment_groups = 0;
 };
 
 // Reclaims existing per-group model buffers into `scratch` without shrinking capacity.
@@ -44,9 +46,22 @@ inline void RecycleStaticCasters(std::vector<StaticCasterGroup>& groups,
     groups.clear();
 }
 
-// The nearest opaque and cutout draws, in distance order, reusing caller-owned buffers.
-// Selection stops at the first draw over the budget, so a far draw never replaces a nearer one.
-// Glass tints light in its own pass and casts no solid shadow.
+inline double StaticCasterDistanceSquared(const StaticDraw& draw, const glm::vec3& camera) {
+    if (!draw.cast_shadow || !draw.mesh || !draw.material ||
+        draw.material->alpha_mode == StaticAlphaMode::Blend ||
+        draw.mesh->indices.size() >
+            static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
+        return std::numeric_limits<double>::infinity();
+    const auto& bounds = draw.world_bounds;
+    const auto gap = [&](std::size_t axis, double eye) {
+        return (std::max)({bounds.minimum[axis] - eye, eye - bounds.maximum[axis], 0.0});
+    };
+    const double x = gap(0, camera.x), z = gap(2, camera.z);
+    return x * x + z * z;
+}
+
+// Give nearby equipment first claim on the reserved slots, then fill the remaining
+// budget with the nearest solid world placements. Glass casts no solid shadow.
 inline void SelectStaticCasters(const StaticDrawSnapshot& snapshot,
                                 const glm::vec3& camera,
                                 const StaticCasterBudget& budget,
@@ -54,26 +69,24 @@ inline void SelectStaticCasters(const StaticDrawSnapshot& snapshot,
                                 std::vector<StaticCasterGroup>& groups) {
     RecycleStaticCasters(groups, scratch, (std::max)(budget.groups, std::size_t{256}));
     scratch.nearest.clear();
+    scratch.equipment_groups = 0;
     if (budget.instances == 0 || budget.groups == 0)
         return;
     const double reach = static_cast<double>(budget.distance) * budget.distance;
+    const auto first =
+        snapshot.draws.size() - (std::min)(snapshot.equipment_count, snapshot.draws.size());
     for (std::size_t i = 0; i < snapshot.draws.size(); ++i) {
-        const auto& draw = snapshot.draws[i];
-        if (!draw.cast_shadow || !draw.mesh || !draw.material ||
-            draw.material->alpha_mode == StaticAlphaMode::Blend ||
-            draw.mesh->indices.size() >
-                static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
-            continue;
-        const auto& bounds = draw.world_bounds;
-        const auto gap = [&](std::size_t axis, double eye) {
-            return (std::max)({bounds.minimum[axis] - eye, eye - bounds.maximum[axis], 0.0});
-        };
-        const double x = gap(0, camera.x), z = gap(2, camera.z);
-        const double distance = x * x + z * z;
+        const double distance = StaticCasterDistanceSquared(snapshot.draws[i], camera);
         if (distance <= reach)
             scratch.nearest.emplace_back(distance, i);
     }
-    std::ranges::sort(scratch.nearest);
+    const auto count = (std::min)(budget.instances, scratch.nearest.size());
+    std::ranges::partial_sort(
+        scratch.nearest, scratch.nearest.begin() + count, [first](const auto& a, const auto& b) {
+            if ((a.second >= first) != (b.second >= first))
+                return a.second >= first;
+            return a < b;
+        });
     std::size_t selected = 0;
     for (const auto& [distance, index] : scratch.nearest) {
         if (selected == budget.instances)
@@ -102,6 +115,8 @@ inline void SelectStaticCasters(const StaticDrawSnapshot& snapshot,
         for (int i = 0; i < 16; ++i)
             model[i / 4][i % 4] = static_cast<float>(draw.model[static_cast<std::size_t>(i)]);
         group->models.push_back(model);
+        if (index >= first)
+            scratch.equipment_groups = groups.size();
         ++selected;
     }
 }
