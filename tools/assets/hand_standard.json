@@ -1,0 +1,81 @@
+{
+ "schema": "luminumbra.hand_standard.v1",
+ "source": "Owner's shared hand standard of 27 Dec 2026 (issue #3053). Owner numbers: palm tolerance 10 %, round grips 22-45 mm, flat parts 3-12 mm, control reach 55-75 mm. Measured from the accepted Sen, Ilo and dipsnout hands (identical): grip point offset from the wrist and palm width 65.6 mm. Proposed by the checker, not by the owner: grip position tolerance 5 mm, direction tolerance 5 degrees, hold_wrap_fraction (the holders must reach this fraction of the widest round grip's circumference), item.* (section window and flat/round split), and the follower names hold_f1_1..3.",
+ "joints": {
+  "forearm": "forearm_{side}",
+  "wrist": "hand_{side}",
+  "grip": "grip_{side}"
+ },
+ "joint_roles": {
+  "forearm": "The grip point and palm are measured against the forearm.",
+  "wrist": "The wrist is where the palm starts.",
+  "grip": "grip_r and grip_l are where every tool is held."
+ },
+ "groups": {
+  "thumb": {
+   "role": "The thumb side closes against the others."
+  },
+  "pointer": {
+   "role": "The pointer moves alone: buttons, triggers, latches, a pulled pin."
+  },
+  "hold": {
+   "role": "The holders stay closed around the grip while the pointer moves. Two groups are not enough."
+  }
+ },
+ "legacy_names": {
+  "main": {
+   "pointer": "index",
+   "hold": "middle"
+  },
+  "followers": {
+   "hold": [
+    "ring"
+   ]
+  }
+ },
+ "grip_point": {
+  "offset_from_wrist_mm": [
+   28.3,
+   -91.7,
+   7.2
+  ],
+  "rotation_in_forearm": [
+   1,
+   0,
+   0,
+   0,
+   1,
+   0,
+   0,
+   0,
+   1
+  ],
+  "position_tolerance_mm": 5,
+  "direction_tolerance_deg": 5
+ },
+ "palm": {
+  "width_mm": 65.6,
+  "tolerance": 0.1
+ },
+ "round_grip_mm": [
+  22,
+  45
+ ],
+ "flat_part_mm": [
+  3,
+  12
+ ],
+ "control_reach_mm": [
+  55,
+  75
+ ],
+ "hold_wrap_fraction": 0.5,
+ "item": {
+  "axis_radius_mm": 120,
+  "section_radius_mm": 50,
+  "flat_ratio": 1.5,
+  "ignore_prefixes": [
+   "Reference"
+  ]
+ }
+}
