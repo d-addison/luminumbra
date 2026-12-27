@@ -214,7 +214,7 @@ void KitBrowserPanel::BeginFrame(
     }
     if (!visible && !capture && browser.Active())
         Stop();
-    if (!browser.Active() && !placed) {
+    if (!browser.Active()) {
         Restore(renderer);
     }
     if (sceneCapture && !capture) {
@@ -241,53 +241,55 @@ bool KitBrowserPanel::Submit(Rendering::RenderPipeline& renderer,
             LUMINUMBRA_CORE_WARN("World kit parts are hidden: the viewport exceeds 4096 per axis.");
         world.reset();
     }
-    if (!browser.Active() && !ground.HasParts()) {
-        Restore(renderer);
-        const bool shown = world != nullptr;
-        if (held && width <= 4096 && height <= 4096)
-            world = held->AddTo(std::move(world));
-        renderer.set_authored_static_draws(std::move(world));
-        return shown;
-    }
     const bool shown = world != nullptr;
-    try {
-        if (width == 0 || height == 0 || width > 4096 || height > 4096)
-            throw std::invalid_argument("Static preview requires a viewport up to 4096 per axis.");
-        const glm::dmat4 view = camera.GetViewMatrix();
-        const auto frame =
-            browser.Active() ? browser.Frame(glm::inverse(view), yaw, finish) : KitPreview{};
-        const auto placed = ground.Select(renderer.lod_view(camera), camera.Position);
-        auto draws = combined.Join(std::move(world), previewed.Join(placed, frame.draws));
-        // Preview failures must be reported before the gameplay compositor caps the world.
-        if (draws && draws->draws.size() > HeldDraws::kDrawLimit)
-            throw std::invalid_argument("Kit draws exceed the static draw budget.");
-        if (held)
-            draws = held->AddTo(std::move(draws));
-        // The browser inspects the authored image at native resolution without TAAU.
-        if (!attached) {
-            previousScale = renderer.render_scale();
-            previousTaau = renderer.taau_enabled();
-            attached = true;
+    const bool fits = width <= 4096 && height <= 4096;
+    const auto placed = [&]() -> HeldDraws::Draws {
+        if (!fits || !ground.HasParts())
+            return {};
+        return ground.Select(renderer.lod_view(camera), camera.Position);
+    };
+    if (browser.Active()) {
+        try {
+            if (!width || !height || !fits)
+                throw std::invalid_argument(
+                    "Static preview requires a viewport up to 4096 per axis.");
+            const glm::dmat4 view = camera.GetViewMatrix();
+            const auto frame = browser.Frame(glm::inverse(view), yaw, finish);
+            if (frame.draws && !frame.draws->draws.empty()) {
+                auto draws = composition.Compose(world, placed(), frame.draws, held);
+                // Inspect the authored image at native resolution without TAAU.
+                if (!attached) {
+                    previousScale = renderer.render_scale();
+                    previousTaau = renderer.taau_enabled();
+                    attached = true;
+                }
+                renderer.set_taau_enabled(false);
+                if (renderer.render_scale() != 1)
+                    renderer.set_render_scale(1);
+                if (renderer.render_scale() != 1)
+                    throw std::runtime_error("Native resolution unavailable for kit preview.");
+                renderer.set_authored_static_draws(std::move(draws));
+                if (overlay && !capture) {
+                    const auto projection = camera.GetProjectionMatrix(
+                        static_cast<int>(width), static_cast<int>(height));
+                    DrawBounds(frame, glm::dmat4(projection) * view);
+                }
+                return shown;
+            }
+        } catch (const std::exception& error) {
+            Stop();
+            Restore(renderer);
+            if (capture)
+                throw;
+            message = error.what();
         }
-        renderer.set_taau_enabled(false);
-        if (renderer.render_scale() != 1)
-            renderer.set_render_scale(1);
-        if (renderer.render_scale() != 1)
-            throw std::runtime_error("Native resolution unavailable for kit preview.");
-        renderer.set_authored_static_draws(std::move(draws));
-        if (frame.draws && overlay && !capture)
-            DrawBounds(frame,
-                       glm::dmat4(camera.GetProjectionMatrix(static_cast<int>(width),
-                                                             static_cast<int>(height))) *
-                           view);
-    } catch (const std::exception& error) {
-        Stop();
-        Restore(renderer);
-        if (capture)
-            throw;
-        message = error.what();
-        return false;
     }
+
+    // Even on preview refusal, install this frame's complete gameplay placements.
+    Restore(renderer);
+    if (fits)
+        world = composition.Compose(std::move(world), placed(), {}, held);
+    renderer.set_authored_static_draws(std::move(world));
     return shown;
 }
 } // namespace Luminumbra::Client::App

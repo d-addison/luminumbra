@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -70,7 +71,7 @@ inline constexpr float kClipBlendSeconds = 0.25f;
 
 // Client-only drawing state of one animal.
 struct WildlifeMotion {
-    const WildlifeLook* look = nullptr;
+    std::shared_ptr<const WildlifeLook> look;
     Vec3 last_position{0.0f}; // simulated position seen last frame
     Vec3 drawn_position{0.0f};
     Vec2 velocity{0.0f}; // smoothed x/z velocity

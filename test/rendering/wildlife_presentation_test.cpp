@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -400,6 +401,20 @@ TEST_F(WildlifePresentation, EverySpeciesStandsOnTheGroundWithItsOwnBuild) {
             EXPECT_GT(glm::distance(builds[a].tint, builds[b].tint), 0.08f)
                 << builds[a].id << " and " << builds[b].id << " have the same colour";
         }
+}
+
+TEST_F(WildlifePresentation, AnAttachedModelKeepsItsRigAndClipsAcrossLibraryReplacement) {
+    const auto entity = AddDressed();
+    const auto& player = registry.get<AnimationPlayerComponent>(entity);
+    std::weak_ptr<const luminumbra::animation::Skeleton> bound = player.skeleton_owner;
+    library = WildlifeLibrary{};
+    ASSERT_FALSE(bound.expired());
+    EXPECT_EQ(UpdateWildlifePresentation(registry, kFrame), 1u);
+    ASSERT_EQ(player.skeleton, bound.lock().get());
+    EXPECT_FALSE(player.palette.empty());
+    EXPECT_EQ(player.palette.size(), 16u * player.skeleton->joints.size());
+    registry.destroy(entity);
+    EXPECT_TRUE(bound.expired());
 }
 
 TEST_F(WildlifePresentation, PicksTheClipFromSpeedAndBlendsBetweenThem) {

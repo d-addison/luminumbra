@@ -1070,6 +1070,35 @@ TEST(CharacterPreviewTest, AnInstalledModelStandsOnThePageAndAMissingOneLeavesTh
     EXPECT_EQ(Figures(preview), 0u);
 }
 
+TEST(CharacterPreviewTest, ReloadKeepsTheDisplayedSkeletonUntilThePreviewChanges) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    CharacterModels models;
+    std::vector<std::string> errors;
+    const luminumbra::game::RaceBodies races;
+    ASSERT_EQ(models.Load(temp.path(), races, errors), 1u);
+    CharacterPreview preview;
+    preview.Bind(&models, &races);
+    preview.Show("tester");
+    ASSERT_TRUE(preview.Showing());
+    using Player = luminumbra::animation::AnimationPlayerComponent;
+    const auto& scene = preview.scene();
+    const auto entity = *scene.view<const Player>().begin();
+    std::weak_ptr<const luminumbra::animation::Skeleton> old =
+        scene.get<Player>(entity).skeleton_owner;
+    models = CharacterModels{};
+    ASSERT_EQ(models.Load(temp.path(), races, errors), 1u);
+    ASSERT_FALSE(old.expired());
+    EXPECT_EQ(scene.get<Player>(entity).skeleton, old.lock().get());
+    preview.Show("tester");
+    ASSERT_TRUE(preview.Showing());
+    EXPECT_TRUE(old.expired());
+    const auto* current = models.Find("tester", CharacterRole::Visitor);
+    ASSERT_NE(current, nullptr);
+    const auto replacement = *scene.view<const Player>().begin();
+    EXPECT_EQ(scene.get<Player>(replacement).skeleton, &current->skeleton());
+}
+
 TEST(CharacterPreviewTest, TheFigureIsAsTallAsItsRaceAndTheDefaultWhenTheRaceIsUnknown) {
     const TempDir temp;
     InstallTester(temp.path());

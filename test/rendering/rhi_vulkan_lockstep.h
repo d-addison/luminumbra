@@ -890,7 +890,8 @@ private:
                                      command.caller,
                                      command.snapshot,
                                      command.write_identity,
-                                     stats};
+                                     stats,
+                                     command.prepared};
         bool accepted = false;
         std::exception_ptr refusal;
         try {
@@ -1165,11 +1166,34 @@ private:
                            command.albedo,
                            [&](auto& encoder) { return encoder.draw_casters(command); });
     }
-    void prepare_static_casters(Rhi::StaticResources& resources,
-                                std::span<const StaticCasterGroup> groups) override {
-        on_opengl([&](auto& encoder) { encoder.prepare_static_casters(resources, groups); });
-        const Rhi::DeviceScope scope(*draws);
-        draws->graphics().prepare_static_casters(resources, groups);
+    void prepare_static_casters(const Rhi::StaticPreparation& command) override {
+        begin_command();
+        std::exception_ptr refusal;
+        auto stats = command.stats;
+        try {
+            on_opengl([&](auto& encoder) { encoder.prepare_static_casters(command); });
+        } catch (const std::invalid_argument&) {
+            refusal = std::current_exception();
+        }
+        bool accepted = true;
+        try {
+            const Rhi::DeviceScope scope(*draws);
+            draws->graphics().prepare_static_casters(
+                {command.resources, command.view, command.snapshot, command.pool, stats});
+        } catch (const std::invalid_argument&) {
+            accepted = false;
+        }
+        ++compared_;
+        expect_outcome(accepted, !refusal);
+        if (refusal)
+            std::rethrow_exception(refusal);
+        EXPECT_EQ(stats.uploaded_meshes, command.stats.uploaded_meshes);
+        EXPECT_EQ(stats.uploaded_textures, command.stats.uploaded_textures);
+        EXPECT_EQ(stats.residency.dropped, command.stats.residency.dropped);
+        EXPECT_EQ(stats.residency.bytes, command.stats.residency.bytes);
+        EXPECT_EQ(stats.residency.textures, command.stats.residency.textures);
+        EXPECT_EQ(stats.residency.bias, command.stats.residency.bias);
+        EXPECT_EQ(stats.residency.loading_stopped, command.stats.residency.loading_stopped);
     }
     bool draw_static_casters(const Rhi::StaticCasterBatch& command) override {
         ++static_casters_;

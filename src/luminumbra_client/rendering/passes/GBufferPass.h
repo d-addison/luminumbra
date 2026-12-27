@@ -93,7 +93,8 @@ public:
     void prepare_shadow_casters(const RenderContext& ctx,
                                 entt::registry& registry,
                                 bool impostors,
-                                const StaticDrawSnapshot* authored = nullptr);
+                                const std::shared_ptr<const StaticDrawSnapshot>& authored = {},
+                                const TexturePoolConfig& pool = {});
     void draw_shadow_casters(Shader& caster, const ShadowCasterView& view);
     // Reserve main-view detail before the shadow schedule commits any draws.
     bool prepare_held_items(const RenderContext& ctx, entt::registry& registry);
@@ -156,6 +157,10 @@ public:
     }
     std::size_t shadow_caster_prepared_visits() const noexcept {
         return m_shadowCasterPreparedVisits;
+    }
+    // Draws examined by authored selection, separate from tree BVH visits.
+    std::size_t authored_caster_visits() const noexcept {
+        return m_authoredCasterScratch.candidate_visits;
     }
     // Last cascade submission, including empty/refused submissions; no GL queries.
     const ShadowCasterWork& shadow_caster_work() const noexcept {

@@ -1021,11 +1021,10 @@ namespace {
 class RecordingFigure final : public client::App::PlayerFigure {
 public:
     explicit RecordingFigure(std::string mesh, std::int32_t set, float scale)
-        : m_mesh(std::move(mesh))
+        : PlayerFigure(Rig())
+        , m_mesh(std::move(mesh))
         , m_set(set)
         , m_scale(scale) {
-        m_skeleton.joints.resize(2);
-        m_skeleton.joints[1].parentIndex = 0;
         m_pelvis.joint = 0;
         m_spine.joint = 1;
     }
@@ -1034,9 +1033,6 @@ public:
     }
     std::int32_t textureSet() const override {
         return m_set;
-    }
-    const luminumbra::animation::Skeleton& skeleton() const override {
-        return m_skeleton;
     }
     float scale() const override {
         return m_scale;
@@ -1047,7 +1043,7 @@ public:
               luminumbra::animation::Pose& out) const override {
         last = motion;
         ++play.clip;
-        out = luminumbra::animation::MakeBindPose(m_skeleton);
+        out = luminumbra::animation::MakeBindPose(skeleton());
         out.joints[0].translation[0] = motion.speed;
         out.joints[1].rotation[0] = std::sin(0.5f * motion.pitch);
         out.joints[1].rotation[3] = std::cos(0.5f * motion.pitch);
@@ -1061,7 +1057,12 @@ private:
     std::string m_mesh;
     std::int32_t m_set;
     float m_scale;
-    luminumbra::animation::Skeleton m_skeleton;
+    static luminumbra::animation::Skeleton Rig() {
+        luminumbra::animation::Skeleton rig;
+        rig.joints.resize(2);
+        rig.joints[1].parentIndex = 0;
+        return rig;
+    }
 };
 
 class OneFigure final : public client::App::PlayerFigureSource {
@@ -1922,18 +1923,33 @@ TEST(WornGearTest, StandInTeardownSceneSwapAndReloadNeverUseStalePointers) {
     EXPECT_FALSE(held.AddTo({}));
 
     // Model reload while PlayerFigureSource pointer stays the same, without calling Update() yet.
-    RecordingFigure firstModel("first.lmesh", 0, 1.0f);
-    RecordingFigure secondModel("second.lmesh", 1, 1.1f);
+    using luminumbra::animation::AnimationPlayerComponent;
+    std::optional<RecordingFigure> model;
+    model.emplace("first.lmesh", 0, 1.0f);
     OneFigure reloadable;
-    reloadable.figure = &firstModel;
+    reloadable.figure = &*model;
     players.UseFigures(&reloadable);
     players.Update(scene, roster, kPlayer, 0.0f, step);
     ASSERT_EQ(players.size(), 1u);
-    reloadable.figure = &secondModel;
+    const auto entity = *scene.view<AnimationPlayerComponent>().begin();
+    const auto& animation = scene.get<AnimationPlayerComponent>(entity);
+    std::weak_ptr<const luminumbra::animation::Skeleton> old = model->SkeletonOwner();
+    // Reuse the exact model address. The bound rig still belongs to the scene.
+    model.emplace("second.lmesh", 1, 1.1f);
+    reloadable.figure = &*model;
+    ASSERT_FALSE(old.expired());
+    ASSERT_EQ(animation.skeleton, old.lock().get());
+    std::vector<float> palette;
+    luminumbra::animation::ComputeJointPalette(*animation.skeleton, animation.pose, palette);
+    EXPECT_EQ(palette, animation.palette);
     gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
     EXPECT_FALSE(held.AddTo({})) << "stale cached figure skipped until Update() re-dresses";
     players.Update(scene, roster, kPlayer, 0.0f, step);
     gear.Frame(held, &packs, camera, nullptr, own, &players, scene);
+    EXPECT_TRUE(old.expired());
+    EXPECT_EQ(animation.skeleton, &model->skeleton());
+    EXPECT_EQ(scene.get<Luminumbra::Components::SkinnedMeshComponent>(entity).meshPath,
+              "second.lmesh");
     const auto redressed = held.AddTo({});
     ASSERT_TRUE(redressed);
     EXPECT_EQ(redressed->draws.size(), 4u);

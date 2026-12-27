@@ -264,7 +264,7 @@ void AttachWildlifeModel(entt::registry& registry,
                          const luminumbra::ai::CreatureSpecies& species,
                          const WildlifeLibrary& library,
                          float phase) {
-    const WildlifeLook* look = library.Find(species.species_id());
+    const auto look = library.Share(species.species_id());
     if (!look)
         return; // only without any models: the library holds every registered species
     C::SkinnedMeshComponent mesh;
@@ -280,7 +280,8 @@ void AttachWildlifeModel(entt::registry& registry,
 
     // No clip on the player: the simulation tick must not advance or resample it.
     // UpdateWildlifePresentation writes the pose.
-    registry.emplace<anim::AnimationPlayerComponent>(entity).skeleton = &look->rig->skeleton;
+    auto& player = registry.emplace<anim::AnimationPlayerComponent>(entity);
+    player.BindSkeleton({look->rig, &look->rig->skeleton});
 
     auto& motion = registry.emplace<WildlifeMotion>(entity);
     motion.look = look;
@@ -450,7 +451,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
             glm::distance(transform.position, listener) > Audio::AnimalSounds::kCallRangeM)
             continue;
         const auto* motion = registry.try_get<WildlifeMotion>(entity);
-        const auto* look = motion ? motion->look : library.Find(creature.species_id);
+        const auto* look = motion ? motion->look.get() : library.Find(creature.species_id);
         const auto* kind = species.Find(creature.species_id);
         Audio::AnimalHeard animal{
             .key = static_cast<std::uint64_t>(entt::to_integral(entity)) + 1,

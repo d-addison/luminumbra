@@ -114,7 +114,7 @@ bool PlayerStandIns::Prepare(const std::filesystem::path& directory, std::string
         error = "The figure for other players could not be written.";
         return false;
     }
-    m_skeleton = anim::BuildSkeleton(loaded);
+    m_skeleton = std::make_shared<const anim::Skeleton>(anim::BuildSkeleton(loaded));
     m_mesh = path.string();
     return true;
 }
@@ -194,11 +194,12 @@ void PlayerStandIns::Update(entt::registry& scene,
                     found->before = found->now;
                 found->since_tick = 0.0f;
             }
-            if (figure != found->figure)
+            const auto& bound = scene.get<anim::AnimationPlayerComponent>(found->entity.Get());
+            if (bound.skeleton_owner != (figure ? figure->SkeletonOwner() : m_skeleton))
                 Dress(scene, *found, figure);
         }
         found->seen = true;
-        Draw(scene, *found, (std::max)(0.0f, seconds), tick_seconds);
+        Draw(scene, *found, figure, (std::max)(0.0f, seconds), tick_seconds);
     }
     std::erase_if(m_players, [](const Player& player) { return !player.seen; });
 }
@@ -209,9 +210,8 @@ void PlayerStandIns::Dress(entt::registry& scene,
     auto& mesh = scene.get<Components::SkinnedMeshComponent>(player.entity.Get());
     mesh.meshPath = figure ? figure->mesh() : m_mesh;
     mesh.textureSet = figure ? figure->textureSet() : 0;
-    const auto* skeleton = figure ? &figure->skeleton() : &m_skeleton;
-    scene.get<anim::AnimationPlayerComponent>(player.entity.Get()).skeleton = skeleton;
-    player.figure = figure;
+    auto& animation = scene.get<anim::AnimationPlayerComponent>(player.entity.Get());
+    animation.BindSkeleton(figure ? figure->SkeletonOwner() : m_skeleton);
     player.play = {};
 }
 
@@ -219,22 +219,17 @@ std::optional<FigureTorso> PlayerStandIns::TorsoOf(const entt::registry& scene,
                                                    const Player& player) const {
     if (!player.entity.Matches(scene, player.key))
         return std::nullopt;
-    if (player.figure) {
-        if (!m_figures || m_figures->FigureFor(player.key) != player.figure)
-            return std::nullopt;
-    } else if (m_mesh.empty()) {
-        return std::nullopt;
-    }
+    const auto* figure = m_figures ? m_figures->FigureFor(player.key) : nullptr;
     const auto* transform = scene.try_get<Components::TransformComponent>(player.entity.Get());
     const auto* animation = scene.try_get<anim::AnimationPlayerComponent>(player.entity.Get());
-    if (!transform || !animation)
+    const auto& expected = figure ? figure->SkeletonOwner() : m_skeleton;
+    if (!transform || !animation || !expected || animation->skeleton_owner != expected)
         return std::nullopt;
     const auto rigid =
         glm::translate(glm::mat4(1.0f), transform->position) * glm::mat4_cast(transform->rotation);
-    if (player.figure) {
+    if (figure) {
         const auto model = rigid * glm::scale(glm::mat4(1.0f), transform->scale);
-        return player.figure->Torso(
-            model, animation->palette, player.now.crouched, player.now.flat);
+        return figure->Torso(model, animation->palette, player.now.crouched, player.now.flat);
     }
     // The box has one rigid trunk from the belt up. Lower the mount heights on crouch instead
     // of passing the box's non-uniform Y scale into worn gear so angled parts never shear.
@@ -249,6 +244,7 @@ std::optional<FigureTorso> PlayerStandIns::TorsoOf(const entt::registry& scene,
 
 void PlayerStandIns::Draw(entt::registry& scene,
                           Player& player,
+                          const PlayerFigure* figure,
                           float seconds,
                           float tick_seconds) const {
     const float share =
@@ -260,7 +256,6 @@ void PlayerStandIns::Draw(entt::registry& scene,
     auto& transform = scene.get<Components::TransformComponent>(player.entity.Get());
     transform.position = player.before.feet + step * share;
     transform.rotation = glm::slerp(player.before.turn, now.turn, share);
-    const PlayerFigure* const figure = player.figure;
     const bool crouched = !now.flat && now.crouched;
     transform.scale =
         figure ? glm::vec3(figure->scale()) : glm::vec3(1.0f, crouched ? 0.72f : 1.0f, 1.0f);
@@ -299,14 +294,14 @@ void PlayerStandIns::Draw(entt::registry& scene,
     const float swing = std::sin(player.stride) * kFullSwing * std::min(speed / kSwingSpeed, 1.0f);
 
     auto& box = scene.get<anim::AnimationPlayerComponent>(player.entity.Get());
-    box.pose = anim::MakeBindPose(m_skeleton);
+    box.pose = anim::MakeBindPose(*box.skeleton);
     Pitch(box.pose, kHead, now.flat ? -0.4f * kPi : -now.pitch);
     Pitch(box.pose, kLegA, swing);
     Pitch(box.pose, kLegB, -swing);
     Pitch(box.pose, kArmA, player.gesture_left > 0.0f ? GestureOf(player) : -swing);
     Pitch(box.pose, kArmB, now.arm.value_or(swing));
     player.gesture_left = std::max(0.0f, player.gesture_left - seconds);
-    anim::ComputeJointPalette(m_skeleton, box.pose, box.palette);
+    anim::ComputeJointPalette(*box.skeleton, box.pose, box.palette);
 }
 
 } // namespace Luminumbra::Client::App

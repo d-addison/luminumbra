@@ -4,7 +4,6 @@
 #include "../RenderResourceHandles.h"
 
 #include <memory>
-#include <span>
 
 namespace Luminumbra::Rendering {
 class RenderView;
@@ -14,6 +13,7 @@ struct StaticDraw;
 struct StaticDrawSnapshot;
 struct StaticDrawStats;
 struct StaticCasterGroup;
+struct TexturePoolConfig;
 
 namespace Rhi {
 
@@ -22,12 +22,13 @@ HistoryClass history_class(const StaticDraw& draw);
 
 class StaticResources;
 struct StaticBatch;
+struct StaticPreparation;
 struct StaticCasterBatch;
 struct StaticGlass;
 
 namespace Gl {
 bool draw_static(const StaticBatch&);
-void prepare_static_casters(StaticResources&, std::span<const StaticCasterGroup>);
+void prepare_static_casters(const StaticPreparation&);
 bool draw_static_casters(const StaticCasterBatch&);
 bool valid_static_glass(const StaticGlass&);
 void draw_static_glass(const StaticGlass&, ProgramHandle);
@@ -50,7 +51,7 @@ public:
 private:
     struct Storage;
     friend bool Gl::draw_static(const StaticBatch&);
-    friend void Gl::prepare_static_casters(StaticResources&, std::span<const StaticCasterGroup>);
+    friend void Gl::prepare_static_casters(const StaticPreparation&);
     friend bool Gl::draw_static_casters(const StaticCasterBatch&);
     friend bool Gl::valid_static_glass(const StaticGlass&);
     friend void Gl::draw_static_glass(const StaticGlass&, ProgramHandle);
@@ -91,6 +92,15 @@ private:
     void (*write_)(const void*, const StaticDraw&);
 };
 
+// The same immutable inputs drive first use by a shadow or the camera.
+struct StaticPreparation {
+    StaticResources& resources;
+    const RenderView& view;
+    const std::shared_ptr<const StaticDrawSnapshot>& snapshot;
+    const TexturePoolConfig& pool;
+    StaticDrawStats& stats;
+};
+
 struct StaticBatch {
     static constexpr HistoryClass history_class = HistoryClass::Rigid;
 
@@ -103,6 +113,7 @@ struct StaticBatch {
     const std::shared_ptr<const StaticDrawSnapshot>& snapshot;
     StaticIdentity write_identity;
     StaticDrawStats& stats;
+    bool prepared = false; // Shadow preparation already planned this view and pool.
 };
 
 // One instanced sun-shadow draw. The caller prepares new equipment before the first

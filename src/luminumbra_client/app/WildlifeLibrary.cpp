@@ -471,7 +471,7 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
 
     WildlifeLibrary loaded;
     std::vector<anim::SkinnedMeshAsset> meshes(table.models.size());
-    loaded.m_rigs.resize(table.models.size());
+    std::vector<std::shared_ptr<GaitRig>> rigs(table.models.size());
     std::vector<Json> gaits;
     // Try every file, so one report names everything that is missing. An installed model that
     // cannot be used only costs its species that model.
@@ -491,15 +491,15 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         check(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
         check(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
         if (good) {
-            loaded.m_rigs[i] = {
-                anim::BuildSkeleton(meshes[i]), anim::BuildClip(idle), anim::BuildClip(walk), {}};
+            rigs[i] = std::make_shared<GaitRig>(GaitRig{
+                anim::BuildSkeleton(meshes[i]), anim::BuildClip(idle), anim::BuildClip(walk), {}});
             for (const auto& [name, file] : model.clips) {
                 anim::AnimClipAsset asset;
                 if (!anim::LoadAnimClipAsset((root / file).string(), asset)) {
                     errors.push_back("cannot load " + (root / file).string() + "; leaving it out");
                     continue;
                 }
-                auto& flight = loaded.m_rigs[i].flight;
+                auto& flight = rigs[i]->flight;
                 auto clip = anim::BuildClip(asset);
                 (name == "fold"       ? flight.fold
                  : name == "unfold"   ? flight.unfold
@@ -539,7 +539,7 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
             source.joints.clear();
         }
         WildlifeLook look;
-        look.rig = &loaded.m_rigs[source.model];
+        look.rig = rigs[source.model];
         look.mesh = table.models[source.model].mesh;
         look.texture_set = static_cast<std::int32_t>(source.model);
         look.own_model = own;
@@ -552,7 +552,8 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         look.can_fly = kind.can_fly;
         look.max_bank = kind.max_bank;
         look.max_pitch = kind.max_pitch;
-        loaded.m_looks.emplace(kind.species_id, std::move(look));
+        loaded.m_looks.emplace(kind.species_id,
+                               std::make_shared<const WildlifeLook>(std::move(look)));
     }
     *this = std::move(loaded);
     return !empty();
@@ -560,7 +561,12 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
 
 const WildlifeLook* WildlifeLibrary::Find(std::uint16_t species_id) const {
     const auto found = m_looks.find(species_id);
-    return found == m_looks.end() ? nullptr : &found->second;
+    return found == m_looks.end() ? nullptr : found->second.get();
+}
+
+std::shared_ptr<const WildlifeLook> WildlifeLibrary::Share(std::uint16_t species_id) const {
+    const auto found = m_looks.find(species_id);
+    return found == m_looks.end() ? nullptr : found->second;
 }
 
 } // namespace Luminumbra::Client

@@ -72,7 +72,7 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
                            float seconds,
                            App::FigurePlay& play,
                            anim::Pose& out) const {
-    out = anim::MakeBindPose(m_skeleton);
+    out = anim::MakeBindPose(skeleton());
     const MoveInput input{.speed = motion.speed,
                           .crouched = motion.crouched,
                           .lying = motion.lying,
@@ -109,7 +109,7 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
         const auto& current = m_clips[static_cast<std::size_t>(clip)];
         play.time =
             Wrap(play.time + ClipRate(*move, motion.speed, m_speeds) * seconds, current.duration);
-        out = anim::SamplePose(m_skeleton, current, play.time);
+        out = anim::SamplePose(skeleton(), current, play.time);
         if (play.blend < 1.0f && play.from >= 0 &&
             static_cast<std::size_t>(play.from) < m_clips.size()) {
             const auto& left = m_clips[static_cast<std::size_t>(play.from)];
@@ -118,7 +118,7 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
             play.blend = std::min(1.0f, play.blend + seconds / kBlendSeconds);
             play.from_time = Wrap(play.from_time + rate * seconds, left.duration);
             out = anim::BlendPoses(
-                anim::SamplePose(m_skeleton, left, play.from_time), out, play.blend);
+                anim::SamplePose(skeleton(), left, play.from_time), out, play.blend);
         } else {
             play.blend = 1.0f;
             play.from = -1;
@@ -129,10 +129,10 @@ void CharacterFigure::Pose(const App::FigureMotion& motion,
 }
 
 std::optional<glm::mat4> CharacterFigure::HandFrame(const anim::Pose& pose) const {
-    if (m_hand < 0 || pose.joints.size() != m_skeleton.joints.size())
+    if (m_hand < 0 || pose.joints.size() != skeleton().joints.size())
         return std::nullopt;
     std::vector<float> globals;
-    anim::ComputeGlobalMatrices(m_skeleton, pose, globals);
+    anim::ComputeGlobalMatrices(skeleton(), pose, globals);
     const auto at = static_cast<std::size_t>(m_hand) * 16;
     if (globals.size() < at + 16)
         return std::nullopt;
@@ -311,11 +311,10 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             // The pack is the installer's own, so its manifest is its own reviewed digest: the
             // files are still checked against what the manifest lists.
             const auto kit = App::LoadBodyKit(manifest, luminumbra::body::Sha256Hex(text));
-            auto figure = std::make_unique<CharacterFigure>();
+            auto figure = std::make_unique<CharacterFigure>(anim::BuildSkeleton(*kit.mesh));
             figure->m_race = pack.race;
             figure->m_mesh = MeshOf(manifest, text).string();
             figure->m_scale = pack.scale;
-            figure->m_skeleton = anim::BuildSkeleton(*kit.mesh);
             figure->m_clip_of.fill(-1);
             const auto add = [&](const App::BodyKitClip& listed) {
                 for (int move = 0; move < static_cast<int>(Move::Count); ++move) {
@@ -331,7 +330,7 @@ bool CharacterModels::LoadPack(const fs::path& directory,
             for (const auto& listed : kit.clips)
                 add(listed);
             const auto& geometry = *kit.companion->geometry;
-            ResolveTorsoMounts(figure->m_skeleton,
+            ResolveTorsoMounts(figure->skeleton(),
                                *kit.companion,
                                figure->m_head,
                                figure->m_pelvis,
@@ -342,7 +341,7 @@ bool CharacterModels::LoadPack(const fs::path& directory,
                     continue;
                 for (const auto& binding : kit.companion->visual->bindings) {
                     if (binding.role != socket.role ||
-                        binding.joint >= figure->m_skeleton.joints.size())
+                        binding.joint >= figure->skeleton().joints.size())
                         continue;
                     constexpr float kUnit = 1.0f / static_cast<float>(luminumbra::body::kRigUnit);
                     const auto& at = socket.local.position;

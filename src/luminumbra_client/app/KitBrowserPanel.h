@@ -2,8 +2,8 @@
 
 #include "app/EcotopePreviewPanel.h"
 #include "app/HeldDraws.h"
-#include "app/JoinedDraws.h"
 #include "app/KitBrowser.h"
+#include "app/KitDraws.h"
 #include "app/RegisterDeveloperWidgets.h"
 #include "rendering/ClusterLod.h"
 
@@ -43,7 +43,7 @@ private:
     EcotopePreviewPanel region;
     bool worldPreview = false;
     Rendering::ClusterLod ground;
-    JoinedDraws previewed, combined;
+    KitDraws composition;
     std::string kit, part, message;
     std::size_t level = 0;
     float yaw = 0;

@@ -17,7 +17,6 @@ struct VoxelVertex;
 }
 
 namespace Luminumbra::Rendering {
-struct StaticCasterGroup;
 class FarVolumeGpuDriver;
 class RenderResourceRegistry;
 
@@ -258,6 +257,7 @@ struct WaterDraw;
 struct WaterResult;
 struct StaticBatch;
 class StaticResources;
+struct StaticPreparation;
 struct StaticCasterBatch;
 struct GBufferBegin;
 struct GBufferProgram;
@@ -317,8 +317,7 @@ public:
     [[nodiscard]] virtual bool draw_shadow(const ShadowDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_local_shadow(const LocalShadowDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_static(const StaticBatch& batch) = 0;
-    virtual void prepare_static_casters(StaticResources& resources,
-                                        std::span<const StaticCasterGroup> groups) = 0;
+    virtual void prepare_static_casters(const StaticPreparation& batch) = 0;
     [[nodiscard]] virtual bool draw_static_casters(const StaticCasterBatch& batch) = 0;
     [[nodiscard]] virtual FoliageResult draw_foliage(const FoliageDraw& draw) = 0;
     [[nodiscard]] virtual bool draw_scene(const SceneDraw& draw) = 0;

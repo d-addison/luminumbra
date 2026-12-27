@@ -8256,15 +8256,6 @@ class PassCallerStateContract(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertIn("if (m_local_shadow_light >= 0)", stage)
 
-    def test_kit_preview_reports_overflow_before_gameplay_composition(self):
-        source = read(CLIENT / "app/KitBrowserPanel.cpp")
-        submit = compact(block(source, "bool KitBrowserPanel::Submit("))
-        start = submit.index("auto draws = combined.Join(")
-        compose = submit.index("draws = held->AddTo(")
-        self.assertRegex(submit[start:compose],
-                         r"if \(draws && draws->draws.size\(\) > HeldDraws::kDrawLimit\) "
-                         r"throw std::invalid_argument\(")
-
     def test_equipment_uses_pixel_motion_and_filters_camera_draws_on_both_backends(self):
         vertex = compact(read(ROOT / "res/shaders/static_asset.vert"))
         fragment = compact(read(ROOT / "res/shaders/static_asset.frag"))
@@ -8292,8 +8283,9 @@ class PassCallerStateContract(unittest.TestCase):
         gate = compact(block(stage, "if (m_shadow_pass->tree_casters_enabled() && !m_far_world_paired &&"))
         self.assertIn("if (m_authored_draws && m_authored_draws->equipment_count) "
                       "m_gbuffer_pass->prewarm_world_draws(m_root_path)", gate)
+        self.assertIn("shadow_ctx.render_view = m_authored_view.get()", gate)
         self.assertIn("prepare_shadow_casters(shadow_ctx, *m_frame_prepared.registry, "
-                      "tree_impostor_enabled(), m_authored_draws.get())", gate)
+                      "tree_impostor_enabled(), m_authored_draws, texture_pool_meter().config)", gate)
         self.assertLess(gate.index("prewarm_world_draws("), gate.index("prepare_shadow_casters("))
         self.assertLess(stage.index("prepare_shadow_casters("), stage.index("m_shadow_pass->execute("))
         gbuffer = read(CLIENT / "rendering/passes/GBufferPass.cpp")

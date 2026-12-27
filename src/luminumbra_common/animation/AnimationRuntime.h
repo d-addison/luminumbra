@@ -10,6 +10,8 @@
 // pose-determinism gate asserts a committed checksum in both presets).
 
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "entt/entity/registry.hpp"
@@ -109,6 +111,14 @@ struct AnimationPlayerComponent {
     bool looping = true;
     Pose pose;                  // sampled local pose (output)
     std::vector<float> palette; // 16 floats per joint (output, GPU skinning)
+
+    // A reloadable model can disappear between posing and rendering. Bind the
+    // immutable rig to the component for exactly as long as the renderer reads it.
+    std::shared_ptr<const Skeleton> skeleton_owner{};
+    void BindSkeleton(std::shared_ptr<const Skeleton> rig) {
+        skeleton_owner = std::move(rig);
+        skeleton = skeleton_owner.get();
+    }
 };
 
 // Marks an animation player whose clock and pose belong to the body step. The

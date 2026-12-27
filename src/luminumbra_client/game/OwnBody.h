@@ -59,13 +59,12 @@ public:
         return m_hand;
     }
 
-    // As in Dress, the live `figure` supplies the scale and mounts when it still matches the
-    // figure that produced the current skinning palette; cached raw pointers are never
-    // dereferenced. Without a matching figure, use the rigid stance of the box figure.
+    // Only a figure with the rig that produced this palette can supply the mounts.
+    // Otherwise use the rigid stance of the box figure.
     [[nodiscard]] App::FigureTorso Torso(const glm::mat4& root,
                                          const luminumbra::body::BodyState& state,
                                          const CharacterFigure* figure = nullptr) const {
-        if (figure && figure == m_figure &&
+        if (figure && figure->SkeletonOwner() == m_skeleton &&
             m_palette.size() == 16u * figure->skeleton().joints.size())
             return figure->Torso(glm::scale(root, glm::vec3(figure->scale())),
                                  m_palette,
@@ -80,7 +79,7 @@ public:
                                          const glm::mat4& root,
                                          const luminumbra::body::BodyState& state,
                                          const CharacterFigure* figure) const {
-        if (figure && figure == m_figure && ShownIn(scene, state.key) &&
+        if (figure && figure->SkeletonOwner() == m_skeleton && ShownIn(scene, state.key) &&
             m_palette.size() == 16u * figure->skeleton().joints.size())
             return figure->Torso(glm::scale(root, glm::vec3(figure->scale())),
                                  m_palette,
@@ -151,7 +150,7 @@ private:
 
     App::FigureEntity m_entity;
     luminumbra::body::BodyKey m_key;
-    const CharacterFigure* m_figure = nullptr;
+    std::shared_ptr<const luminumbra::animation::Skeleton> m_skeleton;
     App::FigurePlay m_play;
     luminumbra::animation::Pose m_pose;
     std::vector<float> m_palette;

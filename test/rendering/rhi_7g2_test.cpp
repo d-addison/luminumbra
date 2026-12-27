@@ -1,4 +1,5 @@
 #include "../support/UniqueTempPath.h"
+#include "app/PlayerStandIns.h"
 #include "luminumbra_common/animation/AnimationRuntime.h"
 #include "luminumbra_common/components/CoreComponents.h"
 #include "pass_resource_probe.h"
@@ -15,6 +16,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -214,6 +216,79 @@ struct SkinScene : DeferredScene {
         return pixels;
     }
 };
+
+TEST(GBufferDraw, StandInRendersAfterModelDestructionBeforeTheNextUpdate) {
+    namespace anim = luminumbra::animation;
+    namespace body = luminumbra::body;
+    namespace app = Client::App;
+    struct Model final : app::PlayerFigure {
+        Model(std::string path, const anim::SkinnedMeshAsset& asset)
+            : PlayerFigure(anim::BuildSkeleton(asset))
+            , file(std::move(path)) {}
+        const std::string& mesh() const override {
+            return file;
+        }
+        std::int32_t textureSet() const override {
+            return 0;
+        }
+        float scale() const override {
+            return 1.0f;
+        }
+        void Pose(const app::FigureMotion&,
+                  float,
+                  app::FigurePlay&,
+                  anim::Pose& out) const override {
+            out = anim::MakeBindPose(skeleton());
+        }
+        std::string file;
+    };
+    struct Source final : app::PlayerFigureSource {
+        std::unique_ptr<Model> model;
+        const app::PlayerFigure* FigureFor(const body::BodyKey&) const override {
+            return model.get();
+        }
+    };
+
+    luminumbra_shieldrt::HiddenGlContext context("reload-skin");
+    ASSERT_TRUE(context.ready()) << context.error();
+    TestSupport::MigrationCapture capture(luminumbra_shieldrt::GlString(GL_RENDERER),
+                                          luminumbra_shieldrt::GlString(GL_VERSION));
+    SkinScene scene(capture, false, true);
+    scene.resize(1);
+    scene.select(FarWorldMode::Legacy);
+    scene.entities.clear();
+    anim::SkinnedMeshAsset asset;
+    ASSERT_TRUE(anim::LoadSkinnedMeshAsset(scene.asset.Path().string(), asset));
+    Source source;
+    source.model = std::make_unique<Model>(scene.key, asset);
+    app::PlayerStandIns players;
+    players.UseFigures(&source);
+    body::BodyRegistry roster;
+    body::BodyState state;
+    state.key = {body::BodyKind::Avatar, 2, 1};
+    state.position_mm = {0, -4000, -3000};
+    ASSERT_TRUE(roster.Add(body::BodyEntry(state, {})));
+    constexpr float step = 1.0f / 30.0f;
+    players.Update(scene.entities, roster, {}, 0.0f, step);
+    ASSERT_EQ(players.size(), 1u);
+    const auto actor = *scene.entities.view<Player>().begin();
+    // As in SkinScene, rotate the off-centre mesh onto the camera axis.
+    scene.entities.get<Components::TransformComponent>(actor).rotation =
+        glm::angleAxis(glm::radians(90.f), glm::vec3(0, 0, 1));
+    std::weak_ptr<const anim::Skeleton> old = source.model->SkeletonOwner();
+    source.model = std::make_unique<Model>(scene.key, asset);
+    ASSERT_FALSE(old.expired());
+    ASSERT_EQ(scene.entities.get<Player>(actor).skeleton, old.lock().get());
+    scene.ctx.skinned_textures =
+        RenderProbe::Array(*scene.ctx.registry, "skinned_textures", scene.skin);
+    const auto drawn = scene.pass.execute_external(scene.ctx, scene.entities, scene.input);
+    EXPECT_EQ(drawn.skinned_draws, 1u);
+    EXPECT_EQ(drawn.skinned_indices, 6u);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+    players.Update(scene.entities, roster, {}, 0.0f, step);
+    EXPECT_TRUE(old.expired());
+    EXPECT_EQ(scene.entities.get<Player>(actor).skeleton, &source.model->skeleton());
+}
 
 TEST(RhiMigration, SkinPaletteAndBounds) {
     luminumbra_shieldrt::HiddenGlContext context("gbuffer-skinned");

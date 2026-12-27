@@ -1,6 +1,7 @@
 #include "app/HeldDraws.h"
 #include "app/JoinedDraws.h"
 #include "app/KitBrowser.h"
+#include "app/KitDraws.h"
 #include "app/KitGroundDraws.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/game/KitItemPlacement.h"
@@ -900,6 +901,65 @@ TEST(KitBrowser, ItemsThatLieInTheWorldAreDrawnAfterALoad) {
     items.Clear(); // the next world
     items.Preload(types);
     EXPECT_EQ(listed, 2);
+}
+
+std::shared_ptr<const Rendering::StaticDrawSnapshot> Placement(const char* id, std::size_t count) {
+    auto list = std::make_shared<Rendering::StaticDrawSnapshot>();
+    list->draws.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+        list->draws[i].key = {id, "part", static_cast<std::uint32_t>(i)};
+    return list;
+}
+
+TEST(KitBrowser, GroundOverflowKeepsCompleteGameplayPlacements) {
+    constexpr auto limit = Client::App::HeldDraws::kDrawLimit;
+    Client::App::KitDraws composition;
+    Client::App::HeldDraws held(nullptr);
+    const auto one = Placement("ground", 1);
+    {
+        const auto world = Placement("world", limit);
+        const auto capped = composition.Compose(world, one, {}, &held);
+        ASSERT_TRUE(capped);
+        ASSERT_EQ(capped->draws.size(), limit);
+        EXPECT_EQ(capped->draws.back().key, world->draws.back().key);
+        EXPECT_EQ(composition.Compose(world, one, {}, &held), capped);
+    }
+
+    const auto space = Placement("current", limit - 1);
+    const auto pair = Placement("ground", 2);
+    const auto empty = std::make_shared<Rendering::StaticDrawSnapshot>();
+    const auto whole = composition.Compose(space, pair, empty, nullptr);
+    ASSERT_TRUE(whole);
+    ASSERT_EQ(whole->draws.size(), limit - 1);
+    EXPECT_EQ(whole->draws.back().key, space->draws.back().key);
+    const auto exact = composition.Compose(space, one, {}, &held);
+    ASSERT_TRUE(exact);
+    ASSERT_EQ(exact->draws.size(), limit);
+    EXPECT_EQ(exact->draws.back().key, one->draws.front().key);
+}
+
+TEST(KitBrowser, OnlyARealPreviewRefusesDrawOverflow) {
+    KitBrowser browser;
+    Load(browser);
+    browser.Select("salvage-v1", "tin_cup");
+    const auto preview = browser.Frame(glm::dmat4(1), 0, false).draws;
+    ASSERT_TRUE(preview);
+    constexpr auto limit = Client::App::HeldDraws::kDrawLimit;
+    ASSERT_GT(preview->draws.size(), 0u);
+    ASSERT_LT(preview->draws.size(), limit);
+    const auto world = Placement("world", limit - preview->draws.size());
+    const auto ground = Placement("ground", 1);
+    Client::App::KitDraws composition;
+    Client::App::HeldDraws held(nullptr);
+    const auto exact = composition.Compose(world, {}, preview, &held);
+    ASSERT_TRUE(exact);
+    ASSERT_EQ(exact->draws.size(), limit);
+    EXPECT_EQ(exact->draws.back().key, preview->draws.back().key);
+    EXPECT_THROW(composition.Compose(world, ground, preview, &held), std::invalid_argument);
+    const auto gameplay = composition.Compose(world, ground, {}, &held);
+    ASSERT_TRUE(gameplay);
+    ASSERT_EQ(gameplay->draws.size(), world->draws.size() + 1);
+    EXPECT_EQ(gameplay->draws.back().key, ground->draws.front().key);
 }
 
 TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {

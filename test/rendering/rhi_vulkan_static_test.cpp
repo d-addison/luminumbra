@@ -527,6 +527,63 @@ TEST_F(RhiVulkanStatic, MatchesSoilAtTheFootOfAModel) {
     EXPECT_NE(gl_values(scene.albedo()), clean) << "no soil reached the model";
 }
 
+TEST_F(RhiVulkanStatic, RejectedCastersReleaseTheirSourcesAndRetryOnBothDevices) {
+    const auto resident = snapshot({place(pyramid("resident"), material("solid"), at(0))});
+    ASSERT_EQ(render(resident).uploaded_meshes, 1u);
+    const auto prepare = [&](const Snapshot& given) {
+        StaticDrawStats stats;
+        lockstep([&] { stats = pass->PrepareCasters(view(), given, {}); });
+        return stats;
+    };
+    const auto equipment = [](bool bad_mesh, bool bad_image) {
+        auto mesh = pyramid("replacement equipment mesh");
+        auto image = std::make_shared<StaticTexture>();
+        image->identity = "replacement equipment image";
+        image->mips = {{1, 1, {255, 255, 255, 255}}};
+        if (bad_mesh)
+            mesh->indices.front() = static_cast<std::uint32_t>(mesh->vertices.size());
+        if (bad_image)
+            image->mips.front().rgba8.pop_back();
+        auto cut = material("masked");
+        cut->alpha_mode = StaticAlphaMode::Mask;
+        cut->textures.front().texture = image;
+        auto result = std::make_shared<StaticDrawSnapshot>();
+        result->draws.push_back(place(mesh, cut, at(0)));
+        result->equipment_count = 1;
+        return result;
+    };
+    for (const bool bad_mesh : {true, false}) {
+        std::weak_ptr<const StaticMesh> mesh;
+        std::weak_ptr<const StaticTexture> texture;
+        {
+            const auto bad = equipment(bad_mesh, !bad_mesh);
+            mesh = bad->draws.front().mesh;
+            texture = bad->draws.front().material->textures.front().texture;
+            expect_accepted = false;
+            const auto before = compared();
+            EXPECT_THROW(prepare(bad), std::invalid_argument);
+            EXPECT_EQ(compared(), before + 1);
+            expect_accepted = true;
+        }
+        EXPECT_TRUE(mesh.expired());
+        EXPECT_TRUE(texture.expired());
+        clear();
+        const auto kept = render(resident);
+        EXPECT_EQ(kept.uploaded_meshes, 0u);
+        EXPECT_GT(covered(), 0);
+    }
+    const auto retry = equipment(false, false);
+    const auto prepared = prepare(retry);
+    EXPECT_EQ(prepared.uploaded_meshes, 1u);
+    EXPECT_EQ(prepared.uploaded_textures, 1u);
+    clear();
+    const auto camera = render(retry);
+    EXPECT_EQ(camera.uploaded_meshes, 1u);
+    EXPECT_EQ(camera.uploaded_textures, 1u);
+    EXPECT_GT(covered(), 0);
+    EXPECT_EQ(render(retry).uploaded_textures, 0u);
+}
+
 TEST_F(RhiVulkanStatic, RefusesABadModelBeforeDrawingAnything) {
     auto broken = std::make_shared<StaticMaterial>(*material("broken"));
     broken->roughness = 2;

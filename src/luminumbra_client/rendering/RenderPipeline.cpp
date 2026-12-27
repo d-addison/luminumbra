@@ -3817,6 +3817,37 @@ void RenderPipeline::dispatch_stages(const Camera& camera, bool deferred_only_ca
 
     Rhi::FrameStages::begin_frame();
 
+    m_authored_view.reset();
+    if (m_authored_draws && !m_authored_draws->draws.empty()) {
+        RenderViewDescription description;
+        const glm::mat4 view = camera.GetViewMatrix();
+        const glm::mat4 projection =
+            m_frame_far_selection.effective == FarWorldMode::Ladder
+                ? m_frame_prepared.projection
+                : camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
+                                             static_cast<int>(m_screen_height));
+        for (size_t i = 0; i < 16; ++i) {
+            description.view[i] = glm::value_ptr(view)[i];
+            description.projection[i] = glm::value_ptr(projection)[i];
+        }
+        // The validated view culls and measures without jitter. The raster projection
+        // used later matches the other G-buffer writers.
+        description.projection[8] = 0;
+        description.projection[9] = 0;
+        description.width = m_internal_width ? m_internal_width : m_screen_width;
+        description.height = m_internal_height ? m_internal_height : m_screen_height;
+        // Render scale rounds each axis, so match the validated aspect to that extent.
+        const bool own_raster = m_taau_enabled || m_render_scale != 1.0f;
+        if (own_raster)
+            description.projection[0] =
+                description.projection[5] * description.height / description.width;
+        description.near_plane = camera.GetNearPlane();
+        description.far_plane = camera.GetFarPlane();
+        description.revision =
+            1; // Per-frame value; external capture host owns revision publication.
+        m_authored_view = std::make_unique<RenderView>(RenderView::Validate(description));
+    }
+
     // reset the frame-graph stage trace, then record each stage id as it
     // dispatches. This is render_frame's REAL dispatch order -- the golden the declarative
     // RenderGraph (BuildLuminumbraFrameGraph) is gated against (schedule == this trace), so the
@@ -3937,10 +3968,12 @@ void RenderPipeline::execute_stage_shadow(const Camera& camera) {
             m_frame_prepared.registry) {
             if (m_authored_draws && m_authored_draws->equipment_count)
                 m_gbuffer_pass->prewarm_world_draws(m_root_path);
+            shadow_ctx.render_view = m_authored_view.get();
             m_gbuffer_pass->prepare_shadow_casters(shadow_ctx,
                                                    *m_frame_prepared.registry,
                                                    tree_impostor_enabled(),
-                                                   m_authored_draws.get());
+                                                   m_authored_draws,
+                                                   texture_pool_meter().config);
         }
         m_shadow_pass->set_tree_caster_frame(camera.Position,
                                              m_wall_clock_time,
@@ -4192,42 +4225,17 @@ void RenderPipeline::execute_stage_gbuffer(const Camera& camera) {
             gbuffer_input.submitted_live_terrain = &live;
             gbuffer_input.resident_live_terrain = &m_farlod->resident_live_terrain();
         }
-        m_authored_view.reset();
-        if (m_authored_draws && !m_authored_draws->draws.empty()) {
-            RenderViewDescription description;
-            const glm::mat4 view = camera.GetViewMatrix();
-            const glm::mat4 projection =
-                gbuffer_ctx.far_world_ladder
-                    ? gbuffer_ctx.gbuffer_projection
-                    : camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
-                                                 static_cast<int>(m_screen_height));
-            for (size_t i = 0; i < 16; ++i) {
-                description.view[i] = glm::value_ptr(view)[i];
-                description.projection[i] = glm::value_ptr(projection)[i];
-            }
-            // The validated view culls and measures without jitter. The raster projection
-            // below is the one every other G-buffer writer uses.
-            description.projection[8] = 0;
-            description.projection[9] = 0;
-            description.width = gbuffer_ctx.internal_w();
-            description.height = gbuffer_ctx.internal_h();
-            // Render scale rounds each axis, so match the validated aspect to that extent.
+        if (m_authored_view) {
             const bool own_raster = m_taau_enabled || m_render_scale != 1.0f;
-            if (own_raster)
-                description.projection[0] =
-                    description.projection[5] * description.height / description.width;
-            description.near_plane = camera.GetNearPlane();
-            description.far_plane = camera.GetFarPlane();
-            description.revision =
-                1; // Per-frame value; external capture host owns revision publication.
-            m_authored_view = std::make_unique<RenderView>(RenderView::Validate(description));
             gbuffer_input.authored_draws = m_authored_draws;
             gbuffer_input.authored_view = m_authored_view.get();
             gbuffer_input.authored_frustum_cull = true;
             if (own_raster) {
                 const auto jitter = gbuffer_ctx.taau_jitter_ndc;
-                auto raster = projection;
+                auto raster = gbuffer_ctx.gbuffer_projection;
                 if (!gbuffer_ctx.far_world_ladder) {
+                    raster = camera.GetProjectionMatrix(static_cast<int>(m_screen_width),
+                                                        static_cast<int>(m_screen_height));
                     raster[2][0] += jitter.x;
                     raster[2][1] += jitter.y;
                 }

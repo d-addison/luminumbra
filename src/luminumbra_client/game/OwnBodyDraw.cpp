@@ -93,7 +93,7 @@ void OwnBody::Show(entt::registry& scene,
     mesh.meshPath = figure->mesh();
     mesh.textureSet = figure->textureSet();
     auto& player = scene.get<anim::AnimationPlayerComponent>(entity);
-    player.skeleton = &figure->skeleton();
+    player.BindSkeleton(figure->SkeletonOwner());
     player.pose = m_pose;
     player.palette = m_palette;
     scene.patch<Components::TransformComponent>(
@@ -134,7 +134,7 @@ void OwnBody::Forget(Rendering::RenderPipeline& pipeline) {
     m_entity.Retire();
     m_key = {};
     m_hand.reset();
-    m_figure = nullptr;
+    m_skeleton.reset();
     m_palette.clear();
     m_play = {};
 }

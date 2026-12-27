@@ -32,6 +32,7 @@ struct StaticCasterScratch {
     std::vector<std::pair<double, std::size_t>> nearest;
     std::vector<std::vector<glm::mat4>> model_pool;
     std::size_t equipment_groups = 0;
+    std::size_t candidate_visits = 0;
 };
 
 // Reclaims existing per-group model buffers into `scratch` without shrinking capacity.
@@ -44,6 +45,9 @@ inline void RecycleStaticCasters(std::vector<StaticCasterGroup>& groups,
             scratch.model_pool.push_back(std::move(group.models));
     }
     groups.clear();
+    scratch.nearest.clear();
+    scratch.equipment_groups = 0;
+    scratch.candidate_visits = 0;
 }
 
 inline double StaticCasterDistanceSquared(const StaticDraw& draw, const glm::vec3& camera) {
@@ -68,57 +72,57 @@ inline void SelectStaticCasters(const StaticDrawSnapshot& snapshot,
                                 StaticCasterScratch& scratch,
                                 std::vector<StaticCasterGroup>& groups) {
     RecycleStaticCasters(groups, scratch, (std::max)(budget.groups, std::size_t{256}));
-    scratch.nearest.clear();
-    scratch.equipment_groups = 0;
     if (budget.instances == 0 || budget.groups == 0)
         return;
     const double reach = static_cast<double>(budget.distance) * budget.distance;
-    const auto first =
-        snapshot.draws.size() - (std::min)(snapshot.equipment_count, snapshot.draws.size());
-    for (std::size_t i = 0; i < snapshot.draws.size(); ++i) {
-        const double distance = StaticCasterDistanceSquared(snapshot.draws[i], camera);
-        if (distance <= reach)
-            scratch.nearest.emplace_back(distance, i);
-    }
-    const auto count = (std::min)(budget.instances, scratch.nearest.size());
-    std::ranges::partial_sort(
-        scratch.nearest, scratch.nearest.begin() + count, [first](const auto& a, const auto& b) {
-            if ((a.second >= first) != (b.second >= first))
-                return a.second >= first;
-            return a < b;
-        });
-    std::size_t selected = 0;
-    for (const auto& [distance, index] : scratch.nearest) {
-        if (selected == budget.instances)
-            break;
-        const auto& draw = snapshot.draws[index];
-        auto group = std::ranges::find_if(groups, [&](const StaticCasterGroup& item) {
-            return item.mesh == draw.mesh && item.material == draw.material &&
-                   item.reversed == draw.reverse_front_face;
-        });
-        if (group == groups.end()) {
-            if (groups.size() == budget.groups)
-                break;
-            std::vector<glm::mat4> models;
-            if (!scratch.model_pool.empty()) {
-                models = std::move(scratch.model_pool.back());
-                scratch.model_pool.pop_back();
-            }
-            groups.push_back({draw.mesh,
-                              draw.material,
-                              draw.reverse_front_face,
-                              draw.lod_level,
-                              std::move(models)});
-            group = std::prev(groups.end());
+    std::size_t remaining = budget.instances;
+    const auto select = [&](std::size_t begin, std::size_t end) {
+        scratch.nearest.clear();
+        for (auto i = begin; i < end; ++i) {
+            ++scratch.candidate_visits;
+            const double distance = StaticCasterDistanceSquared(snapshot.draws[i], camera);
+            if (distance <= reach)
+                scratch.nearest.emplace_back(distance, i);
         }
-        glm::mat4 model;
-        for (int i = 0; i < 16; ++i)
-            model[i / 4][i % 4] = static_cast<float>(draw.model[static_cast<std::size_t>(i)]);
-        group->models.push_back(model);
-        if (index >= first)
-            scratch.equipment_groups = groups.size();
-        ++selected;
+        const auto count = (std::min)(remaining, scratch.nearest.size());
+        std::ranges::partial_sort(scratch.nearest, scratch.nearest.begin() + count);
+        for (std::size_t candidate = 0; candidate < count; ++candidate) {
+            const auto& draw = snapshot.draws[scratch.nearest[candidate].second];
+            auto group = std::ranges::find_if(groups, [&](const StaticCasterGroup& item) {
+                return item.mesh == draw.mesh && item.material == draw.material &&
+                       item.reversed == draw.reverse_front_face;
+            });
+            if (group == groups.end()) {
+                if (groups.size() == budget.groups)
+                    return;
+                std::vector<glm::mat4> models;
+                if (!scratch.model_pool.empty()) {
+                    models = std::move(scratch.model_pool.back());
+                    scratch.model_pool.pop_back();
+                }
+                groups.push_back({draw.mesh,
+                                  draw.material,
+                                  draw.reverse_front_face,
+                                  draw.lod_level,
+                                  std::move(models)});
+                group = std::prev(groups.end());
+            }
+            glm::mat4 model;
+            for (int i = 0; i < 16; ++i)
+                model[i / 4][i % 4] = static_cast<float>(draw.model[static_cast<std::size_t>(i)]);
+            group->models.push_back(model);
+            --remaining;
+        }
+    };
+
+    const auto size = snapshot.draws.size();
+    const auto first = size - (std::min)(snapshot.equipment_count, size);
+    if (first < size) {
+        select(first, size);
+        scratch.equipment_groups = groups.size();
     }
+    if (remaining && groups.size() < budget.groups && first)
+        select(0, first);
 }
 
 // Convenience wrapper returning a fresh vector of groups.

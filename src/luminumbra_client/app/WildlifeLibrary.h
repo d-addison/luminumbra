@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -123,7 +124,7 @@ inline constexpr std::string_view kSurfaceSound = "surface";
 
 // One species ready to draw.
 struct WildlifeLook {
-    const GaitRig* rig = nullptr;
+    std::shared_ptr<const GaitRig> rig;
     std::string mesh;
     std::int32_t texture_set = 0; // the model's index in the table
     bool own_model = false;       // drawn with the species' own installed model
@@ -157,7 +158,7 @@ struct WildlifeKind {
     float max_pitch = 0.0f; // radians
 };
 
-// Animals keep pointers into the library, so it cannot be copied and must outlive them.
+// Each animal retains its look and rig across library replacement.
 class WildlifeLibrary {
 public:
     WildlifeLibrary() = default;
@@ -178,10 +179,10 @@ public:
         return m_looks.empty();
     }
     const WildlifeLook* Find(std::uint16_t species_id) const;
+    std::shared_ptr<const WildlifeLook> Share(std::uint16_t species_id) const;
 
 private:
-    std::vector<GaitRig> m_rigs;
-    std::unordered_map<std::uint16_t, WildlifeLook> m_looks;
+    std::unordered_map<std::uint16_t, std::shared_ptr<const WildlifeLook>> m_looks;
 };
 
 } // namespace Luminumbra::Client

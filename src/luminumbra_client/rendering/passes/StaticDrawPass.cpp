@@ -12,7 +12,9 @@
 #include "../rhi/StaticDraw.h"
 
 #include <algorithm>
+#include <array>
 #include <glm/gtc/type_ptr.hpp>
+#include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
 #include <stdexcept>
 #include <string_view>
@@ -60,11 +62,28 @@ struct StaticDrawPass::Impl {
     Shader shader;
     Rhi::StaticResources resources;
     std::shared_ptr<const StaticDrawSnapshot> previous;
-    std::vector<const StaticDraw*> previous_keys, keys;
+    // Each published key list lives with its source. Shadows may have admitted
+    // a new snapshot while motion history still describes the previous camera.
+    std::shared_ptr<const StaticDrawSnapshot> staged;
+    StaticDrawStats staged_stats;
+    TexturePoolConfig staged_pool;
+    std::array<std::array<float, 4>, 6> staged_planes{};
+    std::vector<const StaticDraw*> previous_keys, staged_keys, keys;
     ModelDetailStats opaque, blended;
     std::vector<const StaticMesh*> meshes;
     std::vector<const StaticTexture*> textures;
     std::vector<const StaticTextureArray*> libraries;
+
+    // Keep scratch capacity, but no borrowed pointers after an upload or refusal.
+    struct ScratchReset {
+        Impl& pass;
+        ~ScratchReset() {
+            pass.keys.clear();
+            pass.meshes.clear();
+            pass.textures.clear();
+            pass.libraries.clear();
+        }
+    };
 
     // Only the equipment suffix mutates in place. Keep values, not references into it.
     // The snapshot owns stable keys, so a new list can recover slots by draw identity.
@@ -118,11 +137,15 @@ struct StaticDrawPass::Impl {
         return updated;
     }
 
-    std::size_t prepare(const StaticDrawSnapshot& snapshot) {
-        keys.clear();
-        meshes.clear();
-        textures.clear();
-        libraries.clear();
+    std::size_t prepare(const std::shared_ptr<const StaticDrawSnapshot>& source) {
+        Require(source && source->draws.size() <= 65536,
+                "Missing or oversized static draw snapshot");
+        const auto& snapshot = *source;
+        Require(snapshot.equipment_count <= snapshot.draws.size(), "Invalid equipment range");
+        if (source == previous)
+            return 0;
+        if (source == staged)
+            return staged_stats.updated_instances;
         keys.reserve(snapshot.draws.size());
         meshes.reserve(snapshot.draws.size());
         textures.reserve(snapshot.draws.size() * kStaticTextureCount);
@@ -197,13 +220,21 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     Rhi::ScopedDebugGroup group("authored_mesh");
     Require(!temporal_enabled,
             "Static inspection draws have no temporal history; TAAU must be disabled");
-    Require(snapshot && snapshot->draws.size() <= 65536,
-            "Missing or oversized static draw snapshot");
     auto& impl = *m_impl;
+    Impl::ScratchReset reset{impl};
     StaticDrawStats stats;
-    Require(snapshot->equipment_count <= snapshot->draws.size(), "Invalid equipment range");
-    if (impl.previous != snapshot)
-        stats.updated_instances = impl.prepare(*snapshot);
+    stats.updated_instances = impl.prepare(snapshot);
+    const bool staged = impl.staged == snapshot;
+    const auto pool = caller ? caller->texture_pool
+                             : TexturePoolConfig{.budget = std::uint64_t{2048} * kTextureMiB};
+    const bool prepared = staged && impl.staged_planes == view.frustum_planes() &&
+                          impl.staged_pool.budget == pool.budget &&
+                          impl.staged_pool.pinned == pool.pinned &&
+                          impl.staged_pool.small_gpu == pool.small_gpu;
+    if (staged) {
+        stats.uploaded_meshes = impl.staged_stats.uploaded_meshes;
+        stats.uploaded_textures = impl.staged_stats.uploaded_textures;
+    }
     stats.updated_instances += impl.stage_motion(*snapshot, caller);
     // Both submissions identify the same immutable mesh. Forward draws use
     // the diagnostic program already bound by the glass pass.
@@ -309,7 +340,8 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
                                  caller,
                                  snapshot,
                                  Rhi::StaticIdentity(write_deferred),
-                                 stats};
+                                 stats,
+                                 prepared};
     Require(Rhi::current_device().graphics().draw_static(batch), "Invalid static draw bindings");
     if (!caller || !caller->replay) {
         impl.motion.swap(impl.pending);
@@ -322,8 +354,8 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
         };
     }
     if (impl.previous != snapshot) {
+        impl.previous_keys.swap(staged ? impl.staged_keys : impl.keys);
         impl.previous = std::move(snapshot);
-        impl.previous_keys.swap(impl.keys);
         // The encoder submits every primitive of the validated snapshot. Count a
         // placement once per pass even when several nodes share its instance ID.
         impl.opaque = {};
@@ -343,6 +375,8 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
             }
         }
     }
+    impl.staged_keys.clear();
+    impl.staged.reset();
     stats.model_detail = culls ? visible : impl.opaque;
     stats.model_detail.submitted_triangles = stats.indices / 3;
     stats.glass_detail = impl.blended;
@@ -350,10 +384,24 @@ StaticDrawStats StaticDrawPass::Render(const RenderView& view,
     return stats;
 }
 
-void StaticDrawPass::PrepareCasters(const StaticDrawSnapshot& snapshot,
-                                    std::span<const StaticCasterGroup> groups) {
-    if (m_impl->previous.get() != &snapshot && !groups.empty())
-        Rhi::current_device().graphics().prepare_static_casters(m_impl->resources, groups);
+StaticDrawStats StaticDrawPass::PrepareCasters(
+    const RenderView& view,
+    const std::shared_ptr<const StaticDrawSnapshot>& snapshot,
+    const TexturePoolConfig& pool) {
+    auto& impl = *m_impl;
+    Impl::ScratchReset reset{impl};
+    StaticDrawStats stats;
+    stats.updated_instances = impl.prepare(snapshot);
+    if (snapshot == (impl.staged ? impl.staged : impl.previous))
+        return {};
+    Rhi::current_device().graphics().prepare_static_casters(
+        {impl.resources, view, snapshot, pool, stats});
+    impl.staged_keys.swap(impl.keys);
+    impl.staged = snapshot;
+    impl.staged_stats = stats;
+    impl.staged_pool = pool;
+    impl.staged_planes = view.frustum_planes();
+    return stats;
 }
 
 bool StaticDrawPass::DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group) {

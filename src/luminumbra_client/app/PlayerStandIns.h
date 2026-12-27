@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -100,7 +101,6 @@ private:
         bool overhead = false;
         float stride = 0.0f; // radians
         bool seen = false;
-        const PlayerFigure* figure = nullptr; // null: the box figure
         FigurePlay play;
     };
     [[nodiscard]] static float GestureOf(const Player& player);
@@ -108,15 +108,18 @@ private:
                                                      const Player& player) const;
     static Stand Read(const luminumbra::body::BodyState& state,
                       const luminumbra::body::BodyProfile* arms);
-    void Draw(entt::registry& scene, Player& player, float seconds, float tick_seconds) const;
+    void Draw(entt::registry& scene,
+              Player& player,
+              const PlayerFigure* figure,
+              float seconds,
+              float tick_seconds) const;
 
     void Dress(entt::registry& scene, Player& player, const PlayerFigure* figure) const;
 
     const PlayerFigureSource* m_figures = nullptr;
     WallProbe m_wall;
     std::string m_mesh;
-    // The animation players of the figures point at it.
-    luminumbra::animation::Skeleton m_skeleton;
+    std::shared_ptr<const luminumbra::animation::Skeleton> m_skeleton;
     std::vector<Player> m_players;
 };
 

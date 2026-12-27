@@ -87,7 +87,7 @@ public:
     void Advance(float seconds);
 
     [[nodiscard]] bool Showing() const {
-        return m_figure != nullptr;
+        return m_entity != entt::null;
     }
     [[nodiscard]] const std::string& race() const {
         return m_race;
@@ -119,12 +119,12 @@ public:
     }
 
 private:
-    void Place(const glm::vec3& stand, const glm::vec3& flat_front, float seconds);
+    const CharacterFigure* Select(std::string_view race);
+    bool Place(const glm::vec3& stand, const glm::vec3& flat_front, float seconds);
 
     const CharacterModels* m_models = nullptr;
     const luminumbra::game::RaceBodies* m_races = nullptr;
     std::string m_race;
-    const CharacterFigure* m_figure = nullptr;
     entt::registry m_scene;
     entt::entity m_entity = entt::null;
     App::FigurePlay m_play;

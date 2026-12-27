@@ -12,7 +12,6 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <span>
 
 namespace Luminumbra::Rendering {
 class RenderView;
@@ -73,9 +72,11 @@ public:
                            const GBuffer& target,
                            bool temporal_enabled = false,
                            const CallerState* caller = nullptr);
-    // Upload selected equipment before any cascade starts, even on first appearance.
-    void PrepareCasters(const StaticDrawSnapshot& snapshot,
-                        std::span<const StaticCasterGroup> groups);
+    // Admit the camera snapshot before its first cascade. Render includes these
+    // uploads in its frame totals, even if the equipment is hidden from the eye.
+    StaticDrawStats PrepareCasters(const RenderView& view,
+                                   const std::shared_ptr<const StaticDrawSnapshot>& snapshot,
+                                   const TexturePoolConfig& pool);
     // Draws one sun-shadow group with the bound shadow-caster program. False when its mesh or
     // cutout texture is not resident yet; this never uploads either.
     bool DrawCasters(Rhi::ProgramHandle program, const StaticCasterGroup& group);

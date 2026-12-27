@@ -9,8 +9,10 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <memory>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace Luminumbra::Client::App {
 
@@ -72,7 +74,13 @@ public:
     // Where the skinned mesh is, and the texture set it samples.
     [[nodiscard]] virtual const std::string& mesh() const = 0;
     [[nodiscard]] virtual std::int32_t textureSet() const = 0;
-    [[nodiscard]] virtual const luminumbra::animation::Skeleton& skeleton() const = 0;
+    [[nodiscard]] const luminumbra::animation::Skeleton& skeleton() const {
+        return *m_skeleton;
+    }
+    [[nodiscard]] const std::shared_ptr<const luminumbra::animation::Skeleton>&
+    SkeletonOwner() const {
+        return m_skeleton;
+    }
     // The drawn size against the model's own.
     [[nodiscard]] virtual float scale() const = 0;
     // The pose after `seconds` more of this motion.
@@ -91,8 +99,14 @@ public:
     }
 
 protected:
+    explicit PlayerFigure(luminumbra::animation::Skeleton rig)
+        : m_skeleton(std::make_shared<const luminumbra::animation::Skeleton>(std::move(rig))) {}
+
     FigureMount m_pelvis = FigureTorso{}.pelvis;
     FigureMount m_spine = FigureTorso{}.spine;
+
+private:
+    std::shared_ptr<const luminumbra::animation::Skeleton> m_skeleton;
 };
 
 class PlayerFigureSource {

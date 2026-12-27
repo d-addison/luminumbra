@@ -18,7 +18,8 @@ bool CharacterPreview::Draw(Rendering::RenderPipeline& pipeline,
                             int frame_height) {
     if (!Showing() || !PreviewFits(frame_width, frame_height))
         return false;
-    Place(stand, flat_front, seconds);
+    if (!Place(stand, flat_front, seconds))
+        return false;
     const PreviewShot shot = ShootFigure(stand, flat_front, HeightMeters(), frame_height);
     Rendering::Camera camera(shot.eye);
     camera.Yaw = shot.yaw_degrees;

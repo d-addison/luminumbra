@@ -393,6 +393,7 @@ private:
     };
     // The meshes and images of one static scene, for the pass that owns the identity.
     struct StaticSet;
+    struct StaticUploads;
     StaticSet& static_set(StaticResources& resources);
     // What one DecalBoxDraw keeps on OpenGL.
     struct DecalSet;
@@ -570,7 +571,10 @@ private:
     bool select(const Geometry& geometry, const IndirectRange& range, Step& step);
     bool scene_target(const SceneDraw& draw, Step& step);
     bool plan_scene(const SceneDraw& draw, Program& program, Steps& steps);
-    bool plan_static(const StaticBatch& batch, Program& program, Steps& steps);
+    bool plan_static(const StaticBatch& batch,
+                     Program& program,
+                     Steps& steps,
+                     StaticUploads& uploads);
     bool plan_static_casters(const StaticCasterBatch& batch, Program& program, Steps& steps);
     bool plan_static_glass(
         const StaticGlass& glass, Program& program, const Views& views, Step& next, Steps& steps);
@@ -625,7 +629,7 @@ private:
     bool draw_shadow(const ShadowDraw&) override;
     bool draw_local_shadow(const LocalShadowDraw&) override;
     bool draw_static(const StaticBatch&) override;
-    void prepare_static_casters(StaticResources&, std::span<const StaticCasterGroup>) override;
+    void prepare_static_casters(const StaticPreparation&) override;
     bool draw_static_casters(const StaticCasterBatch&) override;
     FoliageResult draw_foliage(const FoliageDraw&) override;
     bool draw_scene(const SceneDraw&) override;

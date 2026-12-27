@@ -65,7 +65,8 @@ struct Trace {
 struct UploadFailure {
     static inline PFNGLTEXIMAGE2DPROC image;
     static inline PFNGLGETERRORPROC error;
-    static inline GLuint texture;
+    static inline GLuint texture, first;
+    static inline bool skip_first;
     static void APIENTRY upload(GLenum target,
                                 GLint level,
                                 GLint format,
@@ -77,12 +78,15 @@ struct UploadFailure {
                                 const void* pixels) {
         image(target, level, format, width, height, border, channels, type, pixels);
         texture = static_cast<GLuint>(value(GL_TEXTURE_BINDING_2D));
+        if (!first)
+            first = texture;
     }
     static GLenum APIENTRY check() {
-        return texture ? GL_OUT_OF_MEMORY : error();
+        return texture && (!skip_first || texture != first) ? GL_OUT_OF_MEMORY : error();
     }
-    UploadFailure() {
-        texture = 0;
+    explicit UploadFailure(bool after_replacement = false) {
+        skip_first = after_replacement;
+        first = texture = 0;
         image = std::exchange(glTexImage2D, upload);
         error = std::exchange(glGetError, check);
     }
@@ -328,6 +332,72 @@ TEST(RhiMigration, StaticRejectsPartialBatch) {
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
 
+TEST(RhiMigration, FailedCasterUploadRetiresNamesAndRestoresResidentBindings) {
+    luminumbra_shieldrt::HiddenGlContext context("caster-rollback");
+    ASSERT_TRUE(context.ready()) << context.error();
+    const auto view = Panels::view(32);
+    RenderResourceRegistry registry;
+    GBuffer target;
+    CreateGBufferTargets(target, registry, 64, 32, true);
+    StaticDrawPass pass(LUMINUMBRA_SOURCE_ROOT);
+    const auto resident = Panels::panels();
+    ASSERT_EQ(pass.Render(view, resident, target).uploaded_meshes, 2u);
+    const auto equipment = [&] {
+        auto result = std::make_shared<StaticDrawSnapshot>();
+        auto& draw = result->draws.emplace_back(resident->draws[1]);
+        result->equipment_count = 1;
+        auto mesh = std::make_shared<StaticMesh>(*draw.mesh);
+        mesh->identity = "new shadow mesh";
+        draw.mesh = mesh;
+        auto material = std::make_shared<StaticMaterial>(*draw.material);
+        auto& binding = material->textures.front();
+        auto image = std::make_shared<StaticTexture>(*binding.texture);
+        image->identity = "new shadow mask";
+        binding.texture = image;
+        binding.sampler.wrap_s = GL_CLAMP_TO_EDGE;
+        draw.material = material;
+        return result;
+    };
+    std::weak_ptr<const StaticMesh> mesh;
+    std::weak_ptr<const StaticTexture> texture;
+    {
+        const auto rejected = equipment();
+        mesh = rejected->draws.front().mesh;
+        texture = rejected->draws.front().material->textures.front().texture;
+        // The resident mask shrinks before the new mask fails. Both temporary
+        // names must retire and the original full mip chain must remain bound.
+        rejected->draws.front().key.instance_id = "equipment";
+        rejected->draws.insert(rejected->draws.begin(), resident->draws[1]);
+        const TexturePoolConfig tight{.budget = 24};
+        UploadFailure failure(true);
+        EXPECT_THROW(pass.PrepareCasters(view, rejected, tight), std::invalid_argument);
+        ASSERT_NE(failure.first, 0u);
+        ASSERT_NE(failure.texture, failure.first);
+        EXPECT_FALSE(glIsTexture(failure.first));
+        EXPECT_FALSE(glIsTexture(failure.texture));
+    }
+    EXPECT_TRUE(mesh.expired());
+    EXPECT_TRUE(texture.expired());
+    auto caller = Rhi::authored_caller(target);
+    caller.texture_pool.small_gpu = true; // Force a fresh plan to expose a stale mip index.
+    const auto kept = pass.Render(view, resident, target, false, &caller);
+    EXPECT_EQ(kept.draws, 4u);
+    EXPECT_EQ(kept.residency.bytes, 16u);
+    EXPECT_EQ(kept.uploaded_meshes, 0u);
+    EXPECT_EQ(kept.uploaded_textures, 0u);
+    const auto retry = equipment();
+    const auto admitted = pass.PrepareCasters(view, retry, {});
+    EXPECT_EQ(admitted.uploaded_meshes, 1u);
+    EXPECT_EQ(admitted.uploaded_textures, 1u);
+    const auto drawn = pass.Render(view, retry, target);
+    EXPECT_EQ(drawn.draws, 1u);
+    EXPECT_EQ(drawn.uploaded_meshes, 1u);
+    EXPECT_EQ(drawn.uploaded_textures, 1u);
+    EXPECT_EQ(pass.Render(view, retry, target).uploaded_textures, 0u);
+    DestroyGBufferTargets(target, registry);
+    EXPECT_EQ(glGetError(), GL_NO_ERROR);
+}
+
 // A world caller resolves over time and skips what the camera cannot see.
 TEST(RhiMigration, StaticDrawsReportCameraMotionAndSkipHiddenPlacements) {
     luminumbra_shieldrt::HiddenGlContext context("authored-temporal");
@@ -481,6 +551,40 @@ TEST(RhiMigration, StaticCastersAreTheNearestSolidDrawsWithinTheBudget) {
     EXPECT_EQ(select(8, 8).size(), 1u) << "glass casts no solid shadow";
 }
 
+TEST(RhiMigration, RejectedCasterSelectionReleasesTheMeshBeforeRetry) {
+    luminumbra_shieldrt::HiddenGlContext context("caster-selection");
+    ASSERT_TRUE(context.ready()) << context.error();
+    GBufferPass pass;
+    pass.prewarm_world_draws(LUMINUMBRA_SOURCE_ROOT);
+    Camera camera(glm::vec3(0));
+    const auto view = Panels::view(32);
+    RenderContext ctx;
+    ctx.camera = &camera;
+    ctx.render_view = &view;
+    entt::registry registry;
+    const auto equipment = [](bool valid) {
+        auto result = std::make_shared<StaticDrawSnapshot>();
+        result->equipment_count = 1;
+        auto& draw = result->draws.emplace_back(Panels::panels()->draws.front());
+        auto mesh = std::make_shared<StaticMesh>(*draw.mesh);
+        if (!valid)
+            mesh->indices.pop_back();
+        draw.mesh = mesh;
+        return result;
+    };
+    std::weak_ptr<const StaticMesh> source;
+    {
+        const auto rejected = equipment(false);
+        source = rejected->draws.front().mesh;
+        EXPECT_THROW(pass.prepare_shadow_casters(ctx, registry, false, rejected),
+                     std::invalid_argument);
+        EXPECT_FALSE(pass.has_authored_casters());
+    }
+    EXPECT_TRUE(source.expired());
+    pass.prepare_shadow_casters(ctx, registry, false, equipment(true));
+    EXPECT_TRUE(pass.has_authored_casters());
+}
+
 TEST(RhiMigration, NearbyEquipmentKeepsCasterCapacityInADenseForest) {
     luminumbra_shieldrt::HiddenGlContext context("forest-gear");
     ASSERT_TRUE(context.ready()) << context.error();
@@ -492,15 +596,42 @@ TEST(RhiMigration, NearbyEquipmentKeepsCasterCapacityInADenseForest) {
     entt::registry registry;
     constexpr auto limit = GBufferPass::kTreeCasterInstanceBudget / kTreeCasterCascades;
     constexpr auto path = "procgen://tree_resident_leaf";
-    auto mesh = std::make_unique<Mesh>();
-    mesh->indexCount = 3;
+    auto mesh = MeshLoader::CreateFromArrays({{{-.5f, -.5f, 0}, {0, 0, 1}, {0, 0}},
+                                              {{.5f, -.5f, 0}, {0, 0, 1}, {1, 0}},
+                                              {{0, .5f, 0}, {0, 0, 1}, {.5f, 1}}},
+                                             {0, 1, 2});
+    ASSERT_TRUE(mesh);
     pass.register_cached_mesh(path, std::move(mesh));
-    auto snapshot = *Panels::panels();
-    snapshot.equipment_count = 1;
-    auto& equipment = snapshot.draws.back();
+    const auto shaders = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "res/shaders";
+    Shader caster((shaders / "shadow_map.vert").string().c_str(),
+                  (shaders / "shadow_map.frag").string().c_str(),
+                  {},
+                  {"LUMIN_SHADOW_CASTER 1"});
+    ASSERT_TRUE(caster.IsValid());
+    pass.init_instanced_static_mesh(LUMINUMBRA_SOURCE_ROOT);
+    GBufferPassInput input;
+    const auto submit = [&] {
+        caster.use();
+        caster.setMat4("u_lightSpaceMatrix", glm::mat4(1));
+        glEnable(GL_RASTERIZER_DISCARD);
+        pass.draw_shadow_casters(caster, {camera.Position, 0, 0, {}, input.static_model_tex});
+        glDisable(GL_RASTERIZER_DISCARD);
+        EXPECT_EQ(glGetError(), GL_NO_ERROR);
+        return pass.shadow_caster_work().submitted_instances;
+    };
+    const auto view = Panels::view(32);
+    ctx.render_view = &view;
+    const auto panels = Panels::panels();
+    auto snapshot = std::make_shared<StaticDrawSnapshot>();
+    snapshot->draws.resize(65536, panels->draws.front());
+    for (std::size_t i = 0; i < snapshot->draws.size(); ++i)
+        snapshot->draws[i].key.primitive_index = static_cast<std::uint32_t>(i);
+    snapshot->draws.back().material = panels->draws.back().material;
+    snapshot->equipment_count = 1;
+    auto& equipment = snapshot->draws.back();
     equipment.shadow_only = true;
     equipment.world_bounds = {{10, 0, 0}, {12, 1, 1}};
-    const auto selected = SelectStaticCasters(snapshot, camera.Position, {40, 1, 1});
+    const auto selected = SelectStaticCasters(*snapshot, camera.Position, {40, 1, 1});
     ASSERT_EQ(selected.size(), 1u);
     EXPECT_EQ(selected.front().material, equipment.material);
     for (const bool distinct : {false, true}) {
@@ -514,14 +645,24 @@ TEST(RhiMigration, NearbyEquipmentKeepsCasterCapacityInADenseForest) {
         }
         const auto budget = distinct ? GBufferPass::kTreeCasterGroupBudget : limit;
         equipment.cast_shadow = true;
-        pass.prepare_shadow_casters(ctx, registry, false, &snapshot);
+        pass.prepare_shadow_casters(ctx, registry, false, snapshot);
         EXPECT_TRUE(pass.has_authored_casters());
         EXPECT_EQ(pass.shadow_caster_positions().size(), budget - 1);
+        EXPECT_EQ(pass.authored_caster_visits(), 1u);
+        EXPECT_EQ(submit(), budget);
         equipment.cast_shadow = false;
-        pass.prepare_shadow_casters(ctx, registry, false, &snapshot);
+        pass.prepare_shadow_casters(ctx, registry, false, snapshot);
         EXPECT_FALSE(pass.has_authored_casters());
         EXPECT_EQ(pass.shadow_caster_positions().size(), budget);
+        EXPECT_EQ(pass.authored_caster_visits(), 0u);
+        EXPECT_EQ(submit(), budget);
     }
+    registry.clear();
+    equipment.cast_shadow = true;
+    pass.prepare_shadow_casters(ctx, registry, false, snapshot);
+    EXPECT_EQ(pass.authored_caster_visits(), snapshot->draws.size());
+    EXPECT_EQ(submit(), limit);
+    pass.destroy_instanced_static_mesh();
 }
 
 TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
@@ -580,7 +721,7 @@ TEST(RhiMigration, StaticCastersDrawResidentPanelsIntoTheNearCascades) {
     EXPECT_FALSE(casts(0, 4));
 
     snapshot->equipment_count = snapshot->draws.size();
-    authored.PrepareCasters(*snapshot, groups);
+    authored.PrepareCasters(Panels::view(32), snapshot, {});
     run();
     EXPECT_EQ(drawn, 3u * kTreeCasterCascades);
     EXPECT_TRUE(casts(0, 4)) << "first shadow precedes the first camera pass";

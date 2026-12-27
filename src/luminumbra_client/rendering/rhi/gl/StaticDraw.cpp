@@ -20,6 +20,7 @@
 #include <luminumbra/rendering/RenderView.h>
 #include <luminumbra/rendering/StaticScene.h>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace Luminumbra::Rendering::Rhi {
@@ -185,6 +186,14 @@ struct GlState {
             glDisable(GL_FRAMEBUFFER_SRGB);
     }
 };
+// A failed name allocation must be consumed before touching a caller binding.
+void require_name(GLuint name) {
+    if (!name) {
+        (void)glGetError();
+        throw std::invalid_argument("Static GPU object allocation failed");
+    }
+}
+
 struct MeshObject : MeshEntry {
     GLuint vao = 0, vbo = 0, ebo = 0, wear_vbo = 0, wind_vbo = 0;
     GLuint caster_vao = 0; // Built when the mesh first casts a shadow.
@@ -214,7 +223,7 @@ struct TextureObject : TextureEntry {
     bool empty() const {
         return !name;
     }
-    void swap_images(TextureObject& other) {
+    void swap_handles(TextureObject& other) {
         std::swap(name, other.name);
     }
 };
@@ -230,7 +239,7 @@ struct LibraryObject : LibraryEntry {
     bool empty() const {
         return !base;
     }
-    void swap_images(LibraryObject& other) {
+    void swap_handles(LibraryObject& other) {
         std::swap(base, other.base);
         std::swap(data, other.data);
     }
@@ -240,6 +249,7 @@ struct LibraryObject : LibraryEntry {
         const auto levels =
             static_cast<GLsizei>(static_cast<unsigned>(std::bit_width(source->edge)) - first);
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
+        require_name(name);
         Gl::label_gl_object(GL_TEXTURE, name, label);
         glTextureStorage3D(name, levels, format, edge, edge, layers);
         if (format == GL_RGBA8) {
@@ -281,6 +291,9 @@ struct LibraryObject : LibraryEntry {
 
 struct SamplerObject : Residency {
     GLuint name = 0;
+    void swap_handles(SamplerObject& other) {
+        std::swap(name, other.name);
+    }
     ~SamplerObject() {
         if (name)
             glDeleteSamplers(1, &name);
@@ -292,16 +305,25 @@ struct GlObjects {
     using Texture = TextureObject;
     using Library = LibraryObject;
     using Sampler = SamplerObject;
+
+    void upload_mesh(Mesh& result) const;
+    void upload_texture(Texture& result) const;
+    void upload_texture(Library& result) const {
+        result.upload();
+    }
+    void upload_sampler(Sampler& target, const StaticSampler& sampler, float bias) const;
 };
 using GlStore = Store<GlObjects>;
 
-void upload_mesh(MeshObject& result) {
+void GlObjects::upload_mesh(MeshObject& result) const {
     const auto& mesh = result.source;
     result.count = static_cast<GLsizei>(mesh->indices.size());
     glGenVertexArrays(1, &result.vao);
+    require_name(result.vao);
     glBindVertexArray(result.vao);
     Gl::label_gl_object(GL_VERTEX_ARRAY, result.vao, "static_draw_pass.result.vao");
     glGenBuffers(1, &result.vbo);
+    require_name(result.vbo);
     glBindBuffer(GL_ARRAY_BUFFER, result.vbo);
     Gl::label_gl_object(GL_BUFFER, result.vbo, "static_draw_pass.result.vbo");
     glBufferData(GL_ARRAY_BUFFER,
@@ -309,6 +331,7 @@ void upload_mesh(MeshObject& result) {
                  mesh->vertices.data(),
                  GL_STATIC_DRAW);
     glGenBuffers(1, &result.ebo);
+    require_name(result.ebo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, result.ebo);
     Gl::label_gl_object(GL_BUFFER, result.ebo, "static_draw_pass.result.ebo");
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
@@ -330,6 +353,7 @@ void upload_mesh(MeshObject& result) {
     if (!mesh->wear.empty()) {
         Require(mesh->wear.size() == mesh->vertices.size(), "Static wear channel size mismatch");
         glGenBuffers(1, &result.wear_vbo);
+        require_name(result.wear_vbo);
         glBindBuffer(GL_ARRAY_BUFFER, result.wear_vbo);
         Gl::label_gl_object(GL_BUFFER, result.wear_vbo, "static_draw_pass.result.wear_vbo");
         glBufferData(GL_ARRAY_BUFFER,
@@ -342,6 +366,7 @@ void upload_mesh(MeshObject& result) {
     }
     if (!mesh->wind.empty()) {
         glGenBuffers(1, &result.wind_vbo);
+        require_name(result.wind_vbo);
         glBindBuffer(GL_ARRAY_BUFFER, result.wind_vbo);
         Gl::label_gl_object(GL_BUFFER, result.wind_vbo, "static_draw_pass.result.wind_vbo");
         glBufferData(GL_ARRAY_BUFFER,
@@ -352,30 +377,32 @@ void upload_mesh(MeshObject& result) {
         glVertexAttribPointer(4, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, nullptr);
         result.has_wind = true;
     }
-    Require(glGetError() == GL_NO_ERROR, "Static mesh GPU allocation/upload failed");
+    Require(result.vao && result.vbo && result.ebo && glGetError() == GL_NO_ERROR,
+            "Static mesh GPU allocation/upload failed");
 }
 
-void upload_texture(TextureObject& result) {
+void GlObjects::upload_texture(TextureObject& result) const {
     const auto& texture = result.source;
     glGenTextures(1, &result.name);
+    require_name(result.name);
     glBindTexture(GL_TEXTURE_2D, result.name);
     Gl::label_gl_object(GL_TEXTURE, result.name, "static_draw_pass.texture");
     Gl::UploadStaticTexture(*texture, result.first);
-    Require(glGetError() == GL_NO_ERROR, "Static texture GPU allocation/upload failed");
+    Require(result.name && glGetError() == GL_NO_ERROR,
+            "Static texture GPU allocation/upload failed");
 }
 
-void upload_sampler(GLuint& result, const StaticSampler& sampler) {
+void GlObjects::upload_sampler(Sampler& target, const StaticSampler& sampler, float bias) const {
+    auto& result = target.name;
     glGenSamplers(1, &result);
+    require_name(result);
     glSamplerParameteri(result, GL_TEXTURE_WRAP_S, static_cast<GLint>(sampler.wrap_s));
     glSamplerParameteri(result, GL_TEXTURE_WRAP_T, static_cast<GLint>(sampler.wrap_t));
     glSamplerParameteri(result, GL_TEXTURE_MIN_FILTER, static_cast<GLint>(sampler.min_filter));
     glSamplerParameteri(result, GL_TEXTURE_MAG_FILTER, static_cast<GLint>(sampler.mag_filter));
 
+    glSamplerParameterf(result, GL_TEXTURE_LOD_BIAS, bias);
     Require(result && glGetError() == GL_NO_ERROR, "Static sampler allocation failed");
-}
-
-void upload_texture(LibraryObject& result) {
-    result.upload();
 }
 
 struct InstanceBuffer {
@@ -392,9 +419,10 @@ struct InstanceBuffer {
 // The four close-up relief tiles, one array layer each.
 GLuint make_grain_tiles() {
     using namespace SurfaceStateModel;
-    GLuint name = 0;
+    TextureObject pending;
+    auto& name = pending.name;
     glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &name);
-    Require(name != 0, "Grain tile allocation failed");
+    require_name(name);
     Gl::label_gl_object(GL_TEXTURE, name, "props.grain");
     glTextureStorage3D(name,
                        std::bit_width(static_cast<unsigned>(kGrainSide)),
@@ -421,7 +449,8 @@ GLuint make_grain_tiles() {
     glTextureParameteri(name, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTextureParameteri(name, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTextureParameteri(name, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    return name;
+    Require(glGetError() == GL_NO_ERROR, "Grain tile upload failed");
+    return std::exchange(name, 0);
 }
 
 void submit(const auto& batch,
@@ -501,6 +530,7 @@ StaticResources::StaticResources(ProgramHandle program)
     GlState state(nullptr);
     auto& white = storage_->white.name;
     glGenTextures(1, &white);
+    require_name(white);
     glBindTexture(GL_TEXTURE_2D, white);
     Gl::label_gl_object(GL_TEXTURE, white, "static_draw_pass.white");
     const std::array<unsigned char, 4> rgba{255, 255, 255, 255};
@@ -521,48 +551,13 @@ bool Gl::draw_static(const StaticBatch& batch) {
         !valid_target(batch, batch.diagnostic))
         return false;
     const auto& draws = batch.snapshot->draws;
-    const bool changed = storage.generation.lock() != batch.snapshot;
-    const bool replay = batch.caller && batch.caller->replay;
-    Require(!replay || !changed, "Replay requires resident static textures");
-    GlStore::UploadTransaction uploads{storage, changed};
-    if (changed)
-        storage.prepare(draws);
-    GlState state(batch.caller);
-    if (changed) {
-        // Finish all fallible uploads before the first indexed submission.
-        for (size_t j = 0; j < storage.prepared.size(); ++j) {
-            const auto& item = storage.prepared[j];
-            if (!item.mesh->vao) {
-                upload_mesh(*item.mesh);
-                ++batch.stats.uploaded_meshes;
-            }
-            if (item.library)
-                continue;
-            for (size_t i = 0; i < item.bindings.size(); ++i) {
-                const auto& binding = item.bindings[i];
-                if (!binding.sampler->name)
-                    upload_sampler(binding.sampler->name, draws[j].material->textures[i].sampler);
-            }
-        }
-    }
     const auto pool = pool_of(batch);
-    auto next = storage.residency;
-    if (!replay && storage.needs_plan(changed, pool)) {
-        next = storage.exchange(batch, changed, pool, [](auto& entry) { upload_texture(entry); });
-        const auto bias = static_cast<float>(next.bias);
-        const bool set_bias =
-            next.bias != storage.residency.bias || changed || batch.stats.uploaded_textures != 0;
-        if (set_bias) {
-            for (const auto& [key, sampler] : storage.samplers)
-                glSamplerParameterf(sampler.name, GL_TEXTURE_LOD_BIAS, bias);
-        }
-        for (const auto& [key, entry] : storage.libraries) {
-            if (!set_bias || (changed && !entry.used))
-                continue;
-            glTextureParameterf(entry.base, GL_TEXTURE_LOD_BIAS, bias);
-            glTextureParameterf(entry.data, GL_TEXTURE_LOD_BIAS, bias);
-        }
-    }
+    GlStore::UploadTransaction uploads{
+        storage, {batch.resources, batch.view, batch.snapshot, pool, batch.stats}};
+    const bool replay = batch.caller && batch.caller->replay;
+    uploads.prepare(replay);
+    GlState state(batch.caller);
+    uploads.upload(GlObjects{}, replay || batch.prepared);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,
                       Gl::Resources::name(batch.target.owner, batch.target.target));
     glEnable(GL_DEPTH_TEST);
@@ -596,10 +591,10 @@ bool Gl::draw_static(const StaticBatch& batch) {
         if (library && library != bound) {
             glActiveTexture(GL_TEXTURE0 + base_unit);
             glBindTexture(GL_TEXTURE_2D_ARRAY, library->base);
-            glBindSampler(base_unit, 0);
+            glBindSampler(base_unit, storage.prepared[i].library_sampler->name);
             glActiveTexture(GL_TEXTURE0 + data_unit);
             glBindTexture(GL_TEXTURE_2D_ARRAY, library->data);
-            glBindSampler(data_unit, 0);
+            glBindSampler(data_unit, storage.prepared[i].library_sampler->name);
             bound = library;
         }
         const auto grain = SelectStaticGrain(
@@ -627,10 +622,7 @@ bool Gl::draw_static(const StaticBatch& batch) {
         batch.stats.indices += draws[i].mesh->indices.size();
     }
     Require(glGetError() == GL_NO_ERROR, "Static production draw failed");
-    storage.residency = next;
-    batch.stats.residency = next;
-    storage.generation = batch.snapshot;
-    uploads.committed = true;
+    uploads.commit();
     if (!storage.blended.empty())
         batch.stats.glass = {batch.resources.storage_,
                              batch.snapshot,
@@ -642,9 +634,11 @@ bool Gl::draw_static(const StaticBatch& batch) {
 namespace {
 // The shadow-caster layout of shadow_map.vert over the buffers of a resident mesh.
 void create_caster_layout(MeshObject& mesh, GLuint instances) {
-    glCreateVertexArrays(1, &mesh.caster_vao);
-    const auto vao = mesh.caster_vao;
-    Gl::label_gl_object(GL_VERTEX_ARRAY, mesh.caster_vao, "static_draw_pass.caster_vao");
+    MeshObject pending;
+    glCreateVertexArrays(1, &pending.caster_vao);
+    require_name(pending.caster_vao);
+    const auto vao = pending.caster_vao;
+    Gl::label_gl_object(GL_VERTEX_ARRAY, vao, "static_draw_pass.caster_vao");
     const auto attribute =
         [vao](GLuint index, GLuint binding, GLint size, GLenum type, GLuint offset) {
             glEnableVertexArrayAttrib(vao, index);
@@ -663,25 +657,17 @@ void create_caster_layout(MeshObject& mesh, GLuint instances) {
         glVertexArrayVertexBuffer(vao, 2, mesh.wind_vbo, 0, 4);
         attribute(8, 2, 4, GL_UNSIGNED_BYTE, 0);
     }
+    Require(vao && glGetError() == GL_NO_ERROR, "Static caster layout allocation failed");
+    mesh.caster_vao = std::exchange(pending.caster_vao, 0);
 }
 } // namespace
 
-void Gl::prepare_static_casters(StaticResources& resources,
-                                std::span<const StaticCasterGroup> groups) {
+void Gl::prepare_static_casters(const StaticPreparation& batch) {
+    GlStore::UploadTransaction uploads{*batch.resources.storage_, batch};
+    uploads.prepare();
     GlState state(nullptr);
-    glActiveTexture(GL_TEXTURE0);
-    resources.storage_->prepare_casters(
-        groups,
-        [](MeshObject& mesh) {
-            if (!mesh.vao)
-                upload_mesh(mesh);
-        },
-        [](TextureObject& texture, SamplerObject& sampler, const StaticSampler& settings) {
-            if (texture.empty())
-                upload_texture(texture);
-            if (!sampler.name)
-                upload_sampler(sampler.name, settings);
-        });
+    uploads.upload(GlObjects{});
+    uploads.commit();
 }
 
 bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
@@ -716,18 +702,24 @@ bool Gl::draw_static_casters(const StaticCasterBatch& batch) {
         set_uniform(batch.program, "u_cutoutAlpha", Value(material.base_color[3]));
         set_uniform(batch.program, "u_cutoutCutoff", Value(material.alpha_cutoff));
     }
-    auto& instances = storage.caster_instances.name;
+    InstanceBuffer pending;
+    auto instances = storage.caster_instances.name;
     if (!instances) {
-        glCreateBuffers(1, &instances);
-        Gl::label_gl_object(GL_BUFFER, instances, "static_draw_pass.caster_vbo");
+        glCreateBuffers(1, &pending.name);
+        require_name(pending.name);
+        Gl::label_gl_object(GL_BUFFER, pending.name, "static_draw_pass.caster_vbo");
+        instances = pending.name;
     }
-    if (!mesh.caster_vao)
-        create_caster_layout(mesh, instances);
-    // A fresh store per draw; an earlier draw may still read the previous one.
+    // A fresh store per draw. An earlier draw may still read the previous one.
     glNamedBufferData(instances,
                       static_cast<GLsizeiptr>(group.models.size() * sizeof(glm::mat4)),
                       group.models.data(),
                       GL_STREAM_DRAW);
+    Require(glGetError() == GL_NO_ERROR, "Static caster instance upload failed");
+    if (!mesh.caster_vao)
+        create_caster_layout(mesh, instances);
+    if (pending.name)
+        storage.caster_instances.name = std::exchange(pending.name, 0);
     set_uniform(batch.program, "u_alphaTest", alpha_test);
     set_uniform(batch.program, "u_albedoLayer", -1);
     set_uniform(batch.program, "u_windStrength", mesh.wind_vbo ? batch.wind : 0.0f);
