@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <stdexcept>
+#include <string>
 
 namespace {
 using namespace Luminumbra::World::Look;
@@ -79,6 +81,45 @@ Grid RiverGrid(float step_m, int gap_every) {
             c.height = 55;
         }
     FillSlopes(g);
+    return g;
+}
+
+// Every cell gets one slope, whatever its heights say: the sampler of a world measures slope on
+// metre differences, so a riser narrower than a cell leaves both of its cells gentle.
+void SetSlopes(Grid& g, float degrees) {
+    for (auto& c : g.cells)
+        c.slope = degrees;
+}
+
+// Lifts a ring around the walker (64 to 96 m out) to `height`, except within `gap_degrees` of due
+// east. A negative gap closes the ring.
+void Ring(Grid& g, float height, float gap_degrees) {
+    for (int z = 0; z < g.side; ++z)
+        for (int x = 0; x < g.side; ++x) {
+            const float dx = static_cast<float>(x - kMid) * 8.f,
+                        dz = static_cast<float>(z - kMid) * 8.f;
+            const float d = std::hypot(dx, dz);
+            const float angle = std::abs(std::atan2(dz, dx)) * 57.29578f;
+            if (d >= 64 && d <= 96 && !(angle < gap_degrees))
+                g.at(x, z).height = height;
+        }
+}
+
+// The cone of ConeAt(75) on land that has also climbed `step` m from column kMid + 30 on.
+Grid ConeBehindARiser(float step) {
+    Grid g = ConeAt(75);
+    for (int z = 0; z < g.side; ++z)
+        for (int x = kMid + 30; x < g.side; ++x)
+            g.at(x, z).height += step;
+    SetSlopes(g, 10.f);
+    return g;
+}
+
+// The cone of ConeAt(75) with a river between two columns that lies between the cell centres.
+Grid ConeBehindANarrowRiver(int ford_rows) {
+    Grid g = ConeAt(75);
+    for (int z = 0; z < g.side; ++z)
+        g.at(kMid + 30, z).water_east = std::abs(z - kMid) >= ford_rows;
     return g;
 }
 
@@ -181,7 +222,22 @@ TEST(TerrainLook, ARiverWithoutAHeadHasNoSource) {
         if (c.wet == Wet::Lake)
             c.wet = Wet::None; // the head is now dry land inside the window
     const Json row = Measure(g, Params{});
-    EXPECT_NE(row["source_kind"].get<std::string>(), "lake");
+    EXPECT_EQ(row["source_kind"].get<std::string>(), "none");
+    EXPECT_FALSE(row["has_source"].get<bool>());
+}
+
+TEST(TerrainLook, ARiverThatMerelyEntersTheWindowHasNoShownSource) {
+    Grid g = MakeGrid();
+    for (int z = 0; z < kSide; ++z) {
+        auto& c = g.at(kMid, z);
+        c.wet = Wet::River;
+        c.level = 60.f - static_cast<float>(z) * 0.4f;
+        c.height = c.level - 1;
+    }
+    FillSlopes(g);
+    const Json row = Measure(g, Params{});
+    EXPECT_EQ(row["source_kind"].get<std::string>(), "edge");
+    EXPECT_FALSE(row["has_source"].get<bool>());
 }
 
 TEST(TerrainLook, LimitsNameEveryMissingMetricAndBoundsBothWays) {
@@ -193,18 +249,193 @@ TEST(TerrainLook, LimitsNameEveryMissingMetricAndBoundsBothWays) {
     EXPECT_EQ(Violations(row, Json{{"nothing", {{"min", 0}}}}).size(), 1u);
 }
 
-TEST(TerrainLook, ShareLimitsNeedEnoughRowsToPass) {
-    const Json limits = {{"limits", {{"a", {{"min", 0}}}}},
-                         {"share_limits", {{"b", {{"min", 1}, {"share", 0.8}}}}}};
+TEST(TerrainLook, SharesCountOnlyLandAndSplitItBySlope) {
+    // Columns 0..31 are cliffs, 32..95 are slopes a body can walk but not calmly, 96.. are calm.
+    // Columns 200..209 are a lake, so land is 247 of 257 columns.
+    Grid g = MakeGrid();
+    for (int z = 0; z < kSide; ++z)
+        for (int x = 0; x < kSide; ++x) {
+            auto& c = g.at(x, z);
+            c.slope = x < 32 ? 60.f : (x < 96 ? 30.f : 10.f);
+            if (x >= 200 && x < 210) {
+                c.wet = Wet::Lake;
+                c.level = 5;
+            }
+        }
+    const Json row = Measure(g, Params{});
+    EXPECT_NEAR(row["steep_share"].get<double>(), 32.0 / 247.0, 1e-9);
+    EXPECT_NEAR(row["calm_share"].get<double>(), 151.0 / 247.0, 1e-9);
+    EXPECT_NEAR(row["walkable_share"].get<double>(), 215.0 / 247.0, 1e-9);
+    EXPECT_NEAR(row["water_share"].get<double>(), 10.0 / 257.0, 1e-9);
+    EXPECT_DOUBLE_EQ(row["river_share"].get<double>(), 0.0);
+
+    const Json limits = {{"walkable_share", {{"min", 0.65}}},
+                         {"calm_share", {{"min", 0.40}}},
+                         {"steep_share", {{"max", 0.25}}}};
+    EXPECT_TRUE(Violations(row, limits).empty());
+    // A grid of cliffs breaks all three.
+    SetSlopes(g, 60.f);
+    EXPECT_EQ(Violations(Measure(g, Params{}), limits).size(), 3u);
+}
+
+TEST(TerrainLook, TowerShareIsTheLandThatRisesOverTheLandmarkRise) {
+    const Grid cone = ConeAt(0);
+    std::size_t high = 0;
+    for (const auto& c : cone.cells)
+        high += c.height >= 100.f; // the lowest ground of the window is 0
+    ASSERT_GT(high, 0u);
+    EXPECT_NEAR(Measure(cone, Params{})["tower_share"].get<double>(),
+                static_cast<double>(high) / static_cast<double>(cone.cells.size()),
+                1e-9);
+    Grid flat = MakeGrid();
+    FillSlopes(flat);
+    EXPECT_DOUBLE_EQ(Measure(flat, Params{})["tower_share"].get<double>(), 0.0);
+}
+
+TEST(TerrainLook, StartRiseSaysWhetherTheWalkerStandsOnATower) {
+    const Json limits = {{"start_rise_m", {{"max", 40}}}};
+    const Json on_top = Measure(ConeAt(0), Params{});
+    EXPECT_NEAR(on_top["start_rise_m"].get<double>(), 150.0, 1e-3);
+    EXPECT_FALSE(Violations(on_top, limits).empty());
+    const Json below = Measure(ConeAt(75), Params{});
+    EXPECT_NEAR(below["start_rise_m"].get<double>(), 0.0, 1e-3);
+    EXPECT_TRUE(Violations(below, limits).empty());
+}
+
+TEST(TerrainLook, SightLinesAreOpenOnlyWhereNothingRisesAboveTheEye) {
+    Grid flat = MakeGrid();
+    FillSlopes(flat);
+    EXPECT_DOUBLE_EQ(Measure(flat, Params{})["sight_open"].get<double>(), 1.0);
+
+    Grid walled = MakeGrid();
+    Ring(walled, 20.f, -1.f);
+    FillSlopes(walled);
+    EXPECT_DOUBLE_EQ(Measure(walled, Params{})["sight_open"].get<double>(), 0.0);
+
+    Grid gap = MakeGrid();
+    Ring(gap, 20.f, 60.f);
+    FillSlopes(gap);
+    const double open = Measure(gap, Params{})["sight_open"].get<double>();
+    EXPECT_GT(open, 0.15) << "the gap to the east is open";
+    EXPECT_LT(open, 0.40) << "the rest of the ring is not";
+}
+
+TEST(TerrainLook, ALandmarkBehindARidgeIsNotSeen) {
+    EXPECT_TRUE(Measure(ConeAt(75), Params{})["landmark_seen"].get<bool>());
+    // The ridge stands 90 m, under the landmark rise, and above the line of sight at 240 m.
+    Grid g = ConeAt(75);
+    for (int z = 0; z < g.side; ++z)
+        for (int x = kMid + 30; x < kMid + 33; ++x)
+            g.at(x, z).height = std::max(g.at(x, z).height, 90.f);
+    FillSlopes(g);
+    const Json row = Measure(g, Params{});
+    EXPECT_FALSE(row["landmark_seen"].get<bool>());
+    EXPECT_FALSE(row["landmark_in_reach"].get<bool>());
+}
+
+TEST(TerrainLook, ReachShareFallsWhenCliffsWallTheWalkerIn) {
+    Grid open = MakeGrid();
+    FillSlopes(open);
+    EXPECT_DOUBLE_EQ(Measure(open, Params{})["reach_share"].get<double>(), 1.0);
+
+    Grid walled = MakeGrid();
+    Ring(walled, 50.f, -1.f);
+    FillSlopes(walled);
+    EXPECT_LT(Measure(walled, Params{})["reach_share"].get<double>(), 0.05);
+
+    // A pass through the wall opens the whole land again.
+    Grid pass = MakeGrid();
+    Ring(pass, 50.f, 40.f);
+    FillSlopes(pass);
+    EXPECT_GT(Measure(pass, Params{})["reach_share"].get<double>(), 0.95);
+}
+
+TEST(TerrainLook, ARiserNarrowerThanACellIsNotWalked) {
+    const double gentle =
+        std::tan(Params{}.walk_degrees * 0.017453293) * 8.0; // 9.5 m over one cell
+    ASSERT_LT(6.0, gentle);
+    ASSERT_GT(14.0, gentle);
+    const Json low = Measure(ConeBehindARiser(6.f), Params{});
+    EXPECT_TRUE(low["landmark_in_reach"].get<bool>());
+    EXPECT_GE(low["reach_share"].get<double>(), 0.99);
+    const Json high = Measure(ConeBehindARiser(14.f), Params{});
+    EXPECT_TRUE(high["landmark_seen"].get<bool>());
+    EXPECT_FALSE(high["landmark_in_reach"].get<bool>());
+    EXPECT_TRUE(high["landmark"].is_null());
+    EXPECT_LT(high["reach_share"].get<double>(), 0.7);
+}
+
+TEST(TerrainLook, ARiverNarrowerThanACellIsNotWalkedAcrossExceptAtAFord) {
+    const Json whole = Measure(ConeBehindANarrowRiver(0), Params{});
+    EXPECT_TRUE(whole["landmark_seen"].get<bool>());
+    EXPECT_FALSE(whole["landmark_in_reach"].get<bool>());
+    EXPECT_LT(whole["reach_share"].get<double>(), 0.7);
+    // Three rows without water are a ford: the walk goes there and across.
+    const Json ford = Measure(ConeBehindANarrowRiver(2), Params{});
+    EXPECT_TRUE(ford["landmark_in_reach"].get<bool>());
+    EXPECT_GE(ford["reach_share"].get<double>(), 0.99);
+}
+
+// Rows of a preset: 6 real spawns and 24 far starts, every metric "b" passing.
+std::vector<Json> PresetRowsOfSixSeeds() {
     std::vector<Json> rows;
-    for (int i = 0; i < 10; ++i)
-        rows.push_back({{"a", 1}, {"b", i < 8 ? 1 : 0}});
-    EXPECT_TRUE(RowsViolate(rows, limits).empty());
-    rows[7]["b"] = 0; // 7 of 10
-    EXPECT_FALSE(RowsViolate(rows, limits).empty());
-    rows[7]["b"] = 1;
-    rows[0]["a"] = -1; // one row breaks a limit that every row must meet
-    EXPECT_FALSE(RowsViolate(rows, limits).empty());
+    for (int seed = 0; seed < 6; ++seed) {
+        rows.push_back({{"start_kind", "spawn"}, {"seed", seed}, {"a", 1}, {"b", 1}});
+        for (int far = 0; far < 4; ++far)
+            rows.push_back({{"start_kind", "far"}, {"seed", seed}, {"a", 1}, {"b", 1}});
+    }
+    return rows;
+}
+
+const Json kRowLimits = {{"limits", {{"a", {{"min", 0}}}}},
+                         {"spawn_limits", {{"b", {{"min", 1}}}}},
+                         {"far_start_limits", {{"b", {{"min", 1}, {"share", 0.8}}}}}};
+
+TEST(TerrainLook, EveryRealSpawnMustPassOnItsOwn) {
+    auto rows = PresetRowsOfSixSeeds();
+    EXPECT_TRUE(RowsViolate(rows, kRowLimits).empty());
+    // One failing spawn of six among thirty rows stays under any share of all rows.
+    rows[5]["b"] = 0; // the spawn of seed 1
+    const auto broken = RowsViolate(rows, kRowLimits);
+    ASSERT_EQ(broken.size(), 1u);
+    EXPECT_NE(broken[0].find("spawn seed 1"), std::string::npos) << broken[0];
+}
+
+TEST(TerrainLook, FarStartsAreOneNamedShareApartFromTheSpawns) {
+    auto rows = PresetRowsOfSixSeeds();
+    // 24 far starts and a share of 0.8: 4 may fail, 5 may not.
+    int failed = 0;
+    for (auto& row : rows) {
+        if (row["start_kind"] == "far" && failed < 4) {
+            row["b"] = 0;
+            ++failed;
+        }
+    }
+    EXPECT_TRUE(RowsViolate(rows, kRowLimits).empty());
+    for (auto& row : rows) {
+        if (row["start_kind"] == "far" && row["b"] == 1) {
+            row["b"] = 0;
+            break;
+        }
+    }
+    const auto broken = RowsViolate(rows, kRowLimits);
+    ASSERT_EQ(broken.size(), 1u);
+    EXPECT_NE(broken[0].find("far start"), std::string::npos) << broken[0];
+}
+
+TEST(TerrainLook, EveryRowMeetsTheLimitsOfAllRowsAndStartsAreNamed) {
+    auto rows = PresetRowsOfSixSeeds();
+    rows[1]["a"] = -1; // a far start breaks a limit that every row must meet
+    EXPECT_EQ(RowsViolate(rows, kRowLimits).size(), 1u);
+    rows[1]["a"] = 1;
+    rows[0].erase("start_kind");
+    EXPECT_FALSE(RowsViolate(rows, kRowLimits).empty());
+    // Without far starts the far limits cannot be met; without a spawn the spawn limits cannot.
+    std::vector<Json> only_spawns, only_far;
+    for (const auto& row : PresetRowsOfSixSeeds())
+        (row["start_kind"] == "spawn" ? only_spawns : only_far).push_back(row);
+    EXPECT_FALSE(RowsViolate(only_spawns, kRowLimits).empty());
+    EXPECT_FALSE(RowsViolate(only_far, kRowLimits).empty());
 }
 
 TEST(TerrainLook, ParamsKeepTheOwnersNumbersUnlessTheFileNamesThem) {
@@ -215,6 +446,11 @@ TEST(TerrainLook, ParamsKeepTheOwnersNumbersUnlessTheFileNamesThem) {
     const Params p = ParamsFrom(Json{{"path_max_m", 700}});
     EXPECT_FLOAT_EQ(p.path_max_m, 700.f);
     EXPECT_FLOAT_EQ(p.path_min_m, 400.f);
+}
+
+TEST(TerrainLook, TheWalkableSlopeIsThePlayersAndNoFileSetsIt) {
+    EXPECT_FLOAT_EQ(Params{}.walk_degrees, Luminumbra::World::kPlayerMaxSlopeDegrees);
+    EXPECT_THROW(ParamsFrom(Json{{"walk_degrees", 70}}), std::invalid_argument);
 }
 
 } // namespace

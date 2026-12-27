@@ -1,10 +1,9 @@
 {
   "schema": "luminumbra.land-look-limits.v1",
-  "note": "Limits of what a walker sees in the land presets, written before the presets were measured with test/diagnostics/LandLook.cpp. A limit is never loosened to make a preset pass: change the preset or the generator.",
+  "note": "Limits of what a walker sees in the land presets, written before the presets were measured with test/diagnostics/LandLook.cpp. A limit is never loosened to make a preset pass: change the preset or the generator. The walkable slope is the player's own (kPlayerMaxSlopeDegrees in code) and is not set here. Every real spawn must meet spawn_limits on its own; the far starts (1.5 km away, invented to widen the sample) are a separate share in far_start_limits.",
   "measure": {
     "rise_window_m": 300,
     "calm_degrees": 15,
-    "walk_degrees": 50,
     "landmark_rise_m": 100,
     "landmark_min_cells": 16,
     "approach_m": 48,
@@ -28,7 +27,14 @@
         "steep_share": {"max": 0.25},
         "water_share": {"min": 0.01, "max": 0.50}
       },
-      "share_limits": {
+      "spawn_limits": {
+        "landmark_in_reach": {"min": 1},
+        "reach_share": {"min": 0.8},
+        "sight_open": {"min": 0.3},
+        "start_rise_m": {"max": 40},
+        "tower_share": {"min": 0.01, "max": 0.20}
+      },
+      "far_start_limits": {
         "landmark_in_reach": {"min": 1, "share": 0.9},
         "reach_share": {"min": 0.8, "share": 0.9},
         "sight_open": {"min": 0.3, "share": 0.9},
@@ -43,7 +49,16 @@
         "calm_share": {"min": 0.40},
         "water_share": {"min": 0.02, "max": 0.50}
       },
-      "share_limits": {
+      "spawn_limits": {
+        "landmark_in_reach": {"min": 1},
+        "reach_share": {"min": 0.8},
+        "falls_on_course": {"min": 3},
+        "course_m": {"min": 600},
+        "course_drop_m": {"min": 28},
+        "river_continuity": {"min": 0.6},
+        "has_source": {"min": 1}
+      },
+      "far_start_limits": {
         "landmark_in_reach": {"min": 1, "share": 0.9},
         "reach_share": {"min": 0.8, "share": 0.9},
         "falls_on_course": {"min": 3, "share": 0.8},

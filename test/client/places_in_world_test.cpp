@@ -140,32 +140,39 @@ TEST(GroundDressing, HabitatDecidesWhatLiesOnTheGround) {
         }
         return found;
     };
-    std::size_t among = 0, open = 0;
-    for (int z = -2; z < 2; ++z) {
-        for (int x = -2; x < 2; ++x) {
+    // Four attempts are free of stones and three need a stone within 10 m. So a shrub that has no
+    // stone near it can only come from the four free attempts: no cell holds more than four of
+    // them, where seven free attempts would put five or more in many cells. The three attempts
+    // that need a stone must still place shrubs, or no cell holds more than four in all.
+    std::size_t most_open = 0, most_all = 0;
+    for (int z = -6; z < 6; ++z) {
+        for (int x = -6; x < 6; ++x) {
             // A shrub is judged against stones of its own and the cells around it.
-            std::vector<glm::vec3> near;
+            std::vector<glm::vec3> stones_near;
             for (int dz = -1; dz <= 1; ++dz) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     const auto around = stones(dressing.cell(
                         7, {ScatterLayer::Dressing, x + dx, z + dz}, Plain(wetland, 0.8f)));
-                    near.insert(near.end(), around.begin(), around.end());
+                    stones_near.insert(stones_near.end(), around.begin(), around.end());
                 }
             }
+            std::size_t open = 0, all = 0;
             for (const auto& p :
                  dressing.cell(7, {ScatterLayer::Dressing, x, z}, Plain(wetland, 0.8f))) {
                 if (p.part < kFirstShrub)
                     continue;
-                const bool close = std::ranges::any_of(near, [&](const glm::vec3& stone) {
+                ++all;
+                open += !std::ranges::any_of(stones_near, [&](const glm::vec3& stone) {
                     return glm::distance(glm::vec2(stone.x, stone.z),
                                          glm::vec2(p.position.x, p.position.z)) <= 10.0f;
                 });
-                ++(close ? among : open);
             }
+            most_open = std::max(most_open, open);
+            most_all = std::max(most_all, all);
         }
     }
-    EXPECT_GT(among, 0u);
-    EXPECT_GT(open, 0u);
+    EXPECT_LE(most_open, 4u) << "shrubs far from every stone come from the four free attempts";
+    EXPECT_GT(most_all, 4u) << "the attempts that need a stone place shrubs too";
     std::ifstream file(Data() / "ecotopes/ground.json");
     ASSERT_TRUE(file.good());
     unsigned attempts = 0, dependent = 0;

@@ -7,6 +7,7 @@
 #include <optional>
 #include <queue>
 #include <sstream>
+#include <stdexcept>
 #include <type_traits>
 
 namespace Luminumbra::World::Look {
@@ -73,6 +74,26 @@ struct Look {
         return result;
     }
 
+    // Whether a body can walk the straight edge between two neighbouring cells: both cells dry
+    // and walkable, no rise or fall between them steeper than the walkable slope over the length
+    // of the edge (a riser narrower than a cell leaves both cell faces gentle), and no water
+    // across the edge (a river narrower than a cell leaves both cells dry).
+    bool edge_ok(int x, int z, int nx, int nz) const {
+        const Cell& a = g.at(x, z);
+        const Cell& b = g.at(nx, nz);
+        if (!walkable(a) || !walkable(b))
+            return false;
+        const bool diagonal = nx != x && nz != z;
+        const float length = g.pitch * (diagonal ? 1.41421356f : 1.0f);
+        if (std::abs(b.height - a.height) > std::tan(p.walk_degrees * 0.017453293f) * length)
+            return false;
+        if (diagonal)
+            return true; // the two sides of its corner are tested by the caller
+        if (nx != x)
+            return !(nx > x ? a.water_east : b.water_east);
+        return !(nz > z ? a.water_south : b.water_south);
+    }
+
     // Walking distance in metres from the start over ground a body may stand on.
     std::vector<float> walk() const {
         std::vector<float> dist(total, kFar);
@@ -102,11 +123,12 @@ struct Look {
             for (int dz = -1; dz <= 1; ++dz) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     const int nx = x + dx, nz = z + dz;
-                    if ((dx == 0 && dz == 0) || !inside(nx, nz) || !walkable(g.at(nx, nz)))
+                    if ((dx == 0 && dz == 0) || !inside(nx, nz) || !edge_ok(x, z, nx, nz))
                         continue;
-                    // A diagonal step may not cut a corner of ground that cannot be walked.
+                    // A diagonal step may not cut a corner: both ways round it must be walkable.
                     if (dx != 0 && dz != 0 &&
-                        (!walkable(g.at(x + dx, z)) || !walkable(g.at(x, z + dz))))
+                        (!edge_ok(x, z, x + dx, z) || !edge_ok(x + dx, z, nx, nz) ||
+                         !edge_ok(x, z, x, z + dz) || !edge_ok(x, z + dz, nx, nz)))
                         continue;
                     const float next = d + g.pitch * (dx != 0 && dz != 0 ? 1.41421356f : 1.0f);
                     if (next < dist[index(nx, nz)]) {
@@ -379,11 +401,13 @@ nlohmann::json Measure(const Grid& grid, const Params& params) {
                 crests.emplace_back(x, z);
         }
         falls_on_course = static_cast<int>(crests.size());
-        // A river rises in a lake, or runs in from beyond the window. A bare end is a fault.
-        const int near = static_cast<int>(std::ceil(params.source_reach_m / grid.pitch));
+        // A real source is a lake at the high end of the course. A high end on the window edge
+        // only says the river runs in from beyond the window: its source is not shown, so it is
+        // named "edge" and does not count as a source. Any other bare end is "none".
+        const int lake_cells = static_cast<int>(std::ceil(params.source_reach_m / grid.pitch));
         const int hx = cell_x(high), hz = cell_z(high);
-        for (int dz = -near; dz <= near; ++dz) {
-            for (int dx = -near; dx <= near; ++dx) {
+        for (int dz = -lake_cells; dz <= lake_cells; ++dz) {
+            for (int dx = -lake_cells; dx <= lake_cells; ++dx) {
                 const int nx = hx + dx, nz = hz + dz;
                 if (look.inside(nx, nz) && at(look.index(nx, nz)).wet == Wet::Lake &&
                     std::abs(at(look.index(nx, nz)).level - at(high).level) <= 3.0f)
@@ -415,13 +439,15 @@ nlohmann::json Measure(const Grid& grid, const Params& params) {
             {"course_m", course_m},
             {"course_drop_m", course_drop},
             {"falls_on_course", falls_on_course},
-            {"has_source", source != "none"},
+            {"has_source", source == "lake"},
             {"source_kind", source},
             {"start", {{"x", eye_x}, {"y", start.height}, {"z", eye_z}}},
             {"landmark", landmark}};
 }
 
 Params ParamsFrom(const nlohmann::json& measure) {
+    if (measure.contains("walk_degrees"))
+        throw std::invalid_argument("walk_degrees comes from kPlayerMaxSlopeDegrees, not a file");
     Params p;
     const auto number = [&](const char* key, auto& field) {
         if (measure.contains(key))
@@ -429,7 +455,6 @@ Params ParamsFrom(const nlohmann::json& measure) {
     };
     number("rise_window_m", p.rise_window_m);
     number("calm_degrees", p.calm_degrees);
-    number("walk_degrees", p.walk_degrees);
     number("landmark_rise_m", p.landmark_rise_m);
     number("landmark_min_cells", p.landmark_min_cells);
     number("approach_m", p.approach_m);
@@ -473,22 +498,50 @@ std::vector<std::string> RowsViolate(const std::vector<nlohmann::json>& rows,
     if (rows.empty())
         return {"no rows"};
     const nlohmann::json every = preset_limits.value("limits", nlohmann::json::object());
-    const nlohmann::json shares = preset_limits.value("share_limits", nlohmann::json::object());
+    const nlohmann::json spawn_limits =
+        preset_limits.value("spawn_limits", nlohmann::json::object());
+    const nlohmann::json far_limits =
+        preset_limits.value("far_start_limits", nlohmann::json::object());
+
+    std::vector<const nlohmann::json*> spawns, far_starts;
     for (std::size_t i = 0; i < rows.size(); ++i) {
+        const std::string kind = rows[i].value("start_kind", std::string());
+        if (kind == "spawn")
+            spawns.push_back(&rows[i]);
+        else if (kind == "far")
+            far_starts.push_back(&rows[i]);
+        else
+            broken.push_back("row " + std::to_string(i) + ": start_kind missing or unknown");
         for (const auto& text : Violations(rows[i], every))
             broken.push_back("row " + std::to_string(i) + ": " + text);
     }
-    for (const auto& [metric, bound] : shares.items()) {
+
+    // Every real spawn must pass on its own: one failing spawn is a start a player gets.
+    if (!spawn_limits.empty() && spawns.empty())
+        broken.push_back("no spawn rows");
+    for (const auto* row : spawns) {
+        for (const auto& text : Violations(*row, spawn_limits)) {
+            broken.push_back("spawn seed " +
+                             (row->contains("seed") ? row->at("seed").dump() : "?") + ": " + text);
+        }
+    }
+
+    // Far starts are invented, so they are a separate share and named as such.
+    if (!far_limits.empty() && far_starts.empty())
+        broken.push_back("far start limits need far starts, none found");
+    for (const auto& [metric, bound] : far_limits.items()) {
+        if (far_starts.empty())
+            break;
         std::size_t met = 0;
         nlohmann::json one;
         one[metric] = bound;
-        for (const auto& row : rows)
-            met += Violations(row, one).empty();
-        const double have = static_cast<double>(met) / static_cast<double>(rows.size());
+        for (const auto* row : far_starts)
+            met += Violations(*row, one).empty();
+        const double have = static_cast<double>(met) / static_cast<double>(far_starts.size());
         if (have < bound.at("share").get<double>()) {
             std::ostringstream text;
-            text << metric << " met by " << have << " of rows, needs "
-                 << bound.at("share").get<double>();
+            text << "far start " << metric << " met by " << have << " of " << far_starts.size()
+                 << " far starts, needs " << bound.at("share").get<double>();
             broken.push_back(text.str());
         }
     }

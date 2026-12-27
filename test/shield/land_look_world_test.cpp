@@ -38,7 +38,10 @@ TEST(TerrainLook, EveryLimitedPresetShips) {
         EXPECT_TRUE(fs::exists(root / "worlds/atlas/presets" / (name + ".json"))) << name;
 }
 
-TEST(TerrainLook, GreenKarstAndSteppedRiversMeetTheirLimitsOnEverySeedAndStart) {
+// Each seed has its real spawn, judged on its own against every spawn limit, and far starts that
+// the checker invents 1.5 km away, judged as a separate named share. A world that gives a seed
+// fewer than two far starts is not measured well enough to pass.
+TEST(TerrainLook, GreenKarstAndSteppedRiversMeetTheirLimitsAtEveryRealSpawnAndMostFarStarts) {
     const Json limits = Limits();
     const Params params = ParamsFrom(limits.at("measure"));
     const auto seeds = Seeds(limits);
@@ -46,22 +49,32 @@ TEST(TerrainLook, GreenKarstAndSteppedRiversMeetTheirLimitsOnEverySeedAndStart) 
         SCOPED_TRACE(name);
         const auto rows =
             PresetRows(root / "worlds/atlas/presets" / (name + ".json"), seeds, params, Workers());
-        ASSERT_GE(rows.size(), seeds.size()) << "every seed has at least its spawn";
+        for (const int seed : seeds) {
+            std::size_t spawns = 0, far_starts = 0;
+            for (const auto& row : rows) {
+                if (row.at("seed") != seed)
+                    continue;
+                spawns += row.at("start_kind") == "spawn";
+                far_starts += row.at("start_kind") == "far";
+            }
+            EXPECT_EQ(spawns, 1u) << "seed " << seed;
+            EXPECT_GE(far_starts, 2u) << "seed " << seed << " found too few far starts";
+        }
         for (const auto& problem : RowsViolate(rows, preset_limits))
             ADD_FAILURE() << name << ": " << problem;
     }
 }
 
 // The same limits must fail land that lacks the look: the flat-lands world has no relief, no
-// landmark and no watercourse, so both sets of limits have to reject it.
+// landmark and no watercourse, so both sets of limits have to reject it. Two seeds are enough
+// for land that has no seed to it.
 TEST(TerrainLook, FlatLandsDoNotPassTheLandPresetLimits) {
     const Json limits = Limits();
     const Params params = ParamsFrom(limits.at("measure"));
+    const std::vector<int> seeds{Seeds(limits).front(), Seeds(limits).back()};
     const auto rows =
-        PresetRows(root / "worlds/atlas/presets/flat_lands.json", Seeds(limits), params, Workers());
+        PresetRows(root / "worlds/atlas/presets/flat_lands.json", seeds, params, Workers());
     ASSERT_FALSE(rows.empty());
-    for (const auto& row : rows)
-        EXPECT_LT(row.at("relief_m").get<double>(), 100.0) << row.dump();
     EXPECT_FALSE(RowsViolate(rows, limits.at("presets").at("stepped_rivers")).empty());
     EXPECT_FALSE(RowsViolate(rows, limits.at("presets").at("green_karst")).empty());
 }

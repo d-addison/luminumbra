@@ -1695,10 +1695,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1907,
+      "bytes": 2668,
       "license": "MIT",
       "path": "test/fixtures/worldgen/look_limits.json",
-      "sha256": "0e93c6333e6bed0c4eb5341ec46ac19a17e3a9f1003ded4a6a4871988b393166",
+      "sha256": "9437e902c80c50ace91602fce31e75ea083bc9592929e2f225313d8f57b06794",
       "source": "Luminumbra test fixtures"
     },
     {

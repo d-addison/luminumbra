@@ -25,7 +25,7 @@ def emitted_metrics():
 
 
 def every_limit(preset):
-    return {**preset["limits"], **preset["share_limits"]}
+    return {**preset["limits"], **preset["spawn_limits"], **preset["far_start_limits"]}
 
 
 class LimitsFileTests(unittest.TestCase):
@@ -44,10 +44,13 @@ class LimitsFileTests(unittest.TestCase):
                     self.assertTrue({"min", "max"} & set(bound))
                     if {"min", "max"} <= set(bound):
                         self.assertLessEqual(bound["min"], bound["max"])
-            for metric, bound in preset["share_limits"].items():
+            for metric, bound in preset["far_start_limits"].items():
                 with self.subTest(preset=name, metric=metric, part="share"):
                     self.assertGreater(bound["share"], 0.5)
                     self.assertLessEqual(bound["share"], 1)
+            for metric, bound in preset["spawn_limits"].items():
+                with self.subTest(preset=name, metric=metric, part="spawn"):
+                    self.assertNotIn("share", bound)  # a real spawn is never a share
 
     def test_every_preset_ships_and_has_the_owner_checks(self):
         shipped = {path.stem for path in (ROOT / "worlds/atlas/presets").glob("*.json")}
@@ -56,7 +59,10 @@ class LimitsFileTests(unittest.TestCase):
         for name, preset in LIMITS["presets"].items():
             with self.subTest(preset=name):
                 self.assertGreaterEqual(preset["limits"]["relief_m"]["min"], 100)
-                self.assertGreaterEqual(preset["share_limits"]["landmark_in_reach"]["share"], 0.9)
+                self.assertEqual(preset["spawn_limits"]["landmark_in_reach"], {"min": 1})
+                self.assertGreaterEqual(preset["far_start_limits"]["landmark_in_reach"]["share"], 0.9)
+                # every start of a real spawn is held to what the far starts are held to
+                self.assertLessEqual(set(preset["far_start_limits"]), set(preset["spawn_limits"]))
                 self.assertGreaterEqual(preset["limits"]["walkable_share"]["min"], 0.5)
 
     def test_owner_numbers_are_not_loosened(self):
@@ -64,7 +70,9 @@ class LimitsFileTests(unittest.TestCase):
         self.assertGreaterEqual(measure["landmark_rise_m"], 100)
         self.assertGreaterEqual(measure["path_min_m"], 400)
         self.assertLessEqual(measure["path_max_m"], 900)
-        self.assertLessEqual(measure["walk_degrees"], 50)  # kPlayerMaxSlopeDegrees
+        # The walkable slope is the player's rule from code, not a number of the file.
+        self.assertNotIn("walk_degrees", measure)
+        self.assertRegex(PARAMS_HEADER, r"walk_degrees\s*=\s*kPlayerMaxSlopeDegrees")
         self.assertGreaterEqual(len(LIMITS["seeds"]), 6)
         self.assertEqual(len(set(LIMITS["seeds"])), len(LIMITS["seeds"]))
 

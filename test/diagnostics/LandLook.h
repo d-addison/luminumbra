@@ -5,6 +5,8 @@
 // measures work on a plain grid, so they can be tried on made-up land without a world.
 // LandLookWorld.h fills the grid from a generator.
 
+#include "world/TerrainCollision.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
@@ -26,6 +28,11 @@ struct Cell {
     float slope = 0; // degrees, from one metre differences
     float level = 0; // water surface, read only where wet
     Wet wet = Wet::None;
+    // Water that crosses the straight edge to the east or south neighbour while both cell
+    // centres stay dry: a river narrower than a cell. The sampler fills these; a walk may not
+    // cross such an edge.
+    bool water_east = false;
+    bool water_south = false;
 };
 
 struct Grid {
@@ -54,11 +61,12 @@ struct Grid {
 };
 
 // Constants of the measures. The owner's numbers (a landmark of at least 100 m of relief, a
-// walk of 400 to 900 m) are the defaults, and the limits file repeats them.
+// walk of 400 to 900 m) are the defaults, and the limits file repeats them. The walkable slope is
+// the player's own rule and cannot be set from a file.
 struct Params {
     float rise_window_m = 300; // a cell rises over the lowest ground this far around it
     float calm_degrees = 15;
-    float walk_degrees = 50; // kPlayerMaxSlopeDegrees
+    float walk_degrees = kPlayerMaxSlopeDegrees;
     float landmark_rise_m = 100;
     int landmark_min_cells = 16; // a landmark is a body, not a needle
     float approach_m = 48;       // a walk ends this close to the foot of a landmark
@@ -74,6 +82,7 @@ struct Params {
 };
 
 // The constants of a limits file's "measure" block; a name left out keeps its default above.
+// "walk_degrees" is refused: the walkable slope comes from kPlayerMaxSlopeDegrees.
 Params ParamsFrom(const nlohmann::json& measure);
 
 // One window of land. The row holds every metric the limits file may name, plus the start and
@@ -84,8 +93,11 @@ nlohmann::json Measure(const Grid& grid, const Params& params);
 // A limit is {"min": a} and/or {"max": b}; a boolean metric counts as 0 or 1.
 std::vector<std::string> Violations(const nlohmann::json& row, const nlohmann::json& limits);
 
-// What a list of rows breaks: every row must meet "limits", and for each entry of
-// "share_limits" at least its "share" of the rows must meet that entry.
+// What the rows of one preset break. A row says what it is in "start_kind": "spawn" is the real
+// spawn of a seed, "far" a start invented 1.5 km away to widen the sample. Every row must meet
+// "limits". Every spawn row must meet every entry of "spawn_limits", with no share allowed.
+// Far starts are counted on their own: for each entry of "far_start_limits" at least its "share"
+// of the far rows must meet that entry, and a message says "far start".
 std::vector<std::string> RowsViolate(const std::vector<nlohmann::json>& rows,
                                      const nlohmann::json& preset_limits);
 
