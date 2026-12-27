@@ -201,6 +201,27 @@ protected:
                               << DescribeSessionJoinRefusal(guest->refusal()) << " "
                               << host->SessionCheckpointReport().error;
     }
+    void GuestPicksUpItem() {
+        ASSERT_EQ(host->Avatars().size(), 2u);
+        auto item = host->Avatars()[1].position + Luminumbra::Vec3(1.0f, 0.0f, 0.5f);
+        item.y = host->Session()->GetWorldSystem()->GetTerrainHeightAt(item.x, item.z);
+        const auto from = item - host->Session()->GetMetadata().spawnPoint;
+        const auto drop = "test.drop " + std::to_string(from.x) + " " + std::to_string(from.z);
+        ASSERT_EQ(host->SubmitCommand(drop, Commands::Permission::Modify).status,
+                  Commands::Status::Queued);
+        ASSERT_NO_FATAL_FAILURE(Steps(4));
+        using Kind = Luminumbra::world::SessionActionKind;
+        ASSERT_TRUE(guest->Do(Kind::PickUp, item));
+        const auto player = guest->player();
+        ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
+            const auto* hands = host->SessionActionState(player);
+            return hands && hands->items[0].has_value();
+        }));
+        const auto* hands = host->SessionActionState(player);
+        ASSERT_NE(hands, nullptr);
+        ASSERT_EQ(hands->last_kind, Kind::PickUp);
+        ASSERT_TRUE(hands->items[0]);
+    }
     void ExpectSameTraces(std::size_t least) {
         std::size_t compared = 0;
         for (const auto& [tick, hash] : guest_trace)
@@ -709,7 +730,6 @@ TEST_F(SessionWorldRunnerTest, AnUnattendedSmokeKeepsItsWaterSeamBesideFounders)
 
 // The host process ends and another one opens the save. Its players come back as themselves.
 TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
-    using Kind = Luminumbra::world::SessionActionKind;
     auto config = Config();
     config.avatar_count = 1;
     ASSERT_NO_FATAL_FAILURE(Host(config));
@@ -717,23 +737,9 @@ TEST_F(SessionWorldRunnerTest, AGuestReturnsToARestartedHostAsItself) {
     ASSERT_NO_FATAL_FAILURE(UntilActive());
     // It walks away from the place where it appeared, and carries something.
     ASSERT_NO_FATAL_FAILURE(Steps(60));
-    auto item = host->Avatars()[1].position + Luminumbra::Vec3(1.0f, 0.0f, 0.5f);
-    item.y = host->Session()->GetWorldSystem()->GetTerrainHeightAt(item.x, item.z);
-    const auto from = item - host->Session()->GetMetadata().spawnPoint;
-    ASSERT_EQ(
-        host->SubmitCommand("test.drop " + std::to_string(from.x) + " " + std::to_string(from.z),
-                            Commands::Permission::Modify)
-            .status,
-        Commands::Status::Queued);
-    ASSERT_NO_FATAL_FAILURE(Steps(4));
-    ASSERT_TRUE(guest->Do(Kind::PickUp, item));
+    ASSERT_NO_FATAL_FAILURE(GuestPicksUpItem());
     const auto player = guest->player();
-    ASSERT_NO_FATAL_FAILURE(Steps(200, [&] {
-        const auto* hands = host->SessionActionState(player);
-        return hands && hands->items[0].has_value();
-    }));
     const auto carried = *host->SessionActionState(player);
-    ASSERT_TRUE(carried.items[0]);
     const auto body = HostBody(player);
     config.world_id = host->Session()->GetMetadata().worldId;
     ASSERT_FALSE(host->Shutdown().save_failed);
@@ -810,8 +816,16 @@ TEST_F(SessionWorldRunnerTest, AFailedRestoreSessionLeavesNoHalfRestoredState) {
     config.avatar_count = 1;
     config.host_character = "ilo";
     ASSERT_NO_FATAL_FAILURE(Host(config));
-    ASSERT_NO_FATAL_FAILURE(Steps(3));
+    ASSERT_NO_FATAL_FAILURE(Connect());
+    ASSERT_NO_FATAL_FAILURE(UntilActive());
+    ASSERT_NO_FATAL_FAILURE(Steps(60));
+    ASSERT_NO_FATAL_FAILURE(GuestPicksUpItem());
+    const auto player = guest->player();
+    ASSERT_GT(host->SessionActionState(player)->last_sequence, 0u);
+    ASSERT_FALSE(host->SessionDeeds().empty());
+    ASSERT_EQ(host->SessionDeeds().front().player, player);
     ASSERT_EQ(host->SessionCharacter(1), "ilo");
+    const auto next_tick = host->TickCount() + 1;
     std::vector<std::string> errors;
     const auto shipped = luminumbra::game::LoadRaceBodies(LUMINUMBRA_SOURCE_ROOT, errors);
     ASSERT_TRUE(errors.empty());
@@ -823,6 +837,7 @@ TEST_F(SessionWorldRunnerTest, AFailedRestoreSessionLeavesNoHalfRestoredState) {
     ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
     ASSERT_FALSE(host->Shutdown().save_failed);
     host.reset();
+    guest.reset();
 
     fs::copy_file(fs::path(LUMINUMBRA_SOURCE_ROOT) / luminumbra::game::kRaceBodiesPath,
                   path,
@@ -843,13 +858,14 @@ TEST_F(SessionWorldRunnerTest, AFailedRestoreSessionLeavesNoHalfRestoredState) {
     EXPECT_TRUE(joiner.Avatars().empty());
     EXPECT_TRUE(joiner.SessionCharacter(1).empty());
     EXPECT_EQ(joiner.SessionBody(1), nullptr);
-    EXPECT_EQ(joiner.SessionActionState(1), nullptr);
+    EXPECT_EQ(joiner.SessionActionState(player), nullptr);
+    // The checkpoint carries the player's hands. Deeds only live for one tick.
     EXPECT_TRUE(joiner.SessionDeeds().empty());
     EXPECT_TRUE(fs::is_empty(scratch));
     EXPECT_FALSE(joiner.RestoreSession(checkpoint, scratch));
     std::optional<std::uint64_t> hash;
     SessionTickRecord tick_record;
-    tick_record.tick = 4;
+    tick_record.tick = next_tick;
     EXPECT_FALSE(joiner.ApplySessionTick(tick_record, false, hash));
     EXPECT_FALSE(joiner.Shutdown().save_failed);
 }

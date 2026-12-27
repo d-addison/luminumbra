@@ -547,19 +547,165 @@ class CharacterLookCheck(unittest.TestCase):
         self.assertEqual(code, 2, text)
         self.assertIn("no shared edges", text)
 
+    def test_skeleton_limit_includes_shared_ancestors_once(self):
+        def ancestor(doc, _):
+            doc["nodes"].append({"children": [NAMES.index("hips")]})
+
+        glb, _ = write_figure(self.folder, edit=ancestor)
+        with mock.patch.object(tool, "MAX_JOINTS", len(NAMES) + 1):
+            tool.Figure(glb).sample("idle", 1)
+        with mock.patch.object(tool, "MAX_JOINTS", len(NAMES)):
+            with self.assertRaisesRegex(tool.CheckError, "ancestors.*transform limit"):
+                tool.Figure(glb)
+
+    def test_repeated_morph_accessors_count_against_the_target_limit(self):
+        def repeated(doc, _):
+            prim = doc["meshes"][0]["primitives"][0]
+            prim["targets"] = [{"POSITION": prim["attributes"]["POSITION"]}] * 2
+
+        glb, _ = write_figure(self.folder, edit=repeated)
+        self.assertEqual(len(tool.Figure(glb).deltas), 2)
+        with mock.patch.object(tool, "MAX_MORPHS", 1):
+            with self.assertRaisesRegex(tool.CheckError, "at most 1 morph"):
+                tool.Figure(glb)
+
+    def test_geometry_budget_counts_each_expansion_of_shared_data(self):
+        glb, _ = write_figure(self.folder)
+        figure = tool.Figure(glb)
+        fields = (
+            figure.inverse, figure.points, figure.skin_joints, figure.skin_weights, figure.triangles
+        )
+        # Room for the whole primitive and exactly one extra VEC3 per vertex.
+        limit = 8 * sum(field.size for field in fields) + figure.points.nbytes
+
+        def duplicate(doc, _):
+            primitives = doc["meshes"][0]["primitives"]
+            primitives.append(primitives[0])
+
+        def morphs(doc, _):
+            prim = doc["meshes"][0]["primitives"][0]
+            prim["targets"] = [{"POSITION": prim["attributes"]["POSITION"]}, {}]
+
+        for edit in (duplicate, morphs):
+            with self.subTest(edit=edit.__name__):
+                glb, _ = write_figure(self.folder, edit=edit)
+                tool.Figure(glb)
+                with mock.patch.object(tool, "MAX_ARRAY_BYTES", limit):
+                    with self.assertRaisesRegex(tool.CheckError, "array budget"):
+                        tool.Figure(glb)
+
+        glb, _ = write_figure(self.folder, edit=duplicate)
+        for field, count in (
+            ("MAX_VERTICES", len(figure.points)),
+            ("MAX_INDICES", figure.triangles.size),
+        ):
+            with self.subTest(field=field), mock.patch.object(tool, field, count):
+                with self.assertRaisesRegex(tool.CheckError, "LOD0 geometry limit"):
+                    tool.Figure(glb)
+
+    def test_batched_measurements_keep_depth_order_crossings_and_peak_frame(self):
+        points = np.array([[1, 1], [3, 1], [1, 3]] * 3)
+        triangles = np.arange(9).reshape(3, 3)
+        depth = np.repeat([1.0, 1.0, 0.0], 3)
+        sheet = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0.2, 0.2, -1], [0.2, 0.2, 1]])
+        edges = np.array([[3, 4], [0, 1], [4, 3]])
+        with mock.patch.object(tool, "MAX_BATCH_SAMPLES", 2):
+            self.assertEqual(tool.drawn(points, depth, triangles, 5)[1, 1], 1)
+            self.assertEqual(tool.crossings(sheet, edges, np.array([[0, 1, 2]])), 2)
+
+        glb, _ = write_figure(self.folder, "coat corner jumps")
+        figure = tool.Figure(glb)
+        expected = tool.cloth_movement(figure)
+        self.assertTrue(any(not row["ok"] and row["frame"] > 0 for row in expected))
+        with mock.patch.object(tool, "MAX_BATCH_SAMPLES", 100 * RATE), mock.patch.object(
+            figure, "skinned", wraps=figure.skinned
+        ) as skinned:
+            self.assertEqual(tool.cloth_movement(figure), expected)
+            self.assertEqual(max(len(call.args[2]) for call in skinned.call_args_list), 100)
+
+    def test_pose_cache_counts_distinct_poses_before_sampling(self):
+        glb, parts = write_figure(self.folder)
+        figure = tool.Figure(glb)
+        looks = tool.Looks(figure, tool.read_json(parts, "parts"))
+        # One pose plus its temporary matrices fits. Two cached poses alone do not.
+        limit = figure.geometry.used + 2 * figure.points.nbytes - 1
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", limit):
+            pose = looks.pose("idle", 1)
+            self.assertIs(looks.pose("idle", 1), pose)
+            with mock.patch.object(figure, "sample", wraps=figure.sample) as sample:
+                with self.assertRaisesRegex(tool.CheckError, "pose cache.*array budget"):
+                    looks.pose("crouch", 1)
+                sample.assert_not_called()
+        with mock.patch.object(tool, "MAX_SKINNED_SAMPLES", len(figure.points)):
+            with self.assertRaisesRegex(tool.CheckError, "too many skinned"):
+                looks.pose("crouch", 1)
+        self.assertEqual(looks.pose("crouch", 1).shape, pose.shape)
+
+    def test_matrix_budget_is_checked_before_sampling(self):
+        glb, _ = write_figure(self.folder)
+        figure = tool.Figure(glb)
+        limit = figure.geometry.used + len(NAMES) * 16 * 8 * 2
+        with mock.patch.object(tool, "MAX_ARRAY_BYTES", limit):
+            with self.assertRaisesRegex(tool.CheckError, "matrices.*array budget"):
+                figure.sample("idle", 2)
+
+    def test_out_of_range_json_numbers_are_cli_errors(self):
+        huge = 10**400
+        for value, message in ((huge, "JSON numbers must be finite"), (1e100, "finite numbers")):
+            with self.subTest(translation=value):
+                glb, _ = write_figure(
+                    self.folder, edit=lambda d, _: d["nodes"][0].update(translation=[value, 0, 0])
+                )
+                code, text = self.run_tool(glb)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+        glb, parts = write_figure(self.folder, "sinks into the floor")
+        args = (glb, "--parts", parts, "--checks", self.checks)
+        self.write_checks([CHECKS[0]])
+        code, text = self.run_tool(*args)
+        self.assertEqual(code, 1, text)
+        self.assertIn("FAIL floor", text)
+        for check, token, message in (
+            (CHECKS[0] | {"below_cm": "number"}, "1e999", "JSON numbers must be finite"),
+            (CHECKS[2] | {"views": ["number"]}, str(huge), "JSON numbers must be finite"),
+            (CHECKS[0] | {"above_cm": "number"}, "true", "above_cm must be a finite number"),
+            (CHECKS[0] | {"above_cm": "number"}, "[5]", "above_cm must be a finite number"),
+        ):
+            with self.subTest(token=token):
+                self.write_checks([check])
+                raw = self.checks.read_text(encoding="utf-8").replace('"number"', token)
+                self.checks.write_text(raw, encoding="utf-8")
+                code, text = self.run_tool(*args)
+                self.assertEqual(code, 2, text)
+                self.assertIn(message, text)
+
+    def test_oversized_checks_file_is_refused_with_admissible_parts(self):
+        glb, parts = write_figure(self.folder)
+        limit = parts.stat().st_size
+        self.assertGreater(self.checks.stat().st_size, limit)
+        with mock.patch.object(tool, "MAX_JSON_BYTES", limit):
+            code, text = self.run_tool(glb, "--parts", parts, "--checks", self.checks)
+            self.assertEqual(code, 2, text)
+            self.assertIn(f"{self.checks} exceeds the JSON size limit", text)
+
     def test_untrusted_glb_and_json_inputs_are_refused_cleanly(self):
         glb, parts = write_figure(self.folder)
         args = (glb, "--parts", parts, "--checks", self.checks)
 
-        # File size bounds on GLB, --parts and --checks.
+        # File size bounds on the GLB, its embedded document and --parts.
         with mock.patch.object(tool, "MAX_GLB_BYTES", 64):
             code, text = self.run_tool(glb)
             self.assertEqual(code, 2, text)
             self.assertIn("size limit", text)
+        with mock.patch.object(tool, "MAX_GLB_JSON_BYTES", 64):
+            code, text = self.run_tool(glb)
+            self.assertEqual(code, 2, text)
+            self.assertIn("GLB JSON size limit", text)
         with mock.patch.object(tool, "MAX_JSON_BYTES", 32):
             code, text = self.run_tool(*args)
             self.assertEqual(code, 2, text)
-            self.assertIn("size limit", text)
+            self.assertIn(f"{parts} exceeds the JSON size limit", text)
 
         # Malformed GLB container headers and chunks.
         raw_glb = glb.read_bytes()
@@ -718,11 +864,9 @@ class CharacterLookCheck(unittest.TestCase):
                 self.assertIn(message, text)
 
     def test_step_rotations_bind_rotations_and_matrix_nodes_are_validated_by_name(self):
-        # Direct rotations() guard: zero-length raises CheckError, non-unit is normalized.
         with self.assertRaises(tool.CheckError):
             tool.rotations(np.array([[0.0, 0.0, 0.0, 0.0]]))
-        ortho = tool.rotations(np.array([[0.0, 2.0, 0.0, 0.0]]))[0]
-        np.testing.assert_allclose(ortho @ ortho.T, np.eye(3), atol=1e-12)
+        np.testing.assert_array_equal(tool.unit([[0.0, 2.0, 0.0, 0.0]]), [[0, 1, 0, 0]])
 
         def step_key(bad_quat):
             def edit(doc, store):
@@ -780,14 +924,49 @@ class CharacterLookCheck(unittest.TestCase):
                 for needle in expected:
                     self.assertIn(needle, text)
 
-        # Valid STEP rotation keys still work cleanly and produce orthogonal transforms.
         valid_step_glb, _ = write_figure(
             self.folder,
             edit=step_key(turned(np.array([45.0]))[0].tolist()),
         )
         matrices, _ = tool.Figure(valid_step_glb).sample("walk", 4)
-        rot = matrices[0, NAMES.index("cape_back"), :3, :3]
-        np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-6)
+        # Halfway to the identity key the cape must still have the full 45-degree turn.
+        rot = matrices[2, NAMES.index("cape_back"), :3, :3]
+        c = math.sqrt(0.5)
+        np.testing.assert_allclose(rot, [[1, 0, 0], [0, c, c], [0, -c, c]], atol=1e-6)
+
+    def test_only_interpolated_rotations_are_normalized(self):
+        cape = NAMES.index("cape_back")
+
+        def rotations(doc, store):
+            doc["nodes"][cape]["rotation"] = [1.00004, 0, 0, 0]
+            walk = doc["animations"][1]
+            walk["samplers"][0] = {
+                "input": store([0, 0.25, 0.75], "<f4", "SCALAR"),
+                "output": store([[0, 0, 0, 1], [1.0004, 0, 0, 0], [0, 0, 0, 1]], "<f4", "VEC4"),
+                "interpolation": "STEP",
+            }
+            walk["samplers"][1] = {
+                "input": store([0, 0.5], "<f4", "SCALAR"),
+                "output": store([[1.0004, 0, 0, 0]] * 2, "<f4", "VEC4"),
+                "interpolation": "LINEAR",
+            }
+
+        def copied(x):
+            # MatrixFromJointPose multiplies the stored float32 components without rescaling.
+            x = np.float32(x)
+            scale = np.float32(1) - np.float32(2) * (x * x)
+            return np.diag([1, scale, scale])
+
+        glb, _ = write_figure(self.folder, edit=rotations)
+        figure = tool.Figure(glb)
+        idle, _ = figure.sample("idle", 1)
+        np.testing.assert_array_equal(idle[0, cape, :3, :3], copied(1.00004))
+        walk, _ = figure.sample("walk", 4)
+        np.testing.assert_array_equal(walk[2, cape, :3, :3], copied(1.0004))
+        linear = walk[:, NAMES.index("skirt_front"), :3, :3]
+        for frame in (0, 2, 3):
+            np.testing.assert_array_equal(linear[frame], copied(1.0004))
+        np.testing.assert_array_equal(linear[1], np.diag([1, -1, -1]))
 
     def test_the_shipped_limits_have_all_arguments_and_keep_their_sample_counts(self):
         common = [

@@ -37,6 +37,7 @@ import os
 import stat
 import struct
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -46,10 +47,18 @@ LOOKS_SCHEMA = "luminumbra.character_looks.v1"
 FRAMES_PER_SECOND = 60
 GRAVITY = 9.81
 MAX_GLB_BYTES = 512 * 1024 * 1024
+MAX_GLB_JSON_BYTES = 16 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_ARRAY_BYTES = 512 * 1024 * 1024
+# Use the importer's morph mesh bounds across all LOD0 primitives.
+MAX_VERTICES = 1_000_000
+MAX_INDICES = 3_000_000
+MAX_BATCH_SAMPLES = 1_000_000
+FLOAT32_MAX = float(np.finfo(np.float32).max)
 MAX_FRAMES = 6000
 MAX_SKINNED_SAMPLES = 32_000_000
 MAX_JOINTS = 256
+MAX_MORPHS = 4
 GLB_MAGIC = b"glTF"
 GLB_VERSION = 2
 JSON_CHUNK = 0x4E4F534A
@@ -66,6 +75,33 @@ WIDTH = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
 
 class CheckError(RuntimeError):
     pass
+
+
+class ArrayBudget:
+    """Charge expanded arrays at eight bytes per component, even for packed accessors."""
+
+    def __init__(self, used: int = 0) -> None:
+        self.used = used
+
+    def reserve(self, what: str, *shape: int) -> None:
+        size = math.prod(shape) * 8
+        if size > MAX_ARRAY_BYTES - self.used:
+            raise CheckError(f"{what} exceeds the array budget ({MAX_ARRAY_BYTES} bytes)")
+        self.used += size
+
+
+def skinned_samples(frames: int, vertices: int, cached: int = 0) -> int:
+    samples = cached + frames * vertices
+    if samples > MAX_SKINNED_SAMPLES:
+        raise CheckError("too many skinned vertex samples to allocate")
+    return samples
+
+
+def batches(indices: np.ndarray, samples_per_item: int) -> Iterator[np.ndarray]:
+    """Bound temporary products such as the edge by triangle intersection table."""
+    count = max(1, MAX_BATCH_SAMPLES // samples_per_item)
+    for start in range(0, len(indices), count):
+        yield indices[start : start + count]
 
 
 def read_bounded(path: Path, limit: int, kind: str) -> bytes:
@@ -87,11 +123,21 @@ def _reject_json_constant(token: str) -> None:
     raise CheckError(f"invalid JSON constant {token!r}")
 
 
+def _json_number(token: str) -> int | float:
+    # Check the text before converting an arbitrarily long integer. Keep indices integral.
+    number = float(token)
+    if not math.isfinite(number):
+        raise CheckError("JSON numbers must be finite and fit in a float")
+    return number if any(c in token for c in ".eE") else int(token)
+
+
 def parse_json_object(raw: bytes, what: str) -> dict:
     try:
         document = json.loads(
             raw.decode("utf-8").rstrip(" \t\r\n\0"),
             parse_constant=_reject_json_constant,
+            parse_float=_json_number,
+            parse_int=_json_number,
         )
     except RecursionError:
         raise CheckError(f"{what} is nested too deeply") from None
@@ -106,7 +152,7 @@ def read_json(path: Path, what: str) -> dict:
     return parse_json_object(read_bounded(path, MAX_JSON_BYTES, "JSON"), what)
 
 
-def read_glb(path: Path) -> tuple[dict, bytes]:
+def read_glb(path: Path) -> tuple[dict, memoryview]:
     data = read_bounded(path, MAX_GLB_BYTES, "GLB")
     if len(data) < 12:
         raise CheckError(f"{path} is not a binary glTF file")
@@ -118,7 +164,8 @@ def read_glb(path: Path) -> tuple[dict, bytes]:
     if declared_length != len(data):
         raise CheckError(f"{path} has a truncated or mismatched GLB header length")
     offset = 12
-    chunks: list[tuple[int, bytes]] = []
+    document = None
+    binary = None
     while offset < len(data):
         if offset + 8 > len(data):
             raise CheckError(f"{path} has a truncated GLB chunk header")
@@ -127,18 +174,25 @@ def read_glb(path: Path) -> tuple[dict, bytes]:
         end = offset + chunk_length
         if end > len(data):
             raise CheckError(f"{path} has a truncated GLB chunk")
-        chunks.append((chunk_type, data[offset:end]))
+        if document is None and chunk_type != JSON_CHUNK:
+            raise CheckError(f"{path} must start with a JSON chunk")
+        if chunk_type == JSON_CHUNK:
+            if document is not None:
+                raise CheckError(f"{path} must contain exactly one JSON chunk")
+            if chunk_length > MAX_GLB_JSON_BYTES:
+                raise CheckError(f"{path} exceeds the GLB JSON size limit")
+            document = parse_json_object(data[offset:end], f"{path} JSON chunk")
+        elif chunk_type == BIN_CHUNK:
+            if binary is not None:
+                raise CheckError(f"{path} must contain exactly one BIN chunk")
+            binary = memoryview(data)[offset:end]
         offset = end
-    if not chunks or chunks[0][0] != JSON_CHUNK:
+    if document is None:
         raise CheckError(f"{path} must start with a JSON chunk")
-    if sum(1 for chunk_type, _ in chunks if chunk_type == JSON_CHUNK) != 1:
-        raise CheckError(f"{path} must contain exactly one JSON chunk")
-    document = parse_json_object(chunks[0][1], f"{path} JSON chunk")
     asset = document.get("asset")
     if not isinstance(asset, dict) or asset.get("version") != "2.0":
         raise CheckError(f"{path} must have glTF asset.version 2.0")
-    binary_chunks = [payload for chunk_type, payload in chunks if chunk_type == BIN_CHUNK]
-    if len(binary_chunks) != 1:
+    if binary is None:
         raise CheckError(f"{path} must contain exactly one BIN chunk")
     buffers = document.get("buffers")
     if not isinstance(buffers, list) or len(buffers) != 1 or not isinstance(buffers[0], dict):
@@ -146,9 +200,9 @@ def read_glb(path: Path) -> tuple[dict, bytes]:
     if "uri" in buffers[0]:
         raise CheckError(f"{path} must use the embedded BIN buffer")
     byte_length = buffers[0].get("byteLength")
-    if type(byte_length) is not int or not 0 <= byte_length <= len(binary_chunks[0]):
+    if type(byte_length) is not int or not 0 <= byte_length <= len(binary):
         raise CheckError(f"{path} buffer byteLength exceeds its BIN chunk")
-    return document, binary_chunks[0][:byte_length]
+    return document, binary[:byte_length]
 
 
 def object_list(doc: dict, key: str, required: bool = False) -> list[dict]:
@@ -168,14 +222,19 @@ def valid_index(value: object, count: int, what: str) -> int:
     return value
 
 
+def finite_number(value: object, limit: float = sys.float_info.max) -> bool:
+    # Python compares large ints to floats safely, but math.isfinite converts them first.
+    return type(value) in (int, float) and -limit <= value <= limit
+
+
 def float_vector(value: object, length: int, what: str) -> np.ndarray:
     if (
         not isinstance(value, list)
         or len(value) != length
-        or any(type(x) not in (int, float) or not math.isfinite(x) for x in value)
+        or any(not finite_number(x, FLOAT32_MAX) for x in value)
     ):
         raise CheckError(f"{what} must list {length} finite numbers")
-    return np.array(value, dtype=float)
+    return np.asarray(value, dtype=float)
 
 
 def node_label(nodes: list[dict], index: int) -> str:
@@ -192,7 +251,11 @@ def unit(q: np.ndarray) -> np.ndarray:
 
 
 def rotations(q: np.ndarray) -> np.ndarray:
-    x, y, z, w = unit(q).T
+    # MatrixFromJointPose uses the copied float components directly. Only slerp normalizes.
+    q = np.asarray(q, dtype=np.float32)
+    if not np.isfinite(q).all() or not q.any(axis=1).all():
+        raise CheckError("a rotation key is non-finite or has zero length")
+    x, y, z, w = q.T
     rows = [
         1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
         2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
@@ -271,10 +334,16 @@ class Figure:
                 if child in self.parent:
                     raise CheckError(f"{node_label(self.nodes, child)} has more than one parent")
                 self.parent[child] = i
+        self.transforms = self.skeleton_order()
+        self.geometry = ArrayBudget()
         if "inverseBindMatrices" not in skin:
             raise CheckError("each joint needs an inverse bind matrix")
         inverse = self.read(
-            skin["inverseBindMatrices"], components=(5126,), types=("MAT4",), normalized=False
+            skin["inverseBindMatrices"],
+            components=(5126,),
+            types=("MAT4",),
+            normalized=False,
+            max_count=len(self.joints),
         )
         if inverse.shape != (len(self.joints), 16):
             raise CheckError("each joint needs an inverse bind matrix")
@@ -285,7 +354,8 @@ class Figure:
             self.inverse[:, 3], np.broadcast_to([0.0, 0.0, 0.0, 1.0], (len(self.joints), 4))
         ) or (det <= 1e-12 * col_scale).any():
             raise CheckError("inverse bind matrices must be finite, affine and nonsingular")
-        points, joints, weights, triangles, start = [], [], [], [], 0
+        points, joints, weights, triangles = [], [], [], []
+        start = index_count = 0
         primitives = mesh.get("primitives")
         if not isinstance(primitives, list) or not primitives or any(
             not isinstance(p, dict) for p in primitives
@@ -308,6 +378,8 @@ class Figure:
                 not isinstance(t, dict) for t in raw_targets
             ):
                 raise CheckError("LOD0 morph targets must be a list of JSON objects")
+            if len(raw_targets) > MAX_MORPHS:
+                raise CheckError(f"LOD0 supports at most {MAX_MORPHS} morph targets")
             if raw_targets and len(primitives) != 1:
                 raise CheckError("morph targets need a single LOD0 primitive")
             for required_attr in ("POSITION", "JOINTS_0", "WEIGHTS_0"):
@@ -316,17 +388,29 @@ class Figure:
             if "indices" not in primitive:
                 raise CheckError("LOD0 primitive is missing indices")
             pos = self.read(
-                attributes["POSITION"], components=(5126,), types=("VEC3",), normalized=False
+                attributes["POSITION"],
+                components=(5126,),
+                types=("VEC3",),
+                normalized=False,
+                max_count=MAX_VERTICES - start,
             ).astype(float)
             jnt = self.read(
-                attributes["JOINTS_0"], components=(5121, 5123), types=("VEC4",), normalized=False
+                attributes["JOINTS_0"],
+                components=(5121, 5123),
+                types=("VEC4",),
+                normalized=False,
+                max_count=len(pos),
             ).astype(int)
             wgt_acc_idx = valid_index(attributes["WEIGHTS_0"], len(self.accessors), "accessor")
             wgt_norm = self.accessors[wgt_acc_idx].get("normalized", False)
             wgt_comps = (5121, 5123) if wgt_norm is True else (5126,)
             wgt = self.read(
-                wgt_acc_idx, components=wgt_comps, types=("VEC4",), normalized=bool(wgt_norm)
-            ).astype(float)
+                wgt_acc_idx,
+                components=wgt_comps,
+                types=("VEC4",),
+                normalized=bool(wgt_norm),
+                max_count=len(pos),
+            ).astype(float, copy=False)
             if len(jnt) != len(pos) or len(wgt) != len(pos):
                 raise CheckError("LOD0 primitive attribute counts must match")
             if (jnt < 0).any() or (jnt >= len(self.joints)).any():
@@ -336,6 +420,7 @@ class Figure:
                 components=(5121, 5123, 5125),
                 types=("SCALAR",),
                 normalized=False,
+                max_count=MAX_INDICES - index_count,
             ).astype(int).ravel()
             if len(idx) % 3 != 0:
                 raise CheckError("LOD0 triangle index count must be a multiple of three")
@@ -344,8 +429,10 @@ class Figure:
             points.append(pos)
             joints.append(jnt)
             weights.append(wgt)
-            triangles.append(idx.reshape(-1, 3) + start)
+            idx += start
+            triangles.append(idx.reshape(-1, 3))
             start += len(pos)
+            index_count += len(idx)
         self.points = np.concatenate(points)
         self.skin_joints = np.concatenate(joints)
         self.skin_weights = np.concatenate(weights)
@@ -355,14 +442,22 @@ class Figure:
         self.skin_weights /= total
         self.triangles = np.concatenate(triangles)
         targets = primitives[0].get("targets", [])
-        self.deltas = [
-            self.read(t["POSITION"], components=(5126,), types=("VEC3",), normalized=False).astype(
-                float
-            )
-            if "POSITION" in t
-            else np.zeros_like(self.points)
-            for t in targets
-        ]
+        self.deltas = []
+        for target in targets:
+            if "POSITION" in target:
+                delta = self.read(
+                    target["POSITION"],
+                    components=(5126,),
+                    types=("VEC3",),
+                    normalized=False,
+                    max_count=len(self.points),
+                ).astype(float)
+                if delta.shape != self.points.shape:
+                    raise CheckError("the LOD0 morph targets and weights do not match the mesh")
+            else:
+                self.geometry.reserve("morph target", *self.points.shape)
+                delta = np.zeros_like(self.points)
+            self.deltas.append(delta)
         if "weights" in node:
             raw_defaults = node["weights"]
         elif "weights" in mesh:
@@ -370,8 +465,6 @@ class Figure:
         else:
             raw_defaults = [0.0] * len(targets)
         self.defaults = float_vector(raw_defaults, len(targets), "LOD0 morph weights")
-        if any(delta.shape != self.points.shape for delta in self.deltas):
-            raise CheckError("the LOD0 morph targets and weights do not match the mesh")
         self.clips = {}
         for i, animation in enumerate(object_list(self.doc, "animations")):
             raw_name = animation.get("name")
@@ -384,6 +477,24 @@ class Figure:
             object_list(animation, "samplers", required=True)
             self.clips[name] = animation
 
+    def skeleton_order(self) -> list[int]:
+        """Include each ancestor once, ahead of its children, before allocating any frames."""
+        ordered = []
+        placed = set()
+        for joint in self.joints:
+            chain = []
+            node = joint
+            while node is not None and node not in placed:
+                if node in chain:
+                    raise CheckError(f"{node_label(self.nodes, node)} is part of a hierarchy cycle")
+                if len(ordered) + len(chain) >= MAX_JOINTS:
+                    raise CheckError(f"joint ancestors exceed the {MAX_JOINTS}-transform limit")
+                chain.append(node)
+                node = self.parent.get(node)
+            ordered.extend(reversed(chain))
+            placed.update(chain)
+        return ordered
+
     def read(
         self,
         index: int,
@@ -391,6 +502,8 @@ class Figure:
         components: tuple[int, ...] | None = None,
         types: tuple[str, ...] | None = None,
         normalized: bool | None = None,
+        budget: ArrayBudget | None = None,
+        max_count: int | None = None,
     ) -> np.ndarray:
         idx = valid_index(index, len(self.accessors), "accessor")
         accessor = self.accessors[idx]
@@ -418,6 +531,8 @@ class Figure:
         count = accessor.get("count")
         if type(count) is not int or count <= 0:
             raise CheckError(f"accessor {idx} has an invalid count")
+        if max_count is not None and count > max_count:
+            raise CheckError(f"accessor {idx} exceeds the LOD0 geometry limit")
         kind = np.dtype(COMPONENT[comp])
         width = WIDTH[acc_type]
         element_size = kind.itemsize * width
@@ -448,9 +563,9 @@ class Figure:
             raise CheckError(f"bufferView {view_idx} exceeds the GLB binary chunk")
         if offset + (count - 1) * stride + element_size > view_end:
             raise CheckError(f"accessor {idx} exceeds its bufferView")
-        values = np.ndarray(
-            (count, width), kind, self.blob, offset, (stride, kind.itemsize)
-        ).copy()
+        # Each use expands independently, even if many primitives share one accessor.
+        (budget or self.geometry).reserve(f"accessor {idx}", count, width)
+        values = np.ndarray((count, width), kind, self.blob, offset, (stride, kind.itemsize))
         if not len(values) or not np.isfinite(values).all():
             raise CheckError(f"accessor {idx} is empty or has non-finite values")
         if is_norm:
@@ -463,6 +578,7 @@ class Figure:
             raise CheckError(f"the figure has no '{clip}' clip")
         animation = self.clips[clip]
         samplers = animation["samplers"]
+        budget = ArrayBudget(self.geometry.used)
         lengths = []
         for c in animation["channels"]:
             sampler_idx = valid_index(c.get("sampler"), len(samplers), "sampler")
@@ -472,18 +588,26 @@ class Figure:
                     components=(5126,),
                     types=("SCALAR",),
                     normalized=False,
+                    budget=budget,
                 ).max()
             )
         if not lengths or max(lengths) <= 0:
             raise CheckError(f"'{clip}' has no duration to sample")
         return float(max(lengths))
 
-    def sample(self, clip: str, frames: int) -> tuple[np.ndarray, np.ndarray]:
+    def sample(
+        self, clip: str, frames: int, *, budget: ArrayBudget | None = None
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Joint matrices and morph weights at evenly spaced times around the clip."""
         if type(frames) is not int or frames <= 0:
             raise CheckError("frames must be a positive integer")
         if frames > MAX_FRAMES:
             raise CheckError(f"frames exceeds the limit ({MAX_FRAMES})")
+        if budget is None:
+            budget = ArrayBudget(self.geometry.used)
+        transforms = len(self.transforms) + len(self.joints)
+        budget.reserve("world and joint matrices", frames, transforms, 16)
+        budget.reserve("morph weights", frames, len(self.deltas))
         # Compare STEP boundaries at the same precision as the keys and the animation runtime.
         times = (np.arange(frames) / frames * self.length(clip)).astype(np.float32)
         moved = {}
@@ -496,6 +620,8 @@ class Figure:
             path = target.get("path")
             if not isinstance(path, str):
                 raise CheckError(f"'{clip}' has an invalid channel path")
+            if path != "weights" and node not in self.transforms:
+                raise CheckError(f"'{clip}' animates a node outside the skeleton")
             if (node, path) in moved:
                 raise CheckError(
                     f"'{clip}' has duplicate {path} channels on {node_label(self.nodes, node)}"
@@ -506,15 +632,23 @@ class Figure:
             if not isinstance(mode, str) or mode not in ("LINEAR", "STEP"):
                 raise CheckError(f"'{clip}' has unsupported {mode} keys")
             keys = self.read(
-                sampler.get("input"), components=(5126,), types=("SCALAR",), normalized=False
+                sampler.get("input"),
+                components=(5126,),
+                types=("SCALAR",),
+                normalized=False,
+                budget=budget,
             )[:, 0].astype(float)
-            if keys[0] < 0 or (np.diff(keys) <= 0).any():
+            if keys[0] < 0 or (keys[1:] <= keys[:-1]).any():
                 raise CheckError(f"'{clip}' needs strictly increasing nonnegative key times")
             if path == "weights":
                 if node != self.mesh_node or not self.deltas:
                     raise CheckError(f"'{clip}' must animate the LOD0 morph targets")
                 raw_values = self.read(
-                    sampler.get("output"), components=(5126,), types=("SCALAR",), normalized=False
+                    sampler.get("output"),
+                    components=(5126,),
+                    types=("SCALAR",),
+                    normalized=False,
+                    budget=budget,
                 ).astype(float)
                 if len(raw_values) != len(keys) * len(self.deltas):
                     raise CheckError(f"'{clip}' has invalid weights keys")
@@ -530,6 +664,7 @@ class Figure:
                     components=(5126,),
                     types=(expected_type,),
                     normalized=False,
+                    budget=budget,
                 ).astype(float)
                 if values.shape != (len(keys), 4 if path == "rotation" else 3):
                     raise CheckError(f"'{clip}' has invalid {path} keys")
@@ -540,15 +675,22 @@ class Figure:
                             f"'{clip}' has non-unit {mode} rotation keys on "
                             f"{node_label(self.nodes, node)}"
                         )
+            budget.reserve("sampled channel", frames, values.shape[1])
             low = np.clip(np.searchsorted(keys, times, side="right") - 1, 0, len(keys) - 1)
+            a = values[low]
+            if mode == "STEP":
+                moved[node, path] = a
+                continue
             high = np.minimum(low + 1, len(keys) - 1)
             span = np.where(high == low, 1, keys[high] - keys[low])
             part = np.clip((times - keys[low]) / span, 0, 1)[:, None]
-            a, b = values[low], values[high]
-            if mode == "STEP":
+            b = values[high]
+            if path == "rotation":
+                # SampleTrack also copies the endpoints of LINEAR tracks and single keys.
+                inside = (times > keys[0]) & (times < keys[-1])
+                if inside.any():
+                    a[inside] = slerp(a[inside], b[inside], part[inside])
                 moved[node, path] = a
-            elif path == "rotation":
-                moved[node, path] = slerp(a, b, part)
             else:
                 moved[node, path] = a + (b - a) * part
         world: dict[int, np.ndarray] = {}
@@ -578,6 +720,8 @@ class Figure:
                 if "rotation" in node
                 else np.array([0.0, 0.0, 0.0, 1.0])
             )
+            # JointLocalPose checks cgltf's float components with a double accumulator.
+            bind_rot = bind_rot.astype(np.float32).astype(float)
             if abs(float((bind_rot * bind_rot).sum()) - 1.0) > 1e-4:
                 raise CheckError(f"{label} has a non-unit bind rotation")
             bind_scale = (
@@ -593,33 +737,21 @@ class Figure:
                 else np.array([0.0, 0.0, 0.0])
             )
             m = np.tile(np.eye(4), (frames, 1, 1))
-            m[:, :3, :3] = rotations(moved.get((node_idx, "rotation"), np.tile(bind_rot, (frames, 1))))
-            m[:, :3, :3] *= moved.get((node_idx, "scale"), np.tile(bind_scale, (frames, 1)))[:, None]
-            m[:, :3, 3] = moved.get((node_idx, "translation"), np.tile(bind_trans, (frames, 1)))
+            m[:, :3, :3] = rotations(moved.get((node_idx, "rotation"), bind_rot[None]))
+            m[:, :3, :3] *= moved.get((node_idx, "scale"), bind_scale[None])[:, None]
+            m[:, :3, 3] = moved.get((node_idx, "translation"), bind_trans)
             return m
 
-        def place(i: int) -> np.ndarray:
-            if i in world:
-                return world[i]
-            chain: list[int] = []
-            seen: set[int] = set()
-            cur: int | None = i
-            while cur is not None and cur not in world:
-                if cur in seen:
-                    raise CheckError(f"{node_label(self.nodes, cur)} is part of a hierarchy cycle")
-                seen.add(cur)
-                chain.append(cur)
-                cur = self.parent.get(cur)
-            for node_idx in reversed(chain):
-                m = local_matrix(node_idx)
-                parent_idx = self.parent.get(node_idx)
-                world[node_idx] = world[parent_idx] @ m if parent_idx is not None else m
-            return world[i]
-
-        matrices = np.stack([place(i) for i in self.joints], 1) @ self.inverse
-        morphs = moved.pop((self.mesh_node, "weights"), np.tile(self.defaults, (frames, 1)))
-        if any(i not in world for i, _ in moved):
-            raise CheckError(f"'{clip}' animates a node outside the skeleton")
+        for node_idx in self.transforms:
+            m = local_matrix(node_idx)
+            parent_idx = self.parent.get(node_idx)
+            world[node_idx] = world[parent_idx] @ m if parent_idx is not None else m
+        matrices = np.empty((frames, len(self.joints), 4, 4))
+        for j, node_idx in enumerate(self.joints):
+            np.matmul(world[node_idx], self.inverse[j], out=matrices[:, j])
+        morphs = moved.get(
+            (self.mesh_node, "weights"), np.broadcast_to(self.defaults, (frames, len(self.deltas)))
+        )
         if not np.isfinite(matrices).all() or not ((morphs >= 0) & (morphs <= 1)).all():
             raise CheckError(f"'{clip}' has invalid transforms or morph weights")
         # The renderer applies the pose's byte weights in bind space, before skinning.
@@ -628,12 +760,14 @@ class Figure:
     def skinned(
         self, matrices: np.ndarray, morphs: np.ndarray, vertices: np.ndarray | None = None
     ) -> np.ndarray:
+        count = len(self.points) if vertices is None else len(vertices)
+        samples = skinned_samples(len(matrices), count)
+        budget = ArrayBudget(self.geometry.used + matrices.nbytes + morphs.nbytes)
+        budget.reserve("skinned vertices", samples, 3)
         pick = slice(None) if vertices is None else vertices
         points, joints, weights = (
             self.points[pick], self.skin_joints[pick], self.skin_weights[pick],
         )  # fmt: skip
-        if len(matrices) * len(points) > MAX_SKINNED_SAMPLES:
-            raise CheckError("too many skinned vertex samples to allocate")
         deltas = [delta[pick] for delta in self.deltas]
         out = np.zeros((len(matrices), len(points), 3))
         for f, m in enumerate(matrices):
@@ -675,6 +809,8 @@ def cloth_movement(figure: Figure) -> list[dict]:
         if not math.isfinite(duration) or duration * FRAMES_PER_SECOND > MAX_FRAMES:
             raise CheckError(f"'{clip}' exceeds the frame limit ({MAX_FRAMES})")
         frames = max(4, round(duration * FRAMES_PER_SECOND))
+        for _, vertices, _, _ in groups:
+            skinned_samples(frames, len(vertices))
         matrices, morphs = figure.sample(clip, frames)
         for cloth, vertices, parent, chains in groups:
             inverse = np.linalg.inv(matrices[:, parent])
@@ -699,19 +835,23 @@ def cloth_movement(figure: Figure) -> list[dict]:
                 limb_step = max(limb_step, step.max())
             swing = math.sqrt(2 * GRAVITY * longest * (1 - math.cos(math.pi / 4)))
             limit = limb_step + swing / FRAMES_PER_SECOND
-            x = local(figure.skinned(matrices, morphs, vertices))
-            after, before = np.roll(x, -1, 0), np.roll(x, 1, 0)
-            step = np.linalg.norm(after - x, axis=2)
-            change = np.linalg.norm(after - 2 * x + before, axis=2)
+            # Keep the complete cycle for each vertex, reducing over vertices as we go.
+            steps = np.zeros(frames)
+            change = 0.0
+            for batch in batches(vertices, frames):
+                x = local(figure.skinned(matrices, morphs, batch))
+                after, before = np.roll(x, -1, 0), np.roll(x, 1, 0)
+                steps = np.maximum(steps, np.linalg.norm(after - x, axis=2).max(1))
+                change = max(change, np.linalg.norm(after - 2 * x + before, axis=2).max())
             rows.append(
                 {
                     "clip": clip,
                     "cloth": cloth,
-                    "step": step.max(),
-                    "frame": int(step.max(1).argmax()),
-                    "change": change.max(),
+                    "step": steps.max(),
+                    "frame": int(steps.argmax()),
+                    "change": change,
                     "limit": limit,
-                    "ok": bool(max(step.max(), change.max()) <= limit),
+                    "ok": bool(max(steps.max(), change) <= limit),
                 }
             )
     return rows
@@ -734,16 +874,17 @@ def drawn(points: np.ndarray, depth: np.ndarray, triangles: np.ndarray, size: in
         inside = i + j <= m
         i, j = i[inside] / m, j[inside] / m
         mix = np.stack([1 - i - j, i, j], 1)
-        at = np.rint(np.einsum("pk,tkc->tpc", mix, corners[use]).reshape(-1, 2)).astype(int)
-        near = np.einsum("pk,tk->tp", mix, depth[triangles[use]]).ravel()
-        source = np.repeat(np.nonzero(use)[0], len(mix))
-        seen = ((at >= 0) & (at < size)).all(1)
-        pixel, near, source = at[seen, 0] * size + at[seen, 1], near[seen], source[seen]
-        order = np.argsort(near, kind="stable")
-        pixel, near, source = pixel[order], near[order], source[order]
-        front = near >= nearest[pixel]
-        nearest[pixel[front]] = near[front]
-        image[pixel[front]] = source[front]
+        for batch in batches(np.flatnonzero(use), len(mix)):
+            at = np.rint(np.einsum("pk,tkc->tpc", mix, corners[batch]).reshape(-1, 2)).astype(int)
+            near = np.einsum("pk,tk->tp", mix, depth[triangles[batch]]).ravel()
+            source = np.repeat(batch, len(mix))
+            seen = ((at >= 0) & (at < size)).all(1)
+            pixel, near, source = at[seen, 0] * size + at[seen, 1], near[seen], source[seen]
+            order = np.argsort(near, kind="stable")
+            pixel, near, source = pixel[order], near[order], source[order]
+            front = near >= nearest[pixel]
+            nearest[pixel[front]] = near[front]
+            image[pixel[front]] = source[front]
     image, nearest = image.reshape(size, size), nearest.reshape(size, size)
     for t in np.nonzero(longest * 1.5 > low)[0]:
         a, b, c = corners[t]
@@ -814,8 +955,7 @@ def crossings(points: np.ndarray, edges: np.ndarray, triangles: np.ndarray) -> i
     e_low, e_high = np.minimum(a, b), np.maximum(a, b)
     near = np.nonzero(((e_high >= t_low.min(0)) & (e_low <= t_high.max(0))).all(1))[0]
     total = 0
-    for start in range(0, len(near), 600):
-        i = near[start : start + 600]
+    for i in batches(near, len(triangles)):
         meet = np.ones((len(i), len(triangles)), bool)
         for d in range(3):
             meet &= e_high[i, None, d] >= t_low[None, :, d]
@@ -835,7 +975,7 @@ def crossings(points: np.ndarray, edges: np.ndarray, triangles: np.ndarray) -> i
 
 def view_angles(views: list) -> list:
     if not isinstance(views, list) or not views or any(
-        type(angle) not in (int, float) or not math.isfinite(angle) for angle in views
+        not finite_number(angle) for angle in views
     ):
         raise CheckError("views must list at least one finite angle")
     return views
@@ -871,6 +1011,7 @@ class Looks:
             raise CheckError("the parts file belongs to another export")
         self.part = name[figure.triangles[:, 0]]
         self.poses: dict[tuple[str, int], np.ndarray] = {}
+        self.cached_samples = 0
 
     def of(self, *names: str) -> np.ndarray:
         if not names or any(not isinstance(name, str) or not name for name in names):
@@ -891,7 +1032,12 @@ class Looks:
         if frames > MAX_FRAMES:
             raise CheckError(f"frames exceeds the limit ({MAX_FRAMES})")
         if (clip, frames) not in self.poses:
-            self.poses[clip, frames] = self.figure.skinned(*self.figure.sample(clip, frames))
+            samples = skinned_samples(frames, len(self.figure.points), self.cached_samples)
+            budget = ArrayBudget(self.figure.geometry.used)
+            budget.reserve("pose cache", samples, 3)
+            pose = self.figure.sample(clip, frames, budget=budget)
+            self.poses[clip, frames] = self.figure.skinned(*pose)
+            self.cached_samples = samples
         return self.poses[clip, frames]
 
     def centre(self, points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
@@ -1026,6 +1172,15 @@ class Looks:
         return worst[0] < less_than_cm2, f"{text}; needs less than {less_than_cm2}"
 
     KINDS = ("ground", "crossings", "islands", "visible_share", "outline", "folds", "bare_band")
+    LIMITS = (
+        "below_cm",
+        "above_cm",
+        "fewer_than",
+        "less_than_cm2",
+        "more_than",
+        "less_than_cm",
+        "band_cm",
+    )
 
     def run(self, check: dict) -> tuple[bool, str]:
         if not isinstance(check, dict):
@@ -1035,6 +1190,9 @@ class Looks:
         kind = given.pop("kind", None)
         if kind not in self.KINDS:
             raise CheckError(f"unknown kind of check: {kind!r}")
+        for key in self.LIMITS:
+            if key in given and not finite_number(given[key]):
+                raise CheckError(f"{key} must be a finite number")
         try:
             return getattr(self, kind)(**given)
         except TypeError as error:
@@ -1051,6 +1209,7 @@ def read_looks(path: Path) -> list[dict]:
     return checks
 
 
+@np.errstate(over="raise", invalid="raise", divide="raise")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("figure", type=Path, help="the exported .glb")
@@ -1068,6 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
                 ok, text = looks.run(check)
                 bad += not ok
                 print("PASS" if ok else "FAIL", f"{check.get('name', check['kind'])}: {text}")
+            del looks  # Release cached poses before sampling all the cloth clips.
         movement = cloth_movement(figure)
         if not movement and not args.checks:
             raise CheckError("no coat or cape to sample")
@@ -1079,7 +1239,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"{row['frame']}), sudden change {100 * row['change']:.1f} cm; "
                 f"allowed {100 * row['limit']:.1f}",
             )
-    except (CheckError, OSError, LookupError, ValueError, TypeError, np.linalg.LinAlgError) as exc:
+    except (
+        CheckError,
+        OSError,
+        LookupError,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        np.linalg.LinAlgError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"{bad} faults")
