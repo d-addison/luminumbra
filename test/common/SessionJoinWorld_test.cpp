@@ -374,6 +374,56 @@ TEST_F(ResidentWorldTest, AHeapWiderThanTheRouteSeatsEveryResidentOnTheRealGroun
     EditWiderThanTheRoute(true);
 }
 
+TEST_F(ResidentWorldTest, ASmallDigUnderAnIdleResidentLowersItWhereItStands) {
+    using Luminumbra::Vec3;
+    ASSERT_NO_FATAL_FAILURE(Enter());
+    // The places a resident looks at after losing its footing move on with the fixed tick. Dig
+    // on a tick for which the first resident's own place is not the first of them under any
+    // order that starts from the tick, and while it is sure to still be resting at the next fixed
+    // tick: only a resident that looks at its own place first stays where it is.
+    constexpr std::uint64_t kRoutePlaces = 7;
+    const auto ready = [&] {
+        const auto now = session->GetSimulationTickCount();
+        const auto next = (now / Residents::kRetryTicks + 1) * Residents::kRetryTicks;
+        const auto lap = next / Residents::kRetryTicks;
+        return Snapshot().front().idle_left > next - now + 3 && (lap - 1) % kRoutePlaces != 0 &&
+               lap % kRoutePlaces != 0 && (lap + 1) % kRoutePlaces != 0;
+    };
+    for (int i = 0; i < 2000 && !ready(); ++i)
+        ASSERT_TRUE(Tick());
+    ASSERT_TRUE(ready()) << "no tick found to dig on";
+    const auto before = Snapshot().front();
+    const auto& p = before.position_mm;
+    const auto level = [&](const Resident& person) {
+        const auto& q = person.position_mm;
+        return session->GroundBelowMm({q[0], q[1] + 1800, q[2]});
+    };
+    ASSERT_EQ(level(before), p[1]);
+    // A shallow bowl: its lowest point is a little more than a step of footing below the feet.
+    constexpr float kBowl = 2.0f;
+    const Vec3 centre = Vec3(static_cast<float>(p[0]),
+                             static_cast<float>(p[1]) + (kBowl - 0.4f) * 1000.0f,
+                             static_cast<float>(p[2])) /
+                        1000.0f;
+    ASSERT_TRUE(session->EditTerrain(centre, kBowl, false));
+    const auto dug = level(before);
+    ASSERT_TRUE(dug);
+    ASSERT_LT(*dug, p[1] - 200) << "the dig must be more than a step of footing";
+    ASSERT_GT(*dug, p[1] - 1200) << "the dig must stay small";
+    Resident after = before;
+    bool lowered = false;
+    for (int i = 0; i < 2 * static_cast<int>(Residents::kRetryTicks) && !lowered; ++i) {
+        ASSERT_TRUE(Tick());
+        after = Snapshot().front();
+        lowered = after.position_mm[1] != p[1];
+    }
+    ASSERT_TRUE(lowered) << "the resident was left standing over the hole";
+    EXPECT_EQ(after.position_mm[0], p[0]);
+    EXPECT_EQ(after.position_mm[2], p[2]);
+    EXPECT_EQ(after.progress, before.progress);
+    EXPECT_EQ(level(after), after.position_mm[1]);
+}
+
 // A fleeing animal runs straight at the first resident's home. Without residents it gets there.
 TEST_F(ResidentWorldTest, AnAnimalThatRunsAtAResidentIsStoppedBeforeIt) {
     namespace Comp = Luminumbra::Components;

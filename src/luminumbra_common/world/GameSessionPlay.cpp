@@ -229,7 +229,8 @@ enum class Seat {
 // How far above the generated ground and above the resident a reseat starts looking for
 // the surface, so that a heap raised over it is found by its top and not from inside.
 constexpr std::int64_t kReseatRise = 8000;
-// How many places of its route a resident that lost its footing looks at on one fixed tick.
+// How many places of its route besides its own a resident that lost its footing looks at on one
+// fixed tick.
 constexpr std::size_t kReseatLooks = 6;
 
 // The footing of a resident: dry, free of rock, and where the mode allows. Only
@@ -237,6 +238,16 @@ constexpr std::size_t kReseatLooks = 6;
 // different stages on different peers.
 bool Footing(GameSession& session, Resident& next, Seat seat) {
     const auto& world = *session.GetWorldSystem();
+    if (seat == Seat::Reseat) {
+        // A place whose ground is still where the resident stood is kept as it is, so that a
+        // roof or a ledge raised over it by an edit is never taken for its floor. Only a place
+        // whose ground moved further is looked for from above.
+        Resident here = next;
+        if (Footing(session, here, Seat::Walk)) {
+            next = here;
+            return true;
+        }
+    }
     auto& p = next.position_mm;
     auto start = p[1];
     std::int64_t look = p[1] + kHeight;
@@ -443,8 +454,9 @@ void Residents::Advance(GameSession& session) {
         if (person.idle_left) {
             --person.idle_left;
             // The ground can change under a resident that stands still. It is looked at on the
-            // fixed ticks, the same ones on every peer.
-            if (!retry)
+            // fixed ticks, the same ones on every peer, and on the last tick of the rest, so
+            // that a rest shorter than a fixed interval is looked at as well.
+            if (!retry && person.idle_left != 0)
                 continue;
             Resident now = person;
             if (Footing(session, now, Seat::Walk)) {
@@ -455,17 +467,18 @@ void Residents::Advance(GameSession& session) {
                     continue;
                 }
             }
-            // Take the nearest of the route that is open: here, the ends, then every step of
-            // fifteen ticks. A look at only a few of them keeps the cost of one tick small; the
-            // window moves on at each fixed tick until all of them have been looked at.
-            std::vector<std::uint32_t> candidates{person.progress, 0, def.walk_ticks};
+            // Take the nearest place of the route that is open. The resident's own place always
+            // comes first, so a small dig lowers it where it stands. Of the others, the ends and
+            // then every step of fifteen ticks, a few are looked at on one fixed tick to keep its
+            // cost small; the window moves on at each fixed tick until all have been looked at.
+            std::vector<std::uint32_t> others{0, def.walk_ticks};
             for (std::uint32_t step = 15; step < def.walk_ticks; step += 15)
-                candidates.push_back(step);
-            const auto first =
-                static_cast<std::size_t>((session.GetSimulationTickCount() / kRetryTicks) *
-                                         kReseatLooks % candidates.size());
-            for (std::size_t look = 0; look < std::min(kReseatLooks, candidates.size()); ++look) {
-                const auto progress = candidates[(first + look) % candidates.size()];
+                others.push_back(step);
+            const auto first = static_cast<std::size_t>(
+                (session.GetSimulationTickCount() / kRetryTicks) * kReseatLooks % others.size());
+            for (std::size_t look = 0; look <= std::min(kReseatLooks, others.size()); ++look) {
+                const auto progress =
+                    look == 0 ? person.progress : others[(first + look - 1) % others.size()];
                 Resident seat = person;
                 seat.progress = progress;
                 seat.returning =
