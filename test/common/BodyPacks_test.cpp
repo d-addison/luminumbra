@@ -5,6 +5,7 @@
 
 #include "luminumbra_common/containers/ContainerOps.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
+#include "luminumbra_common/game/MakingTable.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
@@ -131,6 +132,9 @@ TEST(PackRequestTest, ARequestSurvivesItsActionAndItsCommand) {
     const PackRequest request{PackAct::Arrange, 11, 4, ContainerItemTag("wild_root")};
     EXPECT_EQ(PackRequestOf(PackAct::Arrange, PackSubject(request)), request);
     EXPECT_EQ(PackCommand({PackAct::Hold, 3, 0, 7}), "pack.use hold 3 0 7");
+    EXPECT_EQ(PackCommand({PackAct::Make, 0, 0, 5}), "pack.use make 0 0 5");
+    EXPECT_EQ(PackRequestOf(PackAct::Repair, PackSubject({PackAct::Repair, 4, 0, 9})),
+              (PackRequest{PackAct::Repair, 4, 0, 9}));
 }
 
 TEST_F(BodyPacksTest, AnItemGoesFromThePackToTheHandAndBack) {
@@ -374,6 +378,96 @@ TEST_F(BodyPacksTest, ASaveKeepsEveryPack) {
     EXPECT_EQ(Everything(*session), before);
     EXPECT_EQ(Place(1, 3).count, 2u);
     EXPECT_EQ(Place(5, 0).count, 1u);
+}
+
+// Making, wearing and repairing in the pack, for the owner and for a guest alike.
+std::uint32_t RecipeNumber(std::string_view id) {
+    const auto recipes = Shipped()->Making()->Recipes();
+    for (std::size_t i = 0; i < recipes.size(); ++i)
+        if (recipes[i].id == id)
+            return static_cast<std::uint32_t>(i);
+    throw std::runtime_error("No recipe " + std::string(id));
+}
+
+TEST_F(BodyPacksTest, MakingTakesItsInputsAndAddsItsOutputForEveryPlayer) {
+    for (const std::uint64_t player : {std::uint64_t{1}, std::uint64_t{5}}) {
+        ASSERT_NO_FATAL_FAILURE(Give(player, 0, "stone", 2));
+        ASSERT_NO_FATAL_FAILURE(Give(player, 1, "stick", 3));
+        ASSERT_NO_FATAL_FAILURE(Give(player, 2, "fibre", 1));
+        ASSERT_EQ(Do(player, {PackAct::Make, 0, 0, RecipeNumber("make-knife")}), Result::Done)
+            << player;
+        EXPECT_EQ(Place(player, 0).count, 1u);
+        EXPECT_EQ(Place(player, 1).count, 2u);
+        std::uint32_t knives = 0;
+        for (const auto& stack : Packs().Of(SessionBodyKey(player).id).slots)
+            if (stack.item_id == "knife")
+                knives += stack.count;
+        EXPECT_EQ(knives, 1u) << player;
+        EXPECT_EQ(Do(player, {PackAct::Make, 0, 0, RecipeNumber("make-knife")}), Result::Missing)
+            << "the fibre is gone";
+    }
+}
+
+TEST_F(BodyPacksTest, MakingWithoutRoomOrFireChangesNothing) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "stone", 2));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 1, "stick", 2));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 2, "fibre", 2));
+    for (std::size_t place = 3; place < BodyPacks::kPlaces; ++place)
+        ASSERT_NO_FATAL_FAILURE(Give(1, place, "basket", 1));
+    const auto before = Packs().Of(SessionBodyKey(1).id);
+    EXPECT_EQ(Do(1, {PackAct::Make, 0, 0, RecipeNumber("make-knife")}), Result::NoRoom);
+    EXPECT_EQ(Packs().Of(SessionBodyKey(1).id), before);
+    EXPECT_EQ(Do(1, {PackAct::Make, 0, 0, RecipeNumber("make-digging-stick")}), Result::NeedsFire)
+        << "a recipe of the fire, and no fire burns here";
+    EXPECT_EQ(Packs().Of(SessionBodyKey(1).id), before);
+    EXPECT_EQ(Do(1, {PackAct::Make, 0, 0, 9000}), Result::NothingThere) << "no such recipe";
+}
+
+TEST_F(BodyPacksTest, AWornToolIsMendedAndNeverLost) {
+    Box::ItemStack knife{"knife", 1, {}};
+    knife.state.condition = 10;
+    auto pack = Packs().Of(SessionBodyKey(1).id);
+    pack.slots[0] = knife;
+    pack.slots[1] = {"stone", 2, {}};
+    ASSERT_TRUE(Packs().Set(SessionBodyKey(1).id, pack));
+    ASSERT_EQ(Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")}), Result::Done);
+    const auto gain = Shipped()->Making()->RepairGain();
+    EXPECT_EQ(Place(1, 0).state.condition, 10 + gain);
+    EXPECT_EQ(Place(1, 1).count, 1u);
+    EXPECT_EQ(Do(1, {PackAct::Repair, 1, 0, ContainerItemTag("stone")}), Result::NotAccepted);
+    for (int i = 0; i < 4; ++i)
+        (void)Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")});
+    EXPECT_EQ(Place(1, 0).state.condition, 100);
+    EXPECT_EQ(Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")}), Result::Whole);
+}
+
+TEST_F(BodyPacksTest, ASaveKeepsWearAndTheAgeOfDriedFood) {
+    session = std::make_unique<GameSession>();
+    session->SetRootPath(root.root_string());
+    session->SetJobSystem(&jobs);
+    session->SetActiveRegionsEnabled(true);
+    WithItems(*session);
+    ASSERT_TRUE(session->CreateWorld("Packs", "1337", "default")) << session->GetWorldOpenError();
+    Box::ItemStack hatchet{"hatchet", 1, {}};
+    hatchet.state.condition = 37;
+    Box::ItemStack dried{"dried_fish", 4, {}};
+    dried.state.made_tick = 123456;
+    auto pack = Packs().Of(SessionBodyKey(1).id);
+    pack.slots[0] = hatchet;
+    pack.slots[1] = dried;
+    ASSERT_TRUE(Packs().Set(SessionBodyKey(1).id, pack));
+    const auto save = root.path() / "worn";
+    ASSERT_TRUE(session->SaveWorldStateTo(save, nullptr, true));
+    pack.slots[0] = {};
+    pack.slots[1] = {};
+    ASSERT_TRUE(Packs().Set(SessionBodyKey(1).id, pack));
+    ASSERT_TRUE(session->LoadWorldStateFrom(save)) << session->GetWorldOpenError();
+    EXPECT_EQ(Place(1, 0), hatchet);
+    EXPECT_EQ(Place(1, 1), dried);
+    const auto* fish = Shipped()->FindByContainerId("dried_fish");
+    ASSERT_NE(fish, nullptr);
+    EXPECT_FALSE(fish->Spoiled(Place(1, 1).state, 123456 + fish->keep_ticks - 1));
+    EXPECT_TRUE(fish->Spoiled(Place(1, 1).state, 123456 + fish->keep_ticks));
 }
 
 TEST_F(BodyPacksTest, NobodyFindsThePackOfAStranger) {

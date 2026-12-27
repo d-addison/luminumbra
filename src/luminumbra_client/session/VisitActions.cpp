@@ -79,6 +79,15 @@ const char* Refusal(Kind kind, Result result) {
             return "That does not go in there.";
         case Result::Unsupported:
             return "This world does not allow that.";
+        case Result::Missing:
+            return kind == Kind::RepairItem ? "You carry nothing to mend it with."
+                                            : "You do not carry what that needs.";
+        case Result::NeedsTool:
+            return "You need a tool for that.";
+        case Result::NeedsFire:
+            return "That is made at a fire.";
+        case Result::Whole:
+            return "It needs no repair.";
     }
     return "The host refused that.";
 }
@@ -136,6 +145,8 @@ std::optional<VisitRequest> AimVisitAction(Kind kind,
         case Kind::HoldFromPack:
         case Kind::ArrangePack:
         case Kind::EatFromPack:
+        case Kind::MakeItem: // and the pack screen what to make
+        case Kind::RepairItem:
             return std::nullopt;
         case Kind::Equip: {
             const std::size_t count = hands ? hands->items.size() : 0;

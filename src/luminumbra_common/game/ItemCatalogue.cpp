@@ -1,6 +1,7 @@
 #include "ItemCatalogue.h"
 #include "CookingTable.h"
 #include "ItemContainers.h"
+#include "MakingTable.h"
 #include "StrictItemJson.h"
 #include "authoring/PrefabDigest.h"
 #include "core/JsonCompare.h"
@@ -462,6 +463,16 @@ std::shared_ptr<const ItemCatalogue> ItemCatalogue::Installed(const std::filesys
             return {};
         }
     }
+    const auto making = root / MakingTable::kRelativePath;
+    if (std::filesystem::exists(making, missing)) {
+        try {
+            if (!items.AddMaking(ReadBounded(making, kMaxBytes), error))
+                return {};
+        } catch (const std::exception& exception) {
+            error = std::string("Making table: ") + exception.what();
+            return {};
+        }
+    }
     return std::make_shared<const ItemCatalogue>(std::move(items));
 }
 
@@ -479,6 +490,15 @@ bool ItemCatalogue::AddCooking(std::string_view bytes, std::string& error) {
     if (!CookingTable::parse(bytes, *this, cooking, error))
         return false;
     m_cooking = std::make_shared<const CookingTable>(std::move(cooking));
+    m_digest = Fold(m_digest, bytes);
+    return true;
+}
+
+bool ItemCatalogue::AddMaking(std::string_view bytes, std::string& error) {
+    MakingTable making;
+    if (!MakingTable::parse(bytes, *this, making, error))
+        return false;
+    m_making = std::make_shared<const MakingTable>(std::move(making));
     m_digest = Fold(m_digest, bytes);
     return true;
 }

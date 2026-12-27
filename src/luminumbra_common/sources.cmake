@@ -278,6 +278,8 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/HarvestItems.cpp
     game/ItemContainers.cpp
     game/CookingTable.cpp
+    game/MakingTable.cpp
+    game/PackMaking.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BodyItemProfile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/BipedRoster.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/RaceBodies.cpp

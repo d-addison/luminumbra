@@ -218,17 +218,24 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 1076,
+      "bytes": 1789,
       "license": "MIT",
       "path": "data/common/items/cooking.json",
-      "sha256": "91658cb1b02e7fa1207eea5234eb65f2c36537fa8625d1ed9e86920126e08193",
+      "sha256": "22faf9a9df45012cc2388b1088d1e4e6d23bab05554853da539946052f934034",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 3092,
+      "bytes": 6360,
       "license": "MIT",
       "path": "data/common/items/items.json",
-      "sha256": "181421b5ef94d006fd8a50fa67104953a58ce888445d010d6f4c951a01982733",
+      "sha256": "cf57a18c3127bbc77c8b908c86ecb1f0990041879379a84272022861d0bbdd6c",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 3199,
+      "license": "MIT",
+      "path": "data/common/items/making.json",
+      "sha256": "af23e2e55f3923552143fc951568755a416a19869933756cd49e239e1e1adf19",
       "source": "Luminumbra first-party runtime data"
     },
     {

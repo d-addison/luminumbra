@@ -82,6 +82,10 @@ world::SessionActionKind KindOf(PackAct act) {
             return Kind::HoldFromPack;
         case PackAct::Eat:
             return Kind::EatFromPack;
+        case PackAct::Make:
+            return Kind::MakeItem;
+        case PackAct::Repair:
+            return Kind::RepairItem;
         case PackAct::Arrange:
             break;
     }

@@ -93,6 +93,7 @@ inline constexpr std::uint32_t kMaxFoodMilli = 1000;
 
 struct ItemContainers;
 class CookingTable;
+class MakingTable;
 
 struct KitPartReference {
     std::string_view kit, part;
@@ -161,6 +162,13 @@ public:
     }
     // Reads what a fire does to the items; Digest() covers it from then on.
     bool AddCooking(std::string_view bytes, std::string& error);
+    // Null when no making table was read.
+    [[nodiscard]] const std::shared_ptr<const MakingTable>& Making() const {
+        return m_making;
+    }
+    // Reads what hands and fire make and how a repair goes; Digest() covers it from then on.
+    // Read it after the cooking table, so a catalogue's digest folds its files in one order.
+    bool AddMaking(std::string_view bytes, std::string& error);
     // Every type with the ID of its item, in ascending order.
     [[nodiscard]] const std::map<std::uint32_t, std::string>& Types() const {
         return m_types;
@@ -182,6 +190,7 @@ private:
     std::uint64_t m_digest = 0;
     std::shared_ptr<const ItemContainers> m_containers;
     std::shared_ptr<const CookingTable> m_cooking;
+    std::shared_ptr<const MakingTable> m_making;
     Luminumbra::Containers::ItemTraitsTable m_containerTraits;
 };
 } // namespace luminumbra::game

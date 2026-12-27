@@ -33,6 +33,9 @@ enum class PackAct : std::uint8_t {
     Hold,    // one item from the place, into the empty hand
     Arrange, // the whole place onto another one: the same kind joins, another kind swaps
     Eat,     // one item from the place
+    // Not about a place of the pack: what the pack holds is made into something, or mended.
+    Make,   // item: the recipe of the making table, counted from 0 (game/MakingTable.h)
+    Repair, // slot: the worn tool; item: ContainerItemTag of what the player saw there
 };
 
 struct PackRequest {
@@ -87,12 +90,22 @@ public:
                             std::optional<std::uint64_t> tick = std::nullopt);
     // A departing owner can transfer an item directly to its pack. On refusal
     // the caller still owns the item and must place or queue it.
+    // Ticks the player is busy after a Make or Repair that was answered Done.
+    [[nodiscard]] std::uint32_t WorkTicks(const PackRequest& request) const;
+    // A job of the hands that a tool of this action in the pack does faster: the tool in the best
+    // condition wears once and the answer is how many ticks the job takes. Empty, and nothing
+    // wears, when the pack holds no such tool. Call it after the job succeeded.
+    [[nodiscard]] std::optional<std::uint32_t> WearTool(const luminumbra::body::BodyKey& body,
+                                                        std::string_view action,
+                                                        std::uint32_t hand_ticks);
     [[nodiscard]] bool Collect(std::uint64_t body, const GroundObject& held);
     // Move the pack to a placed container or retain it at its destination for retry.
     void PutDown(std::uint64_t body, const Vec3& position);
     void RetryPlacement();
 
 private:
+    SessionActionResult
+    Work(const luminumbra::body::BodyKey& body, const PackRequest& request, std::uint64_t tick);
     SessionActionResult Stow(const luminumbra::body::BodyKey& body);
     SessionActionResult Hold(const luminumbra::body::BodyKey& body,
                              const Containers::ItemStack& stack);

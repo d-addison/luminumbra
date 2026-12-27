@@ -44,6 +44,9 @@ enum class SessionActionKind : std::uint8_t {
     HoldFromPack = 21,
     ArrangePack = 22,
     EatFromPack = 23,
+    // Subject: PackSubject of world/BodyPacks.h. No aim; the player works with what the pack holds.
+    MakeItem = 32,   // item: the recipe of the making table, counted from 0
+    RepairItem = 33, // slot: the worn tool
 };
 
 struct SessionAction {
@@ -74,7 +77,18 @@ enum class SessionActionResult : std::uint8_t {
     NotAccepted = 16, // the container or the pack does not take such an item
     NotHungry = 17,
     Spoiled = 18,
+    // Making and repairing, see game/PackMaking.h. Far from the numbers that other work uses.
+    Missing = 30,   // a thing that the recipe or the repair needs is not in the pack
+    NeedsTool = 31, // no tool of the kind that the recipe names
+    NeedsFire = 32, // the recipe is made at a fire and none burns within reach
+    Whole = 33,     // the tool needs no repair
 };
+
+[[nodiscard]] constexpr bool KnownSessionResult(std::uint8_t result) {
+    return result <= static_cast<std::uint8_t>(SessionActionResult::Spoiled) ||
+           (result >= static_cast<std::uint8_t>(SessionActionResult::Missing) &&
+            result <= static_cast<std::uint8_t>(SessionActionResult::Whole));
+}
 
 inline constexpr std::size_t kSessionActionBytes = 21;
 inline constexpr std::size_t kSessionCarriedItems = 4;
