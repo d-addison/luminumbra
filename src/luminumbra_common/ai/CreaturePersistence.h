@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "DistantContentLimits.h"
+#include "DistantPolicy.h"
 #include "LifeStage.h"
 #include "world/ActiveRegionLedger.h"
 #include "world/GroundObjectStore.h"
@@ -70,6 +71,16 @@ std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot);
 // Stable checkpoint bytes include session-only participants without admitting
 // them to the durable creature format. Empty ecology contributes no bytes.
 std::string BuildEcologyProjection(const entt::registry& registry);
+
+// Where a saved animal stands for the wildlife limits, read from its record without building it.
+// Fields are read with the archive's own reader, so a record the loader accepts is read the same
+// way here. A record that lacks a field or holds a bad one throws `std::exception`.
+struct CreatureRecordPlace {
+    SquareKey square;
+    bool living = false; // neither dead nor eaten
+    bool predator = false;
+};
+[[nodiscard]] CreatureRecordPlace CreatureRecordPlaceOf(const CreatureRecord& record);
 // Strict, bounded, transactional decode; out changes only on success.
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error);
 bool LoadCreatureSnapshot(std::string_view bytes,

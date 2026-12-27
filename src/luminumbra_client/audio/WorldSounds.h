@@ -238,6 +238,7 @@ struct AnimalHeard {
     AnimalMovement movement = AnimalMovement::Derived;
     AnimalDoing doing = AnimalDoing::Quiet;
     std::optional<std::uint64_t> warning_tick{}; // Start tick of an active Warn stage.
+    float voice = 1.0f;
 };
 
 // The distance between two beats of a trot, in which diagonal feet land together, from

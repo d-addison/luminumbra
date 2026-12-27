@@ -370,6 +370,88 @@ TEST_F(WildlifePresentation, ARepeatWarningAfterRecoveryGrowlsAgain) {
     EXPECT_TRUE(leave_audio.silenced.empty());
 }
 
+TEST_F(WildlifePresentation, VisitorsSeeTheSameBuildAndTheCarcassKeepsIt) {
+    namespace A = luminumbra::ai;
+    ASSERT_TRUE(Plain().growth);
+    const auto& profile = *Plain().growth;
+    entt::registry scene;
+    VisitedAnimals shown;
+    const auto animal = AddDressed();
+    auto& life = registry.emplace<C::MortalComponent>(animal);
+    life.lifespan_ticks = 10000;
+    const auto draw = [&] {
+        UpdateWildlifePresentation(registry, kFrame);
+        UpdateVisitedWildlife(shown, scene, registry, &species, library, kFrame, Vec3(0));
+        const auto copy = shown.copies.at(animal);
+        const auto& guest = scene.get<WildlifeMotion>(copy);
+        const auto& local = registry.get<WildlifeMotion>(animal);
+        EXPECT_EQ(guest.stage, local.stage);
+        EXPECT_EQ(guest.build, local.build);
+        EXPECT_EQ(guest.stage, profile.Stage(life.age_ticks, life.lifespan_ticks));
+        EXPECT_EQ(guest.build, profile.At(life.age_ticks, life.lifespan_ticks));
+    };
+    for (auto age : {0u, 1500u, 4000u, 9500u}) {
+        life.age_ticks = age;
+        draw();
+    }
+    life.dead = 1;
+    for (int frame = 0; frame < 60; ++frame)
+        draw();
+    EXPECT_EQ(registry.get<WildlifeMotion>(animal).stage, A::LifeStage::Old);
+    EXPECT_EQ(registry.get<WildlifeMotion>(animal).build, profile.old);
+}
+
+TEST_F(WildlifePresentation, GaitAndCallChangeWithTheSameWalkingAnimal) {
+    ASSERT_TRUE(Plain().growth);
+    const auto animal = AddDressed();
+    auto& life = registry.emplace<C::MortalComponent>(animal);
+    life.lifespan_ticks = 10000;
+    const auto& profile = *Plain().growth;
+    auto& motion = registry.get<WildlifeMotion>(animal);
+    Walk(animal, Vec2(1.3f, 0.0f), 120);
+    ASSERT_TRUE(motion.walking);
+    const auto stride = [&](unsigned age) {
+        life.age_ticks = age;
+        motion.walk_time = 0;
+        Walk(animal, Vec2(1.3f, 0.0f), 2);
+        const auto build = profile.At(age, life.lifespan_ticks);
+        const auto heard = AnimalsHeard(registry, species, library, Vec3(0.0f));
+        EXPECT_EQ(heard.size(), 1u);
+        if (!heard.empty())
+            EXPECT_FLOAT_EQ(heard.front().voice, build.voice * 0.001f);
+        const auto& mesh = registry.get<C::SkinnedMeshComponent>(animal);
+        EXPECT_NEAR(glm::length(Vec3(mesh.drawOffset[1])), build.size * 0.001f, 1e-5f);
+        EXPECT_FALSE(registry.get<AnimationPlayerComponent>(animal).palette.empty());
+        return motion.walk_time;
+    };
+    const auto young = stride(0);
+    const auto adult = stride(4000);
+    const auto old = stride(9500);
+    EXPECT_GT(young, adult);
+    EXPECT_GT(adult, old);
+    EXPECT_GT(old, 0.0);
+}
+
+TEST_F(WildlifePresentation, DustFollowsOneWalkerAndRetiresWithItsParent) {
+    namespace R = Luminumbra::Rendering;
+    R::EffectAnchorSet anchors;
+    const auto animal = AddDressed();
+    registry.emplace<C::CreatureRegionComponent>(animal).persistent_id = 42;
+    const auto offer = [&] {
+        OfferWildlifeDust(registry, Vec3(0.0f), anchors);
+        return anchors.select(Vec3(0.0f));
+    };
+    EXPECT_TRUE(offer().empty());
+    Walk(animal, Vec2(1.5f, 0.0f), 30);
+    const auto live = offer();
+    ASSERT_EQ(live.size(), 1u);
+    EXPECT_EQ(live.front().parent, 42u);
+    EXPECT_EQ(live.front().source, R::EffectSource::Wildlife);
+    EXPECT_EQ(live.front().position, registry.get<WildlifeMotion>(animal).drawn_position);
+    registry.get<C::CreatureComponent>(animal).eaten = true;
+    EXPECT_TRUE(offer().empty());
+}
+
 TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) {
     entt::registry scene;
     VisitedAnimals visited;
@@ -382,6 +464,20 @@ TEST_F(WildlifePresentation, AVisitedWorldWithoutSpeciesOrModelsShowsNoAnimals) 
 }
 
 // The host's world has no ants, so a visitor's own colony walks and lays the trails.
+TEST(VisitedAnts, SubmergedNestRefusesTheWholeColonyAtItsActualCell) {
+    const AntGround ground{16, 2.0f, -4.0f, -4.0f};
+    for (const float level : {0.0f, 1.0f, 2.0f}) {
+        entt::registry registry;
+        SpawnAntColony(registry, ground, Vec3(0.0f), {}, [level](float x, float z) {
+            EXPECT_EQ(x, 0.0f);
+            EXPECT_EQ(z, 12.0f);
+            return 1.0f > level;
+        });
+        EXPECT_EQ(registry.view<C::ForagerComponent>().size(), level < 1 ? 24u : 0u);
+        EXPECT_EQ(registry.view<C::FoodSourceComponent>().size(), level < 1 ? 2u : 0u);
+    }
+}
+
 TEST(VisitedAnts, ForageAroundTheSpawnOfTheVisitedWorld) {
     const Vec3 spawn(1200.4f, 30.0f, -845.7f);
     const auto deliveries = [](const VisitedAnts& ants) {

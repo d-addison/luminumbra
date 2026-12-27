@@ -26,16 +26,8 @@ bool KeepsItsDistance(const luminumbra::ai::WildlifeBounds& bounds,
                       float x,
                       float z,
                       bool hunts) {
-    const double reach = hunts ? std::max(bounds.player_distance_m, bounds.predator_distance_m)
-                               : bounds.player_distance_m;
-    for (const auto& player : players) {
-        if (!ActiveRegionLedger::valid_anchor(player))
-            continue;
-        const double dx = static_cast<double>(x) - player.x;
-        const double dz = static_cast<double>(z) - player.z;
-        if (dx * dx + dz * dz < reach * reach)
-            return false;
-    }
+    if (!WildlifeGround::ClearOfPlayers(bounds, players, x, z, hunts))
+        return false;
     std::uint32_t animals = 0;
     std::uint32_t predators = 0;
     for (const auto& other : placed) {
@@ -108,6 +100,13 @@ RegionPopulator::Plan(std::uint64_t seed,
                 continue;
             x = clear->x;
             z = clear->z;
+            // A search around a solid may have shifted the draw towards the border.
+            const auto inside = [](float at, std::int32_t region) {
+                const double offset = static_cast<double>(at) - 512.0 * region;
+                return offset >= kBorderM && offset < 512 - kBorderM;
+            };
+            if (bounds && (!inside(x, key.x) || !inside(z, key.z)))
+                continue;
             const auto square = luminumbra::ai::SquareOfPosition(x, z);
             if (bounds &&
                 (!KeepsItsDistance(*bounds, around.players, plan, x, z, hunts) ||

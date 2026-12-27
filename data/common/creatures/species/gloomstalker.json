@@ -30,5 +30,50 @@
     "strike_speed_mm_s": 1800,
     "strike_mass_g": 2000,
     "strike_region": "edge"
+  },
+  "growth": {
+    "lifespan": 1030,
+    "maturity_percent": 27,
+    "old_percent": 75,
+    "follow_m": 5,
+    "young": {
+      "size": 580,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 864,
+      "radius_mm": 232,
+      "height_mm": 1073
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 1490,
+      "radius_mm": 400,
+      "height_mm": 1850
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 1437,
+      "radius_mm": 386,
+      "height_mm": 1785
+    }
   }
 }

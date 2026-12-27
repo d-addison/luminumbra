@@ -2,6 +2,7 @@
 #include "CreatureBehaviours.h"
 #include "CreatureBodyCodec.h"
 #include "CreatureReproductionSystem.h"
+#include "CreatureSquare.h"
 
 #include "InstinctPlanner.h"
 #include "StimulusChannels.h"
@@ -406,9 +407,14 @@ public:
     bool Contains(const char* key) const {
         return data.contains(key);
     }
+    // The key a field is stored under. Every reader of a record uses it, so none copies the form.
+    template<class T>
+    static std::string KeyOf(const char* name) {
+        return std::string(name) + (std::is_floating_point_v<T> ? "_bits" : "");
+    }
     template<class T>
     void operator()(const char* name, T& value) {
-        const std::string key = std::string(name) + (std::is_floating_point_v<T> ? "_bits" : "");
+        const std::string key = KeyOf<T>(name);
         ++fields;
         if (reading)
             Decode(data.at(key), value, context);
@@ -572,6 +578,10 @@ void Fields(Archive& a, C::CreatureGenomeComponent& c) {
     a("generation", c.generation);
     a("female", c.female);
     a("courting_ticks", c.courting_ticks);
+    if (a.IsReading() ? a.Contains("parent") : c.parent != entt::null) {
+        a.ref("parent", c.parent);
+        Require(c.parent != entt::null, "empty creature parent");
+    }
 }
 
 void Fields(Archive& a, C::MortalComponent& c) {
@@ -956,6 +966,14 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(v <= 1, "invalid creature flag");
     };
     if (const auto* c = r.try_get<C::CreatureGenomeComponent>(e)) {
+        if (c->parent != entt::null) {
+            Require(r.valid(c->parent), "missing creature parent");
+            const auto* parent = r.try_get<C::CreatureRegionComponent>(c->parent);
+            const auto* kind = r.try_get<C::CreatureComponent>(c->parent);
+            Require(parent && kind && parent->persistent_id < owner.persistent_id &&
+                        kind->species_id == cr.species_id && c->generation > 0,
+                    "invalid creature parent");
+        }
         Nonnegative(c->move_speed);
         Normal(c->vigilance);
         Normal(c->hunger_threshold);
@@ -965,8 +983,10 @@ void CheckComponents(const entt::registry& r, entt::entity e) {
         Require(c->vision_cos_half_fov >= -1 && c->vision_cos_half_fov <= 1,
                 "invalid creature FOV");
     }
-    if (const auto* c = r.try_get<C::MortalComponent>(e))
+    if (const auto* c = r.try_get<C::MortalComponent>(e)) {
         flag(c->dead);
+        Require(c->lifespan_ticks > 0, "empty creature lifespan");
+    }
     if (const auto* c = r.try_get<C::DecayComponent>(e)) {
         flag(c->fully_decomposed);
         Require(c->decay_ticks <= c->decay_duration && c->nutrient_released_milli <= 1000,
@@ -1323,6 +1343,13 @@ IdMap ExistingIdentities(const entt::registry& registry) {
     }
     return ids;
 }
+// One stored field of a record, read the way the archive reads it: the same key, the same checks.
+template<class T>
+T StoredField(const Json& object, const char* name) {
+    T value{};
+    Decode(object.at(Archive::KeyOf<T>(name)), value, Context{});
+    return value;
+}
 
 // Use one component inventory for participant discovery, live checkpoints and
 // creature saves. A transform alone does not make a presentation entity participate.
@@ -1502,6 +1529,29 @@ std::string BuildEcologyProjection(const entt::registry& registry) {
     return bytes;
 }
 
+CreatureRecordPlace CreatureRecordPlaceOf(const CreatureRecord& record) {
+    const auto data = [&](const char* name) -> const Json& {
+        return record.components.at(name).at("data");
+    };
+    CreatureRecordPlace place;
+    const auto& coarse = data("Coarse");
+    if (StoredField<C::CreatureTier>(coarse, "tier") == C::CreatureTier::Coarse) {
+        place.square = DistantPolicy::SquareAt(StoredField<std::int64_t>(coarse, "x_mm"),
+                                               StoredField<std::int64_t>(coarse, "z_mm"));
+    } else {
+        const auto& at = data("Transform");
+        place.square = SquareOfPosition(StoredField<float>(at, "position_x"),
+                                        StoredField<float>(at, "position_z"));
+    }
+    const auto& creature = data("Creature");
+    const bool eaten = StoredField<bool>(creature, "eaten");
+    const bool dead = record.components.contains("Mortal") &&
+                      StoredField<std::uint8_t>(data("Mortal"), "dead") != 0;
+    place.predator = StoredField<bool>(creature, "is_predator");
+    place.living = !eaten && !dead;
+    return place;
+}
+
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {
     Require(snapshot.entities.size() <= kMaxCreatures, "creature count limit");
     Json records = Json::array();
@@ -1670,7 +1720,9 @@ void ApplyCreatureSnapshot(entt::registry& registry, const CreatureSnapshot& sna
                 registry.emplace<T>(destination);
         } else if (auto* value = scratch.try_get<T>(source)) {
             T component = std::move(*value);
-            if constexpr (std::is_same_v<T, C::SensesComponent>) {
+            if constexpr (std::is_same_v<T, C::CreatureGenomeComponent>) {
+                component.parent = reference(component.parent);
+            } else if constexpr (std::is_same_v<T, C::SensesComponent>) {
                 component.nearest_food_source = reference(component.nearest_food_source);
                 component.nearest_water_source = reference(component.nearest_water_source);
                 component.nearest_threat = reference(component.nearest_threat);

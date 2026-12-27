@@ -6681,6 +6681,12 @@ if(LUMINUMBRA_SHADER_SCENES)
         target_link_libraries(shader_scene_render_test PRIVATE OpenGL::GL)
     endif()
     luminumbra_configure_first_party_target(shader_scene_render_test)
+    add_test(NAME ParticleSoftwareGl COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_SOURCE_DIR}/tools/static_preview/run_software_gl.py"
+        --binary "$<TARGET_FILE:particle_motion_test>" --profile particles
+        --output-parent "${CMAKE_BINARY_DIR}/particle-capture")
+    set_tests_properties(ParticleSoftwareGl PROPERTIES TIMEOUT 180
+        RESOURCE_LOCK luminumbra_gl_context)
     add_test(NAME ShaderSceneSoftwareGl COMMAND "${Python3_EXECUTABLE}" -I -B
         "${CMAKE_SOURCE_DIR}/tools/static_preview/run_software_gl.py"
         --binary "$<TARGET_FILE:shader_scene_render_test>" --profile shader-scenes

@@ -1,9 +1,11 @@
 #include "WildlifeGround.h"
 
+#include "ActiveRegionLedger.h"
 #include "ai/CreatureSpeciesRegistry.h"
 #include "ai/DistantPolicy.h"
 #include "systems/SHIELD_WorldSystem.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -40,6 +42,46 @@ bool WildlifeGround::HasPassingLane(float x, float z) const {
     };
     return (walkable(x - kLaneReachM, z) && walkable(x + kLaneReachM, z)) ||
            (walkable(x, z - kLaneReachM) && walkable(x, z + kLaneReachM));
+}
+
+bool WildlifeGround::ClearOfPlayers(const luminumbra::ai::WildlifeBounds& bounds,
+                                    std::span<const Luminumbra::Vec3> players,
+                                    float x,
+                                    float z,
+                                    bool hunts) {
+    const double reach = hunts ? std::max(bounds.player_distance_m, bounds.predator_distance_m)
+                               : bounds.player_distance_m;
+    for (const auto& player : players) {
+        if (!ActiveRegionLedger::valid_anchor(player))
+            continue;
+        const double dx = static_cast<double>(x) - player.x;
+        const double dz = static_cast<double>(z) - player.z;
+        if (dx * dx + dz * dz < reach * reach)
+            return false;
+    }
+    return true;
+}
+
+bool WildlifeGround::SettleBirth(std::uint16_t species,
+                                 float x,
+                                 float z,
+                                 float& y,
+                                 std::span<const Vec3> players,
+                                 bool natural) const {
+    const auto* kind = m_species.Find(species);
+    if (!kind)
+        return false;
+    const auto& bounds = m_policy.Bounds();
+    if (!bounds)
+        return true;
+    if (!ClearOfPlayers(*bounds, players, x, z, kind->predator))
+        return false;
+    if (!natural)
+        return true;
+    if (!LivesAt(species, x, z) || !Dry(x, z) || !HasPassingLane(x, z))
+        return false;
+    y = m_terrain.GetTerrainHeightAt(x, z) + 1.2f;
+    return std::isfinite(y) && y >= -1048576 && y < 1048576;
 }
 
 bool WildlifeGround::MayWander(

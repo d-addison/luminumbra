@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <entt/entity/entity.hpp>
 #include <string>
 #include <vector>
 
@@ -196,6 +197,8 @@ struct CreatureComponent {
 // back into the TransformComponent. avatar_index is the slot in PhysicsSystem's avatar pool.
 struct CreaturePhysicsComponent {
     std::size_t avatar_index = 0;
+    int radius_mm = 400;
+    int height_mm = 2600;
 };
 
 // Creature evolution: CREATURE EVOLUTION: the heritable genome carried by a creature plus the
@@ -238,6 +241,8 @@ struct CreatureGenomeComponent {
     // Ticks the creature has spent adjacent to a ready opposite-sex mate. When it reaches the
     // courtship duration a single offspring is born. Resets to 0 when no mate is in reach.
     std::uint32_t courting_ticks = 0;
+    // Local handle only. The snapshot archive translates this to a persistent identity.
+    entt::entity parent = entt::null;
 };
 
 } // namespace Luminumbra::Components

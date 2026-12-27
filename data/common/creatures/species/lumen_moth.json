@@ -35,5 +35,50 @@
     "landing_search_m": 12.0,
     "max_precipitation": 0.15,
     "ground_urge_seconds": 15.0
+  },
+  "growth": {
+    "lifespan": 850,
+    "maturity_percent": 19,
+    "old_percent": 74,
+    "follow_m": 0,
+    "young": {
+      "size": 650,
+      "head": 1230,
+      "legs": 925,
+      "trunk": 860,
+      "coat": 720,
+      "speed": 740,
+      "gait": 1280,
+      "voice": 630,
+      "eye_mm": 208,
+      "radius_mm": 91,
+      "height_mm": 292
+    },
+    "adult": {
+      "size": 1000,
+      "head": 1000,
+      "legs": 1000,
+      "trunk": 1000,
+      "coat": 1000,
+      "speed": 1000,
+      "gait": 1000,
+      "voice": 1000,
+      "eye_mm": 320,
+      "radius_mm": 140,
+      "height_mm": 450
+    },
+    "old": {
+      "size": 965,
+      "head": 990,
+      "legs": 970,
+      "trunk": 1050,
+      "coat": 770,
+      "speed": 760,
+      "gait": 820,
+      "voice": 860,
+      "eye_mm": 308,
+      "radius_mm": 135,
+      "height_mm": 434
+    }
   }
 }

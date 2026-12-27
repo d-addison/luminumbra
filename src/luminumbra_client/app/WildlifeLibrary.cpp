@@ -488,6 +488,14 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
             good = good && found;
         };
         check(anim::LoadSkinnedMeshAsset((root / model.mesh).string(), meshes[i]), model.mesh);
+        if (good) {
+            const auto& mesh = meshes[i];
+            const auto role = mesh.role < anim::kSkinRoles.size() ? anim::kSkinRoles[mesh.role]
+                                                                  : std::string_view{"creature"};
+            check(mesh.indices.size() <= 3 * anim::SkinTriangleCap(role) &&
+                      mesh.joints.size() <= anim::kSkinBoneCaps.front(),
+                  model.mesh);
+        }
         check(anim::LoadAnimClipAsset((root / model.idle_clip).string(), idle), model.idle_clip);
         check(anim::LoadAnimClipAsset((root / model.walk_clip).string(), walk), model.walk_clip);
         if (good) {
@@ -552,6 +560,7 @@ bool WildlifeLibrary::Load(const std::filesystem::path& root,
         look.can_fly = kind.can_fly;
         look.max_bank = kind.max_bank;
         look.max_pitch = kind.max_pitch;
+        look.growth = kind.growth;
         loaded.m_looks.emplace(kind.species_id, std::move(look));
     }
     *this = std::move(loaded);

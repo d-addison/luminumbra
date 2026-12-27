@@ -313,6 +313,8 @@ bool StepCreatureAvatars(entt::registry& registry,
                          Luminumbra::Systems::PhysicsSystem& physics,
                          const luminumbra::ai::CreatureTickAdmission* admission,
                          std::span<const Luminumbra::world::GameSession::BodyParticipant> roster,
+                         const luminumbra::ai::CreatureSpeciesRegistry* species,
+                         bool natural_lives,
                          float dt) {
     namespace Comp = Luminumbra::Components;
     auto view =
@@ -354,9 +356,11 @@ bool StepCreatureAvatars(entt::registry& registry,
             physics.set_avatar_frozen(
                 motor.avatar_index, true, view.get<Comp::TransformComponent>(entity).position);
         }
-        physics.set_avatar_wish_velocity(motor.avatar_index,
-                                         denied ? glm::vec2(0.0f)
-                                                : glm::vec2(creature.wish_x, creature.wish_z));
+        // The wish is an adult velocity; the stage speed is applied here, once.
+        const float stage = luminumbra::ai::GrowthSpeedOf(registry, entity, species, natural_lives);
+        physics.set_avatar_wish_velocity(
+            motor.avatar_index,
+            denied ? glm::vec2(0.0f) : glm::vec2(creature.wish_x * stage, creature.wish_z * stage));
     }
     physics.update_avatars(dt);
     for (auto entity : entities) {
@@ -781,16 +785,30 @@ bool AdmitSessionCreatures(const luminumbra::ai::CreatureSnapshot& roster,
         error = "Saved distant policy, species or population identity mismatch.";
         return false;
     }
+    // Every saved animal is admitted against the species and region limits. The square limit
+    // only stops new animals, so a roster over it, written before the limit existed or opened
+    // under a tighter one, still opens; the animals leave an over-full square as they move.
     luminumbra::ai::DistantPopulation counts;
     for (const auto& record : roster.entities) {
-        const auto& components = record.components;
-        const auto id = components.at("Creature").at("data").at("species_id").get<std::uint16_t>();
-        const auto& owner = components.at("Region").at("data");
-        if (!policy || !policy->TryAdd(counts,
-                                       id,
-                                       owner.at("owner_x").get<std::int32_t>(),
-                                       owner.at("owner_z").get<std::int32_t>())) {
-            error = "Distant policy refused creature species or population limit.";
+        try {
+            const auto& components = record.components;
+            const auto id =
+                components.at("Creature").at("data").at("species_id").get<std::uint16_t>();
+            const auto& owner = components.at("Region").at("data");
+            const auto place = luminumbra::ai::CreatureRecordPlaceOf(record);
+            if (!policy || !policy->TryAddExisting(counts,
+                                                   id,
+                                                   owner.at("owner_x").get<std::int32_t>(),
+                                                   owner.at("owner_z").get<std::int32_t>(),
+                                                   place.square,
+                                                   place.predator,
+                                                   place.living)) {
+                error = "Distant policy refused creature species or population limit.";
+                return false;
+            }
+        } catch (const std::exception& failure) {
+            error = "Saved creature " + std::to_string(record.id) +
+                    " cannot be placed: " + failure.what();
             return false;
         }
     }
@@ -4105,11 +4123,15 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                 m_speciesTable.get(),
                 creature_admission,
                 persistent_creatures,
-                move);
+                move,
+                m_reproductionTuning.NaturalLifetimes());
         } else if (id == "creatures.seek_mates") {
             if (has_creatures) {
-                luminumbra::ai::RunMateSeekingOnTick(
-                    m_registry, m_reproductionTuning, creature_admission, persistent_creatures);
+                luminumbra::ai::RunMateSeekingOnTick(m_registry,
+                                                     m_reproductionTuning,
+                                                     creature_admission,
+                                                     persistent_creatures,
+                                                     m_speciesTable.get());
             }
         } else if (id == "creatures.steering") {
             // Blend the preceding tick's pack, migration and territory biases.
@@ -4162,7 +4184,8 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                                                        creature_admission,
                                                        CreatureRegionLedger(persistent_creatures),
                                                        CreatureDistantPolicy(persistent_creatures),
-                                                       birth_blocked);
+                                                       birth_blocked,
+                                                       CreatureBirthGround());
             if (repro.born > 0) {
                 LUMINUMBRA_CORE_INFO(
                     ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
@@ -7473,6 +7496,8 @@ void GameSession::StepCreaturePhysicsAvatars(
                             *m_physicsSystem,
                             admission,
                             m_bodyParticipants,
+                            m_speciesTable.get(),
+                            m_reproductionTuning.NaturalLifetimes(),
                             static_cast<float>(m_simulationClock.fixed_dt()))) {
         ++m_bodyTrace.creature_avatar_updates;
     }
@@ -7858,7 +7883,14 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
         if (entity != entt::null &&
             (!m_registry.valid(entity) || (admission && !admission->Allows(entity)) ||
              (m_transientWorld &&
-              !luminumbra::ai::SubmitCreatureIntent(m_registry, entity, *entry)))) {
+              !luminumbra::ai::SubmitCreatureIntent(
+                  m_registry,
+                  entity,
+                  *entry,
+                  luminumbra::ai::GrowthSpeedOf(m_registry,
+                                                entity,
+                                                m_speciesTable.get(),
+                                                m_reproductionTuning.NaturalLifetimes()))))) {
             continue;
         }
         eligible.push_back(key);

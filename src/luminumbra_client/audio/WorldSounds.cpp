@@ -371,11 +371,12 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
             const bool threatens = animal.doing == AnimalDoing::Threatening;
             if (!event.empty() && distance <= range && (threatens || now.rest_s <= 0.0f)) {
                 now.rest_s = kVoiceRestS;
+                const float intensity = kVoiceIntensity * animal.voice;
                 voices.push_back(
                     {threatens,
                      distance,
                      animal.key,
-                     Named(event, animal.position, threatens ? 1.0f : kVoiceIntensity)});
+                     Named(event, animal.position, threatens ? 1.0f : intensity)});
             }
         }
         seen.emplace(animal.key, now);

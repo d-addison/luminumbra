@@ -24,6 +24,7 @@ struct WildlifeSubject {
     std::uint16_t species = 0;
     Vec3 feet{0.0f};
     float height = 1.0f;
+    float eye_height = 0.0f;
 };
 
 // Something drawn that hides an animal: an upright cylinder.

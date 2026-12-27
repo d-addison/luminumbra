@@ -202,9 +202,8 @@ struct CaptureModes {
     // --effect-heat-shimmer or scene-config "heat_shimmer": warm haze over sunlit
     // ground. Off until the owner approves the look.
     bool heat_shimmer = false;
-    // --effect-place-motes or scene-config "place_motes": glow motes at lit
-    // landmarks and pollen, dust or frost by biome. Off until the owner approves
-    // the look.
+    // --effect-place-motes or scene-config "place_motes" enables landmark, cave,
+    // wildlife and biome particles. Off until the owner approves the look.
     bool place_motes = false;
     // --profile-fly <seconds> drives the player FORWARD at a constant noclip
     // speed in NORMAL-PLAY mode (no scenario, no gate-mode). 0 = off.

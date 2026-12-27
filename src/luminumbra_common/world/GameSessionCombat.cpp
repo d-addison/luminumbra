@@ -2,6 +2,7 @@
 // itself only reports. Items leave and enter the ground here, and creatures react.
 #include "GameSession.h"
 
+#include "../ai/CreatureSpeciesRegistry.h"
 #include "../ai/CreatureWounds.h"
 #include "../components/CoreComponents.h"
 #include "../components/CreatureComponents.h"
@@ -109,6 +110,22 @@ std::vector<luminumbra::game::CombatTarget> GameSession::CreaturesNear(std::span
         target.height_mm = static_cast<std::int32_t>(std::lround(kCreatureHeightMm * scale));
         target.radius_mm = static_cast<std::int32_t>(std::lround(kCreatureRadiusMm * scale));
         target.mass_g = static_cast<std::uint32_t>(std::lround(kCreatureMassG * scale));
+        // An animal with a simulated growth body is struck where it stands: the same capsule the
+        // physics avatar uses, and a mass that follows its size.
+        const auto* kind =
+            m_speciesTable
+                ? m_speciesTable->Find(m_registry.get<Comp::CreatureComponent>(entity).species_id)
+                : nullptr;
+        const auto pose =
+            luminumbra::ai::SimGrowthOf(m_reproductionTuning.NaturalLifetimes(),
+                                        kind,
+                                        m_registry.try_get<Comp::MortalComponent>(entity));
+        if (pose.eye_mm) {
+            const auto capsule = luminumbra::ai::GrowthCapsuleOf(pose, scale, kCreatureMassG);
+            target.height_mm = capsule.height_mm;
+            target.radius_mm = capsule.radius_mm;
+            target.mass_g = capsule.mass_g;
+        }
         out.push_back(target);
     }
     std::ranges::sort(out, {}, &luminumbra::game::CombatTarget::id);

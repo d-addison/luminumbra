@@ -50,6 +50,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/particles/fire_sparks.json"
     "common/particles/fire_steam.json"
     "common/particles/fixture_sparkle.json"
+    "common/particles/ground_dust.json"
     "common/particles/landmark_motes.json"
     "common/particles/precip_rain.json"
     "common/particles/precip_snow.json"

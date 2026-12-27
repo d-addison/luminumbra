@@ -10,6 +10,7 @@
 #include "app/WildlifeLibrary.h"
 #include "game/AntColony.h"
 #include "game/WildlifeFlight.h"
+#include "rendering/EffectAnchors.h"
 #include "rendering/rhi/PlantDraw.h"
 
 #include <cstddef>
@@ -71,6 +72,8 @@ inline constexpr float kClipBlendSeconds = 0.25f;
 // Client-only drawing state of one animal.
 struct WildlifeMotion {
     const WildlifeLook* look = nullptr;
+    luminumbra::ai::LifeStage stage = luminumbra::ai::LifeStage::Adult;
+    luminumbra::ai::GrowthPose build{};
     Vec3 last_position{0.0f}; // simulated position seen last frame
     Vec3 drawn_position{0.0f};
     Vec2 velocity{0.0f}; // smoothed x/z velocity
@@ -133,6 +136,11 @@ std::size_t UpdateWildlifePresentation(entt::registry& registry,
                                        float dt,
                                        const Vec3& viewer = Vec3(0.0f),
                                        std::vector<WildlifeContact>* contacts = nullptr);
+
+// One low dust plume for the moving feet of a regional animal, shared by all its feet.
+void OfferWildlifeDust(const entt::registry& scene,
+                       const Vec3& eye,
+                       Rendering::EffectAnchorSet& anchors);
 
 struct AntPose {
     Vec2 position{0.0f}; // x/z

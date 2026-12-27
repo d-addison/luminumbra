@@ -7,6 +7,7 @@
 // follows them, carries the simulation tier, and is what saves and hashes contain.
 
 #include "ai/CreatureBodyCodec.h"
+#include "ai/LifeStage.h"
 
 #include <entt/entity/fwd.hpp>
 
@@ -20,7 +21,10 @@ namespace luminumbra::ai {
 // current state on every call. `region_runs` is false while its region is frozen: the body
 // is then suspended. Any other creature has no body afterwards. Throws
 // std::invalid_argument for a creature whose state no body can hold.
-void MirrorCreatureBody(entt::registry& registry, entt::entity entity, bool region_runs);
+void MirrorCreatureBody(entt::registry& registry,
+                        entt::entity entity,
+                        bool region_runs,
+                        const GrowthPose& pose = {});
 
 struct CreatureOwnerCandidate {
     entt::entity entity;

@@ -380,8 +380,15 @@ class UploadBudgetWiring(unittest.TestCase):
         rebind = compact(body(particles, "void ParticlePass::bind_waterfall_frame("))
         self.assertIn("emitter.waterfall_site = spray.index;", rebind)
         self.assertIn("emitter.spawn_scale = spray.live * intensity / emitter.baked_intensity;", rebind)
-        self.assertIn("particle.alive && retire[particle.emitter_index]", rebind)
-        self.assertIn("release_slot(slot);", rebind)
+        # One sweep of the ring however many sites retire, shared with the anchor path.
+        self.assertIn("retire_emitters_particles(retire);", rebind)
+        sweep = compact(body(particles, "void ParticlePass::retire_emitters_particles("))
+        self.assertIn("particle.alive && retire[particle.emitter_index]", sweep)
+        self.assertIn("release_slot(slot);", sweep)
+        anchors = compact(body(read(RENDERING / "passes/ParticleAnchors.cpp"),
+                               "void ParticlePass::bind_effect_anchors("))
+        self.assertIn("retire_emitters_particles(retire);", anchors)
+        self.assertNotIn("retire_emitter_particles(", anchors)
         self.assertNotIn("spawn_rate =", rebind)
 
     def test_waterfall_roar_consumes_live_selection_gain_and_repositions_on_handoff(self):
@@ -4365,10 +4372,15 @@ class SkyAppearanceWiring(unittest.TestCase):
         self.assertIn("glVertexAttribIFormat(3, 1, GL_UNSIGNED_INT, "
                       "offsetof(InstanceRecord, atlas_layer))", setup)
         self.assertIn("glVertexAttribBinding(3, 0)", setup)
-        # Only the biome motes ask for the dust tag by name.
+        # Only biome motes and the short-lived dust from cave and foot contacts use this tag.
         self.assertEqual({path.name for path in (ROOT / "data/common/particles").glob("*.json")
                           if '"lit_dust"' in read(path)},
-                         {"biome_dust.json", "biome_frost.json", "biome_pollen.json"})
+                         {"biome_dust.json", "biome_frost.json", "biome_pollen.json",
+                          "ground_dust.json"})
+        dust = json.loads(read(ROOT / "data/common/particles/ground_dust.json"))
+        self.assertGreater(dust["spawn_rate"], 0)
+        self.assertLessEqual(dust["lifetime"], 1)
+        self.assertLessEqual(max(dust["color_a_curve"]), 0.5)
         # The magical fixture and the authored ambient descriptor keep layer 0.
         for filename in ("ambient_motes.json", "fixture_sparkle.json"):
             self.assertRegex(read(ROOT / "data/common/particles" / filename),

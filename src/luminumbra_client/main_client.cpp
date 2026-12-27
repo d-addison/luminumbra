@@ -358,6 +358,13 @@ static bool UsesRegionalWildlife(const Luminumbra::world::GameSession& session) 
     return session.ActiveRegionsEnabled() && policy && policy->Founders();
 }
 
+static Luminumbra::Client::DryNest
+NestGround(const Luminumbra::Systems::SHIELD_WorldSystem* world) {
+    return [world](float x, float z) {
+        return world && world->GetTerrainHeightAt(x, z) > world->WaterLevelAt(x, z);
+    };
+}
+
 // Size and food of the ant colony, from systems.json render.foraging_colony.
 static Luminumbra::Client::AntColonySize
 ConfiguredAntColony(const luminumbra::core::SystemConfig& config) {
@@ -526,8 +533,11 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                         reg,
                         Luminumbra::Client::AntGroundOf(*gameSession),
                         gameSession->GetMetadata().spawnPoint,
-                        size);
-                    LUMINUMBRA_CORE_INFO("Forager colony: {} ants near the spawn", size.ants);
+                        size,
+                        NestGround(ws));
+                    if (!reg.view<Luminumbra::Components::ForagerComponent>().empty()) {
+                        LUMINUMBRA_CORE_INFO("Forager colony: {} ants near the spawn", size.ants);
+                    }
                 }
             }
 
@@ -8624,7 +8634,8 @@ int main(int argc, char* argv[]) {
                                     gameSession->GetMetadata().spawnPoint,
                                     g_camera->Position,
                                     ConfiguredAntColony(g_systemConfig),
-                                    luminumbra::ai::ResolveForagingTuning(g_systemConfig));
+                                    luminumbra::ai::ResolveForagingTuning(g_systemConfig),
+                                    NestGround(gameSession->GetWorldSystem()));
                         g_app.foragers.antTime += g_app.hud.paused ? 0.0 : deltaTime;
                         Luminumbra::Client::UpdateAntMarkers(renderPipeline.small_fauna(),
                                                              *gameSession,
@@ -8830,20 +8841,6 @@ int main(int argc, char* argv[]) {
                     }
                     g_app.hud.game->hearthLooks.OfferEffects(g_app.effectAnchors);
                     g_app.hud.game->wildfireLooks.OfferEffects(g_app.effectAnchors);
-                    // Ambient atmosphere particles: a soft drift of pollen/dust motes
-                    // around the player. Spawned once; its origin follows the camera
-                    // each frame so the motes are always present as you explore.
-                    {
-                        if (auto* particles = renderPipeline.particles()) {
-                            particles->update_ambient_motes(root_dir, g_camera->Position);
-                        }
-                        UpdateEffectFrame(g_app,
-                                          root_dir,
-                                          gameSession->GetWorldSystem(),
-                                          gameSession->GetSimulationTickCount(),
-                                          g_camera->Position,
-                                          renderPipeline);
-                    }
                     // Upload the latest scatter and admitted live plants together.
                     // Unchanged batches keep their current GPU buffers.
                     {
@@ -9013,6 +9010,28 @@ int main(int argc, char* argv[]) {
                         LUMINUMBRA_CORE_ERROR("Kit preview failed: {}", error.what());
                         exit_code = 2;
                         break;
+                    }
+                    if (g_app.capture.place_motes) {
+                        if (caves.drawn) {
+                            for (const auto& mote : caves.motes)
+                                g_app.effectAnchors.offer(mote);
+                        }
+                        Luminumbra::Client::OfferWildlifeDust(
+                            gameSession.scene(), g_camera->Position, g_app.effectAnchors);
+                    }
+                    // Ambient atmosphere particles: a soft drift of pollen/dust motes
+                    // around the player. Spawned once; its origin follows the camera
+                    // each frame so the motes are always present as you explore.
+                    {
+                        if (auto* particles = renderPipeline.particles()) {
+                            particles->update_ambient_motes(root_dir, g_camera->Position);
+                        }
+                        UpdateEffectFrame(g_app,
+                                          root_dir,
+                                          gameSession->GetWorldSystem(),
+                                          gameSession->GetSimulationTickCount(),
+                                          g_camera->Position,
+                                          renderPipeline);
                     }
                     const auto scene_budget_begin = begin_budget_frame();
                     renderPipeline.set_diagnostic_capture_armed(

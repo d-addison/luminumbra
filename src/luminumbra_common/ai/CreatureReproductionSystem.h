@@ -72,6 +72,7 @@ struct RegionalBirth {};
 struct NewbornCarcassCleanupStats {
     std::size_t visited = 0;
     std::size_t reference_visits = 0;
+    std::size_t genome_visits = 0;
     std::size_t removed = 0;
 };
 
@@ -117,6 +118,12 @@ inline NewbornCarcassCleanupStats CleanupNewbornCarcasses(entt::registry& reg) {
     };
     // Sweep only reference-bearing component pools, once per nonempty retirement
     // batch. Nested work is bounded by their stored actions/children, with no copies.
+    for (const auto entity : reg.view<Comp::CreatureGenomeComponent>()) {
+        ++stats.genome_visits;
+        auto& genome = reg.get<Comp::CreatureGenomeComponent>(entity);
+        if (genome.parent != entt::null && retiring(genome.parent))
+            genome.parent = entt::null;
+    }
     for (const auto entity : reg.view<Comp::SensesComponent>()) {
         ++stats.reference_visits;
         auto& senses = reg.get<Comp::SensesComponent>(entity);
@@ -212,6 +219,21 @@ struct ReproductionTuning {
     }
 };
 
+[[nodiscard]] inline ReproductionTuning LivesOf(ReproductionTuning tuning,
+                                                const CreatureSpecies* species,
+                                                const Comp::MortalComponent* life = nullptr) {
+    if (species && species->growth && tuning.NaturalLifetimes()) {
+        const auto& profile = *species->growth;
+        tuning.lifespan_min_ticks = profile.Lifetime(tuning.lifespan_min_ticks);
+        tuning.lifespan_max_ticks = profile.Lifetime(tuning.lifespan_max_ticks);
+        if (life && life->lifespan_ticks != kEndlessLifespan) {
+            tuning.maturity_ticks = profile.Maturity(life->lifespan_ticks);
+            tuning.old_age_percent = profile.old_percent;
+        }
+    }
+    return tuning;
+}
+
 // The life of an animal that a new world starts with.
 [[nodiscard]] inline StartingLife DrawStartingLife(const ReproductionTuning& t,
                                                    std::uint64_t seed) {
@@ -227,7 +249,7 @@ LifeStageOf(const entt::registry& registry, entt::entity entity, const Reproduct
     const auto* mortal = registry.try_get<Comp::MortalComponent>(entity);
     if (!genome && !mortal)
         return LifeStage::Adult;
-    return LifeStageOf(genome ? genome->age_ticks : mortal->age_ticks,
+    return LifeStageOf(mortal ? mortal->age_ticks : genome->age_ticks,
                        t.maturity_ticks,
                        mortal ? mortal->lifespan_ticks : kEndlessLifespan,
                        t.old_age_percent);
@@ -243,6 +265,17 @@ LifeStageOf(const entt::registry& registry, entt::entity entity, const Reproduct
            cr.stamina >= t.healthy_stamina;
 }
 
+inline bool ReadyInWorld(const entt::registry& registry,
+                         entt::entity entity,
+                         const Comp::CreatureGenomeComponent& genome,
+                         const ReproductionTuning& tuning,
+                         const CreatureSpeciesRegistry* species) {
+    const auto& creature = registry.get<Comp::CreatureComponent>(entity);
+    const auto* life = registry.try_get<Comp::MortalComponent>(entity);
+    const auto* kind = species ? species->Find(creature.species_id) : nullptr;
+    return IsReadyToMate(creature, genome, LivesOf(tuning, kind, life));
+}
+
 // PHASE A (run BEFORE the physics bridge): ready creatures steer toward the nearest ready
 // opposite-sex mate by OVERRIDING the brain's wish velocity — unless they are fleeing a
 // threat (survival beats courtship). When already within courtship range they hold still
@@ -252,7 +285,8 @@ inline CreatureReproductionStats
 RunMateSeekingOnTick(entt::registry& reg,
                      const ReproductionTuning& tuning = {},
                      const CreatureTickAdmission* admission = nullptr,
-                     bool stable_identity = false) {
+                     bool stable_identity = false,
+                     const CreatureSpeciesRegistry* species = nullptr) {
     CreatureReproductionStats stats;
     auto view = reg.view<Comp::CreatureComponent,
                          Comp::CreatureGenomeComponent,
@@ -281,7 +315,7 @@ RunMateSeekingOnTick(entt::registry& reg,
                         tf.position.x,
                         tf.position.z,
                         gn.female,
-                        IsReadyToMate(cr, gn, tuning),
+                        ReadyInWorld(reg, e, gn, tuning, species),
                         cr.species_id});
     }
     MateSpatialIndex mates(tuning.mate_seek_radius);
@@ -322,6 +356,7 @@ RunMateSeekingOnTick(entt::registry& reg,
         const float dx = mx - self.x, dz = mz - self.z;
         const float d = dm::Sqrt(dx * dx + dz * dz);
         if (d > tuning.courtship_radius && d > 1.0e-5f) {
+            // Adult velocity: the motion host applies the stage speed once, like every other wish.
             const float inv = cr.move_speed / d;
             cr.wish_x = dx * inv; // steer toward the mate (overrides the brain's wander)
             cr.wish_z = dz * inv;
@@ -353,6 +388,7 @@ struct CreatureBirth {
     std::uint64_t identity = 0;
     bool regional = false; // born under the durable regional roster
     bool dressing = false; // a parent is client-only decoration: no identity, not hashed
+    entt::entity parent = entt::null;
     bool herd = false; // the mother has the herd behaviours
     bool nocturnal = false;
     bool predator = false;
@@ -418,6 +454,7 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
     gn.age_ticks = 0;
     gn.reproduce_cooldown = tuning.cooldown_ticks; // newborn can't immediately breed
     gn.generation = b.generation;
+    gn.parent = b.parent;
     gn.female = b.female;
     gn.courting_ticks = 0;
 
@@ -432,6 +469,9 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
 
     return child;
 }
+
+// A new animal must be able to stand at the actual place reserved for it.
+using BirthGround = std::function<bool(std::uint16_t, float x, float z, float& y)>;
 
 // PHASE B (run AFTER the physics bridge): advance age/cooldown, accumulate courtship for ready
 // adjacent opposite-sex pairs, and birth one offspring per completed courtship (female-driven
@@ -450,7 +490,8 @@ RunMatingResolveOnTick(entt::registry& reg,
                        const CreatureTickAdmission* admission = nullptr,
                        ::Luminumbra::world::ActiveRegionLedger* identity_ledger = nullptr,
                        const DistantPolicy* policy = nullptr,
-                       const std::function<bool(const glm::vec3&)>& birth_blocked = {}) {
+                       const std::function<bool(const glm::vec3&)>& birth_blocked = {},
+                       const BirthGround& ground = {}) {
     CreatureReproductionStats stats;
     auto view = reg.view<Comp::CreatureComponent,
                          Comp::CreatureGenomeComponent,
@@ -553,7 +594,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         const auto e = ents[index];
         const auto& cr = view.get<Comp::CreatureComponent>(e);
         const auto& gn = genome_at(index);
-        if (!gn.female && IsReadyToMate(cr, gn, tuning)) {
+        if (!gn.female && ReadyInWorld(reg, e, gn, tuning, species)) {
             const auto& tf = view.get<Comp::TransformComponent>(e);
             males.push_back({index, tf.position.x, tf.position.z, cr.species_id});
         }
@@ -572,7 +613,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         const auto e = ents[index];
         auto& cr = view.get<Comp::CreatureComponent>(e);
         auto& gn = genome_at(index);
-        if (!gn.female || !IsReadyToMate(cr, gn, tuning)) {
+        if (!gn.female || !ReadyInWorld(reg, e, gn, tuning, species)) {
             continue;
         }
         if (!census_taken) {
@@ -656,16 +697,17 @@ RunMatingResolveOnTick(entt::registry& reg,
             b.nocturnal = clock->nocturnal != 0;
         if (policy) {
             const auto key = ::Luminumbra::world::ActiveRegionLedger::region_at({b.x, b.y, b.z});
-            // A calf is never a predator. It waits until its square has room.
+            const bool predator = tuning.NaturalLifetimes() && cr.is_predator;
             const auto square = SquareOfPosition(b.x, b.z);
             if ((tuning.NaturalLifetimes() &&
                  !policy->RoomToBreed(durable_counts, herds, b.species_id, key.x, key.z)) ||
-                !policy->SquareOpen(durable_counts, square, false) ||
+                !policy->SquareOpen(durable_counts, square, predator) ||
+                (ground && !ground(b.species_id, b.x, b.z, b.y)) ||
                 !policy->TryAdd(durable_counts, b.species_id, key.x, key.z)) {
                 --gn.courting_ticks;
                 continue;
             }
-            policy->Arrive(durable_counts, square, false);
+            policy->Arrive(durable_counts, square, predator);
             ++herds[{key.x, key.z, b.species_id}];
         }
         male_used[best] = true;
@@ -690,7 +732,10 @@ RunMatingResolveOnTick(entt::registry& reg,
         b.genome = childG;
         b.female = childFemale;
         if (tuning.NaturalLifetimes())
-            InheritLife(reg, e, tuning, rng.next_u64(), b);
+            InheritLife(reg, e, LivesOf(tuning, species_definition), rng.next_u64(), b);
+        if (stable_identity && species_definition && species_definition->growth &&
+            species_definition->growth->follow_m && tuning.NaturalLifetimes())
+            b.parent = e;
         births.push_back(b);
         live_counts.Increment(cr.species_id);
 

@@ -34,7 +34,8 @@ constexpr float kLowThingM = 1.2f;    // the same for a bush or a rock
 constexpr float kUnknownTopM = 10.0f; // a part without a known height counts as tall
 
 Vec3 Eyes(const WildlifeSubject& animal) {
-    return animal.feet + Vec3(0.0f, animal.height * kEyeShare, 0.0f);
+    const float height = animal.eye_height > 0 ? animal.eye_height : animal.height * kEyeShare;
+    return animal.feet + Vec3(0.0f, height, 0.0f);
 }
 
 // Whether the segment passes through an upright cylinder.
@@ -152,8 +153,10 @@ std::vector<WildlifeSubject> DrawnWildlife(const entt::registry& registry, std::
              {.entity = entity,
               .species = creature.species_id,
               .feet = motion.drawn_position,
-              .height = std::max(
-                  0.1f, 2.0f * motion.look->centre_height * motion.look->scale.y * scale)}});
+              .height = std::max(0.1f,
+                                 2.0f * motion.look->centre_height * motion.look->scale.y * scale *
+                                     (motion.build.size * 0.001f)),
+              .eye_height = motion.build.eye_mm * 0.001f}});
     }
     std::ranges::sort(found, {}, [](const auto& entry) { return entry.first; });
     std::vector<WildlifeSubject> subjects;

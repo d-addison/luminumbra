@@ -1,6 +1,7 @@
 #include "DistantPolicy.h"
 
 #include "DistantContentLimits.h"
+#include "LifeStage.h"
 #include "core/CaptureContentPaths.h"
 #include "core/JsonCompare.h"
 #include "foliage/SpeciesId.h"
@@ -87,6 +88,7 @@ void ValidateSpecies(const Json& value) {
           "biomes",
           "brain",
           "genome_ranges",
+          "growth",
           "flight",
           "attack"});
     Require(!value.contains("schema") || value.at("schema") == "luminumbra.creature.species.v1",
@@ -134,6 +136,10 @@ void ValidateSpecies(const Json& value) {
               "flee_logistic_c"});
         for (const auto& weight : brain)
             Number(weight, -limit, limit);
+    }
+    if (value.contains("growth")) {
+        GrowthProfile profile;
+        Require(ParseGrowth(value.at("growth"), profile), "Invalid creature growth");
     }
     if (value.contains("flight")) {
         // Names and finiteness only: CreatureSpeciesRegistry owns the exact ranges and
@@ -279,6 +285,36 @@ void DistantPolicy::Leave(DistantPopulation& counts, SquareKey square, bool pred
     auto& load = counts.squares.at(square);
     --load.animals;
     load.predators -= predator ? 1 : 0;
+}
+
+bool DistantPolicy::TryAddAnimal(DistantPopulation& counts,
+                                 std::uint16_t species,
+                                 std::int32_t x,
+                                 std::int32_t z,
+                                 SquareKey square,
+                                 bool predator,
+                                 bool living) const {
+    if (living && !SquareOpen(counts, square, predator))
+        return false;
+    if (!TryAdd(counts, species, x, z))
+        return false;
+    if (living)
+        Arrive(counts, square, predator);
+    return true;
+}
+
+bool DistantPolicy::TryAddExisting(DistantPopulation& counts,
+                                   std::uint16_t species,
+                                   std::int32_t x,
+                                   std::int32_t z,
+                                   SquareKey square,
+                                   bool predator,
+                                   bool living) const {
+    if (!TryAdd(counts, species, x, z))
+        return false;
+    if (living)
+        Arrive(counts, square, predator);
+    return true;
 }
 
 Json DistantPolicy::Document() const {

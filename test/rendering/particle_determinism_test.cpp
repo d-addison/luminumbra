@@ -1180,7 +1180,7 @@ using Luminumbra::Rendering::EffectAnchor;
 using Luminumbra::Rendering::EffectAnchorSet;
 using Luminumbra::Rendering::EffectSource;
 
-// Fixture anchors: cave dressing and wildlife have no producer yet.
+// Synthetic parents allow deliberate floods without a world or a camera.
 EffectAnchor FixtureAnchor(EffectSource source, uint64_t parent, float x) {
     EffectAnchor anchor;
     anchor.source = source;
@@ -1252,6 +1252,12 @@ TEST_F(ParticleLiveTest, BiomeMotesAreLitDustAndLandmarkMotesGlow) {
         const auto [dust, count] = dust_records(EffectSource::Biome, file);
         EXPECT_EQ(dust, count) << file;
     }
+    for (const auto source : {EffectSource::CaveDressing, EffectSource::Wildlife}) {
+        const auto [dust, count] = dust_records(source, "ground_dust.json");
+        EXPECT_EQ(dust, count);
+        pass.bind_effect_anchors(particle_root, {});
+        EXPECT_EQ(pass.live_particle_count(), 0u);
+    }
     EXPECT_EQ(dust_records(EffectSource::Landmark, "landmark_motes.json").first, 0);
 }
 
@@ -1292,6 +1298,44 @@ TEST_F(ParticleLiveTest, AnchorsEmitWhereTheirParentIsAndRetireWithIt) {
     EXPECT_EQ(pass.live_particle_count(), 0u);
     run(std::span(anchors).first(1));
     EXPECT_GT(count_near(0.0f), 50);
+}
+
+TEST_F(ParticleLiveTest, ManyAnchorsRetiringTogetherLeaveTheOthersUntouched) {
+    constexpr std::size_t kWalkers = 24;
+    std::vector<EffectAnchor> everyone{FixtureAnchor(EffectSource::CaveDressing, 1000u, 0.0f)};
+    for (std::size_t i = 0; i < kWalkers; ++i) {
+        everyone.push_back(
+            FixtureAnchor(EffectSource::Wildlife, i, 200.0f + static_cast<float>(i) * 50.0f));
+    }
+    for (int i = 0; i < 30; ++i) {
+        pass.bind_effect_anchors(particle_root, everyone);
+        pass.update(1.0f / 30.0f);
+    }
+    const auto count_near = [&](float x) {
+        const auto live = pass.live_particle_states();
+        return std::ranges::count_if(live,
+                                     [&](const auto& p) { return std::abs(p.pos.x - x) < 10.0f; });
+    };
+    ASSERT_EQ(pass.anchor_stats().bound, everyone.size());
+    const auto kept = count_near(0.0f);
+    ASSERT_GT(kept, 50);
+    for (std::size_t i = 0; i < kWalkers; ++i) {
+        ASSERT_GT(count_near(200.0f + static_cast<float>(i) * 50.0f), 0) << i;
+    }
+
+    // Every walker stops in the same frame.
+    pass.bind_effect_anchors(particle_root, std::span(everyone).first(1));
+    EXPECT_EQ(pass.anchor_stats().retired, kWalkers);
+    EXPECT_EQ(pass.anchor_stats().bound, 1u);
+    for (std::size_t i = 0; i < kWalkers; ++i) {
+        EXPECT_EQ(count_near(200.0f + static_cast<float>(i) * 50.0f), 0) << i;
+    }
+    EXPECT_EQ(count_near(0.0f), kept);
+    EXPECT_EQ(pass.live_particle_count(), static_cast<std::size_t>(kept));
+    EXPECT_EQ(pass.frame_instance_count(), 0u);
+    EXPECT_EQ(pass.quota_telemetry().of(ParticleCategory::Ambient).live,
+              pass.live_particle_count());
+    EXPECT_TRUE(pass.quota_telemetry().consistent());
 }
 
 TEST_F(ParticleLiveTest, AnchorOverflowKeepsTheMostImportantAndReusesEmitters) {
@@ -1402,8 +1446,8 @@ TEST_F(ParticleLiveTest, FullCatalogueRepeatsFrameByFrame) {
                 camera, [](int x, int) { return 10.0f + 0.1f * static_cast<float>(x); });
             constexpr std::array kPlaces{
                 std::pair{EffectSource::Landmark, "landmark_motes.json"},
-                std::pair{EffectSource::CaveDressing, "fixture_sparkle.json"},
-                std::pair{EffectSource::Wildlife, "fixture_sparkle.json"},
+                std::pair{EffectSource::CaveDressing, "landmark_motes.json"},
+                std::pair{EffectSource::Wildlife, "ground_dust.json"},
                 std::pair{EffectSource::Biome, "biome_pollen.json"},
                 std::pair{EffectSource::Biome, "biome_dust.json"},
                 std::pair{EffectSource::Biome, "biome_frost.json"}};

@@ -85,73 +85,73 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 901,
+      "bytes": 1753,
       "license": "MIT",
       "path": "data/common/creatures/species/ashen_corvid.json",
-      "sha256": "0c3e40c38035825264663c35ac6ef660b0770f50ee20e2376ddfbc67901ca611",
+      "sha256": "5791b971ec9d714343aafe69386fc2876bce2fbd4de0e1e3cb4037f097689eed",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 237,
+      "bytes": 1095,
       "license": "MIT",
       "path": "data/common/creatures/species/dusk_heron.json",
-      "sha256": "73971b7d6ce6777d012bd07a2efd9cfbab8a5fef2cc2913ace1e6a324eb517da",
+      "sha256": "908976339bd5b1edb91d73abd11354a1ad12668be2a3e8f682719ca659e4c4e6",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 238,
+      "bytes": 1090,
       "license": "MIT",
       "path": "data/common/creatures/species/ember_skink.json",
-      "sha256": "47d6b70e9caf297580b35ed1fb4c1ce545ac744a51d77ab387343ad670716aad",
+      "sha256": "486fb624050e0afa73a1d5c8268a02391d2ec77c9952f4a916ad7bd7a3cafee2",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 242,
+      "bytes": 1094,
       "license": "MIT",
       "path": "data/common/creatures/species/glimmer_finch.json",
-      "sha256": "20f43d6a7ec0bd834656bea6a42fca264ef1009ddf7b06150febde1146d62b26",
+      "sha256": "2e6b53f17e3570a8759d1f39289944c7688b9b1fe3ad0d506c6cd9cb66f69053",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 699,
+      "bytes": 1559,
       "license": "MIT",
       "path": "data/common/creatures/species/gloomstalker.json",
-      "sha256": "309a34313c334e878b33822cbae6ea48c7e0a92098292556cd9e57b7c81d3cca",
+      "sha256": "bf62159c8b12130ec2d6cb7b279c7ee04a29768a558899e898e3b4401fc33bdd",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 259,
+      "bytes": 1118,
       "license": "MIT",
       "path": "data/common/creatures/species/grovestrider.json",
-      "sha256": "9fabdb77e8d7618cf4970228d64f9b2d2d343f1c795d5cc54bb3344831da6307",
+      "sha256": "74bb630f12a2f3ef9493e0ad887fdf1ed276fbc0745cfe094bca34867e0f553f",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 908,
+      "bytes": 1760,
       "license": "MIT",
       "path": "data/common/creatures/species/lumen_moth.json",
-      "sha256": "6fa684d9d3dd22b65d19b88f04e88c68db9a7ec00e0cfc0cabdc3d2477476e18",
+      "sha256": "6c9203e95cc77298e937a39fef0c5faeb9f0eb9f57eaa8516d970b07a486771e",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 683,
+      "bytes": 1538,
       "license": "MIT",
       "path": "data/common/creatures/species/mire_lurker.json",
-      "sha256": "799f1adcd41f08c029895b6e59a2a838ca584eb3d49dcdfcdc8757900a126e37",
+      "sha256": "cea0fe2ef2b4274546453410e1cc9fa796608b4723c118a96f4c31964bb74b6d",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 711,
+      "bytes": 1571,
       "license": "MIT",
       "path": "data/common/creatures/species/ridgeback_stalker.json",
-      "sha256": "bb37020bdc3a87195ed8dc4db3a75eb854aafec1f975d4b415ebcc818282ac88",
+      "sha256": "0d0b2906b99e0fa5187765c5b0c920c18652e16ba810cbffac39484d08bfcdd8",
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 241,
+      "bytes": 1100,
       "license": "MIT",
       "path": "data/common/creatures/species/tide_grazer.json",
-      "sha256": "9b580a7e58b2d07a9a260d6734aab63472e1c273ebe6847b4445dac200128c4b",
+      "sha256": "281c4ddc396a81f4d2eac0918a585bf15575d0922e9f0abe66c708688b2a3c10",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -313,6 +313,13 @@
       "license": "MIT",
       "path": "data/common/particles/fixture_sparkle.json",
       "sha256": "3f623856817231614c2da0ea6f24b0eed6d44dc789a7234533599c410ea1ca20",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
+      "bytes": 600,
+      "license": "MIT",
+      "path": "data/common/particles/ground_dust.json",
+      "sha256": "994c0177fd48cff43c4875fab1715eec75984f6cde65dac70ee20ec5003c9a3a",
       "source": "Luminumbra first-party runtime data"
     },
     {
