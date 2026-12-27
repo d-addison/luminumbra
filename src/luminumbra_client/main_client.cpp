@@ -7283,7 +7283,7 @@ int main(int argc, char* argv[]) {
                      hands.Update(*gameSession, g_localPlayer->Profile(), kitGround, deltaTime))
                     g_app.audio.world.handed.push_back(std::move(sound));
                 showHeld();
-            } else if (!gameSession) {
+            } else if (!entry_preparation.session_present()) {
                 hands.Forget();
                 heldDraws.Clear();
             }

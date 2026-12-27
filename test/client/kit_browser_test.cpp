@@ -2,6 +2,7 @@
 #include "app/JoinedDraws.h"
 #include "app/KitBrowser.h"
 #include "app/KitGroundDraws.h"
+#include "luminumbra_client/world/WorldEntryPreparation.h"
 #include "luminumbra_common/authoring/PrefabDigest.h"
 #include "luminumbra_common/game/KitItemPlacement.h"
 #include "persistence/WorldPersistenceRoundtrip.h"
@@ -9,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
@@ -900,6 +903,69 @@ TEST(KitBrowser, ItemsThatLieInTheWorldAreDrawnAfterALoad) {
     items.Clear(); // the next world
     items.Preload(types);
     EXPECT_EQ(listed, 2);
+}
+
+TEST(KitBrowser, ItemPreloadSurvivesBackgroundWorldEntryPreparation) {
+    KitBrowser browser;
+    Load(browser);
+    const auto pin = browser.Kits().at("salvage-v1").pin;
+    int lookups = 0;
+    Client::App::HeldDraws items([&](std::uint32_t type) {
+        ++lookups;
+        return type == 7 ? browser.Part("salvage-v1", "tin_cup", pin) : std::nullopt;
+    });
+    int listed = 0;
+    const auto types = [&] {
+        ++listed;
+        return std::vector<std::uint32_t>{7};
+    };
+
+    Client::ActiveSession active;
+    Client::WorldEntryPreparation preparation(active);
+    EXPECT_FALSE(preparation.session_present());
+
+    active = std::make_unique<world::GameSession>();
+    EXPECT_TRUE(preparation.session_present());
+    const auto frame_step = [&] {
+        if (active)
+            items.Preload(types);
+        else if (!preparation.session_present())
+            items.Clear();
+    };
+    frame_step();
+    EXPECT_EQ(listed, 1);
+    EXPECT_EQ(lookups, 1);
+
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    ASSERT_EQ(preparation.advance([released](world::GameSession&) {
+        return released.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    }),
+              Client::WorldEntryResult::Pending);
+    EXPECT_FALSE(active);
+    EXPECT_TRUE(preparation.busy());
+    EXPECT_TRUE(preparation.session_present());
+    for (int frame = 0; frame < 3; ++frame)
+        frame_step();
+
+    release.set_value();
+    ASSERT_EQ(preparation.finish(), Client::WorldEntryResult::Complete);
+    EXPECT_TRUE(active);
+    EXPECT_FALSE(preparation.busy());
+    EXPECT_TRUE(preparation.session_present());
+    // Restoring ownership on the entry frame must not trigger another preload.
+    frame_step();
+    EXPECT_EQ(listed, 1);
+    EXPECT_EQ(lookups, 1);
+
+    // Dropping the session when idle still clears the cache for the next world.
+    active.reset();
+    EXPECT_FALSE(preparation.session_present());
+    frame_step();
+    active = std::make_unique<world::GameSession>();
+    frame_step();
+    EXPECT_EQ(listed, 2);
+    EXPECT_EQ(lookups, 2);
 }
 
 TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {

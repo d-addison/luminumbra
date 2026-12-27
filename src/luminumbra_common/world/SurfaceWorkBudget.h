@@ -1,11 +1,13 @@
 #ifndef LUMINUMBRA_WORLD_SURFACE_WORK_BUDGET_H
 #define LUMINUMBRA_WORLD_SURFACE_WORK_BUDGET_H
 
+#include <algorithm>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <system_error>
 
@@ -62,6 +64,26 @@ inline bool TryParseSurfaceRadius(std::string_view value, int& radius) {
         return false;
     radius = parsed;
     return true;
+}
+
+// Runs [0, total) in fixed-size slices of batch_size, checking stop before each
+// slice so cancellation halts between joined batches. Returns completed items.
+template<typename RunBatch>
+[[nodiscard]] inline std::size_t RunStoppableBatches(std::size_t total,
+                                                     std::size_t batch_size,
+                                                     const std::stop_token& stop,
+                                                     RunBatch&& run_batch) {
+    if (batch_size == 0)
+        return 0;
+    std::size_t completed = 0;
+    for (std::size_t begin = 0; begin < total; begin += batch_size) {
+        if (stop.stop_requested())
+            break;
+        const std::size_t end = std::min(begin + batch_size, total);
+        run_batch(begin, end);
+        completed = end;
+    }
+    return completed;
 }
 
 } // namespace Luminumbra::World

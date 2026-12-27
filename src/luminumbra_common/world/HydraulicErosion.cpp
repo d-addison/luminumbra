@@ -42,14 +42,12 @@ std::size_t BakeHydraulicErosion(const std::vector<float>& heights,
         const int inset = std::max(0, halo - 3 * remaining);
         const int thermal = std::max(1, inset - 3);
         const int hydraulic = std::max(1, inset - 1);
-        const auto thermal_side = static_cast<std::size_t>(m - 2 * thermal);
-        const auto hydraulic_side = static_cast<std::size_t>(m - 2 * hydraulic);
-        visits += thermal_side * thermal_side + hydraulic_side * hydraulic_side;
 
         // --- THERMAL (talus) relaxation: mass-conserving downhill transport ---
         std::fill(dh.begin(), dh.end(), 0.0f);
         for (int z = thermal; z < m - thermal; ++z) {
             for (int x = thermal; x < m - thermal; ++x) {
+                ++visits;
                 const std::size_t c = idx(x, z);
                 for (int k = 0; k < 4; ++k) {
                     const std::size_t nb = idx(x + dx[k], z + dz[k]);
@@ -76,6 +74,7 @@ std::size_t BakeHydraulicErosion(const std::vector<float>& heights,
         std::fill(dh.begin(), dh.end(), 0.0f);
         for (int z = hydraulic; z < m - hydraulic; ++z) {
             for (int x = hydraulic; x < m - hydraulic; ++x) {
+                ++visits;
                 const std::size_t c = idx(x, z);
                 const float w = water[c];
                 // Lowest neighbour by surface (fixed tie-break = neighbour order).

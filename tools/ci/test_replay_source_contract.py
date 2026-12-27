@@ -375,9 +375,26 @@ class ReplaySourceContract(unittest.TestCase):
             "bool GameSession::SettleInitialSimulation(", 1)[0]
         self.assertLess(entry.index("SetWaterBootPaused(true)"),
                         entry.index("EnsureSurfaceReadyNear("))
+        self.assertRegex(entry, r"EnsureSurfaceReadyNear\([^;]*\bstop\s*\)")
         self.assertLess(entry.index("SettleInitialSimulation("),
                         entry.index("sync_water_authority()"))
         self.assertIn("SettleInitialSimulation({}, stats, stop)", entry)
+        world = read_source("src/luminumbra_common/systems/SHIELD_WorldSystem.cpp")
+        surface = world.split("bool SHIELD_WorldSystem::EnsureSurfaceReadyNear(", 1)[1].split(
+            "float SHIELD_WorldSystem::GetTerrainHeightAt(", 1)[0]
+        self.assertIn("const std::stop_token& stop", surface)
+        self.assertIn("World::RunStoppableBatches(", surface)
+        self.assertLess(surface.index("World::RunStoppableBatches("),
+                        surface.index("AddBoundaryTransitionSkirts("))
+        self.assertLess(surface.index("if (stop.stop_requested())"),
+                        surface.index("World::RunStoppableBatches("))
+        self.assertRegex(surface, r"refresh_chunk_collisions_batch\([^;]*\bstop\s*\)")
+        world_entry_test = read_source("test/client/world_entry_test.cpp")
+        self.assertIn("TEST(WorldEntry, CancellationStopsSurfaceBuildBetweenJoinedBatches)",
+                      world_entry_test)
+        budget_test = read_source("test/common/SurfaceWorkBudget_test.cpp")
+        self.assertIn("TEST(SurfaceWorkBudget, RunStoppableBatchesHaltsBetweenJoinedSlices)",
+                      budget_test)
         settle = session.split("bool GameSession::SettleInitialSimulation(", 1)[1].split(
             "struct GameSession::LoadedWorldState", 1)[0]
         self.assertIn("i < 400 && stable < 8", settle)

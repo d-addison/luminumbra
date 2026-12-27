@@ -17187,6 +17187,7 @@ TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChange
         RenderPipeline pipeline;
         pipeline.enable_static_model_content(false);
         ASSERT_TRUE(pipeline.startup(64, 64, SourceRoot()));
+        TerrainCullingTestPeer::SetUploadClock(pipeline, [] { return 0.0; });
         pipeline.set_far_world_mode(FarWorldMode::Legacy);
         pipeline.set_far_lod_enabled(false);
         pipeline.set_taau_enabled(true);
@@ -17208,7 +17209,8 @@ TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChange
         const auto draw =
             [&](std::size_t water_count, std::size_t changed, bool rebuild_list, bool skip_scan) {
                 SCOPED_TRACE(frames.size());
-                // Both tiny fixture meshes fit the hidden entry progress allowance.
+                // The injected zero-elapsed upload clock keeps two-chunk loading settlement
+                // deterministic regardless of host scheduling pauses.
                 pipeline.render_frame(
                     registry, world, camera, 0.0f, false, UploadPresentation::Loading);
                 ASSERT_TRUE(pipeline.render_uploads_settled());
@@ -17318,6 +17320,71 @@ TEST(RenderSmokeTest, DrawPreparationMatchesRebuildThroughWorldAndResourceChange
         EXPECT_EQ(actual.color, expected.color);
         EXPECT_EQ(actual.output, expected.output);
     }
+}
+
+TEST(RenderSmokeTest, LoadingUploadSettlementUsesDeterministicClockAndBoundsDelayedDrain) {
+    using namespace Luminumbra::Rendering;
+    HiddenGlContext context;
+    ASSERT_TRUE(context.ready()) << context.error();
+    RenderPipeline pipeline;
+    pipeline.enable_static_model_content(false);
+    ASSERT_TRUE(pipeline.startup(64, 64, SourceRoot()));
+    pipeline.set_far_world_mode(FarWorldMode::Legacy);
+    pipeline.set_far_lod_enabled(false);
+    pipeline.set_taau_enabled(false);
+    Luminumbra::Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 1337);
+    const auto make_chunk = [](int x) {
+        auto chunk = std::make_shared<Luminumbra::Chunk>(Luminumbra::IVec3{x, 0, 0});
+        chunk->set_state(Luminumbra::ChunkState::Ready);
+        chunk->mesh_vertices = {{{0, 4, 0}, {0, 1, 0}, 3u},
+                                {{0, 4, 16}, {0, 1, 0}, 3u},
+                                {{16, 4, 0}, {0, 1, 0}, 3u},
+                                {{16, 4, 16}, {0, 1, 0}, 3u}};
+        chunk->mesh_indices = {0u, 1u, 2u, 2u, 1u, 3u};
+        chunk->water_mesh_vertices = chunk->mesh_vertices;
+        for (auto& vertex : chunk->water_mesh_vertices) {
+            vertex.position.y = 6.0f;
+            vertex.material_id = 0;
+        }
+        chunk->water_mesh_indices = chunk->mesh_indices;
+        chunk->mesh_version.store(1u);
+        chunk->water_mesh_version.store(1u);
+        return chunk;
+    };
+    ASSERT_TRUE(world.adopt_streamed_chunk(make_chunk(0)));
+    ASSERT_TRUE(world.adopt_streamed_chunk(make_chunk(1)));
+    entt::registry registry;
+    Camera camera({16, 18, 8}, {0, 1, 0}, -90, -89);
+
+    // An elapsed time beyond the 16 ms loading budget allows exactly one progress
+    // upload per lane per frame, deferring the second chunk without drawing early.
+    double injected_elapsed_ms = kLoadingUploadLimits.milliseconds + 4.0;
+    TerrainCullingTestPeer::SetUploadClock(pipeline, [&] { return injected_elapsed_ms; });
+    pipeline.clear_all_chunk_data();
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+    EXPECT_FALSE(pipeline.render_uploads_settled());
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().terrain_budget.attempts, 1u);
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().water_budget.attempts, 1u);
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().terrain_uploads_deferred, 1u);
+    EXPECT_EQ(pipeline.get_last_mesh_upload_stats().water_uploads_deferred, 1u);
+    EXPECT_TRUE(pipeline.frame_stage_trace().empty());
+
+    // The second loading frame finishes both remaining uploads even while still over budget.
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    EXPECT_FALSE(pipeline.frame_stage_trace().empty());
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().terrain_draws, 2u);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().water_draws, 2u);
+
+    // With a zero-elapsed deterministic clock, clearing both chunks settles in one frame.
+    injected_elapsed_ms = 0.0;
+    pipeline.clear_all_chunk_data();
+    pipeline.render_frame(registry, world, camera, 0.0f, false, UploadPresentation::Loading);
+    ASSERT_TRUE(pipeline.render_uploads_settled());
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().terrain_draws, 2u);
+    EXPECT_EQ(pipeline.get_last_render_pass_stats().water_draws, 2u);
+    pipeline.shutdown();
 }
 
 TEST(RenderSmokeTest, WaterOnlyOwnerSubmitsWaterAndTracksTerrainPresence) {

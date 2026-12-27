@@ -28,6 +28,12 @@ public:
         return m_result.valid();
     }
 
+    // True while a session exists on the frame thread or parked on the worker.
+    // Session-scoped caches use this so background preparation does not drop them.
+    bool session_present() const {
+        return static_cast<bool>(m_active) || busy();
+    }
+
     std::string failure_message() const {
         if (m_failure) {
             try {

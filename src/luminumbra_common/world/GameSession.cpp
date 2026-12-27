@@ -389,8 +389,12 @@ bool GameSession::PrepareInitialSimulation(int surface_radius,
     if (loaded)
         m_worldSystem->SetWaterBootPaused(true);
     if (!RestoredOwnerContinuation() &&
-        !m_worldSystem->EnsureSurfaceReadyNear(
-            m_metadata.spawnPoint, m_physicsSystem.get(), surface_radius, collision_radius)) {
+        !m_worldSystem->EnsureSurfaceReadyNear(m_metadata.spawnPoint,
+                                               m_physicsSystem.get(),
+                                               surface_radius,
+                                               collision_radius,
+                                               -1,
+                                               stop)) {
         return false;
     }
     BootSettleStats stats;

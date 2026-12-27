@@ -274,14 +274,16 @@ TEST(WorldPresentation, FinalCameraNeedsFreshFramesWithinTheOriginalDeadline) {
 
 TEST(WorldEntry, PendingPreparationOwnsTheSessionAndDoesNotBlockCancellation) {
     Luminumbra::Client::ActiveSession active;
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+    EXPECT_FALSE(preparation.session_present());
     active = std::make_unique<Luminumbra::world::GameSession>();
+    EXPECT_TRUE(preparation.session_present());
     auto* original = active.get();
     const auto frame_thread = std::this_thread::get_id();
     std::stop_source stop;
     std::promise<void> release;
     auto released = release.get_future().share();
     std::atomic<int> calls = 0;
-    Luminumbra::Client::WorldEntryPreparation preparation(active);
     const auto work = [&](Luminumbra::world::GameSession& session) {
         ++calls;
         EXPECT_EQ(&session, original);
@@ -294,10 +296,12 @@ TEST(WorldEntry, PendingPreparationOwnsTheSessionAndDoesNotBlockCancellation) {
     for (int frame = 0; frame < 5; ++frame) {
         EXPECT_EQ(preparation.advance(work), WorldEntryResult::Pending);
         EXPECT_FALSE(active);
+        EXPECT_TRUE(preparation.session_present());
     }
     release.set_value();
     EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
     EXPECT_EQ(active.get(), original);
+    EXPECT_TRUE(preparation.session_present());
     EXPECT_EQ(calls, 1);
     EXPECT_EQ(preparation.advance([](auto&) -> bool { throw std::runtime_error("refused"); }),
               WorldEntryResult::Pending);
@@ -307,6 +311,180 @@ TEST(WorldEntry, PendingPreparationOwnsTheSessionAndDoesNotBlockCancellation) {
     EXPECT_EQ(preparation.advance([](auto&) { return false; }), WorldEntryResult::Pending);
     EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
     EXPECT_NE(preparation.failure_message(), "refused");
+    active.reset();
+    EXPECT_FALSE(preparation.session_present());
+}
+
+TEST(WorldEntry, CancellationStopsSurfaceBuildBetweenJoinedBatches) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(2);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    ASSERT_TRUE(session.CreateTransientWorld("CancelSurface", "1337", "default"));
+    auto* world = session.GetWorldSystem();
+    ASSERT_NE(world, nullptr);
+    const auto spawn = session.GetMetadata().spawnPoint;
+
+    // A pre-stopped token returns before creating any chunks.
+    std::stop_source pre_stopped;
+    pre_stopped.request_stop();
+    EXPECT_FALSE(world->EnsureSurfaceReadyNear(
+        spawn, session.GetPhysicsSystem(), 4, 4, -1, pre_stopped.get_token()));
+    EXPECT_TRUE(world->snapshot_streamed_chunks().empty());
+
+    // Requesting stop after the first joined 64-chunk sub-batch must halt before
+    // remaining batches, skirts, mesh snapshots, collision installation and settling.
+    std::stop_source mid_stop;
+    std::size_t batches_observed = 0;
+    std::size_t first_batch_completed = 0;
+    std::size_t total_jobs = 0;
+    world->debug_set_surface_build_batch_observer([&](std::size_t completed, std::size_t total) {
+        ++batches_observed;
+        first_batch_completed = completed;
+        total_jobs = total;
+        mid_stop.request_stop();
+    });
+    EXPECT_FALSE(session.PrepareInitialSimulation(4, 4, mid_stop.get_token()));
+    world->debug_set_surface_build_batch_observer({});
+
+    EXPECT_EQ(batches_observed, 1u);
+    EXPECT_EQ(first_batch_completed, 64u);
+    EXPECT_GT(total_jobs, 128u);
+    EXPECT_EQ(world->get_streaming_telemetry_stats().frames_observed, 0u);
+
+    const auto chunks = world->snapshot_streamed_chunks();
+    ASSERT_EQ(chunks.size(), total_jobs);
+    std::size_t built_chunks = 0;
+    std::size_t unbuilt_chunks = 0;
+    for (const auto& chunk : chunks) {
+        if (chunk->mesh_version.load(std::memory_order_acquire) > 0u)
+            ++built_chunks;
+        else
+            ++unbuilt_chunks;
+        EXPECT_EQ(chunk->get_state(), Luminumbra::ChunkState::Loading);
+        EXPECT_EQ(chunk->applied_transition_faces.load(std::memory_order_acquire), 0u);
+        EXPECT_EQ(chunk->near_terrain_snapshot.load(std::memory_order_acquire), nullptr);
+        EXPECT_FALSE(chunk->has_collision.load(std::memory_order_acquire));
+    }
+    EXPECT_EQ(built_chunks, 64u);
+    EXPECT_EQ(unbuilt_chunks, total_jobs - 64u);
+
+    // Retrying without cancellation completes the full surface and installs collisions.
+    ASSERT_TRUE(world->EnsureSurfaceReadyNear(spawn, session.GetPhysicsSystem(), 4, 4));
+    std::size_t collided = 0;
+    for (const auto& chunk : world->snapshot_streamed_chunks()) {
+        EXPECT_EQ(chunk->get_state(), Luminumbra::ChunkState::Ready);
+        if (chunk->has_collision.load(std::memory_order_acquire))
+            ++collided;
+    }
+    EXPECT_GT(collided, 0u);
+}
+
+TEST(WorldEntry, ShutdownWhilePreparationPendingStopsRestoresOwnershipBeforeRollbackAndTeardown) {
+    const Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::Client::ActiveSession active;
+    active = std::make_unique<Luminumbra::world::GameSession>();
+    active->SetRootPath(root.root_string());
+    active->SetJobSystem(&jobs);
+    auto* original = active.get();
+
+    CreatedWorldArtifacts artifacts;
+    ASSERT_TRUE(active->CreateWorld("ShutdownPending", "1337", "default", nullptr, artifacts))
+        << active->GetWorldOpenError();
+    const auto save_dir = root.path() / "worlds/saves" / active->GetMetadata().worldId;
+    ASSERT_TRUE(std::filesystem::exists(save_dir));
+
+    WorldEntry<Request> entry;
+    ASSERT_TRUE(entry.request(Request{.identity = "ShutdownPending", .lifetime = {}}));
+    entry.loading_painted();
+
+    std::stop_source stop;
+    std::promise<void> started;
+    std::promise<void> observed_stop;
+    auto observed_stop_future = observed_stop.get_future();
+    bool save_allowed = true;
+    std::vector<std::string> sequence;
+    Luminumbra::Client::WorldEntryPreparation preparation(active);
+
+    const auto run_stage = [&](WorldEntryStage stage, const Request&) {
+        if (stage != WorldEntryStage::PrepareHorizon)
+            return WorldEntryResult::Complete;
+        return preparation.advance([&, token = stop.get_token()](Luminumbra::world::GameSession&) {
+            started.set_value();
+            std::promise<void> woken;
+            auto woken_future = woken.get_future();
+            std::stop_callback on_stop(token, [&] { woken.set_value(); });
+            if (token.stop_requested()) {
+                observed_stop.set_value();
+                return false;
+            }
+            if (woken_future.wait_for(5s) == std::future_status::ready && token.stop_requested()) {
+                observed_stop.set_value();
+                return false;
+            }
+            return true;
+        });
+    };
+    const auto drain_entry = [&]() {
+        save_allowed = false;
+        stop.request_stop();
+        if (preparation.busy() && preparation.poll() == WorldEntryResult::Pending)
+            return WorldEntryResult::Pending;
+        EXPECT_EQ(active.get(), original);
+        if (auto* world = active->GetWorldSystem())
+            world->clear_world(active->GetPhysicsSystem());
+        EXPECT_TRUE(artifacts.rollback().empty());
+        sequence.push_back("rollback");
+        return WorldEntryResult::Complete;
+    };
+
+    while (entry.stage() != WorldEntryStage::PrepareHorizon)
+        entry.advance(run_stage, drain_entry);
+    entry.advance(run_stage, drain_entry);
+    ASSERT_EQ(started.get_future().wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(entry.active());
+    ASSERT_TRUE(preparation.busy());
+    ASSERT_FALSE(active);
+    ASSERT_TRUE(preparation.session_present());
+    // Polling alone cannot reclaim ownership while preparation is still pending.
+    EXPECT_EQ(preparation.poll(), WorldEntryResult::Pending);
+    EXPECT_FALSE(active);
+
+    // Shutdown with preparation still pending must request stop and join via
+    // finish() before diagnostics, rollback, saving and teardown.
+    save_allowed = false;
+    stop.request_stop();
+    EXPECT_EQ(preparation.finish(), WorldEntryResult::Failed);
+    EXPECT_EQ(observed_stop_future.wait_for(5s), std::future_status::ready);
+    EXPECT_FALSE(preparation.busy());
+    ASSERT_EQ(active.get(), original);
+    sequence.push_back("ownership_restored");
+
+    // Diagnostics see the restored session.
+    EXPECT_NE(active->GetWorldSystem(), nullptr);
+    sequence.push_back("diagnostics");
+
+    // Single shutdown cancel/advance completes rollback because finish() already joined.
+    ASSERT_TRUE(entry.active());
+    entry.cancel();
+    entry.advance(run_stage, drain_entry);
+    EXPECT_EQ(entry.state(), WorldEntryState::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(save_dir));
+
+    // Incomplete entry suppresses SaveSessionOnExit.
+    EXPECT_FALSE(save_allowed);
+    sequence.push_back("save_checked");
+
+    // Session teardown happens only after ownership, diagnostics, rollback and save check.
+    active.reset();
+    sequence.push_back("teardown");
+    EXPECT_EQ(sequence,
+              (std::vector<std::string>{
+                  "ownership_restored", "diagnostics", "rollback", "save_checked", "teardown"}));
 }
 
 TEST(WorldEntry, BackgroundSettlementMatchesSynchronousBootWithOneJobWorker) {
@@ -2000,14 +2178,20 @@ TEST(WorldEntryWiring, CleanupDrainsReadersBeforeReleasingWorldAndSuppressesInco
     ASSERT_NE(drain_start, std::string::npos);
     ASSERT_NE(drain_end, std::string::npos);
     const auto drain = source.substr(drain_start, drain_end - drain_start);
+    const auto stop_request = drain.find("entry_stop.request_stop()");
+    const auto prep_poll = drain.find("entry_preparation.poll()");
     const auto worker = drain.find("jobSystem.wait(entry_cpu_job)");
     const auto readers = drain.find("prepare_world_entry()");
     const auto geometry = drain.find("renderPipeline.cancel_waterfall_adoption()");
     const auto world = drain.find("world->clear_world(");
+    ASSERT_NE(stop_request, std::string::npos);
+    ASSERT_NE(prep_poll, std::string::npos);
     ASSERT_NE(worker, std::string::npos);
     ASSERT_NE(readers, std::string::npos);
     ASSERT_NE(geometry, std::string::npos);
     ASSERT_NE(world, std::string::npos);
+    EXPECT_LT(stop_request, prep_poll);
+    EXPECT_LT(prep_poll, worker);
     EXPECT_LT(worker, readers);
     EXPECT_LT(readers, geometry);
     EXPECT_LT(geometry, world);
@@ -2051,14 +2235,57 @@ TEST(WorldEntryWiring, CleanupDrainsReadersBeforeReleasingWorldAndSuppressesInco
     ASSERT_NE(rollback, std::string::npos);
     EXPECT_LT(world, rollback);
     EXPECT_NE(drain.find("world_entry_error += rollback_error"), std::string::npos);
-    const auto shutdown_drain = source.find("world_entry.advance(run_entry_stage, drain_entry)");
+
+    // Background preparation must not clear the preloaded held-item cache.
+    const auto held_preload = source.find("heldDraws.Preload(readItemModels);");
+    const auto held_clear = source.find("heldDraws.Clear();", held_preload);
+    ASSERT_NE(held_preload, std::string::npos);
+    ASSERT_NE(held_clear, std::string::npos);
+    const auto held_block = source.substr(held_preload, held_clear - held_preload);
+    EXPECT_NE(held_block.find("else if (!entry_preparation.session_present())"), std::string::npos);
+    EXPECT_EQ(held_block.find("else if (!gameSession)"), std::string::npos);
+
+    // Shutdown must stop and join pending background preparation before diagnostics,
+    // cancellation/rollback, saving and teardown.
+    const auto shutdown_prep = source.find("if (entry_preparation.busy()) {", held_clear);
+    ASSERT_NE(shutdown_prep, std::string::npos);
+    const auto shutdown_prep_end = source.find('}', shutdown_prep);
+    ASSERT_NE(shutdown_prep_end, std::string::npos);
+    const auto prep_join_body = source.substr(shutdown_prep, shutdown_prep_end - shutdown_prep);
+    const auto prep_no_save = prep_join_body.find("entry_save_allowed = false;");
+    const auto prep_stop = prep_join_body.find("entry_stop.request_stop();");
+    const auto prep_finish = prep_join_body.find("entry_preparation.finish();");
+    ASSERT_NE(prep_no_save, std::string::npos);
+    ASSERT_NE(prep_stop, std::string::npos);
+    ASSERT_NE(prep_finish, std::string::npos);
+    EXPECT_LT(prep_stop, prep_finish);
+
+    const auto profile_diag = source.find("PROFILEFLY end", shutdown_prep_end);
+    const auto scenario_diag = source.find("scenario_runner->onShutdown();", shutdown_prep_end);
+    const auto shutdown_cancel = source.find("world_entry.cancel();", shutdown_prep_end);
+    const auto shutdown_drain =
+        source.find("world_entry.advance(run_entry_stage, drain_entry);", shutdown_cancel);
     const auto save_guard = source.find("if (entry_save_allowed)", shutdown_drain);
     const auto save = source.find("SaveSessionOnExit(", save_guard);
+    const auto world_swap = source.find("renderPipeline.prepare_world_swap();", shutdown_drain);
+    const auto teardown = source.find("startup.teardown_client(", save);
+    ASSERT_NE(profile_diag, std::string::npos);
+    ASSERT_NE(scenario_diag, std::string::npos);
+    ASSERT_NE(shutdown_cancel, std::string::npos);
     ASSERT_NE(shutdown_drain, std::string::npos);
     ASSERT_NE(save_guard, std::string::npos);
     ASSERT_NE(save, std::string::npos);
+    ASSERT_NE(world_swap, std::string::npos);
+    ASSERT_NE(teardown, std::string::npos);
+    EXPECT_LT(shutdown_prep_end, profile_diag);
+    EXPECT_LT(shutdown_prep_end, scenario_diag);
+    EXPECT_LT(profile_diag, shutdown_cancel);
+    EXPECT_LT(scenario_diag, shutdown_cancel);
+    EXPECT_LT(shutdown_cancel, shutdown_drain);
+    EXPECT_LT(shutdown_drain, world_swap);
     EXPECT_LT(shutdown_drain, save_guard);
     EXPECT_LT(save_guard, save);
+    EXPECT_LT(save, teardown);
 }
 
 TEST(WorldEntryWiring, EarlyCancellationAndRefusalKeepTheMenuWorldAndBackdrop) {

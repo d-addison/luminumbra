@@ -37,6 +37,7 @@
 #include <set>
 #include <shared_mutex>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -966,7 +967,8 @@ public:
                                 PhysicsSystem* physics_system,
                                 int surface_radius,
                                 int collision_radius,
-                                int render_lod0_radius = -1);
+                                int render_lod0_radius = -1,
+                                const std::stop_token& stop = {});
     // Entry/capture only, after terrain publication: mesh water in the existing surface band.
     // Fresh grids are temporary presentation inputs; authority, inventory and tick stay intact.
     // Refuses missing/unfinished terrain or partial saved grids. Bounded as surface admission.
@@ -1085,6 +1087,12 @@ public:
     // fill on every tick.
     void debug_set_streaming_radius_cap(int cap_chunks) {
         m_streaming_radius_cap = cap_chunks;
+    }
+    // Test-only hook invoked on the owner thread after each joined surface-build
+    // sub-batch (completed, total). Unset in production.
+    void
+    debug_set_surface_build_batch_observer(std::function<void(std::size_t, std::size_t)> observer) {
+        m_debug_surface_build_batch_observer = std::move(observer);
     }
 
     // Owner-thread rendering only. All residents prefer the complete Y=0
@@ -1717,6 +1725,7 @@ private:
     std::uint64_t m_last_serviced_generation = 0;
     std::function<void(const IVec3&)> m_voxelEditObserver;
     std::function<void(const IVec3&)> m_waterAuthorityObserver;
+    std::function<void(std::size_t, std::size_t)> m_debug_surface_build_batch_observer;
     struct ParkedChunk {
         std::shared_ptr<::Luminumbra::Chunk> chunk;
         std::size_t bytes = 0;
@@ -1838,7 +1847,8 @@ private:
         ::luminumbra::body::TerrainLayerPtr& layers) const;
     bool refresh_chunk_collisions_batch(PhysicsSystem& physics_system,
                                         std::span<Luminumbra::Chunk* const> chunks,
-                                        std::size_t* succeeded_count = nullptr);
+                                        std::size_t* succeeded_count = nullptr,
+                                        const std::stop_token& stop = {});
     bool m_evictions_suspended = false;
     // Only restoration prepares derived seeds. Probes and regional reads skip that work.
     std::shared_ptr<Chunk> read_committed_chunk(const IVec3& coords,

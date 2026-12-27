@@ -1940,6 +1940,9 @@ private:
     std::chrono::steady_clock::time_point m_cpu_frame_prep{};
     std::chrono::steady_clock::time_point m_cpu_frame_shadow{};
     std::chrono::steady_clock::time_point m_cpu_frame_gbuf{};
+    // Test-only elapsed-time override for deterministic upload-budget tests.
+    // Unset in shipping runs, which measure steady_clock directly.
+    std::function<double()> m_upload_elapsed_clock;
     // the harness's SECOND dispatch of a frame suppresses GPU timer-query
     // records (the ring slot records once per frame; timers are observability only).
     bool m_gpu_timers_suppressed = false;
