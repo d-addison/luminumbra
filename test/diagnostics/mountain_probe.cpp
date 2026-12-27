@@ -29,6 +29,9 @@ struct Options {
     int seed = 424242;
     int size_m = 8000;
     int step_m = 16;
+    int seeds = 1;            // consecutive seeds from --seed; maps only for the first
+    double require_share = 0; // each seed must put a landmark in reach of this share of starts
+    bool maps = true;
 };
 
 int Number(std::string_view input) {
@@ -57,9 +60,16 @@ Options ParseArgs(int argc, char** argv) {
             options.size_m = Number(argv[++i]);
         } else if (arg == "--step-m") {
             options.step_m = Number(argv[++i]);
+        } else if (arg == "--seeds") {
+            options.seeds = Number(argv[++i]);
+        } else if (arg == "--require-landmarks") {
+            options.require_share = std::stod(argv[++i]);
         } else {
             throw std::invalid_argument("unknown argument " + arg);
         }
+    }
+    if (options.seeds < 1 || options.require_share < 0 || options.require_share > 1) {
+        throw std::invalid_argument("--seeds needs 1 or more and --require-landmarks 0 to 1");
     }
     if (options.presets.empty() || options.output.empty()) {
         throw std::invalid_argument("supply at least one preset and a nonempty output directory");
@@ -173,7 +183,7 @@ void WriteProfile(const fs::path& path, const Grid& grid, std::size_t peak) {
     });
 }
 
-void Run(const Options& options, std::size_t index, JobSystem& jobs) {
+double Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const auto start = std::chrono::steady_clock::now();
     const auto& path = options.presets[index];
     const auto loaded = world::LoadTerrainPreset(path, fs::path(LUMINUMBRA_SOURCE_ROOT) / "data");
@@ -205,8 +215,10 @@ void Run(const Options& options, std::size_t index, JobSystem& jobs) {
     report["activation"] = Activation(generator, jobs, grid, survey);
     report["map"] = map;
     report["profile"] = profile;
-    WriteMap(options.output / map, grid);
-    WriteProfile(options.output / profile, grid, survey.peaks.front());
+    if (options.maps) {
+        WriteMap(options.output / map, grid);
+        WriteProfile(options.output / profile, grid, survey.peaks.front());
+    }
     const auto json = options.output / (prefix + ".json");
     std::ofstream output(json.string());
     output << report.dump(2) << '\n';
@@ -217,6 +229,7 @@ void Run(const Options& options, std::size_t index, JobSystem& jobs) {
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     std::cout << json.string() << "  " << grid.cells.size() << " samples at " << grid.step << " m  "
               << elapsed.count() << " s\n";
+    return report.at("landmarks").at("share").get<double>();
 }
 } // namespace
 
@@ -228,7 +241,18 @@ int main(int argc, char** argv) try {
     int status = 0;
     for (std::size_t index = 0; index < options.presets.size(); ++index) {
         try {
-            Run(options, index, jobs);
+            for (int k = 0; k < options.seeds; ++k) {
+                auto each = options;
+                each.seed += k;
+                each.maps = k == 0;
+                const double share = Run(each, index, jobs);
+                if (share < options.require_share) {
+                    std::cerr << options.presets[index].string() << " seed " << each.seed
+                              << ": landmark share " << share << " below " << options.require_share
+                              << '\n';
+                    status = 3;
+                }
+            }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             status = 1;
@@ -236,8 +260,9 @@ int main(int argc, char** argv) try {
     }
     return status;
 } catch (const std::exception& error) {
-    std::cerr << error.what()
-              << "\nusage: mountain_probe [--out DIR] [--seed N] "
-                 "[--size-m N] [--step-m N] PRESET.json ...\n";
+    std::cerr
+        << error.what()
+        << "\nusage: mountain_probe [--out DIR] [--seed N] "
+           "[--size-m N] [--step-m N] [--seeds N] [--require-landmarks SHARE] PRESET.json ...\n";
     return 2;
 }

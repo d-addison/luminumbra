@@ -42,6 +42,15 @@ struct TerrainShapingPreset {
     float peaks_amplitude = 90.0f;
     float domain_warp_amplitude = 30.0f;
     float domain_warp_frequency = 0.006f;
+    float ridge_amplitude = 0.0f;
+    float ridge_frequency = 0.0012f;
+    float ridge_width = 0.5f;
+    float ridge_variation = 0.0f;
+    float gorge_depth = 0.0f;
+    float gorge_frequency = 0.0010f;
+    float gorge_width = 0.4f;
+    float gorge_variation = 0.0f;
+    float crease_onset = -0.2f;
     std::vector<std::array<float, 2>> continental_spline;
     std::vector<std::array<float, 2>> erosion_spline;
     std::vector<std::array<float, 2>> peaks_spline;

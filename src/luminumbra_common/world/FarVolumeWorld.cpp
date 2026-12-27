@@ -326,6 +326,18 @@ FarFrozenCaptureError FarFrozenWorldSource::Step() {
                 MixScalar(identity_, params.carve_smoothness);
                 MixScalar(identity_, params.entrance_min_cap);
             }
+            if (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f) {
+                MixScalar(identity_, static_cast<u8>(7)); // crease relief (only when enabled)
+                MixScalar(identity_, params.ridge_amplitude);
+                MixScalar(identity_, params.ridge_frequency);
+                MixScalar(identity_, params.ridge_width);
+                MixScalar(identity_, params.ridge_variation);
+                MixScalar(identity_, params.gorge_depth);
+                MixScalar(identity_, params.gorge_frequency);
+                MixScalar(identity_, params.gorge_width);
+                MixScalar(identity_, params.gorge_variation);
+                MixScalar(identity_, params.crease_onset);
+            }
             // ScopedIdentity's additional render-only scope uses uint64 scalars.
             const auto mix = [this](std::uint64_t value) {
                 MixScalar(identity_, value);

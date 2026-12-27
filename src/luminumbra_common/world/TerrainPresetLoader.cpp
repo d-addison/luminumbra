@@ -426,6 +426,15 @@ void ParseShapingBlock(const nlohmann::json& terrain,
         block.value("domain_warp_amplitude", shaping.domain_warp_amplitude);
     shaping.domain_warp_frequency =
         block.value("domain_warp_frequency", shaping.domain_warp_frequency);
+    shaping.ridge_amplitude = block.value("ridge_amplitude", shaping.ridge_amplitude);
+    shaping.ridge_frequency = block.value("ridge_frequency", shaping.ridge_frequency);
+    shaping.ridge_width = block.value("ridge_width", shaping.ridge_width);
+    shaping.ridge_variation = block.value("ridge_variation", shaping.ridge_variation);
+    shaping.gorge_depth = block.value("gorge_depth", shaping.gorge_depth);
+    shaping.gorge_frequency = block.value("gorge_frequency", shaping.gorge_frequency);
+    shaping.gorge_width = block.value("gorge_width", shaping.gorge_width);
+    shaping.gorge_variation = block.value("gorge_variation", shaping.gorge_variation);
+    shaping.crease_onset = block.value("crease_onset", shaping.crease_onset);
     shaping.continental_spline = ParseSplinePoints(block, "continental_spline");
     shaping.erosion_spline = ParseSplinePoints(block, "erosion_spline");
     shaping.peaks_spline = ParseSplinePoints(block, "peaks_spline");
@@ -437,6 +446,15 @@ void ParseShapingBlock(const nlohmann::json& terrain,
                      "peaks_amplitude",
                      "domain_warp_amplitude",
                      "domain_warp_frequency",
+                     "ridge_amplitude",
+                     "ridge_frequency",
+                     "ridge_width",
+                     "ridge_variation",
+                     "gorge_depth",
+                     "gorge_frequency",
+                     "gorge_width",
+                     "gorge_variation",
+                     "crease_onset",
                      "continental_spline",
                      "erosion_spline",
                      "peaks_spline"},
@@ -842,9 +860,26 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
         params.peaks_amplitude = shaping.peaks_amplitude;
         params.domain_warp_amplitude = shaping.domain_warp_amplitude;
         params.domain_warp_frequency = shaping.domain_warp_frequency;
+        params.ridge_amplitude = shaping.ridge_amplitude;
+        params.ridge_frequency = shaping.ridge_frequency;
+        params.ridge_width = shaping.ridge_width;
+        params.ridge_variation = shaping.ridge_variation;
+        params.gorge_depth = shaping.gorge_depth;
+        params.gorge_frequency = shaping.gorge_frequency;
+        params.gorge_width = shaping.gorge_width;
+        params.gorge_variation = shaping.gorge_variation;
+        params.crease_onset = shaping.crease_onset;
         params.continental_spline = shaping.continental_spline;
         params.erosion_spline = shaping.erosion_spline;
         params.peaks_spline = shaping.peaks_spline;
+        if ((params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f) &&
+            params.surface_sampling_revision < Systems::kClimateTerrainRevision) {
+            result.errors.push_back("terrain.shaping ridge_amplitude and gorge_depth require "
+                                    "surface_sampling_revision " +
+                                    std::to_string(Systems::kClimateTerrainRevision) +
+                                    " or later: " + provenance);
+            return result;
+        }
     }
 
     // Hydro block: versioned hydraulic/thermal relief, with explicit off preserved.

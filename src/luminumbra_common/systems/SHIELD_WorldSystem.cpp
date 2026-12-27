@@ -1891,6 +1891,9 @@ SHIELD_WorldSystem::CombineShapedHeightSample(float world_x,
     //  cliffs: terrace the shaped height inside cliff zones (byte-identical
     // to ComputeShapedHeightGrid). No-op when cliffs disabled / outside a zone.
     if (complete_shaping) {
+        // Crease relief first, so terracing and carving act on the final crest and floor.
+        if (climate_terrain)
+            terrain_height += CreaseHeightOffset(world_x, world_z, noise.continentalness);
         terrain_height = CliffTerracedHeight(world_x, world_z, terrain_height);
     }
     sample.pre_island_height = terrain_height;
@@ -2544,6 +2547,57 @@ bool SHIELD_WorldSystem::IsUnderwater(const Vec3& world_pos) const {
         return false;
     const float bed = GetTerrainHeightAt(world_pos.x, world_pos.z);
     return world_pos.y >= bed && surface > bed + margin;
+}
+
+float SHIELD_WorldSystem::CreaseHeightOffset(float world_x,
+                                             float world_z,
+                                             float continentalness) const {
+    const bool ridges = m_params.ridge_amplitude > 0.0f;
+    const bool gorges = m_params.gorge_depth > 0.0f;
+    if (!ridges && !gorges) {
+        return 0.0f;
+    }
+    const float gate =
+        glm::smoothstep(m_params.crease_onset, m_params.crease_onset + 0.3f, continentalness);
+    if (gate <= 0.0f) {
+        return 0.0f;
+    }
+    float offset = 0.0f;
+    if (ridges) {
+        // Crest belts follow the zero-line of one noise field: a sharp crest with
+        // concave flanks. A slower field lowers stretches of the crest into saddles.
+        const float f = m_params.ridge_frequency;
+        const float line =
+            m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 13);
+        const float t =
+            std::clamp(std::abs(line) / std::max(m_params.ridge_width, 1e-3f), 0.0f, 1.0f);
+        float crest = (1.0f - t) * (1.0f - t);
+        if (m_params.ridge_variation > 0.0f && crest > 0.0f) {
+            const float slow = m_continentalness_generator->GenSingle2D(
+                world_x * f * 0.3f, world_z * f * 0.3f, m_seed + 14);
+            const float high = glm::smoothstep(-0.25f, 0.25f, slow);
+            crest *= 1.0f - m_params.ridge_variation * (1.0f - high);
+        }
+        offset += m_params.ridge_amplitude * crest * gate;
+    }
+    if (gorges) {
+        // Gorges follow the zero-line of a second field: flat floor, steep walls.
+        // A slower field raises stretches of the floor into fords.
+        const float f = m_params.gorge_frequency;
+        const float line =
+            m_continentalness_generator->GenSingle2D(world_x * f, world_z * f, m_seed + 15);
+        const float t =
+            std::clamp(std::abs(line) / std::max(m_params.gorge_width, 1e-3f), 0.0f, 1.0f);
+        float cut = 1.0f - glm::smoothstep(0.3f, 1.0f, t);
+        if (m_params.gorge_variation > 0.0f && cut > 0.0f) {
+            const float slow = m_continentalness_generator->GenSingle2D(
+                world_x * f * 0.3f, world_z * f * 0.3f, m_seed + 16);
+            const float ford = glm::smoothstep(0.25f, 0.55f, slow);
+            cut *= 1.0f - m_params.gorge_variation * ford;
+        }
+        offset -= m_params.gorge_depth * cut * gate;
+    }
+    return offset;
 }
 
 float SHIELD_WorldSystem::CliffTerracedHeight(float world_x, float world_z, float height) const {

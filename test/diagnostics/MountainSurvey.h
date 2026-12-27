@@ -38,10 +38,17 @@ struct Grid {
 struct Survey {
     nlohmann::json report;
     std::vector<std::size_t> peaks;
+    std::vector<unsigned char> walkable; // dry cells whose slope the player can climb
 };
 
 Grid Sample(const Generator& generator, JobSystem& jobs, int size_m, int step_m);
 Survey Measure(const Grid& grid, JobSystem& jobs);
+// Saddles between summits that stand at least 40 m above them, counted on all dry
+// land and on walkable ground only, per mountain range.
+nlohmann::json Passes(const Grid& grid, const std::vector<unsigned char>& walkable);
+// For every walkable start on a fixed lattice: is a summit at least 100 m above the
+// start in line of sight and 400 to 900 m away along walkable ground?
+nlohmann::json Landmarks(const Grid& grid, const Survey& survey);
 nlohmann::json
 Activation(const Generator& generator, JobSystem& jobs, const Grid& grid, const Survey& survey);
 

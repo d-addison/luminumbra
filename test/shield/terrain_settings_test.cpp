@@ -170,6 +170,24 @@ Json Fixture(const TerrainSetting& spec) {
              {"rivers_enabled", "lakes_enabled", "cliffs_enabled", "surface_breaks_enabled"})
             f[name] = false;
     }
+    // Crease controls only act with their amplitude on; terracing, carving and
+    // spawn masks are off so the response is the crease term itself.
+    if (spec.path.find("ridge_") != std::string_view::npos ||
+        spec.path.find("gorge_") != std::string_view::npos ||
+        spec.path == "terrain.shaping.crease_onset") {
+        t["island_mask_enabled"] = false;
+        t["shaping"] = Json::object();
+        t["shaping"]["domain_warp_amplitude"] = 0;
+        t["shaping"]["continental_spline"] = Json::array({{-1, 40}, {1, 40}});
+        g["biomes"]["relief_enabled"] = false;
+        for (auto name :
+             {"rivers_enabled", "lakes_enabled", "cliffs_enabled", "surface_breaks_enabled"})
+            f[name] = false;
+        if (!spec.path.starts_with("terrain.shaping.gorge_"))
+            t["shaping"]["ridge_amplitude"] = 120;
+        if (!spec.path.starts_with("terrain.shaping.ridge_"))
+            t["shaping"]["gorge_depth"] = 60;
+    }
     if (spec.path.starts_with("features.lake")) {
         f["lake_threshold"] = -0.15;
         f["rivers_enabled"] = false;
@@ -422,5 +440,108 @@ TEST(TerrainSettings, SemanticControlsPreserveNeutralAndMoveGeneratedFields) {
         EXPECT_TRUE(Responds(sweep, spec.direction))
             << Mean(sweep[0]) << " " << Mean(sweep[1]) << " " << Mean(sweep[2]);
     }
+}
+
+// Crease relief: ridge belts raise and gorges lower the shaped height, never the
+// other way round, and both are exactly absent while their amplitude is zero.
+Json CreaseFixture(double ridge, double gorge) {
+    auto preset = Base();
+    auto& g = preset["generation_params"];
+    auto& t = g["terrain"];
+    t["island_mask_enabled"] = false;
+    t["hydro"]["enabled"] = false;
+    t["shaping"] = Json::object();
+    t["shaping"]["domain_warp_amplitude"] = 0;
+    t["shaping"]["continental_spline"] = Json::array({{-1, 60}, {1, 60}});
+    t["shaping"]["ridge_amplitude"] = ridge;
+    t["shaping"]["gorge_depth"] = gorge;
+    t["shaping"]["ridge_width"] = 0.6;
+    t["shaping"]["gorge_width"] = 0.5;
+    t["shaping"]["crease_onset"] = -1;
+    g["biomes"]["relief_enabled"] = false;
+    for (auto name :
+         {"rivers_enabled", "lakes_enabled", "cliffs_enabled", "surface_breaks_enabled"})
+        g["features"][name] = false;
+    return preset;
+}
+
+std::vector<float> ShapedHeights(const Json& preset, int seed, bool batched) {
+    const auto loaded = LoadTerrainPresetFromJson(preset, root / "data");
+    if (!loaded.ok)
+        throw std::runtime_error(loaded.errors.at(0));
+    Generator w(nullptr, nullptr, loaded.params, seed);
+    std::vector<float> xs, zs;
+    for (int i = 0; i < 40; ++i)
+        for (int j = 0; j < 40; ++j) {
+            xs.push_back(static_cast<float>(i * 97 - 1900));
+            zs.push_back(static_cast<float>(j * 89 - 1700));
+        }
+    std::vector<float> out(xs.size());
+    if (batched) {
+        w.ComputeShapedHeightsAtPositions(xs.data(), zs.data(), xs.size(), out.data(), false);
+    } else {
+        for (std::size_t i = 0; i < xs.size(); ++i)
+            w.ComputeShapedHeightsAtPositions(&xs[i], &zs[i], 1, &out[i], false);
+    }
+    return out;
+}
+
+TEST(TerrainSettings, CreaseReliefRaisesRidgesAndCutsGorgesOnly) {
+    for (int seed : seeds) {
+        const auto flat = ShapedHeights(CreaseFixture(0, 0), seed, true);
+        const auto ridged = ShapedHeights(CreaseFixture(180, 0), seed, true);
+        const auto cut = ShapedHeights(CreaseFixture(0, 90), seed, true);
+        float max_rise = 0, max_cut = 0;
+        for (std::size_t i = 0; i < flat.size(); ++i) {
+            EXPECT_GE(ridged[i], flat[i]);
+            EXPECT_LE(cut[i], flat[i]);
+            max_rise = std::max(max_rise, ridged[i] - flat[i]);
+            max_cut = std::max(max_cut, flat[i] - cut[i]);
+        }
+        // Crest and floor must actually be reached somewhere, and not exceeded.
+        EXPECT_GT(max_rise, 0.5f * 180);
+        EXPECT_LE(max_rise, 180.0f + 1e-3f);
+        EXPECT_GT(max_cut, 0.5f * 90);
+        EXPECT_LE(max_cut, 90.0f + 1e-3f);
+    }
+}
+
+TEST(TerrainSettings, CreaseReliefSaddlesAndFordsLowerTheCrestOnly) {
+    const int seed = seeds.front();
+    const auto flat = ShapedHeights(CreaseFixture(0, 0), seed, true);
+    auto sharp = CreaseFixture(180, 0);
+    auto saddled = sharp;
+    saddled["generation_params"]["terrain"]["shaping"]["ridge_variation"] = 0.8;
+    const auto a = ShapedHeights(sharp, seed, true);
+    const auto b = ShapedHeights(saddled, seed, true);
+    double lost = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        EXPECT_LE(b[i], a[i] + 1e-4f);
+        EXPECT_GE(b[i], flat[i] - 1e-4f);
+        lost += a[i] - b[i];
+    }
+    EXPECT_GT(lost, 1.0);
+}
+
+TEST(TerrainSettings, CreaseReliefBatchedAndScalarSamplesAreBitIdentical) {
+    for (int seed : seeds) {
+        const auto preset = CreaseFixture(160, 70);
+        const auto batch = ShapedHeights(preset, seed, true);
+        const auto scalar = ShapedHeights(preset, seed, false);
+        ASSERT_EQ(batch.size(), scalar.size());
+        for (std::size_t i = 0; i < batch.size(); ++i)
+            EXPECT_EQ(batch[i], scalar[i]) << seed << " " << i;
+    }
+}
+
+TEST(TerrainSettings, CreaseReliefIsRefusedBeforeTheClimateRevision) {
+    auto preset = CreaseFixture(100, 0);
+    preset["generation_params"]["terrain"]["surface_sampling_revision"] = 2;
+    preset["schema_rev"] = 8;
+    const auto refused = LoadTerrainPresetFromJson(preset, root / "data");
+    EXPECT_FALSE(refused.ok);
+    preset["generation_params"]["terrain"]["shaping"]["ridge_amplitude"] = 0;
+    const auto accepted = LoadTerrainPresetFromJson(preset, root / "data");
+    EXPECT_TRUE(accepted.ok) << (accepted.errors.empty() ? "" : accepted.errors.front());
 }
 } // namespace

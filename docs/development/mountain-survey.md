@@ -42,6 +42,21 @@ Frequencies are in inverse metres. Spline outputs and amplitudes are in metres.
 | balanced.json | .005 | .0005 | .0009 | .0012 | 130 | 165 | off |
 | bold.json | .004 | .0004 | .0007 | .001 | 150 | 200 | off |
 
+Three further inputs switch on the crease relief terms in `terrain.shaping.*`
+(`ridge_*`, `gorge_*`, `crease_onset`). The terms are off while `ridge_amplitude` and
+`gorge_depth` are 0, so no other preset changes. They need `surface_sampling_revision`
+3 or later. A ridge belt follows a zero contour of its own noise field, rises to
+`ridge_amplitude` metres on the line and falls to nothing at `ridge_width` of the
+field. Saddles along the belt come from `ridge_variation`. A gorge is the same contour
+cut down by `gorge_depth`, with fords left by `gorge_variation`. Both are weighted by
+continentalness above `crease_onset`, so they appear on uplands only.
+
+| File | Shape | Ridge (m, 1/m, width, saddles) | Gorge (m, 1/m, width, fords) |
+| --- | --- | --- | --- |
+| ridgeline.json | long sharp ridges with side valleys | 170, .0006, .2, .55 | 45, .0012, .25, .5 |
+| massif.json | broad massifs cut by deep gorges | 60, .0004, .4, .3 | 100, .0005, .12, .7 |
+| stepped.json | terraced cliffs with hanging valleys | 60, .0005, .5, 0 | 80, .0006, .25, .8 |
+
 Source review found no value outside `world/TerrainSettings.h`. The loader's
 `ValidateSettings` rejects peak amplitudes above 150, continental outputs outside
 [-200, 200], peak outputs outside [0, 1] and non-increasing spline inputs. The bold
@@ -64,6 +79,10 @@ mountain_probe --out survey --seed 424242 --size-m 8000 --step-m 16 \
 python3 tools/ppm_to_png.py survey/4-bold-424242-map.ppm
 python3 tools/ppm_to_png.py survey/4-bold-424242-profile.ppm
 ```
+
+`--seeds N` repeats each input over N consecutive seeds (the pictures come from the
+first). `--require-landmarks SHARE` exits with status 3 when any seed's share of starts
+with a landmark falls below SHARE, so a script can gate on it.
 
 Each input produces indexed JSON and two binary P6 pictures. The map runs west to east
 and negative to positive Z down the page. Water is blue. All maps share the same
@@ -103,6 +122,30 @@ Larger areas can cost more cold hydro and lake work even at a coarser pitch.
   opposite edges, using cardinal steps. It includes detours but excludes loops.
   The 8 × 8 evenly spaced starts count as reachable only in the winning component.
   Smaller grids use at most one start per cell. No crossing gives zero reachable.
+
+## Slope histogram, passes and landmarks
+
+- `slope_histogram` is the share of samples in each 5° bin (18 bins), same slope as
+  above, so bins at 50° and over are not walkable.
+- A pass is a saddle: the cell where two separate regions of land above 80 m first
+  join when heights are taken from the top down. Its prominence is the lower region's
+  top minus the saddle height; only saddles with at least 40 m prominence count. A
+  saddle is walkable when a walkable path joins its two sides. `passes` reports all
+  saddles, walkable ones, counts per range and how many ranges longer than 1.5 km
+  have at least two walkable passes.
+- A landmark for a start is a summit at least 100 m above the start, with a walkable
+  path of 400 to 900 m to it and a clear line of sight from eye height. Starts are a
+  128 m lattice of walkable cells at least 900 m from the map edge. `landmarks`
+  reports the share of starts with one, the share with 100 m of relief within 300 m,
+  the path length distribution and the first start that lacks one. No upper height
+  limit applies, so taller landmarks later pass the same check. `examples` lists the
+  first starts that have one, with the summit and walking distance.
+
+`python3 tools/mountain_capture_plan.py survey/1-ridgeline-424242.json
+test/fixtures/worldgen/mountains/ridgeline.json --out shots/ridgeline` writes six
+matched scene files (valley floor, pass, summit, distant, dusk, mist) and a
+`commands.txt` of native capture commands for one report. Each camera stands on ground
+the survey sampled. It runs nothing. The commands pass `--hidden-window`.
 
 ## Vertical chunk cost
 

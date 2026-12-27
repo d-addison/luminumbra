@@ -328,6 +328,19 @@ u64 ComputeTerrainParamsHash(const Systems::TerrainGenParams& params, int seed) 
         FnvMixValue(hash, params.carve_smoothness);
         FnvMixValue(hash, params.entrance_min_cap);
     }
+    // Crease relief only when enabled, so every other world keeps its cache key.
+    if (params.ridge_amplitude > 0.0f || params.gorge_depth > 0.0f) {
+        FnvMixValue(hash, static_cast<u8>(7));
+        FnvMixValue(hash, params.ridge_amplitude);
+        FnvMixValue(hash, params.ridge_frequency);
+        FnvMixValue(hash, params.ridge_width);
+        FnvMixValue(hash, params.ridge_variation);
+        FnvMixValue(hash, params.gorge_depth);
+        FnvMixValue(hash, params.gorge_frequency);
+        FnvMixValue(hash, params.gorge_width);
+        FnvMixValue(hash, params.gorge_variation);
+        FnvMixValue(hash, params.crease_onset);
+    }
     return hash;
 }
 

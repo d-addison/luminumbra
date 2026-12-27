@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -322,7 +323,308 @@ Vec3 Camera(const Grid& grid, std::size_t summit) {
     }
     return eye;
 }
+constexpr float kPassProminence = 40.0f;
+constexpr float kPassRangeSpan = 1500.0f;
+constexpr float kLandmarkRelief = 100.0f;
+constexpr float kLandmarkNear = 400.0f;
+constexpr float kLandmarkFar = 900.0f;
+constexpr float kLandmarkLattice = 128.0f;
+constexpr float kEyeHeight = 1.7f;
+
+struct Saddle {
+    std::size_t cell = 0;
+    std::size_t summit = 0; // top of the lower of the two joined regions
+    float prominence = 0;
+};
+
+// Add cells from the highest down. A cell that joins two regions is their saddle; the
+// lower region's top stands `prominence` above it. Only `open` cells ever join.
+std::vector<Saddle> Saddles(const Grid& grid, const std::vector<u8>& open, float minimum) {
+    const auto count = grid.cells.size();
+    const auto height = [&](std::size_t i) {
+        return grid.cells[i].height;
+    };
+    const auto higher = [&](std::size_t a, std::size_t b) {
+        return height(a) != height(b) ? height(a) > height(b) : a < b;
+    };
+    std::vector<std::size_t> order;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (open[i]) {
+            order.push_back(i);
+        }
+    }
+    std::sort(order.begin(), order.end(), higher);
+    std::vector<std::size_t> parent(count), top(count);
+    std::vector<u8> added(count);
+    const auto find = [&](std::size_t i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    };
+    std::vector<Saddle> saddles;
+    for (const auto i : order) {
+        parent[i] = i;
+        top[i] = i;
+        added[i] = 1;
+        std::array<std::size_t, 4> roots{};
+        std::size_t n = 0;
+        Neighbors(i, grid.side, [&](std::size_t j) {
+            if (!added[j] || j == i) {
+                return;
+            }
+            const auto root = find(j);
+            if (std::find(roots.begin(), roots.begin() + n, root) == roots.begin() + n) {
+                roots[n++] = root;
+            }
+        });
+        if (n == 0) {
+            continue;
+        }
+        std::sort(roots.begin(), roots.begin() + n, [&](std::size_t a, std::size_t b) {
+            return higher(top[a], top[b]);
+        });
+        for (std::size_t k = 1; k < n; ++k) {
+            const float rise = height(top[roots[k]]) - height(i);
+            if (rise >= minimum) {
+                saddles.push_back({i, top[roots[k]], rise});
+            }
+            parent[roots[k]] = roots[0];
+        }
+        parent[i] = roots[0];
+    }
+    return saddles;
+}
+
+Json SlopeHistogram(const std::vector<float>& slopes) {
+    constexpr std::size_t kBins = 18;
+    std::array<std::size_t, kBins> bins{};
+    for (const float angle : slopes) {
+        const auto bin = static_cast<std::size_t>(std::max(0.0f, angle) / 5.0f);
+        ++bins[std::min(kBins - 1, bin)];
+    }
+    Json shares = Json::array();
+    for (const auto n : bins) {
+        shares.push_back(static_cast<double>(n) / static_cast<double>(slopes.size()));
+    }
+    return {{"bin_degrees", 5}, {"share", shares}};
+}
+
+// Shortest walkable path lengths from one cell out to `limit` metres, leaving them in
+// `distance` (reset through `touched`). Eight-neighbour moves keep the length within a
+// few percent of the true path.
+void Walk(const Grid& grid,
+          const std::vector<u8>& walkable,
+          std::size_t from,
+          float limit,
+          std::vector<float>& distance,
+          std::vector<std::size_t>& touched) {
+    constexpr float kUnreached = std::numeric_limits<float>::max();
+    using Entry = std::pair<float, std::size_t>;
+    std::vector<Entry> heap;
+    const auto push = [&](std::size_t i, float d) {
+        if (d < distance[i] && d <= limit) {
+            if (distance[i] == kUnreached) {
+                touched.push_back(i);
+            }
+            distance[i] = d;
+            heap.emplace_back(d, i);
+            std::push_heap(heap.begin(), heap.end(), std::greater<>());
+        }
+    };
+    push(from, 0.0f);
+    const auto side = static_cast<std::ptrdiff_t>(grid.side);
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), std::greater<>());
+        const auto [d, i] = heap.back();
+        heap.pop_back();
+        if (d > distance[i]) {
+            continue;
+        }
+        const auto x = static_cast<std::ptrdiff_t>(i % grid.side);
+        const auto z = static_cast<std::ptrdiff_t>(i / grid.side);
+        for (std::ptrdiff_t dz = -1; dz <= 1; ++dz) {
+            for (std::ptrdiff_t dx = -1; dx <= 1; ++dx) {
+                const auto nx = x + dx, nz = z + dz;
+                if ((dx == 0 && dz == 0) || nx < 0 || nz < 0 || nx >= side || nz >= side) {
+                    continue;
+                }
+                const auto j = static_cast<std::size_t>(nz * side + nx);
+                if (walkable[j]) {
+                    push(j, d + grid.step * (dx != 0 && dz != 0 ? 1.41421356f : 1.0f));
+                }
+            }
+        }
+    }
+}
+
+// Nothing between eye and summit rises above the sight line.
+bool InSight(const Grid& grid, std::size_t from, std::size_t to) {
+    const auto side = grid.side;
+    const float x0 = static_cast<float>(from % side), z0 = static_cast<float>(from / side);
+    const float x1 = static_cast<float>(to % side), z1 = static_cast<float>(to / side);
+    const float eye = grid.cells[from].height + kEyeHeight;
+    const float target = grid.cells[to].height;
+    const float cells = std::max(std::abs(x1 - x0), std::abs(z1 - z0));
+    const int steps = static_cast<int>(cells * 2.0f);
+    for (int k = 1; k < steps; ++k) {
+        const float t = static_cast<float>(k) / static_cast<float>(steps);
+        const auto x = static_cast<std::size_t>(std::lround(x0 + (x1 - x0) * t));
+        const auto z = static_cast<std::size_t>(std::lround(z0 + (z1 - z0) * t));
+        const auto index = z * side + x;
+        if (index == to || index == from) {
+            continue;
+        }
+        if (grid.cells[index].height > eye + (target - eye) * t + 0.5f) {
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
+
+Json Passes(const Grid& grid, const std::vector<u8>& walkable) {
+    const auto count = grid.cells.size();
+    std::vector<u8> dry(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        dry[i] = grid.cells[i].dry();
+    }
+    const auto all = Saddles(grid, dry, kPassProminence);
+    const auto foot = Saddles(grid, walkable, kPassProminence);
+
+    // Ranges as in Ranges(): dry land above the contour, long and high enough.
+    std::vector<int> range_of(count, -1);
+    std::vector<Json> ranges;
+    Components(grid, kRangeContour, [&](const auto& component) {
+        auto low = grid.point(component.front());
+        auto high = low;
+        for (const auto index : component) {
+            const auto p = grid.point(index);
+            low = glm::min(low, p);
+            high = glm::max(high, p);
+        }
+        const float span = std::max(high.x - low.x, high.z - low.z);
+        if (span >= kRangeSpan && high.y >= kRangeSummit) {
+            for (const auto index : component) {
+                range_of[index] = static_cast<int>(ranges.size());
+            }
+            ranges.push_back(
+                {{"span_m", span}, {"summit_m", high.y}, {"saddles", 0}, {"walkable_passes", 0}});
+        }
+    });
+    const auto tally = [&](const std::vector<Saddle>& list, const char* key) {
+        for (const auto& saddle : list) {
+            const int r = range_of[saddle.cell];
+            if (r >= 0) {
+                auto& value = ranges[static_cast<std::size_t>(r)][key];
+                value = value.get<int>() + 1;
+            }
+        }
+    };
+    tally(all, "saddles");
+    tally(foot, "walkable_passes");
+
+    std::size_t long_lines = 0, long_lines_with_two = 0;
+    for (const auto& range : ranges) {
+        if (range["span_m"].get<float>() >= kPassRangeSpan) {
+            ++long_lines;
+            long_lines_with_two += range["walkable_passes"].get<int>() >= 2;
+        }
+    }
+    Json listed = Json::array();
+    for (const auto& pass : foot) {
+        if (listed.size() < 24) {
+            listed.push_back({{"position_m", Position(grid.point(pass.cell))},
+                              {"prominence_m", pass.prominence}});
+        }
+    }
+    return {{"prominence_m", kPassProminence},
+            {"saddles", all.size()},
+            {"walkable_passes", foot.size()},
+            {"ranges", ranges},
+            {"ridge_lines_over_1500m", long_lines},
+            {"ridge_lines_over_1500m_with_two_walkable_passes", long_lines_with_two},
+            {"walkable_passes_listed", listed}};
+}
+
+Json Landmarks(const Grid& grid, const Survey& survey) {
+    constexpr float kUnreached = std::numeric_limits<float>::max();
+    const auto side = grid.side;
+    const auto lattice =
+        std::max<std::size_t>(1, static_cast<std::size_t>(kLandmarkLattice / grid.step));
+    const auto margin = static_cast<std::size_t>(std::ceil(kLandmarkFar / grid.step)) + 1;
+    std::vector<float> distance(grid.cells.size(), kUnreached);
+    std::vector<std::size_t> touched;
+    std::size_t starts = 0, served = 0, in_band = 0;
+    std::vector<float> nearest;
+    Json worst = nullptr;
+    Json examples = Json::array();
+    for (std::size_t z = margin; z + margin < side; z += lattice) {
+        for (std::size_t x = margin; x + margin < side; x += lattice) {
+            const auto from = z * side + x;
+            if (!survey.walkable[from]) {
+                continue;
+            }
+            ++starts;
+            touched.clear();
+            Walk(grid, survey.walkable, from, kLandmarkFar, distance, touched);
+            float best = kUnreached;
+            float best_relief = 0;
+            std::size_t best_summit = from;
+            for (const auto summit : survey.peaks) {
+                const float relief = grid.cells[summit].height - grid.cells[from].height;
+                if (relief < kLandmarkRelief) {
+                    continue;
+                }
+                // A summit can be too steep to stand on: reach its foot, within three cells.
+                const auto sx = summit % side, sz = summit / side;
+                float reach = kUnreached;
+                for (auto nz = sz > 3 ? sz - 3 : 0; nz <= std::min(side - 1, sz + 3); ++nz) {
+                    for (auto nx = sx > 3 ? sx - 3 : 0; nx <= std::min(side - 1, sx + 3); ++nx) {
+                        reach = std::min(reach, distance[nz * side + nx]);
+                    }
+                }
+                if (reach >= kLandmarkNear && reach <= kLandmarkFar && reach < best &&
+                    InSight(grid, from, summit)) {
+                    best = reach;
+                    best_relief = relief;
+                    best_summit = summit;
+                }
+            }
+            for (const auto i : touched) {
+                distance[i] = kUnreached;
+            }
+            if (best <= kLandmarkFar) {
+                ++served;
+                nearest.push_back(best);
+                in_band += best_relief <= 300.0f;
+                if (examples.size() < 4) {
+                    examples.push_back({{"start_m", Position(grid.point(from))},
+                                        {"summit_m", Position(grid.point(best_summit))},
+                                        {"path_m", best}});
+                }
+            } else if (worst.is_null()) {
+                worst = Position(grid.point(from));
+            }
+        }
+    }
+    const auto share = [&](std::size_t n, std::size_t of) {
+        return of ? static_cast<double>(n) / static_cast<double>(of) : 0.0;
+    };
+    Json report = {{"relief_min_m", kLandmarkRelief},
+                   {"path_window_m", {kLandmarkNear, kLandmarkFar}},
+                   {"starts", starts},
+                   {"with_landmark", served},
+                   {"share", share(served, starts)},
+                   {"relief_within_300m_share", share(in_band, served)},
+                   {"first_start_without_landmark_m", worst},
+                   {"examples", examples}};
+    if (!nearest.empty()) {
+        report["path_m"] = Distribution(std::move(nearest));
+    }
+    return report;
+}
 
 Grid Sample(const Generator& generator, JobSystem& jobs, int size_m, int step_m) {
     if (size_m < 1 || size_m > kMaxSizeM || step_m < 1 || step_m > size_m) {
@@ -420,6 +722,7 @@ Survey Measure(const Grid& grid, JobSystem& jobs) {
     }
 
     Survey survey;
+    survey.walkable = walkable;
     survey.peaks = Summits(grid);
     auto peaks = Json::array();
     for (const auto i : survey.peaks) {
@@ -429,6 +732,7 @@ Survey Measure(const Grid& grid, JobSystem& jobs) {
     const auto share = [count](std::size_t n) {
         return static_cast<double>(n) / static_cast<double>(count);
     };
+    auto histogram = SlopeHistogram(slopes);
     survey.report = {{"samples", count},
                      {"side", side},
                      {"step_m", grid.step},
@@ -452,6 +756,9 @@ Survey Measure(const Grid& grid, JobSystem& jobs) {
                      {"crossing", Connections(grid, walkable, jobs)},
                      {"peaks", std::move(peaks)},
                      {"profile_z_m", grid.point(survey.peaks.front()).z}};
+    survey.report["slope_histogram"] = std::move(histogram);
+    survey.report["passes"] = Passes(grid, survey.walkable);
+    survey.report["landmarks"] = Landmarks(grid, survey);
     return survey;
 }
 
