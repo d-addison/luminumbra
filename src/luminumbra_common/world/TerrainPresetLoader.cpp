@@ -845,7 +845,15 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
                                 " requires preset schema revision 9: " + provenance);
         return result;
     }
-    if (UsesLandforms(source) && schema_revision < kLandformsPresetSchemaRevision) {
+    // A landforms preset must both DECLARE and RESOLVE to the landforms schema
+    // revision. Declaring below it is refused so an older reader refuses the raw
+    // file. Resolving below it (surface sampling revision 1, 2 or omitted stamps
+    // 7/8) would give the identity bytes a pre-landforms build accepts and
+    // reproduces without the relief, and let WriteKnobLayer stamp a preset this
+    // same loader refuses. Refuse both forms up front.
+    if (UsesLandforms(source) && (schema_revision < kLandformsPresetSchemaRevision ||
+                                  data.value("schema_rev", kMinTerrainPresetSchemaRevision) !=
+                                      kLandformsPresetSchemaRevision)) {
         result.errors.push_back(
             "crown_* and river_terrace_* settings require preset schema revision " +
             std::to_string(kLandformsPresetSchemaRevision) + ": " + provenance);

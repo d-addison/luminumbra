@@ -186,6 +186,10 @@ TEST(TerrainLandforms, FarKeyChangesOnlyWhenAnAbilityIsOn) {
 TEST(TerrainLandforms, CrownsAndTerracesMatchAcrossScalarGridAndPositionBatch) {
     const auto loaded = Load(WithTerraces(WithCrown(Base(), 70, 0.5), 6));
     Generator world(nullptr, nullptr, loaded.params, kSeed);
+    auto off_params = loaded.params;
+    off_params.crown_height_m = 0.0f;
+    off_params.river_terrace_step_m = 0.0f;
+    Generator off(nullptr, nullptr, off_params, kSeed);
     const IVec3 coords(-1, 0, 2);
     Chunk chunk(coords);
     world.GenerateChunkData(chunk, 1);
@@ -208,6 +212,28 @@ TEST(TerrainLandforms, CrownsAndTerracesMatchAcrossScalarGridAndPositionBatch) {
         ASSERT_EQ(std::bit_cast<std::uint32_t>(chunk.heightmap_data[i]), scalar);
         ASSERT_EQ(std::bit_cast<std::uint32_t>(batched[i]), scalar);
     }
+
+    // The single chunk above may not contain a crown or a river bed, so the bit
+    // equivalence could be trivially satisfied with the abilities missing. Prove the
+    // abilities actually execute in the scalar and batched paths (and stay bit-identical
+    // there) over grids the crown and terrace tests already assert move ground: those
+    // tests lift more than 20 columns and lower more than 20 columns respectively, so
+    // an abilities-off generator must differ on at least 40 columns all together.
+    std::size_t differing = 0;
+    for (const auto& grid : {Grid(160, 25.0f), Grid(200, 12.0f)}) {
+        std::vector<float> gx(grid.size()), gz(grid.size()), gb(grid.size());
+        for (std::size_t i = 0; i < grid.size(); ++i) {
+            gx[i] = grid[i].x;
+            gz[i] = grid[i].z;
+        }
+        world.ComputeShapedHeightsAtPositions(gx.data(), gz.data(), grid.size(), gb.data());
+        for (std::size_t i = 0; i < grid.size(); ++i) {
+            const float scalar = world.GetTerrainHeightAt(gx[i], gz[i]);
+            ASSERT_EQ(std::bit_cast<std::uint32_t>(gb[i]), std::bit_cast<std::uint32_t>(scalar));
+            differing += off.GetTerrainHeightAt(gx[i], gz[i]) != scalar;
+        }
+    }
+    EXPECT_GE(differing, 40u) << "crowns and terraces must change sampled columns";
 }
 
 } // namespace

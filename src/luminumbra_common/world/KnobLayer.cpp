@@ -396,17 +396,24 @@ nlohmann::json ApplyKnobLayer(const nlohmann::json& base, const KnobVector& knob
             out[jp] = inherited;
         }
     }
-    // River terraces require rivers; when wetness turns rivers off, turn them off too so
-    // the resulting preset stays valid, while leaving neutral presets and presets without
-    // river terraces untouched.
+    // River-terrace reconciliation is deliberately NOT done here. The knob layer may
+    // turn rivers off before a later advanced-panel override turns them back on; zeroing
+    // terraces now would silently drop them on that reverse path. ReconcileRiverTerraces
+    // runs once, against the final rivers_enabled, after the override overlay.
+    return out;
+}
+
+// River terraces require rivers. When the FINAL rivers_enabled flag is off, clear an
+// on step so the preset stays loadable; otherwise leave it alone. Neutral presets and
+// presets without a river-terrace key are untouched.
+void ReconcileRiverTerraces(nlohmann::json& preset) {
     const auto rivers = GenPtr("features.rivers_enabled");
     const auto river_terrace = GenPtr("features.river_terrace_step_m");
-    if (out.contains(rivers) && out.at(rivers).is_boolean() && !out.at(rivers).get<bool>() &&
-        out.contains(river_terrace) && out.at(river_terrace).is_number() &&
-        out.at(river_terrace).get<double>() > 0.0) {
-        out[river_terrace] = 0.0;
+    if (preset.contains(rivers) && preset.at(rivers).is_boolean() &&
+        !preset.at(rivers).get<bool>() && preset.contains(river_terrace) &&
+        preset.at(river_terrace).is_number() && preset.at(river_terrace).get<double>() > 0.0) {
+        preset[river_terrace] = 0.0;
     }
-    return out;
 }
 
 // Overlay a sparse raw-override diff (typed dotted writes), matching the client
@@ -447,6 +454,7 @@ nlohmann::json ResolveKnobLayer(const nlohmann::json& baseline,
                                 const std::vector<KnobOverride>& overrides) {
     nlohmann::json resolved = ApplyKnobLayer(baseline, knobs);
     OverlayOverrides(resolved, overrides);
+    ReconcileRiverTerraces(resolved);
     return resolved;
 }
 

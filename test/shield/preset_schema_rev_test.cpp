@@ -151,6 +151,49 @@ int main() {
         }
     }
 
+    // A landforms preset whose surface sampling revision resolves below 10 (revision
+    // 1, 2 or omitted stamps revision 7/8) would carry identity bytes a pre-landforms
+    // build accepts and reproduces WITHOUT the relief — the contract the revision-10
+    // gate forbids. Such presets must be refused, not silently downgraded.
+    {
+        const std::filesystem::path data = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT) / "data";
+        const auto refuses = [&](const nlohmann::json& preset, const char* name) {
+            const auto refused = LoadTerrainPresetFromJson(preset, data, name);
+            if (refused.ok || !Contains(refused.errors, "require preset schema revision 10")) {
+                std::cerr << name
+                          << ": a landforms preset resolving below revision 10 was not refused\n";
+                return 1;
+            }
+            return 0;
+        };
+        // Surface sampling revision 2 resolves to schema revision 8.
+        {
+            auto crown = ValidPreset(10);
+            crown["generation_params"]["terrain"]["surface_sampling_revision"] = 2;
+            crown["generation_params"]["terrain"]["shaping"] = {{"crown_height_m", 40}};
+            if (int rc = refuses(crown, "crown-rev2"))
+                return rc;
+            auto terrace = ValidPreset(10);
+            terrace["generation_params"]["terrain"]["surface_sampling_revision"] = 2;
+            terrace["generation_params"]["features"]["rivers_enabled"] = true;
+            terrace["generation_params"]["features"]["river_terrace_step_m"] = 6;
+            if (int rc = refuses(terrace, "terrace-rev2"))
+                return rc;
+        }
+        // An omitted surface sampling revision resolves to schema revision 7.
+        {
+            auto crown = ValidPreset(10);
+            crown["generation_params"]["terrain"]["shaping"] = {{"crown_height_m", 40}};
+            if (int rc = refuses(crown, "crown-omitted"))
+                return rc;
+            auto terrace = ValidPreset(10);
+            terrace["generation_params"]["features"]["rivers_enabled"] = true;
+            terrace["generation_params"]["features"]["river_terrace_step_m"] = 6;
+            if (int rc = refuses(terrace, "terrace-omitted"))
+                return rc;
+        }
+    }
+
     // A missing key is accepted: schema_rev is validated when declared, not required.
     // Requiring it would be a new contract on every in-memory fixture.
     {
