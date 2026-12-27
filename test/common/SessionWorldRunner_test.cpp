@@ -331,8 +331,9 @@ protected:
         const auto drop = reopened.TakeGroundObject(id);
         ASSERT_TRUE(drop);
         EXPECT_EQ(drop->payload, waiting->payload);
-        if (!returning)
+        if (!returning) {
             ASSERT_TRUE(reopened.TakeGroundObject(carried.id));
+        }
         ASSERT_NO_FATAL_FAILURE(Steps(3));
         EXPECT_EQ(ground.find(id), nullptr);
         EXPECT_EQ(ground.find(carried.id), nullptr);

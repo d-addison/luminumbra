@@ -1,9 +1,11 @@
 #pragma once
 
-#include "luminumbra_common/world/GameSession.h"
+#include "luminumbra_common/world/GroundObjectStore.h"
 #include "luminumbra_common/world/SessionAction.h"
 
 #include <algorithm>
+#include <concepts>
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <vector>
@@ -59,8 +61,15 @@ ItemInSight(const world::GroundObjectStore& items,
     return found;
 }
 
+// The same for a session that exposes its ground items, waiting drops and pickup room.
+template<typename Session>
+    requires requires(const Session& session) {
+        { session.GetGroundObjects() } -> std::convertible_to<const world::GroundObjectStore&>;
+        { session.WaitingDrops() } -> std::convertible_to<const std::deque<world::GroundObject>&>;
+        { session.GroundPickupRoom() } -> std::convertible_to<std::uint64_t>;
+    }
 [[nodiscard]] inline std::optional<world::GroundObject>
-ItemInSight(const world::GameSession& session, const Vec3& eye, const Vec3& front) {
+ItemInSight(const Session& session, const Vec3& eye, const Vec3& front) {
     return ItemInSight(session.GetGroundObjects(),
                        eye,
                        front,

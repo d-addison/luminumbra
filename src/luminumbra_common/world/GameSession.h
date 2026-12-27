@@ -56,7 +56,8 @@
 
 namespace Luminumbra::Containers {
 struct ContainerTables;
-}
+class ItemTraitsTable;
+} // namespace Luminumbra::Containers
 
 namespace Luminumbra::World {
 class FarWorldAuthorityProducer;
@@ -1361,6 +1362,12 @@ public:
     [[nodiscard]] const luminumbra::game::ItemCatalogue* Items() const {
         return m_items.get();
     }
+    // The container traits of the items of this world. Null without items.
+    [[nodiscard]] const Luminumbra::Containers::ItemTraitsTable* ItemContainerTraits() const;
+    // The container traits of the item catalogue installed under root. Empty without a catalogue
+    // (then error stays empty) or when it is refused (then error says why).
+    [[nodiscard]] static std::optional<Luminumbra::Containers::ItemTraitsTable>
+    InstalledItemContainerTraits(const std::filesystem::path& root, std::string& error);
     [[nodiscard]] static bool ValidItemAt(const GroundObject& object,
                                           const luminumbra::game::ItemCatalogue* items,
                                           std::uint64_t tick);

@@ -2,7 +2,6 @@
 #include "../BalancedBodies.h"
 #include "luminumbra_common/ai/DistantPolicy.h"
 #include "luminumbra_common/core/Log.h"
-#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/SceneSolids.h"
 
@@ -90,9 +89,8 @@ RuntimeBodyIdentityFrom(const ServerCliOptions& options,
     std::string error;
     const auto root =
         options.root.empty() ? std::filesystem::path(".") : std::filesystem::path(options.root);
-    if (const auto items = luminumbra::game::ItemCatalogue::Installed(root, error)) {
-        traits = items->ContainerTraits();
-    } else if (!error.empty()) {
+    traits = Luminumbra::world::GameSession::InstalledItemContainerTraits(root, error);
+    if (!traits && !error.empty()) {
         LUMINUMBRA_CORE_ERROR("Item catalogue refused: {}", error);
         return std::nullopt;
     }

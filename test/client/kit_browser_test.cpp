@@ -962,6 +962,15 @@ TEST(KitBrowser, WaitingDropsLeaveRoomForGroundItemsAndSettleAsFound) {
     EXPECT_EQ(placed.size(), 1u);
     EXPECT_EQ(placed.Tracked(retry.id), nullptr);
     EXPECT_NE(placed.Tracked(2), nullptr);
+
+    // Closing the world forgets the waiting drops that are still shown, material included.
+    ASSERT_TRUE(show(0.0));
+    ASSERT_FALSE(waiting.empty());
+    const auto shown = waiting.front().id;
+    ASSERT_FALSE(placed.Material(shown).empty());
+    EXPECT_FALSE(placed.Snapshot(nullptr));
+    EXPECT_TRUE(placed.Material(shown).empty());
+    EXPECT_FALSE(placed.Snapshot(&ground));
 }
 
 TEST(KitBrowser, WaitingDrawsChangeOnlyWithTheVisibleDrops) {
@@ -1015,9 +1024,12 @@ TEST(KitBrowser, WaitingDrawsChangeOnlyWithTheVisibleDrops) {
     const auto nearer = show(5.0);
     ASSERT_TRUE(nearer);
     EXPECT_EQ(nearer->draws.size(), 2u);
-    EXPECT_FALSE(show(-50.0));
+    // Closing the world forgets the waiting draws that are still shown, not only the ones that
+    // went out of range.
     EXPECT_FALSE(placed.Snapshot(nullptr));
     EXPECT_FALSE(placed.Snapshot(&ground));
+    ASSERT_TRUE(show(5.0));
+    EXPECT_FALSE(show(-50.0));
 }
 
 TEST(KitBrowser, JoinedListsAreCopiedOnlyWhenOneChanges) {

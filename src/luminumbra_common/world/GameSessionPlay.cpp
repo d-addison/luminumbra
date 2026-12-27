@@ -145,6 +145,17 @@ void GameSession::SetItems(std::shared_ptr<const luminumbra::game::ItemCatalogue
         SetContainerTables(m_items->Containers()->tables);
 }
 
+const Luminumbra::Containers::ItemTraitsTable* GameSession::ItemContainerTraits() const {
+    return m_items ? &m_items->ContainerTraits() : nullptr;
+}
+
+std::optional<Luminumbra::Containers::ItemTraitsTable>
+GameSession::InstalledItemContainerTraits(const std::filesystem::path& root, std::string& error) {
+    if (const auto items = luminumbra::game::ItemCatalogue::Installed(root, error))
+        return items->ContainerTraits();
+    return std::nullopt;
+}
+
 WorldContainers* GameSession::PlacedContainers() const {
     return m_playModules ? &m_playModules->containers : nullptr;
 }

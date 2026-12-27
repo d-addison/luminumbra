@@ -861,8 +861,9 @@ TEST_F(SessionActionsTest, WaitingDropsDrainEightPerTickInSavedOrder) {
         ASSERT_EQ(actions.WaitingDrops().size(), ids.size() - end);
         for (std::size_t i = 0; i < ids.size(); ++i) {
             EXPECT_EQ(ground.find(ids.at(i)) != nullptr, i < end) << i;
-            if (i >= end)
+            if (i >= end) {
                 EXPECT_EQ(actions.WaitingDrops().at(i - end).id, ids.at(i));
+            }
         }
         ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
         ASSERT_FALSE(session->GetRegionSchedulerFault());
