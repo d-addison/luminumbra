@@ -14,8 +14,10 @@ using Generator = Analysis::Generator;
 
 inline constexpr int kHalfExtentM = 1024; // a window reaches this far each way from its start
 inline constexpr int kPitchM = 8;
-inline constexpr int kProbeM = 2; // spacing of the probes along a cell edge
-static_assert(kPitchM % kProbeM == 0);
+inline constexpr int kProbeM =
+    1; // spacing of the height probes along a cell edge: the body's lattice
+inline constexpr int kWaterProbeM = 2; // spacing of the probes that look for water along an edge
+static_assert(kPitchM % kProbeM == 0 && kWaterProbeM % kProbeM == 0);
 
 // The spawn and the first viable ground to each side of it, a fixed far step away.
 std::vector<Vec2> Starts(const Generator& world);

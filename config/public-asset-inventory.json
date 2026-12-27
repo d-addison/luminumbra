@@ -64,6 +64,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 5844,
+      "license": "MIT",
+      "path": "data/common/atlas_biomes_verdant.json",
+      "sha256": "0d9f4f5959a4bd1fc6e8ceff7b528a229299bde36ca31305887e4bb72c2a9846",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 430,
       "license": "MIT",
       "path": "data/common/atlas_content.json",

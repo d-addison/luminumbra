@@ -1,7 +1,8 @@
 {
   "name": "Green karst",
-  "description": "Steep green towers over deep valleys, cave mouths and surface shafts, water below and calm walkable ground between",
+  "description": "Steep green towers over deep valleys, cave mouths and surface shafts, water below and calm walkable ground between. Deliberately stylised, not DEM-realistic.",
   "schema_rev": 9,
+  "realism_exempt": true,
   "generation_params": {
     "terrain": {
       "surface_sampling_revision": 4,
@@ -100,7 +101,7 @@
       }
     },
     "biomes": {
-      "table": "common/atlas_biomes.json",
+      "table": "common/atlas_biomes_verdant.json",
       "temperature_frequency": 0.005,
       "humidity_frequency": 0.005,
       "relief_enabled": true,

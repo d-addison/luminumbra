@@ -44,7 +44,7 @@ struct Cell {
 struct Grid {
     int side = 0;
     float pitch = 8;
-    float probe_m = 2;  // distance between the probes behind Cell::step_east and step_south
+    float probe_m = 1;  // distance between the probes behind Cell::step_east and step_south
     float origin_x = 0; // world position of cell (0, 0)
     float origin_z = 0;
     int start_x = 0; // the cell where the walker stands

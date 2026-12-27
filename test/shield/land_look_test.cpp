@@ -353,16 +353,47 @@ TEST(TerrainLook, ReachShareFallsWhenCliffsWallTheWalkerIn) {
     EXPECT_GT(Measure(pass, Params{})["reach_share"].get<double>(), 0.95);
 }
 
+// A ring of cliff edges (step 6 m) around the walker, 80 m out, with the side `open_side` left
+// without one: 0 east, 1 west, 2 north, 3 south, -1 none. Every side is crossed by a different
+// choice of the cell that holds the probed edge: the cell walked from when going east or south,
+// the cell walked to when going west or north.
+Grid CliffRing(int open_side) {
+    constexpr int kRadius = 10;
+    Grid g = MakeGrid();
+    FillSlopes(g);
+    for (int k = -kRadius; k <= kRadius; ++k) {
+        if (open_side != 0)
+            g.at(kMid + kRadius, kMid + k).step_east = 6.f;
+        if (open_side != 1)
+            g.at(kMid - kRadius - 1, kMid + k).step_east = 6.f;
+        if (open_side != 2)
+            g.at(kMid + k, kMid - kRadius - 1).step_south = 6.f;
+        if (open_side != 3)
+            g.at(kMid + k, kMid + kRadius).step_south = 6.f;
+    }
+    return g;
+}
+
+TEST(TerrainLook, ACliffEdgeIsNotWalkedInAnyDirection) {
+    // A closed ring holds the walker in a few hundred cells of the 66000 around it.
+    EXPECT_LT(Measure(CliffRing(-1), Params{})["reach_share"].get<double>(), 0.02);
+    // Opening any one side lets it out to the whole land: each side is read from its own cell.
+    for (const int side : {0, 1, 2, 3}) {
+        SCOPED_TRACE("open side " + std::to_string(side));
+        EXPECT_GT(Measure(CliffRing(side), Params{})["reach_share"].get<double>(), 0.95);
+    }
+}
+
 TEST(TerrainLook, ARiserNarrowerThanACellIsNotWalked) {
     const Params params;
     const double tangent = std::tan(params.walk_degrees * 0.017453293);
     const double coarse = tangent * 8.0;           // the largest rise between two centres: 9.5 m
-    const double probe = tangent * Grid{}.probe_m; // the largest step between two probes: 2.4 m
+    const double probe = tangent * Grid{}.probe_m; // the largest step between two probes: 1.2 m
     ASSERT_LT(6.0, coarse);
-    ASSERT_LT(1.5, probe);
+    ASSERT_LT(1.0, probe);
     ASSERT_GT(6.0, probe);
-    // Six metres over one cell are a ramp when every probe step is 1.5 m: a slope of 37 degrees.
-    const Json ramp = Measure(ConeBehindARiser(6.f, 1.5f), params);
+    // Six metres over one cell are a ramp when every probe step is 1 m: a slope of 45 degrees.
+    const Json ramp = Measure(ConeBehindARiser(6.f, 1.f), params);
     EXPECT_TRUE(ramp["landmark_in_reach"].get<bool>());
     EXPECT_GE(ramp["reach_share"].get<double>(), 0.99);
     // The same six metres in one step of the edge are a cliff the walker cannot climb, though

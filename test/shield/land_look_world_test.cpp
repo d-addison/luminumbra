@@ -4,6 +4,7 @@
 
 #include "diagnostics/LandLookWorld.h"
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -63,6 +64,57 @@ TEST(TerrainLook, GreenKarstAndSteppedRiversMeetTheirLimitsAtEveryRealSpawnAndMo
         for (const auto& problem : RowsViolate(rows, preset_limits))
             ADD_FAILURE() << name << ": " << problem;
     }
+}
+
+// The window sampler fills the largest step between two probes along each cell edge from the
+// generator itself: every edge between two dry cells, measured again here with one metre
+// probes, and none for a cell that holds water.
+TEST(TerrainLook, TheWindowSamplerMeasuresEdgeStepsOnTheGeneratedGround) {
+    const auto preset = Luminumbra::world::LoadTerrainPreset(
+        root / "worlds/atlas/presets/green_karst.json", root / "data");
+    ASSERT_TRUE(preset.ok);
+    Generator world(nullptr, nullptr, preset.params, Seeds(Limits()).front());
+    const auto starts = Starts(world);
+    ASSERT_FALSE(starts.empty());
+    const Grid grid = SampleWindow(world, starts.front());
+    const double tangent = std::tan(Params{}.walk_degrees * 0.017453293);
+    const auto steepest = [&](float x, float z, float dx, float dz) {
+        float before = world.GetTerrainHeightAt(x, z), step = 0;
+        for (int i = 1; i <= kPitchM / kProbeM; ++i) {
+            const float h = world.GetTerrainHeightAt(x + dx * static_cast<float>(i * kProbeM),
+                                                     z + dz * static_cast<float>(i * kProbeM));
+            step = std::max(step, std::abs(h - before));
+            before = h;
+        }
+        return step;
+    };
+    int checked = 0, cliffs_east = 0, cliffs_south = 0;
+    for (int z = 0; z + 1 < grid.side; z += 5) {
+        for (int x = 0; x + 1 < grid.side; x += 3) {
+            const Cell& cell = grid.at(x, z);
+            if (cell.wet != Wet::None) {
+                EXPECT_EQ(cell.step_east, 0.f);
+                EXPECT_EQ(cell.step_south, 0.f);
+                continue;
+            }
+            if (grid.at(x + 1, z).wet == Wet::None) {
+                EXPECT_NEAR(cell.step_east, steepest(grid.world_x(x), grid.world_z(z), 1, 0), 1e-3);
+                cliffs_east += cell.step_east > tangent * grid.probe_m;
+                ++checked;
+            }
+            if (grid.at(x, z + 1).wet == Wet::None) {
+                EXPECT_NEAR(
+                    cell.step_south, steepest(grid.world_x(x), grid.world_z(z), 0, 1), 1e-3);
+                cliffs_south += cell.step_south > tangent * grid.probe_m;
+                ++checked;
+            }
+        }
+    }
+    EXPECT_GT(checked, 5000);
+    // The towers stand with sheer sides: the window holds steps in both directions that the body
+    // could not climb, so a sampler that left either direction empty is caught.
+    EXPECT_GT(cliffs_east, 0);
+    EXPECT_GT(cliffs_south, 0);
 }
 
 // The same limits must fail land that lacks the look: the flat-lands world has no relief, no

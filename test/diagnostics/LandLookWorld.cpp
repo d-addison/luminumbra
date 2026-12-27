@@ -87,7 +87,8 @@ Grid SampleWindow(const Generator& world, Vec2 start) {
     // The straight edge between two dry cells, probed every kProbeM metres. A river narrower than
     // a cell lies between the centres and no cell shows it; a riser, wall or gorge narrower than
     // a cell leaves both cell faces gentle. The heights of the probes give the largest step
-    // between two of them, and the same heights say where the water is looked for. A river or
+    // between two of them, and the same heights say where the water is looked for (every
+    // kWaterProbeM metres, as the body's lattice is finer than the water needs). A river or
     // gorge narrower than the probe spacing can still be missed.
     struct Edge {
         bool wet = false;
@@ -106,7 +107,7 @@ Grid SampleWindow(const Generator& world, Vec2 start) {
             const float h = last ? grid.at(x1, z1).height : world.GetTerrainHeightAt(wx, wz);
             edge.step = std::max(edge.step, std::abs(h - before));
             before = h;
-            if (!last && !edge.wet)
+            if (!last && !edge.wet && (i * kProbeM) % kWaterProbeM == 0)
                 edge.wet = h <= world.GeneratedWaterAt(wx, wz).level;
         }
         return edge;
