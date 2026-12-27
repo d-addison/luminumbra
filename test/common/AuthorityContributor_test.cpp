@@ -77,12 +77,19 @@ TEST(AuthorityContributor, CompositeCaptureExtendsCallerRegistryWithoutRetaining
     runtime.containers = containers.bytes;
     ASSERT_TRUE(runtime.contributors.Register(extra));
     const auto before = runtime.contributors.SerializeCanonicalState();
+    const auto reads = extra.reads;
     const auto result = P::CaptureAuthorityHashes(state, 7, std::nullopt, {}, runtime);
     ASSERT_EQ(result.status, P::AuthorityCaptureStatus::Ready);
     ASSERT_TRUE(result.capture.has_value());
     if (!result.capture) {
         return;
     }
+    EXPECT_EQ(extra.reads, reads + 1);
+    const auto& named = result.capture->sub.contributors;
+    ASSERT_TRUE(named.contains("containers"));
+    ASSERT_TRUE(named.contains("extra"));
+    EXPECT_EQ(named.at("containers"), P::StableChecksum(containers.bytes));
+    EXPECT_EQ(named.at("extra"), P::StableChecksum(extra.bytes));
     EXPECT_EQ(runtime.contributors.SerializeCanonicalState(), before);
     P::AuthorityContributorRegistry expected;
     ASSERT_TRUE(expected.Register(containers));

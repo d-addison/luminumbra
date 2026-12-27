@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import struct
@@ -117,6 +118,114 @@ PACKAGE_ID = re.compile(r"[a-z0-9_.:-]{1,80}")
 BOOT_PREFIX = struct.Struct("<4sHIIII")
 BOOT_IDENTITY_BYTES = 256
 BOOT_GATE_COUNT = 25
+BOOT_PARAM_COUNT = 46
+BOOT_GATES = struct.Struct(f"<H{BOOT_GATE_COUNT}s")
+BOOT_PARAMS = struct.Struct(f"<H{BOOT_PARAM_COUNT}d{3 * BOOT_PARAM_COUNT}f")
+BOOT_SETTINGS = struct.Struct("<BiQIB5IQI4B")
+BOOT_LIFETIMES = struct.Struct("<H4dB")
+BOOT_LEGACY_MAX = (BOOT_PREFIX.size + BOOT_IDENTITY_BYTES + BOOT_GATES.size
+                   + BOOT_PARAMS.size + BOOT_SETTINGS.size)
+
+# BodyTickRecord.cpp appends a framed BodyHello, session epoch, roster and digest.
+BODY_HELLO = struct.Struct("<BI5sHIBHII128x4HQBIB")
+BODY_ROSTER = struct.Struct("<IB")
+BODY_KEY = struct.Struct("<BQI")
+BODY_SPAWN = struct.Struct("<IBQIB3iB")
+BODY_OWNERS = 64
+BODY_MAX = (BODY_HELLO.size + BODY_ROSTER.size + BODY_OWNERS * BODY_SPAWN.size
+            + (BODY_OWNERS - 1) * BODY_KEY.size + 8)
+
+
+def _fnv1a64(data: bytes) -> int:
+    checksum = 14695981039346656037
+    for byte in data:
+        checksum = ((checksum ^ byte) * 1099511628211) & (2**64 - 1)
+    return checksum
+
+
+def _check_body_boot(data: bytes, revision: int, avatars: int) -> None:
+    """Check the complete wire frame. Replay checks the compiled profile pins."""
+    (kind, size, magic, wire, rules, resident, rate, position, angle, features, state,
+     length, events, _, modules, policy, lead) = BODY_HELLO.unpack_from(data)
+    if ((kind, size, magic, wire, rules) != (0x10, BODY_HELLO.size - 5, b"BODY1", 1, revision)
+            or (resident, rate, position, angle) != (1, 30, 1000, 1000)
+            or not all((features, state, length, events)) or modules > 1 or policy != 1
+            or lead > 8):
+        raise ValueError("bad body boot identity")
+    epoch, count = BODY_ROSTER.unpack_from(data, BODY_HELLO.size)
+    if not epoch or not count or count + avatars > BODY_OWNERS:
+        raise ValueError("bad body boot roster")
+    offset = BODY_HELLO.size + BODY_ROSTER.size
+    parents = {}
+    previous = 0
+    for _ in range(count):
+        source, kind, ident, generation, ai, x, y, z, parent = BODY_SPAWN.unpack_from(data, offset)
+        offset += BODY_SPAWN.size
+        key = kind, ident, generation
+        if (source <= previous or kind not in (1, 2, 3) or key in parents
+                or ai > 1 or (ai and kind != 2) or parent > 1
+                or max(abs(x), abs(y), abs(z)) > 1 << 16):
+            raise ValueError("bad body boot spawn")
+        previous = source
+        parents[key] = BODY_KEY.unpack_from(data, offset) if parent else None
+        if parent:
+            offset += BODY_KEY.size
+    for key in parents:
+        node = key
+        for _ in range(count):
+            if node not in parents:
+                raise ValueError("missing body boot parent")
+            node = parents[node]
+            if node is None:
+                break
+        else:
+            raise ValueError("cyclic body boot roster")
+    if len(data) != offset + 8 or struct.unpack_from("<Q", data, offset)[0] != _fnv1a64(data[:offset]):
+        raise ValueError("bad body boot length or digest")
+
+
+def _parse_boot(data: bytes, identity: str, bodies: bool) -> dict:
+    """All reads are confined to the declared descriptor, including variable-length bodies."""
+    magic, version, revision, seed, conversion, length = BOOT_PREFIX.unpack_from(data)
+    if magic != b"AUBD" or version not in (1, 2, 3) or not revision or conversion > 1:
+        raise ValueError("bad boot descriptor")
+    offset = BOOT_PREFIX.size + length
+    if (not 1 <= length <= BOOT_IDENTITY_BYTES
+            or data[BOOT_PREFIX.size:offset] != identity.encode("utf-8")):
+        raise ValueError("bad boot descriptor identity")
+    count, gates = BOOT_GATES.unpack_from(data, offset)
+    if count != BOOT_GATE_COUNT or any(gate > 1 for gate in gates):
+        raise ValueError("bad boot descriptor gates")
+    offset += BOOT_GATES.size
+    count, *values = BOOT_PARAMS.unpack_from(data, offset)
+    if count != BOOT_PARAM_COUNT or not all(map(math.isfinite, values)):
+        raise ValueError("bad boot descriptor parameters")
+    offset += BOOT_PARAMS.size
+    (hydrology, _, _, hold, shift, day, year, numerator, denominator, lunar, _, avatars,
+     *flags) = BOOT_SETTINGS.unpack_from(data, offset)
+    if (hydrology > 1 or any(flag > 1 for flag in flags) or not hold or not 1 <= shift <= 16
+            or avatars > 1024 or not 1 <= day < 1 << 31 or not 1 <= year <= 366
+            or not 1 <= numerator < denominator <= 65535 or math.gcd(numerator, denominator) != 1
+            or not 1 <= lunar <= 366):
+        raise ValueError("bad boot descriptor settings")
+    offset += BOOT_SETTINGS.size
+    has_bodies = version == 2
+    if version == 3:
+        count, *lifetimes, has_bodies = BOOT_LIFETIMES.unpack_from(data, offset)
+        # The native reader compares the four default bit patterns, including signed zero.
+        if (count != 4 or not all(map(math.isfinite, lifetimes)) or has_bodies > 1
+                or struct.pack("<4d", *lifetimes) == struct.pack("<4d", 0, 0, 75, 0)):
+            raise ValueError("bad boot descriptor lifetimes")
+        offset += BOOT_LIFETIMES.size
+    if bool(has_bodies) != bodies:
+        raise ValueError("boot descriptor disagrees with recording version")
+    if bodies:
+        _check_body_boot(data[offset:], revision, avatars)
+    elif offset != len(data):
+        raise ValueError("trailing boot descriptor bytes")
+    return {"version": version, "authority_rules_revision": revision,
+            "resolved_world_seed": seed, "seed_conversion_version": conversion,
+            "system_config_identity": identity}
 
 
 def parse_lrec_header(raw: bytes) -> dict:
@@ -176,45 +285,48 @@ def parse_lrec_header(raw: bytes) -> dict:
     header["authority_boot"] = None
     if version in (5, 6, 9, 10):
         size = number("<I")
-        if size < BOOT_PREFIX.size or position + size > len(raw):
+        bodies = version in (9, 10)
+        limit = BOOT_LEGACY_MAX + (BOOT_LIFETIMES.size + BODY_MAX if bodies else 0)
+        if size > limit or position + size > len(raw):
             raise ValueError("bad boot descriptor")
-        magic, descriptor_version, revision, seed, conversion, length = (
-            BOOT_PREFIX.unpack_from(raw, position))
-        if (magic != b"AUBD" or descriptor_version not in (1, 2, 3)
-                or not revision or conversion > 1):
-            raise ValueError("bad boot descriptor")
-        start = position + BOOT_PREFIX.size
-        end = start + length
-        if (not 1 <= length <= BOOT_IDENTITY_BYTES or end + 2 + BOOT_GATE_COUNT > position + size
-                or raw[start:end].decode("utf-8") != header["system_config_identity"]):
-            raise ValueError("bad boot descriptor identity")
-        if (struct.unpack_from("<H", raw, end)[0] != BOOT_GATE_COUNT
-                or any(gate > 1 for gate in raw[end + 2:end + 2 + BOOT_GATE_COUNT])):
-            raise ValueError("bad boot descriptor gates")
-        header["authority_boot"] = {
-            "version": descriptor_version, "authority_rules_revision": revision,
-            "resolved_world_seed": seed, "seed_conversion_version": conversion,
-            "system_config_identity": header["system_config_identity"]}
+        try:
+            boot = _parse_boot(raw[position:position + size], header["system_config_identity"], bodies)
+        except struct.error as error:
+            raise ValueError("truncated boot descriptor") from error
+        if bodies and (struct.unpack_from("<H", raw, 8)[0] != 30
+                       or struct.unpack_from("<Q", raw, 18)[0] != (1 << 32 | boot["resolved_world_seed"])):
+            raise ValueError("bad body recording tick rate or seed")
+        header["authority_boot"] = boot
     return header
 
 
 def build_lrec(*, revision: int, preset: str, seed: str, engine_version: str, start_hash: str,
-               identity: str, version: int = 5, packages: Sequence[tuple[str, int]] = ()) -> bytes:
+               identity: str, version: int = 5, packages: Sequence[tuple[str, int]] = (),
+               lifetimes: Sequence[float] = (), body_boot: bytes = b"") -> bytes:
     """A header-only recording for fixtures: the same bytes layout the engine writes."""
     def text(value: str) -> bytes:
         data = value.encode("utf-8")
         return struct.pack("<I", len(data)) + data
     out = bytearray(b"LREC1\x00")
     out += struct.pack("<HHQQQII", LREC_PACKAGES_VERSION if packages else version,
-                       30, 0, 1337, 0, 1, 1)
+                       30, 0, (1 << 32 | 1337) if body_boot else 1337, 0, 1, 1)
     if packages:
         out += struct.pack("<HI", version, len(packages))
         for name, digest in packages:
             out += text(name) + struct.pack("<Q", digest)
     for value in (seed, preset, start_hash, engine_version, identity, "c" * 16):
         out += text(value)
-    blob = (b"AUBD" + struct.pack("<HIII", 1, revision, 1337, 1) + text(identity)
-            + struct.pack("<H", BOOT_GATE_COUNT) + bytes(BOOT_GATE_COUNT))
+    if version not in (5, 6, 9, 10):
+        return bytes(out)
+    descriptor = 3 if lifetimes else 2 if body_boot else 1
+    blob = (b"AUBD" + struct.pack("<HIII", descriptor, revision, 1337, 1) + text(identity)
+            + BOOT_GATES.pack(BOOT_GATE_COUNT, bytes(BOOT_GATE_COUNT))
+            + struct.pack("<H", BOOT_PARAM_COUNT) + bytes(BOOT_PARAM_COUNT * (8 + 3 * 4))
+            + BOOT_SETTINGS.pack(1, 25, 2**64 - 1, 30, 1, 162000, 8, 2, 3, 8,
+                                 256 << 20, 0, 0, 0, 0, 0))
+    if lifetimes:
+        blob += BOOT_LIFETIMES.pack(4, *lifetimes, bool(body_boot))
+    blob += body_boot
     out += struct.pack("<I", len(blob)) + blob
     return bytes(out)
 
@@ -890,9 +1002,8 @@ def _cell_files(state: str, worker: int, check: Any, *, ticks: int = DRY_TICKS) 
     }
     if enabled:
         rows = [{"tick": tick, "digest": _hex16("schedule", tick)} for tick in range(1, ticks + 1)]
-        checksum = 14695981039346656037
-        for byte in check.canonical({"schema": "luminumbra.region_schedule_trace.v1", "ticks": rows}).encode():
-            checksum = ((checksum ^ byte) * 1099511628211) & (2 ** 64 - 1)
+        encoded = check.canonical({"schema": "luminumbra.region_schedule_trace.v1", "ticks": rows})
+        checksum = _fnv1a64(encoded.encode())
         files["session.lrec.regions.json"] = np_.canonical_bytes(
             {"schema": "luminumbra.region_schedule_trace.v1", "checksum": f"{checksum:016x}", "ticks": rows})
     return files

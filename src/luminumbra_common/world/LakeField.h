@@ -94,6 +94,9 @@ public:
         TableStats shapes;
         TableStats candidates;
         TableStats neighborhoods;
+        std::size_t shape_bytes = 0;
+        std::size_t lake_bytes = 0;
+        std::size_t neighborhood_bytes = 0;
         std::size_t payload_bytes = 0;
     };
 

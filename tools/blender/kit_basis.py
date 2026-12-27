@@ -22,7 +22,8 @@ def decode(data, kind, processor, *, direct=False):
         require(vk != 0, "expected a direct BC payload")
     else:
         require(vk == 0, "KHR_texture_basisu requires a Basis payload")
-    processor = processor or os.environ.get("LUMINUMBRA_ASSET_PROCESSOR") or shutil.which("asset_processor")
+    if processor is None:
+        processor = os.environ.get("LUMINUMBRA_ASSET_PROCESSOR") or shutil.which("asset_processor")
     require(processor, "KTX2 needs asset_processor on PATH or LUMINUMBRA_ASSET_PROCESSOR")
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "image.ktx2"

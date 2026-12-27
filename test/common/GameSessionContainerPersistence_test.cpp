@@ -320,25 +320,36 @@ TEST(GameSessionContainerPersistenceTest, ContainerStateFeedsTheCompositeWorldHa
     };
     const auto empty = capture();
     ASSERT_FALSE(empty.composite.empty());
+    ASSERT_TRUE(empty.sub.contributors.contains("containers"));
+    EXPECT_TRUE(empty.sub.contributors.at("containers").empty());
 
     AddContainers(session, *tables);
     const auto filled = capture();
     EXPECT_NE(filled.composite, empty.composite);
     EXPECT_EQ(filled.chunk, empty.chunk);
     EXPECT_EQ(filled.streamed, empty.streamed);
-
     auto& registry = session.GetRegistry();
+    ASSERT_TRUE(filled.sub.contributors.contains("containers"));
+    EXPECT_EQ(filled.sub.contributors.at("containers"),
+              Luminumbra::Persistence::StableChecksum(C::CanonicalContainerState(registry)));
+
     for (const auto entity : registry.view<C::ContainerComponent>()) {
         registry.get<C::ContainerComponent>(entity).store.slots[0] = C::ItemStack{"test_pebble", 9};
         break;
     }
     const auto changed = capture();
     EXPECT_NE(changed.composite, filled.composite);
+    ASSERT_TRUE(changed.sub.contributors.contains("containers"));
+    EXPECT_NE(changed.sub.contributors.at("containers"), filled.sub.contributors.at("containers"));
+    EXPECT_EQ(changed.sub.contributors.at("containers"),
+              Luminumbra::Persistence::StableChecksum(C::CanonicalContainerState(registry)));
 
     for (const auto entity : registry.view<C::ContainerComponent>()) {
         registry.destroy(entity);
     }
-    EXPECT_EQ(capture().composite, empty.composite);
+    const auto cleared = capture();
+    EXPECT_EQ(cleared.composite, empty.composite);
+    EXPECT_EQ(cleared.sub.contributors, empty.sub.contributors);
 }
 
 TEST(GameSessionContainerPersistenceTest,

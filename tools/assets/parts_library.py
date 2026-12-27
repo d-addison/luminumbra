@@ -315,17 +315,18 @@ def texture_counts(output, direct=()):
     return totals
 
 
-def plant_files(manifest, directory, library=None):
+def plant_files(manifest, directory, library=None, *, processor=None):
     """Validate all authored stages with the same profile as the kit reader."""
     def read(name):
         return acquire.checked_path(directory, name).read_bytes()
 
-    return set(asset_kit.check_plant_members(manifest["parts"], read, library, []))
+    return set(asset_kit.check_plant_members(manifest["parts"], read, library, [],
+                                             processor=processor))
 
 
 def validate_parts(kit, directory, processor, library=None):
     manifest = parse_json((directory / MANIFEST).read_bytes())
-    plants = plant_files(manifest, directory, library)
+    plants = plant_files(manifest, directory, library, processor=processor)
     profiles = {}
     wind_glbs = set(plants)
     for name in kit.members:
@@ -372,7 +373,7 @@ def admit(kit, directory, checker, processor, library_args=None, *, strict=False
     if "fracture_sidecars" in manifest:
         asset_kit.load_manifest(manifest, asset_kit.read_glbs(manifest, directory),
                                 asset_kit.material_ids(ROOT / "data/common/physical_materials.json"),
-                                library=library)
+                                library=library, processor=processor)
     profiles = validate_parts(kit, directory, processor, library)
 
     compiled = None

@@ -7,6 +7,7 @@ import argparse
 import copy
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from fixtures.make_fixtures import GlbBuilder, make_document, write_glb
 from test_part_admission import surface, texture
 
 CHECKER = None
+PROCESSOR = None
 
 FIXTURES = ROOT / "test" / "fixtures" / "world_content"
 PROP_KIT = FIXTURES / "prop_kit.json"
@@ -525,6 +527,100 @@ class PlantGrowthTests(unittest.TestCase):
         self.compare()
         self.model(grows=True)
         self.compare("young_1.glb: plant.order_forbidden")
+
+    def _build_ktx2_plant_kit(self, ktx2_bytes):
+        import meshopt_bundle as bundle
+        import parts_library as parts
+        from test_kit_textures import DIRECT, twin
+
+        source = self.root / "source"
+        source.mkdir()
+        # All variants share a single textured LOD at each of the five stages.
+        for stage in self.growth["stages"]:
+            stage["lods"] = stage["lods"][:1]
+            name = stage["lods"][0]["glb"]
+            doc, data = parts.parse_glb_bytes((self.root / name).read_bytes())
+            twin((doc, data), [ktx2_bytes], source / name, fallback=True, extension=DIRECT)
+        for part in self.doc["parts"]:
+            part.update(plant_growth=self.growth, lods=self.growth["stages"][2]["lods"])
+        self.doc["glbs"] = {p.name: parts.file_digest(p) for p in source.glob("*.glb")}
+        manifest = bundle.canonical(self.doc) + b"\n"
+        (source / parts.MANIFEST).write_bytes(manifest)
+        members = {p.name: bundle.identity(p) for p in source.iterdir()}
+        archive = self.root / "source.zip"
+        parts.pack(source, archive)
+        kit = parts.Kit("oak-v1", bundle.identity(archive), members, ak.sha256_hex(manifest))
+        return kit, source, archive, members
+
+    def _assert_plant_ktx2_uses_only_explicit_processor(self, kit, source, archive, members, processor):
+        from unittest import mock
+        import meshopt_bundle as bundle
+        import parts_library as parts
+
+        with mock.patch.dict(os.environ, PATH=""):
+            os.environ.pop("LUMINUMBRA_ASSET_PROCESSOR", None)
+            with self.assertRaisesRegex(ak.KitError, "material.texture"):
+                parts.plant_files(self.doc, source)
+            with self.assertRaisesRegex(ak.KitError, "material.texture"):
+                parts.validate_parts(kit, source, None)
+            with self.assertRaisesRegex(ak.KitError, "material.texture"):
+                bundle.encode(kit, source, self.root / "refused.zip", processor=None)
+            installed = parts.fetch(kit, self.root / "tree", self.root / "cache", offline=True,
+                                    archive=archive, processor=processor)
+            parts.validate_parts(kit, installed, processor)
+            ak.load_manifest(self.doc, ak.read_glbs(self.doc, installed), processor=processor)
+            output = self.root / "candidate.zip"
+            report = bundle.encode(kit, installed, output, processor=processor)
+            self.assertEqual(report["members"], members)
+            # Even if the environment names a broken processor, an explicit executable wins.
+            os.environ["LUMINUMBRA_ASSET_PROCESSOR"] = str(self.root / "missing_asset_processor")
+            parts.validate_parts(kit, installed, processor)
+
+    def test_plant_ktx2_threads_explicit_processor_standalone(self):
+        # Always run without --processor: invoke a real standalone executable outside PATH/env.
+        tool_dir = self.root / "explicit_tool"
+        tool_dir.mkdir()
+        calls = tool_dir / "calls.log"
+        body = (
+            "import pathlib, struct, sys\n"
+            "assert sys.argv[1] == '--decode-ktx2' and len(sys.argv) == 5, sys.argv\n"
+            "data = pathlib.Path(sys.argv[3]).read_bytes()\n"
+            "w, h = struct.unpack_from('<II', data, 20)\n"
+            "pathlib.Path(sys.argv[4]).write_bytes(bytes((120, 120, 120, 255)) * (w * h))\n"
+            f"with open({str(calls)!r}, 'a', encoding='utf-8') as log:\n"
+            "    log.write(sys.argv[2] + '\\n')\n"
+        )
+        if os.name == "nt":
+            script = tool_dir / "decode_stub.py"
+            script.write_text(body, encoding="utf-8")
+            processor = tool_dir / "decode_stub.cmd"
+            processor.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        else:
+            processor = tool_dir / "decode_stub"
+            processor.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8")
+            processor.chmod(0o755)
+        # Valid 104-byte direct BC7 KTX2 header matching the 1x1 leaf PNG fallback.
+        ktx2 = b"\xabKTX 20\xbb\r\n\x1a\n" + struct.pack("<IIII", 146, 1, 1, 1) + bytes(76)
+        kit, source, archive, members = self._build_ktx2_plant_kit(ktx2)
+        self._assert_plant_ktx2_uses_only_explicit_processor(kit, source, archive, members, processor)
+        # fetch + validate_parts + load_manifest + encode + decoy-env validate_parts (5 stages each).
+        self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["color"] * 25)
+
+    def test_plant_ktx2_uses_only_the_explicit_processor(self):
+        if PROCESSOR is None:
+            self.skipTest("requires --processor")
+        import parts_library as parts
+
+        png = self.root / "leaf.png"
+        encoded = png.with_suffix(".ktx2")
+        first = self.growth["stages"][0]["lods"][0]["glb"]
+        doc, data = parts.parse_glb_bytes((self.root / first).read_bytes())
+        view = doc["bufferViews"][doc["images"][0]["bufferView"]]
+        start = view.get("byteOffset", 0)
+        png.write_bytes(data[start:start + view["byteLength"]])
+        subprocess.run([PROCESSOR, "--encode-ktx2", "color", png, encoded], check=True)
+        kit, source, archive, members = self._build_ktx2_plant_kit(encoded.read_bytes())
+        self._assert_plant_ktx2_uses_only_explicit_processor(kit, source, archive, members, PROCESSOR)
 
     def test_mixed_plant_bundle_preserves_all_stages_through_admission(self):
         import meshopt_bundle as bundle
@@ -1157,6 +1253,8 @@ class CommandLineTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--checker", type=Path)
+    parser.add_argument("--processor", type=Path)
     args, rest = parser.parse_known_args()
     CHECKER = args.checker
+    PROCESSOR = args.processor.resolve() if args.processor else None
     unittest.main(argv=[sys.argv[0], *rest])

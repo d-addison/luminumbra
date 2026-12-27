@@ -191,10 +191,63 @@ class RegionsFamilyTests(unittest.TestCase):
             struct.pack_into("<" + fmt, damaged, offset, value)
             with self.subTest(offset=offset), self.assertRaises(ValueError):
                 MODULE.parse_lrec_header(bytes(damaged))
-        for size in (18, 19, 20, 21, 27, 28, 29, 53):
+        for size in (18, 19, 20, 21, 27, 28, 29, 53, 54):
             damaged = bytearray(raw)
             struct.pack_into("<I", damaged, boot - 4, size)
             with self.subTest(size=size), self.assertRaises(ValueError):
+                MODULE.parse_lrec_header(bytes(damaged))
+
+    def test_boot_descriptor_ends_before_the_first_record(self):
+        # Two spawns, one parent key. Use a synthetic profile for the wire framing test.
+        hello = struct.pack("<BI5sHIBHII128x4HQBIB", 16, 172, b"BODY1", 1, 22, 1, 30,
+                            1000, 1000, 32, 1024, 64, 16, 0, 0, 1, 0)
+        roster = (hello + struct.pack("<IB", 1, 2)
+                  + struct.pack("<IBQIB3iB", 1, 1, 7, 1, 0, 0, 0, 0, 0)
+                  + struct.pack("<IBQIB3iB", 2, 2, 8, 1, 1, 1, 0, -1, 1)
+                  + struct.pack("<BQI", 1, 7, 1))
+        bodies = roster + struct.pack("<Q", MODULE._fnv1a64(roster))
+        for version in (5, 6, 9, 10):
+            for lifetimes in ((), (1, 2, 75, 0)):
+                body = bodies if version in (9, 10) else b""
+                raw = MODULE.build_lrec(revision=22, preset="default", seed="1337",
+                                        engine_version="9.9", start_hash="a" * 16, identity="ident",
+                                        version=version, packages=[("containers", 1)],
+                                        lifetimes=lifetimes, body_boot=body)
+                boot = raw.index(b"AUBD")
+                size = len(raw) - boot
+                with self.subTest(version=version, lifetimes=lifetimes):
+                    # Independent byte counts from the native field widths.
+                    self.assertEqual(size, 54 + 922 + 54 + (35 if lifetimes else 0) + len(body))
+                    recording = raw + struct.pack("<BQI", 1, 1, 0)
+                    parsed = MODULE.parse_lrec_header(recording)
+                    expected = 3 if lifetimes else 2 if body else 1
+                    self.assertEqual(parsed["authority_boot"]["version"], expected)
+                    for declared in (54, 976, 1029, size - 1, size + 1, size + 13):
+                        damaged = bytearray(recording)
+                        struct.pack_into("<I", damaged, boot - 4, declared)
+                        with self.assertRaises(ValueError, msg=f"declared {declared}"):
+                            MODULE.parse_lrec_header(bytes(damaged))
+                    if body:
+                        with self.assertRaisesRegex(ValueError, "digest"):
+                            MODULE.parse_lrec_header(raw[:-1] + bytes([raw[-1] ^ 1]))
+
+    def test_boot_descriptor_refuses_invalid_tail_fields(self):
+        raw = MODULE.build_lrec(revision=22, preset="default", seed="1337", engine_version="9.9",
+                                start_hash="a" * 16, identity="ident", lifetimes=(1, 0, 75, 0))
+        params = raw.index(b"AUBD") + 54
+        settings = params + 922
+        lifetimes = settings + 54
+        for offset, fmt, value in (
+                (params, "H", 45), (params + 2, "d", float("inf")),
+                (params + 2 + 46 * 8, "f", float("nan")), (settings, "B", 2),
+                (settings + 13, "I", 0), (settings + 17, "B", 17),
+                (settings + 18, "I", 0), (settings + 46, "I", 1025),
+                (settings + 53, "B", 2), (lifetimes, "H", 3),
+                (lifetimes + 2, "d", 0), (lifetimes + 2, "d", float("inf")),
+                (lifetimes + 34, "B", 1), (lifetimes + 34, "B", 2)):
+            damaged = bytearray(raw)
+            struct.pack_into("<" + fmt, damaged, offset, value)
+            with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
                 MODULE.parse_lrec_header(bytes(damaged))
 
     def test_disable_only_touches_the_regional_gate(self):

@@ -42,7 +42,9 @@ void ReportLakeCache(const fs::path& root) {
             }
             const auto stats = generator.lake_cache_stats();
             std::cout << (client ? "client" : "server") << " pass " << pass << " radius_m "
-                      << radius << " payload_bytes " << stats.payload_bytes << " shapes "
+                      << radius << " payload_bytes " << stats.payload_bytes << " shape_bytes "
+                      << stats.shape_bytes << " lake_bytes " << stats.lake_bytes
+                      << " neighborhood_bytes " << stats.neighborhood_bytes << " shapes "
                       << stats.shapes.entries << " candidates " << stats.candidates.entries
                       << " neighborhoods " << stats.neighborhoods.entries << " shapes_built "
                       << stats.shapes.built << " candidates_built " << stats.candidates.built

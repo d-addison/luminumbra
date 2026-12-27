@@ -85,6 +85,9 @@ public:
     // uint64 LE count, then sorted (uint64 LE ID size, ID, uint64 LE state size,
     // state) records. Throws length_error before allocation on oversized output.
     [[nodiscard]] std::string SerializeCanonicalState() const;
+    // Report the exact views used for serialization, including the omitted empty states.
+    template<typename Visit>
+    [[nodiscard]] std::string SerializeCanonicalState(Visit&& report) const;
     // Calls visit(id, state) for every contributor in sorted order, empty states included.
     template<typename Visit>
     void VisitCanonicalStates(Visit&& visit) const;
@@ -145,15 +148,21 @@ void AuthorityContributorRegistry<Metadata>::VisitCanonicalStates(Visit&& visit)
 
 template<typename Metadata>
 std::string AuthorityContributorRegistry<Metadata>::SerializeCanonicalState() const {
+    return SerializeCanonicalState([](std::string_view, std::string_view) {});
+}
+
+template<typename Metadata>
+template<typename Visit>
+std::string AuthorityContributorRegistry<Metadata>::SerializeCanonicalState(Visit&& report) const {
     std::array<authority_detail::AuthorityRecordView, kMaxContributors> records{};
     std::size_t count = 0;
-    for (const auto& entry : m_entries) {
-        const auto state = entry.contributor.get().canonical_state();
-        if (!state.empty()) {
-            records[count++] = {entry.id, state};
-        }
-    }
-    return authority_detail::EncodeAuthorityRecords(std::span(records).first(count));
+    VisitCanonicalStates(
+        [&](std::string_view id, std::string_view state) { records[count++] = {id, state}; });
+    const auto captured = std::span(records).first(count);
+    auto bytes = authority_detail::EncodeAuthorityRecords(captured);
+    for (const auto& record : captured)
+        report(record.id, record.state);
+    return bytes;
 }
 
 template<typename Metadata>

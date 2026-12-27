@@ -225,7 +225,10 @@ TEST(LakeField, EvictionKeepsReadersAliveAndRebuildsTheSameLake) {
     EXPECT_GT(stats.shapes.built, stats.shapes.entries);
     EXPECT_GT(stats.candidates.built, stats.candidates.entries);
     EXPECT_GT(stats.neighborhoods.built, stats.neighborhoods.entries);
-    EXPECT_GT(stats.payload_bytes, 0u);
+    EXPECT_GT(stats.shape_bytes, 0u);
+    EXPECT_GT(stats.lake_bytes, 0u);
+    EXPECT_GT(stats.neighborhood_bytes, 0u);
+    EXPECT_EQ(stats.payload_bytes, stats.shape_bytes + stats.lake_bytes + stats.neighborhood_bytes);
     const auto rebuilt = field.LakesNear(0, 0);
     ASSERT_EQ(rebuilt->size(), 1u);
     EXPECT_NE(rebuilt->front(), pinned->front());

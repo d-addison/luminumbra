@@ -12,6 +12,7 @@
 #include <set>
 
 #include "../HashCheckpoint.h"
+#include "../core/CanonicalStateHash.h"
 #include "../core/Log.h"
 #include "../core/ResidencyContract.h" // the hash scope derives from the contract
 #include "../core/SessionDigest.h"
@@ -4347,8 +4348,16 @@ std::string ComposeWorldHash(const std::string& chunk_hash,
                              const std::string& scent_hash,
                              const std::string& ecology_hash,
                              const std::string& plant_hash,
-                             const AuthorityContributorRegistry& contributors) {
-    const auto suffix = contributors.SerializeCanonicalState();
+                             const AuthorityContributorRegistry& contributors,
+                             ContributorHashes* named) {
+    // Hash the original bytes once for the suffix. The per-part checksums are output only.
+    if (named)
+        named->clear();
+    const auto suffix =
+        contributors.SerializeCanonicalState([named](std::string_view id, std::string_view state) {
+            if (named)
+                named->emplace(id, Core::CanonicalStateHash(state));
+        });
     if (suffix.empty()) {
         return ComposeWorldHash(
             chunk_hash, wind_hash, weather_hash, aether_hash, scent_hash, ecology_hash, plant_hash);

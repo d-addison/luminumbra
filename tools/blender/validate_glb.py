@@ -89,6 +89,8 @@ class Validator:
         binary: bytes,
         profile: str = "ordinary",
         matlib=None,
+        *,
+        processor: Path | None = None,
     ):
         if profile not in PROFILES:
             raise ValueError(f"unknown validation profile {profile!r}")
@@ -106,7 +108,7 @@ class Validator:
                     sys.path.insert(0, here)
             import kit_finish
             self.finish = kit_finish
-        self.processor = None
+        self.processor = processor
         self.ktx_images = {}
         self.direct_textures = []
         self.source = source
@@ -1656,8 +1658,7 @@ def report_for_path(path: Path, profile: str = "ordinary", matlib=None, *,
             "validation_profile": profile,
             "findings": [finding],
         }, 1
-    validator = Validator(path, document, binary, profile, matlib)
-    validator.processor = processor
+    validator = Validator(path, document, binary, profile, matlib, processor=processor)
     return report_for_validator(validator)
 
 def report_for_validator(validator: Validator) -> tuple[dict[str, Any], int]:

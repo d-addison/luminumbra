@@ -24,7 +24,7 @@ def encode(kit, source, output, processor):
     """Keep the approved tree, pins and optional sound sidecar untouched."""
     parts.acquire.verify_install(source, kit.members)
     manifest = parse_json((source / parts.MANIFEST).read_bytes())
-    plants = parts.plant_files(manifest, source)
+    plants = parts.plant_files(manifest, source, processor=processor)
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         stage = Path(work) / "candidate"
         for name in sorted(manifest["glbs"]):

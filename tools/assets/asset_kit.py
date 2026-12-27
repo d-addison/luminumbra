@@ -444,7 +444,7 @@ def material_warnings(counts):
             for name, count in sorted(counts.items()) if count > UNTINTED_PART_LIMIT]
 
 
-def check_plant_members(parts, read, library, warning_sink):
+def check_plant_members(parts, read, library, warning_sink, *, processor=None):
     """Check each use against its stage budget even when variants share a member."""
     from kit_geometry import plant_matches, plant_model
 
@@ -460,7 +460,7 @@ def check_plant_members(parts, read, library, warning_sink):
         if cached:
             return cached[0]
         try:
-            model = plant_model(name, data, growth, library)
+            model = plant_model(name, data, growth, library, processor=processor)
         except kit_contract.Refusal as error:
             raise KitError(f"{name}: {error.rule}") from error
         except (KeyError, IndexError, TypeError, ValueError, AttributeError,
@@ -500,12 +500,12 @@ def check_plant_members(parts, read, library, warning_sink):
     return {key[0]: model for key, (model, _) in models.items()}
 
 
-def check_library_parts(parts, glbs, library, v2, warning_sink=None):
+def check_library_parts(parts, glbs, library, v2, warning_sink=None, *, processor=None):
     """Join each library slot to the owning prop, once per LOD, after inventory checks."""
     from kit_geometry import indexed_triangles, texture_edge
 
     advisories = []
-    plants = check_plant_members(parts, glbs.__getitem__, library, advisories)
+    plants = check_plant_members(parts, glbs.__getitem__, library, advisories, processor=processor)
     cache = {name: model.library_rows for name, model in plants.items()}
     measurements = {name: (model.triangles, model.edge) for name, model in plants.items()}
     wind_glbs = set(plants)
@@ -534,7 +534,8 @@ def check_library_parts(parts, glbs, library, v2, warning_sink=None):
                     for mesh in doc.get("meshes", [])
                 )
                 if bound or (level is not None and has_custom_attr) or body:
-                    validator = Validator(Path(name), doc, binary, "kit", library)
+                    validator = Validator(Path(name), doc, binary, "kit", library,
+                                          processor=processor)
                     validator.validate()
                     if validator.findings:
                         raise KitError(f"{name}: {validator.findings[0]['rule_id']}")
@@ -573,6 +574,7 @@ def load_manifest(
     strict: bool = False,
     admission: str = "mod",
     warning_sink: list[str] | None = None,
+    processor: Path | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed manifest. Returns a summary used by the bundle merge.
 
@@ -667,7 +669,7 @@ def load_manifest(
             check_fracture_bytes(name, glbs.get(name, b""), pin, files[glb])
     counts = Counter()
     if glbs is not None:
-        counts = check_library_parts(parts, glbs, library, v2, warning_sink)
+        counts = check_library_parts(parts, glbs, library, v2, warning_sink, processor=processor)
     try:
         messages = kit_contract.variant_warnings(manifest, strict)
     except kit_contract.Refusal as error:

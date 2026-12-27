@@ -153,6 +153,7 @@ add_executable(luminumbra_engine_graphical
     $<TARGET_OBJECTS:luminumbra_monocypher>
 )
 target_link_libraries(luminumbra_engine_graphical PRIVATE luminumbra_client_engine luminumbra_engine)
+luminumbra_deploy_steam_audio(luminumbra_engine_graphical)
 
 if(NOT LUMINUMBRA_ENGINE_ONLY)
 # --- Client QA Library (RuntimeScenarioHarness) ---

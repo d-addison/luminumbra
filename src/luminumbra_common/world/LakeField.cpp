@@ -430,20 +430,21 @@ LakeField::CacheStats LakeField::cache_stats() const {
         table(m_cache->shapes), table(m_cache->candidates), table(m_cache->neighborhoods)};
     m_cache->shapes.visit_entries([&](const auto& shape) {
         const auto floats = shape->noise.capacity() + shape->contours.capacity();
-        result.payload_bytes += sizeof(Shape) + sizeof(float) * floats;
+        result.shape_bytes += sizeof(Shape) + sizeof(float) * floats;
     });
     // One lake can be held by multiple lists even after its candidate slot was recycled.
     std::unordered_set<const Lake*> counted;
     const auto count_lake = [&](const auto& lake) {
         if (lake && counted.insert(lake.get()).second)
-            result.payload_bytes += sizeof(Lake) + sizeof(float) * lake->field.capacity();
+            result.lake_bytes += sizeof(Lake) + sizeof(float) * lake->field.capacity();
     };
     m_cache->candidates.visit_entries(count_lake);
     m_cache->neighborhoods.visit_entries([&](const auto& lakes) {
-        result.payload_bytes += sizeof(Lakes) + sizeof(Lakes::value_type) * lakes->capacity();
+        result.neighborhood_bytes += sizeof(Lakes) + sizeof(Lakes::value_type) * lakes->capacity();
         for (const auto& lake : *lakes)
             count_lake(lake);
     });
+    result.payload_bytes = result.shape_bytes + result.lake_bytes + result.neighborhood_bytes;
     return result;
 }
 

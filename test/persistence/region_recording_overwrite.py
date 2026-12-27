@@ -27,8 +27,20 @@ def check_header_reader(raw, server):
     assert boot["system_config_identity"] == header["system_config_identity"], header
     assert boot["authority_rules_revision"] > 0, header
     boot_start = raw.index(b"AUBD")
-    end = boot_start + struct.unpack_from("<I", raw, boot_start - 4)[0]
-    assert end <= len(raw)
+    length = struct.unpack_from("<I", raw, boot_start - 4)[0]
+    end = boot_start + length
+    assert end < len(raw), "expected records after the descriptor"
+    assert parse_lrec_header(raw[:end]) == header
+    # Keep the records intact so an oversized descriptor can borrow a real record byte.
+    gates_end = 49 + len(boot["system_config_identity"].encode("utf-8"))
+    for declared in (gates_end, length - 1, length + 1):
+        damaged = bytearray(raw)
+        struct.pack_into("<I", damaged, boot_start - 4, declared)
+        try:
+            parse_lrec_header(bytes(damaged))
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted a boot descriptor claiming {declared} bytes")
     for size in range(end):
         try:
             parse_lrec_header(raw[:size])
