@@ -35,12 +35,17 @@ GraphicsEdit Override(std::string key, GraphicsOverrideValue value) {
     return edit;
 }
 
-// The current revision keeps revision 1's tier visuals and adds near-terrain
-// refinement on High and Ultra (revision 4) and HDR bloom from Medium up (revision 5).
 void ApplyCurrentRevisionChanges(GraphicsPreset preset, GraphicsValues& values) {
     const bool high = preset == GraphicsPreset::High || preset == GraphicsPreset::Ultra;
     values.terrain_near_refinement = high;
     values.bloom_quality = high ? 2 : preset == GraphicsPreset::Medium ? 1 : 0;
+    if (preset == GraphicsPreset::High) {
+        values.grass_fade_start_m = 55.0;
+        values.grass_fade_end_m = 115.0;
+    } else if (preset == GraphicsPreset::Ultra) {
+        values.grass_fade_start_m = 65.0;
+        values.grass_fade_end_m = 135.0;
+    }
 }
 
 TEST(GraphicsSettingsState, CustomRetainsBaseAndResetRestoresIt) {

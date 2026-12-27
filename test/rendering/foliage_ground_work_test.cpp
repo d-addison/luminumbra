@@ -60,12 +60,13 @@ TEST(FoliageGroundWork, NoGroundCoverStandsInARiver) {
     FoliageScatterInput column;
     column.extent_m = static_cast<float>(CHUNK_SIZE_X);
     column.density = 1;
-    const auto grown = [&] {
+    const auto grown = [&](float height = 20.0f) {
         std::pair<int, int> count{};
         const FoliagePlacement placement(column, cover.get(), 1.0f, nullptr);
         for (std::uint32_t i = 0; i < placement.count; ++i) {
-            const auto card = placement.sample(
-                column, i, [](float, float) { return FoliageGroundSample{20, 0, .7f, true}; });
+            const auto card = placement.sample(column, i, [height](float, float) {
+                return FoliageGroundSample{height, 0, .7f, true};
+            });
             if (card.w > 0)
                 ++(card.x < column.extent_m * .5f ? count.first : count.second);
         }
@@ -76,15 +77,46 @@ TEST(FoliageGroundWork, NoGroundCoverStandsInARiver) {
     ASSERT_GT(dry.second, 10);
 
     // One metre of water over the left half.
-    column.sample_water([&](float x, float) { return x <= column.extent_m * .5f ? 1.f : 0.f; });
+    column.sample_water([&](float x, float) { return x <= column.extent_m * .5f ? 21.f : 0.f; });
     const auto wet = grown();
     EXPECT_EQ(wet.first, 0);
     EXPECT_GT(wet.second, dry.second / 2);
+
+    // The same sheet at different triangle heights. A shallow film and the
+    // low lip of the bank stay bare, but the higher ledge keeps every root.
+    column.sample_water([](float, float) { return 20.f; });
+    EXPECT_EQ(grown(19.95f), std::make_pair(0, 0));
+    EXPECT_EQ(grown(20.18f), std::make_pair(0, 0));
+    EXPECT_EQ(grown(20.19f), dry);
 
     // A column without water keeps its old signature and every card.
     column.sample_water([](float, float) { return 0.f; });
     EXPECT_FALSE(column.water);
     EXPECT_EQ(grown(), dry);
+}
+
+TEST(FoliageGroundWork, WaterAcrossAColumnBoundaryReachesOnlyTheFirstBankCell) {
+    FoliageScatterInput column;
+    column.origin.x = -16;
+    column.extent_m = 16;
+    for (int resolution : {8, 16}) {
+        SCOPED_TRACE(resolution);
+        column.sample_water([](float x, float) { return x > 0 ? 8.f : SEA_LEVEL; }, resolution);
+        ASSERT_TRUE(column.water);
+        const float cell = 1.f / static_cast<float>(resolution);
+        EXPECT_FLOAT_EQ(column.water->at(1.f - 0.5f * cell, 0.5f), 8.f);
+        EXPECT_FLOAT_EQ(column.water->at(1.f - 1.5f * cell, 0.5f), SEA_LEVEL);
+    }
+}
+
+TEST(FoliageGroundWork, NarrowRiverBetweenCoarseCellCentresStillClearsTheBank) {
+    FoliageScatterInput column;
+    column.extent_m = 16;
+    column.sample_water([](float x, float) { return x > 8 && x < 9 ? 5.f : SEA_LEVEL; }, 8);
+    ASSERT_TRUE(column.water);
+    EXPECT_FLOAT_EQ(column.water->at(9.f / 16, 0.5f), 5.f);
+    EXPECT_FLOAT_EQ(column.water->at(7.f / 16, 0.5f), 5.f);
+    EXPECT_FLOAT_EQ(column.water->at(5.f / 16, 0.5f), SEA_LEVEL);
 }
 
 std::vector<glm::vec4> Synchronous(const FoliageGroundRequest& request) {

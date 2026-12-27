@@ -94,6 +94,35 @@ TEST_F(FoliageRebuildTest, AdjacentColumnsShareDensityInTheBorderStrips) {
     }
 }
 
+TEST_F(FoliageRebuildTest, BankLevelInvalidatesBothCachesAndKeepsHigherTriangleHits) {
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        ScopedPass scoped;
+        auto& pass = scoped.pass();
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass, gpu));
+        pass.use_rendered_ground();
+        auto chunks = SupportedChunks(1);
+        UploadGround(pass, 1, {0, 0, 0}, 8.0f);
+        RebuildAttributed(pass, chunks, 1);
+        const auto dry = Records(pass, gpu);
+        ASSERT_FALSE(dry.empty());
+
+        chunks.front().sample_water([](float, float) { return 8.05f; });
+        const auto update = RebuildAttributed(pass, chunks, 2);
+        EXPECT_NE(update.reasons & Attribution::ScatterChunks, 0u);
+        auto expected = dry;
+        std::erase_if(expected, [](const auto& r) { return r.pos[1] <= 8.05f + 0.18f; });
+        ASSERT_FALSE(expected.empty());
+        ASSERT_LT(expected.size(), dry.size());
+        ExpectSame(expected, Records(pass, gpu));
+        ExpectReused(RebuildAttributed(pass, chunks, 3), gpu);
+
+        chunks.front().sample_water([](float, float) { return 0.0f; });
+        Rebuild(pass, chunks, 4);
+        ExpectSame(dry, Records(pass, gpu));
+    }
+}
+
 TEST_F(FoliageRebuildTest, CpuCountersDescribeInitialReusedAndCameraRebuilds) {
     using namespace Luminumbra::TestSupport;
     ScopedPass scoped;

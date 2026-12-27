@@ -146,7 +146,7 @@ class FrozenReferenceWorkloadsTests(unittest.TestCase):
         self.assertEqual(schema_doc["properties"]["schema"]["const"], rw.SCHEMA)
 
         data = _load_checked_in()
-        expected_digest = "b44381a9638609a9dca0057b3c09fd468870800ab2c978c26ba2f12090dd8a83"
+        expected_digest = "75281d0c96bc041b8f3f583d093c50334b8a3d9625741da32b699309191a79c2"
         self.assertEqual(
             rw.PINNED_DIGEST,
             expected_digest,
@@ -401,8 +401,8 @@ class NegativeControlValidationTests(unittest.TestCase):
             ),
             (
                 "wrong_graphics_revision",
-                lambda d: d["settings"]["graphics"].update(preset_revision=4),
-                "preset_revision must be 5",
+                lambda d: d["settings"]["graphics"].update(preset_revision=5),
+                "preset_revision must be 6",
             ),
             (
                 "nonempty_graphics_overrides",

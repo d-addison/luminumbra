@@ -142,12 +142,12 @@
     "res/shaders/config_constants.gen.glsl": "4632ff8bfe6c1e43ba0b6d8eb17d9e03904756bcbd33c23422a175bf90e55da0",
     "res/shaders/far_world_position.glsl": "23354aa38ddde84232b8249fc61c40a3783a0b463d58f3b635d5d96ddee13902",
     "res/shaders/foliage.frag": "ef2fe3e0c7ad87bdca8b0e4e1ccff2b13878e6b4518546de5ca68b964f5d3c86",
-    "res/shaders/foliage.vert": "ee5ce816dc0848c22e8d44740515583ae02eeb5a122ce5f4a1cac7fe9c6dc20e",
+    "res/shaders/foliage.vert": "4e4cfc642feedba696ccb93e325189225201887ebe296683ee72c9d3a66aeee2",
     "res/shaders/g_buffer.frag": "2a15d119a6d9b0a4903741fe25c6fe3348e1d4016b22d1cd19863b62754c8dce",
     "res/shaders/g_buffer.vert": "68d5d61324c9415f8029dfcd0426e1f6f7236c4de8b5679604b62ba253e08840",
     "res/shaders/gbuffer_finish.glsl": "41d7ba2986452160e8294aa4136b42f2f4a7000a5b169ebb323d5caf46d32607",
     "res/shaders/grass_compact_prefix.comp": "efcb77ed4b0f514887b79883345b16e7485dbbb9317ce607db3344413b5a1203",
-    "res/shaders/grass_scatter.comp": "a920ac3e87e7677098b67dab6beb81626319e16ab1f5bb9c352ac814e0b6ae52",
+    "res/shaders/grass_scatter.comp": "ff514d0a01bfee9855e0f7657db0045c86a2ec344653b3b4aecb12e3deaada07",
     "res/shaders/instanced_mesh.vert": "900a2c026837427f04854a3259561f000632836e7d872d462cca53d0d4b78773",
     "res/shaders/lighting_pass.frag": "c6149eef9d3483a4f5b7d8f612672dc01aa1fac0ec69b620793cad8f1bc24860",
     "res/shaders/leaf_light.glsl": "cef1c25aa2ec737c29a88e23364f877225b6a6c09c03ff9d0980dcb780de1df4",
@@ -169,7 +169,7 @@
     "res/shaders/tree_impostor.vert": "f012df31c9d2a8483453eee8dbb1f932cb72253a712ce00f5e64a2fffa793e04",
     "src/luminumbra_client/rendering/Camera.h": "344243b893587f9dbf5a471d21ddb9c7e8cbf78cd32b633b35dcfca423837403",
     "src/luminumbra_client/rendering/SkyAtmosphereLut.ipp": "6e623681547a049f25e56a57c6e36f5bb9aaa14579e7538405b6ff17619f53e6",
-    "test/rendering/shader_scene_render_test.cpp": "637d29cc17868256c849c42a996c593b46a63d59035f8173c53da953d47d2089"
+    "test/rendering/shader_scene_render_test.cpp": "f631bfc4e08c9f61e7ea8d8d3307cdbcb474e803d536c1285f89e9130b763d64"
   },
   "reference_capture": {
     "material": {

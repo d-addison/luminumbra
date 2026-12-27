@@ -10,9 +10,12 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 const uint  kWordsPerBlade = 10u;      // 40-byte InstanceRecord = 10 uint words
 struct GpuChunk {
     uvec2 basis;
-    uint count;
-    uint quota;
-    vec4 id_density;
+    // Low/high 16-bit pairs shared with FoliagePass::GpuChunk.
+    uint count_step;
+    uint quota_middle;
+    vec2 column;
+    uint biome_last;
+    float density;
 };
 
 layout(std430, binding = 0) readonly buffer ChunkParams { GpuChunk chunks[]; };
@@ -101,20 +104,37 @@ float traceScale(vec3 anchor) {
     return (h >> 28u) < 3u * wear ? 0.0 : 1.0 - float(wear) * 0.1875;
 }
 
+// Match ColumnQuota::accepts. Only the keyed palette supplies the two extra
+// samples. Integer weights keep the count and emit passes in lockstep.
+bool acceptsRoot(GpuChunk ch, uint ordinal, float dist) {
+    uint middle = ch.quota_middle >> 16u;
+    uint last = ch.biome_last >> 16u;
+    if (middle == 0u || ordinal < last) return true;
+    uint firstStep = ch.count_step >> 16u;
+    uint limit = ch.quota_middle & 0xffffu;
+    uint stepIndex = uint(dist * (256.0 / 12.0));
+    uint t = min(512u, max(stepIndex, firstStep) - firstStep);
+    uint weighted = t <= 256u ? limit * (256u - t) + middle * t
+                              : middle * (512u - t) + last * (t - 256u);
+    return ordinal < (weighted >> 8u);
+}
+
 bool candidate(uint cand, uint c, out uint record[kWordsPerBlade]) {
     if (int(c) >= u_chunk_count) return false;
 
     GpuChunk ch = chunks[c];
-    if (cand >= ch.count || ch.id_density.w * u_density_scale <= 0.0 || u_total_weight <= 0.0)
+    if (cand >= (ch.count_step & 0xffffu) ||
+        ch.density * u_density_scale <= 0.0 || u_total_weight <= 0.0)
         return false;
     vec4 surface = surf[surface_slots[c] * uint(u_max_candidates) + cand];
     uint choice = uint(surface.w) - 1u;
     int arch = int(choice & 255u);
     // A rejected zero wraps to UINT_MAX and fails the quota check.
-    if ((choice >> 8u) >= ch.quota || arch >= u_archetype_count) return false;
+    if ((choice >> 8u) >= (ch.quota_middle & 0xffffu) || arch >= u_archetype_count) return false;
     precise vec2 delta = surface.xz - u_camera_xz;
     precise float squared = delta.x * delta.x + delta.y * delta.y;
-    if (sqrt(squared) > u_fade_end_m) return false;
+    precise float dist = sqrt(squared);
+    if (dist > u_fade_end_m || !acceptsRoot(ch, choice >> 8u, dist)) return false;
     // Count and emit must reject exactly the same candidates.
     float heightScale = u_traces ? traceScale(surface.xyz) : 1.0;
     if (heightScale == 0.0) return false;
@@ -154,8 +174,19 @@ bool candidate(uint cand, uint c, out uint record[kWordsPerBlade]) {
 }
 
 void main() {
-    uint record[kWordsPerBlade];
     uint lane = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    // All lanes take the same branch before the scan barriers. Count writes
+    // every group, so emit can skip empty groups without rescanning surfaces.
+    if (u_emit) {
+        if (group_counts[group] == 0u) return;
+    } else if (int(gl_WorkGroupID.y) >= u_chunk_count ||
+               gl_WorkGroupID.x * gl_WorkGroupSize.x >=
+                   (chunks[gl_WorkGroupID.y].count_step & 0xffffu)) {
+        if (lane == 0u) group_counts[group] = 0u;
+        return;
+    }
+    uint record[kWordsPerBlade];
     bool accepted = candidate(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y, record);
     accepted_prefix[lane] = accepted ? 1u : 0u;
     barrier();
@@ -166,7 +197,6 @@ void main() {
         accepted_prefix[lane] += add;
         barrier();
     }
-    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     if (!u_emit) {
         if (lane == 63u) group_counts[group] = accepted_prefix[63];
         return;
