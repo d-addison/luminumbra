@@ -156,6 +156,110 @@ TEST(PlantPersistence, ReplacedCropsKeepFarmingGrazingAndReproductionDeterminist
     EXPECT_EQ(restored_ids.next_persistent_id(), 6u);
 }
 
+void CheckOffspringReload(GameSession& session, bool perennial) {
+    namespace ai = luminumbra::ai;
+    auto& registry = session.GetRegistry();
+    const auto parent = T::ClockTestPlant(registry, {8, 0, 8});
+    registry.patch<C::PlantGrowthComponent>(parent, [](auto& growth) {
+        growth.stage = static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    });
+    auto& crop = registry.emplace<C::CropLifecycleComponent>(parent);
+    crop.perennial = perennial;
+    crop.lifespan_ticks = 1;
+    registry.emplace<C::GrazeableComponent>(parent, 0.375f, 1u);
+
+    auto& ledger = *registry.ctx().get<F::PlantIdentitySource>().ledger;
+    const auto child_id = ledger.next_persistent_id();
+    const RegionConsumerGate gate(RegionConsumerGate::PlantIdentity::Simulation);
+    const auto birth = F::RunCropLifecycleOnTick(registry, 2, 1337, gate, ledger);
+    ASSERT_EQ(birth.reseeded, 1);
+    ASSERT_EQ(birth.died, perennial ? 0 : 1);
+    ASSERT_EQ(birth.reset, perennial ? 1 : 0);
+    ASSERT_EQ(registry.valid(parent), perennial);
+    const auto find_child = [&]() -> entt::entity {
+        for (const auto plant : registry.view<C::PlantTag>()) {
+            if (F::RequirePlantSimulationId(registry, plant) == child_id)
+                return plant;
+        }
+        return entt::null;
+    };
+    const auto child = find_child();
+    ASSERT_TRUE(registry.valid(child));
+    ASSERT_TRUE(registry.all_of<C::GrazeableComponent>(child));
+    EXPECT_EQ(registry.get<C::GrazeableComponent>(child).biomass, 1.0f);
+    EXPECT_EQ(registry.get<C::GrazeableComponent>(child).last_grazed_tick, 0u);
+
+    // Dispersal puts the seed at least a metre away. Graze only the child, even
+    // when its perennial parent survives nearby.
+    const auto graze = [&](entt::entity plant, std::uint64_t tick) {
+        const auto position = registry.get<C::TransformComponent>(plant).position;
+        const auto grazer = registry.create();
+        registry.emplace<C::CreatureComponent>(grazer);
+        registry.emplace<C::TransformComponent>(grazer).position = position;
+        const auto stats = ai::RunWildlifeFoliageOnTick(registry, tick, {.graze_radius = 0.5f});
+        registry.destroy(grazer);
+        EXPECT_EQ(stats.grazed_plants, 1);
+    };
+    // Save a real bite so restoring default grazing fields cannot pass.
+    graze(child, 3);
+    const auto saved = session.ComputePlantSubHash();
+    ASSERT_TRUE(session.SaveWorldState());
+    const auto continue_growth = [&](entt::entity plant) {
+        ASSERT_EQ(registry.view<C::PlantTag>().size(), perennial ? 2u : 1u);
+        ASSERT_TRUE(registry.valid(plant));
+        const auto& growth = registry.get<C::PlantGrowthComponent>(plant);
+        EXPECT_EQ(growth.stage, static_cast<std::uint8_t>(C::PlantStage::Seed));
+        EXPECT_EQ(growth.planted_tick, 2u);
+        ASSERT_TRUE(registry.all_of<C::CropLifecycleComponent>(plant));
+        ASSERT_EQ(registry.get<C::CropLifecycleComponent>(plant).perennial, perennial);
+        ASSERT_TRUE(registry.all_of<C::GrazeableComponent>(plant));
+        const auto& grass = registry.get<C::GrazeableComponent>(plant);
+        constexpr float first_bite = 1.0f - ai::kGrazePerCreature;
+        constexpr float second_bite = first_bite - ai::kGrazePerCreature;
+        ASSERT_EQ(grass.biomass, first_bite);
+        ASSERT_EQ(grass.last_grazed_tick, 3u);
+        graze(plant, 4);
+        EXPECT_LT(grass.biomass, first_bite);
+        ASSERT_EQ(grass.biomass, second_bite);
+        ASSERT_EQ(grass.last_grazed_tick, 4u);
+        EXPECT_EQ(ai::RunWildlifeFoliageOnTick(registry, 5).grazed_plants, 0);
+        EXPECT_GT(grass.biomass, second_bite);
+        EXPECT_EQ(grass.biomass, second_bite + ai::kRegrowPerTick);
+        EXPECT_EQ(grass.last_grazed_tick, 4u);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(continue_growth(child));
+    const auto uninterrupted = session.ComputePlantSubHash();
+    EXPECT_NE(uninterrupted, saved);
+    registry.destroy(child); // A successful no-op load must fail the replay.
+    ASSERT_TRUE(session.LoadWorldState()) << session.GetWorldOpenError();
+    ASSERT_EQ(session.ComputePlantSubHash(), saved);
+    ASSERT_NO_FATAL_FAILURE(continue_growth(find_child()));
+    EXPECT_EQ(session.ComputePlantSubHash(), uninterrupted);
+}
+
+TEST(PlantPersistence, AnnualAndPerennialOffspringResumeGrazingAndRegrowthAfterWorldReload) {
+    T::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        for (const bool perennial : {false, true}) {
+            SCOPED_TRACE(perennial);
+            GameSession session;
+            session.SetRootPath(root.root_string());
+            session.SetJobSystem(&jobs);
+            session.SetActiveRegionsEnabled(regional);
+            session.SetAetherStateEnabled(false);
+            std::string name = regional ? "Regional " : "";
+            name += perennial ? "Perennial" : "Annual";
+            ASSERT_TRUE(session.CreateWorld(name, "1337", "default"));
+            ASSERT_NO_FATAL_FAILURE(CheckOffspringReload(session, perennial));
+        }
+    }
+    jobs.shutdown();
+}
+
 TEST(PlantPersistence, TiedTargetsRequireDistinctIdentitiesOncePlantsHaveStableIds) {
     entt::registry registry;
     registry.emplace<C::SimulationIdentityComponent>(registry.create(), 1u);

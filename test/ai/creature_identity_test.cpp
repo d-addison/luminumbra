@@ -4,6 +4,7 @@
 #include "ai/CreatureReproductionSystem.h"
 #include "components/InstinctComponents.h"
 #include "components/SimulationIdentityComponent.h"
+#include "simulation/SimulationIdentity.h"
 #include "world/ActiveRegionLedger.h"
 
 #include <entt/entity/registry.hpp>
@@ -435,5 +436,75 @@ TEST(CreatureIdentity, ShippingDefaultsRemainUsableWithoutIdentity) {
     ai::RunMateSeekingOnTick(registry);
     EXPECT_EQ(ai::RunMatingResolveOnTick(registry, kTick, kSeed, InstantCourtship()).born, 1);
     EXPECT_EQ(registry.view<Comp::SimulationIdentityComponent>().size(), 0u);
+}
+
+// Only a birth under the regional roster may join it. A session-only newborn shares the
+// cursor but must stay out of the durable roster sweep.
+TEST(CreatureIdentity, OnlyStableRosterBirthsAreMarkedRegional) {
+    {
+        entt::registry registry;
+        Spawn(registry, 10, 0, true);
+        Spawn(registry, 11, 1);
+        ActiveRegionLedger ledger;
+        ASSERT_TRUE(ledger.reserve_persistent_ids(100));
+        ASSERT_EQ(Resolve(registry, ledger).born, 1);
+        EXPECT_EQ(registry.view<ai::RegionalBirth>().size(), 1u);
+    }
+    {
+        entt::registry registry;
+        auto& ledger = registry.ctx().emplace<ActiveRegionLedger>();
+        registry.ctx().emplace<Luminumbra::simulation::SimulationIdentitySource>(&ledger);
+        Spawn(registry, 10, 0, true);
+        Spawn(registry, 11, 1);
+        ASSERT_TRUE(ledger.reserve_persistent_ids(100));
+        ASSERT_EQ(ai::RunMatingResolveOnTick(registry, kTick, kSeed, InstantCourtship()).born, 1);
+        EXPECT_EQ(ledger.next_persistent_id(), 101u);
+        const auto session_births =
+            registry.view<ai::ReproductionBorn, Comp::SimulationIdentityComponent>();
+        EXPECT_EQ(session_births.size_hint(), 1u);
+        EXPECT_EQ(registry.view<ai::RegionalBirth>().size(), 0u);
+    }
+}
+
+// Client-only decoration has no identity: its offspring is decoration too and takes
+// nothing from the shared cursor.
+TEST(CreatureIdentity, DecorationOffspringTakesNoIdentity) {
+    for (const bool dressed_mother : {true, false}) {
+        entt::registry registry;
+        auto& ledger = registry.ctx().emplace<ActiveRegionLedger>();
+        registry.ctx().emplace<Luminumbra::simulation::SimulationIdentitySource>(&ledger);
+        const auto mother = Spawn(registry, 10, 0, true);
+        const auto father = Spawn(registry, 11, 1);
+        const auto dressed = dressed_mother ? mother : father;
+        registry.remove<Comp::SimulationIdentityComponent>(dressed);
+        registry.emplace<Comp::ClientDressingTag>(dressed);
+        ASSERT_TRUE(ledger.reserve_persistent_ids(100));
+        ASSERT_EQ(ai::RunMatingResolveOnTick(registry, kTick, kSeed, InstantCourtship()).born, 1);
+        EXPECT_EQ(ledger.next_persistent_id(), 100u);
+        std::size_t children = 0;
+        for (const auto entity : registry.view<ai::ReproductionBorn>()) {
+            ++children;
+            EXPECT_TRUE(registry.all_of<Comp::ClientDressingTag>(entity));
+            EXPECT_FALSE(registry.all_of<Comp::SimulationIdentityComponent>(entity));
+            EXPECT_FALSE(registry.all_of<ai::RegionalBirth>(entity));
+        }
+        EXPECT_EQ(children, 1u);
+    }
+}
+
+// A session-only parent whose identity is not below the shared cursor is an authority
+// fault, exactly like the regional path.
+TEST(CreatureIdentity, SessionOnlyParentsMustPrecedeTheSharedCursor) {
+    entt::registry registry;
+    auto& ledger = registry.ctx().emplace<ActiveRegionLedger>();
+    registry.ctx().emplace<Luminumbra::simulation::SimulationIdentitySource>(&ledger);
+    Spawn(registry, 10, 0, true);
+    const auto father = Spawn(registry, 11, 1);
+    const auto before = registry.get<Comp::CreatureGenomeComponent>(father);
+    ASSERT_TRUE(ledger.reserve_persistent_ids(11));
+    EXPECT_THROW(ai::RunMatingResolveOnTick(registry, kTick, kSeed, InstantCourtship()),
+                 std::logic_error);
+    ExpectSameGenome(registry.get<Comp::CreatureGenomeComponent>(father), before);
+    EXPECT_EQ(ledger.next_persistent_id(), 11u);
 }
 } // namespace

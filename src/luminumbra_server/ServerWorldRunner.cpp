@@ -46,6 +46,7 @@
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/replay/ReplayStream.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/FarmingSystem.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
@@ -118,7 +119,7 @@ bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool pe
     const float oy = anchor.y;
 
     auto pred = [&](float x, float z) {
-        auto e = r.create();
+        const auto e = persistent ? r.create() : simulation::CreateSimulationParticipant(r);
         auto& tf = r.emplace<Comp::TransformComponent>(e);
         tf.position = Vec3(ox + x, oy, oz + z);
         auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -132,7 +133,7 @@ bool SpawnEcologyRoster(world::GameSession& session, const Vec3& anchor, bool pe
     };
     int idx = 0;
     auto prey = [&](float x, float z) {
-        auto e = r.create();
+        const auto e = persistent ? r.create() : simulation::CreateSimulationParticipant(r);
         auto& tf = r.emplace<Comp::TransformComponent>(e);
         tf.position = Vec3(ox + x, oy, oz + z);
         auto& cr = r.emplace<Comp::CreatureComponent>(e);
@@ -2155,9 +2156,8 @@ std::uint64_t ServerWorldRunner::TickCount() const {
 }
 
 std::string ServerWorldRunner::ComputeEcologySubHash() const {
-    // gate-populated-world-replay: id-ordered hash over the live creature roster
-    // (empty/neutral when none). Pure read over the session registry; no quiesce
-    // needed (creature state is registry-resident, not chunk-derived).
+    // All ecology participants and their identities are registry-resident.
+    // This checkpoint can be read without quiescing chunk streaming.
     if (!m_session) {
         return {};
     }

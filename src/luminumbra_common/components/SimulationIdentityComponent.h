@@ -12,4 +12,9 @@ struct SimulationIdentityComponent {
     std::uint64_t id = 0;
 };
 
+// Client-only decoration that lives in the session registry (ambient wildlife, water
+// holes, the ant colony). It never takes an identity from the shared cursor and is
+// never part of an authoritative hash, save or roster check.
+struct ClientDressingTag {};
+
 } // namespace Luminumbra::Components

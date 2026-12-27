@@ -50,6 +50,7 @@
 #include "../components/MortalComponents.h"
 #include "../core/DeterministicMath.h"
 #include "../core/DeterministicRng.h"
+#include "../simulation/SimulationIdentity.h"
 
 namespace luminumbra::ai {
 
@@ -62,6 +63,10 @@ inline constexpr std::uint64_t kReproSeedOffset = 16ull;
 // preserve this marker so reopening cannot change a carcass's lifetime.
 // Legacy replay recreates it by re-simulating births.
 struct ReproductionBorn {};
+
+// Marks a birth made under the durable regional roster. Only these newborns join it;
+// a session-only newborn keeps its shared-cursor identity and never gains an owner.
+struct RegionalBirth {};
 
 struct NewbornCarcassCleanupStats {
     std::size_t visited = 0;
@@ -345,6 +350,8 @@ struct CreatureBirth {
     bool female;
     std::uint16_t species_id;
     std::uint64_t identity = 0;
+    bool regional = false; // born under the durable regional roster
+    bool dressing = false; // a parent is client-only decoration: no identity, not hashed
     bool herd = false; // the mother has the herd behaviours
     bool nocturnal = false;
     bool predator = false;
@@ -368,6 +375,10 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
                                             const ReproductionTuning& tuning) {
     const auto child = reg.create();
     reg.emplace<ReproductionBorn>(child);
+    if (b.regional)
+        reg.emplace<RegionalBirth>(child);
+    if (b.dressing)
+        reg.emplace<Comp::ClientDressingTag>(child);
     if (b.identity)
         reg.emplace<Comp::SimulationIdentityComponent>(child, b.identity);
     auto& tf = reg.emplace<Comp::TransformComponent>(child);
@@ -492,20 +503,29 @@ RunMatingResolveOnTick(entt::registry& reg,
     DistantPopulation durable_counts;
     RegionHerds herds;
     bool census_taken = false;
-    // Stage only participating parents. Refused birth batches leave even age/cooldown
-    // untouched. The legacy lane continues writing directly to its existing components.
+    // Session-only births use the same cursor without changing how parents are paired.
+    // Stage parent updates whenever the allocator could refuse the birth batch.
+    if (!identity_ledger) {
+        using Source = ::Luminumbra::simulation::SimulationIdentitySource;
+        if (const auto* source = reg.ctx().find<Source>())
+            identity_ledger = source->ledger;
+    }
     std::vector<Comp::CreatureGenomeComponent> staged_genomes;
     if (identity_ledger) {
         staged_genomes.reserve(ents.size());
         for (const auto entity : ents) {
-            if (CreatureSeedIdentity(reg, entity, true) >= identity_ledger->next_persistent_id())
+            // Session-only parents are checked too when they already carry an identity.
+            const auto* held = reg.try_get<Comp::SimulationIdentityComponent>(entity);
+            const auto parent_id = stable_identity ? CreatureSeedIdentity(reg, entity, true)
+                                                   : (held ? held->id : std::uint64_t{0});
+            if (parent_id >= identity_ledger->next_persistent_id())
                 throw std::logic_error(
                     "Creature identity must precede the shared allocator cursor");
             staged_genomes.push_back(view.get<Comp::CreatureGenomeComponent>(entity));
         }
     }
     auto genome_at = [&](std::size_t index) -> Comp::CreatureGenomeComponent& {
-        return stable_identity ? staged_genomes[index]
+        return identity_ledger ? staged_genomes[index]
                                : view.get<Comp::CreatureGenomeComponent>(ents[index]);
     };
 
@@ -620,6 +640,9 @@ RunMatingResolveOnTick(entt::registry& reg,
         b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
         b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
         b.species_id = cr.species_id; // offspring inherit the mother's species identity
+        b.dressing =
+            reg.all_of<Comp::ClientDressingTag>(e) || reg.all_of<Comp::ClientDressingTag>(maleE);
+        b.regional = stable_identity && !b.dressing;
         b.herd = reg.all_of<Comp::AlarmComponent>(e);
         if (const auto* clock = reg.try_get<Comp::CircadianComponent>(e))
             b.nocturnal = clock->nocturnal != 0;
@@ -653,8 +676,7 @@ RunMatingResolveOnTick(entt::registry& reg,
         CreatureGenome childG = BreedOffspring(fG, mG, rng, ranges);
         const bool childFemale = (rng.next_u64() & 1ull) == 0ull;
         // inherit the SENSORY genes from draws taken AFTER the core breed + sex draw, so the
-        // 4-gene core genome and the sex bit are byte-identical to before this slice (the ecology
-        // hash reads only move_speed/generation/age_ticks, so it is unchanged for genome rosters).
+        // 4-gene core genome and the sex bit keep their original random draws.
         childG = BreedSensoryInto(childG, fG, mG, rng, ranges);
 
         b.genome = childG;
@@ -671,17 +693,22 @@ RunMatingResolveOnTick(entt::registry& reg,
 
     if (identity_ledger && !births.empty()) {
         const auto first_id = identity_ledger->next_persistent_id();
+        // Decoration offspring take no identity from the shared cursor.
+        const auto identified = static_cast<std::size_t>(std::count_if(
+            births.begin(), births.end(), [](const auto& birth) { return !birth.dressing; }));
         // Subtract before adding: even a batch at the exhausted cursor cannot wrap.
-        if (births.size() > ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - first_id)
+        if (identified > ::Luminumbra::world::ActiveRegionLedger::kPersistentIdLimit - first_id)
             throw std::length_error("Creature offspring simulation identity allocation refused");
         // Capacity can refuse only the first allocation: the allocator extension has
         // constant size thereafter, and the complete batch fits the admitted ID range.
         for (auto& birth : births) {
+            if (birth.dressing)
+                continue;
             if (!identity_ledger->allocate_persistent_id(birth.identity))
                 throw std::logic_error("Preflighted creature identity allocation failed");
         }
     }
-    if (stable_identity) {
+    if (identity_ledger) {
         for (std::size_t index = 0; index < ents.size(); ++index)
             view.get<Comp::CreatureGenomeComponent>(ents[index]) = staged_genomes[index];
     }

@@ -193,6 +193,63 @@ TEST(ActiveRegionLedgerTest, OwnedActivationWakesWithoutPersistentEdit) {
     EXPECT_FALSE(frozen.records().at(kFar).wake_pending);
 }
 
+TEST(ActiveRegionLedgerTest, OnlyCommittedOwnersEnterNextTickPreflight) {
+    ActiveRegionLedger ledger;
+    ledger.schedule(WorldClock(1));
+    const std::array discarded{RegionKey{3, 0}};
+    ASSERT_TRUE(ledger.prepare_owner_adoption(discarded));
+    ASSERT_TRUE(ledger.prepare_owner_adoption({}));
+    ASSERT_TRUE(ledger.prepare_energy_work({}, {}));
+    ledger.commit_energy_work();
+    ledger.commit_owner_adoption();
+    EXPECT_TRUE(ledger.owners_since_schedule().empty());
+
+    const std::array owners{RegionKey{1, 0}, RegionKey{2, 0}};
+    ASSERT_TRUE(ledger.prepare_owner_adoption(owners));
+    EXPECT_TRUE(ledger.owners_since_schedule().empty());
+    // A callback independently admits both a staged and an unrelated owner.
+    const RegionKey extra{4, 0};
+    ledger.pin(owners.front(), true, WorldClock(1));
+    ledger.mark_edited(owners.front(), WorldClock(1));
+    ledger.activate_owned(extra, WorldClock(1));
+    const std::array immediate{owners.front(), extra};
+    EXPECT_TRUE(std::ranges::equal(ledger.owners_since_schedule(), immediate));
+    ASSERT_TRUE(ledger.prepare_energy_work({}, {}));
+    ledger.commit_energy_work();
+    std::size_t allocations = 0;
+    AllocationCounter() = &allocations;
+    ledger.commit_owner_adoption();
+    AllocationCounter() = nullptr;
+    EXPECT_EQ(allocations, 0u);
+    const std::array committed{owners.front(), extra, owners.back()};
+    EXPECT_TRUE(std::ranges::equal(ledger.owners_since_schedule(), committed));
+
+    auto restored = Reload(ledger);
+    EXPECT_TRUE(restored.owners_since_schedule().empty());
+    EXPECT_EQ(restored.encode(), ledger.encode());
+    EXPECT_EQ(restored.canonical_bytes(), ledger.canonical_bytes());
+    EXPECT_EQ(ledger.schedule(WorldClock(2)), restored.schedule(WorldClock(2)));
+    EXPECT_TRUE(ledger.owners_since_schedule().empty());
+}
+
+// Preflight for the next tick reads only this list, so a thawed owner must be in it.
+TEST(ActiveRegionLedgerTest, AMaterializedEditThatThawsAnOwnerEntersNextTickPreflight) {
+    auto ledger = FrozenLedger();
+    ASSERT_EQ(ledger.records().at(kFar).state, RegionState::Frozen);
+    ASSERT_TRUE(ledger.owners_since_schedule().empty());
+
+    ledger.mark_materialized_edit(kFar, WorldClock(4));
+    EXPECT_EQ(ledger.records().at(kFar).state, RegionState::Active);
+    const std::array thawed{kFar};
+    EXPECT_TRUE(std::ranges::equal(ledger.owners_since_schedule(), thawed));
+
+    // An owner that is already active is not listed twice.
+    ledger.mark_materialized_edit(kFar, WorldClock(4));
+    EXPECT_TRUE(std::ranges::equal(ledger.owners_since_schedule(), thawed));
+    ledger.schedule(WorldClock(5));
+    EXPECT_TRUE(ledger.owners_since_schedule().empty());
+}
+
 TEST(ActiveRegionLedgerTest, SharedActivationRegionsPreserveClosedDiscAndPackedEdges) {
     const std::vector<std::pair<Vec3, std::vector<RegionKey>>> cases{
         {Vec3(256, 0, 256),

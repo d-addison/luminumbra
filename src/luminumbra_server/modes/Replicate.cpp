@@ -5,6 +5,7 @@
 
 #include "luminumbra_common/net/BodyPrediction.h"
 #include "luminumbra_common/net/NetworkSim.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 
 namespace fs = std::filesystem;
 
@@ -142,7 +143,7 @@ int RunReplicate(const ServerCliOptions& options) {
         const float wx = npc_origin.x + 2.0f;
         const float wz = npc_origin.z + 14.0f; // ahead of the NPC line
         const float wy = world_sys ? world_sys->GetTerrainHeightAt(wx, wz) : npc_origin.y;
-        water_opportunity = registry.create();
+        water_opportunity = Luminumbra::simulation::CreateSimulationParticipant(registry);
         auto& otf = registry.emplace<Luminumbra::Components::TransformComponent>(water_opportunity);
         otf.position = Luminumbra::Vec3(wx, wy, wz);
         auto& opp =
@@ -166,7 +167,7 @@ int RunReplicate(const ServerCliOptions& options) {
         const float bx = npc_origin.x + 6.0f + static_cast<float>(i) * 2.0f;
         const float bz = npc_origin.z - 4.0f;
         const float by = (world_sys ? world_sys->GetTerrainHeightAt(bx, bz) : npc_origin.y) + 1.5f;
-        auto e = registry.create();
+        auto e = Luminumbra::simulation::CreateSimulationParticipant(registry);
         auto& tf = registry.emplace<Luminumbra::Components::TransformComponent>(e);
         tf.position = Luminumbra::Vec3(bx, by, bz);
         auto& rep = registry.emplace<Luminumbra::Components::ReplicatedComponent>(e);

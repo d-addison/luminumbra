@@ -2037,13 +2037,25 @@ struct GameSession::FoliageStep {
             }
             auto clock = session.m_worldClock;
             clock.set_tick(clock.tick() + 1);
+            const auto& ledger = session.m_activeRegionLedger;
             if (session.m_rebuildFoliageEachTick) {
-                step.RebuildReferenceSchedule(session.m_activeRegionLedger);
+                step.RebuildReferenceSchedule(ledger);
             } else {
                 // The first ambient publication can add owners after scheduling.
                 // A blocked replay selects its windows before the next due list.
                 for (const auto key : step.storm_handover_owners) {
-                    step.IndexNewOwner(key, session.m_activeRegionLedger);
+                    step.IndexNewOwner(key, ledger);
+                }
+                // Weather and other consumers can admit owners after scheduling.
+                // Preflight must see their cadence before the next due list exists.
+                // A thawed owner takes the same path as a scheduled transition.
+                for (const auto key : ledger.owners_since_schedule()) {
+                    const auto& record = ledger.records().at(key);
+                    step.RemoveCadence(key);
+                    step.IndexOwner(key, record);
+                    if (record.frozen_at != 0 && record.state != RegionState::Frozen) {
+                        step.pending.insert(key);
+                    }
                 }
             }
             std::set<RegionKey> selected(step.deferred);
@@ -2057,7 +2069,7 @@ struct GameSession::FoliageStep {
             }
             const std::vector<RegionKey> owners(selected.begin(), selected.end());
             step.windows = luminumbra::foliage::BuildRegionalFoliageWindows(
-                session.m_activeRegionLedger, owners, step.last_ticks, step.pending, clock);
+                ledger, owners, step.last_ticks, step.pending, clock);
             step.index_work.windows += step.windows.elapsed.size();
             step.Begin(session, true, clock, nullptr);
         }

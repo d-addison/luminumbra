@@ -957,39 +957,14 @@ add_custom_command(OUTPUT ${kit_material_files}
     VERBATIM)
 add_custom_target(kit_material_fixture DEPENDS ${kit_material_files})
 
-# Share the exact table parser and bounded strike solver across device-free consumers.
-# Static, so that a target using the audio manager links them through it.
+# Share the exact table parser across standalone engine-free audio tests.
 add_library(acoustic_material_test_support STATIC
     ../src/luminumbra_client/audio/AcousticMaterialTable.cpp)
 target_include_directories(acoustic_material_test_support PRIVATE ../include ../src)
 target_link_libraries(acoustic_material_test_support PRIVATE nlohmann_json)
 luminumbra_configure_first_party_target(acoustic_material_test_support)
 
-add_library(thunder_propagation_test_support STATIC
-    ../src/luminumbra_client/audio/ThunderPropagation.cpp)
-target_include_directories(thunder_propagation_test_support PRIVATE
-    ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
-target_link_libraries(thunder_propagation_test_support
-    PUBLIC acoustic_material_test_support
-    PRIVATE luminumbra_common glm::glm)
-luminumbra_configure_first_party_target(thunder_propagation_test_support)
-
-# Bounded acoustic occlusion and transmission compiles once for every test target
-# that needs the solver or the device-free audio manager.
-add_library(acoustic_occlusion_test_support STATIC
-    ../src/luminumbra_client/audio/AcousticOcclusion.cpp)
-target_include_directories(acoustic_occlusion_test_support PUBLIC
-    ../src
-    ../src/luminumbra_client
-    ../src/luminumbra_common
-    ../include)
-target_link_libraries(acoustic_occlusion_test_support PUBLIC
-    luminumbra_common
-    glm)
-luminumbra_configure_first_party_target(acoustic_occlusion_test_support)
-
-# Share the production graph across the device-free audio tests.
-# Terrain paths, head filters and traced reverb.
+# Terrain paths, head filters and traced reverb for engine-free acoustics tests.
 add_library(acoustic_space_test_support STATIC
     ../src/luminumbra_client/audio/AcousticGrid.cpp
     ../src/luminumbra_client/audio/AcousticPaths.cpp
@@ -1003,7 +978,7 @@ target_link_libraries(acoustic_space_test_support PUBLIC
     luminumbra_reverb luminumbra_steam_audio glm::glm ${CMAKE_DL_LIBS})
 luminumbra_configure_first_party_target(acoustic_space_test_support)
 
-# The sound engine without the game around it.
+# The sound engine without luminumbra_engine/common, for standalone DSP tests.
 add_library(sound_engine_test_support STATIC
     ../src/luminumbra_client/audio/AudioDeviceRecovery.cpp
     ../src/luminumbra_client/audio/AudioOutput.cpp
@@ -1019,36 +994,12 @@ target_include_directories(sound_engine_test_support PUBLIC
 target_link_libraries(sound_engine_test_support PUBLIC miniaudio nlohmann_json glm::glm)
 luminumbra_configure_first_party_target(sound_engine_test_support)
 
-add_library(audio_manager_test_support OBJECT
-    ../src/luminumbra_client/audio/MiniaudioManager.cpp
-    ../src/luminumbra_client/audio/AudioSpatialCluster.cpp)
-target_include_directories(audio_manager_test_support PUBLIC
-    ../src
-    ../src/luminumbra_client
-    ../src/luminumbra_common
-    ../include)
-target_link_libraries(audio_manager_test_support PUBLIC
-    sound_engine_test_support
-    thunder_propagation_test_support
-    acoustic_material_test_support
-    luminumbra_reverb
-    acoustic_occlusion_test_support
-    luminumbra_common
-    miniaudio
-    nlohmann_json
-    glm
-    spdlog::spdlog)
-luminumbra_configure_first_party_target(audio_manager_test_support)
-
 add_executable(headless_audio_harness_test
     audio/headless_audio_harness_test.cpp
     audio/sound_engine_wiring_test.cpp
-    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp
-    ../src/luminumbra_client/audio/AudioManagerFactory.cpp
-    ../src/luminumbra_client/audio/AcousticTerrain.cpp)
+    ../src/luminumbra_client/audio/HeadlessAudioHarness.cpp)
 target_link_libraries(headless_audio_harness_test PRIVATE
-    gtest_main audio_manager_test_support acoustic_space_test_support
-    acoustic_material_test_support thunder_propagation_test_support)
+    gtest_main luminumbra_audio luminumbra_common)
 luminumbra_deploy_steam_audio(headless_audio_harness_test)
 target_compile_definitions(headless_audio_harness_test PRIVATE
     LUMINUMBRA_ACOUSTIC_MATERIALS="${CMAKE_SOURCE_DIR}/data/audio/acoustic_materials.json")
@@ -1823,7 +1774,7 @@ add_library(world_sounds_test_support STATIC
 target_include_directories(world_sounds_test_support PUBLIC
     ../include ../src ../src/luminumbra_client ../src/luminumbra_common)
 target_link_libraries(world_sounds_test_support PUBLIC
-    sound_engine_test_support luminumbra_common)
+    luminumbra_audio luminumbra_common)
 luminumbra_configure_first_party_target(world_sounds_test_support)
 
 # Tested with generated signals.
@@ -1832,6 +1783,7 @@ add_executable(world_sounds_test
     audio/body_action_sounds_test.cpp
     audio/weather_timeline_test.cpp
     audio/wild_sounds_test.cpp)
+luminumbra_deploy_steam_audio(world_sounds_test)
 target_compile_definitions(world_sounds_test PRIVATE
     LUMINUMBRA_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(world_sounds_test PRIVATE gtest_main world_sounds_test_support)
@@ -1880,16 +1832,14 @@ target_compile_definitions(soundscape_space_test PRIVATE
     LUMINUMBRA_ACOUSTIC_MATERIALS="${CMAKE_SOURCE_DIR}/data/audio/acoustic_materials.json"
     LUMINUMBRA_TEST_HRTF="${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa")
 target_link_libraries(soundscape_space_test PRIVATE
-    gtest_main world_sounds_test_support acoustic_environment_test_support
-    acoustic_space_test_support acoustic_material_test_support)
+    gtest_main world_sounds_test_support acoustic_environment_test_support)
 luminumbra_configure_first_party_target(soundscape_space_test)
 
 # A scripted walk through the shipped recordings, as a file to listen to. A tool, not a test.
 add_executable(soundscape_render EXCLUDE_FROM_ALL audio/soundscape_render.cpp)
 luminumbra_deploy_steam_audio(soundscape_render)
 target_link_libraries(soundscape_render PRIVATE
-    world_sounds_test_support acoustic_environment_test_support
-    acoustic_space_test_support acoustic_material_test_support)
+    world_sounds_test_support acoustic_environment_test_support)
 luminumbra_configure_first_party_target(soundscape_render)
 
 # Client-side world placement without GL: the ambient wildlife, the scatter cells
@@ -3652,12 +3602,13 @@ target_include_directories(acoustic_occlusion_test PRIVATE
 )
 target_link_libraries(acoustic_occlusion_test PRIVATE
     gtest_main
-    audio_manager_test_support
+    luminumbra_audio
     luminumbra_common
     miniaudio
     nlohmann_json
     glm
 )
+luminumbra_deploy_steam_audio(acoustic_occlusion_test)
 luminumbra_configure_first_party_target(acoustic_occlusion_test)
 
 # Bounded ray-probe acoustic environment estimator (synthetic room ordering,
@@ -3701,8 +3652,8 @@ target_compile_definitions(thunder_propagation_test PRIVATE
 target_include_directories(thunder_propagation_test PRIVATE
     ../include ../src ../src/luminumbra_common ../src/luminumbra_client)
 target_link_libraries(thunder_propagation_test PRIVATE
-    gtest_main luminumbra_common glm::glm nlohmann_json
-    acoustic_material_test_support thunder_propagation_test_support)
+    gtest_main luminumbra_audio luminumbra_common glm::glm nlohmann_json)
+luminumbra_deploy_steam_audio(thunder_propagation_test)
 luminumbra_configure_first_party_target(thunder_propagation_test)
 
 # Metrics regressions exercise the production propagation API without an audio device.
@@ -3716,14 +3667,14 @@ target_include_directories(audio_propagation_metrics_test PRIVATE
     ../src/luminumbra_common
 )
 target_link_libraries(audio_propagation_metrics_test PRIVATE
-    acoustic_material_test_support
-    thunder_propagation_test_support
+    luminumbra_audio
     gtest_main
     luminumbra_common
     miniaudio
     nlohmann_json
     glm
 )
+luminumbra_deploy_steam_audio(audio_propagation_metrics_test)
 target_compile_definitions(audio_propagation_metrics_test PRIVATE
     LUMINUMBRA_AUDIO_PROPAGATION_TESTING=1
 )
@@ -3844,13 +3795,14 @@ target_include_directories(audio_physics_binding_test PRIVATE
 )
 target_link_libraries(audio_physics_binding_test PRIVATE
     gtest_main
-    audio_manager_test_support
+    luminumbra_audio
     luminumbra_common
     miniaudio
     nlohmann_json
     glm
     spdlog::spdlog
 )
+luminumbra_deploy_steam_audio(audio_physics_binding_test)
 
 find_package(Threads REQUIRED)
 
@@ -4060,13 +4012,14 @@ target_include_directories(audio_determinism_hygiene_test PRIVATE
 target_link_libraries(audio_determinism_hygiene_test PRIVATE
     gtest_main
     acoustic_environment_test_support
-    audio_manager_test_support
+    luminumbra_audio
     soundscape_test_support
     luminumbra_common
     miniaudio
     nlohmann_json
     glm
 )
+luminumbra_deploy_steam_audio(audio_determinism_hygiene_test)
 luminumbra_configure_first_party_target(audio_determinism_hygiene_test)
 luminumbra_pin_fp_determinism(audio_determinism_hygiene_test)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -207,10 +207,11 @@ void GameSession::SyncCreatureRegions() {
     m_nextCreatureOwners.clear();
     luminumbra::ai::DistantPopulation counts;
     // Mating assigns IDs in mother order. Attach owners only after the birth pass
-    // has finished so newborns never consume a pre-birth region window.
+    // has finished so newborns never consume a pre-birth region window. A session-only
+    // newborn also holds an identity and ReproductionBorn, but is never promoted.
     if (!m_creatureOwners.empty()) {
         for (const auto entity :
-             m_registry.view<luminumbra::ai::ReproductionBorn, C::SimulationIdentityComponent>(
+             m_registry.view<luminumbra::ai::RegionalBirth, C::SimulationIdentityComponent>(
                  entt::exclude<C::CreatureRegionComponent>)) {
             const auto id = m_registry.get<C::SimulationIdentityComponent>(entity).id;
             const auto key = ActiveRegionLedger::region_at(

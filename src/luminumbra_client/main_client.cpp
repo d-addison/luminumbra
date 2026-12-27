@@ -129,6 +129,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/persistence/WorldPersistenceRoundtrip.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
 #include "luminumbra_common/simulation/RegionObservation.h"
+#include "luminumbra_common/simulation/SimulationIdentity.h"
 #include "luminumbra_common/systems/AetherFieldSystem.h" // Aether-field sampling.
 #include "luminumbra_common/systems/FarmingSystem.h" //  MakePlantFromSpecies + SpeciesRegistry
 #include "luminumbra_common/systems/PhysicsSystem.h"
@@ -416,7 +417,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 if (c.kind == Luminumbra::Client::CreaturePlacement::Kind::WaterHole) {
                     // A DRINKING SPOT at the water so the wired thirst
                     // system has somewhere to steer creatures.
-                    const auto he = reg.create();
+                    const auto he = Luminumbra::simulation::CreateClientDressing(reg);
                     auto& htf = reg.emplace<Luminumbra::Components::TransformComponent>(he);
                     htf.position = c.position;
                     reg.emplace<Luminumbra::Components::WaterHoleComponent>(he).radius = 6.0f;
@@ -427,7 +428,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     static_cast<std::size_t>(c.species_index) >= roster.size())
                     continue; // defensive: the roster never changes mid-session
                 const auto& sp = roster[static_cast<std::size_t>(c.species_index)];
-                const auto e = reg.create();
+                const auto e = Luminumbra::simulation::CreateClientDressing(reg);
                 auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
                 tf.position = c.position; // settle onto ground (gy + 1.2)
                 tf.scale = Luminumbra::Vec3(c.build_scale.x, c.build_scale.y, c.build_scale.z);
@@ -604,7 +605,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                 auto mkCreature = [&](float ox, float oz, bool predator, float hunger) {
                     const float cx = anchor.x + ox, cz = anchor.z + oz;
                     const float cy = terr(cx, cz) + 1.5f; // capsule centre above ground
-                    const auto e = reg.create();
+                    const auto e = Luminumbra::simulation::CreateClientDressing(reg);
                     auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
                     tf.position = Luminumbra::Vec3(cx, cy, cz);
                     auto& cr = reg.emplace<Luminumbra::Components::CreatureComponent>(e);
@@ -709,7 +710,7 @@ static void ConsumeWorldDressing(ClientAppContext& g_app,
                     for (int ix = 0; ix < N; ++ix) {
                         const float cx = x0 + static_cast<float>(ix) * sp,
                                     cz = z0 + static_cast<float>(iz) * sp;
-                        const auto e = reg.create();
+                        const auto e = Luminumbra::simulation::CreateClientDressing(reg);
                         auto& tf = reg.emplace<Luminumbra::Components::TransformComponent>(e);
                         tf.position = Luminumbra::Vec3(cx, terr(cx, cz), cz);
                         auto& cb = reg.emplace<Luminumbra::Components::CombustibleComponent>(e);

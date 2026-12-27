@@ -56,8 +56,24 @@ TEST_F(RhiCompute, LuminanceGeometricMean) {
     EXPECT_NEAR(mean, 2.0f, 0.00001f);
     Capture("luminance.f32", &mean, sizeof(mean));
     ASSERT_TRUE(meter.history_valid());
-    meter.invalidate_history(HistoryReset::Resize);
-    EXPECT_TRUE(meter.history_valid());
+    const auto exposure = meter.history_state();
+    ASSERT_TRUE(exposure.key.has_value());
+    // Replace the bright texel with white. Keep the published mean of two and
+    // the pending reading of one across all three presentation changes.
+    glTextureSubImage2D(scene, 0, 1, 0, 1, 1, GL_RGBA, GL_FLOAT, pixels);
+    ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));
+    for (const auto reason :
+         {HistoryReset::Resize, HistoryReset::WindowModeChange, HistoryReset::RenderScaleChange}) {
+        SCOPED_TRACE(static_cast<int>(reason));
+        meter.invalidate_history(reason);
+        EXPECT_TRUE(meter.history_valid());
+        EXPECT_EQ(meter.history_state().key, exposure.key);
+        EXPECT_EQ(meter.history_state().last_reset, exposure.last_reset);
+    }
+    ASSERT_NO_FATAL_FAILURE(Consume(meter, &mean, sizeof(mean)));
+    EXPECT_NEAR(mean, 1.0f, 0.00001f);
+    ASSERT_TRUE(meter.history_valid());
+    EXPECT_NE(meter.history_state().key, exposure.key);
     ASSERT_TRUE(meter.execute(ctx, LUMINUMBRA_SOURCE_ROOT));
     meter.invalidate_history(HistoryReset::WorldSwap);
     EXPECT_FALSE(meter.history_valid());

@@ -20,6 +20,24 @@ luminumbra_pin_fp_determinism(steam_audio_reverb)
 # client build configuration, including Release and the QA client.
 include("${CMAKE_CURRENT_LIST_DIR}/luminumbra_client/sources.cmake")
 
+# Both the graphical host and the composed client take these objects directly.
+add_library(luminumbra_audio OBJECT ${CLIENT_AUDIO_SOURCES})
+target_include_directories(luminumbra_audio PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/luminumbra_client
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_link_libraries(luminumbra_audio PUBLIC
+    luminumbra_engine
+    luminumbra_reverb
+    luminumbra_steam_audio
+    miniaudio
+    nlohmann_json
+    glm
+    spdlog
+    ${CMAKE_DL_LIBS}
+)
+luminumbra_configure_first_party_target(luminumbra_audio)
+
 add_library(luminumbra_rhi_startup STATIC ${CLIENT_RHI_STARTUP_SOURCES})
 luminumbra_configure_first_party_target(luminumbra_rhi_startup)
 if(LUMINUMBRA_ENABLE_DILIGENT)
@@ -86,6 +104,7 @@ target_link_libraries(luminumbra_client_engine PUBLIC
     stb_headers
     PRIVATE
     luminumbra_rhi_startup
+    luminumbra_audio
     luminumbra_reverb
     luminumbra_steam_audio
     kit_texture
@@ -120,6 +139,7 @@ add_library(luminumbra_client STATIC
 )
 target_link_libraries(luminumbra_client PUBLIC
     luminumbra_client_engine
+    luminumbra_audio
     luminumbra_session_world
     luminumbra_common
 )
@@ -152,7 +172,11 @@ add_executable(luminumbra_engine_graphical
     ${CLIENT_ENGINE_OBJECTS}
     $<TARGET_OBJECTS:luminumbra_monocypher>
 )
-target_link_libraries(luminumbra_engine_graphical PRIVATE luminumbra_client_engine luminumbra_engine)
+target_link_libraries(luminumbra_engine_graphical PRIVATE
+    luminumbra_client_engine
+    luminumbra_audio
+    luminumbra_engine
+)
 luminumbra_deploy_steam_audio(luminumbra_engine_graphical)
 
 if(NOT LUMINUMBRA_ENGINE_ONLY)

@@ -605,7 +605,7 @@ void MiniaudioManager::FollowOutputDevice() {
 }
 
 // Without a usable file the mixer still runs: it is also the master limiter.
-std::unique_ptr<Audio::SoundMixer> MiniaudioManager::MakeSoundMixer() {
+std::unique_ptr<Audio::SoundMixer> MiniaudioManager::MakeSoundMixer(ma_vfs* vfs) {
     Audio::SoundMixerConfig config;
     const std::string path = m_rootPath + "data/audio/sound_events.json";
     if (Filesystem::ContentInput file(path); file.is_open()) {
@@ -625,8 +625,7 @@ std::unique_ptr<Audio::SoundMixer> MiniaudioManager::MakeSoundMixer() {
     } else {
         LUMINUMBRA_CORE_WARN("No world sound will play: {} is missing.", path);
     }
-    config.decoder = Audio::MakeSoundFileDecoder(
-        m_rootPath, Filesystem::capture_content_paths().active() ? &m_captureVfs : nullptr);
+    config.decoder = Audio::MakeSoundFileDecoder(m_rootPath, vfs);
     if (m_makeSpatializer)
         config.spatializer = m_makeSpatializer();
     config.seed = m_rng();
@@ -679,7 +678,7 @@ bool MiniaudioManager::InitEngine(EngineInitializer initialize_engine,
         capture_config.pResourceManagerVFS = &m_captureVfs;
     }
     if (master == MasterStage::On)
-        m_sounds = MakeSoundMixer();
+        m_sounds = MakeSoundMixer(capture_config.pResourceManagerVFS);
     ma_result result = initialize_engine(&capture_config, m_engine.get());
     if (result != MA_SUCCESS) {
         LUMINUMBRA_CORE_ERROR("Failed to initialize miniaudio engine.");
