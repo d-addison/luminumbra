@@ -38,6 +38,7 @@ PYTHON_TESTS = (
     "tools/gates/test_temporal_assembly.py",
     "tools/gates/test_shader_scenes.py",
     "tools/test_frozen_terrain_presets.py",
+    "tools/test_land_look_limits.py",
     "tools/roadmap/test_generate_roadmap.py",
     "test/tools/test_regenerate_region_fixtures.py",
     "tools/gates/test_diagnostic_rois.py",

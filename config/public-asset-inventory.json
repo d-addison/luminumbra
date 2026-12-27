@@ -64,6 +64,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 6069,
+      "license": "MIT",
+      "path": "data/common/atlas_biomes_verdant.json",
+      "sha256": "1d6eb2f19ae8ae8ff1460410973deb692ecc9e11472ded228c63c0d19b3abec4",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 430,
       "license": "MIT",
       "path": "data/common/atlas_content.json",
@@ -631,10 +638,10 @@
       "source": "Lora"
     },
     {
-      "bytes": 4609,
+      "bytes": 4660,
       "license": "MIT",
       "path": "data/locales/en-US.json",
-      "sha256": "eecb1229cc922da784d3e546666b428689f582e842ebc5d6cec89eb23d093a1e",
+      "sha256": "cffca1d5be3b12f6ac8af433d8af3328ce71adc0b7d1cdfa729de0a3e2d2e154",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -890,10 +897,10 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
-      "bytes": 26600,
+      "bytes": 26790,
       "license": "MIT",
       "path": "data/ui/game_theme.rcss",
-      "sha256": "93818b9cd97c0b0e7884b23ac0ffb1c938150788bd9cc65a0b2fa31fe252cce2",
+      "sha256": "16802702f035c4ecaa27cbcb0aa4edea168085b96f6ba842de01153d15c85c67",
       "source": "Luminumbra first-party runtime data"
     },
     {
@@ -1380,10 +1387,10 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 10649,
+      "bytes": 10843,
       "license": "MIT",
       "path": "test/fixtures/extraction/presets.json",
-      "sha256": "008aee9a3d089f3b6001e5c22aebf038d2e09a4fe446aa8e666062c4c42b28ac",
+      "sha256": "52d317df5323221700fd22d73afb0cb1d932f5f28c534987a67a11a19bf0c381",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -1891,10 +1898,31 @@
       "source": "Luminumbra test fixtures"
     },
     {
-      "bytes": 1121,
+      "bytes": 1372,
       "license": "MIT",
       "path": "test/fixtures/worldgen/digests.json",
-      "sha256": "7df9d9d303bb9a75c2f46f6eb6eac179f9f86f880f2e8b6d7fc17bd945cbaaf9",
+      "sha256": "2b9fb0b783ef49c5707fa754f29fa21a80b7f1f76d5fc3e7cc41e76afe595eb4",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 3135,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/experimental_ledger.json",
+      "sha256": "8b48287e115db162e8e219d2c1369c47993fdcea9c9d6437bea042afee81431a",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 1395,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/look_ledger.json",
+      "sha256": "7d1341d12880e163b4f758476fcf2c8173fd0b54835334a1d19da12530056a47",
+      "source": "Luminumbra test fixtures"
+    },
+    {
+      "bytes": 2668,
+      "license": "MIT",
+      "path": "test/fixtures/worldgen/look_limits.json",
+      "sha256": "9437e902c80c50ace91602fce31e75ea083bc9592929e2f225313d8f57b06794",
       "source": "Luminumbra test fixtures"
     },
     {
@@ -2108,6 +2136,13 @@
       "source": "Luminumbra authored worlds"
     },
     {
+      "bytes": 3121,
+      "license": "MIT",
+      "path": "worlds/atlas/presets/green_karst.json",
+      "sha256": "064042436e739e12a98ca85c20bbafc3a4fbd2fefcca46cbe35d6557dfaf10d3",
+      "source": "Luminumbra authored worlds"
+    },
+    {
       "bytes": 1844,
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains.json",
@@ -2119,6 +2154,13 @@
       "license": "MIT",
       "path": "worlds/atlas/presets/mountains_band_limited.json",
       "sha256": "3d965860d4164546e271bcf0915b3371a9357d6f18fa70eea83379c252898ed7",
+      "source": "Luminumbra authored worlds"
+    },
+    {
+      "bytes": 3101,
+      "license": "MIT",
+      "path": "worlds/atlas/presets/stepped_rivers.json",
+      "sha256": "381382ce6f8228c9eede274496266324a71339b8df12c9a8d5341bdadebe6649",
       "source": "Luminumbra authored worlds"
     },
     {

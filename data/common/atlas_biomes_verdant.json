@@ -1,0 +1,298 @@
+{
+  "schema": "luminumbra.biome_table.v1",
+  "description": "Verdant variant of the authored biome table for the tower and terrace landscapes: the same nine biomes in the same order, but with two climate ranges moved and the dry biomes on grass or soil instead of sand. Desert now needs humidity below -0.45 instead of -0.09, so it is rarer and drier; woodland now reaches down to humidity -0.16 instead of 0.045; desert is grass over soil and badlands have a soil filler. Every other range is as in the authored table.",
+  "blend_width_m": 16,
+  "biomes": [
+    {
+      "id": 0,
+      "name": "alpine",
+      "description": "Cold high ground: bare stone shoulders with thin soil, exposed peaks.",
+      "climate": {
+        "continentalness": [
+          -0.03,
+          1
+        ],
+        "erosion": [
+          -1,
+          0.08
+        ],
+        "temperature": [
+          -1,
+          -0.09
+        ]
+      },
+      "surface": {
+        "top": "Stone",
+        "filler": "Stone",
+        "depth": "Deepslate",
+        "underwater": "Stone"
+      },
+      "vegetation": {
+        "density": 0.05,
+        "scatter": [
+          "lichen"
+        ]
+      },
+      "reverb": {
+        "preset": "open_mountain",
+        "wet": 0.35
+      }
+    },
+    {
+      "id": 1,
+      "name": "desert",
+      "description": "Hot and dry lowlands: short grass over thin soil on scoured flats, sand only under water.",
+      "climate": {
+        "temperature": [
+          0.16,
+          1
+        ],
+        "humidity": [
+          -1,
+          -0.45
+        ]
+      },
+      "surface": {
+        "top": "Grass",
+        "filler": "Soil",
+        "depth": "Stone",
+        "underwater": "Sand"
+      },
+      "vegetation": {
+        "density": 0.02,
+        "scatter": [
+          "dry_shrub"
+        ]
+      },
+      "reverb": {
+        "preset": "open_arid",
+        "wet": 0.15
+      }
+    },
+    {
+      "id": 2,
+      "name": "wetland",
+      "description": "Warm, wet, low-lying basins: soft soil, muddy shallows.",
+      "climate": {
+        "continentalness": [
+          -1,
+          0.2
+        ],
+        "erosion": [
+          -0.07,
+          1
+        ],
+        "humidity": [
+          0.16,
+          1
+        ]
+      },
+      "surface": {
+        "top": "Grass",
+        "filler": "Soil",
+        "depth": "Soil",
+        "underwater": "Soil"
+      },
+      "vegetation": {
+        "density": 0.6,
+        "scatter": [
+          "reed",
+          "fern",
+          "moss"
+        ]
+      },
+      "reverb": {
+        "preset": "muffled_basin",
+        "wet": 0.45
+      }
+    },
+    {
+      "id": 3,
+      "name": "tundra",
+      "description": "Cold flats: frozen soil under thin grass, low relief.",
+      "climate": {
+        "temperature": [
+          -1,
+          -0.25
+        ]
+      },
+      "surface": {
+        "top": "Grass",
+        "filler": "Soil",
+        "depth": "Stone",
+        "underwater": "Soil"
+      },
+      "vegetation": {
+        "density": 0.1,
+        "scatter": [
+          "lichen",
+          "dwarf_shrub"
+        ]
+      },
+      "reverb": {
+        "preset": "open_cold",
+        "wet": 0.25
+      }
+    },
+    {
+      "id": 5,
+      "name": "badlands",
+      "climate": {
+        "erosion": [
+          -1,
+          -0.12
+        ],
+        "humidity": [
+          -1,
+          0.02
+        ]
+      },
+      "surface": {
+        "top": "Stone",
+        "filler": "Soil",
+        "depth": "Deepslate",
+        "underwater": "Sand"
+      },
+      "vegetation": {
+        "density": 0.06,
+        "scatter": [
+          "dry_shrub"
+        ]
+      },
+      "reverb": {
+        "preset": "open_arid",
+        "wet": 0.22
+      }
+    },
+    {
+      "id": 6,
+      "name": "highlands",
+      "climate": {
+        "peaks_valleys": [
+          0.37,
+          1
+        ],
+        "continentalness": [
+          0,
+          1
+        ]
+      },
+      "surface": {
+        "top": "Grass",
+        "filler": "Stone",
+        "depth": "Deepslate",
+        "underwater": "Stone"
+      },
+      "vegetation": {
+        "density": 0.23,
+        "scatter": [
+          "lichen",
+          "dwarf_shrub"
+        ]
+      },
+      "reverb": {
+        "preset": "open_mountain",
+        "wet": 0.32
+      }
+    },
+    {
+      "id": 7,
+      "name": "woodland",
+      "climate": {
+        "humidity": [
+          -0.16,
+          1
+        ]
+      },
+      "surface": {
+        "top": "Grass",
+        "filler": "Soil",
+        "depth": "Stone",
+        "underwater": "Soil"
+      },
+      "vegetation": {
+        "density": 0.84,
+        "scatter": [
+          "fern",
+          "moss",
+          "flower"
+        ]
+      },
+      "reverb": {
+        "preset": "muffled_basin",
+        "wet": 0.38
+      }
+    },
+    {
+      "id": 8,
+      "name": "strand",
+      "climate": {
+        "continentalness": [
+          -1,
+          -0.22
+        ]
+      },
+      "surface": {
+        "top": "Sand",
+        "filler": "Soil",
+        "depth": "Stone",
+        "underwater": "Sand"
+      },
+      "vegetation": {
+        "density": 0.14,
+        "scatter": [
+          "reed",
+          "grass_tuft"
+        ]
+      },
+      "reverb": {
+        "preset": "open_field",
+        "wet": 0.18
+      }
+    },
+    {
+      "id": 4,
+      "name": "plains",
+      "description": "Default temperate grassland: grass over soil over stone.",
+      "climate": {
+        "continentalness": [
+          -1.0,
+          1.0
+        ],
+        "erosion": [
+          -1.0,
+          1.0
+        ],
+        "peaks_valleys": [
+          -1.0,
+          1.0
+        ],
+        "temperature": [
+          -1.0,
+          1.0
+        ],
+        "humidity": [
+          -1.0,
+          1.0
+        ]
+      },
+      "surface": {
+        "top": "Grass",
+        "filler": "Soil",
+        "depth": "Stone",
+        "underwater": "Sand"
+      },
+      "vegetation": {
+        "density": 0.3,
+        "scatter": [
+          "grass_tuft",
+          "flower"
+        ]
+      },
+      "reverb": {
+        "preset": "open_field",
+        "wet": 0.2
+      }
+    }
+  ]
+}

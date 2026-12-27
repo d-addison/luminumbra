@@ -1340,6 +1340,15 @@ void RmlUiManager::ListWorldTypes(Rml::ElementDocument* document) {
         chip->SetClassNames(type.id == "default" ? "preset-chip selected" : "preset-chip");
         chip->SetAttribute("data-preset", type.id);
         chip->SetInnerRML(label);
+        if (type.experimental) {
+            // A small tag inside the chip, like the delete control of a player's own chip. Its
+            // English text is translated through the catalog (key world_creation.experimental).
+            if (auto tag = document->CreateElement("span")) {
+                tag->SetClassNames("preset-tag");
+                tag->SetInnerRML("Experimental");
+                chip->AppendChild(std::move(tag));
+            }
+        }
         row->AppendChild(std::move(chip));
         if (select)
             select->Add(label, type.id);

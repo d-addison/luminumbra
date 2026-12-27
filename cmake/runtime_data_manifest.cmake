@@ -14,6 +14,7 @@ set(LUMINUMBRA_RUNTIME_DATA_MANIFEST
     "common/albedo_calibration_reference.json"
     "common/archetypes/grovestrider.json"
     "common/atlas_biomes.json"
+    "common/atlas_biomes_verdant.json"
     "common/atlas_content.json"
     "common/biomes.json"
     "common/creatures/presentation.json"

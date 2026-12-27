@@ -600,7 +600,12 @@ nlohmann::json ResolveEffectivePreset(const nlohmann::json& preset, TerrainPrese
 }
 
 std::string CanonicalResolvedTerrainPresetJson(const nlohmann::json& preset) {
-    return ResolveEffectivePreset(preset).dump(-1, ' ', true);
+    auto resolved = ResolveEffectivePreset(preset);
+    // The "experimental" marker only says how the world-creation list presents a preset. It does
+    // not change one generated column, so marking or unmarking never changes a world's identity.
+    if (resolved.is_object())
+        resolved.erase("experimental");
+    return resolved.dump(-1, ' ', true);
 }
 
 std::string TerrainPresetContentHash(const nlohmann::json& preset) {
@@ -688,6 +693,11 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
     // param blocks for unrelated assertions and have never had to declare it.
     // Requiring it would be a new contract, which is a bigger change than this
     // guard is for. Validate before resolving, retaining the no-throw error path.
+    if (source.contains("experimental") && !source["experimental"].is_boolean()) {
+        result.errors.push_back("world preset experimental must be true or false: found " +
+                                source["experimental"].dump() + ": " + provenance);
+        return result;
+    }
     if (source.contains("schema_rev") && !source["schema_rev"].is_number_integer()) {
         result.errors.push_back("world preset schema_rev must be an integer: found " +
                                 source["schema_rev"].dump() + ": " + provenance);
@@ -996,7 +1006,12 @@ LoadTerrainPresetFromJson(const nlohmann::json& source,
     // Unknown-key audit over every consumed scope.
     WarnUnknownKeys(data,
                     "$",
-                    {"name", "description", "schema_rev", "realism_exempt", "generation_params"},
+                    {"name",
+                     "description",
+                     "schema_rev",
+                     "realism_exempt",
+                     "experimental",
+                     "generation_params"},
                     provenance,
                     result.warnings);
     // "knob_layer" is the semantic-knob layer the create-world UI writes alongside the resolved
