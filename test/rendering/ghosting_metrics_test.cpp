@@ -1,4 +1,5 @@
 #include "luminumbra_client/rendering/GhostingMetrics.h"
+#include "motion_capture.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -39,11 +40,27 @@ GhostingMetrics Measured(const Reference& truth, const Candidate& candidate) {
 }
 
 TEST(GhostingMetrics, ReferenceResolveMeetsEveryFixtureLimit) {
+    const auto root = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_MOTION_CAPTURE");
     for (const auto fixture : kFixtures) {
         const auto reference = Rasterize(MakeScript(fixture));
         const auto candidate = Resolve(reference);
         const auto metrics = Measured(reference, candidate);
         const auto limits = Limits(fixture);
+        if (root) {
+            const auto before = Resolve(reference, false);
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+                const auto& frame = reference[i];
+                const auto w = static_cast<unsigned>(frame.size.x);
+                const auto h = static_cast<unsigned>(frame.size.y);
+                const auto prefix = "cpu-" + std::string(fixture.name) + "-" + std::to_string(i);
+                std::vector<std::uint8_t> truth;
+                for (const auto& pixel : frame.pixels)
+                    truth.push_back(static_cast<std::uint8_t>(pixel.luma));
+                ASSERT_TRUE(SavePlane(*root, prefix + "-reference", w, h, truth));
+                ASSERT_TRUE(SavePlane(*root, prefix + "-before", w, h, before[i]));
+                ASSERT_TRUE(SavePlane(*root, prefix + "-after", w, h, candidate[i]));
+            }
+        }
         EXPECT_TRUE(metrics.within(limits))
             << fixture.name << " trail_px " << metrics.trail_px << " limit " << limits.trail_px
             << " max_error " << metrics.max_error << " limit " << limits.max_error;

@@ -472,6 +472,7 @@ set(CLIENT_RHI_VULKAN_SOURCES
 
 # Shared client main body.
 set(CLIENT_APP_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/app/ListeningTour.h
     ${CMAKE_CURRENT_LIST_DIR}/main_client.cpp
 )
 

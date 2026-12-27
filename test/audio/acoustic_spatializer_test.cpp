@@ -3,6 +3,7 @@
 
 #include "AcousticSpatializer.h"
 #include "acoustic_test_world.h"
+#include "luminumbra_common/core/Environment.h"
 
 #include <gtest/gtest.h>
 
@@ -18,7 +19,28 @@
 #include <thread>
 #include <vector>
 
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__clang__)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define LUMINUMBRA_SANITIZED_AUDIO
+#endif
+#endif
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+// The debugger observes the real DLL's heap and lock calls on the calling
+// thread. A window ends before scene updates or any reporting takes place.
+extern "C" __declspec(dllexport) __declspec(noinline) void AudioProbeWindow(unsigned phase) {
+    static std::atomic<unsigned> observed;
+    observed.store(phase, std::memory_order_relaxed);
+}
+#endif
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) &&       \
+    !defined(LUMINUMBRA_SANITIZED_AUDIO)
 #define LUMINUMBRA_AUDIO_PROBE 1
 #include <dlfcn.h>
 #include <pthread.h>
@@ -39,7 +61,33 @@ std::atomic<int>& Locks() {
     static constinit std::atomic<int> count{0};
     return count;
 }
-void CountAllocation() {
+struct InitCalls {
+    std::array<std::size_t, 262144> sizes{};
+    std::size_t used = 0;
+};
+InitCalls*& Initializing() {
+    static constinit thread_local InitCalls* calls = nullptr;
+    return calls;
+}
+struct InitObserver {
+    explicit InitObserver(InitCalls* calls) {
+        Initializing() = calls;
+    }
+    InitObserver(const InitObserver&) = delete;
+    InitObserver& operator=(const InitObserver&) = delete;
+    ~InitObserver() {
+        Stop();
+    }
+    void Stop() const {
+        Initializing() = nullptr;
+    }
+};
+void CountAllocation(std::size_t bytes) {
+    if (auto* init = Initializing()) {
+        if (init->used < init->sizes.size())
+            init->sizes[init->used] = bytes;
+        ++init->used;
+    }
     if (Probing())
         Allocations().fetch_add(1);
 }
@@ -57,33 +105,33 @@ void* __libc_memalign(std::size_t, std::size_t);
 void __libc_free(void*);
 
 void* malloc(std::size_t size) {
-    CountAllocation();
+    CountAllocation(size);
     return __libc_malloc(size);
 }
 void* calloc(std::size_t count, std::size_t size) {
-    CountAllocation();
+    CountAllocation(count * size);
     return __libc_calloc(count, size);
 }
 void* realloc(void* old, std::size_t size) {
-    CountAllocation();
+    CountAllocation(size);
     return __libc_realloc(old, size);
 }
 void* aligned_alloc(std::size_t alignment, std::size_t size) {
-    CountAllocation();
+    CountAllocation(size);
     return __libc_memalign(alignment, size);
 }
 void* memalign(std::size_t alignment, std::size_t size) {
-    CountAllocation();
+    CountAllocation(size);
     return __libc_memalign(alignment, size);
 }
 int posix_memalign(void** out, std::size_t alignment, std::size_t size) {
-    CountAllocation();
+    CountAllocation(size);
     *out = __libc_memalign(alignment, size);
     return *out ? 0 : 12;
 }
 void free(void* pointer) {
-    if (pointer)
-        CountAllocation();
+    if (pointer && Probing())
+        Allocations().fetch_add(1);
     __libc_free(pointer);
 }
 int pthread_mutex_lock(pthread_mutex_t* mutex) {
@@ -140,9 +188,19 @@ private:
     std::uint32_t state_ = 0x2433u;
 };
 
+// A qualification run names the exact staged file whose hash it records. Every filter in this
+// program is loaded from it, never from the build's copy beside the release.
+const std::string& HrtfPath() {
+    static const std::string path = [] {
+        const auto staged = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_ACOUSTICS_HRTF");
+        return staged ? *staged : std::string(LUMINUMBRA_TEST_HRTF);
+    }();
+    return path;
+}
+
 AcousticSpatializerConfig Offline() {
     AcousticSpatializerConfig config;
-    config.steam.hrtf = LUMINUMBRA_TEST_HRTF;
+    config.steam.hrtf = HrtfPath();
     config.threaded = false;
     return config;
 }
@@ -530,19 +588,65 @@ void RenderCrowd(Rig& rig, int b, const Block& in, StereoMix out) {
     rig.spatializer.EndBlock(out);
 }
 
+// The one window in which allocations and locks on this thread are observed. The audio blocks
+// and the deliberate control both run through it, so the control proves that this window can fail.
+template<typename Work>
+void Observed([[maybe_unused]] unsigned phase, Work&& work) {
+#ifdef LUMINUMBRA_AUDIO_PROBE
+    struct Window {
+        Window() {
+            Probing() = true;
+        }
+        ~Window() {
+            Probing() = false;
+        }
+    } window;
+    work();
+#elif defined(_WIN32)
+    AudioProbeWindow(phase);
+    work();
+    AudioProbeWindow(0);
+#else
+    work();
+#endif
+}
+
 // Sixty seconds of 64 moving voices, with new reverb arriving meanwhile.
 TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
     BlockWorld world;
     world.Set({{0, 1, 0}, {30, 9, 30}});
+#if defined(LUMINUMBRA_AUDIO_PROBE)
+    auto init = std::make_unique<InitCalls>();
+    // Declared after the record, so the pointer is cleared before the record is freed, also when
+    // construction or settling throws.
+    const InitObserver observing(init.get());
+#elif defined(_WIN32)
+    AudioProbeWindow(1);
+#endif
     Rig rig(&world);
     rig.block.listener.position = {14.5f, 2.5f, 14.5f};
     rig.Settle({8.5f, 2.5f, 8.5f});
+#if defined(LUMINUMBRA_AUDIO_PROBE)
+    observing.Stop();
+    ASSERT_LE(init->used, init->sizes.size());
+    ASSERT_GT(init->used, 0u);
+    std::cout << "init_bytes";
+    for (std::size_t i = 0; i < init->used; ++i)
+        std::cout << ' ' << init->sizes[i];
+    std::cout << '\n';
+#elif defined(_WIN32)
+    AudioProbeWindow(0);
+#endif
+#if defined(LUMINUMBRA_HAS_STEAM_AUDIO)
+    ASSERT_TRUE(rig.spatializer.head_filters());
+#endif
     Noise noise;
     Block in;
     std::ranges::generate(in, [&] { return noise(); });
     std::vector<double> spent;
     spent.reserve(6'000);
     bool finite = true;
+    double energy = 0;
     for (int b = 0; b < 6'000; ++b) {
         const float t = static_cast<float>(b) * 0.01f;
         if (b % 1'500 == 1'499) {
@@ -554,35 +658,46 @@ TEST(AcousticSpatializer, AudioThreadNeitherAllocatesNorLocks) {
         Block left{};
         Block right{};
         const auto start = std::chrono::steady_clock::now();
-#ifdef LUMINUMBRA_AUDIO_PROBE
-        Probing() = true;
-#endif
-        RenderCrowd(rig, b, in, {left, right});
-#ifdef LUMINUMBRA_AUDIO_PROBE
-        Probing() = false;
-#endif
+        Observed(2, [&] { RenderCrowd(rig, b, in, {left, right}); });
         const std::chrono::duration<double, std::micro> took =
             std::chrono::steady_clock::now() - start;
         spent.push_back(took.count());
-        finite = finite && std::isfinite(Energy(left) + Energy(right));
+        energy += Energy(left) + Energy(right);
+        finite = finite && std::isfinite(energy);
     }
     std::ranges::sort(spent);
     std::cout << "[ measured ] 64 voices and reverb per 480 frames: median " << spent[3'000]
               << " us, p99 " << spent[5'940] << " us, max " << spent.back() << " us\n";
     EXPECT_TRUE(finite);
+    EXPECT_GT(energy, 0);
+    std::cout << "audio_frames " << spent.size() * kMixBlockFrames << '\n';
 #ifdef LUMINUMBRA_AUDIO_PROBE
+    std::cout << "probe_window 2 " << Allocations().load() << ' ' << Locks().load() << '\n';
     EXPECT_EQ(Allocations().exchange(0), 0);
     EXPECT_EQ(Locks().exchange(0), 0);
-    // The probe itself must be able to fail.
-    Probing() = true;
-    void* volatile block = std::malloc(16);
-    std::free(block);
-    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&mutex);
-    pthread_mutex_unlock(&mutex);
-    Probing() = false;
+    // The probe itself must be able to fail, in the same window the blocks run through.
+    Observed(3, [] {
+        void* volatile block = std::malloc(16);
+        std::free(block);
+        pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&mutex);
+        pthread_mutex_unlock(&mutex);
+    });
+    std::cout << "probe_window 3 " << Allocations().load() << ' ' << Locks().load() << '\n';
     EXPECT_EQ(Allocations().exchange(0), 2);
     EXPECT_EQ(Locks().exchange(0), 1);
+#elif defined(_WIN32)
+    CRITICAL_SECTION mutex;
+    InitializeCriticalSection(&mutex);
+    void* volatile block = nullptr;
+    Observed(3, [&] {
+        block = HeapAlloc(GetProcessHeap(), 0, 16);
+        EnterCriticalSection(&mutex);
+        LeaveCriticalSection(&mutex);
+    });
+    DeleteCriticalSection(&mutex);
+    ASSERT_NE(block, nullptr);
+    EXPECT_TRUE(HeapFree(GetProcessHeap(), 0, block));
 #endif
 }
 
@@ -625,6 +740,7 @@ float TimeDifference(const Stereo& audio) {
 TEST(AcousticSpatializerHead, FiltersLoad) {
     Rig rig;
     EXPECT_TRUE(rig.spatializer.head_filters());
+    std::cout << "acoustics_hrtf " << HrtfPath() << '\n';
 }
 
 TEST(AcousticSpatializerHead, EarsHearDirectionInTimeAndLevel) {
@@ -722,7 +838,7 @@ TEST(AcousticSpatializerHead, RoomsDecayAsTheirSizeAndWallsSay) {
         AcousticGridBuilder builder;
         const auto grid = builder.Update(listener.position, world, AcousticGrid::kBricks);
         SteamAudioConfig config;
-        config.hrtf = LUMINUMBRA_TEST_HRTF;
+        config.hrtf = HrtfPath();
         const auto steam = SteamAudioBackend::Create(config);
         ASSERT_TRUE(steam);
         steam->Trace(*grid, surfaces, listener.position);

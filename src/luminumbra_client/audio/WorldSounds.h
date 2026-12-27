@@ -85,10 +85,14 @@ private:
 
 // True when the sound engine has the event and now decides about it. An older recording
 // of the same thing must then stay silent, also while the event awaits its recording.
+// The engine may still decline a known event (too soon after the last one, a repeated id, out
+// of range): `started`, when given, receives the handle of the sound that began, or an empty
+// handle when none did.
 bool SendWorldSound(SoundMixer* sounds,
                     const Materials::PhysicalMaterialRegistry* materials,
                     const WorldSound& sound,
-                    SoundGaps& gaps);
+                    SoundGaps& gaps,
+                    SoundHandle* started = nullptr);
 
 [[nodiscard]] bool HasEvents(const SoundMixer* sounds,
                              std::initializer_list<std::string_view> names);

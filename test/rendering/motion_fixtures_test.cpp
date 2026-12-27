@@ -1,4 +1,5 @@
 #include "luminumbra_client/rendering/MotionFixtures.h"
+#include "motion_capture.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <string>
 
@@ -48,6 +50,28 @@ std::string Fingerprint(const Script& script) {
     return out.str();
 }
 
+// FNV-1a over the clean luma bytes of one reference plane, as saved for replay.
+std::string PlaneHash(const ReferenceFrame& frame) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const auto& pixel : frame.pixels) {
+        hash ^= static_cast<std::uint8_t>(pixel.luma);
+        hash *= 1099511628211ULL;
+    }
+    std::ostringstream out;
+    out << std::hex << std::setfill('0') << std::setw(16) << hash;
+    return out.str();
+}
+
+// The replay of a capture compares every saved reference plane with these, so an image
+// substituted for a plane, repeated or exchanged between frames cannot qualify.
+void PrintPlanes(std::string_view name, const Script& script) {
+    const auto frames = Rasterize(script);
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        std::cout << "motion_plane " << name << ' ' << i << ' ' << frames[i].size.x << ' '
+                  << frames[i].size.y << ' ' << PlaneHash(frames[i]) << '\n';
+    }
+}
+
 TEST(MotionFixtures, RepeatedGenerationMatchesCommittedReference) {
     const auto manifest = nlohmann::json::parse(
         std::ifstream(LUMINUMBRA_SOURCE_ROOT "/test/rendering/fixtures/motion_reference.json"));
@@ -58,6 +82,12 @@ TEST(MotionFixtures, RepeatedGenerationMatchesCommittedReference) {
         EXPECT_EQ(hash, Fingerprint(MakeScript(fixture)));
         EXPECT_EQ(hash, records.at(fixture.name).at("fnv1a64").get<std::string>())
             << fixture.name << " " << hash;
+    }
+    if (Luminumbra::Core::ReadEnvironment("LUMINUMBRA_MOTION_CAPTURE")) {
+        for (const auto fixture : kFixtures) {
+            PrintPlanes(fixture.name, MakeScript(fixture));
+        }
+        PrintPlanes(kWorldChange.name, MakeWorldChangeScript());
     }
 }
 

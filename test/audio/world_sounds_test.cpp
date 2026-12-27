@@ -268,6 +268,33 @@ TEST(WorldSounds, AContactPlaysOnceAndARejectedOneFades) {
     EXPECT_TRUE(Heard(mixer).empty());
 }
 
+TEST(WorldSounds, TheEngineDecliningAKnownEventIsReportedToTheCaller) {
+    auto mixer = Mixer({}, {"slide_start", "footstep_stone"});
+    SoundGaps gaps;
+    auto event = Event(body::BodySoundKind::ActionStart);
+    event.action = body::BodySoundAction::Slide;
+    SoundHandle first;
+    SoundHandle again;
+    const WorldSound* sent = nullptr;
+    const auto sounds = BodyEventSounds(event, {"stone"}, kAt);
+    for (const auto& sound : sounds) {
+        if (!first && sound.event_id != 0 &&
+            SendWorldSound(&mixer, &Materials(), sound, gaps, &first))
+            sent = &sound;
+    }
+    ASSERT_TRUE(sent);
+    ASSERT_TRUE(first);
+    // The same event id again is known and answered true, and nothing starts.
+    ASSERT_TRUE(SendWorldSound(&mixer, &Materials(), *sent, gaps, &again));
+    EXPECT_FALSE(again);
+    EXPECT_EQ(mixer.Counters().duplicate, 1u);
+    // An unknown event leaves the handle empty even when it held one.
+    again = first;
+    EXPECT_FALSE(SendWorldSound(
+        &mixer, &Materials(), {.event = "no_such_event", .material = {}}, gaps, &again));
+    EXPECT_FALSE(again);
+}
+
 TEST(WorldSounds, MotionLastsOnlyWhileTheBodyDoesIt) {
     BodyMotionSounds motion;
     auto state = Standing();

@@ -142,6 +142,8 @@ int RunSessionHost(const ServerCliOptions& options) {
     runner.DrainAutosave(last);
     const auto status = runner.SessionStatus();
     const auto players = runner.Avatars().size();
+    // Empty when the world holds no plants, so a run can show that plant work was present.
+    const auto plant_hash = runner.Session()->ComputePlantSubHash();
     const auto shutdown = runner.Shutdown();
     if (last.region_fault || shutdown.fault_message) {
         LUMINUMBRA_CORE_ERROR("session host stopped by a region scheduler fault: {}",
@@ -159,6 +161,7 @@ int RunSessionHost(const ServerCliOptions& options) {
                     {"last_refusal", Net::DescribeSessionJoinRefusal(status.last_refusal)},
                     {"slowest_tick_ms", slowest_ms},
                     {"checkpoints", checkpoints},
+                    {"plant_hash", plant_hash},
                     {"hashes", TraceJson(trace)}});
     return shutdown.save_failed || !written ? 1 : 0;
 }

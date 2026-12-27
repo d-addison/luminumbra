@@ -187,6 +187,8 @@ function(luminumbra_enable_coverage TARGET_NAME)
   endif()
 endfunction()
 
+# NO_ADDRESS_SANITIZER leaves the address sanitizer out of a target that carries another
+# sanitizer of its own: the two runtimes cannot share a process.
 function(luminumbra_configure_first_party_target TARGET_NAME)
   if(NOT TARGET ${TARGET_NAME})
     return()
@@ -212,7 +214,7 @@ function(luminumbra_configure_first_party_target TARGET_NAME)
 
   luminumbra_enable_frame_pointers(${TARGET_NAME})
 
-  if(LUMINUMBRA_ENABLE_ASAN)
+  if(LUMINUMBRA_ENABLE_ASAN AND NOT "NO_ADDRESS_SANITIZER" IN_LIST ARGN)
     get_target_property(_lea_type ${TARGET_NAME} TYPE)
     if(_lea_type STREQUAL "STATIC_LIBRARY" OR
        _lea_type STREQUAL "SHARED_LIBRARY")
@@ -539,6 +541,15 @@ if(ENABLE_BINARY_RELEASES)
   target_compile_definitions(luminumbra_session_world PRIVATE LUMINUMBRA_PACKAGED_RUNTIME)
   install(TARGETS luminumbra_client_app luminumbra_server_app luminumbra_directory
           RUNTIME DESTINATION bin)
+  if(TARGET luminumbra_phonon)
+    install(FILES "$<TARGET_FILE:luminumbra_phonon>" DESTINATION bin)
+    install(FILES "${LUMINUMBRA_STEAM_AUDIO_ROOT}/hrtf/sadie_ii_d1_48k.sofa"
+            DESTINATION bin/steam-audio)
+    install(DIRECTORY "${LUMINUMBRA_STEAM_AUDIO_ROOT}/notices" DESTINATION bin/steam-audio)
+    if(NOT WIN32)
+      set_property(TARGET luminumbra_client_app APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    endif()
+  endif()
   # A packaged client refuses Vulkan without its compiled shaders.
   if(LUMINUMBRA_ENABLE_DILIGENT)
     install(FILES "${LUMINUMBRA_VULKAN_MODULES}" DESTINATION bin)

@@ -1,9 +1,11 @@
 #include "luminumbra_client/rendering/MotionVectors.h"
 #include "luminumbra_client/rendering/RenderHistory.h"
+#include "luminumbra_common/core/Environment.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <fstream>
 #include <optional>
 
@@ -58,6 +60,12 @@ TEST(MotionVectors, SchemaRequiresTheCompleteWrapperDescriptor) {
           {"transparency_composition", {"opaque", "fully_composited"}},
           {"disocclusion", {"correspondence", "reject_history"}}}}};
     ASSERT_TRUE(ValidDescriptor(schema, descriptor));
+    if (const auto root = Luminumbra::Core::ReadEnvironment("LUMINUMBRA_MOTION_CAPTURE")) {
+        std::ofstream stream(std::filesystem::path(*root) / "inputs.json");
+        stream << descriptor << '\n';
+        stream.close();
+        ASSERT_TRUE(stream.good());
+    }
     auto wrong = descriptor;
     wrong["jitter"]["in_vectors"] = true;
     EXPECT_FALSE(ValidDescriptor(schema, wrong));

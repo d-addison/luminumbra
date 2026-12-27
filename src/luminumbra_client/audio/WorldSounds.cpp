@@ -156,7 +156,10 @@ std::vector<std::string> SoundGaps::TakeNew() {
 bool SendWorldSound(SoundMixer* sounds,
                     const Materials::PhysicalMaterialRegistry* materials,
                     const WorldSound& sound,
-                    SoundGaps& gaps) {
+                    SoundGaps& gaps,
+                    SoundHandle* started) {
+    if (started)
+        *started = {};
     SoundRequest request{.state = sound.state, .event_id = sound.event_id};
     const bool log = sounds && !sounds->Library().Events().empty();
     if (sound.contact == SurfaceContact::None) {
@@ -188,10 +191,10 @@ bool SendWorldSound(SoundMixer* sounds,
         gaps.AwaitingRecording(event.name);
         return true;
     }
-    if (sound.sustain != 0)
-        sounds->Sustain(sound.sustain, request);
-    else
-        sounds->Play(request);
+    const SoundHandle handle =
+        sound.sustain != 0 ? sounds->Sustain(sound.sustain, request) : sounds->Play(request);
+    if (started)
+        *started = handle;
     return true;
 }
 

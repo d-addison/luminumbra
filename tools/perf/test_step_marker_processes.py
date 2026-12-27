@@ -237,6 +237,30 @@ class MarkerReporting(unittest.TestCase):
         self.assertEqual(document["processes"][0]["steps"]["marker_lines_refused"], 1)
         self.assertIn("1 refused, 1 kept", report.render_text(document))
 
+    def test_recorded_children_never_see_the_users_data_folders(self):
+        user = self.work / "real-user"
+        names = ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA", "APPDATA")
+        seen = []
+
+        def start(name, argv, env, cwd, log, profiled):
+            seen.append({key: env[key] for key in names})
+            return runner.Child(name, argv, mock.Mock(), 0, log, profiled,
+                                target_pid=4242, returncode=0)
+
+        out = self.work / "out"
+        with mock.patch.dict(os.environ, {key: str(user) for key in names}), \
+                mock.patch.object(record, "runner") as processes:
+            processes.start.side_effect = start
+            processes.read_artifact.return_value = None
+            processes.usage_dict.return_value = None
+            record.record("selftest-planted", out_dir=out, binaries={"planted": WRITER},
+                          source=REPO, overrides={}, perf_path=None, keep_raw=False,
+                          build_type=None, compiler=None, profile=False)
+        child, = seen
+        for key in names:
+            self.assertTrue(Path(child[key]).is_relative_to(out), key)
+        self.assertFalse(user.exists())
+
     def test_comparison_retains_counts_and_warns_only_for_affected_build(self):
         clean = self.imported(GOOD + "\n")
         partial = self.imported(GOOD + "\nbad\n")
