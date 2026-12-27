@@ -1031,7 +1031,8 @@ public:
         bool operator==(const FoliageIndexWork&) const = default;
     };
     [[nodiscard]] FoliageIndexWork GetFoliageIndexWork() const;
-    [[nodiscard]] bool SameFoliageIndexes(const GameSession& other) const;
+    [[nodiscard]] bool SameFoliageIndexes(const GameSession& other,
+                                          std::string* mismatch = nullptr) const;
     // Defined only in the test seam, like the partial authority profile constructor.
     void RebuildFoliageEachTickForTesting();
     // Lifetime terrain height/material query pairs; derived cache work, never hashed or saved.
