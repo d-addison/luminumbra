@@ -16,6 +16,9 @@
 
 namespace Luminumbra::world {
 
+// The pause after any action of a player, answered or refused. Making and mending take longer.
+inline constexpr std::uint64_t kSessionActionTicks = 6;
+
 enum class SessionActionKind : std::uint8_t {
     Dig = 1,
     Fill = 2,

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -92,6 +93,10 @@ public:
     // the caller still owns the item and must place or queue it.
     // Ticks the player is busy after a Make or Repair that was answered Done.
     [[nodiscard]] std::uint32_t WorkTicks(const PackRequest& request) const;
+    // The tick a player is free again after a Make or Repair that was answered Done at `tick`:
+    // the table's time, and never less than the pause of any action. The one place for the rule;
+    // SessionActions keeps it as the player's ready tick, a player alone as its busy tick.
+    [[nodiscard]] std::uint64_t WorkEnd(const PackRequest& request, std::uint64_t tick) const;
     // A job of the hands that a tool of this action in the pack does faster: the tool in the best
     // condition wears once and the answer is how many ticks the job takes. Empty, and nothing
     // wears, when the pack holds no such tool. Call it after the job succeeded.
@@ -121,6 +126,9 @@ private:
     std::deque<PendingPack> m_pending;
     std::vector<BodyPack> m_packs;
     GameSession* m_session = nullptr; // while its world is open
+    // Alone in a world nothing else keeps a player's ready tick: body id -> the tick it is free
+    // again. Not saved: a loaded world starts with free hands.
+    std::map<std::uint64_t, std::uint64_t> m_busy_until;
 };
 
 } // namespace Luminumbra::world

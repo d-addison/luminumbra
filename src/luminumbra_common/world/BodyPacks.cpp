@@ -198,6 +198,8 @@ std::string_view PackRefusalText(Result result) {
             return "That is made at a fire";
         case Result::Whole:
             return "That needs no repair";
+        case Result::TooSoon:
+            return "You are still busy";
         default:
             return "That does not work here";
     }
@@ -398,6 +400,10 @@ std::uint32_t BodyPacks::WorkTicks(const PackRequest& request) const {
     return request.act == PackAct::Make && recipe ? recipe->ticks : 0;
 }
 
+std::uint64_t BodyPacks::WorkEnd(const PackRequest& request, std::uint64_t tick) const {
+    return tick + (std::max)(std::uint64_t{WorkTicks(request)}, kSessionActionTicks);
+}
+
 std::optional<std::uint32_t>
 BodyPacks::WearTool(const body::BodyKey& key, std::string_view action, std::uint32_t hand_ticks) {
     const auto* items = m_session ? m_session->Items() : nullptr;
@@ -588,7 +594,9 @@ SessionModule BodyPacks::Module() {
         return true;
     };
     module.stop = [](void* state, GameSession&) noexcept {
-        static_cast<BodyPacks*>(state)->m_session = nullptr;
+        auto& own = *static_cast<BodyPacks*>(state);
+        own.m_session = nullptr;
+        own.m_busy_until.clear();
     };
     // The component holds all state, and a checkpoint already carries that.
     module.checkpoint = SessionModuleState{.version = 1,
@@ -635,14 +643,20 @@ SessionModule BodyPacks::Module() {
             return static_cast<std::uint32_t>(std::get<float>(call.arguments[i]));
         };
         const auto act = std::ranges::find(kActNames, std::get<std::string>(call.arguments[0]));
-        const auto result = own.Use(people.front(),
-                                    {static_cast<PackAct>(std::distance(kActNames.begin(), act)),
-                                     whole(1),
-                                     whole(2),
-                                     whole(3)},
-                                    call.tick);
+        const PackRequest request{static_cast<PackAct>(std::distance(kActNames.begin(), act)),
+                                  whole(1),
+                                  whole(2),
+                                  whole(3)};
+        // Making and mending keep a player busy as they do in a shared world (WorkEnd).
+        const bool works = request.act == PackAct::Make || request.act == PackAct::Repair;
+        const auto busy = own.m_busy_until.find(people.front().id);
+        if (works && busy != own.m_busy_until.end() && call.tick < busy->second)
+            return {Commands::Status::Failed, std::string(PackRefusalText(Result::TooSoon))};
+        const auto result = own.Use(people.front(), request, call.tick);
         if (result != Result::Done)
             return {Commands::Status::Failed, std::string(PackRefusalText(result))};
+        if (works)
+            own.m_busy_until[people.front().id] = own.WorkEnd(request, call.tick);
         return {Commands::Status::Ok, "Pack"};
     };
     module.commands = {use};

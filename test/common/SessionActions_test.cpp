@@ -26,6 +26,10 @@
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <initializer_list>
+#include <utility>
+
 namespace {
 namespace Support = Luminumbra::TestSupport;
 namespace Comp = ::Luminumbra::Components;
@@ -624,24 +628,25 @@ TEST_F(SessionActionsTest, APlayerThatLeavesPutsItsItemsDown) {
 
 // The numbers are sent and saved, so each deed keeps its own.
 TEST(SessionActionKinds, EveryNumberFromDiggingToThePackIsKnown) {
-    EXPECT_FALSE(KnownSessionAction(0));
-    for (std::uint8_t kind = 1; kind <= 23; ++kind)
-        EXPECT_TRUE(KnownSessionAction(kind)) << int{kind};
-    EXPECT_FALSE(KnownSessionAction(24));
-    for (std::uint8_t kind = 25; kind <= 31; ++kind)
-        EXPECT_FALSE(KnownSessionAction(kind)) << int{kind} << " is for other deeds";
-    EXPECT_TRUE(KnownSessionAction(32));
-    EXPECT_TRUE(KnownSessionAction(33));
-    EXPECT_FALSE(KnownSessionAction(34));
+    // Each number of the wire, by the table. A branch that adds a deed adds its numbers here.
+    const auto in = [](int number, std::initializer_list<std::pair<int, int>> spans) {
+        return std::ranges::any_of(
+            spans, [&](const auto& span) { return number >= span.first && number <= span.second; });
+    };
+    for (int number = 0; number <= 255; ++number)
+        EXPECT_EQ(KnownSessionAction(static_cast<std::uint8_t>(number)),
+                  in(number, {{1, 23}, {32, 33}}))
+            << number;
     EXPECT_EQ(static_cast<int>(Kind::MakeItem), 32);
     EXPECT_EQ(static_cast<int>(Kind::RepairItem), 33);
     EXPECT_EQ(static_cast<int>(Result::Missing), 30);
     EXPECT_EQ(static_cast<int>(Result::NeedsTool), 31);
     EXPECT_EQ(static_cast<int>(Result::NeedsFire), 32);
     EXPECT_EQ(static_cast<int>(Result::Whole), 33);
-    EXPECT_TRUE(KnownSessionResult(33));
-    EXPECT_FALSE(KnownSessionResult(34));
-    EXPECT_FALSE(KnownSessionResult(19)) << "the numbers between are for other deeds";
+    for (int number = 0; number <= 255; ++number)
+        EXPECT_EQ(KnownSessionResult(static_cast<std::uint8_t>(number)),
+                  in(number, {{0, 18}, {30, 33}}))
+            << number;
     EXPECT_EQ(static_cast<int>(Kind::TendFire), 11);
     EXPECT_EQ(static_cast<int>(Kind::Eat), 12);
     EXPECT_EQ(static_cast<int>(Kind::OpenContainer), 13);

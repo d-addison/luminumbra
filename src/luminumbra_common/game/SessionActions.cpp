@@ -44,7 +44,7 @@ constexpr float kItemRadius = 1.0f;
 constexpr float kHandHeight = 1.4f; // a throw starts here
 constexpr float kBodyHeight = 1.8f;
 constexpr float kBodyRadius = 0.5f;
-constexpr std::uint64_t kActionTicks = 6;
+constexpr std::uint64_t kActionTicks = kSessionActionTicks;
 constexpr std::uint16_t kMaxCount = 999;
 
 using SessionBytes::Get;
@@ -424,8 +424,7 @@ struct Actor {
         const auto request = PackRequestOf(act, action.subject);
         const auto result = packs->Use(self.body, request, tick);
         if (result == Result::Done)
-            player.ready_tick =
-                tick + (std::max)(std::uint64_t{packs->WorkTicks(request)}, kActionTicks);
+            player.ready_tick = packs->WorkEnd(request, tick);
         return result;
     }
 

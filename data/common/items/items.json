@@ -246,6 +246,16 @@
       "fallback": "log"
     },
     {
+      "id": "stalk",
+      "mass_g": 60,
+      "volume_ml": 400,
+      "despawn_after": 18000,
+      "payload": 0,
+      "sound": "grass",
+      "fallback": "greens",
+      "stack": 10
+    },
+    {
       "id": "stick",
       "mass_g": 300,
       "volume_ml": 500,

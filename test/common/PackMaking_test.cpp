@@ -176,13 +176,24 @@ TEST(PackMaking, ARecipeOfTheFireNeedsOneWithinReach) {
     EXPECT_EQ(Counts(store), (Made{{"knife", 1}, {"digging_stick", 1}}));
 }
 
-TEST(PackMaking, MadeFoodAndToolsStartNew) {
+TEST(PackMaking, AMadeToolStartsWholeAndFoodStartsItsClock) {
+    const auto* torch = Shipped()->FindByContainerId("torch");
+    const auto* fish = Shipped()->FindByContainerId("dried_fish");
+    ASSERT_NE(torch, nullptr);
+    ASSERT_NE(fish, nullptr);
+    EXPECT_EQ(torch->NewState(900).made_tick, 0u) << "a tool does not age";
+    EXPECT_EQ(fish->NewState(900).made_tick, 900u);
+    EXPECT_EQ(fish->NewState(900).condition, 100);
+
     auto store = Pack();
     Put(store, 0, "stick", 1);
     Put(store, 1, "fibre", 2);
     ASSERT_EQ(luminumbra::game::Make(*Shipped(), Recipe("make-torch"), false, 900, store),
               MakeRefusal::None);
     EXPECT_EQ(ConditionOf(store, "torch"), 100);
+    for (const auto& stack : store.slots)
+        if (stack.item_id == "torch")
+            EXPECT_EQ(stack.state.made_tick, 0u);
 }
 
 TEST(PackRepair, ARepairGivesBackPointsAndUsesOneUnitOfItsMaterial) {
@@ -230,7 +241,7 @@ TEST(PackMaking, TheBestToolOfAJobIsUsedFirst) {
     EXPECT_FALSE(luminumbra::game::FindTool(*Shipped(), store, "chop").has_value());
 }
 
-TEST(DriedFood, ItKeepsLongerThanCookedFoodAndThenSpoils) {
+TEST(DriedFood, ItKeepsLongerThanFreshFoodAndThenSpoils) {
     const auto& items = *Shipped();
     const auto* dried = items.FindByContainerId("dried_berries");
     const auto* fresh = items.FindByContainerId("berries");

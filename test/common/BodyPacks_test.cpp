@@ -390,7 +390,7 @@ std::uint32_t RecipeNumber(std::string_view id) {
 }
 
 TEST_F(BodyPacksTest, MakingTakesItsInputsAndAddsItsOutputForEveryPlayer) {
-    for (const std::uint64_t player : {std::uint64_t{1}, std::uint64_t{5}}) {
+    for (const std::uint64_t player : {std::uint64_t{1}, std::uint64_t{2}}) {
         ASSERT_NO_FATAL_FAILURE(Give(player, 0, "stone", 2));
         ASSERT_NO_FATAL_FAILURE(Give(player, 1, "stick", 3));
         ASSERT_NO_FATAL_FAILURE(Give(player, 2, "fibre", 1));
@@ -423,22 +423,100 @@ TEST_F(BodyPacksTest, MakingWithoutRoomOrFireChangesNothing) {
     EXPECT_EQ(Do(1, {PackAct::Make, 0, 0, 9000}), Result::NothingThere) << "no such recipe";
 }
 
+// A player alone in a world makes by command, and is busy as long as a player of a shared world.
+class AlonePackTest : public BodyPacksTest {
+protected:
+    void SetUp() override {
+        jobs.startup(1);
+        session = Support::SessionBodyWorld(root.root_string(), jobs, players, {}, WithItems);
+        session->ConfigureOwnerContinuation(avatars, 0, false, false);
+        ASSERT_TRUE(Tick({Support::Arrival(1, Support::StandingEye(*session, 100.0f, 100.0f))}));
+        ASSERT_TRUE(Wait(10));
+    }
+    void Command(const PackRequest& request) {
+        const auto sent = session->SubmitCommand(PackCommand(request),
+                                                 {Luminumbra::Commands::EntryPoint::Headless,
+                                                  Luminumbra::Commands::Authority::Authoritative,
+                                                  Luminumbra::Commands::Permission::Modify});
+        ASSERT_EQ(sent.status, Luminumbra::Commands::Status::Queued) << sent.message;
+        ASSERT_TRUE(Wait(2));
+    }
+    bool WaitUntil(std::uint64_t tick) {
+        while (session->GetSimulationTickCount() < tick)
+            if (!Tick())
+                return false;
+        return true;
+    }
+    std::uint32_t Knives() const {
+        std::uint32_t knives = 0;
+        for (const auto& stack : Packs().Of(SessionBodyKey(1).id).slots)
+            if (stack.item_id == "knife")
+                knives += stack.count;
+        return knives;
+    }
+};
+
+TEST_F(AlonePackTest, MakingKeepsTheSamePlayerBusyAsInASharedWorld) {
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, "stone", 2));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 1, "stick", 2));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 2, "fibre", 2));
+    const PackRequest make{PackAct::Make, 0, 0, RecipeNumber("make-knife")};
+    // The same number the shared world turns into the player's ready tick.
+    const auto busy = Packs().WorkEnd(make, 0);
+    ASSERT_EQ(busy, 90u) << "the recipe's time is the longer one";
+    ASSERT_NO_FATAL_FAILURE(Command(make));
+    const auto start = session->GetSimulationTickCount();
+    ASSERT_EQ(Knives(), 1u);
+    ASSERT_NO_FATAL_FAILURE(Command(make)); // asked again at once
+    EXPECT_EQ(Knives(), 1u);
+    EXPECT_EQ(Place(1, 0).count, 1u) << "a refused act uses up nothing";
+    ASSERT_TRUE(WaitUntil(start + busy - 10));
+    ASSERT_NO_FATAL_FAILURE(Command(make)); // just before the player is free
+    EXPECT_EQ(Knives(), 1u);
+    ASSERT_TRUE(WaitUntil(start + busy + 5));
+    ASSERT_NO_FATAL_FAILURE(Command(make));
+    EXPECT_EQ(Knives(), 2u);
+    EXPECT_EQ(Place(1, 0).count, 0u);
+}
+
 TEST_F(BodyPacksTest, AWornToolIsMendedAndNeverLost) {
+    // Four stones, a knife at 10 and a repair of 40 points a stone: 50, 90, then 100 (the cap)
+    // with the third stone; the fourth repair finds the knife whole and keeps the last stone.
     Box::ItemStack knife{"knife", 1, {}};
     knife.state.condition = 10;
     auto pack = Packs().Of(SessionBodyKey(1).id);
     pack.slots[0] = knife;
-    pack.slots[1] = {"stone", 2, {}};
+    pack.slots[1] = {"stone", 4, {}};
     ASSERT_TRUE(Packs().Set(SessionBodyKey(1).id, pack));
-    ASSERT_EQ(Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")}), Result::Done);
-    const auto gain = Shipped()->Making()->RepairGain();
-    EXPECT_EQ(Place(1, 0).state.condition, 10 + gain);
+    ASSERT_EQ(Shipped()->Making()->RepairGain(), 40u) << "the numbers below are for 40";
+    const auto mend = [&] {
+        return Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")});
+    };
+    ASSERT_EQ(mend(), Result::Done);
+    EXPECT_EQ(Place(1, 0).state.condition, 50);
+    EXPECT_EQ(Place(1, 1).count, 3u);
+    EXPECT_EQ(Do(1, {PackAct::Repair, 1, 0, ContainerItemTag("stone")}), Result::NotAccepted)
+        << "a stone is no tool";
+    EXPECT_EQ(Place(1, 1).count, 3u);
+    ASSERT_EQ(mend(), Result::Done);
+    EXPECT_EQ(Place(1, 0).state.condition, 90);
+    ASSERT_EQ(mend(), Result::Done);
+    EXPECT_EQ(Place(1, 0).state.condition, 100) << "40 points on 90 stop at whole";
     EXPECT_EQ(Place(1, 1).count, 1u);
-    EXPECT_EQ(Do(1, {PackAct::Repair, 1, 0, ContainerItemTag("stone")}), Result::NotAccepted);
-    for (int i = 0; i < 4; ++i)
-        (void)Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")});
-    EXPECT_EQ(Place(1, 0).state.condition, 100);
-    EXPECT_EQ(Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")}), Result::Whole);
+    EXPECT_EQ(mend(), Result::Whole);
+    EXPECT_EQ(Place(1, 1).count, 1u) << "a whole tool uses no material";
+    EXPECT_EQ(Place(1, 0).item_id, "knife");
+}
+
+// A worn-out tool without material to mend it is still in the pack.
+TEST_F(BodyPacksTest, AWornOutToolWithoutMaterialStays) {
+    Box::ItemStack knife{"knife", 1, {}};
+    knife.state.condition = 0;
+    auto pack = Packs().Of(SessionBodyKey(1).id);
+    pack.slots[0] = knife;
+    ASSERT_TRUE(Packs().Set(SessionBodyKey(1).id, pack));
+    EXPECT_EQ(Do(1, {PackAct::Repair, 0, 0, ContainerItemTag("knife")}), Result::Missing);
+    EXPECT_EQ(Place(1, 0), knife);
 }
 
 TEST_F(BodyPacksTest, ASaveKeepsWearAndTheAgeOfDriedFood) {
@@ -448,10 +526,15 @@ TEST_F(BodyPacksTest, ASaveKeepsWearAndTheAgeOfDriedFood) {
     session->SetActiveRegionsEnabled(true);
     WithItems(*session);
     ASSERT_TRUE(session->CreateWorld("Packs", "1337", "default")) << session->GetWorldOpenError();
+    // Food cannot be older than the world, so the world ages first.
+    for (int i = 0; i < 10; ++i)
+        ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    const auto made = session->GetSimulationTickCount() - 3;
+    ASSERT_GE(session->GetSimulationTickCount(), 4u);
     Box::ItemStack hatchet{"hatchet", 1, {}};
     hatchet.state.condition = 37;
     Box::ItemStack dried{"dried_fish", 4, {}};
-    dried.state.made_tick = 123456;
+    dried.state.made_tick = made;
     auto pack = Packs().Of(SessionBodyKey(1).id);
     pack.slots[0] = hatchet;
     pack.slots[1] = dried;
@@ -466,8 +549,8 @@ TEST_F(BodyPacksTest, ASaveKeepsWearAndTheAgeOfDriedFood) {
     EXPECT_EQ(Place(1, 1), dried);
     const auto* fish = Shipped()->FindByContainerId("dried_fish");
     ASSERT_NE(fish, nullptr);
-    EXPECT_FALSE(fish->Spoiled(Place(1, 1).state, 123456 + fish->keep_ticks - 1));
-    EXPECT_TRUE(fish->Spoiled(Place(1, 1).state, 123456 + fish->keep_ticks));
+    EXPECT_FALSE(fish->Spoiled(Place(1, 1).state, made + fish->keep_ticks - 1));
+    EXPECT_TRUE(fish->Spoiled(Place(1, 1).state, made + fish->keep_ticks));
 }
 
 TEST_F(BodyPacksTest, NobodyFindsThePackOfAStranger) {
