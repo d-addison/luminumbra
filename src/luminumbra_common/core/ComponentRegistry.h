@@ -60,6 +60,12 @@ struct ComponentCodec {
     // gone for good. Called on the simulation thread for every such entity, with or without a
     // value, while the entity is being destroyed. It must not touch the entity registry.
     void (*forget)(void*, std::uint64_t entity) noexcept = nullptr;
+    // For a saved world only: the one earlier version that is still read, and the conversion
+    // of its records into the current layout. It runs before `version` is compared, writes
+    // records that `validate` then checks as any other, and refuses what the earlier layout
+    // would have refused. Live peers never use it: they must agree on `version` exactly.
+    std::uint32_t previous_version = 0;
+    bool (*upgrade)(std::vector<ComponentRecord>&, std::string&) = nullptr;
     // The most that all its records together can need: the bytes of each, and
     // kRecordOverheadBytes for each. The codec must keep to it. Zero means not stated, which
     // a session with script packages refuses, because it could not promise that it can save.
@@ -129,7 +135,10 @@ public:
     // Decides whether these blocks can be restored here and removes unknown optional ones.
     // Refuses an unknown or incompatible required component and any record that its codec
     // rejects. Reads no live state.
-    [[nodiscard]] bool Admit(std::vector<ComponentBlock>& blocks, std::string& error) const;
+    // `saved` lets a block of the previous version of a codec that can convert it become one
+    // of the current version. Only a world read from disk passes it.
+    [[nodiscard]] bool
+    Admit(std::vector<ComponentBlock>& blocks, std::string& error, bool saved = false) const;
     // Restores admitted blocks and clears every registered component that has none.
     void Restore(entt::registry& entities,
                  std::span<const ComponentBlock> blocks,

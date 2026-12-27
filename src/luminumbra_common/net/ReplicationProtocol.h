@@ -39,7 +39,7 @@ enum class ReplMessageType : std::uint8_t {
     Usercmd = 0x01,  // client -> server: one tick of player input
     Snapshot = 0x02, // server -> client: authoritative entity-state set
     Ack = 0x03,      // client -> server: latest snapshot received + latest usercmd produced
-    // Prop container state, carried as opaque payloads (the CNR2 delta and CNA1 ack codecs in
+    // Prop container state, carried as opaque payloads (the CNR3 delta and CNA1 ack codecs in
     // containers/ContainerReplication). They never change the Snapshot or Ack encodings above.
     ContainerDelta = 0x04, // server -> client: container records changed since the client's acks
     ContainerAck = 0x05,   // client -> server: container revisions the client now holds

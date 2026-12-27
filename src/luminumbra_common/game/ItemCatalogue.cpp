@@ -136,11 +136,42 @@ FoodState ParseFoodState(std::string_view value) {
     throw std::invalid_argument("food_state must be raw, cooked, dried, burnt or spoiled");
 }
 
+CellRules ParseCellRules(const Json& rules) {
+    if (!rules.is_object() || rules.size() != 4) {
+        throw std::invalid_argument("cell rules need exactly capacity, progress_per_unit, "
+                                    "crank_cooldown_ticks and crank_units");
+    }
+    // The saved charge and progress are 16-bit fields.
+    CellRules out{Positive(rules, "capacity", 65535),
+                  Positive(rules, "progress_per_unit", 65535),
+                  Positive(rules, "crank_cooldown_ticks", 1u << 30),
+                  Positive(rules, "crank_units", 65535)};
+    if (out.crank_units > out.capacity) {
+        throw std::invalid_argument("crank_units exceeds the capacity");
+    }
+    return out;
+}
+
+SocketRules ParseSocketRules(const Json& rules) {
+    if (!rules.is_object() || rules.size() != 3) {
+        throw std::invalid_argument("socket needs exactly hand_speed_milli, "
+                                    "powered_speed_milli and charge_per_use");
+    }
+    return {Positive(rules, "hand_speed_milli", kMaxSpeedMilli),
+            Positive(rules, "powered_speed_milli", kMaxSpeedMilli),
+            Positive(rules, "charge_per_use", 65535),
+            {}};
+}
+
 ItemStateKind ParseKind(const Json& entry, ItemDefinition& item) {
     const auto kind = entry.contains("kind") ? Name(entry, "kind") : "plain";
-    if (kind != "tool" && (entry.contains("tool_action") || entry.contains("wear_per_use") ||
-                           entry.contains("repair_material"))) {
+    if (kind != "tool" &&
+        (entry.contains("tool_action") || entry.contains("wear_per_use") ||
+         entry.contains("socket") || (kind != "cell" && entry.contains("repair_material")))) {
         throw std::invalid_argument("tool fields require kind tool");
+    }
+    if (kind != "cell" && entry.contains("cell")) {
+        throw std::invalid_argument("cell rules require kind cell");
     }
     if (kind != "food" && (entry.contains("food_state") || entry.contains("keep_ticks") ||
                            entry.contains("spoils_into"))) {
@@ -151,6 +182,20 @@ ItemStateKind ParseKind(const Json& entry, ItemDefinition& item) {
     }
     if (item.payload != 0) {
         throw std::invalid_argument("tools and food require zero payload for storage");
+    }
+    if (kind == "cell") {
+        if ((entry.contains("stack") && item.stack != 1) || item.food_milli != 0 ||
+            item.despawn_after != 0 || !entry.contains("cell")) {
+            throw std::invalid_argument(
+                "cells require stack 1, zero despawn_after, rules and no food_milli");
+        }
+        item.kind = ItemKind::Cell;
+        item.stack = 1;
+        item.cell = ParseCellRules(entry.at("cell"));
+        if (entry.contains("repair_material")) {
+            item.repair_material = Name(entry, "repair_material");
+        }
+        return ItemStateKind::Cell;
     }
     if (kind == "tool") {
         if ((entry.contains("stack") && item.stack != 1) || item.food_milli != 0) {
@@ -163,10 +208,17 @@ ItemStateKind ParseKind(const Json& entry, ItemDefinition& item) {
         if (entry.contains("repair_material")) {
             item.repair_material = Name(entry, "repair_material");
         }
+        if (entry.contains("socket")) {
+            if (item.despawn_after != 0) {
+                throw std::invalid_argument("socketed tools require zero despawn_after");
+            }
+            item.socket = ParseSocketRules(entry.at("socket"));
+            return ItemStateKind::SocketTool;
+        }
         return ItemStateKind::Condition;
     }
     if (kind != "food") {
-        throw std::invalid_argument("kind must be plain, tool or food");
+        throw std::invalid_argument("kind must be plain, tool, food or cell");
     }
     item.kind = ItemKind::Food;
     item.food_state = ParseFoodState(Name(entry, "food_state"));
@@ -209,6 +261,33 @@ std::optional<FoodStatus> ItemDefinition::FoodAt(ItemState state, std::uint64_t 
 
 std::uint32_t WorkSpeedMilli(std::uint32_t condition) {
     return 500u + 5u * (std::min)(condition, 100u);
+}
+
+std::uint32_t WorkTicks(std::uint32_t speed_milli, std::uint32_t condition) {
+    // speed <= 1e6 and wear <= 1000 keep the product below 2^30 * 2^10; the numerator is 6e6.
+    const std::uint64_t divisor =
+        static_cast<std::uint64_t>(speed_milli) * WorkSpeedMilli(condition);
+    const std::uint64_t numerator = static_cast<std::uint64_t>(kBaseWorkTicks) * 1000u * 1000u;
+    const std::uint64_t ticks = numerator / divisor + (numerator % divisor != 0 ? 1u : 0u);
+    return static_cast<std::uint32_t>((std::max<std::uint64_t>)(1u, ticks));
+}
+
+WorkQuote QuoteWork(const ItemDefinition& tool, ItemState state) {
+    const bool powered =
+        tool.socket && state.cell.present() && state.cell.charge >= tool.socket->charge_per_use;
+    const auto speed = !tool.socket ? 1000u
+                       : powered    ? tool.socket->powered_speed_milli
+                                    : tool.socket->hand_speed_milli;
+    return {WorkTicks(speed, state.condition), powered};
+}
+
+ItemState AfterWork(const ItemDefinition& tool, ItemState state, bool powered) {
+    state = AfterUse(tool, state, true);
+    if (powered && tool.socket && state.cell.charge >= tool.socket->charge_per_use) {
+        state.cell.charge =
+            static_cast<std::uint16_t>(state.cell.charge - tool.socket->charge_per_use);
+    }
+    return state;
 }
 
 ItemState AfterUse(const ItemDefinition& item, ItemState state, bool succeeded) {
@@ -311,6 +390,22 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
             throw std::invalid_argument("invalid catalogue root/schema/limit");
         ItemCatalogue candidate;
         std::string previous;
+        // A socket names the one cell definition, which may sort after the tool.
+        std::string cell_name;
+        for (const auto& entry : document.at("items")) {
+            if (entry.is_object() && entry.contains("kind") && entry.at("kind") == "cell") {
+                if (!cell_name.empty() || !entry.contains("id") || !entry.at("id").is_string()) {
+                    throw std::invalid_argument("exactly one cell definition is allowed");
+                }
+                cell_name = entry.at("id").get<std::string>();
+            }
+        }
+        ItemDefinition cell_probe;
+        cell_probe.id = cell_name;
+        cell_probe.type = ItemTypeId(cell_name);
+        const auto cell_container = cell_name.empty() || !NameValid(cell_name)
+                                        ? std::string{}
+                                        : ContainerItemId(cell_probe);
         for (const auto& entry : document.at("items")) {
             if (!entry.is_object())
                 throw std::invalid_argument("invalid item keys");
@@ -326,7 +421,9 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                                                                   "repair_material",
                                                                   "food_state",
                                                                   "keep_ticks",
-                                                                  "spoils_into"});
+                                                                  "spoils_into",
+                                                                  "cell",
+                                                                  "socket"});
             for (const auto* key : optional) {
                 keys += entry.contains(key) ? 1u : 0u;
             }
@@ -376,21 +473,45 @@ bool ItemCatalogue::parse(std::string_view bytes, ItemCatalogue& out, std::strin
                     throw std::invalid_argument("item stack is outside 1..1000000");
             }
             const auto state_kind = ParseKind(entry, item);
+            if (item.socket && cell_container.empty()) {
+                throw std::invalid_argument("a socketed tool needs a cell definition");
+            }
             item.container_id = ContainerItemId(item);
-            if (!candidate.m_containerTraits.Add(
-                    item.container_id,
-                    {item.mass_g, item.volume_ml, item.stack, {}, state_kind},
-                    error)) {
+            if (!candidate.m_containerTraits.Add(item.container_id,
+                                                 {item.mass_g,
+                                                  item.volume_ml,
+                                                  item.stack,
+                                                  {},
+                                                  state_kind,
+                                                  item.socket ? cell_container : std::string{}},
+                                                 error)) {
                 throw std::invalid_argument(error);
             }
             candidate.m_types.emplace(item.type, item.id);
             candidate.m_items.emplace(item.id, std::move(item));
         }
         // Resolve after parsing so references may point forward in the sorted catalogue.
-        for (const auto& [id, item] : candidate.m_items) {
-            if (!item.repair_material.empty() &&
-                (item.repair_material == id || !candidate.FindByName(item.repair_material))) {
-                throw std::invalid_argument("invalid repair_material for " + id);
+        const ItemDefinition* cell_item = candidate.FindByName(cell_name);
+        for (auto& [id, item] : candidate.m_items) {
+            if (!item.repair_material.empty()) {
+                // Repair uses up one plain item; an individually identified item cannot be used up.
+                const auto* material = candidate.FindByName(item.repair_material);
+                if (item.repair_material == id || !material || material->kind == ItemKind::Cell ||
+                    material->socket) {
+                    throw std::invalid_argument("invalid repair_material for " + id);
+                }
+            }
+            if (item.socket) {
+                item.socket->cell = *cell_item->cell;
+                // The tool must really get faster at every wear level, after rounding.
+                for (std::uint32_t condition = 0; condition <= 100; ++condition) {
+                    if (item.socket->charge_per_use > item.socket->cell.capacity ||
+                        WorkTicks(item.socket->powered_speed_milli, condition) >=
+                            WorkTicks(item.socket->hand_speed_milli, condition)) {
+                        throw std::invalid_argument("socket of " + id +
+                                                    " does not shorten the work");
+                    }
+                }
             }
             if (!item.spoils_into.empty()) {
                 const auto* target = candidate.FindByName(item.spoils_into);
@@ -466,6 +587,12 @@ bool ItemCatalogue::AddContainers(std::string_view bytes, std::string& error) {
 const ItemDefinition* ItemCatalogue::FindByName(std::string_view name) const {
     const auto it = m_items.find(name);
     return it == m_items.end() ? nullptr : &it->second;
+}
+const ItemDefinition* ItemCatalogue::CellItem() const {
+    for (const auto& [name, item] : m_items)
+        if (item.kind == ItemKind::Cell)
+            return &item;
+    return nullptr;
 }
 const ItemDefinition* ItemCatalogue::FindByType(std::uint32_t type) const {
     const auto it = m_types.find(type);

@@ -43,6 +43,8 @@ ItemStore EmptyPack() {
     return Containers::MakeStore(BodyPacks::kPlaces, kAny, kAny);
 }
 
+using SessionBytes::StateLayout;
+
 std::string Encode(const ItemStore& store) {
     std::string bytes;
     for (const auto& stack : store.slots) {
@@ -56,7 +58,12 @@ std::string Encode(const ItemStore& store) {
 
 // Refuses every record that a running world could not have written. Which items exist and how
 // many share a place is part of the content digest of the module.
-const char* Decode(const ComponentRecord& record, ItemStore& store, std::optional<Feet>& feet) {
+const char* Decode(const ComponentRecord& record,
+                   ItemStore& store,
+                   std::optional<Feet>& feet,
+                   StateLayout layout = StateLayout::Current) {
+    const auto state_bytes = layout == StateLayout::Current ? Containers::ItemState::kBytes
+                                                            : Containers::ItemState::kPreviousBytes;
     if (record.entity == 0)
         return "body id out of range";
     store = EmptyPack();
@@ -83,12 +90,13 @@ const char* Decode(const ComponentRecord& record, ItemStore& store, std::optiona
             return "pack record ends early";
         stack.count = SessionBytes::Get<std::uint32_t>(bytes, at);
         const auto length = SessionBytes::Get<std::uint8_t>(bytes, at);
-        if (length > kMaxNameBytes || bytes.size() - at < length + Containers::ItemState::kBytes) {
+        if (length > kMaxNameBytes || bytes.size() - at < length + state_bytes) {
             return "pack record ends early";
         }
         stack.item_id = std::string(bytes.substr(at, length));
         at += length;
-        stack.state = SessionBytes::GetState(bytes, at);
+        stack.state = layout == StateLayout::Current ? SessionBytes::GetState(bytes, at)
+                                                     : SessionBytes::GetPreviousState(bytes, at);
         if (!stack.ValidState()) {
             return "invalid item state in a pack";
         }
@@ -101,6 +109,34 @@ const char* Decode(const ComponentRecord& record, ItemStore& store, std::optiona
     if (at != bytes.size())
         return "pack record is too long";
     return any ? nullptr : "record of an empty pack";
+}
+
+// A pack record: a pending pack names where it will appear, a carried one is only its places.
+std::string EncodeRecord(const ItemStore& store, const std::optional<Feet>& feet) {
+    std::string bytes;
+    if (feet) {
+        SessionBytes::Put(bytes, kUnplaced);
+        for (const auto axis : *feet) {
+            SessionBytes::Put(bytes, std::bit_cast<std::uint64_t>(axis));
+        }
+    }
+    bytes += Encode(store);
+    return bytes;
+}
+
+// Version 2 records have no serial and no cell. Each is read whole and checked as before,
+// then written again in the current layout, so nothing is dropped and nothing is made up.
+bool UpgradeRecords(std::vector<ComponentRecord>& records, std::string& reason) {
+    for (auto& record : records) {
+        ItemStore store;
+        std::optional<Feet> feet;
+        if (const char* refusal = Decode(record, store, feet, StateLayout::Previous)) {
+            reason = refusal;
+            return false;
+        }
+        record.bytes = EncodeRecord(store, feet);
+    }
+    return true;
 }
 
 std::int64_t Millimetres(float metres) {
@@ -135,6 +171,10 @@ Containers::OpContext Context(const luminumbra::game::ItemCatalogue& items) {
 bool FitsPack(const ItemStore& store,
               const Containers::ItemTraitsTable* items,
               std::uint64_t tick) {
+    // One serial is one physical item: a pack that names it twice has copied something.
+    if (Containers::HasDuplicateSerial(store)) {
+        return false;
+    }
     return std::ranges::all_of(store.slots, [&](const ItemStack& stack) {
         if (stack.empty()) {
             return stack == ItemStack{};
@@ -265,7 +305,9 @@ Result BodyPacks::Use(const body::BodyKey& key,
         if (request.to == request.slot || !traits) {
             return Result::Unsupported;
         }
-        if (other.item_id != stack.item_id) {
+        // Two single places of one kind (cells, tools) cannot merge; they trade places, each
+        // keeping its own state.
+        if (other.item_id != stack.item_id || traits->max_stack == 1) {
             std::swap(stack, other);
         } else {
             const auto room = traits->max_stack - (std::min)(other.count, traits->max_stack);
@@ -303,7 +345,8 @@ Result BodyPacks::Stow(const body::BodyKey& key) {
     if (!item || held->payload != item->payload || item->payload != 0)
         return Result::NotAccepted;
     const auto pack = Of(key.id);
-    if (Containers::RoomFor(Context(*m_session->Items()), pack, item->container_id, 1) == 0)
+    if (Containers::RoomFor(
+            Context(*m_session->Items()), pack, item->container_id, 1, held->state) == 0)
         return Result::NoRoom;
     const auto put = [this, key, name = item->container_id](const GroundObject& spent) {
         return Insert(key.id, name, spent);
@@ -401,6 +444,8 @@ ComponentCodec BodyPacks::Codec() {
     ComponentCodec codec;
     codec.id = kComponent;
     codec.version = kComponentVersion;
+    codec.previous_version = kPreviousComponentVersion;
+    codec.upgrade = &UpgradeRecords;
     codec.state = this;
     codec.max_record_bytes = kMaxPacks * (kMaxRecordBytes + ComponentCodec::kRecordOverheadBytes);
     codec.encode = [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
@@ -414,13 +459,7 @@ ComponentCodec BodyPacks::Codec() {
             while (std::ranges::binary_search(own.m_packs, number, {}, &BodyPack::body)) {
                 ++number;
             }
-            std::string bytes;
-            SessionBytes::Put(bytes, kUnplaced);
-            for (const auto axis : pending.feet) {
-                SessionBytes::Put(bytes, std::bit_cast<std::uint64_t>(axis));
-            }
-            bytes += Encode(pending.store);
-            out.push_back({number++, std::move(bytes)});
+            out.push_back({number++, EncodeRecord(pending.store, pending.feet)});
         }
         return true;
     };

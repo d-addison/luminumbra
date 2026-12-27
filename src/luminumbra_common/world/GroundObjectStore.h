@@ -137,6 +137,9 @@ public:
     //   {"schema":"luminumbra.ground_objects.v2","objects":[{"id":N,"type":N,"x_mm":N,
     //   "y_mm":N,"z_mm":N,"spawn_tick":N,"active_age":N,"despawn_after":N,"payload":N,
     //   "condition":N,"made_tick":N,"flags":N},...]}\n
+    // An individual item (cell or socketed tool) adds, after "flags", "tool_serial",
+    // "cell_serial","cell_charge","cell_progress","cell_damaged","cell_last_turn_plus_one"
+    // (all six, in that order). Ordinary items never carry them.
     // (the example is wrapped; the real output is one line). Objects ascend by id.
     // Optional notifications add "notifications":{"next_sequence":N,"events":[...]} to
     // the envelope. Events ascend by sequence and contain tick, lane, sequence, topic, payload.
@@ -165,7 +168,9 @@ public:
     // Empty string when the region has no objects; otherwise the per-object text of the region's
     // objects in id order: for each object
     // "<id>,<type>,<x_mm>,<y_mm>,<z_mm>,<spawn_tick>,<active_age>,<despawn_after>,<payload>,
-    // <condition>,<made_tick>,<flags>;" (one line, decimal, no spaces).
+    // <condition>,<made_tick>,<flags>;" (one line, decimal, no spaces). An individual item adds
+    // ",<tool_serial>,<cell_serial>,<charge>,<progress>,<damaged>,<last_turn_plus_one>" before
+    // the ';'.
     // Used by the region digest projection.
     [[nodiscard]] std::string region_bytes(RegionKey key) const;
 

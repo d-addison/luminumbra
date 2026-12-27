@@ -599,7 +599,8 @@ ContainerAnswer WorldContainers::MoveWithPack(const body::BodyKey& key,
     Containers::ContainerEventStream moves;
     const auto quiet = Context(nullptr), loud = Context(&moves);
     const auto move = [&](std::uint32_t slot) {
-        const auto count = Containers::RoomFor(quiet, into, from[slot].item_id, from[slot].count);
+        const auto count = Containers::RoomFor(
+            quiet, into, from[slot].item_id, from[slot].count, from[slot].state);
         // Without room this asks for one, to learn the reason.
         const auto wanted = (std::max)(count, 1u);
         const auto refusal = puts ? Containers::CheckPut(quiet, available, actor, slot, wanted)
@@ -829,7 +830,11 @@ void WorldContainers::PlaceNearPlayers() {
                     const auto count = loot.min + static_cast<std::uint32_t>(
                                                       rng.next_u64() % (loot.max - loot.min + 1u));
                     const auto* item = m_session->Items()->FindByContainerId(loot.item);
-                    if (count != 0 && item) {
+                    const auto* traits = m_catalogue->tables->items.Find(loot.item);
+                    // A fresh state is never an individual item: loot cannot create a cell or a
+                    // socketed tool (those carry serials that only their allocator hands out).
+                    if (count != 0 && item && traits &&
+                        item->NewState(m_tick).Fits(traits->state_kind)) {
                         state->store.slots.at(slot++) = {loot.item, count, item->NewState(m_tick)};
                     }
                 }

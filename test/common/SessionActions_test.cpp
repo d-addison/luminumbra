@@ -46,6 +46,31 @@ std::vector<SpeciesTemplate> Species() {
     return {wheat};
 }
 
+// The state closes every item record. These are the places of its fields inside the record.
+namespace StateField {
+constexpr std::size_t kRecord = SessionActions::kItemBytes;
+constexpr std::size_t kStart = kRecord - Luminumbra::Containers::ItemState::kBytes;
+constexpr std::size_t kToolSerial = kStart + 9;
+constexpr std::size_t kCellSerial = kStart + 17;
+constexpr std::size_t kCharge = kStart + 25;
+constexpr std::size_t kProgress = kStart + 27;
+constexpr std::size_t kDamaged = kStart + 29;
+constexpr std::size_t kLastTurn = kStart + 30;
+} // namespace StateField
+
+// Writes a number over bytes that are already there, least significant byte first.
+void Overwrite(std::string& bytes, std::size_t at, std::uint64_t value, std::size_t width) {
+    for (std::size_t i = 0; i < width; ++i)
+        bytes[at + i] = static_cast<char>((value >> (8 * i)) & 255u);
+}
+
+// Makes the item record that starts at `item` a cell of this serial and charge.
+void MakeCell(std::string& bytes, std::size_t item, std::uint64_t serial, std::uint16_t charge) {
+    Overwrite(bytes, item + StateField::kCellSerial, serial, 8);
+    Overwrite(bytes, item + StateField::kCharge, charge, 2);
+    Overwrite(bytes, item + StateField::kProgress, 3, 2);
+}
+
 class SessionActionsTest : public testing::Test {
 protected:
     Support::HeadlessRoot root;
@@ -673,12 +698,12 @@ TEST_F(SessionActionsTest, ADamagedActionDoesNothingAndNeverFailsATick) {
 }
 
 TEST_F(SessionActionsTest, EarlierActionRulesHaveADifferentJoinFingerprint) {
-    ASSERT_EQ(SessionActions::kStateVersion, 5u);
+    ASSERT_EQ(SessionActions::kStateVersion, 6u);
     const auto current = RuntimeCheckpoint::Fingerprint(*session);
     ASSERT_EQ(session->UnregisterModule("actions"), SessionModuleResult::Ok);
     SessionModule earlier;
     earlier.checkpoint =
-        SessionModuleState{.version = 4,
+        SessionModuleState{.version = 5,
                            .max_bytes = SessionActions::kMaxStateBytes,
                            .state = &players,
                            .capture = [](const void*, std::string&) { return true; },
@@ -1087,6 +1112,244 @@ TEST_F(HarvestedItemsTest, AHarvestLaysOneThingOnTheGround) {
     EXPECT_EQ(Lying("garden-greens"), 1u);
     EXPECT_NE(Do(2, Kind::Harvest, *at), Result::Done);
     EXPECT_EQ(Lying("garden-greens"), 1u) << "a second harvest gives nothing";
+}
+
+TEST_F(HarvestedItemsTest, ACellKeepsItsChargeFromTheGroundThroughTheHandsAndAFlight) {
+    const auto* cell = items->FindByName("power-cell");
+    ASSERT_NE(cell, nullptr);
+    Luminumbra::Containers::ItemState state;
+    state.cell = {
+        .serial = 4001, .charge = 37, .progress = 9, .damaged = 0, .last_turn_plus_one = 0};
+    const auto at = Ground(101.0f, 102.0f);
+    const auto mm = Support::Value(SessionActionAim(at));
+    const auto id = session->SpawnGroundObject(cell->type, mm[0], mm[1], mm[2], 0, 0, state);
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    EXPECT_EQ(Support::Value(Hands(1).items[0]).state, state);
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr) << "one place at a time";
+    ASSERT_EQ(Do(1, Kind::Throw, Ground(100.0f, 106.0f)), Result::Done);
+    ASSERT_TRUE(Tick());
+    ASSERT_EQ(Thrown().items().size(), 1u);
+    EXPECT_EQ(Thrown().items().front().item.state, state);
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+    EXPECT_FALSE(Hands(1).items[0]);
+    ASSERT_NO_FATAL_FAILURE(UntilLanded());
+    const auto* landed = session->GetGroundObjects().find(id);
+    ASSERT_NE(landed, nullptr);
+    EXPECT_EQ(landed->state, state);
+    EXPECT_EQ(landed->despawn_after, 0u) << "a cell never expires on the ground";
+}
+
+TEST_F(HarvestedItemsTest, ACellOfAPlayerWhoLeavesIsPutDownAndWaitsWithItsChargeWhenThereIsNoRoom) {
+    const auto* cell = items->FindByName("power-cell");
+    ASSERT_NE(cell, nullptr);
+    Luminumbra::Containers::ItemState state;
+    state.cell = {
+        .serial = 4002, .charge = 91, .progress = 4, .damaged = 0, .last_turn_plus_one = 0};
+    const auto at = Ground(101.0f, 102.0f);
+    const auto mm = Support::Value(SessionActionAim(at));
+    ASSERT_NE(session->SpawnGroundObject(cell->type, mm[0], mm[1], mm[2], 0, 0, state), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    const auto carried = Support::Value(Hands(1).items.front());
+    ASSERT_EQ(carried.state, state);
+    // Fill only the store with ordinary objects, so that the cell has no place to lie.
+    auto& ground = const_cast<GroundObjectStore&>(session->GetGroundObjects());
+    const auto before = ground;
+    auto filler = carried;
+    filler.state = {};
+    filler.id = 1'000'000;
+    while (ground.insert(filler))
+        ++filler.id;
+    ASSERT_GT(filler.id, 1'000'000u);
+    ASSERT_TRUE(players.Apply(*session, avatars, Next({{SessionEventKind::Depart, 1, 1, {}}})));
+    ASSERT_EQ(ground.find(carried.id), nullptr);
+    // The cell waits in the saved bytes with its serial and charge.
+    std::string bytes;
+    players.actions().Capture(bytes);
+    ASSERT_GE(bytes.size(), SessionActions::kItemBytes);
+    std::size_t at_end = bytes.size() - SessionActions::kItemBytes;
+    const auto waiting = SessionBytes::GetItem(bytes, at_end);
+    EXPECT_EQ(waiting.id, carried.id);
+    EXPECT_EQ(waiting.state, state);
+    SessionActions saved;
+    ASSERT_TRUE(saved.RestoreSaved(bytes));
+    ground = before;
+    ASSERT_EQ(session->TickSimulation(session->GetSimulationClock().fixed_dt()), 1u);
+    ASSERT_TRUE(Tick());
+    const auto* returned = ground.find(carried.id);
+    ASSERT_NE(returned, nullptr);
+    EXPECT_EQ(returned->state, state) << "put down with the charge it had";
+}
+
+TEST_F(SessionActionsTest, SerialsAndChargeInHandsAreSavedWholeAndNeverNamedTwice) {
+    const auto at = Ground(101.0f, 102.0f);
+    Drop(at);
+    Drop(at);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    ASSERT_EQ(Do(2, Kind::PickUp, at), Result::Done);
+    std::string good;
+    players.actions().Capture(good);
+    ASSERT_EQ(good.size(), 12 + 2 * SessionActions::kPlayerBytes);
+    constexpr std::size_t kFirstItem = 12 + 29;
+    constexpr std::size_t kSecondItem = 12 + SessionActions::kPlayerBytes + 29;
+    auto marked = good;
+    MakeCell(marked, kFirstItem, 5001, 100);
+    SessionActions hands;
+    hands.SetSeeds(MakeSessionSeeds(Species()));
+    ASSERT_TRUE(hands.Restore(marked));
+    std::string again;
+    hands.Capture(again);
+    EXPECT_EQ(again, marked) << "saving and loading changes no charge";
+    const auto* kept = hands.Find(1);
+    ASSERT_NE(kept, nullptr);
+    const auto item = Support::Value(kept->items[0]);
+    EXPECT_EQ(item.state.cell.serial, 5001u);
+    EXPECT_EQ(item.state.cell.charge, 100u);
+    EXPECT_EQ(item.state.cell.progress, 3u);
+
+    const auto refused = [&](const std::string& bytes) {
+        return !hands.Restore(bytes);
+    };
+    auto twice = marked;
+    MakeCell(twice, kSecondItem, 5001, 100);
+    EXPECT_TRUE(refused(twice)) << "one cell in two hands is a copy";
+    auto shared = marked;
+    Overwrite(shared, kSecondItem + StateField::kToolSerial, 5001, 8);
+    EXPECT_TRUE(refused(shared)) << "tools and cells share one serial space";
+    auto same = marked;
+    Overwrite(same, kFirstItem + StateField::kToolSerial, 5001, 8);
+    EXPECT_TRUE(refused(same)) << "an item cannot be its own socket";
+    auto nameless = good;
+    Overwrite(nameless, kFirstItem + StateField::kCharge, 5, 2);
+    EXPECT_TRUE(refused(nameless)) << "charge without a serial";
+    auto burnt = marked;
+    Overwrite(burnt, kFirstItem + StateField::kDamaged, 2, 1);
+    EXPECT_TRUE(refused(burnt));
+    auto turned = marked;
+    Overwrite(turned, kFirstItem + StateField::kLastTurn, ~std::uint64_t{0}, 8);
+    EXPECT_TRUE(refused(turned)) << "a crank turn after the end of time";
+    // The same cell on the waiting list of those who left.
+    auto copy = Support::Value(session->TakeGroundObject(Drop(at)));
+    copy.state.cell.serial = 5001;
+    copy.state.cell.charge = 100;
+    auto waiting = marked;
+    SessionBytes::PutItem(waiting, copy);
+    EXPECT_TRUE(refused(waiting)) << "a waiting copy of a carried cell";
+    copy.state.cell.serial = 5002;
+    waiting = marked;
+    SessionBytes::PutItem(waiting, copy);
+    EXPECT_FALSE(refused(waiting)) << "a different cell may wait";
+    ASSERT_TRUE(hands.Restore(marked));
+    again.clear();
+    hands.Capture(again);
+    EXPECT_EQ(again, marked) << "a refused state changes nothing";
+}
+
+TEST_F(SessionActionsTest, HandsSavedBeforeCellsOpenWithNoCellAndNothingElseChanges) {
+    const auto at = Ground(101.0f, 102.0f);
+    Drop(at);
+    Drop(at);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    ASSERT_EQ(Do(2, Kind::PickUp, at), Result::Done);
+    const auto waiting = Support::Value(session->TakeGroundObject(Drop(at)));
+    std::string current;
+    players.actions().Capture(current);
+    SessionBytes::PutItem(current, waiting);
+    constexpr std::size_t kExtension = Luminumbra::Containers::ItemState::kBytes -
+                                       Luminumbra::Containers::ItemState::kPreviousBytes;
+    // The older layout is the same bytes without what follows the condition and the made tick.
+    std::string older(current, 0, 12);
+    std::size_t from = 12;
+    const auto item = [&] {
+        older.append(current, from, SessionActions::kPreviousItemBytes);
+        from += SessionActions::kItemBytes;
+    };
+    for (int player = 0; player < 2; ++player) {
+        older.append(current, from, 28);
+        from += 28;
+        for (std::size_t slot = 0; slot < kSessionCarriedItems; ++slot) {
+            older.push_back(current[from++]);
+            item();
+        }
+    }
+    item();
+    ASSERT_EQ(from, current.size());
+    ASSERT_EQ(older.size() + kExtension * (2 * kSessionCarriedItems + 1), current.size());
+
+    auto bytes = older;
+    ASSERT_TRUE(SessionActions::UpgradeSaved(bytes));
+    EXPECT_EQ(bytes, current);
+    SessionActions hands;
+    hands.SetSeeds(MakeSessionSeeds(Species()));
+    EXPECT_FALSE(hands.Restore(older)) << "the current reader does not guess the old layout";
+    ASSERT_TRUE(hands.Restore(bytes));
+    for (const std::uint64_t player : {1u, 2u}) {
+        const auto* kept = hands.Find(player);
+        ASSERT_NE(kept, nullptr);
+        ASSERT_TRUE(kept->items[0]);
+        EXPECT_FALSE(Support::Value(kept->items[0]).state.Serialized());
+    }
+
+    // What no old save could have written is refused and the bytes stay as they were.
+    for (const auto& damaged :
+         {older.substr(0, older.size() - 1), older + '\0', older.substr(0, 11), [&] {
+              auto forged = older;
+              forged[8] = 127;
+              return forged;
+          }()}) {
+        auto copy = damaged;
+        EXPECT_FALSE(SessionActions::UpgradeSaved(copy));
+        EXPECT_EQ(copy, damaged);
+    }
+}
+
+TEST_F(SessionActionsTest, FlightsKeepACellAndFlightsFromBeforeCellsOpenWithNone) {
+    ThrownItems flights;
+    GroundObject item;
+    item.id = 5;
+    item.type = 7;
+    item.x_mm = 100000;
+    item.y_mm = 90000;
+    item.z_mm = 100000;
+    item.state.cell = {
+        .serial = 77, .charge = 55, .progress = 3, .damaged = 0, .last_turn_plus_one = 0};
+    ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
+    const auto codec = flights.Codec();
+    const entt::registry nobody;
+    entt::registry entities;
+    std::vector<ComponentRecord> flying;
+    ASSERT_TRUE(codec.encode(&flights, nobody, flying));
+    ThrownItems copy;
+    codec.decode(&copy, entities, flying);
+    ASSERT_EQ(copy.items().size(), 1u);
+    EXPECT_EQ(copy.items().front().item.state, item.state) << "a flight keeps the charge";
+
+    item.id = 6;
+    ASSERT_TRUE(flights.Throw(1, item, {101000, 90000, 103000}));
+    std::vector<ComponentRecord> twice;
+    ASSERT_TRUE(codec.encode(&flights, nobody, twice));
+    std::string reason;
+    EXPECT_FALSE(codec.validate(twice, reason)) << "two flights of one cell";
+
+    ThrownItems plain;
+    item.id = 5;
+    item.state = {};
+    ASSERT_TRUE(plain.Throw(1, item, {101000, 90000, 103000}));
+    std::vector<ComponentRecord> now;
+    ASSERT_TRUE(codec.encode(&plain, nobody, now));
+    auto older = now;
+    for (auto& record : older)
+        record.bytes.erase(SessionBytes::kPreviousItemBytes,
+                           Luminumbra::Containers::ItemState::kBytes -
+                               Luminumbra::Containers::ItemState::kPreviousBytes);
+    ASSERT_NE(codec.upgrade, nullptr);
+    EXPECT_EQ(codec.previous_version + 1, codec.version);
+    ASSERT_TRUE(codec.upgrade(older, reason)) << reason;
+    EXPECT_EQ(older, now);
+    auto cut = now;
+    for (auto& record : cut)
+        record.bytes.pop_back();
+    EXPECT_FALSE(codec.upgrade(cut, reason)) << "an older record is the older size";
 }
 
 TEST_F(SessionActionsTest, AWildTreeIsTendedLikeAPlantAndKeepsStanding) {

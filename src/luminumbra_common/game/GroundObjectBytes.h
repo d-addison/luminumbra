@@ -14,6 +14,8 @@
 namespace Luminumbra::world::SessionBytes {
 
 inline constexpr std::size_t kItemBytes = 58 + Containers::ItemState::kBytes;
+// The item record of the saves that came before cells: condition and made tick only.
+inline constexpr std::size_t kPreviousItemBytes = 58 + Containers::ItemState::kPreviousBytes;
 
 template<std::unsigned_integral T, typename Output>
 void Put(Output& out, T value) {
@@ -30,13 +32,39 @@ T Get(const Input& in, std::size_t& at) {
     return static_cast<T>(value);
 }
 
-inline void PutState(std::string& out, Containers::ItemState state) {
+// Every field of the state, in this order, whether or not the item is individual: the
+// records that hold it are fixed in size.
+inline void PutState(std::string& out, const Containers::ItemState& state) {
     Put(out, state.condition);
     Put(out, state.made_tick);
+    Put(out, state.tool_serial);
+    Put(out, state.cell.serial);
+    Put(out, state.cell.charge);
+    Put(out, state.cell.progress);
+    Put(out, state.cell.damaged);
+    Put(out, state.cell.last_turn_plus_one);
 }
 
+// The caller has checked the size. The result is not yet checked with `Valid()`.
 inline Containers::ItemState GetState(std::string_view in, std::size_t& at) {
-    return {Get<std::uint8_t>(in, at), Get<std::uint64_t>(in, at)};
+    Containers::ItemState state;
+    state.condition = Get<std::uint8_t>(in, at);
+    state.made_tick = Get<std::uint64_t>(in, at);
+    state.tool_serial = Get<std::uint64_t>(in, at);
+    state.cell.serial = Get<std::uint64_t>(in, at);
+    state.cell.charge = Get<std::uint16_t>(in, at);
+    state.cell.progress = Get<std::uint16_t>(in, at);
+    state.cell.damaged = Get<std::uint8_t>(in, at);
+    state.cell.last_turn_plus_one = Get<std::uint64_t>(in, at);
+    return state;
+}
+
+// The layout before cells: the same two numbers, and no serial, so no cell.
+inline Containers::ItemState GetPreviousState(std::string_view in, std::size_t& at) {
+    Containers::ItemState state;
+    state.condition = Get<std::uint8_t>(in, at);
+    state.made_tick = Get<std::uint64_t>(in, at);
+    return state;
 }
 
 inline void PutItem(std::string& out, const GroundObject& item) {
@@ -53,7 +81,13 @@ inline void PutItem(std::string& out, const GroundObject& item) {
     PutState(out, item.state);
 }
 
-inline GroundObject GetItem(std::string_view in, std::size_t& at) {
+enum class StateLayout : std::uint8_t {
+    Current,
+    Previous
+};
+
+inline GroundObject
+GetItem(std::string_view in, std::size_t& at, StateLayout layout = StateLayout::Current) {
     GroundObject item;
     item.id = Get<std::uint64_t>(in, at);
     item.type = Get<std::uint32_t>(in, at);
@@ -65,7 +99,7 @@ inline GroundObject GetItem(std::string_view in, std::size_t& at) {
     item.despawn_after = Get<std::uint32_t>(in, at);
     item.payload = Get<std::uint32_t>(in, at);
     item.flags = Get<std::uint16_t>(in, at);
-    item.state = GetState(in, at);
+    item.state = layout == StateLayout::Current ? GetState(in, at) : GetPreviousState(in, at);
     return item;
 }
 

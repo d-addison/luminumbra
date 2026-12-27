@@ -19,8 +19,11 @@ using namespace record_fields;
 using Luminumbra::world::GroundObjectStore;
 constexpr auto kImpulseLimit = kSweepPairBudget + kMeleeHitLimit;
 
+// `individual` marks a held item whose state carries a serial (a worn tool or a cell). The
+// plain layout is untouched so every ordinary held item keeps its bytes and hashes; the
+// extension is announced by the held flag (2) and must match the item's state exactly.
 template<class Codec, class Held>
-void HeldFields(Codec& codec, Held& held) {
+void HeldFields(Codec& codec, Held& held, bool individual) {
     auto& item = held.object;
     Address(codec, item.key);
     Address(codec, item.parent);
@@ -48,7 +51,7 @@ void HeldFields(Codec& codec, Held& held) {
             (!item.grip.support || *item.grip.support < kMaxRigFrames) && item.pose.yaw >= 0 &&
             item.pose.yaw < kYawUnitsPerTurn && (item.type != 0) == held.retained.has_value());
     if (!held.retained) {
-        Require(item.key.kind == BodyKind::Avatar);
+        Require(item.key.kind == BodyKind::Avatar && !individual);
         return;
     }
     auto& ground = *held.retained;
@@ -64,6 +67,16 @@ void HeldFields(Codec& codec, Held& held) {
     Scalar(codec, ground.flags);
     Scalar(codec, ground.state.condition);
     Scalar(codec, ground.state.made_tick);
+    if (individual) {
+        auto& cell = ground.state.cell;
+        Scalar(codec, ground.state.tool_serial);
+        Scalar(codec, cell.serial);
+        Scalar(codec, cell.charge);
+        Scalar(codec, cell.progress);
+        Scalar(codec, cell.damaged);
+        Scalar(codec, cell.last_turn_plus_one);
+    }
+    Require(ground.state.Serialized() == individual);
     Require(item.key.kind == BodyKind::Other && item.key.id == ground.id &&
             item.type == ground.type && GroundObjectStore::valid(ground));
 }
@@ -414,9 +427,11 @@ bool EncodeContinuation(const BodyContinuation& record,
         payload.put(record.load.supported_g);
         payload.put<std::uint8_t>((record.load.leg_injured ? 1u : 0u) |
                                   (record.load.wing_incapacitated ? 2u : 0u));
-        payload.put<std::uint8_t>(record.held ? 1 : 0);
+        const bool individual =
+            record.held && record.held->retained && record.held->retained->state.Serialized();
+        payload.put<std::uint8_t>(!record.held ? 0 : individual ? 2 : 1);
         if (record.held)
-            HeldFields(payload, *record.held);
+            HeldFields(payload, *record.held, individual);
         binary::Writer writer;
         writer.put(version);
         writer.blob(payload.bytes, output.size());
@@ -466,9 +481,9 @@ bool DecodeContinuation(std::span<const std::uint8_t> bytes,
         r.load.leg_injured = (injuries & 1u) != 0;
         r.load.wing_incapacitated = (injuries & 2u) != 0;
         const auto held = payload.get<std::uint8_t>();
-        Require(held <= 1);
+        Require(held <= 2);
         if (held)
-            HeldFields(payload, r.held.emplace());
+            HeldFields(payload, r.held.emplace(), held == 2);
         payload.finish();
         Require(ValidRecord(r));
         output = std::move(r);

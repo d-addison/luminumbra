@@ -4,6 +4,7 @@
 #include "../support/SessionBodyWorld.h"
 
 #include "luminumbra_common/containers/ContainerOps.h"
+#include "luminumbra_common/core/ComponentRegistry.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
 #include "luminumbra_common/game/SessionInput.h"
@@ -16,6 +17,9 @@
 
 #include <algorithm>
 #include <map>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -47,6 +51,20 @@ void WithItems(GameSession& world) {
 }
 
 using Counts = std::map<std::string, std::uint32_t>;
+// Every serialized item (cell or socketed tool) with its whole state.
+using Individuals = std::vector<std::pair<std::string, Box::ItemState>>;
+
+const std::string& CellName() {
+    static const auto name = Shipped()->CellItem()->container_id;
+    return name;
+}
+const std::string& SpadeName() {
+    static const auto name = Shipped()->FindByName("relic-spade")->container_id;
+    return name;
+}
+Box::ItemState CellState(std::uint64_t serial, std::uint16_t charge, std::uint16_t progress = 0) {
+    return {.cell = {.serial = serial, .charge = charge, .progress = progress}};
+}
 
 class BodyPacksTest : public testing::Test {
 protected:
@@ -79,9 +97,13 @@ protected:
     BodyPacks& Packs() const {
         return *session->Packs();
     }
-    void Give(std::uint64_t player, std::size_t slot, const char* item, std::uint32_t count) const {
+    void Give(std::uint64_t player,
+              std::size_t slot,
+              const char* item,
+              std::uint32_t count,
+              Box::ItemState state = {}) const {
         auto pack = Packs().Of(SessionBodyKey(player).id);
-        pack.slots[slot] = {item, count};
+        pack.slots[slot] = {item, count, state};
         ASSERT_TRUE(Packs().Set(SessionBodyKey(player).id, pack));
     }
     Box::ItemStack Place(std::uint64_t player, std::size_t slot) const {
@@ -127,6 +149,37 @@ protected:
         for (const auto& [id, object] : game.GetGroundObjects().objects())
             add(object.type);
         return counts;
+    }
+    // Every serialized item wherever it is, sorted, so that two lists compare whole states.
+    static Individuals IndividualsOf(const GameSession& game) {
+        Individuals all;
+        const auto add = [&](const std::string& name, const Box::ItemState& state) {
+            if (state.Serialized())
+                all.emplace_back(name, state);
+        };
+        const auto stacks = [&](const Box::ItemStore& store) {
+            for (const auto& stack : store.slots)
+                if (!stack.empty())
+                    add(stack.item_id, stack.state);
+        };
+        for (const auto& pack : game.Packs()->All())
+            stacks(pack.store);
+        for (const auto* state : Left(game))
+            stacks(state->store);
+        const auto object = [&](const GroundObject& thing) {
+            const auto* item = Shipped()->FindByType(thing.type);
+            add(item ? item->container_id : "?", thing.state);
+        };
+        for (const auto& held : game.BodyCustody())
+            if (held.retained)
+                object(*held.retained);
+        for (const auto& [id, thing] : game.GetGroundObjects().objects())
+            object(thing);
+        std::ranges::sort(all, [](const auto& a, const auto& b) {
+            return std::tie(a.second.tool_serial, a.second.cell.serial) <
+                   std::tie(b.second.tool_serial, b.second.cell.serial);
+        });
+        return all;
     }
 };
 
@@ -190,6 +243,75 @@ TEST_F(BodyPacksTest, PlacesJoinTheSameKindAndSwapAnother) {
     EXPECT_TRUE(Place(1, 2).empty());
     EXPECT_EQ(Place(1, 11).count, 2u);
     EXPECT_EQ(Do(1, {PackAct::Arrange, 11, 11, stone}), Result::Unsupported);
+}
+
+TEST_F(BodyPacksTest, SingleItemsOfOneKindTradePlacesAndKeepTheirOwnState) {
+    const auto first = CellState(41, 30, 5), second = CellState(42, 90);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, CellName().c_str(), 1, first));
+    ASSERT_NO_FATAL_FAILURE(Give(1, 1, CellName().c_str(), 1, second));
+    const auto before = IndividualsOf(*session);
+    const auto cell = ContainerItemTag(CellName());
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 0, 1, cell}), Result::Done);
+    EXPECT_EQ(Place(1, 0), (Box::ItemStack{CellName(), 1, second}));
+    EXPECT_EQ(Place(1, 1), (Box::ItemStack{CellName(), 1, first}));
+    EXPECT_EQ(IndividualsOf(*session), before);
+    // Onto an empty place, and back again.
+    ASSERT_EQ(Do(1, {PackAct::Arrange, 1, 9, cell}), Result::Done);
+    EXPECT_TRUE(Place(1, 1).empty());
+    EXPECT_EQ(Place(1, 9), (Box::ItemStack{CellName(), 1, first}));
+    EXPECT_EQ(Do(1, {PackAct::Arrange, 9, 9, cell}), Result::Unsupported);
+    EXPECT_EQ(IndividualsOf(*session), before);
+}
+
+TEST_F(BodyPacksTest, APackRefusesTheSameSerialTwice) {
+    const auto id = SessionBodyKey(1).id;
+    const auto cell = CellState(51, 20);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 0, CellName().c_str(), 1, cell));
+    const auto before = Packs().Of(id);
+    auto copy = before;
+    copy.slots[5] = {CellName(), 1, cell};
+    EXPECT_FALSE(Packs().Set(id, copy)) << "the same cell in two places";
+    copy.slots[5] = {SpadeName(), 1, {.tool_serial = 52, .cell = cell.cell}};
+    EXPECT_FALSE(Packs().Set(id, copy)) << "the cell loose and in a tool";
+    copy.slots[5] = {SpadeName(), 1, {.tool_serial = 51}};
+    EXPECT_FALSE(Packs().Set(id, copy)) << "a tool with the serial of the cell";
+    copy.slots[5] = {SpadeName(), 1, {.tool_serial = 52, .cell = CellState(53, 20).cell}};
+    EXPECT_TRUE(Packs().Set(id, copy)) << "different serials are fine";
+    EXPECT_FALSE(Packs().Set(id,
+                             [&] {
+                                 auto big = copy;
+                                 big.slots[5].count = 2;
+                                 return big;
+                             }()))
+        << "a stack of two tools";
+    EXPECT_EQ(Packs().Of(id).slots, copy.slots) << "refusals changed nothing";
+    // A cell that is not a cell at all.
+    copy.slots[6] = {CellName(), 1, {}};
+    EXPECT_FALSE(Packs().Set(id, copy));
+}
+
+TEST_F(BodyPacksTest, ACellKeepsItsStateThroughHandAndPackAndAFullPackRefuses) {
+    const auto state = CellState(61, 73, 400);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 3, CellName().c_str(), 1, state));
+    const auto before = IndividualsOf(*session);
+    ASSERT_EQ(before.size(), 1u);
+    ASSERT_EQ(Do(1, {PackAct::Hold, 3, 0, ContainerItemTag(CellName())}), Result::Done);
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state, state);
+    EXPECT_TRUE(Place(1, 3).empty()) << "one cell, in one place";
+    EXPECT_EQ(IndividualsOf(*session), before);
+    // The pack fills with other things; the hand then keeps the cell.
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot)
+        ASSERT_NO_FATAL_FAILURE(Give(1, slot, "log", 1));
+    EXPECT_EQ(Do(1, {PackAct::Stow}), Result::NoRoom);
+    ASSERT_NE(Held(1), nullptr);
+    EXPECT_EQ(Held(1)->state, state);
+    EXPECT_EQ(IndividualsOf(*session), before);
+    ASSERT_NO_FATAL_FAILURE(Give(1, 8, "", 0));
+    ASSERT_EQ(Do(1, {PackAct::Stow}), Result::Done);
+    EXPECT_EQ(Held(1), nullptr);
+    EXPECT_EQ(Place(1, 8), (Box::ItemStack{CellName(), 1, state}));
+    EXPECT_EQ(IndividualsOf(*session), before);
 }
 
 TEST_F(BodyPacksTest, FoodIsEatenFromThePack) {
@@ -379,20 +501,32 @@ TEST_F(BodyPacksTest, ALeftPackGoesOnceItIsEmptyAndClosed) {
 
 TEST_F(BodyPacksTest, AFullPackCanBeLeft) {
     std::size_t slot = 0;
+    std::uint64_t serial = 100;
     for (const auto& [type, id] : Shipped()->Types()) {
         const auto* item = Shipped()->FindByType(type);
         if (item && item->payload == 0 && slot < BodyPacks::kPlaces) {
-            ASSERT_NO_FATAL_FAILURE(Give(1, slot++, item->container_id.c_str(), item->stack));
+            // Cells and socketed tools are individual items: each leaves with its own serial,
+            // charge and installed cell.
+            Box::ItemState state;
+            if (item->cell)
+                state = CellState(++serial, 37, 11);
+            else if (item->socket)
+                state = {.tool_serial = ++serial, .cell = CellState(++serial, 64).cell};
+            ASSERT_NO_FATAL_FAILURE(
+                Give(1, slot++, item->container_id.c_str(), item->stack, state));
         }
     }
     while (slot < BodyPacks::kPlaces)
         ASSERT_NO_FATAL_FAILURE(
             Give(1, slot++, "stone", Shipped()->FindByContainerId("stone")->stack));
     const auto before = Everything(*session);
+    const auto individuals = IndividualsOf(*session);
+    ASSERT_GE(individuals.size(), 3u) << "the shipped cell and both tools";
     ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
     EXPECT_EQ(Left(*session).size(), 1u);
     EXPECT_TRUE(session->Packs()->All().empty());
     EXPECT_EQ(Everything(*session), before);
+    EXPECT_EQ(IndividualsOf(*session), individuals) << "same serials, same charge, none new";
 }
 
 TEST_F(BodyPacksTest, AJoiningPlayerSeesTheSamePacks) {
@@ -488,6 +622,104 @@ TEST(BodyPacksRecordTest, ImpossibleRecordsAreRefused) {
     pack.slots[0] = {};
     ASSERT_TRUE(packs.Set(1, pack));
     EXPECT_TRUE(packs.All().empty()) << "an empty pack needs no record";
+}
+
+// The bytes of a pack record as the saves before cells wrote them: each place ends in the
+// condition and the made tick only.
+std::string BeforeCells(const std::string& bytes) {
+    std::string out;
+    std::size_t at = 0;
+    for (std::size_t slot = 0; slot < BodyPacks::kPlaces; ++slot) {
+        const auto length = static_cast<std::uint8_t>(bytes.at(at + 4));
+        out.append(bytes, at, 5 + length + Box::ItemState::kPreviousBytes);
+        at += 5 + length + Box::ItemState::kBytes;
+    }
+    return out;
+}
+
+TEST(BodyPacksRecordTest, CellsInAPackAreKeptWholeAndNamedOnce) {
+    BodyPacks packs;
+    const auto codec = packs.Module().components.front();
+    auto pack = packs.Of(1);
+    pack.slots[0] = {"log", 4};
+    pack.slots[1] = {CellName(), 1, CellState(61, 73, 400)};
+    pack.slots[2] = {SpadeName(), 1, {.tool_serial = 62, .cell = CellState(63, 5).cell}};
+    ASSERT_TRUE(packs.Set(1, pack));
+    std::vector<Luminumbra::ComponentRecord> records;
+    const entt::registry registry;
+    ASSERT_TRUE(codec.encode(codec.state, registry, records));
+    ASSERT_EQ(records.size(), 1u);
+    std::string reason;
+    ASSERT_TRUE(codec.validate_with_state(codec.state, records, reason)) << reason;
+
+    BodyPacks loaded;
+    const auto reader = loaded.Module().components.front();
+    entt::registry entities;
+    reader.decode(reader.state, entities, records);
+    EXPECT_EQ(loaded.Of(1).slots, pack.slots) << "serials and charge survive a save";
+
+    // The cell of the second place written into the third makes one cell exist twice.
+    const auto second = 4 + 1 + 3 + Box::ItemState::kBytes;
+    const auto serial_at = [&](std::size_t place, std::size_t name) {
+        return place + 5 + name + 17;
+    };
+    auto copied = records;
+    const auto from = serial_at(second, CellName().size());
+    const auto third = second + 5 + CellName().size() + Box::ItemState::kBytes;
+    const auto to = serial_at(third, SpadeName().size()); // the cell inside the tool
+    copied.front().bytes.replace(to, 8, copied.front().bytes, from, 8);
+    EXPECT_FALSE(codec.validate_with_state(codec.state, copied, reason))
+        << "one cell in two places";
+    auto torn = records;
+    for (std::size_t i = 0; i < 8; ++i)
+        torn.front().bytes.at(from + i) = 0;
+    EXPECT_FALSE(codec.validate_with_state(codec.state, torn, reason)) << "charge with no serial";
+}
+
+TEST(BodyPacksRecordTest, PacksSavedBeforeCellsOpenFromDiskWithNoCellAndAreRefusedLive) {
+    BodyPacks packs;
+    const auto codec = packs.Module().components.front();
+    auto pack = packs.Of(1);
+    pack.slots[0] = {"log", 4};
+    pack.slots[4] = {"stone", 2};
+    ASSERT_TRUE(packs.Set(1, pack));
+    std::vector<Luminumbra::ComponentRecord> now;
+    const entt::registry registry;
+    ASSERT_TRUE(codec.encode(codec.state, registry, now));
+    ASSERT_EQ(now.size(), 1u);
+    auto older = now;
+    older.front().bytes = BeforeCells(now.front().bytes);
+    ASSERT_LT(older.front().bytes.size(), now.front().bytes.size());
+
+    Luminumbra::ComponentRegistry components;
+    ASSERT_EQ(components.Add(std::span(&codec, 1)), Luminumbra::ComponentResult::Ok);
+    const auto block = [&](std::vector<Luminumbra::ComponentRecord> records) {
+        return std::vector<Luminumbra::ComponentBlock>{{std::string(BodyPacks::kComponent),
+                                                        BodyPacks::kPreviousComponentVersion,
+                                                        true,
+                                                        std::move(records)}};
+    };
+    std::string error;
+    auto live = block(older);
+    EXPECT_FALSE(components.Admit(live, error)) << "a live peer must name the same layout";
+    auto saved = block(older);
+    ASSERT_TRUE(components.Admit(saved, error, true)) << error;
+    ASSERT_EQ(saved.size(), 1u);
+    EXPECT_EQ(saved.front().version, BodyPacks::kComponentVersion);
+    EXPECT_EQ(saved.front().records, now) << "the same places with no serial and no cell";
+    // An older record that no older save could have written is refused whole.
+    auto cut = older;
+    cut.front().bytes.pop_back();
+    auto bad = block(cut);
+    EXPECT_FALSE(components.Admit(bad, error, true));
+    auto long_one = older;
+    long_one.front().bytes.push_back('x');
+    bad = block(long_one);
+    EXPECT_FALSE(components.Admit(bad, error, true));
+    // The current layout is read as it is, whatever `saved` says.
+    auto current = block(now);
+    current.front().version = BodyPacks::kComponentVersion;
+    EXPECT_TRUE(components.Admit(current, error, true)) << error;
 }
 
 } // namespace

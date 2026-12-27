@@ -9,8 +9,10 @@
 //
 // Rules:
 //   * Only containers whose revision differs from the client's acked revision are sent, each as
-//     its full small state (at most 64 slots), sorted by id. Deltas are against ACKED revisions,
-//     so a dropped message never strands the client: unacked changes are simply sent again.
+//     its full small state (at most 64 slots, each with its whole item state: condition, made
+//     tick, tool serial and cell charge) and its charge anchor, sorted by id. Deltas are against
+//     ACKED revisions, so a dropped message never strands the client: unacked changes are simply
+//     sent again.
 //   * Count and byte budgets bound every message. Containers beyond the budget are deferred and
 //     go out after earlier ones are acked; the cap is on records and bytes, never on time.
 //   * The lock code is a secret and is never sent; clients see only the locked flag.
@@ -37,6 +39,8 @@ struct ContainerReplState {
     bool locked = false;
     std::uint16_t settle_remaining = 0;
     std::uint32_t revision = 0;
+    // See ContainerComponent::charge_since_tick; a change always rides a revision bump.
+    std::uint64_t charge_since_tick = 0;
     std::vector<ItemStack> slots;
     bool operator==(const ContainerReplState&) const = default;
 };

@@ -80,15 +80,32 @@ std::string Encode(const ThrownItem& thrown) {
     return bytes;
 }
 
+// Version 2 records have no serial and no cell. Each is read whole and checked as before, then
+// written again in the current layout.
+bool UpgradeRecords(std::vector<ComponentRecord>& records, std::string& reason) {
+    ThrownItem thrown;
+    for (auto& record : records) {
+        if (!ThrownItems::Decode(record, thrown, SessionBytes::StateLayout::Previous)) {
+            reason = "impossible thrown item";
+            return false;
+        }
+        record.bytes = Encode(thrown);
+    }
+    return true;
+}
+
 } // namespace
 
 // False for every record that no throw makes.
-bool ThrownItems::Decode(const ComponentRecord& record, ThrownItem& thrown) {
+bool ThrownItems::Decode(const ComponentRecord& record,
+                         ThrownItem& thrown,
+                         SessionBytes::StateLayout layout) {
     using namespace SessionBytes;
-    if (record.bytes.size() != ThrownItems::kRecordBytes)
+    if (record.bytes.size() != (layout == StateLayout::Current ? ThrownItems::kRecordBytes
+                                                               : ThrownItems::kPreviousRecordBytes))
         return false;
     std::size_t at = 0;
-    thrown.item = GetItem(record.bytes, at);
+    thrown.item = GetItem(record.bytes, at, layout);
     thrown.player = Get<std::uint64_t>(record.bytes, at);
     for (auto& speed : thrown.velocity_mm_s)
         speed = std::bit_cast<std::int32_t>(Get<std::uint32_t>(record.bytes, at));
@@ -212,6 +229,8 @@ ComponentCodec ThrownItems::Codec() {
     ComponentCodec codec;
     codec.id = kComponent;
     codec.version = kComponentVersion;
+    codec.previous_version = kPreviousComponentVersion;
+    codec.upgrade = &UpgradeRecords;
     codec.state = this;
     codec.max_record_bytes = kMaxItems * (kRecordBytes + ComponentCodec::kRecordOverheadBytes);
     codec.encode = [](const void* state, const entt::registry&, std::vector<ComponentRecord>& out) {
@@ -221,8 +240,15 @@ ComponentCodec ThrownItems::Codec() {
     };
     codec.validate = [](std::span<const ComponentRecord> records, std::string& reason) {
         ThrownItem thrown;
+        Containers::ItemStore serials;
         if (records.size() <= kMaxItems && std::ranges::all_of(records, [&](const auto& record) {
-                return Decode(record, thrown);
+                if (!Decode(record, thrown))
+                    return false;
+                // One serial, one place: two flights may not carry the same cell or tool.
+                if (Containers::SharesSerial(serials, thrown.item.state))
+                    return false;
+                serials.slots.push_back({"thrown", 1, thrown.item.state});
+                return true;
             }))
             return true;
         reason = "impossible thrown item";

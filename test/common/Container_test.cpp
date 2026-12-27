@@ -2,6 +2,7 @@
 #include "luminumbra_common/containers/ContainerOps.h"
 #include "luminumbra_common/containers/ContainerPersistence.h"
 #include "luminumbra_common/containers/ContainerReplication.h"
+#include "luminumbra_common/core/IntegerPrimitives.h"
 #include "luminumbra_common/net/LockstepSession.h"
 #include "luminumbra_common/net/ReplicationEndpoint.h"
 #include "luminumbra_common/net/ReplicationProtocol.h"
@@ -18,7 +19,10 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -566,6 +570,150 @@ TEST_F(ContainerTest, SplitAndMergePreserveTheOldestDateOnlyInTheReceivingStack)
     EXPECT_EQ(bag.slots.front().state.made_tick, 0u) << "tick zero is a real date";
 }
 
+TEST_F(ContainerTest, AnIndividualItemHasStackOneAndItsInstalledPartRidesInItsCost) {
+    std::string error;
+    ASSERT_FALSE(items.Add("test_cell", {30, 40, 2, {}, C::ItemStateKind::Cell}, error));
+    ASSERT_TRUE(items.Add("test_cell", {30, 40, 1, {}, C::ItemStateKind::Cell}, error)) << error;
+    const auto tool = [](C::ItemStateKind kind, std::string socket) {
+        return C::ItemTraits{100, 200, 1, {}, kind, std::move(socket)};
+    };
+    EXPECT_FALSE(items.Add("test_spade", tool(C::ItemStateKind::SocketTool, ""), error))
+        << "a socket names its cell";
+    EXPECT_FALSE(items.Add("test_spade", tool(C::ItemStateKind::SocketTool, "Bad Id"), error));
+    EXPECT_FALSE(items.Add("test_rock", tool(C::ItemStateKind::None, "test_cell"), error))
+        << "only a socketed tool names a cell";
+    auto stacked = tool(C::ItemStateKind::SocketTool, "test_cell");
+    stacked.max_stack = 2;
+    EXPECT_FALSE(items.Add("test_spade", stacked, error));
+    ASSERT_TRUE(items.Add("test_spade", tool(C::ItemStateKind::SocketTool, "test_cell"), error))
+        << error;
+
+    const C::ItemState first{.cell = {.serial = 7, .charge = 5}};
+    const C::ItemState second{.cell = {.serial = 8, .charge = 5}};
+    const auto before = bag;
+    // One serial is one item: a count above one would copy it into several places.
+    EXPECT_EQ(C::Insert(Ctx(), bag, "test_cell", 2, first), C::Refusal::InvalidCount);
+    EXPECT_EQ(C::Insert(Ctx(), bag, "test_cell", 1), C::Refusal::FilterRejected)
+        << "a cell without a serial";
+    EXPECT_EQ(C::Insert(Ctx(), bag, "test_pebble", 1, first), C::Refusal::FilterRejected);
+    EXPECT_EQ(bag.slots, before.slots) << "a refusal changes nothing";
+    ASSERT_EQ(C::Insert(Ctx(), bag, "test_cell", 1, first), C::Refusal::None);
+    // Equal charge in another cell never merges with the first.
+    ASSERT_EQ(C::Insert(Ctx(), bag, "test_cell", 1, second), C::Refusal::None);
+    EXPECT_EQ(bag.slots.at(0), (C::ItemStack{"test_cell", 1, first}));
+    EXPECT_EQ(bag.slots.at(1), (C::ItemStack{"test_cell", 1, second}));
+
+    // The cell inside a tool adds its own mass (30 g) and volume (40 ml) to the tool.
+    const C::ItemState empty{.tool_serial = 9};
+    const C::ItemState loaded{.tool_serial = 9, .cell = {.serial = 7, .charge = 5}};
+    auto exact = C::MakeStore(2, 130, 240);
+    ASSERT_EQ(C::Insert(Ctx(), exact, "test_spade", 1, loaded), C::Refusal::None);
+    EXPECT_EQ(C::StoreMassG(exact, items), 130u);
+    EXPECT_EQ(C::StoreVolumeMl(exact, items), 240u);
+    auto light = C::MakeStore(2, 129, 240);
+    EXPECT_EQ(C::Insert(Ctx(), light, "test_spade", 1, loaded), C::Refusal::MassLimit);
+    auto thin = C::MakeStore(2, 130, 239);
+    EXPECT_EQ(C::Insert(Ctx(), thin, "test_spade", 1, loaded), C::Refusal::VolumeLimit);
+    EXPECT_EQ(C::Insert(Ctx(), light, "test_spade", 1, empty), C::Refusal::None)
+        << "the same tool without a cell is lighter";
+    EXPECT_EQ(C::StoreMassG(light, items), 100u);
+}
+
+// Every serial in a set of stores, with the whole state it travels with. Moving things around
+// may reorder this list but never change it.
+std::vector<std::pair<std::string, C::ItemState>>
+Individuals(std::initializer_list<const C::ItemStore*> stores) {
+    std::vector<std::pair<std::string, C::ItemState>> all;
+    for (const auto* store : stores)
+        for (const auto& stack : store->slots)
+            if (!stack.empty() && stack.state.Serialized())
+                for (std::uint32_t unit = 0; unit < stack.count; ++unit)
+                    all.emplace_back(stack.item_id, stack.state);
+    std::ranges::sort(all, [](const auto& a, const auto& b) {
+        return std::tie(a.second.tool_serial, a.second.cell.serial) <
+               std::tie(b.second.tool_serial, b.second.cell.serial);
+    });
+    return all;
+}
+
+TEST_F(ContainerTest, IndividualItemsMoveWholeAndNeverCopyOrVanish) {
+    std::string error;
+    ASSERT_TRUE(items.Add("test_cell", {30, 40, 1, {}, C::ItemStateKind::Cell}, error)) << error;
+    ASSERT_TRUE(items.Add(
+        "test_spade", {100, 200, 1, {}, C::ItemStateKind::SocketTool, "test_cell"}, error))
+        << error;
+    OpenChest();
+    const C::ItemState cell_a{.cell = {.serial = 7, .charge = 5, .progress = 3}};
+    const C::ItemState cell_b{.cell = {.serial = 8, .charge = 90, .damaged = 1}};
+    const C::ItemState spade{.tool_serial = 21, .cell = {.serial = 9, .charge = 40}};
+    bag.slots[0] = {"test_cell", 1, cell_a};
+    bag.slots[1] = {"test_cell", 1, cell_b};
+    bag.slots[2] = {"test_spade", 1, spade};
+    const auto all = Individuals({&bag});
+    ASSERT_EQ(all.size(), 3u);
+
+    // The sum over the bag and the chest is the same after every outcome, refused or not.
+    const auto whole = [&] {
+        auto result = Individuals({&bag, &chest.store});
+        return result;
+    };
+    ASSERT_EQ(C::Put(Ctx(), kChestId, chest, Near(), 0, 2).refusal, C::Refusal::NotEnoughItems)
+        << "asking for more units than one individual item";
+    EXPECT_EQ(whole(), all);
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 0, 1).ok());
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 1, 1).ok());
+    EXPECT_EQ(whole(), all);
+    EXPECT_EQ(chest.store.slots.at(0), (C::ItemStack{"test_cell", 1, cell_a}));
+    EXPECT_EQ(chest.store.slots.at(1), (C::ItemStack{"test_cell", 1, cell_b}));
+
+    // The chest can take no more than 5000 g; the spade with its cell weighs 130 g.
+    ASSERT_TRUE(C::Put(Ctx(), kChestId, chest, Near(), 2, 1).ok());
+    EXPECT_EQ(C::StoreMassG(chest.store, items), 30u + 30u + 130u);
+    EXPECT_EQ(whole(), all);
+
+    // Taking them back keeps every field, in the order of the free places.
+    ASSERT_TRUE(C::Take(Ctx(), kChestId, chest, Near(), 1, 1).ok());
+    ASSERT_TRUE(C::Take(Ctx(), kChestId, chest, Near(), 0, 1).ok());
+    ASSERT_TRUE(C::Take(Ctx(), kChestId, chest, Near(), 2, 1).ok());
+    EXPECT_EQ(whole(), all);
+    EXPECT_TRUE(std::ranges::all_of(chest.store.slots, &C::ItemStack::empty));
+
+    // A copy of a serial that is already in the destination is refused and changes nothing.
+    const auto holding = whole();
+    EXPECT_EQ(C::Insert(Ctx(), bag, "test_cell", 1, cell_a), C::Refusal::FilterRejected);
+    const C::ItemState inside{.tool_serial = 30, .cell = cell_a.cell};
+    EXPECT_EQ(C::Insert(Ctx(), bag, "test_spade", 1, inside), C::Refusal::FilterRejected)
+        << "a tool that holds the cell of a loose one";
+    EXPECT_EQ(whole(), holding);
+    EXPECT_TRUE(C::HasDuplicateSerial([&] {
+        C::ItemStore both = C::MakeStore(2, 5000, 5000);
+        both.slots[0] = {"test_cell", 1, cell_a};
+        both.slots[1] = {"test_spade", 1, inside};
+        return both;
+    }()));
+    EXPECT_FALSE(C::HasDuplicateSerial(bag)) << "three different serials";
+}
+
+TEST_F(ContainerTest, RoomForAnIndividualItemIsOneOrNothingAndSeesItsWeight) {
+    std::string error;
+    ASSERT_TRUE(items.Add("test_cell", {30, 40, 1, {}, C::ItemStateKind::Cell}, error)) << error;
+    ASSERT_TRUE(items.Add(
+        "test_spade", {100, 200, 1, {}, C::ItemStateKind::SocketTool, "test_cell"}, error))
+        << error;
+    const C::ItemState loaded{.tool_serial = 21, .cell = {.serial = 9, .charge = 40}};
+    const C::ItemState bare{.tool_serial = 22};
+    auto store = C::MakeStore(3, 129, 1000);
+    EXPECT_EQ(C::RoomFor(Ctx(), store, "test_spade", 5, bare), 1u);
+    EXPECT_EQ(C::RoomFor(Ctx(), store, "test_spade", 5, loaded), 0u)
+        << "the installed cell is part of the weight";
+    EXPECT_EQ(C::RoomFor(Ctx(), store, "test_spade", 5), 0u) << "a tool without a serial";
+    auto roomy = C::MakeStore(3, 130, 1000);
+    EXPECT_EQ(C::RoomFor(Ctx(), roomy, "test_spade", 5, loaded), 1u);
+    // The answer agrees with the insertion it predicts.
+    EXPECT_EQ(C::Insert(Ctx(), store, "test_spade", 1, loaded), C::Refusal::MassLimit);
+    EXPECT_EQ(C::Insert(Ctx(), roomy, "test_spade", 1, loaded), C::Refusal::None);
+}
+
 TEST_F(ContainerTest, ToolsStaySeparateAndItemStateSurvivesSaveAndReplication) {
     std::string error;
     const auto kind = C::ItemStateKind::Condition;
@@ -616,6 +764,142 @@ TEST_F(ContainerTest, ToolsStaySeparateAndItemStateSurvivesSaveAndReplication) {
     --malformed.server_tick;
     EXPECT_FALSE(C::DecodeContainerDelta(C::EncodeContainerDelta(malformed), decoded));
     EXPECT_EQ(decoded.changed.front().slots, chest.store.slots);
+}
+
+TEST_F(ContainerTest,
+       CellsAndTheChargeAnchorSurviveSaveAndReplicationWhilePlainWorldsKeepTheirBytes) {
+    std::string error;
+    ASSERT_TRUE(items.Add("test_cell", {30, 40, 1, {}, C::ItemStateKind::Cell}, error)) << error;
+    ASSERT_TRUE(items.Add(
+        "test_spade", {100, 200, 1, {}, C::ItemStateKind::SocketTool, "test_cell"}, error))
+        << error;
+    const auto world_with = [&](const C::ContainerComponent& c) {
+        entt::registry world;
+        const auto entity = world.create();
+        world.emplace<SimulationIdentityComponent>(entity, kChestId);
+        world.emplace<C::ContainerComponent>(entity, c);
+        return world;
+    };
+    const auto bytes_of = [&](const C::ContainerComponent& c) {
+        return C::CanonicalContainerState(world_with(c));
+    };
+    const auto loads = [&](const std::string& bytes, C::ContainerSnapshot& out) {
+        std::string why;
+        return C::LoadContainerSnapshot(bytes, defs, items, out, why);
+    };
+    // Re-seals the trailing checksum after a deliberate edit, so only the layout is on trial.
+    const auto sealed = [](std::string bytes) {
+        bytes.resize(bytes.size() - 8);
+        const auto sum = Luminumbra::Core::Fnv1a64(
+            bytes.data(), bytes.size(), Luminumbra::Core::kFnv1a64StandardBasis);
+        for (unsigned i = 0; i < 8; ++i)
+            bytes.push_back(static_cast<char>((sum >> (8 * i)) & 0xffu));
+        return bytes;
+    };
+    constexpr std::size_t kVersionAt = 4; // after the four magic bytes
+
+    // A world without cells keeps the layout, and so the bytes and hash, it had before cells.
+    ASSERT_TRUE(C::Insert(Ctx(), chest.store, "test_apple", 2, {.made_tick = 50}) ==
+                C::Refusal::None);
+    const std::string plain = bytes_of(chest);
+    ASSERT_FALSE(plain.empty());
+    EXPECT_EQ(static_cast<std::uint8_t>(plain[kVersionAt]), C::kContainerFormatVersion);
+    C::ContainerSnapshot snapshot;
+    ASSERT_TRUE(loads(plain, snapshot));
+    EXPECT_EQ(snapshot.containers.front().state.charge_since_tick, 0u);
+    EXPECT_TRUE(snapshot.containers.front().state.SameState(chest));
+
+    // With a cell, a loaded tool and an anchor the wider layout carries every field.
+    const C::ItemState cell{
+        .cell = {.serial = 7, .charge = 5, .progress = 3, .damaged = 1, .last_turn_plus_one = 60}};
+    const C::ItemState spade{.tool_serial = 21, .cell = {.serial = 9, .charge = 40}};
+    chest.store.slots[1] = {"test_cell", 1, cell};
+    chest.store.slots[2] = {"test_spade", 1, spade};
+    chest.charge_since_tick = 77;
+    chest.revision = 4;
+    const std::string wide = bytes_of(chest);
+    EXPECT_EQ(static_cast<std::uint8_t>(wide[kVersionAt]), C::kContainerFormatVersionCells);
+    ASSERT_TRUE(loads(wide, snapshot));
+    const auto& back = snapshot.containers.front().state;
+    EXPECT_EQ(back.store.slots, chest.store.slots);
+    EXPECT_EQ(back.charge_since_tick, 77u);
+    entt::registry restored;
+    C::ApplyContainerSnapshot(restored, snapshot);
+    EXPECT_EQ(C::CanonicalContainerState(restored), wide);
+    // The anchor is part of the persisted state that tests and the hash compare.
+    auto moved = chest;
+    moved.charge_since_tick = 78;
+    EXPECT_FALSE(moved.SameState(chest));
+    EXPECT_NE(bytes_of(moved), wide);
+
+    // A layout named wrongly is refused even when its checksum is right.
+    auto mislabeled = plain;
+    mislabeled[kVersionAt] = static_cast<char>(C::kContainerFormatVersionCells);
+    EXPECT_FALSE(loads(sealed(mislabeled), snapshot)) << "narrow records under the wide label";
+    mislabeled = wide;
+    mislabeled[kVersionAt] = static_cast<char>(C::kContainerFormatVersion);
+    EXPECT_FALSE(loads(sealed(mislabeled), snapshot)) << "wide records under the narrow label";
+    // Every cut of the wide layout, sealed again, is refused rather than read short.
+    for (std::size_t length = 10; length + 8 < wide.size(); ++length) {
+        EXPECT_FALSE(loads(sealed(wide.substr(0, length) + std::string(8, '\0')), snapshot))
+            << "length " << length;
+    }
+
+    // State no honest save holds is refused whole.
+    const auto refused = [&](const char* name,
+                             const std::function<void(C::ContainerComponent&)>& edit) {
+        auto copy = chest;
+        edit(copy);
+        C::ContainerSnapshot out;
+        EXPECT_FALSE(loads(bytes_of(copy), out)) << name;
+    };
+    refused("anchor while no cell is held", [&](auto& c) {
+        c.store.slots[1] = {};
+        c.store.slots[2] = {"test_spade", 1, {.tool_serial = 21}};
+    });
+    refused("anchor past the clock limit",
+            [](auto& c) { c.charge_since_tick = Luminumbra::world::WorldClock::kTickLimit + 1; });
+    refused("one serial in two places", [](auto& c) { c.store.slots[2].state.cell.serial = 7; });
+    refused("a cell without a serial", [](auto& c) { c.store.slots[1].state = {}; });
+    refused("charge stamp past the clock limit", [](auto& c) {
+        c.store.slots[1].state.cell.last_turn_plus_one =
+            Luminumbra::world::WorldClock::kTickLimit + 1;
+    });
+
+    // Replication carries the same whole state, and refuses what could not have been sent.
+    const auto delta = C::BuildContainerDelta(world_with(chest), 200, {});
+    const auto frame = C::EncodeContainerDelta(delta);
+    C::ContainerDeltaMsg decoded;
+    ASSERT_TRUE(C::DecodeContainerDelta(frame, decoded, &items));
+    ASSERT_EQ(decoded.changed.size(), 1u);
+    EXPECT_EQ(decoded.changed.front().slots, chest.store.slots);
+    EXPECT_EQ(decoded.changed.front().charge_since_tick, 77u);
+    EXPECT_EQ(decoded.changed.front().revision, 4u);
+    for (std::size_t length = 0; length + 1 < frame.size(); ++length) {
+        C::ContainerDeltaMsg out;
+        const std::vector<std::uint8_t> cut(frame.begin(), frame.begin() + length);
+        EXPECT_FALSE(length != 0 && C::DecodeContainerDelta(cut, out, &items))
+            << "length " << length;
+    }
+    const auto sends = [&](const std::function<void(C::ContainerDeltaMsg&)>& edit) {
+        auto copy = delta;
+        edit(copy);
+        C::ContainerDeltaMsg out;
+        return C::DecodeContainerDelta(C::EncodeContainerDelta(copy), out, &items);
+    };
+    EXPECT_TRUE(sends([](auto&) {}));
+    EXPECT_FALSE(sends([](auto& m) { m.changed.front().charge_since_tick = 201; }))
+        << "an anchor later than the message";
+    EXPECT_FALSE(sends([](auto& m) {
+        m.server_tick = 58;
+        m.changed.front().charge_since_tick = 0;
+    })) << "a charge stamp later than the message";
+    EXPECT_FALSE(sends([](auto& m) { m.changed.front().slots[2].state.cell.serial = 7; }))
+        << "one serial in two places";
+    // The earlier wire layout is refused, never read as the new one.
+    auto older = frame;
+    older[3] = '2';
+    EXPECT_FALSE(C::DecodeContainerDelta(older, decoded, &items));
 }
 
 TEST_F(ContainerTest, ExactMassAndVolumeBoundariesAreAdmitted) {

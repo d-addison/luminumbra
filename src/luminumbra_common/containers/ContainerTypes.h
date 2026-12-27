@@ -52,6 +52,9 @@ struct ItemTraits {
     std::uint32_t max_stack = 1;   // units per slot, 1..kMaxStackCount
     std::vector<std::string> tags; // sorted, unique
     ItemStateKind state_kind = ItemStateKind::None;
+    // Only for SocketTool: the item id whose cell fits the socket. An installed cell adds its own
+    // mass and volume to the tool it sits in.
+    std::string socket_item{};
 };
 
 // Deterministic id -> traits lookup. Owned by the game (or a test fixture).
@@ -78,11 +81,14 @@ struct ItemStack {
         if (empty()) {
             return state == ItemState{};
         }
-        return state.Valid() && count <= kMaxStackCount && (count == 1 || state.condition == 100);
+        return state.Valid() && count <= kMaxStackCount &&
+               (count == 1 || (state.condition == 100 && !state.Serialized()));
     }
 
     // Only after checking kind and room. The oldest batch wins so moving between stores
-    // can never renew food. Unmoved units keep their own date. Tools have no stack room.
+    // can never renew food. Unmoved units keep their own date. Tools have no stack room, and an
+    // individually identified item (cell, socketed tool) has a stack limit of one, so it is
+    // never merged.
     void Merge(std::uint32_t units, ItemState incoming) {
         count += units;
         state.made_tick = (std::min)(state.made_tick, incoming.made_tick);
@@ -179,6 +185,10 @@ struct ContainerComponent {
     std::uint16_t settle_remaining = 0; // ticks left in Opening/Closing
     bool locked = false;
     std::uint64_t lock_code = 0; // 0 while unlocked; never replicated
+    // Tick the loaded cell last had its charge brought up to date (a charger keeps its cell's
+    // charge as whole units counted from this tick). Zero while no charge is being counted.
+    // Persisted and replicated with the container; part of the persisted-state equality.
+    std::uint64_t charge_since_tick = 0;
     // Placement-derived world position of the access frame (integer mm). Not persisted: the
     // placement system re-supplies it when the prop is re-placed.
     std::int64_t access_x_mm = 0, access_y_mm = 0, access_z_mm = 0;
@@ -199,5 +209,12 @@ struct InventoryComponent {
 // before admitting stacks.
 [[nodiscard]] std::uint64_t StoreMassG(const ItemStore& store, const ItemTraitsTable& traits);
 [[nodiscard]] std::uint64_t StoreVolumeMl(const ItemStore& store, const ItemTraitsTable& traits);
+
+// True when one serial (a tool's or a cell's, installed or loose) appears more than once in the
+// store, which would mean one physical item in two places. Stores that carry serialized items
+// must never be admitted, saved or produced in that state.
+[[nodiscard]] bool HasDuplicateSerial(const ItemStore& store);
+// True when any serial of `state` is also carried by a stack of `store`.
+[[nodiscard]] bool SharesSerial(const ItemStore& store, const ItemState& state);
 
 } // namespace Luminumbra::Containers

@@ -47,6 +47,14 @@ Refusal PlanInsert(const OpContext& ctx,
     if (!state.Fits(item->state_kind) || !ItemAccepted(store, *item)) {
         return Refusal::FilterRejected;
     }
+    // One serial is one physical item: a count above one would copy it into several places.
+    if (state.Serialized() && count != 1) {
+        return Refusal::InvalidCount;
+    }
+    // ... and a second copy of a serial already in this store would be a duplicate.
+    if (SharesSerial(store, state)) {
+        return Refusal::FilterRejected;
+    }
     planned = store.slots;
     std::uint32_t remaining = count;
     for (auto& slot : planned) {
@@ -310,13 +318,17 @@ std::vector<ContainerEvent> ContainerEventStream::Drain() {
 std::uint32_t RoomFor(const OpContext& ctx,
                       const ItemStore& store,
                       const std::string& item_id,
-                      std::uint32_t count) {
+                      std::uint32_t count,
+                      ItemState state) {
+    // An individual item is one unit however many are asked for.
+    if (state.Serialized())
+        count = (std::min)(count, 1u);
     // Whatever takes some units also takes fewer.
     std::vector<ItemStack> planned;
     std::uint32_t fits = 0, above = count;
     while (fits < above) {
         const std::uint32_t middle = above - (above - fits) / 2;
-        if (PlanInsert(ctx, store, item_id, middle, {}, planned) == Refusal::None)
+        if (PlanInsert(ctx, store, item_id, middle, state, planned) == Refusal::None)
             fits = middle;
         else
             above = middle - 1;

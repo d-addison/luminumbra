@@ -14,9 +14,13 @@
 
 namespace Luminumbra::world {
 namespace {
-constexpr std::uint32_t kVersion = 2;
+// Both versions name the layout of the action bytes inside: 3 and 4 carry the whole item state.
+// The versions before them (2 and 3) are still read, and their items have no cell.
+constexpr std::uint32_t kVersion = 3;
+constexpr std::uint32_t kPreviousVersion = 2;
 // The saved inventory layout is independent of the checkpoint's simulation rules.
-constexpr std::uint32_t kInventoryVersion = 3;
+constexpr std::uint32_t kInventoryVersion = 4;
+constexpr std::uint32_t kPreviousInventoryVersion = 3;
 constexpr std::size_t kMemberBytes = 8 + 4 + 1 + std::tuple_size_v<Net::SessionCredential> +
                                      std::tuple_size_v<Net::SessionIdentity> + 4;
 constexpr std::size_t kMaxBytes = 4 + 8 + 4 + 8 + 4 + Net::kMaxSessionPlayers * kMemberBytes + 4 +
@@ -196,11 +200,15 @@ bool DecodeSessionInventory(std::string_view text, SessionRecord& record) {
     std::uint32_t version = 0;
     std::uint64_t digest = 0;
     SessionRecord inventory;
-    if (!in.Get(version) || version != kInventoryVersion ||
+    if (!in.Get(version) ||
+        (version != kInventoryVersion && version != kPreviousInventoryVersion) ||
         !in.Text(World::SessionRoster::kMaxStateBytes, inventory.roster) ||
         !in.Text(SessionActions::kMaxStateBytes, inventory.actions) || inventory.roster.empty() ||
         inventory.actions.empty() || !in.Get(digest) || !in.done() ||
         digest != Digest(std::string_view(*bytes).substr(0, bytes->size() - 8))) {
+        return false;
+    }
+    if (version == kPreviousInventoryVersion && !SessionActions::UpgradeSaved(inventory.actions)) {
         return false;
     }
     record = std::move(inventory);
@@ -223,15 +231,22 @@ bool ReadRecord(std::string_view text, SessionRecord& next, std::array<std::uint
     Reader in(body);
     std::uint32_t version = 0;
     std::string_view mark;
-    if (!in.Get(version) || version != kVersion || !in.Take(host.size(), mark)) {
+    if (!in.Get(version) || (version != kVersion && version != kPreviousVersion) ||
+        !in.Take(host.size(), mark)) {
         return false;
     }
     std::ranges::transform(mark, host.begin(), [](char byte) {
         return static_cast<std::uint8_t>(byte);
     });
-    return in.Get(next.own) && ReadMembers(in, next.members) &&
-           in.Text(World::SessionRoster::kMaxStateBytes, next.roster) &&
-           in.Text(SessionActions::kMaxStateBytes, next.actions) && in.done();
+    if (!in.Get(next.own) || !ReadMembers(in, next.members) ||
+        !in.Text(World::SessionRoster::kMaxStateBytes, next.roster) ||
+        !in.Text(SessionActions::kMaxStateBytes, next.actions) || !in.done()) {
+        return false;
+    }
+    // An action state may be empty (nobody has acted); anything else is in the layout that the
+    // version names.
+    return version == kVersion || next.actions.empty() ||
+           SessionActions::UpgradeSaved(next.actions);
 }
 } // namespace
 

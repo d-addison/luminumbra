@@ -61,7 +61,10 @@ public:
     static constexpr std::size_t kMaxPacks = 256;
     static constexpr std::string_view kModule = "body_packs";
     static constexpr std::string_view kComponent = "game.body_pack";
-    static constexpr std::uint32_t kComponentVersion = 2;
+    // 3 stores the whole item state of each place (serial and cell). A saved world with
+    // version 2 is read, with no cell anywhere, and written as 3.
+    static constexpr std::uint32_t kComponentVersion = 3;
+    static constexpr std::uint32_t kPreviousComponentVersion = 2;
 
     [[nodiscard]] SessionModule Module();
     [[nodiscard]] static bool Admit(const ComponentRecord& record,

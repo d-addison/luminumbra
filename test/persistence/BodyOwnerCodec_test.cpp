@@ -84,6 +84,100 @@ TEST(PlayerBodyContinuation, OrientedBoxScalar) {
     EXPECT_FALSE(EncodeContinuation(input, version, state.bytes, state.size));
 }
 
+// A held item with a serial keeps it, and its cell, through the saved body record. The
+// record for an ordinary held item keeps its plain layout and its own flag value.
+TEST(PlayerBodyContinuation, HeldItemKeepsSerialAndCellCharge) {
+    auto input = Sample(ControllerKind::Player);
+    HeldContinuation held;
+    held.object.key = {BodyKind::Other, 47, 1};
+    held.object.parent = input.state.key;
+    held.object.grip = {0, {}, 2000, 80000000};
+    held.object.type = 7;
+    Luminumbra::world::GroundObject ground;
+    ground.id = 47;
+    ground.type = 7;
+    ground.x_mm = 150;
+    ground.y_mm = 1350;
+    ground.z_mm = 600;
+    ground.spawn_tick = 1;
+    ground.despawn_after = 900;
+    held.retained = ground;
+    input.held = held;
+    const auto version = Scalar::ControllerVersion(true);
+
+    Scalar plain;
+    ASSERT_TRUE(EncodeContinuation(input, version, plain.bytes, plain.size));
+    BodyContinuation restored;
+    ASSERT_TRUE(DecodeContinuation(std::span(plain.bytes).first(plain.size), version, restored));
+    EXPECT_EQ(restored, input);
+
+    auto& state = input.held->retained->state;
+    state.condition = 80;
+    state.tool_serial = 0x0102030405060708ULL;
+    state.cell = {.serial = 0x1112131415161718ULL,
+                  .charge = 0x2122,
+                  .progress = 0x3132,
+                  .damaged = 1,
+                  .last_turn_plus_one = 0x4142434445464748ULL};
+    Scalar marked;
+    ASSERT_TRUE(EncodeContinuation(input, version, marked.bytes, marked.size));
+    constexpr std::size_t kExtension = 8 + 8 + 2 + 2 + 1 + 8;
+    ASSERT_EQ(marked.size, plain.size + kExtension);
+    ASSERT_TRUE(DecodeContinuation(std::span(marked.bytes).first(marked.size), version, restored));
+    EXPECT_EQ(restored, input);
+    EXPECT_EQ(restored.held->retained->state.cell.charge, 0x2122);
+
+    // The extension is announced only by the held flag; a plain held item (flag 1) and a body
+    // with no held item (flag 0) gain no bytes.
+    auto none = input;
+    none.held.reset();
+    Scalar empty;
+    ASSERT_TRUE(EncodeContinuation(none, version, empty.bytes, empty.size));
+    EXPECT_LT(empty.size, plain.size);
+
+    // The flag is the first byte after the common prefix that differs, past the length word.
+    std::size_t flag = 8;
+    while (plain.bytes[flag] == marked.bytes[flag])
+        ++flag;
+    ASSERT_EQ(plain.bytes[flag], 1);
+    ASSERT_EQ(marked.bytes[flag], 2);
+    const auto sealed = [&](Scalar bytes) {
+        Put(bytes.bytes,
+            bytes.size - 8,
+            HashBytes(std::span(bytes.bytes).first(bytes.size - 8)),
+            8);
+        return DecodeContinuation(std::span(bytes.bytes).first(bytes.size), version, restored);
+    };
+    ASSERT_TRUE(sealed(marked));
+    const auto first = marked.size - 8 - kExtension;
+    {
+        Scalar bad = marked;
+        bad.bytes[flag] = 1;
+        EXPECT_FALSE(sealed(bad)) << "extension bytes under the plain flag";
+        bad = marked;
+        bad.bytes[flag] = 3;
+        EXPECT_FALSE(sealed(bad)) << "unknown flag";
+        bad = marked;
+        std::fill(bad.bytes.begin() + first, bad.bytes.begin() + first + kExtension, 0);
+        EXPECT_FALSE(sealed(bad)) << "all-zero extension is a second spelling of a plain item";
+        bad = marked;
+        std::copy(bad.bytes.begin() + first + 8,
+                  bad.bytes.begin() + first + 16,
+                  bad.bytes.begin() + first);
+        EXPECT_FALSE(sealed(bad)) << "tool and cell sharing one serial";
+        bad = marked;
+        bad.bytes[first + 20] = 2;
+        EXPECT_FALSE(sealed(bad)) << "damaged flag out of range";
+        bad = marked;
+        std::fill(bad.bytes.begin() + first + 8, bad.bytes.begin() + first + 16, 0);
+        EXPECT_FALSE(sealed(bad)) << "charge with no cell serial";
+    }
+    // A tampered byte under an unchanged digest is refused as well.
+    Scalar torn = marked;
+    torn.bytes[first + 16] ^= 1;
+    EXPECT_FALSE(DecodeContinuation(std::span(torn.bytes).first(torn.size), version, restored));
+}
+
 TEST(PlayerBodyContinuation, Scalars) {
     static_assert(Scalar::kControllerVersion == 4 && Scalar::kLegacyControllerVersion == 1);
     static_assert(P::WorldSaveService::kTerrainGenerationRevision == 1 &&

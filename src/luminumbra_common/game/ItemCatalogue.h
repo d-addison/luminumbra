@@ -30,7 +30,8 @@ struct ItemRender {
 enum class ItemKind : std::uint8_t {
     Plain,
     Tool,
-    Food
+    Food,
+    Cell
 };
 enum class FoodState : std::uint8_t {
     Raw,
@@ -46,6 +47,43 @@ struct FoodStatus {
     FoodState state;
     std::string_view id;
 };
+
+// The balance numbers of the one power-cell item, all read from the catalogue file.
+struct CellRules {
+    // Whole charge units a full cell holds.
+    std::uint32_t capacity = 0;
+    // Progress that makes one whole unit. A cell below capacity keeps less than this over.
+    std::uint32_t progress_per_unit = 0;
+    // Simulation ticks between two accepted crank turns, and the units one turn gives.
+    std::uint32_t crank_cooldown_ticks = 0;
+    std::uint32_t crank_units = 0;
+
+    // Every number that a saved cell can break: charge and progress against this definition.
+    // The format bounds (serial, damage, stamp) are checked by the state itself.
+    [[nodiscard]] bool Allows(const Luminumbra::Containers::CellState& cell) const {
+        if (!cell.Valid()) {
+            return false;
+        }
+        if (!cell.present()) {
+            return true;
+        }
+        return cell.charge <= capacity && cell.progress < progress_per_unit &&
+               (cell.charge < capacity || cell.progress == 0);
+    }
+};
+
+// A tool with one cell socket. Speeds are thousandths of the ordinary work speed.
+struct SocketRules {
+    std::uint32_t hand_speed_milli = 0;
+    std::uint32_t powered_speed_milli = 0;
+    std::uint32_t charge_per_use = 0;
+    // A copy of the rules of the cell that fits, set once the whole catalogue is read.
+    CellRules cell;
+};
+
+// Work that takes this many ticks before the tool's own speed applies.
+inline constexpr std::uint32_t kBaseWorkTicks = 6;
+inline constexpr std::uint32_t kMaxSpeedMilli = 1'000'000;
 
 struct ItemDefinition {
     std::string id;
@@ -72,9 +110,20 @@ struct ItemDefinition {
     FoodState food_state = FoodState::Raw;
     std::uint32_t keep_ticks = 0;
     std::string spoils_into; // empty means the same item in the spoiled state
+    // Only for the cell item. A cell is repaired with `repair_material` when it is damaged.
+    std::optional<CellRules> cell;
+    // Only for a tool with a cell socket.
+    std::optional<SocketRules> socket;
 
     [[nodiscard]] bool Accepts(ItemState state, std::uint32_t despawn) const {
         using Luminumbra::Containers::ItemStateKind;
+        if (kind == ItemKind::Cell) {
+            return despawn == 0 && state.Fits(ItemStateKind::Cell) && cell->Allows(state.cell);
+        }
+        if (kind == ItemKind::Tool && socket) {
+            return despawn == 0 && state.Fits(ItemStateKind::SocketTool) &&
+                   socket->cell.Allows(state.cell) && state.cell.damaged == 0;
+        }
         if (kind == ItemKind::Tool) {
             return despawn == 0 && state.Fits(ItemStateKind::Condition);
         }
@@ -88,6 +137,21 @@ struct ItemDefinition {
 // Thousandths of full speed. A worn-out tool still works.
 [[nodiscard]] std::uint32_t WorkSpeedMilli(std::uint32_t condition);
 [[nodiscard]] ItemState AfterUse(const ItemDefinition& item, ItemState state, bool succeeded);
+
+// ceil(base * 1000 * 1000 / (speed * WorkSpeedMilli(condition))), at least one tick.
+[[nodiscard]] std::uint32_t WorkTicks(std::uint32_t speed_milli, std::uint32_t condition);
+
+// How long one piece of work with this tool takes, from the tool as it is right now.
+// `powered` is true when a cell with enough charge is installed.
+struct WorkQuote {
+    std::uint32_t ticks = kBaseWorkTicks;
+    bool powered = false;
+};
+// A tool without a socket works at the ordinary speed of 1000.
+[[nodiscard]] WorkQuote QuoteWork(const ItemDefinition& tool, ItemState state);
+// The state after one successful powered action: wear as AfterUse, then the charge cost of a
+// powered quote. A tool without a socket, or a quote that was not powered, spends no charge.
+[[nodiscard]] ItemState AfterWork(const ItemDefinition& tool, ItemState state, bool powered);
 
 inline constexpr std::uint32_t kMaxFoodMilli = 1000;
 
@@ -145,6 +209,8 @@ public:
         return m_digest;
     }
     [[nodiscard]] const ItemDefinition* FindByName(std::string_view name) const;
+    // The one power-cell definition, or null when the catalogue has none.
+    [[nodiscard]] const ItemDefinition* CellItem() const;
     [[nodiscard]] const ItemDefinition* FindByType(std::uint32_t type) const;
     // The item that a container calls by this name.
     [[nodiscard]] const ItemDefinition* FindByContainerId(std::string_view id) const;

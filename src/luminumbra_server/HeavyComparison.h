@@ -123,6 +123,13 @@ inline std::string GroundObjectDifference(const HeavyHashes& a, const HeavyHashe
             {"flags", lhs.flags == rhs.flags},
             {"condition", lhs.state.condition == rhs.state.condition},
             {"made_tick", lhs.state.made_tick == rhs.state.made_tick},
+            {"tool_serial", lhs.state.tool_serial == rhs.state.tool_serial},
+            {"cell_serial", lhs.state.cell.serial == rhs.state.cell.serial},
+            {"cell_charge", lhs.state.cell.charge == rhs.state.cell.charge},
+            {"cell_progress", lhs.state.cell.progress == rhs.state.cell.progress},
+            {"cell_damaged", lhs.state.cell.damaged == rhs.state.cell.damaged},
+            {"cell_last_turn_plus_one",
+             lhs.state.cell.last_turn_plus_one == rhs.state.cell.last_turn_plus_one},
         });
         for (const auto& [name, equal] : fields) {
             if (!equal) {

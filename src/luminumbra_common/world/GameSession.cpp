@@ -7935,7 +7935,9 @@ std::uint64_t GameSession::SpawnGroundObject(std::uint32_t type,
     } else if (definition) {
         candidate.state = definition->NewState(tick);
     }
-    if (definition && definition->kind == luminumbra::game::ItemKind::Tool) {
+    // Tools and cells are individual items; they never expire on the ground.
+    if (definition && (definition->kind == luminumbra::game::ItemKind::Tool ||
+                       definition->kind == luminumbra::game::ItemKind::Cell)) {
         candidate.despawn_after = 0;
     }
     if (!m_worldSystem || m_regionFault.has_value() ||
@@ -11346,7 +11348,7 @@ bool GameSession::ReadPreparedWorldState(
         state.input_refused = !stop.stop_requested();
         return false;
     }
-    if (std::string detail; !options.components.Admit(state.components, detail)) {
+    if (std::string detail; !options.components.Admit(state.components, detail, true)) {
         state.input_refused = true;
         error = "Saved-input admission refused: " + detail;
         return false;

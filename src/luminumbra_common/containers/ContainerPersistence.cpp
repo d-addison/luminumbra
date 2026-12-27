@@ -14,6 +14,17 @@ namespace {
 using Luminumbra::Components::SimulationIdentityComponent;
 constexpr std::string_view kMagic = "CTN1";
 
+// True when a container needs the wider layout: it names a serialized item (a cell, or a tool
+// with a cell socket) or counts charge from a tick. Worlds without any of that keep the exact
+// bytes, and so the exact hash, they had before cells existed.
+bool NeedsCellLayout(const ContainerComponent& c) {
+    if (c.charge_since_tick != 0)
+        return true;
+    return std::any_of(c.store.slots.begin(), c.store.slots.end(), [](const ItemStack& stack) {
+        return stack.state.Serialized();
+    });
+}
+
 void PutU(std::string& out, std::uint64_t value, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i)
         out.push_back(static_cast<char>((value >> (8 * i)) & 0xffu));
@@ -114,6 +125,17 @@ bool ValidateRecord(const ContainerRecord& record,
         error = "container contents exceed mass or volume limits";
         return false;
     }
+    if (HasDuplicateSerial(c.store)) {
+        error = "one serial appears more than once in the container";
+        return false;
+    }
+    if (c.charge_since_tick != 0 &&
+        std::none_of(c.store.slots.begin(), c.store.slots.end(), [](const ItemStack& stack) {
+            return stack.state.cell.present();
+        })) {
+        error = "charge anchor set while no cell is held";
+        return false;
+    }
     const bool moving = c.lid == LidState::Opening || c.lid == LidState::Closing;
     if ((c.settle_remaining != 0) != moving ||
         c.settle_remaining >
@@ -157,8 +179,12 @@ ContainerSnapshot BuildContainerSnapshot(const entt::registry& registry) {
 std::string SerializeContainerSnapshot(const ContainerSnapshot& snapshot) {
     if (snapshot.containers.empty())
         return {};
+    const bool cells =
+        std::any_of(snapshot.containers.begin(),
+                    snapshot.containers.end(),
+                    [](const ContainerRecord& r) { return NeedsCellLayout(r.state); });
     std::string out(kMagic);
-    PutU(out, kContainerFormatVersion, 2);
+    PutU(out, cells ? kContainerFormatVersionCells : kContainerFormatVersion, 2);
     PutU(out, snapshot.containers.size(), 4);
     for (const auto& record : snapshot.containers) {
         const ContainerComponent& c = record.state;
@@ -169,6 +195,8 @@ std::string SerializeContainerSnapshot(const ContainerSnapshot& snapshot) {
         PutU(out, c.locked ? 1 : 0, 1);
         PutU(out, c.settle_remaining, 2);
         PutU(out, c.lock_code, 8);
+        if (cells)
+            PutU(out, c.charge_since_tick, 8);
         PutU(out, c.store.slots.size(), 2);
         for (const auto& stack : c.store.slots) {
             PutU(out, stack.item_id.size(), 2);
@@ -176,6 +204,14 @@ std::string SerializeContainerSnapshot(const ContainerSnapshot& snapshot) {
             PutU(out, stack.count, 4);
             PutU(out, stack.state.condition, 1);
             PutU(out, stack.state.made_tick, 8);
+            if (cells) {
+                PutU(out, stack.state.tool_serial, 8);
+                PutU(out, stack.state.cell.serial, 8);
+                PutU(out, stack.state.cell.charge, 2);
+                PutU(out, stack.state.cell.progress, 2);
+                PutU(out, stack.state.cell.damaged, 1);
+                PutU(out, stack.state.cell.last_turn_plus_one, 8);
+            }
         }
     }
     PutU(out, Fnv1a(out), 8);
@@ -221,8 +257,10 @@ bool DecodeContainerSnapshot(std::string_view bytes,
     std::uint64_t version = 0, count = 0;
     if (!in.Str(magic, kMagic.size()) || !in.U(version, 2) || !in.U(count, 4))
         return refuse("truncated header");
-    if (version != kContainerFormatVersion)
+    // Version 2 is the layout before cells existed; it reads with no cells and no anchor.
+    if (version != kContainerFormatVersion && version != kContainerFormatVersionCells)
         return refuse("unsupported version");
+    const bool cells = version == kContainerFormatVersionCells;
     if (count == 0 || count > kMaxPersistedContainers)
         return refuse("container count out of range");
     ContainerSnapshot candidate;
@@ -241,8 +279,10 @@ bool DecodeContainerSnapshot(std::string_view bytes,
             !IsValidId(c.definition_id))
             return refuse("invalid definition id");
         if (!in.U(lid, 1) || !in.U(locked, 1) || !in.U(settle, 2) || !in.U(code, 8) ||
-            !in.U(slots, 2))
+            (cells && !in.U(record.state.charge_since_tick, 8)) || !in.U(slots, 2))
             return refuse("truncated record");
+        if (record.state.charge_since_tick > world::WorldClock::kTickLimit)
+            return refuse("charge anchor out of range");
         if (lid > static_cast<std::uint64_t>(LidState::Closing) || locked > 1 || slots == 0 ||
             slots > kMaxSlots)
             return refuse("field out of range");
@@ -265,6 +305,17 @@ bool DecodeContainerSnapshot(std::string_view bytes,
                 return refuse("invalid item state");
             }
             stack.state.condition = static_cast<std::uint8_t>(condition);
+            if (cells) {
+                std::uint64_t charge = 0, progress = 0, damaged = 0;
+                if (!in.U(stack.state.tool_serial, 8) || !in.U(stack.state.cell.serial, 8) ||
+                    !in.U(charge, 2) || !in.U(progress, 2) || !in.U(damaged, 1) ||
+                    !in.U(stack.state.cell.last_turn_plus_one, 8)) {
+                    return refuse("invalid item state");
+                }
+                stack.state.cell.charge = static_cast<std::uint16_t>(charge);
+                stack.state.cell.progress = static_cast<std::uint16_t>(progress);
+                stack.state.cell.damaged = static_cast<std::uint8_t>(damaged);
+            }
             if (!stack.ValidState()) {
                 return refuse("invalid item state");
             }

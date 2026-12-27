@@ -139,6 +139,59 @@ TEST(ComponentRegistryTest, RegistrationIsAllOrNothing) {
     EXPECT_EQ(registry.Schema(), "camp.warmth@1 required\n");
 }
 
+TEST(ComponentRegistryTest, AnEarlierVersionIsConvertedForASavedWorldOnly) {
+    Values values;
+    auto codec = Codec(values, "camp.warmth");
+    codec.version = 2;
+    codec.previous_version = 1;
+    codec.upgrade = [](std::vector<ComponentRecord>& records, std::string& reason) {
+        for (auto& record : records) {
+            if (record.bytes == "torn") {
+                reason = "a torn record";
+                return false;
+            }
+            record.bytes += "+";
+        }
+        return true;
+    };
+    const auto registry = Registry({codec});
+
+    // A conversion and the version that it reads belong together, and come before the current one.
+    auto no_conversion = codec;
+    no_conversion.upgrade = nullptr;
+    auto no_version = codec;
+    no_version.previous_version = 0;
+    auto not_earlier = codec;
+    not_earlier.previous_version = 2;
+    for (const auto& bad : {no_conversion, no_version, not_earlier}) {
+        ComponentRegistry other;
+        const std::vector codecs{bad};
+        EXPECT_EQ(other.Add(codecs), ComponentResult::Invalid);
+    }
+
+    const auto offered = [](std::uint32_t version, std::string bytes) {
+        return std::vector<ComponentBlock>{{"camp.warmth", version, true, {{1, std::move(bytes)}}}};
+    };
+    std::string error;
+    auto live = offered(1, "a");
+    EXPECT_FALSE(registry.Admit(live, error)) << "a running world needs the exact version";
+    EXPECT_NE(error.find("does not match version 2"), std::string::npos) << error;
+    auto saved = offered(1, "a");
+    ASSERT_TRUE(registry.Admit(saved, error, true)) << error;
+    EXPECT_EQ(saved.front().version, 2u);
+    EXPECT_EQ(saved.front().records.front().bytes, "a+");
+    auto current = offered(2, "a");
+    ASSERT_TRUE(registry.Admit(current, error, true)) << error;
+    EXPECT_EQ(current.front().records.front().bytes, "a") << "the current version is not converted";
+    auto torn = offered(1, "torn");
+    EXPECT_FALSE(registry.Admit(torn, error, true));
+    EXPECT_NE(error.find("a torn record"), std::string::npos) << error;
+    auto older = offered(0, "a");
+    EXPECT_FALSE(registry.Admit(older, error, true)) << "only the one earlier version is read";
+    auto newer = offered(3, "a");
+    EXPECT_FALSE(registry.Admit(newer, error, true));
+}
+
 struct Heat {
     std::uint64_t id = 0;
     std::uint8_t degrees = 0;

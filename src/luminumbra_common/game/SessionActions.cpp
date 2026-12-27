@@ -747,6 +747,44 @@ bool SessionActions::Restore(std::string_view bytes) {
            RestoreSaved(bytes);
 }
 
+bool SessionActions::UpgradeSaved(std::string& bytes) {
+    if (bytes.size() < 12)
+        return false;
+    std::size_t at = 8;
+    const auto count = Get<std::uint32_t>(bytes, at);
+    if (count > Net::kMaxSessionPlayers)
+        return false;
+    const auto base = 12 + count * kPreviousPlayerBytes;
+    if (bytes.size() < base || (bytes.size() - base) % kPreviousItemBytes != 0 ||
+        (bytes.size() - base) / kPreviousItemBytes > kMaxOutstanding) {
+        return false;
+    }
+    // An old item and a new one with no serial and no cell differ only by the zeros that follow
+    // the condition and the made tick, which close every item record.
+    constexpr auto kExtension =
+        Containers::ItemState::kBytes - Containers::ItemState::kPreviousBytes;
+    const std::string zeros(kExtension, '\0');
+    std::string upgraded(bytes, 0, 12);
+    const auto item = [&](std::size_t from) {
+        upgraded.append(bytes, from, kPreviousItemBytes);
+        upgraded += zeros;
+    };
+    at = 12;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        upgraded.append(bytes, at, 28);
+        at += 28;
+        for (std::size_t slot = 0; slot < kSessionCarriedItems; ++slot) {
+            upgraded.push_back(bytes[at++]);
+            item(at);
+            at += kPreviousItemBytes;
+        }
+    }
+    for (; at < bytes.size(); at += kPreviousItemBytes)
+        item(at);
+    bytes = std::move(upgraded);
+    return true;
+}
+
 bool SessionActions::RestoreSaved(std::string_view bytes) {
     if (bytes.size() < 12)
         return false;
@@ -760,6 +798,14 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
     }
     std::map<std::uint64_t, Player> players;
     std::vector<std::uint64_t> items;
+    // One serial, one place: a cell or tool named twice would be a copy.
+    std::vector<std::uint64_t> serials;
+    const auto note = [&](const GroundObject& item) {
+        for (const auto serial : {item.state.tool_serial, item.state.cell.serial}) {
+            if (serial != 0)
+                serials.push_back(serial);
+        }
+    };
     std::uint64_t previous = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto id = Get<std::uint64_t>(bytes, at);
@@ -788,6 +834,7 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
             if (present == 0)
                 continue;
             items.push_back(item.id);
+            note(item);
             slot = item;
         }
         players.emplace(id, player);
@@ -799,10 +846,13 @@ bool SessionActions::RestoreSaved(std::string_view bytes) {
             return false;
         }
         items.push_back(item.id);
+        note(item);
         waiting.push_back(item);
     }
     std::ranges::sort(items);
-    if (items.size() > kMaxOutstanding || std::ranges::adjacent_find(items) != items.end()) {
+    std::ranges::sort(serials);
+    if (items.size() > kMaxOutstanding || std::ranges::adjacent_find(items) != items.end() ||
+        std::ranges::adjacent_find(serials) != serials.end()) {
         return false;
     }
     m_pending.clear();

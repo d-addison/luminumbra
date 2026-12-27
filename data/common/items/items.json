@@ -64,6 +64,23 @@
       "stack": 4
     },
     {
+      "id": "power-cell",
+      "kind": "cell",
+      "cell": {
+        "capacity": 100,
+        "progress_per_unit": 1080,
+        "crank_cooldown_ticks": 30,
+        "crank_units": 1
+      },
+      "repair_material": "stone",
+      "mass_g": 220,
+      "volume_ml": 90,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "alloy",
+      "fallback": "power_cell"
+    },
+    {
       "id": "raw-fish",
       "kind": "food",
       "food_state": "raw",
@@ -76,6 +93,42 @@
       "fallback": "fish",
       "food_milli": 80,
       "stack": 5
+    },
+    {
+      "id": "relic-spade",
+      "kind": "tool",
+      "tool_action": "dig",
+      "wear_per_use": 1,
+      "repair_material": "stone",
+      "socket": {
+        "hand_speed_milli": 1000,
+        "powered_speed_milli": 2000,
+        "charge_per_use": 1
+      },
+      "mass_g": 2400,
+      "volume_ml": 1800,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "rusted_steel",
+      "fallback": "relic_spade"
+    },
+    {
+      "id": "relic-tamper",
+      "kind": "tool",
+      "tool_action": "fill",
+      "wear_per_use": 1,
+      "repair_material": "stone",
+      "socket": {
+        "hand_speed_milli": 1000,
+        "powered_speed_milli": 2000,
+        "charge_per_use": 1
+      },
+      "mass_g": 3200,
+      "volume_ml": 2200,
+      "despawn_after": 0,
+      "payload": 0,
+      "sound": "steel",
+      "fallback": "relic_tamper"
     },
     {
       "id": "stone",

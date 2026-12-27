@@ -27,9 +27,14 @@ public:
     static constexpr std::string_view kModule = "thrown_items";
     static constexpr std::string_view kComponent = "game.thrown_items";
     // Raise it when the record or a number below or in the implementation changes.
-    static constexpr std::uint32_t kComponentVersion = 2;
+    // 3 holds the whole item state (serial and cell). Version 2 is read from a saved world
+    // with no cell in flight and written again as 3.
+    static constexpr std::uint32_t kComponentVersion = 3;
+    static constexpr std::uint32_t kPreviousComponentVersion = 2;
     static constexpr std::size_t kMaxItems = Net::kMaxSessionPlayers * kSessionCarriedItems;
     static constexpr std::size_t kRecordBytes = SessionBytes::kItemBytes + 8 + 3 * 4 + 2;
+    static constexpr std::size_t kPreviousRecordBytes =
+        SessionBytes::kPreviousItemBytes + 8 + 3 * 4 + 2;
     static constexpr std::int64_t kRadiusMm = 60;
     static constexpr std::uint16_t kMaxTicks = 300;
 
@@ -63,7 +68,10 @@ public:
         return m_landed;
     }
     [[nodiscard]] ComponentCodec Codec();
-    [[nodiscard]] static bool Decode(const ComponentRecord& record, ThrownItem& thrown);
+    [[nodiscard]] static bool
+    Decode(const ComponentRecord& record,
+           ThrownItem& thrown,
+           SessionBytes::StateLayout layout = SessionBytes::StateLayout::Current);
 
 private:
     GameSession* m_session = nullptr;

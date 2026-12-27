@@ -139,7 +139,8 @@ struct OpResult {
 [[nodiscard]] std::uint32_t RoomFor(const OpContext& ctx,
                                     const ItemStore& store,
                                     const std::string& item_id,
-                                    std::uint32_t count);
+                                    std::uint32_t count,
+                                    ItemState state = {});
 [[nodiscard]] Refusal Insert(const OpContext& ctx,
                              ItemStore& store,
                              const std::string& item_id,
