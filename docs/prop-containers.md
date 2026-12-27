@@ -15,7 +15,7 @@ bytes. Hashes without containers stay byte-identical to the legacy goldens.
 | --- | --- | --- |
 | Item catalogue | `src/luminumbra_common/game/ItemCatalogue.h` and `data/common/items/items.json` | Defines the stored items and their physical traits. |
 | Ground objects | `src/luminumbra_common/world/GroundObjectStore.h` | Persistent loose objects. Orthogonal to stored stacks. |
-| Seed inventory | `FarmingSystem.h`, dormant | Not a general inventory. |
+| Seed inventory | `FarmingSystem.h` | Planting seeds have their own count. |
 | Carry mass | the [body controller design](plans/body-controller.md) | The carried `ItemStore` sums into the same mass total. |
 | Authority contributors | `src/luminumbra_common/persistence/AuthorityContributor.h` | The hash and canonical-state hook. |
 
@@ -217,6 +217,11 @@ next pump. The lock code never reaches the wire. The fixed `ReplEntityState` is
 left unchanged.
 
 ## The pack and the chest page {#prop-containers-pack}
+
+In solo play, press **B** or hold the right bumper and press **Y** to drop one
+planting seed a metre ahead. Guard defaults to **0**. Both actions can be rebound
+in Controls. Planting, harvesting and dropping share a seed count saved with the
+world. Seeds in pack slots are separate. Older worlds start with five planting seeds.
 
 Each player has a pack of twelve places besides the hand (`world/BodyPacks.h`). It
 is part of the authoritative session state: saved with the world, sent to joining

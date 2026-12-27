@@ -346,6 +346,7 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     FillSessionManifest(*input);
     ProjectSessionManifest(*input, *output);
     ASSERT_TRUE(FarWorldReportState(*output).coverage_settled);
+    EXPECT_EQ(FarWorldDiagnosticJson(*output).at("coverage_settled"), true);
     ASSERT_NE(output->manifest_fingerprint, 0u);
     output->source_failure.source = FarWorldAuthorityProducer::Error::SourceReadExpired;
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
@@ -355,6 +356,7 @@ TEST(FarWorldDiagnostics, SessionBenchmarkPreservesPublicationMetadata) {
     output->source_failure = {};
     --output->serving_committed_generation;
     EXPECT_FALSE(FarWorldReportState(*output).coverage_settled);
+    EXPECT_EQ(FarWorldDiagnosticJson(*output).at("coverage_settled"), false);
     // An older serving cohort remains observable but cannot qualify as current.
     input->state.serving_serial = 6;
     input->state.serving_committed_generation = 8;

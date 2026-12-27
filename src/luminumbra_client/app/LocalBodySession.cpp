@@ -117,7 +117,8 @@ LocalBodySession::Create(world::GameSession& session,
                          const std::optional<glm::vec3>& restored_feet,
                          Mode mode,
                          std::string& error,
-                         const luminumbra::game::RaceBody& race) {
+                         const luminumbra::game::RaceBody& race,
+                         bool allow_noclip) {
     auto policy = luminumbra::game::CompileRaceBiped(race, error);
     if (!policy)
         return {};
@@ -137,8 +138,9 @@ LocalBodySession::Create(world::GameSession& session,
     player->m_host = std::make_unique<LocalBodyHost>(
         camera,
         self->m_current,
-        NoclipAccess{[self] {
-                         return LocalNoclipPermitted() && !self->m_session.BodyIsDown(kLocalPlayer);
+        NoclipAccess{[self, allow_noclip] {
+                         return (allow_noclip || LocalNoclipPermitted()) &&
+                                !self->m_session.BodyIsDown(kLocalPlayer);
                      },
                      self->m_policy->stances.sets[0],
                      [self](const auto& pose, auto& scene, auto& work) {
@@ -149,8 +151,8 @@ LocalBodySession::Create(world::GameSession& session,
                          const auto* physics = self->m_session.GetPhysicsSystem();
                          return physics ? physics->feet_clear_of_rocks(feet) : feet;
                      },
-                     [] {
-                         return LocalProfileFlightPermitted();
+                     [allow_noclip] {
+                         return allow_noclip || LocalProfileFlightPermitted();
                      }},
         nullptr,
         LocalBindings(player->Profile()));

@@ -52,7 +52,8 @@ public:
            const std::optional<glm::vec3>& restored_feet,
            Mode mode,
            std::string& error,
-           const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody());
+           const luminumbra::game::RaceBody& race = luminumbra::game::DefaultRaceBody(),
+           bool allow_noclip = false);
     // Follows a body that is already in the session and never writes to the session. `body`
     // must outlive the result. Null and `error` when there is no body yet.
     [[nodiscard]] static std::unique_ptr<LocalBodySession>

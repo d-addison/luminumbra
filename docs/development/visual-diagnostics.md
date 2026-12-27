@@ -115,12 +115,16 @@ central and outer soil means went from 138/111/107 and 150/126/123 to 123/91/87
 and 123/91/88 with aerial perspective disabled, and raw albedo matched. Live and
 distant terrain share the `g_buffer.frag` material path: the same material LUT,
 triplanar albedo, detail layer and macro variation. Distant-only code covers
-ownership discards, the depth ray bias and the signed AO tag. Lighting skips sun
-and moon cascade shadows on tagged distant surfaces, so a shadowed slope can step
-at the ownership radius. That is a residency and view-range property for the
-longer-view work, not a palette or BRDF error. Fine normal detail still falls off
-outside the live ring. Surface and cave residency are finite. Distant terrain
-omits caves and live edits. Haze tuning and detail continuity remain authored work, and
+ownership discards, the depth ray bias and the signed AO tag. Tagged surfaces
+skip the local shadow cascades. Ladder can use distant sun visibility beyond the
+last split. A shadowed slope can therefore step at a change in coverage. Fine
+normal detail still falls off outside the live ring.
+
+Surface and cave residency are finite. [Ladder](../distant-world.md) extends to
+16 km with band-limited caves and saved terrain edits. Edits smaller than a tier's
+sample spacing can disappear. Legacy fallback draws surface heightfields to about
+3 km, omits cave interiors and only sees edit overlays from resident chunks.
+Haze tuning and detail continuity remain authored work, and
 `RenderSmokeTest.AerialHazeContinuesAcrossDistantTerrainAndLeavesOnlySkyClear`
 keeps the haze term continuous across distant terrain. Individual cool pixels do
 not establish a defect.
@@ -1522,7 +1526,12 @@ measures plane errors independently of chunk bounds and the private camera.
 Capture the grove, sunset vista and moon as three clear midnight stills on the
 default preset. The command creates a fresh directory for each camera's frames
 and saves, writes a critique JSON per view and assembles the GIF only if all
-three views pass their strict pixel checks.
+three views pass their strict pixel checks. Each manifest must record solar
+time 0.5. The moon view requires the moon camera tag and a visible disc.
+The grove and vista reject that tag and must show enough open sky at the
+projected horizon to measure abrupt steps and broader dark strips. The
+showcase also checks for straight edges in the aurora mask and for a compact
+disc wherever the moon projects into the frame.
 
 ```bash
 out=$(mktemp -d)
@@ -1644,8 +1653,14 @@ lifecycle and water readbacks. The new captures use the current matrix poses.
   the saved preference alias and verifies opposite culling settings.
 - Recheck the high pair with
   `python3 -B tools/rendering/acceptance/visual_defect_pairs.py soil "$OUT/high" "$OUT/high-no-aerial"`.
-  The central third and outer thirds of the lower half are screen regions.
-  They only approximate residency. The comparison requires identical depth,
+  Both frames must show live and distant submissions in the same mode with
+  matching `u_farSunEnabled` values. For Ladder, `far.coverage_settled` must
+  be true and the cave and numeric policies must match. Legacy requires a nonempty
+  set of wanted regions, all resident with none missing, stale or pending.
+  The report records the mode. Legacy combines land and water draw counts.
+  Neither mode identifies the owner of each pixel. The central third and
+  outer thirds of the lower half only approximate residency.
+  The comparison requires identical depth,
   soil ID, albedo and normal at each retained pixel, at least 64 matches and
   a majority of covered soil in each region. It reports mean linear albedo,
   adjacent normal differences, opacity and display RGB. Aerial haze is the

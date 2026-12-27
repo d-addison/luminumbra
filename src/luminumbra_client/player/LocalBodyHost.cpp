@@ -2,6 +2,7 @@
 
 #include "luminumbra_common/body/Buoyancy.h"
 #include "luminumbra_common/core/SystemConfig.h"
+#include "player/BindingRules.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
 
@@ -48,6 +49,8 @@ void LocalBodyHost::ApplyKeyBindings(const luminumbra::core::SystemConfig& confi
     m_keys = ResolvePlayerKeys(config);
     m_mouse = ResolveMouseButtons(config);
     m_lookYSign = config.user().invert_look ? -1.0f : 1.0f;
+    m_commands.Clear();
+    m_seedKeyArmed = false;
     m_keysDown.reset();
     m_mouseDown.reset();
     m_owners.Clear(InputDevice::Keyboard);
@@ -84,8 +87,11 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
         if (code == GLFW_KEY_UNKNOWN || code != m_keys[i] ||
             i == static_cast<std::size_t>(InputAction::ToggleNoclip))
             continue;
+        const auto action = static_cast<InputAction>(i);
         if (event == GLFW_RELEASE) {
             m_keysDown.reset(i);
+            if (action == InputAction::FarmDropSeed)
+                SeedKeyReleased();
             continue;
         }
         // A repeat is valid only after a press in this ownership interval.
@@ -93,7 +99,14 @@ void LocalBodyHost::ProcessKeyInput(int code, int event) {
         if (!m_capture.Open() || (event == GLFW_PRESS && held) || (event == GLFW_REPEAT && !held))
             continue;
         m_keysDown.set(i);
-        ApplyInputEvent(static_cast<InputAction>(i), event);
+        if (action == InputAction::FarmDropSeed) {
+            const auto key_of = [this](const InputActionDef& def) {
+                return m_keys[static_cast<std::size_t>(def.action)];
+            };
+            if (!std::exchange(m_seedKeyArmed, false) || FindBindingConflict(action, code, key_of))
+                continue;
+        }
+        ApplyInputEvent(action, event);
     }
     UpdateHolds(InputDevice::Keyboard);
     if (!m_detached)
@@ -173,6 +186,7 @@ void LocalBodyHost::OnLook(double dx, double dy) {
 void LocalBodyHost::ReleaseControls() {
     m_commands.Clear();
     m_owners = {};
+    m_seedKeyArmed = false;
     m_keysDown.reset();
     m_mouseDown.reset();
     m_mouseToolPressed = false;

@@ -72,9 +72,32 @@ public:
     // floor(x_mm / 512000), floor(z_mm / 512000) with integer arithmetic.
     [[nodiscard]] static RegionKey region_of(const GroundObject& object);
 
+    // Capacity still needed by items temporarily in hands. They may move before saving.
+    struct Reservation {
+        Reservation()
+            : count(0)
+            , bytes(0) {}
+        void Hold(GroundObject object);
+        void Release(GroundObject object);
+        void Include(Reservation other) {
+            count += other.count;
+            bytes += other.bytes;
+        }
+        [[nodiscard]] std::size_t size() const {
+            return count;
+        }
+
+    private:
+        friend class GroundObjectStore;
+        std::size_t count;
+        std::size_t bytes;
+    };
+    [[nodiscard]] bool
+    can_insert(const GroundObject& object, std::size_t notification_bytes, Reservation held) const;
     // Refuses (false, store unchanged) on an invalid object, a duplicate id or a full store.
     // notification_bytes includes queued events and the candidate's spawn event, with separators.
-    bool insert(const GroundObject& object, std::size_t notification_bytes = 0);
+    bool
+    insert(const GroundObject& object, std::size_t notification_bytes = 0, Reservation held = {});
     // Cheap definitive lower-bound check before terrain sampling or notification construction.
     // False guarantees insert(object, notification_bytes) would fail.
     [[nodiscard]] bool can_fit(const GroundObject& object,
@@ -184,6 +207,9 @@ public:
     [[nodiscard]] std::string region_bytes(RegionKey key) const;
 
 private:
+    [[nodiscard]] std::size_t admitted_bytes(const GroundObject& object,
+                                             std::size_t notification_bytes,
+                                             Reservation held) const;
     template<bool SettleObjects, typename Settle>
     AgeResult AgeRegion(RegionKey key, const Settle& settle) {
         AgeResult result;

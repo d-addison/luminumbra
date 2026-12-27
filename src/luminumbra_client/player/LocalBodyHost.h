@@ -57,6 +57,9 @@ public:
         return m_capture.Open() && m_owners.Of(device).test(static_cast<std::size_t>(action));
     }
     void ProcessKeyInput(int code, int event);
+    void SeedKeyReleased() {
+        m_seedKeyArmed = GameplayAllowed();
+    }
     void ApplyGamepadFrame(const Input::GamepadFrame& frame, double seconds);
     void ProcessMouseScroll(double offset);
     void OnMouseButton(int button, int event);
@@ -150,6 +153,7 @@ private:
     float m_lookYSign = 1.0f; // -1 while "invert look" is on
     BodyActionSet m_keysDown;
     ActionOwners m_owners;
+    bool m_seedKeyArmed = false;
     BodyActionSet m_blockedPad;
     BodyControlSample m_pad;
     BodyLookAccumulator m_look;

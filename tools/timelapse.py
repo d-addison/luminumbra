@@ -397,13 +397,11 @@ def capture_midnight_showcase(root, client):
                 if (re.search(r"\b(?:far_)?requested=ladder\b", line) and
                         re.search(r"\b(?:far_)?effective=legacy\b", line)):
                     raise ValueError(f"{name} far world fell back to legacy in {log.name}: {line.strip()}")
-        report = critique.analyze_frames(critique.load_pairs(frames))
+        report = critique.analyze_frames(critique.load_pairs(frames), showcase_view=name)
         (root / (name + ".json")).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n",
                                              encoding="utf-8")
         if report["n_frames"] != 1:
             raise ValueError(f"{name} expected one still")
-        if name == "moon" and "moon_disc_pixels" not in report["frames"][0]:
-            raise ValueError("missing --timelapse-moon camera tag")
         defects = sorted(critique.HARD_FLAGS.intersection(report["flags"]))
         if defects:
             failed.append(f"{name} ({', '.join(defects)})")

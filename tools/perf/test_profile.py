@@ -875,8 +875,40 @@ class ClientRuns(unittest.TestCase):
 
     def test_the_continuous_run_asks_for_both_csv_writers_and_the_walk(self):
         text = clientruns.powershell(scenarios.load(), "client-frames-fly", {"seconds": "90"})
+        self.assertIn(r'& "$Root\bin\luminumbra_client_qa_app.exe"', text)
+        self.assertIn("Get-Process luminumbra_client_qa_app,luminumbra_client_app", text)
         for flag in ("--profile-fly 90", "--frame-attribution-csv", "--gpu-pass-timing", "--auto-create-world", "--auto-enter-world"):
             self.assertIn(flag, text)
+
+    def test_benchmarks_without_profile_fly_still_use_shipping(self):
+        for name in ("client-frames-traversal", "client-frames-fixed-view"):
+            text = clientruns.powershell(scenarios.load(), name, {})
+            self.assertIn(r'& "$Root\bin\luminumbra_client_app.exe"', text)
+
+    def test_profile_fly_assignment_also_selects_the_qa_client(self):
+        catalogue = scenarios.load()
+        recipe = clientruns.recipes(catalogue)["client-frames-fly"]
+        args = list(recipe["args"])
+        at = args.index("--profile-fly")
+        args[at:at + 2] = ["--profile-fly=22"]
+        request = {"client_runs": {"flight": {**recipe, "args": args}}}
+        text = clientruns.powershell(request, "flight", {})
+        self.assertIn(r'& "$Root\bin\luminumbra_client_qa_app.exe"', text)
+
+    def test_moving_gate_selects_and_checks_the_qa_client(self):
+        gate = (REPO / "tools/gates/validate-moving-hitch.ps1").read_text(encoding="utf-8")
+        self.assertIn('$Exe = "build/release/bin/luminumbra_client_qa_app.exe"', gate)
+        self.assertIn("Get-Process luminumbra_client_qa_app ", gate)
+
+    def test_player_and_saves_use_the_admitted_flight(self):
+        source = (REPO / "src/luminumbra_client/main_client.cpp").read_text(encoding="utf-8")
+        self.assertIn("AdmitProfileFlight(scenario_runner_factory, argc, argv)", source)
+        self.assertIn("if (flight.refused)", source)
+        self.assertIn("g_app.capture.profile_fly_seconds = flight.seconds;", source)
+        player = source.split("g_localPlayer = LocalBodySession::Create(", 1)[1].split(";", 1)[0]
+        self.assertTrue(player.rstrip().endswith("flight.allow_noclip)"))
+        saves = source.split("const auto session_persistence_allowed =", 1)[1].split(";", 1)[0]
+        self.assertIn("flight.SessionPersistenceAllowed(", saves)
 
     def test_a_parameter_the_recipe_lacks_is_refused(self):
         with self.assertRaises(scenarios.ScenarioError):

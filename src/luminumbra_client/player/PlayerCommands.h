@@ -25,8 +25,10 @@ public:
     void Clear();
     // The game owner decides whether and how to execute each requested verb.
     [[nodiscard]] BodyActionSet TakeFarming();
+    [[nodiscard]] std::size_t TakeSeedDrops();
 
 private:
     BodyActionSet m_farming;
+    std::size_t m_seedDrops = 0;
 };
 } // namespace Luminumbra::Client

@@ -278,6 +278,7 @@ set(COMMON_GAME_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/game/ComposedPackage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/CellCharge.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/ItemCatalogue.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/game/ItemDrop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/HarvestItems.cpp
     ${CMAKE_CURRENT_LIST_DIR}/game/PlaceItems.cpp
     game/ItemContainers.cpp

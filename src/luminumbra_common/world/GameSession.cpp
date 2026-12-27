@@ -13,6 +13,7 @@
 #include "../core/SystemConfig.h"
 #include "../game/BipedRoster.h"
 #include "../game/ItemCatalogue.h"
+#include "../game/ItemDrop.h"
 #include "../game/RuntimeCheckpoint.h"
 #include "../game/SessionWorld.h"
 #include "../persistence/DestructionPersistence.h"
@@ -693,6 +694,7 @@ struct GameSession::LoadedWorldState {
     std::optional<WorldCalendar> render_calendar;
     std::optional<ActiveRegionLedger> ledger;
     GroundObjectStore ground_objects;
+    std::optional<int> farming_seeds;
     luminumbra::simulation::OrderedEventBus::PreparedBatch pending;
     FieldPageState field_pages;
     bool snapshot_present = false;
@@ -3568,6 +3570,7 @@ GameSession::GameSession(const AuthorityProfileOptions& authority_profile,
     // PlantTag is the common admission point for farming, scenario and scatter
     // factories. Restores and staged births already carry their issued identity.
     m_registry.ctx().emplace<luminumbra::foliage::PlantIdentitySource>(&m_activeRegionLedger);
+    m_registry.ctx().emplace<luminumbra::foliage::FarmingController>();
     m_registry.on_construct<Components::PlantTag>().connect<&GameSession::AssignPlantIdentity>(
         *this);
     m_scriptState = std::make_unique<Luminumbra::scripting::LuaState>();
@@ -3634,6 +3637,10 @@ void GameSession::ResetBodyRoster() {
     m_bodyTrace = {};
 }
 
+luminumbra::foliage::FarmingController& GameSession::GetFarmingController() {
+    return m_registry.ctx().get<luminumbra::foliage::FarmingController>();
+}
+
 void GameSession::ResetWorldSystems() {
     DrainAutosave();
     ResetBodyRoster();
@@ -3643,6 +3650,8 @@ void GameSession::ResetWorldSystems() {
     m_foliageStep.reset();
     m_plantTerrainCache.reset();
     m_worldUsable = false;
+    GetFarmingController() = {};
+    m_hadFarmingInventory = false;
     if (m_worldSystem)
         m_worldSystem->quiesce_streaming_jobs_for_save();
     m_grownTrunks.Reset();
@@ -8426,10 +8435,19 @@ std::uint64_t GameSession::SpawnGroundObjectWithFlags(std::uint32_t type,
                                                                m_simulationEventBus.next_sequence(),
                                                                "ground.spawned",
                                                                GroundEventPayload(candidate)};
-    const auto notification_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
-                                    m_simulationEventBus.pending_bytes("ground.despawned") +
-                                    notification.canonical_bytes().size() + 1;
-    if (!m_groundObjects.insert(candidate, notification_bytes)) {
+    const auto notification_bytes =
+        PendingGroundBytes() + notification.canonical_bytes().size() + 1;
+    GroundObjectStore::Reservation reserved;
+    if (!m_continuationOptions.body_plan) {
+        for (const auto& grip : m_bodyCustody)
+            if (grip.retained)
+                reserved.Hold(*grip.retained);
+    }
+    if (m_sessionPlayers) {
+        for (const auto& drop : m_sessionPlayers->actions().WaitingDrops())
+            reserved.Hold(drop);
+    }
+    if (!m_groundObjects.insert(candidate, notification_bytes, reserved)) {
         ++m_regionInputRejections.ground_spawns;
         return 0;
     }
@@ -8490,17 +8508,20 @@ void GameSession::AgeLikeDropped(GroundObject& object) const {
     }
 }
 
+std::size_t GameSession::PendingGroundBytes() const {
+    return m_simulationEventBus.pending_bytes("ground.spawned") +
+           m_simulationEventBus.pending_bytes("ground.despawned");
+}
+
 bool GameSession::GroundAcceptsAnyObject() const {
     if (!m_activeRegionsEnabled || !m_worldSystem || m_regionFault.has_value() ||
         m_simulationEventBus.next_sequence() == std::numeric_limits<std::uint64_t>::max()) {
         return false;
     }
-    const auto pending_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
-                               m_simulationEventBus.pending_bytes("ground.despawned");
     const auto min_event = MinGroundSpawnEventBytes(m_worldClock.tick(),
                                                     m_simulationEventBus.next_sequence(),
                                                     GroundObject{.id = 1, .type = 1});
-    return m_groundObjects.can_fit_any(pending_bytes + min_event);
+    return m_groundObjects.can_fit_any(PendingGroundBytes() + min_event);
 }
 
 bool GameSession::GroundAcceptsObject(GroundObject object) const {
@@ -8513,10 +8534,8 @@ bool GameSession::GroundAcceptsObject(GroundObject object) const {
     AgeLikeDropped(object);
     const auto tick = m_worldClock.tick();
     const auto sequence = m_simulationEventBus.next_sequence();
-    const auto pending_bytes = m_simulationEventBus.pending_bytes("ground.spawned") +
-                               m_simulationEventBus.pending_bytes("ground.despawned");
     return m_groundObjects.can_fit(
-               object, pending_bytes + MinGroundSpawnEventBytes(tick, sequence, object)) &&
+               object, PendingGroundBytes() + MinGroundSpawnEventBytes(tick, sequence, object)) &&
            m_activeRegionLedger.can_activate(GroundObjectStore::region_of(object));
 }
 
@@ -8543,7 +8562,8 @@ bool GameSession::PutGroundObject(GroundObject object) {
     SettleGroundObjectOnTerrain(object, height);
     const luminumbra::simulation::SimulationEvent notification{
         tick, 0, sequence, "ground.spawned", GroundEventPayload(object)};
-    const auto notification_bytes = pending_bytes + notification.canonical_bytes().size() + 1;
+    const auto notification_bytes =
+        PendingGroundBytes() + notification.canonical_bytes().size() + 1;
     if (!m_groundObjects.insert(object, notification_bytes))
         return false;
     if (!ActivateGroundRegion(object)) {
@@ -9488,12 +9508,13 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
     if (directory_error)
         return RefuseWorldSave(directory_error.message());
     GroundObjectStore ground;
-    if (!GroundObjectsToSave(ground) ||
-        !PersistSavedPreset(save_dir, m_savedPresetJson, artifacts)) {
+    if (!PersistSavedPreset(save_dir, m_savedPresetJson, artifacts)) {
         return false;
     }
     if (m_activeRegionsEnabled) {
         const auto notifications = CaptureGroundNotifications();
+        if (!GroundObjectsToSave(ground, notifications))
+            return false;
         return Persistence::WorldSaveService::save_metadata_active_regions_and_ground_objects(
             bytes,
             m_activeRegionLedger,
@@ -9504,6 +9525,8 @@ bool GameSession::SaveWorldMetadataTo(const fs::path& save_dir,
             artifacts,
             initial_components);
     }
+    if (!GroundObjectsToSave(ground, {}))
+        return false;
     return Persistence::WorldSaveService::save_metadata(
         bytes, save_dir, nullptr, artifacts, initial_components);
 }
@@ -9529,6 +9552,7 @@ struct GameSession::SaveMetadata {
     bool write_spawn = false;
     std::uint64_t tick = 0;
     std::optional<std::size_t> cursor;
+    std::optional<int> farming_seeds;
     nlohmann::json destructibles = nlohmann::json::object();
     std::string session_record;
     std::string session_inventory;
@@ -9546,6 +9570,13 @@ bool GameSession::SaveMetadata::Capture(const GameSession& session,
         return RefuseWorldSave("item transfers are still pending");
     }
     m_metadata = session.m_metadata;
+    if (session.m_hadFarmingInventory ||
+        (session.m_items && !session.m_continuationOptions.owner_continuation)) {
+        const auto& context = session.m_registry.ctx();
+        farming_seeds = context.get<luminumbra::foliage::FarmingController>().seeds;
+        if (*farming_seeds < 0)
+            return RefuseWorldSave("invalid farming seed inventory");
+    }
     m_numericSeed = session.m_numericSeed;
     m_activeRegionsEnabled = session.m_activeRegionsEnabled;
     m_transientWorld = session.m_transientWorld;
@@ -9681,7 +9712,7 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
             return RefuseWorldSave("invalid destination metadata");
         }
         if (missing && cursor.value() == 0 && !owner_bytes && !write_spawn &&
-            destructibles.empty()) {
+            destructibles.empty() && !farming_seeds) {
             bytes.clear();
             return true;
         }
@@ -9711,6 +9742,8 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
                     : Persistence::WorldSaveService::kContainerVersion;
         }
         metadata["waterSimCursor"] = cursor.value();
+        if (farming_seeds)
+            metadata["farmingInventory"] = {{"version", 1}, {"seeds", *farming_seeds}};
         if (write_spawn) {
             metadata["spawnPoint"] = {{"x", spawn.x}, {"y", spawn.y}, {"z", spawn.z}};
             metadata["presetIdentity"] = Persistence::StableChecksum(m_savedPresetJson);
@@ -9770,6 +9803,8 @@ bool GameSession::SaveMetadata::PrepareWorldMetadataTo(const fs::path& save_dir,
         // resimulates the exact windows the original would. Saves that predate this
         // field load as 0 (the fresh-boot value).
         {"waterSimCursor", cursor.value()}};
+    if (farming_seeds)
+        metadata_json["farmingInventory"] = {{"version", 1}, {"seeds", *farming_seeds}};
     set_legacy_ambient_tick(metadata_json, owner_bytes != nullptr);
 
     if (m_metadata.seedConversionVersion != 0) {
@@ -10583,9 +10618,6 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
         return false;
     }
 
-    if (!GroundObjectsToSave(snapshot.m_groundObjects)) {
-        return false;
-    }
     if (m_activeRegionsEnabled) {
         if (!CapturePendingMember(
                 m_simulationEventBus, m_energyFieldState.get(), snapshot.pending_bytes))
@@ -10595,7 +10627,12 @@ bool GameSession::CaptureSave(SaveSnapshot& snapshot, SaveCompletion& completion
             snapshot.inventory = m_worldSystem->durable_chunk_inventory();
         snapshot.m_activeRegionLedger = m_activeRegionLedger;
         snapshot.notifications = CaptureGroundNotifications();
+        if (!GroundObjectsToSave(snapshot.m_groundObjects, snapshot.notifications)) {
+            return false;
+        }
         snapshot.m_fieldPages = m_fieldPages;
+    } else if (!GroundObjectsToSave(snapshot.m_groundObjects, {})) {
+        return false;
     }
     if (m_energyFieldState)
         snapshot.energy.emplace(*m_energyFieldState);
@@ -11410,11 +11447,13 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
                             Persistence::DestructionRoster& destructibles,
                             Destruction::FractureLibrary& fractures,
                             std::uint32_t& terrain_mesher_revision,
+                            std::optional<int>& farming_seeds,
                             std::shared_ptr<Persistence::OwnerContinuation>& continuation,
                             bool& input_refused,
                             Vec3& spawn,
                             std::string& error) {
     nlohmann::json metadata;
+    std::string bytes;
     bool missing = false;
     if (!Persistence::ReadSavedJson(save_dir / "world_info.json",
                                     Persistence::SavedInputLimits::kMetadataBytes,
@@ -11422,7 +11461,8 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
                                     missing,
                                     true,
                                     nullptr,
-                                    stop)) {
+                                    stop,
+                                    &bytes)) {
         input_refused = true;
         error = "Saved-input admission refused: unreadable owner metadata.";
         return false;
@@ -11436,7 +11476,7 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
         const auto record = players->is_string()
                                 ? std::string_view(players->get_ref<const std::string&>())
                                 : std::string_view{};
-        if (!AdmitSessionRecord(record, error, adopting_players)) {
+        if (!AdmitSessionRecord(record, error, adopting_players, options.items.get())) {
             input_refused = true;
             return false;
         }
@@ -11445,6 +11485,14 @@ bool ReadSavedOwnerMetadata(const fs::path& save_dir,
         input_refused = true;
         error = "Saved-input admission refused: session inventory needs host adoption.";
         return false;
+    }
+    if (!missing && metadata.contains("farmingInventory")) {
+        int seeds = 0;
+        if (!luminumbra::game::ParseFarmingInventory(bytes, seeds, error)) {
+            input_refused = true;
+            return false;
+        }
+        farming_seeds = seeds;
     }
     if (!missing &&
         !Persistence::read_destructibles(metadata, options.fractures, destructibles, error)) {
@@ -11653,6 +11701,7 @@ bool GameSession::ReadPreparedWorldState(
                                 state.destructibles,
                                 state.fractures,
                                 state.terrain_mesher_revision,
+                                state.farming_seeds,
                                 state.continuation,
                                 state.input_refused,
                                 spawn,
@@ -12201,6 +12250,10 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     }
 
     // All refusing readers have passed; publish the staged state together.
+    GetFarmingController() = {};
+    m_hadFarmingInventory = saved.farming_seeds.has_value();
+    if (saved.farming_seeds)
+        GetFarmingController().seeds = *saved.farming_seeds;
     m_registry.ctx().erase<luminumbra::foliage::FarmingReplayGate>();
     m_foliageStep.reset();
     m_plantTerrainCache.reset();

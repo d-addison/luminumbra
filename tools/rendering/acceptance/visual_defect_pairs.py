@@ -114,9 +114,50 @@ def pan(normal, uncull):
     return dict(matched_pan_frames=145, menu_preview_alias="saved_preference")
 
 
+def _terrain_mode(m):
+    # Screen thirds alone can reproduce the lift even in a live-only frame.
+    live, far = m["live"], m.get("far")
+    if (live.get("submit_observed") is not True or
+            not any(row["submitted"] is True for row in live["chunks"])):
+        raise ValueError("missing live terrain submission")
+    if (not isinstance(far, dict) or
+            any(type(far.get(k)) is not int or far[k] <= 0 for k in ("draws", "indices"))):
+        raise ValueError("missing far submission")
+    uniforms = m["lighting_uniforms"]
+    ladder = uniforms["u_farWorldLadder"]
+    if type(ladder) is not int:
+        raise ValueError("invalid far mode uniform")
+    far_sun = uniforms.get("u_farSunEnabled")
+    if type(far_sun) is not int or far_sun not in (0, 1) or (ladder == 0 and far_sun != 0):
+        raise ValueError("invalid u_farSunEnabled")
+    if ladder == 0 and far.get("enabled") is True and far.get("draw_observed") is True:
+        wanted, resident = far.get("wanted"), far.get("resident_wanted")
+        backlog = ("missing_after_eviction", "stale_after_eviction", "pending")
+        if (type(wanted) is not int or wanted <= 0 or
+                type(resident) is not int or resident != wanted or
+                any(type(far.get(k)) is not int or far[k] != 0 for k in backlog)):
+            raise ValueError("unsettled legacy coverage")
+        return "legacy"
+    water = far.get("submitted_water_indices")
+    if (ladder == 1 and far.get("effective_mode") == "ladder" and far["complete"] is True
+            and far["submission_occurred"] is True and far["submission_refusal"] == "None"
+            and type(water) is int and 0 <= water < far["indices"]):
+        # A complete snapshot can still be drawing an older generation.
+        if far.get("coverage_settled") is not True:
+            raise ValueError("unsettled ladder coverage")
+        return "ladder"
+    raise ValueError("inconsistent or incomplete far submission")
+
+
 def compare(full, isolated):
     a, b = _manifest(full, True), _manifest(isolated, False)
     _match_scene(a, b)
+    mode = _terrain_mode(a)
+    if mode != _terrain_mode(b):
+        raise ValueError("mismatched far mode")
+    _match(a["lighting_uniforms"], b["lighting_uniforms"], ("u_farSunEnabled",))
+    if mode == "ladder":
+        _match(a["far"], b["far"], ("bound_cave_policy", "numeric_policy"))
     width, height = a["gbuffer_dimensions"]
     regions = {key: dict(soil=0, matched=0, pairs=0, normal_step=0.0, opacity=0.0,
                          rgb=[0] * 3, no_aerial_rgb=[0] * 3, albedo=[0.0] * 3)
@@ -167,8 +208,9 @@ def compare(full, isolated):
     # A majority of the display lift must disappear across the paired pixels.
     dominant = (min(lift) > 0 and 2 * sum(map(abs, residual)) < sum(lift) and
                 regions["outer"]["opacity"] > regions["central"]["opacity"])
-    return dict(screen_regions=regions, outer_minus_central=lift, albedo_outer_minus_central=delta("albedo"),
-                no_aerial_outer_minus_central=residual, aerial_dominant=dominant)
+    return dict(far_mode=mode, screen_regions=regions, outer_minus_central=lift,
+                albedo_outer_minus_central=delta("albedo"), no_aerial_outer_minus_central=residual,
+                aerial_dominant=dominant)
 
 
 def main():

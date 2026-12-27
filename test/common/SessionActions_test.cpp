@@ -17,6 +17,7 @@
 #include "luminumbra_common/game/SettledEye.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/persistence/WorldSaveService.h"
+#include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/systems/WildTrees.h"
 #include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/BodyPacks.h"
@@ -1293,6 +1294,58 @@ TEST_F(SessionActionsTest, EarlierActionRulesHaveADifferentJoinFingerprint) {
     EXPECT_EQ(kSessionJoinVersion, 7u);
 }
 
+TEST_F(SessionActionsTest, AGroundReturnOverUnreadableSavedTerrainLatchesTheFault) {
+    const auto at = Ground(101.0f, 102.0f);
+    const auto id = Drop(at);
+    ASSERT_NE(id, 0u);
+    auto object = session->TakeGroundObject(id);
+    ASSERT_TRUE(object);
+    ASSERT_FALSE(session->GetRegionSchedulerFault());
+    // Far from every loaded chunk, so the saved chunk below the item is the only record.
+    object->x_mm += 400'000'000;
+    const auto cell = [](std::int64_t mm) {
+        return static_cast<int>(mm / 16000 - (mm % 16000 < 0 ? 1 : 0));
+    };
+    session->GetWorldSystem()->remember_durable_chunks(
+        {{cell(object->x_mm), cell(object->y_mm - 1), cell(object->z_mm)}});
+    EXPECT_FALSE(session->ReturnGroundObject(*object));
+    EXPECT_TRUE(session->GetRegionSchedulerFault().has_value())
+        << "a drop must not stall silently over a broken saved chunk";
+    EXPECT_EQ(session->GetGroundObjects().find(id), nullptr);
+}
+
+TEST_F(SessionActionsTest, AWaitingDropKeepsItsPlaceAgainstNewSpawns) {
+    const auto at = Ground(101.0f, 102.0f);
+    ASSERT_NE(Drop(at), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, at), Result::Done);
+    ASSERT_TRUE(Hands(1).items.front());
+    const auto id = Hands(1).items.front()->id;
+    // Fill the ground, once the delivery of earlier spawns has drained, until nothing more fits.
+    bool full = false;
+    for (int round = 0; round < 64 && !full; ++round) {
+        full = Drop(at) == 0;
+        while (Drop(at) != 0) {}
+        ASSERT_TRUE(Tick());
+        ASSERT_TRUE(Tick());
+    }
+    ASSERT_TRUE(full);
+    session->GetSimulationEventBus().publish(
+        session->GetSimulationTickCount() + 2,
+        "ground.spawned",
+        std::string(GroundObjectStore::kMaxFileBytes - 300, 'x'));
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    ASSERT_EQ(session->WaitingDrops().size(), 1u);
+    // Delivery drains during the next step, after that tick's retry. The room is free
+    // again, but it belongs to the drop that waits for it.
+    ASSERT_TRUE(Tick());
+    ASSERT_EQ(session->WaitingDrops().size(), 1u);
+    while (Drop(at) != 0) {}
+    for (int i = 0; i < 4 && !session->WaitingDrops().empty(); ++i)
+        ASSERT_TRUE(Tick());
+    EXPECT_TRUE(session->WaitingDrops().empty());
+    EXPECT_NE(session->GetGroundObjects().find(id), nullptr);
+}
+
 TEST_F(SessionActionsTest, ACheckpointContinuesWithTheSameHands) {
     const auto wheat = luminumbra::foliage::SpeciesId16("test_wheat");
     Drop(Ground(101.0f, 102.0f));
@@ -1669,6 +1722,30 @@ protected:
         world.SetItems(items);
         SessionActionsTest::BeforeOpen(world);
     }
+    // Model a producer that knew a type no longer in the installed catalogue.
+    std::uint64_t LegacyDrop() {
+        session->SetItems(nullptr);
+        return Drop(Ground(101.0f, 102.0f));
+    }
+    void RefuseLegacyCheckpoint(const char* reason) {
+        session->SetItems(items);
+        ASSERT_EQ(items->FindByType(7), nullptr);
+        RuntimeCheckpointReport report;
+        std::string checkpoint;
+        const auto captured = RuntimeCheckpoint::Capture(*session, report);
+        ASSERT_TRUE(captured) << report.error;
+        ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+        SessionPlayers joined;
+        auto receiver = Support::SessionBodyWorld(
+            root.root_string(), jobs, joined, Species(), [&](GameSession& world) {
+                world.SetItems(items);
+                SessionActionsTest::BeforeOpen(world);
+            });
+        EXPECT_FALSE(
+            RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report));
+        EXPECT_NE(report.error.find(reason), std::string::npos) << report.error;
+        EXPECT_FALSE(joined.actions().HasItems());
+    }
     std::size_t Lying(const char* name) const {
         const auto* item = items->FindByName(name);
         std::size_t count = 0;
@@ -1678,6 +1755,92 @@ protected:
     }
     std::shared_ptr<const luminumbra::game::ItemCatalogue> items;
 };
+
+TEST_F(HarvestedItemsTest, JoinKeepsOnlyTypesAdmittedByTheHostCatalogue) {
+    const auto at = Ground(101.0f, 102.0f);
+    const auto cursor = session->GetActiveRegionLedger().next_persistent_id();
+    ASSERT_EQ(items->FindByType(7), nullptr);
+    EXPECT_EQ(Drop(at), 0u);
+    EXPECT_EQ(session->GetActiveRegionLedger().next_persistent_id(), cursor);
+    const auto* seed = items->FindByName("farming-seed");
+    ASSERT_NE(seed, nullptr);
+    const auto id = session->SpawnGroundObject(seed->type, at, 0, 0);
+    ASSERT_NE(id, 0u);
+    RuntimeCheckpointReport report;
+    std::string checkpoint;
+    const auto captured = RuntimeCheckpoint::Capture(*session, report);
+    ASSERT_TRUE(captured) << report.error;
+    ASSERT_TRUE(captured->Encode(checkpoint, report)) << report.error;
+    SessionPlayers joined;
+    auto receiver = Support::SessionBodyWorld(
+        root.root_string(), jobs, joined, Species(), [&](GameSession& world) {
+            world.SetItems(items);
+            SessionActionsTest::BeforeOpen(world);
+        });
+    auto copy = RuntimeCheckpoint::Restore(checkpoint, std::move(receiver), root.path(), report);
+    ASSERT_TRUE(copy) << report.error;
+    std::string error;
+    ASSERT_TRUE(joined.BindRestored(copy->session(), error)) << error;
+    ASSERT_NE(copy->session().GetGroundObjects().find(id), nullptr);
+    EXPECT_EQ(copy->session().GetGroundObjects().find(id)->type, seed->type);
+    EXPECT_EQ(joined.Hash(copy->session()), players.Hash(*session));
+}
+
+TEST_F(HarvestedItemsTest, AnUnknownGripRefusesTheCheckpoint) {
+    const auto id = LegacyDrop();
+    ASSERT_NE(id, 0u);
+    ASSERT_TRUE(session->GiveGroundItem(SessionBodyKey(1), id));
+    ASSERT_TRUE(Tick());
+    ASSERT_NE(session->HeldItemOf(SessionBodyKey(1)), nullptr);
+    ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("unknown held item type"));
+}
+
+TEST_F(HarvestedItemsTest, AnUnknownSlotRefusesTheSaveAndCheckpoint) {
+    ASSERT_NE(LegacyDrop(), 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, Ground(101.0f, 102.0f)), Result::Done);
+    SessionRecord saved;
+    players.Save(saved);
+    for (const auto& entry : players.roster().entries())
+        saved.members.members.push_back({.player = entry.player, .epoch = entry.epoch});
+    std::string error;
+    const auto text = EncodeSessionRecord(saved, SessionCredential{});
+    ASSERT_TRUE(AdmitSessionRecord(text, nullptr, error)) << error;
+    EXPECT_FALSE(AdmitSessionRecord(text, items.get(), error));
+    EXPECT_NE(error.find("unknown carried item type"), std::string::npos) << error;
+    ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("module restore refused: actions"));
+    SessionPlayers reopened;
+    EXPECT_FALSE(reopened.AdoptSaved(*session, avatars, saved, error));
+    EXPECT_TRUE(reopened.roster().entries().empty());
+    EXPECT_FALSE(reopened.actions().HasItems());
+}
+
+TEST_F(HarvestedItemsTest, AnUnknownWaitingDropRefusesTheSaveAndCheckpoint) {
+    const auto id = LegacyDrop();
+    ASSERT_NE(id, 0u);
+    ASSERT_EQ(Do(1, Kind::PickUp, Ground(101.0f, 102.0f)), Result::Done);
+    session->SetItems(items);
+    ASSERT_TRUE(Tick({{SessionEventKind::Depart, 1, 1, {}}}));
+    ASSERT_EQ(session->WaitingDrops().size(), 1u);
+    EXPECT_EQ(session->WaitingDrops().front().id, id);
+    SessionRecord record;
+    players.Save(record);
+    const auto text = EncodeSessionRecord(record, SessionCredential{});
+    std::string error;
+    ASSERT_TRUE(AdmitSessionRecord(text, nullptr, error)) << error;
+    EXPECT_FALSE(AdmitSessionRecord(text, items.get(), error));
+    EXPECT_NE(error.find("unknown carried item type"), std::string::npos) << error;
+    ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("module restore refused: actions"));
+}
+
+TEST_F(HarvestedItemsTest, AnUnknownFlightRefusesTheCheckpoint) {
+    const auto id = LegacyDrop();
+    ASSERT_NE(id, 0u);
+    const auto item = session->TakeGroundObject(id);
+    ASSERT_TRUE(item);
+    ASSERT_TRUE(session->Thrown()->Launch(1, *item, {0, 1000, 0}));
+    ASSERT_TRUE(Thrown().Flies(id));
+    ASSERT_NO_FATAL_FAILURE(RefuseLegacyCheckpoint("unknown thrown item type"));
+}
 
 TEST_F(HarvestedItemsTest, AHarvestLaysOneThingOnTheGround) {
     const auto wheat = luminumbra::foliage::SpeciesId16("test_wheat");

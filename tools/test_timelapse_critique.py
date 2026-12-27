@@ -1136,6 +1136,48 @@ class MoonCameraTests(unittest.TestCase):
         disc[(xx-60)**2 + (yy-30)**2 <= 4**2] = (224, 222, 211)
         return m, sky, disc
 
+    def landscape_frame(self, view):
+        m, sky, _ = self.moon_frames()
+        del m["render_settings"]["timelapse_camera"]
+        # Target minus position from TimelapseVista, with the horizon row counted
+        # from the top at 45 degrees vertical FOV and 90 pixels high.
+        delta, horizon = {"grove": ((0, -4.875, -20), 18),
+                          "vista": ((-126, -8, -48), 38)}[view]
+        length = math.hypot(*delta)
+        m["camera"]["forward"] = [component / length for component in delta]
+        if view == "vista":
+            sky += 10
+        return m, sky, horizon
+
+    def test_showcase_requires_measurable_landscape_horizons(self):
+        for view in ("grove", "vista"):
+            for forward in ([0, -0.8, -0.6], [0, 0.8, -0.6]):
+                m, sky, _ = self.landscape_frame(view)
+                m["camera"]["forward"] = forward
+                with self.subTest(view=view, forward=forward), self.assertRaisesRegex(
+                        ValueError, "horizon"):
+                    tc.analyze_frame(sky, m, showcase_view=view)
+            # The horizon is in frame but there is no open sky to measure the dark strip.
+            m, sky, _ = self.landscape_frame(view)
+            with self.subTest(view=view, sky=False), self.assertRaisesRegex(ValueError, "horizon"):
+                tc.analyze_frame(np.full_like(sky, 50), m, showcase_view=view)
+
+    def test_showcase_rejects_moon_tag_on_landscapes(self):
+        for view in ("grove", "vista"):
+            m, sky, _ = self.landscape_frame(view)
+            m["render_settings"]["timelapse_camera"] = "moon"
+            with self.subTest(view=view), self.assertRaisesRegex(
+                    ValueError, "unexpected.*camera tag"):
+                tc.analyze_frame(sky, m, showcase_view=view)
+
+    def test_showcase_requires_recorded_midnight_in_every_view(self):
+        moon, _, disc = self.moon_frames()
+        for view in ("grove", "vista", "moon"):
+            m, pixels = (moon, disc) if view == "moon" else self.landscape_frame(view)[:2]
+            m["render_settings"]["time_of_day"] = 0.45
+            with self.subTest(view=view), self.assertRaisesRegex(ValueError, "midnight"):
+                tc.analyze_frame(pixels, m, showcase_view=view)
+
     def test_moon_camera_requires_a_disc_at_the_projected_position(self):
         m, sky, disc = self.moon_frames()
         with tempfile.TemporaryDirectory() as directory:
@@ -1153,6 +1195,8 @@ class MoonCameraTests(unittest.TestCase):
         # A framing regression must not turn the moon check into a skipped check.
         m["camera"]["forward"] = [-1, 0, 0]
         self.assertIn("MOON_DISC_MISSING", tc.analyze_frame(disc, m)["flags"])
+        aimed = tc.analyze_frame(disc, m, showcase_view="moon")
+        self.assertIn("MOON_DISC_MISSING", aimed["flags"])
         del m["render_settings"]["timelapse_camera"]
         self.assertEqual(tc.analyze_frame(sky, m)["flags"], [])
 
@@ -1173,15 +1217,27 @@ class MoonCameraTests(unittest.TestCase):
             saves.mkdir()
             self.assertEqual("--timelapse-vista" in command, frames.name == "vista")
             self.assertEqual("--timelapse-moon" in command, frames.name == "moon")
-            m, sky, disc = self.moon_frames()
-            if frames.name != "moon" or case == "untagged":
-                del m["render_settings"]["timelapse_camera"]
-            sky[:] = {"grove": 50, "vista": 60, "moon": 70}[frames.name]
-            pixels = disc if frames.name == "moon" and case == "pass" else sky
+            if frames.name == "moon":
+                m, sky, disc = self.moon_frames()
+                if case == "untagged":
+                    del m["render_settings"]["timelapse_camera"]
+                pixels = sky if case == "missing" else disc
+            else:
+                m, pixels, horizon = self.landscape_frame(frames.name)
+                if frames.name == "vista" and case == "step":
+                    # Inside the projected step window, above the midpoint window.
+                    pixels[horizon-10:horizon-5] -= 24
+                if frames.name == "grove" and case == "dip":
+                    pixels[:horizon] -= np.linspace(0, 22, horizon, dtype=np.uint8)[:, None, None]
+                if frames.name == "vista" and case == "rectangle":
+                    pixels[5:25, 30:90] = (30, 114, 100)
             Image.fromarray(pixels).save(frames / "frame_0000.ppm")
             (frames / "frame_0000.manifest.json").write_text(json.dumps(m), encoding="utf-8")
 
-        for case in ("missing", "untagged", "pass"):
+        errors = {"missing": "MOON_DISC_MISSING", "untagged": "camera tag",
+                  "step": "vista.*NIGHT_HORIZON_BAND", "dip": "grove.*NIGHT_HORIZON_DARK_BAND",
+                  "rectangle": "vista.*AURORA_STRAIGHT_EDGE"}
+        for case in (*errors, "pass"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, \
                     patch.object(timelapse.subprocess, "run", side_effect=capture) as run:
                 root = Path(directory) / "showcase"
@@ -1192,8 +1248,7 @@ class MoonCameraTests(unittest.TestCase):
                     with Image.open(gif) as result:
                         self.assertEqual(result.n_frames, 3)
                 else:
-                    error = "MOON_DISC_MISSING" if case == "missing" else "camera tag"
-                    with self.assertRaisesRegex(SystemExit, error):
+                    with self.assertRaisesRegex(SystemExit, errors[case]):
                         timelapse.main(args)
                     self.assertFalse(gif.exists())
                 self.assertEqual(run.call_count, 3)

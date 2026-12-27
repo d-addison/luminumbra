@@ -17,6 +17,7 @@
 #include "PlantGrowthSystem.h" // ExpressGenome, BreedPlants, Comp alias, namespace
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -350,7 +351,8 @@ struct FarmingController {
             return r;
         ++harvests;
         total_yield += r.yield;
-        seeds += r.seeds;
+        const int limit = std::numeric_limits<int>::max();
+        seeds = seeds > limit - r.seeds ? limit : seeds + r.seeds;
         // Perennial (e.g. a promoted wild tree / oak) REGROWS: reset to a vegetative stage instead
         // of dying, bumping the generation. Annual is removed. (CropLifecycleSystem owns the
         // senescence loop; this is the player-harvest counterpart so harvesting a perennial doesn't

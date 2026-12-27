@@ -45,6 +45,7 @@ struct DeveloperHost {
     // Receives lines that name no local command. The host supplies the grant.
     std::function<Commands::Result(const std::string&)> submit_session;
     std::function<CommandResult(BundleMode)> queue_bundle = {};
+    bool allow_noclip = false;
 };
 // Only integration translation units complete the adapter. Pure tests may use an empty adapter.
 struct DeveloperFrameAdapter {

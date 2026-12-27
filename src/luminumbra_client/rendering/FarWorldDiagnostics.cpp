@@ -464,6 +464,7 @@ nlohmann::json FarWorldDiagnosticJson(const FarWorldDiagnosticSnapshot& s) {
             {"numeric_policy", static_cast<int>(s.numeric)},
             {"captured", s.captured},
             {"complete", s.complete},
+            {"coverage_settled", FarWorldReportState(s).coverage_settled},
             {"advancement_occurred", s.advanced},
             {"submission_occurred", s.submission_occurred},
             {"draws", s.draws},

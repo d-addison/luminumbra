@@ -255,6 +255,52 @@ TEST(GamepadBindingsTest, DefaultsRebindUnbindAndShare) {
     EXPECT_EQ(frame.pressed.count(), 1u);
 }
 
+TEST(GamepadBindingsTest, SeedDropChordDoesNotGrabOrRepeat) {
+    Rig rig;
+    rig.backend.Press(GamepadButton::RightBumper);
+    EXPECT_FALSE(Pressed(rig.Poll(), InputAction::FarmDropSeed));
+    rig.backend.Press(GamepadButton::Y);
+    const auto frame = rig.Poll();
+    EXPECT_TRUE(Pressed(frame, InputAction::FarmDropSeed));
+    EXPECT_TRUE(Held(frame, InputAction::FarmDropSeed));
+    EXPECT_FALSE(Pressed(frame, InputAction::Grab));
+    EXPECT_FALSE(Held(frame, InputAction::Grab));
+    EXPECT_FALSE(Pressed(rig.Poll(), InputAction::FarmDropSeed));
+}
+
+TEST(GamepadBindingsTest, SeedDropRequiresFreshYAndAnExclusiveChord) {
+    Rig rig;
+    rig.backend.Press(GamepadButton::Y);
+    EXPECT_TRUE(Pressed(rig.Poll(), InputAction::Grab));
+    for (int i = 0; i < 3; ++i) {
+        rig.backend.Press(GamepadButton::RightBumper);
+        EXPECT_FALSE(Pressed(rig.Poll(), InputAction::FarmDropSeed));
+        rig.backend.Release(GamepadButton::RightBumper);
+        EXPECT_FALSE(Pressed(rig.Poll(), InputAction::FarmDropSeed));
+    }
+    rig.backend.Release(GamepadButton::Y);
+    rig.backend.Press(GamepadButton::RightBumper);
+    rig.Poll();
+    auto conflict = rig.pad.Bindings();
+    conflict.Bind(InputAction::Pack, GamepadButton::Y, GamepadButton::RightBumper);
+    rig.pad.SetBindings(conflict);
+    rig.backend.Press(GamepadButton::Y);
+    const auto frame = rig.Poll();
+    EXPECT_TRUE(Pressed(frame, InputAction::Pack));
+    EXPECT_FALSE(Pressed(frame, InputAction::FarmDropSeed));
+    EXPECT_FALSE(Held(frame, InputAction::FarmDropSeed));
+
+    rig.backend.Release(GamepadButton::Y);
+    rig.Poll();
+    conflict = rig.pad.Bindings();
+    conflict.Bind(InputAction::Pack, GamepadButton::RightBumper, GamepadButton::Y);
+    rig.pad.SetBindings(conflict);
+    rig.backend.Press(GamepadButton::Y);
+    const auto reversed = rig.Poll();
+    EXPECT_TRUE(Held(reversed, InputAction::Pack));
+    EXPECT_FALSE(Pressed(reversed, InputAction::FarmDropSeed));
+}
+
 TEST(GamepadHotplug, DisconnectMidFrameClearsEverythingAndReportsOnce) {
     Rig rig;
     rig.backend.Press(GamepadButton::A);

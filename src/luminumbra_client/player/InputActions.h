@@ -38,6 +38,7 @@ enum class InputAction : int {
     TerrainDig,
     TerrainFill,
     FarmCycleSpecies,
+    FarmDropSeed,
     // Things in the world within reach. Interact is the main action, and InteractOther the
     // second one the prompt offers. `Use` below is the body's verb for a held item.
     Interact,
@@ -102,7 +103,7 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
      "NoclipDown",
      GLFW_KEY_LEFT_CONTROL,
      KeyMode::ClimbOrFly | KeyMode::Camera},
-    // No default key: the developer console's "player noclip" command toggles noclip.
+    // Only the QA console can enable noclip.
     {InputAction::ToggleNoclip, "ToggleNoclip", GLFW_KEY_UNKNOWN, 0},
     {InputAction::ToggleFreeCamera, "ToggleFreeCamera", GLFW_KEY_P, KeyMode::PlayAndCamera, 0},
     {InputAction::Screenshot, "Screenshot", GLFW_KEY_ENTER, KeyMode::Camera},
@@ -113,6 +114,7 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::TerrainDig, "TerrainDig", GLFW_KEY_R, KeyMode::Play},
     {InputAction::TerrainFill, "TerrainFill", GLFW_KEY_T, KeyMode::Play},
     {InputAction::FarmCycleSpecies, "FarmCycleSpecies", GLFW_KEY_V, KeyMode::Play},
+    {InputAction::FarmDropSeed, "FarmDropSeed", GLFW_KEY_B, KeyMode::Play},
     {InputAction::Interact, "Interact", GLFW_KEY_F, KeyMode::Prompt, KeyMode::Play},
     {InputAction::InteractOther, "InteractOther", GLFW_KEY_L, KeyMode::Play},
     // Body control defaults avoid the world interaction keys (R, T, V) and the reserved
@@ -129,7 +131,7 @@ inline constexpr std::array<InputActionDef, kInputActionCount> kInputActionDefs 
     {InputAction::Aim, "Aim", GLFW_KEY_I, KeyMode::Play},
     {InputAction::Use, "Use", GLFW_KEY_U, KeyMode::Play},
     {InputAction::Melee, "Melee", GLFW_KEY_O, KeyMode::Play},
-    {InputAction::Guard, "Guard", GLFW_KEY_B, KeyMode::Play},
+    {InputAction::Guard, "Guard", GLFW_KEY_0, KeyMode::Play},
     {InputAction::Throw, "Throw", GLFW_KEY_3, KeyMode::Play},
     {InputAction::Reload, "Reload", GLFW_KEY_4, KeyMode::Play},
     {InputAction::Grab, "Grab", GLFW_KEY_5, KeyMode::Play},

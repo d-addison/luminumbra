@@ -665,8 +665,15 @@ class HighSoilIsolationTests(unittest.TestCase):
             manifest = dict(schema="luminumbra.terrain_coverage_capture.v1", enabled=True, complete=True,
                             capture_phase="same_rendered_frame_after_postprocessing_before_present_unmeasured",
                             matrix_layout="column_major",
-                            live=dict(render_uploads_settled=True, streaming=dict(generation_pending=0,
-                                      meshing_pending=0, terrain_uploads_pending=0, water_uploads_pending=0)),
+                            live=dict(render_uploads_settled=True, submit_observed=True,
+                                      chunks=[dict(submitted=True)],
+                                      streaming=dict(generation_pending=0, meshing_pending=0,
+                                                     terrain_uploads_pending=0,
+                                                     water_uploads_pending=0)),
+                            lighting_uniforms=dict(u_farWorldLadder=0, u_farSunEnabled=0),
+                            far=dict(enabled=True, draw_observed=True, draws=2, indices=24,
+                                     wanted=2, resident_wanted=2, missing_after_eviction=0,
+                                     stale_after_eviction=0, pending=0),
                             jitter_ndc=[0, 0], taau_enabled=False, lighting_sources=sources,
                             depth_convention=dict(direction="reversed", clear_value=0),
                             color_dimensions=[24, 16], gbuffer_dimensions=[24, 16],
@@ -688,12 +695,89 @@ class HighSoilIsolationTests(unittest.TestCase):
 
     def test_matched_historical_lift_and_persistent_step(self):
         result = visual_defect_pairs.compare(self.full, self.bare)
+        self.assertEqual(result["far_mode"], "legacy")
         self.assertTrue(result["aerial_dominant"])
         self.assertEqual(result["outer_minus_central"], [12, 15, 16])
         self.assertEqual(result["no_aerial_outer_minus_central"], [0, 0, 1])
         self.assertEqual(result["screen_regions"]["central"]["matched"], 64)
         (self.bare / "color.ppm").write_bytes((self.full / "color.ppm").read_bytes())
         self.assertFalse(visual_defect_pairs.compare(self.full, self.bare)["aerial_dominant"])
+
+    @staticmethod
+    def set_ladder(root, *, far_sun=1, **changes):
+        target = root / "manifest.json"
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["far"] = dict(effective_mode="ladder", complete=True, coverage_settled=True,
+                           submission_occurred=True, submission_refusal="None", draws=2,
+                           indices=24, submitted_water_indices=6, bound_cave_policy=0,
+                           numeric_policy=0)
+        data["far"].update(changes)
+        data["lighting_uniforms"].update(u_farWorldLadder=1, u_farSunEnabled=far_sun)
+        target.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_high_pair_requires_both_ranges_and_the_same_far_path(self):
+        path = self.bare / "manifest.json"
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        for change in (dict(live={**receipt["live"], "chunks": [dict(submitted=False)]}),
+                       dict(far=None), dict(far={**receipt["far"], "draws": 0}),
+                       dict(far={**receipt["far"], "draw_observed": False})):
+            path.write_text(json.dumps({**receipt, **change}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "submission"):
+                visual_defect_pairs.compare(self.full, self.bare)
+
+        self.set_ladder(self.bare)
+        with self.assertRaisesRegex(ValueError, "mismatched far mode"):
+            visual_defect_pairs.compare(self.full, self.bare)
+        self.set_ladder(self.full)
+        self.assertEqual(visual_defect_pairs.compare(self.full, self.bare)["far_mode"], "ladder")
+        for change in (dict(submitted_water_indices=24), dict(bound_cave_policy=1),
+                       dict(numeric_policy=1), dict(submission_refusal="DrawRejected")):
+            self.set_ladder(self.bare, **change)
+            with self.assertRaises(ValueError):
+                visual_defect_pairs.compare(self.full, self.bare)
+
+    def test_legacy_draws_require_settled_coverage(self):
+        path = self.bare / "manifest.json"
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        for change in (dict(missing_after_eviction=1), dict(stale_after_eviction=1),
+                       dict(pending=1), dict(resident_wanted=1), dict(wanted=0, resident_wanted=0),
+                       dict(pending=False)):
+            changed = dict(receipt, far={**receipt["far"], **change})
+            path.write_text(json.dumps(changed), encoding="utf-8")
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "unsettled"):
+                visual_defect_pairs.compare(self.full, self.bare)
+
+    def test_ladder_draws_require_native_settlement(self):
+        self.set_ladder(self.bare)
+        for settled in (False, 1, None):
+            self.set_ladder(self.full, coverage_settled=settled)
+            with self.subTest(settled=settled), self.assertRaisesRegex(ValueError, "unsettled"):
+                visual_defect_pairs.compare(self.full, self.bare)
+
+    def test_soil_refuses_missing_ladder_evidence(self):
+        self.set_ladder(self.full)
+        for group, key in (("far", "coverage_settled"), ("lighting_uniforms", "u_farSunEnabled")):
+            self.set_ladder(self.bare)
+            path = self.bare / "manifest.json"
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            del receipt[group][key]
+            path.write_text(json.dumps(receipt), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                visual_defect_pairs.compare(self.full, self.bare)
+
+    def test_soil_requires_matching_valid_far_sun_uniforms(self):
+        self.set_ladder(self.full)
+        self.set_ladder(self.bare, far_sun=0)
+        with self.assertRaisesRegex(ValueError, "mismatched u_farSunEnabled"):
+            visual_defect_pairs.compare(self.full, self.bare)
+        self.set_ladder(self.full, far_sun=0)
+        self.assertTrue(visual_defect_pairs.compare(self.full, self.bare)["aerial_dominant"])
+        for invalid in (False, 0.0, 2, None):
+            for root in (self.full, self.bare):
+                self.set_ladder(root, far_sun=invalid)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                    ValueError, "u_farSunEnabled"):
+                visual_defect_pairs.compare(self.full, self.bare)
 
     def test_refuses_changed_pose_backlog_or_mismatched_gbuffer(self):
         path = self.bare / "manifest.json"

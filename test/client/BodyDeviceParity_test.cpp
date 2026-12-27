@@ -808,15 +808,16 @@ TEST_F(BodyDeviceParity, RebindingKeysKeepsMouseAndPadTogglesWithTheirOwners) {
 }
 
 TEST_F(BodyDeviceParity, OverlappingHoldsEndWithTheirStartingDevice) {
+    const int key_guard = KeyOf(InputAction::Guard);
     for (const bool pad_first : {false, true}) {
         BodyCapture capture;
         PadRig rig;
         rig.HoldBinding(InputAction::Guard);
         if (!pad_first)
-            capture.OnKey(GLFW_KEY_B, GLFW_PRESS);
+            capture.OnKey(key_guard, GLFW_PRESS);
         capture.OnGamepadFrame(rig.Poll(), 0.016);
         if (pad_first)
-            capture.OnKey(GLFW_KEY_B, GLFW_PRESS);
+            capture.OnKey(key_guard, GLFW_PRESS);
         ExpectEdges(capture.Seal({}).edges,
                     {{InputAction::Guard, body::EdgeDirection::Down, 1}},
                     "first press");
@@ -828,14 +829,14 @@ TEST_F(BodyDeviceParity, OverlappingHoldsEndWithTheirStartingDevice) {
             ExpectEdges(lost.edges, {{InputAction::Guard, body::EdgeDirection::Up, 2}}, "pad");
         else
             EXPECT_TRUE(lost.edges.empty());
-        capture.OnKey(GLFW_KEY_B, GLFW_RELEASE);
+        capture.OnKey(key_guard, GLFW_RELEASE);
         const auto released = capture.Seal({});
         if (pad_first)
             EXPECT_TRUE(released.edges.empty());
         else
             ExpectEdges(
                 released.edges, {{InputAction::Guard, body::EdgeDirection::Up, 2}}, "keyboard");
-        capture.OnKey(GLFW_KEY_B, GLFW_PRESS);
+        capture.OnKey(key_guard, GLFW_PRESS);
         EXPECT_EQ(capture.Seal({}).held, body::kHeldGuard);
     }
 }
