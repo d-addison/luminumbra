@@ -744,21 +744,30 @@ bool AdmitSessionCreatures(const luminumbra::ai::CreatureSnapshot& roster,
         error = "Saved distant policy, species or population identity mismatch.";
         return false;
     }
+    // Every saved animal is admitted against the species and region limits. The square limit
+    // only stops new animals, so a roster over it, written before the limit existed or opened
+    // under a tighter one, still opens; the animals leave an over-full square as they move.
     luminumbra::ai::DistantPopulation counts;
     for (const auto& record : roster.entities) {
-        const auto& components = record.components;
-        const auto id = components.at("Creature").at("data").at("species_id").get<std::uint16_t>();
-        const auto& owner = components.at("Region").at("data");
-        const auto place = luminumbra::ai::CreatureRecordPlaceOf(record);
-        if (!policy || !place ||
-            !policy->TryAddAnimal(counts,
-                                  id,
-                                  owner.at("owner_x").get<std::int32_t>(),
-                                  owner.at("owner_z").get<std::int32_t>(),
-                                  place->square,
-                                  place->predator,
-                                  place->living)) {
-            error = "Distant policy refused creature species or population limit.";
+        try {
+            const auto& components = record.components;
+            const auto id =
+                components.at("Creature").at("data").at("species_id").get<std::uint16_t>();
+            const auto& owner = components.at("Region").at("data");
+            const auto place = luminumbra::ai::CreatureRecordPlaceOf(record);
+            if (!policy || !policy->TryAddExisting(counts,
+                                                   id,
+                                                   owner.at("owner_x").get<std::int32_t>(),
+                                                   owner.at("owner_z").get<std::int32_t>(),
+                                                   place.square,
+                                                   place.predator,
+                                                   place.living)) {
+                error = "Distant policy refused creature species or population limit.";
+                return false;
+            }
+        } catch (const std::exception& failure) {
+            error = "Saved creature " + std::to_string(record.id) +
+                    " cannot be placed: " + failure.what();
             return false;
         }
     }

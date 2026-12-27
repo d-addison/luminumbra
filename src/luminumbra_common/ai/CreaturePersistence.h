@@ -70,13 +70,14 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot);
 
 // Where a saved animal stands for the wildlife limits, read from its record without building it.
+// Fields are read with the archive's own reader, so a record the loader accepts is read the same
+// way here. A record that lacks a field or holds a bad one throws `std::exception`.
 struct CreatureRecordPlace {
     SquareKey square;
     bool living = false; // neither dead nor eaten
     bool predator = false;
 };
-[[nodiscard]] std::optional<CreatureRecordPlace>
-CreatureRecordPlaceOf(const CreatureRecord& record);
+[[nodiscard]] CreatureRecordPlace CreatureRecordPlaceOf(const CreatureRecord& record);
 // Strict, bounded, transactional decode; out changes only on success.
 bool LoadCreatureSnapshot(std::string_view bytes, CreatureSnapshot& out, std::string& error);
 bool LoadCreatureSnapshot(std::string_view bytes,

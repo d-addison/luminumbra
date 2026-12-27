@@ -291,6 +291,20 @@ bool DistantPolicy::TryAddAnimal(DistantPopulation& counts,
     return true;
 }
 
+bool DistantPolicy::TryAddExisting(DistantPopulation& counts,
+                                   std::uint16_t species,
+                                   std::int32_t x,
+                                   std::int32_t z,
+                                   SquareKey square,
+                                   bool predator,
+                                   bool living) const {
+    if (!TryAdd(counts, species, x, z))
+        return false;
+    if (living)
+        Arrive(counts, square, predator);
+    return true;
+}
+
 Json DistantPolicy::Document() const {
     Json rows = Json::object();
     for (const auto& [id, entry] : m_entries) {

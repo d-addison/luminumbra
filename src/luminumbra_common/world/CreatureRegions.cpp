@@ -213,13 +213,14 @@ bool GameSession::AdmitCreature(entt::entity entity) {
             return false;
         const auto owner = ActiveRegionLedger::region_at(at);
         const auto& resident = m_registry.get<C::CreatureComponent>(current);
-        if (!m_distantPolicy->TryAddAnimal(counts,
-                                           resident.species_id,
-                                           owner.x,
-                                           owner.z,
-                                           luminumbra::ai::CreatureSquare(m_registry, current),
-                                           resident.is_predator,
-                                           !CreatureIsDead(current)))
+        // The residents were admitted before; only the arriving animal meets the square limit.
+        if (!m_distantPolicy->TryAddExisting(counts,
+                                             resident.species_id,
+                                             owner.x,
+                                             owner.z,
+                                             luminumbra::ai::CreatureSquare(m_registry, current),
+                                             resident.is_predator,
+                                             !CreatureIsDead(current)))
             return false;
     }
     // The animal stands where its position says, whichever tier it is admitted into.
@@ -331,19 +332,6 @@ bool InRange(std::span<const Vec3> anchors,
     return false;
 }
 
-void CaptureNeeds(entt::registry& registry,
-                  entt::entity entity,
-                  C::CreatureCoarseComponent& state) {
-    state.hunger_ppm = coarse::Pressure(registry.get<C::CreatureComponent>(entity).hunger);
-    if (const auto* thirst = registry.try_get<C::ThirstComponent>(entity))
-        state.thirst_ppm = coarse::Pressure(thirst->thirst);
-    if (const auto* needs = registry.try_get<C::NeedsComponent>(entity)) {
-        state.needs.clear();
-        for (const auto& need : needs->needs)
-            state.needs.push_back({need.name, coarse::Pressure(need.pressure)});
-    }
-}
-
 Vec3 RestoredPosition(const entt::registry& registry,
                       entt::entity entity,
                       const C::CreatureCoarseComponent& state) {
@@ -408,9 +396,7 @@ Vec3 Velocity(const C::CreatureLocomotionStateComponent& state) {
 } // namespace
 
 void GameSession::EnterCoarseSimulation(entt::entity entity) {
-    auto& state = m_registry.get<C::CreatureCoarseComponent>(entity);
-    CaptureNeeds(m_registry, entity, state);
-    Demote(state, m_registry.get<C::TransformComponent>(entity).position);
+    luminumbra::ai::EnterCoarseTier(m_registry, entity);
 }
 
 void GameSession::AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
@@ -550,11 +536,23 @@ void GameSession::AdvanceCreatureRegions() {
                     m_distantPolicy->Find(species)->promote_distance_m))
             nearby.push_back({entity, NearestPlayer(anchors, position)});
     }
-    // An animal that finds no free owner stays distant and asks again on the next tick.
-    const auto planned =
-        luminumbra::ai::PlanCreatureOwners(m_registry, nearby, FreeOwners(anchors));
-    std::set<entt::entity> owners(planned.begin(), planned.end());
-    ReservePromotions(owners, promoted);
+    // An animal that finds no free owner stays distant and asks again on the next tick. One whose
+    // final square turns out full is refused after the plan, so it must not keep the owner it was
+    // given: the plan is made again without it, once, so the next animal takes the place. A
+    // second refusal waits for the next tick. The census of the squares is taken once.
+    std::set<entt::entity> owners;
+    std::optional<luminumbra::ai::DistantPopulation> census;
+    for (int round = 0; round < kPromotionRounds; ++round) {
+        const auto planned =
+            luminumbra::ai::PlanCreatureOwners(m_registry, nearby, FreeOwners(anchors));
+        owners = std::set<entt::entity>(planned.begin(), planned.end());
+        const auto refused = ReservePromotions(owners, promoted, census);
+        if (refused.empty() || nearby.size() <= planned.size())
+            break;
+        std::erase_if(nearby, [&](const auto& candidate) {
+            return std::ranges::find(refused, candidate.entity) != refused.end();
+        });
+    }
     for (const auto entity : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
         const auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
         const auto& record = m_activeRegionLedger.records().at({owner.owner_x, owner.owner_z});
@@ -585,15 +583,18 @@ void GameSession::AdvanceCreatureRegions() {
 // Promotes only the animals whose final place has room. The squares are counted once, from the
 // living animals as they stand now, and the candidates are taken in persistent-ID order so every
 // run reserves the same places. An animal that finds its square full stays distant and asks again.
-// `promoted` ends holding the final place of every animal that stays in `owners`.
-void GameSession::ReservePromotions(std::set<entt::entity>& owners,
-                                    std::map<entt::entity, Vec3>& promoted) {
-    std::vector<entt::entity> arriving;
+// `promoted` ends holding the final place of every animal that stays in `owners`. Returns the
+// animals it refused. `census` is filled on first use and is the count before any reservation.
+std::vector<entt::entity>
+GameSession::ReservePromotions(std::set<entt::entity>& owners,
+                               std::map<entt::entity, Vec3>& promoted,
+                               std::optional<luminumbra::ai::DistantPopulation>& census) {
+    std::vector<entt::entity> arriving, refused;
     for (const auto entity : owners)
         if (m_registry.get<C::CreatureCoarseComponent>(entity).tier == C::CreatureTier::Coarse)
             arriving.push_back(entity);
     if (arriving.empty())
-        return;
+        return refused;
     std::sort(arriving.begin(), arriving.end(), [&](entt::entity a, entt::entity b) {
         return m_registry.get<C::CreatureRegionComponent>(a).persistent_id <
                m_registry.get<C::CreatureRegionComponent>(b).persistent_id;
@@ -613,15 +614,20 @@ void GameSession::ReservePromotions(std::set<entt::entity>& owners,
         }
     }
     if (!m_distantPolicy->Bounds())
-        return;
-    luminumbra::ai::DistantPopulation census;
-    for (const auto other : m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
-        ++m_wildlifeCensusVisits;
-        if (!CreatureIsDead(other))
-            m_distantPolicy->Arrive(census,
-                                    luminumbra::ai::CreatureSquare(m_registry, other),
-                                    m_registry.get<C::CreatureComponent>(other).is_predator);
+        return refused;
+    if (!census) {
+        census.emplace();
+        for (const auto other :
+             m_registry.view<C::CreatureComponent, C::CreatureRegionComponent>()) {
+            ++m_wildlifeCensusVisits;
+            if (!CreatureIsDead(other))
+                m_distantPolicy->Arrive(*census,
+                                        luminumbra::ai::CreatureSquare(m_registry, other),
+                                        m_registry.get<C::CreatureComponent>(other).is_predator);
+        }
     }
+    // The reservations of this round are made on a copy, so that a later round starts again.
+    auto squares = *census;
     for (const auto entity : arriving) {
         const auto& place = promoted.at(entity);
         const auto from = luminumbra::ai::CreatureSquare(m_registry, entity);
@@ -629,13 +635,15 @@ void GameSession::ReservePromotions(std::set<entt::entity>& owners,
         if (CreatureIsDead(entity) || from == into)
             continue;
         const bool hunts = m_registry.get<C::CreatureComponent>(entity).is_predator;
-        if (!m_distantPolicy->SquareOpen(census, into, hunts)) {
+        if (!m_distantPolicy->SquareOpen(squares, into, hunts)) {
             owners.erase(entity);
+            refused.push_back(entity);
             continue;
         }
-        m_distantPolicy->Leave(census, from, hunts);
-        m_distantPolicy->Arrive(census, into, hunts);
+        m_distantPolicy->Leave(squares, from, hunts);
+        m_distantPolicy->Arrive(squares, into, hunts);
     }
+    return refused;
 }
 
 // Terrain preparation precedes scheduling. Reserve collision coverage from

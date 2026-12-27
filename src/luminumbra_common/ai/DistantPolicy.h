@@ -115,8 +115,8 @@ public:
     // Records a living animal that arrived in a square, or one that left it.
     void Arrive(DistantPopulation& counts, SquareKey square, bool predator) const;
     void Leave(DistantPopulation& counts, SquareKey square, bool predator) const;
-    // Admits one existing animal against every limit together: species and region limits like
-    // `TryAdd`, then the square it stands in. A dead or eaten animal holds no square. Counts
+    // Admits one new animal against every limit together: species and region limits like
+    // `TryAdd`, then the square it would stand in. A dead or eaten animal holds no square. Counts
     // change only when it is admitted.
     [[nodiscard]] bool TryAddAnimal(DistantPopulation& counts,
                                     std::uint16_t species,
@@ -125,6 +125,17 @@ public:
                                     SquareKey square,
                                     bool predator,
                                     bool living) const;
+    // Admits an animal that already exists, a saved one or one living in the world. The species
+    // and region limits apply like `TryAdd`. The square limit never does, because it only stops
+    // animals from arriving. A living one still counts in its square, so a later arrival there is
+    // refused until it has room.
+    [[nodiscard]] bool TryAddExisting(DistantPopulation& counts,
+                                      std::uint16_t species,
+                                      std::int32_t x,
+                                      std::int32_t z,
+                                      SquareKey square,
+                                      bool predator,
+                                      bool living) const;
 
     // Absent keeps manual admission. An explicit empty list requests notifications only.
     static constexpr std::uint32_t kMaxFounders = 32;

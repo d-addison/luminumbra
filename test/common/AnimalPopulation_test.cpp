@@ -278,8 +278,7 @@ public:
         A::AttachNewbornOwnership(registry, tick, [&](entt::entity e) {
             adopted.insert(e);
             if (bounded)
-                A::DemoteToCoarse(registry.get<C::CreatureCoarseComponent>(e),
-                                  registry.get<C::TransformComponent>(e).position);
+                A::EnterCoarseTier(registry, e);
         });
         for (const auto e : registry.view<C::CreatureCoarseComponent>(
                  entt::exclude<C::CreaturePhysicsComponent>)) {

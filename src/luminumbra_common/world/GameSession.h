@@ -1669,7 +1669,12 @@ private:
     std::size_t m_wildlifeMovementProbes = 0;
     std::set<entt::entity> CrowdedOutCreatures(std::span<const Vec3> anchors,
                                                std::map<entt::entity, Vec3>& promoted);
-    void ReservePromotions(std::set<entt::entity>& owners, std::map<entt::entity, Vec3>& promoted);
+    // How often the owners are planned again after an animal was refused its square.
+    static constexpr int kPromotionRounds = 2;
+    std::vector<entt::entity>
+    ReservePromotions(std::set<entt::entity>& owners,
+                      std::map<entt::entity, Vec3>& promoted,
+                      std::optional<luminumbra::ai::DistantPopulation>& census);
     bool MayRoam(entt::entity entity, const Vec3& from, const Vec3& to, CreatureCounts& counts);
     bool MoveCreature(entt::entity entity, const Vec3& proposed, CreatureCounts& counts);
     void StepCreatureControllers(std::span<const entt::entity> controllers, CreatureCounts& counts);

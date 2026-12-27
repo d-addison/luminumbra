@@ -3,6 +3,8 @@
 #include "CreatureReproductionSystem.h"
 #include "CreatureSquare.h"
 #include "DistantPolicy.h"
+#include "components/InstinctComponents.h"
+#include "components/ThirstComponents.h"
 #include "core/JobSystem.h"
 #include "core/SimulationClock.h"
 #include "world/RegionRng.h"
@@ -489,6 +491,31 @@ inline void DemoteToCoarse(Luminumbra::Components::CreatureCoarseComponent& coar
     coarse.z_mm = millimetres(position.z);
 }
 
+// Stores the needs of a fully simulated animal in its distant state, as parts per million.
+inline void CaptureNeeds(const entt::registry& registry,
+                         entt::entity entity,
+                         Luminumbra::Components::CreatureCoarseComponent& state) {
+    namespace C = Luminumbra::Components;
+    state.hunger_ppm = coarse_detail::Pressure(registry.get<C::CreatureComponent>(entity).hunger);
+    if (const auto* thirst = registry.try_get<C::ThirstComponent>(entity))
+        state.thirst_ppm = coarse_detail::Pressure(thirst->thirst);
+    if (const auto* needs = registry.try_get<C::NeedsComponent>(entity)) {
+        state.needs.clear();
+        for (const auto& need : needs->needs)
+            state.needs.push_back({need.name, coarse_detail::Pressure(need.pressure)});
+    }
+}
+
+// Hands a fully simulated animal to the distant tier: its needs and the place it stands. The
+// session and anything that drives births without one use this, so both start a distant animal
+// the same way.
+inline void EnterCoarseTier(entt::registry& registry, entt::entity entity) {
+    namespace C = Luminumbra::Components;
+    auto& state = registry.get<C::CreatureCoarseComponent>(entity);
+    CaptureNeeds(registry, entity, state);
+    DemoteToCoarse(state, registry.get<C::TransformComponent>(entity).position);
+}
+
 // Gives every animal born in a fully simulated tick the ownership of the region it was born in,
 // the same way for the session and for anything that drives births without one. A newborn takes
 // its region only after the birth pass, so it never uses a window from before its birth.
@@ -497,6 +524,9 @@ template<class Settle>
 std::size_t AttachNewbornOwnership(entt::registry& registry, std::uint64_t tick, Settle&& settle) {
     namespace C = Luminumbra::Components;
     std::vector<entt::entity> newborns;
+    // The one place that decides who is born into a region. A branch that marks regional births
+    // with its own tag (`RegionalBirth`, set only for a newborn with a stable identity that is not
+    // dressing) re-keys this view from `ReproductionBorn` to that tag, and nothing else here.
     for (const auto entity : registry.view<ReproductionBorn, C::SimulationIdentityComponent>(
              entt::exclude<C::CreatureRegionComponent>))
         newborns.push_back(entity);

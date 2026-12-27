@@ -389,9 +389,14 @@ public:
     bool Contains(const char* key) const {
         return data.contains(key);
     }
+    // The key a field is stored under. Every reader of a record uses it, so none copies the form.
+    template<class T>
+    static std::string KeyOf(const char* name) {
+        return std::string(name) + (std::is_floating_point_v<T> ? "_bits" : "");
+    }
     template<class T>
     void operator()(const char* name, T& value) {
-        const std::string key = std::string(name) + (std::is_floating_point_v<T> ? "_bits" : "");
+        const std::string key = KeyOf<T>(name);
         ++fields;
         if (reading)
             Decode(data.at(key), value, context);
@@ -1264,6 +1269,13 @@ IdMap ExistingIdentities(const entt::registry& registry) {
     }
     return ids;
 }
+// One stored field of a record, read the way the archive reads it: the same key, the same checks.
+template<class T>
+T StoredField(const Json& object, const char* name) {
+    T value{};
+    Decode(object.at(Archive::KeyOf<T>(name)), value, Context{});
+    return value;
+}
 } // namespace
 
 CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry) {
@@ -1394,36 +1406,27 @@ CreatureSnapshot BuildCreatureSnapshot(const entt::registry& registry,
     return snapshot;
 }
 
-std::optional<CreatureRecordPlace> CreatureRecordPlaceOf(const CreatureRecord& record) {
-    try {
-        const auto data = [&](const char* name) -> const Json& {
-            return record.components.at(name).at("data");
-        };
-        const auto scalar = [](const Json& json) {
-            return std::bit_cast<float>(json.get<std::uint32_t>());
-        };
-        CreatureRecordPlace place;
-        const auto& coarse = data("Coarse");
-        if (coarse.at("tier").get<std::uint8_t>() ==
-            static_cast<std::uint8_t>(C::CreatureTier::Coarse)) {
-            place.square = DistantPolicy::SquareAt(coarse.at("x_mm").get<std::int64_t>(),
-                                                   coarse.at("z_mm").get<std::int64_t>());
-        } else {
-            const auto& at = data("Transform");
-            place.square =
-                SquareOfPosition(scalar(at.at("position_x")), scalar(at.at("position_z")));
-        }
-        const auto& creature = data("Creature");
-        place.predator = creature.at("is_predator").get<bool>();
-        const bool eaten = creature.at("eaten").get<bool>();
-        const bool dead =
-            record.components.contains("Mortal") &&
-            record.components.at("Mortal").at("data").at("dead").get<std::uint8_t>() != 0;
-        place.living = !eaten && !dead;
-        return place;
-    } catch (const Json::exception&) {
-        return std::nullopt;
+CreatureRecordPlace CreatureRecordPlaceOf(const CreatureRecord& record) {
+    const auto data = [&](const char* name) -> const Json& {
+        return record.components.at(name).at("data");
+    };
+    CreatureRecordPlace place;
+    const auto& coarse = data("Coarse");
+    if (StoredField<C::CreatureTier>(coarse, "tier") == C::CreatureTier::Coarse) {
+        place.square = DistantPolicy::SquareAt(StoredField<std::int64_t>(coarse, "x_mm"),
+                                               StoredField<std::int64_t>(coarse, "z_mm"));
+    } else {
+        const auto& at = data("Transform");
+        place.square = SquareOfPosition(StoredField<float>(at, "position_x"),
+                                        StoredField<float>(at, "position_z"));
     }
+    const auto& creature = data("Creature");
+    const bool eaten = StoredField<bool>(creature, "eaten");
+    const bool dead = record.components.contains("Mortal") &&
+                      StoredField<std::uint8_t>(data("Mortal"), "dead") != 0;
+    place.predator = StoredField<bool>(creature, "is_predator");
+    place.living = !eaten && !dead;
+    return place;
 }
 
 std::string SerializeCreatureSnapshot(const CreatureSnapshot& snapshot) {
