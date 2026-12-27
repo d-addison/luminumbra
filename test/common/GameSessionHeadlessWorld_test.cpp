@@ -19450,9 +19450,15 @@ TEST(GameSessionHeadlessWorldTest, FoliagePreflightIncludesStormOwnerAdoptedAfte
     ASSERT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.GetFoliageHistorySize(), records.size());
     EXPECT_EQ(session.GetFoliageReplayRemainingSteps(), 2u);
+    EXPECT_FALSE(session.GetActiveRegionLedger().foliage_completion(kFieldOwner));
+    EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilBaseline - 1);
     ASSERT_NO_FATAL_FAILURE(TickOnce(session));
     ASSERT_FALSE(session.GetRegionSchedulerFault());
+    EXPECT_EQ(session.GetWorldClock().tick(), 35u);
     EXPECT_EQ(session.GetFoliageReplayRemainingSteps(), 0u);
+    EXPECT_EQ(session.GetActiveRegionLedger().records().at(kFieldOwner).frozen_at, 0u);
+    EXPECT_EQ(session.GetActiveRegionLedger().foliage_completion(kFieldOwner), 35u);
+    EXPECT_EQ(session.GetFieldPages().soil().sample({8, 8}, 0), Foliage::kSoilBaseline);
 }
 
 TEST(GameSessionHeadlessWorldTest, FoliageIndexesMatchAtEachPausedReplayStep) {
