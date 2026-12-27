@@ -406,7 +406,9 @@ TEST(TerrainLook, ARiserNarrowerThanACellIsNotWalked) {
     // A grid without probes still refuses a rise over what one cell may climb.
     ASSERT_GT(14.0, coarse);
     const Json tall = Measure(ConeBehindARiser(14.f, 0.f), params);
+    EXPECT_TRUE(tall["landmark_seen"].get<bool>());
     EXPECT_FALSE(tall["landmark_in_reach"].get<bool>());
+    EXPECT_TRUE(tall["landmark"].is_null());
     EXPECT_LT(tall["reach_share"].get<double>(), 0.7);
 }
 

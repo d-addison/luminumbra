@@ -11,6 +11,7 @@
 #include <RmlUi/Core/Elements/ElementFormControlSelect.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -129,6 +130,27 @@ TEST_F(PlayerChoicesScreenTest, OnlyWorldTypesWithAPresetAreOffered) {
         EXPECT_EQ(select->GetValue(), id) << "the chosen chip is what the new world uses";
     }
     EXPECT_EQ(offered, files);
+    // A preset marked experimental is still offered, but after every other one and with a label.
+    std::set<std::string> marked;
+    for (const auto& id : files) {
+        std::ifstream in(presets / (id + ".json"));
+        const auto preset = nlohmann::json::parse(in, nullptr, false);
+        if (preset.is_object() && preset.value("experimental", false))
+            marked.insert(id);
+    }
+    EXPECT_FALSE(marked.empty()) << "the two landscape presets carry the marker";
+    bool seen_marked = false;
+    for (int i = 0; i < row->GetNumChildren(); ++i) {
+        auto* chip = row->GetChild(i);
+        const auto id = chip->GetAttribute<Rml::String>("data-preset", "");
+        const bool is_marked = marked.contains(id);
+        EXPECT_FALSE(seen_marked && !is_marked) << id << " is listed after an experimental preset";
+        seen_marked = seen_marked || is_marked;
+        const bool tagged = chip->GetInnerRML().find("preset-tag") != std::string::npos;
+        EXPECT_EQ(tagged, is_marked) << id;
+        if (is_marked)
+            EXPECT_NE(chip->GetInnerRML().find("Experimental"), std::string::npos) << id;
+    }
     EXPECT_FALSE(offered.contains("desert"));
     EXPECT_FALSE(offered.contains("frozen"));
 }

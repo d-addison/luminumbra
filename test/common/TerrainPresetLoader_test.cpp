@@ -285,6 +285,39 @@ TEST(TerrainPresetLoaderTest, CanonicalResolvedPresetBytesAndHashAreStable) {
     EXPECT_EQ(first.preset_content_hash, second.preset_content_hash);
 }
 
+TEST(TerrainPresetLoaderTest, TheExperimentalMarkerIsAcceptedAndNeverChangesIdentity) {
+    using Luminumbra::world::CanonicalResolvedTerrainPresetJson;
+    using Luminumbra::world::TerrainPresetContentHash;
+    const auto plain = nlohmann::json::parse(kMinimalPreset);
+    auto marked = plain;
+    marked["experimental"] = true;
+    auto unmarked = plain;
+    unmarked["experimental"] = false;
+    // The marker only changes how the creation list presents a preset: same bytes, same hash.
+    EXPECT_EQ(CanonicalResolvedTerrainPresetJson(marked),
+              CanonicalResolvedTerrainPresetJson(plain));
+    EXPECT_EQ(TerrainPresetContentHash(marked), TerrainPresetContentHash(plain));
+    EXPECT_EQ(TerrainPresetContentHash(unmarked), TerrainPresetContentHash(plain));
+    const auto loaded = LoadTerrainPresetFromJson(marked, {}, "Marked");
+    ASSERT_TRUE(loaded.ok);
+    EXPECT_TRUE(loaded.warnings.empty()) << "the marker is a known key";
+    EXPECT_EQ(loaded.preset_content_hash, TerrainPresetContentHash(plain));
+    // Any other new top-level key is still audited, and still part of identity.
+    auto stray = plain;
+    stray["experimentl"] = true;
+    const auto stray_result = LoadTerrainPresetFromJson(stray, {}, "Stray");
+    ASSERT_TRUE(stray_result.ok);
+    EXPECT_FALSE(stray_result.warnings.empty());
+    EXPECT_NE(TerrainPresetContentHash(stray), TerrainPresetContentHash(plain));
+    // A marker that is not true or false is refused, like any other wrong-typed field.
+    auto wrong = plain;
+    wrong["experimental"] = "yes";
+    const auto refused = LoadTerrainPresetFromJson(wrong, {}, "Wrong");
+    EXPECT_FALSE(refused.ok);
+    ASSERT_FALSE(refused.errors.empty());
+    EXPECT_NE(refused.errors.front().find("experimental"), std::string::npos);
+}
+
 TEST(TerrainPresetLoaderTest, DependencyBytesAreBoundIntoPresetIdentity) {
     const Luminumbra::TestSupport::ScopedTempFile temp("preset-dependency-bytes-", ".json");
     const auto root = temp.Path().parent_path();

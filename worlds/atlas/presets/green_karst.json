@@ -3,6 +3,7 @@
   "description": "Steep green towers over deep valleys, cave mouths and surface shafts, water below and calm walkable ground between. Deliberately stylised, not DEM-realistic.",
   "schema_rev": 9,
   "realism_exempt": true,
+  "experimental": true,
   "generation_params": {
     "terrain": {
       "surface_sampling_revision": 4,

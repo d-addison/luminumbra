@@ -296,6 +296,8 @@ body#main_menu {
 .param-pane.active { display: block; }
 .save-preset-btn, .save-preset-name { margin: 5dp 0; }
 .preset-delete { padding: 0; margin-left: 6dp; }
+/* The label of a preset marked experimental: the chip's own colour, smaller type. */
+.preset-tag { font-size: 0.6875rem; letter-spacing: 1dp; margin-left: 8dp; text-transform: uppercase; }
 .preview-section { position: absolute; bottom: 5%; right: 4%; width: 392dp; max-width: 43%; padding: 16dp; }
 .preview-weather, .preview-reset { padding: 0 5dp; margin-right: 3dp; }
 .preview-tod-row label { margin-right: 16dp; }

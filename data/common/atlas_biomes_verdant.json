@@ -1,6 +1,6 @@
 {
   "schema": "luminumbra.biome_table.v1",
-  "description": "Verdant variant of the authored biome table for the tower and terrace landscapes: the same nine biomes and climate ranges, but the dry biomes (desert, badlands) have grass or soil surfaces instead of sand, and woodland reaches into drier ground.",
+  "description": "Verdant variant of the authored biome table for the tower and terrace landscapes: the same nine biomes in the same order, but with two climate ranges moved and the dry biomes on grass or soil instead of sand. Desert now needs humidity below -0.45 instead of -0.09, so it is rarer and drier; woodland now reaches down to humidity -0.16 instead of 0.045; desert is grass over soil and badlands have a soil filler. Every other range is as in the authored table.",
   "blend_width_m": 16,
   "biomes": [
     {
@@ -41,7 +41,7 @@
     {
       "id": 1,
       "name": "desert",
-      "description": "Hot and dry lowlands: sand over sandstone, scoured flats.",
+      "description": "Hot and dry lowlands: short grass over thin soil on scoured flats, sand only under water.",
       "climate": {
         "temperature": [
           0.16,
@@ -61,7 +61,6 @@
       "vegetation": {
         "density": 0.02,
         "scatter": [
-          "cactus",
           "dry_shrub"
         ]
       },

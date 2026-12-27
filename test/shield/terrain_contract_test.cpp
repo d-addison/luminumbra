@@ -1,3 +1,4 @@
+#include "diagnostics/LimitLedger.h"
 #include "diagnostics/TerrainAnalysis.h"
 #include "world/FarLodStore.h"
 #include "world/TerrainSpawn.h"
@@ -5,6 +6,7 @@
 #include <cmath>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <map>
 #include <set>
 #include <utility>
@@ -97,9 +99,50 @@ std::string Violation(const Json& row, const Bounds& bounds) {
     return {};
 }
 
+// Every limit a row misses, not only the first one that `Violation` names.
+Ledger::Readings Misses(const Json& row, const Bounds& bounds) {
+    Ledger::Readings out;
+    const auto note = [&](const std::string& key, double value, double limit, bool upper) {
+        // The same test as `Violation` makes: a value that is not within its limit misses it.
+        if (!(upper ? value <= limit : value >= limit))
+            out[key] = {Ledger::Round3(value), limit, upper};
+    };
+    const auto terrain =
+        [&](const std::string& prefix, const Json& stats, const Limits& limits, bool islands) {
+            note(prefix + "steep", stats.at("steep"), limits.steep, true);
+            note(prefix + "jaggedness", stats.at("jaggedness"), limits.jaggedness, true);
+            if (stats.at("land") != 0)
+                note(prefix + "connected",
+                     stats.at(islands ? "best_component" : "connected"),
+                     islands ? .10 : limits.connected,
+                     false);
+        };
+    terrain("", row, bounds.terrain, false);
+    const double land = row.at("land");
+    note("land (min)", land, bounds.landMin, false);
+    note("land (max)", land, bounds.landMax, true);
+    note("boundary_p95", row.at("boundary_p95"), bounds.boundary, true);
+    note("spawn viable", row.at("viable").get<bool>() ? 1 : 0, 1, false);
+    note("biome count", row.at("count"), 8, false);
+    note("dominance", row.at("dominance"), .30, true);
+    for (const auto& [name, stats] : row.at("biomes").items()) {
+        if (!biomes.contains(name))
+            out["unbounded biome " + name] = {1, 0, true};
+        else
+            terrain(name + " ", stats, biomes.at(name), bounds.landMax < .5);
+    }
+    return out;
+}
+
+// The presets that are offered but marked experimental: only these two may carry the marker.
+const std::set<std::string> kMayBeExperimental{"green_karst", "stepped_rivers"};
+
 TEST(TerrainPlayability, ShippingAtlas) {
     std::set<std::string> declared, seen;
     for (const auto& [name, bounds] : worlds) {
+        // A marked preset is measured against all its limits by ExperimentalAtlas.
+        if (Ledger::Marked(presets / (name + ".json")))
+            continue;
         SCOPED_TRACE(name);
         const auto preset = world::LoadTerrainPreset(presets / (name + ".json"), root / "data");
         ASSERT_TRUE(preset.ok);
@@ -116,6 +159,83 @@ TEST(TerrainPlayability, ShippingAtlas) {
     }
     EXPECT_EQ(seen, declared);
     EXPECT_EQ(seen.size(), biomes.size());
+}
+
+// A marked preset is judged against every limit of the shipping atlas, unchanged, and each miss
+// is printed and compared with the checked-in ledger. A new, worse or gone miss fails; so does a
+// ledger for a preset that is not marked, a marker on a preset that misses nothing, and a marker
+// on any preset outside the two that carry it today.
+TEST(TerrainPlayability, ExperimentalAtlas) {
+    std::ifstream in(fixtures / "experimental_ledger.json");
+    ASSERT_TRUE(in.good()) << "test/fixtures/worldgen/experimental_ledger.json";
+    const Json ledger = Json::parse(in);
+    std::set<std::string> marked;
+    for (const auto& entry : fs::directory_iterator(presets)) {
+        const auto id = entry.path().stem().string();
+        if (entry.path().extension() == ".json" && Ledger::Marked(entry.path()))
+            marked.insert(id);
+    }
+    for (const auto& id : marked)
+        EXPECT_TRUE(kMayBeExperimental.contains(id) && worlds.contains(id))
+            << id << " carries the experimental marker; only green_karst and stepped_rivers may";
+    for (const auto& [id, entry] : ledger.items())
+        EXPECT_TRUE(marked.contains(id)) << id << " is in the ledger but not marked experimental";
+    for (const auto& id : marked) {
+        if (!worlds.contains(id))
+            continue;
+        SCOPED_TRACE(id);
+        const auto preset = world::LoadTerrainPreset(presets / (id + ".json"), root / "data");
+        ASSERT_TRUE(preset.ok);
+        std::size_t missed = 0;
+        for (int seed : seeds) {
+            Generator generator(nullptr, nullptr, preset.params, seed);
+            const auto now = Misses(Measure(Sample(generator), generator), worlds.at(id));
+            missed += now.size();
+            for (const auto& [key, reading] : now)
+                std::cout << "[experimental] " << id << " seed " << seed << ": " << key << " "
+                          << reading.value << (reading.upper ? " > max " : " < min ")
+                          << reading.limit << "\n";
+            const auto held =
+                ledger.value(id, Json::object()).value(std::to_string(seed), Json::object());
+            for (const auto& complaint :
+                 Ledger::Compare(id + " seed " + std::to_string(seed), now, held))
+                ADD_FAILURE() << complaint << "\n  measured ledger entry: " << Ledger::Record(now);
+        }
+        EXPECT_GT(missed, 0u) << id << " misses no limit in any seed: remove its marker and ledger";
+    }
+}
+
+TEST(TerrainPlayability, TheLedgerNoticesNewWorseBetterAndGoneMisses) {
+    const Ledger::Readings now{{"steep", {.144, .06, true}},
+                               {"connected", {.82, .90, false}},
+                               {"land (max)", {.99, .98, true}}};
+    const Json held{{"steep", .144}, {"connected", .82}, {"land (max)", .99}};
+    EXPECT_TRUE(Ledger::Compare("x", now, held).empty());
+    // New: a miss the ledger does not know.
+    auto fewer = held;
+    fewer.erase("steep");
+    EXPECT_EQ(Ledger::Compare("x", now, fewer).size(), 1u);
+    // Worse on an upper and on a lower limit.
+    EXPECT_EQ(
+        Ledger::Compare("x", now, Json{{"steep", .120}, {"connected", .82}, {"land (max)", .99}})
+            .size(),
+        1u);
+    EXPECT_EQ(
+        Ledger::Compare("x", now, Json{{"steep", .144}, {"connected", .85}, {"land (max)", .99}})
+            .size(),
+        1u);
+    // Better than the ledger says: still a difference, so the improvement is recorded.
+    EXPECT_EQ(
+        Ledger::Compare("x", now, Json{{"steep", .200}, {"connected", .82}, {"land (max)", .99}})
+            .size(),
+        1u);
+    // Gone: the ledger lists a miss that no longer happens.
+    auto more = held;
+    more["alpine jaggedness"] = .5;
+    const auto gone = Ledger::Compare("x", now, more);
+    ASSERT_EQ(gone.size(), 1u);
+    EXPECT_NE(gone.front().find("GONE"), std::string::npos);
+    EXPECT_EQ(Ledger::Compare("x", Ledger::Readings{}, Json::object()).size(), 0u);
 }
 
 TEST(TerrainPlayability, ClimateProducesDistinctHabitats) {
