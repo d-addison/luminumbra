@@ -132,6 +132,14 @@ bool Chunk::same_water_state(const Chunk& rhs) const {
                std::bit_cast<u32>(rhs.max_water_delta_last_tick);
 }
 
+bool Chunk::same_water_geometry(const Chunk& rhs) const {
+    const auto& lhs = *this;
+    return lhs.water_depth_mm == rhs.water_depth_mm && lhs.water_bed_mm == rhs.water_bed_mm &&
+           lhs.water_level_data == rhs.water_level_data &&
+           lhs.current_water_resolution.load() == rhs.current_water_resolution.load() &&
+           lhs.has_water_sim.load() == rhs.has_water_sim.load();
+}
+
 void Chunk::clear_water_data() {
     water_level_data.clear();
     water_flow_data.clear();
@@ -150,6 +158,7 @@ void Chunk::clear_water_data() {
     max_water_delta_last_tick = 0.0f;
     ticks_below_threshold = 0;
     water_mesh_dirty_ticks = 0;
+    bump_water_geometry_revision();
     m_water_authority.store(false, std::memory_order_release);
     clear_water_state_dirty();
     if (!has_terrain_authority()) {

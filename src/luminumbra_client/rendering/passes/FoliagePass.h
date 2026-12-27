@@ -281,10 +281,14 @@ public:
         m_cover_maps = maps;
         m_cover_pages = std::move(pages);
     }
-    // Published worker or GPU samples, including the current visibility mask.
+    // True when this column already has a finished ground grid matching current terrain support.
+    bool has_finished_ground_samples(const FoliageScatterInput& chunk) const;
+    // Published worker or GPU samples, refreshed against the caller's current water mask.
     // A positive fourth word identifies a visible root. Null without a finished grid.
     const std::vector<glm::vec4>* finished_ground_samples(const FoliageScatterInput& chunk,
-                                                          FoliageGroundVersion& version) const;
+                                                          FoliageGroundVersion& version);
+    bool contributes_to_scatter(const FoliageScatterInput& chunk,
+                                const glm::vec3& camera_pos) const;
     std::size_t archetype_count() const {
         return m_cover ? m_cover->cards.size() : 0;
     }
@@ -533,7 +537,6 @@ private:
     bool m_worker_ground_active = false;
     bool m_ground_queue_available = false;
     bool m_ground_frame_driven = false;
-    bool contributes_to_scatter(const ChunkScatter& chunk, const glm::vec3& camera_pos) const;
     bool m_use_rendered_ground = false;
     // Render-only revision allocator. Only a contributing column's stored token
     // enters the scatter signature; absent columns have revision zero. Storage
@@ -603,6 +606,12 @@ private:
     static_assert(kMaxCandidatesPerChunk <= 0xffffu);
     static_assert(sizeof(GpuChunk) == 8 * sizeof(float));
     std::vector<ChunkScatter> m_ordered_chunks;
+    struct ContributingWater {
+        std::uint64_t key = 0;
+        std::uint64_t placement = 0;
+        const ChunkScatter* chunk = nullptr;
+    };
+    std::vector<ContributingWater> m_contributing_water;
     std::vector<const ChunkScatter*> m_admitted_chunks;
     std::vector<GpuChunk> m_chunk_params;
     FoliageSurfaceSlots m_surface_slots;
@@ -737,6 +746,7 @@ private:
         std::vector<glm::vec4> samples;
         glm::vec4 first_sample{0};
         std::shared_ptr<const FoliageWaterGrid> water{};
+        bool visibility_dirty = false;
     };
     bool refresh_water_mask(const ChunkScatter& chunk, FoliageSurfaceSlots::Key key);
     std::unordered_map<FoliageSurfaceSlots::Key, CachedSurfaceSamples, FoliageSurfaceSlots::KeyHash>

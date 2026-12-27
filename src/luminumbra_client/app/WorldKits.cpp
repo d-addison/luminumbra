@@ -647,7 +647,20 @@ KitPlantSites(const Rendering::FoliagePlacement& placement,
     return sites;
 }
 
-void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
+bool WorldKits::NeedsPlants(const Rendering::FoliagePass& pass,
+                            const Rendering::FoliageScatterInput& column,
+                            const glm::vec3& eye) const {
+    if (content.plants.empty())
+        return false;
+    const auto* cover = pass.enabled() ? pass.cover() : nullptr;
+    if (!cover || !cover->keyed)
+        return false;
+    const auto half = .5f * column.extent_m;
+    const glm::vec2 offset{column.origin.x + half - eye.x, column.origin.z + half - eye.z};
+    return glm::length(offset) <= static_cast<float>(kPlantReach.distance) + 1.5f * half;
+}
+
+void WorldKits::UpdatePlants(Rendering::FoliagePass& pass,
                              std::span<const Rendering::FoliageScatterInput> columns,
                              const glm::vec3& eye) {
     if (content.plants.empty())
@@ -657,9 +670,7 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
     bool changed = false;
     if (cover && cover->keyed) {
         for (const auto& column : columns) {
-            const auto half = .5f * column.extent_m;
-            const glm::vec2 offset{column.origin.x + half - eye.x, column.origin.z + half - eye.z};
-            if (glm::length(offset) > static_cast<float>(kPlantReach.distance) + 1.5f * half)
+            if (!NeedsPlants(pass, column, eye))
                 continue;
             const std::pair key{column.chunk_xz.x, column.chunk_xz.y};
             const auto old = plants.find(key);

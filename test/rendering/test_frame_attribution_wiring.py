@@ -2029,6 +2029,41 @@ class FrameAttributionWiring(unittest.TestCase):
                              ("scatter_ms, foliage_ms" if "rb_scatter_ms" not in call
                               else "rb_scatter_ms, rb_foliage_ms"))
 
+    def test_foliage_column_cache_carries_admission_budget_and_defers_water_capture(self):
+        sig_start = self.main.index("static void UpdateFoliageScatter(")
+        header = self.main[sig_start:self.main.index("{", sig_start)]
+        update = block(self.main, "static void UpdateFoliageScatter(")
+        self.assertIn("const std::function<bool()>& admit = nullptr", header)
+        self.assertIn("StageTimer scatter_timer(rb_scatter_ms, true);", update)
+        call = update.index("g_app.foliage.columns.update(")
+        guard = update.index("if (!g_app.foliage.columns.complete())", call)
+        stop = update.index("scatter_timer.stop();", call)
+        rebuild = update.index("foliage->rebuild_instances(", call)
+        plants = update.index("g_app.kits.UpdatePlants(", call)
+        self.assertIn("admit, need_water", compact(update[call:guard]))
+        self.assertIn("return;", update[guard:stop])
+        self.assertLess(guard, stop)
+        self.assertLess(stop, rebuild)
+        self.assertLess(rebuild, plants)
+        self.assertIn("foliage->contributes_to_scatter(column, g_camera->Position)", update)
+        self.assertIn("g_app.kits.NeedsPlants(*foliage, column, g_camera->Position)", update)
+        self.assertIn("foliage->has_finished_ground_samples(column)", update)
+        surface = read(CLIENT / "rendering/FoliageSurface.cpp")
+        cache = block(surface, "FoliageColumnCache::update(")
+        miss = cache.index("if (miss)")
+        miss_guard = cache.index("if (admit && !admit())", miss)
+        terrain = cache.index("TerrainColumn(world, chunk->get_coords())", miss)
+        self.assertLess(miss_guard, terrain)
+        self.assertIn("return visible;", cache[miss_guard:terrain])
+        self.assertLess(cache.index("entries.emplace("), cache.index("visible.resize(count);"))
+        self.assertLess(cache.index("visible.resize(count);"), cache.index("last_complete = true;"))
+        observe = block(surface, "FoliageWaterStamp::observe(")
+        self.assertIn("selected->water_geometry_revision()", observe)
+        self.assertNotIn("water_revision()", observe)
+        finished = block(self.foliage, "FoliagePass::finished_ground_samples(")
+        self.assertIn("if (refresh_water_mask(chunk, surface_key))", finished)
+        self.assertIn("cached->second.visibility_dirty = true;", finished)
+
     def test_capture_simulation_decision_covers_ticks_physics_and_water(self):
         main = compact(self.main)
         self.assertIn('const bool fixed_view_capture = benchmark_v3 && !traversal && '

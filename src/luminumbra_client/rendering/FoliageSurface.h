@@ -15,9 +15,11 @@
 #include "rendering/passes/FoliagePass.h"
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 namespace Luminumbra {
 class Chunk;
@@ -47,23 +49,54 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
 
 // Only the owner thread inspects residency and applies the current water mask.
 struct FoliageWaterStamp {
+    struct Target {
+        const Chunk* selected = nullptr;
+        u64 geometry_revision = 0;
+        u64 ring = 0;
+        u64 invalidation = 0;
+        int resolution = 0;
+        bool resident = false;
+        bool has_depth = false;
+    };
+
     std::weak_ptr<const Chunk> source;
-    u32 revision = 0;
+    u64 revision = 0;
     u64 ring = 0;
     u64 invalidation = 0;
     int resolution = 0;
     bool resident = false;
     bool has_depth = false;
 
-    void refresh(const Systems::SHIELD_WorldSystem& world,
+    Target observe(const Systems::SHIELD_WorldSystem& world,
+                   const Chunk* owner,
+                   const glm::ivec2& chunk_xz) const;
+    bool matches(const Target& target) const;
+    void apply(const Systems::SHIELD_WorldSystem& world,
+               const Target& target,
+               FoliageScatterInput& column);
+    bool refresh(const Systems::SHIELD_WorldSystem& world,
                  const Chunk* owner,
                  FoliageScatterInput& column);
 };
 
 class FoliageColumnCache {
 public:
+    using Admit = std::function<bool()>;
+    using NeedWater = std::function<bool(const FoliageScatterInput&)>;
+
     const std::vector<FoliageScatterInput>& update(const Systems::SHIELD_WorldSystem& world,
-                                                   std::span<Chunk* const> chunks);
+                                                   std::span<Chunk* const> chunks,
+                                                   const Admit& admit = {},
+                                                   const NeedWater& need_water = {});
+    bool complete() const {
+        return last_complete;
+    }
+    const std::vector<FoliageScatterInput>& columns() const {
+        return visible;
+    }
+    std::uint64_t water_rebuilds() const {
+        return water_rebuild_count;
+    }
 
 private:
     struct Entry {
@@ -72,8 +105,11 @@ private:
         u64 seen = 0;
     };
     std::unordered_map<ChunkID, Entry> entries;
+    std::vector<const FoliageScatterInput*> pending;
     std::vector<FoliageScatterInput> visible;
     u64 frame = 0;
+    std::uint64_t water_rebuild_count = 0;
+    bool last_complete = true;
 };
 
 // Context handed (type-erased) to FoliagePass::SurfaceQuery callbacks.

@@ -159,6 +159,8 @@ public:
     // water state, including persisted mirrors consumed by queries and sources.
     bool has_complete_water_state() const;
     bool same_water_state(const Chunk& other) const;
+    // Exact comparison of fields that affect rendered water surface geometry.
+    bool same_water_geometry(const Chunk& other) const;
     // Clear water while preserving terrain ownership and geometry.
     void clear_water_data();
     // Runtime-only write obligation, independent of terrain provenance/revisions.
@@ -241,13 +243,17 @@ public:
     // that changes depth, flux or bed calls mark_water_state_dirty(); sleep bookkeeping marks only
     // chunks that already need authority. Notifications defer ownership and save data to
     // SHIELD_WorldSystem::sync_water_authority(); simulation writers also mark water data dirty.
-    void mark_water_state_dirty() {
+    // Pass geometry_changed=false for flux-only and sleep/calm bookkeeping mutations that leave
+    // depth, bed, level, resolution and sim-presence intact.
+    void mark_water_state_dirty(bool geometry_changed = true) {
         notify_far_world_change(World::FarWorldAuthorityChange::Water);
         u32 revision = m_water_revision.load(std::memory_order_acquire);
         while (revision != std::numeric_limits<u32>::max() &&
                !m_water_revision.compare_exchange_weak(
                    revision, revision + 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
         }
+        if (geometry_changed)
+            bump_water_geometry_revision();
         m_water_state_dirty.store(true, std::memory_order_release);
         if (m_water_changes && !m_water_change_queued.exchange(true, std::memory_order_acq_rel))
             m_water_changes->enqueue(m_id);
@@ -274,6 +280,15 @@ public:
     }
     u32 water_revision() const {
         return m_water_revision.load(std::memory_order_acquire);
+    }
+    // Render-only counter bumped only when water surface geometry inputs change
+    // (depth, bed, level mirror, resolution or sim-presence), never for flux or
+    // sleep/calm bookkeeping.
+    u64 water_geometry_revision() const {
+        return m_water_geometry_revision.load(std::memory_order_acquire);
+    }
+    void bump_water_geometry_revision() noexcept {
+        m_water_geometry_revision.fetch_add(1u, std::memory_order_acq_rel);
     }
     // Owner-thread transaction commit after all fallible authority preparation.
     // Transfer divergence directly to sticky authority/save selection without an
@@ -640,6 +655,7 @@ private:
     std::shared_ptr<ChunkWaterChanges> m_water_changes;
     std::atomic<bool> m_water_change_queued{false};
     std::atomic<u32> m_water_revision{0};
+    std::atomic<u64> m_water_geometry_revision{0};
 };
 
 } // namespace Luminumbra

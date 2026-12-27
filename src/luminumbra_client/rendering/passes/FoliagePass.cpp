@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -48,6 +49,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -150,6 +152,61 @@ uint64_t scatter_signature(const FoliagePass::ChunkScatter& chunk) {
     }
     mix(*chunk.density_corners);
     return hash;
+}
+
+std::uint32_t ordered_float_key(float value) {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+// Deterministic strict weak ordering of water sheets independent of input order or addresses.
+bool water_surface_less(const std::shared_ptr<const FoliageWaterGrid>& a,
+                        const std::shared_ptr<const FoliageWaterGrid>& b) {
+    if (a == b)
+        return false;
+    if (!a || !b)
+        return static_cast<bool>(a) > static_cast<bool>(b);
+    const auto max_a = ordered_float_key(a->maximum);
+    const auto max_b = ordered_float_key(b->maximum);
+    if (max_a != max_b)
+        return max_a > max_b;
+    if (a->side != b->side)
+        return a->side > b->side;
+    if (a->quads.size() != b->quads.size())
+        return a->quads.size() > b->quads.size();
+    for (std::size_t i = 0; i < a->quads.size(); ++i) {
+        for (std::size_t corner = 0; corner < 4; ++corner) {
+            const auto& pa = a->quads[i][corner];
+            const auto& pb = b->quads[i][corner];
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto ka = ordered_float_key(pa[axis]);
+                const auto kb = ordered_float_key(pb[axis]);
+                if (ka != kb)
+                    return ka < kb;
+            }
+        }
+    }
+    return false;
+}
+
+bool scatter_input_less(const FoliagePass::ChunkScatter& a,
+                        const FoliagePass::ChunkScatter& b,
+                        const glm::vec3& camera_pos) {
+    const auto distance = [&](const FoliagePass::ChunkScatter& chunk) {
+        const auto center =
+            chunk.origin + glm::vec3(chunk.extent_m * 0.5f, 0, chunk.extent_m * 0.5f);
+        const auto delta = glm::vec2(center.x - camera_pos.x, center.z - camera_pos.z);
+        return glm::dot(delta, delta);
+    };
+    const auto da = distance(a), db = distance(b);
+    if (da != db)
+        return da < db; // Preserve nearby cover if the fixed pool saturates.
+    if (a.chunk_xz != b.chunk_xz)
+        return std::tie(a.chunk_xz.x, a.chunk_xz.y) < std::tie(b.chunk_xz.x, b.chunk_xz.y);
+    const auto sa = scatter_signature(a), sb = scatter_signature(b);
+    if (sa != sb)
+        return sa < sb;
+    return water_surface_less(a.water, b.water);
 }
 
 // Budget the closest point of each footprint. The actual roots taper from
@@ -491,14 +548,23 @@ void FoliagePass::poll_ground_builds(const std::vector<ChunkScatter>& chunks,
     }
 }
 
-const std::vector<glm::vec4>*
-FoliagePass::finished_ground_samples(const FoliageScatterInput& chunk,
-                                     FoliageGroundVersion& version) const {
+bool FoliagePass::has_finished_ground_samples(const FoliageScatterInput& chunk) const {
     const auto current = ground_version(chunk);
     const auto cached = m_surf_grid_cache.find(
         {detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y), current.support});
+    return cached != m_surf_grid_cache.end() && cached->second.support_revision == current.mesh;
+}
+
+const std::vector<glm::vec4>* FoliagePass::finished_ground_samples(const FoliageScatterInput& chunk,
+                                                                   FoliageGroundVersion& version) {
+    const auto current = ground_version(chunk);
+    const FoliageSurfaceSlots::Key surface_key{
+        detail::pack_foliage_chunk_key(chunk.chunk_xz.x, chunk.chunk_xz.y), current.support};
+    const auto cached = m_surf_grid_cache.find(surface_key);
     if (cached == m_surf_grid_cache.end() || cached->second.support_revision != current.mesh)
         return nullptr;
+    if (refresh_water_mask(chunk, surface_key))
+        cached->second.visibility_dirty = true;
     version = current;
     version.visibility = cached->second.revision;
     return &cached->second.samples;
@@ -932,6 +998,8 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
         std::uint64_t ground_acc = 0;
         std::uint64_t contributing_columns = 0;
         bool visibility_changed = false;
+        const bool keyed = m_cover && m_cover->keyed;
+        m_contributing_water.clear();
         for (const ChunkScatter& c : chunks) {
             if (!contributes_to_scatter(c, camera_pos)) {
                 continue;
@@ -940,7 +1008,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
             const std::uint64_t ch = scatter_signature(c);
             chunk_acc += splitmix64(ch); // Keep duplicate dependencies, independent of input order.
             const auto key = detail::pack_foliage_chunk_key(c.chunk_xz.x, c.chunk_xz.y);
-            visibility_changed |= refresh_water_mask(c, {key, ch});
+            m_contributing_water.push_back({key, ch, &c});
             if (m_use_rendered_ground) {
                 const auto column = m_ground_meshes.find(key);
                 const auto revision = column == m_ground_meshes.end() ? 0 : column->second.revision;
@@ -948,6 +1016,31 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
                 // present hits. Sum mixed key/revision pairs to retain duplicate
                 // dependencies while remaining independent of scatter order.
                 ground_acc += splitmix64(key ^ splitmix64(revision));
+            }
+        }
+        // Select one deterministic water input per footprint before masking so
+        // conflicting duplicates cannot flip visibility or dirty GPU slots in input order.
+        std::sort(m_contributing_water.begin(),
+                  m_contributing_water.end(),
+                  [&](const ContributingWater& a, const ContributingWater& b) {
+                      if (a.key != b.key)
+                          return a.key < b.key;
+                      if (!keyed && a.placement != b.placement)
+                          return a.placement < b.placement;
+                      return scatter_input_less(*a.chunk, *b.chunk, camera_pos);
+                  });
+        for (std::size_t i = 0; i < m_contributing_water.size(); ++i) {
+            const auto& selected = m_contributing_water[i];
+            if (i > 0 && selected.key == m_contributing_water[i - 1].key &&
+                (keyed || selected.placement == m_contributing_water[i - 1].placement)) {
+                continue;
+            }
+            const FoliageSurfaceSlots::Key surface_key{selected.key, selected.placement};
+            visibility_changed |= refresh_water_mask(*selected.chunk, surface_key);
+            if (auto it = m_surf_grid_cache.find(surface_key);
+                it != m_surf_grid_cache.end() && it->second.visibility_dirty) {
+                visibility_changed = true;
+                it->second.visibility_dirty = false;
             }
         }
         chunk_acc ^= contributing_columns;
@@ -1048,18 +1141,7 @@ void FoliagePass::rebuild_instances(const std::vector<ChunkScatter>& chunks,
     if (collect_attribution)
         m_rebuild_attribution.copied_bytes += ordered_chunks.size() * sizeof(ChunkScatter);
     std::sort(ordered_chunks.begin(), ordered_chunks.end(), [&](const auto& a, const auto& b) {
-        const auto distance = [&](const auto& chunk) {
-            const auto center =
-                chunk.origin + glm::vec3(chunk.extent_m * 0.5f, 0, chunk.extent_m * 0.5f);
-            const auto delta = glm::vec2(center.x - camera_pos.x, center.z - camera_pos.z);
-            return glm::dot(delta, delta);
-        };
-        const auto da = distance(a), db = distance(b);
-        if (da != db)
-            return da < db; // Preserve nearby cover if the fixed pool saturates.
-        if (m_cover->keyed && a.chunk_xz == b.chunk_xz)
-            return scatter_signature(a) < scatter_signature(b);
-        return std::tie(a.chunk_xz.x, a.chunk_xz.y) < std::tie(b.chunk_xz.x, b.chunk_xz.y);
+        return scatter_input_less(a, b, camera_pos);
     });
     if (m_cover->keyed) {
         // Multiple vertical meshes share one XZ footprint and candidate budget.
@@ -1473,6 +1555,7 @@ bool FoliagePass::rebuild_instances_gpu(const std::vector<ChunkScatter>& chunks,
             cached.support_revision = support_revision;
             cached.revision = ++m_next_surface_revision;
             cached.water.reset();
+            cached.visibility_dirty = false;
             if (chunk.water)
                 refresh_water_mask(chunk, surface_key);
             gridp = &cached.samples;

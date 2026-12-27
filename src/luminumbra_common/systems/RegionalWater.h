@@ -213,6 +213,7 @@ private:
         std::uint64_t authority_revision = 0;
         std::uint32_t water_revision = 0;
         bool changed = false;
+        bool geometry_changed = false;
         bool mesh_invalidated = false;
         // An endpoint without an interior step advances its remesh cadence once per
         // transaction from its first seam change above 1 mm.

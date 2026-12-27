@@ -18,6 +18,7 @@
 #include "luminumbra_client/rendering/passes/FoliagePass.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Chunk.h"
 #include "luminumbra_common/world/MarchingCubes.h"
 
@@ -1648,6 +1649,150 @@ TEST_F(FoliageRebuildTest, FlowingWaterPreservesPendingAndCompletedDryRoots) {
         std::erase_if(all, [](const auto& root) { return root.pos[0] < kColumnExtent * .5f; });
         ExpectSame(dry, all);
         jobs.shutdown();
+    }
+}
+
+TEST_F(FoliageRebuildTest, FinishedGroundSamplesRefreshOutsideGrassRangeAndDirtyReentry) {
+    using namespace Luminumbra;
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        JobSystem jobs;
+        jobs.startup(1);
+        ScopedPass scoped;
+        auto& pass = scoped.pass();
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass, gpu));
+        pass.set_fade_distances(0.0f, 36.9f);
+        pass.use_rendered_ground();
+        pass.attach_job_system(&jobs);
+
+        auto chunks = SupportedChunks(1);
+        auto flat = GroundVertices();
+        for (auto& vertex : flat)
+            vertex.position.y = 8.0f;
+        pass.update_ground_mesh(1, {0, 0, 0}, flat, {0, 2, 3, 0, 3, 1});
+        const glm::vec3 near_eye{8.0f, 9.0f, 8.0f};
+        Rebuild(pass, chunks, 1, near_eye);
+        jobs.shutdown();
+        jobs.startup(1);
+        Rebuild(pass, chunks, 2, near_eye);
+        const auto dry_records = Records(pass, gpu);
+        ASSERT_FALSE(dry_records.empty());
+
+        Rendering::FoliageGroundVersion dry_version;
+        const auto* dry_samples = pass.finished_ground_samples(chunks.front(), dry_version);
+        ASSERT_NE(dry_samples, nullptr);
+        ASSERT_TRUE(std::any_of(
+            dry_samples->begin(), dry_samples->end(), [](const auto& hit) { return hit.w > 0; }));
+
+        // Move beyond standalone grass range (center distance 56 - 16 = 40 m > 36.9 m) and flood.
+        const glm::vec3 outside_grass{64.0f, 9.0f, 8.0f};
+        ASSERT_FALSE(pass.contributes_to_scatter(chunks.front(), outside_grass));
+        Rebuild(pass, chunks, 3, outside_grass);
+
+        Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+        Chunk source(IVec3(0));
+        source.has_water_sim.store(true);
+        source.current_water_resolution.store(8);
+        source.water_depth_mm.assign(64, 500);
+        source.water_level_data.assign(64, 8.5f);
+        chunks.front().set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+
+        // Grass rebuild skips the out-of-range column; plant consumer still gets freshly masked
+        // samples without causing a spurious grass rebuild while still outside grass range.
+        Rebuild(pass, chunks, 4, outside_grass);
+        Rendering::FoliageGroundVersion wet_version;
+        const auto* wet_samples = pass.finished_ground_samples(chunks.front(), wet_version);
+        ASSERT_NE(wet_samples, nullptr);
+        EXPECT_NE(wet_version.visibility, dry_version.visibility);
+        EXPECT_TRUE(std::none_of(
+            wet_samples->begin(), wet_samples->end(), [](const auto& hit) { return hit.w > 0; }));
+        ExpectReused(RebuildAttributed(pass, chunks, 5, outside_grass), gpu);
+
+        // Re-entering grass range consumes the visibility_dirty flag and hides all flooded grass.
+        const auto reentry = RebuildAttributed(pass, chunks, 6, near_eye);
+        EXPECT_NE(reentry.reasons & Attribution::ScatterChunks, 0u);
+        EXPECT_EQ(reentry.surface_misses, 0u);
+        EXPECT_TRUE(Records(pass, gpu).empty());
+
+        // Refreshing via finished_ground_samples while already in range still invalidates grass.
+        chunks.front().water.reset();
+        Rendering::FoliageGroundVersion drained_version;
+        const auto* drained_samples = pass.finished_ground_samples(chunks.front(), drained_version);
+        ASSERT_NE(drained_samples, nullptr);
+        EXPECT_NE(drained_version.visibility, wet_version.visibility);
+        const auto restored = RebuildAttributed(pass, chunks, 7, near_eye);
+        EXPECT_NE(restored.reasons & Attribution::ScatterChunks, 0u);
+        EXPECT_EQ(restored.surface_misses, 0u);
+        ExpectSame(dry_records, Records(pass, gpu));
+        jobs.shutdown();
+    }
+}
+
+TEST_F(FoliageRebuildTest, ConflictingDuplicateColumnsAreOrderIndependentAcrossRebuilds) {
+    using namespace Luminumbra;
+    const auto root = std::filesystem::path(LUMINUMBRA_SOURCE_ROOT);
+    const auto atlas = World::BiomeTable::Load(root / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(atlas.ok());
+    for (const bool gpu : {false, true}) {
+        SCOPED_TRACE(gpu);
+        Systems::SHIELD_WorldSystem world(
+            nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+        Chunk source(IVec3(0));
+        source.has_water_sim.store(true);
+        source.current_water_resolution.store(16);
+        source.water_depth_mm.resize(256);
+        for (std::size_t i = 0; i < source.water_depth_mm.size(); ++i)
+            source.water_depth_mm[i] = i % 16 < 8 ? 500 : 0;
+        source.water_level_data.assign(256, 8.5f);
+
+        auto base = SupportedChunks(1);
+        base.front().biome_id = 2;
+        base.front().density = 0.6f;
+        auto dry = base.front();
+        auto wet = base.front();
+        wet.set_water(World::MarchingCubes::CaptureWaterSurface(world, source));
+        ASSERT_TRUE(wet.water);
+        ASSERT_FALSE(dry.water);
+
+        auto flat = GroundVertices();
+        for (auto& vertex : flat)
+            vertex.position.y = 8.0f;
+
+        const std::vector<FoliagePass::ChunkScatter> dry_first{dry, wet};
+        const std::vector<FoliagePass::ChunkScatter> wet_first{wet, dry};
+
+        ScopedPass scoped_a, scoped_b;
+        auto& pass_a = scoped_a.pass();
+        auto& pass_b = scoped_b.pass();
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass_a, gpu));
+        ASSERT_NO_FATAL_FAILURE(Initialize(pass_b, gpu));
+        ASSERT_TRUE(
+            pass_a.load_scatter_set(root / "data/common/foliage/scatter_set.json", &atlas, 424242));
+        ASSERT_TRUE(
+            pass_b.load_scatter_set(root / "data/common/foliage/scatter_set.json", &atlas, 424242));
+        pass_a.use_rendered_ground();
+        pass_b.use_rendered_ground();
+        pass_a.update_ground_mesh(1, {0, 0, 0}, flat, {0, 2, 3, 0, 3, 1});
+        pass_b.update_ground_mesh(1, {0, 0, 0}, flat, {0, 2, 3, 0, 3, 1});
+
+        Rebuild(pass_a, dry_first, 1);
+        Rebuild(pass_b, wet_first, 1);
+        const auto records_a = Records(pass_a, gpu);
+        const auto records_b = Records(pass_b, gpu);
+        ASSERT_FALSE(records_a.empty());
+        ExpectSame(records_a, records_b);
+        for (const auto& root : records_a)
+            EXPECT_GE(root.pos[0], kColumnExtent * .5f);
+
+        // Alternating duplicate order across consecutive rebuilds must elide without dirtying
+        // slots.
+        for (std::uint64_t frame = 2; frame <= 5; ++frame) {
+            const auto& ordered = (frame % 2 == 0) ? wet_first : dry_first;
+            const auto update = RebuildAttributed(pass_a, ordered, frame);
+            ExpectReused(update, gpu);
+            ExpectSame(records_a, Records(pass_a, gpu));
+        }
     }
 }
 

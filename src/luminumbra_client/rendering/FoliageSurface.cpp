@@ -97,13 +97,13 @@ GeneratedWater(const Systems::SHIELD_WorldSystem& world, int side, FoliageScatte
     column.set_water(World::MarchingCubes::CaptureWaterSurface(world, seed));
 }
 
-void FoliageWaterStamp::refresh(const Systems::SHIELD_WorldSystem& world,
-                                const Chunk* owner,
-                                FoliageScatterInput& column) {
+FoliageWaterStamp::Target FoliageWaterStamp::observe(const Systems::SHIELD_WorldSystem& world,
+                                                     const Chunk* owner,
+                                                     const glm::ivec2& chunk_xz) const {
     // The queried terrain slab may be absent or exactly on a vertical seam.
     if (!owner) {
         world.visit_resident_water(
-            column.chunk_xz.x, column.chunk_xz.y, [&](const Chunk& layer) { owner = &layer; });
+            chunk_xz.x, chunk_xz.y, [&](const Chunk& layer) { owner = &layer; });
     }
     const Chunk* selected = owner ? &world.column_water_mesh_source(*owner) : nullptr;
     const int side = selected ? selected->current_water_resolution.load() : 0;
@@ -114,25 +114,49 @@ void FoliageWaterStamp::refresh(const Systems::SHIELD_WorldSystem& world,
         live && selected->water_depth_mm.size() == static_cast<std::size_t>(side * side);
     const int sim = live ? side : world.debug_water_sim_resolution();
     const int next = live ? side : (HighWaterSeedInputs::supports_resolution(sim) ? sim : 16);
-    const auto border = owner ? owner->water_mesh_ring_version : 0;
-    const auto version = live ? selected->water_revision() : 0;
-    const auto wake = live ? selected->water_mesh_invalidation_version : 0;
-    if (resident == live && resolution == next && revision == version && ring == border &&
-        has_depth == depth && invalidation == wake && (!live || source.lock().get() == selected))
-        return;
-    if (live) {
+    return {.selected = live ? selected : nullptr,
+            .geometry_revision = live ? selected->water_geometry_revision() : 0,
+            .ring = owner ? owner->water_mesh_ring_version : 0,
+            .invalidation = live ? selected->water_mesh_invalidation_version : 0,
+            .resolution = next,
+            .resident = live,
+            .has_depth = depth};
+}
+
+bool FoliageWaterStamp::matches(const Target& target) const {
+    return resident == target.resident && resolution == target.resolution &&
+           revision == target.geometry_revision && ring == target.ring &&
+           has_depth == target.has_depth && invalidation == target.invalidation &&
+           (!target.resident || source.lock().get() == target.selected);
+}
+
+void FoliageWaterStamp::apply(const Systems::SHIELD_WorldSystem& world,
+                              const Target& target,
+                              FoliageScatterInput& column) {
+    if (target.resident) {
+        const Chunk* selected = target.selected;
         column.set_water(World::MarchingCubes::CaptureWaterSurface(world, *selected));
         source = world.find_streamed_chunk(selected->get_coords());
     } else {
-        GeneratedWater(world, next, column);
+        GeneratedWater(world, target.resolution, column);
         source.reset();
     }
-    resident = live;
-    has_depth = depth;
-    resolution = next;
-    revision = version;
-    ring = border;
-    invalidation = wake;
+    resident = target.resident;
+    has_depth = target.has_depth;
+    resolution = target.resolution;
+    revision = target.geometry_revision;
+    ring = target.ring;
+    invalidation = target.invalidation;
+}
+
+bool FoliageWaterStamp::refresh(const Systems::SHIELD_WorldSystem& world,
+                                const Chunk* owner,
+                                FoliageScatterInput& column) {
+    const auto target = observe(world, owner, column.chunk_xz);
+    if (matches(target))
+        return false;
+    apply(world, target, column);
+    return true;
 }
 
 std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_WorldSystem& world,
@@ -145,30 +169,55 @@ std::optional<FoliageScatterInput> FoliageScatterColumn(const Systems::SHIELD_Wo
 
 const std::vector<FoliageScatterInput>&
 FoliageColumnCache::update(const Systems::SHIELD_WorldSystem& world,
-                           std::span<Chunk* const> chunks) {
+                           std::span<Chunk* const> chunks,
+                           const Admit& admit,
+                           const NeedWater& need_water) {
     ++frame;
-    std::size_t count = 0;
+    last_complete = false;
+    pending.clear();
+    pending.reserve(chunks.size());
     for (const auto* chunk : chunks) {
         if (!chunk)
             continue;
-        auto [it, inserted] = entries.try_emplace(chunk->get_id());
+        auto it = entries.find(chunk->get_id());
+        const bool miss = it == entries.end();
+        if (miss) {
+            // Keep each finished column, but only publish the ordered visible
+            // snapshot once every column in the span has been admitted.
+            if (admit && !admit())
+                return visible;
+            auto column = TerrainColumn(world, chunk->get_coords());
+            it = entries.emplace(chunk->get_id(), Entry{std::move(column), {}, frame}).first;
+        }
         auto& entry = it->second;
         entry.seen = frame;
-        if (inserted)
-            entry.column = TerrainColumn(world, chunk->get_coords());
         if (!entry.column)
             continue;
         auto& column = *entry.column;
-        entry.water.refresh(world, chunk, column);
+        if (!need_water || need_water(column)) {
+            const auto target = entry.water.observe(world, chunk, column.chunk_xz);
+            if (!entry.water.matches(target)) {
+                if (!miss && admit && !admit())
+                    return visible;
+                entry.water.apply(world, target, column);
+                ++water_rebuild_count;
+            }
+        }
+        pending.push_back(&column);
+    }
+    std::size_t count = 0;
+    for (const auto* column : pending) {
         if (count == visible.size())
-            visible.push_back(column);
-        else if (visible[count].chunk_xz != column.chunk_xz || visible[count].water != column.water)
-            visible[count] = column;
+            visible.push_back(*column);
+        else if (visible[count].chunk_xz != column->chunk_xz ||
+                 visible[count].water != column->water)
+            visible[count] = *column;
         ++count;
     }
     visible.resize(count);
     if (entries.size() > 4096)
         std::erase_if(entries, [this](const auto& item) { return item.second.seen != frame; });
+    last_complete = true;
     return visible;
 }
 

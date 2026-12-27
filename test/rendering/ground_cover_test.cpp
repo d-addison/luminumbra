@@ -6,6 +6,7 @@
 #include "../support/UniqueTempPath.h"
 #include "atlas_fixture.h"
 #include "luminumbra_common/core/JobSystem.h"
+#include "luminumbra_common/systems/WaterSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Ecotope.h"
 #include "luminumbra_common/world/MarchingCubes.h"
@@ -593,6 +594,161 @@ TEST(FoliageColumns, ResidentLevelsWithoutDepthUseTheMeshTerrainFallback) {
     lake->water_depth_mm.assign(64, 0);
     stamp.refresh(world, lake.get(), column);
     EXPECT_FALSE(column.water);
+}
+
+TEST(FoliageColumns, CacheYieldsUnderAdmissionRetainsEntriesAndPublishesOnlyCompleteSets) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = params.rivers_enabled = params.lakes_enabled = false;
+    params.base_amplitude = params.peaks_amplitude = 0;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.height_offset = 8;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    std::vector<std::shared_ptr<Chunk>> owned;
+    std::vector<Chunk*> chunks;
+    for (int x = 0; x < 5; ++x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_water_resolution.store(8);
+        chunk->water_level_data.assign(64, 8.f);
+        chunk->water_depth_mm.assign(64, 0);
+        chunk->has_water_sim.store(true);
+        ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
+        owned.push_back(chunk);
+        chunks.push_back(chunk.get());
+    }
+
+    Rendering::FoliageColumnCache cache;
+    std::span<Chunk* const> first_four(chunks.data(), 4);
+    int charges = 0;
+    const auto limited = [&](int budget) {
+        return [&, budget, used = 0]() mutable {
+            ++charges;
+            if (used >= budget)
+                return false;
+            ++used;
+            return true;
+        };
+    };
+
+    const auto& partial = cache.update(world, first_four, limited(2));
+    EXPECT_FALSE(cache.complete());
+    EXPECT_TRUE(partial.empty());
+    EXPECT_EQ(charges, 3); // Two accepted misses, then the third denied before sampling.
+
+    const auto& published = cache.update(world, first_four, limited(2));
+    EXPECT_TRUE(cache.complete());
+    EXPECT_EQ(charges, 5); // Previously completed columns were retained without re-charging.
+    ASSERT_EQ(published.size(), 4u);
+    for (int x = 0; x < 4; ++x)
+        EXPECT_EQ(published[static_cast<std::size_t>(x)].chunk_xz, glm::ivec2(x, 0));
+
+    // With all four cached and water stamps current, zero budget still completes immediately.
+    const auto& cached = cache.update(world, first_four, limited(0));
+    EXPECT_TRUE(cache.complete());
+    EXPECT_EQ(charges, 5);
+    EXPECT_EQ(cached.size(), 4u);
+
+    // Yielding on a new fifth column keeps the previous complete four-column snapshot intact.
+    const auto& retained = cache.update(world, chunks, limited(0));
+    EXPECT_FALSE(cache.complete());
+    EXPECT_EQ(charges, 6);
+    EXPECT_EQ(retained.size(), 4u);
+
+    const auto& finished = cache.update(world, chunks, limited(1));
+    EXPECT_TRUE(cache.complete());
+    EXPECT_EQ(charges, 7);
+    EXPECT_EQ(finished.size(), 5u);
+}
+
+TEST(FoliageColumns, BookkeepingAndFluxOnlyWaterMutationsDoNotRebuildWaterSheet) {
+    using namespace Luminumbra;
+    auto params = Luminumbra::Test::SyntheticTerrainParams();
+    params.caves_enabled = params.rivers_enabled = params.lakes_enabled = false;
+    params.base_amplitude = params.peaks_amplitude = 0;
+    params.continental_spline = {{-1, 0}, {1, 0}};
+    params.height_offset = 8;
+    Systems::SHIELD_WorldSystem world(nullptr, nullptr, params, 777);
+    const auto make_wet = [&](int x) {
+        auto chunk = std::make_shared<Chunk>(IVec3(x, 0, 0));
+        chunk->set_state(ChunkState::Ready);
+        chunk->current_water_resolution.store(8);
+        chunk->water_bed_mm.assign(64, 8000);
+        chunk->water_depth_mm.assign(64, 500);
+        chunk->water_level_data.assign(64, 8.5f);
+        chunk->water_flow_data.assign(64, Vec2(0.f));
+        chunk->water_sim_terrain_height.assign(64, 8.f);
+        chunk->water_edge_flux.assign(128, 0);
+        chunk->has_water_sim.store(true);
+        chunk->set_water_authority();
+        EXPECT_TRUE(world.adopt_streamed_chunk(chunk));
+        return chunk;
+    };
+    const auto left = make_wet(0);
+    const auto right = make_wet(1);
+    std::array<Chunk*, 2> owners{left.get(), right.get()};
+
+    // Deferring water sheets outside consumer range incurs zero captures until needed.
+    Rendering::FoliageColumnCache cache;
+    const auto& deferred = cache.update(world, owners, {}, [](const auto&) { return false; });
+    ASSERT_EQ(deferred.size(), 2u);
+    EXPECT_EQ(cache.water_rebuilds(), 0u);
+    EXPECT_FALSE(deferred.front().water);
+    EXPECT_FALSE(deferred.back().water);
+
+    // Enabling only column 0 builds solely column 0's water sheet.
+    const auto& near_only =
+        cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 1u);
+    ASSERT_TRUE(near_only.front().water);
+    EXPECT_FALSE(near_only.back().water);
+    const auto sheet = near_only.front().water;
+
+    // Sleep/calm bookkeeping bumps durable water_revision without bumping geometry revision.
+    const auto rev_before = left->water_revision();
+    const auto geom_before = left->water_geometry_revision();
+    left->mark_water_state_dirty(false);
+    EXPECT_GT(left->water_revision(), rev_before);
+    EXPECT_EQ(left->water_geometry_revision(), geom_before);
+
+    // Flux-only seam decay (equal surface levels, q == 0) likewise preserves geometry revision.
+    left->water_edge_flux[2 * 7] = 12;
+    const auto rev_before_flux = left->water_revision();
+    const auto face = Systems::WaterKernels::StepSharedFace(
+        *left, *right, true, Systems::WaterKernels::OverflowPolicy::Refuse);
+    ASSERT_TRUE(face.applied);
+    EXPECT_EQ(left->water_edge_flux[2 * 7], 0);
+    EXPECT_GT(left->water_revision(), rev_before_flux);
+    EXPECT_EQ(left->water_geometry_revision(), geom_before);
+
+    // Neither durable-only mutation triggers a water sheet rebuild.
+    cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 1u);
+    EXPECT_EQ(near_only.front().water, sheet);
+
+    // Direct WaterSystem calm sleep tick bumps water_revision on authoritative chunks only.
+    Systems::WaterSystem water(nullptr, &world);
+    water.SetSimResolution(8);
+    water.SetHydrology(true, 0, 0);
+    std::unordered_map<ChunkID, std::shared_ptr<Chunk>> active{{left->get_id(), left},
+                                                               {right->get_id(), right}};
+    entt::registry registry;
+    const auto rev_before_tick = left->water_revision();
+    water.update(registry, active);
+    EXPECT_GT(left->water_revision(), rev_before_tick);
+    EXPECT_EQ(left->water_geometry_revision(), geom_before);
+    cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 1u);
+
+    // An actual geometry change bumps geometry revision and refreshes the sheet once.
+    left->water_depth_mm.assign(64, 800);
+    left->water_level_data.assign(64, 8.8f);
+    left->mark_water_state_dirty();
+    EXPECT_GT(left->water_geometry_revision(), geom_before);
+    cache.update(world, owners, {}, [](const auto& col) { return col.chunk_xz.x == 0; });
+    EXPECT_EQ(cache.water_rebuilds(), 2u);
+    ASSERT_TRUE(near_only.front().water);
+    EXPECT_FLOAT_EQ(near_only.front().water->at(.5f, .5f), 8.8f);
 }
 
 // A plain at exactly 32 m lost its grass in whole chunks because its columns

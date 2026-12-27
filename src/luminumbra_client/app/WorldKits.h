@@ -107,8 +107,13 @@ public:
     // For a scatter that unloads cells. Takes the same point; unknown points are ignored.
     void RemoveRock(const glm::vec3& surface);
 
+    // True when this column falls inside the active kit plant draw reach.
+    [[nodiscard]] bool NeedsPlants(const Rendering::FoliagePass& pass,
+                                   const Rendering::FoliageScatterInput& column,
+                                   const glm::vec3& eye) const;
+
     // Near-camera meshes for a share of the ground cover the pass already placed.
-    void UpdatePlants(const Rendering::FoliagePass& pass,
+    void UpdatePlants(Rendering::FoliagePass& pass,
                       std::span<const Rendering::FoliageScatterInput> columns,
                       const glm::vec3& eye);
 

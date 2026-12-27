@@ -150,8 +150,8 @@ inline glm::vec2 ComputeWaterMotionNdc(glm::vec3 base_world_pos,
     const float inland = glm::smoothstep(0.15f, 0.85f, base_world_pos.y);
     const auto scale = [&](glm::vec3 eye) {
         const float distance = glm::length(glm::vec2(eye.x, eye.z) - base_xz);
-        const float far = glm::smoothstep(60.0f, 140.0f, distance);
-        return params.wave_scale * (1.0f - far) * glm::mix(1.0f, 0.18f, inland);
+        const float distance_fade = glm::smoothstep(60.0f, 140.0f, distance);
+        return params.wave_scale * (1.0f - distance_fade) * glm::mix(1.0f, 0.18f, inland);
     };
     const glm::vec3 curr_world =
         base_world_pos +

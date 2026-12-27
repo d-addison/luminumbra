@@ -6494,6 +6494,8 @@ TEST(RegionalWaterTransaction, SourceActivityCancellationUsesNetDepthAndOneCalmA
     chunks[0]->ticks_below_threshold = 118;
     chunks[0]->water_mesh_generated.store(true);
     chunks[0]->water_mesh_dirty_ticks = 14;
+    const auto revision_before = chunks[0]->water_revision();
+    const auto geometry_before = chunks[0]->water_geometry_revision();
     Planning::Transaction stage;
     stage.BeginSourceActivity(ledger, 0, chunks, {});
     for (std::size_t cell = 0; cell < 64; ++cell) {
@@ -6512,6 +6514,8 @@ TEST(RegionalWaterTransaction, SourceActivityCancellationUsesNetDepthAndOneCalmA
     EXPECT_EQ(chunks[0]->water_mesh_dirty_ticks, 14);
     EXPECT_TRUE(chunks[0]->water_mesh_generated.load());
     EXPECT_EQ(chunks[0]->water_mesh_invalidation_version, 0u);
+    EXPECT_GT(chunks[0]->water_revision(), revision_before);
+    EXPECT_EQ(chunks[0]->water_geometry_revision(), geometry_before);
     EXPECT_TRUE(invalidations.empty());
 }
 

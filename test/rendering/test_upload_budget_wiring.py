@@ -681,8 +681,21 @@ class UploadBudgetWiring(unittest.TestCase):
         self.assertIn("WaterSurface::indices", mesher)
         self.assertIn("q[indices[i + 2]]", body(mesh, "float WaterSurface::at("))
         self.assertIn("depth_mm = grid.water_depth_mm[index];", body(mesh, "StandingWaterAt("))
-        self.assertIn("CaptureWaterSurface(world, *selected)", read(RENDERING / "FoliageSurface.cpp"))
-        self.assertIn("columns.update(*fol_ws, fol_ws->renderable_chunks_view())", self.main)
+        surface = read(RENDERING / "FoliageSurface.cpp")
+        self.assertIn("CaptureWaterSurface(world, *selected)", surface)
+        self.assertIn("selected->water_geometry_revision()", surface)
+        self.assertNotIn("selected->water_revision()", surface)
+        cache_update = compact(body(surface, "FoliageColumnCache::update("))
+        self.assertLess(cache_update.index("if (admit && !admit()) return visible;"),
+                        cache_update.index("TerrainColumn(world, chunk->get_coords())"))
+        self.assertLess(cache_update.index("if (!miss && admit && !admit()) return visible;"),
+                        cache_update.index("entry.water.apply(world, target, column);"))
+        self.assertIn("if (!need_water || need_water(column))", cache_update)
+        self.assertLess(cache_update.index("pending.push_back(&column);"),
+                        cache_update.index("last_complete = true;"))
+        self.assertRegex(compact(self.main),
+                         r"columns\.update\(\s*\*fol_ws, fol_ws->renderable_chunks_view\(\), "
+                         r"admit, need_water\)")
         self.assertNotIn("SampleChunkWaterLevel(chunk,", shared)
 
     def test_column_owner_filter_partitions_boundaries_and_rejects_nonfinite_samples(self):

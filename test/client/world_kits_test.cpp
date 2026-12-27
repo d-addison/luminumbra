@@ -4,18 +4,22 @@
 
 #include "../fixtures/TerrainFixtureParams.h"
 #include "../support/UniqueTempPath.h"
+#include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/BiomeTable.h"
 #include "luminumbra_common/world/Chunk.h"
+#include "luminumbra_common/world/MarchingCubes.h"
 #include "luminumbra_common/world/PropKinds.h"
 #include "luminumbra_common/world/StructurePlacement.h"
 #include "rendering/GroundCover.h"
 #include "rendering/Landmarks.h"
 #include "rendering/ModelDetail.h"
+#include "rendering/passes/FoliagePass.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -208,6 +212,126 @@ TEST(WorldKits, CoverUsesEveryKitVariantAndPlantsStandOnTheirCards) {
         EXPECT_EQ(again[i].yaw, sites[i].yaw);
     }
     EXPECT_TRUE(KitPlantSites(placement, samples, {}).empty());
+}
+
+TEST(WorldKits, FloodedColumnDoesNotRepopulatePlantsWhenReenteredOutsideGrassRange) {
+    const auto biomes = World::BiomeTable::Load(kSource / "data/common/atlas_biomes.json");
+    ASSERT_TRUE(biomes.ok());
+    WorldKits kits;
+    kits.Adopt(Content());
+    ASSERT_FALSE(Content().plants.empty());
+
+    JobSystem jobs;
+    jobs.startup(1);
+    Rendering::FoliagePass pass;
+    ASSERT_TRUE(pass.load_scatter_set(
+        kSource / "data/common/foliage/scatter_set.json", &biomes, 42, std::nullopt, kits.Cover()));
+    pass.set_density_scale(1.0f);
+    // Low's effective grass radius (36.9 m) is smaller than the 40 m kit plant draw radius.
+    pass.set_fade_distances(0.0f, 36.9f);
+    pass.use_rendered_ground();
+    pass.attach_job_system(&jobs);
+
+    u8 plant_biome = 0;
+    float best_share = 0.0f;
+    for (std::size_t id = 0; id < biomes.biomes().size(); ++id) {
+        const auto& row = pass.cover()->row(static_cast<u8>(id));
+        if (row.total <= 0.0f)
+            continue;
+        const auto has_plant = [&](const Rendering::CoverVariants& variants) {
+            for (std::size_t i = variants.first; i < variants.first + variants.count; ++i) {
+                if (Content().plants.contains(pass.cover()->cards[i].part))
+                    return true;
+            }
+            return false;
+        };
+        float plant_weight = 0.0f;
+        for (const auto& key : row.keys) {
+            if (has_plant(key) || std::any_of(key.members.begin(), key.members.end(), has_plant)) {
+                plant_weight += key.weight;
+            }
+        }
+        const float share = plant_weight / row.total;
+        if (share > best_share) {
+            best_share = share;
+            plant_biome = static_cast<u8>(id);
+        }
+    }
+    ASSERT_GT(best_share, 0.0f);
+
+    constexpr float kExtent = static_cast<float>(CHUNK_SIZE_X);
+    const std::vector<VoxelVertex> ground{{{0, 8, 0}, {0, 1, 0}, 3},
+                                          {{kExtent, 8, 0}, {0, 1, 0}, 3},
+                                          {{kExtent, 8, kExtent}, {0, 1, 0}, 3},
+                                          {{0, 8, kExtent}, {0, 1, 0}, 3}};
+    pass.update_ground_mesh(1, {0, 0, 0}, ground, {0, 2, 1, 0, 3, 2});
+
+    Rendering::FoliageScatterInput column;
+    column.chunk_xz = {0, 0};
+    column.origin = {0, 0, 0};
+    column.extent_m = kExtent;
+    column.biome_id = plant_biome;
+    column.density = 1.0f;
+    std::vector<Rendering::FoliageScatterInput> columns{column};
+    const auto query = +[](void*, float, float) {
+        return Rendering::FoliagePass::SurfaceSample{8.0f, 0.0f, 1.0f, true};
+    };
+
+    // Build dry ground samples inside grass range and populate kit plants.
+    const glm::vec3 near_eye{8.0f, 9.0f, 8.0f};
+    pass.rebuild_instances(
+        columns, query, nullptr, near_eye, Rendering::FoliagePass::Preparation::Deferred);
+    jobs.shutdown();
+    jobs.startup(1);
+    pass.rebuild_instances(
+        columns, query, nullptr, near_eye, Rendering::FoliagePass::Preparation::Deferred);
+    ASSERT_TRUE(pass.has_finished_ground_samples(columns.front()));
+    kits.UpdatePlants(pass, columns, near_eye);
+    ASSERT_NE(kits.Draws(kView, near_eye), nullptr);
+    const auto dry_sites = kits.Stats().sites;
+    ASSERT_GT(dry_sites, 0u);
+
+    // Leave both grass and plant ranges so WorldKits drops the column while FoliagePass caches it.
+    const glm::vec3 away{100.0f, 9.0f, 8.0f};
+    kits.UpdatePlants(pass, columns, away);
+    EXPECT_EQ(kits.Draws(kView, near_eye), nullptr);
+
+    // Flood the column while away, then return inside plant reach but outside Low's grass radius.
+    Systems::SHIELD_WorldSystem world(
+        nullptr, nullptr, Luminumbra::Test::SyntheticTerrainParams(), 777);
+    Chunk source(IVec3(0));
+    source.has_water_sim.store(true);
+    source.current_water_resolution.store(8);
+    source.water_depth_mm.assign(64, 500);
+    source.water_level_data.assign(64, 8.5f);
+    const auto flooded = World::MarchingCubes::CaptureWaterSurface(world, source);
+    columns.front().set_water(flooded);
+    ASSERT_TRUE(columns.front().water);
+
+    // Edge distance is 53.5 - 16 = 37.5 m (> 36.9 m grass); center distance is 45.5 m (<= 52 m).
+    const glm::vec3 reentry{53.5f, 9.0f, 8.0f};
+    ASSERT_FALSE(pass.contributes_to_scatter(columns.front(), reentry));
+    ASSERT_TRUE(kits.NeedsPlants(pass, columns.front(), reentry));
+    pass.rebuild_instances(
+        columns, query, nullptr, reentry, Rendering::FoliagePass::Preparation::Deferred);
+    kits.UpdatePlants(pass, columns, reentry);
+    EXPECT_EQ(kits.Draws(kView, near_eye), nullptr);
+    EXPECT_EQ(kits.Draws(kView, reentry), nullptr);
+
+    // Draining while still outside grass range restores the dry plants without re-sampling terrain.
+    columns.front().water.reset();
+    pass.rebuild_instances(
+        columns, query, nullptr, reentry, Rendering::FoliagePass::Preparation::Deferred);
+    kits.UpdatePlants(pass, columns, reentry);
+    ASSERT_NE(kits.Draws(kView, near_eye), nullptr);
+    EXPECT_EQ(kits.Stats().sites, dry_sites);
+
+    // Flooding again while already in plant reach (outside grass range) immediately clears them.
+    columns.front().set_water(flooded);
+    kits.UpdatePlants(pass, columns, reentry);
+    EXPECT_EQ(kits.Draws(kView, near_eye), nullptr);
+
+    jobs.shutdown();
 }
 
 TEST(WorldKits, LivingTipsAreRareStableAndShareThePlantMeshAtEveryLevel) {

@@ -191,7 +191,11 @@ TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
     context.sun.color = {3, 2.8f, 2.4f};
     context.sky_ambient_color = {.2f, .3f, .5f};
     const auto plain = light(false);
-    const auto plain_vk = vulkan_values(context.fullscreen.scene.color);
+    const auto scene_color = [&] {
+        return attachment(Resources::name(registry, context.fullscreen.scene.target),
+                          GL_COLOR_ATTACHMENT0);
+    };
+    const auto plain_vk = vulkan_values(scene_color());
 
     // A uniform cloud field covers the projected sun rays of the entire scene.
     // Exercise the production texture and map bindings without any other changes.
@@ -217,7 +221,7 @@ TEST_F(RhiVulkanLighting, MatchesByDayWithEveryKindOfLight) {
         EXPECT_GT(dimmed, 50u) << "cloud shadows must attenuate direct sun";
     };
     attenuation(plain, cloudy);
-    attenuation(plain_vk, vulkan_values(context.fullscreen.scene.color));
+    attenuation(plain_vk, vulkan_values(scene_color()));
 
     context.shadow_tint_array = tint_image;
     context.snow_cover = .6f;
