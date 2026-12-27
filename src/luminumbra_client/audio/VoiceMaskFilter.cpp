@@ -87,9 +87,12 @@ VoiceMaskFiltersParse ParseVoiceMaskFilters(std::string_view json_text) {
                 !masks->is_array())
                 throw Refusal{"mask_filters is not an object of at most 16 masks"};
             for (const auto& [mask, entry] : filters->items()) {
-                const bool declared = std::ranges::any_of(*masks, [&](const Json& name) {
-                    return name.is_string() && name.get<std::string>() == mask;
-                });
+                bool declared = false;
+                for (const Json& name : *masks)
+                    if (name.is_string() && name.get<std::string>() == mask) {
+                        declared = true;
+                        break;
+                    }
                 if (!declared || !IsName(mask) || !entry.is_object())
                     throw Refusal{"a mask filter is for a mask the voice does not declare"};
                 if (entry.size() != 3)
@@ -119,8 +122,11 @@ float CoverForLowpassHz(float hz) noexcept {
 void ApplyVoiceMaskFilter(const VoiceMaskFilter& filter, SoundState& state) noexcept {
     state.pitch *= filter.pitch_ratio;
     state.gain_db += filter.gain_db;
-    state.parameters[static_cast<std::size_t>(SoundParameter::Cover)] =
-        CoverForLowpassHz(filter.lowpass_hz);
+    // Cover is the one low-pass of the slot: a muffling already on the request (indoors, say) and
+    // the mask both want it, and two low-passes in a row leave the lower cutoff, i.e. the larger
+    // Cover.
+    float& cover = state.parameters[static_cast<std::size_t>(SoundParameter::Cover)];
+    cover = std::max(cover, CoverForLowpassHz(filter.lowpass_hz));
 }
 
 } // namespace Luminumbra::Client::Audio

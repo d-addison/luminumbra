@@ -30,18 +30,44 @@ constexpr std::uint32_t kFrames = 40000; // 0.83 s: about 160 kB decoded.
 // The longest clip the manifest allows (1000 ms) plus the most a performance can hold.
 constexpr std::uint64_t kLeastLimit =
     1000 * 48 * sizeof(float) + kVoicePerfMaxResidentBytes + sizeof(VoiceClipData);
+// Three-line eviction tests need a valid manifest whose limit holds exactly three lines:
+// 3 * (3 s * 48 kHz * 4 B) > 3 s * 48 kHz * 4 B + kVoicePerfMaxResidentBytes +
+// sizeof(VoiceClipData).
+constexpr std::uint32_t kLongClipMs = 3000;
+constexpr std::uint32_t kLongFrames = kLongClipMs * 48;
+constexpr std::uint64_t kLeastLongLimit =
+    std::uint64_t{kLongFrames} * sizeof(float) + kVoicePerfMaxResidentBytes + sizeof(VoiceClipData);
 
 SyntheticPack Uniform(std::size_t count, std::uint64_t limit) {
     return SyntheticPack(count, limit, [](std::size_t) { return kFrames; });
 }
 
+SyntheticPack UniformLong(std::size_t count, std::uint64_t limit) {
+    return SyntheticPack(count, limit, [](std::size_t) { return kLongFrames; }, kLongClipMs);
+}
+
+VoicePackManifest CheckedManifest(const SyntheticPack& pack) {
+    const auto parsed = ParseVoicePackManifest(pack.manifest_json);
+    EXPECT_TRUE(parsed.manifest.has_value()) << parsed.error;
+    return parsed.manifest ? *parsed.manifest : VoicePackManifest{};
+}
+
 VoicePackStore MakeStore(const SyntheticPack& pack) {
-    return VoicePackStore(pack.Manifest(), pack.Decoder(), pack.Reader());
+    return VoicePackStore(CheckedManifest(pack), pack.Decoder(), pack.Reader());
 }
 
 // What one line of the uniform pack costs the store.
 std::uint64_t CostOfOneLine() {
     const SyntheticPack pack = Uniform(1, kLeastLimit);
+    VoicePackStore store = MakeStore(pack);
+    const auto load = store.Acquire(0);
+    EXPECT_EQ(load.status, VoiceLoadStatus::Loaded);
+    return store.Stats().resident_bytes;
+}
+
+// What one line of the long uniform pack costs the store.
+std::uint64_t CostOfOneLongLine() {
+    const SyntheticPack pack = UniformLong(1, kLeastLongLimit);
     VoicePackStore store = MakeStore(pack);
     const auto load = store.Acquire(0);
     EXPECT_EQ(load.status, VoiceLoadStatus::Loaded);
@@ -137,7 +163,7 @@ TEST(VoiceManifest, ATextOverTheSizeLimitIsRefusedUnparsed) {
 }
 
 TEST(VoicePackStore, ResidentBytesNeverPassTheLimitWhile200LinesAreRequested) {
-    const std::uint64_t limit = 1u << 20;
+    const std::uint64_t limit = 2u << 20;
     const SyntheticPack pack =
         SyntheticPack(200, limit, [](std::size_t i) { return 20000u + 140u * (i % 190u); });
     VoicePackStore store = MakeStore(pack);
@@ -155,7 +181,7 @@ TEST(VoicePackStore, ResidentBytesNeverPassTheLimitWhile200LinesAreRequested) {
 }
 
 TEST(VoicePackStore, AnEvictedLineReloadsWithTheSameSamplesAndPerformance) {
-    const SyntheticPack pack = Uniform(12, 3 * CostOfOneLine() + 1);
+    const SyntheticPack pack = UniformLong(12, 3 * CostOfOneLongLine() + 1);
     VoicePackStore store = MakeStore(pack);
     std::vector<float> samples;
     VoicePerformance performance;
@@ -175,7 +201,7 @@ TEST(VoicePackStore, AnEvictedLineReloadsWithTheSameSamplesAndPerformance) {
 }
 
 TEST(VoicePackStore, TheLeastRecentlyUsedLineIsDroppedFirst) {
-    const SyntheticPack pack = Uniform(5, 3 * CostOfOneLine() + 1);
+    const SyntheticPack pack = UniformLong(5, 3 * CostOfOneLongLine() + 1);
     VoicePackStore store = MakeStore(pack);
     for (const std::size_t index : {0u, 1u, 2u, 0u, 3u})
         ASSERT_EQ(store.Acquire(index).status, VoiceLoadStatus::Loaded);
@@ -186,7 +212,7 @@ TEST(VoicePackStore, TheLeastRecentlyUsedLineIsDroppedFirst) {
 }
 
 TEST(VoicePackStore, ALineInUseIsNeverDroppedAndARequestThatCannotFitIsRefused) {
-    const SyntheticPack pack = Uniform(5, 3 * CostOfOneLine() + 1);
+    const SyntheticPack pack = UniformLong(5, 3 * CostOfOneLongLine() + 1);
     VoicePackStore store = MakeStore(pack);
     auto held = std::vector{store.Acquire(0), store.Acquire(1), store.Acquire(2)};
     const auto before = store.Stats();
@@ -282,15 +308,16 @@ TEST(VoicePackStore, UnknownLinesAreReported) {
 }
 
 TEST(VoicePackStore, EvictUnusedDropsEverythingNobodyHolds) {
-    const SyntheticPack pack = Uniform(3, 3 * CostOfOneLine() + 1);
+    const std::uint64_t one = CostOfOneLongLine();
+    const SyntheticPack pack = UniformLong(3, 3 * one + 1);
     VoicePackStore store = MakeStore(pack);
     const auto held = store.Acquire(0);
     ASSERT_EQ(store.Acquire(1).status, VoiceLoadStatus::Loaded);
     ASSERT_EQ(store.Acquire(2).status, VoiceLoadStatus::Loaded);
-    EXPECT_EQ(store.EvictUnused(), 2 * CostOfOneLine());
+    EXPECT_EQ(store.EvictUnused(), 2 * one);
     EXPECT_TRUE(store.IsResident(0));
     EXPECT_FALSE(store.IsResident(1));
-    EXPECT_EQ(store.Stats().resident_bytes, CostOfOneLine());
+    EXPECT_EQ(store.Stats().resident_bytes, one);
 }
 
 TEST(VoicePackStore, SeveralThreadsRequestingLinesKeepTheLimit) {
@@ -324,7 +351,7 @@ TEST(VoicePackStore, SeveralThreadsRequestingLinesKeepTheLimit) {
 } // namespace
 
 TEST(VoicePackStore, ALineAlreadyHereIsNotHeldUpByTheDecodeOfAnotherLine) {
-    const SyntheticPack pack = Uniform(2, 4 * CostOfOneLine());
+    const SyntheticPack pack = UniformLong(2, 4 * CostOfOneLongLine());
     std::promise<void> reached;
     std::promise<void> may_finish;
     auto reached_future = reached.get_future();
@@ -332,7 +359,7 @@ TEST(VoicePackStore, ALineAlreadyHereIsNotHeldUpByTheDecodeOfAnotherLine) {
     std::atomic<int> decodes{0};
     SoundClipDecoder inner = pack.Decoder();
     VoicePackStore store(
-        pack.Manifest(),
+        CheckedManifest(pack),
         [&](const std::string& path, SoundClip& clip) {
             if (decodes.fetch_add(1) == 1) { // The second line stops here.
                 reached.set_value();

@@ -63,7 +63,8 @@ struct VoiceMaskFiltersParse {
 [[nodiscard]] float CoverForLowpassHz(float hz) noexcept;
 
 // Puts the filter on a request: `pitch` times the ratio, `gain_db` plus the offset, and the Cover
-// parameter that opens the slot's low-pass to the cutoff.
+// parameter that closes the slot's low-pass to the cutoff. A Cover already on the request (some
+// other muffling) is kept when it is the lower cutoff: the result is the larger of the two.
 void ApplyVoiceMaskFilter(const VoiceMaskFilter& filter, SoundState& state) noexcept;
 
 } // namespace Luminumbra::Client::Audio

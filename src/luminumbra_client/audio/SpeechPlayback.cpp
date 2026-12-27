@@ -281,10 +281,11 @@ SpeechUpdate SpeechPlayback::Update(float dt_s) {
         const auto clock = m_mixer.PlayClock(slot.handle);
         if (!clock) {
             // The mixer let it go. Played out when the last position seen was within this
-            // update's time of the end; anything earlier was a cut (a stolen voice, a stop).
+            // update's line-time step of the end; anything earlier was a cut (a stolen voice, a
+            // stop).
             const double end_s = slot.data->performance.duration_ms / 1000.0;
-            const bool played_out =
-                slot.last_position_s + static_cast<double>(dt_s) + kEndSlackS >= end_s;
+            const double step_s = static_cast<double>(dt_s) * slot.sound_state.pitch;
+            const bool played_out = slot.last_position_s + step_s + kEndSlackS >= end_s;
             Finish(slot, out, played_out ? End::Natural : End::Cut, false);
             continue;
         }
@@ -295,6 +296,9 @@ SpeechUpdate SpeechPlayback::Update(float dt_s) {
         line.clip = slot.clip;
         line.from_audio = clock->from_audio;
         line.frame = slot.clock->Advance(clock->seconds);
+        // The mixer still holds the voice (the audio position can reach the final frame one or two
+        // blocks before the mixer drops the sound). Finish() alone marks a line finished, once.
+        line.frame.finished = false;
         line.performance = &slot.data->performance;
         EmitCaption(slot, line.frame, out);
         out.lines.push_back(std::move(line));

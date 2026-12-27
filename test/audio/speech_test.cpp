@@ -585,7 +585,9 @@ TEST(VoiceMaskFilterAudio, CoverChoosesTheCutoffOfTheSlotsLowPassCurveExactlyAnd
     for (const float hz : {200.0f, 1'000.0f, 2'500.0f, 8'000.0f, 19'999.0f})
         EXPECT_NEAR(curve.At(CoverForLowpassHz(hz), 0.0f), hz, 0.5f) << hz;
     EXPECT_EQ(CoverForLowpassHz(kOpenLowpassHz), 0.0f);
-    EXPECT_EQ(CoverForLowpassHz(1.0f), 0.0f); // Clamped: never a negative cover.
+    EXPECT_EQ(CoverForLowpassHz(kOpenLowpassHz + 1'000.0f),
+              0.0f);                          // Clamped: never a negative cover.
+    EXPECT_EQ(CoverForLowpassHz(1.0f), 1.0f); // Clamped: never past full cover.
 }
 
 TEST(VoiceMaskFilterAudio, TheFilterMultipliesPitchAndAddsGainOnTheRequestAndLeavesTheRestAlone) {
@@ -599,6 +601,21 @@ TEST(VoiceMaskFilterAudio, TheFilterMultipliesPitchAndAddsGainOnTheRequestAndLea
     EXPECT_GT(state.parameters[static_cast<std::size_t>(SoundParameter::Cover)], 0.0f);
     EXPECT_EQ(state.parameters[static_cast<std::size_t>(SoundParameter::Intensity)], 1.0f);
     EXPECT_EQ(state.position.z, 3.0f);
+}
+
+TEST(VoiceMaskFilterAudio,
+     ACoverAlreadyOnTheRequestIsKeptWhenItIsTheLowerCutoffAndTheMaskWinsOtherwise) {
+    constexpr auto kCover = static_cast<std::size_t>(SoundParameter::Cover);
+    const float mask_cover = CoverForLowpassHz(3'000.0f);
+    SoundState muffled; // Something else already closed the low-pass further than the mask does.
+    muffled.parameters[kCover] = 0.97f;
+    ASSERT_LT(mask_cover, 0.97f);
+    ApplyVoiceMaskFilter({1.0f, 3'000.0f, 0.0f}, muffled);
+    EXPECT_EQ(muffled.parameters[kCover], 0.97f);
+    SoundState open; // A lighter muffling: the mask's cutoff is the lower one.
+    open.parameters[kCover] = 0.1f;
+    ApplyVoiceMaskFilter({1.0f, 3'000.0f, 0.0f}, open);
+    EXPECT_EQ(open.parameters[kCover], mask_cover);
 }
 
 TEST_F(SpeechPlaybackTest, ARequestsMaskFilterIsAppliedToTheLineItStarts) {

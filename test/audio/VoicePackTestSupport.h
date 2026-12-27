@@ -127,7 +127,10 @@ inline std::uint32_t DurationMsOf(std::uint32_t frames) {
 class SyntheticPack {
 public:
     template<class FramesOf>
-    SyntheticPack(std::size_t count, std::uint64_t limit_bytes, FramesOf frames_of) {
+    SyntheticPack(std::size_t count,
+                  std::uint64_t limit_bytes,
+                  FramesOf frames_of,
+                  std::uint32_t max_clip_ms = 1000) {
         std::string clips;
         for (std::size_t i = 0; i < count; ++i) {
             const std::string id = "l" + std::to_string(i);
@@ -151,8 +154,10 @@ public:
                         "\"loudness_meter\":\"" +
                         std::string(kVoicePackLoudnessMeter) +
                         "\","
-                        "\"max_clip_ms\":1000,\"resident_limit_bytes\":" +
-                        std::to_string(limit_bytes) + ",\"clips\":[" + clips + "]}";
+                        "\"max_clip_ms\":" +
+                        std::to_string(max_clip_ms) +
+                        ",\"resident_limit_bytes\":" + std::to_string(limit_bytes) +
+                        ",\"clips\":[" + clips + "]}";
     }
 
     [[nodiscard]] VoicePackManifest Manifest() const {

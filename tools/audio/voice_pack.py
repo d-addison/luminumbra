@@ -245,7 +245,7 @@ def validate_pack_document(doc: Any, voices_doc: Any) -> list[Finding]:
         findings.append(Finding("bad-field", "pack.json", f"clips must be a list of 1..{MAX_CLIPS}"))
         return findings
     ids: set[str] = set()
-    takes: set[tuple[str, Any, int]] = set()
+    takes: set[tuple[Any, str, Any, int]] = set()
     for number, clip in enumerate(clips):
         where = f"clips[{number}]"
         if not _keys(clip, _CLIP_KEYS, where, findings):
@@ -266,7 +266,7 @@ def _voice_table(voices_doc: Any) -> dict[str, dict[str, Any]]:
 
 
 def _check_clip(clip: dict[str, Any], where: str, doc: dict[str, Any],
-                voices: dict[str, dict[str, Any]], ids: set[str], takes: set[tuple[str, Any, int]],
+                voices: dict[str, dict[str, Any]], ids: set[str], takes: set[tuple[Any, str, Any, int]],
                 findings: list[Finding]) -> None:
     clip_id = clip["id"]
     if not isinstance(clip_id, str) or not valid_clip_id(clip_id):
@@ -276,15 +276,16 @@ def _check_clip(clip: dict[str, Any], where: str, doc: dict[str, Any],
     if clip_id in ids:
         findings.append(Finding("duplicate-id", where, "id is used by an earlier clip"))
     ids.add(clip_id)
+    voice_key = clip["voice"] if isinstance(clip["voice"], str) else None
     mask_key = clip["mask"] if isinstance(clip["mask"], str) else None
     if not isinstance(clip["line"], str) or not valid_clip_id(clip["line"]) \
             or not _is_int(clip["take"]) or not 0 <= clip["take"] <= 255:
         findings.append(Finding("bad-field", where, "line must be an id and take 0..255"))
-    elif (clip["line"], mask_key, clip["take"]) in takes:
+    elif (voice_key, clip["line"], mask_key, clip["take"]) in takes:
         findings.append(Finding("duplicate-take", where,
-                                f"line '{clip['line']}' take {clip['take']} is listed twice in one mask"))
+                                f"voice '{voice_key}' line '{clip['line']}' take {clip['take']} is listed twice in one mask"))
     else:
-        takes.add((clip["line"], mask_key, clip["take"]))
+        takes.add((voice_key, clip["line"], mask_key, clip["take"]))
     for name in ("kind", "feeling"):
         if not _identifier(clip[name]):
             findings.append(Finding("bad-field", where, f"{name} must be an identifier"))

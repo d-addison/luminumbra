@@ -319,6 +319,13 @@ class RefusesTakeSlots(PackCase):
         self.edit_pack(add_variant)
         self.assertNotIn("duplicate-take", self.codes())
 
+    def test_two_voices_may_share_a_line_and_take_slot_without_mixing(self):
+        def share_line(doc):
+            # clips[1] is voice "alpha" (mask None) and clips[2] is voice "beta" (mask None).
+            doc["clips"][2].update(line=doc["clips"][1]["line"], take=doc["clips"][1]["take"], mask=None)
+        self.edit_pack(share_line)
+        self.assertNotIn("duplicate-take", self.codes())
+
 
 class TextRules(PackCase):
     def test_text_that_ends_in_a_newline_is_refused_like_the_client_does(self):

@@ -15,13 +15,16 @@ std::uint64_t SplitMix(std::uint64_t& state) noexcept {
 }
 } // namespace
 
-std::string VoiceTakeChooser::Key(std::string_view a, std::string_view b, std::string_view c) {
+std::string VoiceTakeChooser::Key(std::initializer_list<std::string_view> parts) {
     // A separator no id or mask holds (ids are [a-z0-9_]) keeps ("ab","c") apart from ("a","bc").
     std::string key;
-    key.reserve(a.size() + b.size() + c.size() + 2);
-    key.append(a).push_back('\x1f');
-    key.append(b).push_back('\x1f');
-    key.append(c);
+    bool first = true;
+    for (const std::string_view part : parts) {
+        if (!first)
+            key.push_back('\x1f');
+        first = false;
+        key.append(part);
+    }
     return key;
 }
 
@@ -32,7 +35,7 @@ VoiceTakeChooser::VoiceTakeChooser(const VoicePackManifest& manifest,
     , state_(seed) {
     for (std::size_t i = 0; i < manifest.clips.size(); ++i) {
         const VoiceClipInfo& clip = manifest.clips[i];
-        takes_[Key(clip.line, clip.mask)].push_back(Take{i, clip.feeling});
+        takes_[Key({clip.voice, clip.line, clip.mask})].push_back(Take{i, clip.feeling});
     }
 }
 
@@ -46,31 +49,34 @@ std::size_t VoiceTakeChooser::Below(std::size_t bound) noexcept {
     return static_cast<std::size_t>(Next() % bound);
 }
 
-std::size_t VoiceTakeChooser::TakeCount(std::string_view line, std::string_view mask) const {
+std::size_t VoiceTakeChooser::TakeCount(std::string_view voice,
+                                        std::string_view line,
+                                        std::string_view mask) const {
     if (mask.empty())
         mask = base_mask_;
-    const auto found = takes_.find(Key(line, mask));
+    const auto found = takes_.find(Key({voice, line, mask}));
     return found == takes_.end() ? 0 : found->second.size();
 }
 
-std::optional<VoiceTakeChoice> VoiceTakeChooser::Choose(std::string_view line,
+std::optional<VoiceTakeChoice> VoiceTakeChooser::Choose(std::string_view voice,
+                                                        std::string_view line,
                                                         std::string_view mask,
                                                         std::string_view speaker,
                                                         std::string_view feeling) {
     if (mask.empty())
         mask = base_mask_;
     bool needs_runtime_mask = false;
-    auto set = takes_.find(Key(line, mask));
+    auto set = takes_.find(Key({voice, line, mask}));
     if (set == takes_.end() && mask != base_mask_) {
-        set = takes_.find(Key(line, base_mask_));
+        set = takes_.find(Key({voice, line, base_mask_}));
         needs_runtime_mask = set != takes_.end();
     }
     if (set == takes_.end())
         return std::nullopt;
     const std::vector<Take>& all = set->second;
 
-    // The history is per speaker, line and the mask that was asked for.
-    const std::string memory = Key(speaker, line, mask);
+    // The history is per speaker, voice, line and the mask that was asked for.
+    const std::string memory = Key({speaker, voice, line, mask});
     const auto previous = last_.find(memory);
 
     std::vector<const Take*> pool;
@@ -88,8 +94,13 @@ std::optional<VoiceTakeChoice> VoiceTakeChooser::Choose(std::string_view line,
     }
 
     const std::size_t clip = pool[Below(pool.size())]->clip;
-    if (previous == last_.end() && last_.size() >= kVoiceTakeHistoryMax)
-        last_.clear();
+    if (previous == last_.end()) {
+        if (last_.size() >= kVoiceTakeHistoryMax) {
+            last_.erase(last_order_.front());
+            last_order_.pop_front();
+        }
+        last_order_.push_back(memory);
+    }
     last_[memory] = clip;
     return VoiceTakeChoice{clip, needs_runtime_mask};
 }

@@ -1879,7 +1879,7 @@ add_executable(voice_pack_test
     audio/voice_mask_filter_test.cpp
 )
 target_include_directories(voice_pack_test PRIVATE ../include ../src ../src/luminumbra_client)
-target_link_libraries(voice_pack_test PRIVATE gtest_main sound_engine_test_support)
+target_link_libraries(voice_pack_test PRIVATE gtest_main sound_engine_test_support physical_material_test_support)
 luminumbra_configure_first_party_target(voice_pack_test)
 
 # Deterministic offline/real-time HRTF binaural spatializer (CPU-only, GL-free, no audio device).

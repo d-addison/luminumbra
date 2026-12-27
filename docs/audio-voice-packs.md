@@ -38,8 +38,8 @@ lists is refused (`stray-file`).
 
 `voices.json` lists each voice with the mouth `channels` and `masks` it uses, and optionally
 `mask_filters` (see "Mask filters"). A clip's performance must carry exactly its voice's
-channels (`missing-channel`, `extra-channel`). A take slot is a line, a mask and a take number:
-a masked variant of a line may reuse the take numbers of the base rendering, and two clips in
+channels (`missing-channel`, `extra-channel`). A take slot is a voice, a line, a mask and a take number:
+a masked variant of a line (or another voice speaking the same line) may reuse the take numbers of the base rendering, and two clips of the same voice in
 one slot are `duplicate-take`.
 
 Run the validator with `python3 tools/audio/voice_pack.py PACK_DIR [--decode] [--json]`.
@@ -329,16 +329,18 @@ synthetic pack of tones themselves (`tools/audio/voice_pack_fixture.py`).
 
 ## Choosing a take (`VoiceTakeChooser`)
 
-A line can have several takes: clips with the same `line` and mask. `VoiceTakeChooser(manifest,
-seed, base_mask)` indexes them once and `Choose(line, mask, speaker, feeling)` returns one: never
-the take that speaker played last for that line and mask (when the line has another), one whose
+A line can have several takes: clips of one voice with the same `line` and mask. Two voices may
+speak the same line id; their takes are separate sets and never mix. `VoiceTakeChooser(manifest,
+seed, base_mask)` indexes them once and `Choose(voice, line, mask, speaker, feeling)` returns one:
+never the take that speaker played last for that voice, line and mask (when the voice has another), one whose
 `feeling` matches the one asked for when there is one, otherwise a random one from a seeded
 generator (SplitMix64), so the same seed and requests give the same takes in a replay. Mask
 variants are separate sets, not takes of the base line. When the pack has no clip of the line in
 the asked mask the base rendering is chosen and `needs_runtime_mask` is set, so the caller puts
 the runtime filter on it. `base_mask` is the pack's unmasked rendering (empty when clips without a
-mask); a request with no mask asks for it. The last-played table holds 4096 entries and is
-cleared when full: the worst result is one repeated take, never a refused line. The chooser is not
+mask); a request with no mask asks for it. The last-played table holds 4096 entries; when it is full
+the entry added first is dropped: the worst result is one repeated take for that speaker, never a
+refused line. The caller finds the filter with the voice of the chosen clip (`clips[choice.clip].voice`). The chooser is not
 thread safe and not wired into the game yet; the caller (not this class) decides the speaker,
 mask and feeling.
 
@@ -351,12 +353,15 @@ rendering through a runtime filter: `voices.json` gives a voice, per mask, `mask
 "mask_filters": { "<mask id>": { "pitch_ratio": 0.9, "lowpass_hz": 2500, "gain_db": -4 } }
 ```
 
-with `pitch_ratio` 0.5..2 (playback rate: slower and darker together, like a slower tape),
+with `pitch_ratio` 0.5..2 (playback rate: slower and darker together, like a slower tape; the
+mixer reads a clip played faster than 1 without an anti-alias filter, so content above 24 kHz /
+ratio folds back, which for speech clips at a ratio near 1 is below hearing and at 2 is the
+limit we accept, because a filter measured on a real pair is expected to sit near 1),
 `lowpass_hz` 200..20000 (20000 is open) and `gain_db` -24..12; all three are required, the mask
 must be one the voice declares, and `voice_pack.py` and `ParseVoiceMaskFilters` refuse anything
 else. In the engine the speech slots carry a low-pass curve on the Cover parameter (open at 0,
 200 Hz at 1; `CoverForLowpassHz` gives the exact inverse), `ApplyVoiceMaskFilter` multiplies the
-request's pitch, adds the gain and sets Cover, and `SpeechRequest::mask_filter` does this when the
+request's pitch, adds the gain and raises Cover to the mask's cutoff (a Cover already on the request that is further closed is kept), and `SpeechRequest::mask_filter` does this when the
 line starts. Clock and captions run in line time, so a slowed line still ends where its file
 ends.
 
