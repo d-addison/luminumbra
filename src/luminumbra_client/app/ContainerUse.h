@@ -54,10 +54,11 @@ struct ContainerHands {
 // The local player's: straight into a world of their own, or asked of the host of a visited one.
 // A refusal in their own world is shown by `ui`; a host's arrives as a visit answer. `heard` is
 // told what the player did with the pack in their own world.
-[[nodiscard]] ContainerHands LocalContainerHands(world::GameSession& session,
-                                                 VisitClient* visit,
-                                                 RmlUiManager* ui,
-                                                 std::function<void(world::PackAct)> heard = {});
+[[nodiscard]] ContainerHands
+LocalContainerHands(world::GameSession& session,
+                    VisitClient* visit,
+                    RmlUiManager* ui,
+                    std::function<void(world::SessionActionKind)> heard = {});
 
 // The container in reach that the player faces, or null.
 [[nodiscard]] const world::PlacedContainer*

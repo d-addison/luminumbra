@@ -24,7 +24,7 @@ namespace Luminumbra::Client::App {
 class PropSounds final : public world::PropListener {
 public:
     // The physical material of the ground at a place, or empty.
-    using GroundMaterial = std::function<std::string_view(const glm::dvec3&)>;
+    using GroundMaterial = Audio::PropGround;
 
     PropSounds() = default;
     ~PropSounds() override;

@@ -189,6 +189,48 @@ TEST_F(HeadlessAudioTest, DecodesEveryRateAndLayoutThroughTheRoomToStereo) {
     }
 }
 
+TEST_F(HeadlessAudioTest, DecodedTonesDuckRecoverAndMuteThroughTheProductionMaster) {
+    ASSERT_TRUE(WriteFixture(root + "cue.wav", std::vector<float>(8 * kFrames), kRate, 1));
+    for (const auto rate : {22050u, 44100u, 48000u, 96000u}) {
+        SCOPED_TRACE(rate);
+        for (const auto channels : {1u, 2u}) {
+            SCOPED_TRACE(channels);
+            ASSERT_TRUE(WriteFixture(root + "tone.wav", Tone(rate, channels), rate, channels));
+            ASSERT_TRUE(harness.LoadWithMaster(manifest));
+            auto& manager = harness.Manager();
+            ASSERT_NE(manager.Sounds(), nullptr);
+            EXPECT_FALSE(manager.AcceptanceState().device_started);
+            manager.SetGlobalReverb(0.0f, 1.0f, 0.0f);
+            manager.SetDuckParams(
+                {.attack_seconds = 0.02f, .release_seconds = 0.02f, .floor_gain = 0.25f});
+            manager.SetBusVolume(BusId::Master, 0.5f);
+            manager.SetBusVolume(BusId::Sfx, 0.5f);
+            manager.SetBusVolume(BusId::Ambient, 0.5f);
+            ASSERT_TRUE(manager.PlayOneShot2D("tone", BusId::Ambient));
+            // The limiter's lookahead holds the start of the tone. Bypassing the
+            // production master would put signal in the first quarter block.
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(1));
+            EXPECT_TRUE(std::ranges::all_of(std::span(block).first(kFrames / 2),
+                                            [](float sample) { return sample == 0.0f; }));
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(3));
+            EXPECT_NEAR(Amplitude(block, 0, 400), 0.0625, 0.001);
+            EXPECT_NEAR(Amplitude(block, 1, channels == 1 ? 400 : 700),
+                        channels == 1 ? 0.0625 : 0.03125,
+                        0.001);
+            ASSERT_TRUE(manager.PlayOneShot2D("cue", BusId::Events));
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(5));
+            EXPECT_NEAR(Amplitude(block, 0, 400), 0.015625, 0.001);
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(10));
+            EXPECT_NEAR(Amplitude(block, 0, 400), 0.0625, 0.001);
+            manager.SetBusVolume(BusId::Ambient, 0.0f);
+            ASSERT_NO_FATAL_FAILURE(PullBlocks(4));
+            EXPECT_EQ(block, Block{});
+            ASSERT_TRUE(harness.Shutdown());
+            CheckStopped();
+        }
+    }
+}
+
 TEST_F(HeadlessAudioTest, ScalesEachRouteAndMutesPlayingVoices) {
     struct RouteLevel {
         BusId bus;

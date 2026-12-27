@@ -93,6 +93,7 @@ struct CombatTake {
     body::BodyKey owner;
     std::uint64_t object = 0;
     std::uint32_t sequence = 0;
+    bool received = false; // From storage or another giver, rather than a reach.
 };
 
 struct CombatCarry {

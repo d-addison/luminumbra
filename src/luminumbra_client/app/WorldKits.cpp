@@ -335,7 +335,10 @@ void LoadStructures(const KitBrowser& browser,
             auto model = PropModel(browser, kit, key, "structure part", id, nullptr);
             Require(Encloses(*model, *piece),
                     "structure part " + id + " does not cover the stone of " + name);
-            Require(result.structures.emplace(std::pair(type, name), std::move(model)).second,
+            const auto& prop = kit.manifest.parts.at(id).prop;
+            Require(prop && !prop->materialId.empty(), "missing structure material " + id);
+            WorldKitContent::Structure structure{std::move(model), prop->materialId};
+            Require(result.structures.emplace(std::pair(type, name), std::move(structure)).second,
                     "another installed kit already supplies " + type + " " + name);
         }
     }
@@ -548,6 +551,7 @@ void WorldKits::ResetWorld() {
     plants.clear();
     rocksChanged = false;
     structureEye.reset();
+    surfaces.clear();
 }
 
 bool WorldKits::PlaceRock(const glm::vec3& surface) {
@@ -644,8 +648,6 @@ void WorldKits::UpdatePlants(const Rendering::FoliagePass& pass,
 }
 
 void WorldKits::UpdateStructures(const Systems::SHIELD_WorldSystem& world, const glm::vec3& eye) {
-    if (content.structures.empty())
-        return;
     const auto edits = world.collision_edit_revision();
     if (structureEye && glm::distance(*structureEye, eye) < kStructureStep &&
         structureEdits == edits && ++structureAge < kStructureRefresh)
@@ -653,20 +655,38 @@ void WorldKits::UpdateStructures(const Systems::SHIELD_WorldSystem& world, const
     structureEye = eye;
     structureEdits = edits;
     structureAge = 0;
-    const auto reach = static_cast<int>(kStructureReach.distance);
+    // Without a mesh pack only nearby collision boxes are needed for sound.
+    constexpr int audible = 80;
+    const auto reach =
+        content.structures.empty() ? audible : static_cast<int>(kStructureReach.distance);
+    surfaces.clear();
     const int x = static_cast<int>(std::floor(eye.x));
     const int z = static_cast<int>(std::floor(eye.z));
     std::vector<Rendering::KitSite> sites;
     for (const auto& placed :
          world.StructurePieces(x - reach, z - reach, x + reach + 1, z + reach + 1)) {
         const auto model = content.structures.find({placed.pool->type, placed.piece->name});
-        if (!placed.intact || model == content.structures.end())
+        if (!placed.intact)
+            continue;
+        for (const auto& box : placed.piece->boxes) {
+            const auto low = glm::vec3(placed.origin + box.min) - 0.5f;
+            const auto high = low + glm::vec3(box.size);
+            if (glm::distance(eye, glm::clamp(eye, low, high)) > audible)
+                continue;
+            const auto material =
+                model != content.structures.end()
+                    ? std::string_view(model->second.material)
+                    : Audio::GroundMaterialId(static_cast<MaterialType>(box.material));
+            if (!material.empty())
+                surfaces.push_back({placed.id, low, high, std::string(material)});
+        }
+        if (model == content.structures.end())
             continue;
         Rendering::KitSite site;
         site.id = placed.id;
-        site.model = model->second;
+        site.model = model->second.model;
         site.ground = glm::dvec3(placed.origin);
-        site.sink = -model->second->bottom; // The part origin is the piece origin.
+        site.sink = -site.model->bottom; // The part origin is the piece origin.
         sites.push_back(std::move(site));
     }
     draws.SetSites(Rendering::KitChannel::Structure, kStructureReach, std::move(sites));

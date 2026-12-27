@@ -345,7 +345,7 @@ void LiveCombat::Receive(Fighter& a) {
     // No key was pressed for it, so it counts as the oldest press there is.
     a.hands.grab = kHeldBeforeFirstPress;
     a.acquired = true;
-    m_report.taken.push_back({a.key, gift->object, a.hands.grab});
+    m_report.taken.push_back({a.key, gift->object, a.hands.grab, true});
 }
 
 LegalityVerdict LiveCombat::Handle(Fighter& a, const BodyEdge& edge) {

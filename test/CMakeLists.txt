@@ -1784,6 +1784,9 @@ target_link_libraries(sound_engine_test PRIVATE
     gtest_main sound_engine_test_support physical_material_test_support)
 luminumbra_configure_first_party_target(sound_engine_test)
 
+add_test(NAME sound_event_coverage
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/ci/test_check_sound_events.py")
+
 # What the world asks the sound engine for.
 add_library(world_sounds_test_support STATIC
     ../src/luminumbra_client/audio/WorldSounds.cpp

@@ -5,7 +5,9 @@ import copy
 import json
 import unittest
 
-from check_sound_events import EVENTS, ROOT, problems
+from check_sound_events import (
+    BINDINGS, COMMON, EVENTS, MATERIALS, ROOT, coverage_problems, problems, read,
+)
 
 GOOD = {
     "schema": "luminumbra.sound_events.v1",
@@ -30,6 +32,41 @@ class SoundEventsTest(unittest.TestCase):
 
     def test_shipped_file(self):
         self.assertEqual(problems((ROOT / EVENTS).read_text(encoding="utf-8")), [])
+
+    def test_shipped_coverage(self):
+        self.assertEqual(coverage_problems(read(EVENTS)), [])
+
+    def test_new_or_unbound_sources(self):
+        cases = [
+            (BINDINGS, '{AnimalMovement::Wings, "creature_wingbeat"},', "", "Wings"),
+            (BINDINGS, '"No vocal action"', '""', "Quiet"),
+            (BINDINGS, '"item_equip"', '"absent_voice"', "absent_voice"),
+            (COMMON + "world/SessionAction.h", "Equip = 9,", "Equip = 9, Draw,", "Draw"),
+            (COMMON + "ai/CreatureBrain.h", "Wander = 0,", "Wander = 0, Perch,", "Perch"),
+            (COMMON + "body/BodyPosture.h", "Prone", "Prone, Sitting", "Stance"),
+            (COMMON + "body/Buoyancy.h", "Wade,", "Wade, Float,", "SurfaceMode"),
+            (COMMON + "body/BodySoundEvents.cpp", '"step.limp"', '""', "Gaits"),
+            (COMMON + "body/TraversalAdmission.h", "Vault,", "Vault, Hop,", "Hop"),
+        ]
+        for path, old, new, missing in cases:
+            with self.subTest(missing):
+                changed = read(path).replace(old, new, 1)
+                self.assertNotEqual(changed, read(path))
+                found = coverage_problems(read(EVENTS), lambda p: changed if p == path else read(p))
+                self.assertIn(missing, " ".join(found))
+
+    def test_a_missing_surface_or_species_event_fails_even_with_a_fallback(self):
+        materials = json.loads(read(MATERIALS))
+        first = materials["materials"][0]
+        del first["audio"]["footstep"]
+        found = coverage_problems(
+            read(EVENTS), lambda p: json.dumps(materials) if p == MATERIALS else read(p)
+        )
+        self.assertIn(first["id"] + ".footstep", " ".join(found))
+        bank = json.loads(read(EVENTS))
+        call = next(k for k in bank["events"] if k.endswith("_call") and "unknown" not in k)
+        del bank["events"][call]
+        self.assertIn(call, " ".join(coverage_problems(json.dumps(bank))))
 
     def test_good_file(self):
         self.assertEqual(problems(json.dumps(GOOD)), [])

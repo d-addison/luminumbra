@@ -1,7 +1,7 @@
 #include "app/ContainerUse.h"
 
 #include "app/PropUse.h"
-#include "audio/WorldSounds.h"
+#include "audio/BodyActionSounds.h"
 #include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/ItemContainers.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -261,7 +261,7 @@ std::vector<Audio::WorldSound> ContainerSounds(std::span<const Containers::Conta
         if (material.empty()) {
             if (lid)
                 continue; // no sound was chosen for it
-            sound.event = "item_put_down";
+            sound.event = Audio::ActionCue(world::PropHandling::SetDown);
         } else {
             sound.material = std::move(material);
             sound.contact = Audio::SurfaceContact::Impact;
@@ -274,7 +274,7 @@ std::vector<Audio::WorldSound> ContainerSounds(std::span<const Containers::Conta
 ContainerHands LocalContainerHands(world::GameSession& session,
                                    VisitClient* visit,
                                    RmlUiManager* ui,
-                                   std::function<void(PackAct)> heard) {
+                                   std::function<void(world::SessionActionKind)> heard) {
     if (visit)
         return {.session = session,
                 .body = visit->body_id(),
@@ -313,7 +313,7 @@ ContainerHands LocalContainerHands(world::GameSession& session,
             .pack =
                 [submit, heard = std::move(heard)](const PackRequest& request) {
                     if (submit(world::PackCommand(request)) && heard)
-                        heard(request.act);
+                        heard(KindOf(request.act));
                 }};
 }
 

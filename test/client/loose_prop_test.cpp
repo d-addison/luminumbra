@@ -315,7 +315,9 @@ protected:
     PropSounds sounds; // goes away before the props do
 
     void SetUp() override {
-        sounds.Attach(&yard.props, &materials, [](const glm::dvec3&) { return "stone"; });
+        sounds.Attach(&yard.props, &materials, [](const glm::vec3&) {
+            return Luminumbra::Client::Audio::GroundSurface{"stone"};
+        });
     }
     void Throw(std::uint64_t crate) {
         ASSERT_TRUE(yard.props.PickUp(yard.walkers[0], yard.Center(crate)).ok());

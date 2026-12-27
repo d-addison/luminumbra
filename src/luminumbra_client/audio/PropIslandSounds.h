@@ -18,6 +18,8 @@ namespace Luminumbra::Client::Audio {
 // Read from the island before its step and again after it.
 using PropSpeeds = std::function<glm::vec3(std::uint64_t body)>;
 
+using PropGround = std::function<GroundSurface(const glm::vec3&)>;
+
 class PropIslandSounds {
 public:
     // Contacts are in the island's own metre frame; `origin` places it in the world.
@@ -26,7 +28,9 @@ public:
                                                const Systems::PropStep& step,
                                                const glm::vec3& origin,
                                                const PropSpeeds& before,
-                                               const PropSpeeds& after);
+                                               const PropSpeeds& after,
+                                               const PropGround& ground = {},
+                                               std::uint64_t island = 0);
     // Drags that go on. Request them every frame until the next step.
     [[nodiscard]] const std::vector<WorldSound>& Drags() const {
         return m_drags;

@@ -2,6 +2,42 @@
   "schema": "luminumbra.sound_events.v1",
   "summary": "Every event the game asks the sound engine for. An entry with no_recording is silent and reported: nothing in the library fits it yet. data/audio/sound_sources.json names the source, author and licence of every clip. docs/audio-sound-engine.md describes the fields.",
   "events": {
+    "structure_strain": {
+      "role": "strain",
+      "max_instances": 4,
+      "max_distance_m": 40,
+      "layers": [
+        {
+          "synth": {
+            "kind": "impact",
+            "modes": [
+              {"hz": 114, "decay_s": 0.24, "gain": 0.46},
+              {"hz": 193, "decay_s": 0.16, "gain": 0.31},
+              {"hz": 406, "decay_s": 0.09, "gain": 0.18}
+            ],
+            "noise": 0.14,
+            "noise_decay_s": 0.08,
+            "low_hz": 120,
+            "high_hz": 1400
+          },
+          "pitch_jitter": 2,
+          "gain_jitter_db": 2,
+          "intensity": {"gain_db": [[0, -21], [1, -3]]},
+          "wetness": {"lowpass_hz": [[0, 4000], [1, 750]]}
+        },
+        {
+          "synth": {
+            "kind": "impact",
+            "modes": [{"hz": 229, "decay_s": 0.13, "gain": 0.45}],
+            "noise": 0.23,
+            "noise_decay_s": 0.07
+          },
+          "delay_s": [0.04, 0.17],
+          "pitch_jitter": 3,
+          "intensity": {"gain_db": [[0, -35], [1, -9]]}
+        }
+      ]
+    },
     "air_enclosed": {
       "role": "room_air",
       "max_distance_m": 200,

@@ -91,7 +91,15 @@ inline glm::vec3 Walker(float t) {
     return {Along(kPathX, t), 0.0f, Along(kPathZ, t)};
 }
 
-inline BlockWorld MakeWorld() {
+// The longer listening route crosses a wooden walk between three workshops.
+inline constexpr double kListeningSeconds = 216.0;
+inline constexpr double kComparisonSeconds = 36.0;
+inline const std::array kStructures{StructureSurface{1, {84, -1, 22}, {88, 0, 52}, "wood_dry"},
+                                    StructureSurface{2, {78, 0, 22}, {82, 4, 28}, "stone"},
+                                    StructureSurface{3, {90, 0, 31}, {94, 4, 37}, "stone"},
+                                    StructureSurface{4, {78, 0, 43}, {82, 4, 49}, "stone"}};
+
+inline BlockWorld MakeWorld(bool listening = false) {
     BlockWorld world;
     world.Set({{-160, 0, -160}, {300, 90, 160}, 0}); // Sky.
     world.Set({{-160, -3, -160}, {92, 0, 160}, 3});  // Grass and soil on stone.
@@ -99,6 +107,9 @@ inline BlockWorld MakeWorld() {
     world.Set({{95, 0, -40}, {160, 26, 40}, 1});     // The hill,
     world.Set({{95, 0, -2}, {112, 4, 2}, 0});        // a way in,
     world.Set({{106, 0, -7}, {124, 7, 7}, 0});       // and its chamber.
+    if (listening)
+        for (const auto& surface : kStructures)
+            world.Set({glm::ivec3(surface.low), glm::ivec3(surface.high), 1});
     return world;
 }
 
@@ -142,6 +153,7 @@ struct WalkScript {
     };
     // Only weather, water and wildlife: no steps, thunder, animals or fire.
     bool only_surroundings = false;
+    bool listening = false;
     std::ostream* log = nullptr; // Every request that starts, for the time list.
 };
 
@@ -153,7 +165,7 @@ public:
         : m_sounds(sounds)
         , m_materials(materials)
         , m_script(std::move(script))
-        , m_world(MakeWorld()) {
+        , m_world(MakeWorld(m_script.listening)) {
         m_estimator.SetMaterialRegistry(&materials);
         m_last = m_script.walker(0.0f);
     }
@@ -192,12 +204,47 @@ public:
         Thunder(t, dt, ear);
         Animals(t, dt, ear);
         Camp(t, dt, ear);
+        if (m_script.listening)
+            AlongRoute(t, dt, ear, weather);
         if (m_script.log && std::floor(t / 10.0f) != std::floor((t - dt) / 10.0f))
             *m_script.log << "# " << t << " s openness " << space.openness << '\n';
     }
 
     [[nodiscard]] const SoundGaps& Gaps() const {
         return m_gaps;
+    }
+
+    // Controlled listening stimuli. Repeat the same walk with one change per excerpt.
+    // Use the course test for the timing of actual controller contacts.
+    void CompareBody(double seconds) {
+        namespace body = luminumbra::body;
+        const auto block = static_cast<std::uint64_t>(std::llround(seconds * 100));
+        const auto example = block / 600;
+        const auto offset = block % 600;
+        const bool sprint = example == 1;
+        const bool crouch = example == 2;
+        const GroundSurface support{example == 3 ? "stone" : "soil"};
+        const float load = example == 4 ? 30.0f : 0.0f;
+        const bool tired = example == 5;
+        const glm::vec3 feet(10, 0, 5);
+        const auto t = static_cast<float>(seconds);
+        m_sounds.SetListener({.position = feet + glm::vec3(0, crouch ? 1.1f : kEyeM, 0)});
+        body::BodyState state;
+        state.key = {body::BodyKind::Avatar, 1, 1};
+        state.stamina = tired ? 1'500 : 10'000;
+        state.fatigue = tired ? 3'000 : 0;
+        Send(t, m_motion.Frame(state, support, feet));
+        const auto period = sprint ? 25u : 50u;
+        if (offset < 50 || offset >= 500 || offset % period != 0)
+            return;
+        body::BodySoundEvent step;
+        step.id.key = state.key;
+        step.id.tick = block;
+        step.id.detail = static_cast<std::uint8_t>((offset / period) % 2);
+        step.gait = sprint ? 2 : crouch ? 3 : 1;
+        step.posture = crouch ? 1 : 0;
+        step.speed_mm_s = sprint ? 6'000 : 3'600;
+        Send(t, BodyEventSounds(step, support, feet, load));
     }
 
 private:
@@ -251,7 +298,14 @@ private:
         step.speed_mm_s = static_cast<std::uint32_t>(speed * 1'000.0f);
         if (feet.z < -3.0f && feet.x < 40.0f)
             step.medium = static_cast<std::uint8_t>(luminumbra::body::SurfaceMode::Wade);
-        Send(t, BodyEventSounds(step, Ground(feet, rain), feet));
+        auto support = Ground(feet, rain);
+        if (m_script.listening)
+            if (const auto* floor = StructureAt(kStructures, feet, true))
+                support = {floor->material, rain, true};
+        const auto requests = BodyEventSounds(step, support, feet);
+        Send(t, requests);
+        if (support.structure && !requests.empty())
+            Send(t, {StructureSounds::Load(requests.front())});
     }
 
     void Thunder(float t, float dt, const glm::vec3& ear) {
@@ -295,6 +349,45 @@ private:
             Send(t, {AnimalStep({"soil", 0.0f}, false, at)});
     }
 
+    void AlongRoute(float t, float dt, const glm::vec3& ear, const WeatherHeard& weather) {
+        std::vector<FireSource> lights;
+        if (t >= 96 && t < 138)
+            lights.push_back({.key = 10,
+                              .position = ear + glm::vec3(0.5f, -0.2f, 0.3f),
+                              .phase = t < 98 ? FirePhase::Unburnt : FirePhase::Burning,
+                              .fuel = 0.3f,
+                              .heat = 0.4f});
+        if (t >= 174) {
+            const float wind = glm::length(weather.wind_mps);
+            lights.push_back({.key = 11,
+                              .position = {83, 0.5f, 26},
+                              .phase = FirePhase::Burning,
+                              .fuel = 0.7f,
+                              .heat = 0.6f,
+                              .wind_mps = wind});
+            lights.push_back({.key = 12,
+                              .position = {89, 0.5f, 35},
+                              .phase = FirePhase::Burning,
+                              .fuel = 0.4f,
+                              .heat = 0.4f,
+                              .wind_mps = wind});
+            Send(t,
+                 m_structures.Wind(kStructures, ear, weather, static_cast<std::uint64_t>(t * 30)));
+            for (const float at : {191.2f, 191.8f, 193.3f, 197.6f, 198.4f, 201.1f}) {
+                if (t < at || t - dt >= at)
+                    continue;
+                WorldSound work;
+                work.material = "steel";
+                work.contact = SurfaceContact::Impact;
+                work.state.position = {89, 1, 35};
+                work.state.parameters[0] = 0.5f;
+                work.event_id = static_cast<std::uint64_t>(at * 1000);
+                Send(t, {work});
+            }
+        }
+        Send(t, m_lights.Frame(lights, ear, 0.0f, dt));
+    }
+
     // Two logs on the pile, then the fire takes.
     void Camp(float t, float dt, const glm::vec3& ear) {
         for (const float at : {148.6f, 149.5f}) {
@@ -330,6 +423,9 @@ private:
     CaveDrips m_drips;
     AnimalSounds m_animals;
     FireSounds m_fire;
+    FireSounds m_lights;
+    StructureSounds m_structures;
+    BodyMotionSounds m_motion;
     ShelterGlide m_shelter;
     glm::vec3 m_forward{1.0f, 0.0f, 0.0f};
     glm::vec3 m_last{0.0f};

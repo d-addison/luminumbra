@@ -39,10 +39,13 @@ std::vector<WorldSound> WildlifeSounds(const WildPlace& place) {
     std::vector<WorldSound> out;
     // Shelter muffles them little by little, and deep inside nothing is left.
     const float cover = CoverOf(place.openness);
-    if (place.underwater || cover >= kNothingLeft)
+    if (place.underwater || place.danger || cover >= kNothingLeft)
         return out;
     const float rain = Unit(place.weather.precipitation);
-    const float calm = (1.0f - Ramp(glm::length(place.weather.wind_mps), 4.0f, kTooWindyMps)) *
+    const float warmth = Ramp(place.season, -0.8f, 0.0f);
+    const float quiet = 1.0f - Ramp(place.weather.storm, 0.1f, 0.7f);
+    const float calm = quiet *
+                       (1.0f - Ramp(glm::length(place.weather.wind_mps), 4.0f, kTooWindyMps)) *
                        (1.0f - Ramp(rain, 0.05f, kRainQuiet));
     const float sun = std::isfinite(place.sun_height) ? place.sun_height : 1.0f;
     const auto field = [&](std::string_view event, std::uint64_t key, float strength, float up) {
@@ -66,12 +69,12 @@ std::vector<WorldSound> WildlifeSounds(const WildPlace& place) {
     if (place.tree) {
         // Loudest around sunrise and sunset, and a few birds through the day.
         const float light = Ramp(sun, -0.12f, 0.02f) * (1.0f - 0.7f * Ramp(sun, 0.15f, 0.5f));
-        field("birds_dawn", 1, light * calm, kTreetopM);
-        field("insects_night", 2, (1.0f - Ramp(sun, -0.15f, -0.02f)) * calm, 0.5f);
+        field("birds_dawn", 1, light * calm * (0.3f + 0.7f * warmth), kTreetopM);
+        field("insects_night", 2, (1.0f - Ramp(sun, -0.15f, -0.02f)) * calm * warmth, 0.5f);
     }
     if (place.shore) {
         // Frogs do not mind rain.
-        const float dark = 1.0f - Ramp(sun, -0.15f, -0.02f);
+        const float dark = (1.0f - Ramp(sun, -0.15f, -0.02f)) * warmth * quiet;
         if (dark >= kFaintest)
             out.push_back(Lasting(Covered(Named("frogs_night", *place.shore, dark, rain), cover),
                                   Id(kWildSalt, 3)));

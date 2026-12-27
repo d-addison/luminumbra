@@ -1,5 +1,7 @@
 #include "app/HandsPresentation.h"
 
+#include "audio/WorldSoundDetail.h"
+#include "luminumbra_common/game/ItemCatalogue.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
 #include "luminumbra_common/world/GameSession.h"
@@ -56,10 +58,12 @@ void HandsPresentation::Forget() {
     m_since_tick = 0.0f;
 }
 
-std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& session,
-                                                         const body::BodyProfile& profile,
-                                                         const KitGroundDraws& parts,
-                                                         float seconds) {
+std::vector<Audio::WorldSound>
+HandsPresentation::Update(world::GameSession& session,
+                          const body::BodyProfile& profile,
+                          const KitGroundDraws& parts,
+                          float seconds,
+                          std::span<const Audio::StructureSurface> structures) {
     std::vector<Audio::WorldSound> sounds;
     m_since_tick += std::max(0.0f, seconds);
     HearLandings(session, parts, sounds);
@@ -86,7 +90,7 @@ std::vector<Audio::WorldSound> HandsPresentation::Update(world::GameSession& ses
     }
     std::erase_if(m_arms, [](const Arm& arm) { return !arm.seen; });
 
-    Hear(session, parts, sounds);
+    Hear(session, parts, structures, sounds);
     return sounds;
 }
 
@@ -156,19 +160,22 @@ void HandsPresentation::HearLandings(const world::GameSession& session,
             continue;
         Audio::WorldSound sound;
         sound.state.position = glm::vec3(Metres({deed.at_mm[0], deed.at_mm[1], deed.at_mm[2]}));
-        // An item without a model has no material to hear.
-        if (auto material = parts.Material(deed.item); !material.empty()) {
-            sound.material = std::move(material);
+        sound.event_id = Audio::Detail::Id(0x6c, deed.item, deed.tick);
+        sound.material = parts.Material(deed.item);
+        if (sound.material.empty() && session.Items())
+            if (const auto* item = session.Items()->FindByType(deed.item_type))
+                sound.material = item->sound;
+        if (!sound.material.empty())
             sound.contact = Audio::SurfaceContact::Impact;
-        } else {
-            sound.event = "item_put_down";
-        }
+        else
+            sound.event = Audio::ActionCue(world::PropHandling::SetDown);
         out.push_back(std::move(sound));
     }
 }
 
 void HandsPresentation::Hear(world::GameSession& session,
                              const KitGroundDraws& parts,
+                             std::span<const Audio::StructureSurface> structures,
                              std::vector<Audio::WorldSound>& out) {
     const auto& log = session.CombatLog();
     const std::uint64_t newest = log.empty() ? 0 : log.back().serial;
@@ -177,7 +184,18 @@ void HandsPresentation::Hear(world::GameSession& session,
         return;
     }
     const auto material = [&](const body::BodyKey& object) {
-        return parts.Material(object.id);
+        auto id = parts.Material(object.id);
+        if (!id.empty() || !session.Items())
+            return id;
+        const auto sound = [&](std::uint32_t type) {
+            const auto* item = session.Items()->FindByType(type);
+            return item ? item->sound : std::string{};
+        };
+        for (const auto& held : session.BodyCustody())
+            if (held.object.key == object)
+                return sound(held.object.type);
+        const auto* ground = session.GetGroundObjects().find(object.id);
+        return ground ? sound(ground->type) : std::string{};
     };
     const auto add = [&](std::vector<Audio::WorldSound> sounds) {
         out.insert(out.end(), sounds.begin(), sounds.end());
@@ -191,6 +209,13 @@ void HandsPresentation::Hear(world::GameSession& session,
                 report.carried, [&](const auto& carry) { return carry.object.id == take.object; });
             if (carried == report.carried.end())
                 continue;
+            if (take.received) {
+                out.push_back(
+                    Audio::EquipSound({.owner = take.owner.id,
+                                       .tick = tick,
+                                       .position = glm::vec3(Metres(carried->pose.position_mm))}));
+                continue;
+            }
             body::CarryObject object;
             object.key = carried->object;
             object.pose = carried->pose;
@@ -209,15 +234,18 @@ void HandsPresentation::Hear(world::GameSession& session,
             Audio::ImpactMaterials materials;
             for (const auto& carry : report.carried)
                 if (carry.owner == impact.id.action.key)
-                    materials.weapon = parts.Material(carry.object.id);
+                    materials.weapon = material(carry.object);
             const auto& hit = impact.contact.hit;
             if (const auto* world = session.GetWorldSystem();
                 world && impact.contact.layer == body::ContactLayer::World &&
                 hit.target.kind == body::CandidateKind::Triangle) {
                 const auto at =
                     glm::vec3(Metres({hit.point_mm[0], hit.point_mm[1], hit.point_mm[2]}));
-                materials.target = Audio::GroundMaterialId(world->SurfaceVertexMaterial(
-                    at.x, at.z, world->GetTerrainHeightAt(at.x, at.z)));
+                if (const auto* face = Audio::StructureAt(structures, at, false))
+                    materials.target = face->material;
+                else
+                    materials.target = Audio::GroundMaterialId(world->SurfaceVertexMaterial(
+                        at.x, at.z, world->GetTerrainHeightAt(at.x, at.z)));
             }
             const auto* const props = session.Props();
             if (props && impact.id.target.kind == body::BodyKind::Other)

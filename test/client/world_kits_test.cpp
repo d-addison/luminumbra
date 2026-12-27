@@ -342,6 +342,13 @@ TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
     kits.Adopt(Content());
     EXPECT_TRUE(kits.HasDraws());
     kits.UpdateStructures(world, eye);
+    const auto supports = [&] {
+        return std::ranges::count_if(kits.Surfaces(), [&](const auto& surface) {
+            return surface.key == cairn->id &&
+                   surface.material == Content().structures.at({"cairn", "cairn"}).material;
+        });
+    };
+    EXPECT_EQ(supports(), 3);
     const auto id = "world:structure:" + std::to_string(cairn->id);
     const auto shown = [&] {
         std::size_t count = 0;
@@ -366,6 +373,7 @@ TEST(WorldKits, StructurePartsStandAroundTheirStoneUntilItIsDug) {
     ASSERT_TRUE(world.adopt_streamed_chunk(chunk));
     ASSERT_GT(world.EditTerrainVoxel(eye, 1.2f, false, nullptr), 0);
     kits.UpdateStructures(world, eye);
+    EXPECT_EQ(supports(), 0);
     EXPECT_EQ(shown(), 0u);
 
     kits.ResetWorld();

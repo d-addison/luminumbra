@@ -168,6 +168,77 @@ TEST(WorldSounds, AStepAsksForItsMaterialPlaceStrengthAndGait) {
     EXPECT_FLOAT_EQ(Wetness(splash[0]), 1.0f);
 }
 
+TEST(WorldSounds, LoadChangesTheContactAndFatigueSurvivesAStaminaRecovery) {
+    auto step = Event(body::BodySoundKind::Footstep);
+    const auto light = BodyEventSounds(step, {"wood"}, kAt);
+    const auto laden = BodyEventSounds(step, {"wood"}, kAt, 30.0f);
+    ASSERT_EQ(light.size(), 2u);
+    ASSERT_EQ(laden.size(), 2u);
+    EXPECT_GT(Intensity(laden.front()), Intensity(light.front()));
+    EXPECT_LT(laden.front().state.pitch, light.front().state.pitch);
+    EXPECT_GT(laden.back().state.gain_db, light.back().state.gain_db);
+    step.posture = 1;
+    const auto crouch = BodyEventSounds(step, {"wood"}, kAt);
+    ASSERT_FALSE(crouch.empty());
+    EXPECT_LT(crouch.front().state.gain_db, light.front().state.gain_db);
+
+    BodyMotionSounds motion;
+    auto body = Standing();
+    body.stamina = 6000;
+    body.fatigue = 5000;
+    const auto tired = motion.Frame(body, {}, kAt);
+    ASSERT_NE(Find(tired, "body_breath"), nullptr);
+    EXPECT_GT(Intensity(*Find(tired, "body_breath")), 0.0f);
+    body.fatigue = 0;
+    EXPECT_TRUE(motion.Frame(body, {}, kAt).empty());
+}
+
+TEST(WorldSounds, FloorsAndFacesFollowIntactBounds) {
+    const std::array faces{StructureSurface{3, {-2, 0, -2}, {2, 1, 2}, "wood"},
+                           StructureSurface{4, {-2, 3, -2}, {2, 4, 2}, "stone"},
+                           StructureSurface{5, {0, 0, 0}, {0, 1, 1}, "invalid"}};
+    EXPECT_EQ(StructureAt(faces, {0, 1.05f, 0}, true), &faces.front());
+    EXPECT_EQ(StructureAt(faces, {0, 4, 0}, true), &faces[1]);
+    EXPECT_EQ(StructureAt(faces, {2.1f, 0.5f, 0}, false), &faces.front());
+    EXPECT_EQ(StructureAt(faces, {2.1f, 1, 0}, true), nullptr);
+    EXPECT_EQ(StructureAt(faces, {0, 2, 0}, true), nullptr);
+    EXPECT_EQ(StructureAt({}, {0, 1, 0}, true), nullptr);
+}
+
+TEST(WorldSounds, ALoadedFloorStrainsAndWindFollowsTheNearestPieces) {
+    const auto step = BodyEventSounds(Event(body::BodySoundKind::Land), {"wood", 0.7f}, kAt);
+    ASSERT_FALSE(step.empty());
+    const auto strain = StructureSounds::Load(step.front());
+    EXPECT_EQ(strain.event, "structure_strain");
+    EXPECT_NE(strain.event_id, step.front().event_id);
+    EXPECT_EQ(strain.state.position, kAt);
+    EXPECT_FLOAT_EQ(Wetness(strain), 0.7f);
+    EXPECT_FLOAT_EQ(Intensity(strain), Intensity(step.front()));
+
+    StructureSounds wind;
+    std::vector<StructureSurface> faces;
+    for (int i = 1; i <= 5; ++i) {
+        const float x = static_cast<float>(i);
+        faces.push_back({static_cast<std::uint64_t>(i), {x, 0, 0}, {x + 1, 3, 2}, "wood"});
+    }
+    faces.push_back(faces.front());
+    const WeatherHeard gust{.wind_mps = {12, 0}, .precipitation = 0.8f};
+    EXPECT_TRUE(wind.Wind(faces, {}, {}, 1).empty());
+    const auto first = wind.Wind(faces, {}, gust, 2);
+    ASSERT_EQ(first.size(), 3u);
+    EXPECT_EQ(first.front().state.position, glm::vec3(1.5f, 1.5f, 1));
+    EXPECT_FLOAT_EQ(Wetness(first.front()), 0.8f);
+    EXPECT_TRUE(wind.Wind(faces, {}, gust, 3).empty());
+    EXPECT_TRUE(wind.Wind({}, {}, gust, 4).empty());
+    faces.front().high.y += 1;
+    const auto moved = wind.Wind(faces, {}, gust, 5);
+    ASSERT_EQ(moved.size(), 3u);
+    EXPECT_EQ(moved.front().state.position.y, 2);
+    EXPECT_NE(first.front().event_id, moved.front().event_id);
+    EXPECT_TRUE(wind.Wind(faces, glm::vec3(100), gust, 6).empty());
+    EXPECT_TRUE(wind.Wind(faces, {}, {}, 7).empty());
+}
+
 TEST(WorldSounds, EveryBodyEventAsksForAValidEventName) {
     const auto names = BodyCueNames();
     EXPECT_EQ(names.size(), 40u);            // The 39 cues of BodySoundEvents_test and land.hard.
@@ -215,6 +286,31 @@ TEST(WorldSounds, GroundMaterialsPlayDryAndWetAndAnUnknownOneIsReported) {
     EXPECT_EQ(gaps.TakeNew().size(), 1u);
     EXPECT_TRUE(gaps.TakeNew().empty());
     EXPECT_TRUE(GroundMaterialId(MaterialType::Air).empty());
+}
+
+TEST(WorldSounds, EveryPhysicalFloorReachesTheMixerDryAndWet) {
+    std::set<std::string> names;
+    for (const auto& material : Materials().Materials())
+        names.insert(material.footstep.event);
+    ASSERT_FALSE(names.empty());
+    auto mixer = Mixer({}, names);
+    SoundGaps gaps;
+    auto step = Event(body::BodySoundKind::Footstep);
+    for (const auto& material : Materials().Materials()) {
+        SCOPED_TRACE(material.id);
+        for (const float wetness : {0.0f, 1.0f}) {
+            ++step.id.tick;
+            const auto sounds = BodyEventSounds(step, {material.id, wetness, true}, kAt);
+            ASSERT_FALSE(sounds.empty());
+            const auto& hit = sounds.front();
+            EXPECT_FLOAT_EQ(Wetness(hit), wetness);
+            const auto started = mixer.Counters().started;
+            EXPECT_TRUE(SendWorldSound(&mixer, &Materials(), hit, gaps));
+            EXPECT_EQ(mixer.Counters().started, started + 1);
+            EXPECT_TRUE(Heard(mixer, 60).contains(material.footstep.event));
+        }
+    }
+    EXPECT_TRUE(gaps.TakeNew().empty());
 }
 
 TEST(WorldSounds, AnEmptyLibraryPlaysNothingAndRemembersWhatWasAsked) {
@@ -684,6 +780,13 @@ TEST(WorldSounds, FireFollowsTheBurningObject) {
     EXPECT_FLOAT_EQ(Wetness(sounds[0]), 0.9f);
     EXPECT_LT(glm::distance(middle(sounds[0], sounds[1]), log.position), 1e-3f);
 
+    log.wind_mps = 10;
+    const auto windy = frame(0.9f);
+    ASSERT_EQ(windy.size(), 2u);
+    EXPECT_EQ(windy.front().sustain, sounds.front().sustain);
+    EXPECT_GT(windy.front().state.pitch, sounds.front().state.pitch);
+    EXPECT_GT(windy.front().state.gain_db, sounds.front().state.gain_db);
+
     log.phase = FirePhase::Burnt;
     log.embers = 0.5f;
     sounds = frame();
@@ -737,6 +840,55 @@ TEST(WorldSounds, AFireCracklesUnevenlyWithRealGaps) {
     const double mean = sum / count;
     EXPECT_GT(std::sqrt(squares / count - mean * mean), 0.7 * mean) << "not a rhythm";
     EXPECT_GT(gaps, 15) << "pauses longer than a second";
+}
+
+TEST(WorldSounds, RecordedCracklesVaryInBothClipAndInterval) {
+    // Use the real layer and generated samples. Record the actual rendered voices,
+    // so dropping all requests or looping one file cannot pass the check.
+    std::ifstream file(LUMINUMBRA_TEST_SOURCE_DIR "/data/audio/sound_events.json");
+    auto document = nlohmann::json::parse(file);
+    const auto crackle = document.at("events").at("fire_crackle");
+    document["events"] = {{"fire_crackle", crackle}};
+    SoundMixerConfig config;
+    config.library = SoundLibrary::Parse(document.dump());
+    config.decoder = [](const std::string&, SoundClip& clip) {
+        clip.samples.resize(2400);
+        for (std::size_t i = 0; i < clip.samples.size(); ++i)
+            clip.samples[i] = 0.1f * std::sin(static_cast<float>(i) * 0.1f);
+        return true;
+    };
+    SoundMixer mixer(std::move(config));
+    mixer.Clips().Wait();
+    mixer.SetListener({.position = kAt});
+    SoundGaps gaps;
+    FireSounds fire;
+    const FireSource log{
+        .key = 5, .position = kAt, .phase = FirePhase::Burning, .fuel = 0.5f, .heat = 0.7f};
+    std::set<std::uint64_t> seen;
+    std::vector<std::uint32_t> clips;
+    std::set<int> intervals;
+    int last = 0;
+    for (int block = 1; block <= 6000; ++block) {
+        for (const auto& sound : fire.Frame({&log, 1}, kAt, 0.0f, 0.01f))
+            if (sound.event == "fire_crackle") {
+                ASSERT_TRUE(SendWorldSound(&mixer, &Materials(), sound, gaps));
+            }
+        mixer.Update(0.01f);
+        std::array<float, 960> samples{};
+        mixer.MixInto(samples);
+        for (const auto& voice : mixer.Rendered()) {
+            if (!voice.handle || voice.layer != 0 || !seen.insert(voice.handle.value).second)
+                continue;
+            if (!clips.empty()) {
+                EXPECT_NE(voice.clip, clips.back());
+                intervals.insert(block - last);
+            }
+            clips.push_back(voice.clip);
+            last = block;
+        }
+    }
+    EXPECT_GT(clips.size(), 20u);
+    EXPECT_GT(intervals.size(), 8u);
 }
 
 TEST(WorldSounds, HeatShapesAFireAndSmouldersBeforeItCatches) {
@@ -817,6 +969,9 @@ TEST(WorldSounds, TheShippedFileNamesExactlyWhatTheGameAsksFor) {
     add(motion.Frame(state, {"stone"}, kAt));
 
     const WeatherHeard storm{.wind_mps = {10.0f, 0.0f}, .precipitation = 1.0f};
+    StructureSounds structures;
+    const std::array wall{StructureSurface{1, {0, 0, 0}, {1, 2, 3}, "stone"}};
+    add(structures.Wind(wall, kAt, storm, 1));
     add(SurroundingSounds({.openness = 0.1f}, storm, TreeHeard{}, glm::vec3(1.0f)));
     add(SurroundingSounds({.underwater = true}, storm, {}, {}));
     add({ThunderSound({.distance_m = 100.0f}), ThunderSound({.distance_m = 9'000.0f})});

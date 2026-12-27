@@ -123,7 +123,8 @@ std::vector<AmbientShot> Soundscape::Advance(SoundscapeState& state,
     std::vector<AmbientShot> shots;
     const auto [x, z, nightFactor] = listener;
     // Bound offline batches too. The live host submits one frame at a time.
-    if (profiles.empty() || !sample || !(dt > 0 && dt <= 86400) || !std::isfinite(nightFactor) ||
+    if (!(state.activity >= 0.0f && state.activity <= 1.0f) || profiles.empty() || !sample ||
+        !(dt > 0 && dt <= 86400) || !std::isfinite(nightFactor) ||
         !(std::abs(x) <= 32'000'000.f && std::abs(z) <= 32'000'000.f))
         return shots;
 
@@ -131,7 +132,13 @@ std::vector<AmbientShot> Soundscape::Advance(SoundscapeState& state,
     // own stream so a silent patch cannot move subsequent candidates.
     constexpr double interval = 4;
     state.seconds += dt;
-    while (state.seconds >= interval) {
+    // One irregularly timed opportunity in each window. After a draw, seconds is
+    // relative to the start of the next window, so splitting a frame changes nothing.
+    const auto offset = [&] {
+        const auto bits = DeterministicRng::mix(seed ^ (state.attempt + 1));
+        return 1.0 + 2.0 * static_cast<double>(bits >> 11) * 0x1p-53;
+    };
+    while (state.seconds >= offset()) {
         state.seconds -= interval;
         auto rng = DeterministicRng::for_module(seed, "audio", "soundscape", 0, ++state.attempt);
         int dx = 4 + static_cast<int>(rng.next_u64() % 9);
@@ -153,7 +160,7 @@ std::vector<AmbientShot> Soundscape::Advance(SoundscapeState& state,
         const auto& profile = found->second;
         const double density = std::lerp(
             profile.day, profile.night, std::clamp(static_cast<double>(nightFactor), 0., 1.));
-        if (rng.next_unit() >= density * local.weights.at(profile.channel) / 255.)
+        if (rng.next_unit() >= density * local.weights.at(profile.channel) / 255. * state.activity)
             continue;
         const auto& pool = pools.at(profile.pool);
         shots.push_back(

@@ -4,6 +4,7 @@
 #include "luminumbra_common/body/HeldMotion.h"
 #include "luminumbra_common/body/RoleContacts.h"
 #include "luminumbra_common/world/LooseProps.h"
+#include "luminumbra_common/world/SessionAction.h"
 
 #include <utility>
 
@@ -11,6 +12,69 @@ namespace Luminumbra::Client::Audio {
 namespace {
 namespace body = luminumbra::body;
 using namespace Detail;
+
+using body::Defense;
+using body::Strike;
+using world::PropHandling;
+using world::SessionActionKind;
+
+// Each optional level names a complete event, sharing the base recording layers and
+// adding the mechanism's voice. Empty slots keep the common event.
+struct Binding {
+    ActionSource source;
+    const char* event;
+    const char* reason = nullptr;
+    std::array<const char*, 3> levels{};
+};
+
+constexpr Binding kActions[]{
+    {SessionActionKind::Dig, nullptr, "The struck material supplies the impact"},
+    {SessionActionKind::Fill, VerbEvent::kPlaceTerrain},
+    {SessionActionKind::Plant, VerbEvent::kPlant},
+    {SessionActionKind::Water, VerbEvent::kWater},
+    {SessionActionKind::Fertilize, VerbEvent::kFertilize},
+    {SessionActionKind::Harvest, VerbEvent::kHarvest},
+    {SessionActionKind::PickUp, "item_pick_up"},
+    {SessionActionKind::Throw, "item_throw"},
+    {SessionActionKind::Equip, "item_equip"},
+    {SessionActionKind::Strike, nullptr, "Only the body can release a strike"},
+    {SessionActionKind::TendFire, nullptr, "Hearth state supplies fire transitions"},
+    {SessionActionKind::Eat, "creature_feed"},
+    {SessionActionKind::OpenContainer, nullptr, "The lid material owns the contact"},
+    {SessionActionKind::CloseContainer, nullptr, "The lid material owns the contact"},
+    {SessionActionKind::TakeOut, nullptr, "The receiving hand reports custody"},
+    {SessionActionKind::PutIn, nullptr, "The container reports the item material"},
+    {SessionActionKind::TakeToPack, nullptr, "The container reports the item material"},
+    {SessionActionKind::PutFromPack, nullptr, "The container reports the item material"},
+    {SessionActionKind::TakeAll, nullptr, "The container reports each transfer"},
+    {SessionActionKind::StowInPack, "item_unequip"},
+    {SessionActionKind::HoldFromPack, nullptr, "The receiving hand reports equipment"},
+    {SessionActionKind::ArrangePack, "item_put_down"},
+    {SessionActionKind::EatFromPack, "creature_feed"},
+    {PropHandling::PickedUp, "item_pick_up"},
+    {PropHandling::SetDown, "item_put_down"},
+    {PropHandling::Thrown, "item_throw"},
+    {PropHandling::DragStarted, "item_pick_up"},
+    {PropHandling::DragStopped, "item_put_down"},
+    {Strike::Light, "melee_swing_light"},
+    {Strike::Heavy, "melee_swing_heavy"},
+    {Strike::Riposte, "melee_swing_heavy"},
+    {Strike::Master, "melee_swing_heavy"},
+    {Defense::Open, "melee_hit"},
+    {Defense::Parry, "melee_parry"},
+    {Defense::Perfect, "melee_parry_perfect"},
+    {Defense::Block, "melee_block"},
+    {Defense::Broken, "melee_guard_break"},
+    {AnimalMovement::DrawnFeet, nullptr, "Drawn feet report their contacts"},
+    {AnimalMovement::Derived, nullptr, "The surface supplies each foot contact"},
+    {AnimalMovement::Wings, "creature_wingbeat"},
+    {AnimalDoing::Quiet, nullptr, "No vocal action"},
+    {AnimalDoing::Eating, "creature_feed"},
+    {AnimalDoing::Drinking, "creature_drink"},
+    {AnimalDoing::Sleeping, "creature_sleep"},
+    {AnimalDoing::Fleeing, nullptr, "Use the species call"},
+    {AnimalDoing::Hunting, nullptr, "Use the species call"},
+};
 
 constexpr std::uint64_t kPickUpSalt = 0x50;
 constexpr std::uint64_t kReleaseSalt = 0x52;
@@ -37,6 +101,13 @@ WorldSound Once(WorldSound sound, std::uint64_t id) {
 
 } // namespace
 
+const char* ActionCue(ActionSource source, unsigned technology) {
+    const auto row = std::ranges::find(kActions, source, &Binding::source);
+    if (row == std::end(kActions) || technology >= row->levels.size())
+        return nullptr;
+    return row->levels[technology] ? row->levels[technology] : row->event;
+}
+
 std::vector<WorldSound> CustodySounds::Step(std::uint64_t tick,
                                             const body::CustodyReport& report,
                                             const body::CarryGraph& graph,
@@ -53,10 +124,11 @@ std::vector<WorldSound> CustodySounds::Step(std::uint64_t tick,
             Id(kReleaseSalt, BodyKeyId(kReleaseSalt, event.object), event.tick, event.sequence);
         if (event.thrown) {
             const float speed = glm::length(Metres(event.velocity_mm_s));
-            out.push_back(
-                Once(Named("item_throw", At(event.destination), speed / kFullThrowMps), id));
+            const auto cue = ActionCue(PropHandling::Thrown);
+            out.push_back(Once(Named(cue, At(event.destination), speed / kFullThrowMps), id));
         } else {
-            out.push_back(Once(Named("item_put_down", At(event.destination), 0.5f), id));
+            const auto cue = ActionCue(PropHandling::SetDown);
+            out.push_back(Once(Named(cue, At(event.destination), 0.5f), id));
             strike(event.object, At(event.destination), kPutDownStrength);
         }
     }
@@ -68,8 +140,8 @@ std::vector<WorldSound> CustodySounds::Step(std::uint64_t tick,
                        .speed_mps = glm::length(Metres(object.velocity_mm_s))};
         if (const auto before = m_seen.find(key); before != m_seen.end()) {
             if (now.held && !before->second.held)
-                out.push_back(
-                    Once(Named("item_pick_up", At(object.pose), 0.5f), Id(kPickUpSalt, key, tick)));
+                out.push_back(Once(Named(ActionCue(PropHandling::PickedUp), At(object.pose), 0.5f),
+                                   Id(kPickUpSalt, key, tick)));
             else if (before->second.flying && !now.flying && !now.held)
                 strike(object.key,
                        At(object.pose),
@@ -85,31 +157,30 @@ std::vector<WorldSound> SwingSounds(const body::BodyKey& who,
                                     const body::MeleeState& before,
                                     const body::MeleeState& now,
                                     const glm::vec3& at) {
-    if (now.phase != body::MeleePhase::Release ||
-        (before.phase == body::MeleePhase::Release && before.action == now.action))
+    // A short release can lie entirely between two frames. A cancelled windup
+    // also reaches recovery, but has made no release progress.
+    const auto released = [](const body::MeleeState& state) {
+        return state.phase == body::MeleePhase::Release ||
+               (state.phase == body::MeleePhase::Recovery && state.progress != 0);
+    };
+    const char* cue = ActionCue(now.variant);
+    if (!cue || !released(now) ||
+        (released(before) && before.action == now.action && before.start == now.start))
         return {};
     const bool heavy = now.variant != body::Strike::Light;
-    return {Once(Named(heavy ? "melee_swing_heavy" : "melee_swing_light", at, heavy ? 1.0f : 0.6f),
+    return {Once(Named(cue, at, heavy ? 1.0f : 0.6f),
                  Id(kSwingSalt, BodyKeyId(kSwingSalt, who), now.action, now.start))};
 }
 
 WorldSound PropHandsSound(const world::PropHandsReport& report, std::uint64_t serial) {
-    using enum world::PropHandling;
-    const auto id = Id(kPropHandsSalt, report.id, serial);
-    const glm::vec3 at(report.center);
-    switch (report.what) {
-        case PickedUp:
-        case DragStarted:
-            return Once(Named("item_pick_up", at, 0.5f), id);
-        case Thrown:
-            return Once(
-                Named("item_throw", at, std::clamp(report.speed_mps / kFullThrowMps, 0.1f, 1.0f)),
-                id);
-        case SetDown:
-        case DragStopped:
-            break;
-    }
-    return Once(Named("item_put_down", at, 0.5f), id);
+    const char* cue = ActionCue(report.what);
+    if (!cue)
+        return {};
+    const float strength = report.what == PropHandling::Thrown
+                               ? std::clamp(report.speed_mps / kFullThrowMps, 0.1f, 1.0f)
+                               : 0.5f;
+    return Once(Named(cue, glm::vec3(report.center), strength),
+                Id(kPropHandsSalt, report.id, serial));
 }
 
 std::vector<WorldSound> ImpactSounds(const body::BodyImpact& impact,
@@ -140,35 +211,25 @@ std::vector<WorldSound> ImpactSounds(const body::BodyImpact& impact,
                                id(kHitWeaponSalt)));
         return out;
     }
-    std::string_view event;
-    switch (impact.defense) {
-        case body::Defense::Open:
-            // A shield in the way without a raised guard still takes the blow.
-            event = impact.contact.layer == body::ContactLayer::Hurt ? "melee_hit" : "melee_block";
-            break;
-        case body::Defense::Parry:
-            event = "melee_parry";
-            break;
-        case body::Defense::Perfect:
-            event = "melee_parry_perfect";
-            break;
-        case body::Defense::Block:
-            event = "melee_block";
-            break;
-        case body::Defense::Broken:
-            event = "melee_guard_break";
-            break;
-    }
+    // Even without a raised guard, a shield in the way takes the blow.
+    const auto defense =
+        impact.defense == Defense::Open && impact.contact.layer != body::ContactLayer::Hurt
+            ? Defense::Block
+            : impact.defense;
+    const char* event = ActionCue(defense);
+    if (!event)
+        return {};
     std::vector<WorldSound> out{Once(Named(event, at, force), id(kHitSalt))};
     // Weapon on shield or weapon rings; a body does not.
-    if (event != "melee_hit" && !materials.weapon.empty())
+    if (defense != Defense::Open && !materials.weapon.empty())
         out.push_back(Once(Surface({materials.weapon, 0.0f}, SurfaceContact::Impact, at, force),
                            id(kHitWeaponSalt)));
     return out;
 }
 
 WorldSound EquipSound(const EquipChange& change) {
-    return Once(Named(change.on ? "item_equip" : "item_unequip", change.position, 0.5f),
+    const auto act = change.on ? SessionActionKind::Equip : SessionActionKind::StowInPack;
+    return Once(Named(ActionCue(act), change.position, 0.5f),
                 Id(kEquipSalt, change.owner, change.tick, change.slot, change.on));
 }
 

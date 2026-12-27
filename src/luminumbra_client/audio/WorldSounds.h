@@ -55,6 +55,7 @@ struct WorldSound {
 struct GroundSurface {
     std::string_view material; // See GroundMaterialId.
     float wetness = 0.0f;
+    bool structure = false;
 };
 
 // Names nothing could play for. Each name is reported once.
@@ -99,7 +100,8 @@ bool SendWorldSound(SoundMixer* sounds,
 // Wading replaces the ground. `at` is the contact in metres.
 [[nodiscard]] std::vector<WorldSound> BodyEventSounds(const luminumbra::body::BodySoundEvent& event,
                                                       const GroundSurface& ground,
-                                                      const glm::vec3& at);
+                                                      const glm::vec3& at,
+                                                      float load_kg = 0.0f);
 // A correction took the event back.
 void RejectBodyEvent(SoundMixer& sounds, const luminumbra::body::BodySoundId& id);
 
@@ -125,6 +127,31 @@ struct WeatherHeard {
     glm::vec2 wind_mps{0.0f};
     float precipitation = 0.0f;
     bool snow = false;
+    float storm = 0.0f;
+};
+
+// One intact solid in world metres. Bounds are those of the stamped collision, even
+// when a kit changes the material or the renderer switches detail.
+struct StructureSurface {
+    std::uint64_t key = 0;
+    glm::vec3 low{}, high{};
+    std::string material;
+};
+
+// A supporting top for a foot, or any face for a weapon or prop.
+[[nodiscard]] const StructureSurface*
+StructureAt(std::span<const StructureSurface> surfaces, const glm::vec3& at, bool floor);
+
+class StructureSounds {
+public:
+    [[nodiscard]] std::vector<WorldSound> Wind(std::span<const StructureSurface> surfaces,
+                                               const glm::vec3& listener,
+                                               const WeatherHeard& weather,
+                                               std::uint64_t tick);
+    [[nodiscard]] static WorldSound Load(const WorldSound& contact);
+
+private:
+    std::map<std::uint64_t, std::uint64_t> m_next;
 };
 
 struct ListenerPlace {
@@ -184,6 +211,7 @@ struct FireSource {
     float moisture = 0.0f;
     float embers = 0.0f;
     float heat = 0.0f; // Of the flame, or of an object that has not caught yet.
+    float wind_mps = 0.0f; // At the fire, independent of shelter around the listener.
 };
 
 // Follows objects that can burn. An object first seen burning is heard burning,
@@ -271,6 +299,7 @@ private:
         float rest_s = 0.0f;
         AnimalDoing doing = AnimalDoing::Quiet;
         bool walking = false;
+        bool flying = false;
     };
     std::map<std::uint64_t, Seen> m_seen;
 };
@@ -320,9 +349,11 @@ struct WorldSoundState {
     BodyMotionSounds motion;
     ShelterGlide shelter;
     FireSounds fire;
+    StructureSounds structures;
     AnimalSounds animals;
     ColonySounds colonies;
     WeatherHeard weather;
+    bool danger = false;
     std::optional<TreeHeard> tree;
     std::optional<glm::vec3> shore;
     // Fires that are not burning objects of the registry, such as a camp fire. Hand in

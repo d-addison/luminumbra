@@ -461,9 +461,7 @@ std::vector<Audio::AnimalHeard> AnimalsHeard(const entt::registry& registry,
                 transform.scale.y * (look ? look->centre_height * look->scale.y : kUnmodelledHipM)};
         // Wings only while it is in the air: a flyer on the ground walks and hops like the rest.
         const auto* flight = registry.try_get<C::CreatureFlightComponent>(entity);
-        if (look && look->flies && (!flight || C::CreatureIsAirborne(flight)))
-            animal.movement = Movement::Wings;
-        else if (look && look->can_fly && C::CreatureIsAirborne(flight))
+        if (C::CreatureIsAirborne(flight) || (!flight && look && look->flies))
             animal.movement = Movement::Wings;
         else if (motion && look && !look->feet.empty())
             animal.movement = Movement::DrawnFeet;

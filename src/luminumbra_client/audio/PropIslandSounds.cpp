@@ -48,7 +48,9 @@ std::vector<WorldSound> PropIslandSounds::Step(const Systems::PropScene& scene,
                                                const Systems::PropStep& step,
                                                const glm::vec3& origin,
                                                const PropSpeeds& before,
-                                               const PropSpeeds& after) {
+                                               const PropSpeeds& after,
+                                               const PropGround& ground,
+                                               std::uint64_t island) {
     m_drags.clear();
     std::vector<WorldSound> out;
     std::set<std::uint64_t> heard; // One hit and one drag for each pair, however many points touch.
@@ -67,31 +69,67 @@ std::vector<WorldSound> PropIslandSounds::Step(const Systems::PropScene& scene,
         const glm::vec3 is = closing(after, a, b);
         // What the contact took away. A prop falling past another loses nothing.
         const float hit = glm::length(was - is);
-        const std::string first = MaterialOf(scene, a, contact.first_solid);
-        const std::string second = MaterialOf(scene, b, contact.second_solid);
         const auto pair = [&](std::uint64_t salt) {
-            return Id(salt, contact.first, contact.second);
+            // Step ticks are local to an island. Distinguish a later throw of the same
+            // object and two obstacles that both have the fixed body's zero ID.
+            return Id(salt,
+                      island,
+                      contact.first,
+                      contact.second,
+                      a ? 0 : contact.first_solid,
+                      b ? 0 : contact.second_solid);
         };
-        if (contact.onset && hit > kQuietestHitMps && heard.insert(pair(kPropHitSalt)).second) {
+        // At a rolling contact the rim cancels the travel of the centre. Blend
+        // continuously into a lower, softer version of the same material voice.
+        const auto rim = [&](const Systems::PropBody* prop) {
+            if (!prop)
+                return glm::vec3(0.0f);
+            const auto [x, y, z] = prop->position;
+            const auto [sx, sy, sz] = prop->spin;
+            return glm::cross(glm::vec3(sx, sy, sz), Metres(contact.point_mm) - glm::vec3(x, y, z));
+        };
+        const auto relative = is + rim(a) - rim(b);
+        const float slip = std::hypot(relative.x, relative.z);
+        const float drag = std::max(std::hypot(is.x, is.z), slip);
+        const bool strikes =
+            contact.onset && hit > kQuietestHitMps && heard.insert(pair(kPropHitSalt)).second;
+        const bool slides = !contact.onset && std::abs(contact.normal_y_milli) > 500 &&
+                            drag > kQuietestDragMps && m_drags.size() < kMaxDrags &&
+                            heard.insert(pair(kPropDragSalt)).second;
+        if (!strikes && !slides)
+            continue;
+
+        const auto floor = ground ? ground(at) : GroundSurface{};
+        const auto material = [&](const Systems::PropBody* prop, std::uint32_t solid) {
+            if (!prop && solid == 0 && !floor.material.empty())
+                return std::string(floor.material);
+            return MaterialOf(scene, prop, solid);
+        };
+        const auto first = material(a, contact.first_solid);
+        const auto second = material(b, contact.second_solid);
+        const float wet = Unit(floor.wetness);
+        if (strikes) {
             const float force = hit / kFullHitMps * Weight(a, b);
-            auto sound = Surface({first, 0.0f}, SurfaceContact::Impact, at, force);
+            auto sound = Surface({first, wet}, SurfaceContact::Impact, at, force);
             sound.event_id = Id(pair(kPropHitSalt), step.tick);
             out.push_back(sound);
             if (second != first) {
-                sound = Surface({second, 0.0f}, SurfaceContact::Impact, at, force);
+                sound = Surface({second, wet}, SurfaceContact::Impact, at, force);
                 sound.event_id = Id(pair(kPropHitSalt), step.tick, 1);
                 out.push_back(sound);
             }
+            if (floor.structure && ((!a && !contact.first_solid) || (!b && !contact.second_solid)))
+                out.push_back(StructureSounds::Load(sound));
+        } else {
+            auto sound = Surface({a ? first : second, wet},
+                                 SurfaceContact::Scrape,
+                                 at,
+                                 drag / kFullDragMps * Weight(a, b));
+            const float rolling = 1.0f - slip / drag;
+            sound.state.pitch *= 1.0f - 0.4f * rolling;
+            sound.state.gain_db -= 6.0f * rolling;
+            m_drags.push_back(Lasting(std::move(sound), pair(kPropDragSalt)));
         }
-        // Dragging is along a support that carries the prop.
-        const float drag = std::hypot(is.x, is.z);
-        if (!contact.onset && std::abs(contact.normal_y_milli) > 500 && drag > kQuietestDragMps &&
-            m_drags.size() < kMaxDrags && heard.insert(pair(kPropDragSalt)).second)
-            m_drags.push_back(Lasting(Surface({a ? first : second, 0.0f},
-                                              SurfaceContact::Scrape,
-                                              at,
-                                              drag / kFullDragMps * Weight(a, b)),
-                                      pair(kPropDragSalt)));
     }
     return out;
 }

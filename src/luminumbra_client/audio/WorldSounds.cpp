@@ -1,5 +1,6 @@
 #include "audio/WorldSounds.h"
 
+#include "audio/BodyActionSounds.h"
 #include "audio/WorldSoundDetail.h"
 #include "luminumbra_common/body/BodySoundEvents.h"
 #include "luminumbra_common/body/Buoyancy.h"
@@ -25,6 +26,8 @@ enum Bed : std::uint64_t {
     kShore = kLeaves + 2,
 };
 
+constexpr std::uint64_t kWindStrainSalt = 0x77;
+constexpr std::uint64_t kLoadStrainSalt = 0x6a;
 constexpr std::uint64_t kStrikeSalt = 0x53;
 constexpr std::uint64_t kCueSalt = 0x43;
 constexpr std::uint64_t kThunderSalt = 0x54;
@@ -203,25 +206,32 @@ bool HasEvents(const SoundMixer* sounds, std::initializer_list<std::string_view>
 
 std::vector<WorldSound> BodyEventSounds(const body::BodySoundEvent& event,
                                         const GroundSurface& ground,
-                                        const glm::vec3& at) {
+                                        const glm::vec3& at,
+                                        float load_kg) {
     std::vector<WorldSound> out;
     const bool strikes = event.id.kind == body::BodySoundKind::Footstep ||
                          event.id.kind == body::BodySoundKind::Land;
     const bool wade = event.medium == static_cast<std::uint8_t>(body::SurfaceMode::Wade);
-    const float intensity = StrikeIntensity(event);
+    const float weight = strikes ? Unit(load_kg / 30.0f) : 0.0f;
+    const float intensity = Unit(StrikeIntensity(event) * (1.0f + 0.5f * weight));
     if (strikes && !wade) {
         out.push_back(Surface(ground, SurfaceContact::Footstep, at, intensity));
         out.back().event_id = BodyId(kStrikeSalt, event.id);
+        out.back().state.pitch *= 1.0f - weight * 0.12f;
+        if (event.id.kind == body::BodySoundKind::Footstep)
+            out.back().state.gain_db -= 3.0f * std::min<unsigned>(event.posture, 2);
     }
     if (std::string cue(body::BodySoundCue(event)); !cue.empty()) {
         std::replace(cue.begin(), cue.end(), '.', '_'); // Event names have no dots.
         out.push_back(Named(cue, at, intensity, wade ? 1.0f : ground.wetness));
         out.back().event_id = BodyId(kCueSalt, event.id);
+        out.back().state.gain_db += weight * 4.0f;
     }
     return out;
 }
 
 void RejectBodyEvent(SoundMixer& sounds, const body::BodySoundId& id) {
+    sounds.Reject(Id(kLoadStrainSalt, BodyId(kStrikeSalt, id)));
     sounds.Reject(BodyId(kStrikeSalt, id));
     sounds.Reject(BodyId(kCueSalt, id));
 }
@@ -249,13 +259,102 @@ std::vector<WorldSound> BodyMotionSounds::Frame(const body::BodyState& state,
                     BodyKeyId(kAirSalt, state.key)));
     }
     const auto who = BodyKeyId(kBreathSalt, state.key);
-    if (state.stamina > 0)
+    if (state.stamina > 0 || state.fatigue > 0)
         m_uses_stamina.insert(who);
     const float left = static_cast<float>(state.stamina) / kFullStamina;
-    if (m_uses_stamina.contains(who) && left < kTiredBelow &&
+    const float effort = Unit(1.0f - left / kTiredBelow + state.fatigue / kFullStamina);
+    if (m_uses_stamina.contains(who) && effort > 0.0f &&
         state.medium != static_cast<std::uint8_t>(body::SurfaceMode::Swim)) {
-        out.push_back(Lasting(Named("body_breath", at, 1.0f - left / kTiredBelow), who));
+        auto breath = Named("body_breath", at, effort);
+        breath.state.pitch = 0.85f + 0.25f * effort;
+        breath.state.gain_db = -12.0f * (1.0f - effort);
+        out.push_back(Lasting(std::move(breath), who));
     }
+    return out;
+}
+
+const StructureSurface*
+StructureAt(std::span<const StructureSurface> surfaces, const glm::vec3& at, bool floor) {
+    const StructureSurface* best = nullptr;
+    float distance = 0.3f; // Allow for the rounded edge of a stamped voxel.
+    for (const auto& surface : surfaces) {
+        if (surface.material.empty() || !glm::all(glm::greaterThan(surface.high, surface.low)))
+            continue;
+        auto nearest = glm::clamp(at, surface.low, surface.high);
+        if (floor) {
+            if (at.x != nearest.x || at.z != nearest.z)
+                continue;
+            nearest.y = surface.high.y;
+        }
+        const auto gap = glm::distance(at, nearest);
+        if (gap < distance || (gap == distance && best && surface.key < best->key)) {
+            best = &surface;
+            distance = gap;
+        }
+    }
+    return best;
+}
+
+WorldSound StructureSounds::Load(const WorldSound& contact) {
+    auto sound = Named("structure_strain", contact.state.position, 0.0f);
+    sound.state.parameters = contact.state.parameters;
+    sound.state.pitch = contact.state.pitch;
+    sound.state.gain_db = contact.state.gain_db - 3.0f;
+    sound.event_id = Id(kLoadStrainSalt, contact.event_id);
+    return sound;
+}
+
+std::vector<WorldSound> StructureSounds::Wind(std::span<const StructureSurface> surfaces,
+                                              const glm::vec3& listener,
+                                              const WeatherHeard& weather,
+                                              std::uint64_t tick) {
+    // A gust strains the face across the wind. Group adjoining boxes of a piece
+    // and keep only the nearest three pieces. No history survives leaving earshot.
+    constexpr float range = 35.0f;
+    constexpr float breeze = 5.0f;
+    const float wind = glm::length(weather.wind_mps);
+    const float force = Unit((wind - breeze) / (kFullWindMps - breeze));
+    std::vector<std::pair<float, const StructureSurface*>> near;
+    if (force > 0.0f) {
+        for (const auto& surface : surfaces) {
+            if (surface.material.empty() || !glm::all(glm::greaterThan(surface.high, surface.low)))
+                continue;
+            const auto at = glm::clamp(listener, surface.low, surface.high);
+            if (const float distance = glm::distance(listener, at); distance <= range)
+                near.emplace_back(distance, &surface);
+        }
+    }
+    std::stable_sort(near.begin(), near.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first < b.first : a.second->key < b.second->key;
+    });
+    std::map<std::uint64_t, std::uint64_t> next;
+    std::vector<WorldSound> out;
+    for (const auto& [distance, face] : near) {
+        if (next.size() == 3)
+            break;
+        const auto key = face->key;
+        if (next.contains(key))
+            continue;
+        const auto old = m_next.find(key);
+        auto due = old == m_next.end() ? tick : old->second;
+        if (tick >= due) {
+            const auto size = face->high - face->low;
+            const float across =
+                (size.x * std::abs(weather.wind_mps.y) + size.z * std::abs(weather.wind_mps.x)) /
+                wind;
+            const float strength = force * Unit(size.y * across / 4.0f);
+            const auto id = Id(kWindStrainSalt, key, tick);
+            const auto centre = (face->low + face->high) * 0.5f;
+            auto sound = Named("structure_strain", centre, strength, weather.precipitation);
+            sound.event_id = id;
+            sound.state.pitch = 0.8f + 0.4f * Fraction(Id(id, 1));
+            out.push_back(std::move(sound));
+            // At 30 ticks per second, less often in a light wind.
+            due = tick + static_cast<std::uint64_t>((60 + 120 * Fraction(id)) / (0.5f + force));
+        }
+        next.emplace(key, due);
+    }
+    m_next = std::move(next);
     return out;
 }
 
@@ -301,18 +400,21 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
         Seen now = old->second;
         if (dt > 0.0f) {
             now.rest_s = std::max(0.0f, now.rest_s - dt);
-            const float moved = glm::length(
-                glm::vec2(animal.position.x - now.position.x, animal.position.z - now.position.z));
-            now.position = animal.position;
-            if (moved > kTeleportM) {
+            const bool wings = animal.movement == AnimalMovement::Wings;
+            const auto delta = animal.position - now.position;
+            const float moved = wings ? glm::length(delta) : std::hypot(delta.x, delta.z);
+            if (wings != now.flying || moved > kTeleportM) {
+                now.phase = 0.0f;
                 now.speed_mps = 0.0f;
                 now.walking = false;
-            } else {
+            }
+            now.flying = wings;
+            now.position = animal.position;
+            if (moved <= kTeleportM) {
                 now.speed_mps +=
                     (moved / dt - now.speed_mps) * (1.0f - std::exp(-dt / kSpeedSmoothingS));
                 now.walking = now.speed_mps > (now.walking ? kWalkUntilMps : kWalkFromMps);
                 if (now.walking && animal.movement != AnimalMovement::DrawnFeet) {
-                    const bool wings = animal.movement == AnimalMovement::Wings;
                     now.phase +=
                         moved /
                         (wings ? kWingbeatM : AnimalStepLength(animal.hip_height_m, now.speed_mps));
@@ -321,7 +423,7 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
                         if (distance <= kStepRangeM) {
                             if (wings)
                                 frame.sounds.push_back(
-                                    Named("creature_wingbeat", animal.position, 0.5f));
+                                    Named(ActionCue(animal.movement), animal.position, 0.5f));
                             else
                                 frame.steps.push_back(animal.position);
                         }
@@ -340,15 +442,15 @@ AnimalSounds::Frame(std::span<const AnimalHeard> animals, const glm::vec3& liste
                             "_call";
                     break;
                 case AnimalDoing::Eating:
-                    event = "creature_feed";
+                    event = ActionCue(animal.doing);
                     range = kEatRangeM;
                     break;
                 case AnimalDoing::Drinking:
-                    event = "creature_drink";
+                    event = ActionCue(animal.doing);
                     range = kEatRangeM;
                     break;
                 case AnimalDoing::Sleeping:
-                    event = "creature_sleep";
+                    event = ActionCue(animal.doing);
                     range = kSleepRangeM;
                     break;
                 case AnimalDoing::Quiet:
@@ -571,7 +673,9 @@ std::vector<WorldSound> FireSounds::Frame(std::span<const FireSource> sources,
                                         strength,
                                         std::max(source->moisture, precipitation)),
                                   Id(kFireSalt, source->key, half)));
-            out.back().state.gain_db = kHalfDb;
+            const float wind = Unit(source->wind_mps / kFullWindMps);
+            out.back().state.gain_db = kHalfDb + 2.0f * wind * strength;
+            out.back().state.pitch = 1.0f + 0.12f * wind;
         }
     }
     Crackle(lit, dt, out);

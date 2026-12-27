@@ -23,6 +23,8 @@ struct WildPlace {
     bool underground = false;
     float sun_height = 1.0f; // Sine of the sun's elevation, negative after dark.
     WeatherHeard weather{};
+    float season = 0.0f; // -1 in winter, +1 in summer.
+    bool danger = false;
     // Somewhere to live near the listener.
     std::optional<glm::vec3> tree{};
     std::optional<glm::vec3> shore{};

@@ -22,6 +22,7 @@ namespace Luminumbra::Client::AudioModel {
 struct SoundscapeState {
     double seconds = 0;
     std::uint64_t attempt = 0;
+    float activity = 1.0f;
     std::map<std::string, std::vector<std::string>> recent;
 };
 
