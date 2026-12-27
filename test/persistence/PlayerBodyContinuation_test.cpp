@@ -3,6 +3,7 @@
 #include "../support/IndexedSaveFixture.h"
 #include "../support/PersistenceFileOps.h"
 
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/GroundActions.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/body/TraversalAction.h"
@@ -97,7 +98,7 @@ std::shared_ptr<ContinuationPlan> Plan(Course course, bool peer = false) {
         plan->avatars.push_back(kPeer);
     plan->profile = course == Course::Aim ? aim_fixture::Profile(rig) : Compile(rig, course);
     plan->item_digest = Sha256Hex("marker/grip0/2000/80000000");
-    plan->module_digest = Sha256Hex("biped/1");
+    plan->module_digest = Sha256Hex(kBipedMovementPolicy);
     plan->policy_epoch = 1;
     Check(CompileShapeSet(rig, 0, plan->standing) == SweepFault::None, "shape");
     plan->geometry.push_back(aim_fixture::Box(1, {0, -500, 0}, {10000, 500, 10000}));
@@ -738,8 +739,12 @@ TEST(PlayerBodyContinuation, Refusal) {
     EXPECT_EQ(original, HashRegistry(live->BodyRoster()));
     EXPECT_EQ(world, SessionWorldSubHashes(*live));
     EXPECT_EQ(controls, live->BodyRoster().Find(kLocal)->ledger.pending_commands());
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         auto different = std::make_shared<ContinuationPlan>(*plan);
+        // A save made while the body obeyed the earlier movement rules, which a
+        // crouching or crawling body would carry on at its old speed.
+        if (i == 5)
+            different->module_digest = Sha256Hex("biped/1");
         if (i == 0)
             ++different->player.generation;
         if (i == 1)

@@ -3,6 +3,8 @@
 // Which clip a character shows for how its body moves, and how fast it plays. Pure: no files,
 // no scene. The clip names are the ones a character model publishes.
 
+#include "luminumbra_common/body/BipedGaits.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -50,8 +52,8 @@ struct MoveSpeeds {
     float walk = 1.25f;
     float jog = 3.6f;
     float run = 6.0f;
-    float crouch = 1.8f; // the crouch_walk clip
-    float crawl = 0.9f;
+    float crouch = static_cast<float>(luminumbra::body::kBalancedSpeedsMmS[2]) / 1000.0f;
+    float crawl = static_cast<float>(luminumbra::body::kBalancedSpeedsMmS[3]) / 1000.0f;
 };
 
 // The speed a locomotion clip was authored at, 0 for any other move.

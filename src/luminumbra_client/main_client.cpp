@@ -41,6 +41,7 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "app/LocalBodySession.h"
 #include "app/MenuScreens.h"
 #include "app/PlayerChoices.h"
+#include "app/PlayerStandIns.h"
 #include "app/PlayerVerbs.h"
 #include "app/ProcgenPalettes.h"
 #include "app/PropSounds.h"
@@ -142,9 +143,11 @@ __declspec(dllexport) extern const int AmdPowerXpressRequestHighPerformance = 1;
 #include "luminumbra_common/world/GameSession.h"
 #include "luminumbra_common/world/KnobLayer.h" //  semantic-knob layer + startup invariant
 #include "luminumbra_common/world/LooseProps.h"
+#include "luminumbra_common/world/Residents.h"
 #include "luminumbra_common/world/RockSites.h"
 #include "luminumbra_common/world/ScriptPackages.h"
 #include "luminumbra_common/world/TerrainPresetLoader.h"
+#include "luminumbra_server/SessionScratch.h"
 #include "nlohmann/json.hpp"
 #include "platform/PlatformSession.h"
 #include "player/BindingRules.h"
@@ -5700,8 +5703,29 @@ int main(int argc, char* argv[]) {
         host.OnFocus(inputCallbackBindings.window_focused);
         host.ApplyKeyBindings(g_systemConfig); // user.controls.* (rebindable)
     };
+    // The local scene survives visits. Each scene owns its own interpolated figures.
+    Luminumbra::Server::SessionScratch resident_files;
+    Luminumbra::Client::App::PlayerStandIns local_residents, visited_residents;
+    for (auto* figures : {&local_residents, &visited_residents}) {
+        std::string error;
+        if (!figures->Prepare(resident_files.path, error))
+            LUMINUMBRA_CORE_WARN("Resident stand-in unavailable: {}", error);
+    }
+    auto resident_revision = gameSession->WorldRevision();
     // The body that the player's own race draws for itself, in its own world and in a visited one.
     const auto present_own_body = [&](float seconds) {
+        if (!gameSession.visiting() && resident_revision != gameSession->WorldRevision()) {
+            local_residents.Forget();
+            resident_revision = gameSession->WorldRevision();
+        }
+        auto& residents = gameSession.visiting() ? visited_residents : local_residents;
+        residents.UpdateResidents(
+            gameSession.scene(),
+            gameSession->PlacedResidents(),
+            gameSession->GetSimulationTickCount(),
+            seconds,
+            static_cast<float>(gameSession->GetSimulationClock().fixed_dt()),
+            [&](std::string_view pack) { return g_app.hud.game->characters.FindResident(pack); });
         if (!g_localPlayer)
             return;
         const auto* physics = gameSession->GetPhysicsSystem();
@@ -6333,6 +6357,7 @@ int main(int argc, char* argv[]) {
         g_app.hud.game->playerRace.Grant({});
         together->DropBody();
         together->others.Forget();
+        visited_residents.Forget();
         g_app.propDraws.Clear();
         prop_sounds.Attach(nullptr);
         trace_events = {};

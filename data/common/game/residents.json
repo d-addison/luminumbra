@@ -1,0 +1,25 @@
+{
+  "schema": "luminumbra.residents.v1",
+  "place": "first_village",
+  "spawn_offset_m": { "x": 0, "z": 6 },
+  "residents": [
+    {
+      "id": 1,
+      "pack": "villager_a",
+      "home_mm": { "x": -1100, "z": 0 },
+      "yaw_degrees": 0,
+      "idle_ticks": 45,
+      "walk_ticks": 72,
+      "speed_mm_s": 1250
+    },
+    {
+      "id": 2,
+      "pack": "villager_b",
+      "home_mm": { "x": 1100, "z": 0 },
+      "yaw_degrees": 0,
+      "idle_ticks": 78,
+      "walk_ticks": 90,
+      "speed_mm_s": 1250
+    }
+  ]
+}

@@ -307,7 +307,7 @@ BodyClearance CheckClearance(const BodyEntry& entry, std::span<const SweepCandid
     for (const auto& candidate : scene) {
         SweepFault fault{};
         const auto gap = Separation(entry.shapes, pose, {&candidate, 1}, 0, fault);
-        if (fault != SweepFault::None || gap < -kDistanceSlackMm - kContactGapMm)
+        if (fault != SweepFault::None || gap < kObstructedGapMm)
             return BodyClearance::Blocked;
         if (state.support.kind != SupportKind::None &&
             TargetDigest(candidate.target) == state.support.support_id) {

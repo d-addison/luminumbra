@@ -436,9 +436,12 @@ stamina and fatigue. The optional `stamina` and `injury` features contribute
 only when authority enables them. The fixture rig has a 1.2 m stride. The
 shipped rig has 3.6 m, a full cycle of two steps at walking speed. Each preset
 scales the stride for its gaits and shortens it at lower speed, so Balanced
-walks at 2 steps per second and sprints at 3. Crouched it covers 1.2 m per
-cycle and prone 0.9 m, as the authored clips do, at 2.3 and 1.3 steps per
-second. The fixture uses a 65% injured stride and a dead zone of 1/32 of full
+walks at 2 steps per second and sprints at 3. At full speed each two-contact cycle
+covers twice the preset speed divided by the contact rate. Balanced crouch walk keeps
+140 contacts per minute and crawl keeps 80, which is 1.2 m and 0.9 m per cycle on the
+default rig, as the authored clips do. Agile and Milsim keep 90 and 45 contacts per
+minute. Footsteps follow half turns of the phase from actual supported travel. A blocked
+body takes no steps. The fixture uses a 65% injured stride and a dead zone of 1/32 of full
 travel. The step hooks stage the slice and clearance shapes until the entire roster can publish.
 
 The V1 stance edge has no direction payload. A second press reverses a

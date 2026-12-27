@@ -111,7 +111,10 @@ public:
         return m_figures.size();
     }
     [[nodiscard]] const CharacterFigure* Find(std::string_view race, CharacterRole role) const;
-    // The first installed selectable race, or empty when unnamed visitors keep the box.
+    // Residents name one installed directory and require its own villager role.
+    [[nodiscard]] const CharacterFigure* FindResident(std::string_view pack) const;
+    // The first installed selectable race of a player or visitor pack, or empty when unnamed
+    // visitors keep the box.
     [[nodiscard]] std::string FirstRace() const {
         return m_first_selectable;
     }
@@ -139,6 +142,7 @@ public:
 
 private:
     struct Entry {
+        std::string pack;
         std::string race;
         CharacterRole role;
         std::unique_ptr<CharacterFigure> figure;

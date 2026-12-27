@@ -330,9 +330,15 @@ stand-ins and the own view has no body.
 }
 ```
 
-- A role is `player`, `visitor` or `villager`. A missing role uses the next one
-  (visitor: visitor, player, villager). `kit` is the manifest of a published
-  body kit; `albedo`, `normal` and `orm` are textures as described under
+- A role is `player`, `visitor` or `villager`. Player and visitor can substitute for one
+  another. Only one pack per race may supply these roles. A villager-only pack never
+  supplies a player. The player menu draws its choices from selectable races in `races.json`.
+- A resident uses the exact pack folder named in `data/common/game/residents.json` and its
+  `villager` role, with idle and walk clips. Install the village pair under `villager_a`
+  and `villager_b`. They can share a race and have independent meshes and textures. Missing
+  art leaves the standing box figure in place. Pack installation has no simulation effect.
+- `kit` is the manifest of a published body kit. The `albedo`, `normal` and `orm`
+  files are textures as described under
   [Textures of moving models](#textures-of-moving-models). All paths stay inside the pack.
 - The kit needs an `idle` clip. It picks `walk`, `jog`, `run`, `crouch`,
   `crouch_walk`, `crawl`, `grip` and `wall_pull` by speed and stance, and a
@@ -344,7 +350,8 @@ stand-ins and the own view has no body.
   without a speed, and `tools/check_model_pack.py` reports it. The clip plays at
   ground speed / its authored speed, so its feet stay put on the ground at any speed (the
   rate is held between 0.1 and 2.5). They are the speeds of the clips, not the body's top
-  speeds, which the simulation owns (`speeds_mm_s` in `RaceBodies.h`, or a race's own in
+  speeds, which the simulation owns (`kBalancedSpeedsMmS` in `BipedGaits.h`, or a race's own
+  `speeds_mm_s` in
   `races.json`). At its top speed the body plays each clip at this rate:
 
   | Clip | Authored, Lowhead / Dipsnout (m/s) | Body's top speed (m/s) | Rate |
@@ -352,7 +359,7 @@ stand-ins and the own view has no body.
   | `walk` | 1.25 / 1.25 | none of its own, shown below 2 | |
   | `jog` | 3.62 / 3.6 | 3.6 | 1.0 |
   | `run` | 6.04 / 6.0 | 6.0 | 1.0 |
-  | `crouch_walk` | 1.42 / 1.4 | 1.4 | 1.0 |
+  | `crouch_walk` | 1.42 / 1.4 | 1.4 | 0.99 / 1.0 |
   | `crawl` | 0.6 / 0.6 | 0.6 | 1.0 |
 
   `tools/assets/character_kit.py` copies

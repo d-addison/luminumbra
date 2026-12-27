@@ -28,6 +28,7 @@
 #include "GrownTrunks.h"
 #include "HunterAttacks.h"
 #include "MarchingCubes.h"
+#include "Residents.h"
 #include "StormReloadAccess.h"
 #include "SurfaceWorkBudget.h"
 #include "TerrainCollision.h"
@@ -308,6 +309,7 @@ void RemoveCreatureAvatar(Luminumbra::world::GameSession& session,
 // Skip body-owned entities throughout the legacy bridge. The avatar pool
 // still steps once even if every physics creature belongs to the roster.
 bool StepCreatureAvatars(entt::registry& registry,
+                         std::span<const Luminumbra::world::Resident> residents,
                          Luminumbra::Systems::PhysicsSystem& physics,
                          const luminumbra::ai::CreatureTickAdmission* admission,
                          std::span<const Luminumbra::world::GameSession::BodyParticipant> roster,
@@ -362,8 +364,13 @@ bool StepCreatureAvatars(entt::registry& registry,
             continue;
         }
         const auto& motor = view.get<Comp::CreaturePhysicsComponent>(entity);
-        view.get<Comp::TransformComponent>(entity).position =
-            physics.get_avatar_position(motor.avatar_index);
+        auto& position = view.get<Comp::TransformComponent>(entity).position;
+        const auto proposed = physics.get_avatar_position(motor.avatar_index);
+        if (Luminumbra::world::Residents::Blocks(residents, position, proposed)) {
+            physics.set_avatar_frozen(motor.avatar_index, true, position);
+            continue;
+        }
+        position = proposed;
         registry.patch<Comp::TransformComponent>(entity);
     }
     return true;
@@ -4080,7 +4087,7 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
             if (!has_creatures)
                 return;
             std::function<void(entt::entity, const Vec3&)> move;
-            if (persistent_creatures) {
+            if (persistent_creatures || !PlacedResidents().empty()) {
                 move = [this, &counts](entt::entity entity, const Vec3& proposed) {
                     MoveCreature(entity, proposed, counts);
                 };
@@ -4140,6 +4147,12 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
             // Resolve mating after movement with the same world seed and tick.
             if (!has_creatures)
                 return;
+            // A newborn never starts inside a resident, where nothing could move it free.
+            const auto people = PlacedResidents();
+            const std::function<bool(const Vec3&)> birth_blocked =
+                people.empty() ? std::function<bool(const Vec3&)>{} : [people](const Vec3& at) {
+                    return Residents::Blocks(people, at, at);
+                };
             const auto repro =
                 luminumbra::ai::RunMatingResolveOnTick(m_registry,
                                                        current_tick,
@@ -4148,7 +4161,8 @@ void GameSession::RunCreatureStages(std::uint64_t current_tick,
                                                        m_speciesTable.get(),
                                                        creature_admission,
                                                        CreatureRegionLedger(persistent_creatures),
-                                                       CreatureDistantPolicy(persistent_creatures));
+                                                       CreatureDistantPolicy(persistent_creatures),
+                                                       birth_blocked);
             if (repro.born > 0) {
                 LUMINUMBRA_CORE_INFO(
                     ": {} offspring born (sexual) at tick {}", repro.born, current_tick);
@@ -7455,6 +7469,7 @@ void GameSession::StepCreaturePhysicsAvatars(
         return;
     }
     if (StepCreatureAvatars(m_registry,
+                            PlacedResidents(),
                             *m_physicsSystem,
                             admission,
                             m_bodyParticipants,
@@ -7539,6 +7554,10 @@ bool GameSession::AdmitBodySpawnAt(body::ContinuationPlan plan,
             return false;
         }
     }
+    if (Residents::OverlapsBody(PlacedResidents(), stand, plan.standing)) {
+        error = body::kBlockedClearance;
+        return false;
+    }
     auto box = body::PathBoxOf(stand, plan.standing, kSpawnMarginMm);
     box.max_mm[1] += kLiftSteps * kLiftStepMm;
     body::CandidateSet scene;
@@ -7611,6 +7630,15 @@ bool GameSession::CheckRestoredBodies(std::string& error) {
         if (!body::CheckBodyScene(*plan, m_bodyRoster, state.key, scene.view(), error)) {
             return false;
         }
+        // The scene check already proved support. Residents can only obstruct a saved body.
+        if (!PlacedResidents().empty()) {
+            scene.count = 0;
+            if (Residents::Gather(PlacedResidents(), box, scene, work) != body::SweepFault::None ||
+                body::CheckClearance(entry, scene.view()) == body::BodyClearance::Blocked) {
+                error = body::kBlockedClearance;
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -7679,7 +7707,11 @@ GameSession::ForecastBody(const body::BodyKey& key, std::span<const body::BodyIn
             body::GatherBox around;
             around.min = MillimetresToMetres(box.min_mm);
             around.max = MillimetresToMetres(box.max_mm);
-            return Systems::gather_sweep_candidates(*m_physicsSystem, lease, around, set, budget);
+            const auto fault =
+                Systems::gather_sweep_candidates(*m_physicsSystem, lease, around, set, budget);
+            return fault == body::SweepFault::None
+                       ? Residents::Gather(PlacedResidents(), box, set, budget)
+                       : fault;
         };
     // The modules check that water was read for the tick they step.
     auto medium = *BodyMediumView();
@@ -7836,7 +7868,11 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
             body::GatherBox gather;
             gather.min = MillimetresToMetres(box.min_mm);
             gather.max = MillimetresToMetres(box.max_mm);
-            return Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+            const auto fault =
+                Systems::gather_sweep_candidates(*m_physicsSystem, lease, gather, set, budget);
+            return fault == body::SweepFault::None
+                       ? Residents::Gather(PlacedResidents(), box, set, budget)
+                       : fault;
         };
     // Biped owners freeze one complete read each. A body whose terrain or water
     // is not readable waits at its last state and does not refuse its neighbours.

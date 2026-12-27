@@ -197,6 +197,13 @@
       "source": "Luminumbra first-party runtime data"
     },
     {
+      "bytes": 518,
+      "license": "MIT",
+      "path": "data/common/game/residents.json",
+      "sha256": "1f69f90ebd9911a3594a56b0b7c5c87ab8cc36708edb25609f8379328d26fdfc",
+      "source": "Luminumbra first-party runtime data"
+    },
+    {
       "bytes": 2699,
       "license": "MIT",
       "path": "data/common/game/systems.json",

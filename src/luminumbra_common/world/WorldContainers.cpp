@@ -325,6 +325,36 @@ WorldContainers::BodyOf(const PlacedContainer& placed) const {
     return found == m_catalogue->bodies.end() ? nullptr : &found->second;
 }
 
+std::vector<WorldContainers::SolidBox> WorldContainers::SolidBoxesNear(const glm::vec3& at,
+                                                                       float range) const {
+    std::vector<SolidBox> boxes;
+    if (!m_catalogue)
+        return boxes;
+    // A quarter turn swaps the horizontal halves, so the widest half counts either way.
+    float widest = 0.0f;
+    for (const auto& entry : m_catalogue->bodies)
+        for (const auto half : entry.second.half_mm)
+            widest = std::max(widest, static_cast<float>(half) / 1000.0f);
+    const float reach = range + widest;
+    for (const auto& placed : m_placed) {
+        const glm::vec3 position = placed.Position();
+        if (std::abs(position.x - at.x) > reach || std::abs(position.z - at.z) > reach)
+            continue;
+        const auto* shape = BodyOf(placed);
+        if (!shape)
+            continue;
+        glm::vec3 half(static_cast<float>(shape->half_mm[0]),
+                       static_cast<float>(shape->half_mm[1]),
+                       static_cast<float>(shape->half_mm[2]));
+        half /= 1000.0f;
+        if (placed.quarter_turns % 2)
+            std::swap(half.x, half.z);
+        const glm::vec3 centre = position + glm::vec3(0.0f, half.y, 0.0f);
+        boxes.push_back({centre - half, centre + half});
+    }
+    return boxes;
+}
+
 Containers::OpContext WorldContainers::Context(Containers::ContainerEventStream* events) const {
     return {m_catalogue->tables->items, m_catalogue->tables->definitions, events, m_tick};
 }

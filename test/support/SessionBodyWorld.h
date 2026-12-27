@@ -7,6 +7,7 @@
 
 #include "luminumbra_common/ai/BodyWish.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/core/JobSystem.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
 #include "luminumbra_common/game/BipedRoster.h"
@@ -46,7 +47,7 @@ inline std::shared_ptr<luminumbra::body::ContinuationPlan> SessionBodyPlan() {
     plan->motion = policy->motion;
     plan->policy_epoch = 1;
     plan->item_digest = luminumbra::body::Sha256Hex("none");
-    plan->module_digest = luminumbra::body::Sha256Hex("biped/1");
+    plan->module_digest = luminumbra::body::Sha256Hex(luminumbra::body::kBipedMovementPolicy);
     plan->host_checks_scene = true;
     return plan;
 }

@@ -1,13 +1,14 @@
 #pragma once
 
 // The description of an installed character model: which published body kit each role of a race
-// is drawn with, and its textures. It is read from <root>/game-assets/characters/<race>/
+// is drawn with, and its textures. It is read from <root>/game-assets/characters/<pack>/
 // character.json. The models themselves are not part of the game's files; a player who has
 // them installed sees them, anybody else keeps the stand-in figures.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,16 +56,20 @@ struct CharacterRoleFiles {
     std::string hand{kDefaultHandSocket};
 };
 
-// The roles a role may be drawn with, nearest first: a villager looks like a visitor, a visitor
-// like the player.
-[[nodiscard]] constexpr std::array<CharacterRole, 3> FallbackRoles(CharacterRole role) {
+// Player and visitor can stand in for each other. A villager never dresses a player.
+inline constexpr std::array kPlayerRoles{CharacterRole::Player, CharacterRole::Visitor};
+inline constexpr std::array kVisitorRoles{CharacterRole::Visitor, CharacterRole::Player};
+inline constexpr std::array kVillagerRoles{
+    CharacterRole::Villager, CharacterRole::Visitor, CharacterRole::Player};
+
+[[nodiscard]] constexpr std::span<const CharacterRole> FallbackRoles(CharacterRole role) {
     switch (role) {
         case CharacterRole::Visitor:
-            return {CharacterRole::Visitor, CharacterRole::Player, CharacterRole::Villager};
+            return kVisitorRoles;
         case CharacterRole::Villager:
-            return {CharacterRole::Villager, CharacterRole::Visitor, CharacterRole::Player};
+            return kVillagerRoles;
         default:
-            return {CharacterRole::Player, CharacterRole::Visitor, CharacterRole::Villager};
+            return kPlayerRoles;
     }
 }
 

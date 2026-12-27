@@ -12,11 +12,13 @@
 #include "world/DrinkingPlaces.h"
 #include "world/RegionPopulator.h"
 #include "world/RegionRng.h"
+#include "world/Residents.h"
 #include "world/TerrainSpawn.h"
 #include "world/WildlifeGround.h"
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -92,6 +94,7 @@ void GameSession::PopulateActiveRegions() {
                 const auto* species = m_speciesTable->Find(id);
                 return species && species->predator;
             },
+        .residents = PlacedResidents(),
     };
     auto payload = payloads.begin();
     for (const auto key : activations) {
@@ -164,6 +167,8 @@ bool GameSession::AdmitCreature(entt::entity entity) {
         !m_distantPolicy)
         return false;
     const auto& position = m_registry.get<C::TransformComponent>(entity).position;
+    if (Residents::Blocks(PlacedResidents(), position, position))
+        return false;
     const auto* controller = m_registry.try_get<C::CreatureControllerComponent>(entity);
     if (controller && controller->physics_controlled) {
         const auto* state = m_registry.try_get<C::CreatureLocomotionStateComponent>(entity);
@@ -361,8 +366,11 @@ void GameSession::EnterCoarseSimulation(entt::entity entity) {
 
 void GameSession::AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& admission) {
     luminumbra::ai::CoarseGround may_go;
-    if (m_distantPolicy->Bounds() && m_worldSystem) {
-        may_go = [ground = WildlifeGround(*m_worldSystem, *m_speciesTable, *m_distantPolicy)](
+    const auto people = PlacedResidents();
+    if ((m_distantPolicy->Bounds() || !people.empty()) && m_worldSystem) {
+        may_go = [people,
+                  bounded = m_distantPolicy->Bounds().has_value(),
+                  ground = WildlifeGround(*m_worldSystem, *m_speciesTable, *m_distantPolicy)](
                      std::uint16_t species,
                      std::int64_t from_x,
                      std::int64_t from_z,
@@ -373,6 +381,10 @@ void GameSession::AdvanceCoarseCreatures(luminumbra::ai::CreatureTickAdmission& 
             };
             const float fx = metres(from_x), fz = metres(from_z);
             const float tx = metres(to_x), tz = metres(to_z);
+            if (Residents::Blocks(people, {fx, 0, fz}, {tx, 0, tz}, true))
+                return false;
+            if (!bounded)
+                return true;
             // Nothing steers a distant animal around water, so it does not walk into it.
             return ground.MayWander(species, fx, fz, tx, tz) &&
                    (ground.Dry(tx, tz) || !ground.Dry(fx, fz));
@@ -484,13 +496,29 @@ void GameSession::AdvanceCreatureRegions() {
         auto& state = m_registry.get<C::CreatureCoarseComponent>(entity);
         const bool full = owners.contains(entity);
         if (full && state.tier == C::CreatureTier::Coarse) {
+            const auto distant_at = m_registry.get<C::TransformComponent>(entity).position;
             RestoreFull(m_registry, entity, state);
             RestoreFlightAltitude(entity);
-            // Distant animals walk without collision, so one can arrive inside a trunk.
-            m_registry.patch<C::TransformComponent>(entity, [&](auto& transform) {
-                auto& place = transform.position;
-                place = World::AnimalGroundClearOfSolids(*m_worldSystem, place).value_or(place);
-            });
+            // Distant animals walk without collision, so one can arrive inside a trunk or a
+            // resident. Take the nearest place that is free of both. If a resident holds its
+            // place and none is free, the animal stays distant and asks again on a later tick.
+            // One boxed in by rock only keeps its place.
+            const auto people = PlacedResidents();
+            std::function<bool(const Vec3&)> occupied;
+            if (!people.empty())
+                occupied = [people](const Vec3& at) {
+                    return Residents::Blocks(people, at, at);
+                };
+            const auto clear = World::AnimalPlaceOnPromotion(
+                *m_worldSystem, m_registry.get<C::TransformComponent>(entity).position, occupied);
+            if (!clear) {
+                m_registry.patch<C::TransformComponent>(
+                    entity, [&](auto& transform) { transform.position = distant_at; });
+                state.transition = C::CreatureTransition::None;
+                continue;
+            }
+            m_registry.patch<C::TransformComponent>(
+                entity, [&](auto& transform) { transform.position = *clear; });
             state.tier = C::CreatureTier::Full;
         } else if (!full && state.tier == C::CreatureTier::Full) {
             EnterCoarseSimulation(entity);
@@ -651,6 +679,13 @@ bool GameSession::MoveCreature(entt::entity entity, const Vec3& proposed, Creatu
         proposed.y >= 1048576)
         return false;
     const auto& position = m_registry.get<C::TransformComponent>(entity).position;
+    if (Residents::Blocks(PlacedResidents(), position, proposed))
+        return false;
+    if (!m_registry.all_of<C::CreatureRegionComponent>(entity)) {
+        m_registry.patch<C::TransformComponent>(
+            entity, [&](auto& transform) { transform.position = proposed; });
+        return true;
+    }
     auto& owner = m_registry.get<C::CreatureRegionComponent>(entity);
     const RegionKey from{owner.owner_x, owner.owner_z};
     const auto target = ActiveRegionLedger::region_at(proposed);
@@ -744,7 +779,7 @@ void GameSession::StepCreatureFlight(luminumbra::ai::CreatureTickAdmission* admi
         };
     }
     std::function<bool(entt::entity, const Vec3&)> move;
-    if (persistent) {
+    if (persistent || !PlacedResidents().empty()) {
         move = [this, &counts](entt::entity entity, const Vec3& proposed) {
             return MoveCreature(entity, proposed, counts);
         };

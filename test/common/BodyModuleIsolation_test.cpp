@@ -8,6 +8,7 @@
 // Hand-built candidates only: a flat slab and capsule bodies.
 
 #include "../support/BodyCourse.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyCodec.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
@@ -1037,7 +1038,7 @@ struct TwoBipedWorld {
         plan.avatars = {kBipedB};
         plan.profile = policy->profile;
         plan.item_digest = body::Sha256Hex("none");
-        plan.module_digest = body::Sha256Hex("biped/1");
+        plan.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
         plan.policy_epoch = 1;
         plan.motion = policy->motion;
         plan.standing = policy->stances.sets[0];

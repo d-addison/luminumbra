@@ -183,7 +183,7 @@ bool ParseCharacterPack(std::string_view text,
             if (files.kit.empty())
                 errors.push_back(where + ".kit is missing");
         }
-        if (!parsed.Resolve(CharacterRole::Player))
+        if (!parsed.Resolve(CharacterRole::Villager))
             errors.push_back("a pack needs at least one role with a kit");
     }
     if (errors.size() != before)

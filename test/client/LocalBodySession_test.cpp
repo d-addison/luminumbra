@@ -18,6 +18,7 @@
 #include "game/OwnBody.h"
 #include "game/PlayerRace.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
@@ -27,6 +28,7 @@
 #include "luminumbra_common/game/SessionInput.h"
 #include "luminumbra_common/game/ThrownItems.h"
 #include "luminumbra_common/systems/PhysicsSystem.h"
+#include "luminumbra_common/world/Residents.h"
 #include "player/FreeCamera.h"
 #include "player/SaveAnchor.h"
 #include "rendering/Camera.h"
@@ -36,6 +38,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -895,7 +898,7 @@ TEST(BodyHostCutover, SpawnRefusal) {
     plan.motion = policy->motion;
     plan.policy_epoch = plan.join_epoch.emplace(1);
     plan.item_digest = body::Sha256Hex("none");
-    plan.module_digest = body::Sha256Hex("biped/1");
+    plan.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     const auto eye = world.camera().Position;
     body::RestoredBodies out;
     EXPECT_TRUE(world.session().AdmitBodySpawn(plan, eye, out, error)) << error;
@@ -1101,6 +1104,47 @@ public:
 };
 
 } // namespace
+
+TEST(PlayerStandInsTest, ResidentsUseSeparateSkinsAndWalkBetweenCommittedPoses) {
+    using luminumbra::animation::AnimationPlayerComponent;
+    using Luminumbra::Components::SkinnedMeshComponent;
+    using Luminumbra::Components::TransformComponent;
+    using Luminumbra::world::Resident;
+    std::array people{Resident{.id = 1, .pack = "one", .position_mm = {1000, 2000, 0}},
+                      Resident{.id = 2, .pack = "two", .position_mm = {3000, 2000, 0}}};
+    RecordingFigure one("one.lmesh", 5, 1.0f), two("two.lmesh", 8, 1.1f);
+    const auto resolve = [&](std::string_view pack) {
+        return pack == "one" ? &one : &two;
+    };
+    client::App::PlayerStandIns figures;
+    entt::registry scene;
+    constexpr float dt = 1.0f / body::kTickDivisor;
+    figures.UpdateResidents(scene, people, 1, dt, dt, resolve);
+    ASSERT_EQ(figures.size(), 2u);
+    EXPECT_FLOAT_EQ(one.last.speed, 0.0f);
+    people.front().position_mm[2] += 100;
+    figures.UpdateResidents(scene, people, 3, dt, dt, resolve);
+    EXPECT_NEAR(one.last.speed, 1.5f, 0.001f);
+    EXPECT_FLOAT_EQ(two.last.speed, 0.0f);
+    figures.UpdateResidents(scene, people, 3, 0, dt, resolve);
+    auto view = scene.view<SkinnedMeshComponent, TransformComponent, AnimationPlayerComponent>();
+    int count = 0;
+    for (auto entity : view) {
+        ++count;
+        const auto& tf = view.get<TransformComponent>(entity);
+        const auto& model = tf.position.x == 1.0f ? one : two;
+        const auto& mesh = view.get<SkinnedMeshComponent>(entity);
+        EXPECT_EQ(mesh.meshPath, model.mesh());
+        EXPECT_EQ(mesh.textureSet, model.textureSet());
+        EXPECT_FLOAT_EQ(tf.position.z, &model == &one ? 0.1f : 0.0f);
+        EXPECT_EQ(view.get<AnimationPlayerComponent>(entity).palette.size(), 32u);
+        EXPECT_EQ(view.get<AnimationPlayerComponent>(entity).skeleton, &model.skeleton());
+    }
+    EXPECT_EQ(count, 2);
+    figures.UpdateResidents(scene, {}, 4, dt, dt, resolve);
+    EXPECT_EQ(figures.size(), 0u);
+    EXPECT_TRUE(scene.view<SkinnedMeshComponent>().empty());
+}
 
 // Red: an installed model never replaces the boxes, replaces them for everybody, or is told
 // nothing of how the other player moves. Green: the model is drawn with its mesh, its textures
@@ -1427,6 +1471,8 @@ TEST(PlayerRaceChoice, TheShippedTableLetsAPlayerBeginAsLowheadOrDipsnoutOnly) {
     Luminumbra::Client::PlayerRace race;
     std::vector<std::string> errors;
     ASSERT_TRUE(race.Load(LUMINUMBRA_SOURCE_ROOT, errors));
+    EXPECT_FALSE(race.TryChoose("villager_a"));
+    EXPECT_FALSE(race.TryChoose("villager_b"));
     auto startable = race.Startable();
     std::ranges::sort(startable);
     EXPECT_EQ(startable, (std::vector<std::string>{"dipsnout", "lowhead"}));

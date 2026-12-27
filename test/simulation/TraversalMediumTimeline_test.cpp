@@ -980,15 +980,16 @@ TEST(BodySounds, CadenceIsBelievableAtEveryGait) {
         int speed_mm_s;
         double low, high;
     };
+    const auto& speeds = Tuning(BipedPreset::Balanced).speeds;
     constexpr int kSeconds = 6; // The floor is 60 m long.
     for (const Gait& gait :
-         {Gait{"walk", "balanced", 0, 0, 65535, 3600, 1.6, 2.2},
-          Gait{"sprint", "balanced", kHeldSprint, 0, 65535, 6000, 2.5, 3.2},
+         {Gait{"walk", "balanced", 0, 0, 65535, speeds[0], 1.6, 2.2},
+          Gait{"sprint", "balanced", kHeldSprint, 0, 65535, speeds[1], 2.5, 3.2},
           // The authored clips step this often: short steps, so quicker than an upright walk.
-          Gait{"crouch", "balanced", 0, 1, 65535, 1400, 2.0, 2.5},
-          Gait{"prone", "balanced", 0, 2, 65535, 600, 1.1, 1.5},
+          Gait{"crouch", "balanced", 0, 1, 65535, speeds[2], 2.0, 2.5},
+          Gait{"prone", "balanced", 0, 2, 65535, speeds[3], 1.1, 1.5},
           // Half pace takes shorter steps, not the same step in slow motion.
-          Gait{"slow walk", "balanced", 0, 0, 32768, 1800, 1.4, 1.9},
+          Gait{"slow walk", "balanced", 0, 0, 32768, speeds[0] / 2, 1.4, 1.9},
           Gait{"agile walk", "agile", 0, 0, 65535, 4200, 1.6, 2.2},
           Gait{"agile sprint", "agile", kHeldSprint, 0, 65535, 7200, 2.5, 3.2},
           Gait{"milsim walk", "milsim", 0, 0, 65535, 3000, 1.6, 2.2},

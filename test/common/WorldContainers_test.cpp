@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <map>
+#include <utility>
 
 namespace {
 namespace Support = Luminumbra::TestSupport;
@@ -1400,6 +1401,42 @@ TEST_F(WorldContainersTest, AChestBlocksTheWayAndClosesWhenEverybodyLeaves) {
     ASSERT_TRUE(Wait(12));
     EXPECT_EQ(State(far).lid, Box::LidState::Closed);
     EXPECT_EQ(Do(1, Kind::OpenContainer, {ContainerAct::Open, far}), Result::TooFar);
+}
+
+TEST_F(WorldContainersTest, OnlyTheSolidsNearAPlaceAreListedWithTheirTurn) {
+    ASSERT_NO_FATAL_FAILURE(Enter(100.0f, 100.0f));
+    const auto place = [&](float x, float z, std::uint8_t turns) {
+        const float y = session->GetWorldSystem()->GetTerrainHeightAt(x, z);
+        return Boxes().Place("ruin_chest", Support::Value(SessionActionAim({x, y, z})), turns);
+    };
+    const auto flat = place(100.6f, 101.5f, 0);
+    const auto turned = place(100.6f, 106.0f, 1);
+    const auto far = place(160.0f, 160.0f, 0);
+    ASSERT_NE(flat, 0u);
+    ASSERT_NE(turned, 0u);
+    ASSERT_NE(far, 0u);
+    const auto expected = [&](std::uint32_t id) {
+        const auto& placed = *Boxes().Find(id);
+        const auto& h = Boxes().BodyOf(placed)->half_mm;
+        Vec3 half = Vec3(h[0], h[1], h[2]) / 1000.0f;
+        if (placed.quarter_turns % 2)
+            std::swap(half.x, half.z);
+        const auto centre = placed.Position() + Vec3(0.0f, half.y, 0.0f);
+        return std::pair{centre - half, centre + half};
+    };
+    const auto boxes = Boxes().SolidBoxesNear(Vec3(100.6f, 0.0f, 103.0f), 4.0f);
+    ASSERT_EQ(boxes.size(), 2u) << "the chest 60 metres away is not near";
+    for (std::size_t i = 0; i < boxes.size(); ++i) {
+        const auto [low, high] = expected(i ? turned : flat);
+        EXPECT_FLOAT_EQ(boxes[i].low.x, low.x);
+        EXPECT_FLOAT_EQ(boxes[i].low.y, low.y);
+        EXPECT_FLOAT_EQ(boxes[i].low.z, low.z);
+        EXPECT_FLOAT_EQ(boxes[i].high.x, high.x);
+        EXPECT_FLOAT_EQ(boxes[i].high.y, high.y);
+        EXPECT_FLOAT_EQ(boxes[i].high.z, high.z);
+    }
+    ASSERT_EQ(Boxes().SolidBoxesNear(Vec3(160.0f, 0.0f, 160.0f), 1.0f).size(), 1u);
+    EXPECT_TRUE(Boxes().SolidBoxesNear(Vec3(-300.0f, 0.0f, -300.0f), 20.0f).empty());
 }
 
 TEST_F(WorldContainersTest, AJoiningPlayerHasTheSameContainers) {

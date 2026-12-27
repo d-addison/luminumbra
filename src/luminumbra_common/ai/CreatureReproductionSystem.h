@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -438,6 +439,8 @@ inline entt::entity CreateCreatureOffspring(entt::registry& reg,
 // A non-null identity_ledger selects the dormant candidate contract and must be the
 // shared allocator that issued the parents' immutable session identities. Exhaustion
 // refuses the whole batch before parent bookkeeping changes. No creature records are saved.
+// A birth that `birth_blocked` refuses for its place waits like one that has no room:
+// nothing is reserved, no cooldown starts and the courtship carries on.
 inline CreatureReproductionStats
 RunMatingResolveOnTick(entt::registry& reg,
                        std::uint64_t tick,
@@ -446,7 +449,8 @@ RunMatingResolveOnTick(entt::registry& reg,
                        const CreatureSpeciesRegistry* species = nullptr,
                        const CreatureTickAdmission* admission = nullptr,
                        ::Luminumbra::world::ActiveRegionLedger* identity_ledger = nullptr,
-                       const DistantPolicy* policy = nullptr) {
+                       const DistantPolicy* policy = nullptr,
+                       const std::function<bool(const glm::vec3&)>& birth_blocked = {}) {
     CreatureReproductionStats stats;
     auto view = reg.view<Comp::CreatureComponent,
                          Comp::CreatureGenomeComponent,
@@ -638,6 +642,10 @@ RunMatingResolveOnTick(entt::registry& reg,
         b.x = (tf.position.x + mtf.position.x) * 0.5f;
         b.y = (tf.position.y + mtf.position.y) * 0.5f;
         b.z = (tf.position.z + mtf.position.z) * 0.5f + tuning.spawn_radius;
+        if (birth_blocked && birth_blocked({b.x, b.y, b.z})) {
+            --gn.courting_ticks;
+            continue;
+        }
         b.generation = (gn.generation > mgn.generation ? gn.generation : mgn.generation) + 1u;
         b.species_id = cr.species_id; // offspring inherit the mother's species identity
         b.dressing =

@@ -1,6 +1,7 @@
 #include "app/LocalBodySession.h"
 
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/body/BodyContinuation.h"
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/BodyProfile.h"
@@ -249,7 +250,7 @@ bool LocalBodySession::Join(const glm::vec3& eye, const body::BodyState& like, s
     plan.policy_epoch = 1;
     plan.join_epoch = 1;
     plan.item_digest = body::Sha256Hex("none");
-    plan.module_digest = body::Sha256Hex("biped/1");
+    plan.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     body::RestoredBodies spawned;
     // A parked player never steps, so only a live one needs the ground around it.
     plan.live_scene = !m_live;

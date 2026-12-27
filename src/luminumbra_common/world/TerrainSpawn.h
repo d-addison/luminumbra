@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 
 namespace Luminumbra::World {
@@ -115,13 +116,17 @@ inline std::optional<Vec3> GroundClearOfRocks(const Systems::SHIELD_WorldSystem&
     return dry_or_not;
 }
 
-// The nearest place for an animal that does not start inside a rock or a trunk. Whole metres are
-// tried in a fixed order, so that every peer picks the same one. Null when nothing is near.
-inline std::optional<Vec3> AnimalGroundClearOfSolids(const Systems::SHIELD_WorldSystem& world,
-                                                     const Vec3& feet) {
+// The nearest place for an animal that does not start inside a rock or a trunk, and that
+// `occupied` (when given) does not call taken, such as by a resident. Whole metres are tried
+// in a fixed order, so that every peer picks the same one. Null when nothing is near.
+inline std::optional<Vec3>
+AnimalGroundClearOfSolids(const Systems::SHIELD_WorldSystem& world,
+                          const Vec3& feet,
+                          const std::function<bool(const Vec3&)>& occupied = {}) {
     constexpr int kReach = 6;
     constexpr float kHalfWidth = 0.9f; // of the creature capsule
-    if (!world.has_collision_rocks() || !RockBlocks(world, feet, kHalfWidth))
+    const bool in_rock = world.has_collision_rocks() && RockBlocks(world, feet, kHalfWidth);
+    if (!in_rock && !(occupied && occupied(feet)))
         return feet;
     for (int r = 1; r <= kReach; ++r) {
         for (int j = -r; j <= r; ++j) {
@@ -131,12 +136,29 @@ inline std::optional<Vec3> AnimalGroundClearOfSolids(const Systems::SHIELD_World
                 Vec3 place{feet.x + static_cast<float>(i), 0, feet.z + static_cast<float>(j)};
                 // A flying animal keeps its height.
                 place.y = std::max(feet.y, world.GetTerrainHeightAt(place.x, place.z));
-                if (ViableSpawn(world, place.x, place.z) && !RockBlocks(world, place, kHalfWidth))
+                if (ViableSpawn(world, place.x, place.z) &&
+                    !(world.has_collision_rocks() && RockBlocks(world, place, kHalfWidth)) &&
+                    !(occupied && occupied(place)))
                     return place;
             }
         }
     }
     return std::nullopt;
+}
+
+// Where a distant animal becomes a full one. A place a resident holds is never given. An
+// animal boxed in by rock with nothing free near keeps its place, as before residents existed,
+// so it still promotes. Null only when `occupied` holds its place and nothing free is near,
+// so that it asks again later.
+inline std::optional<Vec3>
+AnimalPlaceOnPromotion(const Systems::SHIELD_WorldSystem& world,
+                       const Vec3& feet,
+                       const std::function<bool(const Vec3&)>& occupied = {}) {
+    if (const auto clear = AnimalGroundClearOfSolids(world, feet, occupied))
+        return clear;
+    if (occupied && occupied(feet))
+        return std::nullopt;
+    return feet;
 }
 
 inline Vec3 TerrainSpawn(const Systems::SHIELD_WorldSystem& world) {

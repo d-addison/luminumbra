@@ -5,6 +5,7 @@
 #include "luminumbra_common/body/BodyHands.h"
 #include "luminumbra_common/body/MeleeClock.h"
 #include "luminumbra_common/components/CoreComponents.h"
+#include "luminumbra_common/world/Residents.h"
 
 #include <algorithm>
 #include <array>
@@ -158,49 +159,75 @@ void PlayerStandIns::Update(entt::registry& scene,
                             const body::BodyProfile* arms) {
     if (!ready())
         return;
-    for (auto& player : m_players)
-        player.seen = false;
     for (const auto& entry : roster.entries()) {
         const auto& state = entry.ledger.state();
         if (state.key.kind != body::BodyKind::Avatar || (own && state.key == *own))
             continue;
-        auto found = std::find_if(m_players.begin(), m_players.end(), [&](const Player& player) {
-            return player.key == state.key;
-        });
         const PlayerFigure* figure = m_figures ? m_figures->FigureFor(state.key) : nullptr;
-        if (found == m_players.end()) {
-            if (!figure && m_mesh.empty())
-                continue;
-            Player player;
-            player.key = state.key;
-            player.before = player.now = Read(state, arms);
-            player.entity = scene.create();
-            scene.emplace<Components::TransformComponent>(player.entity);
-            scene.emplace<Components::SkinnedMeshComponent>(player.entity);
-            scene.emplace<anim::AnimationPlayerComponent>(player.entity);
-            Dress(scene, player, figure);
-            m_players.push_back(player);
-            found = std::prev(m_players.end());
-        } else if (found->now.tick != state.tick) {
-            found->before = found->now;
-            found->now = Read(state, arms);
-            if (glm::distance(found->before.feet, found->now.feet) > kTeleport)
-                found->before = found->now;
-            found->since_tick = 0.0f;
-        }
-        if (figure != found->figure) {
-            if (!figure && m_mesh.empty())
-                continue;
-            Dress(scene, *found, figure);
-        }
-        found->seen = true;
-        Draw(scene, *found, std::max(0.0f, seconds), tick_seconds);
+        Show(scene, state.key, Read(state, arms), figure, seconds, tick_seconds);
     }
+    Retire(scene);
+}
+
+void PlayerStandIns::UpdateResidents(entt::registry& scene,
+                                     std::span<const world::Resident> people,
+                                     std::uint64_t tick,
+                                     float seconds,
+                                     float tick_seconds,
+                                     const ResidentFigure& resolve) {
+    for (const auto& person : people) {
+        Stand stand;
+        stand.tick = tick;
+        const auto& p = person.position_mm;
+        stand.feet = glm::vec3(p[0], p[1], p[2]) / 1000.0f;
+        const float yaw = glm::radians(static_cast<float>(person.yaw) / 256.0f);
+        stand.turn = glm::angleAxis(yaw, glm::vec3(0, 1, 0));
+        Show(scene, person.Key(), stand, resolve(person.pack), seconds, tick_seconds);
+    }
+    Retire(scene);
+}
+
+void PlayerStandIns::Show(entt::registry& scene,
+                          const body::BodyKey& key,
+                          const Stand& stand,
+                          const PlayerFigure* figure,
+                          float seconds,
+                          float tick_seconds) {
+    if (!figure && m_mesh.empty())
+        return;
+    auto found = std::ranges::find(m_players, key, &Player::key);
+    if (found == m_players.end()) {
+        Player player;
+        player.key = key;
+        player.before = player.now = stand;
+        player.entity = scene.create();
+        scene.emplace<Components::TransformComponent>(player.entity);
+        scene.emplace<Components::SkinnedMeshComponent>(player.entity);
+        scene.emplace<anim::AnimationPlayerComponent>(player.entity);
+        Dress(scene, player, figure);
+        m_players.push_back(player);
+        found = std::prev(m_players.end());
+    } else if (found->now.tick != stand.tick) {
+        found->before = found->now;
+        found->now = stand;
+        if (glm::distance(found->before.feet, stand.feet) > kTeleport)
+            found->before = stand;
+        found->since_tick = 0.0f;
+    }
+    if (figure != found->figure)
+        Dress(scene, *found, figure);
+    found->seen = true;
+    Draw(scene, *found, std::max(0.0f, seconds), tick_seconds);
+}
+
+void PlayerStandIns::Retire(entt::registry& scene) {
     std::erase_if(m_players, [&](const Player& player) {
         if (!player.seen)
             scene.destroy(player.entity);
         return !player.seen;
     });
+    for (auto& player : m_players)
+        player.seen = false;
 }
 
 void PlayerStandIns::Dress(entt::registry& scene,
@@ -240,7 +267,9 @@ void PlayerStandIns::Draw(entt::registry& scene,
     scene.patch<Components::TransformComponent>(player.entity);
 
     step.y = 0.0f;
-    const float speed = tick_seconds > 0.0f ? glm::length(step) / tick_seconds : 0.0f;
+    const auto ticks = now.tick > player.before.tick ? now.tick - player.before.tick : 1;
+    const float elapsed = static_cast<float>(ticks) * tick_seconds;
+    const float speed = elapsed > 0.0f ? glm::length(step) / elapsed : 0.0f;
     // Once no tick comes any more, the figure stands still.
     const bool moving = speed > 0.05f && player.since_tick < 2.0f * tick_seconds;
     if (figure) {

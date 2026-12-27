@@ -1,16 +1,37 @@
 #include "body/BipedMotion.h"
 
+#include "body/BipedGaits.h"
+
 #include <algorithm>
 #include <cstdlib>
 
 namespace luminumbra::body {
 namespace {
+// A cycle covers two contacts. Preserve each gait's cadence when tuning its speed,
+// then scale the cycle by the actual rig's stride in StrideUm.
+constexpr std::array<int, 4> Strides(
+    const std::array<int, 4>& speeds, const std::array<int, 4>& steps_per_minute) {
+    std::array<int, 4> ppm{};
+    for (std::size_t i = 0; i < ppm.size(); ++i)
+        ppm[i] = static_cast<int>(
+            RoundDiv(120LL * speeds[i] * kRigUnit, steps_per_minute[i] * kDefaultStrideMm));
+    return ppm;
+}
+
+// Contacts per minute for walk, sprint, crouch walk and crawl. Balanced crouches and
+// crawls at the cadence of the authored clips, 1.2 m and 0.9 m per cycle; the other
+// presets keep the slower cadence they were tuned with.
+constexpr std::array<int, 4> kBalancedCadence{120, 180, 140, 80};
+constexpr std::array<int, 4> kDefaultCadence{120, 180, 90, 45};
+
+constexpr std::array<int, 4> kAgileSpeeds{4200, 7200, 2100, 1200};
+constexpr std::array<int, 4> kMilsimSpeeds{3000, 5400, 1500, 600};
 constexpr BipedTuning kBalanced{
-    {3600, 6000, 1400, 600}, {1'000'000, 1'111'111, 333'333, 250'000}, 8, 5, {15, 9}, {5, 9}};
+    kBalancedSpeedsMmS, Strides(kBalancedSpeedsMmS, kBalancedCadence), 8, 5, {15, 9}, {5, 9}};
 constexpr BipedTuning kAgile{
-    {4200, 7200, 2100, 1200}, {1'166'667, 1'333'333, 777'778, 888'889}, 6, 4, {18, 12}, {4, 7}};
+    kAgileSpeeds, Strides(kAgileSpeeds, kDefaultCadence), 6, 4, {18, 12}, {4, 7}};
 constexpr BipedTuning kMilsim{
-    {3000, 5400, 1500, 600}, {833'333, 1'000'000, 555'556, 444'444}, 10, 7, {12, 6}, {6, 12}};
+    kMilsimSpeeds, Strides(kMilsimSpeeds, kDefaultCadence), 10, 7, {12, 6}, {6, 12}};
 constexpr std::array<std::string_view, 3> kMotionIds{
     "motion.balanced", "motion.agile", "motion.milsim"};
 constexpr int kSlowStridePpm = 222'222; // the cycle at a crawl, of the rig's stride

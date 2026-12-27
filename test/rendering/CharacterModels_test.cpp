@@ -162,9 +162,16 @@ TEST(CharacterMotion, FeetAtTheGroundMoveAsFastAsTheBody) {
         EXPECT_GT(rate, kMinClipRate) << speed;
         EXPECT_LT(rate, kMaxClipRate) << speed;
     }
-    // The stances follow their own authored speed.
-    EXPECT_NEAR(ClipRate(Move::CrouchWalk, 1.8f, speeds), 1.0f, 1e-6f);
-    EXPECT_NEAR(ClipRate(Move::Crawl, 0.45f, speeds), 0.5f, 1e-6f);
+    // The stances follow their own authored speed. The defaults are stated here, not read back
+    // from the configuration under test.
+    EXPECT_FLOAT_EQ(speeds.crouch, 1.4f);
+    EXPECT_FLOAT_EQ(speeds.crawl, 0.6f);
+    EXPECT_NEAR(AuthoredSpeed(Move::CrouchWalk, speeds), 1.4f, 1e-6f);
+    EXPECT_NEAR(AuthoredSpeed(Move::Crawl, speeds), 0.6f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::CrouchWalk, 1.4f, speeds), 1.0f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::CrouchWalk, 0.7f, speeds), 0.5f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::Crawl, 0.6f, speeds), 1.0f, 1e-6f);
+    EXPECT_NEAR(ClipRate(Move::Crawl, 0.3f, speeds), 0.5f, 1e-6f);
 }
 
 TEST(CharacterMotion, AGaitChangeNeedsASpeedPastTheBoundaryAndDoesNotFlicker) {
@@ -269,14 +276,14 @@ TEST(CharacterPack, ReadsTheAuthoredSpeedOfEachLocomotionClip) {
     std::vector<std::string> errors;
     const std::string text =
         R"({"schema":"luminumbra.character_pack.v1","race":"dipsnout",
-            "clip_speeds_m_s":{"walk":1.25,"jog":3.6,"run":6,"crouch_walk":1.8,"crawl":0.9},
+            "clip_speeds_m_s":{"walk":1.25,"jog":3.6,"run":6,"crouch_walk":1.42,"crawl":0.6},
             "roles":{"player":{"kit":"a/rig.body_rig.manifest.json"}}})";
     ASSERT_TRUE(ParseCharacterPack(text, pack, errors)) << (errors.empty() ? "" : errors.front());
     EXPECT_FLOAT_EQ(pack.clip_speeds.walk, 1.25f);
     EXPECT_FLOAT_EQ(pack.clip_speeds.jog, 3.6f);
     EXPECT_FLOAT_EQ(pack.clip_speeds.run, 6.0f);
-    EXPECT_FLOAT_EQ(pack.clip_speeds.crouch_walk, 1.8f);
-    EXPECT_FLOAT_EQ(pack.clip_speeds.crawl, 0.9f);
+    EXPECT_FLOAT_EQ(pack.clip_speeds.crouch_walk, 1.42f);
+    EXPECT_FLOAT_EQ(pack.clip_speeds.crawl, MoveSpeeds{}.crawl);
     CharacterPack without;
     ASSERT_TRUE(ParseCharacterPack(kGoodPack, without, errors));
     EXPECT_EQ(without.clip_speeds, CharacterClipSpeeds{}) << "a pack may state none";
@@ -466,6 +473,60 @@ void InstallTester(const fs::path& root,
           R"({"schema":"luminumbra.character_pack.v1","race":")" + race + R"(",)" + speeds +
               R"("roles":{"player":{"kit":"rig.body_rig.manifest.json")" + fields + "}" +
               (with_visitor ? kVisitor : "") + "}}");
+}
+
+TEST(CharacterModelsTest, SameRaceResidentsHaveTheirOwnPacksAndNeverSupplyAPlayer) {
+    const TempDir temp;
+    InstallTester(temp.path());
+    const auto packs = temp.path() / kCharacterPacksDirectory;
+    luminumbra::game::RaceBodies races;
+    std::vector<std::string> errors;
+    ASSERT_TRUE(races.Parse(
+        R"({"schema":"luminumbra.race_bodies.v1","races":{"tester":{"selectable":true}}})",
+        errors));
+    CharacterModels models;
+    for (const char* name : {"one", "two"}) {
+        const auto dir = packs / name;
+        fs::copy(packs / "tester", dir, fs::copy_options::recursive);
+        Write(dir / kCharacterPackFile,
+              std::string(R"({"schema":"luminumbra.character_pack.v1","race":"tester",)") +
+                  kTesterSpeeds + R"("roles":{"villager":{"kit":"rig.body_rig.manifest.json",)" +
+                  R"("albedo":"skin.ltex"}}})");
+        ASSERT_TRUE(models.LoadPack(dir, races, errors)) << (errors.empty() ? "" : errors.front());
+    }
+    ASSERT_EQ(models.size(), 2u);
+    EXPECT_TRUE(models.FirstRace().empty());
+    EXPECT_EQ(models.Find("tester", CharacterRole::Player), nullptr);
+    EXPECT_EQ(models.Find("tester", CharacterRole::Visitor), nullptr);
+    EXPECT_EQ(models.FindResident("missing"), nullptr);
+    models.AssignTextureSets(4);
+    const auto* one = models.FindResident("one");
+    const auto* two = models.FindResident("two");
+    ASSERT_NE(one, nullptr);
+    ASSERT_NE(two, nullptr);
+    EXPECT_EQ(one->race(), two->race());
+    EXPECT_NE(one->mesh(), two->mesh());
+    EXPECT_NE(one->textureSet(), two->textureSet());
+    EXPECT_TRUE(one->Has(Move::Idle));
+    EXPECT_TRUE(two->Has(Move::Walk));
+    ASSERT_TRUE(models.LoadPack(packs / "tester", races, errors));
+    const auto* player = models.Find("tester", CharacterRole::Player);
+    ASSERT_NE(player, nullptr);
+    EXPECT_NE(player, one);
+    EXPECT_NE(player, two);
+    EXPECT_EQ(models.FindResident("tester"), nullptr);
+    EXPECT_EQ(models.FindResident("two"), two);
+    EXPECT_FALSE(models.LoadPack(packs / "one", races, errors));
+    EXPECT_EQ(models.size(), 3u);
+
+    // The directory scan sees the same three figures, whatever the discovery order.
+    CharacterModels scanned;
+    errors.clear();
+    ASSERT_EQ(scanned.Load(temp.path(), races, errors), 3u);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_NE(scanned.FindResident("one"), nullptr);
+    EXPECT_NE(scanned.FindResident("two"), nullptr);
+    EXPECT_EQ(scanned.FirstRace(), "tester");
 }
 
 TEST(CharacterModelsTest, AnInstalledKitBecomesAFigureThatPicksItsClips) {
@@ -729,6 +790,29 @@ TEST(CharacterModelsTest, EveryInstalledPackIsAFigureForEveryRoleAndHidesItsHead
         EXPECT_GE(head.count, 3u * 5000u)
             << race << ": the head and what hangs from it is thousands of triangles";
     }
+}
+
+TEST(CharacterModelsTest, BothInstalledResidentsHaveAnIdleAndAWalkOfTheirOwn) {
+    const char* named = std::getenv("LUMINUMBRA_GAME_ROOT");
+    const fs::path root = named ? fs::path(named) : fs::current_path();
+    const auto packs = root / kCharacterPacksDirectory;
+    if (!fs::exists(packs / "villager_a") && !fs::exists(packs / "villager_b"))
+        GTEST_SKIP() << "no resident packs installed below " << root.string();
+
+    CharacterModels models;
+    std::vector<std::string> errors;
+    for (const char* name : {"villager_a", "villager_b"}) {
+        ASSERT_TRUE(models.LoadPack(packs / name, luminumbra::game::RaceBodies{}, errors))
+            << (errors.empty() ? "" : errors.front());
+        const auto* figure = models.FindResident(name);
+        ASSERT_NE(figure, nullptr);
+        EXPECT_TRUE(figure->Has(Move::Idle));
+        EXPECT_TRUE(figure->Has(Move::Walk));
+        EXPECT_EQ(models.Find(figure->race(), CharacterRole::Player), nullptr);
+        EXPECT_EQ(models.Find(figure->race(), CharacterRole::Visitor), nullptr);
+    }
+    EXPECT_EQ(models.size(), 2u);
+    EXPECT_NE(models.FindResident("villager_a")->mesh(), models.FindResident("villager_b")->mesh());
 }
 
 TEST(CharacterModelsTest, TheFigureKnowsItsHeadRangesAndWhereTheHandSocketIs) {

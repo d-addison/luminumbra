@@ -5,6 +5,7 @@
 
 #include "../support/GameSessionTestWorld.h"
 #include "luminumbra_common/animation/RigCompanion.h"
+#include "luminumbra_common/body/BipedGaits.h"
 #include "luminumbra_common/game/BipedRoster.h"
 #include "luminumbra_common/game/RaceBodies.h"
 #include "luminumbra_common/game/RuntimeCheckpoint.h"
@@ -204,6 +205,7 @@ TEST(RaceBodies, AMissingEntryOrFileIsTheBodyOfBefore) {
     EXPECT_EQ(body.stance_heights_mm, (std::array<std::int32_t, 3>{1800, 1200, 600}));
     EXPECT_EQ(body.stride_mm, 3600);
     EXPECT_EQ(body.speeds_mm_s, (std::array<std::int32_t, 4>{3600, 6000, 1400, 600}));
+    EXPECT_EQ(body.speeds_mm_s, body::Tuning(body::BipedPreset::Balanced).speeds);
 }
 
 TEST(RaceBodies, AnEntryKeepsTheDefaultForEveryFieldItLeavesOut) {
@@ -304,7 +306,7 @@ server::ServerWorldRunnerConfig Config(const std::string& root,
     plan.spawn.policy_epoch = 1;
     plan.spawn.join_epoch = 5;
     plan.spawn.item_digest = body::Sha256Hex("none");
-    plan.spawn.module_digest = body::Sha256Hex("biped/1");
+    plan.spawn.module_digest = body::Sha256Hex(body::kBipedMovementPolicy);
     plan.biped = std::move(policy);
     return config;
 }
