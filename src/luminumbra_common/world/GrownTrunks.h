@@ -22,13 +22,13 @@ inline constexpr float kSolidStemRadius = 0.10f;
 // A plant grazed below the drawn healthy form is passable until it has grown back.
 [[nodiscard]] std::vector<GrownTrunk> GrownTrunks(const entt::registry& registry);
 
-// A refresh reads every plant but only makes changed trunks. Sessions do this once after
-// foliage publication. Between publications they can also flush individual edits. Owner thread.
+// A refresh reads every plant but only makes changed trunks. Sessions require a scan at raw
+// registry boundaries and can otherwise flush individual signalled edits. Owner thread.
 class GrownTrunkTracker {
 public:
     void Refresh(const entt::registry& registry, SceneSolids& solids);
-    // The tracker must outlive this registry. Use patch/replace for in-place edits outside
-    // the publication pass so they reach the next collision barrier.
+    // The tracker must outlive this registry. Use patch/replace for in-place edits or
+    // RequireScan before flushing when a writer can bypass EnTT signals.
     void Observe(entt::registry& registry);
     // Publication writes component payloads directly. Its full pass also covers births and
     // deaths, so the live registry's nonthrowing commit need not queue individual edits.

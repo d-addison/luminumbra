@@ -311,12 +311,10 @@ void SceneSolids::SetGrown(const std::vector<GrownTrunk>& trunks) {
         std::ranges::sort(poses, {}, PoseKey);
     if (columns == m_grown_columns)
         return;
-    // A changed column is made again when somebody asks. An equal one keeps its digest.
-    for (const auto* set : {&m_grown_columns, &columns})
-        for (const auto& [column, poses] : *set)
-            m_columns.erase(column);
-    m_grown_columns.swap(columns);
-    m_grown_revision = NextRevision();
+    // A missing column is a removal, just like the last deletion in a sparse edit.
+    for (const auto& [column, poses] : m_grown_columns)
+        columns.try_emplace(column);
+    PublishGrown(columns);
 }
 
 std::size_t SceneSolids::ChangeGrown(std::span<const GrownTrunk> gone,
@@ -356,6 +354,50 @@ std::size_t SceneSolids::ChangeGrown(std::span<const GrownTrunk> gone,
         }
         poses.insert(std::ranges::lower_bound(poses, PoseKey(pose), {}, PoseKey), pose);
     }
+    return PublishGrown(staged);
+}
+
+void GrownChange::Compare(int x,
+                          int z,
+                          std::span<const body::RockPose> before,
+                          std::span<const body::RockPose> after) {
+    constexpr auto limit = SceneSolids::kMaxGrownPerColumn;
+    before = before.first(std::min(limit, before.size()));
+    after = after.first(std::min(limit, after.size()));
+    std::array<body::RockPose, 2 * limit> changed;
+    const auto end = std::ranges::set_symmetric_difference(
+                         before, after, changed.begin(), std::less<>{}, PoseKey, PoseKey)
+                         .out;
+    if (end == changed.begin())
+        return;
+    columns.emplace_back(x, z);
+    const glm::vec3 corner(x * CHUNK_SIZE_X, 0, z * CHUNK_SIZE_Z);
+    static const auto shape = GrownShape();
+    for (auto it = changed.begin(); it != end; ++it) {
+        auto box = body::BoxOf(shape.solids.front(), *it);
+        box.center += corner + it->origin;
+        // Jolt's capsule extends to the full radius, beyond the equal-area walking box.
+        box.half_extents = glm::max(box.half_extents, glm::vec3(it->scale));
+        bounds.push_back(box);
+    }
+}
+
+std::size_t SceneSolids::PublishGrown(Columns& staged) {
+    std::erase_if(staged, [&](const auto& entry) {
+        const auto old = m_grown_columns.find(entry.first);
+        return old == m_grown_columns.end() ? entry.second.empty() : old->second == entry.second;
+    });
+    if (staged.empty())
+        return 0;
+    GrownChange change;
+    change.previous = m_grown_revision;
+    for (const auto& [column, poses] : staged) {
+        const auto old = m_grown_columns.find(column);
+        std::span<const body::RockPose> before;
+        if (old != m_grown_columns.end())
+            before = old->second;
+        change.Compare(column.first, column.second, before, poses);
+    }
     // All allocations are complete. Both maps use the same allocator and integer keys.
     const auto count = staged.size();
     while (!staged.empty()) {
@@ -369,8 +411,8 @@ std::size_t SceneSolids::ChangeGrown(std::span<const GrownTrunk> gone,
             m_grown_columns.insert(std::move(node));
         }
     }
-    if (count != 0)
-        m_grown_revision = NextRevision();
+    m_grown_change = std::move(change);
+    m_grown_revision = NextRevision();
     return count;
 }
 

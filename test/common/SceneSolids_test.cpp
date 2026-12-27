@@ -17,6 +17,7 @@
 #include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/systems/PlantGrowthSystem.h"
 #include "luminumbra_common/systems/SHIELD_WorldSystem.h"
+#include "luminumbra_common/world/BodyNeeds.h"
 #include "luminumbra_common/world/GrownTrunks.h"
 #include "luminumbra_common/world/LooseProps.h"
 #include "luminumbra_common/world/PropKinds.h"
@@ -60,11 +61,12 @@ using namespace Luminumbra::world;
 
 constexpr int kColumn = Luminumbra::CHUNK_SIZE_X;
 
-std::unique_ptr<SHIELD_WorldSystem> FlatWorld() {
+std::unique_ptr<SHIELD_WorldSystem> FlatWorld(bool caves = true) {
     auto params = Luminumbra::Test::SyntheticTerrainParams();
     params.base_amplitude = 0;
     params.peaks_amplitude = 0;
     params.height_offset = 8;
+    params.caves_enabled = caves;
     params.continental_spline = {{{-1, 0}}, {{1, 0}}};
     return std::make_unique<SHIELD_WorldSystem>(nullptr, nullptr, params, 4242);
 }
@@ -383,6 +385,7 @@ TEST(SceneSolidsTest, DuplicateIdsAreRemovedByPoseAndInsertedInRebuildOrder) {
     ExpectSameColumn(column, full.column(0, 0, nullptr));
     // Removing a visible trunk promotes the next pose that was outside the cut.
     ASSERT_EQ(incremental.ChangeGrown(std::array{small}, {}), 1u);
+    EXPECT_EQ(incremental.grown_change().bounds.size(), 2u); // removed and promoted
     more.pop_back(); // the first entry before the reversal
     full.SetGrown(more);
     const auto promoted = incremental.column(0, 0, nullptr);
@@ -789,6 +792,96 @@ TEST(SceneSolidsTest, StreamedGroundKeepsItsBodyWhenATrunkAppearsAndDisappears) 
     EXPECT_TRUE(physics.audio_raycast(at, at - Vec3(0, 18, 0)).hit);
 }
 
+TEST(SceneSolidsTest, SparseRefitsVisitOnlyChangedColumnsInBothTerrainModes) {
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        auto world = FlatWorld();
+        world->set_durable_residency(regional);
+        auto solids = std::make_shared<SceneSolids>(SolidShapes{}, Bare);
+        world->set_scene_solids(solids);
+        PhysicsSystem physics;
+        physics.startup();
+        physics.set_world_system(world.get());
+        for (int x = -3; x <= 3; ++x) {
+            Luminumbra::Chunk chunk(Luminumbra::IVec3(x, 0, 0));
+            chunk.heightmap_data.assign(body::kColumnSamples, 8.0f);
+            ASSERT_TRUE(physics.add_chunk_collision(chunk));
+        }
+        // A second streamed slab of one changed column must also be found.
+        Luminumbra::Chunk upper(Luminumbra::IVec3(1, 1, 0));
+        upper.heightmap_data.assign(body::kColumnSamples, 24.0f);
+        ASSERT_TRUE(physics.add_chunk_collision(upper));
+        ASSERT_TRUE(physics.prepare_simulation_collisions(std::array{Vec3(4, 32, 4)}));
+        const GrownTrunk old{1, {-4, 32, 4}, 0.25f, 3};
+        const GrownTrunk moved{1, {20, 32, 4}, 0.25f, 3};
+        const GrownTrunk kept{2, {4, 32, 4}, 0.25f, 3};
+        solids->SetGrown({old, kept});
+        ASSERT_TRUE(physics.refresh_grown_collisions());
+        ASSERT_TRUE(HitsTrunk(physics, old.base));
+        const auto visits = physics.grown_collision_visits();
+        ASSERT_EQ(solids->ChangeGrown(std::array{old}, std::array{moved}), 2u);
+        ASSERT_TRUE(physics.refresh_grown_collisions());
+        EXPECT_EQ(physics.grown_collision_visits() - visits, regional ? 2u : 3u);
+        EXPECT_FALSE(HitsTrunk(physics, old.base));
+        EXPECT_TRUE(HitsTrunk(physics, moved.base));
+        EXPECT_TRUE(HitsTrunk(physics, kept.base));
+
+        // Missing a revision must repair both edits, even the one absent from the last delta.
+        solids->ChangeGrown(std::array{moved}, {});
+        solids->ChangeGrown({}, std::array{old});
+        ASSERT_TRUE(physics.refresh_grown_collisions());
+        EXPECT_TRUE(HitsTrunk(physics, old.base));
+        EXPECT_FALSE(HitsTrunk(physics, moved.base));
+    }
+}
+
+TEST(SceneSolidsTest, MovingATrunkWakesOnlyOverlappingSleepersInBothTerrainModes) {
+    for (const bool regional : {false, true}) {
+        SCOPED_TRACE(regional);
+        auto world = FlatWorld(false);
+        world->set_durable_residency(regional);
+        auto solids = std::make_shared<SceneSolids>(SolidShapes{}, Bare);
+        world->set_scene_solids(solids);
+        const GrownTrunk trunk{1, {4, 8, 4}, 0.5f, 3};
+        const GrownTrunk moved{1, {12, 8, 4}, 0.5f, 3};
+        const GrownTrunk kept{2, {8, 8, 12}, 0.5f, 3};
+        solids->SetGrown({trunk, kept});
+        PhysicsSystem physics;
+        physics.startup();
+        physics.set_world_system(world.get());
+        Luminumbra::Chunk chunk(Luminumbra::IVec3(0, 0, 0));
+        chunk.heightmap_data.assign(body::kColumnSamples, 8.0f);
+        ASSERT_TRUE(physics.add_chunk_collision(chunk));
+        const auto drop = [&](const Vec3& at) {
+            return physics.create_dynamic_sphere(at, Vec3(0), 0.2f);
+        };
+        const auto supported = drop({4, 11.3f, 4});
+        const auto beside = drop({12.65f, 8.3f, 4});
+        const auto distant = drop({8, 11.3f, 12});
+        for (const auto id : {supported, beside, distant})
+            ASSERT_FALSE(id.IsInvalid());
+        for (int tick = 0; tick < 180; ++tick) {
+            ASSERT_TRUE(physics.prepare_simulation_collisions({}));
+            physics.update(1.0f / 60);
+        }
+        for (const auto id : {supported, beside, distant})
+            ASSERT_FALSE(physics.body_is_active(id));
+        ASSERT_NEAR(physics.get_body_position(supported).y, 11.2f, 0.1f);
+        ASSERT_NEAR(physics.get_body_position(beside).y, 8.2f, 0.1f);
+        solids->ChangeGrown(std::array{trunk}, std::array{moved});
+        EXPECT_FALSE(physics.simulation_collisions_ready());
+        ASSERT_TRUE(physics.prepare_simulation_collisions({}));
+        EXPECT_TRUE(physics.body_is_active(supported));
+        EXPECT_TRUE(physics.body_is_active(beside));
+        EXPECT_FALSE(physics.body_is_active(distant));
+        for (int tick = 0; tick < 60; ++tick) {
+            ASSERT_TRUE(physics.prepare_simulation_collisions({}));
+            physics.update(1.0f / 60);
+        }
+        EXPECT_LT(physics.get_body_position(supported).y, 9);
+    }
+}
+
 // ---- structures ------------------------------------------------------------
 
 TEST(SceneSolidsTest, StructuresAreSolidToTheTopWithAndWithoutCaves) {
@@ -933,6 +1026,36 @@ protected:
                     return false;
             }
         return true;
+    }
+
+    static std::uint64_t LaunchCrate(Peer& peer, const Tree& tree) {
+        const auto kinds = InstalledPropKinds(LUMINUMBRA_SOURCE_ROOT);
+        const auto* crate = kinds ? kinds->Find(PropKindKey("engine_crate")) : nullptr;
+        if (!crate)
+            throw std::runtime_error("Missing crate kind");
+        const glm::dvec3 hand(tree.at.x, tree.at.y, tree.at.z - 3);
+        auto& props = *peer.session->Props();
+        const double ground =
+            peer.session->GetWorldSystem()->GetTerrainHeightAt(tree.at.x, tree.at.z - 2);
+        const glm::dvec3 place(
+            hand.x, ground - static_cast<double>(crate->whole.low.y), hand.z + 1);
+        const auto cell = PropCellAt(place.x, place.z);
+        const PropSite site{.id = PropId(cell.x, cell.z, 0),
+                            .kind = crate->key,
+                            .position = place,
+                            .ground = ground};
+        props.SetKinds(kinds);
+        props.OpenForTest([site](PropCell at) {
+            return PropCellOf(site.id) == at ? std::vector{site} : std::vector<PropSite>{};
+        });
+        EXPECT_TRUE(
+            Tick(peer,
+                 {Support::Arrival(
+                     1, Support::StandingEye(*peer.session, tree.at.x + 3, tree.at.z - 3))}));
+        const PropWalker walker{.body = 1, .feet = hand};
+        EXPECT_TRUE(props.PickUp(walker, props.CenterOf(Support::Value(props.Find(site.id)))).ok());
+        EXPECT_TRUE(props.Release(walker, hand + glm::dvec3(0, 1.2, 9)).ok());
+        return site.id;
     }
 
     const body::BodyState& State(Peer& peer) const {
@@ -1082,33 +1205,9 @@ TEST_F(SolidSessionTest, AThrownItemStopsAtATrunkInEveryWorld) {
 
 TEST_F(SolidSessionTest, AThrownPropStopsAtATrunkInEveryWorld) {
     const auto tree = Lone(*host->session);
-    const auto kinds = InstalledPropKinds(LUMINUMBRA_SOURCE_ROOT);
-    ASSERT_TRUE(kinds);
-    const auto* crate = kinds->Find(PropKindKey("engine_crate"));
-    ASSERT_NE(crate, nullptr);
-    const glm::dvec3 hand(tree.at.x, tree.at.y, tree.at.z - 3);
     const auto thrown = [&](Peer& peer) {
+        LaunchCrate(peer, tree);
         auto& props = *peer.session->Props();
-        const double ground =
-            peer.session->GetWorldSystem()->GetTerrainHeightAt(tree.at.x, tree.at.z - 2);
-        const glm::dvec3 place(
-            hand.x, ground - static_cast<double>(crate->whole.low.y), hand.z + 1);
-        const auto cell = PropCellAt(place.x, place.z);
-        const PropSite site{.id = PropId(cell.x, cell.z, 0),
-                            .kind = crate->key,
-                            .position = place,
-                            .ground = ground};
-        props.SetKinds(kinds);
-        props.OpenForTest([site](PropCell at) {
-            return PropCellOf(site.id) == at ? std::vector{site} : std::vector<PropSite>{};
-        });
-        EXPECT_TRUE(
-            Tick(peer,
-                 {Support::Arrival(
-                     1, Support::StandingEye(*peer.session, tree.at.x + 3, tree.at.z - 3))}));
-        const PropWalker walker{.body = 1, .feet = hand};
-        EXPECT_TRUE(props.PickUp(walker, props.CenterOf(Support::Value(props.Find(site.id)))).ok());
-        EXPECT_TRUE(props.Release(walker, hand + glm::dvec3(0, 1.2, 9)).ok());
         for (int i = 0; i < 150; ++i)
             EXPECT_TRUE(Tick(peer));
         double furthest = -1e9; // whole or in pieces
@@ -1126,6 +1225,56 @@ std::shared_ptr<SceneSolids> PlantsOnly(const SHIELD_WorldSystem&) {
     return std::make_shared<SceneSolids>(SolidShapes{}, Bare);
 }
 
+TEST_F(SolidSessionTest, ACrateInFlightReopensOnlyForNearbyGrowthOrFelling) {
+    struct Flight final : PropListener {
+        std::uint64_t island = 0;
+        std::size_t obstacles = 0;
+        glm::vec3 before{};
+        void OnPropStep(const PropStepReport& step) override {
+            island = step.island;
+            obstacles = step.scene.obstacles.size();
+            ASSERT_EQ(step.before.size(), 1u);
+            before = step.before.begin()->second;
+        }
+        void OnPropDamage(const PropDamageReport&) override {}
+    };
+    const auto tree = Lone(*host->session);
+    for (const bool fell : {false, true}) {
+        Flight flight;
+        auto peer = Open(PlantsOnly);
+        auto& game = *peer->session;
+        auto& props = *game.Props();
+        auto& registry = game.GetRegistry();
+        entt::entity plant = entt::null;
+        if (fell)
+            plant = Plant(registry, tree.at, C::PlantStage::Fruiting);
+        const auto id = LaunchCrate(*peer, tree);
+        props.SetListener(&flight);
+        ASSERT_TRUE(Tick(*peer));
+        ASSERT_EQ(props.Islands(), 1u);
+        ASSERT_EQ(flight.obstacles, fell ? 1u : 0u);
+        const auto original = flight.island;
+        const auto motion = Support::Value(props.Find(id));
+        ASSERT_GT(motion.velocity.z, 0);
+
+        const auto next = game.GetSimulationTickCount() + 1;
+        Plant(registry, tree.at + Vec3(100, 0, 0), C::PlantStage::Fruiting);
+        ASSERT_TRUE(game.PrepareSimulationCollisions(next));
+        EXPECT_EQ(props.Islands(), 1u);
+        if (fell)
+            registry.destroy(plant);
+        else
+            Plant(registry, tree.at, C::PlantStage::Fruiting);
+        ASSERT_TRUE(game.PrepareSimulationCollisions(next));
+        EXPECT_EQ(props.Islands(), 0u); // no stale scene for a checkpoint to capture
+        EXPECT_EQ(Support::Value(props.Find(id)), motion);
+        ASSERT_TRUE(Tick(*peer));
+        EXPECT_NE(flight.island, original);
+        EXPECT_EQ(flight.obstacles, fell ? 0u : 1u);
+        EXPECT_EQ(flight.before, motion.velocity);
+    }
+}
+
 TEST_F(SolidSessionTest, ReopeningWithoutSolidsReleasesAllPlantStorage) {
     auto& game = *host->session;
     Plant(game.GetRegistry(), {4, 8, 4}, C::PlantStage::Fruiting);
@@ -1136,11 +1285,12 @@ TEST_F(SolidSessionTest, ReopeningWithoutSolidsReleasesAllPlantStorage) {
     EXPECT_EQ(game.grown_trunk_storage_bytes(), 0u);
 }
 
-TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsInOnePass) {
+TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsAtPublication) {
     bool seen = false;
     auto peer = Open(PlantsOnly);
     auto& game = *peer->session;
     SessionModule module;
+    module.reports_plant_edits = true;
     module.tasks.push_back({.id = "check.trunk",
                             .phase = "Completion",
                             .after = {"danger.complete"},
@@ -1156,7 +1306,6 @@ TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsInOnePass) {
     registry.get<C::PlantGrowthComponent>(plant).growth_points =
         F::StageThreshold(static_cast<std::uint8_t>(C::PlantStage::Flowering));
     ASSERT_TRUE(game.SetHostSimulationAnchors(std::array{at}));
-    const auto before = game.grown_trunk_work().scans;
     const auto publications = game.GetFoliageRegistryPublications();
     ASSERT_TRUE(game.PrepareSimulationCollisions(std::numeric_limits<std::uint64_t>::max()));
     ASSERT_TRUE(game.PrepareSimulationCollisions(1));
@@ -1168,6 +1317,7 @@ TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsInOnePass) {
     auto& physics = *game.GetPhysicsSystem();
     ASSERT_FALSE(Column(game, 0, 0));
     ASSERT_FALSE(HitsTrunk(physics, at));
+    const auto before = game.grown_trunk_work().scans;
     ASSERT_EQ(game.TickSimulation(game.GetSimulationClock().fixed_dt()), 1u);
     ASSERT_FALSE(game.GetRegionSchedulerFault());
     EXPECT_EQ(game.GetFoliageRegistryPublications(), publications + 1);
@@ -1175,7 +1325,8 @@ TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsInOnePass) {
               static_cast<std::uint8_t>(C::PlantStage::Fruiting));
     EXPECT_TRUE(seen);
     EXPECT_TRUE(Column(game, 0, 0));
-    EXPECT_EQ(game.grown_trunk_work().scans, before + 1);
+    // One scan for the escaped registry at tick entry and one for raw foliage writes.
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 2);
     EXPECT_EQ(game.BodyCollisionView(), nullptr);
     EXPECT_EQ(game.BodyMediumView(), nullptr);
     EXPECT_FALSE(physics.collision_lease_valid(old.lease));
@@ -1193,24 +1344,130 @@ TEST_F(SolidSessionTest, GrowthReachesCompletionAndRaycastsInOnePass) {
     EXPECT_FALSE(seen);
     EXPECT_FALSE(Column(game, 0, 0));
     EXPECT_FALSE(HitsTrunk(physics, at));
-    EXPECT_EQ(game.grown_trunk_work().scans, before + 2);
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 4);
 }
 
-TEST_F(SolidSessionTest, APerennialHarvestReachesPreflightWithoutAScan) {
+TEST_F(SolidSessionTest, APerennialHarvestSignalsItsEditAndReachesPreflight) {
+    GrownTrunkTracker tracker;
     auto peer = Open(PlantsOnly);
     auto& game = *peer->session;
     auto& registry = game.GetRegistry();
+    tracker.Observe(registry);
+    SceneSolids tracked({}, Bare);
     const auto plant = Plant(registry, {4, 8, 4}, C::PlantStage::Fruiting);
     registry.emplace<C::CropLifecycleComponent>(plant).perennial = true;
+    tracker.Flush(registry, tracked);
+    ASSERT_TRUE(tracked.has_grown(0, 0));
     ASSERT_TRUE(game.PrepareSimulationCollisions(1));
     ASSERT_TRUE(Column(game, 0, 0));
     const auto before = game.grown_trunk_work().scans;
     F::FarmingController farm;
     ASSERT_TRUE(farm.Harvest(registry, plant).harvestable);
     ASSERT_TRUE(registry.valid(plant));
+    tracker.Flush(registry, tracked);
+    EXPECT_FALSE(tracked.has_grown(0, 0));
+    EXPECT_EQ(tracker.work().scans, 1u);
     ASSERT_TRUE(game.PrepareSimulationCollisions(1));
     EXPECT_FALSE(Column(game, 0, 0));
-    EXPECT_EQ(game.grown_trunk_work().scans, before);
+    EXPECT_EQ(game.grown_trunk_work().scans, before + 1);
+}
+
+TEST_F(SolidSessionTest, RawMovesReachPreflightAndTheVeryNextCompletionConsumer) {
+    struct Move {
+        entt::entity plant = entt::null;
+        Vec3 from{};
+        Vec3 to{};
+        bool observed = false;
+    } move;
+    auto peer = Open(PlantsOnly);
+    auto& game = *peer->session;
+    auto& registry = game.GetRegistry();
+    const Vec3 at{4, game.GetWorldSystem()->GetTerrainHeightAt(4, 4) + 30, 4};
+    move.plant = Plant(registry, at, C::PlantStage::Fruiting);
+    move.from = at + Vec3(5, 0, 0);
+    move.to = at + Vec3(16, 0, 0);
+    ASSERT_TRUE(game.SetHostSimulationAnchors(std::array{at}));
+    ASSERT_TRUE(Tick(*peer));
+    auto& physics = *game.GetPhysicsSystem();
+    ASSERT_TRUE(HitsTrunk(physics, at));
+    ASSERT_TRUE(game.PrepareSimulationCollisions(2));
+    const auto steps = physics.solver_steps();
+    registry.get<C::TransformComponent>(move.plant).position = move.from;
+    ASSERT_TRUE(game.PrepareSimulationCollisions(2));
+    EXPECT_EQ(physics.solver_steps(), steps);
+    EXPECT_FALSE(HitsTrunk(physics, at));
+    EXPECT_TRUE(HitsTrunk(physics, move.from));
+
+    SessionModule module;
+    module.tasks = {{.id = "move.write",
+                     .phase = "Completion",
+                     .after = {"terrain.destruction"},
+                     .state = &move,
+                     .run =
+                         [](void* state, const SessionTaskContext& context) {
+                             const auto& edit = *static_cast<Move*>(state);
+                             context.registry.get<C::TransformComponent>(edit.plant).position =
+                                 edit.to;
+                         }},
+                    {.id = "move.read",
+                     .phase = "Completion",
+                     .after = {"move.write"},
+                     .state = &move,
+                     .run = [](void* state, const SessionTaskContext& context) {
+                         auto& edit = *static_cast<Move*>(state);
+                         const auto& solver = *context.session.GetPhysicsSystem();
+                         edit.observed =
+                             !Column(context.session, 0, 0) && Column(context.session, 1, 0) &&
+                             !HitsTrunk(solver, edit.from) && HitsTrunk(solver, edit.to);
+                     }}};
+    ASSERT_EQ(game.RegisterModule("move", std::move(module)), SessionModuleResult::Ok);
+    ASSERT_TRUE(Tick(*peer));
+    EXPECT_TRUE(move.observed);
+    ASSERT_TRUE(game.PrepareSimulationCollisions(3));
+    EXPECT_FALSE(HitsTrunk(physics, move.from));
+    EXPECT_TRUE(HitsTrunk(physics, move.to));
+}
+
+TEST_F(SolidSessionTest, DistantGrowthPreservesSubmergedDepthAndNeeds) {
+    struct Lake final : body::MediumProvider {
+        body::WaterSample Water(const glm::vec3& position) const override {
+            return {body::FieldStatus::Present, position.y + 2.0f, {0, 0}};
+        }
+        body::WindSample Wind(const glm::vec3&) const override {
+            return {body::FieldStatus::Present, {0, 0}};
+        }
+    } lake;
+    auto unchanged = Open(PlantsOnly);
+    auto growing = Open(PlantsOnly);
+    auto& changed = *growing->session;
+    Plant(unchanged->session->GetRegistry(), {4, 8, 4}, C::PlantStage::Juvenile);
+    const auto plant = Plant(changed.GetRegistry(), {4, 8, 4}, C::PlantStage::Juvenile);
+    changed.GetSimulationEventBus().subscribe([&](const auto& event) {
+        if (event.topic == "grow")
+            changed.GetRegistry().get<C::PlantGrowthComponent>(plant).stage =
+                static_cast<std::uint8_t>(C::PlantStage::Fruiting);
+    });
+    changed.GetSimulationEventBus().publish(1, "grow", "");
+    const auto key = SessionBodyKey(1);
+    for (auto* peer : {unchanged.get(), growing.get()}) {
+        auto& game = *peer->session;
+        game.SetBodyTickHooks(
+            {.before =
+                 [&](std::uint64_t) { EXPECT_EQ(game.FreezeBodyView(&lake), body::Refusal::None); },
+             .after = {}});
+        ASSERT_TRUE(Tick(*peer, {Support::Arrival(1, Support::StandingEye(game, 100, 100))}));
+        game.SetBodyTickHooks({});
+        ASSERT_GT(game.BodyWaterDepth(key), 1.0f);
+        const auto* person = game.Needs()->Find(key.id);
+        ASSERT_TRUE(person);
+        EXPECT_GE(person->needs.wetness, BodyNeedsTuning{}.water_wet_per_tick);
+    }
+    EXPECT_FALSE(Column(*unchanged->session, 0, 0));
+    ASSERT_TRUE(Column(changed, 0, 0));
+    EXPECT_EQ(changed.BodyMediumView(), nullptr);
+    EXPECT_EQ(changed.BodyWaterDepth(key), unchanged->session->BodyWaterDepth(key));
+    EXPECT_EQ(changed.Needs()->Find(key.id)->needs,
+              unchanged->session->Needs()->Find(key.id)->needs);
 }
 
 TEST_F(SolidSessionTest, AThrowingCallbackPublishesItsLastLiveEdit) {
@@ -1357,11 +1614,23 @@ TEST_F(SolidSessionTest, PlantChangesKeepEveryWorldAlikeAndOneThatJoins) {
     ASSERT_TRUE(std::ranges::any_of(
         moved, [](const GrownTrunk& trunk) { return trunk.base.x == 87 && trunk.base.z == 9; }));
 
-    // A third player joins from a checkpoint of the host.
+    // A final unreported move between ticks must reach the host when it takes the
+    // checkpoint, even though the guest will only see it at the next tick barrier.
+    const auto before_capture = Column(a, 5, 0);
+    ASSERT_TRUE(before_capture);
+    change([](entt::registry& registry) {
+        for (const auto entity : registry.view<const C::PlantTag, C::TransformComponent>()) {
+            auto& at = registry.get<C::TransformComponent>(entity).position;
+            if (at.x == 87 && at.z == 9)
+                at.z = 11;
+        }
+    });
     RuntimeCheckpointReport report;
     std::string bytes, error;
     const auto frozen = RuntimeCheckpoint::Capture(a, report);
     ASSERT_TRUE(frozen) << report.error;
+    EXPECT_NE(Column(a, 5, 0), before_capture);
+    ASSERT_NO_FATAL_FAILURE(LikeFullRebuild(a));
     ASSERT_TRUE(frozen->Encode(bytes, report)) << report.error;
     auto joined = Open(WorldSceneSolids({}), false);
     const auto world_joined =

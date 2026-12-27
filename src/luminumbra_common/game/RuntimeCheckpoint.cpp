@@ -580,6 +580,7 @@ RuntimeCheckpoint::Capture(GameSession& host, RuntimeCheckpointReport& report, L
     const CheckpointTimer timer{report};
     try {
         RequireCheckpoint(Boundary(host), "Checkpoint requires a settled regional tick boundary");
+        RequireCheckpoint(host.PublishGrownTrunks(true), "Checkpoint plant collisions unavailable");
         RequireCheckpoint(host.m_activeRegionLedger.header_tick() == host.GetSimulationTickCount(),
                           "Checkpoint ledger clock mismatch");
         RequireCheckpoint(limits.bytes <= Limits::kMaxBytes && limits.chunks <= Limits::kMaxChunks,

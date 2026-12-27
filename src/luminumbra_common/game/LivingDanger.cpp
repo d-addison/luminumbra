@@ -464,6 +464,7 @@ ComponentCodec LivingDanger::Codec() {
 SessionModule LivingDanger::Module() {
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.components = {Codec()};
     module.tasks = {
         // The strikes of this tick are known, and the plants are not staged yet.

@@ -5,6 +5,7 @@
 #include "luminumbra_common/components/GrazeableComponent.h"
 #include "luminumbra_common/components/SimulationIdentityComponent.h"
 #include "luminumbra_common/foliage/SpeciesRegistry.h"
+#include "luminumbra_common/systems/PhysicsSystem.h"
 #include "luminumbra_common/world/GrownTrunks.h"
 
 #include <entt/entt.hpp>
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -214,7 +216,12 @@ TEST(SceneSolidsAllocationTest, AnUnrecordedEditFallsBackToScanningAtTheBarrier)
     EXPECT_TRUE(solids.column(1, 0, nullptr));
 }
 
-TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaultingTheRegion) {
+void CheckPublicationFailures(unsigned failures) {
+    namespace W = Luminumbra::world;
+    struct Consumer {
+        bool called = false;
+        bool saw_move = false;
+    } consumer;
     Luminumbra::TestSupport::HeadlessRoot root;
     Luminumbra::JobSystem jobs;
     jobs.startup(1);
@@ -225,7 +232,21 @@ TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaulting
     session.SetSceneSolidSource([](const auto&) {
         return std::make_shared<SceneSolids>(Luminumbra::World::SolidShapes{}, Bare);
     });
-    ASSERT_TRUE(session.CreateTransientWorld("Plants", "1337", "default"));
+    W::SessionModule module;
+    module.tasks.push_back({.id = "probe.collision",
+                            .phase = "Completion",
+                            .state = &consumer,
+                            .run = [](void* state, const W::SessionTaskContext& context) {
+                                auto& probe = *static_cast<Consumer*>(state);
+                                probe.called = true;
+                                const auto& world = *context.session.GetWorldSystem();
+                                probe.saw_move =
+                                    !world.collision_rocks(0, 0) && world.collision_rocks(1, 0);
+                            }});
+    ASSERT_EQ(session.RegisterModule("probe", std::move(module)), W::SessionModuleResult::Ok);
+    ASSERT_TRUE(session.CreateWorld("Plants", "1337", "default"));
+    ASSERT_TRUE(session.SaveWorldState());
+    ASSERT_TRUE(session.CaptureAuthorityHashes().capture);
     auto& registry = session.GetRegistry();
     const auto plant = AddPlant(registry);
     bool admitted = true;
@@ -245,11 +266,12 @@ TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaulting
         const GrownTrunkTracker::Work& work;
         std::uint64_t scans;
         bool armed = false;
-        bool fired = false;
-    } failure{session.grown_trunk_work(), before.scans};
+        unsigned remaining;
+    } failure{session.grown_trunk_work(), before.scans, false, failures};
     session.GetSimulationEventBus().subscribe([&](const auto& event) {
         if (event.topic == "move") {
             registry.get<C::TransformComponent>(plant).position.x = 20;
+            failure.scans = failure.work.scans;
             failure.armed = true;
         }
     });
@@ -259,8 +281,10 @@ TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaulting
         const ScopedAllocationObserver observer(
             [](void* context) {
                 auto& trigger = *static_cast<Failure*>(context);
-                if (trigger.armed && !trigger.fired && trigger.work.scans > trigger.scans) {
-                    trigger.fired = true;
+                if (trigger.armed && trigger.remaining && trigger.work.scans > trigger.scans) {
+                    // Fail once per attempt, never in the callback or the fault handler.
+                    trigger.scans = trigger.work.scans;
+                    --trigger.remaining;
                     throw std::bad_alloc();
                 }
             },
@@ -268,11 +292,79 @@ TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaulting
         advanced = session.TickSimulation(session.GetSimulationClock().fixed_dt());
     }
     EXPECT_EQ(advanced, 1u);
-    ASSERT_TRUE(failure.fired);
+    ASSERT_EQ(failure.remaining, 0u);
+    if (failures == 2) {
+        EXPECT_FALSE(consumer.called);
+        ASSERT_TRUE(session.GetRegionSchedulerFault());
+        EXPECT_FALSE(session.PrepareSimulationCollisions(2));
+        EXPECT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 0u);
+        EXPECT_FALSE(session.SaveWorldState());
+        EXPECT_FALSE(session.StartAutosave());
+        EXPECT_FALSE(session.CaptureAuthorityHashes().capture);
+        return;
+    }
+    EXPECT_TRUE(consumer.called);
+    EXPECT_TRUE(consumer.saw_move);
     EXPECT_FALSE(session.GetRegionSchedulerFault());
     EXPECT_EQ(session.grown_trunk_work().full, before.full + 1);
     EXPECT_FALSE(session.GetWorldSystem()->collision_rocks(0, 0));
     EXPECT_TRUE(session.GetWorldSystem()->collision_rocks(1, 0));
     EXPECT_EQ(session.TickSimulation(session.GetSimulationClock().fixed_dt()), 1u);
+}
+
+TEST(SceneSolidsAllocationTest, ARefusedPublicationRefreshRetriesWithoutFaultingTheRegion) {
+    CheckPublicationFailures(1);
+}
+
+TEST(SceneSolidsAllocationTest, RepeatedFailureStopsBeforeCompletionAndRefusesCapture) {
+    CheckPublicationFailures(2);
+}
+
+TEST(SceneSolidsAllocationTest, ARefusedSecondShapeLeavesBothBodiesIntactAndStopsTheWorld) {
+    Luminumbra::TestSupport::HeadlessRoot root;
+    Luminumbra::JobSystem jobs;
+    jobs.startup(1);
+    Luminumbra::world::GameSession session;
+    session.SetRootPath(root.root_string());
+    session.SetJobSystem(&jobs);
+    session.SetActiveRegionsEnabled(true);
+    session.SetSceneSolidSource([](const auto&) {
+        return std::make_shared<SceneSolids>(Luminumbra::World::SolidShapes{}, Bare);
+    });
+    ASSERT_TRUE(session.CreateWorld("Plants", "1337", "default"));
+    auto& registry = session.GetRegistry();
+    const auto plant = AddPlant(registry);
+    ASSERT_TRUE(session.SetHostSimulationAnchors(std::array{Luminumbra::Vec3(4, 8, 4)}));
+    ASSERT_TRUE(session.PrepareSimulationCollisions(1));
+    auto& physics = *session.GetPhysicsSystem();
+    const auto published = physics.simulation_collision_hash();
+    registry.get<C::TransformComponent>(plant).position.x = 20;
+    struct Failure {
+        const Luminumbra::Systems::PhysicsSystem& physics;
+        std::uint64_t next;
+        unsigned remaining = 2;
+    } failure{physics, physics.grown_collision_visits() + 2};
+    bool admitted = true;
+    {
+        const ScopedAllocationObserver observer(
+            [](void* context) {
+                auto& fail = *static_cast<Failure*>(context);
+                // Let the removal stage, then fail preparing the destination column.
+                if (fail.remaining && fail.physics.grown_collision_visits() == fail.next) {
+                    fail.next += 2;
+                    --fail.remaining;
+                    throw std::bad_alloc();
+                }
+            },
+            &failure);
+        admitted = session.PrepareSimulationCollisions(1);
+    }
+    ASSERT_EQ(failure.remaining, 0u);
+    EXPECT_FALSE(admitted);
+    EXPECT_EQ(physics.simulation_collision_hash(), published);
+    EXPECT_FALSE(physics.simulation_collisions_ready());
+    EXPECT_TRUE(session.GetRegionSchedulerFault());
+    EXPECT_FALSE(session.SaveWorldState());
+    EXPECT_FALSE(session.CaptureAuthorityHashes().capture);
 }
 } // namespace

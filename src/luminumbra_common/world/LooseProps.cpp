@@ -929,8 +929,12 @@ bool LooseProps::Restore(std::string_view bytes) {
 SessionModule LooseProps::Module() {
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.components = {Codec()};
     module.content_digest = m_kinds ? m_kinds->digest : 0;
+    module.grown_changed = [](void* state, const World::GrownChange& change) noexcept {
+        static_cast<LooseProps*>(state)->TrunksChanged(change);
+    };
     module.start = [](void* state, GameSession& session, ModuleRegistry&) noexcept {
         static_cast<LooseProps*>(state)->m_session = &session;
         return true;

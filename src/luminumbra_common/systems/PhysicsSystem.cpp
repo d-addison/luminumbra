@@ -52,6 +52,7 @@
 #include <new>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 using namespace JPH;
@@ -1598,10 +1599,19 @@ bool PhysicsSystem::simulation_collisions_enabled() const {
 }
 
 bool PhysicsSystem::simulation_collisions_ready() const {
-    return !simulation_collisions_enabled() || !m_simulation_collisions ||
+    if (!simulation_collisions_enabled())
+        return !m_world_system || m_chunk_bodies.empty() ||
+               m_chunk_grown_revision == m_world_system->collision_grown_revision();
+    return !m_simulation_collisions ||
            (m_simulation_collisions->ready &&
             m_simulation_collisions->edit_revision == m_world_system->collision_edit_revision() &&
             m_simulation_collisions->grown_revision == m_world_system->collision_grown_revision());
+}
+
+bool PhysicsSystem::ColumnOrder::operator()(ChunkID left, ChunkID right) const {
+    const auto a = Chunk::decode_id(left);
+    const auto b = Chunk::decode_id(right);
+    return std::tie(a.x, a.z, a.y) < std::tie(b.x, b.z, b.y);
 }
 
 bool PhysicsSystem::refresh_grown_collisions() try {
@@ -1625,60 +1635,105 @@ bool PhysicsSystem::refresh_grown_collisions() try {
         JPH::RVec3 origin = JPH::RVec3::sZero();
     };
     std::vector<Replacement> changes;
-    if (regional) {
-        for (std::size_t i = 0; i < terrain->published_count; ++i) {
-            auto& column = terrain->published[i];
-            const auto at = Chunk::decode_id(column.id);
-            auto rocks = m_world_system->collision_rocks(at.x, at.z);
-            if (SameRocks(rocks, column.rocks))
-                continue;
-            body::ViewColumn next = column;
-            next.rocks = std::move(rocks);
-            const auto shape = TerrainShape(next);
-            if (shape.HasError() || !shape.Get())
-                return false;
-            const JPH::RVec3 origin(static_cast<float>(at.x * CHUNK_SIZE_X),
-                                    0.0f,
-                                    static_cast<float>(at.z * CHUNK_SIZE_Z));
-            changes.push_back({terrain->bodies[i],
-                               &column.rocks,
-                               std::move(next.rocks),
-                               shape.Get(),
-                               &column.shape,
-                               origin});
-        }
-    } else {
-        // Streamed terrain bakes the column corner into its shape. Only query scenery in
-        // columns with a planted trunk before or after this change.
-        const auto* solids = m_world_system->scene_solids();
-        for (auto& [id, chunk] : m_chunk_bodies) {
-            if (!chunk.ground)
-                continue;
-            const auto at = Chunk::decode_id(id);
-            constexpr auto grown = body::RockPoseId::Source::Grown;
-            const bool had = chunk.rocks && !chunk.rocks->poses.empty() &&
-                             chunk.rocks->poses.back().id.source == grown;
-            if (!had && (!solids || !solids->has_grown(at.x, at.z)))
-                continue;
-            body::ViewColumn next;
+    const auto* solids = m_world_system->scene_solids();
+    const auto previous = regional ? terrain->grown_revision : m_chunk_grown_revision;
+    const auto* delta = solids ? &solids->grown_change() : nullptr;
+    const bool sparse = delta && previous && delta->previous == previous;
+    World::GrownChange recovery;
+    const auto grown = [](const body::ColumnRocksPtr& rocks) -> std::span<const body::RockPose> {
+        if (!rocks)
+            return {};
+        const auto first = std::ranges::find_if(rocks->poses, [](const auto& pose) {
+            return pose.id.source == body::RockPoseId::Source::Grown;
+        });
+        return {first, rocks->poses.end()};
+    };
+    const auto stage = [&](ChunkID id,
+                           JPH::BodyID body_id,
+                           body::ColumnRocksPtr& old,
+                           SimulationCollisions::Column* column,
+                           const JPH::Shape* ground) {
+        ++m_grown_collision_visits;
+        const auto at = Chunk::decode_id(id);
+        if (!column && !ground)
+            return true;
+        if (!sparse && grown(old).empty() && (!solids || !solids->has_grown(at.x, at.z)))
+            return true;
+        auto rocks = m_world_system->collision_rocks(at.x, at.z);
+        if (SameRocks(rocks, old))
+            return true;
+        if (!sparse)
+            recovery.Compare(at.x, at.z, grown(old), grown(rocks));
+        body::ViewColumn next;
+        JPH::RVec3 origin = JPH::RVec3::sZero();
+        if (column) {
+            next = *column;
+            origin = JPH::RVec3(static_cast<float>(at.x * CHUNK_SIZE_X),
+                                0.0f,
+                                static_cast<float>(at.z * CHUNK_SIZE_Z));
+        } else {
+            // Streamed terrain bakes the column corner into its shape.
             next.x = at.x;
             next.z = at.z;
-            next.rocks = m_world_system->collision_rocks(at.x, at.z);
-            if (SameRocks(next.rocks, chunk.rocks))
-                continue;
-            auto shape = chunk.ground;
-            if (next.rocks) {
-                const auto result = WithRocks(next, chunk.ground.GetPtr());
-                if (result.HasError() || !result.Get())
-                    return false;
-                shape = result.Get();
-            }
-            changes.push_back({chunk.body_id, &chunk.rocks, std::move(next.rocks), shape, nullptr});
         }
-        std::ranges::sort(changes, {}, [](const Replacement& change) {
-            return change.id.GetIndexAndSequenceNumber();
-        });
+        next.rocks = std::move(rocks);
+        JPH::RefConst<JPH::Shape> shape = ground;
+        if (column || next.rocks) {
+            const auto result = column ? TerrainShape(next) : WithRocks(next, ground);
+            if (result.HasError() || !result.Get())
+                return false;
+            shape = result.Get();
+        }
+        changes.push_back({body_id,
+                           &old,
+                           std::move(next.rocks),
+                           shape,
+                           column ? &column->shape : nullptr,
+                           origin});
+        return true;
+    };
+    const auto region = [&](std::size_t i) {
+        auto& column = terrain->published[i];
+        return stage(column.id, terrain->bodies[i], column.rocks, &column, nullptr);
+    };
+    const auto streamed = [&](auto& entry) {
+        auto& [id, chunk] = entry;
+        return stage(id, chunk.body_id, chunk.rocks, nullptr, chunk.ground.GetPtr());
+    };
+    if (sparse) {
+        for (const auto& [x, z] : delta->columns) {
+            if (x < Chunk::kPackedMinXz || x > Chunk::kPackedMaxXz || z < Chunk::kPackedMinXz ||
+                z > Chunk::kPackedMaxXz)
+                continue;
+            if (regional) {
+                const auto id = Chunk::calculate_id({x, 0, z});
+                const auto published =
+                    std::span(terrain->published).first(terrain->published_count);
+                const auto it = std::ranges::lower_bound(published, id, {}, &body::ViewColumn::id);
+                if (it != published.end() && it->id == id &&
+                    !region(static_cast<std::size_t>(it - published.begin())))
+                    return false;
+            } else {
+                const auto first = Chunk::calculate_id({x, Chunk::kPackedMinY, z});
+                const auto last = Chunk::calculate_id({x, Chunk::kPackedMaxY, z});
+                const auto end = m_chunk_bodies.upper_bound(last);
+                for (auto it = m_chunk_bodies.lower_bound(first); it != end; ++it)
+                    if (!streamed(*it))
+                        return false;
+            }
+        }
+    } else if (regional) {
+        for (std::size_t i = 0; i < terrain->published_count; ++i)
+            if (!region(i))
+                return false;
+    } else {
+        for (auto& entry : m_chunk_bodies)
+            if (!streamed(entry))
+                return false;
     }
+    std::ranges::sort(changes, {}, [](const Replacement& change) {
+        return change.id.GetIndexAndSequenceNumber();
+    });
     for (auto& change : changes) {
         m_body_interface->SetShape(
             change.id, change.shape.GetPtr(), false, JPH::EActivation::DontActivate);
@@ -1688,6 +1743,8 @@ bool PhysicsSystem::refresh_grown_collisions() try {
         if (change.published)
             *change.published = change.shape;
     }
+    if (!changes.empty())
+        wake_overlaps(sparse ? delta->bounds : recovery.bounds, 0.05f);
     if (regional)
         terrain->grown_revision = revision;
     else
@@ -1709,6 +1766,8 @@ void PhysicsSystem::set_world_system(const SHIELD_WorldSystem* world_system) {
         clear_simulation_collisions();
     }
     m_world_system = world_system;
+    if (m_chunk_bodies.empty())
+        m_chunk_grown_revision = world_system ? world_system->collision_grown_revision() : 0;
 }
 
 glm::vec3 PhysicsSystem::feet_clear_of_rocks(const glm::vec3& feet) const {
@@ -2228,6 +2287,10 @@ bool PhysicsSystem::prepare_simulation_collisions_impl(std::span<const Vec3> anc
                                                        std::uint64_t tick,
                                                        bool retain_horizon,
                                                        std::span<const Vec3> creatures) try {
+    // Direct terrain preparations must also consume pending trunk edits. Rebuilding
+    // the horizon first would erase the old support bounds without waking sleepers.
+    if (!refresh_grown_collisions())
+        return false;
     if (!simulation_collisions_enabled()) {
         return true; // Preserve the legacy path, including body allocation order and hashes.
     }
@@ -2512,6 +2575,7 @@ bool PhysicsSystem::restore_simulation_terrain(const SimulationTerrainState& inp
         ++state->body_count;
     }
     state->published_count = input.columns.size();
+    state->grown_revision = m_world_system ? m_world_system->collision_grown_revision() : 0;
     m_simulation_collisions = std::move(state);
     return true;
 }
@@ -2851,23 +2915,31 @@ bool PhysicsSystem::add_chunk_collision_impl(Chunk& chunk,
 }
 
 void PhysicsSystem::wake_terrain_bodies(const Vec3& center, float radius) {
-    if (!m_jolt_system)
+    const body::RockBox brush{center, glm::vec3(radius)};
+    wake_overlaps({&brush, 1}, 1.0f);
+}
+
+void PhysicsSystem::wake_overlaps(std::span<const body::RockBox> bounds, float margin) {
+    if (!m_jolt_system || bounds.empty())
         return;
     class EditBodies final : public JPH::CollideShapeBodyCollector {
     public:
         void AddHit(const JPH::BodyID& id) override {
-            // The Jolt pool contains at most kPhysicsCapacity bodies, and the
-            // broadphase reports each at most once. Fixed storage cannot grow.
-            assert(count < ids.size());
-            ids[count++] = id;
+            // One body may overlap both sides of a move or several changed trunks.
+            if (!std::exchange(seen[id.GetIndex()], true))
+                ids[count++] = id;
         }
+        std::array<bool, kPhysicsCapacity> seen{};
         std::array<JPH::BodyID, kPhysicsCapacity> ids{};
         std::size_t count = 0;
     } bodies;
-    const JPH::Vec3 origin(center.x, center.y, center.z);
-    const auto extent = JPH::Vec3::sReplicate(radius + 1.0f);
-    m_jolt_system->GetBroadPhaseQuery().CollideAABox(JPH::AABox(origin - extent, origin + extent),
-                                                     bodies);
+    for (const auto& box : bounds) {
+        const JPH::Vec3 origin(box.center.x, box.center.y, box.center.z);
+        const auto half = box.half_extents + margin;
+        const JPH::Vec3 extent(half.x, half.y, half.z);
+        m_jolt_system->GetBroadPhaseQuery().CollideAABox(
+            JPH::AABox(origin - extent, origin + extent), bodies);
+    }
     const auto end = bodies.ids.begin() + static_cast<std::ptrdiff_t>(bodies.count);
     std::sort(bodies.ids.begin(), end, [](JPH::BodyID left, JPH::BodyID right) {
         return left.GetIndexAndSequenceNumber() < right.GetIndexAndSequenceNumber();

@@ -785,6 +785,7 @@ ComponentCodec WorldContainers::Codec() {
 SessionModule WorldContainers::Module() {
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.components = {Codec()};
     module.content_digest = m_digest;
     module.start = [](void* state, GameSession& session, ModuleRegistry&) noexcept {

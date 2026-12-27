@@ -2245,6 +2245,9 @@ struct GameSession::SimulationSchedule {
         std::optional<SessionModuleState> checkpoint;
         std::vector<std::string> components;
         std::uint64_t content_digest = 0;
+        bool reports_plant_edits = false;
+        void* state = nullptr;
+        void (*grown_changed)(void*, const World::GrownChange&) noexcept = nullptr;
     };
     std::vector<RegisteredModule> session_modules;
     ComponentRegistry components;
@@ -2521,6 +2524,9 @@ struct GameSession::SimulationSchedule {
     void Run(std::size_t phase, const Visitor& visitor) {
         const auto dispatch = [&](std::string_view id) {
             if (const auto [module, task] = FindModuleTask(id); task) {
+                // Mark before dispatch so a throwing writer is covered on the fault exit.
+                if (!module->reports_plant_edits)
+                    current.session->m_grownTrunks.RequireScan();
                 task->run(task->state,
                           {*current.session,
                            *current.registry,
@@ -2529,10 +2535,12 @@ struct GameSession::SimulationSchedule {
                            module->owner,
                            current.session->m_numericSeed,
                            modules});
-                // A completion task can resprout a plant. Later tasks (including prop and
-                // projectile sweeps) read the world directly, without a host preflight.
-                if (phase == completion && current.session->m_grownTrunks.has_edits())
-                    current.session->PublishGrownTrunks();
+                // Live writers can precede a controller step or a completion consumer.
+                // Staged foliage and events have their own common publication barrier.
+                if ((phase <= creatures || phase == completion) &&
+                    current.session->m_grownTrunks.has_edits() &&
+                    !current.session->PublishGrownTrunks())
+                    throw SessionFault("Plant collision publication failed");
             } else {
                 visitor(id);
             }
@@ -2675,7 +2683,10 @@ SessionModuleResult GameSession::RegisterModule(std::string_view owner, SessionM
                          std::move(module.tasks),
                          module.checkpoint,
                          std::move(component_ids),
-                         module.content_digest});
+                         module.content_digest,
+                         module.reports_plant_edits,
+                         module.state,
+                         module.grown_changed});
     // Commands first: removing them cannot fail, so a refused graph is easy to undo.
     if (!module.commands.empty() &&
         !m_simulationCommands.RegisterForModule(owner, module.commands)) {
@@ -4034,6 +4045,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
         // Standalone session hosts also step creature controllers. Reuse a host's
         // successful barrier for this tick; otherwise prepare before any tick writes.
         if (!PrepareSimulationCollisions(current_tick)) {
+            if (m_regionFault)
+                return i;
             m_simulationClock.return_unconsumed_ticks(ticks_executed - i);
             SettleWaterAuthority(defer_water_authority);
             return i; // Retry this unconsumed tick with the same simulation inputs.
@@ -4058,18 +4071,22 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                                                                      current_tick);
         using RegionStage = luminumbra::simulation::SimRegionStage;
 
-        m_grownTrunks.RequireScan();
-        // A fault can leave live changes behind, including a committed foliage roster.
-        // Serve that same roster to between-tick queries and to a restored world.
+        // An unrelated fault may leave live edits. A failed publication itself has
+        // already stopped the world and must never be retried by a later consumer.
         const auto finish_fault = [&] {
-            PublishGrownTrunks();
+            if (m_worldUsable && !PublishGrownTrunks())
+                LUMINUMBRA_CORE_ERROR("Plant collision publication failed during fault recovery");
             return i + 1;
         };
         try {
             if (m_activeRegionsEnabled)
                 m_regionCompletedWork.clear();
             // Host physics has stepped in both host modes. Everything else sees the commands.
+            if (m_simulationCommands.PendingCount() != 0)
+                m_grownTrunks.RequireScan();
             ApplyQueuedCommands(current_tick);
+            if (m_grownTrunks.has_edits() && !PublishGrownTrunks())
+                return i + 1;
             // Only now: a command that edits the world stamps its region with the last completed
             // tick, as an edit between two ticks does. The scheduler refuses a stamp of this tick.
             if (m_activeRegionsEnabled)
@@ -4158,6 +4175,8 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                               persistent_creatures,
                               controllers,
                               timing);
+            // Foliage commit, ecology and event callbacks can all write raw payloads.
+            m_grownTrunks.RequireScan();
             auto* scheduled_energy = RunFieldStages(current_tick, budget, field_candidate);
             const RegionalEnergyStep::Guard energy_guard{scheduled_energy};
 
@@ -4242,8 +4261,7 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
                 }
             }
             // Commit and callbacks may have written the live roster even on a fault.
-            PublishGrownTrunks();
-            if (m_regionFault) {
+            if (!PublishGrownTrunks() || m_regionFault) {
                 return i + 1;
             }
             schedule.Run(schedule.completion, [&](std::string_view id) {
@@ -4287,24 +4305,23 @@ std::uint32_t GameSession::TickSimulation(double frame_dt,
             return finish_fault();
         } catch (const std::exception& error) {
             if (!m_activeRegionsEnabled) {
-                PublishGrownTrunks();
+                if (!PublishGrownTrunks())
+                    return i + 1;
                 throw;
             }
             LatchRegionFault(current_tick, error.what());
             return finish_fault();
         } catch (...) {
             if (!m_activeRegionsEnabled) {
-                PublishGrownTrunks();
+                if (!PublishGrownTrunks())
+                    return i + 1;
                 throw;
             }
             LatchRegionFault(current_tick, "Unknown simulation consumer fault");
             return finish_fault();
         }
-        // Finish any outstanding work before admitting a further tick in this batch.
-        if (!RefreshGrownTrunks()) {
-            m_simulationClock.return_unconsumed_ticks(ticks_executed - i - 1);
+        if (!PublishGrownTrunks())
             return i + 1;
-        }
         if (FoliageStep::PauseBatch(*this, prior_clock, i + 1)) {
             return i + 1;
         }
@@ -4649,7 +4666,7 @@ bool GameSession::AdoptCreatedWorld(WorldPreparation& prepared,
     // this pointer before releasing the world's session services.
     m_physicsSystem->set_world_system(m_worldSystem.get());
     InstallRockField();
-    if (!RefreshGrownTrunks())
+    if (!PublishGrownTrunks(true))
         throw std::runtime_error("Could not initialize plant collisions");
     LUMINUMBRA_CORE_INFO("World system initialized for seed {}.", world_seed);
 
@@ -4922,22 +4939,42 @@ void GameSession::InstallRockField() {
         m_metadata.rockKit = digest;
 }
 
-bool GameSession::RefreshGrownTrunks() try {
-    if (!m_worldSystem || !m_worldSystem->scene_solids())
+bool GameSession::PublishGrownTrunks(bool preflight) {
+    auto* solids = m_worldSystem ? m_worldSystem->scene_solids() : nullptr;
+    if (!solids)
         return true;
-    m_grownTrunks.Flush(m_registry, *m_worldSystem->scene_solids());
-    return !m_physicsSystem || m_physicsSystem->refresh_grown_collisions();
-} catch (const std::bad_alloc&) {
-    // Collision caches are retryable. The tracker forces a rebuild after a failed update,
-    // and the physics revision stays behind until every replacement shape is ready.
-    return false;
-}
-
-void GameSession::PublishGrownTrunks() {
-    // The tick has already written the live roster. Retry a transient refusal here,
-    // including on a fault exit. A persistent failure stays pending for the next barrier.
-    if (!RefreshGrownTrunks())
-        (void)RefreshGrownTrunks();
+    if (preflight && m_registryExposed)
+        m_grownTrunks.RequireScan();
+    const auto previous = solids->grown_revision();
+    const auto refresh = [&]() {
+        try {
+            m_grownTrunks.Flush(m_registry, *solids);
+            return !m_physicsSystem || m_physicsSystem->refresh_grown_collisions();
+        } catch (...) {
+            return false;
+        }
+    };
+    if (!refresh()) {
+        // Only an unspent tick with the entire old scene intact is safe to defer.
+        if (preflight && solids->grown_revision() == previous)
+            return false;
+        if (!refresh()) {
+            // The registry or scene has already committed. No consumer, save, hash or join
+            // may publish this world, even if an unrelated fault was already latched.
+            m_worldUsable = false;
+            const auto tick = preflight && m_activeRegionsEnabled
+                                  ? m_worldClock.tick()
+                                  : m_simulationSchedule->current.tick;
+            LatchRegionFault(tick, "Plant collision publication failed");
+            return false;
+        }
+    }
+    if (solids->grown_revision() != previous) {
+        for (const auto& module : m_simulationSchedule->session_modules)
+            if (module.grown_changed)
+                module.grown_changed(module.state, solids->grown_change());
+    }
+    return true;
 }
 
 Vec3 GameSession::SpawnClearOfRocks(const Vec3& spawn) const {
@@ -6246,7 +6283,7 @@ void GameSession::StepHostPhysics() {
 bool GameSession::PrepareSimulationCollisions(std::uint64_t tick) {
     // The roster's collision view is reserved here, before either host spends work;
     // a refusal leaves the tick unconsumed exactly like a refused legacy barrier.
-    if (!RefreshGrownTrunks())
+    if (m_regionFault || !PublishGrownTrunks(true))
         return false;
     return PrepareLegacySimulationCollisions(tick) && PrepareBodyRosterView(tick);
 }
@@ -6545,18 +6582,11 @@ bool GameSession::SetBodyCondition(const body::BodyKey& key, const body::BodyCon
 }
 
 float GameSession::BodyWaterDepth(const body::BodyKey& key) const {
-    const auto* medium = BodyMediumView();
+    const auto* participant = FindBodyParticipant(key);
+    if (!participant || !participant->water_level)
+        return 0.0f;
     const auto motion = BodyParticipantMotion(key);
-    const auto owner = std::ranges::find(m_bodyViewOwners, key);
-    if (!medium || !motion || owner == m_bodyViewOwners.end())
-        return 0.0f;
-    const auto token = static_cast<body::OwnerToken>(owner - m_bodyViewOwners.begin());
-    const auto samples = std::span(medium->samples).first(medium->count);
-    const auto sample = std::ranges::find(samples, token, &body::MediumSample::token);
-    // An absent sample still carries the surface height that the provider assumes.
-    if (sample == samples.end() || sample->water.status == body::FieldStatus::Unavailable)
-        return 0.0f;
-    return std::max(0.0f, sample->water.level - motion->position.y);
+    return motion ? std::max(0.0f, *participant->water_level - motion->position.y) : 0.0f;
 }
 
 bool GameSession::ComposeBiped(const body::BodyKey& key,
@@ -6916,17 +6946,23 @@ void GameSession::StepBodyRoster(std::uint64_t tick,
     if (m_bodyRoster.empty()) {
         return;
     }
-    if (m_bodyTickHooks.before) {
-        m_bodyTickHooks.before(tick);
-    }
+    for (auto& participant : m_bodyParticipants)
+        participant.water_level.reset();
+    const auto run_hook = [&](const auto& hook) {
+        if (!hook)
+            return;
+        m_grownTrunks.RequireScan();
+        hook(tick);
+        if (!PublishGrownTrunks())
+            throw SessionFault("Plant collision publication failed");
+    };
+    run_hook(m_bodyTickHooks.before);
     StepReadyBodies(tick, admission);
     m_handSpends.clear();
     m_handSpendFollowUps.clear();
     m_handGifts.clear();
     HoldUnsteppedBipeds(tick);
-    if (m_bodyTickHooks.after) {
-        m_bodyTickHooks.after(tick);
-    }
+    run_hook(m_bodyTickHooks.after);
 }
 
 void GameSession::StepReadyBodies(std::uint64_t tick,
@@ -6962,9 +6998,16 @@ void GameSession::StepReadyBodies(std::uint64_t tick,
             continue;
         }
         const auto& key = m_bodyViewOwners[index];
-        const auto* participant = FindBodyParticipant(key);
+        const auto participant = std::ranges::find(m_bodyParticipants, key, &BodyParticipant::key);
+        if (participant == m_bodyParticipants.end())
+            continue;
+        // Completion may replace the collision view altogether. Keep the sampled level
+        // with its owner and measure against the settled feet, including absent water.
+        const auto& sample = m_bodyView->medium.samples[index];
+        if (sample.water.status != body::FieldStatus::Unavailable)
+            participant->water_level = sample.water.level;
         auto* entry = m_bodyRoster.Find(key);
-        if (!participant || !entry || entry->ledger.next_tick() != tick) {
+        if (!entry || entry->ledger.next_tick() != tick) {
             continue;
         }
         const auto entity = participant->entity;
@@ -7656,8 +7699,8 @@ GameSession::CaptureAuthorityHashes(const std::string& entity_snapshot_json,
     if (!m_worldSystem || !m_waterSystem) {
         return {AuthorityCaptureStatus::MissingCursor, std::nullopt};
     }
-    // A latched scheduler fault does not refuse capture by itself: the faulted session stays
-    // savable and hashable, as the legacy slots were. A failing regional read still refuses below.
+    // Ordinary scheduler faults may still be captured. An inconsistent collision
+    // publication makes the entire world unusable, including its hashes and saves.
     if (!m_worldUsable || !IsSimulationTickBoundary()) {
         return {AuthorityCaptureStatus::PreparationRefused, std::nullopt};
     }
@@ -9659,7 +9702,8 @@ bool GameSession::SaveWorldStateToImpl(const std::filesystem::path& save_dir,
     DrainAutosave();
     ResetSaveWork(report);
     if (!m_worldUsable || FoliageStep::PersistencePending(*this) || !m_worldSystem ||
-        !m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get())) {
+        !m_worldSystem->CheckedWaterSimWindowCursor(m_waterSystem.get()) ||
+        !IsSimulationTickBoundary() || !PublishGrownTrunks(true)) {
         return false;
     }
     if (const char* error = Persistence::PublicationFilesystem::SaveVolumeError(save_dir)) {
@@ -9795,7 +9839,7 @@ bool GameSession::AutosaveReady() const {
 bool GameSession::StartAutosave() {
     if (m_autosave || !m_worldUsable || !m_worldSystem || !IsSimulationTickBoundary() ||
         FoliageStep::PersistencePending(*this) || GetWorldSaveDir().empty() ||
-        Persistence::detail::CurrentThreadOwnsSaveTransaction())
+        Persistence::detail::CurrentThreadOwnsSaveTransaction() || !PublishGrownTrunks(true))
         return false;
 
     auto pending = std::make_unique<PendingAutosave>();
@@ -11029,7 +11073,7 @@ void GameSession::AdoptWorldStateFrom(const fs::path& save_dir, LoadedWorldState
     // including the interval between loading and the first simulation update.
     FoliageStep::Initialize(*this);
     m_grownTrunks.Reset();
-    if (!RefreshGrownTrunks())
+    if (!PublishGrownTrunks(true))
         throw std::runtime_error("Could not restore plant collisions");
 
     // Commit the validated cursor only after every refusing load step passes.
@@ -11642,7 +11686,7 @@ bool GameSession::StageBodyOwners(Systems::PhysicsSystem& physics,
 }
 
 bool GameSession::CaptureOwnerContinuation(std::string& bytes) const {
-    if (!m_physicsSystem) {
+    if (!m_worldUsable || !m_physicsSystem) {
         return false;
     }
     Persistence::OwnerContinuation record;

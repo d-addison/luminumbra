@@ -470,6 +470,7 @@ ComponentCodec BodyNeedsModule::Codec() {
 SessionModule BodyNeedsModule::Module() {
     SessionModule module;
     module.state = this;
+    module.reports_plant_edits = true;
     module.components = {Codec()};
     module.tasks = {// From the values as the last tick left them, so a restored world repeats it.
                     {.id = "needs.apply",

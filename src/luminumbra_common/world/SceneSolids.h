@@ -61,6 +61,20 @@ struct GrownTrunk {
     bool operator==(const GrownTrunk&) const = default;
 };
 
+// One publication, including both sides of a move and any promotion across the column limit.
+// A reader that missed a revision must rebuild from the current scene.
+struct GrownChange {
+    std::uint64_t previous = 0;
+    std::vector<std::pair<int, int>> columns;
+    std::vector<::luminumbra::body::RockBox> bounds;
+
+    // Compare the visible grown poses of one column, in their published order.
+    void Compare(int x,
+                 int z,
+                 std::span<const ::luminumbra::body::RockPose> before,
+                 std::span<const ::luminumbra::body::RockPose> after);
+};
+
 class SceneSolids {
 public:
     // Beyond the kit rocks, which have their own limit.
@@ -96,6 +110,9 @@ public:
     [[nodiscard]] std::uint64_t grown_revision() const {
         return m_grown_revision;
     }
+    [[nodiscard]] const GrownChange& grown_change() const {
+        return m_grown_change;
+    }
 
     [[nodiscard]] bool has_grown(int x, int z) const {
         return m_grown_columns.contains({x, z});
@@ -110,6 +127,8 @@ private:
     [[nodiscard]] const std::vector<::luminumbra::body::RockPose>& scenery(int x, int z) const;
 
     using Key = std::pair<int, int>;
+    using Columns = std::map<Key, std::vector<::luminumbra::body::RockPose>>;
+    std::size_t PublishGrown(Columns& staged);
     [[nodiscard]] ::luminumbra::body::RockPose GrownPose(const GrownTrunk& trunk, Key column) const;
     std::shared_ptr<const std::vector<::luminumbra::body::RockShape>> m_shapes;
     std::uint32_t m_first = 0; // kit rocks come before the shapes of this class
@@ -118,8 +137,9 @@ private:
     std::uint64_t m_kit_trunks = 0;
     Stands m_stands;
     std::uint64_t m_grown_revision = 0;
+    GrownChange m_grown_change;
     // Ascending ID in each column, with pose values breaking ties.
-    std::map<Key, std::vector<::luminumbra::body::RockPose>> m_grown_columns;
+    Columns m_grown_columns;
     mutable std::map<Key, std::vector<::luminumbra::body::RockPose>> m_scenery;
     mutable std::map<Key, bool> m_cells;
     mutable std::map<Key, ::luminumbra::body::ColumnRocksPtr> m_columns;

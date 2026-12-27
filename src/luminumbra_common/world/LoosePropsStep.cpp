@@ -2,6 +2,7 @@
 
 #include "../core/SimulationClock.h"
 #include "LoosePropIsland.h"
+#include "SceneSolids.h"
 
 #include <algorithm>
 #include <cmath>
@@ -375,6 +376,17 @@ bool LooseProps::OpenIsland(std::uint64_t lead, const PropWorld& world) {
     ++m_next_island;
     m_islands.push_back(std::move(island));
     return true;
+}
+
+void LooseProps::TrunksChanged(const World::GrownChange& change) noexcept {
+    // TakeMotion has already recorded each moving prop. Retire affected solvers now so
+    // even an intervening checkpoint reopens them from that motion on the next step.
+    std::erase_if(m_islands, [&](const auto& island) {
+        return std::ranges::any_of(change.bounds, [&](const auto& box) {
+            const auto distance = Length(glm::dvec3(box.center) - island->origin);
+            return distance <= kSolidRange + Length(glm::dvec3(box.half_extents));
+        });
+    });
 }
 
 void LooseProps::AddObstacles(Island& island, const PropWorld& world) const {

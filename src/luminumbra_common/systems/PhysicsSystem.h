@@ -23,6 +23,7 @@
 #include <functional>
 #include <glm/glm.hpp>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -171,6 +172,10 @@ public:
     bool simulation_collisions_ready() const;
     // Refit only the rocks of the published terrain, preserving body IDs and coverage.
     [[nodiscard]] bool refresh_grown_collisions();
+    // Published columns or streamed slabs visited by plant refits since construction.
+    [[nodiscard]] std::uint64_t grown_collision_visits() const {
+        return m_grown_collision_visits;
+    }
     void clear_simulation_collisions();
     // Const diagnostics, never session hash/save inputs. Counts actual sampled columns.
     std::size_t simulation_collision_sample_count() const;
@@ -568,9 +573,14 @@ private:
     std::size_t m_live_avatar_count = 0;
     JPH::Ref<JPH::Shape> m_avatar_shape;
 
-    // Track collision bodies for loaded chunks
-    std::unordered_map<ChunkID, ChunkCollisionData> m_chunk_bodies;
+    // Keep every vertical slab of a streamed column together for sparse refits.
+    struct ColumnOrder {
+        bool operator()(ChunkID left, ChunkID right) const;
+    };
+    std::map<ChunkID, ChunkCollisionData, ColumnOrder> m_chunk_bodies;
     std::uint64_t m_chunk_grown_revision = 0;
+    std::uint64_t m_grown_collision_visits = 0;
+    void wake_overlaps(std::span<const body::RockBox> bounds, float margin);
 
     // Batched physics queries
     BatchedPhysicsQueries m_batched_queries;

@@ -645,6 +645,8 @@ public:
         return m_registry;
     }
     entt::registry& GetRegistry() {
+        // A caller can keep this reference and write again after any successful barrier.
+        m_registryExposed = true;
         return m_registry;
     }
 
@@ -1002,7 +1004,7 @@ public:
     [[nodiscard]] GroundNotifications CaptureGroundNotifications() const;
     // A fatal scheduler/obligation fault. Once latched the session is fail-stop: the
     // simulation clock is rewound to the faulting tick, no further ticks run, and hosts
-    // are expected to save and stop. Saving a faulted session is allowed.
+    // are expected to stop. Saving requires a consistent collision publication.
     struct RegionSchedulerFault {
         std::uint64_t tick = 0;
         std::string message;
@@ -1072,6 +1074,8 @@ public:
             nullptr; // null: default motion
         // Applied by the composed modules on top of `load`. Never saved.
         body::BodyCondition condition{};
+        // Frozen for the body step. Consumers may outlive the collision lease.
+        std::optional<float> water_level = std::nullopt;
     };
     // Counters for the one-writer rules; they never feed a hash or a save.
     struct BodyHostTrace {
@@ -1452,6 +1456,7 @@ private:
     luminumbra::simulation::SimBudgetTelemetry m_simBudgetTelemetry;
     Systems::DestructionSystem m_destruction;
     World::GrownTrunkTracker m_grownTrunks; // outlives its registry listeners
+    bool m_registryExposed = false;
     entt::registry m_registry;
     struct FoliageStep;
     std::unique_ptr<FoliageStep> m_foliageStep;
@@ -1532,8 +1537,7 @@ private:
                                   std::string& error);
     bool AdoptLoadedWorld(WorldPreparation& prepared);
     void InstallRockField();
-    [[nodiscard]] bool RefreshGrownTrunks();
-    void PublishGrownTrunks();
+    [[nodiscard]] bool PublishGrownTrunks(bool preflight = false);
     [[nodiscard]] Vec3 SpawnClearOfRocks(const Vec3& spawn) const;
     void AdoptWorldStateFrom(const std::filesystem::path& save_dir, LoadedWorldState& state);
     WorldClock m_worldClock;
